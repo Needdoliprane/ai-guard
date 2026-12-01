@@ -620,15 +620,6 @@ pub(super) fn timestamp() -> String {
 }
 
 impl Replay {
-    pub fn bootstrap_receipt_v4(&self) -> Result<AuthenticationReceiptV1> {
-        ensure!(
-            self.version == TENANT_CAPACITY_VERSION,
-            AuthenticationAuditFailureV1::Format
-        );
-        self.bootstrap_receipt
-            .clone()
-            .ok_or_else(|| AuthenticationAuditFailureV1::Format.into())
-    }
     /// Admission-only accounting, rebuilt from the validated durable session
     /// states. Historical underfunded Pending entries remain readable; they
     /// never justify admitting another operation into their terminal budget.

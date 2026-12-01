@@ -7,14 +7,15 @@ use super::{
     protocol::*,
     result, targets,
 };
+#[cfg(test)]
+use crate::broker::enforcer::EnforcerClient;
 use crate::{
     broker::{
         clock::NativeHostClock,
         discovery::RoleLease,
         enforcer::{
-            CancelGeneration, EnforcerClient, EnforcerError, EnforcerFullClientV3,
-            EnforcerStopClient, ExecutionEnforcerV1, FreshEnforcerOwner, RegistrationV1,
-            RestoreLiveness,
+            CancelGeneration, EnforcerError, EnforcerFullClientV3, EnforcerStopClient,
+            ExecutionEnforcerV1, FreshEnforcerOwner, RegistrationV1, RestoreLiveness,
         },
         journal::{
             AcceptedJobV1, CancelStopProjectionV1, ControlSecrets, FsExclusions, Journal,
@@ -951,13 +952,6 @@ fn submit_guardian_diagnostic(operation: Uuid, revision: u64) {
         .ok();
 }
 
-/// Run the real leased broker. No service is installed and no business process
-/// is ever executed on the host. SIGINT/SIGTERM closes admissions; the distinct
-/// helper retains every armed stop and its original deadline.
-pub async fn serve(config_path: &Path) -> Result<()> {
-    serve_selected(config_path, ServiceEnforcerSelectionV1::Legacy).await
-}
-
 /// Explicit existing-installation recovery. No Full capability is requested,
 /// no new control namespace is bootstrapped and admissions stay fenced.
 pub async fn serve_recovery(config_path: &Path) -> Result<()> {
@@ -1095,17 +1089,6 @@ pub async fn serve_selected_owned(
         std::env::current_exe().map_err(|_| anyhow!("broker executable is unavailable"))?;
     let mut material = early_material.map(Arc::new);
     let (enforcer, stop_enforcer, mut fresh_guardian) = match &selection {
-        ServiceEnforcerSelectionV1::Legacy => {
-            let client = EnforcerClient::connect_or_spawn_legacy_with_budget(
-                &root,
-                "enforcer",
-                &executable,
-                registry.data.max_enforcer_slots,
-                registry.data.max_recovery_stop_owners,
-            )
-            .await?;
-            (Some(ExecutionEnforcerV1::Legacy(client)), None, None)
-        }
         ServiceEnforcerSelectionV1::Recovery { role_name } => {
             let sealed = role_name.is_some();
             let role = root
@@ -3381,42 +3364,6 @@ impl Service {
     /// stop. This phase never emits a decision, admission, claim, copy or start.
     async fn restore_stops(&self) {
         let mut restored = 0_usize;
-        if let Ok(ExecutionEnforcerV1::Legacy(client)) = self.full_enforcer() {
-            // Only the actual spawning caller can hold this native-correlated
-            // receipt. Empty-looking DATA or a reconnect cannot create it.
-            let fresh = client.legacy_fresh_startup().await == Ok(true);
-            if fresh && self.material.complete {
-                let root = self.root.clone();
-                let no_previous_source = self
-                    .filesystem(move || {
-                        let Some(journals) = root.persistent_child("journals", false)? else {
-                            return Ok(true);
-                        };
-                        let inventory = journals.persistent_inventory(32)?;
-                        Ok(!inventory.incomplete && inventory.entries.is_empty())
-                    })
-                    .await;
-                if no_previous_source == Ok(true) {
-                    // No recovery reader/scan is opened on this genuine first
-                    // installation. Later profile creation uses its normal
-                    // durable writer; this never reopens a recovery gate.
-                    return;
-                }
-            }
-            // Existing/cold is already fenced by its child constructor. A
-            // fresh role finding ANY previous/unknown journal source must
-            // commit the same native fence before opening that source.
-            self.fenced.store(true, Ordering::SeqCst);
-            if client.legacy_begin_recovery().await.is_err() {
-                // Existing native deadlines and the live daemon's exact
-                // Status/Slots/Cancel transports remain. No unconfirmed
-                // fence authorizes opening a new recovery source scan.
-                eprintln!(
-                    "broker recovery: Legacy native admission fence unavailable; new starts remain refused"
-                );
-                return;
-            }
-        }
         if let Some(stop) = &self.stop_enforcer
             && stop.begin_recovery().await.is_err()
         {

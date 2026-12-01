@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    control_fs::{Directory, PrivateFile, publication::PublicationFailure},
-    identity::{generate_local_credential, local_credential_format},
-};
+use crate::control_fs::{Directory, PrivateFile};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
@@ -158,32 +155,6 @@ pub(super) fn save(directory: &Directory, name: &str, bytes: &[u8]) -> Result<Pr
     file.persistent_revalidate()?;
     Ok(file)
 }
-pub(super) fn exact(directory: &Directory, name: &str, bytes: &[u8]) -> Result<()> {
-    if let Some(file) = directory.persistent_read(name, MAX_RECOVERY, &[])? {
-        ensure!(
-            file.bytes() == bytes,
-            "retained setup record conflicts; preserve all material for diagnosis"
-        );
-        file.persistent_sync()?;
-        directory.sync()?;
-    } else {
-        save(directory, name, bytes)?;
-    }
-    Ok(())
-}
-pub(super) fn read<T: for<'de> Deserialize<'de>>(
-    directory: &Directory,
-    name: &str,
-) -> Result<Option<T>> {
-    directory
-        .persistent_read(name, MAX_RECOVERY, &[])?
-        .map(|file| {
-            serde_json::from_slice(file.bytes()).map_err(|_| {
-                anyhow::anyhow!("invalid retained setup record; preserve it for diagnosis")
-            })
-        })
-        .transpose()
-}
 fn destination(path: &Path) -> Result<(Directory, String)> {
     let path = absolute_path(path)?;
     let leaf = path
@@ -217,43 +188,28 @@ pub(super) fn prepare(manifest: impl Into<SetupManifest>, path: &Path) -> Result
     let manifest = manifest.into();
     // No directory, lock, secret or database may precede this pure preflight.
     manifest.validate()?;
+    ensure!(
+        native::selected(&manifest),
+        "native V2 setup requires an explicit OIDC transport and capacity plan"
+    );
     let (parent, leaf) = destination(path)?;
     parent.require_absent_child(&leaf)?;
     let final_path = parent.path().join(&leaf);
     let installation_id = Uuid::new_v4();
-    let native = native::selected(&manifest);
     let material = SecretMaterial {
         version: 1,
         installation_id,
-        tenants: if native {
-            Vec::new()
-        } else {
-            manifest
-                .tenants
-                .iter()
-                .map(|tenant| -> Result<_> {
-                    Ok(TenantSecrets {
-                        tenant_id: tenant.tenant_id.clone(),
-                        runner: generate_local_credential()?,
-                        viewer: generate_local_credential()?,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?
-        },
+        tenants: Vec::new(),
     };
     let staging_leaf = stage_name(&final_path);
     // Size the actual intention before the destination exists. Only the
     // directory and material file identities must wait for creation.
     let mut preparation = Preparation {
-        version: if native { 3 } else { manifest.version },
+        version: 3,
         installation_id,
         input_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&manifest)?)),
         final_path: final_path.clone(),
-        stage_path: if native {
-            final_path.clone()
-        } else {
-            parent.path().join(&staging_leaf)
-        },
+        stage_path: final_path.clone(),
         directory: NativeIdentity::encoded_upper_bound(),
         parent: NativeIdentity::directory(&parent)?,
         secret_material: NativeIdentity::encoded_upper_bound(),
@@ -274,24 +230,18 @@ pub(super) fn prepare(manifest: impl Into<SetupManifest>, path: &Path) -> Result
                     .collect(),
             })
             .collect(),
-        authentication_namespace_id: (!native && manifest.version == 2).then(Uuid::new_v4),
-        native_owned: native.then(|| NativeOwnedPreparation::new(&manifest)),
+        authentication_namespace_id: None,
+        native_owned: Some(NativeOwnedPreparation::new(&manifest)),
         manifest,
     };
-    let stage = if native {
-        native::preflight(&preparation, &material)?;
-        parent
-            .require_absent_child(&staging_leaf)
-            .context("staging sibling must be absent for a new native installation")?;
-        // Owner closure binds the final path. Reserve it once and keep it there.
-        parent.exclusive_child(&leaf)?
-    } else {
-        parent.exclusive_child(&staging_leaf)?
-    };
+    native::preflight(&preparation, &material)?;
+    parent
+        .require_absent_child(&staging_leaf)
+        .context("staging sibling must be absent for a new native installation")?;
+    // Owner closure binds the final path. Reserve it once and keep it there.
+    let stage = parent.exclusive_child(&leaf)?;
     let result = (|| {
-        if native {
-            save(&stage, NATIVE_OIDC_SETUP_MARKER, b"")?;
-        }
+        save(&stage, NATIVE_OIDC_SETUP_MARKER, b"")?;
         // This is retained recovery material, never a runtime credential file.
         // It is durable before the intent binds it, and is never regenerated.
         // A crash before a complete intent is retained is diagnostic-only.
@@ -307,32 +257,19 @@ pub(super) fn prepare(manifest: impl Into<SetupManifest>, path: &Path) -> Result
         if FAIL_AFTER_INTENT.with(|flag| flag.replace(false)) {
             anyhow::bail!("injected failure after real durable setup intent");
         }
-        if native {
-            validate(&parent, &stage, &preparation, &material)?;
-            secrets.persistent_revalidate()?;
-            intent.persistent_revalidate()?;
-            return native::complete(&stage, &preparation, &material);
-        }
-        finish(
-            &parent,
-            &stage,
-            &intent,
-            &preparation,
-            &material,
-            MAX_EVENTS,
-        )
+        validate(&parent, &stage, &preparation, &material)?;
+        secrets.persistent_revalidate()?;
+        intent.persistent_revalidate()?;
+        native::complete(&stage, &preparation, &material)
     })();
-    if native {
-        return result.with_context(|| {
-            format!(
-                "native setup retained at {}. Preserve all material. With controls stopped, use \
-                 setup resume --recovery-dir <retained directory> --confirm-control-stopped to \
-                 confirm a completed setup. An incomplete native setup requires a different new destination",
-                final_path.display()
-            )
-        });
-    }
-    result.with_context(|| format!("setup material retained at {} or, after publication, {}; do not overwrite or regenerate it; stop controls and use setup resume --recovery-dir <retained directory> --confirm-control-stopped", stage.path().display(), final_path.display()))
+    result.with_context(|| {
+        format!(
+            "native setup retained at {}. Preserve all material. With controls stopped, use \
+             setup resume --recovery-dir <retained directory> --confirm-control-stopped to \
+             confirm a completed setup. An incomplete native setup requires a different new destination",
+            final_path.display()
+        )
+    })
 }
 
 pub(super) fn resume(path: &Path) -> Result<PathBuf> {
@@ -360,20 +297,14 @@ pub(super) fn resume(path: &Path) -> Result<PathBuf> {
         .map_err(|_| anyhow::anyhow!("invalid retained setup secret material"))?;
     // Classify only after checking the retained identities and physical paths.
     // A native interruption may only be diagnosed or confirmed in place.
-    validate(&parent, &stage, &preparation, &material)?;
-    if preparation.version == 3 || preparation.native_owned.is_some() {
-        secret_file.persistent_revalidate()?;
-        intent.persistent_revalidate()?;
-        return native::confirm_published(&stage, &preparation, &material);
-    }
     ensure!(
-        !native::selected(&preparation.manifest),
-        "historical V2 HTTPS setup requires a new destination. Preserve this directory and run setup prepare"
+        preparation.version == 3 && preparation.native_owned.is_some(),
+        "historical non-native setup requires a new destination. Preserve this directory and run setup prepare with a version 2 manifest"
     );
-    secret_file.persistent_sync()?;
-    publish_staged(&parent, &stage, &intent, &preparation, &material, MAX_EVENTS).context(
-        "setup recovery remains unresolved; preserve the exact retained files and retry after resolving the reported error",
-    )
+    validate(&parent, &stage, &preparation, &material)?;
+    secret_file.persistent_revalidate()?;
+    intent.persistent_revalidate()?;
+    native::confirm_published(&stage, &preparation, &material)
 }
 
 fn validate(
@@ -383,17 +314,15 @@ fn validate(
     material: &SecretMaterial,
 ) -> Result<()> {
     preparation.manifest.validate()?;
-    let schema_matches = match (
-        preparation.version,
-        preparation.manifest.version,
-        preparation.authentication_namespace_id,
-        &preparation.native_owned,
-    ) {
-        (1, 1, None, None) => true,
-        (2, 2, Some(namespace), None) => !namespace.is_nil(),
-        (3, 2, None, Some(_)) => native::selected(&preparation.manifest),
-        _ => false,
-    };
+    let schema_matches = matches!(
+        (
+            preparation.version,
+            preparation.manifest.version,
+            preparation.authentication_namespace_id,
+            &preparation.native_owned,
+        ),
+        (3, 2, None, Some(_)) if native::selected(&preparation.manifest)
+    );
     ensure!(
         schema_matches
             && !preparation.installation_id.is_nil()
@@ -412,30 +341,17 @@ fn validate(
         "retained setup paths, ownership or directory identities conflict"
     );
     let staging = stage_name(&preparation.final_path);
-    if preparation.native_owned.is_some() {
-        ensure!(
-            preparation.final_path.as_os_str() == directory.path().as_os_str()
-                && preparation.stage_path.as_os_str() == directory.path().as_os_str(),
-            "native setup must retain its original final path"
-        );
-        parent
-            .require_absent_child(&staging)
-            .context("staging sibling conflicts with the native setup destination")?;
-    } else {
-        ensure!(
-            preparation.stage_path == parent.path().join(staging)
-                && (directory.path() == preparation.stage_path
-                    || directory.path() == preparation.final_path),
-            "retained setup staging and publication paths conflict"
-        );
-    }
+    ensure!(
+        preparation.final_path.as_os_str() == directory.path().as_os_str()
+            && preparation.stage_path.as_os_str() == directory.path().as_os_str(),
+        "native setup must retain its original final path"
+    );
+    parent
+        .require_absent_child(&staging)
+        .context("staging sibling conflicts with the native setup destination")?;
     ensure!(
         preparation.operations.len() == preparation.manifest.tenants.len()
-            && if preparation.native_owned.is_some() {
-                material.tenants.is_empty()
-            } else {
-                material.tenants.len() == preparation.manifest.tenants.len()
-            },
+            && material.tenants.is_empty(),
         "retained setup tenant count conflicts"
     );
     let mut operations = BTreeSet::new();
@@ -443,32 +359,16 @@ fn validate(
         operations.insert(preparation.installation_id);
         native.validate(&preparation.manifest, &mut operations)?;
     }
-    let mut credentials = BTreeSet::new();
-    for (index, (tenant, ops)) in preparation
+    for (tenant, ops) in preparation
         .manifest
         .tenants
         .iter()
         .zip(&preparation.operations)
-        .enumerate()
     {
         ensure!(
             tenant.tenant_id == ops.tenant_id && tenant.identities.len() == ops.identities.len(),
             "retained setup tenant or identity order conflicts"
         );
-        if preparation.native_owned.is_none() {
-            let secrets = &material.tenants[index];
-            ensure!(
-                tenant.tenant_id == secrets.tenant_id,
-                "retained setup tenant or identity order conflicts"
-            );
-            for token in [&secrets.runner, &secrets.viewer] {
-                ensure!(
-                    local_credential_format(token)
-                        && credentials.insert(hex::encode(Sha256::digest(token.as_bytes()))),
-                    "invalid or duplicate retained technical credential"
-                );
-            }
-        }
         for ids in &ops.identities {
             for id in [ids.account, ids.membership, ids.membership_id] {
                 ensure!(
@@ -479,80 +379,6 @@ fn validate(
         }
     }
     Ok(())
-}
-
-pub(super) fn finish(
-    parent: &Directory,
-    directory: &Directory,
-    intent: &PrivateFile,
-    preparation: &Preparation,
-    material: &SecretMaterial,
-    capacity: u64,
-) -> Result<PathBuf> {
-    validate(parent, directory, preparation, material)?;
-    publish_staged(parent, directory, intent, preparation, material, capacity)
-}
-
-fn publish_staged(
-    parent: &Directory,
-    directory: &Directory,
-    intent: &PrivateFile,
-    preparation: &Preparation,
-    material: &SecretMaterial,
-    capacity: u64,
-) -> Result<PathBuf> {
-    ensure!(
-        matches!(preparation.version, 1 | 2) && preparation.native_owned.is_none(),
-        "native setup cannot publish a historical staging directory"
-    );
-    intent.persistent_sync()?;
-    directory.durable_bootstrap()?;
-    let leaf = preparation
-        .final_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("retained final name unavailable")?;
-    let already_published = directory.path() == preparation.final_path;
-    if already_published {
-        ensure!(
-            parent
-                .persistent_child(&stage_name(&preparation.final_path), false)?
-                .is_none(),
-            "both staging and final setup directories exist; preserve both for diagnosis"
-        );
-    } else {
-        parent.require_absent_child(leaf)?;
-    }
-    installation::complete(directory, preparation, material, capacity)?;
-    // All SQLite owners have dropped before filesystem synchronization or
-    // rename. Never open another raw DB descriptor while SQLite holds locks.
-    sync_tree(directory)?;
-    intent.persistent_revalidate()?;
-    if !already_published {
-        match parent.publish_child_exclusive(directory, leaf) {
-            Ok(()) => {}
-            Err(PublicationFailure::NotPublished) => anyhow::bail!(
-                "setup directory publication failed; resume the retained staging directory"
-            ),
-            Err(PublicationFailure::DurabilityUnknown) => anyhow::bail!(
-                "setup was published but parent durability is unconfirmed; preserve the final directory and resume it with controls stopped"
-            ),
-        }
-    }
-    let published = Directory::open_existing(&preparation.final_path)?;
-    ensure!(
-        NativeIdentity::directory(&published)? == preparation.directory,
-        "published setup directory identity changed"
-    );
-    let published_intent = published
-        .persistent_read("preparation.json", MAX_RECOVERY, &[])?
-        .context("published setup intent unavailable")?;
-    ensure!(
-        published_intent.bytes() == intent.bytes(),
-        "published setup intent differs"
-    );
-    published.durable_bootstrap()?;
-    Ok(preparation.final_path.clone())
 }
 
 pub(super) fn sync_tree(directory: &Directory) -> Result<()> {

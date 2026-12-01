@@ -30,12 +30,6 @@ pub struct HumanArgs {
 pub enum HumanCommand {
     /// Sign in to ai-guard in an external browser; keep this human session in memory.
     Sso(oidc::SsoArgs),
-    /// Prepare private files before atomically provisioning a local human.
-    Provision(ProvisionArgs),
-    /// Replay the exact retained preparation, without rotating or overwriting.
-    ResumeProvision(ResumeProvisionArgs),
-    /// Apply a typed offline mutation; actor is derived from control ownership.
-    Apply(ApplyArgs),
     /// Display authenticated identity and the contexts offered by the control.
     Identity(ConnectionArgs),
     /// Read one authorized resource page, or list contexts when none is selected.
@@ -46,25 +40,6 @@ pub enum HumanCommand {
     Export(ExportArgs),
     /// Resume a retained incomplete export using its exact context and selection.
     ResumeExport(ResumeExportArgs),
-}
-
-#[derive(Args)]
-pub struct OfflineArgs {
-    /// Existing validated schema4 through schema13 tenant database; registry permissions still require their explicit migrations. Never created or migrated implicitly.
-    #[arg(long)]
-    pub data: PathBuf,
-    /// Verify the existing database binding; this grants no remote tenant access.
-    #[arg(long)]
-    pub tenant_id: String,
-    /// Confirm that all controls using this database have been stopped explicitly.
-    #[arg(long, required = true)]
-    pub confirm_control_stopped: bool,
-    /// Audit capacity, including the mandatory identity mutation records.
-    #[arg(long, default_value_t = 1_000_000)]
-    pub max_events: u64,
-    /// Private audit capacity policy; cumulative usage remains in the same chain.
-    #[arg(long)]
-    pub audit_capacity_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -108,38 +83,6 @@ impl From<Capability> for crate::identity::HumanCapabilityV1 {
             Capability::SettleExecution => C::SettleExecution,
         }
     }
-}
-
-#[derive(Args)]
-pub struct ProvisionArgs {
-    #[command(flatten)]
-    pub offline: OfflineArgs,
-    #[arg(long)]
-    pub name: String,
-    #[arg(long)]
-    pub organization: String,
-    /// Fresh directory below an existing private parent; retained on any error.
-    #[arg(long)]
-    pub output_dir: PathBuf,
-    #[arg(long, value_enum, value_delimiter = ',', default_values = ["read-metadata", "read-content", "export"])]
-    pub capabilities: Vec<Capability>,
-}
-
-#[derive(Args)]
-pub struct ResumeProvisionArgs {
-    #[command(flatten)]
-    pub offline: OfflineArgs,
-    #[arg(long)]
-    pub output_dir: PathBuf,
-}
-
-#[derive(Args)]
-pub struct ApplyArgs {
-    #[command(flatten)]
-    pub offline: OfflineArgs,
-    /// Private JSON {version,operation_id,change}; an actor field is refused.
-    #[arg(long)]
-    pub mutation_file: PathBuf,
 }
 
 #[derive(Args)]
@@ -253,9 +196,6 @@ pub struct ResumeExportArgs {
 pub async fn execute(args: HumanArgs) -> Result<()> {
     match args.command {
         HumanCommand::Sso(args) => oidc::execute(args).await,
-        HumanCommand::Provision(args) => offline::provision(args),
-        HumanCommand::ResumeProvision(args) => offline::resume(args),
-        HumanCommand::Apply(args) => offline::apply(args),
         HumanCommand::Identity(args) => http::identity(args).await,
         HumanCommand::Resources(args) => http::resources(args).await,
         HumanCommand::Events(args) => http::events(args).await,

@@ -84,8 +84,6 @@ enum Command {
         full3_fresh: bool,
         #[arg(long, conflicts_with = "recovery_only")]
         full3_existing: bool,
-        #[arg(long, conflicts_with_all = ["recovery_only", "full3_fresh", "full3_existing"], requires = "role_name")]
-        legacy_fresh: bool,
         #[arg(long)]
         role_name: Option<String>,
         #[arg(long, requires = "full3_fresh")]
@@ -1050,50 +1048,19 @@ async fn run() -> Result<()> {
             recovery_only,
             full3_fresh,
             full3_existing,
-            legacy_fresh,
             role_name,
             installation_id,
         } => {
             let root = absolute_path(&root)
                 .and_then(|root| Directory::open_existing(&root))
                 .map_err(|_| anyhow::anyhow!("private enforcer root validation failed"))?;
-            if !legacy_fresh && !full3_fresh {
+            if !full3_fresh {
                 anyhow::ensure!(
                     role_name.is_none() && installation_id.is_none(),
                     "existing/recovery role does not accept fresh role metadata"
                 );
             }
-            if legacy_fresh {
-                use std::io::Read;
-                let role_name = role_name.ok_or_else(|| {
-                    anyhow::anyhow!("explicit fresh Legacy role name is required")
-                })?;
-                anyhow::ensure!(
-                    installation_id.is_none(),
-                    "Legacy does not accept a Full3 installation binding"
-                );
-                // Private pipe from the actual spawning parent, bounded and
-                // consumed only on this explicit child factory branch.
-                let mut bytes = Vec::with_capacity(17);
-                std::io::stdin().take(17).read_to_end(&mut bytes)?;
-                anyhow::ensure!(
-                    bytes.len() == 16,
-                    "private Legacy launch correlation is missing"
-                );
-                let nonce = uuid::Uuid::from_slice(&bytes)?;
-                anyhow::ensure!(
-                    !nonce.is_nil(),
-                    "private Legacy launch correlation is invalid"
-                );
-                agentsandbox::broker::enforcer::run_internal_legacy_fresh(
-                    &root,
-                    &role_name,
-                    max_slots,
-                    max_recovery_stop_owners,
-                    nonce,
-                )
-                .await?;
-            } else if full3_fresh {
+            if full3_fresh {
                 let role_name = role_name
                     .ok_or_else(|| anyhow::anyhow!("explicit fresh Full3 role name is required"))?;
                 let installation_id = installation_id.ok_or_else(|| {
@@ -1122,16 +1089,9 @@ async fn run() -> Result<()> {
                 )
                 .await?;
             } else {
-                anyhow::ensure!(
-                    role_name.is_none() && installation_id.is_none(),
-                    "existing Legacy does not accept fresh role metadata"
+                anyhow::bail!(
+                    "legacy unsealed __broker-enforcer mode is removed in V1; use --full3-fresh, --full3-existing, or --recovery-only"
                 );
-                agentsandbox::broker::enforcer::run_internal_enforcer_with_budget(
-                    &root,
-                    max_slots,
-                    max_recovery_stop_owners,
-                )
-                .await?;
             }
         }
         Command::Operator(command) => operations::execute(command).await?,
@@ -1152,43 +1112,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_session_target_matches_gateway_audit_event_default() {
-        use agentsandbox::identity_cli::{HumanArgs, HumanCommand};
-
+    fn legacy_human_subcommands_are_removed_in_v1() {
         let gateway = Cli::try_parse_from(["agentsandbox", "gateway"]).unwrap();
         assert!(matches!(
             gateway.command,
             Command::Gateway(args) if args.max_events == 100_000
         ));
 
-        let offline = [
-            "--data",
-            "fixture.sqlite",
-            "--tenant-id",
-            "tenant-a",
-            "--confirm-control-stopped",
-        ];
-        let parse = |command: &[&str]| {
-            Cli::try_parse_from(
-                std::iter::once("agentsandbox")
-                    .chain(command.iter().copied())
-                    .chain(offline),
-            )
-            .unwrap()
-            .command
-        };
-        assert!(matches!(
-            parse(&["human", "apply", "--mutation-file", "mutation.json"]),
-            Command::Human(HumanArgs {
-                command: HumanCommand::Apply(args),
-            }) if args.offline.max_events == 1_000_000
-        ));
         for removed in [
+            "provision",
+            "resume-provision",
+            "apply",
             "provision-legacy-session-target",
             "prepare-legacy-session",
             "confirm-legacy-session",
         ] {
-            assert!(Cli::try_parse_from(["agentsandbox", "human", removed]).is_err());
+            assert!(
+                Cli::try_parse_from(["agentsandbox", "human", removed]).is_err(),
+                "legacy human subcommand `{removed}` must be refused in V1"
+            );
         }
     }
 
@@ -1773,7 +1715,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_fresh_requires_explicit_factory_and_preserves_recovery_budget() {
+    fn legacy_fresh_enforcer_flag_is_removed_in_v1() {
         let base = [
             "agentsandbox",
             "__broker-enforcer",
@@ -1782,52 +1724,15 @@ mod tests {
             "--max-slots",
             "1",
         ];
-        for budget in ["0", "1", "2", "1024"] {
-            let parsed = Cli::try_parse_from(base.into_iter().chain([
-                "--legacy-fresh",
-                "--role-name",
-                "native-legacy",
-                "--max-recovery-stop-owners",
-                budget,
-            ]))
-            .unwrap();
-            let Command::InternalBrokerEnforcer {
-                legacy_fresh: true,
-                full3_fresh: false,
-                full3_existing: false,
-                recovery_only: false,
-                role_name: Some(name),
-                max_recovery_stop_owners,
-                ..
-            } = parsed.command
-            else {
-                panic!("explicit Legacy factory required");
-            };
-            assert_eq!(name, "native-legacy");
-            assert_eq!(max_recovery_stop_owners.to_string(), budget);
-        }
-        assert!(Cli::try_parse_from(base.into_iter().chain(["--legacy-fresh"])).is_err());
         assert!(
             Cli::try_parse_from(base.into_iter().chain([
                 "--legacy-fresh",
                 "--role-name",
                 "native-legacy",
-                "--recovery-only"
             ]))
-            .is_err()
+            .is_err(),
+            "--legacy-fresh must be rejected in V1"
         );
-        assert!(
-            Cli::try_parse_from(base.into_iter().chain([
-                "--legacy-fresh",
-                "--role-name",
-                "native-legacy",
-                "--max-recovery-stop-owners",
-                "1025"
-            ]))
-            .is_err()
-        );
-        // Parser only: the private stdin pipe and genuine mkdir/lease are
-        // exercised by native tests; this constructs no Fresh permission.
     }
 
     #[test]

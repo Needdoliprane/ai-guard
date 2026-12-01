@@ -444,12 +444,102 @@ pub fn manifest_v1_with_issuer(tenants: &[&str], issuer: &str) -> Value {
     })
 }
 
-/// Manifest version 2 with a plan for exactly the given tenants.
-pub fn manifest_v2(tenants: &[&str]) -> Value {
-    let mut manifest = manifest_v1(tenants);
+/// Manifest version 2 with a plan for exactly the given tenants and issuer.
+pub fn manifest_v2_with_issuer(tenants: &[&str], issuer: &str) -> Value {
+    let mut manifest = manifest_v1_with_issuer(tenants, issuer);
     manifest["version"] = 2.into();
     manifest["capacity_plan"] = capacity_plan(tenants);
     manifest
+}
+
+/// Manifest version 2 with a plan for exactly the given tenants.
+pub fn manifest_v2(tenants: &[&str]) -> Value {
+    manifest_v2_with_issuer(tenants, DEMO_ISSUER)
+}
+
+/// Synthetic historical V1 prepared directory on disk (without invoking removed
+/// legacy `setup prepare` V1), so `ai-guard-diagnose` offline layout checks on
+/// pre-V1 directories remain verifiable.
+pub fn synthetic_legacy_prepared_v1(directory: &Path, tenants: &[&str]) -> PathBuf {
+    private_dir(directory);
+    let tenants_dir = directory.join("tenants");
+    private_dir(&tenants_dir);
+    let mut entries = Vec::new();
+    for id in tenants {
+        let tenant_dir = tenants_dir.join(id);
+        private_dir(&tenant_dir);
+        for role in ["runner", "viewer"] {
+            private_write(
+                &tenant_dir.join(role),
+                synthetic_token(&format!("{id}-{role}")),
+            );
+        }
+        let store = agentsandbox::audit::Store::open_for_tenant(
+            &tenant_dir.join("audit.sqlite"),
+            id,
+            agentsandbox::redaction::Redactor::new(Vec::new()),
+            100_000,
+        )
+        .unwrap();
+        drop(store);
+        entries.push(json!({
+            "tenant_id": id,
+            "data": tenant_dir.join("audit.sqlite").to_string_lossy(),
+            "runner_token_file": tenant_dir.join("runner").to_string_lossy(),
+            "viewer_token_file": tenant_dir.join("viewer").to_string_lossy(),
+            "worker_quota": serde_json::to_value(agentsandbox::control::QuotaPolicyV1::default()).unwrap()
+        }));
+    }
+    let gateway = demo_gateway(DEMO_ISSUER);
+    let oidc = json!({
+        "version": 1,
+        "gateway": gateway,
+        "authentication_audit": {
+            "path": directory.join("authentication.sqlite").to_string_lossy(),
+            "installation_id": "11111111-1111-4111-8111-111111111111",
+            "policy": policy(DEMO_ISSUER, &gateway)
+        },
+        "ca_bundle_file": null
+    });
+    private_write(
+        &directory.join("authentication.sqlite"),
+        b"synthetic-auth-v1",
+    );
+    private_write(
+        &directory.join("tenants.json"),
+        serde_json::to_vec_pretty(&json!({"version": 1, "tenants": entries})).unwrap(),
+    );
+    private_write(
+        &directory.join("oidc.json"),
+        serde_json::to_vec_pretty(&oidc).unwrap(),
+    );
+    private_write(
+        &directory.join("preparation.json"),
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "installation_id": "11111111-1111-4111-8111-111111111111",
+            "final_path": directory.to_string_lossy()
+        }))
+        .unwrap(),
+    );
+    private_write(
+        &directory.join("secret-material.json"),
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "installation_id": "11111111-1111-4111-8111-111111111111",
+            "tenants": []
+        }))
+        .unwrap(),
+    );
+    private_write(
+        &directory.join("authentication-origin.json"),
+        serde_json::to_vec_pretty(&json!({"version": 1})).unwrap(),
+    );
+    private_write(
+        &directory.join("completion.json"),
+        serde_json::to_vec_pretty(&json!({"version": 1})).unwrap(),
+    );
+    directory.to_path_buf()
 }
 
 /// Manifest version 2 with the HTTPS-only transport and an optional CA.

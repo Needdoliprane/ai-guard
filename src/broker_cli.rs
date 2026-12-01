@@ -267,7 +267,9 @@ fn serve_enforcer_selection(
     enforcer_role: Option<String>,
 ) -> Result<ServiceEnforcerSelectionV1> {
     match (recovery_only, full3_new, full3_existing, enforcer_role) {
-        (false, None, None, None) => Ok(ServiceEnforcerSelectionV1::Legacy),
+        (false, None, None, None) => Err(anyhow!(
+            "broker serve requires --enforcer-full3-new <role>, --enforcer-full3-existing <role>, or --recovery-only; legacy unsealed enforcer mode is removed in V1"
+        )),
         (true, None, None, role_name) => Ok(ServiceEnforcerSelectionV1::Recovery { role_name }),
         (false, Some(role_name), None, None) => {
             Ok(ServiceEnforcerSelectionV1::Full3Fresh { role_name })
@@ -871,11 +873,14 @@ mod tests {
     }
 
     #[test]
-    fn broker_serve_preserves_default_legacy_and_explicit_recovery() {
-        assert!(matches!(
-            selected_enforcer(&[]),
-            ServiceEnforcerSelectionV1::Legacy
-        ));
+    fn broker_serve_refuses_legacy_default_and_preserves_explicit_recovery() {
+        let err = serve_enforcer_selection(false, None, None, None)
+            .expect_err("legacy unsealed enforcer default must be refused in V1");
+        assert!(
+            err.to_string()
+                .contains("legacy unsealed enforcer mode is removed in V1"),
+            "unexpected error: {err:#}"
+        );
         assert!(matches!(
             selected_enforcer(&["--recovery-only"]),
             ServiceEnforcerSelectionV1::Recovery { role_name: None }

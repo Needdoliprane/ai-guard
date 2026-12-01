@@ -32,8 +32,6 @@ pub(crate) use native::{
 };
 mod storage;
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod v2_tests;
 
 const MAX_INPUT: u64 = 262_144;
@@ -51,14 +49,14 @@ pub struct SetupArgs {
 }
 #[derive(Subcommand)]
 enum SetupCommand {
-    /// Prepare a new private installation offline. V2 HTTPS with an explicit CA creates native owned SQLite sources.
+    /// Prepare a new private native V2 installation offline.
     Prepare(PrepareArgs),
-    /// Resume the exact retained preparation, without regenerating credentials.
+    /// Confirm a completed native installation from its retained directory.
     Resume(ResumeArgs),
 }
 #[derive(Args)]
 struct PrepareArgs {
-    /// Closed version1 or explicit-capacity version2 manifest; '-' reads bounded stdin.
+    /// Closed explicit-capacity version 2 manifest; '-' reads bounded stdin.
     #[arg(long)]
     input: PathBuf,
     /// Exclusively new directory below an existing private parent.
@@ -177,17 +175,10 @@ impl<'de> Deserialize<'de> for SetupManifest {
 impl SetupManifest {
     fn validate(&self) -> Result<()> {
         ensure!(
-            matches!(
-                (self.version, self.capacity_plan.as_ref()),
-                (1, None) | (2, Some(_))
-            ),
-            "unsupported setup manifest version/plan combination"
+            self.version == 2 && self.capacity_plan.is_some(),
+            "legacy version 1 setup manifests are removed in V1; use version 2 with an explicit capacity_plan"
         );
-        if native::selected(self) {
-            self.common.validate_common("prepare without infrastructure registry capabilities, then apply a trusted control membership mutation")?;
-        } else {
-            self.common.validate()?;
-        }
+        self.common.validate_common("prepare without infrastructure registry capabilities, then apply a trusted control membership mutation")?;
         if let Some(plan) = &self.capacity_plan {
             let configured: BTreeSet<_> = self
                 .tenants
@@ -235,10 +226,6 @@ pub struct SetupIdentityV1 {
 }
 
 impl SetupManifestV1 {
-    fn validate(&self) -> Result<()> {
-        self.validate_common("prepare without infrastructure registry capabilities, explicitly migrate to the required schema, then apply a trusted control membership mutation")
-    }
-
     fn validate_common(&self, registry_capability_diagnostic: &str) -> Result<()> {
         ensure!(self.version == 1, "unsupported setup manifest version");
         ensure!(
@@ -361,7 +348,7 @@ fn read_input(path: &std::path::Path) -> Result<SetupManifest> {
         read_trusted_projected_file(&absolute_path(path)?, MAX_INPUT)?
     };
     let manifest: SetupManifest = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow::anyhow!("invalid closed version1/version2 setup manifest"))?;
+        .map_err(|_| anyhow::anyhow!("invalid closed version 2 setup manifest"))?;
     manifest.validate()?;
     Ok(manifest)
 }

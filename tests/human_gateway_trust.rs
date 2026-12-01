@@ -58,6 +58,13 @@ async fn certificates(parent: &Path) -> PathBuf {
 }
 
 async fn provision(parent: &Path) -> (Arc<Store>, PathBuf) {
+    use agentsandbox::identity::*;
+    use sha2::{Digest, Sha256};
+    use std::{
+        collections::BTreeSet, io::Write, os::unix::fs::OpenOptionsExt,
+        os::unix::fs::PermissionsExt,
+    };
+
     let data = parent.join("human.sqlite");
     let audit = Store::create_supervised_for_tenant(
         &data,
@@ -73,34 +80,93 @@ async fn provision(parent: &Path) -> (Arc<Store>, PathBuf) {
     audit
         .migrate_human_access_v5(&parent.join("before-v5.sqlite"))
         .unwrap();
-    drop(audit);
+    let namespace = audit
+        .supervision_state()
+        .unwrap()
+        .control_namespace_uuid
+        .unwrap();
+    let secret = generate_local_credential().unwrap();
+    let principal = PrincipalRefV1::HumanLocal {
+        installation_id: namespace.clone(),
+        account_id: uuid::Uuid::new_v4().to_string(),
+    };
+    let actor = PrincipalRefV1::LegacyControl {
+        credential_id: format!("test-fixture:namespace:{namespace}"),
+        role: LegacyControlRoleV1::Runner,
+    };
+    let provision = LocalHumanProvisionV1 {
+        version: 1,
+        mutations: [
+            IdentityChangeV1::Account {
+                expected_revision: 0,
+                account: HumanAccountV1 {
+                    version: 1,
+                    principal: principal.clone(),
+                    display_name: "Alice TLS fixture".into(),
+                    revision: 1,
+                    active: true,
+                },
+            },
+            IdentityChangeV1::Credential {
+                expected_revision: 0,
+                binding: LocalCredentialV1 {
+                    version: 1,
+                    credential_id: uuid::Uuid::new_v4().to_string(),
+                    principal: principal.clone(),
+                    sha256_digest: hex::encode(Sha256::digest(secret.as_bytes())),
+                    revision: 1,
+                    active: true,
+                    expires_at: None,
+                },
+            },
+            IdentityChangeV1::Membership {
+                expected_revision: 0,
+                membership: MembershipV1 {
+                    version: 1,
+                    membership_id: uuid::Uuid::new_v4().to_string(),
+                    principal,
+                    tenant_id: "tenant-human-tls".into(),
+                    organization_scope: "organization-human-tls".into(),
+                    revision: 1,
+                    active: true,
+                    capabilities: BTreeSet::from([
+                        HumanCapabilityV1::ReadMetadata,
+                        HumanCapabilityV1::ReadContent,
+                        HumanCapabilityV1::Export,
+                    ]),
+                },
+            },
+        ]
+        .map(|change| IdentityMutationV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            actor: actor.clone(),
+            change,
+        }),
+    };
+    audit.provision_local_human(&provision).unwrap();
     let human = parent.join("alice");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_agentsandbox"));
-    command
-        .args(["human", "provision", "--data"])
-        .arg(&data)
-        .args([
-            "--tenant-id",
-            "tenant-human-tls",
-            "--name",
-            "Alice TLS fixture",
-            "--organization",
-            "organization-human-tls",
-            "--output-dir",
-        ])
-        .arg(&human)
-        .arg("--confirm-control-stopped");
-    assert!(
-        output(&mut command).await.status.success(),
-        "prepare a real named local human through the product CLI"
-    );
-    (
-        Arc::new(
-            Store::open_existing_for_tenant(&data, "tenant-human-tls", Redactor::new(vec![]), 5000)
-                .unwrap(),
-        ),
-        human.join("credential"),
-    )
+    std::fs::create_dir(&human).unwrap();
+    std::fs::set_permissions(&human, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let cred_path = human.join("credential");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&cred_path)
+        .unwrap();
+    file.write_all(format!("{secret}\n").as_bytes()).unwrap();
+    file.sync_all().unwrap();
+    let mut rec = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(human.join("recovery.json"))
+        .unwrap();
+    rec.write_all(&serde_json::to_vec(&serde_json::json!({"provision": provision})).unwrap())
+        .unwrap();
+    rec.sync_all().unwrap();
+    (Arc::new(audit), cred_path)
 }
 
 fn grant_fixture_session(parent: &Path, audit: &Store, session: &str) {

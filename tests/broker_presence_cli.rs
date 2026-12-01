@@ -14,10 +14,8 @@ use agentsandbox::{
         self,
         protocol::{BrokerCommandV1, BrokerErrorCodeV1, BrokerReplyV1},
     },
-    broker::{enforcer::EnforcerClient, local_ipc::EndpointRecordV1},
     broker_registry::{BrokerAuthorityV1, BrokerGrantMutationV1, BrokerRuntimeKindV1},
     control::QuotaPolicyV1,
-    control_fs::Directory,
     policy::Policy,
     redaction::Redactor,
     workload::{WorkloadBindingIssueV1, WorkloadSubjectV1},
@@ -60,6 +58,7 @@ const CREDENTIAL_ID: &str = "44444444-4444-4444-8444-444444444444";
 const AUTHORITY_ID: &str = "declared-presence-cli-authority";
 const BROKER_TOKEN: &str = "broker-presence-cli-token-aaaaaaaaaaaaaaaa";
 const RUNNER_TOKEN: &str = "runner-presence-cli-token-bbbbbbbbbbbbbbbb";
+const GUARD_ROLE: &str = "presence-guard";
 
 struct BrokerFixture<'a> {
     installation_id: &'a str,
@@ -331,6 +330,7 @@ fn command(root: &Path, registry: &Path) -> Command {
     command
         .args(["broker", "serve", "--config"])
         .arg(registry)
+        .args(["--enforcer-full3-new", GUARD_ROLE])
         .env_clear()
         .env("TMPDIR", root)
         .env("HOME", root)
@@ -347,7 +347,7 @@ fn recovery_command(root: &Path, registry: &Path) -> Command {
     command
         .args(["broker", "serve", "--config"])
         .arg(registry)
-        .arg("--recovery-only")
+        .args(["--recovery-only", "--enforcer-role", GUARD_ROLE])
         .env_clear()
         .env("TMPDIR", root)
         .env("HOME", root)
@@ -401,7 +401,7 @@ fn role_lease_available(root: &Path) -> io::Result<bool> {
     if !metadata.file_type().is_file()
         || metadata.uid() != effective_uid()
         || metadata.mode() & 0o7777 != 0o600
-        || metadata.len() != 0
+        || metadata.len() > 8192
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -698,27 +698,6 @@ async fn exercise_real_broker_presence(temporary_refusals: usize) {
     )
     .await;
     let initial_publication = sequence.is_some();
-    let service_still_running = child.try_wait().ok().flatten().is_none();
-    // Four refused heartbeat requests also prove the service reached its
-    // initialized publisher. Retain the existing helper for cleanup even when
-    // the baseline publisher stops before its first successful heartbeat.
-    let publisher_reached = initial_publication || (temporary_refusals > 0 && refusals_observed);
-    let enforcer = if publisher_reached && service_still_running {
-        let enforcer_root = Directory::open_existing(&broker_root.join("enforcer")).ok();
-        let executable = PathBuf::from(env!("CARGO_BIN_EXE_agentsandbox"))
-            .canonicalize()
-            .ok();
-        match (enforcer_root, executable) {
-            (Some(root), Some(executable)) => {
-                EnforcerClient::connect_or_spawn(&root, &executable, 8)
-                    .await
-                    .ok()
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
 
     // Always attempt normal shutdown and reap the directly owned process before
     // assertions. If it exceeds the guard, kill and reap it, then preserve its
@@ -742,14 +721,9 @@ async fn exercise_real_broker_presence(temporary_refusals: usize) {
         let _ = child.start_kill();
         exit = wait_child(&mut child, Duration::from_secs(5)).await;
     }
-    // Only stop the helper after serve has exited, using the already connected
-    // public client. Never reconnect and risk implicitly creating a new helper.
-    let helper_shutdown = if let Some(enforcer) = enforcer.as_ref() {
-        enforcer.shutdown_if_idle().await.is_ok()
-    } else {
-        !initial_publication
-    };
-    drop(enforcer);
+    let guard_root = broker_root.join(GUARD_ROLE);
+    let helper_shutdown = !initial_publication
+        || wait_for_role_lease_release(&guard_root, Duration::from_secs(10)).await;
 
     let stopped_revision = store
         .broker(BROKER_ID)
@@ -919,7 +893,6 @@ async fn human_federation_reads_two_live_broker_presences_without_workers() -> a
     }
 
     let mut children = Vec::new();
-    let mut guards = Vec::new();
     let result: anyhow::Result<()> = async {
         for (child_root, registry, _) in &configurations {
             children.push(
@@ -944,7 +917,10 @@ async fn human_federation_reads_two_live_broker_presences_without_workers() -> a
                 sequence.is_some_and(|sequence| sequence > 0),
                 "durable heartbeat missing"
             );
-            guards.push(observe_presence_guard(broker_root).await?);
+            ensure!(
+                !announcement_names(&broker_root.join(GUARD_ROLE))?.is_empty(),
+                "Full3 presence guardian announcement missing"
+            );
         }
 
         let identity: Value = served
@@ -1017,9 +993,8 @@ async fn human_federation_reads_two_live_broker_presences_without_workers() -> a
     .await;
 
     let mut clean = true;
-    let mut guards = guards.into_iter();
     for (child, (_, _, broker_root)) in children.iter_mut().zip(&configurations) {
-        clean &= shutdown_presence_child(child, broker_root, guards.next()).await;
+        clean &= shutdown_presence_child(child, broker_root).await;
     }
     if result.is_err() || !clean {
         let preserved = fixture.keep();
@@ -1034,37 +1009,7 @@ async fn human_federation_reads_two_live_broker_presences_without_workers() -> a
     Ok(())
 }
 
-async fn observe_presence_guard(broker_root: &Path) -> anyhow::Result<EnforcerClient> {
-    let root = Directory::open_existing(&broker_root.join("enforcer"))?;
-    let announcements = Directory::open_existing(&root.path().join("announcements"))?;
-    let record = announcements.read_private_file("e-0001.json", 4096)?;
-    let wire: Value = serde_json::from_slice(record.bytes())?;
-    let endpoint: EndpointRecordV1 = serde_json::from_value(wire["endpoint"].clone())?;
-    // As in broker_runtime, an absent executable prevents replacement,
-    // including when the announced endpoint disappears during connection.
-    let absent = broker_root.join("observer-must-not-spawn");
-    ensure!(
-        !absent.try_exists()?,
-        "observer sentinel unexpectedly exists"
-    );
-    let client = tokio::time::timeout(
-        Duration::from_secs(10),
-        EnforcerClient::connect_or_spawn(&root, &absent, 8),
-    )
-    .await??;
-    ensure!(
-        client.status().await?.epoch() == endpoint.epoch(),
-        "guard differs from the originally announced incarnation"
-    );
-    record.revalidate()?;
-    Ok(client)
-}
-
-async fn shutdown_presence_child(
-    child: &mut Child,
-    broker_root: &Path,
-    enforcer: Option<EnforcerClient>,
-) -> bool {
+async fn shutdown_presence_child(child: &mut Child, broker_root: &Path) -> bool {
     let signalled = child.try_wait().is_ok_and(|status| status.is_none())
         && child.id().is_some_and(|pid| {
             // SAFETY: only the directly owned, unreaped child is signalled.
@@ -1075,25 +1020,10 @@ async fn shutdown_presence_child(
         let _ = child.start_kill();
         let _ = wait_child(child, Duration::from_secs(5)).await;
     }
-    let guard_root = broker_root.join("enforcer");
-    let enforcer = match enforcer {
-        Some(client) => Some(client),
-        None => observe_presence_guard(broker_root).await.ok(),
-    };
-    let helper_stopped = match enforcer {
-        Some(enforcer) => {
-            tokio::time::timeout(Duration::from_secs(10), enforcer.shutdown_if_idle())
-                .await
-                .is_ok_and(|result| result.is_ok())
-        }
-        None => {
-            matches!(guard_root.try_exists(), Ok(false))
-                || role_lease_available(&guard_root).is_ok_and(|available| available)
-        }
-    };
+    let guard_root = broker_root.join(GUARD_ROLE);
     let lease_released = matches!(guard_root.try_exists(), Ok(false))
-        || wait_for_role_lease_release(&guard_root, Duration::from_secs(5)).await;
-    signalled && exited.is_some_and(|status| status.success()) && helper_stopped && lease_released
+        || wait_for_role_lease_release(&guard_root, Duration::from_secs(10)).await;
+    signalled && exited.is_some_and(|status| status.success()) && lease_released
 }
 
 #[tokio::test]
@@ -1115,31 +1045,12 @@ async fn recovery_serve_answers_authenticated_rpc_without_opening_missing_presen
         wait_for_heartbeat(&store, BROKER_ID, &mut full, Duration::from_secs(90)).await;
     let full_ready = first_sequence.is_some();
 
-    let enforcer_root_path = broker_root.join("enforcer");
-    // Connect after Full publishes presence; close that helper through its public API.
-    let enforcer = if full_ready && full.try_wait().ok().flatten().is_none() {
-        match (
-            Directory::open_existing(&enforcer_root_path).ok(),
-            PathBuf::from(env!("CARGO_BIN_EXE_agentsandbox"))
-                .canonicalize()
-                .ok(),
-        ) {
-            (Some(root), Some(executable)) => {
-                EnforcerClient::connect_or_spawn(&root, &executable, 8)
-                    .await
-                    .ok()
-            }
-            _ => None,
-        }
+    let enforcer_root_path = broker_root.join(GUARD_ROLE);
+    let full_journal_prepared = if full_ready && full.try_wait().ok().flatten().is_none() {
+        prepare_empty_full_journal(&broker_root).await
     } else {
-        None
+        false
     };
-    let full_journal_prepared =
-        if full_ready && enforcer.is_some() && full.try_wait().ok().flatten().is_none() {
-            prepare_empty_full_journal(&broker_root).await
-        } else {
-            false
-        };
 
     let full_already_exited = full.try_wait().ok().flatten();
     let full_signal = if full_already_exited.is_some() {
@@ -1163,14 +1074,9 @@ async fn recovery_serve_answers_authenticated_rpc_without_opening_missing_presen
     let full_shutdown_ok = full_exit.is_some_and(|status| status.success())
         && full_signal == 0
         && !full_forced_cleanup;
-    let full_helper_shutdown = if let Some(enforcer) = enforcer.as_ref() {
-        enforcer.shutdown_if_idle().await.is_ok()
-    } else {
-        false
-    };
-    drop(enforcer);
     let full_helper_stopped =
         wait_for_role_lease_release(&enforcer_root_path, Duration::from_secs(10)).await;
+    let full_helper_shutdown = full_helper_stopped;
     let revision_before_recovery = store
         .broker(BROKER_ID)
         .ok()

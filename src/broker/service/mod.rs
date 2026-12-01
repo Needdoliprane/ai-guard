@@ -21,15 +21,13 @@ pub use client::{BrokerClient, encode_submit, request};
 pub use client_selection::BrokerClientSelection;
 pub use preclaim::{AbandonBeforeClaimV1, PreclaimStateV1};
 pub use profile::{RequestedExecutionV1, SubmitV1};
-pub use server::{ServiceShutdown, serve_selected_owned};
-pub use server::{serve, serve_recovery, serve_selected};
+pub use server::{ServiceShutdown, serve_recovery, serve_selected, serve_selected_owned};
 pub use unit_plan::{ServicePlatform, plan_service_unit};
 
-/// Explicit operator selection. Existing files never promote a legacy service
-/// into Full3, and recovery never requests admission authority.
+/// Explicit operator selection. Recovery never requests admission authority;
+/// Full3 roles are created or reopened explicitly.
 #[derive(Debug)]
 pub enum ServiceEnforcerSelectionV1 {
-    Legacy,
     Recovery { role_name: Option<String> },
     Full3Fresh { role_name: String },
     Full3Existing { role_name: String },
@@ -38,7 +36,7 @@ pub enum ServiceEnforcerSelectionV1 {
 impl ServiceEnforcerSelectionV1 {
     fn validate(&self) -> anyhow::Result<()> {
         let role = match self {
-            Self::Legacy | Self::Recovery { role_name: None } => return Ok(()),
+            Self::Recovery { role_name: None } => return Ok(()),
             Self::Recovery {
                 role_name: Some(role_name),
             }
@@ -574,7 +572,6 @@ mod selection_tests {
                 assert!(selection.validate().is_err());
             }
         }
-        assert!(ServiceEnforcerSelectionV1::Legacy.validate().is_ok());
         assert!(
             ServiceEnforcerSelectionV1::Recovery { role_name: None }
                 .validate()

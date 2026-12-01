@@ -3727,11 +3727,6 @@ enum HelperMode<'a> {
     LegacyExisting {
         max_recovery_stop_owners: u32,
     },
-    LegacyFresh {
-        name: &'a str,
-        max_recovery_stop_owners: u32,
-        launch_nonce: Uuid,
-    },
     Recovery {
         max_recovery_stop_owners: u32,
     },
@@ -3757,12 +3752,7 @@ fn spawn_helper_process(
     max_slots: u32,
     mode: HelperMode<'_>,
 ) -> EnforcerResult<SpawnedHelper> {
-    use std::io::Write;
     use std::os::unix::process::CommandExt;
-    let launch_nonce = match &mode {
-        HelperMode::LegacyFresh { launch_nonce, .. } => Some(*launch_nonce),
-        _ => None,
-    };
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     // SAFETY: read-only process resource query into writable ABI storage.
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
@@ -3801,19 +3791,6 @@ fn spawn_helper_process(
             command
                 .arg("--max-recovery-stop-owners")
                 .arg(max_recovery_stop_owners.to_string());
-        }
-        HelperMode::LegacyFresh {
-            name,
-            max_recovery_stop_owners,
-            ..
-        } => {
-            command
-                .arg("--legacy-fresh")
-                .arg("--role-name")
-                .arg(name)
-                .arg("--max-recovery-stop-owners")
-                .arg(max_recovery_stop_owners.to_string())
-                .stdin(Stdio::piped());
         }
         HelperMode::Recovery {
             max_recovery_stop_owners,
@@ -3874,20 +3851,8 @@ fn spawn_helper_process(
             Ok(())
         });
     }
-    let mut child = command.spawn().map_err(|_| EnforcerError::Unavailable)?;
-    let bootstrap = if let Some(nonce) = launch_nonce {
-        match child.stdin.take() {
-            Some(mut pipe) => pipe
-                .write_all(nonce.as_bytes())
-                .map_err(|_| EnforcerError::Unavailable),
-            None => Err(EnforcerError::Unavailable),
-        }
-    } else {
-        Ok(())
-    };
-    let process = SpawnedHelper(Some(child));
-    bootstrap?;
-    Ok(process)
+    let child = command.spawn().map_err(|_| EnforcerError::Unavailable)?;
+    Ok(SpawnedHelper(Some(child)))
 }
 
 struct SpawnedHelper(Option<Child>);

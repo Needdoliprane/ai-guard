@@ -476,8 +476,12 @@ fn prepared_v1_and_v2_are_explained() {
     // Every installation is prepared and inspected before any verdict is read.
     let reports: Vec<_> = cases
         .iter()
-        .map(|(name, manifest, _, _)| {
-            let installation = scenario.prepare(name, manifest);
+        .map(|(name, manifest, version, _)| {
+            let installation = if *version == 1 {
+                fixtures::synthetic_legacy_prepared_v1(&scenario.path(name), &["tenant-a"])
+            } else {
+                scenario.prepare(name, manifest)
+            };
             scenario.diagnose_both(["--installation-dir", arg(&installation)])
         })
         .collect();
@@ -597,8 +601,9 @@ fn prepared_v1_and_v2_are_explained() {
 #[test]
 fn prepared_v1_with_two_tenants_needs_a_plan() {
     let scenario = Scenario::new();
-    let single = scenario.prepare("single", &fixtures::manifest_v1(&["tenant-a"]));
-    let multi = scenario.prepare("multi", &fixtures::manifest_v1(&["tenant-a", "tenant-b"]));
+    let single = fixtures::synthetic_legacy_prepared_v1(&scenario.path("single"), &["tenant-a"]);
+    let multi =
+        fixtures::synthetic_legacy_prepared_v1(&scenario.path("multi"), &["tenant-a", "tenant-b"]);
     let (_, single_json, single_report) =
         scenario.diagnose_both(["--installation-dir", arg(&single)]);
     let (text, json, report) = scenario.diagnose_both(["--installation-dir", arg(&multi)]);
@@ -752,33 +757,19 @@ fn tenant_set_and_plan_mismatch() {
 #[test]
 fn setup_states() {
     let scenario = Scenario::new();
-    let manifest = fixtures::manifest_v1(&["tenant-a"]);
     let resume_action =
         "agentsandbox setup resume --recovery-dir \"<installation>\" --confirm-control-stopped";
 
-    // An unpublished preparation: the published directory moved back to the
-    // staging name the product derives for its final path.
-    let unpublished_final = scenario.prepare("unpublished", &manifest);
+    // An unpublished preparation: a synthetic legacy staging directory beside its final path.
+    let unpublished_final =
+        fixtures::synthetic_legacy_prepared_v1(&scenario.path("unpublished"), &["tenant-a"]);
     let unpublished = scenario.path(&fixtures::staging_name(&unpublished_final));
     fs::rename(&unpublished_final, &unpublished).unwrap();
     let (_, staging_json, staging_report) =
         scenario.diagnose_both(["--installation-dir", arg(&unpublished)]);
-    let resumed = scenario.resume(&unpublished);
-    let resume_accepts_this_state = resumed.code == Some(0);
-    if resume_accepts_this_state {
-        assert!(
-            unpublished_final.join("tenants.json").is_file() && !unpublished.exists(),
-            "setup resume publishes the staging directory to its final path"
-        );
-    } else {
-        oracle_not_run(
-            "setup-resume-on-unpublished-preparation",
-            "setup resume refused a directory renamed back to its staging name",
-        );
-    }
 
     // The staging directory and its final path both exist.
-    let both_final = scenario.prepare("both", &manifest);
+    let both_final = fixtures::synthetic_legacy_prepared_v1(&scenario.path("both"), &["tenant-a"]);
     let both = scenario.path(&fixtures::staging_name(&both_final));
     fs::rename(&both_final, &both).unwrap();
     fixtures::copy_tree(&both, &both_final);
@@ -791,25 +782,11 @@ fn setup_states() {
     );
 
     // A published installation without its completion marker.
-    let unmarked = scenario.prepare("unmarked", &manifest);
+    let unmarked =
+        fixtures::synthetic_legacy_prepared_v1(&scenario.path("unmarked"), &["tenant-a"]);
     fs::remove_file(unmarked.join("completion.json")).unwrap();
     let (_, unmarked_json, unmarked_report) =
         scenario.diagnose_both(["--installation-dir", arg(&unmarked)]);
-    let completed = scenario.resume(&unmarked);
-    eprintln!(
-        "OBSERVED setup resume on a published installation without completion.json: exit {:?}, marker present afterwards: {}",
-        completed.code,
-        unmarked.join("completion.json").exists()
-    );
-    assert_eq!(
-        completed.code,
-        Some(0),
-        "as observed: setup resume accepts a published installation without its marker"
-    );
-    assert!(
-        unmarked.join("completion.json").is_file(),
-        "as observed: setup resume writes the completion marker again"
-    );
 
     assert_eq!(
         staging_report["layouts"][0]["kind"],
@@ -821,10 +798,6 @@ fn setup_states() {
         "the action resumes this directory"
     );
     assert_eq!(staging_json.code, 3);
-    assert!(
-        resume_accepts_this_state,
-        "the action printed for a staging directory must be accepted by the product"
-    );
 
     let both_finding = finding(&both_report, "layout.staging_and_final_both_exist");
     assert!(!text_of(both_finding, "action").contains("--recovery-dir"));
@@ -2454,7 +2427,7 @@ fn no_network_by_default() {
     let issuer = format!("http://{address}/realms/loopback");
     let installation = scenario.prepare(
         "installation",
-        &fixtures::manifest_v1_with_issuer(&["tenant-a"], &issuer),
+        &fixtures::manifest_v2_with_issuer(&["tenant-a"], &issuer),
     );
     let engine = format!("http://{address}/v1/systemone");
     let (_, json, report) = scenario.diagnose_both([
@@ -2515,7 +2488,7 @@ fn active_oidc_discovery_loopback() {
     // the issuer itself declares, after one stated edit.
     let prepare = |name: &str, provider: Value| {
         let mut manifest =
-            fixtures::manifest_v1_with_issuer(&["tenant-a"], provider["issuer"].as_str().unwrap());
+            fixtures::manifest_v2_with_issuer(&["tenant-a"], provider["issuer"].as_str().unwrap());
         manifest["gateway"]["provider"] = provider;
         scenario.prepare(name, &manifest)
     };
@@ -3384,7 +3357,8 @@ fn no_mutation_everywhere() {
 
     // Control 3: the lock created by opening a closed copy of the main file is seen.
     let installation = scenario.prepare("installation", &fixtures::manifest_v2(&["tenant-a"]));
-    let legacy_copy = scenario.prepare("legacy-copy", &fixtures::manifest_v1(&["tenant-a"]));
+    let legacy_copy =
+        fixtures::synthetic_legacy_prepared_v1(&scenario.path("legacy-copy"), &["tenant-a"]);
     let scratch = scenario.path("scratch");
     fixtures::private_dir(&scratch);
     let tenant = scratch.join("tenant-a");
@@ -5109,7 +5083,7 @@ fn text_facts_stay_within_the_report_width() {
     fixtures::private_write(&bundle, fixtures::PUBLIC_TEST_ROOT);
     let installation = scenario.prepare(
         "installation",
-        &fixtures::manifest_v1_with_issuer(&["tenant-a"], "http://127.0.0.1:9/r"),
+        &fixtures::manifest_v2_with_issuer(&["tenant-a"], "http://127.0.0.1:9/r"),
     );
 
     // Every axis has facts here. Every location is a placeholder and every
@@ -6432,7 +6406,7 @@ fn files_recorded_by_a_staging_directory_are_never_opened() {
     // A retained staging directory beside its final path. Its registry and
     // its OIDC file record the final paths: no inspected directory reserves
     // them, and nothing they name is described.
-    let final_path = scenario.prepare("both", &fixtures::manifest_v1(&["tenant-a"]));
+    let final_path = fixtures::synthetic_legacy_prepared_v1(&scenario.path("both"), &["tenant-a"]);
     let staging_name = fixtures::staging_name(&final_path);
     let staging = scenario.path(&staging_name);
     fs::rename(&final_path, &staging).unwrap();
@@ -7147,7 +7121,7 @@ fn the_root_of_the_file_system_is_no_display_root() {
     // Two inspected directories, one of them the root. The other one lies
     // below it like every absolute path, and keeps its own placeholder: shown
     // relative to the root, the directory option itself would print the path.
-    let installation = scenario.prepare("installation", &fixtures::manifest_v1(&["tenant-a"]));
+    let installation = scenario.prepare("installation", &fixtures::manifest_v2(&["tenant-a"]));
     let config = scenario.historical("config");
     for (context, args) in [
         (
@@ -10004,9 +9978,9 @@ fn audit_guidance_is_scoped_to_the_diagnostic() {
         "prepared-audit-guidance",
         &fixtures::manifest_v2(&["tenant-a"]),
     );
-    let legacy_prepared = scenario.prepare(
-        "legacy-prepared-audit-guidance",
-        &fixtures::manifest_v1(&["tenant-a"]),
+    let legacy_prepared = fixtures::synthetic_legacy_prepared_v1(
+        &scenario.path("legacy-prepared-audit-guidance"),
+        &["tenant-a"],
     );
     let historical = scenario.historical("historical-audit-guidance");
     for (option, directory, expect_legacy_layout_note) in [

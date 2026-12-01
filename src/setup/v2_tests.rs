@@ -55,15 +55,6 @@ fn manifest() -> SetupManifestV2 {
         tenants: v1.tenants,
     }
 }
-fn audit(root: &Path, preparation: &Preparation) -> AuthenticationAudit {
-    AuthenticationAudit::open_existing(
-        &root.join("authentication.sqlite"),
-        preparation.installation_id,
-        preparation.manifest.authentication_policy.clone(),
-        Redactor::new(vec![]),
-    )
-    .unwrap()
-}
 fn entries(root: &Path) -> BTreeSet<std::ffi::OsString> {
     fs::read_dir(root)
         .unwrap()
@@ -90,7 +81,7 @@ fn invalid_v2_funding_or_scope_fails_before_any_artifact() {
             let mut common = legacy();
             common.authentication_policy = input.authentication_policy.clone();
             assert!(
-                common.validate().is_ok(),
+                common.validate_common("test").is_ok(),
                 "the policy/common genesis preflight must pass before testing V4 partition funding"
             );
         }
@@ -102,28 +93,19 @@ fn invalid_v2_funding_or_scope_fails_before_any_artifact() {
 }
 
 #[test]
-fn v1_origin_and_replay_keep_their_exact_meaning() {
+fn v1_manifest_is_refused_without_creating_files() {
     let root = parent();
     let output = root.path().join("legacy");
-    storage::prepare(legacy(), &output).unwrap();
-    let preparation: Preparation =
-        serde_json::from_slice(&fs::read(output.join("preparation.json")).unwrap()).unwrap();
-    assert_eq!(preparation.version, 1);
-    let ledger = audit(&output, &preparation);
-    assert_eq!(ledger.format_version().unwrap(), 3);
-    let verified = ledger.verify().unwrap();
-    assert_eq!(verified.records, 1);
-    let origin = fs::read(output.join("authentication-origin.json")).unwrap();
-    let value: serde_json::Value = serde_json::from_slice(&origin).unwrap();
-    assert_eq!(value["version"], 1);
-    assert_eq!(value["genesis"]["sequence"], 1);
-    drop(ledger);
-    storage::resume(&output).unwrap();
-    assert_eq!(
-        fs::read(output.join("authentication-origin.json")).unwrap(),
-        origin
+    let before = entries(root.path());
+    let err = storage::prepare(legacy(), &output)
+        .expect_err("legacy version 1 setup manifest must be refused in V1");
+    assert!(
+        err.to_string()
+            .contains("legacy version 1 setup manifests are removed in V1"),
+        "unexpected refusal diagnostic: {err:#}"
     );
-    assert_eq!(audit(&output, &preparation).verify().unwrap(), verified);
+    assert_eq!(entries(root.path()), before);
+    assert!(!output.exists());
 }
 
 #[test]
@@ -840,50 +822,50 @@ mod native_oidc {
 
     #[test]
     fn historical_v2_https_resume_preserves_the_intent_at_staged_and_final_paths() -> Result<()> {
-        use std::io::Write;
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
 
         let temporary = parent();
         let output = temporary.path().join("installation");
-        storage::FAIL_AFTER_INTENT.with(|flag| flag.set(true));
-        let interruption = storage::prepare(super::legacy(), &output).unwrap_err();
-        assert!(
-            interruption.chain().any(
-                |cause| cause.to_string() == "injected failure after real durable setup intent"
-            )
-        );
-        let stage = fs::read_dir(temporary.path())?
-            .next()
-            .transpose()?
-            .context("missing historical setup stage")?
-            .path();
+        // Build a synthetic retained pre-native V2 intent directly at a staged path.
+        let stage = temporary.path().join(".setup-historical-fixture");
+        fs::create_dir(&stage)?;
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o700))?;
         let directory = Directory::open_existing(&stage)?;
-        let mut intent: Preparation = storage::read(&directory, "preparation.json")?
-            .context("missing durable setup intent")?;
-        assert_eq!(intent.version, 1);
-        assert_eq!(intent.stage_path, stage);
-        assert!(intent.native_owned.is_none());
-        intent.version = 2;
-        intent.manifest = super::manifest().into();
-        intent.authentication_namespace_id = Some(Uuid::new_v4());
-
-        // Reconstruct the public HTTPS fields of the historical V2 fixture.
-        // Its operation IDs, credentials and all physical bindings stay as generated.
-        let https = input()?;
-        let common = &mut intent.manifest.common;
-        common.gateway = https.gateway;
-        common.authentication_policy = https.authentication_policy;
-        assert!(common.ca_bundle_pem.is_none());
-        for identity in common.tenants.iter_mut().flat_map(|t| &mut t.identities) {
-            let PrincipalRefV1::HumanOidc { issuer, .. } = &mut identity.principal else {
-                anyhow::bail!("fixture requires an OIDC principal");
-            };
-            issuer.clone_from(&common.gateway.provider.issuer);
-        }
-        intent.manifest.validate()?;
-        intent.input_sha256 = hex::encode(Sha256::digest(serde_json::to_vec(&intent.manifest)?));
+        let parent_dir = Directory::open_existing(temporary.path())?;
+        let installation_id = Uuid::new_v4();
+        let material = storage::SecretMaterial {
+            version: 1,
+            installation_id,
+            tenants: Vec::new(),
+        };
+        let secrets = storage::save(
+            &directory,
+            "secret-material.json",
+            &storage::bytes(&material)?,
+        )?;
+        let mut https = input()?;
+        https.ca_bundle_pem = None;
+        let manifest: SetupManifest = https.into();
+        let intent = Preparation {
+            version: 2,
+            installation_id,
+            input_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&manifest)?)),
+            final_path: output.clone(),
+            stage_path: stage.clone(),
+            directory: storage::NativeIdentity::directory(&directory)?,
+            parent: storage::NativeIdentity::directory(&parent_dir)?,
+            secret_material: storage::NativeIdentity::entry(&directory, "secret-material.json")?
+                .context("missing secret-material")?,
+            secret_material_sha256: secrets.digest().to_owned(),
+            operations: Vec::new(),
+            authentication_namespace_id: Some(Uuid::new_v4()),
+            native_owned: None,
+            manifest,
+        };
         let mut file = fs::OpenOptions::new()
             .write(true)
-            .truncate(true)
+            .create_new(true)
+            .mode(0o600)
             .open(stage.join("preparation.json"))?;
         file.write_all(&storage::bytes(&intent)?)?;
         file.sync_all()?;
@@ -910,7 +892,7 @@ mod native_oidc {
             let refusal = storage::resume(path).expect_err("historical HTTPS setup resumed");
             assert_eq!(
                 refusal.to_string(),
-                "historical V2 HTTPS setup requires a new destination. Preserve this directory and run setup prepare"
+                "historical non-native setup requires a new destination. Preserve this directory and run setup prepare with a version 2 manifest"
             );
             assert_eq!(entries(temporary.path()), siblings);
             assert_eq!(entries(path), names);

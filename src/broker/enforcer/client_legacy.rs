@@ -32,6 +32,7 @@ pub(super) struct LegacyTransport {
     prearm_write_unknown: AtomicBool,
     // Exists only in the process that actually spawned this genuine fresh
     // child and matched its native epoch/nonce. Reconnection never creates it.
+    #[cfg(test)]
     fresh_startup: Mutex<Option<(Uuid, Uuid)>>,
     #[cfg(test)]
     pub(super) lose_next_bind_reply: AtomicBool,
@@ -48,6 +49,7 @@ impl LegacyTransport {
             recovery_budget,
             prospective: Mutex::new(BTreeMap::new()),
             prearm_write_unknown: AtomicBool::new(false),
+            #[cfg(test)]
             fresh_startup: Mutex::new(None),
             #[cfg(test)]
             lose_next_bind_reply: AtomicBool::new(false),
@@ -99,6 +101,7 @@ impl EnforcerClient {
         )?;
         Ok(value)
     }
+    #[cfg(test)]
     pub(crate) async fn legacy_fresh_startup(&self) -> EnforcerResult<bool> {
         let retained = *self
             .legacy_transport()?
@@ -116,6 +119,7 @@ impl EnforcerClient {
             && value.known_stop_slots == 0
             && value.owned_active == Some(0))
     }
+    #[cfg(test)]
     pub(crate) async fn legacy_begin_recovery(&self) -> EnforcerResult<u64> {
         let legacy = self.legacy_transport()?;
         // Forget only startup provenance, never a prospective target/grant.

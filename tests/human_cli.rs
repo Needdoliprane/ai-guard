@@ -11,12 +11,14 @@ use agentsandbox::{
     redaction::Redactor,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs::OpenOptions,
     io::Write,
     os::{
         fd::AsRawFd,
-        unix::fs::{OpenOptionsExt, PermissionsExt, symlink},
+        unix::fs::{OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -112,36 +114,81 @@ fn public_authorization(value: &Value) {
 fn store(path: &Path, tenant: &str) -> Store {
     Store::open_existing_for_tenant(path, tenant, Redactor::new(vec![]), 5000).unwrap()
 }
-fn provision_command(path: &Path, tenant: &str, output: &Path, name: &str) -> Command {
-    let mut cmd = command();
-    cmd.args(["human", "provision", "--data"])
-        .arg(path)
-        .args([
-            "--tenant-id",
-            tenant,
-            "--name",
-            name,
-            "--organization",
-            "organization-a",
-            "--output-dir",
-        ])
-        .arg(output)
-        .arg("--confirm-control-stopped");
-    cmd
-}
-fn resume_command(path: &Path, tenant: &str, output: &Path) -> Command {
-    let mut cmd = command();
-    cmd.args(["human", "resume-provision", "--data"])
-        .arg(path)
-        .args(["--tenant-id", tenant, "--output-dir"])
-        .arg(output)
-        .arg("--confirm-control-stopped");
-    cmd
-}
-fn preparation(path: &Path) -> LocalHumanProvisionV1 {
-    let value: Value =
-        serde_json::from_slice(&std::fs::read(path.join("recovery.json")).unwrap()).unwrap();
-    serde_json::from_value(value["provision"].clone()).unwrap()
+fn provision_local_human_fixture(
+    audit: &Store,
+    tenant: &str,
+    output: &Path,
+    name: &str,
+) -> LocalHumanProvisionV1 {
+    let namespace = audit
+        .supervision_state()
+        .unwrap()
+        .control_namespace_uuid
+        .unwrap();
+    let secret = generate_local_credential().unwrap();
+    let principal = PrincipalRefV1::HumanLocal {
+        installation_id: namespace.clone(),
+        account_id: Uuid::new_v4().to_string(),
+    };
+    let actor = PrincipalRefV1::LegacyControl {
+        credential_id: format!("test-fixture:namespace:{namespace}"),
+        role: LegacyControlRoleV1::Runner,
+    };
+    let provision = LocalHumanProvisionV1 {
+        version: 1,
+        mutations: [
+            IdentityChangeV1::Account {
+                expected_revision: 0,
+                account: HumanAccountV1 {
+                    version: 1,
+                    principal: principal.clone(),
+                    display_name: name.into(),
+                    revision: 1,
+                    active: true,
+                },
+            },
+            IdentityChangeV1::Credential {
+                expected_revision: 0,
+                binding: LocalCredentialV1 {
+                    version: 1,
+                    credential_id: Uuid::new_v4().to_string(),
+                    principal: principal.clone(),
+                    sha256_digest: hex::encode(Sha256::digest(secret.as_bytes())),
+                    revision: 1,
+                    active: true,
+                    expires_at: None,
+                },
+            },
+            IdentityChangeV1::Membership {
+                expected_revision: 0,
+                membership: MembershipV1 {
+                    version: 1,
+                    membership_id: Uuid::new_v4().to_string(),
+                    principal,
+                    tenant_id: tenant.into(),
+                    organization_scope: "organization-a".into(),
+                    revision: 1,
+                    active: true,
+                    capabilities: BTreeSet::from([
+                        HumanCapabilityV1::ReadMetadata,
+                        HumanCapabilityV1::ReadContent,
+                        HumanCapabilityV1::Export,
+                    ]),
+                },
+            },
+        ]
+        .map(|change| IdentityMutationV1 {
+            version: 1,
+            operation_id: Uuid::new_v4().to_string(),
+            actor: actor.clone(),
+            change,
+        }),
+    };
+    audit.provision_local_human(&provision).unwrap();
+    std::fs::create_dir(output).unwrap();
+    std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o700)).unwrap();
+    private_file(&output.join("credential"), format!("{secret}\n").as_bytes());
+    provision
 }
 fn secret(path: &Path) -> String {
     std::fs::read_to_string(path.join("credential"))
@@ -171,289 +218,14 @@ fn mutation(actor: &PrincipalRefV1, change: IdentityChangeV1) -> IdentityMutatio
 }
 
 #[test]
-fn provision_retains_private_files_and_replays_commit_with_missing_completion() {
-    let files = support::private_tempdir();
-    let data = files.path().join("audit.sqlite");
-    initialized(&data, "tenant-a", true);
-    let output_dir = files.path().join("alice");
-    let output = provision_command(&data, "tenant-a", &output_dir, "Alice")
-        .output()
-        .unwrap();
-    success(&output);
-    let bearer = secret(&output_dir);
-    no_secret(&output, &bearer);
-    let input = preparation(&output_dir);
-    assert!(input.mutations.iter().all(|m| matches!(&m.actor,PrincipalRefV1::LegacyControl { credential_id,role:LegacyControlRoleV1::Runner } if credential_id.starts_with("offline-filesystem:uid:"))));
-    assert_eq!(
-        std::fs::metadata(&output_dir).unwrap().permissions().mode() & 0o7777,
-        0o700
-    );
-    for name in ["credential", "recovery.json", "completion.json"] {
-        assert_eq!(
-            std::fs::metadata(output_dir.join(name))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o7777,
-            0o600
-        );
+fn removed_legacy_offline_human_subcommands_are_refused() {
+    for subcommand in ["provision", "resume-provision", "apply"] {
+        let output = command()
+            .args(["human", subcommand, "--help"])
+            .output()
+            .unwrap();
+        failure(&output);
     }
-    let audit = store(&data, "tenant-a");
-    assert!(!audit.supervision_state().unwrap().active);
-    assert!(
-        audit
-            .human_account(&account(&input).principal)
-            .unwrap()
-            .is_some()
-    );
-    let before = audit.head().unwrap();
-    drop(audit);
-    let completion = std::fs::read(output_dir.join("completion.json")).unwrap();
-    // A crash can commit SQLite before this final receipt is durable.
-    std::fs::rename(
-        output_dir.join("completion.json"),
-        output_dir.join("retained-completion.json"),
-    )
-    .unwrap();
-    let resumed = resume_command(&data, "tenant-a", &output_dir)
-        .output()
-        .unwrap();
-    success(&resumed);
-    no_secret(&resumed, &bearer);
-    assert!(std::fs::read(output_dir.join("completion.json")).unwrap() == completion);
-    assert!(secret(&output_dir) == bearer);
-    assert_eq!(store(&data, "tenant-a").head().unwrap(), before);
-    let duplicate = provision_command(&data, "tenant-a", &output_dir, "Another account")
-        .output()
-        .unwrap();
-    failure(&duplicate);
-    no_secret(&duplicate, &bearer);
-    assert_eq!(store(&data, "tenant-a").head().unwrap(), before);
-}
-
-#[test]
-fn absent_wrong_tenant_or_unmigrated_database_is_never_created_adopted_or_migrated() {
-    let files = support::private_tempdir();
-    let missing = files.path().join("absent.sqlite");
-    let output_dir = files.path().join("missing-account");
-    failure(
-        &provision_command(&missing, "tenant-a", &output_dir, "Alice")
-            .output()
-            .unwrap(),
-    );
-    assert!(!missing.exists());
-    assert!(!output_dir.exists());
-    let data = files.path().join("audit.sqlite");
-    initialized(&data, "tenant-a", false);
-    let before = store(&data, "tenant-a").head().unwrap();
-    failure(
-        &provision_command(&data, "tenant-a", &output_dir, "Alice")
-            .output()
-            .unwrap(),
-    );
-    assert_eq!(
-        store(&data, "tenant-a")
-            .supervision_state()
-            .unwrap()
-            .schema_version,
-        3
-    );
-    assert_eq!(store(&data, "tenant-a").head().unwrap(), before);
-    failure(
-        &provision_command(&data, "tenant-b", &output_dir, "Alice")
-            .output()
-            .unwrap(),
-    );
-    assert!(!output_dir.exists());
-}
-
-#[test]
-fn resume_refuses_modified_credential_unsafe_mode_and_copied_namespace_without_mutation() {
-    let files = support::private_tempdir();
-    let data = files.path().join("audit.sqlite");
-    initialized(&data, "tenant-a", true);
-    let output_dir = files.path().join("alice");
-    success(
-        &provision_command(&data, "tenant-a", &output_dir, "Alice")
-            .output()
-            .unwrap(),
-    );
-    let bearer = secret(&output_dir);
-    let before = store(&data, "tenant-a").head().unwrap();
-    std::fs::set_permissions(
-        output_dir.join("credential"),
-        std::fs::Permissions::from_mode(0o644),
-    )
-    .unwrap();
-    let refused = resume_command(&data, "tenant-a", &output_dir)
-        .output()
-        .unwrap();
-    failure(&refused);
-    no_secret(&refused, &bearer);
-    std::fs::set_permissions(
-        output_dir.join("credential"),
-        std::fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
-    let copied = files.path().join("copied");
-    std::fs::create_dir(&copied).unwrap();
-    std::fs::set_permissions(&copied, std::fs::Permissions::from_mode(0o700)).unwrap();
-    for name in ["credential", "recovery.json", "completion.json"] {
-        private_file(
-            &copied.join(name),
-            &std::fs::read(output_dir.join(name)).unwrap(),
-        );
-    }
-    failure(&resume_command(&data, "tenant-a", &copied).output().unwrap());
-    std::fs::rename(
-        output_dir.join("credential"),
-        output_dir.join("retained-credential"),
-    )
-    .unwrap();
-    private_file(
-        &output_dir.join("credential"),
-        format!("aigh1_{}\n", "0".repeat(64)).as_bytes(),
-    );
-    let refused = resume_command(&data, "tenant-a", &output_dir)
-        .output()
-        .unwrap();
-    failure(&refused);
-    no_secret(&refused, &bearer);
-    assert_eq!(store(&data, "tenant-a").head().unwrap(), before);
-}
-
-#[test]
-fn concurrent_provision_has_one_fresh_namespace_and_no_duplicate_account() {
-    let files = support::private_tempdir();
-    let data = files.path().join("audit.sqlite");
-    initialized(&data, "tenant-a", true);
-    let output_dir = files.path().join("alice");
-    let first = provision_command(&data, "tenant-a", &output_dir, "Alice")
-        .spawn()
-        .unwrap();
-    let second = provision_command(&data, "tenant-a", &output_dir, "Alice")
-        .spawn()
-        .unwrap();
-    let first = first.wait_with_output().unwrap();
-    let second = second.wait_with_output().unwrap();
-    assert_ne!(first.status.success(), second.status.success());
-    let audit = store(&data, "tenant-a");
-    assert_eq!(audit.identity_authorization_revision().unwrap(), 3);
-    assert_eq!(
-        audit
-            .identity_memberships(&account(&preparation(&output_dir)).principal)
-            .unwrap()
-            .len(),
-        1
-    );
-    let before = audit.head().unwrap();
-    drop(audit);
-    success(
-        &resume_command(&data, "tenant-a", &output_dir)
-            .output()
-            .unwrap(),
-    );
-    assert_eq!(store(&data, "tenant-a").head().unwrap(), before);
-}
-
-#[test]
-fn offline_apply_refuses_actor_json_and_replays_only_the_exact_operation() {
-    let files = support::private_tempdir();
-    let data = files.path().join("audit.sqlite");
-    initialized(&data, "tenant-a", true);
-    let output_dir = files.path().join("alice");
-    success(
-        &provision_command(&data, "tenant-a", &output_dir, "Alice")
-            .output()
-            .unwrap(),
-    );
-    let input = preparation(&output_dir);
-    let mut human = account(&input);
-    human.active = false;
-    human.revision = 2;
-    let change = IdentityChangeV1::Account {
-        expected_revision: 1,
-        account: human.clone(),
-    };
-    let op = Uuid::new_v4().to_string();
-    let malicious = files.path().join("actor.json");
-    private_file(
-        &malicious,
-        &serde_json::to_vec(
-            &json!({"version":1,"operation_id":op,"actor":human.principal,"change":change}),
-        )
-        .unwrap(),
-    );
-    let apply = |file: &Path| {
-        command()
-            .args(["human", "apply", "--data"])
-            .arg(&data)
-            .args(["--tenant-id", "tenant-a", "--mutation-file"])
-            .arg(file)
-            .arg("--confirm-control-stopped")
-            .output()
-            .unwrap()
-    };
-    let before = store(&data, "tenant-a").head().unwrap();
-    failure(&apply(&malicious));
-    assert_eq!(store(&data, "tenant-a").head().unwrap(), before);
-    let valid = files.path().join("mutation.json");
-    private_file(
-        &valid,
-        &serde_json::to_vec(&json!({"version":1,"operation_id":op,"change":change})).unwrap(),
-    );
-    let applied = apply(&valid);
-    success(&applied);
-    no_secret(&applied, &secret(&output_dir));
-    assert!(
-        json_output(&applied)
-            .get("authorization_revision")
-            .is_none()
-    );
-    let head = store(&data, "tenant-a").head().unwrap();
-    success(&apply(&valid));
-    assert_eq!(store(&data, "tenant-a").head().unwrap(), head);
-    let conflict = files.path().join("conflict.json");
-    human.display_name = "Different payload".into();
-    private_file(&conflict,&serde_json::to_vec(&json!({"version":1,"operation_id":op,"change":IdentityChangeV1::Account { expected_revision:1,account:human }})).unwrap());
-    failure(&apply(&conflict));
-    assert_eq!(store(&data, "tenant-a").head().unwrap(), head);
-}
-
-#[test]
-fn output_links_and_shared_parents_are_refused_without_repair() {
-    let files = support::private_tempdir();
-    let data = files.path().join("audit.sqlite");
-    initialized(&data, "tenant-a", true);
-    let existing = files.path().join("existing");
-    std::fs::create_dir(&existing).unwrap();
-    std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let link = files.path().join("link");
-    symlink(&existing, &link).unwrap();
-    failure(
-        &provision_command(&data, "tenant-a", &link, "Alice")
-            .output()
-            .unwrap(),
-    );
-    assert!(std::fs::read_dir(&existing).unwrap().next().is_none());
-    let shared = files.path().join("shared");
-    std::fs::create_dir(&shared).unwrap();
-    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
-    failure(
-        &provision_command(&data, "tenant-a", &shared.join("alice"), "Alice")
-            .output()
-            .unwrap(),
-    );
-    assert_eq!(
-        std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
-        0o777
-    );
-    assert_eq!(
-        store(&data, "tenant-a")
-            .identity_authorization_revision()
-            .unwrap(),
-        0
-    );
 }
 
 struct HumanFixture {
@@ -473,29 +245,14 @@ impl HumanFixture {
         let data_b = directory.path().join("b.sqlite");
         initialized_for_http(&data_a, "tenant-a");
         initialized_for_http(&data_b, "tenant-b");
+        let store_a = Arc::new(store(&data_a, "tenant-a"));
+        let store_b = Arc::new(store(&data_b, "tenant-b"));
         let out_a1 = directory.path().join("a1");
         let out_a2 = directory.path().join("a2");
         let out_b1 = directory.path().join("b1");
-        success(
-            &provision_command(&data_a, "tenant-a", &out_a1, "A1")
-                .output()
-                .unwrap(),
-        );
-        success(
-            &provision_command(&data_a, "tenant-a", &out_a2, "A2")
-                .output()
-                .unwrap(),
-        );
-        success(
-            &provision_command(&data_b, "tenant-b", &out_b1, "B1")
-                .output()
-                .unwrap(),
-        );
-        let a1 = preparation(&out_a1);
-        let a2 = preparation(&out_a2);
-        let b1 = preparation(&out_b1);
-        let store_a = Arc::new(store(&data_a, "tenant-a"));
-        let store_b = Arc::new(store(&data_b, "tenant-b"));
+        let a1 = provision_local_human_fixture(&store_a, "tenant-a", &out_a1, "A1");
+        let a2 = provision_local_human_fixture(&store_a, "tenant-a", &out_a2, "A2");
+        let b1 = provision_local_human_fixture(&store_b, "tenant-b", &out_b1, "B1");
         let resource = ResourceRefV1 {
             kind: ResourceKindV1::Session,
             resource_id: "session/a?b=é".into(),
@@ -878,9 +635,7 @@ async fn export_retains_complete_pages_on_transport_failure_and_resumes_exact_sn
     let stage = fixture.directory.path().join("resumable.preparing");
     assert!(stage.join("page-0001.json").exists());
     assert!(!stage.join("completion.json").exists());
-    // Existing default trust keeps the historical export binding exactly.
     {
-        use sha2::{Digest, Sha256};
         let plan: Value =
             serde_json::from_slice(&std::fs::read(stage.join("selection.json")).unwrap()).unwrap();
         let token = std::fs::read_to_string(&fixture.credential_a1).unwrap();
@@ -1055,296 +810,16 @@ async fn bearer_file_modes_invalid_origins_and_redirects_never_send_or_print_cre
     server.abort();
 }
 
-#[test]
-fn schema_five_maintenance_replays_schema_four_preparation_without_rotation() {
-    let files = support::private_tempdir();
-    let data = files.path().join("audit.sqlite");
-    initialized(&data, "tenant-a", true);
-    let alice = files.path().join("alice");
-    success(
-        &provision_command(&data, "tenant-a", &alice, "Alice")
-            .output()
-            .unwrap(),
-    );
-    let bearer = secret(&alice);
-    let prepared = std::fs::read(alice.join("recovery.json")).unwrap();
-    let completion = std::fs::read(alice.join("completion.json")).unwrap();
-    std::fs::rename(
-        alice.join("completion.json"),
-        alice.join("retained-completion.json"),
-    )
-    .unwrap();
-    let audit = store(&data, "tenant-a");
-    audit
-        .migrate_human_access_v5(&data.with_extension("before-v5.sqlite"))
-        .unwrap();
-    let head = audit.head().unwrap();
-    assert_eq!(audit.supervision_state().unwrap().schema_version, 5);
-    assert!(!audit.supervision_state().unwrap().active);
-    drop(audit);
-    let resumed = resume_command(&data, "tenant-a", &alice).output().unwrap();
-    success(&resumed);
-    no_secret(&resumed, &bearer);
-    assert!(std::fs::read(alice.join("recovery.json")).unwrap() == prepared);
-    assert!(std::fs::read(alice.join("completion.json")).unwrap() == completion);
-    assert!(secret(&alice) == bearer);
-    assert_eq!(store(&data, "tenant-a").head().unwrap(), head);
-    let bob = files.path().join("bob");
-    success(
-        &provision_command(&data, "tenant-a", &bob, "Bob")
-            .output()
-            .unwrap(),
-    );
-    let mut human = account(&preparation(&alice));
-    human.active = false;
-    human.revision = 2;
-    let mutation_file = files.path().join("disable-alice.json");
-    private_file(
-        &mutation_file,
-        &serde_json::to_vec(&json!({
-            "version":1,"operation_id":Uuid::new_v4().to_string(),
-            "change":IdentityChangeV1::Account { expected_revision:1,account:human.clone() }
-        }))
-        .unwrap(),
-    );
-    let apply = || {
-        command()
-            .args(["human", "apply", "--data"])
-            .arg(&data)
-            .args(["--tenant-id", "tenant-a", "--mutation-file"])
-            .arg(&mutation_file)
-            .arg("--confirm-control-stopped")
-            .output()
-            .unwrap()
-    };
-    let output = apply();
-    success(&output);
-    no_secret(&output, &bearer);
-    assert!(json_output(&output).get("authorization_revision").is_none());
-    let audit = store(&data, "tenant-a");
-    assert!(
-        !audit
-            .human_account(&human.principal)
-            .unwrap()
-            .unwrap()
-            .active
-    );
-    assert!(!audit.supervision_state().unwrap().active);
-    let head = audit.head().unwrap();
-    drop(audit);
-    success(&apply());
-    assert_eq!(store(&data, "tenant-a").head().unwrap(), head);
-}
-
-fn migrate_human_cli_to(data: &Path, version: u32) {
-    let audit = store(data, "tenant-a");
-    let current = audit.supervision_state().unwrap();
-    assert!(!current.active);
-    for target in current.schema_version + 1..=version {
-        let backup = data.with_extension(format!("before-v{target}.sqlite"));
-        match target {
-            5 => audit.migrate_human_access_v5(&backup).unwrap(),
-            6 => audit.migrate_workload_v6(&backup).unwrap(),
-            7 => audit.migrate_human_brokers_v7(&backup).unwrap(),
-            _ => panic!("unexpected human CLI migration target"),
-        };
-    }
-    assert_eq!(audit.supervision_state().unwrap().schema_version, version);
-    assert!(!audit.supervision_state().unwrap().active);
-    assert!(audit.integrity().unwrap().valid);
-}
-
-#[test]
-fn broker_registry_cli_option_requires_schema7_before_preparation_and_is_never_default() {
-    let files = support::private_tempdir();
-    let data = files.path().join("audit.sqlite");
-    initialized(&data, "tenant-a", true);
-    migrate_human_cli_to(&data, 6);
-    let refused_directory = files.path().join("schema6-refused");
-    let before = store(&data, "tenant-a").integrity().unwrap();
-    let refused = provision_command(&data, "tenant-a", &refused_directory, "Broker reader")
-        .args([
-            "--capabilities",
-            "read-broker-registry",
-            "--max-events",
-            "5000",
-        ])
-        .output()
-        .unwrap();
-    failure(&refused);
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("requires explicit migration6→7"));
-    assert!(
-        !refused_directory.exists(),
-        "refused schema6 preparation must not publish credentials or recovery files"
-    );
-    assert_eq!(
-        store(&data, "tenant-a").integrity().unwrap().head_hash,
-        before.head_hash
-    );
-    assert_eq!(
-        store(&data, "tenant-a")
-            .supervision_state()
-            .unwrap()
-            .schema_version,
-        6
-    );
-
-    migrate_human_cli_to(&data, 7);
-    let explicit = files.path().join("explicit-broker-reader");
-    let granted = provision_command(&data, "tenant-a", &explicit, "Broker reader")
-        .args([
-            "--capabilities",
-            "read-broker-registry",
-            "--max-events",
-            "5000",
-        ])
-        .output()
-        .unwrap();
-    success(&granted);
-    let bearer = secret(&explicit);
-    no_secret(&granted, &bearer);
-    let prepared = preparation(&explicit);
-    let explicit_membership = membership(&prepared);
-    assert_eq!(
-        explicit_membership.capabilities,
-        std::collections::BTreeSet::from([HumanCapabilityV1::ReadBrokerRegistry])
-    );
-    let audit = store(&data, "tenant-a");
-    assert_eq!(
-        audit
-            .identity_memberships(&explicit_membership.principal)
-            .unwrap(),
-        [explicit_membership]
-    );
-    assert!(!audit.supervision_state().unwrap().active);
-    drop(audit);
-
-    let defaults = files.path().join("default-reader");
-    let default_output = provision_command(&data, "tenant-a", &defaults, "Default reader")
-        .args(["--max-events", "5000"])
-        .output()
-        .unwrap();
-    success(&default_output);
-    assert_eq!(
-        membership(&preparation(&defaults)).capabilities,
-        std::collections::BTreeSet::from([
-            HumanCapabilityV1::ReadMetadata,
-            HumanCapabilityV1::ReadContent,
-            HumanCapabilityV1::Export
-        ])
-    );
-    no_secret(&default_output, &secret(&defaults));
-}
-
-#[test]
-fn schema_seven_replays_exact_historical_preparations_without_rotation_or_new_grants() {
-    for historical in [4, 5, 6] {
-        let files = support::private_tempdir();
-        let data = files.path().join("audit.sqlite");
-        initialized(&data, "tenant-a", true);
-        migrate_human_cli_to(&data, historical);
-        let output = files.path().join("retained-reader");
-        let provisioned = provision_command(&data, "tenant-a", &output, "Historical reader")
-            .args(["--max-events", "5000"])
-            .output()
-            .unwrap();
-        success(&provisioned);
-        let bearer = secret(&output);
-        no_secret(&provisioned, &bearer);
-        let prepared = preparation(&output);
-        let original_membership = membership(&prepared);
-        assert!(
-            !original_membership
-                .capabilities
-                .contains(&HumanCapabilityV1::ReadBrokerRegistry)
-        );
-        let recovery = std::fs::read(output.join("recovery.json")).unwrap();
-        let completion = std::fs::read(output.join("completion.json")).unwrap();
-        std::fs::rename(
-            output.join("completion.json"),
-            output.join("retained-completion.json"),
-        )
-        .unwrap();
-        migrate_human_cli_to(&data, 7);
-        let before = store(&data, "tenant-a").integrity().unwrap();
-        let resumed = resume_command(&data, "tenant-a", &output)
-            .args(["--max-events", "5000"])
-            .output()
-            .unwrap();
-        success(&resumed);
-        no_secret(&resumed, &bearer);
-        assert_eq!(secret(&output), bearer);
-        assert_eq!(
-            std::fs::read(output.join("recovery.json")).unwrap(),
-            recovery
-        );
-        assert_eq!(
-            std::fs::read(output.join("completion.json")).unwrap(),
-            completion
-        );
-        let audit = store(&data, "tenant-a");
-        assert_eq!(audit.integrity().unwrap().head_hash, before.head_hash);
-        assert_eq!(
-            audit
-                .identity_memberships(&original_membership.principal)
-                .unwrap(),
-            [original_membership]
-        );
-        assert_eq!(audit.supervision_state().unwrap().schema_version, 7);
-        assert!(!audit.supervision_state().unwrap().active);
-    }
-}
-
-#[tokio::test]
-async fn schema_four_human_get_requires_explicit_migration_without_read_audit() {
-    let files = support::private_tempdir();
-    let data = files.path().join("audit.sqlite");
-    initialized(&data, "tenant-a", true);
-    let alice = files.path().join("alice");
-    success(
-        &provision_command(&data, "tenant-a", &alice, "Alice")
-            .output()
-            .unwrap(),
-    );
-    let audit = Arc::new(store(&data, "tenant-a"));
-    let head = audit.head().unwrap();
-    let router = gateway_router(GatewayState::new(
-        audit.clone(),
-        "schema-four-runner-test".into(),
-        "schema-four-viewer-test".into(),
-        Policy::default(),
-        None,
-        Redactor::new(vec![]),
-    ));
-    let (origin, server) = serve(router).await;
-    let output = read(&origin, &alice.join("credential"), "identity", &[]).await;
-    failure(&output);
-    no_secret(&output, &secret(&alice));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("HTTP 503"));
-    assert!(stderr.contains("migration_required"));
-    assert!(stderr.contains("contact_operator"));
-    assert!(!stderr.contains("protocol_error"));
-    assert_eq!(audit.head().unwrap(), head);
-    assert_eq!(audit.supervision_state().unwrap().schema_version, 4);
-    assert!(!audit.supervision_state().unwrap().active);
-    server.abort();
-}
-
 #[tokio::test]
 async fn exhausted_read_audit_budget_preserves_operator_diagnostic_in_cli() {
     let files = support::private_tempdir();
     let data = files.path().join("audit.sqlite");
     let reader = files.path().join("reader");
     initialized_for_http(&data, "tenant-a");
-    success(
-        &provision_command(&data, "tenant-a", &reader, "Budgeted reader")
-            .output()
-            .unwrap(),
-    );
+    let audit = store(&data, "tenant-a");
+    provision_local_human_fixture(&audit, "tenant-a", &reader, "Budgeted reader");
     let bearer = secret(&reader);
     let credential = reader.join("credential");
-    let audit = store(&data, "tenant-a");
     let mut capacity = audit.capacity_policy().clone();
     capacity.human_principal.events = 2;
     let audit = Arc::new(audit.with_capacity_policy(capacity).unwrap());
