@@ -427,7 +427,7 @@ fn plan_in(
     if !ledger::capability_present(db)? {
         return Err(failure(
             code::CAPABILITY_MISSING,
-            "audit retention is not installed on this store; run audit-retention install",
+            "audit retention is not initialized on this native store",
         ));
     }
     let rows = ledger::segments(db)?;

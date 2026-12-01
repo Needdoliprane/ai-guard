@@ -686,6 +686,10 @@ enum OwnedBearer {
 }
 const IDENTITY_ROUTE: &str = "/human/identity";
 const RESOURCES_ROUTE: &str = "/human/resources";
+const EVENTS_ROUTE: &str = "/human/events";
+const EVENTS_RECENT_ROUTE: &str = "/human/events/recent";
+const EVENT_DETAIL_ROUTE: &str = "/human/events/{id}";
+const STREAM_ROUTE: &str = "/human/stream";
 const SESSION_PREPARE_ROUTE: &str = "/human/owned/sessions/prepare";
 const SESSION_LAUNCH_ROUTE: &str = "/human/owned/sessions/launch";
 const SESSION_PREPARATION_ROUTE: &str = "/human/owned/sessions/preparations/{operation_id}";
@@ -695,9 +699,13 @@ const SESSION_PREPARATION_ROUTE: &str = "/human/owned/sessions/preparations/{ope
 /// tenant source, then still require the current membership, the mapped claim
 /// ceiling and, for launches, LaunchSession and the target ACL. HEAD is not
 /// admitted. Every other owned route keeps refusing a non-local bearer.
-pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 5] = [
+pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 9] = [
     (axum::http::Method::GET, IDENTITY_ROUTE),
     (axum::http::Method::GET, RESOURCES_ROUTE),
+    (axum::http::Method::GET, EVENTS_ROUTE),
+    (axum::http::Method::GET, EVENTS_RECENT_ROUTE),
+    (axum::http::Method::GET, EVENT_DETAIL_ROUTE),
+    (axum::http::Method::GET, STREAM_ROUTE),
     (axum::http::Method::GET, SESSION_PREPARATION_ROUTE),
     (axum::http::Method::POST, SESSION_PREPARE_ROUTE),
     (axum::http::Method::POST, SESSION_LAUNCH_ROUTE),
@@ -2100,6 +2108,8 @@ fn identity_sync(
                         if !matches!(
                             entry.operation,
                             HumanOperationV1::ResourcesRead
+                                | HumanOperationV1::EventsReadMetadata
+                                | HumanOperationV1::EventsStream
                                 | HumanOperationV1::SessionLaunchPrepare
                                 | HumanOperationV1::SessionLaunch
                         ) && entry.availability == OperationAvailabilityV1::Available
@@ -2163,31 +2173,27 @@ fn identity_sync(
         },
         contexts_complete,
         contexts,
-        read_profiles: state
-            .owned_human
-            .as_ref()
-            .filter(|_| oidc_tenants.is_none())
-            .map(|_| {
-                let mysql_source = matches!(
-                    proof.source,
-                    HumanProofSource::Local(index)
-                        if state
-                            .tenants
-                            .get(index)
-                            .is_some_and(|tenant| tenant.store.sqlite().is_err())
-                );
-                if mysql_source {
-                    HumanReadProfilesV1 {
-                        broker_registry: HumanBrokerRegistryReadProfileV1::Unavailable,
-                        worker_registry: HumanWorkerRegistryReadProfileV1::Unavailable,
-                    }
-                } else {
-                    HumanReadProfilesV1 {
-                        broker_registry: HumanBrokerRegistryReadProfileV1::OwnedV1,
-                        worker_registry: HumanWorkerRegistryReadProfileV1::OwnedV1,
-                    }
+        read_profiles: state.owned_human.as_ref().map(|_| {
+            let mysql_source = matches!(
+                proof.source,
+                HumanProofSource::Local(index)
+                    if state
+                        .tenants
+                        .get(index)
+                        .is_some_and(|tenant| tenant.store.sqlite().is_err())
+            );
+            if mysql_source || oidc_tenants.is_some() {
+                HumanReadProfilesV1 {
+                    broker_registry: HumanBrokerRegistryReadProfileV1::Unavailable,
+                    worker_registry: HumanWorkerRegistryReadProfileV1::Unavailable,
                 }
-            }),
+            } else {
+                HumanReadProfilesV1 {
+                    broker_registry: HumanBrokerRegistryReadProfileV1::OwnedV1,
+                    worker_registry: HumanWorkerRegistryReadProfileV1::OwnedV1,
+                }
+            }
+        }),
     };
     if capacity_exhausted && identity.contexts.is_empty() {
         return Err(state_failure(StateFailure::Capacity));
@@ -2395,9 +2401,7 @@ fn event_page_sync(
         stream: false,
     };
     let poll: HumanEventPollV1 = if let Some(owned) = &state.owned_human {
-        let HumanProofSource::Local(source) = proof.source else {
-            return Err(super::human_sources::unavailable());
-        };
+        let source = owned_context_source(&state, &proof, &tenant)?;
         owned.events_tenant(
             source,
             &tenant.store,
@@ -2469,11 +2473,8 @@ async fn stream(
         .await?;
     let key = query.key(Traversal::Stream)?;
     // Defense in depth: the owned route gate already refused a content stream
-    // before authentication; only a local proof reads its own retained source.
-    if owned
-        && (key.view != HumanReadViewV1::Metadata
-            || !matches!(proof.source, HumanProofSource::Local(_)))
-    {
+    // before authentication.
+    if owned && key.view != HumanReadViewV1::Metadata {
         return Err(super::human_sources::unavailable());
     }
     let mut cursor = context
@@ -2613,9 +2614,6 @@ fn owned_stream_poll(
     key: &QueryKey,
     mut cursor: CursorState,
 ) -> ApiResult<(Option<(SseEvent, bool)>, CursorState)> {
-    let HumanProofSource::Local(source) = proof.source else {
-        return Err(super::human_sources::unavailable());
-    };
     if key.view != HumanReadViewV1::Metadata {
         return Err(super::human_sources::unavailable());
     }
@@ -2629,6 +2627,7 @@ fn owned_stream_poll(
         Ok(tenant)
     };
     let tenant = standing(state)?;
+    let source = owned_context_source(state, proof, &tenant)?;
     let filter = HumanEventFilterV1 {
         view: key.view,
         resource: key.resource.clone(),

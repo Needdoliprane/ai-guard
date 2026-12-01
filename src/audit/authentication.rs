@@ -758,8 +758,6 @@ impl AuthenticationAudit {
             )?
             .receipt)
     }
-    // Owned authentication mutation variant; production wiring pending.
-    #[allow(dead_code)]
     pub(crate) fn refresh_pending_owned(
         &self,
         epoch: &crate::human_authority::HumanSourcesWriteEpoch,
@@ -778,8 +776,6 @@ impl AuthenticationAudit {
             },
         )
     }
-    // Owned authentication mutation variant; production wiring pending.
-    #[allow(dead_code)]
     pub(crate) fn rotate_session_owned(
         &self,
         epoch: &crate::human_authority::HumanSourcesWriteEpoch,
@@ -802,8 +798,6 @@ impl AuthenticationAudit {
             )?
             .receipt)
     }
-    // Owned authentication mutation variant; production wiring pending.
-    #[allow(dead_code)]
     pub(crate) fn close_session_owned(
         &self,
         epoch: &crate::human_authority::HumanSourcesWriteEpoch,
@@ -918,8 +912,6 @@ impl AuthenticationAudit {
             Ok(r.session_current(session_id))
         })
     }
-    // Owned authentication ledger read; production wiring pending.
-    #[allow(dead_code)]
     pub(crate) fn fingerprint_seen_owned(
         &self,
         access: &AuthenticationSourceAccess<'_>,

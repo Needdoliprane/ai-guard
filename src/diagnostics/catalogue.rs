@@ -1372,10 +1372,10 @@ catalogue! {
     DataLocationNotPersisted = "data.location_not_persisted" {
         axis: Data, status: NotChecked, basis: Observed,
         consumer: "agentsandbox gateway",
-        message: "The store path of a historical config directory is a gateway option that is not stored in the installation: no store was located.",
-        action: "Read the gateway launcher: the option --data, or the Compose volume.",
+        message: "The store path of a historical config directory is not stored in the installation: no store was located.",
+        action: "Read the gateway launcher: the option --tenants-file, or the Compose volume, or prepare a native installation with agentsandbox setup prepare.",
         requires: "the command line or the Compose file of the launcher",
-        commands: &[product(&["gateway"], &["--data"])],
+        commands: &[product(&["gateway"], &["--tenants-file"]), product(&["setup", "prepare"], &[])],
     }
     DataStoreAbsent = "data.store_absent" {
         axis: Data, status: Warning, basis: Observed,
@@ -1387,16 +1387,16 @@ catalogue! {
     DataAuthenticationAuditAbsent = "data.authentication_audit_absent" {
         axis: Data, status: Warning, basis: Observed,
         consumer: "agentsandbox gateway",
-        message: "No authentication audit exists at the recorded path. The gateway refuses to start, unless it is started once with --initialize-oidc-audit, which creates an exclusively new audit.",
-        action: "If an audit was expected here, locate the existing file first. Use the gateway option --initialize-oidc-audit only for a new installation, never to replace an existing audit.",
-        commands: &[product(&["gateway"], &["--initialize-oidc-audit"])],
+        message: "No authentication audit exists at the recorded path. The gateway refuses to start without a prepared Auth5 authentication audit.",
+        action: "If an audit was expected here, locate the existing file first. For a new installation, run agentsandbox setup prepare to create the installation and its Auth5 audit.",
+        commands: &[product(&["gateway"], &[]), product(&["setup", "prepare"], &[])],
     }
     DataAuthenticationAuditMissingFromPreparedInstallation = "data.authentication_audit_missing_from_prepared_installation" {
         axis: Data, status: Error, basis: Observed,
         consumer: "agentsandbox gateway",
-        message: "The authentication audit that setup prepare created for this installation does not exist at its recorded path. A gateway started as the SSO guide documents, without --initialize-oidc-audit, refuses to start.",
-        action: "Locate the original audit and restore it at its recorded path, with the consumers stopped. Never initialise a replacement audit over a prepared installation.",
-        commands: &[product(&["gateway"], &["--initialize-oidc-audit"])],
+        message: "The authentication audit that setup prepare created for this installation does not exist at its recorded path. The gateway refuses to start without it.",
+        action: "Locate the original audit and restore it at its recorded path, with the consumers stopped. Never replace a missing audit over an existing prepared installation.",
+        commands: &[product(&["gateway"], &[])],
     }
     DataStorePostureRefused = "data.store_posture_refused" {
         axis: Data, status: Error, basis: Observed,

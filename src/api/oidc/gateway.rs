@@ -979,19 +979,21 @@ fn validate_initial_proof(
     Ok(())
 }
 
+#[cfg(test)]
 fn install(
     state: &GatewayState,
     oidc: &OidcGateway,
     admission: NewAdmission<'_>,
 ) -> ApiResult<SessionBinding> {
-    install_until(state, oidc, admission, None)
+    install_until_with(state, oidc, admission, None, None)
 }
 
-fn install_until(
+fn install_until_with(
     state: &GatewayState,
     oidc: &OidcGateway,
     admission: NewAdmission<'_>,
     native_deadline: Option<Instant>,
+    epoch: Option<crate::human_authority::HumanSourcesWriteEpoch>,
 ) -> ApiResult<SessionBinding> {
     let NewAdmission {
         record,
@@ -1009,12 +1011,16 @@ fn install_until(
     validate_initial_proof(oidc, &access, session_id, browser_transaction)?;
     let owned = match &state.owned_human {
         Some(gateway)
-            if kind == SessionKind::NativeCli
+            if ((kind == SessionKind::NativeCli
                 && browser_transaction.is_none()
-                && native_deadline.is_some()
+                && native_deadline.is_some())
+                || (kind == SessionKind::WebPkce && browser_transaction.is_some()))
                 && oidc.partitioned_capacity =>
         {
-            Some(gateway.authentication_write()?)
+            Some(match epoch {
+                Some(epoch) => gateway.authentication_write_with(epoch)?,
+                None => gateway.authentication_write()?,
+            })
         }
         Some(_) => return Err(human_sources::unavailable()),
         None => None,
@@ -2015,7 +2021,7 @@ pub(super) async fn start(
     let session = Uuid::new_v4();
     let preparation = Arc::clone(&oidc);
     let (fresh_cookie, correlation_token, key) = state
-        .blocking_identity(move |_state| {
+        .blocking_identity(move |state| {
             let oidc = preparation;
             let fresh_cookie =
                 hex::encode(crate::identity::random_bytes().map_err(|_| audit_unavailable())?);
@@ -2023,8 +2029,41 @@ pub(super) async fn start(
                 hex::encode(crate::identity::random_bytes().map_err(|_| audit_unavailable())?);
             let key = raw_digest(&fresh_cookie);
             let expected_correlation_token = raw_digest(&correlation_token);
+            if state.owned_human.is_some() {
+                sweep_expired_owned(&state, &oidc, &SettleScope::Every);
+            }
             let mut registry = oidc.registry.lock().map_err(|_| audit_unavailable())?;
-            reap(&oidc, &mut registry)?;
+            if state.owned_human.is_some() {
+                let expired: Vec<_> = registry
+                    .exchanging
+                    .iter()
+                    .filter(|(_, entry)| entry.created.elapsed() >= Duration::from_secs(35))
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in expired {
+                    if let Some(entry) = registry.exchanging.remove(&id)
+                        && let Some(session) =
+                            registry.sessions.remove(&entry.session_id.to_string())
+                    {
+                        let debt = OwnedCloseDebt::new(
+                            &oidc,
+                            session.binding,
+                            CloseKind::Expired,
+                            session.capacity_tenant,
+                        );
+                        owe_owned_close(&mut registry, debt);
+                    }
+                }
+                registry.transactions.retain(|_, entry| {
+                    entry.created.elapsed()
+                        < Duration::from_secs(oidc.config.provider.limits.pkce_ttl_seconds)
+                });
+                registry
+                    .deliveries
+                    .retain(|_, entry| entry.created.elapsed() < Duration::from_secs(30));
+            } else {
+                reap(&oidc, &mut registry)?;
+            }
             if registry.transactions.contains_key(&key)
                 || registry.deliveries.contains_key(&key)
                 || registry.exchanging.contains_key(&key)
@@ -2207,25 +2246,44 @@ pub(super) async fn callback(
             Ok(login) => {
                 let (access, tokens, logout) = login.into_session_parts();
                 let transaction_id = transaction.transaction_id;
-                let installed = state
-                    .blocking_identity(move |state| {
-                        let oidc = configured(&state)?;
-                        let installed = install(
-                            &state,
-                            &oidc,
-                            NewAdmission {
-                                record,
-                                access,
-                                raw: tokens.access_token(),
-                                refresh: tokens.refresh_token(),
-                                logout_context: logout,
-                                kind: SessionKind::WebPkce,
-                                browser_transaction: Some((key, transaction_id)),
-                            },
-                        );
-                        installed.and_then(|binding| delivery(&binding, tokens))
-                    })
-                    .await;
+                let install_epoch = match &state.owned_human {
+                    Some(owned) => match owned.authentication_write_epoch_for_transition().await {
+                        Ok(epoch) => Ok(Some(epoch)),
+                        Err(human_sources::WriteEpochUnavailable::Busy) => {
+                            Err(human_sources::busy())
+                        }
+                        Err(human_sources::WriteEpochUnavailable::Unavailable) => {
+                            Err(human_sources::unavailable())
+                        }
+                    },
+                    None => Ok(None),
+                };
+                let installed = match install_epoch {
+                    Ok(install_epoch) => {
+                        state
+                            .blocking_identity(move |state| {
+                                let oidc = configured(&state)?;
+                                let installed = install_until_with(
+                                    &state,
+                                    &oidc,
+                                    NewAdmission {
+                                        record,
+                                        access,
+                                        raw: tokens.access_token(),
+                                        refresh: tokens.refresh_token(),
+                                        logout_context: logout,
+                                        kind: SessionKind::WebPkce,
+                                        browser_transaction: Some((key, transaction_id)),
+                                    },
+                                    None,
+                                    install_epoch,
+                                );
+                                installed.and_then(|binding| delivery(&binding, tokens))
+                            })
+                            .await
+                    }
+                    Err(error) => Err(error),
+                };
                 match installed {
                     Ok(tokens) => Delivery::Tokens(tokens),
                     Err((_, Json(error))) => Delivery::Error(
@@ -2434,6 +2492,7 @@ fn native_intent_sync(
                 return Err(credential_invalid());
             }
             let mut previous = begin_refresh(
+                state,
                 &oidc,
                 &raw,
                 authentication_id,
@@ -2601,12 +2660,26 @@ pub(super) async fn admit(
         Ok(_) => return Err(credential_invalid()),
         Err(error) => return Err(provider_error(error)),
     };
+    let install_epoch = match &state.owned_human {
+        Some(owned) => Some(
+            owned
+                .authentication_write_epoch_for_transition()
+                .await
+                .map_err(|cause| match cause {
+                    human_sources::WriteEpochUnavailable::Busy => human_sources::busy(),
+                    human_sources::WriteEpochUnavailable::Unavailable => {
+                        human_sources::unavailable()
+                    }
+                })?,
+        ),
+        None => None,
+    };
     state
         .blocking_identity(move |state| {
             if Instant::now() >= deadline {
                 return Err(conflict());
             }
-            let binding = install_until(
+            let binding = install_until_with(
                 &state,
                 &oidc,
                 NewAdmission {
@@ -2619,6 +2692,7 @@ pub(super) async fn admit(
                     browser_transaction: None,
                 },
                 Some(deadline),
+                install_epoch,
             )?;
             Ok((StatusCode::CREATED, Json(session_dto(&binding))))
         })
@@ -2634,6 +2708,7 @@ struct RefreshOperation {
     completion_deadline: Option<Instant>,
     created: Instant,
     owner: std::sync::Weak<OidcGateway>,
+    owned_human: Option<std::sync::Weak<human_sources::OwnedHumanGateway>>,
     cancel_on_drop: bool,
     cleanup: Option<store_io::CleanupReservation>,
     inline_cleanup: bool,
@@ -2675,17 +2750,19 @@ struct RefreshCleanup {
     receipt: AuthenticationReceiptV1,
     binding: SessionBinding,
     owner: std::sync::Weak<OidcGateway>,
+    owned_human: Option<std::sync::Weak<human_sources::OwnedHumanGateway>>,
 }
 impl RefreshCleanup {
     fn run(self) {
         let Some(owner) = self.owner.upgrade() else {
             return;
         };
-        let removed = {
+        let owned_gateway = self.owned_human.as_ref().and_then(std::sync::Weak::upgrade);
+        let removed_session = {
             let Ok(mut registry) = owner.registry.lock() else {
                 return;
             };
-            let owned = registry
+            let matches = registry
                 .sessions
                 .get(&self.binding.session_id.to_string())
                 .is_some_and(|session| {
@@ -2696,10 +2773,10 @@ impl RefreshCleanup {
                                 && pending.receipt == self.receipt
                         })
                 });
-            if !owned {
+            if !matches {
                 return;
             }
-            if self.binding.kind == SessionKind::NativeCli {
+            if self.owned_human.is_none() && self.binding.kind == SessionKind::NativeCli {
                 let _ = close_native_operation(
                     &owner,
                     &mut registry,
@@ -2713,28 +2790,64 @@ impl RefreshCleanup {
             }
             let removed = registry
                 .sessions
-                .remove(&self.binding.session_id.to_string())
-                .is_some();
+                .remove(&self.binding.session_id.to_string());
             registry.native.retain(|_, intent| {
                 intent.session_id != self.binding.session_id
                     || intent.operation_id != self.record.operation_id
             });
+            if let Some(session) = &removed
+                && self.owned_human.is_some()
+            {
+                let debt = OwnedCloseDebt::new(
+                    &owner,
+                    session.binding.clone(),
+                    CloseKind::Interrupted,
+                    session.capacity_tenant,
+                );
+                owe_owned_close(&mut registry, debt);
+            }
             removed
         };
-        if removed {
-            // Cancellation cannot return an audit error to the dropped future.
-            // Private authority is already gone even if this terminal write fails.
-            let _ = owner.audit.close_session(
-                result(
-                    self.record.clone(),
-                    self.receipt.clone(),
-                    Outcome::Unknown,
-                    Reason::Interrupted,
-                    Some(self.binding.principal.clone()),
-                ),
-                self.binding.generation,
-                self.binding.access_fingerprint,
-            );
+        if let Some(session) = removed_session {
+            if let Some(owned) = owned_gateway {
+                if let Ok(write) = owned.try_authentication_write() {
+                    let close_res = owner.audit.close_session_owned(
+                        &write.epoch,
+                        write.source,
+                        result(
+                            self.record.clone(),
+                            self.receipt.clone(),
+                            Outcome::Unknown,
+                            Reason::Interrupted,
+                            Some(self.binding.principal.clone()),
+                        ),
+                        self.binding.generation,
+                        self.binding.access_fingerprint,
+                    );
+                    if close_res.is_ok()
+                        && write.check().is_ok()
+                        && let Ok(mut registry) = owner.registry.lock()
+                    {
+                        registry
+                            .owned_close_debt
+                            .retain(|entry| entry.binding.session_id != session.binding.session_id);
+                    }
+                }
+            } else if self.owned_human.is_none() {
+                // Cancellation cannot return an audit error to the dropped future.
+                // Private authority is already gone even if this terminal write fails.
+                let _ = owner.audit.close_session(
+                    result(
+                        self.record.clone(),
+                        self.receipt.clone(),
+                        Outcome::Unknown,
+                        Reason::Interrupted,
+                        Some(self.binding.principal.clone()),
+                    ),
+                    self.binding.generation,
+                    self.binding.access_fingerprint,
+                );
+            }
         }
     }
 }
@@ -2748,6 +2861,7 @@ impl Drop for RefreshOperation {
             receipt: self.receipt.clone(),
             binding: self.binding.clone(),
             owner: self.owner.clone(),
+            owned_human: self.owned_human.clone(),
         };
         if self.inline_cleanup {
             // Only private synchronous preparation/completion segments use this
@@ -2759,6 +2873,7 @@ impl Drop for RefreshOperation {
     }
 }
 fn begin_refresh(
+    state: &GatewayState,
     oidc: &Arc<OidcGateway>,
     raw: &str,
     id: Uuid,
@@ -2766,13 +2881,39 @@ fn begin_refresh(
     kind: SessionKind,
     refresh: Option<&str>,
 ) -> ApiResult<RefreshOperation> {
+    begin_refresh_with(state, oidc, raw, id, generation, kind, refresh, None)
+}
+#[allow(clippy::too_many_arguments)]
+fn begin_refresh_with(
+    state: &GatewayState,
+    oidc: &Arc<OidcGateway>,
+    raw: &str,
+    id: Uuid,
+    generation: u32,
+    kind: SessionKind,
+    refresh: Option<&str>,
+    epoch: Option<crate::human_authority::HumanSourcesWriteEpoch>,
+) -> ApiResult<RefreshOperation> {
     let cleanup = if kind == SessionKind::NativeCli {
         None
     } else {
         Some(store_io::CleanupReservation::reserve(&oidc.cleanup_slots)?)
     };
+    let owned_write = if let Some(owned) = &state.owned_human {
+        let write = match epoch {
+            Some(epoch) => owned.authentication_write_with(epoch)?,
+            None => owned.authentication_write()?,
+        };
+        sweep_expired_owned(state, oidc, &SettleScope::Every);
+        settle_owned_close_debt(oidc, &write, SettleScope::Every, SETTLE_LIMIT);
+        Some(write)
+    } else {
+        None
+    };
     let mut registry = oidc.registry.lock().map_err(|_| audit_unavailable())?;
-    reap(oidc, &mut registry)?;
+    if owned_write.is_none() {
+        reap(oidc, &mut registry)?;
+    }
     let session = registry
         .sessions
         .get(&id.to_string())
@@ -2793,7 +2934,32 @@ fn begin_refresh(
             .sessions
             .remove(&id.to_string())
             .ok_or_else(credential_invalid)?;
-        close_record(oidc, &session, Action::Expiration, Reason::Revoked)?;
+        if let Some(write) = owned_write.as_ref() {
+            let debt = OwnedCloseDebt::new(
+                oidc,
+                session.binding.clone(),
+                CloseKind::Expired,
+                session.capacity_tenant,
+            );
+            let intention = debt.intention.clone();
+            owe_owned_close(&mut registry, debt);
+            drop(registry);
+            state.human.retire_oidc_contexts(&session.proof);
+            if settle_owned_close(
+                oidc,
+                write,
+                &session.binding,
+                &intention,
+                CloseKind::Expired,
+            )
+            .is_ok_and(|settled| settled)
+                && write.check().is_ok()
+            {
+                retire_owned_close(oidc, intention.operation_id);
+            }
+        } else {
+            close_record(oidc, &session, Action::Expiration, Reason::Revoked)?;
+        }
         return Err(credential_invalid());
     }
     if kind == SessionKind::WebPkce
@@ -2801,7 +2967,9 @@ fn begin_refresh(
     {
         return Err(credential_invalid());
     }
-    oidc.active_binding(&session.binding)?;
+    if owned_write.is_none() {
+        oidc.active_binding(&session.binding)?;
+    }
     let native_window = if kind == SessionKind::NativeCli {
         Some(native_start_window(oidc, &registry, session)?)
     } else {
@@ -2826,14 +2994,25 @@ fn begin_refresh(
         .sessions
         .get_mut(&id.to_string())
         .ok_or_else(credential_invalid)?;
-    let pending = oidc
-        .audit
-        .refresh_pending(
-            record.clone(),
-            generation,
-            session.binding.access_fingerprint,
-        )
-        .map_err(audit_failure)?;
+    let pending = if let Some(write) = owned_write.as_ref() {
+        oidc.audit
+            .refresh_pending_owned(
+                &write.epoch,
+                write.source,
+                record.clone(),
+                generation,
+                session.binding.access_fingerprint,
+            )
+            .map_err(audit_failure)?
+    } else {
+        oidc.audit
+            .refresh_pending(
+                record.clone(),
+                generation,
+                session.binding.access_fingerprint,
+            )
+            .map_err(audit_failure)?
+    };
     if !pending.inserted {
         return Err(conflict());
     }
@@ -2864,6 +3043,7 @@ fn begin_refresh(
         completion_deadline: Some(deadline),
         created,
         owner: Arc::downgrade(oidc),
+        owned_human: state.owned_human.as_ref().map(Arc::downgrade),
         cancel_on_drop: true,
         cleanup: Some(cleanup),
         inline_cleanup: true,
@@ -2876,11 +3056,64 @@ fn begin_refresh(
     Ok(operation)
 }
 fn fail_refresh(
+    state: &GatewayState,
     oidc: &OidcGateway,
     operation: &RefreshOperation,
     outcome: Outcome,
     reason: Reason,
 ) -> ApiResult<()> {
+    if let Some(owned) = &state.owned_human {
+        let removed = {
+            let mut registry = oidc.registry.lock().map_err(|_| audit_unavailable())?;
+            let removed = if registry
+                .sessions
+                .get(&operation.binding.session_id.to_string())
+                .is_some_and(|session| session.binding == operation.binding)
+            {
+                registry
+                    .sessions
+                    .remove(&operation.binding.session_id.to_string())
+            } else {
+                None
+            };
+            if let Some(session) = &removed {
+                let debt = OwnedCloseDebt::new(
+                    oidc,
+                    session.binding.clone(),
+                    CloseKind::Interrupted,
+                    session.capacity_tenant,
+                );
+                owe_owned_close(&mut registry, debt);
+            }
+            removed
+        };
+        if let Some(session) = &removed {
+            state.human.retire_oidc_contexts(&session.proof);
+        }
+        let write = owned.authentication_write()?;
+        oidc.audit
+            .close_session_owned(
+                &write.epoch,
+                write.source,
+                result(
+                    operation.record.clone(),
+                    operation.receipt.clone(),
+                    outcome,
+                    reason,
+                    Some(operation.binding.principal.clone()),
+                ),
+                operation.binding.generation,
+                operation.binding.access_fingerprint,
+            )
+            .map_err(audit_failure)?;
+        write.check()?;
+        if let Ok(mut registry) = oidc.registry.lock() {
+            registry
+                .owned_close_debt
+                .retain(|entry| entry.binding.session_id != operation.binding.session_id);
+        }
+        return Ok(());
+    }
     let mut registry = oidc.registry.lock().map_err(|_| audit_unavailable())?;
     if operation.binding.kind == SessionKind::NativeCli {
         return close_native_operation(
@@ -2929,13 +3162,31 @@ fn install_rotation(
     operation: &RefreshOperation,
     rotated: RotatedAccess<'_>,
 ) -> ApiResult<SessionBinding> {
+    install_rotation_with(state, oidc, operation, rotated, None)
+}
+fn install_rotation_with(
+    state: &GatewayState,
+    oidc: &OidcGateway,
+    operation: &RefreshOperation,
+    rotated: RotatedAccess<'_>,
+    epoch: Option<crate::human_authority::HumanSourcesWriteEpoch>,
+) -> ApiResult<SessionBinding> {
     if operation
         .completion_deadline
         .is_some_and(|deadline| oidc.refresh_now(operation.binding.kind) >= deadline)
     {
-        fail_refresh(oidc, operation, Outcome::Rejected, Reason::Expired)?;
+        drop(epoch);
+        fail_refresh(state, oidc, operation, Outcome::Rejected, Reason::Expired)?;
         return Err(credential_invalid());
     }
+    let owned_write = state
+        .owned_human
+        .as_ref()
+        .map(|owned| match epoch {
+            Some(epoch) => owned.authentication_write_with(epoch),
+            None => owned.authentication_write(),
+        })
+        .transpose()?;
     let RotatedAccess {
         access,
         raw,
@@ -2951,11 +3202,20 @@ fn install_rotation(
             || access.issuer() != operation.binding.issuer
             || access.client_id() != operation.binding.client_id
             || state.credential_index.lookup(raw).is_some()
-            || human::reject_control_collision(state, raw, None).is_err()
+            || match owned_write.as_ref() {
+                Some(write) => write.credential_collision(&raw_digest(raw)),
+                None => human::reject_control_collision(state, raw, None).is_err(),
+            }
         {
             return Err(credential_invalid());
         }
-        let ceiling = membership(state, oidc, &access)?;
+        let ceiling = if let Some(write) = owned_write.as_ref() {
+            let observation =
+                membership_capacity_candidates(state, oidc, &access, &principal, Some(write));
+            membership_at(state, oidc, &access, Some((write, &observation.tenant_ids)))?
+        } else {
+            membership(state, oidc, &access)?
+        };
         let expiry = access.expires_at().min(operation.maximum_expiry);
         if expiry <= chrono::Utc::now().timestamp() {
             return Err(credential_invalid());
@@ -2966,11 +3226,21 @@ fn install_rotation(
             .checked_add(1)
             .ok_or_else(credential_invalid)?;
         let access_fingerprint = Fingerprint::access_token(raw);
-        if oidc
-            .audit
-            .fingerprint_seen(&access_fingerprint)
-            .map_err(audit_failure)?
-        {
+        let seen = if let Some(write) = owned_write.as_ref() {
+            let access_guard = crate::audit::authentication::AuthenticationSourceAccess::write(
+                &write.epoch,
+                write.source,
+            )
+            .map_err(audit_failure)?;
+            oidc.audit
+                .fingerprint_seen_owned(&access_guard, &access_fingerprint)
+                .map_err(audit_failure)?
+        } else {
+            oidc.audit
+                .fingerprint_seen(&access_fingerprint)
+                .map_err(audit_failure)?
+        };
+        if seen {
             return Err(conflict());
         }
         let refresh_fingerprint = refresh.map(Fingerprint::refresh_token);
@@ -2997,7 +3267,9 @@ fn install_rotation(
     let (ceiling, binding) = match validation {
         Ok(value) => value,
         Err(error) => {
+            drop(owned_write);
             fail_refresh(
+                state,
                 oidc,
                 operation,
                 Outcome::Rejected,
@@ -3036,26 +3308,44 @@ fn install_rotation(
             .is_some_and(|pending| oidc.refresh_now(operation.binding.kind) >= pending.deadline)
     {
         drop(registry);
-        fail_refresh(oidc, operation, Outcome::Rejected, Reason::Expired)?;
+        drop(owned_write);
+        fail_refresh(state, oidc, operation, Outcome::Rejected, Reason::Expired)?;
         return Err(credential_invalid());
     }
-    if let Err(error) = oidc.audit.rotate_session(
-        result(
-            operation.record.clone(),
-            operation.receipt.clone(),
-            Outcome::Succeeded,
-            Reason::Verified,
-            Some(principal.clone()),
-        ),
-        binding.clone(),
-        operation.binding.generation,
-        operation.binding.access_fingerprint,
-    ) {
+    let rotation_record = result(
+        operation.record.clone(),
+        operation.receipt.clone(),
+        Outcome::Succeeded,
+        Reason::Verified,
+        Some(principal.clone()),
+    );
+    let rotate_res = if let Some(write) = owned_write.as_ref() {
+        oidc.audit.rotate_session_owned(
+            &write.epoch,
+            write.source,
+            rotation_record,
+            binding.clone(),
+            operation.binding.generation,
+            operation.binding.access_fingerprint,
+        )
+    } else {
+        oidc.audit.rotate_session(
+            rotation_record,
+            binding.clone(),
+            operation.binding.generation,
+            operation.binding.access_fingerprint,
+        )
+    };
+    if let Err(error) = rotate_res {
         if operation.binding.kind != SessionKind::NativeCli {
             registry.sessions.remove(&binding.session_id.to_string());
         }
         return Err(audit_failure(error));
     }
+    if let Some(write) = owned_write.as_ref() {
+        write.check()?;
+    }
+    let previous_proof = session.proof.clone();
     session.binding = binding.clone();
     session.access = Arc::new(access);
     session.rotating = false;
@@ -3081,6 +3371,8 @@ fn install_rotation(
         ceiling,
         mapping_revision: oidc.config.mapping.revision.clone(),
     };
+    drop(registry);
+    state.human.retire_oidc_contexts(&previous_proof);
     Ok(binding)
 }
 pub(super) async fn refresh(
@@ -3093,10 +3385,30 @@ pub(super) async fn refresh(
         .ok_or_else(credential_invalid)?
         .to_owned();
     let body: Refresh = json_body(request).await?;
+    let begin_epoch = match &state.owned_human {
+        Some(owned) => Some(
+            owned
+                .authentication_write_epoch_for_transition()
+                .await
+                .map_err(|cause| match cause {
+                    human_sources::WriteEpochUnavailable::Busy => human_sources::busy(),
+                    human_sources::WriteEpochUnavailable::Unavailable => {
+                        human_sources::unavailable()
+                    }
+                })?,
+        ),
+        None => None,
+    };
     let (operation, refresh_token) = state
         .blocking_identity(move |state| {
             let oidc = configured(&state)?;
-            human::reject_control_collision(&state, &raw, None)?;
+            if let Some(owned) = &state.owned_human {
+                if owned.credential_collision(&raw_digest(&raw)) {
+                    return Err(credential_invalid());
+                }
+            } else {
+                human::reject_control_collision(&state, &raw, None)?;
+            }
             if state.credential_index.lookup(&raw).is_some() {
                 return Err(credential_invalid());
             }
@@ -3108,13 +3420,15 @@ pub(super) async fn refresh(
             {
                 return Err(invalid_request());
             }
-            let operation = begin_refresh(
+            let operation = begin_refresh_with(
+                &state,
                 &oidc,
                 &raw,
                 body.authentication_id,
                 body.generation,
                 SessionKind::WebPkce,
                 Some(&body.refresh_token),
+                begin_epoch,
             )?;
             Ok((operation.into_async(), body.refresh_token))
         })
@@ -3123,12 +3437,26 @@ pub(super) async fn refresh(
         .provider
         .refresh(OidcClientKind::Web, &refresh_token, &operation.access)
         .await;
+    let complete_epoch = match &state.owned_human {
+        Some(owned) => Some(
+            owned
+                .authentication_write_epoch_for_transition()
+                .await
+                .map_err(|cause| match cause {
+                    human_sources::WriteEpochUnavailable::Busy => human_sources::busy(),
+                    human_sources::WriteEpochUnavailable::Unavailable => {
+                        human_sources::unavailable()
+                    }
+                })?,
+        ),
+        None => None,
+    };
     complete_refresh(&state, operation, move |state, operation| {
         let oidc = configured(&state)?;
         match response {
             Ok(login) => {
                 let (access, tokens, logout) = login.into_session_parts();
-                let binding = install_rotation(
+                let binding = install_rotation_with(
                     &state,
                     &oidc,
                     operation,
@@ -3138,12 +3466,14 @@ pub(super) async fn refresh(
                         refresh: tokens.refresh_token(),
                         logout,
                     },
+                    complete_epoch,
                 )?;
                 Ok(Json(delivery(&binding, tokens)?))
             }
             Err(error) => {
+                drop(complete_epoch);
                 let (outcome, reason) = provider_result(error);
-                fail_refresh(&oidc, operation, outcome, reason)?;
+                fail_refresh(&state, &oidc, operation, outcome, reason)?;
                 Err(provider_error(error))
             }
         }
@@ -3176,7 +3506,7 @@ pub(super) async fn rotate(
     let next_raw = body.access_token.clone();
     let preparation = Arc::clone(&oidc);
     let operation = state
-        .blocking_identity(move |_state| {
+        .blocking_identity(move |state| {
             let oidc = preparation;
             let cleanup = store_io::CleanupReservation::reserve(&oidc.cleanup_slots)?;
             let mut registry = oidc.registry.lock().map_err(|_| audit_unavailable())?;
@@ -3232,6 +3562,7 @@ pub(super) async fn rotate(
                 completion_deadline,
                 created,
                 owner: Arc::downgrade(&oidc),
+                owned_human: state.owned_human.as_ref().map(Arc::downgrade),
                 cancel_on_drop: true,
                 cleanup: Some(cleanup),
                 inline_cleanup: true,
@@ -3246,7 +3577,7 @@ pub(super) async fn rotate(
             Ok(access) => access,
             Err(error) => {
                 let (outcome, reason) = provider_result(error);
-                fail_refresh(&oidc, operation, outcome, reason)?;
+                fail_refresh(&state, &oidc, operation, outcome, reason)?;
                 return Err(provider_error(error));
             }
         };
@@ -3805,8 +4136,7 @@ fn owned_logout_candidate(oidc: &OidcGateway, body: &Logout, raw: Option<&str>) 
             .sessions
             .get(&body.authentication_id.to_string())
             .is_some_and(|session| {
-                session.binding.kind == SessionKind::NativeCli
-                    && session.binding.generation == body.generation
+                session.binding.generation == body.generation
                     && session.proof.digest == raw_digest(raw)
             })
     })
@@ -3826,13 +4156,11 @@ fn owned_native_logout(
         >,
     >,
 ) -> ApiResult<Json<Value>> {
-    native(headers)?;
     let key = body.authentication_id.to_string();
     let (session, intention) = {
         let mut registry = oidc.registry.lock().map_err(|_| audit_unavailable())?;
         let Some(current) = registry.sessions.get(&key).filter(|session| {
-            session.binding.kind == SessionKind::NativeCli
-                && session.binding.generation == body.generation
+            session.binding.generation == body.generation
                 && raw.is_some_and(|raw| {
                     session.proof.digest == raw_digest(raw)
                         && session.binding.access_fingerprint == Fingerprint::access_token(raw)
@@ -3842,14 +4170,14 @@ fn owned_native_logout(
                 json!({"version":1,"local_session":"unknown","provider_logout":"not_attempted","audit":"unavailable"}),
             ));
         };
-        // No refresh can mark an owned session. A native refresh is refused
-        // three times: in `native_intent`'s blocking closure before its
-        // authentication read, in the Refresh arm of `native_intent_sync`, and
-        // in the Finish arm for an intent with a previous binding. A web
-        // refresh requires a `WebPkce` session (`begin_refresh`), and every
-        // owned session is `NativeCli`. Access removal therefore never depends
-        // on refresh settlement.
-        debug_assert!(!current.rotating && current.pending_refresh.is_none());
+        if current.binding.kind == SessionKind::WebPkce {
+            web(oidc, headers)?;
+        } else {
+            native(headers)?;
+        }
+        if current.rotating {
+            return Err(conflict());
+        }
         let session = registry.sessions.remove(&key).ok_or_else(conflict)?;
         registry
             .native

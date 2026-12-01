@@ -177,13 +177,14 @@ NOT CHECKED
           action   Run agentsandbox doctor --runtime docker or agentsandbox doctor --runtime podman;
                    that command executes the engine.
   [not_checked] data.location_not_persisted
-          The store path of a historical config directory is a gateway option that is not stored in
-          the installation: no store was located.
+          The store path of a historical config directory is not stored in the installation: no
+          store was located.
           scope    input config_dir
           basis    observed
           applies  agentsandbox gateway
           requires  the command line or the Compose file of the launcher
-          action   Read the gateway launcher: the option --data, or the Compose volume.
+          action   Read the gateway launcher: the option --tenants-file, or the Compose volume, or
+                   prepare a native installation with agentsandbox setup prepare.
   [not_checked] data.signed_checkpoint_not_checked
           Signed tenant checkpoints and independent rollback continuity were not verified by this
           diagnostic.

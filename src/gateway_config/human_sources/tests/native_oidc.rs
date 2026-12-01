@@ -114,7 +114,7 @@ async fn fresh_auth5_validates_native_profile_and_one_use_intent_under_the_curre
         let (status, profile) = request(&router, PROFILE, None).await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(profile["enabled"], true);
-        assert_eq!(profile["native_admission_available"], false);
+        assert_eq!(profile["native_admission_available"], true);
         assert_eq!(
             profile["provider"]["issuer"],
             fixture["gateway"]["provider"]["issuer"]
@@ -138,23 +138,27 @@ async fn fresh_auth5_validates_native_profile_and_one_use_intent_under_the_curre
         assert_eq!(status, StatusCode::OK);
         let pending = pending["intent_id"].clone();
         assert!(pending != ticket["intent_id"]);
-        for (path, body) in [
-            ("/auth/oidc/status", None),
-            (
-                "/auth/oidc/admit",
-                Some(json!({"version":1,"intent_id":pending})),
+        let (status, oidc_status) = request(&router, "/auth/oidc/status", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(oidc_status["enabled"], true);
+        let (status, error) = request(
+            &router,
+            "/auth/oidc/admit",
+            Some(json!({"version":1,"intent_id":pending})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(error["error"]["code"], "credential_invalid");
+        let (status, error) = request(
+            &router,
+            INTENT,
+            Some(
+                json!({"version":1,"action":{"kind":"refresh","authentication_id":pending,"generation":1}}),
             ),
-            (
-                INTENT,
-                Some(
-                    json!({"version":1,"action":{"kind":"refresh","authentication_id":pending,"generation":1}}),
-                ),
-            ),
-        ] {
-            let (status, error) = request(&router, path, body).await?;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(error["error"]["code"], "identity_unavailable");
-        }
+        )
+        .await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error["error"]["code"], "identity_unavailable");
         retirement.retire();
         for (path, body) in [(PROFILE, None), (INTENT, Some(login()))] {
             let (status, error) = request(&router, path, body).await?;

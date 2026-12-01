@@ -109,16 +109,19 @@ async fn d5_u_serve_rejects_conflicting_full3_selections_before_configuration_io
 #[tokio::test]
 async fn d5_u_serve_parses_explicit_roles_then_reaches_private_configuration_refusal() {
     let directory = support::private_tempdir();
-    // A known absent file prevents any service, guardian or runtime launch.
-    // Establish the existing configuration boundary before testing new inputs.
+    // Bare `broker serve --config` without an explicit full3 or recovery-only
+    // selection is refused in V1 (legacy unsealed enforcer mode removed).
     let baseline = ["broker", "serve", "--config", "absent.json"];
-    let legacy = d5_u_cli(&baseline, directory.path()).await;
-    assert!(!legacy.status.success());
-    let expected = String::from_utf8_lossy(&legacy.stderr);
+    let bare = d5_u_cli(&baseline, directory.path()).await;
+    assert!(!bare.status.success());
+    let bare_stderr = String::from_utf8_lossy(&bare.stderr);
     assert!(
-        expected.contains("private broker configuration is unavailable or unsafe"),
-        "legacy preflight did not reach configuration validation: {expected}"
+        bare_stderr.contains("legacy unsealed enforcer mode is removed in V1"),
+        "bare broker serve must refuse removed legacy unsealed mode: {bare_stderr}"
     );
+    assert!(bare.stdout.is_empty());
+    // A known absent file prevents any service, guardian or runtime launch.
+    // Every explicit V1 selection parses and reaches private configuration validation.
     for selection in [
         vec!["--enforcer-full3-new", "fresh"],
         vec!["--enforcer-full3-existing", "sealed"],
@@ -127,15 +130,11 @@ async fn d5_u_serve_parses_explicit_roles_then_reaches_private_configuration_ref
         let mut args = baseline.to_vec();
         args.extend(selection);
         let output = d5_u_cli(&args, directory.path()).await;
-        assert_eq!(
-            output.status.code(),
-            legacy.status.code(),
-            "selection must parse before the existing private configuration refusal: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            output.stderr, legacy.stderr,
-            "selection did not reach the existing configuration boundary"
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("private broker configuration is unavailable or unsafe"),
+            "selection did not reach private configuration validation: {stderr}"
         );
         assert!(output.stdout.is_empty());
     }

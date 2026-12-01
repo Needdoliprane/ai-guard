@@ -240,6 +240,7 @@ async fn real_refresh_operation_drop_resumes_logout_and_failed_audit_keeps_the_e
                 "setup: genesis + V4 plan + initial intention + admission"
             );
             let operation = begin_refresh(
+                &fixture.state,
                 oidc,
                 &fixture.raw,
                 fixture.binding.session_id,
@@ -323,6 +324,7 @@ async fn durable_refresh_before_first_logout_must_reconcile_without_a_retroactiv
         } else {
             Some(
                 begin_refresh(
+                    &fixture.state,
                     oidc,
                     &fixture.raw,
                     fixture.binding.session_id,
@@ -528,6 +530,7 @@ async fn current_closed_without_the_exact_original_keeper_proof_never_releases_t
             "setup: genesis + V4 plan + initial intention + admission"
         );
         let operation = begin_refresh(
+            &fixture.state,
             oidc,
             &fixture.raw,
             fixture.binding.session_id,

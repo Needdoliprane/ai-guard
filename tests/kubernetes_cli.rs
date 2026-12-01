@@ -73,11 +73,11 @@ async fn kubernetes_doctor_is_an_available_read_only_cli_command() {
     let mut preflight = crate::command();
     preflight.args(["kubernetes", "preflight", "--help"]);
     let output = run(preflight, directory.path()).await;
-    assert!(output.status.success());
     assert!(
-        !String::from_utf8_lossy(&output.stdout).contains("--check-permissions"),
-        "the diagnostic opt-in must not leak into the preflight connection arguments"
+        !output.status.success(),
+        "removed legacy `kubernetes preflight` subcommand must be rejected"
     );
+    assert!(output.stdout.is_empty());
 }
 
 fn command() -> Command {

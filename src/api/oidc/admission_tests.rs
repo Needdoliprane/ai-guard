@@ -18,6 +18,10 @@ use crate::identity::*;
 #[path = "../../../tests/support/oidc_fixture.rs"]
 pub(in crate::api::oidc) mod controlled;
 
+#[allow(dead_code)]
+#[path = "../../../tests/support/oidc_browser.rs"]
+mod browser;
+
 #[path = "admission_capacity_tests.rs"]
 mod capacity_tests;
 #[path = "owned_admission_tests.rs"]

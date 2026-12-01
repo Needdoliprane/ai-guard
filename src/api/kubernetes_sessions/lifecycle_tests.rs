@@ -988,38 +988,26 @@ async fn live_http_confirmation_prepares_reopens_and_resumes_retained_abandonmen
 
 #[tokio::test]
 async fn operator_cli_prepares_and_abandons_only_the_before_effect_reservation() {
+    use crate::audit::kubernetes_session::owned_tests::TOKEN as OWNED_TOKEN;
+    use crate::test_support::owned_gateway::{TENANT, durable, serve};
     #[derive(clap::Parser)]
     struct Cli {
         #[command(flatten)]
         args: crate::kubernetes_cli::KubernetesArgs,
     }
-    let case = case();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let gateway = format!("http://{}", listener.local_addr().unwrap());
-    let router = case.router.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let ids = case.intent.ids().unwrap();
-    let credential_id = match case
-        .store
-        .authenticate_workload_token(TOKEN)
-        .unwrap()
-        .unwrap()
-    {
-        crate::workload::AuthenticatedWorkload::Broker(identity) => {
-            identity.credential_id().to_owned()
-        }
-        _ => panic!("broker fixture"),
-    };
-    let token = case.directory.path().join("cli-token");
-    let control = case.directory.path().join("cli-control.json");
-    let intent = case.directory.path().join("cli-intent.json");
-    let root = case.directory.path().join("cli-journal");
+    let served = serve().await.unwrap();
+    let work = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+        .unwrap();
+    let token = work.path().join("cli-token");
+    let control = work.path().join("cli-control.json");
+    let intent = work.path().join("cli-intent.json");
+    let root = work.path().join("cli-journal");
     for (path, bytes) in [
-        (&token, TOKEN.as_bytes().to_vec()),
-        (&intent, serde_json::to_vec(&case.intent).unwrap()),
-        (&control, serde_json::to_vec(&json!({"version":2,"gateway":gateway,"tenant_id":"tenant-a","control_namespace_uuid":ids.control_namespace_uuid.to_string(),"broker_id":ids.broker_id.to_string(),"incarnation_id":ids.incarnation_id.to_string(),"credential_id":credential_id,"broker_token_file":token})).unwrap()),
+        (&token, OWNED_TOKEN.as_bytes().to_vec()),
+        (&intent, serde_json::to_vec(&served.intent).unwrap()),
+        (&control, serde_json::to_vec(&json!({"version":2,"gateway":served.gateway.trim_end_matches('/'),"tenant_id":TENANT,"control_namespace_uuid":served.namespace.to_string(),"broker_id":served.broker.broker_id.to_string(),"incarnation_id":served.broker.incarnation_id.to_string(),"credential_id":served.broker.credential_id,"broker_token_file":token})).unwrap()),
     ] { fs::write(path, bytes).unwrap(); fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap(); }
     for action in ["prepare", "status", "abandon", "abandon", "status"] {
         let mut argv = vec![
@@ -1039,7 +1027,7 @@ async fn operator_cli_prepares_and_abandons_only_the_before_effect_reservation()
     }
     let view = crate::runtime::kubernetes::session::SessionJournal::inspect_retained(
         Directory::open_existing(&root).unwrap(),
-        SessionJournalProtection::new(vec![], vec![TOKEN.into()]).unwrap(),
+        SessionJournalProtection::new(vec![], vec![OWNED_TOKEN.into()]).unwrap(),
     )
     .unwrap();
     assert_eq!(
@@ -1047,15 +1035,7 @@ async fn operator_cli_prepares_and_abandons_only_the_before_effect_reservation()
         crate::runtime::kubernetes::session::SessionPhaseV2::Abandoned
     );
     assert!(view.abandonment().is_some());
-    assert_eq!(
-        case.store
-            .worker_quota(&crate::control::QuotaPolicyV1::default())
-            .unwrap()
-            .held_workers,
-        0
-    );
-    server.abort();
-    assert!(server.await.unwrap_err().is_cancelled());
+    assert_eq!(durable(&served.database).unwrap().1, 0);
 }
 
 #[tokio::test]

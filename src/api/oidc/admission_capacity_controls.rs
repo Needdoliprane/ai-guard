@@ -455,6 +455,7 @@ async fn pending_owner_bridges_intent_absence_until_real_verified_rotation_commi
         (session.created, session.maximum_expiry)
     };
     let mut operation = begin_refresh(
+        &fixture.state,
         oidc,
         &fixture.raw,
         fixture.binding.session_id,

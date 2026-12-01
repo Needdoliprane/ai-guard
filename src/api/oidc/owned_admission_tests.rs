@@ -202,23 +202,12 @@ async fn verified_native_handler_commits_only_a_mapped_membership_and_reopen_ref
             .with_state(state.clone());
         assert_eq!(
             call(&public, "/auth/oidc/cli-profile", None, None).await?.1["native_admission_available"],
-            false
+            true
         );
         let earned = call(&public, "/auth/oidc/native-intent", None, login())
             .await?
             .1["intent_id"]
             .clone();
-        assert_eq!(
-            call(
-                &public,
-                "/auth/oidc/admit",
-                Some(&credential),
-                admission(&earned)
-            )
-            .await?
-            .0,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
         let owned = state.owned_human.as_ref().unwrap();
         let head = || {
             owned.inspect_authentication_for_test(|audit, access| {
@@ -584,7 +573,8 @@ async fn owned_native_identity_resources_and_logout_withdraw_only_the_exact_sess
             let operations = offered[0]["operations"].as_array().unwrap();
             for (operation, availability) in [
                 ("resources_read", "available"),
-                ("events_read_metadata", "profile_unavailable"),
+                ("events_read_metadata", "available"),
+                ("events_stream", "available"),
             ] {
                 assert_eq!(
                     operations
@@ -594,7 +584,10 @@ async fn owned_native_identity_resources_and_logout_withdraw_only_the_exact_sess
                     availability
                 );
             }
-            assert!(identity.get("read_profiles").is_none());
+            assert_eq!(
+                identity["read_profiles"],
+                json!({"broker_registry":"unavailable","worker_registry":"unavailable"})
+            );
             contexts.push(offered[0]["id"].as_str().unwrap().to_owned());
             sessions.push(session);
         }
@@ -619,20 +612,23 @@ async fn owned_native_identity_resources_and_logout_withdraw_only_the_exact_sess
             Some(&contexts[0]),
         )
         .await?;
-        assert_eq!(events.0, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(events.1.get("items").is_none());
+        assert_eq!(events.0, StatusCode::OK);
+        let content_events = call_with_context(
+            &public,
+            "/api/v1/human/events?limit=1&view=content",
+            Some(&primary),
+            None,
+            Some(&contexts[0]),
+        )
+        .await?;
+        assert_eq!(content_events.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(content_events.1.get("items").is_none());
         let close = Some(
             json!({"version":1,"authentication_id":sessions[0]["authentication_id"],"generation":sessions[0]["generation"]}),
         );
-        assert_eq!(
-            call(&public, "/auth/oidc/logout", Some(&primary), close.clone())
-                .await?
-                .0,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        let (_, wrong) = call(&native, "/auth/oidc/logout", Some(&peer), close.clone()).await?;
+        let (_, wrong) = call(&public, "/auth/oidc/logout", Some(&peer), close.clone()).await?;
         assert_eq!(wrong["local_session"], "unknown");
-        let (status, result) = call(&native, "/auth/oidc/logout", Some(&primary), close).await?;
+        let (status, result) = call(&public, "/auth/oidc/logout", Some(&primary), close).await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             result,
@@ -674,7 +670,7 @@ async fn owned_native_identity_resources_and_logout_withdraw_only_the_exact_sess
         assert_eq!(refused.1["error"]["code"], "membership_required");
         assert_eq!(
             call(&public, "/auth/oidc/cli-profile", None, None).await?.1["native_admission_available"],
-            false
+            true
         );
         (
             Uuid::parse_str(sessions[0]["authentication_id"].as_str().unwrap())?,
@@ -1402,7 +1398,7 @@ async fn admitted_oidc_bearer_is_refused_on_every_owned_route_outside_the_allowl
     // The owned OIDC fixture has no local credential, so this no-bearer control
     // stands in for a local-credential control on these routes.
     for (method, path) in [
-        ("GET", "/api/v1/human/events"),
+        ("GET", "/api/v1/human/owned/brokers"),
         ("POST", "/api/v1/human/owned/sessions/messages"),
     ] {
         let mut request = Request::builder().method(method).uri(path);
@@ -2081,14 +2077,7 @@ async fn owned_status_is_refused_and_never_reaps_an_owned_session() -> anyhow::R
         .proof
         .deadline = Instant::now();
     let records = owned_records(&state)?;
-    assert_eq!(
-        error_code(&call(&public, "/auth/oidc/status", None, None).await?),
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!("identity_unavailable")
-        )
-    );
-    let (status, body) = call(&native, "/auth/oidc/status", None, None).await?;
+    let (status, body) = call(&public, "/auth/oidc/status", None, None).await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.get("owned_close_debt").is_none(), "{body}");
     assert!(
@@ -2850,5 +2839,241 @@ async fn oidc_initiator_session_admits_checks_live_session_ceiling_and_fails_clo
         &session2,
         HumanCapabilityV1::LaunchSession,
     ));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires front/dist, Node.js, Playwright, and Chromium"]
+async fn chromium_oidc_refresh_withdraws_administration_and_keeps_personal_resources()
+-> anyhow::Result<()> {
+    use crate::{
+        api::dashboard_router_with_human_mode,
+        identity::{
+            IdentityChangeV1, IdentityMutationV1, PrincipalRefV1, ResourceGrantV1, ResourceKindV1,
+            ResourceRefV1, TrustedControlComponentV1,
+        },
+        model::Event,
+    };
+    use std::{
+        path::{Path, PathBuf},
+        process::Stdio,
+    };
+
+    let root_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let front = std::env::var_os("AI_GUARD_TEST_FRONT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root_dir.join("front/dist"));
+    assert!(
+        front.is_absolute() && front.join("index.html").is_file(),
+        "build the frontend and use an absolute directory for the Chromium recipe"
+    );
+    let dashboard = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let dashboard_origin = format!("http://{}", dashboard.local_addr()?);
+    let redirect_uri = reqwest::Url::parse(&format!("{dashboard_origin}/auth/oidc/callback"))?;
+    let mut browser_issuer = None;
+    let issuer = controlled::ControlledIssuer::with_transport(None, |issuer| {
+        let fixture = super::browser::BrowserIssuer::new(issuer, redirect_uri.clone());
+        let routes = fixture.routes();
+        browser_issuer = Some(fixture);
+        routes
+    })
+    .await;
+    let browser_issuer = browser_issuer.unwrap();
+    let mut provider = issuer.config();
+    provider.web_redirect_uri = redirect_uri.to_string();
+    const OTHER_OWNER: &str = "browser-refresh-other-owner";
+    let manifest = json!({
+        "version": 2,
+        "gateway": {
+            "version": 1,
+            "provider": provider,
+            "provider_label": "Controlled issuer",
+            "web_origin": dashboard_origin,
+            "mapping": {
+                "revision": "mapping-1",
+                "default_capabilities": ["read_metadata"],
+                "rules": [{
+                    "claim_path": ["roles"],
+                    "equals": super::browser::ADMIN_ROLE,
+                    "capabilities": ["read_tenant_metadata"]
+                }]
+            }
+        },
+        "authentication_policy": {
+            "max_records": 10000,
+            "max_serialized_bytes": 4194304,
+            "approved_clients": [
+                {"issuer": issuer.issuer, "client_id": "web-public"},
+                {"issuer": issuer.issuer, "client_id": "cli-public"}
+            ]
+        },
+        "capacity_plan": {
+            "version": 1,
+            "unscoped": {"max_records": 500, "max_serialized_bytes": 1048576},
+            "tenants": [{
+                "tenant_id": "tenant-a",
+                "capacity": {"max_records": 8000, "max_serialized_bytes": 2097152}
+            }]
+        },
+        "ca_bundle_pem": null,
+        "tenants": [{
+            "tenant_id": "tenant-a",
+            "organization_id": "organization-a",
+            "identities": [
+                {
+                    "principal": {"kind": "human_oidc", "issuer": issuer.issuer, "subject": super::browser::SUBJECT},
+                    "display_name": "Named OIDC reader",
+                    "capabilities": ["read_metadata", "read_content", "export", "read_tenant_metadata"]
+                },
+                {
+                    "principal": {"kind": "human_oidc", "issuer": issuer.issuer, "subject": OTHER_OWNER},
+                    "display_name": "Named OIDC reader",
+                    "capabilities": ["read_metadata", "read_content", "export", "read_tenant_metadata"]
+                }
+            ]
+        }]
+    });
+    let files = owned_tempdir()?;
+    let install = files.path().join("native");
+    crate::setup::prepare_owned_gateway_fixture(&install, manifest)?;
+    let state = crate::setup::open_owned_gateway_fixture(&install)?;
+    {
+        let owned = state.owned_human.as_ref().unwrap();
+        let store = state.tenants[0].store.sqlite()?;
+        let installation_id = owned.owner.closure().installation_id;
+        let epoch = owned.owner.try_write_epoch()?;
+        let source = &owned.sources[0];
+        for (session, owner) in [
+            ("fixture-personal-session", super::browser::SUBJECT),
+            ("fixture-admin-only-session", OTHER_OWNER),
+        ] {
+            let mut event = Event::new("fixture.browser_refresh");
+            event.session_id = Some(session.into());
+            store.seed_fixture_events_scoped(&epoch, source, vec![event])?;
+            store.mutate_identity_scoped(
+                &epoch,
+                source,
+                &IdentityMutationV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    actor: PrincipalRefV1::trusted_control(
+                        installation_id,
+                        TrustedControlComponentV1::Installer,
+                    ),
+                    change: IdentityChangeV1::ResourceGrant {
+                        expected_revision: 0,
+                        grant: ResourceGrantV1 {
+                            version: 1,
+                            tenant_id: "tenant-a".into(),
+                            organization_scope: "organization-a".into(),
+                            resource: ResourceRefV1 {
+                                kind: ResourceKindV1::Session,
+                                resource_id: session.into(),
+                            },
+                            owner: PrincipalRefV1::HumanOidc {
+                                issuer: issuer.issuer.clone(),
+                                subject: owner.into(),
+                            },
+                            revision: 1,
+                            active: true,
+                            shares: vec![],
+                        },
+                    },
+                },
+            )?;
+        }
+    }
+
+    let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let gateway_origin = format!("http://{}", gateway.local_addr()?);
+    let dashboard_app = dashboard_router_with_human_mode(
+        &gateway_origin,
+        None,
+        front,
+        Some(dashboard_origin.clone()),
+        true,
+    )?;
+    let gateway_app = crate::api::gateway_router(state.clone());
+    let gateway_task = tokio::spawn(async move { axum::serve(gateway, gateway_app).await });
+    let dashboard_task = tokio::spawn(async move { axum::serve(dashboard, dashboard_app).await });
+
+    let public_status = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()?
+        .get(format!("{dashboard_origin}/auth/oidc/status"))
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-mode", "cors")
+        .send()
+        .await?;
+    let public_http = public_status.status();
+    let public: Value = public_status.json().await.unwrap_or(Value::Null);
+    assert_eq!(public_http, StatusCode::OK);
+    assert_eq!(
+        public,
+        json!({"version":1,"enabled":true,"issuer":issuer.issuer,"provider_label":"Controlled issuer"})
+    );
+
+    let mut driver = tokio::process::Command::new("node");
+    driver
+        .current_dir(root_dir)
+        .arg(root_dir.join("front/tests/browser_oidc_refresh.mjs"))
+        .env_clear()
+        .env("AI_GUARD_TEST_OIDC_DASHBOARD", &dashboard_origin)
+        .env("AI_GUARD_TEST_OIDC_ISSUER", &issuer.issuer)
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    for key in [
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "NODE_PATH",
+        "CODEX_PRIMARY_RUNTIME_NODE_MODULES",
+        "PLAYWRIGHT_BROWSERS_PATH",
+        "PLAYWRIGHT_CHROMIUM_EXECUTABLE",
+        "AI_GUARD_TEST_ARTIFACT_DIR",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            driver.env(key, value);
+        }
+    }
+    let result = tokio::time::timeout(Duration::from_secs(90), driver.output()).await;
+    gateway_task.abort();
+    dashboard_task.abort();
+    let result = result
+        .expect("Chromium recipe exceeded its deadline")
+        .expect("could not run the Chromium driver");
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap_or(Value::Null);
+    let status = report["status"].as_str().unwrap_or("UNKNOWN");
+    let stage = report["stage"].as_str().unwrap_or("unknown");
+    let admin_purge = report["adminPurge"].as_bool().unwrap_or(false);
+    let personal_read = report["personalRead"].as_bool().unwrap_or(false);
+    let old_stream_closed = report["oldStreamClosed"].as_bool().unwrap_or(false);
+    println!(
+        "owned_oidc_chromium_refresh status={status} stage={stage} admin_purge={admin_purge} personal_read={personal_read} old_stream_closed={old_stream_closed} report={report}"
+    );
+    assert!(
+        result.status.success()
+            && report["mode"] == "oidc_signed_fixture_refresh"
+            && status == "PASS"
+            && stage == "complete"
+            && admin_purge
+            && personal_read
+            && old_stream_closed,
+        "Chromium recipe failed at {stage}, exit status {}, report={report}",
+        result.status
+    );
+    assert!(
+        browser_issuer.completed(),
+        "the signed issuer must accept exactly one refresh exchange"
+    );
+    let owned = state.owned_human.as_ref().unwrap();
+    let durable_records = owned
+        .inspect_authentication_for_test(|audit, access| Ok(audit.verify_owned(access)?.records))?;
+    assert!(
+        durable_records >= 6,
+        "native Auth5 must commit login and refresh phases (got {durable_records})"
+    );
     Ok(())
 }

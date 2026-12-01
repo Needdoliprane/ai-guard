@@ -18,6 +18,8 @@ const tokens = "/auth/oidc/tokens";
 const refresh = "/auth/oidc/refresh";
 const identity = "/api/v1/human/identity";
 const resources = "/api/v1/human/resources";
+const events = "/api/v1/human/events";
+const eventsRecent = "/api/v1/human/events/recent";
 const stream = "/api/v1/human/stream";
 const authorization = "/realm/authorize";
 const redirectStatuses = new Set([301, 302, 303, 307, 308]);
@@ -73,7 +75,7 @@ export function requestAllowed(raw, method, config) {
   if (url.origin !== config.dashboard.origin) return false;
   if (method === "POST") return !url.search && ["/auth/oidc/start", tokens, refresh].includes(url.pathname);
   if (method !== "GET") return false;
-  if ([callback, resources, stream].includes(url.pathname)) return true;
+  if ([callback, resources, events, eventsRecent, stream].includes(url.pathname)) return true;
   if (url.pathname === "/favicon.svg") return ["", "?v=ovpt-20261030"].includes(url.search);
   return !url.search && (["/", complete, oidcStatus, identity, "/api/v1/status", "/api/v1/gateway/status"].includes(url.pathname) ||
     /^\/assets\/[\w.-]+$/.test(url.pathname));
@@ -239,14 +241,22 @@ async function run(browser, config, result) {
     await scope(`${displayName} · Administration · ${tenant}`).waitFor();
     await resource(adminResource).waitFor();
     await resource(personalResource).waitFor();
-    await page.getByText("Flux autorisé connecté", { exact: true }).waitFor();
+    const [adminEvents] = await Promise.all([traffic.waitFor(eventsRecent), button("Journal").click()]);
+    requireEvidence(adminEvents.status() === 200, "Le contrôle ne fournit pas le journal initial à l’administration.");
+    await page.getByText("Direct connecté", { exact: true }).waitFor();
 
     result.stage = "scheduled_refresh";
     const oldStreams = new Set(traffic.streamRequests);
     requireEvidence(oldStreams.size > 0 && !traffic.responses.some(({ path }) => path === refresh),
       "Le renouvellement doit démarrer après l’observation du contexte d’administration et de son flux.");
     const [, updated] = await Promise.all([
-      traffic.waitFor(refresh, "POST", 35000).then((response) => {
+      traffic.waitFor(refresh, "POST", 35000).then(async (response) => {
+        result.refreshHttp = response.status();
+        if (response.status() !== 200) {
+          const err = await response.json().catch(() => null);
+          if (err?.error?.code) result.refreshError = err.error.code;
+          if (err?.error?.retry_action) result.refreshRetryAction = err.error.retry_action;
+        }
         requireEvidence(response.status() === 200, "Le renouvellement planifié de la session a échoué.");
       }),
       traffic.waitFor(identity, "GET", 35000),

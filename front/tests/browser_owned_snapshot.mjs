@@ -1076,7 +1076,7 @@ try {
   must(fixtureMode === "run-v1" || egressMode || workersMode || usageMode || membershipMode || grantMode, "EXPLICIT_FIXTURE_GUARD_REQUIRED");
   const admittedLinuxArch = process.arch === "arm64" || (!egressMode && process.arch === "x64");
   const admittedLinux = process.platform === "linux" && admittedLinuxArch && process.getuid?.() === 1000 && process.getgid?.() === 1000;
-  const admittedMac = egressMode && process.platform === "darwin" && process.arch === "arm64" && process.geteuid?.() > 0;
+  const admittedMac = process.platform === "darwin" && process.arch === "arm64" && process.geteuid?.() > 0;
   must(admittedLinux || admittedMac, "ADMITTED_OWNED_BROWSER_PLATFORM_REQUIRED");
   libtest = process.env.AI_GUARD_OWNED_BROWSER_LIBTEST; dist = process.env.AI_GUARD_OWNED_BROWSER_DIST;
   control = process.env.AI_GUARD_OWNED_BROWSER_CONTROL; artifacts = process.env.AI_GUARD_OWNED_BROWSER_ARTIFACTS;

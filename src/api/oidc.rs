@@ -533,9 +533,6 @@ impl OidcGateway {
         if session.proof.mapping_revision != self.config.mapping.revision {
             return Err(credential_invalid());
         }
-        if source.is_some() && session.binding.kind != SessionKind::NativeCli {
-            return Err(credential_invalid());
-        }
         self.active_binding_at(&session.binding, source)?;
         if session.rotating {
             return Err(credential_invalid());
@@ -570,9 +567,7 @@ impl OidcGateway {
             || session.proof.generation != proof.generation
             || session.proof.principal != proof.principal
             || session.proof.mapping_revision != proof.mapping_revision
-            || (source.is_some()
-                && (session.binding.kind != SessionKind::NativeCli
-                    || proof.mapping_revision != self.config.mapping.revision))
+            || (source.is_some() && proof.mapping_revision != self.config.mapping.revision)
             || session.proof.ceiling != proof.ceiling
             || session.rotating
             || !session_fresh(session)
@@ -745,11 +740,10 @@ async fn cli_profile(State(state): State<GatewayState>) -> ApiResult<Json<Value>
                     .ok_or_else(human_sources::unavailable)?;
                 owned.with_verified_authentication(|| {
                     let mut profile = cli_profile_json(&state);
-                    profile.0["native_admission_available"] = Value::Bool(false);
+                    profile.0["native_admission_available"] = Value::Bool(true);
                     if let Some(oidc) = &state.oidc {
                         // Anonymous: whether a close is owed and whether a
-                        // tenant is latched, nothing more. Served here: the
-                        // owned OIDC profile refuses /auth/oidc/status.
+                        // tenant is latched, nothing more.
                         let registry = oidc.registry.lock().map_err(|_| audit_unavailable())?;
                         profile.0["owned_close_debt"] =
                             gateway::owned_close_debt_presence(&registry);

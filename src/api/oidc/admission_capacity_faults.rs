@@ -190,6 +190,7 @@ async fn failed_close_keeps_exact_owner_and_first_issue_through_observed_deadlin
     let fixture = fixture().await;
     let oidc = fixture.state.oidc.as_ref().unwrap();
     let mut operation = begin_refresh(
+        &fixture.state,
         oidc,
         &fixture.raw,
         fixture.binding.session_id,
@@ -202,9 +203,15 @@ async fn failed_close_keeps_exact_owner_and_first_issue_through_observed_deadlin
     let records = oidc.audit.verify().unwrap().records;
     let lock = lock_audit_writer(&fixture);
     assert_eq!(
-        fail_refresh(oidc, &operation, Outcome::Rejected, Reason::InvalidResponse)
-            .unwrap_err()
-            .0,
+        fail_refresh(
+            &fixture.state,
+            oidc,
+            &operation,
+            Outcome::Rejected,
+            Reason::InvalidResponse,
+        )
+        .unwrap_err()
+        .0,
         StatusCode::SERVICE_UNAVAILABLE
     );
     {

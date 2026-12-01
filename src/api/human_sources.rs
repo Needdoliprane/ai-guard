@@ -201,7 +201,7 @@ pub(super) fn writer_epoch(
 
 /// The owner lock stayed busy: a transient refusal. A writer retries the same
 /// operation identifier; a reader reads again. Never a fault to escalate.
-fn busy() -> (StatusCode, Json<Value>) {
+pub(super) fn busy() -> (StatusCode, Json<Value>) {
     human::failure(
         StatusCode::SERVICE_UNAVAILABLE,
         "identity_unavailable",
@@ -438,6 +438,21 @@ impl OwnedHumanGateway {
         self.write_epoch_waiting.notify_one();
         self.owner
             .write_epoch()
+            .await
+            .map_err(WriteEpochUnavailable::from)
+    }
+    /// Wait, bounded and fairly, past one legal concurrent read epoch (up to
+    /// 2.5 s) for an owned authentication admission or refresh transition.
+    pub(super) async fn authentication_write_epoch_for_transition(
+        &self,
+    ) -> Result<crate::human_authority::HumanSourcesWriteEpoch, WriteEpochUnavailable> {
+        self.check()
+            .map_err(|_| WriteEpochUnavailable::Unavailable)?;
+        self.authentication
+            .as_ref()
+            .ok_or(WriteEpochUnavailable::Unavailable)?;
+        self.owner
+            .write_epoch_within(std::time::Duration::from_millis(2_500))
             .await
             .map_err(WriteEpochUnavailable::from)
     }
@@ -2383,9 +2398,21 @@ pub(super) async fn route_gate(
             && !owned.oidc_selected()
             && ["/auth/oidc/status", "/auth/oidc/cli-profile"].contains(&path)
         || state.oidc.is_some()
-            && request.uri().query().is_none()
-            && ((request.method() == "GET" && path == "/auth/oidc/cli-profile")
-                || (request.method() == "POST" && path == "/auth/oidc/native-intent"));
+            && ((request.method() == "GET" && path == "/auth/oidc/callback")
+                || request.uri().query().is_none()
+                    && ((request.method() == "GET"
+                        && matches!(path, "/auth/oidc/status" | "/auth/oidc/cli-profile"))
+                        || (request.method() == "POST"
+                            && matches!(
+                                path,
+                                "/auth/oidc/start"
+                                    | "/auth/oidc/tokens"
+                                    | "/auth/oidc/refresh"
+                                    | "/auth/oidc/logout"
+                                    | "/auth/oidc/native-intent"
+                                    | "/auth/oidc/admit"
+                                    | "/auth/oidc/rotate"
+                            ))));
     if allowed {
         next.run(request).await
     } else {

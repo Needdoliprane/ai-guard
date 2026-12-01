@@ -2101,9 +2101,8 @@ async fn dashboard_oidc_proxy(
     State(state): State<DashboardState>,
     request: Request,
 ) -> ApiResult<Response> {
-    if state.owned_sources {
+    if state.owned_sources && state.oidc_web_origin.is_none() {
         let allowed = request.method() == "GET"
-            && state.oidc_web_origin.is_none()
             && ["/auth/oidc/status", "/auth/oidc/cli-profile"].contains(&request.uri().path());
         if !allowed {
             return Err(human_sources::unavailable());

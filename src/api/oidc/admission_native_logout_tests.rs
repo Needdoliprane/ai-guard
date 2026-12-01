@@ -42,6 +42,7 @@ async fn a_refresh_final_before_first_logout_begin_stays_closed_without_a_fabric
     let fixture = fixture().await;
     let oidc = fixture.state.oidc.as_ref().unwrap();
     let original = begin_refresh(
+        &fixture.state,
         oidc,
         &fixture.raw,
         fixture.binding.session_id,
@@ -399,6 +400,7 @@ async fn logout_preserves_an_earlier_terminal_issue_and_audits_user_request_sepa
     let fixture = fixture().await;
     let oidc = fixture.state.oidc.as_ref().unwrap();
     let mut operation = begin_refresh(
+        &fixture.state,
         oidc,
         &fixture.raw,
         fixture.binding.session_id,
@@ -410,9 +412,15 @@ async fn logout_preserves_an_earlier_terminal_issue_and_audits_user_request_sepa
     let records = oidc.audit.verify().unwrap().records;
     let lock = lock_audit_writer(&fixture);
     assert_eq!(
-        fail_refresh(oidc, &operation, Outcome::Rejected, Reason::InvalidResponse)
-            .unwrap_err()
-            .0,
+        fail_refresh(
+            &fixture.state,
+            oidc,
+            &operation,
+            Outcome::Rejected,
+            Reason::InvalidResponse,
+        )
+        .unwrap_err()
+        .0,
         StatusCode::SERVICE_UNAVAILABLE
     );
     lock.execute_batch("ROLLBACK").unwrap();

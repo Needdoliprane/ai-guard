@@ -50,6 +50,7 @@ const OWNER_LOCK_PROTOCOL: &[u8] =
 const MAX_OWNER_OPEN_TIME: Duration = Duration::from_secs(5);
 const MAX_GATE_WAIT: Duration = Duration::from_millis(250);
 const MAX_EPOCH_TIME: Duration = Duration::from_secs(2);
+const MAX_TRANSITION_GATE_WAIT: Duration = Duration::from_millis(2_500);
 
 /// Errors deliberately contain no path, source bytes or chained IO/parser error.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -531,8 +532,20 @@ impl OwnedHumanSources {
     }
 
     pub async fn write_epoch(&self) -> Result<HumanSourcesWriteEpoch, HumanAuthorityFailure> {
+        self.write_epoch_within(MAX_GATE_WAIT).await
+    }
+
+    /// Bounded FIFO wait for an exclusive write epoch, capped at
+    /// `MAX_TRANSITION_GATE_WAIT` (just past one legal `MAX_EPOCH_TIME` read)
+    /// so authentication transitions outlive a concurrent SSE or page read
+    /// without starving or waiting indefinitely on a stuck owner.
+    pub(crate) async fn write_epoch_within(
+        &self,
+        wait: Duration,
+    ) -> Result<HumanSourcesWriteEpoch, HumanAuthorityFailure> {
         self.owner.check_admission()?;
-        let guard = tokio::time::timeout(MAX_GATE_WAIT, self.owner.gate.clone().write_owned())
+        let bounded = wait.min(MAX_TRANSITION_GATE_WAIT);
+        let guard = tokio::time::timeout(bounded, self.owner.gate.clone().write_owned())
             .await
             .map_err(|_| HumanAuthorityFailure::GateBusy)?;
         let lease = self.owner.accept_epoch()?;

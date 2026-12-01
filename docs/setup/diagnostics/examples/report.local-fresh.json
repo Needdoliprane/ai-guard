@@ -323,8 +323,8 @@
         "consumer": "agentsandbox gateway",
         "assumes": []
       },
-      "message": "The store path of a historical config directory is a gateway option that is not stored in the installation: no store was located.",
-      "action": "Read the gateway launcher: the option --data, or the Compose volume.",
+      "message": "The store path of a historical config directory is not stored in the installation: no store was located.",
+      "action": "Read the gateway launcher: the option --tenants-file, or the Compose volume, or prepare a native installation with agentsandbox setup prepare.",
       "requires": "the command line or the Compose file of the launcher",
       "subjects": null,
       "details": null
