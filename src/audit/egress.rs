@@ -24,7 +24,10 @@ pub(super) use inspection::require_inspection_format;
 #[cfg(test)]
 pub(super) use replay::emission_policy_receipts_at;
 use replay::*;
-pub(super) use replay::{current_egress_policy_admits, marker, validate};
+pub(super) use replay::{
+    EgressPolicyEvalStateV1, current_egress_policy_admits, evaluate_current_egress_policy, marker,
+    validate,
+};
 mod mutation;
 pub(super) use mutation::TerminalReservation;
 

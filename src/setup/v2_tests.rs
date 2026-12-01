@@ -845,7 +845,7 @@ mod native_oidc {
         let temporary = parent();
         let output = temporary.path().join("installation");
         storage::FAIL_AFTER_INTENT.with(|flag| flag.set(true));
-        let interruption = storage::prepare(super::manifest(), &output).unwrap_err();
+        let interruption = storage::prepare(super::legacy(), &output).unwrap_err();
         assert!(
             interruption.chain().any(
                 |cause| cause.to_string() == "injected failure after real durable setup intent"
@@ -858,10 +858,13 @@ mod native_oidc {
             .path();
         let directory = Directory::open_existing(&stage)?;
         let mut intent: Preparation = storage::read(&directory, "preparation.json")?
-            .context("missing durable V2 setup intent")?;
-        assert_eq!(intent.version, 2);
+            .context("missing durable setup intent")?;
+        assert_eq!(intent.version, 1);
         assert_eq!(intent.stage_path, stage);
-        assert!(intent.native_owned.is_none() && intent.authentication_namespace_id.is_some());
+        assert!(intent.native_owned.is_none());
+        intent.version = 2;
+        intent.manifest = super::manifest().into();
+        intent.authentication_namespace_id = Some(Uuid::new_v4());
 
         // Reconstruct the public HTTPS fields of the historical V2 fixture.
         // Its operation IDs, credentials and all physical bindings stay as generated.

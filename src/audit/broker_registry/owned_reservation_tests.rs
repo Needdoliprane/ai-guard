@@ -2620,6 +2620,267 @@ fn native_store16_admits_reservation_claim_and_owned_egress_channel_open_preserv
         Refusal::OperationConflict
     );
 
+    // 1. Owned E2 destination decision: allowed destination against active Store16 E1 policy.
+    use crate::control::egress_decision::{
+        EgressCloseReasonV1, EgressConnectPermitDispositionV1, EgressConnectPermitRequestV1,
+        EgressDecideRequestV1, EgressDecisionReasonV1, EgressObservationV1, EgressObserveRequestV1,
+        EgressOutcomeV1, EgressPolicySourceV1, EgressRenewRequestV1, egress_resolution_digest_v1,
+    };
+    let decide_once = |r: &EgressDecideRequestV1| {
+        let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store.owned_egress_decide(
+            &access,
+            &OwnedBrokerWindow::new(generation, BEARER),
+            &facts,
+            &id,
+            crate::audit::OwnedEgressDecide {
+                worker_id: &worker.worker_id,
+                request: r,
+                oidc: None,
+            },
+        )
+    };
+    let allow_decision_id = IdV1::parse(&Uuid::new_v4().to_string()).unwrap();
+    let allow_req = EgressDecideRequestV1 {
+        version: 1,
+        decision_id: allow_decision_id.clone(),
+        binding: opening_req.binding.clone(),
+        flow_id: 1,
+        authority: "api.example.test:443".into(),
+    };
+    let decided = decide_once(&allow_req).unwrap().unwrap();
+    assert_eq!(decided.outcome, EgressOutcomeV1::Allow);
+    assert_eq!(decided.reason, EgressDecisionReasonV1::AllowedByPolicy);
+    assert_eq!(
+        decided.policy.as_ref().map(|p| p.source),
+        Some(EgressPolicySourceV1::Store15)
+    );
+    assert!(decided.remaining_ms.is_some_and(|ms| ms > 0));
+    let decided_replay = decide_once(&allow_req).unwrap().unwrap();
+    assert_eq!(decided_replay, decided);
+    let mut bad_decide = allow_req.clone();
+    bad_decide.authority = "other.example.test:443".into();
+    assert_eq!(
+        decide_once(&bad_decide).unwrap().unwrap_err(),
+        Refusal::OperationConflict
+    );
+    let deny_req = EgressDecideRequestV1 {
+        version: 1,
+        decision_id: IdV1::parse(&Uuid::new_v4().to_string()).unwrap(),
+        binding: opening_req.binding.clone(),
+        flow_id: 2,
+        authority: "blocked.example.test:443".into(),
+    };
+    let denied = decide_once(&deny_req).unwrap().unwrap();
+    assert_eq!(denied.outcome, EgressOutcomeV1::Deny);
+    assert_eq!(denied.reason, EgressDecisionReasonV1::NotInPolicy);
+
+    // 2. Owned E3 post-resolution numeric connect permit: public IP succeeds, private IP fails.
+    let permit_once = |r: &EgressConnectPermitRequestV1| {
+        let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store.owned_egress_issue_connect_permit(
+            &access,
+            &OwnedBrokerWindow::new(generation, BEARER),
+            &facts,
+            &id,
+            crate::audit::OwnedEgressConnectPermit {
+                worker_id: &worker.worker_id,
+                request: r,
+                oidc: None,
+            },
+        )
+    };
+    let public_ip: std::net::IpAddr = "93.184.216.34".parse().unwrap();
+    let permit_req = EgressConnectPermitRequestV1 {
+        version: 1,
+        opening_id: opening_req.observation_id.clone(),
+        decision_id: allow_decision_id.clone(),
+        binding: opening_req.binding.clone(),
+        flow_id: 1,
+        ip: public_ip,
+        resolution_digest: egress_resolution_digest_v1(&[public_ip]).unwrap(),
+    };
+    let permit = permit_once(&permit_req).unwrap().unwrap();
+    assert!(permit.is_fresh_for(&permit_req, 443));
+    let permit_replay = permit_once(&permit_req).unwrap().unwrap();
+    assert_eq!(
+        permit_replay.disposition,
+        EgressConnectPermitDispositionV1::Replayed
+    );
+    assert_eq!(permit_replay.receipt, permit.receipt);
+    let mut conflicting_permit = permit_req.clone();
+    let other_public_ip: std::net::IpAddr = "93.184.216.35".parse().unwrap();
+    conflicting_permit.ip = other_public_ip;
+    conflicting_permit.resolution_digest = egress_resolution_digest_v1(&[other_public_ip]).unwrap();
+    assert_eq!(
+        permit_once(&conflicting_permit).unwrap().unwrap_err(),
+        Refusal::OperationConflict
+    );
+    let private_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let private_permit = EgressConnectPermitRequestV1 {
+        version: 1,
+        opening_id: opening_req.observation_id.clone(),
+        decision_id: allow_decision_id.clone(),
+        binding: opening_req.binding.clone(),
+        flow_id: 3,
+        ip: private_ip,
+        resolution_digest: egress_resolution_digest_v1(&[private_ip]).unwrap(),
+    };
+    assert_eq!(
+        permit_once(&private_permit).unwrap().unwrap_err(),
+        Refusal::InvalidRequest
+    );
+
+    // 3. Owned E3 observations: Connection + Closed succeed; ChannelOpened is refused on observe.
+    let observe_once = |r: &EgressObserveRequestV1| {
+        let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store.owned_egress_observe(
+            &access,
+            &OwnedBrokerWindow::new(generation, BEARER),
+            &facts,
+            &id,
+            crate::audit::OwnedEgressObserve {
+                worker_id: &worker.worker_id,
+                request: r,
+            },
+        )
+    };
+    let conn_obs = EgressObserveRequestV1 {
+        version: 1,
+        observation_id: IdV1::parse(&Uuid::new_v4().to_string()).unwrap(),
+        observation: EgressObservationV1::Connection {
+            binding: opening_req.binding.clone(),
+            decision_id: allow_decision_id.clone(),
+            flow_id: 1,
+            connected: true,
+            failure: None,
+            peer: Some("93.184.216.34:443".into()),
+            resolver: "host".into(),
+        },
+    };
+    let conn_receipt = observe_once(&conn_obs).unwrap().unwrap();
+    assert_eq!(observe_once(&conn_obs).unwrap().unwrap(), conn_receipt);
+    assert_eq!(
+        observe_once(&EgressObserveRequestV1 {
+            version: 1,
+            observation_id: IdV1::parse(&Uuid::new_v4().to_string()).unwrap(),
+            observation: EgressObservationV1::ChannelOpened {
+                binding: opening_req.binding.clone(),
+            },
+        })
+        .unwrap()
+        .unwrap_err(),
+        Refusal::InvalidRequest
+    );
+
+    // 4. Owned E3 live renewal: active while policy stands, revoked once session E1 policy revokes.
+    let renew_once = |ids: Vec<IdV1>| {
+        let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store.owned_egress_renew(
+            &access,
+            &OwnedBrokerWindow::new(generation, BEARER),
+            &facts,
+            &id,
+            crate::audit::OwnedEgressRenew {
+                worker_id: &worker.worker_id,
+                request: &EgressRenewRequestV1 {
+                    version: 1,
+                    binding: opening_req.binding.clone(),
+                    decisions: ids,
+                },
+                oidc: None,
+            },
+        )
+    };
+    let active_renew = renew_once(vec![allow_decision_id.clone()])
+        .unwrap()
+        .unwrap();
+    assert!(active_renew.revoked.is_empty());
+    assert!(active_renew.expired.is_empty());
+
+    // Revoke the session E1 policy and verify renewal immediately revokes the live decision.
+    {
+        use crate::audit::egress::{EgressPolicySelectorV1, EgressRevokePolicyV1};
+        use crate::control::egress_policy::EgressPolicyExpectedScopeV1;
+        use crate::identity::ContextModeV1;
+        let ns = {
+            let db = store.db.lock().unwrap();
+            crate::audit::control::supervision::namespace(&db).unwrap()
+        };
+        let expected = EgressPolicyExpectedScopeV1::new("A", &ns).unwrap();
+        let (scope, generation) = {
+            let epoch = native.bundle().owner.try_read_epoch().unwrap();
+            let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+            let scope = store
+                .authorize_human_context_scoped(
+                    &access,
+                    &native.initiator,
+                    &native.membership_id,
+                    2,
+                    ContextModeV1::Administration,
+                )
+                .unwrap();
+            let generation = store.modern_discovery_generation(&access).unwrap();
+            (scope, generation)
+        };
+        let epoch = native.bundle().owner.try_write_epoch().unwrap();
+        store
+            .egress_revoke_policy_scoped(
+                &epoch,
+                &source,
+                &scope,
+                &expected,
+                generation,
+                &EgressRevokePolicyV1::new(
+                    Uuid::new_v4(),
+                    EgressPolicySelectorV1::Session(launch.session_id.clone()),
+                    1,
+                    1,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+    }
+    let revoked_renew = renew_once(vec![allow_decision_id.clone()])
+        .unwrap()
+        .unwrap();
+    assert_eq!(revoked_renew.revoked, vec![allow_decision_id.clone()]);
+    assert!(revoked_renew.expired.is_empty());
+
+    // Terminal observations still commit durably after policy revocation.
+    let closed_obs = EgressObserveRequestV1 {
+        version: 1,
+        observation_id: IdV1::parse(&Uuid::new_v4().to_string()).unwrap(),
+        observation: EgressObservationV1::Closed {
+            binding: opening_req.binding.clone(),
+            decision_id: allow_decision_id,
+            flow_id: 1,
+            reason: EgressCloseReasonV1::Revoked,
+            bytes_up: 128,
+            bytes_down: 512,
+            duration_ms: 42,
+        },
+    };
+    assert!(observe_once(&closed_obs).unwrap().unwrap().audit_seq > 0);
+    let channel_closed = EgressObserveRequestV1 {
+        version: 1,
+        observation_id: IdV1::parse(&Uuid::new_v4().to_string()).unwrap(),
+        observation: EgressObservationV1::ChannelClosed {
+            binding: opening_req.binding.clone(),
+            reason: "owner_exit".into(),
+            observations_lost: 0,
+        },
+    };
+    assert!(observe_once(&channel_closed).unwrap().unwrap().audit_seq > 0);
+
     // Drop the `OwnedSourceToken` (which holds `Arc<Owner>` and its POSIX
     // flock) before closing the bundle and cold-reopening Store16 through
     // `open_native_sqlite_with_limits` to prove all Store16 cold-preflight and

@@ -3,9 +3,13 @@
 //! One attempt per exchange: lost decisions or permits cannot authorize a connect,
 //! and any non-success answer refuses the flow.
 
-use super::AuditClient;
+use super::{
+    AuditClient,
+    broker::{OwnedExecutionClient, OwnedExecutionRefusal},
+};
 use crate::{
     broker::egress_owner::channel::{ControlError, ControlFuture, EgressControl},
+    broker_registry::owned_execution::OwnedBrokerExecutionOperationV1 as Member,
     control::egress_decision::{
         EgressChannelOpeningReceiptV1, EgressChannelOpeningRequestV1, EgressConnectPermitReceiptV1,
         EgressConnectPermitRequestV1, EgressDecideRequestV1, EgressDecisionV1,
@@ -14,6 +18,7 @@ use crate::{
     egress::ids::DigestV1,
 };
 use serde::{Serialize, de::DeserializeOwned};
+use std::sync::Arc;
 
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
@@ -127,6 +132,104 @@ impl EgressControl for GatewayEgressControl {
         Box::pin(async move {
             self.post("api/v1/egress/renewals", &request, decode_json)
                 .await
+        })
+    }
+}
+
+/// Native owned broker adapter for the egress channel over
+/// `broker_execution_owned_v1`, carrying only the broker's enrolled binding.
+pub(crate) struct OwnedEgressControl {
+    client: Arc<OwnedExecutionClient>,
+}
+
+impl OwnedEgressControl {
+    pub(crate) fn new(client: Arc<OwnedExecutionClient>) -> Self {
+        Self { client }
+    }
+
+    fn map_error(error: anyhow::Error) -> ControlError {
+        let Some(refusal) = error.downcast_ref::<OwnedExecutionRefusal>() else {
+            return ControlError::Unavailable;
+        };
+        match refusal.status {
+            Some(status) if (400..500).contains(&status) && !matches!(status, 408 | 429) => {
+                ControlError::Refused
+            }
+            _ => ControlError::Unavailable,
+        }
+    }
+}
+
+impl EgressControl for OwnedEgressControl {
+    fn open_channel(
+        &self,
+        request: EgressChannelOpeningRequestV1,
+    ) -> ControlFuture<'_, EgressChannelOpeningReceiptV1> {
+        Box::pin(async move {
+            self.client
+                .post_worker(
+                    Member::EgressChannelOpen,
+                    &request.binding.worker_id,
+                    &request,
+                )
+                .await
+                .map_err(Self::map_error)
+        })
+    }
+
+    fn decide(&self, request: EgressDecideRequestV1) -> ControlFuture<'_, EgressDecisionV1> {
+        Box::pin(async move {
+            let decision: EgressDecisionV1 = self
+                .client
+                .post_worker(Member::EgressDecide, &request.binding.worker_id, &request)
+                .await
+                .map_err(Self::map_error)?;
+            if decision.receipt.audit_seq <= 0
+                || DigestV1::parse(&decision.receipt.audit_hash).is_err()
+            {
+                return Err(ControlError::Unavailable);
+            }
+            Ok(decision)
+        })
+    }
+
+    fn issue_connect_permit(
+        &self,
+        request: EgressConnectPermitRequestV1,
+    ) -> ControlFuture<'_, EgressConnectPermitReceiptV1> {
+        Box::pin(async move {
+            self.client
+                .post_worker(
+                    Member::EgressConnectPermit,
+                    &request.binding.worker_id,
+                    &request,
+                )
+                .await
+                .map_err(Self::map_error)
+        })
+    }
+
+    fn observe(&self, request: EgressObserveRequestV1) -> ControlFuture<'_, ()> {
+        Box::pin(async move {
+            let worker_id = request.observation.binding().worker_id.clone();
+            let receipt: EgressReceiptV1 = self
+                .client
+                .post_worker(Member::EgressObserve, &worker_id, &request)
+                .await
+                .map_err(Self::map_error)?;
+            if receipt.audit_seq <= 0 || DigestV1::parse(&receipt.audit_hash).is_err() {
+                return Err(ControlError::Unavailable);
+            }
+            Ok(())
+        })
+    }
+
+    fn renew(&self, request: EgressRenewRequestV1) -> ControlFuture<'_, EgressRenewResponseV1> {
+        Box::pin(async move {
+            self.client
+                .post_worker(Member::EgressRenew, &request.binding.worker_id, &request)
+                .await
+                .map_err(Self::map_error)
         })
     }
 }

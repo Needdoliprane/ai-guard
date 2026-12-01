@@ -402,6 +402,9 @@ impl WirePolicy {
     pub(super) fn active_at(&self, at: u64) -> bool {
         self.not_before_ms <= at && at < self.expires_at_ms
     }
+    pub(super) fn expires_at_ms(&self) -> u64 {
+        self.expires_at_ms
+    }
     pub(super) fn revision(&self) -> u64 {
         self.revision
     }

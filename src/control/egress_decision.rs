@@ -179,6 +179,18 @@ pub enum EgressObservationV1 {
     },
 }
 
+impl EgressObservationV1 {
+    pub fn binding(&self) -> &EgressBindingV1 {
+        match self {
+            Self::ChannelOpened { binding }
+            | Self::ChannelClosed { binding, .. }
+            | Self::Connection { binding, .. }
+            | Self::Closed { binding, .. }
+            | Self::DirectAttempts { binding, .. } => binding,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EgressObserveRequestV1 {
@@ -467,6 +479,21 @@ impl EgressTenantPolicyV1 {
 }
 
 impl EgressPolicySnapshot {
+    /// Policy snapshot derived from an active Store15/Store16 E1 session policy
+    /// already verified to sit within its active tenant ceiling.
+    pub(crate) fn from_store15(revision: u64, digest: DigestV1, mut allow: Vec<Authority>) -> Self {
+        allow.sort_unstable();
+        allow.dedup();
+        Self {
+            source: EgressPolicySourceV1::Store15,
+            revision,
+            digest,
+            allow,
+            grantable: EgressGrantableV1::None,
+            grantable_destinations: Vec::new(),
+            max_grant_seconds: DEFAULT_GRANT_SECONDS,
+        }
+    }
     /// The policy of a tenant without egress configuration.
     pub fn default_deny() -> Self {
         Self {

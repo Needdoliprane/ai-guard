@@ -32,7 +32,10 @@ use crate::{
     control::{
         ArmV1, ArmedStartClaimV1, ExportRequestV1, HelperCleanupV1, HelperObservationV1,
         HelperStartClaimV1, WorkerMutationV1,
-        egress_decision::{EgressChannelOpeningRequestV1, deserialize_object},
+        egress_decision::{
+            EgressChannelOpeningRequestV1, EgressConnectPermitRequestV1, EgressDecideRequestV1,
+            EgressObserveRequestV1, EgressRenewRequestV1, deserialize_object,
+        },
         session_execution::{
             OwnedExecutionEventRequestV1, OwnedInitialDecisionRequestV1, OwnedLaunchInboxRequestV1,
         },
@@ -80,6 +83,12 @@ fn reservation_refusal(refusal: Refusal) -> Code {
 #[serde(transparent)]
 struct EgressOpeningJson(
     #[serde(deserialize_with = "deserialize_object")] EgressChannelOpeningRequestV1,
+);
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct EgressConnectPermitJson(
+    #[serde(deserialize_with = "deserialize_object")] EgressConnectPermitRequestV1,
 );
 
 pub(super) fn routes() -> Router<GatewayState> {
@@ -550,6 +559,130 @@ async fn operate(
                                 facts,
                                 broker,
                                 crate::audit::OwnedEgressChannelOpen {
+                                    worker_id: &worker_id,
+                                    request: &request,
+                                    oidc: check,
+                                },
+                            )
+                            .map(|inner| inner.map_err(reservation_refusal))
+                    })
+                })
+                .await?;
+            published(route, &result)
+        }
+        Operation::EgressDecide => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let worker_id = target.worker_id().ok_or(Code::InvalidRequest)?.to_string();
+            let request: EgressDecideRequestV1 =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            if request.binding.worker_id != worker_id || !work.screens(&request) {
+                return Err(Code::InvalidRequest);
+            }
+            work.charge_write_quota()?;
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    with_oidc_admits(oidc.as_deref(), |check| {
+                        store
+                            .owned_egress_decide(
+                                access,
+                                window,
+                                facts,
+                                broker,
+                                crate::audit::OwnedEgressDecide {
+                                    worker_id: &worker_id,
+                                    request: &request,
+                                    oidc: check,
+                                },
+                            )
+                            .map(|inner| inner.map_err(reservation_refusal))
+                    })
+                })
+                .await?;
+            published(route, &result)
+        }
+        Operation::EgressConnectPermit => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let worker_id = target.worker_id().ok_or(Code::InvalidRequest)?.to_string();
+            let EgressConnectPermitJson(request) =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            if request.binding.worker_id != worker_id || !work.screens(&request) {
+                return Err(Code::InvalidRequest);
+            }
+            work.charge_write_quota()?;
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    with_oidc_admits(oidc.as_deref(), |check| {
+                        store
+                            .owned_egress_issue_connect_permit(
+                                access,
+                                window,
+                                facts,
+                                broker,
+                                crate::audit::OwnedEgressConnectPermit {
+                                    worker_id: &worker_id,
+                                    request: &request,
+                                    oidc: check,
+                                },
+                            )
+                            .map(|inner| inner.map_err(reservation_refusal))
+                    })
+                })
+                .await?;
+            published(route, &result)
+        }
+        Operation::EgressObserve => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let worker_id = target.worker_id().ok_or(Code::InvalidRequest)?.to_string();
+            let request: EgressObserveRequestV1 =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            if request.observation.binding().worker_id != worker_id || !work.screens(&request) {
+                return Err(Code::InvalidRequest);
+            }
+            work.charge_write_quota()?;
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    store
+                        .owned_egress_observe(
+                            access,
+                            window,
+                            facts,
+                            broker,
+                            crate::audit::OwnedEgressObserve {
+                                worker_id: &worker_id,
+                                request: &request,
+                            },
+                        )
+                        .map(|inner| inner.map_err(reservation_refusal))
+                })
+                .await?;
+            published(route, &result)
+        }
+        Operation::EgressRenew => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let worker_id = target.worker_id().ok_or(Code::InvalidRequest)?.to_string();
+            let request: EgressRenewRequestV1 =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            if request.binding.worker_id != worker_id || !work.screens(&request) {
+                return Err(Code::InvalidRequest);
+            }
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    with_oidc_admits(oidc.as_deref(), |check| {
+                        store
+                            .owned_egress_renew(
+                                access,
+                                window,
+                                facts,
+                                broker,
+                                crate::audit::OwnedEgressRenew {
                                     worker_id: &worker_id,
                                     request: &request,
                                     oidc: check,

@@ -2973,3 +2973,847 @@ async fn owned_execution_client_completes_decision_reservation_mutation_and_even
     assert_eq!(seq1, seq2, "exact replay returns the same audit sequence");
     Ok(())
 }
+
+#[tokio::test]
+async fn owned_egress_control_drives_e2_e3_pipeline_over_http_and_revokes_on_stop()
+-> anyhow::Result<()> {
+    use crate::{
+        audit::{
+            HumanSourceAccess,
+            egress::{EgressPolicySelectorV1, EgressReplacePolicyV1, EgressTenantCeilingV1},
+        },
+        broker::{
+            checkpoint::SupervisionOperationV1 as BrokerOp,
+            egress_owner::channel::{ControlError, EgressControl},
+            intent::OwnedLaunchCommitmentV1,
+        },
+        control::{
+            AdmissionV1, ArmResultV1, ArmSubjectV1, ArmV1, ArmedStartClaimV1, EgressLaunchV1,
+            HelperClaimResultV1, HelperObservationV1, HelperPermissionV1, HelperPurposeV1,
+            HelperStartClaimV1, HostClockMethodV1, HostClockSampleV1, ImportVerificationReportV1,
+            MutationReceiptV1, MutationResultV1, RuntimeInspectionV1, RuntimeObservationV1,
+            RuntimeStatusV1, SupervisedAdmissionV1, SupervisionProtocolV1, WorkerMutationV1,
+            WorkerStateV1, WorkerTransitionV1,
+            egress_decision::{
+                EgressBindingV1, EgressChannelOpeningDispositionV1, EgressChannelOpeningRequestV1,
+                EgressCloseReasonV1, EgressConnectPermitDispositionV1,
+                EgressConnectPermitRequestV1, EgressDecideRequestV1, EgressDecisionReasonV1,
+                EgressObservationV1, EgressObserveRequestV1, EgressOutcomeV1, EgressPolicySourceV1,
+                EgressRenewRequestV1, egress_resolution_digest_v1,
+            },
+            egress_policy::EgressPolicyExpectedScopeV1,
+            helper_execution_policy_v1,
+            session_execution::{OwnedLaunchMaterialV1, SessionExecutionTargetV1},
+            session_stop::SessionStopRequestV1,
+        },
+        egress::{
+            Authority, EgressPolicyV1, PolicyLimits,
+            ids::{DigestV1, IdV1},
+        },
+        identity::{ContextModeV1, HumanCapabilityV1, IdentityChangeV1, PrincipalRefV1},
+        runner::{
+            broker::{ExecutionControlV1, OwnedExecutionClient, OwnedExecutionTransport},
+            egress_control::OwnedEgressControl,
+        },
+    };
+    use uuid::Uuid;
+
+    struct RouterTransport {
+        router: Router,
+        bearer: String,
+    }
+    impl OwnedExecutionTransport for RouterTransport {
+        fn send<'a>(
+            &'a self,
+            method: reqwest::Method,
+            path: &'a str,
+            body: Option<Vec<u8>>,
+            limits: (u64, u64, u64),
+        ) -> futures_util::future::BoxFuture<'a, anyhow::Result<(u16, Vec<u8>)>> {
+            Box::pin(async move {
+                let mut builder = axum::http::Request::builder()
+                    .method(axum::http::Method::from_bytes(method.as_str().as_bytes())?)
+                    .uri(path)
+                    .header(header::AUTHORIZATION, format!("Bearer {}", self.bearer));
+                let payload = if let Some(bytes) = body {
+                    builder = builder.header(header::CONTENT_TYPE, "application/json");
+                    Body::from(bytes)
+                } else {
+                    Body::empty()
+                };
+                let response = self.router.clone().oneshot(builder.body(payload)?).await?;
+                let status = response.status().as_u16();
+                let limit = if status == 200 { limits.1 } else { limits.2 } as usize;
+                let bytes = axum::body::to_bytes(response.into_body(), limit).await?;
+                Ok((status, bytes.to_vec()))
+            })
+        }
+    }
+
+    let fixture = super::fixture::NativeBrokerFixture::with_activated(
+        super::fixture::FollowUp::LocalSessions,
+    )?;
+    let broker_a_id = fixture.broker_a.broker_id;
+    let local_principal = fixture
+        .local
+        .as_ref()
+        .expect("local sessions")
+        .a_launcher
+        .principal
+        .clone();
+    let stopper_bearer = fixture
+        .local
+        .as_ref()
+        .expect("local sessions")
+        .a_launcher
+        .bearer
+        .clone();
+
+    let mut launch_op = None;
+    let mut launch_session_id = None;
+    let fixture = fixture
+        .reopen_after_maintenance(|bundle| {
+            let descriptor = bundle
+                .owner
+                .closure()
+                .sources
+                .iter()
+                .find(|s| s.tenant_id.as_deref() == Some(super::fixture::TENANT_A))
+                .expect("tenant A source")
+                .clone();
+            let token = bundle.owner.source_token(descriptor.source_id)?;
+            let store = bundle
+                .stores
+                .get(&descriptor.source_id)
+                .expect("tenant A store");
+            let installer = PrincipalRefV1::trusted_control(
+                descriptor.installation_id,
+                crate::identity::TrustedControlComponentV1::Installer,
+            );
+            // Grant ApproveEgress + StopSession + LaunchSession + ReadMetadata to a_launcher.
+            let membership = {
+                let epoch = bundle.owner.try_read_epoch()?;
+                let access = HumanSourceAccess::read(&epoch, &token)?;
+                store
+                    .identity_memberships_scoped(&access, &local_principal)?
+                    .into_iter()
+                    .next()
+                    .expect("a_launcher membership")
+            };
+            let mut updated = membership.clone();
+            updated.revision += 1;
+            updated.capabilities = [
+                HumanCapabilityV1::LaunchSession,
+                HumanCapabilityV1::ReadMetadata,
+                HumanCapabilityV1::ApproveEgress,
+                HumanCapabilityV1::StopSession,
+            ]
+            .into_iter()
+            .collect();
+            let mutation = crate::identity::IdentityMutationV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                actor: installer,
+                change: IdentityChangeV1::Membership {
+                    expected_revision: membership.revision,
+                    membership: updated,
+                },
+            };
+            {
+                let epoch = bundle.owner.try_write_epoch()?;
+                store
+                    .mutate_identity_scoped(&epoch, &token, &mutation)
+                    .map_err(|e| anyhow::anyhow!("mutate_identity_scoped: {e}"))?;
+            }
+
+            let catalogue = super::fixture::Catalogue {
+                bundle,
+                tenant: super::fixture::TENANT_A,
+                principal: local_principal.clone(),
+            };
+            let mut template = super::fixture::fixture_template();
+            template.profile = "observe".into();
+            template.egress = Some(EgressLaunchV1::broker_proxy(8443)?);
+            let target_id = Uuid::new_v4();
+            catalogue
+                .provision(
+                    target_id,
+                    1,
+                    Some(SessionExecutionTargetV1 {
+                        version: 1,
+                        broker_id: broker_a_id,
+                        broker_profile_id: "egress-a".into(),
+                        source_identity_hash: "b".repeat(64),
+                        template,
+                    }),
+                )
+                .map_err(|e| anyhow::anyhow!("catalogue.provision: {e}"))?;
+            let receipt = catalogue
+                .launch(target_id, 1)
+                .map_err(|e| anyhow::anyhow!("catalogue.launch: {e}"))?;
+            let session_id = receipt.session_id.to_string();
+
+            // Install active E1 tenant + session policies allowing api.example.test:443.
+            let scope_and_gen = || -> anyhow::Result<_> {
+                let epoch = bundle.owner.try_read_epoch()?;
+                let access = HumanSourceAccess::read(&epoch, &token)?;
+                let m = store
+                    .identity_memberships_scoped(&access, &local_principal)?
+                    .into_iter()
+                    .next()
+                    .expect("membership");
+                let scope = store
+                    .authorize_human_context_scoped(
+                        &access,
+                        &local_principal,
+                        &m.membership_id,
+                        m.revision,
+                        ContextModeV1::Administration,
+                    )
+                    .map_err(|e| anyhow::anyhow!("authorize_human_context_scoped: {e}"))?;
+                let generation = store.modern_discovery_generation(&access)?;
+                Ok((scope, generation))
+            };
+            let expected = EgressPolicyExpectedScopeV1::new(
+                super::fixture::TENANT_A,
+                &descriptor.durable_namespace_id.to_string(),
+            )?;
+            let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis())?;
+            let allowed_auth = Authority::parse_connect("api.example.test:443")?;
+            let tenant_policy = EgressPolicyV1::new(
+                1,
+                0,
+                now_ms + 3_600_000,
+                std::slice::from_ref(&allowed_auth),
+                PolicyLimits::default(),
+            )?;
+            let tenant_digest = tenant_policy.digest();
+            let (scope, generation) = scope_and_gen()?;
+            let tenant_receipt = {
+                let epoch = bundle.owner.try_write_epoch()?;
+                store.egress_replace_policy_scoped(
+                    &epoch,
+                    &token,
+                    &scope,
+                    &expected,
+                    generation,
+                    &EgressReplacePolicyV1::new(
+                        Uuid::new_v4(),
+                        EgressPolicySelectorV1::Tenant,
+                        0,
+                        0,
+                        tenant_policy,
+                        None,
+                    )?,
+                )?
+            };
+            let session_policy = EgressPolicyV1::new(
+                1,
+                0,
+                now_ms + 3_600_000,
+                std::slice::from_ref(&allowed_auth),
+                PolicyLimits::default(),
+            )?;
+            let (scope, generation) = scope_and_gen()?;
+            {
+                let epoch = bundle.owner.try_write_epoch()?;
+                store.egress_replace_policy_scoped(
+                    &epoch,
+                    &token,
+                    &scope,
+                    &expected,
+                    generation,
+                    &EgressReplacePolicyV1::new(
+                        Uuid::new_v4(),
+                        EgressPolicySelectorV1::Session(session_id.clone()),
+                        0,
+                        0,
+                        session_policy,
+                        Some(EgressTenantCeilingV1::new(
+                            tenant_receipt.revision(),
+                            tenant_receipt.after_epoch(),
+                            tenant_digest,
+                        )?),
+                    )?,
+                )?;
+            }
+            launch_op = Some(receipt.operation_id);
+            launch_session_id = Some(session_id);
+            Ok(())
+        })
+        .await?;
+
+    let launch_op = launch_op.expect("egress launch op");
+    let session_id = launch_session_id.expect("egress session id");
+    let control_router = super::super::control_transport::router(fixture.state.clone());
+    let public_router = gateway_router(fixture.state.clone());
+    let bearer_a = fixture.broker_a.bearer.clone();
+    let bearer_b = fixture.broker_b.bearer.clone();
+    let subject_a = broker_subject(&control_router, &bearer_a).await?;
+    let authority_a = Uuid::parse_str(&broker_authority(&control_router, &bearer_a).await?)?;
+    let authority_b = Uuid::parse_str(&broker_authority(&control_router, &bearer_b).await?)?;
+
+    let client_a = Arc::new(
+        OwnedExecutionClient::new(
+            Arc::new(RouterTransport {
+                router: control_router.clone(),
+                bearer: bearer_a.clone(),
+            }),
+            crate::redaction::Redactor::new(vec![bearer_a.clone()]),
+            authority_a,
+        )
+        .with_reservation_subject(subject_a),
+    );
+    let client_b = Arc::new(OwnedExecutionClient::new(
+        Arc::new(RouterTransport {
+            router: control_router.clone(),
+            bearer: bearer_b.clone(),
+        }),
+        crate::redaction::Redactor::new(vec![bearer_b.clone()]),
+        authority_b,
+    ));
+
+    let material_target = Target::launch(Operation::LaunchMaterial, launch_op).unwrap();
+    let material: OwnedLaunchMaterialV1 = client_a.exchange(material_target, None).await?;
+    let material_hash = material.material_hash()?;
+    let control = ExecutionControlV1::Owned(Arc::clone(&client_a)).with_native_launch(Some(
+        OwnedLaunchCommitmentV1 {
+            launch_operation_id: launch_op,
+            material_hash,
+        },
+    ));
+
+    // Advance worker through Decision -> Admission -> Prepare -> Import -> Verify -> Create -> Arm -> Claim -> Running.
+    let decision_request = material.decision_request()?;
+    let BrokerOp::Decision {
+        response: Some(decision_fresh),
+        ..
+    } = control
+        .exchange(BrokerOp::Decision {
+            request: decision_request.clone(),
+            response: None,
+        })
+        .await?
+    else {
+        panic!("owned decision missing");
+    };
+    let launch_spec = material.execution.template.launch_spec(
+        material.session_id,
+        authority_a,
+        &"b".repeat(64),
+    )?;
+    let compact = Uuid::new_v4().simple().to_string();
+    let intent_hash = format!("{compact}{compact}");
+    let BrokerOp::Admission {
+        response: Some(admitted),
+        ..
+    } = control
+        .exchange(BrokerOp::Admission {
+            request: SupervisedAdmissionV1 {
+                version: 1,
+                protocol: SupervisionProtocolV1::BrokerSupervisionV1,
+                intent_hash: intent_hash.clone(),
+                admission: AdmissionV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    decision_request,
+                    receipt: decision_fresh.receipt().clone(),
+                    launch: launch_spec,
+                },
+            },
+            response: None,
+        })
+        .await?
+    else {
+        panic!("owned admission missing");
+    };
+    let admission_receipt = admitted.receipt.clone();
+    let mut worker = admitted.worker.expect("worker");
+    let mutate = |w: &crate::control::WorkerV1, transition: WorkerTransitionV1| {
+        let client = Arc::clone(&client_a);
+        let worker_id = w.worker_id.clone();
+        let attempt_id = w.attempt.attempt_id.clone();
+        let expected_revision = w.revision;
+        async move {
+            let res: MutationResultV1 = client
+                .post_worker(
+                    Operation::WorkerTransition,
+                    &worker_id,
+                    &WorkerMutationV1 {
+                        version: 1,
+                        operation_id: Uuid::new_v4().to_string(),
+                        worker_id: worker_id.clone(),
+                        attempt_id,
+                        expected_revision,
+                        transition,
+                    },
+                )
+                .await?;
+            Ok::<_, anyhow::Error>(res.worker)
+        }
+    };
+    let clock_at = |ns: u128| HostClockSampleV1 {
+        version: 1,
+        method: HostClockMethodV1::DarwinMachContinuousV1,
+        boot_id: "11111111-1111-4111-8111-111111111111".into(),
+        continuous_ns_decimal: ns.to_string(),
+        observed_utc: Some((chrono::Utc::now() - chrono::Duration::seconds(2)).to_rfc3339()),
+    };
+    worker = mutate(&worker, WorkerTransitionV1::Prepare).await?;
+
+    // Helper 1: Import
+    let import_id = Uuid::new_v4();
+    let import_policy = helper_execution_policy_v1(&worker, HelperPurposeV1::Import, import_id)?;
+    let import_arm = ArmV1 {
+        version: 1,
+        operation_id: Uuid::new_v4().to_string(),
+        worker_id: worker.worker_id.clone(),
+        attempt_id: worker.attempt.attempt_id.clone(),
+        expected_revision: worker.revision,
+        intent_hash: intent_hash.clone(),
+        subject: ArmSubjectV1::Helper {
+            helper_id: import_id.to_string(),
+            purpose: HelperPurposeV1::Import,
+            policy_version: 1,
+            permission: Box::new(HelperPermissionV1::Admission {
+                receipt: admission_receipt,
+            }),
+        },
+        inspection: RuntimeInspectionV1 {
+            authority_id: import_policy.authority_id.clone(),
+            runtime_kind: import_policy.runtime_kind,
+            container_id: format!("{:064x}", import_id.as_u128()),
+            stable_name: import_policy.stable_name.clone(),
+            volume_name: import_policy.volume_name.clone(),
+            image_id: import_policy.image_id.clone(),
+            spec_hash: import_policy.spec_hash()?,
+            cpu_millis: import_policy.cpu_millis,
+            memory_bytes: import_policy.memory_bytes,
+            pids_limit: import_policy.pids_limit,
+            network: import_policy.network,
+            security_preset: import_policy.security_preset,
+            restart_policy: import_policy.restart_policy,
+        },
+        authority_binding_hash: "aa".repeat(32),
+        configuration_fingerprint_version: 2,
+        configuration_fingerprint: "cc".repeat(32),
+        clock: clock_at(100_000_000_000),
+        timeout_seconds: 120,
+        deadline_ns_decimal: (100_000_000_000_u128 + 120 * 1_000_000_000).to_string(),
+    };
+    let import_armed: ArmResultV1 = client_a
+        .post_worker(Operation::Arm, &worker.worker_id, &import_arm)
+        .await?;
+    let _: HelperClaimResultV1 = client_a
+        .post_worker(
+            Operation::HelperClaim,
+            &worker.worker_id,
+            &HelperStartClaimV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                helper_id: import_id.to_string(),
+                emitter_id: Uuid::new_v4().to_string(),
+                arm_receipt: import_armed.receipt.clone(),
+                clock_check: clock_at(100_000_000_001),
+            },
+        )
+        .await?;
+    let import_terminal: MutationReceiptV1 = client_a
+        .post_worker(
+            Operation::HelperObservation,
+            &worker.worker_id,
+            &HelperObservationV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                helper_id: import_id.to_string(),
+                arm_receipt: import_armed.receipt.clone(),
+                observation: RuntimeObservationV1 {
+                    inspection: import_arm.inspection.clone(),
+                    observed_at: "2026-10-30T12:00:02Z".into(),
+                    status: RuntimeStatusV1::Exited,
+                    running: Some(false),
+                    started_at: Some("2026-10-30T12:00:00Z".into()),
+                    finished_at: Some("2026-10-30T12:00:01Z".into()),
+                    exit_code: Some(0),
+                    oom_killed: Some(false),
+                    restart_count: Some(0),
+                },
+                verification: None,
+            },
+        )
+        .await?;
+
+    // Helper 2: ImportVerification
+    let verify_id = Uuid::new_v4();
+    let verify_policy =
+        helper_execution_policy_v1(&worker, HelperPurposeV1::ImportVerification, verify_id)?;
+    let verify_arm = ArmV1 {
+        version: 1,
+        operation_id: Uuid::new_v4().to_string(),
+        worker_id: worker.worker_id.clone(),
+        attempt_id: worker.attempt.attempt_id.clone(),
+        expected_revision: worker.revision,
+        intent_hash: intent_hash.clone(),
+        subject: ArmSubjectV1::Helper {
+            helper_id: verify_id.to_string(),
+            purpose: HelperPurposeV1::ImportVerification,
+            policy_version: 1,
+            permission: Box::new(HelperPermissionV1::ImportVerification {
+                import_helper_id: import_id.to_string(),
+                import_arm: import_armed.receipt,
+                import_terminal,
+                manifest_digest: worker.launch.workspace_manifest_digest.clone(),
+            }),
+        },
+        inspection: RuntimeInspectionV1 {
+            authority_id: verify_policy.authority_id.clone(),
+            runtime_kind: verify_policy.runtime_kind,
+            container_id: format!("{:064x}", verify_id.as_u128()),
+            stable_name: verify_policy.stable_name.clone(),
+            volume_name: verify_policy.volume_name.clone(),
+            image_id: verify_policy.image_id.clone(),
+            spec_hash: verify_policy.spec_hash()?,
+            cpu_millis: verify_policy.cpu_millis,
+            memory_bytes: verify_policy.memory_bytes,
+            pids_limit: verify_policy.pids_limit,
+            network: verify_policy.network,
+            security_preset: verify_policy.security_preset,
+            restart_policy: verify_policy.restart_policy,
+        },
+        authority_binding_hash: "aa".repeat(32),
+        configuration_fingerprint_version: 2,
+        configuration_fingerprint: "cc".repeat(32),
+        clock: clock_at(100_000_000_002),
+        timeout_seconds: 120,
+        deadline_ns_decimal: (100_000_000_002_u128 + 120 * 1_000_000_000).to_string(),
+    };
+    let verify_armed: ArmResultV1 = client_a
+        .post_worker(Operation::Arm, &worker.worker_id, &verify_arm)
+        .await?;
+    let _: HelperClaimResultV1 = client_a
+        .post_worker(
+            Operation::HelperClaim,
+            &worker.worker_id,
+            &HelperStartClaimV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                helper_id: verify_id.to_string(),
+                emitter_id: Uuid::new_v4().to_string(),
+                arm_receipt: verify_armed.receipt.clone(),
+                clock_check: clock_at(100_000_000_003),
+            },
+        )
+        .await?;
+    let _: MutationReceiptV1 = client_a
+        .post_worker(
+            Operation::HelperObservation,
+            &worker.worker_id,
+            &HelperObservationV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                helper_id: verify_id.to_string(),
+                arm_receipt: verify_armed.receipt,
+                observation: RuntimeObservationV1 {
+                    inspection: verify_arm.inspection.clone(),
+                    observed_at: "2026-10-30T12:00:02Z".into(),
+                    status: RuntimeStatusV1::Exited,
+                    running: Some(false),
+                    started_at: Some("2026-10-30T12:00:00Z".into()),
+                    finished_at: Some("2026-10-30T12:00:01Z".into()),
+                    exit_code: Some(0),
+                    oom_killed: Some(false),
+                    restart_count: Some(0),
+                },
+                verification: Some(ImportVerificationReportV1 {
+                    import_helper_id: import_id.to_string(),
+                    expected_manifest_digest: worker.launch.workspace_manifest_digest.clone(),
+                    observed_manifest_digest: worker.launch.workspace_manifest_digest.clone(),
+                }),
+            },
+        )
+        .await?;
+
+    // CreateIssued -> Created -> Worker Arm -> WorkerClaim -> Observe(Running).
+    worker = mutate(&worker, WorkerTransitionV1::CreateIssued).await?;
+    let worker_inspection = RuntimeInspectionV1 {
+        authority_id: worker.launch.authority_id.clone(),
+        runtime_kind: worker.launch.runtime_kind,
+        container_id: format!("{:064x}", Uuid::new_v4().as_u128()),
+        stable_name: worker.attempt.stable_name.clone(),
+        volume_name: worker.attempt.volume_name.clone(),
+        image_id: worker.launch.image_id.clone(),
+        spec_hash: worker.spec_hash.clone(),
+        cpu_millis: worker.launch.cpu_millis,
+        memory_bytes: worker.launch.memory_bytes,
+        pids_limit: worker.launch.pids_limit,
+        network: worker.launch.network,
+        security_preset: worker.launch.security_preset,
+        restart_policy: worker.launch.restart_policy,
+    };
+    worker = mutate(
+        &worker,
+        WorkerTransitionV1::Created {
+            inspection: worker_inspection.clone(),
+        },
+    )
+    .await?;
+    let worker_arm = ArmV1 {
+        version: 1,
+        operation_id: Uuid::new_v4().to_string(),
+        worker_id: worker.worker_id.clone(),
+        attempt_id: worker.attempt.attempt_id.clone(),
+        expected_revision: worker.revision,
+        intent_hash,
+        subject: ArmSubjectV1::Worker,
+        inspection: worker_inspection.clone(),
+        authority_binding_hash: "aa".repeat(32),
+        configuration_fingerprint_version: 2,
+        configuration_fingerprint: "bb".repeat(32),
+        clock: clock_at(100_000_000_010),
+        timeout_seconds: worker.launch.timeout_seconds,
+        deadline_ns_decimal: (100_000_000_010_u128
+            + u128::from(worker.launch.timeout_seconds) * 1_000_000_000)
+            .to_string(),
+    };
+    let worker_armed: ArmResultV1 = client_a
+        .post_worker(Operation::Arm, &worker.worker_id, &worker_arm)
+        .await?;
+    let claimed: MutationResultV1 = client_a
+        .post_worker(
+            Operation::WorkerClaim,
+            &worker.worker_id,
+            &ArmedStartClaimV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                worker_id: worker.worker_id.clone(),
+                attempt_id: worker.attempt.attempt_id.clone(),
+                expected_revision: worker.revision,
+                emitter_id: Uuid::new_v4().to_string(),
+                arm_receipt: worker_armed.receipt,
+                clock_check: clock_at(100_000_000_011),
+            },
+        )
+        .await?;
+    worker = mutate(
+        &claimed.worker,
+        WorkerTransitionV1::Observe {
+            observation: RuntimeObservationV1 {
+                inspection: worker_inspection,
+                observed_at: "2026-10-30T12:00:03Z".into(),
+                status: RuntimeStatusV1::Running,
+                running: Some(true),
+                started_at: Some("2026-10-30T12:00:02Z".into()),
+                finished_at: None,
+                exit_code: None,
+                oom_killed: Some(false),
+                restart_count: Some(0),
+            },
+        },
+    )
+    .await?;
+    assert_eq!(worker.state, WorkerStateV1::Running);
+
+    // Now drive the full OwnedEgressControl client over real HTTP!
+    let egress_a = OwnedEgressControl::new(Arc::clone(&client_a));
+    let egress_b = OwnedEgressControl::new(Arc::clone(&client_b));
+    let binding = EgressBindingV1 {
+        session_id: session_id.clone(),
+        worker_id: worker.worker_id.clone(),
+        attempt_id: worker.attempt.attempt_id.clone(),
+        channel_id: IdV1::parse(&Uuid::new_v4().to_string())?,
+        epoch: 1,
+        context_digest: DigestV1::parse(&"22".repeat(32))?,
+    };
+    let opening_id = IdV1::parse(&Uuid::new_v4().to_string())?;
+    let opening_req = EgressChannelOpeningRequestV1 {
+        version: 1,
+        observation_id: opening_id.clone(),
+        binding: binding.clone(),
+    };
+
+    // Foreign tenant broker B is refused fail-closed on every owned egress endpoint.
+    let head_b_before = fixture.audit_heads()?[1].clone();
+    assert_eq!(
+        egress_b
+            .open_channel(opening_req.clone())
+            .await
+            .unwrap_err(),
+        ControlError::Refused
+    );
+    assert_eq!(fixture.audit_heads()?[1], head_b_before);
+
+    let opened = egress_a.open_channel(opening_req).await.unwrap();
+    assert_eq!(opened.disposition, EgressChannelOpeningDispositionV1::Fresh);
+
+    let decision_id = IdV1::parse(&Uuid::new_v4().to_string())?;
+    let decide_req = EgressDecideRequestV1 {
+        version: 1,
+        decision_id: decision_id.clone(),
+        binding: binding.clone(),
+        flow_id: 1,
+        authority: "api.example.test:443".into(),
+    };
+    let decided = egress_a.decide(decide_req.clone()).await.unwrap();
+    assert_eq!(decided.outcome, EgressOutcomeV1::Allow);
+    assert_eq!(decided.reason, EgressDecisionReasonV1::AllowedByPolicy);
+    assert_eq!(
+        decided.policy.as_ref().map(|p| p.source),
+        Some(EgressPolicySourceV1::Store15)
+    );
+    assert_eq!(egress_a.decide(decide_req).await.unwrap(), decided);
+
+    let denied = egress_a
+        .decide(EgressDecideRequestV1 {
+            version: 1,
+            decision_id: IdV1::parse(&Uuid::new_v4().to_string())?,
+            binding: binding.clone(),
+            flow_id: 2,
+            authority: "denied.example.test:443".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(denied.outcome, EgressOutcomeV1::Deny);
+    assert_eq!(denied.reason, EgressDecisionReasonV1::NotInPolicy);
+
+    let public_ip: std::net::IpAddr = "93.184.216.34".parse()?;
+    let permit_req = EgressConnectPermitRequestV1 {
+        version: 1,
+        opening_id,
+        decision_id: decision_id.clone(),
+        binding: binding.clone(),
+        flow_id: 1,
+        ip: public_ip,
+        resolution_digest: egress_resolution_digest_v1(&[public_ip])?,
+    };
+    let permit = egress_a
+        .issue_connect_permit(permit_req.clone())
+        .await
+        .unwrap();
+    assert!(permit.is_fresh_for(&permit_req, 443));
+    let permit_replay = egress_a.issue_connect_permit(permit_req).await.unwrap();
+    assert_eq!(
+        permit_replay.disposition,
+        EgressConnectPermitDispositionV1::Replayed
+    );
+
+    egress_a
+        .observe(EgressObserveRequestV1 {
+            version: 1,
+            observation_id: IdV1::parse(&Uuid::new_v4().to_string())?,
+            observation: EgressObservationV1::Connection {
+                binding: binding.clone(),
+                decision_id: decision_id.clone(),
+                flow_id: 1,
+                connected: true,
+                failure: None,
+                peer: Some("93.184.216.34:443".into()),
+                resolver: "host".into(),
+            },
+        })
+        .await
+        .unwrap();
+
+    let renew_active = egress_a
+        .renew(EgressRenewRequestV1 {
+            version: 1,
+            binding: binding.clone(),
+            decisions: vec![decision_id.clone()],
+        })
+        .await
+        .unwrap();
+    assert!(renew_active.revoked.is_empty());
+    assert!(renew_active.expired.is_empty());
+
+    // Human STOP via public HTTP immediately revokes live flows on renew and refuses new decides.
+    let identity_response = public_router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/human/identity")
+                .header(header::AUTHORIZATION, format!("Bearer {stopper_bearer}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(identity_response.status(), StatusCode::OK);
+    let identity_bytes = axum::body::to_bytes(identity_response.into_body(), 1024 * 1024).await?;
+    let identity_json: Value = serde_json::from_slice(&identity_bytes)?;
+    let personal_context = identity_json["contexts"]
+        .as_array()
+        .expect("contexts")
+        .iter()
+        .find(|ctx| ctx["tenant_id"] == super::fixture::TENANT_A && ctx["mode"] == "personal")
+        .and_then(|ctx| ctx["id"].as_str())
+        .expect("personal context")
+        .to_owned();
+    let stop_response = public_router
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/human/owned/sessions/{session_id}/stop"))
+                .header(header::AUTHORIZATION, format!("Bearer {stopper_bearer}"))
+                .header("x-aiguard-context", &personal_context)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&SessionStopRequestV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4(),
+                })?))?,
+        )
+        .await?;
+    assert_eq!(stop_response.status(), StatusCode::OK);
+
+    let renew_after_stop = egress_a
+        .renew(EgressRenewRequestV1 {
+            version: 1,
+            binding: binding.clone(),
+            decisions: vec![decision_id.clone()],
+        })
+        .await
+        .unwrap();
+    assert_eq!(renew_after_stop.revoked, vec![decision_id.clone()]);
+
+    assert_eq!(
+        egress_a
+            .decide(EgressDecideRequestV1 {
+                version: 1,
+                decision_id: IdV1::parse(&Uuid::new_v4().to_string())?,
+                binding: binding.clone(),
+                flow_id: 3,
+                authority: "api.example.test:443".into(),
+            })
+            .await
+            .unwrap_err(),
+        ControlError::Refused
+    );
+
+    // Terminal observations still commit durably after STOP.
+    egress_a
+        .observe(EgressObserveRequestV1 {
+            version: 1,
+            observation_id: IdV1::parse(&Uuid::new_v4().to_string())?,
+            observation: EgressObservationV1::Closed {
+                binding: binding.clone(),
+                decision_id,
+                flow_id: 1,
+                reason: EgressCloseReasonV1::Revoked,
+                bytes_up: 64,
+                bytes_down: 256,
+                duration_ms: 15,
+            },
+        })
+        .await
+        .unwrap();
+    egress_a
+        .observe(EgressObserveRequestV1 {
+            version: 1,
+            observation_id: IdV1::parse(&Uuid::new_v4().to_string())?,
+            observation: EgressObservationV1::ChannelClosed {
+                binding,
+                reason: "owner_exit".into(),
+                observations_lost: 0,
+            },
+        })
+        .await
+        .unwrap();
+    Ok(())
+}

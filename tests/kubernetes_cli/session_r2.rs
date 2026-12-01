@@ -1,29 +1,36 @@
-//! Exercise the native R2 operator CLI against the real broker API and Store.
+//! Exercise the native R2 operator CLI against the real owned broker API and native Store15.
 use super::{
     CLUSTER_UID, NAMESPACE_UID, Pki, Server, TOKEN, WorkspaceReply, command, private_write,
     refused, run, support,
 };
 use agentsandbox::{
-    api::{GatewayState, TenantGateway, gateway_router},
-    audit::Store,
-    broker_registry::{BrokerAuthorityV1, BrokerGrantMutationV1, BrokerRuntimeKindV1},
-    control::{
-        MigrationReportV1, QuotaPolicyV1,
-        kubernetes_session::{
-            KubernetesSessionEffectFenceV2, KubernetesSessionReservationApprovalV2,
-            KubernetesSessionReservationCloseReasonV2, KubernetesSessionReservationIntentV2,
-            KubernetesSessionReservationPolicyV2, KubernetesSessionReservationStateDataV2,
-            KubernetesSessionReservationStateV2,
-            effects::{
-                KubernetesSessionEffectActionV2, KubernetesSessionEffectClaimAckV2,
-                KubernetesSessionEffectDispositionV2, KubernetesSessionEffectOutcomeV2,
-                KubernetesSessionEffectPolicyV2, KubernetesSessionEffectRequestV2,
-                KubernetesSessionEffectResultV2, KubernetesSessionEffectStateV2,
-                KubernetesSessionEffectSubjectV2, KubernetesSessionSettlementV2,
-                KubernetesSessionStoragePolicyV2,
-            },
+    api::{GatewayState, gateway_router},
+    audit::{AuditCapacityPolicyV1, WorkloadAuditPolicyV1},
+    broker_registry::BrokerRuntimeKindV1,
+    control::kubernetes_session::{
+        KubernetesSessionEffectFenceV2, KubernetesSessionReservationApprovalV2,
+        KubernetesSessionReservationCloseReasonV2, KubernetesSessionReservationIntentV2,
+        KubernetesSessionReservationPolicyV2, KubernetesSessionReservationStateDataV2,
+        KubernetesSessionReservationStateV2,
+        effects::{
+            KubernetesSessionEffectActionV2, KubernetesSessionEffectClaimAckV2,
+            KubernetesSessionEffectDispositionV2, KubernetesSessionEffectOutcomeV2,
+            KubernetesSessionEffectPolicyV2, KubernetesSessionEffectRequestV2,
+            KubernetesSessionEffectResultV2, KubernetesSessionEffectStateV2,
+            KubernetesSessionEffectSubjectV2, KubernetesSessionSettlementV2,
+            KubernetesSessionStoragePolicyV2,
         },
     },
+    control_fs::PrivateFile,
+    human_authority::{
+        HumanAuthorityClosureV1, HumanSourcesConfigurationV1,
+        broker_identity::{
+            BrokerEnrollmentRequestV1, BrokerIdentityBackupV1, BrokerIdentityMaintenance,
+            BrokerSelectionV1,
+        },
+        startup::{HumanOwnedSourceOptions, HumanOwnedStartupBundle, HumanOwnedStartupRequest},
+    },
+    operations::initialize_fresh_owned_sqlite,
     policy::Policy,
     provider::{
         AuthMode, BOOTSTRAP_ENV, BOOTSTRAP_PROGRAM, ChoiceSource, ClientKind, ClientTransport,
@@ -37,48 +44,64 @@ use agentsandbox::{
             KubernetesSessionProfileV2, KubernetesSessionResourcesV2,
         },
     },
-    workload::{WorkloadBindingIssueV1, WorkloadSubjectV1},
     workspace::Manifest,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{io::ErrorKind, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::ErrorKind,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::{net::TcpListener, process::Command, sync::oneshot, task::JoinSet};
 use uuid::Uuid;
 
 const TENANT: &str = "tenant-a";
-const SECRET: &str = "public-session-r2-fixture-broker-token-00000000000000000";
+const MAX_EVENTS: u64 = 10_000;
 
-fn fixture_store(root: &Path) -> Store {
-    type Migration = fn(&Store, &Path) -> anyhow::Result<MigrationReportV1>;
-    let store = Store::open_for_tenant(
-        &root.join("tenant.sqlite"),
-        TENANT,
-        Redactor::new(vec![]),
-        1000,
-    )
+fn open_owned_bundle(
+    manifest_path: &Path,
+) -> (HumanOwnedStartupBundle, HumanAuthorityClosureV1, PathBuf) {
+    let manifest = PrivateFile::open(manifest_path, 1_048_576).unwrap();
+    let closure = HumanAuthorityClosureV1::from_bytes(manifest.bytes()).unwrap();
+    let files = closure
+        .configuration
+        .files
+        .iter()
+        .map(|file| {
+            Ok((
+                file.kind,
+                PrivateFile::open(&file.storage_binding.path(), 1_048_576)?,
+            ))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()
+        .unwrap();
+    let descriptor = closure.sources[0].clone();
+    let capacity = AuditCapacityPolicyV1::resolved(MAX_EVENTS);
+    let options = HumanOwnedSourceOptions::TenantStore {
+        redactor: Redactor::new(vec![]),
+        max_events: MAX_EVENTS,
+        workload: WorkloadAuditPolicyV1::resolved(MAX_EVENTS, &capacity),
+        capacity,
+        retention: Default::default(),
+    };
+    let db_path = descriptor.storage_binding.path();
+    let bundle = HumanOwnedStartupBundle::open_native_sqlite(HumanOwnedStartupRequest {
+        manifest,
+        configuration: HumanSourcesConfigurationV1::new(
+            closure.sources.clone(),
+            closure.configuration.clone(),
+            files,
+        )
+        .unwrap(),
+        sources: BTreeMap::from([(descriptor.source_id, options)]),
+    })
     .unwrap();
-    let migrations: [Migration; 9] = [
-        Store::migrate_control_v3,
-        Store::migrate_identity_v4,
-        Store::migrate_human_access_v5,
-        Store::migrate_workload_v6,
-        Store::migrate_human_brokers_v7,
-        Store::migrate_kubernetes_create_v8,
-        Store::migrate_kubernetes_policy_v9,
-        Store::migrate_human_workers_v10,
-        Store::migrate_kubernetes_session_reservations_v11,
-    ];
-    for (before, migrate) in (2..11).zip(migrations) {
-        assert_eq!(
-            migrate(&store, &root.join(format!("before-{before}.sqlite")))
-                .unwrap()
-                .to_version,
-            before + 1,
-        );
-    }
-    store
+    (bundle, closure, db_path)
 }
 
 fn session_profile(
@@ -160,7 +183,7 @@ fn session_command(root: &Path, action: &str) -> Command {
     command
 }
 
-async fn invoke(root: &Path, action: &str, reservation_id: &str) -> SessionReport {
+async fn invoke(root: &Path, action: &str, reservation_id: &str, secret: &str) -> SessionReport {
     let mut command = session_command(root, action);
     if action == "prepare" {
         command.arg("--intent-file").arg(root.join("intent.json"));
@@ -168,16 +191,17 @@ async fn invoke(root: &Path, action: &str, reservation_id: &str) -> SessionRepor
     let output = run(command, root).await;
     assert!(
         output.status.success(),
-        "session {action} exit {:?}",
-        output.status.code()
+        "session {action} exit {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
     );
     assert!(output.stderr.is_empty(), "session {action} emitted stderr");
     assert!(output.stdout.ends_with(b"\n") && output.stdout.len() <= 8193);
     assert!(
         !output
             .stdout
-            .windows(SECRET.len())
-            .any(|bytes| bytes == SECRET.as_bytes())
+            .windows(secret.len())
+            .any(|bytes| bytes == secret.as_bytes())
     );
     // Deserialize one complete object with no trailing output or unknown fields.
     let report: SessionReport = serde_json::from_slice(&output.stdout).unwrap();
@@ -188,9 +212,34 @@ async fn invoke(root: &Path, action: &str, reservation_id: &str) -> SessionRepor
     report
 }
 
+fn durable(database: &Path) -> (i64, String, u64) {
+    let connection = rusqlite::Connection::open_with_flags(
+        database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    let (seq, hash): (i64, String) = connection
+        .query_row(
+            "SELECT seq,hash FROM events ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let held: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM kubernetes_session_reservations WHERE quota_held=1 \
+             AND reservation_id NOT IN (SELECT reservation_id FROM kubernetes_session_effect_states WHERE settled=1)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    (seq, hash, u64::try_from(held).unwrap())
+}
+
 struct SessionFixture {
-    store: Arc<Store>,
-    quota: QuotaPolicyV1,
+    database: PathBuf,
+    manifest_path: PathBuf,
+    secret: String,
     intent: KubernetesSessionReservationIntentV2,
     session_id: Uuid,
     attempt_id: Uuid,
@@ -203,55 +252,89 @@ async fn start_session(
     authority: KubernetesAuthorityV1,
     storage_class: Option<&str>,
 ) -> SessionFixture {
-    let store = Arc::new(fixture_store(root));
-    let control_namespace_uuid: Uuid = store
-        .supervision_state()
+    let native_dir = root.join("native");
+    let installed = initialize_fresh_owned_sqlite(&native_dir, TENANT, MAX_EVENTS, None, |_, _| {
+        Ok("ab".repeat(32))
+    })
+    .unwrap();
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let gateway = format!("http://{}", listener.local_addr().unwrap());
+
+    let backups = root.join("backups");
+    let plans = root.join("plans");
+    fs::create_dir(&backups).unwrap();
+    fs::set_permissions(&backups, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(&plans).unwrap();
+    fs::set_permissions(&plans, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let backup_path = backups.join("tenant-a.sqlite");
+    let installed_db = {
+        let manifest = PrivateFile::open(&installed.manifest, 1_048_576).unwrap();
+        let closure = HumanAuthorityClosureV1::from_bytes(manifest.bytes()).unwrap();
+        closure.sources[0].storage_binding.path()
+    };
+    fs::copy(&installed_db, &backup_path).unwrap();
+    fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let backup_sha = hex::encode(Sha256::digest(fs::read(&backup_path).unwrap()));
+
+    let broker_id = Uuid::new_v4();
+    let plan_dir = plans.join("broker-a");
+    {
+        let (bundle, _closure, _db) = open_owned_bundle(&installed.manifest);
+        let maintenance = BrokerIdentityMaintenance::open(bundle, Vec::new()).unwrap();
+        maintenance
+            .enroll(BrokerEnrollmentRequestV1 {
+                tenant_id: TENANT.into(),
+                broker: BrokerSelectionV1::Existing(broker_id),
+                authority_id: authority.authority_id().to_string(),
+                runtime_kind: BrokerRuntimeKindV1::Kubernetes,
+                lease_seconds: 120,
+                grant_not_after: (chrono::Utc::now() + chrono::Duration::days(30))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                credential_expires_at: None,
+                gateway_origin: gateway.clone(),
+                replace_active_grant: false,
+                backup: BrokerIdentityBackupV1 {
+                    path: backup_path,
+                    sha256: backup_sha,
+                },
+                plan_dir: plan_dir.clone(),
+            })
+            .unwrap();
+    }
+    let secret = fs::read_to_string(plan_dir.join("bearer"))
         .unwrap()
-        .control_namespace_uuid
+        .strip_suffix('\n')
+        .unwrap()
+        .to_owned();
+    let enrollment: Value =
+        serde_json::from_slice(&fs::read(plan_dir.join("enrollment.json")).unwrap()).unwrap();
+    let incarnation_id: Uuid = enrollment["subject"]["incarnation_id"]
+        .as_str()
         .unwrap()
         .parse()
         .unwrap();
-    let broker_id = Uuid::new_v4();
-    let incarnation_id = Uuid::new_v4();
-    let credential_id = Uuid::new_v4();
-    let expires = "2100-01-01T00:00:00.000Z";
-    store
-        .issue_workload_binding(&WorkloadBindingIssueV1 {
-            version: 1,
-            operation_id: Uuid::new_v4().to_string(),
-            credential_id: credential_id.to_string(),
-            expected_revision: 0,
-            subject: WorkloadSubjectV1::Broker {
-                broker_id: broker_id.to_string(),
-                incarnation_id: incarnation_id.to_string(),
-            },
-            sha256_digest: hex::encode(Sha256::digest(SECRET)),
-            expires_at: expires.into(),
-        })
+    let credential_id: Uuid = enrollment["subject"]["credential_id"]
+        .as_str()
+        .unwrap()
+        .parse()
         .unwrap();
-    store
-        .mutate_broker_grant(&BrokerGrantMutationV1 {
-            version: 1,
-            operation_id: Uuid::new_v4().to_string(),
-            broker_id: broker_id.to_string(),
-            expected_revision: None,
-            credential_id: credential_id.to_string(),
-            incarnation_id: incarnation_id.to_string(),
-            authorities: vec![BrokerAuthorityV1 {
-                authority_id: authority.authority_id().to_string(),
-                runtime_kind: BrokerRuntimeKindV1::Kubernetes,
-            }],
-            lease_seconds: 120,
-            not_after: expires.into(),
-        })
-        .unwrap();
+
+    let (bundle, closure, database) = open_owned_bundle(&installed.manifest);
+    assert!(bundle.activate_native_execution().unwrap().is_empty());
+    let descriptor = &closure.sources[0];
+    let installation_id = descriptor.installation_id;
+    let control_namespace_uuid = descriptor.durable_namespace_id;
+
     let image = format!("worker@sha256:{}", "b".repeat(64));
     let session_id = Uuid::new_v4();
     let attempt_id = Uuid::new_v4();
     let profile = session_profile(
         &authority,
         KubernetesSessionIdsV2 {
-            installation_id: Uuid::new_v4(),
+            installation_id,
             control_namespace_uuid,
             broker_id,
             incarnation_id,
@@ -267,7 +350,6 @@ async fn start_session(
         &profile,
     )
     .unwrap();
-    let quota = QuotaPolicyV1::default();
     let policy = KubernetesSessionReservationPolicyV2 {
         version: 2,
         decision_ttl_seconds: 60,
@@ -282,24 +364,16 @@ async fn start_session(
             profile_revision: 1,
         }],
     };
-    let mut state = GatewayState::for_tenants(
-        vec![TenantGateway {
-            tenant_id: TENANT.into(),
-            store: store.clone(),
-            runner_token: "r".repeat(48),
-            viewer_token: "v".repeat(48),
-        }],
+    let mut state = GatewayState::for_owned_human_sources(
+        bundle,
         Policy::default(),
         None,
-        Redactor::new(vec![SECRET.into()]),
+        Redactor::new(vec![]),
     )
     .unwrap()
     .with_kubernetes_session_reservation_policies(vec![(TENANT.into(), policy)])
     .unwrap();
     if let Some(storage_class) = storage_class {
-        store
-            .enable_kubernetes_session_effects_v1(&root.join("before-effects.sqlite"))
-            .unwrap();
         state = state
             .with_kubernetes_session_effect_policies(vec![(
                 TENANT.into(),
@@ -316,16 +390,12 @@ async fn start_session(
             )])
             .unwrap();
     }
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
-    let gateway = format!("http://{}", listener.local_addr().unwrap());
     let mut server = JoinSet::new();
     let router = gateway_router(state);
     server.spawn(async move { axum::serve(listener, router).await.unwrap() });
 
     let token = root.join("broker-token");
-    private_write(&token, SECRET.as_bytes());
+    private_write(&token, secret.as_bytes());
     private_write(
         &root.join("intent.json"),
         &serde_json::to_vec(&intent).unwrap(),
@@ -336,8 +406,9 @@ async fn start_session(
         "broker_token_file":token
     })).unwrap());
     SessionFixture {
-        store,
-        quota,
+        database,
+        manifest_path: installed.manifest,
+        secret,
         intent,
         session_id,
         attempt_id,
@@ -363,23 +434,24 @@ pub(super) async fn exercise() {
     )
     .unwrap();
     let SessionFixture {
-        store,
-        quota,
+        database,
+        manifest_path,
+        secret,
         intent,
         mut server,
         ..
     } = start_session(&root, authority, None).await;
     let id = intent.reservation_id();
     let fence = KubernetesSessionEffectFenceV2::NeverIssued { revision: 0 };
-    let initial_head = store.head().unwrap();
-    let prepared = invoke(&root, "prepare", id).await;
+    let initial_head = durable(&database).0;
+    let prepared = invoke(&root, "prepare", id, &secret).await;
     assert_eq!(prepared.local_phase, "prepared");
     assert!(prepared.central_state.is_none());
-    assert_eq!(store.worker_quota(&quota).unwrap().held_workers, 1);
-    let reserved_head = store.head().unwrap();
+    assert_eq!(durable(&database).2, 1);
+    let reserved_head = durable(&database).0;
     assert_eq!(reserved_head, initial_head + 1);
 
-    let status = invoke(&root, "status", id).await;
+    let status = invoke(&root, "status", id, &secret).await;
     assert_eq!(status.local_phase, "prepared");
     assert_eq!(
         status.central_state.unwrap(),
@@ -391,9 +463,9 @@ pub(super) async fn exercise() {
             last_close: None,
         }
     );
-    assert_eq!(store.head().unwrap(), reserved_head);
+    assert_eq!(durable(&database).0, reserved_head);
 
-    let abandoned = invoke(&root, "abandon", id).await;
+    let abandoned = invoke(&root, "abandon", id, &secret).await;
     assert_eq!(abandoned.local_phase, "abandoned");
     let closed = abandoned.central_state.as_ref().unwrap();
     assert_eq!(
@@ -415,19 +487,19 @@ pub(super) async fn exercise() {
     );
     assert_eq!(close.expected_revision, 1);
     assert!(!Uuid::parse_str(&close.operation_id).unwrap().is_nil());
-    let closed_head = store.head().unwrap();
+    let closed_head = durable(&database).0;
     assert_eq!(closed_head, reserved_head + 1);
-    assert_eq!(invoke(&root, "abandon", id).await, abandoned);
-    assert_eq!(invoke(&root, "status", id).await, abandoned);
-    assert_eq!(store.head().unwrap(), closed_head);
-    assert_eq!(store.worker_quota(&quota).unwrap().held_workers, 0);
-    assert!(store.worker_usage().unwrap().is_empty());
-    assert!(store.integrity().unwrap().valid);
+    assert_eq!(invoke(&root, "abandon", id, &secret).await, abandoned);
+    assert_eq!(invoke(&root, "status", id, &secret).await, abandoned);
+    assert_eq!(durable(&database).0, closed_head);
+    assert_eq!(durable(&database).2, 0);
     assert_eq!(
         api_canary.accept().unwrap_err().kind(),
         ErrorKind::WouldBlock
     );
     server.shutdown().await;
+    // Cold-reopen native Store15 after server shutdown to prove complete integrity.
+    let (_reopened, _, _) = open_owned_bundle(&manifest_path);
 }
 
 pub(super) async fn exercise_workspace_observation() {
@@ -441,18 +513,19 @@ pub(super) async fn exercise_workspace_observation() {
     let authority: KubernetesAuthorityV1 =
         serde_json::from_slice(&std::fs::read(&authority_file).unwrap()).unwrap();
     let SessionFixture {
-        store,
-        quota,
+        database,
+        secret,
         intent,
         session_id,
         attempt_id,
         gateway,
         mut server,
+        ..
     } = start_session(&root, authority.clone(), Some(STORAGE_CLASS)).await;
     let id = intent.reservation_id();
-    let prepared = invoke(&root, "prepare", id).await;
+    let prepared = invoke(&root, "prepare", id, &secret).await;
     assert_eq!(prepared.local_phase, "prepared");
-    let status = invoke(&root, "status", id).await;
+    let status = invoke(&root, "status", id, &secret).await;
     assert!(status.central_state.unwrap().quota_held);
     let name = format!("ai-guard-ws-{}", attempt_id.simple());
     let get_claim =
@@ -479,21 +552,13 @@ pub(super) async fn exercise_workspace_observation() {
             .arg(&pki.token);
         run(command, &root)
     };
-    let checkpoint = || {
-        let integrity = store.integrity().unwrap();
-        assert!(integrity.valid);
-        (
-            store.head().unwrap(),
-            integrity.head_hash,
-            store.worker_quota(&quota).unwrap().held_workers,
-        )
-    };
+    let checkpoint = || durable(&database);
     let reserved = checkpoint();
     assert_eq!(reserved.2, 1);
     refused(
         &observe(&authority_file).await,
         "no confirmed workspace claim",
-        &[SECRET, TOKEN],
+        &[&secret, TOKEN],
     );
     assert!(kube.state.lock().unwrap().requests.is_empty());
     assert_eq!(checkpoint(), reserved);
@@ -516,31 +581,33 @@ pub(super) async fn exercise_workspace_observation() {
         ),
         (
             technical_runner.as_str(),
-            reqwest::StatusCode::FORBIDDEN,
-            "current broker scope or configured tenant policy refuses",
+            reqwest::StatusCode::UNAUTHORIZED,
+            "session control authentication",
         ),
     ] {
         assert_eq!(
-            http.get(format!("{gateway}/api/v1/brokers/identity"))
-                .bearer_auth(bearer)
-                .send()
-                .await
-                .unwrap()
-                .status(),
+            http.get(format!(
+                "{gateway}/control/api/v1/owned/brokers/kubernetes/session-reservation-protocol"
+            ))
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .unwrap()
+            .status(),
             status,
         );
         private_write(&broker_token, bearer.as_bytes());
         refused(
             &observe(&authority_file).await,
             diagnostic,
-            &[SECRET, TOKEN, bearer],
+            &[&secret, TOKEN, bearer],
         );
         assert!(kube.state.lock().unwrap().requests.is_empty());
         assert_eq!(checkpoint(), reserved);
     }
-    private_write(&broker_token, SECRET.as_bytes());
+    private_write(&broker_token, secret.as_bytes());
 
-    // Stage the exact first workspace CREATE through the real control routes.
+    // Stage the exact first workspace CREATE through the real owned control routes.
     // The API server stands in for Kubernetes and declares the matching PVC below.
     let request = json!({"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{
         "labels":{"ai-guard/attempt":attempt_id,"ai-guard/purpose":"workspace-v2",
@@ -570,10 +637,11 @@ pub(super) async fn exercise_workspace_observation() {
         }),
         deadline: None,
     };
-    let endpoint = format!("{gateway}/api/v1/brokers/kubernetes/session-reservations/{id}");
+    let endpoint =
+        format!("{gateway}/control/api/v1/owned/brokers/kubernetes/session-reservations/{id}");
     let response = http
         .post(format!("{endpoint}/effects"))
-        .bearer_auth(SECRET)
+        .bearer_auth(&secret)
         .json(&claim)
         .send()
         .await
@@ -589,7 +657,7 @@ pub(super) async fn exercise_workspace_observation() {
     refused(
         &observe(&authority_file).await,
         "no confirmed workspace claim",
-        &[SECRET, TOKEN],
+        &[&secret, TOKEN],
     );
     assert!(kube.state.lock().unwrap().requests.is_empty());
     assert_eq!(checkpoint(), in_flight);
@@ -609,7 +677,7 @@ pub(super) async fn exercise_workspace_observation() {
     };
     let response = http
         .post(format!("{endpoint}/effect-results"))
-        .bearer_auth(SECRET)
+        .bearer_auth(&secret)
         .json(&result)
         .send()
         .await
@@ -627,7 +695,7 @@ pub(super) async fn exercise_workspace_observation() {
     refused(
         &observe(&other_file).await,
         "exact authority",
-        &[SECRET, TOKEN],
+        &[&secret, TOKEN],
     );
     assert!(kube.state.lock().unwrap().requests.is_empty());
     assert_eq!(checkpoint(), applied);
@@ -655,7 +723,7 @@ pub(super) async fn exercise_workspace_observation() {
     refused(
         &observe(&authority_file).await,
         "no longer has the confirmed UID",
-        &[SECRET, TOKEN],
+        &[&secret, TOKEN],
     );
     assert_eq!(checkpoint(), applied);
 
@@ -676,7 +744,7 @@ pub(super) async fn exercise_workspace_observation() {
         // that the CLI already accepted the first central state.
         let response = http
             .post(format!("{endpoint}/settlements"))
-            .bearer_auth(SECRET)
+            .bearer_auth(&secret)
             .json(&KubernetesSessionSettlementV2 {
                 version: 1,
                 operation_id: Uuid::new_v4().to_string(),
@@ -699,7 +767,7 @@ pub(super) async fn exercise_workspace_observation() {
     refused(
         &output,
         "workspace observation became stale",
-        &[SECRET, TOKEN],
+        &[&secret, TOKEN],
     );
     assert_eq!(checkpoint(), settled);
     let reads = [

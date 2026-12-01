@@ -19,7 +19,8 @@ use crate::{
     egress::ids::IdV1,
     provider_activity::session::HookAttacher,
     runner::{
-        egress_control::GatewayEgressControl,
+        broker::ExecutionControlV1,
+        egress_control::{GatewayEgressControl, OwnedEgressControl},
         egress_release::{EgressReleaseIntentV1, EgressReleaseTargetV1},
     },
     runtime::{
@@ -516,14 +517,14 @@ impl Execution<'_> {
             let _ = EGRESS_OPENING_PROGRESS.try_with(|trace| trace.mark(&trace.opening_key_ack));
             self.require_egress_live(exec)?;
 
-            // The owned egress channel has its own members, wired by their lot;
-            // until then an owned execution refuses fail-closed.
-            let runner = self
-                .control
-                .runner()
-                .context("the owned egress channel is not available to this broker")?
-                .clone();
-            let control: Arc<dyn EgressControl> = Arc::new(GatewayEgressControl::new(runner));
+            let control: Arc<dyn EgressControl> = match &self.control {
+                ExecutionControlV1::Owned(owned) => {
+                    Arc::new(OwnedEgressControl::new(Arc::clone(owned)))
+                }
+                ExecutionControlV1::Runner(runner) => {
+                    Arc::new(GatewayEgressControl::new(runner.clone()))
+                }
+            };
             #[cfg(test)]
             let _ = EGRESS_OPENING_PROGRESS.try_with(|trace| trace.mark(&trace.opening_attempt));
             let channel = boxed_execution_phase(|| prepared.open(control.as_ref()))

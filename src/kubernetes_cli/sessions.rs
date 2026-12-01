@@ -112,7 +112,7 @@ impl std::fmt::Display for SessionCliErrorV2 {
             Self::NotFound => "the exact session reservation or retained operation was not found; preserve the journal",
             Self::Conflict => "session operation conflicts with durable state; preserve the same intent and retained operation",
             Self::Capacity => "session quota or audit capacity is unavailable; no success is assumed",
-            Self::Unavailable => "session lifecycle control is unavailable; schemas11–13 are supported, native Source17 requires its dedicated broker port",
+            Self::Unavailable => "session lifecycle control is unavailable; verify the native owned broker port and tenant source (formats 15–16)",
             Self::ReceptionUnknown => "session control ACK was lost or unavailable; reception is unknown, retry with the same intent or retained abandonment UUID",
             Self::InvalidAck => "session control ACK failed exact validation; reception is unknown, preserve the same request and journal",
             Self::NoRetainedAbandonment => "no abandonment is retained and this incarnation cannot create one; use the authorized control recovery procedure",
@@ -212,7 +212,7 @@ fn load(connection: Connection, intent_file: Option<PathBuf>) -> Result<Loaded, 
     }
     let secrets = vec![secret];
     let redactor = Redactor::new(secrets.clone());
-    let client = SessionControlClientV2::new(
+    let client = SessionControlClientV2::new_owned(
         HeldCreateClientScope {
             gateway: config.gateway,
             tenant_id: config.tenant_id,

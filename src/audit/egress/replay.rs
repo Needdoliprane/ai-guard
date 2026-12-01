@@ -589,6 +589,70 @@ pub(super) fn require_genesis_anchor_order(
             && genesis.previous_seq.checked_add(1) == Some(genesis_seq),
     )
 }
+/// Active native E1 egress policy resolved from Store15/Store16 for one
+/// session at a checked control timestamp, with its effective expiry ceiling.
+#[derive(Clone, Debug)]
+pub(in crate::audit) struct ActiveEgressPolicyV1 {
+    pub(in crate::audit) snapshot: crate::control::egress_decision::EgressPolicySnapshot,
+    pub(in crate::audit) expires_at_ms: i64,
+}
+
+/// Evaluation state of the native E1 egress policy pair (tenant ceiling +
+/// session policy) at one checked control timestamp.
+#[derive(Clone, Debug)]
+pub(in crate::audit) enum EgressPolicyEvalStateV1 {
+    Active(ActiveEgressPolicyV1),
+    Expired,
+    Inactive,
+}
+
+/// Resolve the effective native E1 egress policy for `session_id` at `now`
+/// inside the caller's checked Store15/Store16 transaction.
+pub(in crate::audit) fn evaluate_current_egress_policy(
+    db: &Connection,
+    session_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<EgressPolicyEvalStateV1> {
+    let at_ms = u64::try_from(now.timestamp_millis()).map_err(|_| EgressStoreFailure::Integrity)?;
+    let projection = replay(db)?;
+    let Some(tenant) = projection.heads.get(&EgressPolicySelectorV1::Tenant) else {
+        return Ok(EgressPolicyEvalStateV1::Inactive);
+    };
+    let selector = EgressPolicySelectorV1::session(session_id)?;
+    let Some(session) = projection.heads.get(&selector) else {
+        return Ok(EgressPolicyEvalStateV1::Inactive);
+    };
+    if tenant.state != EgressPolicyStateV1::Active
+        || session.state != EgressPolicyStateV1::Active
+        || session.policy.within(&tenant.policy).is_err()
+    {
+        return Ok(EgressPolicyEvalStateV1::Inactive);
+    }
+    let effective_expires_ms = session
+        .policy
+        .expires_at_ms()
+        .min(tenant.policy.expires_at_ms());
+    if at_ms >= effective_expires_ms {
+        return Ok(EgressPolicyEvalStateV1::Expired);
+    }
+    if !tenant.policy.active_at(at_ms) || !session.policy.active_at(at_ms) {
+        return Ok(EgressPolicyEvalStateV1::Inactive);
+    }
+    let core = session.policy.core()?;
+    let digest = crate::egress::ids::DigestV1::parse(session.policy.digest())
+        .map_err(|_| EgressStoreFailure::Integrity)?;
+    let expires_at_ms =
+        i64::try_from(effective_expires_ms).map_err(|_| EgressStoreFailure::Integrity)?;
+    Ok(EgressPolicyEvalStateV1::Active(ActiveEgressPolicyV1 {
+        snapshot: crate::control::egress_decision::EgressPolicySnapshot::from_store15(
+            core.revision(),
+            digest,
+            core.destinations().to_vec(),
+        ),
+        expires_at_ms,
+    }))
+}
+
 /// Whether the current E1 egress policy projection on a Store15/Store16 source
 /// admits a mediated broker-proxy launch for `session_id` at `now`.
 /// Requires active, unexpired Tenant AND Session policies with the session

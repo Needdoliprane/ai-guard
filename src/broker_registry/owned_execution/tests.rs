@@ -183,6 +183,7 @@ fn reads_are_the_only_non_mutating_members() {
             Op::StopInbox,
             Op::LaunchMaterial,
             Op::ArmRead,
+            Op::EgressRenew,
             Op::RelayRetention,
         ])
     );

@@ -2202,6 +2202,22 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
         "/api/v1/owned/brokers/workers/{id}/egress-channel-openings",
         &["POST"],
     ),
+    (
+        "/api/v1/owned/brokers/workers/{id}/egress-connect-permits",
+        &["POST"],
+    ),
+    (
+        "/api/v1/owned/brokers/workers/{id}/egress-decisions",
+        &["POST"],
+    ),
+    (
+        "/api/v1/owned/brokers/workers/{id}/egress-observations",
+        &["POST"],
+    ),
+    (
+        "/api/v1/owned/brokers/workers/{id}/egress-renewals",
+        &["POST"],
+    ),
     ("/api/v1/owned/brokers/workers/{id}/events", &["POST"]),
     (
         "/api/v1/owned/brokers/workers/{id}/export-requests",

@@ -207,7 +207,10 @@ mod review_binding;
 mod review_startup;
 pub(crate) mod session_message;
 pub(crate) mod session_prepare;
-pub(crate) use broker_registry::OwnedEgressChannelOpen;
+pub(crate) use broker_registry::{
+    OwnedEgressChannelOpen, OwnedEgressConnectPermit, OwnedEgressDecide, OwnedEgressObserve,
+    OwnedEgressRenew,
+};
 pub(crate) use kubernetes_admission::{
     ConfirmedKubernetesCreateResult, FreshKubernetesCreateClaimCommit,
     KubernetesCreateAuthorization, PreparedRecovery,

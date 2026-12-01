@@ -75,6 +75,14 @@ pub enum OwnedBrokerExecutionOperationV1 {
     AbandonBeforeStart,
     /// Native owned E3 egress channel opening (`control16` / Store15 & Store16).
     EgressChannelOpen,
+    /// Native owned E2 egress destination decision against Store15/Store16 E1 policy.
+    EgressDecide,
+    /// Native owned E3 post-resolution numeric connect permit.
+    EgressConnectPermit,
+    /// Native owned E3 broker egress flow/channel observation.
+    EgressObserve,
+    /// Native owned E3 read-only live egress decision renewal check.
+    EgressRenew,
     /// Native R5 directed relay grant for workers attributed to this broker.
     RelayGrant,
     /// Native R5 relay grant revocation.
@@ -95,7 +103,7 @@ pub enum OwnedExecutionRouteScopeV1 {
 }
 
 impl OwnedBrokerExecutionOperationV1 {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 25] = [
         Self::LaunchInbox,
         Self::LaunchMaterial,
         Self::InitialDecision,
@@ -113,6 +121,10 @@ impl OwnedBrokerExecutionOperationV1 {
         Self::StopInbox,
         Self::AbandonBeforeStart,
         Self::EgressChannelOpen,
+        Self::EgressDecide,
+        Self::EgressConnectPermit,
+        Self::EgressObserve,
+        Self::EgressRenew,
         Self::RelayGrant,
         Self::RelayRevoke,
         Self::RelayPrune,
@@ -137,6 +149,10 @@ impl OwnedBrokerExecutionOperationV1 {
             | Self::ProviderActivity
             | Self::AbandonBeforeStart
             | Self::EgressChannelOpen
+            | Self::EgressDecide
+            | Self::EgressConnectPermit
+            | Self::EgressObserve
+            | Self::EgressRenew
             | Self::RelayGrant
             | Self::RelayRevoke
             | Self::RelayPrune => "POST",
@@ -164,7 +180,11 @@ impl OwnedBrokerExecutionOperationV1 {
             | Self::ExecutionEvents
             | Self::ProviderActivity
             | Self::AbandonBeforeStart
-            | Self::EgressChannelOpen => OwnedExecutionRouteScopeV1::Worker,
+            | Self::EgressChannelOpen
+            | Self::EgressDecide
+            | Self::EgressConnectPermit
+            | Self::EgressObserve
+            | Self::EgressRenew => OwnedExecutionRouteScopeV1::Worker,
         }
     }
 
@@ -188,6 +208,10 @@ impl OwnedBrokerExecutionOperationV1 {
             Self::ProviderActivity => "provider-activity",
             Self::AbandonBeforeStart => "settlements",
             Self::EgressChannelOpen => "egress-channel-openings",
+            Self::EgressDecide => "egress-decisions",
+            Self::EgressConnectPermit => "egress-connect-permits",
+            Self::EgressObserve => "egress-observations",
+            Self::EgressRenew => "egress-renewals",
             Self::RelayGrant => "relay-grants",
             Self::RelayRevoke => "relay-revokes",
             Self::RelayPrune => "relay-prunes",
@@ -232,6 +256,7 @@ impl OwnedBrokerExecutionOperationV1 {
                 | Self::StopInbox
                 | Self::LaunchMaterial
                 | Self::ArmRead
+                | Self::EgressRenew
                 | Self::RelayRetention
         )
     }
@@ -248,6 +273,10 @@ impl OwnedBrokerExecutionOperationV1 {
             | Self::ExportRequest
             | Self::AbandonBeforeStart
             | Self::EgressChannelOpen
+            | Self::EgressDecide
+            | Self::EgressConnectPermit
+            | Self::EgressObserve
+            | Self::EgressRenew
             | Self::RelayGrant
             | Self::RelayRevoke
             | Self::RelayPrune => RECORD_BYTES,
@@ -267,6 +296,10 @@ impl OwnedBrokerExecutionOperationV1 {
             | Self::ExecutionEvents
             | Self::ProviderActivity
             | Self::EgressChannelOpen
+            | Self::EgressDecide
+            | Self::EgressConnectPermit
+            | Self::EgressObserve
+            | Self::EgressRenew
             | Self::RelayGrant
             | Self::RelayRevoke
             | Self::RelayPrune => RECEIPT_RESPONSE_BYTES,

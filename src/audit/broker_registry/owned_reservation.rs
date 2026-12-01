@@ -68,7 +68,12 @@ use crate::{
         ArmResultV1, ArmV1, ArmedStartClaimV1, ControlFailure, ExportRequestV1,
         HelperClaimResultV1, HelperCleanupV1, HelperObservationV1, HelperStartClaimV1,
         MutationReceiptV1, MutationResultV1, QuotaPolicyV1, WorkerMutationV1, WorkerStateV1,
-        egress_decision::{EgressChannelOpeningReceiptV1, EgressChannelOpeningRequestV1},
+        egress_decision::{
+            EgressChannelOpeningReceiptV1, EgressChannelOpeningRequestV1,
+            EgressConnectPermitReceiptV1, EgressConnectPermitRequestV1, EgressDecideRequestV1,
+            EgressDecisionV1, EgressObserveRequestV1, EgressReceiptV1, EgressRenewRequestV1,
+            EgressRenewResponseV1,
+        },
         session_execution::{OwnedExecutionEventRequestV1, OwnedExecutionEventResultV1},
     },
     policy,
@@ -87,6 +92,33 @@ pub(crate) type OwnedReservationOutcome =
 pub(crate) struct OwnedEgressChannelOpen<'a> {
     pub(crate) worker_id: &'a str,
     pub(crate) request: &'a EgressChannelOpeningRequestV1,
+    pub(crate) oidc: Option<OidcInitiatorAdmits<'a>>,
+}
+
+/// Request and live OIDC initiator check for an owned E2 egress decision.
+pub(crate) struct OwnedEgressDecide<'a> {
+    pub(crate) worker_id: &'a str,
+    pub(crate) request: &'a EgressDecideRequestV1,
+    pub(crate) oidc: Option<OidcInitiatorAdmits<'a>>,
+}
+
+/// Request and live OIDC initiator check for an owned E3 numeric connect permit.
+pub(crate) struct OwnedEgressConnectPermit<'a> {
+    pub(crate) worker_id: &'a str,
+    pub(crate) request: &'a EgressConnectPermitRequestV1,
+    pub(crate) oidc: Option<OidcInitiatorAdmits<'a>>,
+}
+
+/// Request for an owned E3 egress observation.
+pub(crate) struct OwnedEgressObserve<'a> {
+    pub(crate) worker_id: &'a str,
+    pub(crate) request: &'a EgressObserveRequestV1,
+}
+
+/// Request and live OIDC initiator check for an owned E3 read-only renewal.
+pub(crate) struct OwnedEgressRenew<'a> {
+    pub(crate) worker_id: &'a str,
+    pub(crate) request: &'a EgressRenewRequestV1,
     pub(crate) oidc: Option<OidcInitiatorAdmits<'a>>,
 }
 
@@ -1286,6 +1318,328 @@ impl Store {
                 },
             ),
         )
+    }
+
+    /// Native owned E2 egress destination decision against the tenant's active
+    /// Store15/Store16 E1 policy. Fresh decisions verify live execution authority
+    /// (`require_opening_authority`) before writing; exact replays return the
+    /// recorded receipt for the attributed broker.
+    pub(crate) fn owned_egress_decide(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        window: &OwnedBrokerWindow<'_>,
+        facts: &OwnedRetainedSourceFacts,
+        identity: &BrokerIdentityV1,
+        decide: OwnedEgressDecide<'_>,
+    ) -> OwnedChecked<Result<EgressDecisionV1, Refusal>> {
+        let OwnedEgressDecide {
+            worker_id,
+            request,
+            oidc,
+        } = decide;
+        if request.version != 1 || request.binding.worker_id != worker_id {
+            return Ok(Err(Refusal::InvalidRequest));
+        }
+        let proof = OwnedProof::Windowed(window, identity);
+        step_outcome(self.owned_business_with::<EgressDecisionV1, Step>(
+            access,
+            &proof,
+            true,
+            |tx, clock| {
+                let current = self.owned_current(tx, clock, facts, identity)?;
+                if !admitted_format(&current) {
+                    return Err(Step::Refused(Refusal::FormatNotAdmitted));
+                }
+                let engaged = &current.identity.subject;
+                let broker = (engaged.broker_id.as_str(), engaged.incarnation_id.as_str());
+                owned_admission::presented_attribution(tx, worker_id, broker)
+                    .map_err(|error| step_failure(self, &error))?;
+                let existing_id = tx
+                    .query_row(
+                        "SELECT seq FROM events WHERE id=?1 AND kind LIKE 'egress.%'",
+                        [request.decision_id.as_str()],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()
+                    .map_err(|error| step_failure(self, &error.into()))?;
+                let policy_state = if existing_id.is_none() {
+                    if !tx.lease.active {
+                        return Err(Step::Refused(Refusal::SupervisionInactive));
+                    }
+                    let execution = owned_admission::require_opening_authority(
+                        tx,
+                        &self.tenant_id,
+                        worker_id,
+                        &request.binding.attempt_id,
+                        broker,
+                        clock.at(),
+                        oidc,
+                    )
+                    .map_err(|error| step_failure(self, &error))?;
+                    if execution.worker.launch.session_id != request.binding.session_id
+                        || execution.worker.launch.egress.is_none()
+                        || execution.worker.state != WorkerStateV1::Running
+                    {
+                        return Err(Step::Refused(Refusal::StateConflict));
+                    }
+                    crate::audit::egress::evaluate_current_egress_policy(
+                        tx,
+                        &request.binding.session_id,
+                        clock.at(),
+                    )
+                    .map_err(|error| step_failure(self, &error))?
+                } else {
+                    crate::audit::egress::EgressPolicyEvalStateV1::Inactive
+                };
+                let decision = self
+                    .record_egress_decide_in(tx, clock, request, &policy_state)
+                    .map_err(|error| match error.downcast_ref::<EgressJournalError>() {
+                        Some(EgressJournalError::Conflict) => {
+                            Step::Refused(Refusal::OperationConflict)
+                        }
+                        Some(EgressJournalError::Invalid) => Step::Refused(Refusal::InvalidRequest),
+                        None => step_failure(self, &error),
+                    })?;
+                self.owned_public(&decision)?;
+                Ok(decision)
+            },
+        ))
+    }
+
+    /// Native owned E3 post-resolution numeric connect permit against the
+    /// active Store15/Store16 E1 policy and live execution authority.
+    pub(crate) fn owned_egress_issue_connect_permit(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        window: &OwnedBrokerWindow<'_>,
+        facts: &OwnedRetainedSourceFacts,
+        identity: &BrokerIdentityV1,
+        permit: OwnedEgressConnectPermit<'_>,
+    ) -> OwnedChecked<Result<EgressConnectPermitReceiptV1, Refusal>> {
+        let OwnedEgressConnectPermit {
+            worker_id,
+            request,
+            oidc,
+        } = permit;
+        if request.version != 1
+            || request.flow_id == 0
+            || request.binding.epoch == 0
+            || request.binding.worker_id != worker_id
+            || request.ip != request.ip.to_canonical()
+        {
+            return Ok(Err(Refusal::InvalidRequest));
+        }
+        let Ok(permit_id) = request.permit_id() else {
+            return Ok(Err(Refusal::InvalidRequest));
+        };
+        let proof = OwnedProof::Windowed(window, identity);
+        let committed = step_outcome(
+            self.owned_business_with::<(EgressConnectPermitReceiptV1, Option<(i64, i64)>), Step>(
+                access,
+                &proof,
+                true,
+                |tx, clock| {
+                    let current = self.owned_current(tx, clock, facts, identity)?;
+                    if !admitted_format(&current) {
+                        return Err(Step::Refused(Refusal::FormatNotAdmitted));
+                    }
+                    let engaged = &current.identity.subject;
+                    let broker = (engaged.broker_id.as_str(), engaged.incarnation_id.as_str());
+                    owned_admission::presented_attribution(tx, worker_id, broker)
+                        .map_err(|error| step_failure(self, &error))?;
+                    let existing_id = tx
+                        .query_row(
+                            "SELECT seq FROM events WHERE id=?1 AND kind LIKE 'egress.%'",
+                            [permit_id.as_str()],
+                            |row| row.get::<_, i64>(0),
+                        )
+                        .optional()
+                        .map_err(|error| step_failure(self, &error.into()))?;
+                    let policy_state = if existing_id.is_none() {
+                        if !tx.lease.active {
+                            return Err(Step::Refused(Refusal::SupervisionInactive));
+                        }
+                        let execution = owned_admission::require_opening_authority(
+                            tx,
+                            &self.tenant_id,
+                            worker_id,
+                            &request.binding.attempt_id,
+                            broker,
+                            clock.at(),
+                            oidc,
+                        )
+                        .map_err(|error| step_failure(self, &error))?;
+                        if execution.worker.launch.session_id != request.binding.session_id
+                            || execution.worker.launch.egress.is_none()
+                            || execution.worker.state != WorkerStateV1::Running
+                        {
+                            return Err(Step::Refused(Refusal::StateConflict));
+                        }
+                        crate::audit::egress::evaluate_current_egress_policy(
+                            tx,
+                            &request.binding.session_id,
+                            clock.at(),
+                        )
+                        .map_err(|error| step_failure(self, &error))?
+                    } else {
+                        crate::audit::egress::EgressPolicyEvalStateV1::Inactive
+                    };
+                    let (receipt, fresh_window) = self
+                        .record_egress_connect_permit_in(tx, clock, request, &policy_state)
+                        .map_err(|error| match error.downcast_ref::<EgressJournalError>() {
+                            Some(EgressJournalError::Conflict) => {
+                                Step::Refused(Refusal::OperationConflict)
+                            }
+                            Some(EgressJournalError::Invalid) => {
+                                Step::Refused(Refusal::InvalidRequest)
+                            }
+                            None => step_failure(self, &error),
+                        })?;
+                    self.owned_public(&receipt)?;
+                    Ok((receipt, fresh_window))
+                },
+            ),
+        )?;
+        match committed {
+            Ok((receipt, Some((issued_at_ms, expires_at_ms)))) => {
+                // A commit may outlast its window. Keep its history without granting a dial.
+                if !(issued_at_ms..expires_at_ms).contains(&Utc::now().timestamp_millis()) {
+                    return Ok(Err(Refusal::StateConflict));
+                }
+                Ok(Ok(receipt))
+            }
+            Ok((receipt, None)) => Ok(Ok(receipt)),
+            Err(refusal) => Ok(Err(refusal)),
+        }
+    }
+
+    /// Native owned E3 broker egress observation (flow connection/close,
+    /// channel close, direct attempts). Accepted for the attributed broker
+    /// incarnation even after the worker stops so terminal audit closure
+    /// completes durably.
+    pub(crate) fn owned_egress_observe(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        window: &OwnedBrokerWindow<'_>,
+        facts: &OwnedRetainedSourceFacts,
+        identity: &BrokerIdentityV1,
+        observe: OwnedEgressObserve<'_>,
+    ) -> OwnedChecked<Result<EgressReceiptV1, Refusal>> {
+        let OwnedEgressObserve { worker_id, request } = observe;
+        if request.version != 1 || request.observation.binding().worker_id != worker_id {
+            return Ok(Err(Refusal::InvalidRequest));
+        }
+        let proof = OwnedProof::Windowed(window, identity);
+        step_outcome(self.owned_business_with::<EgressReceiptV1, Step>(
+            access,
+            &proof,
+            true,
+            |tx, clock| {
+                let current = self.owned_current(tx, clock, facts, identity)?;
+                if !admitted_format(&current) {
+                    return Err(Step::Refused(Refusal::FormatNotAdmitted));
+                }
+                let engaged = &current.identity.subject;
+                let broker = (engaged.broker_id.as_str(), engaged.incarnation_id.as_str());
+                owned_admission::presented_attribution(tx, worker_id, broker)
+                    .map_err(|error| step_failure(self, &error))?;
+                let receipt =
+                    self.record_egress_observe_in(tx, clock, request)
+                        .map_err(|error| match error.downcast_ref::<EgressJournalError>() {
+                            Some(EgressJournalError::Conflict) => {
+                                Step::Refused(Refusal::OperationConflict)
+                            }
+                            Some(EgressJournalError::Invalid) => {
+                                Step::Refused(Refusal::InvalidRequest)
+                            }
+                            None => step_failure(self, &error),
+                        })?;
+                self.owned_public(&receipt)?;
+                Ok(receipt)
+            },
+        ))
+    }
+
+    /// Native owned E3 read-only live egress decision renewal check. Any loss
+    /// of live opening authority (human STOP, OIDC revocation, worker exit,
+    /// lease loss) or E1 policy revocation/drift revokes all listed decisions
+    /// so the broker closes upstream sockets immediately.
+    pub(crate) fn owned_egress_renew(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        window: &OwnedBrokerWindow<'_>,
+        facts: &OwnedRetainedSourceFacts,
+        identity: &BrokerIdentityV1,
+        renew: OwnedEgressRenew<'_>,
+    ) -> OwnedChecked<Result<EgressRenewResponseV1, Refusal>> {
+        let OwnedEgressRenew {
+            worker_id,
+            request,
+            oidc,
+        } = renew;
+        if request.version != 1
+            || request.decisions.len() > 16
+            || request.binding.worker_id != worker_id
+        {
+            return Ok(Err(Refusal::InvalidRequest));
+        }
+        let proof = OwnedProof::Windowed(window, identity);
+        step_outcome(self.owned_business_with::<EgressRenewResponseV1, Step>(
+            access,
+            &proof,
+            false,
+            |tx, clock| {
+                let current = self.owned_current(tx, clock, facts, identity)?;
+                if !admitted_format(&current) {
+                    return Err(Step::Refused(Refusal::FormatNotAdmitted));
+                }
+                let engaged = &current.identity.subject;
+                let broker = (engaged.broker_id.as_str(), engaged.incarnation_id.as_str());
+                owned_admission::presented_attribution(tx, worker_id, broker)
+                    .map_err(|error| step_failure(self, &error))?;
+                let authority_ok = tx.lease.active
+                    && owned_admission::require_opening_authority(
+                        tx,
+                        &self.tenant_id,
+                        worker_id,
+                        &request.binding.attempt_id,
+                        broker,
+                        clock.at(),
+                        oidc,
+                    )
+                    .is_ok_and(|execution| {
+                        execution.worker.launch.session_id == request.binding.session_id
+                            && execution.worker.launch.egress.is_some()
+                            && execution.worker.state == WorkerStateV1::Running
+                    });
+                let response = if !authority_ok {
+                    EgressRenewResponseV1 {
+                        version: 1,
+                        revoked: request.decisions.clone(),
+                        expired: Vec::new(),
+                    }
+                } else {
+                    let policy_state = crate::audit::egress::evaluate_current_egress_policy(
+                        tx,
+                        &request.binding.session_id,
+                        clock.at(),
+                    )
+                    .map_err(|error| step_failure(self, &error))?;
+                    self.read_egress_renew_in(tx, clock, request, &policy_state)
+                        .map_err(|error| match error.downcast_ref::<EgressJournalError>() {
+                            Some(EgressJournalError::Conflict) => {
+                                Step::Refused(Refusal::OperationConflict)
+                            }
+                            Some(EgressJournalError::Invalid) => {
+                                Step::Refused(Refusal::InvalidRequest)
+                            }
+                            None => step_failure(self, &error),
+                        })?
+                };
+                self.owned_public(&response)?;
+                Ok(response)
+            },
+        ))
     }
 
     /// Settlement of a never-claimed owned worker (H2), presented by its

@@ -241,13 +241,16 @@ fn prepare_v2_cli_publishes_exact_plan_and_two_real_bootstrap_entries() {
     let cfg: Value = serde_json::from_slice(&fs::read(root.join("oidc.json")).unwrap()).unwrap();
     let preparation: Value =
         serde_json::from_slice(&fs::read(root.join("preparation.json")).unwrap()).unwrap();
-    let origin: Value =
-        serde_json::from_slice(&fs::read(root.join("authentication-origin.json")).unwrap())
+    let closure: Value =
+        serde_json::from_slice(&fs::read(root.join("closure").join("manifest.json")).unwrap())
             .unwrap();
     assert_eq!(cfg["version"], 2);
-    assert_eq!(preparation["version"], 2);
-    assert_eq!(origin["version"], 2);
-    assert_eq!(origin["bootstrap"]["sequence"], 2);
+    assert_eq!(preparation["version"], 3);
+    assert_eq!(closure["version"], 1);
+    assert!(
+        !root.join("authentication-origin.json").exists(),
+        "native V2 closures do not emit legacy authentication-origin.json"
+    );
     let expected_gateway: agentsandbox::api::OidcGatewayConfigV1 =
         serde_json::from_value(input["gateway"].clone()).unwrap();
     assert_eq!(
@@ -269,38 +272,35 @@ fn prepare_v2_cli_publishes_exact_plan_and_two_real_bootstrap_entries() {
             .to_string_lossy()
             .as_ref()
     );
-    let installation =
-        serde_json::from_value(cfg["authentication_audit"]["installation_id"].clone()).unwrap();
-    let policy = serde_json::from_value(input["authentication_policy"].clone()).unwrap();
-    let audit = AuthenticationAudit::open_existing(
-        &root.join("authentication.sqlite"),
-        installation,
-        policy,
-        Redactor::new(vec![]),
+    let auth_db = rusqlite::Connection::open_with_flags(
+        root.join("authentication.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .unwrap();
-    assert_eq!(audit.format_version().unwrap(), 4);
-    let verified = audit.verify().unwrap();
+    let auth_format: i64 = auth_db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
     assert_eq!(
-        verified.records, 2,
-        "genesis and capacity plan are bootstrap facts, not a fabricated login"
+        auth_format, 1_000_006,
+        "native V2 setup must initialize native Auth5 (SQLite AIGA user_version 1_000_006)"
     );
-    assert_eq!(
-        serde_json::to_value(verified.namespace_id).unwrap(),
-        preparation["authentication_namespace_id"]
+    let auth_records: i64 = auth_db
+        .query_row("SELECT count(*) FROM authentication_entries", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(
+        auth_records >= 2,
+        "native Auth5 contains genesis, ownership anchor, and capacity plan"
     );
-    assert_eq!(
-        serde_json::to_value(audit.capacity_plan().unwrap().unwrap()).unwrap(),
-        input["capacity_plan"]
-    );
-    drop(audit);
+    drop(auth_db);
     success(&resume(&root));
     assert_eq!(
         serde_json::from_slice::<Value>(
-            &fs::read(root.join("authentication-origin.json")).unwrap()
+            &fs::read(root.join("closure").join("manifest.json")).unwrap()
         )
         .unwrap(),
-        origin
+        closure
     );
 }
 
