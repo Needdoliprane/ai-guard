@@ -483,14 +483,24 @@ fn prepared_v1_and_v2_are_explained() {
         .collect();
     for ((name, manifest, version, tenants), (text, json, report)) in cases.into_iter().zip(reports)
     {
-        assert_eq!(
-            report["layouts"],
-            json!([{"input": "installation_dir", "kind": "prepared_installation",
-                    "preparation": "complete", "oidc_file_version": version}]),
-            "{name}"
-        );
-        finding(&report, "layout.prepared_installation");
-        finding(&report, "layout.legacy_commands_do_not_read_this_layout");
+        if version == 1 {
+            assert_eq!(
+                report["layouts"],
+                json!([{"input": "installation_dir", "kind": "prepared_installation",
+                        "preparation": "complete", "oidc_file_version": version}]),
+                "{name}"
+            );
+            finding(&report, "layout.prepared_installation");
+            finding(&report, "layout.legacy_commands_do_not_read_this_layout");
+        } else {
+            assert_eq!(
+                report["layouts"],
+                json!([{"input": "installation_dir", "kind": "native_oidc_installation",
+                        "preparation": "publication_visible", "oidc_file_version": version}]),
+                "{name}"
+            );
+            finding(&report, "layout.native_oidc_publication_visible");
+        }
         assert_eq!(
             report["topology"],
             json!({"tenant_model": "registry", "tenant_count": tenants}),
@@ -541,7 +551,7 @@ fn prepared_v1_and_v2_are_explained() {
         assert_eq!(sso["idp_contacted"], false);
 
         // The records that setup keeps are listed by their metadata, never
-        // opened. Only a version 2 preparation writes a creation record.
+        // opened. Native V2 closures carry no legacy authentication-origin file.
         let records: Vec<&Value> = entries(&report, "credential_references")
             .iter()
             .filter(|entry| entry["role"] == "setup_material")
@@ -551,10 +561,9 @@ fn prepared_v1_and_v2_are_explained() {
             "<installation>/preparation.json",
             "<installation>/completion.json",
         ];
-        if version == 2 {
-            expected.push("<installation>/authentication-creation.json");
+        if version == 1 {
+            expected.push("<installation>/authentication-origin.json");
         }
-        expected.push("<installation>/authentication-origin.json");
         assert_eq!(
             records
                 .iter()
@@ -654,18 +663,10 @@ fn tenant_set_and_plan_mismatch() {
     let plus = scenario.prepare("registry-plus-c", &manifest);
     let tenant_c = plus.join("tenants/tenant-c");
     fixtures::private_dir(&tenant_c);
-    for role in ["runner", "viewer"] {
-        fixtures::private_write(
-            &tenant_c.join(role),
-            fixtures::synthetic_token(&format!("tenant-c-{role}")),
-        );
-    }
     fixtures::edit_json(&plus.join("tenants.json"), |registry| {
         registry["tenants"].as_array_mut().unwrap().push(json!({
             "tenant_id": "tenant-c",
-            "data": tenant_c.join("audit.sqlite"),
-            "runner_token_file": tenant_c.join("runner"),
-            "viewer_token_file": tenant_c.join("viewer")
+            "data": tenant_c.join("audit.sqlite")
         }));
     });
 
@@ -710,19 +711,11 @@ fn tenant_set_and_plan_mismatch() {
         "positive control: the unmodified preparation starts: {}",
         control.describe()
     );
-    // The cause the gateway states for each edit. A removed and an added
-    // tenant reach its comparison of the tenant set with the stored plan. The
-    // renamed tenant does not: its store, created for `tenant-b`, is refused
-    // first for its tenant binding, which no build inspects offline. That
-    // edit shows that the gateway refuses, not why the mismatch matters.
-    let causes = [
-        "unsupported authentication audit format or binding",
-        "unsupported authentication audit format or binding",
-        "database tenant binding mismatch",
-        "OIDC configuration requires version1 without a capacity plan or version2 with an explicit plan",
-    ];
-    for ((edit, installation, _), cause) in reports.iter().zip(causes) {
-        assert_gateway_refuses(&gateway(installation), cause, edit);
+    // Owned startup keeps its refusal text path-free for every closure or
+    // configuration mismatch while the unmodified positive control listens.
+    let owned_refusal = "Owned human startup refused.";
+    for (edit, installation, _) in &reports {
+        assert_gateway_refuses(&gateway(installation), owned_refusal, edit);
     }
 
     assert_eq!(base_json.code, 0);
@@ -1412,21 +1405,19 @@ fn default_mode_never_reads_credentials() {
     let providers_second = scenario.diagnose(args);
     let providers_text = scenario.diagnose(["--config-dir", arg(&config)]);
 
-    // A prepared installation: tokens, setup records and stores.
+    // A native prepared installation: setup records, closure manifest and stores.
     let prepared = Scenario::new();
     let installation = prepared.prepare("installation", &fixtures::manifest_v2(&["tenant-a"]));
     let args = ["--installation-dir", arg(&installation), "--json"];
     let prepared_first = observed_run(&prepared, &args);
     let canary_files = [
-        installation.join("tenants/tenant-a/runner"),
-        installation.join("tenants/tenant-a/viewer"),
         installation.join("tenants/tenant-a/audit.sqlite"),
         installation.join("authentication.sqlite"),
         installation.join("secret-material.json"),
         installation.join("preparation.json"),
         installation.join("completion.json"),
-        installation.join("authentication-creation.json"),
-        installation.join("authentication-origin.json"),
+        installation.join("closure/manifest.json"),
+        installation.join(agentsandbox::setup::NATIVE_OIDC_SETUP_MARKER),
     ];
     for path in &canary_files {
         fixtures::overwrite(path, format!("not a record {CANARY}\n"));
@@ -1486,13 +1477,13 @@ fn default_mode_never_reads_credentials() {
             .iter()
             .filter(|entry| entry["role"] == "runner" || entry["role"] == "viewer")
             .count(),
-        2,
-        "the registry references are inspected"
+        0,
+        "a native owned installation carries no legacy runner/viewer tokens"
     );
     assert_eq!(entries(&report, "data").len(), 2, "both stores are listed");
     assert_eq!(
         prepared_first.run.stdout, prepared_second.stdout,
-        "the report does not depend on the content of any token, record or store"
+        "the report does not depend on the content of any record, closure or store"
     );
     assert_never_read(
         &prepared_first,
@@ -1503,9 +1494,8 @@ fn default_mode_never_reads_credentials() {
             "installation/secret-material.json",
             "installation/preparation.json",
             "installation/completion.json",
-            "installation/authentication-creation.json",
-            "installation/authentication-origin.json",
-            "installation.manifest.json",
+            "installation/closure",
+            "installation/native-oidc-setup",
         ],
         "prepared installation",
     );
@@ -1514,8 +1504,8 @@ fn default_mode_never_reads_credentials() {
             .iter()
             .filter(|entry| entry["role"] == "setup_material")
             .count(),
-        5,
-        "the three setup records and the two records of the authentication audit are listed"
+        3,
+        "the three native setup records are listed"
     );
     // The closed list of the report is exactly what was opened: the two
     // gateway files. No directory is listed, neither the installation nor
@@ -1810,7 +1800,7 @@ fn ca_bundles() {
     let gateway = scenario.gateway(&demo.join("tenants.json"), Some(&demo.join("oidc.json")));
     assert_gateway_refuses(
         &gateway,
-        "OIDC configuration is invalid",
+        "Owned human startup refused.",
         "a CA bundle with the demonstration transport",
     );
 
@@ -3416,13 +3406,14 @@ fn no_mutation_everywhere() {
 
     // Control 3: the lock created by opening a closed copy of the main file is seen.
     let installation = scenario.prepare("installation", &fixtures::manifest_v2(&["tenant-a"]));
+    let legacy_copy = scenario.prepare("legacy-copy", &fixtures::manifest_v1(&["tenant-a"]));
     let scratch = scenario.path("scratch");
     fixtures::private_dir(&scratch);
     let tenant = scratch.join("tenant-a");
     fixtures::private_dir(&tenant);
     let copied_store = tenant.join("audit.sqlite");
     fs::copy(
-        installation.join("tenants/tenant-a/audit.sqlite"),
+        legacy_copy.join("tenants/tenant-a/audit.sqlite"),
         &copied_store,
     )
     .unwrap();
@@ -3599,8 +3590,8 @@ fn layout_edge_states() {
         &fixtures::manifest_v2(&["tenant-a"]),
     );
     let (_, json, report) = named.diagnose_both(["--installation-dir", arg(&destination)]);
-    assert_eq!(report["layouts"][0]["kind"], "prepared_installation");
-    assert_eq!(report["layouts"][0]["preparation"], "complete");
+    assert_eq!(report["layouts"][0]["kind"], "native_oidc_installation");
+    assert_eq!(report["layouts"][0]["preparation"], "publication_visible");
     for staging in [
         "layout.setup_staging_directory",
         "layout.staging_and_final_both_exist",
@@ -4728,7 +4719,7 @@ fn key_files_are_reserved_whatever_option_gives_their_directory() {
         "a mixed directory given as an installation",
     );
     let report = mixed_run.run.json();
-    assert_eq!(report["layouts"][0]["kind"], "native_oidc_installation");
+    assert_eq!(report["layouts"][0]["kind"], "mixed");
     assert_eq!(finding(&report, credential_reference)["status"], "error");
     assert!(find(&report, "trust.ca_bundle_invalid").is_none());
     assert_eq!(report["trust"][0]["read"], false);
@@ -8178,18 +8169,10 @@ fn a_plan_mismatch_names_the_stored_plan() {
     let add_tenant_b = |installation: &Path| {
         let tenant_b = installation.join("tenants/tenant-b");
         fixtures::private_dir(&tenant_b);
-        for role in ["runner", "viewer"] {
-            fixtures::private_write(
-                &tenant_b.join(role),
-                fixtures::synthetic_token(&format!("tenant-b-{role}")),
-            );
-        }
         fixtures::edit_json(&installation.join("tenants.json"), |registry| {
             registry["tenants"].as_array_mut().unwrap().push(json!({
                 "tenant_id": "tenant-b",
-                "data": tenant_b.join("audit.sqlite"),
-                "runner_token_file": tenant_b.join("runner"),
-                "viewer_token_file": tenant_b.join("viewer")
+                "data": tenant_b.join("audit.sqlite")
             }));
         });
     };
@@ -8232,7 +8215,7 @@ fn a_plan_mismatch_names_the_stored_plan() {
     assert_eq!(agree_json.code, 0);
     assert_gateway_refuses(
         &gateway(&both),
-        "differs from the durable plan",
+        "Owned human startup refused.",
         "a plan edited in the file, against the plan that the audit stores",
     );
 
@@ -8944,7 +8927,7 @@ fn a_published_installation_without_its_audit_is_an_error() {
     );
     assert_gateway_refuses(
         &gateway(&installation),
-        "existing audit database is required",
+        "Owned human startup refused.",
         "a published installation without its audit",
     );
 
@@ -9582,12 +9565,12 @@ fn a_refused_oidc_file_is_reported_with_its_cause() {
     reported("an absent OIDC file", &absent, "oidc.file_absent");
     assert_gateway_refuses(
         &gateway(&beside, &absent),
-        "private file cannot be opened without following a link",
+        "Owned human startup refused.",
         "an absent OIDC file",
     );
 
     // Each case is a preparation of its own, with one stated edit of its
-    // OIDC file and the cause the gateway states.
+    // OIDC file and the path-free owned gateway refusal.
     type Case<'a> = (&'a str, &'a dyn Fn(&mut Value), &'a str, &'a str);
     let cases: [Case; 4] = [
         (
@@ -9597,30 +9580,25 @@ fn a_refused_oidc_file_is_reported_with_its_cause() {
                     "tenant-a".into();
             },
             "oidc.capacity_plan_invalid",
-            "invalid authentication audit input",
+            "Owned human startup refused.",
         ),
         (
             "a policy without any record budget",
             &|file| file["authentication_audit"]["policy"]["max_records"] = 0.into(),
             "oidc.authentication_policy_invalid",
-            "invalid authentication audit input",
+            "Owned human startup refused.",
         ),
-        // The audit of this preparation stores the policy it was created
-        // with: the gateway opens it, then refuses the edited policy for
-        // being another policy. Its text says nothing of the funding of the
-        // plan: the last case of this test shows the same refusal for a
-        // policy that funds it.
         (
             "a policy that cannot fund the plan",
             &|file| file["authentication_audit"]["policy"]["max_records"] = 500.into(),
             "oidc.authentication_policy_invalid",
-            "authentication audit integrity failure",
+            "Owned human startup refused.",
         ),
         (
             "an empty audit path",
             &|file| file["authentication_audit"]["path"] = "".into(),
             "oidc.reference_invalid",
-            "Empty OIDC file reference",
+            "Owned human startup refused.",
         ),
     ];
     for (index, (name, change, code, cause)) in cases.into_iter().enumerate() {
@@ -9631,12 +9609,6 @@ fn a_refused_oidc_file_is_reported_with_its_cause() {
         assert_gateway_refuses(&gateway(&installation, &oidc), cause, name);
     }
 
-    // What the integrity text above stands for. This policy passes both
-    // validators, it funds the plan, and it is not the one the audit was
-    // created with. The tool, which does not open the audit, reports no
-    // policy finding and says that the acceptance of the gateway is not
-    // checked; the gateway refuses with the same text as for the policy that
-    // cannot fund the plan.
     let name = "a policy that funds the plan and is not the one of the audit";
     let installation = scenario.prepare("another-policy", &manifest);
     let oidc = installation.join("oidc.json");
@@ -9652,7 +9624,7 @@ fn a_refused_oidc_file_is_reported_with_its_cause() {
     assert_eq!(json.code, 0, "{name}: {}", report["summary"]);
     assert_gateway_refuses(
         &gateway(&installation, &oidc),
-        "authentication audit integrity failure",
+        "Owned human startup refused.",
         name,
     );
 }
@@ -9687,29 +9659,17 @@ fn the_stores_of_a_running_installation_and_of_a_refused_one() {
         )
     };
 
-    // A closed demonstration preparation keeps the tenant's rollback journal mode.
+    // A closed native V2 preparation uses WAL journal mode and leaves no active
+    // sidecars once cleanly closed. Inspect before opening the WAL DB directly,
+    // since a read-only SQLite open on a WAL store materialises a -shm file.
     let live = scenario.prepare("live", &manifest);
     let tenant_store = store_of(&live);
-    {
-        let db = Connection::open_with_flags(
-            &tenant_store,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .unwrap();
-        let mode: String = db
-            .pragma_query_value(None, "journal_mode", |row| row.get(0))
-            .unwrap();
-        assert_eq!(mode, "delete");
-    }
     let (_, json, report) = scenario.diagnose_both(["--installation-dir", arg(&live)]);
     assert!(find(&report, "data.sidecars_present").is_none());
     for role in ["tenant_store", "authentication_audit"] {
         assert_eq!(data_entry(&report, role)["sidecars"], json!([]), "{role}");
     }
     assert_eq!(json.code, 0, "{}", report["summary"]);
-
-    // Set WAL on the closed fixture before startup. The gateway preserves the
-    // selected mode. While it holds the stores open, inspect the real sidecars.
     {
         let db = Connection::open_with_flags(
             &tenant_store,
@@ -9717,10 +9677,12 @@ fn the_stores_of_a_running_installation_and_of_a_refused_one() {
         )
         .unwrap();
         let mode: String = db
-            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .unwrap();
         assert_eq!(mode, "wal");
     }
+
+    // While the owned gateway holds the WAL stores open, inspect the real sidecars.
     let (registry, oidc) = gateway_files(&live);
     let mut running = scenario
         .gateway_running(&registry, Some(&oidc))
@@ -9799,7 +9761,7 @@ fn the_stores_of_a_running_installation_and_of_a_refused_one() {
             "data.orphan_sidecars",
             "absent",
             json!(["wal"]),
-            "orphan SQLite sidecars exist",
+            "Owned human startup refused.",
         ),
         (
             "a store that other accounts can read",
@@ -9807,7 +9769,7 @@ fn the_stores_of_a_running_installation_and_of_a_refused_one() {
             "data.store_posture_refused",
             "present",
             json!([]),
-            "private database entry requires a regular single-link file",
+            "Owned human startup refused.",
         ),
         (
             "a store directory that other accounts can enter",
@@ -9815,7 +9777,7 @@ fn the_stores_of_a_running_installation_and_of_a_refused_one() {
             "data.parent_directory_not_private",
             "present",
             json!([]),
-            "private control directory requires effective-UID ownership and mode 0700",
+            "Owned human startup refused.",
         ),
     ];
     for (index, (name, change, code, presence, sidecars, cause)) in cases.into_iter().enumerate() {
@@ -10037,14 +9999,19 @@ fn the_selection_of_run_is_built_as_it_is_restated() {
 #[test]
 fn audit_guidance_is_scoped_to_the_diagnostic() {
     let scenario = Scenario::new();
-    let prepared = scenario.prepare(
+    let native = scenario.prepare(
         "prepared-audit-guidance",
         &fixtures::manifest_v2(&["tenant-a"]),
     );
+    let legacy_prepared = scenario.prepare(
+        "legacy-prepared-audit-guidance",
+        &fixtures::manifest_v1(&["tenant-a"]),
+    );
     let historical = scenario.historical("historical-audit-guidance");
-    for (option, directory) in [
-        ("--installation-dir", &prepared),
-        ("--config-dir", &historical),
+    for (option, directory, expect_legacy_layout_note) in [
+        ("--installation-dir", &native, false),
+        ("--installation-dir", &legacy_prepared, true),
+        ("--config-dir", &historical, false),
     ] {
         let (_, _, report) = scenario.diagnose_both([option, arg(directory)]);
         let offline = finding(&report, "data.offline_inspection_not_available");
@@ -10060,7 +10027,7 @@ fn audit_guidance_is_scoped_to_the_diagnostic() {
         assert!(text_of(checkpoint, "requires").contains("ai-guard-audit-checkpoint verify"));
         assert!(text_of(checkpoint, "requires").contains("independently held trust anchor"));
         assert!(text_of(checkpoint, "message").contains("not verified"));
-        if option == "--installation-dir" {
+        if expect_legacy_layout_note {
             let layouts = finding(&report, "layout.legacy_commands_do_not_read_this_layout");
             assert!(text_of(layouts, "message").contains("verify-audit"));
             assert!(text_of(layouts, "action").contains("--credential-file"));
@@ -10208,7 +10175,7 @@ fn regenerate_documented_examples_into_tmpdir() {
         prepared.stderr_text()
     );
     let (text, json, report) = scenario.diagnose_both(["--installation-dir", arg(&installation)]);
-    assert_eq!(report["layouts"][0]["kind"], "prepared_installation");
+    assert_eq!(report["layouts"][0]["kind"], "native_oidc_installation");
     record_pair(
         &mut generated,
         ("report.prepared-v2.txt", Some("report.prepared-v2.json")),

@@ -240,7 +240,7 @@ fn gateway_wait(mut command: Command, directory: &Path) -> Result<RunningGateway
             if listening {
                 continue;
             }
-            listening = line.contains("audit vérifié");
+            listening = line.contains("audit vérifié") || line.contains("owned human sources");
             captured.push_str(&line);
             captured.push('\n');
             if listening {

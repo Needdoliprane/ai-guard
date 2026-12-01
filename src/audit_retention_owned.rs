@@ -68,7 +68,7 @@ pub(crate) fn open(owned: &OwnedSourceArgs, max_events: u64) -> Result<HumanOwne
 mod tests {
     use super::open;
     use crate::{Cli, Command, gateway_config::human_sources::initialize_native_owned_sqlite};
-    use agentsandbox::audit::retention::cli::{run, run_backup_with, run_with};
+    use agentsandbox::audit::retention::cli::{run_backup_with, run_with};
     use clap::Parser;
     use serde_json::Value;
     use std::{
@@ -250,17 +250,16 @@ mod tests {
         );
         assert_eq!(native.head(), before);
 
+        // Legacy format-13 install subcommand is removed from the V1 CLI.
         let backup = native.root.join("backup.sqlite");
         let backup_arg = backup.display().to_string();
-        let (exit, refused) = execute(native.args(
-            "install",
-            "tenant-a",
-            &["--backup", &backup_arg, "--confirm-control-stopped"],
-        ));
-        assert_eq!(
-            (exit, refused["code"].as_str()),
-            (2, Some("retention_native_store")),
-            "{refused}"
+        assert!(
+            Cli::try_parse_from(native.args(
+                "install",
+                "tenant-a",
+                &["--backup", &backup_arg, "--confirm-control-stopped"],
+            ))
+            .is_err()
         );
         assert!(!backup.exists());
         assert_eq!(native.head(), before);
@@ -300,18 +299,31 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         drop(held);
 
-        // The historical path and the owned sources are exclusive.
-        let mut both = native.args("verify", "tenant-a", &["--confirm-control-stopped"]);
-        both.extend(["--data".into(), native.database.display().to_string()]);
-        assert!(Cli::try_parse_from(both).is_err());
-
-        // The library entry without an opener refuses owned options.
-        let completed = run(parse(native.args(
-            "verify",
-            "tenant-a",
-            &["--confirm-control-stopped"],
-        )));
-        assert_eq!(completed.exit_code, 1, "{}", completed.stdout);
+        // Legacy `--data` is rejected and owned sources are mandatory.
+        assert!(
+            Cli::try_parse_from([
+                "agentsandbox",
+                "audit-retention",
+                "verify",
+                "--tenant-id",
+                "tenant-a",
+                "--data",
+                &native.database.display().to_string(),
+                "--confirm-control-stopped",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "agentsandbox",
+                "audit-retention",
+                "verify",
+                "--tenant-id",
+                "tenant-a",
+                "--confirm-control-stopped",
+            ])
+            .is_err()
+        );
     }
 
     fn backup(arguments: Vec<String>) -> (i32, Value) {

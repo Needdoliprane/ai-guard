@@ -69,8 +69,6 @@ enum Command {
     PrepareMysqlOwned(mysql_prepare_cli::PrepareMysqlOwnedArgs),
     /// Prepare or recover a new private local OIDC installation offline.
     Setup(agentsandbox::setup::SetupArgs),
-    /// Prepare, record and resume private workload credential operations.
-    Workload(agentsandbox::workload_cli::WorkloadArgs),
     /// Inspect an explicitly configured Kubernetes authority without admitting workers.
     Kubernetes(agentsandbox::kubernetes_cli::KubernetesArgs),
     #[command(name = "__broker-enforcer", hide = true)]
@@ -108,7 +106,7 @@ enum Command {
     ModelTls(agentsandbox::model_tls::ModelTlsArgs),
     #[command(name = "__model-tls-import", hide = true)]
     InternalModelTlsImport,
-    /// Offline audit retention: install, plan, apply, verify and export archives.
+    /// Offline audit retention: plan, apply, verify and export archives for native owned sources.
     AuditRetention(agentsandbox::audit::retention::cli::AuditRetentionArgs),
     /// Verified backup of a native tenant Store: create, then verify offline.
     AuditBackup(agentsandbox::audit::retention::cli::AuditBackupArgs),
@@ -800,7 +798,6 @@ async fn run() -> Result<()> {
         #[cfg(feature = "mysql-storage")]
         Command::PrepareMysqlOwned(args) => mysql_prepare_cli::run(args).await?,
         Command::Setup(args) => agentsandbox::setup::execute(args)?,
-        Command::Workload(args) => agentsandbox::workload_cli::run(args).await?,
         Command::Kubernetes(args) => agentsandbox::kubernetes_cli::execute(args).await?,
         Command::AuditRetention(args) => audit_retention_owned::print(
             agentsandbox::audit::retention::cli::run_with(args, &audit_retention_owned::open),

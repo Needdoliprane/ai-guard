@@ -309,20 +309,37 @@ impl Scenario {
 
     fn gateway_command(&self, tenants_file: &Path, oidc_config: Option<&Path>) -> Command {
         let mut command = self.product_command();
+        let native_manifest = tenants_file
+            .parent()
+            .map(|dir| dir.join("closure").join("manifest.json"))
+            .filter(|path| path.is_file());
         command
             .args([
                 "gateway",
                 "--listen",
                 "127.0.0.1:0",
                 "--human-source-mode",
-                "legacy",
+                if native_manifest.is_some() {
+                    "owned_sources"
+                } else {
+                    "legacy"
+                },
                 "--policy",
             ])
             .arg(&self.policy_file)
             .arg("--tenants-file")
             .arg(tenants_file);
+        if let Some(manifest) = &native_manifest {
+            command
+                .arg("--human-sources-manifest")
+                .arg(manifest)
+                .args(["--human-control-config-revision", "1"]);
+        }
         if let Some(oidc_config) = oidc_config {
             command.arg("--oidc-config").arg(oidc_config);
+            if native_manifest.is_some() {
+                command.args(["--human-oidc-mapping-revision", "1"]);
+            }
         }
         command
     }

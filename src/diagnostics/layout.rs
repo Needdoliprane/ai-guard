@@ -218,19 +218,20 @@ pub(crate) fn inspect(context: &mut Context, target: &Target, max_events: u64) -
         return outcome;
     };
 
-    match directory.private_entry(OsStr::new(NATIVE_OIDC_SETUP_MARKER)) {
-        Ok(None) if !native_reserved => {}
-        marker => {
-            if !native_reserved {
-                reserve_native(context, &target.path);
-            }
-            let marker_is_private = marker.is_ok_and(|entry| entry.is_some());
-            return inspect_native(context, target, &directory, marker_is_private, max_events);
-        }
-    }
-
     let markers = Markers::observe(&target.path);
     let historical = markers.secrets || markers.mounted_secrets;
+    if !historical {
+        match directory.private_entry(OsStr::new(NATIVE_OIDC_SETUP_MARKER)) {
+            Ok(None) if !native_reserved => {}
+            marker => {
+                if !native_reserved {
+                    reserve_native(context, &target.path);
+                }
+                let marker_is_private = marker.is_ok_and(|entry| entry.is_some());
+                return inspect_native(context, target, &directory, marker_is_private, max_events);
+            }
+        }
+    }
     let prepared = markers.preparation || markers.completion;
     let staging_name = has_staging_name(&target.path);
     let as_installation = target.name == InputName::InstallationDir;
@@ -363,7 +364,7 @@ pub(crate) fn inspect(context: &mut Context, target: &Target, max_events: u64) -
         LayoutKind::Mixed => {
             context.report(draft(FindingCode::LayoutMixed));
             if as_installation && prepared {
-                describe_setup_records(context, target, false);
+                describe_setup_records(context, target, native_reserved);
                 outcome.installation = Some(Installation {
                     registry: published_registry(
                         context,

@@ -1,21 +1,29 @@
 use super::{Result, WorkloadCliError as E};
+#[cfg(test)]
 use crate::{
-    broker_registry::{BrokerAuthorityV1, BrokerGrantMutationV1, BrokerRevocationV1},
+    broker_registry::BrokerAuthorityV1,
     control_fs::{PrivateFile, absolute_path},
-    workload::{WorkloadBindingIssueV1, WorkloadBindingRevocationV1, WorkloadSubjectV1},
+    workload::WorkloadSubjectV1,
 };
+use crate::{
+    broker_registry::{BrokerGrantMutationV1, BrokerRevocationV1},
+    workload::{WorkloadBindingIssueV1, WorkloadBindingRevocationV1},
+};
+#[cfg(test)]
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::net::IpAddr;
+#[cfg(test)]
 use std::{
     io::Read,
-    net::IpAddr,
     os::fd::{AsFd, AsRawFd},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 
+#[cfg(test)]
 pub(super) const MAX_INPUT: u64 = 16_384;
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -28,6 +36,7 @@ pub(super) enum Action {
     BrokerRevoke,
 }
 
+#[cfg(test)]
 impl Action {
     pub fn name(self) -> &'static str {
         match self {
@@ -40,6 +49,7 @@ impl Action {
     }
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Manifest {
@@ -79,6 +89,7 @@ pub(super) enum Manifest {
     },
 }
 
+#[cfg(test)]
 fn required_revision<'de, D: serde::Deserializer<'de>>(
     decoder: D,
 ) -> std::result::Result<Option<u64>, D::Error> {
@@ -138,6 +149,7 @@ impl Request {
     }
 }
 
+#[cfg(test)]
 impl Manifest {
     pub fn read(path: &Path) -> Result<Self> {
         let bytes = if path == Path::new("-") {
@@ -274,6 +286,7 @@ impl Manifest {
     }
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ControlWire {
@@ -286,6 +299,7 @@ struct ControlWire {
     ca_bundle_file: Option<PathBuf>,
 }
 
+#[cfg(test)]
 pub(super) struct Control {
     pub source: PrivateFile,
     pub gateway: reqwest::Url,
@@ -295,6 +309,7 @@ pub(super) struct Control {
     pub ca_bundle_file: Option<PathBuf>,
 }
 
+#[cfg(test)]
 impl Control {
     pub fn load(path: &Path) -> Result<Self> {
         let source = PrivateFile::open(
@@ -372,6 +387,7 @@ pub(super) fn origin(value: &str) -> Result<reqwest::Url> {
     Ok(origin)
 }
 
+#[cfg(test)]
 fn read_stdin() -> Result<Vec<u8>> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let stdin = std::io::stdin();

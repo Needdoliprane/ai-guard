@@ -20,7 +20,7 @@
     "exit_code": 0,
     "counts": {
       "ok": 3,
-      "info": 4,
+      "info": 3,
       "warning": 1,
       "error": 0,
       "unknown": 0,
@@ -44,8 +44,8 @@
   "layouts": [
     {
       "input": "installation_dir",
-      "kind": "prepared_installation",
-      "preparation": "complete",
+      "kind": "native_oidc_installation",
+      "preparation": "publication_visible",
       "oidc_file_version": 2
     }
   ],
@@ -54,11 +54,7 @@
     "tenant_count": 1
   },
   "identity": {
-    "technical_key_references": {
-      "present": 2,
-      "absent": 0,
-      "unknown": 0
-    },
+    "technical_key_references": null,
     "sso": {
       "file_version": 2,
       "issuer": "http://keycloak.ai-guard.test:18080/realms/ai-guard-demo",
@@ -153,78 +149,6 @@
       "single_link": true,
       "private_rule": "not_evaluated",
       "content": "not_read"
-    },
-    {
-      "owner": {
-        "kind": "installation",
-        "id": null,
-        "masked": false
-      },
-      "role": "setup_material",
-      "consumer": "setup_recovery",
-      "location": "inside_root",
-      "display": "<installation>/authentication-creation.json",
-      "presence": "present",
-      "entry_kind": "regular_file",
-      "mode": "0600",
-      "owner_is_inspector": true,
-      "single_link": true,
-      "private_rule": "not_evaluated",
-      "content": "not_read"
-    },
-    {
-      "owner": {
-        "kind": "installation",
-        "id": null,
-        "masked": false
-      },
-      "role": "setup_material",
-      "consumer": "setup_recovery",
-      "location": "inside_root",
-      "display": "<installation>/authentication-origin.json",
-      "presence": "present",
-      "entry_kind": "regular_file",
-      "mode": "0600",
-      "owner_is_inspector": true,
-      "single_link": true,
-      "private_rule": "not_evaluated",
-      "content": "not_read"
-    },
-    {
-      "owner": {
-        "kind": "tenant",
-        "id": "ai-guard-demo",
-        "masked": false
-      },
-      "role": "runner",
-      "consumer": "gateway_token_reader",
-      "location": "inside_root",
-      "display": "<installation>/tenants/ai-guard-demo/runner",
-      "presence": "present",
-      "entry_kind": "regular_file",
-      "mode": "0600",
-      "owner_is_inspector": true,
-      "single_link": true,
-      "private_rule": "not_evaluated",
-      "content": "not_read"
-    },
-    {
-      "owner": {
-        "kind": "tenant",
-        "id": "ai-guard-demo",
-        "masked": false
-      },
-      "role": "viewer",
-      "consumer": "gateway_token_reader",
-      "location": "inside_root",
-      "display": "<installation>/tenants/ai-guard-demo/viewer",
-      "presence": "present",
-      "entry_kind": "regular_file",
-      "mode": "0600",
-      "owner_is_inspector": true,
-      "single_link": true,
-      "private_rule": "not_evaluated",
-      "content": "not_read"
     }
   ],
   "providers": null,
@@ -263,27 +187,7 @@
   ],
   "findings": [
     {
-      "code": "layout.legacy_commands_do_not_read_this_layout",
-      "axis": "layout",
-      "status": "info",
-      "basis": "inferred",
-      "scope": {
-        "kind": "input",
-        "input": "installation_dir"
-      },
-      "origin": {
-        "sources": [],
-        "consumer": null,
-        "assumes": []
-      },
-      "message": "The commands init, up, down, run, worker-status, worker-resume, worker-stop, export-workspace and providers read a historical config directory. Online audit checks with verify-audit authenticate with a nominative operator credential file rather than reading this layout directly.",
-      "action": "Use a separate historical config directory for those legacy commands. For an online tenant audit check, run agentsandbox verify-audit --credential-file FILE --gateway URL with a nominative operator credential holding ReadTenantMetadata. The gateway reads the installation through its registry and its OIDC file.",
-      "requires": null,
-      "subjects": null,
-      "details": null
-    },
-    {
-      "code": "layout.prepared_installation",
+      "code": "layout.native_oidc_publication_visible",
       "axis": "layout",
       "status": "info",
       "basis": "observed",
@@ -293,11 +197,11 @@
       },
       "origin": {
         "sources": [],
-        "consumer": null,
+        "consumer": "agentsandbox setup resume",
         "assumes": []
       },
-      "message": "This directory has the layout published by agentsandbox setup prepare: a tenant registry, an OIDC file and one private directory per tenant.",
-      "action": "No action is needed for the layout. The gateway reads this installation through its registry and its OIDC file.",
+      "message": "The native OIDC closure manifest is visible. Its contents and publication durability are unverified.",
+      "action": "Stop the controls, then confirm the retained publication with agentsandbox setup resume --recovery-dir \"<installation>\" --confirm-control-stopped.",
       "requires": null,
       "subjects": null,
       "details": null

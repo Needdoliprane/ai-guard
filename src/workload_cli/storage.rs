@@ -1,6 +1,8 @@
+#[cfg(test)]
+use super::manifest::{Control, Manifest};
 use super::{
     Result, WorkloadCliError as E,
-    manifest::{self, Action, Control, Manifest, Request},
+    manifest::{self, Action, Request},
 };
 use crate::{
     audit::Store,
@@ -15,6 +17,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
+#[cfg(test)]
 use uuid::Uuid;
 
 const MAX_RECORD: u64 = 16_384;
@@ -64,6 +67,7 @@ pub(super) enum RecordedReceipt {
 }
 
 impl RecordedReceipt {
+    #[cfg(test)]
     pub fn revision(&self) -> u64 {
         match self {
             Self::Binding(value) => value.revision,
@@ -76,6 +80,7 @@ impl RecordedReceipt {
             Self::Broker(value) => value.replayed,
         }
     }
+    #[cfg(test)]
     pub fn normalize(&mut self) {
         match self {
             Self::Binding(value) => value.replayed = false,
@@ -92,6 +97,7 @@ pub(super) struct Operation {
     readonly: bool,
 }
 
+#[cfg(test)]
 fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec_pretty(value).map_err(|_| E::UnsafeState)?;
     if bytes.len() as u64 > MAX_RECORD {
@@ -100,6 +106,7 @@ fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(test)]
 fn save(directory: &Directory, name: &str, bytes: &[u8]) -> Result<PrivateFile> {
     let file = directory
         .persistent_create(name, bytes)
@@ -111,6 +118,7 @@ fn save(directory: &Directory, name: &str, bytes: &[u8]) -> Result<PrivateFile> 
 }
 
 impl Operation {
+    #[cfg(test)]
     pub fn prepare(
         manifest: Manifest,
         control: &Control,
@@ -182,6 +190,7 @@ impl Operation {
         Ok(operation)
     }
 
+    #[cfg(test)]
     fn synchronize_preparation(&self) -> Result<()> {
         if self.readonly {
             return Err(E::UnsafeState);
@@ -199,6 +208,7 @@ impl Operation {
         self.revalidate()
     }
 
+    #[cfg(test)]
     pub fn open(path: &Path) -> Result<Self> {
         let operation = Self::open_existing(path, false)?;
         operation.synchronize_preparation()?;
@@ -251,6 +261,7 @@ impl Operation {
         Ok(operation)
     }
 
+    #[cfg(test)]
     pub fn require_control(&self, control: &Control) -> Result<()> {
         if self.recovery.gateway != control.gateway.as_str()
             || self.recovery.expected_tenant_id != control.expected_tenant_id
@@ -323,6 +334,7 @@ impl Operation {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn confirm_scope(&self, protocol: &ControlProtocolV1) -> Result<()> {
         if self.readonly {
             return Err(E::UnsafeState);
@@ -346,6 +358,7 @@ impl Operation {
         self.revalidate()
     }
 
+    #[cfg(test)]
     pub fn has_scope(&self) -> Result<bool> {
         self.revalidate()?;
         Ok(self.read_record::<Scope>("scope", "scope.json")?.is_some())
@@ -369,6 +382,7 @@ impl Operation {
         Ok(Some(record.receipt))
     }
 
+    #[cfg(test)]
     pub fn save_receipt(&self, receipt: &RecordedReceipt) -> Result<()> {
         if self.readonly {
             return Err(E::UnsafeState);
@@ -470,6 +484,7 @@ impl Operation {
         Ok((issue.clone(), receipt, credential, retained))
     }
 
+    #[cfg(test)]
     fn publish(&self, target: &str, file: &str, value: &impl Serialize) -> Result<()> {
         if self.readonly {
             return Err(E::UnsafeState);
@@ -514,6 +529,7 @@ impl Operation {
             .map_err(|_| E::UnsafeState)
     }
 
+    #[cfg(test)]
     pub fn report(
         &self,
         status: &str,
@@ -551,6 +567,7 @@ impl Operation {
         super::print_json(&report, &secrets)
     }
 
+    #[cfg(test)]
     pub fn protect(&self, value: &impl Serialize, current_runner: &str) -> Result<()> {
         let value = serde_json::to_value(value).map_err(|_| E::UnsafeState)?;
         let mut secrets = vec![current_runner];

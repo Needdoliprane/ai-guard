@@ -1,22 +1,29 @@
-//! Explicit operator provisioning through the workload binding and broker APIs.
-//! Private preparations survive the process; receipts describe historical recording.
+//! Retained workload binding loader for relay endpoints.
+//! Legacy runner-token CLI provisioning (`agentsandbox workload`) has been removed in V1;
+//! test-only harnesses retain the legacy helper under `#[cfg(test)]`.
+#[cfg(test)]
 use clap::{Args, Subcommand};
+#[cfg(test)]
 use serde::Serialize;
+#[cfg(test)]
 use std::{io::Write, path::PathBuf};
 
 pub(crate) mod broker_binding;
+#[cfg(test)]
 mod http;
 mod manifest;
 mod storage;
 
 type Result<T> = std::result::Result<T, WorkloadCliError>;
 
+#[cfg(test)]
 #[derive(Args)]
 pub struct WorkloadArgs {
     #[command(subcommand)]
     command: WorkloadCommand,
 }
 
+#[cfg(test)]
 #[derive(Subcommand)]
 enum WorkloadCommand {
     /// Prepare an immutable request locally; credential issue/rotation also creates a private key.
@@ -42,6 +49,7 @@ enum WorkloadCommand {
     },
 }
 
+#[cfg(test)]
 #[derive(Args)]
 struct Connection {
     #[arg(long)]
@@ -97,6 +105,7 @@ impl std::fmt::Display for WorkloadCliError {
 }
 impl std::error::Error for WorkloadCliError {}
 
+#[cfg(test)]
 pub async fn run(args: WorkloadArgs) -> Result<()> {
     match args.command {
         WorkloadCommand::Prepare {
@@ -130,6 +139,7 @@ pub async fn run(args: WorkloadArgs) -> Result<()> {
     }
 }
 
+#[cfg(test)]
 async fn apply(args: Connection) -> Result<()> {
     let operation = storage::Operation::open(&args.operation_dir)?;
     let control = manifest::Control::load(&args.control_file)?;
@@ -160,6 +170,7 @@ async fn apply(args: Connection) -> Result<()> {
     operation.report("operation_recorded", Some(&receipt), &[material.token()])
 }
 
+#[cfg(test)]
 fn print_json(value: &impl Serialize, secrets: &[&str]) -> Result<()> {
     let value = serde_json::to_value(value).map_err(|_| WorkloadCliError::Output)?;
     if contains_literal(&value, secrets) {
@@ -175,6 +186,7 @@ fn print_json(value: &impl Serialize, secrets: &[&str]) -> Result<()> {
 
 /// Compare decoded literals before JSON escaping can hide a recoverable key.
 /// Field names and values follow the same literal rule, with no semantic guess.
+#[cfg(test)]
 fn contains_literal(value: &serde_json::Value, secrets: &[&str]) -> bool {
     let protected = |text: &str| {
         secrets

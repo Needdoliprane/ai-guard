@@ -6,8 +6,7 @@
 //! sources named by `--human-sources-manifest` and its companion options. The
 //! command takes every owner lock of the union, without waiting, and opens
 //! only that tenant's Store, which records a startup incarnation; every owned
-//! command therefore requires `--confirm-control-stopped`. `--data` keeps the
-//! historical format 13 path.
+//! command therefore requires `--confirm-control-stopped`.
 use super::{
     failure::{RetentionFailure, code, refusal},
     policy::AuditRetentionPolicyV1,
@@ -19,7 +18,6 @@ use crate::{
         HumanSourceKindV1,
         startup::{HumanOwnedMaintenanceBundle, HumanOwnedStartupBundle, HumanOwnedStartupRequest},
     },
-    redaction::Redactor,
 };
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -37,8 +35,6 @@ pub struct AuditRetentionArgs {
 
 #[derive(Subcommand, Debug)]
 enum RetentionCommand {
-    /// Install the retention capability once, after a verified new backup.
-    Install(InstallArgs),
     /// Show, without effect, the next segment that the policy admits.
     Plan(PlanArgs),
     /// Archive a reviewed segment into a new directory, then reclaim its leaf events.
@@ -50,23 +46,17 @@ enum RetentionCommand {
 }
 
 #[derive(Args, Debug)]
+#[command(group(
+    clap::ArgGroup::new("owned_selection")
+        .required(true)
+        .args(["human_sources_manifest"])
+))]
 struct StoreArgs {
-    /// Existing private SQLite tenant store of the historical format 13.
-    #[arg(
-        long,
-        required_unless_present = "human_sources_manifest",
-        conflicts_with = "human_sources_manifest"
-    )]
-    data: Option<PathBuf>,
     #[arg(long)]
     tenant_id: String,
     /// The audit event bound the gateway uses for this store.
     #[arg(long, default_value_t = 100_000)]
     max_events: u64,
-    /// The payload byte cap the gateway uses for a `--data` store
-    /// (`--audit-max-bytes`, default 256 MiB).
-    #[arg(long, conflicts_with = "human_sources_manifest")]
-    audit_max_bytes: Option<u64>,
     #[command(flatten)]
     owned: OwnedSourceArgs,
 }
@@ -125,18 +115,6 @@ struct CheckpointArgs {
 }
 
 #[derive(Args, Debug)]
-struct InstallArgs {
-    #[command(flatten)]
-    store: StoreArgs,
-    /// New private backup path; an existing destination is never overwritten.
-    #[arg(long)]
-    backup: PathBuf,
-    /// Operator attestation: gateway, dashboard and brokers are stopped; not runtime fencing.
-    #[arg(long, required = true)]
-    confirm_control_stopped: bool,
-}
-
-#[derive(Args, Debug)]
 struct PlanArgs {
     #[command(flatten)]
     store: StoreArgs,
@@ -148,8 +126,7 @@ struct PlanArgs {
     through_seq: Option<i64>,
     #[command(flatten)]
     checkpoints: CheckpointArgs,
-    /// Operator attestation, required with owned sources: gateway, dashboard
-    /// and brokers are stopped; not runtime fencing.
+    /// Operator attestation: gateway, dashboard and brokers are stopped; not runtime fencing.
     #[arg(long)]
     confirm_control_stopped: bool,
 }
@@ -260,33 +237,6 @@ pub struct Completed {
     pub stdout: String,
 }
 
-fn check_max_events(args: &StoreArgs) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        (1..=1_000_000).contains(&args.max_events),
-        RetentionFailure::new(code::RANGE_INVALID, "--max-events must be 1 to 1000000")
-    );
-    Ok(())
-}
-
-/// The historical `--data` Store (format 13).
-fn open(args: &StoreArgs) -> anyhow::Result<Store> {
-    check_max_events(args)?;
-    let data = args
-        .data
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("--data or --human-sources-manifest is required"))?;
-    Store::open_existing_for_tenant(
-        data,
-        &args.tenant_id,
-        Redactor::new(vec![]),
-        args.max_events,
-    )?
-    .with_physical_bytes(
-        args.audit_max_bytes
-            .unwrap_or(crate::audit::DEFAULT_PHYSICAL_BYTES),
-    )
-}
-
 /// The selected tenant source of an owned union opened like the gateway.
 struct OwnedTenant {
     bundle: HumanOwnedMaintenanceBundle,
@@ -385,15 +335,6 @@ fn opening_refusal(error: anyhow::Error) -> anyhow::Error {
     anyhow::anyhow!(crate::human_authority::startup::OWNED_STARTUP_REFUSED)
 }
 
-fn owned(args: &StoreArgs) -> bool {
-    args.owned.human_sources_manifest.is_some()
-}
-
-/// The library entry without an owned-source opener refuses owned options.
-fn no_owned_opener(_: &OwnedSourceArgs, _: u64) -> anyhow::Result<HumanOwnedStartupRequest> {
-    anyhow::bail!("owned sources are opened only by the agentsandbox binary")
-}
-
 fn kept_positions(args: &CheckpointArgs, tenant_id: &str) -> anyhow::Result<BTreeSet<i64>> {
     anyhow::ensure!(
         args.without_signed_checkpoints != !args.checkpoint_dir.is_empty(),
@@ -434,53 +375,13 @@ fn execute(
     now: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<(i32, Value)> {
     match args.command {
-        RetentionCommand::Install(args) => {
-            if owned(&args.store) {
-                return Err(RetentionFailure::new(
-                    code::NATIVE_STORE,
-                    "a native V1 store carries audit retention from its creation; run plan and apply through its owned sources",
-                )
-                .into());
-            }
-            anyhow::ensure!(
-                args.confirm_control_stopped,
-                "stop the control plane and all brokers before installing retention"
-            );
-            let store = open(&args.store)?;
-            let report = store.install_audit_retention(&args.backup)?;
-            Ok((
-                0,
-                command(
-                    "install",
-                    json!({
-                        "tenant_id": args.store.tenant_id,
-                        "backup_path": report.backup_path,
-                        "backup_head_seq": report.backup_head_seq,
-                        "backup_head_hash": report.backup_head_hash,
-                        "genesis_seq": report.genesis_seq,
-                        "genesis_hash": report.genesis_hash,
-                    }),
-                ),
-            ))
-        }
         RetentionCommand::Plan(args) => {
             let policy = AuditRetentionPolicyV1::load(&args.policy)?;
             let kept = kept_positions(&args.checkpoints, &args.store.tenant_id)?;
-            let planned = if owned(&args.store) {
-                OwnedTenant::open(&args.store, args.confirm_control_stopped, opener)?.with_epochs(
-                    |store, epochs| {
-                        store.audit_retention_plan_scoped(
-                            epochs,
-                            &policy,
-                            now,
-                            args.through_seq,
-                            &kept,
-                        )
-                    },
-                )?
-            } else {
-                open(&args.store)?.audit_retention_plan(&policy, now, args.through_seq, &kept)?
-            };
+            let planned = OwnedTenant::open(&args.store, args.confirm_control_stopped, opener)?
+                .with_epochs(|store, epochs| {
+                    store.audit_retention_plan_scoped(epochs, &policy, now, args.through_seq, &kept)
+                })?;
             Ok((0, command("plan", serde_json::to_value(planned)?)))
         }
         RetentionCommand::Apply(args) => {
@@ -498,53 +399,33 @@ fn execute(
                 archive_dir: &args.archive_dir,
                 kept_positions: &kept,
             };
-            let receipt = if owned(&args.store) {
-                OwnedTenant::open(&args.store, args.confirm_control_stopped, opener)?.with_epochs(
-                    |store, epochs| store.apply_audit_retention_scoped(epochs, &request),
-                )?
-            } else {
-                open(&args.store)?.apply_audit_retention(&request)?
-            };
+            let receipt = OwnedTenant::open(&args.store, args.confirm_control_stopped, opener)?
+                .with_epochs(|store, epochs| {
+                    store.apply_audit_retention_scoped(epochs, &request)
+                })?;
             Ok((0, command("apply", serde_json::to_value(receipt)?)))
         }
         RetentionCommand::Verify(args) => {
-            let report = if owned(&args.store) {
-                OwnedTenant::open(&args.store, args.confirm_control_stopped, opener)?.with_epochs(
-                    |store, epochs| store.verify_audit_archives_scoped(epochs, &args.archive_dir),
-                )?
-            } else {
-                open(&args.store)?.verify_audit_archives(&args.archive_dir)?
-            };
+            let report = OwnedTenant::open(&args.store, args.confirm_control_stopped, opener)?
+                .with_epochs(|store, epochs| {
+                    store.verify_audit_archives_scoped(epochs, &args.archive_dir)
+                })?;
             let exit = if report.verdict == "verified" { 0 } else { 2 };
             Ok((exit, serde_json::to_value(report)?))
         }
         RetentionCommand::Export(args) => {
-            let archive = if owned(&args.store) {
-                OwnedTenant::open(&args.store, args.confirm_control_stopped, opener)?.with_epochs(
-                    |store, epochs| {
-                        store.export_audit_archive_scoped(
-                            epochs,
-                            &args.archive_dir,
-                            args.first_seq,
-                            args.last_seq,
-                        )
-                    },
-                )?
-            } else {
-                open(&args.store)?.export_audit_archive(
-                    &args.archive_dir,
-                    args.first_seq,
-                    args.last_seq,
-                )?
-            };
+            let archive = OwnedTenant::open(&args.store, args.confirm_control_stopped, opener)?
+                .with_epochs(|store, epochs| {
+                    store.export_audit_archive_scoped(
+                        epochs,
+                        &args.archive_dir,
+                        args.first_seq,
+                        args.last_seq,
+                    )
+                })?;
             Ok((0, command("export", json!({ "archive": archive }))))
         }
     }
-}
-
-/// Run one command on a historical `--data` Store; owned options refuse.
-pub fn run(args: AuditRetentionArgs) -> Completed {
-    run_with(args, &no_owned_opener)
 }
 
 fn execute_backup(args: AuditBackupArgs, opener: OwnedOpener<'_>) -> anyhow::Result<(i32, Value)> {

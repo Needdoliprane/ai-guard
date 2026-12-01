@@ -5,26 +5,16 @@ inspected  installation directory "<installation>" (from --installation-dir)
 result     OK - 0 error, 0 unknown, 1 warning; 12 not checked, 14 not available
 
 LAYOUT
-  installation directory "<installation>"  prepared installation
-          preparation complete; OIDC file version 2
-  [info] layout.legacy_commands_do_not_read_this_layout
-          The commands init, up, down, run, worker-status, worker-resume, worker-stop,
-          export-workspace and providers read a historical config directory. Online audit checks
-          with verify-audit authenticate with a nominative operator credential file rather than
-          reading this layout directly.
-          scope    input installation_dir
-          basis    inferred
-          action   Use a separate historical config directory for those legacy commands. For an
-                   online tenant audit check, run agentsandbox verify-audit --credential-file FILE
-                   --gateway URL with a nominative operator credential holding ReadTenantMetadata.
-                   The gateway reads the installation through its registry and its OIDC file.
-  [info] layout.prepared_installation
-          This directory has the layout published by agentsandbox setup prepare: a tenant registry,
-          an OIDC file and one private directory per tenant.
+  installation directory "<installation>"  native oidc installation
+          preparation publication visible; OIDC file version 2
+  [info] layout.native_oidc_publication_visible
+          The native OIDC closure manifest is visible. Its contents and publication durability are
+          unverified.
           scope    input installation_dir
           basis    observed
-          action   No action is needed for the layout. The gateway reads this installation through
-                   its registry and its OIDC file.
+          applies  agentsandbox setup resume
+          action   Stop the controls, then confirm the retained publication with agentsandbox setup
+                   resume --recovery-dir "<installation>" --confirm-control-stopped.
 
 TOPOLOGY
   tenant model  registry; 1 tenant
@@ -37,7 +27,6 @@ TOPOLOGY
           action   No action is needed.
 
 IDENTITY
-  technical key references  2 present, 0 absent, 0 unknown
   OIDC file version  2
   issuer  "http://keycloak.ai-guard.test:18080/realms/ai-guard-demo"
   provider label  "Keycloak DEMO"
@@ -104,18 +93,6 @@ CREDENTIAL REFERENCES
   setup material of installation  "<installation>/completion.json"
           present; regular file; mode 0600; owned by the inspecting account; single link; private
           rule not evaluated; reader setup recovery; content not read
-  setup material of installation  "<installation>/authentication-creation.json"
-          present; regular file; mode 0600; owned by the inspecting account; single link; private
-          rule not evaluated; reader setup recovery; content not read
-  setup material of installation  "<installation>/authentication-origin.json"
-          present; regular file; mode 0600; owned by the inspecting account; single link; private
-          rule not evaluated; reader setup recovery; content not read
-  runner of tenant "ai-guard-demo"  "<installation>/tenants/ai-guard-demo/runner"
-          present; regular file; mode 0600; owned by the inspecting account; single link; private
-          rule not evaluated; reader gateway token reader; content not read
-  viewer of tenant "ai-guard-demo"  "<installation>/tenants/ai-guard-demo/viewer"
-          present; regular file; mode 0600; owned by the inspecting account; single link; private
-          rule not evaluated; reader gateway token reader; content not read
   [info] reference.setup_secret_material_present
           The setup recovery record that holds the generated tokens is present. It is never
           displayed and was not opened.
