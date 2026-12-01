@@ -463,11 +463,13 @@ async fn confinement_case(
             },
         )
         .await;
+    let rejected_error =
+        rejected.expect_err("deliberately mismatched volume must reject the probe");
     assert!(
-        rejected
-            .expect_err("deliberately mismatched volume must reject the probe")
+        rejected_error.chain().any(|cause| cause
             .to_string()
-            .contains("expected workspace volume missing")
+            .contains("expected workspace volume missing")),
+        "unexpected rejected probe error chain: {rejected_error:#}"
     );
     let remaining = runtime
         .cli(

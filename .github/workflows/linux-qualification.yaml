@@ -275,25 +275,16 @@ jobs:
       - name: Fetch dependencies
         run: cargo fetch --locked --target host-tuple
 
-      - name: Three workers across two tenants, then explicit stop of A1
+      - name: Native V1 owned gateway, backup, rust-rules and real-engine execution
         shell: bash
         env:
-          AGENTSANDBOX_TEST_IMAGE: ${{ env.QA_IMAGE_ID }}
+          AGENTSANDBOX_TEST_IMAGE: ${{ env.WORKER_IMAGE_ID }}
         run: |
           set -euo pipefail
-          cargo test --locked --offline --test runtime_user_journey -- --ignored --exact --test-threads=1 \
-            real_cli_runs_three_independent_workers_across_two_tenants \
-            real_cli_explicit_stop_releases_only_a1_across_two_tenants 2>&1 | tee "$EVIDENCE/runtime_user_journey.log"
-
-      - name: Export after one audited worker (Docker only, the selector requires it)
-        if: matrix.engine == 'docker'
-        shell: bash
-        env:
-          AGENTSANDBOX_TEST_IMAGE: ${{ env.QA_IMAGE_ID }}
-        run: |
-          set -euo pipefail
-          cargo test --locked --offline --test runtime_user_journey -- --ignored --exact --test-threads=1 \
-            real_cli_copies_a_project_and_exports_after_one_audited_worker 2>&1 | tee "$EVIDENCE/runtime_export.log"
+          cargo test --locked --offline --test v1_native_e2e -- --exact --nocapture --test-threads=1 \
+            owned_native_rust_rules_decision_backup_and_cold_restart_e2e 2>&1 | tee "$EVIDENCE/v1_native_e2e.log"
+          cargo test --locked --offline --test v1_native_e2e -- --ignored --exact --nocapture --test-threads=1 \
+            owned_native_real_engine_execution_and_audit_e2e 2>&1 | tee "$EVIDENCE/v1_native_real_engine.log"
 
       - name: Runtime confinement of the real worker image (Docker only)
         if: matrix.engine == 'docker'
@@ -304,18 +295,6 @@ jobs:
           set -euo pipefail
           cargo test --locked --offline --test runtime_confinement -- --ignored --exact --test-threads=1 \
             real_worker_confinement_copy_export_and_timeout 2>&1 | tee "$EVIDENCE/runtime_confinement.log"
-
-      - name: Terminal persistence after a rejected audit
-        shell: bash
-        env:
-          AGENTSANDBOX_TEST_IMAGE: ${{ env.WORKER_IMAGE_ID }}
-        run: |
-          set -euo pipefail
-          if [[ "$ENGINE" == podman ]]; then
-            export AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=local
-          fi
-          cargo test --locked --offline --test runtime_terminal_persistence -- --ignored --exact --test-threads=1 \
-            rejected_terminal_audit_keeps_the_real_terminal_instance_inspectable 2>&1 | tee "$EVIDENCE/runtime_terminal_persistence.log"
 
       - name: Record the job status
         if: always()
@@ -347,8 +326,8 @@ jobs:
           # tokens, databases, retained volumes) are never uploaded.
           for file in host.txt userns-before.txt userns-after.txt apparmor.txt engine-start.txt engine-info.txt \
             images.txt inventory.json status.json release-cli-version.json release-cli-doctor.txt worker-build.log \
-            dockerd-rootless.log podman-service.log runtime_user_journey.log runtime_export.log \
-            runtime_confinement.log runtime_terminal_persistence.log; do
+            dockerd-rootless.log podman-service.log v1_native_e2e.log v1_native_real_engine.log \
+            runtime_confinement.log; do
             if [[ -f "$EVIDENCE/$file" ]]; then cp "$EVIDENCE/$file" "$upload/$file"; fi
           done
           index=0

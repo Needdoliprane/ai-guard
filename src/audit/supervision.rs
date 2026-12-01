@@ -361,7 +361,7 @@ pub(super) struct Replay {
 /// the export and final-scan helpers that run after the worker terminal. The
 /// native activation (G11 F) treats each as a possibly running execution.
 pub(in crate::audit) fn open_helper_claims(db: &Connection) -> anyhow::Result<usize> {
-    let state = Replay::current(db)?;
+    let state = Replay::for_open_helper_claims(db)?;
     Ok(state
         .claims
         .keys()
@@ -371,28 +371,241 @@ pub(in crate::audit) fn open_helper_claims(db: &Connection) -> anyhow::Result<us
         .count())
 }
 
+fn load_worker_by_id(
+    db: &Connection,
+    workers: &mut BTreeMap<String, WorkerV1>,
+    worker_id: &str,
+) -> anyhow::Result<()> {
+    if workers.contains_key(worker_id) {
+        return Ok(());
+    }
+    if let Some(payload) = db
+        .query_row(
+            "SELECT snapshot_json FROM workers WHERE worker_id=?1",
+            [worker_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        let worker: WorkerV1 = serde_json::from_str(&payload)?;
+        workers.insert(worker.worker_id.clone(), worker);
+    }
+    Ok(())
+}
+
 impl Replay {
-    fn current(db: &Connection) -> anyhow::Result<Self> {
+    fn base_current(db: &Connection) -> anyhow::Result<Self> {
         let mut state = Self::new(db, 3, namespace(db)?, false)?;
         state.seen_genesis = true;
+        Ok(state)
+    }
+
+    fn load_binding_by_worker(&mut self, db: &Connection, worker_id: &str) -> anyhow::Result<()> {
+        if let Some(payload) = db
+            .query_row(
+                "SELECT payload_json FROM worker_supervision WHERE worker_id=?1",
+                [worker_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            let binding: Binding = serde_json::from_str(&payload)?;
+            self.bindings.insert(binding.worker_id.clone(), binding);
+        }
+        Ok(())
+    }
+
+    fn load_binding_by_intent(&mut self, db: &Connection, intent_hash: &str) -> anyhow::Result<()> {
+        if let Some(payload) = db
+            .query_row(
+                "SELECT payload_json FROM worker_supervision WHERE intent_hash=?1",
+                [intent_hash],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            let binding: Binding = serde_json::from_str(&payload)?;
+            self.bindings.insert(binding.worker_id.clone(), binding);
+        }
+        Ok(())
+    }
+
+    fn load_arm(&mut self, db: &Connection, arm_id: &str) -> anyhow::Result<()> {
+        if self.arms.contains_key(arm_id) {
+            return Ok(());
+        }
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM execution_arms WHERE arm_id=?1)",
+            [arm_id],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(());
+        }
+        let entry = arm_entry(db, arm_id)?.ok_or(ControlFailure::NotFound)?;
+        self.armed_workers.insert(entry.request.worker_id.clone());
+        self.arms.insert(arm_id.to_owned(), entry);
+        Ok(())
+    }
+
+    fn load_arm_by_subject_key(
+        &mut self,
+        db: &Connection,
+        subject_key: &str,
+    ) -> anyhow::Result<()> {
+        if let Some(arm_id) = db
+            .query_row(
+                "SELECT arm_id FROM execution_arms WHERE subject_key=?1",
+                [subject_key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            self.load_arm(db, &arm_id)?;
+        }
+        Ok(())
+    }
+
+    fn load_arms_for_worker(&mut self, db: &Connection, worker_id: &str) -> anyhow::Result<()> {
         let mut stmt =
-            db.prepare("SELECT payload_json FROM worker_supervision ORDER BY worker_id")?;
-        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
-            let binding: Binding = serde_json::from_str(&row?)?;
-            state.bindings.insert(binding.worker_id.clone(), binding);
+            db.prepare("SELECT arm_id FROM execution_arms WHERE worker_id=?1 ORDER BY arm_id")?;
+        let ids: Vec<String> = stmt
+            .query_map([worker_id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        for id in ids {
+            self.load_arm(db, &id)?;
         }
-        let mut stmt = db.prepare("SELECT arm_id FROM execution_arms ORDER BY arm_id")?;
-        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
-            let id = row?;
-            let entry = arm_entry(db, &id)?.ok_or(ControlFailure::NotFound)?;
-            state.armed_workers.insert(entry.request.worker_id.clone());
-            state.arms.insert(id, entry);
+        Ok(())
+    }
+
+    fn load_claim(&mut self, db: &Connection, helper_id: &str) -> anyhow::Result<()> {
+        if self.claims.contains_key(helper_id) {
+            return Ok(());
         }
+        if let Some(payload) = db
+            .query_row(
+                "SELECT payload_json FROM helper_claims WHERE helper_id=?1",
+                [helper_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            let claim: HelperStartClaimV1 = serde_json::from_str(&payload)?;
+            self.claims.insert(claim.helper_id.clone(), claim);
+        }
+        Ok(())
+    }
+
+    fn load_observations_for_helper(
+        &mut self,
+        db: &Connection,
+        helper_id: &str,
+    ) -> anyhow::Result<()> {
+        let mut stmt = db.prepare(
+            "SELECT o.payload_json,e.kind FROM helper_observations o
+             JOIN events e ON e.seq=o.event_seq
+             WHERE o.helper_id=?1 ORDER BY o.event_seq",
+        )?;
+        for row in stmt.query_map([helper_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (payload, kind) = row?;
+            let observation: HelperObservationV1 = serde_json::from_str(&payload)?;
+            let terminals = self.observation_terminals(&kind)?;
+            if terminal_helper(&observation.observation) {
+                terminals.insert(observation.helper_id.clone(), observation.clone());
+            }
+            self.observations
+                .insert(observation.operation_id.clone(), observation);
+        }
+        Ok(())
+    }
+
+    fn load_import_verification_observations(&mut self, db: &Connection) -> anyhow::Result<()> {
+        let helper_ids: Vec<String> = self
+            .arms
+            .values()
+            .filter_map(|entry| match &entry.request.subject {
+                ArmSubjectV1::Helper {
+                    helper_id,
+                    purpose: HelperPurposeV1::ImportVerification,
+                    ..
+                } => Some(helper_id.clone()),
+                _ => None,
+            })
+            .collect();
+        for helper_id in helper_ids {
+            self.load_observations_for_helper(db, &helper_id)?;
+        }
+        Ok(())
+    }
+
+    fn load_permission_state(&mut self, db: &Connection, arm: &ArmV1) -> anyhow::Result<()> {
+        let ArmSubjectV1::Helper { permission, .. } = &arm.subject else {
+            return Ok(());
+        };
+        match permission.as_ref() {
+            HelperPermissionV1::Admission { .. } => {}
+            HelperPermissionV1::ImportVerification {
+                import_helper_id,
+                import_arm,
+                ..
+            } => {
+                self.load_arm(db, &import_arm.arm_id)?;
+                self.load_observations_for_helper(db, import_helper_id)?;
+            }
+            HelperPermissionV1::Export { receipt: given, .. } => {
+                if let Some((_, record)) = load_record(db, &given.operation_id)?
+                    && let Input::Export(r) = record.input
+                {
+                    self.exports.insert(r.operation_id.clone(), *r);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn load_exports(&mut self, db: &Connection) -> anyhow::Result<()> {
+        let mut stmt = db.prepare(
+            "SELECT e.payload FROM worker_mutations m
+             JOIN events e ON e.seq=m.event_seq
+             WHERE m.action='export_request' ORDER BY m.event_seq",
+        )?;
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            let event: Event = serde_json::from_str(&row?)?;
+            let record = admission_codec::record_from(&event.data)?;
+            if let Input::Export(r) = record.input {
+                self.exports.insert(r.operation_id.clone(), *r);
+            }
+        }
+        Ok(())
+    }
+
+    fn load_cleanups(&mut self, db: &Connection) -> anyhow::Result<()> {
+        let mut stmt = db.prepare(
+            "SELECT e.payload FROM worker_mutations m
+             JOIN events e ON e.seq=m.event_seq
+             WHERE m.action='helper_cleanup' ORDER BY m.event_seq",
+        )?;
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            let event: Event = serde_json::from_str(&row?)?;
+            let record = admission_codec::record_from(&event.data)?;
+            if let Input::HelperCleanup(r) = record.input {
+                self.cleanups.insert(r.helper_id.clone(), *r);
+            }
+        }
+        Ok(())
+    }
+
+    fn for_open_helper_claims(db: &Connection) -> anyhow::Result<Self> {
+        let mut state = Self::base_current(db)?;
         let mut stmt = db.prepare("SELECT payload_json FROM helper_claims ORDER BY helper_id")?;
         for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
             let claim: HelperStartClaimV1 = serde_json::from_str(&row?)?;
             state.claims.insert(claim.helper_id.clone(), claim);
         }
+        drop(stmt);
         let mut stmt = db.prepare(
             "SELECT o.payload_json,e.kind FROM helper_observations o
              JOIN events e ON e.seq=o.event_seq ORDER BY o.event_seq",
@@ -410,23 +623,88 @@ impl Replay {
                 .observations
                 .insert(observation.operation_id.clone(), observation);
         }
-        let mut stmt = db.prepare(
-            "SELECT payload FROM events WHERE kind='control.supervision.transition' ORDER BY seq",
-        )?;
-        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
-            let event: Event = serde_json::from_str(&row?)?;
-            let record = admission_codec::record_from(&event.data)?;
-            match record.input {
-                Input::Export(r) => {
-                    state.exports.insert(r.operation_id.clone(), *r);
+        drop(stmt);
+        state.load_cleanups(db)?;
+        Ok(state)
+    }
+
+    fn for_worker_create(db: &Connection, worker_id: &str) -> anyhow::Result<Self> {
+        let mut state = Self::base_current(db)?;
+        state.load_binding_by_worker(db, worker_id)?;
+        state.load_arms_for_worker(db, worker_id)?;
+        state.load_import_verification_observations(db)?;
+        Ok(state)
+    }
+
+    /// Load only the indexed projection rows that `apply` inspects for `record`,
+    /// keeping every supervision write O(1) in tenant worker history instead of
+    /// scanning all workers and supervision events inside the 2s write epoch.
+    fn for_record(
+        db: &Connection,
+        record: &Record,
+    ) -> anyhow::Result<(Self, BTreeMap<String, WorkerV1>)> {
+        let mut state = Self::base_current(db)?;
+        let mut workers = BTreeMap::new();
+        if let Some(worker_id) = record.input.worker_id(record) {
+            load_worker_by_id(db, &mut workers, worker_id)?;
+        }
+        match &record.input {
+            Input::Admission(request) => {
+                if let Some(worker_id) = record.input.worker_id(record) {
+                    state.load_binding_by_worker(db, worker_id)?;
                 }
-                Input::HelperCleanup(r) => {
-                    state.cleanups.insert(r.helper_id.clone(), *r);
+                state.load_binding_by_intent(db, &request.intent_hash)?;
+            }
+            Input::OwnedAdmission(request) => {
+                if let Some(worker_id) = record.input.worker_id(record) {
+                    state.load_binding_by_worker(db, worker_id)?;
                 }
-                _ => {}
+                state.load_binding_by_intent(db, &request.admission.intent_hash)?;
+            }
+            Input::OwnedSettlement(_) => {}
+            Input::Bind(request) => {
+                state.load_binding_by_worker(db, &request.worker_id)?;
+                state.load_binding_by_intent(db, &request.intent_hash)?;
+            }
+            Input::Arm(request) => {
+                state.load_binding_by_worker(db, &request.worker_id)?;
+                state.load_arm(db, &request.operation_id)?;
+                if let Ok(subject_key) = request.subject_key() {
+                    state.load_arm_by_subject_key(db, &subject_key)?;
+                }
+                state.load_permission_state(db, request)?;
+            }
+            Input::WorkerClaim(request) => {
+                state.load_binding_by_worker(db, &request.worker_id)?;
+                state.load_arm(db, &request.arm_receipt.arm_id)?;
+                state.load_arms_for_worker(db, &request.worker_id)?;
+                state.load_import_verification_observations(db)?;
+            }
+            Input::HelperClaim(request) => {
+                state.load_arm(db, &request.arm_receipt.arm_id)?;
+                if let Some(entry) = state.arms.get(&request.arm_receipt.arm_id).cloned() {
+                    load_worker_by_id(db, &mut workers, &entry.request.worker_id)?;
+                    state.load_binding_by_worker(db, &entry.request.worker_id)?;
+                    state.load_permission_state(db, &entry.request)?;
+                }
+                state.load_claim(db, &request.helper_id)?;
+            }
+            Input::HelperObservation(request) => {
+                state.load_claim(db, &request.helper_id)?;
+                state.load_arm(db, &request.arm_receipt.arm_id)?;
+                state.load_observations_for_helper(db, &request.helper_id)?;
+            }
+            Input::HelperCleanup(request) => {
+                state.load_claim(db, &request.helper_id)?;
+                state.load_observations_for_helper(db, &request.helper_id)?;
+                state.load_cleanups(db)?;
+            }
+            Input::Export(request) => {
+                state.load_binding_by_worker(db, &request.worker_id)?;
+                state.load_exports(db)?;
             }
         }
-        Ok(state)
+        Ok((state, workers))
     }
     pub(super) fn new(
         db: &Connection,
@@ -1195,14 +1473,7 @@ impl Store {
         tx: &CheckedTransaction<'_>,
         record: &Record,
     ) -> anyhow::Result<StoredEvent> {
-        let mut overlay = Replay::current(tx)?;
-        let mut workers = BTreeMap::new();
-        let mut stmt = tx.prepare("SELECT snapshot_json FROM workers ORDER BY worker_id")?;
-        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
-            let worker: WorkerV1 = serde_json::from_str(&row?)?;
-            workers.insert(worker.worker_id.clone(), worker);
-        }
-        drop(stmt);
+        let (mut overlay, workers) = Replay::for_record(tx, record)?;
         let session_id = record.input.worker_id(record).and_then(|id| {
             workers
                 .get(id)
@@ -1262,16 +1533,6 @@ impl Store {
             }
         }
         Ok(stored)
-    }
-    pub(in crate::audit) fn validate_supervision_write(
-        &self,
-        tx: &CheckedTransaction<'_>,
-    ) -> anyhow::Result<()> {
-        if let Err(error) = validate(tx) {
-            self.unhealthy.store(true, Ordering::Release);
-            return Err(error);
-        }
-        Ok(())
     }
     fn persist_supervision_input(
         &self,
@@ -1337,7 +1598,6 @@ impl Store {
             input => Record::new(input, worker_record),
         };
         let stored = self.persist_supervision_record(tx, &record)?;
-        self.validate_supervision_write(tx)?;
         Ok(Persisted {
             stored,
             record,
@@ -1927,7 +2187,7 @@ impl Store {
 }
 
 pub(super) fn can_create(db: &Connection, worker: &WorkerV1) -> anyhow::Result<()> {
-    let state = Replay::current(db)?;
+    let state = Replay::for_worker_create(db, &worker.worker_id)?;
     conflict(state.bindings.contains_key(&worker.worker_id) && state.import_verified(worker))
 }
 

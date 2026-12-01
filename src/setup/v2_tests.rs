@@ -185,8 +185,8 @@ async fn v2_isolated_demo_http_prepares_native_owned_closure_without_legacy_toke
     // Resume on the completed installation is idempotent.
     storage::resume(&output).unwrap();
 
-    // Opening the prepared installation through the native owned gateway fixture serves live OIDC.
-    // Owned gateways intentionally refuse /auth/oidc/status and serve /auth/oidc/cli-profile.
+    // Opening the prepared installation through the native owned gateway fixture serves live OIDC
+    // on both browser status (/auth/oidc/status) and CLI profile (/auth/oidc/cli-profile).
     let state = native::open_owned_gateway_fixture(&output).unwrap();
     let router = crate::api::gateway_router(state);
     let status_response = router
@@ -200,7 +200,17 @@ async fn v2_isolated_demo_http_prepares_native_owned_closure_without_legacy_toke
         )
         .await
         .unwrap();
-    assert_eq!(status_response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(status_response.status(), StatusCode::OK);
+    let status_body: serde_json::Value = serde_json::from_slice(
+        &status_response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(status_body["enabled"], serde_json::Value::Bool(true));
 
     let profile_response = router
         .oneshot(

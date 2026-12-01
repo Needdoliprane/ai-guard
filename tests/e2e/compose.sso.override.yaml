@@ -11,6 +11,8 @@ services:
       - --container-listen
       - --upstream
       - http://gateway:8787
+      - --human-source-mode
+      - owned_sources
       - --shared-tenants
       - --oidc-web-origin
       - "http://127.0.0.1:${AI_GUARD_TEST_SSO_DASHBOARD_PORT:?Choose a free loopback dashboard port}"

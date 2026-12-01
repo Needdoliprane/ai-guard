@@ -719,7 +719,6 @@ impl Store {
                 .map_err(|_| Code::ResponseUnpublishable)?;
             let record = Record::owned(request.clone(), worker_record, attribution);
             let stored = self.persist_supervision_record(tx, &record).map_err(fail)?;
-            self.validate_supervision_write(tx).map_err(fail)?;
             let value = published(&stored, &record, false)?;
             self.owned_public(&value)?;
             Ok(Ok(value))

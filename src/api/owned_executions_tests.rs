@@ -3817,3 +3817,413 @@ async fn owned_egress_control_drives_e2_e3_pipeline_over_http_and_revokes_on_sto
         .unwrap();
     Ok(())
 }
+
+/// G10 V1 native owned profile: 100 durable supervised reservations on tenant A
+/// fill the configured 100-worker tenant ceiling, the 101st reservation is
+/// refused with `AdmissionRefusalV1::Quota`, tenant B stays isolated at 0, and
+/// all 100 durable workers + quota counts survive a cold owned gateway restart.
+#[tokio::test]
+async fn g10_hundred_durable_owned_reservations_survive_cold_restart_with_tenant_isolation()
+-> anyhow::Result<()> {
+    use crate::{
+        audit::HumanSourceAccess,
+        broker_registry::owned_reservation::{
+            OWNED_RESERVATION_PROFILE_V1, OWNED_RESERVATION_VERSION_V1,
+            OwnedSupervisedReservationRequestV1, OwnedSupervisedReservationResultV1,
+        },
+        control::{
+            AdmissionRefusalV1, AdmissionV1, QuotaPolicyV1, SupervisedAdmissionV1,
+            SupervisionProtocolV1,
+            session_control::{SessionLaunchPrepareRequestV1, SessionLaunchRequestV1},
+            session_execution::{
+                OwnedInitialDecisionRequestV1, OwnedInitialDecisionResultV1, OwnedLaunchMaterialV1,
+                SessionExecutionTargetV1,
+            },
+        },
+        identity::{
+            HumanCapabilityV1, HumanQuotaV1, HumanWorkerRegistryPageV1, IdentityChangeV1,
+            PrincipalRefV1,
+        },
+    };
+    use std::collections::BTreeSet;
+    use uuid::Uuid;
+
+    let full_quota = QuotaPolicyV1 {
+        version: 1,
+        max_active_workers: 100,
+        max_cpu_millis: 200_000,
+        max_memory_bytes: 100 * 1024 * 1024 * 1024,
+        max_timeout_seconds: 3600,
+    };
+
+    let fixture = super::fixture::NativeBrokerFixture::with_activated(
+        super::fixture::FollowUp::LocalSessions,
+    )?;
+    let broker_a_id = fixture.broker_a.broker_id;
+    let broker_a_bearer = fixture.broker_a.bearer.clone();
+    let local = fixture.local.as_ref().expect("local sessions");
+    let a_principal = local.a_launcher.principal.clone();
+    let a_bearer = local.a_launcher.bearer.clone();
+    let b_principal = local.b_launcher.principal.clone();
+    let b_bearer = local.b_launcher.bearer.clone();
+
+    let mut launch_ops = Vec::with_capacity(101);
+    let mut fixture = fixture
+        .reopen_after_maintenance(|bundle| {
+            // Upgrade both tenant-A and tenant-B local operators so they can
+            // inspect admin quota + worker registry in their own tenant only.
+            for (tenant_id, principal, caps) in [
+                (
+                    super::fixture::TENANT_A,
+                    &a_principal,
+                    &[
+                        HumanCapabilityV1::LaunchSession,
+                        HumanCapabilityV1::ReadMetadata,
+                        HumanCapabilityV1::ReadTenantMetadata,
+                        HumanCapabilityV1::ReadBrokerRegistry,
+                        HumanCapabilityV1::ReadWorkerRegistry,
+                    ][..],
+                ),
+                (
+                    super::fixture::TENANT_B,
+                    &b_principal,
+                    &[
+                        HumanCapabilityV1::ReadMetadata,
+                        HumanCapabilityV1::ReadTenantMetadata,
+                        HumanCapabilityV1::ReadBrokerRegistry,
+                        HumanCapabilityV1::ReadWorkerRegistry,
+                    ][..],
+                ),
+            ] {
+                let descriptor = bundle
+                    .owner
+                    .closure()
+                    .sources
+                    .iter()
+                    .find(|s| s.tenant_id.as_deref() == Some(tenant_id))
+                    .expect("tenant source")
+                    .clone();
+                let token = bundle.owner.source_token(descriptor.source_id)?;
+                let store = bundle
+                    .stores
+                    .get(&descriptor.source_id)
+                    .expect("tenant store");
+                let installer = PrincipalRefV1::trusted_control(
+                    descriptor.installation_id,
+                    crate::identity::TrustedControlComponentV1::Installer,
+                );
+                let membership = {
+                    let epoch = bundle.owner.try_read_epoch()?;
+                    let access = HumanSourceAccess::read(&epoch, &token)?;
+                    store
+                        .identity_memberships_scoped(&access, principal)?
+                        .into_iter()
+                        .next()
+                        .expect("operator membership")
+                };
+                let mut updated = membership.clone();
+                updated.revision += 1;
+                updated.capabilities = caps.iter().copied().collect();
+                let mutation = crate::identity::IdentityMutationV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    actor: installer,
+                    change: IdentityChangeV1::Membership {
+                        expected_revision: membership.revision,
+                        membership: updated,
+                    },
+                };
+                let epoch = bundle.owner.try_write_epoch()?;
+                store
+                    .mutate_identity_scoped(&epoch, &token, &mutation)
+                    .map_err(|e| anyhow::anyhow!("mutate_identity_scoped({tenant_id}): {e}"))?;
+            }
+
+            let catalogue = super::fixture::Catalogue {
+                bundle,
+                tenant: super::fixture::TENANT_A,
+                principal: a_principal.clone(),
+            };
+            let target_id = Uuid::new_v4();
+            catalogue
+                .provision(
+                    target_id,
+                    1,
+                    Some(SessionExecutionTargetV1 {
+                        version: 1,
+                        broker_id: broker_a_id,
+                        broker_profile_id: "g10-scale".into(),
+                        source_identity_hash: "d".repeat(64),
+                        template: super::fixture::fixture_template(),
+                    }),
+                )
+                .map_err(|e| anyhow::anyhow!("catalogue.provision: {e}"))?;
+            let (scope, generation) = catalogue.scope()?;
+            let (token, store) = catalogue.source()?;
+            let expires_at = (chrono::Utc::now() + chrono::Duration::hours(4))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            for _ in 0..101 {
+                let prepare_op = Uuid::new_v4();
+                let (preparation, _) = {
+                    let epoch = bundle.owner.try_write_epoch()?;
+                    store.modern_session_launch_prepare(
+                        &epoch,
+                        &token,
+                        &scope,
+                        &SessionLaunchPrepareRequestV1 {
+                            version: 1,
+                            operation_id: prepare_op,
+                            launch_target_id: target_id,
+                            expected_target_revision: 1,
+                            expires_at: expires_at.clone(),
+                        },
+                        generation,
+                    )?
+                };
+                let (receipt, _) = {
+                    let epoch = bundle.owner.try_write_epoch()?;
+                    store.modern_session_launch(
+                        &epoch,
+                        &token,
+                        &scope,
+                        &SessionLaunchRequestV1 {
+                            version: 1,
+                            operation_id: Uuid::new_v4(),
+                            launch_target_id: target_id,
+                            expected_target_revision: 1,
+                            preparation_operation_id: prepare_op,
+                            preparation_input_hash: preparation.input_hash,
+                        },
+                        generation,
+                    )?
+                };
+                launch_ops.push(receipt.operation_id);
+            }
+            Ok(())
+        })
+        .await?;
+
+    let apply_quotas = |state: GatewayState| -> anyhow::Result<GatewayState> {
+        state.with_worker_quotas(vec![
+            (super::fixture::TENANT_A.into(), full_quota.clone()),
+            (super::fixture::TENANT_B.into(), full_quota.clone()),
+        ])
+    };
+    fixture.state = apply_quotas(fixture.state)?;
+
+    let control = super::super::control_transport::router(fixture.state.clone());
+    let subject = broker_subject(&control, &broker_a_bearer).await?;
+    let authority_id = Uuid::parse_str(&broker_authority(&control, &broker_a_bearer).await?)?;
+    let res_path = Target::broker(Operation::SupervisedReservation)
+        .unwrap()
+        .path();
+    let workspace_digest = "b".repeat(64);
+    let reserve_one = |launch_op: Uuid| {
+        let control = control.clone();
+        let bearer = broker_a_bearer.clone();
+        let subject = subject.clone();
+        let res_path = res_path.clone();
+        let workspace_digest = workspace_digest.clone();
+        async move {
+            let (status, body) =
+                exchange(&control, "GET", &material_path(launch_op), &bearer, None).await;
+            assert_eq!(status, StatusCode::OK, "launch material: {body}");
+            let material: OwnedLaunchMaterialV1 = serde_json::from_value(body)?;
+            let material_hash = material.material_hash()?;
+
+            let dec_path = Target::launch(Operation::InitialDecision, launch_op)
+                .unwrap()
+                .path();
+            let (status, body) = exchange(
+                &control,
+                "POST",
+                &dec_path,
+                &bearer,
+                Some(serde_json::to_value(OwnedInitialDecisionRequestV1 {
+                    version: 1,
+                    material_hash: material_hash.clone(),
+                })?),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "initial decision: {body}");
+            let decision: OwnedInitialDecisionResultV1 = serde_json::from_value(body)?;
+
+            let launch_spec = material.execution.template.launch_spec(
+                material.session_id,
+                authority_id,
+                &workspace_digest,
+            )?;
+            let compact = Uuid::new_v4().simple().to_string();
+            let intent_hash = format!("{compact}{compact}");
+            let req = OwnedSupervisedReservationRequestV1 {
+                version: OWNED_RESERVATION_VERSION_V1,
+                profile: OWNED_RESERVATION_PROFILE_V1.into(),
+                subject,
+                admission: SupervisedAdmissionV1 {
+                    version: 1,
+                    protocol: SupervisionProtocolV1::BrokerSupervisionV1,
+                    intent_hash,
+                    admission: AdmissionV1 {
+                        version: 1,
+                        operation_id: Uuid::new_v4().to_string(),
+                        decision_request: material.decision_request()?,
+                        receipt: decision.receipt,
+                        launch: launch_spec,
+                    },
+                },
+                launch_operation_id: Some(launch_op),
+                launch_material_hash: Some(material_hash),
+            };
+            let (status, body) = exchange(
+                &control,
+                "POST",
+                &res_path,
+                &bearer,
+                Some(serde_json::to_value(&req)?),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "supervised reservation: {body}");
+            let reserved: OwnedSupervisedReservationResultV1 = serde_json::from_value(body)?;
+            reserved.verify_for(&req).unwrap();
+            Ok::<_, anyhow::Error>(reserved)
+        }
+    };
+
+    let mut reserved_ids = BTreeSet::new();
+    for (idx, launch_op) in launch_ops[..100].iter().copied().enumerate() {
+        let reserved = reserve_one(launch_op).await?;
+        assert!(
+            reserved.admission.accepted,
+            "reservation #{idx} must be accepted within 100-worker quota: {:?}",
+            reserved.admission.refusal
+        );
+        let worker_id = reserved
+            .admission
+            .worker
+            .as_ref()
+            .expect("accepted reservation must carry worker")
+            .worker_id
+            .clone();
+        assert!(
+            reserved_ids.insert(worker_id),
+            "duplicate worker_id at reservation #{idx}"
+        );
+    }
+    assert_eq!(reserved_ids.len(), 100);
+
+    // The 101st reservation must be refused cleanly with AdmissionRefusalV1::Quota.
+    let overflow = reserve_one(launch_ops[100]).await?;
+    assert!(!overflow.admission.accepted);
+    assert_eq!(overflow.admission.refusal, Some(AdmissionRefusalV1::Quota));
+    assert!(overflow.admission.worker.is_none());
+
+    // Helper: inspect admin quota + full paginated worker registry for a tenant.
+    async fn inspect_tenant(
+        router: &Router,
+        bearer: &str,
+        expected_tenant: &str,
+    ) -> anyhow::Result<(HumanQuotaV1, BTreeSet<String>)> {
+        let id_res = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/human/identity")
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(id_res.status(), StatusCode::OK);
+        let id_json: Value =
+            serde_json::from_slice(&axum::body::to_bytes(id_res.into_body(), 1024 * 1024).await?)?;
+        let admin_ctx = id_json["contexts"]
+            .as_array()
+            .expect("contexts")
+            .iter()
+            .find(|c| c["tenant_id"] == expected_tenant && c["mode"] == "administration")
+            .and_then(|c| c["id"].as_str())
+            .expect("administration context")
+            .to_owned();
+
+        let quota_res = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/human/admin/quota")
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .header("x-aiguard-context", &admin_ctx)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(quota_res.status(), StatusCode::OK);
+        let quota: HumanQuotaV1 = serde_json::from_slice(
+            &axum::body::to_bytes(quota_res.into_body(), 1024 * 1024).await?,
+        )?;
+
+        let mut seen = BTreeSet::new();
+        let mut cursor: Option<String> = None;
+        for page_idx in 0..5 {
+            let uri = match &cursor {
+                Some(c) => format!("/api/v1/human/workers?limit=50&cursor={c}"),
+                None => "/api/v1/human/workers?limit=50".to_owned(),
+            };
+            let res = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(Method::GET)
+                        .uri(&uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                        .header("x-aiguard-context", &admin_ctx)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(res.status(), StatusCode::OK, "page {page_idx}");
+            let page: HumanWorkerRegistryPageV1 = serde_json::from_slice(
+                &axum::body::to_bytes(res.into_body(), 4 * 1024 * 1024).await?,
+            )?;
+            for item in page.items {
+                assert!(seen.insert(item.worker_id), "duplicate paginated worker_id");
+            }
+            if !page.has_more {
+                assert!(page.next_cursor.is_none());
+                break;
+            }
+            cursor = page.next_cursor;
+            assert!(cursor.is_some());
+        }
+        Ok((quota, seen))
+    }
+
+    let public_before = super::super::gateway_router(fixture.state.clone());
+    let (quota_a_before, workers_a_before) =
+        inspect_tenant(&public_before, &a_bearer, super::fixture::TENANT_A).await?;
+    assert_eq!(quota_a_before.quota.held_workers, "100");
+    assert_eq!(quota_a_before.quota.max_active_workers, "100");
+    assert_eq!(workers_a_before, reserved_ids);
+
+    let (quota_b_before, workers_b_before) =
+        inspect_tenant(&public_before, &b_bearer, super::fixture::TENANT_B).await?;
+    assert_eq!(quota_b_before.quota.held_workers, "0");
+    assert!(workers_b_before.is_empty());
+
+    // Drop live routers and cold-reopen both tenant Store15 databases from disk.
+    drop(control);
+    drop(public_before);
+    let mut fixture = fixture.reopen_after_maintenance(|_| Ok(())).await?;
+    fixture.state = apply_quotas(fixture.state)?;
+
+    let public_after = super::super::gateway_router(fixture.state.clone());
+    let (quota_a_after, workers_a_after) =
+        inspect_tenant(&public_after, &a_bearer, super::fixture::TENANT_A).await?;
+    assert_eq!(quota_a_after.quota.held_workers, "100");
+    assert_eq!(quota_a_after.quota.max_active_workers, "100");
+    assert_eq!(workers_a_after, reserved_ids);
+
+    let (quota_b_after, workers_b_after) =
+        inspect_tenant(&public_after, &b_bearer, super::fixture::TENANT_B).await?;
+    assert_eq!(quota_b_after.quota.held_workers, "0");
+    assert!(workers_b_after.is_empty());
+    Ok(())
+}
