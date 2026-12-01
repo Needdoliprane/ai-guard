@@ -2,7 +2,49 @@
 
 Le dossier de preuve conserve la révision, les modifications locales, les empreintes du binaire et des images ainsi que le moteur et la plateforme réellement utilisés. Chaque scénario garde son propre statut. Les essais qui démarrent des ressources utilisent une pile dédiée et des identifiants de recette. [Plan de validation](../../docs/engineering/TEST_STRATEGY.md)
 
-## Rejouer le prévol viewer dans Chromium
+## Parcours natif V1 (sources owned, 3 moteurs Jev, moteur réel et fournisseurs)
+
+La suite native V1 [`tests/v1_native_e2e.rs`](../v1_native_e2e.rs) exerce le chemin natif complet sans aucun chemin Legacy (`initialize-native` → `gateway --human-source-mode owned_sources` → identité nominative → décision → réservation supervisée → exécution confinée → export neuf → redémarrage à froid) :
+
+```sh
+# 1. Parcours complet rust-rules (allow + review fail-closed + réservation + redémarrage à froid)
+cargo test --locked --offline --test v1_native_e2e \
+  owned_native_rust_rules_decision_backup_and_cold_restart_e2e -- --exact --nocapture
+
+# 2. Moteur local Jev-like conteneurisé (<= 4B, <= 1 Gio RAM, deploy/local-ai/compose.yaml)
+AI_GUARD_TEST_JEV_LOCAL_URL=http://127.0.0.1:8081 \
+AI_GUARD_TEST_JEV_LOCAL_MODEL=Qwen2.5-0.5B-Instruct \
+  cargo test --locked --offline --test v1_native_e2e \
+  owned_native_jev_local_openai_e2e -- --ignored --exact --nocapture
+
+# 3. Jev TypeSafe réel (jev-latest, clé privée 0600, zéro secret en SQLite/HTTP)
+AI_GUARD_TEST_JEV_KEY_FILE=/chemin/prive/jev.key \
+  cargo test --locked --offline --test v1_native_e2e \
+  owned_native_jev_typesafe_live_e2e -- --ignored --exact --nocapture
+
+# 4. Exécution moteur réel Docker/Podman + copie filtrée + export neuf + audit
+AGENTSANDBOX_TEST_RUNTIME=docker \
+AGENTSANDBOX_TEST_RUNTIME_PROGRAM="$QA_DOCKER_BIN" \
+AGENTSANDBOX_TEST_RUNTIME_ENDPOINT="$QA_DOCKER_UNIX_ENDPOINT" \
+AGENTSANDBOX_TEST_IMAGE="$QA_WORKER_IMAGE_ID" \
+  cargo test --locked --offline --test v1_native_e2e \
+  owned_native_real_engine_execution_and_audit_e2e -- --ignored --exact --nocapture
+
+# 5. Appel borné Codex API (gpt-6-luna) ou Claude Code API (claude-haiku-5-5)
+AI_GUARD_TEST_PROVIDER_CLIENT=codex \
+AI_GUARD_TEST_PROVIDER_MODEL=gpt-6-luna \
+AI_GUARD_TEST_PROVIDER_KEY_FILE=/chemin/prive/openai.key \
+AGENTSANDBOX_TEST_RUNTIME=docker \
+AGENTSANDBOX_TEST_RUNTIME_PROGRAM="$QA_DOCKER_BIN" \
+AGENTSANDBOX_TEST_RUNTIME_ENDPOINT="$QA_DOCKER_UNIX_ENDPOINT" \
+AGENTSANDBOX_TEST_IMAGE="$QA_WORKER_IMAGE_ID" \
+  cargo test --locked --offline --test v1_native_e2e \
+  owned_native_provider_api_execution_and_export_e2e -- --ignored --exact --nocapture
+```
+
+Les six modes du dashboard unifié Chromium (Synthèse, Ressources, Journal SSE + dégradé 503 + révocation, Workers, Usage, Membres, Partages et Sorties E1) se rejouent sur les sources owned natives avec `front/tests/browser_owned_snapshot.mjs` (`AI_GUARD_OWNED_BROWSER_FIXTURE` ∈ `{run-v1, run-workers-v1, run-usage-v1, run-membership-v1, run-grants-v1, run-egress-v1}`).
+
+## Rejouer le prévol viewer dans Chromium (historique / utilitaire)
 
 Préparer le binaire et le bundle compilé de cette candidate, ainsi que Node, Playwright et Chromium. `CODEX_PRIMARY_RUNTIME_NODE_MODULES` indique le chemin absolu du `node_modules` de Playwright s’il est installé à part. `PLAYWRIGHT_CHROMIUM_EXECUTABLE` indique un Chromium existant.
 
@@ -154,8 +196,8 @@ AGENTSANDBOX_TEST_RUNTIME=docker \
 AGENTSANDBOX_TEST_RUNTIME_PROGRAM="$QA_DOCKER_BIN" \
 AGENTSANDBOX_TEST_RUNTIME_ENDPOINT="$QA_DOCKER_UNIX_ENDPOINT" \
 AGENTSANDBOX_TEST_IMAGE="$QA_WORKER_IMAGE_ID" \
-  cargo test --locked --offline --test runtime_user_journey \
-  real_cli_copies_a_project_and_exports_after_one_audited_worker -- --ignored --exact --nocapture
+  cargo test --locked --offline --test v1_native_e2e \
+  owned_native_real_engine_execution_and_audit_e2e -- --ignored --exact --nocapture
 ```
 
 Si le budget du harnais expire, l’arrêt de son enfant CLI laisse l’état du worker à vérifier. Le dossier privé de recette est conservé. Utiliser le seul checkpoint dans `control/sessions` et l’origine de son gateway pour reprendre ou arrêter la session concernée.

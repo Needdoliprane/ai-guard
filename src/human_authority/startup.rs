@@ -365,11 +365,21 @@ impl HumanOwnedStartupBundle {
     /// acquire as `open_native_sqlite` (every owner lock, union preflight),
     /// then only `source_id` is opened. A tenant at its capacity elsewhere in
     /// the union therefore no longer blocks this tenant's maintenance.
+    #[cfg(test)]
     pub(crate) fn open_native_sqlite_for_maintenance(
         request: HumanOwnedStartupRequest,
         source_id: Uuid,
     ) -> Result<HumanOwnedMaintenanceBundle> {
-        let preparation = OwnedStartupPreparation::acquire(request, true)?;
+        Self::open_native_sqlite_for_maintenance_with_limits(request, source_id, &BTreeMap::new())
+    }
+
+    pub(crate) fn open_native_sqlite_for_maintenance_with_limits(
+        request: HumanOwnedStartupRequest,
+        source_id: Uuid,
+        source16_egress_limits: &BTreeMap<Uuid, Source16EgressLimitsV1>,
+    ) -> Result<HumanOwnedMaintenanceBundle> {
+        let preparation =
+            OwnedStartupPreparation::acquire_with_limits(request, true, source16_egress_limits)?;
         ensure!(
             preparation.owner.source_token(source_id)?.descriptor().kind
                 == HumanSourceKindV1::TenantStore,

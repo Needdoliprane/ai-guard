@@ -27,7 +27,7 @@ use agentsandbox::{
     model::{CommandSpec, Outcome},
     policy::Policy,
     runtime::{ContainerPurpose, ContainerSpec, ManagedRuntime, NetworkMode, Runtime, RuntimeKind},
-    workspace::{Limits, extract_workspace, prepare_workspace},
+    workspace::{Limits, prepare_workspace},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -50,6 +50,24 @@ const CLI: &str = env!("CARGO_BIN_EXE_agentsandbox");
 const TENANT: &str = "tenant-a";
 const ORG: &str = "org-a";
 
+fn resolve_cli_binary() -> Result<(PathBuf, Option<String>)> {
+    use sha2::{Digest, Sha256};
+    if let Some(override_path) = std::env::var_os("AGENTSANDBOX_TEST_AUDITED_EXPORT_CLI") {
+        let path = PathBuf::from(override_path);
+        let bytes =
+            fs::read(&path).context("failed to read AGENTSANDBOX_TEST_AUDITED_EXPORT_CLI")?;
+        let actual = hex::encode(Sha256::digest(&bytes));
+        if let Ok(expected) = std::env::var("AGENTSANDBOX_TEST_AUDITED_EXPORT_CLI_SHA256") {
+            ensure!(
+                actual == expected,
+                "CLI sha256 mismatch: expected {expected}, got {actual}"
+            );
+        }
+        return Ok((path, Some(actual)));
+    }
+    Ok((PathBuf::from(CLI), None))
+}
+
 fn private_tempdir() -> Result<tempfile::TempDir> {
     Ok(tempfile::Builder::new()
         .prefix("ai-guard-v1-e2e-")
@@ -69,7 +87,8 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 async fn run_cli(args: &[String], phase: &str) -> Result<Output> {
-    let mut cmd = Command::new(CLI);
+    let (cli_bin, _) = resolve_cli_binary()?;
+    let mut cmd = Command::new(cli_bin);
     cmd.env_clear()
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .stdin(Stdio::null())
@@ -126,7 +145,8 @@ impl RunningGateway {
         extra_args: &[String],
         extra_env: &[(&str, &str)],
     ) -> Result<Self> {
-        let mut cmd = Command::new(CLI);
+        let (cli_bin, _) = resolve_cli_binary()?;
+        let mut cmd = Command::new(cli_bin);
         cmd.env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .env("HOME", &install.root_path)
@@ -412,7 +432,28 @@ impl NativeInstallation {
         image_ref: &str,
         image_id: &str,
     ) -> Result<Uuid> {
+        self.provision_target_with_provider(name, argv, runtime_kind, image_ref, image_id, None)
+            .await
+    }
+
+    async fn provision_target_with_provider(
+        &self,
+        name: &str,
+        argv: Vec<String>,
+        runtime_kind: RuntimeKindV1,
+        image_ref: &str,
+        image_id: &str,
+        provider_resolution: Option<agentsandbox::provider::ProviderResolutionV1>,
+    ) -> Result<Uuid> {
         let target_id = Uuid::new_v4();
+        let (profile, network, provider) = match &provider_resolution {
+            Some(resolution) => (
+                "observe".to_owned(),
+                NetworkV1::Bridge,
+                resolution.provider_name().to_owned(),
+            ),
+            None => ("strict".to_owned(), NetworkV1::None, "generic".to_owned()),
+        };
         let command = ProvisionSessionLaunchTargetV1 {
             version: 1,
             operation_id: Uuid::new_v4(),
@@ -436,21 +477,22 @@ impl NativeInstallation {
                             argv,
                             cwd: "/workspace".into(),
                         },
-                        profile: "strict".into(),
+                        profile,
                         runtime_kind,
                         image_ref: image_ref.into(),
                         image_id: image_id.into(),
-                        network: NetworkV1::None,
+                        network,
                         cpu_millis: 2000,
                         memory_bytes: 1_073_741_824,
                         pids_limit: 256,
-                        timeout_seconds: 60,
+                        timeout_seconds: 120,
                         security_preset: SecurityPresetV1::FixedSandboxV2,
                         restart_policy: RestartPolicyV1::No,
                         workspace_import_policy_version: 1,
-                        provider: "generic".into(),
+                        provider,
                         capture_output: false,
                         egress: None,
+                        provider_resolution,
                     },
                 }),
             },
@@ -1008,6 +1050,15 @@ async fn owned_native_real_engine_execution_and_audit_e2e() -> Result<()> {
         .context("set AGENTSANDBOX_TEST_RUNTIME_ENDPOINT")?;
     let image = std::env::var("AGENTSANDBOX_TEST_IMAGE").context("set AGENTSANDBOX_TEST_IMAGE")?;
     let allow_rootful = std::env::var("AGENTSANDBOX_TEST_ALLOW_ROOTFUL").as_deref() == Ok("1");
+    if let (_, Some(cli_sha)) = resolve_cli_binary()? {
+        println!(
+            "{}",
+            json!({
+                "stage": "cli_selection",
+                "sha256": cli_sha,
+            })
+        );
+    }
 
     // 1. Verify CLI doctor on the real engine.
     let mut doctor_args = vec![
@@ -1230,11 +1281,15 @@ async fn owned_native_real_engine_execution_and_audit_e2e() -> Result<()> {
             exported.result().exit_code
         );
         let destination = install.root_path.join("exported");
-        let _manifest = extract_workspace(
+        let _manifest = agentsandbox::workspace::extract_workspace_checking_secrets(
             &*exported.result().stdout.bytes,
             &destination,
             &source,
             Limits::default(),
+            &[
+                install.operator_bearer.clone(),
+                install.broker_bearer.clone(),
+            ],
         )?;
         managed.cleanup(&exported).await?;
 
@@ -1296,6 +1351,766 @@ async fn owned_native_real_engine_execution_and_audit_e2e() -> Result<()> {
         serde_json::to_value(&decision.receipt)?
     );
     gw2.stop().await?;
-    println!("v1_native_real_engine PASS runtime={runtime_kind_str} worker_id={worker_id}");
+    let rootless = doctor_stdout.contains("rootless=true");
+    println!(
+        "{}",
+        json!({
+            "status": "PASS",
+            "runtime": runtime_kind_str,
+            "rootless": rootless,
+            "image_id": image,
+            "worker_id": worker_id,
+            "attempt_id": reserved.admission.worker.as_ref().map(|w| w.attempt.attempt_id.as_str()).unwrap_or(""),
+            "container_id": format!("aig-run-{}", session.simple()),
+            "authority_id": install.authority_id.to_string(),
+            "work_volume": volume,
+        })
+    );
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires explicit Docker/Podman worker image with provider CLI and private 0600 single-key file in AI_GUARD_TEST_PROVIDER_KEY_FILE"]
+async fn owned_native_provider_api_execution_and_export_e2e() -> Result<()> {
+    let runtime_kind_str =
+        std::env::var("AGENTSANDBOX_TEST_RUNTIME").context("set AGENTSANDBOX_TEST_RUNTIME")?;
+    let (runtime_kind, control_kind) = match runtime_kind_str.as_str() {
+        "docker" => (RuntimeKind::Docker, RuntimeKindV1::Docker),
+        "podman" => (RuntimeKind::Podman, RuntimeKindV1::Podman),
+        other => bail!("unsupported AGENTSANDBOX_TEST_RUNTIME={other}"),
+    };
+    let program = PathBuf::from(
+        std::env::var_os("AGENTSANDBOX_TEST_RUNTIME_PROGRAM")
+            .context("set AGENTSANDBOX_TEST_RUNTIME_PROGRAM")?,
+    );
+    let endpoint = std::env::var("AGENTSANDBOX_TEST_RUNTIME_ENDPOINT")
+        .context("set AGENTSANDBOX_TEST_RUNTIME_ENDPOINT")?;
+    let image = std::env::var("AGENTSANDBOX_TEST_IMAGE").context("set AGENTSANDBOX_TEST_IMAGE")?;
+    let client_arg = std::env::var("AI_GUARD_TEST_PROVIDER_CLIENT")
+        .context("set AI_GUARD_TEST_PROVIDER_CLIENT (codex|claude-code)")?;
+    let (client_kind, client_json, activity_client) = match client_arg.as_str() {
+        "codex" => (
+            agentsandbox::provider::ClientKind::Codex,
+            "codex",
+            agentsandbox::activity_channel::wire::ClientV1::Codex,
+        ),
+        "claude-code" => (
+            agentsandbox::provider::ClientKind::ClaudeCode,
+            "claude_code",
+            agentsandbox::activity_channel::wire::ClientV1::ClaudeCode,
+        ),
+        other => bail!("unsupported AI_GUARD_TEST_PROVIDER_CLIENT={other}"),
+    };
+    let model = std::env::var("AI_GUARD_TEST_PROVIDER_MODEL")
+        .context("set AI_GUARD_TEST_PROVIDER_MODEL")?;
+    ensure!(
+        !(client_arg == "claude-code" && model == "haiku"),
+        "ambiguous Claude alias 'haiku' is forbidden; pass explicit claude-haiku-5-5"
+    );
+    let key_file = PathBuf::from(
+        std::env::var_os("AI_GUARD_TEST_PROVIDER_KEY_FILE")
+            .context("set AI_GUARD_TEST_PROVIDER_KEY_FILE explicitly")?,
+    );
+    let secret = fs::read_to_string(&key_file)?.trim().to_owned();
+    ensure!(secret.len() >= 16, "provider key file looks empty");
+
+    let prompt = "Create /workspace/provider-e2e-ok.txt containing exactly V1-PROVIDER-OK followed by a newline, and nothing else. Do not modify any other file.";
+    let argv = vec![
+        agentsandbox::provider::BOOTSTRAP_PROGRAM.into(),
+        "exec".into(),
+        "--client".into(),
+        client_arg.clone(),
+        "--auth-mode".into(),
+        "api".into(),
+        "--transport".into(),
+        "batch".into(),
+        "--preset-version".into(),
+        "1".into(),
+        "--model".into(),
+        model.clone(),
+        "--prompt".into(),
+        prompt.into(),
+    ];
+    ensure!(
+        !argv.iter().any(|arg| arg.contains(&secret)),
+        "provider secret must never appear in argv"
+    );
+
+    let policy = Policy {
+        allowed_argv: vec![argv.clone()],
+        ..Policy::default()
+    };
+    let install = NativeInstallation::bootstrap(&runtime_kind_str, policy).await?;
+    let resolution = agentsandbox::provider::ProviderResolutionV1 {
+        version: 1,
+        client: client_kind,
+        auth_mode: agentsandbox::provider::AuthMode::Api,
+        transport: agentsandbox::provider::ClientTransport::Batch,
+        profile_id: format!("v1-e2e-{client_arg}"),
+        profile_revision: 1,
+        model: Some(model.clone()),
+        credential_binding_id: Uuid::new_v4(),
+        credential_names: vec![agentsandbox::provider::BOOTSTRAP_ENV.to_owned()],
+        invocation_preset_version: 1,
+        provenance: agentsandbox::provider::ProviderChoiceProvenanceV1 {
+            client: agentsandbox::provider::ChoiceSource::Cli,
+            auth_mode: agentsandbox::provider::ChoiceSource::Cli,
+            profile: agentsandbox::provider::ChoiceSource::Cli,
+            model: agentsandbox::provider::ChoiceSource::Cli,
+        },
+    };
+    let target = install
+        .provision_target_with_provider(
+            &format!("provider-{client_arg}"),
+            argv.clone(),
+            control_kind,
+            &image,
+            &image,
+            Some(resolution),
+        )
+        .await?;
+
+    let rules_catalog = install.root_path.join("jev-rules-provider.json");
+    write_private_file(
+        &rules_catalog,
+        &serde_json::to_vec(&json!({
+            "version": 1,
+            "allow_argv": [argv],
+            "deny_argv": []
+        }))?,
+    )?;
+    let jev_args = vec![
+        "--jev-backend".into(),
+        "rust-rules".into(),
+        "--jev-rules-catalog".into(),
+        rules_catalog.display().to_string(),
+    ];
+    let gw = RunningGateway::start(&install, &jev_args, &[]).await?;
+    let client = http_client()?;
+    let (personal, admin) = human_contexts(&client, &gw.origin, &install.operator_bearer).await?;
+
+    let launch_op = prepare_and_launch(
+        &client,
+        &gw.origin,
+        &install.operator_bearer,
+        &personal,
+        target,
+    )
+    .await?;
+    let (material, material_hash, decision) =
+        broker_decide(&client, &gw.origin, &install.broker_bearer, launch_op).await?;
+    assert_eq!(decision.decision.outcome, Outcome::Allow);
+
+    // Filtered workspace copy: .env MUST be excluded before import.
+    let source = install.root_path.join("project");
+    fs::create_dir(&source)?;
+    fs::write(source.join("original.txt"), b"original-untouched\n")?;
+    fs::write(
+        source.join(".env"),
+        b"CANARY_ENV_EXCLUDED=never-in-worker\n",
+    )?;
+    let prepared = prepare_workspace(&source, Limits::default())?;
+    ensure!(
+        !prepared.manifest.contains_key(".env"),
+        ".env must be excluded from filtered workspace copy"
+    );
+    let workspace_digest = content_hash("ai-guard:workspace-manifest:v1", &prepared.manifest)?;
+    let reserved = broker_reserve(
+        &client,
+        &gw.origin,
+        &install.broker_bearer,
+        launch_op,
+        &material,
+        &material_hash,
+        &decision,
+        &workspace_digest,
+    )
+    .await?;
+    assert!(reserved.admission.accepted);
+    let worker_id = reserved
+        .admission
+        .worker
+        .as_ref()
+        .context("reserved worker missing")?
+        .worker_id
+        .clone();
+
+    // Private 0600 single-key bootstrap handoff file (never full .env).
+    let bootstrap_env_file = install.root_path.join("provider-bootstrap.env");
+    let payload = json!({
+        "version": 1,
+        "client": client_json,
+        "auth_mode": "api",
+        "secret": secret,
+    });
+    write_private_file(
+        &bootstrap_env_file,
+        format!("{}={}\n", agentsandbox::provider::BOOTSTRAP_ENV, payload).as_bytes(),
+    )?;
+
+    let runtime = Runtime::with_program(runtime_kind, &program)?;
+    let managed = match runtime_kind {
+        RuntimeKind::Docker => {
+            ManagedRuntime::connect_docker_with_runtime(
+                install.authority_id,
+                &endpoint,
+                runtime.clone(),
+            )
+            .await?
+        }
+        RuntimeKind::Podman => {
+            ManagedRuntime::bootstrap_podman_with_runtime(
+                install.authority_id,
+                &endpoint,
+                runtime.clone(),
+            )
+            .await?
+        }
+    };
+    let session = material.session_id;
+    let volume = agentsandbox::runtime::volume_name(session);
+    managed
+        .create_named_volume(
+            &volume,
+            &[("agentsandbox.v1_provider_e2e".into(), session.to_string())],
+        )
+        .await?;
+
+    let exec_result: Result<Vec<String>> = async {
+        // 1. Import filtered workspace into isolated volume.
+        let import_spec = ContainerSpec::new(
+            session,
+            ContainerPurpose::Import,
+            &image,
+            vec![
+                "/bin/tar".into(),
+                "-xf".into(),
+                "-".into(),
+                "-C".into(),
+                "/workspace".into(),
+            ],
+            NetworkMode::None,
+        )?
+        .with_managed_names(&format!("aig-pimp-{}", session.simple()), &volume)?;
+        let import_file = fs::File::open(prepared.archive.path())?;
+        let imported = managed
+            .execute_retained(
+                &import_spec,
+                Some(import_file),
+                Duration::from_secs(30),
+                16 * 1024,
+                |_| async { Ok(agentsandbox::runtime::StartDirective::EmitOnce) },
+                |_| async { Ok(()) },
+            )
+            .await?;
+        ensure!(
+            imported.result().exit_code == Some(0),
+            "workspace import failed: {:?}",
+            imported.result().exit_code
+        );
+        managed.cleanup(&imported).await?;
+
+        // 2. Run confined provider container with private single-key handoff and
+        // live mandatory activity channel so fail-closed managed hooks are recorded.
+        let run_spec = ContainerSpec::new(
+            session,
+            ContainerPurpose::Run,
+            &image,
+            argv.clone(),
+            NetworkMode::Bridge,
+        )?
+        .with_managed_names(&format!("aig-prun-{}", session.simple()), &volume)?
+        .with_secret_env_file(&bootstrap_env_file)?;
+        let run_outcome = run_prearmed_with_activity(
+            &managed,
+            &install.root_path,
+            &run_spec,
+            Duration::from_secs(120),
+            512 * 1024,
+            Some(activity_client),
+        )
+        .await?;
+        ensure!(
+            !run_outcome.stdout.contains(&secret) && !run_outcome.stderr.contains(&secret),
+            "provider secret leaked into container stdout/stderr"
+        );
+        let redact = |text: &str| {
+            text.replace(&secret, "[REDACTED]")
+                .lines()
+                .rev()
+                .take(15)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        ensure!(
+            run_outcome.exit_code == Some(0),
+            "provider {client_arg} ({model}) failed with exit={:?}, hooks={:?}, losses={:?}, stderr_tail={}, stdout_tail={}",
+            run_outcome.exit_code,
+            run_outcome.hooks,
+            run_outcome.losses,
+            redact(&run_outcome.stderr),
+            redact(&run_outcome.stdout),
+        );
+        ensure!(
+            !run_outcome.hooks.is_empty(),
+            "provider {client_arg} ({model}) produced zero recorded activity hooks (stderr_tail={}, stdout_tail={})",
+            redact(&run_outcome.stderr),
+            redact(&run_outcome.stdout),
+        );
+
+        // 3. Export mutated workspace to a brand-new destination; original untouched.
+        let export_spec = ContainerSpec::new(
+            session,
+            ContainerPurpose::Export,
+            &image,
+            vec![
+                "/bin/tar".into(),
+                "-cf".into(),
+                "-".into(),
+                "-C".into(),
+                "/workspace".into(),
+                ".".into(),
+            ],
+            NetworkMode::None,
+        )?
+        .with_managed_names(&format!("aig-pexp-{}", session.simple()), &volume)?;
+        let exported = managed
+            .execute_retained(
+                &export_spec,
+                None,
+                Duration::from_secs(30),
+                2 * 1024 * 1024,
+                |_| async { Ok(agentsandbox::runtime::StartDirective::EmitOnce) },
+                |_| async { Ok(()) },
+            )
+            .await?;
+        ensure!(
+            exported.result().exit_code == Some(0),
+            "workspace export failed: {:?}",
+            exported.result().exit_code
+        );
+        let destination = install.root_path.join("exported");
+        let _manifest = agentsandbox::workspace::extract_workspace_checking_secrets(
+            &*exported.result().stdout.bytes,
+            &destination,
+            &source,
+            Limits::default(),
+            std::slice::from_ref(&secret),
+        )?;
+        managed.cleanup(&exported).await?;
+
+        let created = fs::read_to_string(destination.join("provider-e2e-ok.txt")).with_context(
+            || {
+                format!(
+                    "provider {client_arg} ({model}) did not create /workspace/provider-e2e-ok.txt (hooks={:?}, losses={:?}, stderr_tail={}, stdout_tail={})",
+                    run_outcome.hooks,
+                    run_outcome.losses,
+                    redact(&run_outcome.stderr),
+                    redact(&run_outcome.stdout),
+                )
+            },
+        )?;
+        ensure!(
+            created.trim() == "V1-PROVIDER-OK",
+            "unexpected exported file content: {created:?}"
+        );
+        ensure!(
+            !created.contains(&secret),
+            "provider secret leaked into exported file"
+        );
+        ensure!(
+            !destination.join(".env").exists(),
+            ".env leaked into export"
+        );
+        ensure!(
+            !source.join("provider-e2e-ok.txt").exists(),
+            "original project directory was mutated"
+        );
+        Ok(run_outcome.hooks)
+    }
+    .await;
+
+    // Unconditionally remove ONLY our exact session volume + secret handoff file.
+    let _ = fs::remove_file(&bootstrap_env_file);
+    let mut rm_args = match runtime_kind {
+        RuntimeKind::Docker => vec!["--host".into(), endpoint.clone()],
+        RuntimeKind::Podman if endpoint == "local" => vec!["--remote=false".into()],
+        RuntimeKind::Podman => vec!["--remote".into(), "--url".into(), endpoint.clone()],
+    };
+    rm_args.extend(["volume".into(), "rm".into(), volume.clone()]);
+    let _ = runtime.cli(&rm_args, Duration::from_secs(15)).await;
+    let recorded_hooks = exec_result?;
+
+    // Verify human workers visibility & Store15 SQLite hygiene (zero secret bytes).
+    let workers: Value = client
+        .get(format!("{}/api/v1/human/workers", gw.origin))
+        .bearer_auth(&install.operator_bearer)
+        .header("x-aiguard-context", &admin)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(
+        workers["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|w| w["worker_id"] == worker_id))
+    );
+    gw.stop().await?;
+
+    let db_bytes = fs::read(install.db_path())?;
+    ensure!(
+        !db_bytes
+            .windows(secret.len())
+            .any(|w| w == secret.as_bytes()),
+        "provider secret leaked into Store15 SQLite"
+    );
+    println!(
+        "v1_native_provider_api PASS client={client_arg} model={model} runtime={runtime_kind_str} worker_id={worker_id} hooks={recorded_hooks:?}"
+    );
+    Ok(())
+}
+
+struct AllowSpawnGuard;
+
+impl agentsandbox::runtime::BeforeSpawnGuard for AllowSpawnGuard {
+    fn check_before_spawn(self: Box<Self>, _target: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct PrearmedActivityOutcome {
+    exit_code: Option<u32>,
+    stdout: String,
+    stderr: String,
+    hooks: Vec<String>,
+    losses: Vec<String>,
+}
+
+async fn run_prearmed_with_activity(
+    managed_raw: &ManagedRuntime,
+    profile_root: &Path,
+    run_spec: &ContainerSpec,
+    timeout: Duration,
+    stdout_limit: usize,
+    activity_client: Option<agentsandbox::activity_channel::wire::ClientV1>,
+) -> Result<PrearmedActivityOutcome> {
+    use agentsandbox::{
+        activity_channel::wire::{HelperFrameV1, StatusV1},
+        control_fs::Directory,
+        runtime::{
+            ContainerHandle, ManagedPrearmedOutcome, OwnedContainerSnapshot, PrearmedStartControl,
+            PrearmedStartDirective,
+            launch_profile::{DockerLaunchProfileBindingV1, RetainedDockerLaunchProfile},
+        },
+    };
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let (managed, profile_binding) = if managed_raw.binding().kind == RuntimeKind::Docker {
+        let profile_dir = profile_root.join(format!("launch-profile-{}", Uuid::new_v4().simple()));
+        fs::create_dir(&profile_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&profile_dir, fs::Permissions::from_mode(0o700))?;
+        }
+        let dir = Directory::open_existing(&profile_dir.canonicalize()?)?;
+        let invocation_fp = managed_raw
+            .binding()
+            .invocation_fingerprint()
+            .context("Docker managed runtime missing invocation fingerprint")?;
+        let binding = DockerLaunchProfileBindingV1::new(
+            &"1".repeat(64),
+            run_spec.operation_id(),
+            &"2".repeat(64),
+            &managed_raw.binding().endpoint,
+            &invocation_fp,
+        )?;
+        let retained = RetainedDockerLaunchProfile::create(&dir, &binding)?;
+        let bound = managed_raw.clone().bind_docker_launch_profile(retained)?;
+        (bound, Some(binding))
+    } else {
+        (managed_raw.clone(), None)
+    };
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let timer = tokio::spawn({
+        let stop_tx = stop_tx.clone();
+        async move {
+            tokio::time::sleep(timeout).await;
+            let _ = stop_tx.send(true);
+        }
+    });
+
+    let created_handle: Arc<Mutex<Option<ContainerHandle>>> = Arc::new(Mutex::new(None));
+    let attached = Arc::new(AtomicBool::new(false));
+    let hooks: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let losses: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let pump_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+
+    let created_handle_on_create = Arc::clone(&created_handle);
+    let created_handle_on_start = Arc::clone(&created_handle);
+    let managed_for_hook = managed.clone();
+    let spec_for_hook = run_spec.clone();
+    let hooks_for_pump = Arc::clone(&hooks);
+    let losses_for_pump = Arc::clone(&losses);
+    let pump_slot = Arc::clone(&pump_handle);
+    let attached_for_start = Arc::clone(&attached);
+
+    let outcome = managed
+        .execute_prearmed_retained(
+            run_spec,
+            None,
+            stdout_limit,
+            move |created| async move {
+                *created_handle_on_create.lock().unwrap() = Some(created.handle.clone());
+                let mut control =
+                    PrearmedStartControl::new(Box::new(AllowSpawnGuard), stop_rx.clone());
+                if let Some(binding) = profile_binding {
+                    control = control.with_docker_launch_profile(binding);
+                }
+                Ok(PrearmedStartDirective::EmitOnce(control))
+            },
+            move |observation| {
+                let created_handle_on_start = Arc::clone(&created_handle_on_start);
+                let managed_for_hook = managed_for_hook.clone();
+                let spec_for_hook = spec_for_hook.clone();
+                let hooks_for_pump = Arc::clone(&hooks_for_pump);
+                let losses_for_pump = Arc::clone(&losses_for_pump);
+                let pump_slot = Arc::clone(&pump_slot);
+                let attached_for_start = Arc::clone(&attached_for_start);
+                async move {
+                    let Some(client) = activity_client else {
+                        return Ok(());
+                    };
+                    if observation.process.running != Some(true) {
+                        return Ok(());
+                    }
+                    if attached_for_start.swap(true, Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    let handle = created_handle_on_start
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .context("on_started fired before on_created recorded handle")?;
+                    let snapshot = OwnedContainerSnapshot {
+                        handle,
+                        observation,
+                    };
+                    let mut transport = managed_for_hook
+                        .open_activity_channel(snapshot, &spec_for_hook, client)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("open_activity_channel failed: {e}"))?;
+                    transport
+                        .handshake()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("activity channel handshake failed: {e}"))?;
+                    let task = tokio::spawn(async move {
+                        while let Ok(Some(frame)) = transport.next_frame().await {
+                            match frame {
+                                HelperFrameV1::Hook(hook) => {
+                                    hooks_for_pump
+                                        .lock()
+                                        .unwrap()
+                                        .push(hook.submit.event.as_str().to_owned());
+                                    if transport
+                                        .acknowledge(hook.seq, StatusV1::Recorded)
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                HelperFrameV1::Loss(loss) => {
+                                    losses_for_pump
+                                        .lock()
+                                        .unwrap()
+                                        .push(format!("{:?}:{}", loss.reason, loss.count));
+                                }
+                                _ => {}
+                            }
+                        }
+                        let _ = transport.close_and_join().await;
+                    });
+                    *pump_slot.lock().unwrap() = Some(task);
+                    Ok(())
+                }
+            },
+        )
+        .await;
+    timer.abort();
+
+    let executed = match outcome? {
+        ManagedPrearmedOutcome::Executed(executed) => executed,
+        ManagedPrearmedOutcome::Abandoned { .. } => {
+            bail!("prearmed worker execution was unexpectedly abandoned")
+        }
+    };
+    let task = pump_handle.lock().unwrap().take();
+    if let Some(task) = task {
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+    }
+    let exit_code = executed.terminal().process.exit_code;
+    let stdout = String::from_utf8_lossy(&executed.result().stdout.bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&executed.result().stderr.bytes).into_owned();
+    managed
+        .cleanup_terminal(executed.handle(), executed.terminal())
+        .await?;
+
+    Ok(PrearmedActivityOutcome {
+        exit_code,
+        stdout,
+        stderr,
+        hooks: hooks.lock().unwrap().clone(),
+        losses: losses.lock().unwrap().clone(),
+    })
+}
+
+#[tokio::test]
+#[ignore = "requires local agentsandbox-worker:local image; zero network / zero API cost"]
+async fn owned_native_activity_channel_records_and_gates_offline_e2e() -> Result<()> {
+    let runtime_kind_str =
+        std::env::var("AGENTSANDBOX_TEST_RUNTIME").context("set AGENTSANDBOX_TEST_RUNTIME")?;
+    let runtime_kind = match runtime_kind_str.as_str() {
+        "docker" => RuntimeKind::Docker,
+        "podman" => RuntimeKind::Podman,
+        other => bail!("unsupported AGENTSANDBOX_TEST_RUNTIME={other}"),
+    };
+    let program = PathBuf::from(
+        std::env::var_os("AGENTSANDBOX_TEST_RUNTIME_PROGRAM")
+            .context("set AGENTSANDBOX_TEST_RUNTIME_PROGRAM")?,
+    );
+    let endpoint = std::env::var("AGENTSANDBOX_TEST_RUNTIME_ENDPOINT")
+        .context("set AGENTSANDBOX_TEST_RUNTIME_ENDPOINT")?;
+    let image = std::env::var("AGENTSANDBOX_TEST_IMAGE").context("set AGENTSANDBOX_TEST_IMAGE")?;
+
+    let root = tempfile::Builder::new().prefix("aig-act-e2e-").tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
+    }
+    let runtime = Runtime::with_program(runtime_kind, &program)?;
+    let authority_id = Uuid::new_v4();
+    let managed = match runtime_kind {
+        RuntimeKind::Docker => {
+            ManagedRuntime::connect_docker_with_runtime(authority_id, &endpoint, runtime.clone())
+                .await?
+        }
+        RuntimeKind::Podman => {
+            ManagedRuntime::bootstrap_podman_with_runtime(authority_id, &endpoint, runtime.clone())
+                .await?
+        }
+    };
+    let session = Uuid::new_v4();
+    let volume = agentsandbox::runtime::volume_name(session);
+    managed
+        .create_named_volume(
+            &volume,
+            &[("agentsandbox.v1_activity_e2e".into(), session.to_string())],
+        )
+        .await?;
+
+    let check = async {
+        // 1. Without activity channel attached, mandatory PreToolUse gate MUST fail closed (exit 2).
+        let blocked_spec = ContainerSpec::new(
+            session,
+            ContainerPurpose::Run,
+            &image,
+            vec![
+                "/usr/local/bin/ai-guard-activity".into(),
+                "hook-v1".into(),
+                "codex".into(),
+                "PreToolUse".into(),
+            ],
+            NetworkMode::None,
+        )?
+        .with_managed_names(&format!("aig-actb-{}", session.simple()), &volume)?;
+        let blocked = run_prearmed_with_activity(
+            &managed,
+            root.path(),
+            &blocked_spec,
+            Duration::from_secs(30),
+            64 * 1024,
+            None,
+        )
+        .await?;
+        ensure!(
+            blocked.exit_code == Some(2),
+            "expected fail-closed exit 2 without activity channel, got {:?} stderr={:?}",
+            blocked.exit_code,
+            blocked.stderr
+        );
+        ensure!(
+            blocked
+                .stderr
+                .contains("ai-guard: activity audit unavailable; action blocked"),
+            "missing fail-closed stderr marker: {:?}",
+            blocked.stderr
+        );
+
+        // 2. With activity channel attached, PreToolUse MUST be recorded and acknowledged (exit 0).
+        let allowed_spec = ContainerSpec::new(
+            session,
+            ContainerPurpose::Run,
+            &image,
+            vec![
+                "/usr/local/bin/ai-guard-activity".into(),
+                "hook-v1".into(),
+                "codex".into(),
+                "PreToolUse".into(),
+            ],
+            NetworkMode::None,
+        )?
+        .with_managed_names(&format!("aig-acta-{}", session.simple()), &volume)?;
+        let allowed = run_prearmed_with_activity(
+            &managed,
+            root.path(),
+            &allowed_spec,
+            Duration::from_secs(30),
+            64 * 1024,
+            Some(agentsandbox::activity_channel::wire::ClientV1::Codex),
+        )
+        .await?;
+        ensure!(
+            allowed.exit_code == Some(0),
+            "expected exit 0 with live activity channel, got {:?} hooks={:?} losses={:?} stderr={:?}",
+            allowed.exit_code,
+            allowed.hooks,
+            allowed.losses,
+            allowed.stderr
+        );
+        ensure!(
+            allowed.hooks == vec!["PreToolUse"],
+            "expected recorded PreToolUse hook, got {:?}",
+            allowed.hooks
+        );
+        ensure!(
+            allowed.losses.is_empty(),
+            "unexpected activity losses: {:?}",
+            allowed.losses
+        );
+        println!(
+            "v1_native_activity_channel_offline PASS runtime={runtime_kind_str} blocked_exit={:?} allowed_hooks={:?}",
+            blocked.exit_code, allowed.hooks
+        );
+        Ok(())
+    }
+    .await;
+
+    let mut rm_args = match runtime_kind {
+        RuntimeKind::Docker => vec!["--host".into(), endpoint.clone()],
+        RuntimeKind::Podman if endpoint == "local" => vec!["--remote=false".into()],
+        RuntimeKind::Podman => vec!["--remote".into(), "--url".into(), endpoint.clone()],
+    };
+    rm_args.extend(["volume".into(), "rm".into(), volume.clone()]);
+    let _ = runtime.cli(&rm_args, Duration::from_secs(15)).await;
+    check
 }

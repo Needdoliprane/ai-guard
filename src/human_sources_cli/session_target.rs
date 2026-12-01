@@ -327,6 +327,7 @@ mod tests {
                 provider: "generic".into(),
                 capture_output: false,
                 egress: None,
+                provider_resolution: None,
             },
         });
         Ok(serde_json::to_value(ProvisionSessionLaunchTargetV1 {

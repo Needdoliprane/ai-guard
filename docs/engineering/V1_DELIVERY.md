@@ -1,5 +1,7 @@
 # Programme de livraison V1
 
+> **État au 1er décembre 2026 (`claude/v1-integration-20261121`)** : la branche d’intégration regroupe la clôture de l’audit sécurité `run-3` ([`AUDIT_RUN_3_20261130.md`](AUDIT_RUN_3_20261130.md)), la purge complète du code Legacy, la remédiation des constats bloquants et majeurs de l’audit indépendant Codex Astra 6.2 et la campagne E2E native macOS ARM64 ([`CURRENT_STATE.md`](CURRENT_STATE.md) · [`VALIDATION.md`](VALIDATION.md#1er-décembre-2026--campagne-e2e-v1-native-et-remédiation-audit-astra-62-claudev1-integration-20261121)). Les écarts résiduels explicitement ouverts (`BLOCKED` / `NOT_RUN`) restent consignés dans ces deux registres : abonnements OAuth manuels Codex/Claude, sidecar runtime egress broker (`require_retained_egress_runtime`), exécution complète de pods Kubernetes + CNI (`execution_available=false`), panne broker physique avec worker vivant + double STOP simultané, et publication officielle Linux x86_64 / GitHub Release après fusion sur `main`.
+
 Point de départ au 18 novembre 2026. Le checkout principal part de `c4c4d2a7` avec des changements locaux. La composition du broker progresse dans un checkout isolé. Chaque preuve garde son candidat, son environnement et sa portée. Le mandat couvre le produit local-first et cloud, de l’installation à la reprise, avec les douze gates et les matrices applicables. [Mandat](../../AGENTS.md) · [Plan d’implémentation](IMPLEMENTATION_PLAN.md) · [Gates](PRODUCTION_READINESS.md) · [Validation datée](VALIDATION.md)
 
 ## Exécution en parallèle

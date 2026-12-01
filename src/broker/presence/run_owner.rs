@@ -1,9 +1,12 @@
 //! One retained owner per consumed profile. Cancelling a join observer cannot
 //! remove its handle; a common stop drains both actors and admitted FS work.
 use super::*;
+#[cfg(test)]
 use crate::broker_registry::BrokerCheckpointSnapshotV1;
 use futures_util::FutureExt;
 use std::{future::Future, panic::AssertUnwindSafe};
+#[cfg(not(test))]
+use tokio::sync::watch;
 use tokio::{sync::Mutex, task::JoinHandle};
 
 struct State {
@@ -50,6 +53,7 @@ impl Drop for PresenceRunOwner {
     }
 }
 
+#[cfg(test)]
 pub(super) fn start(
     p: PreparedPresence,
     snapshots: Option<watch::Receiver<Option<BrokerCheckpointSnapshotV1>>>,

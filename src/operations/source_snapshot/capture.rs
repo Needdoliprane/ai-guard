@@ -82,7 +82,7 @@ const BUILD_IGNORE_FILE: &str = ".dockerignore";
 /// engine would apply rules the copy was not selected with. Change the file,
 /// the allowlist and this digest together.
 pub(super) const BUILD_IGNORE_SHA256: &str =
-    "500ef6492debe1058bda9965d56a00a75dd96ea43734fe0f77f0cbeab3be41c0";
+    "270419cf5c5bb41274c89fb96c70744df3b228610ffa7e59cfb91557914c1bea";
 /// Suffix of a per-Dockerfile ignore file. The shipped distribution has none,
 /// and a builder may apply such a file instead of `.dockerignore`.
 const DOCKERFILE_IGNORE_SUFFIX: &str = ".Dockerfile.dockerignore";
@@ -242,6 +242,7 @@ impl Scope {
                     "Cargo.lock",
                     "rust-toolchain.toml",
                     "LICENSE",
+                    "NOTICE",
                 ]
                 .iter()
                 .any(|name| named(0, name)),

@@ -1049,10 +1049,14 @@ impl Execution<'_> {
         let request_id = target.request_id();
         let destination_ref = target.destination_ref().to_owned();
         let destination_intent_hash = target.destination_intent_hash().to_owned();
+        let known_secrets = self.control.redactor().secret_literals().to_vec();
         let report = tokio::task::spawn_blocking(move || {
-            target
-                .parent()
-                .extract_with_report(bytes.as_slice(), &name, Limits::default())
+            target.parent().extract_with_report_checking_secrets(
+                bytes.as_slice(),
+                &name,
+                Limits::default(),
+                &known_secrets,
+            )
         })
         .await??;
         let manifest_digest = content_hash("ai-guard:workspace-manifest:v1", &report.manifest)?;

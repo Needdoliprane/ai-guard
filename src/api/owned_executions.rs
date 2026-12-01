@@ -800,4 +800,4 @@ pub(super) mod fixture;
 mod stop_tests;
 #[cfg(test)]
 #[path = "owned_executions_tests.rs"]
-mod tests;
+pub(super) mod tests;

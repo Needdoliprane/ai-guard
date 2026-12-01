@@ -748,7 +748,7 @@ const OWNED_OPTIONS: [&str; 6] = [
 
 fn offline(fixture: &NativeFixture, arguments: &[&str]) -> (i32, serde_json::Value, f64) {
     use clap::Parser;
-    let opener = |_: &super::cli::OwnedSourceArgs, _: u64| Ok(fixture.owned_request());
+    let opener = |_: &super::cli::OwnedSourceArgs, _: u64| Ok(fixture.owned_request().into());
     let mut argv = vec![
         "agentsandbox",
         arguments[0],

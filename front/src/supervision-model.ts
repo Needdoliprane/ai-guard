@@ -216,15 +216,28 @@ export function filterResources(resources: HumanResource[], filter: ResourceFilt
     matches(terms, [item.resource.resource_id, item.resource.kind, resourceKindLabel[item.resource.kind],
       item.owner.kind === "human_local" ? item.owner.account_id : item.owner.subject]));
 }
-export interface EventFilter { text: string; decision: "all" | "allow" | "deny" | "review" | "none"; provenance: "all" | HumanEvent["metadata"]["provenance"]; kind: "all" | ResourceKind }
-export const defaultEventFilter = (): EventFilter => ({ text: "", decision: "all", provenance: "all", kind: "all" });
-export function filterEvents(events: HumanEvent[], filter: EventFilter): HumanEvent[] {
+export type EventPeriodFilter = "all" | "24h" | "7d" | "30d";
+export interface EventFilter { text: string; decision: "all" | "allow" | "deny" | "review" | "none"; provenance: "all" | HumanEvent["metadata"]["provenance"]; kind: "all" | ResourceKind; period?: EventPeriodFilter }
+export const defaultEventFilter = (): EventFilter => ({ text: "", decision: "all", provenance: "all", kind: "all", period: "all" });
+const periodWindowMs: Record<Exclude<EventPeriodFilter, "all">, number> = {
+  "24h": 24 * 60 * 60 * 1000,
+  "7d": 7 * 24 * 60 * 60 * 1000,
+  "30d": 30 * 24 * 60 * 60 * 1000,
+};
+export function filterEvents(events: HumanEvent[], filter: EventFilter, nowMs = Date.now()): HumanEvent[] {
   const terms = searchTerms(filter.text);
-  return events.filter(({ metadata }) =>
-    (filter.decision === "all" || (filter.decision === "none" ? metadata.decision === null : metadata.decision === filter.decision)) &&
-    (filter.provenance === "all" || metadata.provenance === filter.provenance) &&
-    (filter.kind === "all" || metadata.resource.kind === filter.kind) &&
-    matches(terms, [metadata.id, metadata.kind, metadata.source, metadata.resource.resource_id, metadata.resource.kind, metadata.decision, metadata.provenance, metadata.coverage]));
+  const period = filter.period ?? "all";
+  const cutoff = period === "all" ? null : nowMs - periodWindowMs[period];
+  return events.filter(({ metadata }) => {
+    if (cutoff !== null) {
+      const received = Date.parse(metadata.received_at);
+      if (!Number.isFinite(received) || received < cutoff) return false;
+    }
+    return (filter.decision === "all" || (filter.decision === "none" ? metadata.decision === null : metadata.decision === filter.decision)) &&
+      (filter.provenance === "all" || metadata.provenance === filter.provenance) &&
+      (filter.kind === "all" || metadata.resource.kind === filter.kind) &&
+      matches(terms, [metadata.id, metadata.kind, metadata.source, metadata.resource.resource_id, metadata.resource.kind, metadata.decision, metadata.provenance, metadata.coverage]);
+  });
 }
 /** A declared session reference links to a resource only when kind and identifier are exactly equal. */
 export function sessionResource(resources: HumanResource[], sessionId: string): HumanResource | null {

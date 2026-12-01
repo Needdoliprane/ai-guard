@@ -124,13 +124,11 @@ Les migrations sont des commandes explicites, une étape à la fois ; la version
 
 ## Revenir en arrière
 
-1. Arrêtez les services de contrôle concernés et leurs redémarrages automatiques. Conservez la base migrée et la sauvegarde prise avant la mise à jour.
-2. Restaurez la sauvegarde dans une nouvelle destination. Reprenez la commande d’activation avec `RELEASE` réglé sur le dossier précédent.
-3. Configurez le déploiement précédent pour ouvrir la copie restaurée. Conservez le rattachement au tenant dans la configuration. Démarrez dans un environnement de reprise restreint, vérifiez la version du binaire, la chaîne d’audit et la tête attendue, puis suivez la [procédure de reprise entreprise](../enterprise/README.fr.md#exploiter-et-reprendre) avant de rouvrir les admissions.
+1. Arrêtez les services de contrôle concernés et leurs redémarrages automatiques. Conservez la base existante ainsi que la sauvegarde vérifiée produite avant la mise à jour avec `agentsandbox audit-backup create`.
+2. Vérifiez la sauvegarde hors ligne (`agentsandbox audit-backup verify --backup-dir <BACKUP_DIR> --tenant-id <TENANT_ID>`). Basculez le lien de release installée (`RELEASE` pointant vers le dossier précédent) et vérifiez `agentsandbox version --json`.
+3. Respectez la frontière de maintenance V1 native : `audit-backup` produit et vérifie une copie probante indépendante (`tenant.sqlite` + `backup-manifest.json`), et une clôture SQLite possédée lie les chemins physiques exacts et les incarnations de démarrage. N’écrasez jamais une base vivante sur place et ne pointez pas une clôture active vers une copie non vérifiée ; suivez le [contrat sauvegarde/restauration V1](../human-sources-maintenance/README.fr.md#v1-backup-restore) et la [procédure de reprise entreprise](../enterprise/README.fr.md#exploiter-et-reprendre) avant de rouvrir les admissions.
 
-**Ne rétrogradez jamais une base migrée**, ne modifiez pas son `user_version` et ne la rouvrez pas avec un binaire plus ancien. Sans sauvegarde, conservez les données et utilisez les canaux du [guide de contribution](../../../CONTRIBUTING.md).
-
-La recette Legacy sous macOS vérifie le démarrage et l’ajout d’un événement d’audit sur une copie neuve après migration de l’original du schéma 1 au schéma 2. [Reçu de validation](../../engineering/VALIDATION.md#24-novembre-2026--restauration-de-la-sauvegarde-avant-migration-sqlite)
+**Ne rétrogradez jamais une base migrée**, ne modifiez pas son `user_version` et ne la rouvrez pas avec un binaire plus ancien. Sans sauvegarde vérifiée, conservez les données et utilisez les canaux du [guide de contribution](../../../CONTRIBUTING.md).
 
 ## Signaler un problème de release
 

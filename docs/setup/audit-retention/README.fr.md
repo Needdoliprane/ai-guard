@@ -70,7 +70,7 @@ Le plancher de 24 heures existe parce qu’un identifiant d’événement récup
 Une base native est choisie par `--tenant-id` parmi les sources possédées de l’installation, désignées par les mêmes fichiers privés que pour le gateway. `--data` et ces options s’excluent.
 
 ```sh
-OWNED=(--human-sources-manifest "$MANIFEST" --human-credentials-envelope "$ENVELOPE"
+OWNED=(--human-sources-manifest "$MANIFEST"
   --tenants-file "$TENANTS" --human-control-config-revision "$CONTROL_REVISION")
 # Avec OIDC sélectionné, ajouter : --oidc-config "$OIDC" --human-oidc-mapping-revision "$MAPPING_REVISION"
 ```
@@ -93,47 +93,40 @@ Un epoch possédé dure au plus 2 secondes : une commande n’en tient un que pe
 
 `install` refuse toute base au format 15 ou 16, y compris une base au format 15 issue d’une ancienne conversion : la V1 n’a pas de chemin Legacy ([décision](../../engineering/DECISIONS.md#29-novembre-2026--retrait-du-legacy-kubernetes-natif-et-copyright)). Une base native créée avant l’existence de la capacité n’a pas de marqueur de rétention et n’en recevra jamais ; la recréer, les bases locales étant jetables. Sur une base native, le marqueur est validé comme un marqueur installé (espace de noms de contrôle et tête précédente) ; contrairement aux marqueurs du catalogue natif, sa position exacte dans le préfixe de création et le premier reçu ne sont pas liés.
 
-## Procédure pour une base au format 13
+## Procédure étape par étape (base native V1 d’un tenant)
 
-Exécuter chaque commande avec le compte de contrôle et les mêmes `--max-events` et `--audit-max-bytes` que le gateway. `install` et `apply` exigent `--confirm-control-stopped` : arrêter d’abord le gateway, le dashboard et les brokers du tenant. C’est une attestation de l’opérateur, pas un fencing à l’exécution ; les commandes tiennent aussi le verrou d’écriture SQLite pendant toute leur transaction.
+Exécuter chaque commande avec le compte de contrôle, les mêmes `--max-events`, `--audit-max-bytes` et arguments de sources possédées (`"${OWNED[@]}"`) que le gateway. Arrêter d’abord le gateway, le dashboard et les brokers du tenant ; chaque sous-commande exige `--confirm-control-stopped`. C’est une attestation de l’opérateur, pas un fencing à l’exécution ; les commandes tiennent aussi le verrou du propriétaire et le verrou d’écriture SQLite pendant leur transaction vérifiée. Les bases natives V1 intègrent déjà la capacité de rétention dès leur création (aucun `install` ni chemin `--data` Legacy n’existe en V1).
 
-1. **Facultatif, recommandé avec les points de contrôle signés.** Signer la tête courante (`ai-guard-audit-checkpoint create`) et laisser le détenteur de l’ancre exécuter `anchor advance --data`.
-2. **Installer une fois**, avec un nouveau chemin de sauvegarde :
-
-   ```sh
-   agentsandbox audit-retention install --data "$STORE" --tenant-id "$TENANT" \
-     --backup "$BACKUPS/before-retention.sqlite" --confirm-control-stopped
-   ```
-
-3. **Planifier.** Rien n’est écrit :
+1. **Facultatif, recommandé avec les points de contrôle signés.** Signer la tête courante (`ai-guard-audit-checkpoint create`) et laisser le détenteur de l’ancre avancer l’ancre indépendante.
+2. **Planifier.** Rien n’est écrit :
 
    ```sh
-   agentsandbox audit-retention plan --data "$STORE" --tenant-id "$TENANT" --policy "$POLICY" \
-     --checkpoint-dir "$CHECKPOINTS"
+   agentsandbox audit-retention plan --tenant-id "$TENANT" "${OWNED[@]}" --policy "$POLICY" \
+     --checkpoint-dir "$CHECKPOINTS" --confirm-control-stopped
    ```
 
-   `plan` et `apply` exigent un choix explicite : passer chaque répertoire de points de contrôle du tenant (`--checkpoint-dir`, répété pour les répertoires de continuation), ou attester `--without-signed-checkpoints`. Sans l’un des deux, la commande refuse. Un événement récupéré à une position signée ferait refuser cette position par `ai-guard-audit-checkpoint verify --data` avec `database_truncated`.
+   `plan` et `apply` exigent un choix explicite : passer chaque répertoire de points de contrôle du tenant (`--checkpoint-dir`, répété pour les répertoires de continuation), ou attester `--without-signed-checkpoints`. Sans l’un des deux, la commande refuse. Un événement récupéré à une position signée ferait refuser cette position par `ai-guard-audit-checkpoint verify` avec `database_truncated`.
 
    Relire `plan.first_seq`, `plan.last_seq`, `plan.reclaimed_events`, `plan.reclaimed_by_class`, `usage_before` et `usage_after_reclaim`. Conserver `plan_sha256`.
-4. **Appliquer** le plan relu dans un nouveau répertoire, sous un parent privé existant :
+3. **Appliquer** le plan relu dans un nouveau répertoire, sous un parent privé existant :
 
    ```sh
-   agentsandbox audit-retention apply --data "$STORE" --tenant-id "$TENANT" --policy "$POLICY" \
+   agentsandbox audit-retention apply --tenant-id "$TENANT" "${OWNED[@]}" --policy "$POLICY" \
      --through-seq "$LAST_SEQ" --expect-plan "$PLAN_SHA256" --checkpoint-dir "$CHECKPOINTS" \
      --archive-dir "$ARCHIVES/segment-1" --confirm-control-stopped
    ```
 
-   `apply` recalcule le plan dans sa transaction et refuse avec `plan_mismatch` si quoi que ce soit a changé ; sur une base native, des incarnations de démarrage écrites après la tête planifiée sont le seul changement accepté (voir [Base native V1 d’un tenant](#base-native-v1-dun-tenant)). Il écrit et relit l’archive avant de retirer quoi que ce soit.
+   `apply` recalcule le plan dans sa transaction et refuse avec `plan_mismatch` si quoi que ce soit a changé ; sur une base native, des incarnations de démarrage écrites après la tête planifiée (au plus 1 024) sont le seul changement accepté (voir [Base native V1 d’un tenant](#base-native-v1-dun-tenant)). Il écrit et relit l’archive avant de retirer quoi que ce soit.
    Si la réponse se perd ou si `retention_commit_unconfirmed` apparaît, conserver l’archive et relancer la même commande. Une fois le plan enregistré et l’archive vérifiés, la commande restitue le reçu d’origine sans effectuer une nouvelle récupération. Si le reçu reste indéterminé, exécuter `verify` avec l’archive et examiner son résultat avant de planifier un nouvel `apply`.
-5. **Préserver l’archive.** Copier le répertoire d’archive vers deux emplacements durables et noter son `manifest_sha256` par un autre canal. Supprimer une archive rend son préfixe invérifiable.
-6. **Vérifier**, puis redémarrer le plan de contrôle :
+4. **Préserver l’archive.** Copier le répertoire d’archive vers deux emplacements durables et noter son `manifest_sha256` par un autre canal. Supprimer une archive rend son préfixe invérifiable.
+5. **Vérifier**, puis redémarrer le plan de contrôle :
 
    ```sh
-   agentsandbox audit-retention verify --data "$STORE" --tenant-id "$TENANT" \
-     --archive-dir "$ARCHIVES/segment-1"
+   agentsandbox audit-retention verify --tenant-id "$TENANT" "${OWNED[@]}" \
+     --archive-dir "$ARCHIVES/segment-1" --confirm-control-stopped
    ```
 
-7. **Facultatif.** Signer la nouvelle tête, qui inclut désormais l’enregistrement de rétention.
+6. **Facultatif.** Signer la nouvelle tête, qui inclut désormais l’enregistrement de rétention.
 
 Relancer `plan` et `apply` pour chaque segment suivant ; chaque nouvelle archive se chaîne à la précédente.
 
@@ -157,7 +150,7 @@ Pendant que le gateway tourne, `agentsandbox verify-audit --archive-dir A1 --arc
 `export` écrit le même format d’archive pour une plage vivante contiguë, sans rien récupérer, dans un nouveau répertoire. `verify --archive-dir` la contrôle ensuite contre la base vivante. L’utiliser pour remettre à un auditeur une copie vérifiable de l’historique récent.
 
 ```sh
-agentsandbox audit-retention export --data "$STORE" --tenant-id "$TENANT" --archive-dir "$EXPORTS/2026-11"
+agentsandbox audit-retention export --tenant-id "$TENANT" "${OWNED[@]}" --archive-dir "$EXPORTS/2026-11" --confirm-control-stopped
 ```
 
 ## Sauvegarde vérifiée d’une base native
@@ -219,5 +212,5 @@ Chaque commande affiche un document JSON. Le code de sortie `0` est un succès, 
 - `reclaim_referenced_event` reste un refus défensif commun aux deux chemins. Aucun état natif ne l’atteint, car chaque projection référence des événements structurels jamais récupérés ; aucun test ne l’exerce.
 - Chaque commande, y compris en lecture (`plan`, `verify`, `export`, `audit-backup create`), enregistre un événement d’incarnation dans la base du tenant choisi, au-delà de son budget ordinaire. Un autre tenant à son plafond physique absolu ne bloque plus cette maintenance. Un tenant dont la propre base a atteint son plafond physique absolu ne peut pas être ouvert, même seul, car l’ouverture exige cette incarnation ; un mode d’ouverture qui n’en enregistre aucune est un suivi (`NOT_RUN`).
 - Lorsque `apply` accepte un plan examiné à une tête antérieure, son enregistrement de rétention conserve le hash du plan examiné mais pas cette tête : le hash ne peut être recalculé qu’à partir de la sortie `plan` de l’opérateur, à conserver avec l’archive.
-- L’ouverture des sources possédées exige encore l’enveloppe privée des credentials techniques (`--human-credentials-envelope`) que le gateway exige aujourd’hui. Ces commandes n’en utilisent aucun jeton ; l’enveloppe part avec le retrait des credentials techniques partagés (éléments d’ingénierie R19/R20).
+- Les sources possédées natives V1 n’acceptent plus `--human-credentials-envelope` (retiré avec les credentials techniques partagés) ; passer directement `--human-sources-manifest`, `--tenants-file` et `--human-control-config-revision`.
 - Un refus d’ouverture des sources possédées est une erreur opérationnelle (code de sortie `1`) dont le message ne nomme aucune valeur privée ; conserver les sources, le manifeste et les credentials, et vérifier les mêmes éléments que pour un refus de démarrage du gateway.

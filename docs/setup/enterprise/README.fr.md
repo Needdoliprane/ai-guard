@@ -26,12 +26,16 @@ Utiliser la procédure Docker/Podman à hôte unique ci-dessous comme socle. Kub
 
 Construire le CLI release et les images selon le [guide local](../local/README.fr.md), avec les versions exactes des clients nécessaires. Hors ligne, construire ou importer à l'avance toutes les images, tous les modèles et toutes les dépendances ; conserver un inventaire des versions, digests et licences. Utiliser son propre registre ou processus de transfert hors ligne. Aucun runtime ne doit télécharger un remplacement ou basculer implicitement vers un service cloud public.
 
-Préparer un répertoire privé appartenant au compte de contrôle de confiance. Le parent doit déjà convenir à ce compte ; ne pas résoudre un problème de propriétaire en exécutant toutes les opérations en root. À la racine du dépôt, initialiser puis créer un nouveau fichier env :
+Préparer un répertoire privé appartenant au compte de contrôle de confiance. Le parent doit déjà convenir à ce compte ; ne pas résoudre un problème de propriétaire en exécutant toutes les opérations en root. À la racine du dépôt, initialiser une installation native V1 (SQLite Store15 par tenant ou MySQL TLS/mTLS, binding broker owned et opérateur local nominatif initial) :
 
 ```sh
 AIGUARD_BIN="$PWD/target/release/agentsandbox"
 AIGUARD_CONFIG="/srv/ai-guard/config"
-"$AIGUARD_BIN" init --config-dir "$AIGUARD_CONFIG"
+"$AIGUARD_BIN" human-sources initialize-native \
+  --output-dir "$AIGUARD_CONFIG" \
+  --tenant-id tenant-a \
+  --initial-operator-name "Alice" \
+  --initial-operator-organization "votre-org"
 (
   umask 077
   set -C
@@ -41,7 +45,7 @@ AIGUARD_CONFIG="/srv/ai-guard/config"
 
 Adapter ce fichier privé au chemin, à l'image et aux ports réels. L'[exemple entreprise](../../../.env.exemple.entreprise) configure le **transport Compose**, avec URL/modèle Jev non secrets facultatifs. Il ne crée ni utilisateurs, ni appartenances, ni politique OIDC, ni routage de modèle interne. Ceux-ci relèvent de configurations distinctes validées pour identité, tenants et inférence. Ne pas inventer des variables d'environnement en supposant que le CLI les consomme.
 
-Lancer les services de base derrière l'entrée de confiance choisie :
+Lancer les services de base derrière l'entrée de confiance choisie (gateway en mode natif `--human-source-mode owned_sources` et dashboard en `--human-owned-mode`) :
 
 ```sh
 docker compose --env-file "$AIGUARD_CONFIG/enterprise.env" -f deploy/docker/compose.yaml up -d
@@ -55,57 +59,13 @@ Lire [versions, identité de build et mises à jour manuelles](../release/README
 
 ## Configurer les tenants et les permissions
 
-Créer des identités tenant et des credentials runner/viewer distincts ; conserver une base SQLite distincte par tenant. L'[exemple public de registre](../../../config/tenants.example.json) contient les tenants A/B, les chemins internes et les quotas exacts. Générer leurs quatre credentials distincts et créer une nouvelle copie privée du registre :
+La V1 native isole chaque client par sources owned (`--human-source-mode owned_sources`) : chaque tenant possède sa propre base SQLite Store15 (ou sa base MySQL dédiée sur TLS/mTLS), son espace de noms durable, son quota centralisé de workers, ses appartenances humaines nominatives et ses bindings broker. Les anciens credentials techniques partagés (`runner_token_file`, `viewer_token_file`, `--tenants-file` et `--shared-tenants`) ont été retirés en V1.
 
-```sh
-"$AIGUARD_BIN" init --config-dir "$AIGUARD_CONFIG/tenant-a"
-"$AIGUARD_BIN" init --config-dir "$AIGUARD_CONFIG/tenant-b"
-(
-  umask 077
-  set -C
-  cat config/tenants.example.json > "$AIGUARD_CONFIG/tenants.json"
-)
-```
-
-Le gateway sélectionne le registre opérateur de confiance par `--tenants-file`. Chaque entrée suit ce schéma version1 ; le fichier public fournit les deux entrées :
-
-```json
-{
-  "version": 1,
-  "tenants": [
-    {
-      "tenant_id": "tenant-a",
-      "data": "/data/tenant-a.sqlite",
-      "runner_token_file": "/run/secrets/tenant-a-runner",
-      "viewer_token_file": "/run/secrets/tenant-a-viewer",
-      "worker_quota": {
-        "version": 1,
-        "max_active_workers": 3,
-        "max_cpu_millis": 6000,
-        "max_memory_bytes": 3221225472,
-        "max_timeout_seconds": 3600
-      }
-    }
-  ]
-}
-```
-
-Ces chemins sont **internes au conteneur** gateway. Dans la configuration de déploiement relue, monter `$AIGUARD_CONFIG/tenants.json` en lecture seule à `/run/config/tenants.json`, les quatre projections suivantes comme secrets en lecture seule, et un stockage durable aux chemins des bases :
-
-| Projection privée hôte | Chemin du secret gateway |
-|---|---|
-| `<config-dir>/tenant-a/mounted-secrets/runner` | `/run/secrets/tenant-a-runner` |
-| `<config-dir>/tenant-a/mounted-secrets/viewer` | `/run/secrets/tenant-a-viewer` |
-| `<config-dir>/tenant-b/mounted-secrets/runner` | `/run/secrets/tenant-b-runner` |
-| `<config-dir>/tenant-b/mounted-secrets/viewer` | `/run/secrets/tenant-b-viewer` |
-
-Ne jamais recopier le même secret vers une autre identité. Remplacer la commande gateway du socle par `gateway --listen 0.0.0.0:8787 --container-listen --tenants-file /run/config/tenants.json --policy /app/policies/default.json`, en retirant les options incompatibles mono-tenant `--data`, `--runner-token-file`, `--viewer-token-file` et les quotas locaux. Remplacer ses montages de secrets mono-tenant par les quatre projections. Le mode `--shared-tenants` du dashboard transmet le périmètre de chaque viewer autorisé au lieu d'utiliser un token viewer fixe ; retirer son option `--viewer-token-file` et le montage fixe devenu inutile en choisissant ce mode. Ne pas combiner des configurations mutuellement exclusives. Conserver les fichiers de déploiement relus pour chaque arrêt/démarrage ; la commande de base précédente sans adaptation lance une pile mono-tenant.
-
-Le registre décrit credentials techniques tenant et quotas, pas les appartenances humaines. Les permissions humaines proviennent séparément de l'identité vérifiée. Un utilisateur consulte ses sessions et les ressources explicitement partagées ; métadonnées de tout le tenant, contenus sensibles, exports, administration et exécution sont des capacités distinctes. Le tenant vient de l'appartenance authentifiée, jamais d'un header libre, d'une query, d'un corps de requête ou d'un label worker. Appliquer les restrictions dans Rust aux listes, détails, exports et flux. Un changement de droits doit retirer les données devenues interdites des vues et caches.
-
-Garder `runner` dans le contrôle de confiance ; ni rôle IdP ni utilisateur navigateur ne le reçoit. Les workers n'utilisent que leur identité bornée d'exécution/relais. Identités humaines, brokers, workers et fournisseurs IA restent distinctes. Tracer initiateur, acteur effectif et causalité sans prendre une action d'agent pour la preuve d'une instruction humaine explicite. Les événements historiques à clé partagée conservent leur provenance.
-
-Définir les quotas au niveau du tenant, pas une fois par broker. L'exemple admet trois workers ; une vérification locale utile comporte A1/A2 chez A et B1 chez B. Le plafond de configuration de 100 workers par tenant est une cible de dimensionnement, pas une garantie de capacité sur tout hôte. Nombre de workers, allocation CPU/RAM et durée d'admission ont des limites distinctes. Un changement de quota n'arrête pas à lui seul un worker existant. Le temps d'allocation n'est ni du CPU consommé mesuré, ni un prix, ni une facture ; conserver `billable=false` pour cette mesure.
+- Préparer une base distincte par tenant (`tenant-a`, `tenant-b`, …) sous la racine de contrôle de confiance ou sur des profils MySQL dédiés (voir le [guide MySQL](../../../tests/e2e/mysql/README.fr.md)).
+- Établir les permissions humaines par comptes locaux nominatifs (`initialize-native` / `human-admin`) ou mapping vérifié des claims OIDC. Un utilisateur consulte ses sessions et les ressources explicitement partagées ; métadonnées de tout le tenant, contenus sensibles, exports, administration et exécution sont des capacités distinctes appliquées côté serveur en Rust sur les listes, détails, exports et flux SSE.
+- Le tenant provient strictement de l'appartenance authentifiée, jamais d'un header libre, d'une query, d'un corps de requête ou d'un label worker. Un changement de droits ou de périmètre retire immédiatement les données devenues interdites des vues, détails, caches et flux.
+- Enrôler chaque broker via des credentials et bindings broker owned conservés dans le contrôle de confiance ; ni rôle IdP ni utilisateur navigateur ne reçoit de credential d'exécution broker, et les workers ne disposent que de leur identité bornée d'exécution/relais. Identités humaines, brokers, workers et fournisseurs IA restent distinctes.
+- Définir les quotas au niveau du tenant (jusqu'à 100 réservations durables par tenant dans le profil G10 V1 ; cible de dimensionnement et non garantie matérielle universelle). Nombre de workers, allocation CPU/RAM et durée d'admission ont des limites distinctes. Un changement de quota n'arrête pas un worker existant. Le temps d'allocation n'est ni du CPU mesuré, ni un prix, ni une facture ; conserver `billable=false`.
 
 ## Raccorder l'identité locale ou un IdP entreprise
 

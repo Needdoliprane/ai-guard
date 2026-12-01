@@ -91,3 +91,35 @@ test("une relecture garde le focus sur la commande, et un refus retire la synth�
   assert.equal(view.element.querySelectorAll("tr").length, 0, "no previous value survives a refusal");
   assert.deepEqual(opened, ["doubt"]);
 });
+
+test("changer de période pendant une lecture en vol annule l’ancienne et publie le reçu exact de la nouvelle", async (t) => {
+  const requests = [];
+  const summaryFor = (window, requestId) => ({
+    ...summary(),
+    period: { window, from: "2026-11-22T12:00:00Z", to: "2026-11-29T12:00:00Z" },
+    read_receipt: { request_id: requestId, audit_event_id: "00000000-0000-4000-8000-000000000002", received_at: "2026-11-29T12:00:00Z" },
+  });
+  const { view } = overview(t, new Set(["decisions"]), (window, signal) => new Promise((resolve) => {
+    requests.push({ window, signal, resolve });
+  }));
+  view.start(); await settle();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].window, "24h");
+  const select = view.element.querySelectorAll("select").find((node) => node.id === "ov-window");
+  select.value = "7d";
+  select.dispatchEvent(new Event("change"));
+  await settle();
+  assert.equal(requests[0].signal.aborted, true, "superseded 24h read must be aborted");
+  assert.equal(requests.length, 2, "7d read must be issued immediately");
+  assert.equal(requests[1].window, "7d");
+  // Resolve the superseded 24h promise first: it must NOT mark the view ready with a 24h receipt.
+  requests[0].resolve(summaryFor("24h", "11111111-1111-4111-8111-111111111111"));
+  await settle();
+  assert.notEqual(view.element.dataset.state, "ready", "stale 24h response must never settle a 7d selection");
+  // Resolve the 7d response: now the view is ready with the 7d receipt and label.
+  requests[1].resolve(summaryFor("7d", "77777777-7777-4777-8777-777777777777"));
+  await settle();
+  assert.equal(view.element.dataset.state, "ready");
+  assert.match(view.element.textContent, /77777777/);
+  assert.match(view.element.textContent, /période 7 jours/);
+});

@@ -160,7 +160,7 @@ agentsandbox human-sources broker-identity enroll \
 ```
 
 - Instead of the activation, the explicit owned-source options of the gateway
-  are accepted: `--human-sources-manifest`, `--human-credentials-envelope`,
+  are accepted: `--human-sources-manifest`,
   `--tenants-file`, `--human-control-config-revision`, and optionally
   `--oidc-config` with `--human-oidc-mapping-revision` and `--max-events`.
 - Use `--broker-id <broker-uuid>` instead of `--new-broker` for an existing

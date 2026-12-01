@@ -241,7 +241,10 @@ snapshot atomique. Les régressions TLS locales et CLI ne qualifient pas un
 cluster réel ; les effets de permissions et d'admission Docker Desktop
 restent `NOT_RUN` pour ce changement.
 
-## Lancer un préflight d'admission audité
+## Préflight d'admission audité (retiré en V1 ; remplacé par `kubernetes session` et `reconcile-held-create`)
+
+> [!NOTE]
+> Les anciennes sous-commandes `agentsandbox kubernetes preflight` et `agentsandbox broker control-info` (ainsi que les credentials techniques `runner_token_file`) ont été retirées en V1. Les sous-commandes Kubernetes actives en V1 sont `agentsandbox kubernetes doctor`, `agentsandbox kubernetes inspect-workspace`, `agentsandbox kubernetes session` et `agentsandbox kubernetes reconcile-held-create` sur les bindings broker owned natifs. La spécification historique ci-dessous est conservée pour mémoire uniquement.
 
 `agentsandbox kubernetes preflight` soumet un profil Pod fermé à la chaîne
 d'admission de l'API sans persister de Pod ni exécuter image, commande ou

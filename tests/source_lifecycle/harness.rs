@@ -421,12 +421,13 @@ pub fn live_version(bytes: &[u8]) -> Option<u64> {
 }
 
 /// Files `preflight_build_inputs` requires in a build source.
-pub const REQUIRED: [&str; 19] = [
+pub const REQUIRED: [&str; 20] = [
     "Cargo.toml",
     "Cargo.lock",
     "rust-toolchain.toml",
     ".dockerignore",
     "LICENSE",
+    "NOTICE",
     "images/control.Dockerfile",
     "images/worker.Dockerfile",
     "src/main.rs",

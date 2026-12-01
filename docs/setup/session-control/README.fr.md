@@ -30,7 +30,6 @@ Une installation owned native (SQLite 15 créée neuve) ne lance que des cibles 
    ```sh
    agentsandbox human-sources provision-session-target \
      --human-sources-manifest /absolute/private/manifest.json \
-     --human-credentials-envelope /absolute/private/technical-credentials.json \
      --tenants-file /absolute/private/tenants.json \
      --human-control-config-revision <revision> \
      --target-file /absolute/private/target.json \

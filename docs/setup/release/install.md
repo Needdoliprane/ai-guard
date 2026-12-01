@@ -124,13 +124,11 @@ Migrations are explicit commands, one step at a time; version 0.0.1 applies none
 
 ## Roll back
 
-1. Stop the affected control services and automatic restarts. Keep the migrated database and the pre-upgrade backup.
-2. Restore the backup into a new destination. Use the same activation command with `RELEASE` set to the previous directory.
-3. Point the previous control deployment at the restored copy. Preserve the tenant binding in its configuration. Start in a restricted recovery environment, verify the binary version, the audit chain and the expected head, then follow the [enterprise recovery procedure](../enterprise/README.md#operate-and-recover) before reopening admissions.
+1. Stop the affected control services and automatic restarts. Keep the existing database and the verified backup created with `agentsandbox audit-backup create` before upgrading.
+2. Verify the backup offline (`agentsandbox audit-backup verify --backup-dir <BACKUP_DIR> --tenant-id <TENANT_ID>`). Switch the installed release symlink (`RELEASE` set to the previous directory) and check `agentsandbox version --json`.
+3. Note the native V1 maintenance boundary: `audit-backup` creates and verifies an independent read-only proof copy (`tenant.sqlite` + `backup-manifest.json`), and an owned SQLite closure binds exact physical paths and startup incarnations. Do not overwrite live databases in place or silently point a live closure at an unverified copy; follow the [human-sources maintenance backup/restore boundary](../human-sources-maintenance/README.md#v1-backup-restore) and [enterprise recovery procedure](../enterprise/README.md#operate-and-recover) before reopening admissions.
 
-**Never downgrade a migrated database**, edit its `user_version` or open it with an older binary. If no backup exists, keep the data and use the channels in [the contribution guide](../../../CONTRIBUTING.md).
-
-The macOS Legacy exercise verifies startup and an audit append on a new copy after a schema 1 → 2 migration of the original. [Validation receipt](../../engineering/VALIDATION.md#24-novembre-2026--restauration-de-la-sauvegarde-avant-migration-sqlite)
+**Never downgrade a migrated database**, edit its `user_version` or open it with an older binary. If no verified backup exists, keep the data and use the channels in [the contribution guide](../../../CONTRIBUTING.md).
 
 ## Report a problem with a release
 

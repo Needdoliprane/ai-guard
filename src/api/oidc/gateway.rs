@@ -3927,12 +3927,21 @@ fn mark_owned_close(oidc: &OidcGateway, operation_id: Uuid, reason: CloseDebtRea
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     registry.owned_close_last_failure = Some(reason);
+    let mut affected_tenants = Vec::new();
     for owed in registry
         .owned_close_debt
         .iter_mut()
         .filter(|owed| owed.intention.operation_id == operation_id)
     {
         owed.reason = reason;
+        if let Some(owner) = owed.owner {
+            affected_tenants.push(owner);
+        }
+    }
+    for owner in affected_tenants {
+        registry
+            .owned_close_last_failure_by_tenant
+            .insert(owner, reason);
     }
 }
 
@@ -3946,12 +3955,21 @@ pub(super) fn mark_owed_closes(oidc: &OidcGateway, reason: CloseDebtReason) {
         return;
     }
     registry.owned_close_last_failure = Some(reason);
+    let mut affected_tenants = Vec::new();
     for owed in registry
         .owned_close_debt
         .iter_mut()
         .filter(|owed| owed.reason == CloseDebtReason::InFlight)
     {
         owed.reason = reason;
+        if let Some(owner) = owed.owner {
+            affected_tenants.push(owner);
+        }
+    }
+    for owner in affected_tenants {
+        registry
+            .owned_close_last_failure_by_tenant
+            .insert(owner, reason);
     }
 }
 
@@ -4084,17 +4102,20 @@ fn sweep_expired_owned(state: &GatewayState, oidc: &OidcGateway, scope: &SettleS
 
 /// The anonymous diagnostic: whether an owned close is owed and whether a
 /// tenant is latched. No count, age, reason, session or person.
-pub(super) fn owned_close_debt_presence(registry: &Registry) -> Value {
-    json!({
-        "owed": !registry.owned_close_debt.is_empty()
+pub(super) fn owned_close_debt_presence(
+    registry: &Registry,
+) -> crate::oidc::OwnedCloseDebtPresenceV1 {
+    crate::oidc::OwnedCloseDebtPresenceV1 {
+        owed: !registry.owned_close_debt.is_empty()
             || registry.owned_close_unattributed_dropped > 0,
-        "latched": !registry.owned_close_latched.is_empty(),
-    })
+        latched: !registry.owned_close_latched.is_empty(),
+    }
 }
 
-/// The detailed diagnostic of the owed closes of this process, for an
-/// authorized administrator: counts, the oldest age and the last reason;
+/// The detailed diagnostic of the owed closes of this process, for platform
+/// diagnostics and tests: counts, the oldest age and the last reason;
 /// never a session or a person.
+#[cfg(test)]
 pub(super) fn owned_close_debt_status(registry: &Registry) -> OwnedCloseDebtStatus {
     OwnedCloseDebtStatus {
         count: registry.owned_close_debt.len(),
@@ -4113,6 +4134,49 @@ pub(super) fn owned_close_debt_status(registry: &Registry) -> OwnedCloseDebtStat
             .owned_close_last_failure
             .map(CloseDebtReason::as_str),
         latched: !registry.owned_close_latched.is_empty(),
+    }
+}
+
+/// Tenant-scoped diagnostic for a tenant administrator: includes only closes
+/// attributed to `tenant_id`, never another tenant's debt or platform-wide
+/// unattributed counters.
+pub(super) fn owned_close_debt_status_for_tenant(
+    registry: &Registry,
+    tenant_id: &str,
+) -> OwnedCloseDebtStatus {
+    let Some(key) = tenant_key(registry, tenant_id) else {
+        return OwnedCloseDebtStatus {
+            count: 0,
+            unattributed: 0,
+            unattributed_dropped: 0,
+            oldest_age_seconds: None,
+            last_failure: None,
+            latched: false,
+        };
+    };
+    let count = registry
+        .owned_close_debt
+        .iter()
+        .filter(|owed| owed.owner == Some(key))
+        .count();
+    let oldest_age_seconds = registry
+        .owned_close_debt
+        .iter()
+        .filter(|owed| owed.owner == Some(key))
+        .map(|owed| owed.since.elapsed().as_secs())
+        .max();
+    let latched = registry.owned_close_latched.contains(&key);
+    let last_failure = registry
+        .owned_close_last_failure_by_tenant
+        .get(&key)
+        .map(|reason| reason.as_str());
+    OwnedCloseDebtStatus {
+        count,
+        unattributed: 0,
+        unattributed_dropped: 0,
+        oldest_age_seconds,
+        last_failure,
+        latched,
     }
 }
 

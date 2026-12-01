@@ -138,6 +138,14 @@ pub(super) fn sqlite_busy(error: &anyhow::Error) -> bool {
     })
 }
 
+/// True only when a zero-wait scoped operation was refused by an in-process
+/// mutex (`Store.db`, supervision lease, or capacity cache) rather than by
+/// SQLite `SQLITE_BUSY`/`SQLITE_LOCKED` on the database file itself.
+pub(crate) fn is_in_process_busy(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ReviewAccessFailure>() == Some(&ReviewAccessFailure::Busy)
+        && !sqlite_busy(error)
+}
+
 // These are operation refusals, not assertions of a damaged durable origin.
 // Owner/source validators retain their own narrowly typed permanent latch.
 pub(super) fn admission_refusal(error: &anyhow::Error, _scoped: bool) -> bool {

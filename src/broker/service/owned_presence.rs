@@ -49,7 +49,6 @@ impl PresencePublisher for PreparedOwnedPresence {
 impl PresencePublisher for SelectedPresence {
     fn checkpoint_source(&self) -> Option<CheckpointSource> {
         match self {
-            Self::Legacy(presence) => presence.checkpoint_source(),
             Self::Owned(presence) => presence.checkpoint_source(),
         }
     }
@@ -62,9 +61,6 @@ impl PresencePublisher for SelectedPresence {
         io: Arc<Semaphore>,
     ) -> PresenceResult<PresenceRunOwner> {
         match self {
-            Self::Legacy(presence) => {
-                PresencePublisher::start_owner(*presence, snapshots, shutdown, attempts, io)
-            }
             Self::Owned(presence) => {
                 PresencePublisher::start_owner(*presence, snapshots, shutdown, attempts, io)
             }
@@ -104,10 +100,7 @@ pub(super) fn check_owned_profiles(
     }
     let enrolled: Vec<_> = prepared
         .iter()
-        .filter_map(|(_, presence)| match presence {
-            SelectedPresence::Owned(presence) => Some(presence.enrolled()),
-            SelectedPresence::Legacy(_) => None,
-        })
+        .map(|(_, SelectedPresence::Owned(presence))| presence.enrolled())
         .collect();
     for (index, left) in enrolled.iter().enumerate() {
         for right in &enrolled[index + 1..] {

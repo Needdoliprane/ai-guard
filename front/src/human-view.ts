@@ -10,7 +10,7 @@ import { RENDER_STEP, SupervisionView, defaultSupervisionPreferences } from "./s
 import { JournalView, defaultJournalPreferences } from "./journal-view.ts";
 import { OverviewView, defaultOverviewPreferences, type LedgerRow } from "./overview-view.ts";
 import type { OverviewPreferences } from "./overview-view.ts";
-import { brokerAuthorityLabel, defaultFleetFilter, grantKey, landingDestination, ledgerDestination, principalKey, supervisionAccess } from "./supervision-model.ts";
+import { brokerAuthorityLabel, defaultEventFilter, defaultFleetFilter, grantKey, landingDestination, ledgerDestination, principalKey, supervisionAccess } from "./supervision-model.ts";
 import { GrantEditor, MembershipEditor } from "./delegation-views.ts";
 import { SessionLaunchView } from "./session-launch-view.ts";
 import { sessionLaunchAvailable } from "./session-launch-model.ts";
@@ -468,7 +468,14 @@ export class HumanDashboard {
   #openLedger(row: LedgerRow) {
     if (this.#closed || this.#mode !== "overview") return;
     const destination = ledgerDestination(this.#context, row);
-    if (destination) this.#openView(destination);
+    if (!destination) return;
+    if (destination === "journal") {
+      this.#journalPreferences = {
+        ...defaultJournalPreferences(),
+        filter: { ...defaultEventFilter(), period: this.#overviewPreferences.window },
+      };
+    }
+    this.#openView(destination);
   }
   /** The launch journey is offered only when the catalogue grants and serves the preparation mutation. */
   #canSessionLaunch() { return sessionLaunchAvailable(this.#context); }

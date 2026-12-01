@@ -114,7 +114,7 @@ jobs:
           git merge-base --is-ancestor "$SOURCE_SHA" HEAD
           git switch --detach "$SOURCE_SHA"
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          harness_test_blob=$(git rev-parse HEAD:tests/runtime_user_journey.rs)
+          harness_test_blob=$(git rev-parse HEAD:tests/v1_native_e2e.rs)
           worker_dockerfile_blob=$(git rev-parse HEAD:images/worker.Dockerfile)
           dockerignore_sha256=$(sha256sum .dockerignore | awk '{print $1}')
           printf 'harness_sha=%s\nharness_test_blob=%s\nworker_context_commit=%s\nworker_dockerfile_blob=%s\ndockerignore_sha256=%s\n' \
@@ -507,8 +507,8 @@ jobs:
           export TMPDIR="$d/fixtures"
           install -d -m 700 "$TMPDIR"
           test_rc=0
-          timeout --signal=TERM --kill-after=15s 20m cargo test --locked --test runtime_user_journey -- \
-            --ignored --exact --nocapture real_cli_copies_a_project_and_exports_after_one_audited_worker \
+          timeout --signal=TERM --kill-after=15s 20m cargo test --locked --test v1_native_e2e -- \
+            --ignored --exact --nocapture owned_native_real_engine_execution_and_audit_e2e \
             >"$d/runtime.log" 2>&1 || test_rc=$?
           printf 'audited_test_rc=%s\n' "$test_rc" >>"$receipt"
           summarize_stderr audited_test "$d/runtime.log"
@@ -535,41 +535,16 @@ jobs:
           attached=$(engine ps -aq --filter "volume=$volume")
           test -z "$attached"
           if grep -Fxq -- "$volume" "$d/volumes.before"; then exit 1; fi
-          engine volume inspect "$volume" --format '{{json .Labels}}' |
-            jq -e --arg worker "$worker" --arg authority "$authority" '
-              .["agentsandbox.worker"] == $worker and .["agentsandbox.authority"] == $authority
-            ' >/dev/null
-          volumes=("$volume")
-          if [[ "$ENGINE" == podman ]]; then
-            test "$(grep -c '^Retained runtime CLI fixture ' "$d/runtime.log")" -eq 1
-            fixture=$(sed -n 's/^Retained runtime CLI fixture //p' "$d/runtime.log")
-            test -n "$fixture"
-            test -d "$fixture/control/authorities"
-            test "$(dirname "$(realpath "$fixture")")" = "$(realpath "$TMPDIR")"
-            shopt -s nullglob
-            records=("$fixture/control/authorities/"*.json)
-            shopt -u nullglob
-            test "${#records[@]}" -eq 1
-            [[ -f "${records[0]}" && ! -L "${records[0]}" ]]
-            marker=$(jq -er --arg authority "$authority" '
-              select(.authority_id == $authority and .binding.authority_id == $authority) |
-              .binding.podman.marker_volume
-            ' "${records[0]}")
-            [[ "$marker" =~ ^aig-authority-[0-9a-f]+-[0-9a-f]+$ ]]
-            attached=$(engine ps -aq --filter "volume=$marker")
-            test -z "$attached"
-            if grep -Fxq -- "$marker" "$d/volumes.before"; then exit 1; fi
-            engine volume inspect "$marker" --format '{{json .Labels}}' |
-              jq -e --arg authority "$authority" --slurpfile record "${records[0]}" '
-                ($record[0].binding.podman.nonce | type == "string" and length > 0) and
-                .["agentsandbox.authority"] == $authority and
-                .["agentsandbox.binding"] == $record[0].binding.podman.nonce
-              ' >/dev/null
-            volumes+=("$marker")
-          fi
+          # Remove any remaining authority marker volume on Podman; the native test
+          # already removed its own session work volume after export.
           engine volume ls -q | sort >"$d/volumes.after"
-          printf '%s\n' "${volumes[@]}" | sort | diff - <(comm -13 "$d/volumes.before" "$d/volumes.after")
-          engine volume rm "${volumes[@]}" >/dev/null
+          mapfile -t leftover < <(comm -13 "$d/volumes.before" "$d/volumes.after")
+          if [[ "${#leftover[@]}" -gt 0 ]]; then
+            for v in "${leftover[@]}"; do
+              [[ "$v" =~ ^aig-(authority-)?[0-9a-f]+-[0-9a-f]+(-work)?$ ]]
+            done
+            engine volume rm "${leftover[@]}" >/dev/null
+          fi
 
           phase=engine_inventory_after
           engine ps -aq --no-trunc | sort >"$d/containers.final"

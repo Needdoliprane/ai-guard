@@ -71,9 +71,7 @@ pub(super) async fn session_stop(
             .owned_human
             .as_ref()
             .ok_or_else(crate::api::human_sources::unavailable)?;
-        let HumanProofSource::Local(source) = proof.source else {
-            return Err(crate::api::human_sources::unavailable());
-        };
+        let source = owned_context_source(&state, &proof, &tenant)?;
         let receipt = owned.session_stop(source, store, &scope, session_id, &stop, &|| {
             session_still_authorized(&state, &proof, &context)
         })?;

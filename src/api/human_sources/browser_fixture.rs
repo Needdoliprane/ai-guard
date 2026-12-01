@@ -314,8 +314,349 @@ enum FixtureMode {
 
 enum FixtureSeed {
     Journal(Vec<String>),
+    Worker {
+        worker_id: String,
+        attempt_id: String,
+        session_id: String,
+    },
+    Usage {
+        worker_id: String,
+        attempt_id: String,
+        terminal_observation_id: String,
+        unmeasured_worker_id: String,
+        unmeasured_attempt_id: String,
+    },
     Membership(Box<MembershipSeed>),
     Grant(Box<GrantSeed>),
+}
+
+fn usage_quota() -> QuotaPolicyV1 {
+    QuotaPolicyV1 {
+        version: 1,
+        max_active_workers: 5,
+        max_cpu_millis: 7000,
+        max_memory_bytes: 4_294_967_296,
+        max_timeout_seconds: 7200,
+    }
+}
+
+async fn seed_native_workers(fixture: &NativeFixture, mode: FixtureMode) -> Result<FixtureSeed> {
+    use crate::audit::OwnedBrokerBindingStepV1;
+    use crate::broker_registry::{
+        BrokerAuthorityV1, BrokerGrantMutationV1, BrokerRuntimeKindV1,
+        owned_execution::{
+            OwnedBrokerExecutionOperationV1 as Operation, OwnedExecutionTargetV1 as Target,
+        },
+    };
+    use crate::control::{
+        MutationResultV1, RuntimeObservationV1, RuntimeStatusV1, WorkerMutationV1, WorkerStateV1,
+        WorkerTransitionV1,
+        session_control::{
+            ProvisionSessionLaunchTargetV1, SessionLaunchPrepareRequestV1, SessionLaunchRequestV1,
+            SessionLaunchTargetRecordV1,
+        },
+        session_execution::SessionExecutionTargetV1,
+    };
+    use crate::workload::{WorkloadBindingIssueV1, WorkloadSubjectV1};
+    use sha2::{Digest, Sha256};
+
+    let broker_id = uuid::Uuid::new_v4();
+    let authority_id = uuid::Uuid::new_v4();
+    let incarnation_id = uuid::Uuid::new_v4();
+    let credential_id = uuid::Uuid::new_v4().to_string();
+    let broker_bearer = format!("aigw1_{}", "99".repeat(32));
+    let launch_count = if mode == FixtureMode::Usage { 2 } else { 1 };
+    let mut launch_ops = Vec::with_capacity(launch_count);
+
+    {
+        let opened = fixture.open();
+        let mut membership = opened
+            .read("B", |store, access| {
+                store.identity_memberships_scoped(access, fixture.principal())
+            })?
+            .into_iter()
+            .find(|member| member.tenant_id == "B" && member.organization_scope == "synthetic-org")
+            .context("synthetic B membership absent")?;
+        let expected_revision = membership.revision;
+        membership.revision += 1;
+        membership.capabilities = [
+            HumanCapabilityV1::LaunchSession,
+            HumanCapabilityV1::ReadWorkerRegistry,
+        ]
+        .into_iter()
+        .collect();
+        opened.mutate_identity(
+            "B",
+            IdentityChangeV1::Membership {
+                expected_revision,
+                membership: membership.clone(),
+            },
+        );
+
+        opened.write("B", |store, epoch, token| -> Result<()> {
+            store.owned_broker_grant(
+                epoch,
+                token,
+                &BrokerGrantMutationV1 {
+                    version: 1,
+                    operation_id: uuid::Uuid::new_v4().to_string(),
+                    broker_id: broker_id.to_string(),
+                    expected_revision: None,
+                    credential_id: credential_id.clone(),
+                    incarnation_id: incarnation_id.to_string(),
+                    authorities: vec![BrokerAuthorityV1 {
+                        authority_id: authority_id.to_string(),
+                        runtime_kind: BrokerRuntimeKindV1::Docker,
+                    }],
+                    lease_seconds: 120,
+                    not_after: "2100-01-01T00:00:00.000Z".into(),
+                },
+            )?;
+            store.owned_broker_binding_issue(
+                epoch,
+                token,
+                OwnedBrokerBindingStepV1::Issue,
+                &WorkloadBindingIssueV1 {
+                    version: 1,
+                    operation_id: uuid::Uuid::new_v4().to_string(),
+                    credential_id: credential_id.clone(),
+                    expected_revision: 0,
+                    subject: WorkloadSubjectV1::Broker {
+                        broker_id: broker_id.to_string(),
+                        incarnation_id: incarnation_id.to_string(),
+                    },
+                    sha256_digest: hex::encode(Sha256::digest(broker_bearer.as_bytes())),
+                    expires_at: "2100-01-01T00:00:00.000Z".into(),
+                },
+            )?;
+            Ok(())
+        })?;
+
+        let target_id = uuid::Uuid::new_v4();
+        opened.write("B", |store, epoch, token| -> Result<()> {
+            store.provision_session_launch_target_scoped(
+                epoch,
+                token,
+                &ProvisionSessionLaunchTargetV1 {
+                    version: 1,
+                    operation_id: uuid::Uuid::new_v4(),
+                    expected_revision: 0,
+                    target: SessionLaunchTargetRecordV1 {
+                        version: 2,
+                        launch_target_id: target_id,
+                        revision: 1,
+                        tenant_id: "B".into(),
+                        organization_scope: "synthetic-org".into(),
+                        active: true,
+                        launchers: vec![fixture.principal().clone()],
+                        execution: Some(SessionExecutionTargetV1 {
+                            version: 1,
+                            broker_id,
+                            broker_profile_id: "browser-fixture".into(),
+                            source_identity_hash: "d".repeat(64),
+                            template: crate::api::owned_executions::fixture::fixture_template(),
+                        }),
+                    },
+                },
+            )?;
+            Ok(())
+        })?;
+
+        let (scope, mut generation) = opened.read("B", |store, access| -> Result<_> {
+            let revision = store.identity_authorization_revision_scoped(access)?;
+            let generation = store.modern_discovery_generation(access)?;
+            let scope = crate::identity::authorize_context(
+                fixture.principal(),
+                &membership,
+                crate::identity::ContextModeV1::Personal,
+                membership.revision,
+            )
+            .map_err(|failure| anyhow::anyhow!("browser fixture context refused: {failure:?}"))?
+            .at_authorization_revision(revision);
+            Ok((scope, generation))
+        })?;
+        let expires_at = (chrono::Utc::now() + chrono::Duration::hours(4))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        for _ in 0..launch_count {
+            let prepare_op = uuid::Uuid::new_v4();
+            let (preparation, next_gen) = opened.write("B", |store, epoch, token| {
+                store.modern_session_launch_prepare(
+                    epoch,
+                    token,
+                    &scope,
+                    &SessionLaunchPrepareRequestV1 {
+                        version: 1,
+                        operation_id: prepare_op,
+                        launch_target_id: target_id,
+                        expected_target_revision: 1,
+                        expires_at: expires_at.clone(),
+                    },
+                    generation,
+                )
+            })?;
+            if let Some(next_gen) = next_gen {
+                generation = next_gen;
+            }
+            let (receipt, next_gen) = opened.write("B", |store, epoch, token| {
+                store.modern_session_launch(
+                    epoch,
+                    token,
+                    &scope,
+                    &SessionLaunchRequestV1 {
+                        version: 1,
+                        operation_id: uuid::Uuid::new_v4(),
+                        launch_target_id: target_id,
+                        expected_target_revision: 1,
+                        preparation_operation_id: prepare_op,
+                        preparation_input_hash: preparation.input_hash,
+                    },
+                    generation,
+                )
+            })?;
+            if let Some(next_gen) = next_gen {
+                generation = next_gen;
+            }
+            launch_ops.push(receipt.operation_id);
+        }
+    }
+
+    let seeded = {
+        let bundle = fixture.owned_startup();
+        bundle.activate_native_execution()?;
+        let mut state = GatewayState::for_owned_human_sources(
+            bundle,
+            Policy::default(),
+            None,
+            Redactor::new(vec![]),
+        )?;
+        if mode == FixtureMode::Usage {
+            state = state.with_worker_quotas(vec![("B".into(), usage_quota())])?;
+        }
+        let control = crate::api::control_transport::router(state.clone());
+        let (res0, intent0) = crate::api::owned_executions::tests::reserve_launch_via_http(
+            &control,
+            &broker_bearer,
+            launch_ops[0],
+        )
+        .await?;
+        let result = if mode == FixtureMode::Workers {
+            let worker = res0
+                .admission
+                .worker
+                .context("workers fixture did not reserve a worker")?;
+            FixtureSeed::Worker {
+                worker_id: worker.worker_id,
+                attempt_id: worker.attempt.attempt_id,
+                session_id: worker.launch.session_id,
+            }
+        } else {
+            let running = crate::api::owned_executions::tests::advance_to_running_via_http(
+                &control,
+                &broker_bearer,
+                &res0,
+                &intent0,
+            )
+            .await?;
+            let worker_uuid = uuid::Uuid::parse_str(&running.worker_id)?;
+            let trans_path = Target::worker(Operation::WorkerTransition, worker_uuid)
+                .context("worker transition target")?
+                .path();
+            let (status, body) = crate::api::owned_executions::tests::exchange(
+                &control,
+                "POST",
+                &trans_path,
+                &broker_bearer,
+                Some(serde_json::to_value(WorkerMutationV1 {
+                    version: 1,
+                    operation_id: uuid::Uuid::new_v4().to_string(),
+                    worker_id: running.worker_id.clone(),
+                    attempt_id: running.attempt.attempt_id.clone(),
+                    expected_revision: running.revision,
+                    transition: WorkerTransitionV1::Observe {
+                        observation: RuntimeObservationV1 {
+                            inspection: running
+                                .attempt
+                                .created_inspection
+                                .clone()
+                                .context("running worker inspection absent")?,
+                            observed_at: "2026-10-30T12:00:05Z".into(),
+                            status: RuntimeStatusV1::Exited,
+                            running: Some(false),
+                            started_at: Some("2026-10-30T12:00:02.000000Z".into()),
+                            finished_at: Some("2026-10-30T12:00:02.000250Z".into()),
+                            exit_code: Some(0),
+                            oom_killed: Some(false),
+                            restart_count: Some(0),
+                        },
+                    },
+                })?),
+            )
+            .await;
+            ensure!(
+                status == axum::http::StatusCode::OK,
+                "usage fixture terminal observation failed ({status}): {body}"
+            );
+            let terminal: MutationResultV1 = serde_json::from_value(body)?;
+            ensure!(
+                terminal.worker.state == WorkerStateV1::Terminal && !terminal.worker.quota_held,
+                "usage fixture did not record a terminal allocation"
+            );
+            let (res1, _) = crate::api::owned_executions::tests::reserve_launch_via_http(
+                &control,
+                &broker_bearer,
+                launch_ops[1],
+            )
+            .await?;
+            let unmeasured = res1
+                .admission
+                .worker
+                .context("usage fixture unmeasured worker absent")?;
+            ensure!(
+                unmeasured.state == WorkerStateV1::Reserved && unmeasured.quota_held,
+                "usage fixture unmeasured worker did not retain its quota"
+            );
+            FixtureSeed::Usage {
+                worker_id: terminal.worker.worker_id,
+                attempt_id: terminal.worker.attempt.attempt_id,
+                terminal_observation_id: terminal.receipt.operation_id,
+                unmeasured_worker_id: unmeasured.worker_id,
+                unmeasured_attempt_id: unmeasured.attempt.attempt_id,
+            }
+        };
+        if let Some(retirement) = state.human_retirement() {
+            retirement.retire();
+            retirement.drain().await?;
+        }
+        drop(control);
+        drop(state);
+        result
+    };
+
+    // Restore minimal ReadWorkerRegistry-only capability expected by browser_owned_snapshot.mjs.
+    {
+        let opened = fixture.open();
+        let mut membership = opened
+            .read("B", |store, access| {
+                store.identity_memberships_scoped(access, fixture.principal())
+            })?
+            .into_iter()
+            .find(|member| member.tenant_id == "B" && member.organization_scope == "synthetic-org")
+            .context("synthetic B membership absent")?;
+        let expected_revision = membership.revision;
+        membership.revision += 1;
+        membership.capabilities = [HumanCapabilityV1::ReadWorkerRegistry]
+            .into_iter()
+            .collect();
+        opened.mutate_identity(
+            "B",
+            IdentityChangeV1::Membership {
+                expected_revision,
+                membership,
+            },
+        );
+    }
+
+    Ok(seeded)
 }
 
 struct MembershipSeed {
@@ -432,11 +773,12 @@ fn seed_grant(opened: &NativeOpened, administrator: &PrincipalRefV1) -> Result<F
     })))
 }
 
-fn seed(mode: FixtureMode) -> Result<(NativeFixture, FixtureSeed)> {
-    if matches!(mode, FixtureMode::Workers | FixtureMode::Usage) {
-        bail!("native worker/usage browser fixture seeding awaits native worker execution");
-    }
+async fn seed(mode: FixtureMode) -> Result<(NativeFixture, FixtureSeed)> {
     let fixture = NativeFixture::new_owned();
+    if matches!(mode, FixtureMode::Workers | FixtureMode::Usage) {
+        let seeded = seed_native_workers(&fixture, mode).await?;
+        return Ok((fixture, seeded));
+    }
     let seeded = {
         let opened = fixture.open();
         let mut membership = opened
@@ -819,6 +1161,7 @@ fn export_receipts(root: &Directory, path: &Path, tenant: &str) -> Result<()> {
                     "resources",
                     "events",
                     "event",
+                    "stream",
                     "summary",
                     "quota",
                     "usage",
@@ -855,14 +1198,17 @@ async fn serve_owned_browser_fixture() -> Result<()> {
     };
     let config = Config::load(opt_in)?;
     let deadline = started + Duration::from_secs(config.seconds) - CLOSE_RESERVE;
-    let (fixture, seeded) = seed(mode)?;
+    let (fixture, seeded) = seed(mode).await?;
     let bundle = fixture.owned_startup();
-    let state = GatewayState::for_owned_human_sources(
+    let mut state = GatewayState::for_owned_human_sources(
         bundle,
         Policy::default(),
         None,
         Redactor::new(vec![]),
     )?;
+    if mode == FixtureMode::Usage {
+        state = state.with_worker_quotas(vec![("B".into(), usage_quota())])?;
+    }
     let source = state
         .owned_human
         .as_ref()
@@ -893,6 +1239,38 @@ async fn serve_owned_browser_fixture() -> Result<()> {
             FixtureSeed::Journal(event_ids) => {
                 ready["resource"] = json!({"kind":"session","resource_id":RESOURCE});
                 ready["event_ids"] = json!(event_ids);
+            }
+            FixtureSeed::Worker {
+                worker_id,
+                attempt_id,
+                session_id,
+            } => {
+                ready["mode"] = json!("worker_registry");
+                ready["worker"] = json!({
+                    "worker_id": worker_id,
+                    "attempt_id": attempt_id,
+                    "session_id": session_id,
+                });
+            }
+            FixtureSeed::Usage {
+                worker_id,
+                attempt_id,
+                terminal_observation_id,
+                unmeasured_worker_id,
+                unmeasured_attempt_id,
+            } => {
+                ready["mode"] = json!("usage");
+                ready["usage"] = json!({
+                    "allocated": {
+                        "worker_id": worker_id,
+                        "attempt_id": attempt_id,
+                        "terminal_observation_id": terminal_observation_id,
+                    },
+                    "unmeasured": {
+                        "worker_id": unmeasured_worker_id,
+                        "attempt_id": unmeasured_attempt_id,
+                    },
+                });
             }
             FixtureSeed::Membership(seed) => {
                 ready["mode"] = json!("membership");

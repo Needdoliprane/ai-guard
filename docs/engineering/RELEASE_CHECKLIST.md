@@ -2,6 +2,8 @@
 
 Cette checklist prépare une décision sur une candidate identifiée ; elle ne déclare aucun gate réussi et n'autorise pas une publication. Le périmètre global reste le produit complet local-first/cloud. Une preuve locale restreinte n'autorise pas à annoncer cloud, Kubernetes ou capacité 100 qualifiés. Autorités : [AGENTS.md](../../AGENTS.md), [gates G01–G12](PRODUCTION_READINESS.md), [stratégie de tests](TEST_STRATEGY.md), [état courant](CURRENT_STATE.md) et [preuves courantes](VALIDATION.md).
 
+> **Relevé du 1er décembre 2026 (`claude/v1-integration-20261121`, macOS ARM64)** : `third_party_notices check --for-release` PASS (337 crates), compilation `--release --bins` des 6 binaires livrés à 0 avertissement (`ai-guard-demo-pki` exclu par `EXCLUDED_BINARIES`), `release manifest` + `release verify --source-only` SOURCE MATCH (SBOM CycloneDX 1.6, 417 composants), archive locale `ai-guard-v0.0.1-aarch64-apple-darwin.tar.gz` (`LICENSE`, `NOTICE`, `THIRD-PARTY-NOTICES`, `BUILD-INFO`, 6 binaires, `COPYFILE_DISABLE=1`) vérifiée par `release verify-archive` + `release verify --artifact` + rejet 1 octet (`DIVERGENT artifact-changed`), et audit sécurité `run-3` publié ([`AUDIT_RUN_3_20261130.md`](AUDIT_RUN_3_20261130.md)). Restent en attente de la décision du mainteneur sur `main` : exécution manuelle de `release.yaml` pour les archives Linux x86_64/macOS ARM64 officielles, transfert GitHub Release et test d’un avis privé GitHub Security Advisories. ([Preuves détaillées](VALIDATION.md#1er-décembre-2026--campagne-e2e-v1-native-et-remédiation-audit-astra-62-claudev1-integration-20261121))
+
 ## Dossier de candidate
 
 Le [programme V1](V1_DELIVERY.md) regroupe les travaux, les matrices et les vérifications d’audit qui alimentent cette checklist.

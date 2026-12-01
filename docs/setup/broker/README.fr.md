@@ -2,6 +2,9 @@
 
 [English](README.md) · [Index de configuration](../README.fr.md) · [Installation locale](../local/README.fr.md) · [Fournisseurs IA](../providers/README.fr.md)
 
+> [!NOTE]
+> **Frontière V1 native :** les anciens credentials techniques `runner` (`runner_token_file`), `broker control-info`, `--initialize-supervised-stores` et `migrate-control` (schémas SQLite 2–14) ont été supprimés en V1. Les brokers natifs V1 s'enrôlent et s'exécutent exclusivement via `initialize-native`, les bindings broker owned (`/control/api/v1/owned/brokers/*`) et `OwnedBrokerExecutionOperationV1` contre `--human-source-mode owned_sources` (Store15 / MySQL TLS ou mTLS). Voir [README.fr.md](../../../README.fr.md) et [`tests/v1_native_e2e.rs`](../../../tests/v1_native_e2e.rs).
+
 Le broker Rust permanent possède les jobs batch dans le périmètre de contrôle de confiance. Un client soumet une demande par IPC local privé ; quitter ce client n'annule pas un job accepté. Le gateway, le dashboard et les workers restent séparés. Ni un worker ni le dashboard ne reçoivent le socket moteur, le registre du broker ou un credential runner.
 
 Ce manuel décrit le contrat du produit complet et les commandes implémentées dans la CLI actuelle. Ce n'est pas un rapport de qualification. Consulter [l'implémentation et les écarts actuels](../../engineering/CURRENT_STATE.md), [la validation](../../engineering/VALIDATION.md) et [les gates de production](../../engineering/PRODUCTION_READINESS.md) avant de choisir une installation. En particulier, le prérequis de contrôle actif ci-dessous interdit de considérer le démarrage Compose ordinaire comme une installation complète du broker permanent.

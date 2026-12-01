@@ -693,22 +693,48 @@ const STREAM_ROUTE: &str = "/human/stream";
 const SESSION_PREPARE_ROUTE: &str = "/human/owned/sessions/prepare";
 const SESSION_LAUNCH_ROUTE: &str = "/human/owned/sessions/launch";
 const SESSION_PREPARATION_ROUTE: &str = "/human/owned/sessions/preparations/{operation_id}";
+const SESSION_MESSAGE_SEND_ROUTE: &str = "/human/owned/sessions/messages";
+const SESSION_MESSAGE_RECEIPT_ROUTE: &str = "/human/owned/sessions/messages/{operation_id}";
+const SESSION_CONVERSATION_ROUTE: &str = "/human/owned/sessions/{session_id}/conversation";
+const SESSION_STOP_ROUTE: &str = "/human/owned/sessions/{session_id}/stop";
+const SUMMARY_ROUTE: &str = "/human/summary";
+const WORKERS_ROUTE: &str = "/human/workers";
+const OWNED_BROKERS_ROUTE: &str = "/human/owned/brokers";
+const ADMIN_QUOTA_ROUTE: &str = "/human/admin/quota";
+const ADMIN_USAGE_ROUTE: &str = "/human/admin/usage";
+const ADMIN_MEMBERSHIPS_ROUTE: &str = "/human/admin/memberships";
+const ADMIN_GRANTS_ROUTE: &str = "/human/admin/grants";
+const ADMIN_CONFIGURATION_ROUTE: &str = "/human/admin/configuration";
+const ADMIN_INTEGRITY_ROUTE: &str = "/human/admin/integrity";
 /// The closed allowlist of owned routes that admit an OIDC session proof, as
 /// (method, path under the `/api/v1` mount), registered by `routes()`. Their
 /// handlers bind the proof to its registered context and that context's own
 /// tenant source, then still require the current membership, the mapped claim
-/// ceiling and, for launches, LaunchSession and the target ACL. HEAD is not
-/// admitted. Every other owned route keeps refusing a non-local bearer.
-pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 9] = [
+/// ceiling and, for session effects, the target/session ACL and pre-commit
+/// session revalidation. HEAD and local-only admin mutations stay refused.
+pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 22] = [
     (axum::http::Method::GET, IDENTITY_ROUTE),
     (axum::http::Method::GET, RESOURCES_ROUTE),
     (axum::http::Method::GET, EVENTS_ROUTE),
     (axum::http::Method::GET, EVENTS_RECENT_ROUTE),
     (axum::http::Method::GET, EVENT_DETAIL_ROUTE),
     (axum::http::Method::GET, STREAM_ROUTE),
+    (axum::http::Method::GET, SUMMARY_ROUTE),
+    (axum::http::Method::GET, WORKERS_ROUTE),
+    (axum::http::Method::GET, OWNED_BROKERS_ROUTE),
+    (axum::http::Method::GET, ADMIN_QUOTA_ROUTE),
+    (axum::http::Method::GET, ADMIN_USAGE_ROUTE),
+    (axum::http::Method::GET, ADMIN_MEMBERSHIPS_ROUTE),
+    (axum::http::Method::GET, ADMIN_GRANTS_ROUTE),
+    (axum::http::Method::GET, ADMIN_CONFIGURATION_ROUTE),
+    (axum::http::Method::GET, ADMIN_INTEGRITY_ROUTE),
     (axum::http::Method::GET, SESSION_PREPARATION_ROUTE),
     (axum::http::Method::POST, SESSION_PREPARE_ROUTE),
     (axum::http::Method::POST, SESSION_LAUNCH_ROUTE),
+    (axum::http::Method::POST, SESSION_MESSAGE_SEND_ROUTE),
+    (axum::http::Method::GET, SESSION_MESSAGE_RECEIPT_ROUTE),
+    (axum::http::Method::GET, SESSION_CONVERSATION_ROUTE),
+    (axum::http::Method::POST, SESSION_STOP_ROUTE),
 ];
 fn owned_oidc_route(method: &axum::http::Method, matched: &str) -> bool {
     matched.strip_prefix(super::API_PREFIX).is_some_and(|path| {
@@ -1727,9 +1753,7 @@ pub(super) async fn session_message_send(
             .owned_human
             .as_ref()
             .ok_or_else(super::human_sources::unavailable)?;
-        let HumanProofSource::Local(source) = proof.source else {
-            return Err(super::human_sources::unavailable());
-        };
+        let source = owned_context_source(&state, &proof, &tenant)?;
         let receipt = owned.session_message_send(source, store, &scope, &message, &|| {
             session_still_authorized(&state, &proof, &context)
         })?;
@@ -1759,9 +1783,7 @@ pub(super) async fn session_message_receipt(
             .owned_human
             .as_ref()
             .ok_or_else(super::human_sources::unavailable)?;
-        let HumanProofSource::Local(source) = proof.source else {
-            return Err(super::human_sources::unavailable());
-        };
+        let source = owned_context_source(&state, &proof, &tenant)?;
         let receipt = owned.session_message_receipt(source, store, &scope, &operation_id)?;
         Ok(Json(receipt))
     })
@@ -1797,9 +1819,7 @@ async fn session_conversation(
             .owned_human
             .as_ref()
             .ok_or_else(super::human_sources::unavailable)?;
-        let HumanProofSource::Local(source) = proof.source else {
-            return Err(super::human_sources::unavailable());
-        };
+        let source = owned_context_source(&state, &proof, &tenant)?;
         Ok(Json(owned.session_conversation(
             source,
             store,
@@ -2110,8 +2130,16 @@ fn identity_sync(
                             HumanOperationV1::ResourcesRead
                                 | HumanOperationV1::EventsReadMetadata
                                 | HumanOperationV1::EventsStream
+                                | HumanOperationV1::SummaryRead
+                                | HumanOperationV1::WorkersRead
+                                | HumanOperationV1::BrokersRead
+                                | HumanOperationV1::QuotaRead
+                                | HumanOperationV1::UsageRead
+                                | HumanOperationV1::MembershipsRead
+                                | HumanOperationV1::ConfigurationRead
                                 | HumanOperationV1::SessionLaunchPrepare
                                 | HumanOperationV1::SessionLaunch
+                                | HumanOperationV1::SessionMessageSend
                         ) && entry.availability == OperationAvailabilityV1::Available
                         {
                             entry.availability = OperationAvailabilityV1::ProfileUnavailable;
@@ -2147,6 +2175,30 @@ fn identity_sync(
     if oidc_tenants.is_none() {
         reauthenticate(&state, &proof)?;
     }
+    let read_profiles = state.owned_human.as_ref().map(|_| {
+        let sqlite_available = match &proof.source {
+            HumanProofSource::Local(index) => state
+                .tenants
+                .get(*index)
+                .is_some_and(|tenant| tenant.store.sqlite().is_ok()),
+            HumanProofSource::Oidc(_) => contexts.iter().any(|ctx| {
+                state.tenants.iter().any(|tenant| {
+                    tenant.tenant_id == ctx.tenant_id && tenant.store.sqlite().is_ok()
+                })
+            }),
+        };
+        if !sqlite_available {
+            HumanReadProfilesV1 {
+                broker_registry: HumanBrokerRegistryReadProfileV1::Unavailable,
+                worker_registry: HumanWorkerRegistryReadProfileV1::Unavailable,
+            }
+        } else {
+            HumanReadProfilesV1 {
+                broker_registry: HumanBrokerRegistryReadProfileV1::OwnedV1,
+                worker_registry: HumanWorkerRegistryReadProfileV1::OwnedV1,
+            }
+        }
+    });
     let identity = HumanIdentityV1 {
         version: 1,
         principal: proof.credential.principal.clone(),
@@ -2173,27 +2225,7 @@ fn identity_sync(
         },
         contexts_complete,
         contexts,
-        read_profiles: state.owned_human.as_ref().map(|_| {
-            let mysql_source = matches!(
-                proof.source,
-                HumanProofSource::Local(index)
-                    if state
-                        .tenants
-                        .get(index)
-                        .is_some_and(|tenant| tenant.store.sqlite().is_err())
-            );
-            if mysql_source || oidc_tenants.is_some() {
-                HumanReadProfilesV1 {
-                    broker_registry: HumanBrokerRegistryReadProfileV1::Unavailable,
-                    worker_registry: HumanWorkerRegistryReadProfileV1::Unavailable,
-                }
-            } else {
-                HumanReadProfilesV1 {
-                    broker_registry: HumanBrokerRegistryReadProfileV1::OwnedV1,
-                    worker_registry: HumanWorkerRegistryReadProfileV1::OwnedV1,
-                }
-            }
-        }),
+        read_profiles,
     };
     if capacity_exhausted && identity.contexts.is_empty() {
         return Err(state_failure(StateFailure::Capacity));

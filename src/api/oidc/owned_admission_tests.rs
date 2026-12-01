@@ -586,7 +586,7 @@ async fn owned_native_identity_resources_and_logout_withdraw_only_the_exact_sess
             }
             assert_eq!(
                 identity["read_profiles"],
-                json!({"broker_registry":"unavailable","worker_registry":"unavailable"})
+                json!({"broker_registry":"human_broker_registry_owned_v1","worker_registry":"human_worker_registry_owned_v1"})
             );
             contexts.push(offered[0]["id"].as_str().unwrap().to_owned());
             sessions.push(session);
@@ -1346,12 +1346,14 @@ async fn admitted_oidc_bearer_is_refused_on_every_owned_route_outside_the_allowl
         }
     }
     for (method, template) in [
-        ("POST", "/api/v1/human/owned/sessions/messages"),
         ("POST", "/api/v1/human/admin/grants"),
+        ("POST", "/api/v1/human/owned/admin/grants"),
+        ("POST", "/api/v1/human/admin/memberships/{membership_id}"),
         (
-            "GET",
-            "/api/v1/human/owned/sessions/messages/{operation_id}",
+            "POST",
+            "/api/v1/human/owned/admin/memberships/{membership_id}",
         ),
+        ("POST", "/api/v1/human/owned/admin/workers/{id}/settle"),
         (
             "HEAD",
             "/api/v1/human/owned/sessions/messages/{operation_id}",
@@ -1398,8 +1400,11 @@ async fn admitted_oidc_bearer_is_refused_on_every_owned_route_outside_the_allowl
     // The owned OIDC fixture has no local credential, so this no-bearer control
     // stands in for a local-credential control on these routes.
     for (method, path) in [
-        ("GET", "/api/v1/human/owned/brokers"),
-        ("POST", "/api/v1/human/owned/sessions/messages"),
+        ("POST", "/api/v1/human/owned/admin/grants"),
+        (
+            "POST",
+            "/api/v1/human/owned/admin/workers/00000000-0000-4000-8000-000000000001/settle",
+        ),
     ] {
         let mut request = Request::builder().method(method).uri(path);
         let body = if method == "POST" {
@@ -2175,7 +2180,10 @@ fn the_close_debt_gate_follows_the_charged_tenant_and_its_share() {
     assert_eq!(owned_close_debt_status(&registry).unattributed, 1);
     assert_eq!(
         owned_close_debt_presence(&registry),
-        json!({"owed":true,"latched":false})
+        crate::oidc::OwnedCloseDebtPresenceV1 {
+            owed: true,
+            latched: false,
+        }
     );
     registry.owned_close_debt.clear();
     // One close per session, whatever its intention.
@@ -2209,8 +2217,23 @@ fn the_close_debt_gate_follows_the_charged_tenant_and_its_share() {
     assert_eq!(gate(&registry), [true, false, true, true]);
     assert_eq!(
         owned_close_debt_presence(&registry),
-        json!({"owed":true,"latched":true})
+        crate::oidc::OwnedCloseDebtPresenceV1 {
+            owed: true,
+            latched: true,
+        }
     );
+    // Tenant A's administrator view must never observe tenant B's latch or
+    // platform-wide unattributed close debt.
+    let status_a = owned_close_debt_status_for_tenant(&registry, "tenant-a");
+    assert_eq!(status_a.count, 0);
+    assert_eq!(status_a.unattributed, 0);
+    assert_eq!(status_a.unattributed_dropped, 0);
+    assert!(!status_a.latched);
+    assert_eq!(status_a.last_failure, None);
+    let status_b = owned_close_debt_status_for_tenant(&registry, "tenant-b");
+    assert!(status_b.latched);
+    assert_eq!(status_b.unattributed, 0);
+    assert_eq!(status_b.unattributed_dropped, 0);
 }
 
 /// A failed read-back of an admission's charged tenant never owes for every
@@ -3075,5 +3098,93 @@ async fn chromium_oidc_refresh_withdraws_administration_and_keeps_personal_resou
         durable_records >= 6,
         "native Auth5 must commit login and refresh phases (got {durable_records})"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_oidc_cli_profile_decodes_with_shared_cli_dto() -> anyhow::Result<()> {
+    let fixture = LaunchFixture::new().await?;
+    let (status, body) = call(&fixture.public, "/auth/oidc/cli-profile", None, None).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let decoded: crate::oidc::OidcCliProfileV1 =
+        serde_json::from_value(body.clone()).expect("CLI DTO must decode real gateway profile");
+    assert_eq!(decoded.version, 1);
+    assert!(decoded.enabled);
+    assert!(decoded.owned_close_debt.is_some());
+    let debt = decoded.owned_close_debt.unwrap();
+    assert!(!debt.owed);
+    assert!(!debt.latched);
+    Ok(())
+}
+
+#[tokio::test]
+async fn admitted_oidc_bearer_serves_summary_and_session_stop_and_closes_on_logout()
+-> anyhow::Result<()> {
+    let fixture = LaunchFixture::new().await?;
+    let (launcher, context) = fixture
+        .admit("launcher", &["launcher"], "parity-launcher")
+        .await?;
+    fixture.provision_target(&["launcher"])?;
+
+    // 360° summary read works with an admitted OIDC proof.
+    let (status, summary) = call_with_context(
+        &fixture.public,
+        "/api/v1/human/summary?window=24h",
+        Some(&launcher),
+        None,
+        Some(&context),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    assert_eq!(summary["period"]["window"], "24h");
+
+    // Prepare + launch + conversation read + STOP lifecycle works end-to-end with OIDC.
+    let prep_op = Uuid::new_v4();
+    let (status, prepared) = fixture.prepare(&launcher, &context, prep_op).await?;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    let launch = json!({
+        "version": 1,
+        "operation_id": Uuid::new_v4(),
+        "launch_target_id": fixture.target,
+        "expected_target_revision": 1,
+        "preparation_operation_id": prep_op,
+        "preparation_input_hash": prepared["input_hash"],
+    });
+    let (status, launched) = call_with_context(
+        &fixture.public,
+        OWNED_LAUNCH_PATH,
+        Some(&launcher),
+        Some(launch),
+        Some(&context),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{launched}");
+    let session_id = launched["session_id"].as_str().unwrap();
+
+    let conv_path = format!("/api/v1/human/owned/sessions/{session_id}/conversation");
+    let (status, conv) = call_with_context(
+        &fixture.public,
+        &conv_path,
+        Some(&launcher),
+        None,
+        Some(&context),
+    )
+    .await?;
+    // The route is admitted for OIDC bearers (not 503 identity_unavailable);
+    // lacking SendSessionMessage returns 403 permission_denied.
+    assert_eq!(status, StatusCode::FORBIDDEN, "{conv}");
+    assert_eq!(conv["error"]["code"], "permission_denied");
+
+    let stop_path = format!("/api/v1/human/owned/sessions/{session_id}/stop");
+    let (status, stopped) = call_with_context(
+        &fixture.public,
+        &stop_path,
+        Some(&launcher),
+        Some(json!({"version": 1, "operation_id": Uuid::new_v4()})),
+        Some(&context),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+    assert_eq!(stopped["session_id"], session_id);
     Ok(())
 }

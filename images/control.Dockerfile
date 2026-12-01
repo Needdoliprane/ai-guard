@@ -44,7 +44,7 @@ COPY --from=rust-build /build/target/release/ai-guard-audit-checkpoint /usr/loca
 COPY --from=rust-build /build/target/release/ai-guard-diagnose /usr/local/bin/ai-guard-diagnose
 COPY --from=front-build /build/front/dist/ /app/front/
 COPY policies/ /app/policies/
-COPY LICENSE /usr/share/licenses/ai-guard/LICENSE
+COPY LICENSE NOTICE /usr/share/licenses/ai-guard/
 # Public assets must be readable by UID1000 even from a private checkout.
 # Data and projected credentials retain their separate private modes.
 RUN chmod -R a+rX /app/front /app/policies /usr/share/licenses/ai-guard

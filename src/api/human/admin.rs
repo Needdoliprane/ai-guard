@@ -60,11 +60,11 @@ pub(super) async fn integrity(
     run_human(&state, &proof, Some(&selected), move |state, proof| {
         let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
         let store = tenant.store.sqlite_api()?;
-        let body = match (&state.owned_human, &proof.source) {
-            (Some(owned), HumanProofSource::Local(source)) => {
-                owned.audit_integrity(*source, store, &scope, &proof.redactor)?
-            }
-            _ => return Err(super::super::human_sources::unavailable()),
+        let body = if let Some(owned) = &state.owned_human {
+            let source = owned_context_source(&state, &proof, &tenant)?;
+            owned.audit_integrity(source, store, &scope, &proof.redactor)?
+        } else {
+            return Err(super::super::human_sources::unavailable());
         };
         publish_check(
             &state,
@@ -90,19 +90,20 @@ pub(super) async fn quota(
         let frame = HumanUsageFrameV1::new(&context.id, &context.authorization_version)
             .map_err(store_failure)?;
         let store = tenant.store.sqlite_api()?;
-        let body = match (&state.owned_human, &proof.source) {
-            (Some(owned), HumanProofSource::Local(source)) => owned.quota(
-                *source,
+        let body = if let Some(owned) = &state.owned_human {
+            let source = owned_context_source(&state, &proof, &tenant)?;
+            owned.quota(
+                source,
                 store,
                 &scope,
                 &frame,
                 &tenant.worker_quota,
                 &proof.redactor,
-            )?,
-            (Some(_), _) => return Err(super::super::human_sources::unavailable()),
-            (None, _) => store
+            )?
+        } else {
+            store
                 .human_quota(&scope, &frame, &tenant.worker_quota, &proof.redactor)
-                .map_err(store_failure)?,
+                .map_err(store_failure)?
         };
         publish_check(
             &state,
@@ -139,20 +140,13 @@ pub(super) async fn usage(
             .map_err(store_failure)?;
         let after = cursor.after_worker_id.as_deref();
         let store = tenant.store.sqlite_api()?;
-        let page = match (&state.owned_human, &proof.source) {
-            (Some(owned), HumanProofSource::Local(source)) => owned.usage(
-                *source,
-                store,
-                &scope,
-                &frame,
-                after,
-                limit,
-                &proof.redactor,
-            )?,
-            (Some(_), _) => return Err(super::super::human_sources::unavailable()),
-            (None, _) => store
+        let page = if let Some(owned) = &state.owned_human {
+            let source = owned_context_source(&state, &proof, &tenant)?;
+            owned.usage(source, store, &scope, &frame, after, limit, &proof.redactor)?
+        } else {
+            store
                 .human_usage(&scope, &frame, after, limit, &proof.redactor)
-                .map_err(store_failure)?,
+                .map_err(store_failure)?
         };
         publish_check(
             &state,
@@ -202,20 +196,21 @@ pub(super) async fn memberships(
             .map_err(store_failure)?;
         let after = cursor.after_worker_id.clone();
         let store = tenant.store.sqlite_api()?;
-        let page = match (&state.owned_human, &proof.source) {
-            (Some(owned), HumanProofSource::Local(source)) => owned.memberships(
-                *source,
+        let page = if let Some(owned) = &state.owned_human {
+            let source = owned_context_source(&state, &proof, &tenant)?;
+            owned.memberships(
+                source,
                 store,
                 &scope,
                 &frame,
                 after.as_deref(),
                 limit,
                 &proof.redactor,
-            )?,
-            (Some(_), _) => return Err(super::super::human_sources::unavailable()),
-            (None, _) => store
+            )?
+        } else {
+            store
                 .human_memberships(&scope, &frame, after.as_deref(), limit, &proof.redactor)
-                .map_err(store_failure)?,
+                .map_err(store_failure)?
         };
         publish_check(
             &state,
@@ -253,14 +248,13 @@ pub(super) async fn configuration(
     run_human(&state, &proof, Some(&selected), move |state, proof| {
         let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
         let store = tenant.store.sqlite_api()?;
-        let facts = match (&state.owned_human, &proof.source) {
-            (Some(owned), HumanProofSource::Local(source)) => {
-                owned.configuration_facts(*source, store, &scope, &proof.redactor)?
-            }
-            (Some(_), _) => return Err(super::super::human_sources::unavailable()),
-            (None, _) => store
+        let facts = if let Some(owned) = &state.owned_human {
+            let source = owned_context_source(&state, &proof, &tenant)?;
+            owned.configuration_facts(source, store, &scope, &proof.redactor)?
+        } else {
+            store
                 .human_configuration_facts(&scope, &proof.redactor)
-                .map_err(store_failure)?,
+                .map_err(store_failure)?
         };
         publish_check(
             &state,
@@ -374,18 +368,20 @@ pub(super) async fn configuration(
         // latched.
         let close_debt_keys = super::super::oidc::OWNED_CLOSE_DEBT_KEYS;
         match (&state.owned_human, oidc) {
-            (Some(_), Some(oidc)) => match oidc.owned_close_debt_entries() {
-                Some(words) => entries.extend(
-                    words
-                        .iter()
-                        .map(|(key, value)| entry(A::Identity, key, value, P::Derived)),
-                ),
-                None => entries.extend(
-                    close_debt_keys
-                        .iter()
-                        .map(|key| entry(A::Identity, key, "unknown", P::Unknown)),
-                ),
-            },
+            (Some(_), Some(oidc)) => {
+                match oidc.owned_close_debt_entries_for_tenant(&tenant.tenant_id) {
+                    Some(words) => entries.extend(
+                        words
+                            .iter()
+                            .map(|(key, value)| entry(A::Identity, key, value, P::Derived)),
+                    ),
+                    None => entries.extend(
+                        close_debt_keys
+                            .iter()
+                            .map(|key| entry(A::Identity, key, "unknown", P::Unknown)),
+                    ),
+                }
+            }
             _ => entries.extend(
                 close_debt_keys
                     .iter()
@@ -511,14 +507,13 @@ pub(super) async fn grant(
             crate::audit::HumanGrantFrameV1::new(&context.id, &context.authorization_version)
                 .map_err(store_failure)?;
         let store = tenant.store.sqlite_api()?;
-        let body = match (&state.owned_human, &proof.source) {
-            (Some(owned), HumanProofSource::Local(source)) => {
-                owned.grant(*source, store, &scope, &frame, &resource, &proof.redactor)?
-            }
-            (Some(_), _) => return Err(super::super::human_sources::unavailable()),
-            (None, _) => store
+        let body = if let Some(owned) = &state.owned_human {
+            let source = owned_context_source(&state, &proof, &tenant)?;
+            owned.grant(source, store, &scope, &frame, &resource, &proof.redactor)?
+        } else {
+            store
                 .human_grant(&scope, &frame, &resource, &proof.redactor)
-                .map_err(store_failure)?,
+                .map_err(store_failure)?
         };
         unredacted(&proof, &body)?;
         publish_check(

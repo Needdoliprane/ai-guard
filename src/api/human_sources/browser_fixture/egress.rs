@@ -37,7 +37,7 @@ use std::{
 use uuid::Uuid;
 
 const TENANT: &str = "A";
-const ORGANIZATION: &str = "synthetic-egress-journal";
+const ORGANIZATION: &str = "synthetic-org";
 const OWNER_NAME: &str = "Synthetic E1 Journal owner";
 const READER_NAME: &str = "Synthetic E1 Journal reader";
 const REPLACED: &str = "control.egress_policy.replaced";
@@ -292,11 +292,28 @@ async fn control(
                 accepted.is_none() && receipts.len() == 2,
                 "egress fixture revocation was already requested"
             );
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let receipt =
-                tokio::time::timeout(remaining, client.egress_revoke_policy(context_id, &revoke))
-                    .await
-                    .context("egress fixture revocation deadline exceeded")??;
+            // Retry the exact idempotent operation_id on transient busy 503
+            // while an open SSE stream poll briefly holds a read epoch.
+            let mut attempt = 0u8;
+            let receipt = loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(
+                    remaining,
+                    client.egress_revoke_policy(context_id, &revoke),
+                )
+                .await
+                .context("egress fixture revocation deadline exceeded")?
+                {
+                    Ok(receipt) => break receipt,
+                    Err(crate::control::egress_policy::EgressPolicyAdminErrorV1::Busy)
+                        if attempt < 15 =>
+                    {
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            };
             ensure!(
                 receipt.state() == EgressPolicyStateV1::RevokeRequested,
                 "egress fixture did not record a revocation request"
@@ -343,7 +360,7 @@ fn verify_policy_receipts(path: &Path, receipts: &[EgressPolicyReceiptV1]) -> Re
         };
         let canonical = receipt.canonical_bytes()?;
         let exact: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM egress_policy_operations p JOIN events e ON e.seq=p.event_seq WHERE p.operation_id=?1 AND p.receipt_json=?2 AND e.id=?3 AND e.seq=?4 AND e.hash=?5 AND e.received_at=?6 AND e.kind=?7 AND json_extract(e.payload,'$.session_id') IS ?8 AND json_extract(e.payload,'$.data.actor.kind')='operator' AND json_extract(e.payload,'$.decision') IS NULL)",
+            "SELECT EXISTS(SELECT 1 FROM egress_policy_operations p JOIN events e ON e.seq=p.event_seq WHERE p.operation_id=?1 AND p.receipt_json=?2 AND e.id=?3 AND e.seq=?4 AND e.hash=?5 AND e.received_at=?6 AND e.kind=?7 AND json_extract(e.payload,'$.session_id') IS ?8 AND json_extract(e.payload,'$.data.actor.kind')='nominative_operator' AND json_extract(e.payload,'$.decision') IS NULL)",
             rusqlite::params![receipt.operation_id().to_string(), std::str::from_utf8(&canonical)?, receipt.event_id(), receipt.event_seq(), receipt.event_hash(), receipt.received_at(), kind, session],
             |row| row.get(0),
         )?;

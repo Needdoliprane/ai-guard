@@ -801,6 +801,7 @@ impl Store {
     /// This does not authenticate the DTO, open a Store, or construct a current
     /// BrokerIdentityV1 proof. The original private Change serialization is
     /// deliberately shared with persistence, including its historical order.
+    #[cfg(test)]
     pub(crate) fn broker_heartbeat_input_hash(
         view: &BrokerIdentityViewV1,
         heartbeat: &BrokerHeartbeatV1,

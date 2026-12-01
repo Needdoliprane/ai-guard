@@ -8,12 +8,9 @@
 //! so no technical token feeds the redaction dictionary here, exactly as on
 //! the historical `--data` path.
 use crate::gateway_config::{human_sources::resolve_owned_sources, load_owned_tenants};
-use agentsandbox::audit::retention::cli::Completed;
+use agentsandbox::audit::retention::cli::{Completed, OwnedMaintenanceStartup, OwnedSourceArgs};
 use agentsandbox::human_authority::startup::OWNED_STARTUP_REFUSED;
-use agentsandbox::{
-    audit::retention::cli::OwnedSourceArgs, human_authority::startup::HumanOwnedStartupRequest,
-    redaction::Redactor,
-};
+use agentsandbox::redaction::Redactor;
 use anyhow::Result;
 use std::io::Write;
 
@@ -34,7 +31,7 @@ pub(crate) fn print(completed: Completed) {
 /// Resolve the owned startup request from the gateway's private files; the
 /// library opens only the selected tenant Store from it. A refusal here keeps
 /// the gateway's path-free startup message.
-pub(crate) fn open(owned: &OwnedSourceArgs, max_events: u64) -> Result<HumanOwnedStartupRequest> {
+pub(crate) fn open(owned: &OwnedSourceArgs, max_events: u64) -> Result<OwnedMaintenanceStartup> {
     if owned.human_credentials_envelope.is_some() {
         anyhow::bail!(
             "--human-credentials-envelope is removed: owned sources no longer use technical runner/viewer credential envelopes"
@@ -47,9 +44,9 @@ pub(crate) fn open(owned: &OwnedSourceArgs, max_events: u64) -> Result<HumanOwne
     ) else {
         anyhow::bail!("the owned source options are incomplete");
     };
-    let resolved = (|| -> Result<HumanOwnedStartupRequest> {
+    let resolved = (|| -> Result<OwnedMaintenanceStartup> {
         let tenants = load_owned_tenants(tenants_file)?;
-        resolve_owned_sources(
+        let (request, source16_egress_limits) = resolve_owned_sources(
             manifest,
             tenants_file,
             owned.oidc_config.as_deref(),
@@ -59,7 +56,11 @@ pub(crate) fn open(owned: &OwnedSourceArgs, max_events: u64) -> Result<HumanOwne
             owned.human_oidc_mapping_revision,
             Redactor::new(vec![]),
         )?
-        .into_startup_request()
+        .into_maintenance_parts()?;
+        Ok(OwnedMaintenanceStartup {
+            request,
+            source16_egress_limits,
+        })
     })();
     resolved.map_err(|_| anyhow::anyhow!(OWNED_STARTUP_REFUSED))
 }
@@ -285,7 +286,8 @@ mod tests {
                     },
                     100_000,
                 )
-                .unwrap(),
+                .unwrap()
+                .request,
             )
             .unwrap();
         let started = std::time::Instant::now();

@@ -115,10 +115,11 @@ export class JournalView {
     const decision = select<EventFilter["decision"]>([["all", "Toutes"], ["allow", "Autorisé"], ["deny", "Refusé"], ["review", "À examiner"], ["none", "Non fournie"]], filter.decision, (value) => { filter.decision = value; changed(); });
     const provenance = select<EventFilter["provenance"]>([["all", "Toutes"], ["observed", "Observé"], ["declared", "Déclaré"], ["inferred", "Inféré"]], filter.provenance, (value) => { filter.provenance = value; changed(); });
     const kind = select<EventFilter["kind"]>([["all", "Toutes"], ["session", "Sessions"], ["agent", "Agents"], ["sandbox", "Sandboxes"], ["project", "Projets"]], filter.kind, (value) => { filter.kind = value; changed(); });
+    const period = select<NonNullable<EventFilter["period"]>>([["all", "Toute la période"], ["24h", "24 heures"], ["7d", "7 jours"], ["30d", "30 jours"]], filter.period ?? "all", (value) => { filter.period = value; changed(); });
     const reset = action("Réinitialiser", "jr-reset", () => {
-      Object.assign(filter, defaultEventFilter()); search.value = ""; decision.value = "all"; provenance.value = "all"; kind.value = "all"; changed(); search.focus();
+      Object.assign(filter, defaultEventFilter()); search.value = ""; decision.value = "all"; provenance.value = "all"; kind.value = "all"; period.value = "all"; changed(); search.focus();
     });
-    this.#tools.append(field("Rechercher dans les événements chargés", search, "jr-search"), field("Décision", decision, "jr-decision"),
+    this.#tools.append(field("Rechercher dans les événements chargés", search, "jr-search"), field("Période", period, "jr-period"), field("Décision", decision, "jr-decision"),
       field("Provenance", provenance, "jr-provenance"), field("Type de ressource", kind, "jr-kind"), el("div", "sv-tool-actions", reset));
   }
   /** One table for the life of the view: only its rows change. */
@@ -231,7 +232,8 @@ export class JournalView {
     replaceIfChanged(this.#sourcesBox,
       el("span", "sv-source", el("strong", "", "Journal"), badge(read, readError || state.stale || state.phase === "forbidden" ? "amber" : "neutral"),
         el("span", "muted", state.loadedAt === null ? "Aucune lecture réussie" :
-          `Lu le ${formatDate(new Date(state.loadedAt).toISOString(), true)}`)),
+          `Dernière page lue le ${formatDate(new Date(state.loadedAt).toISOString(), true)}`),
+        state.receipt ? el("span", "muted", `Lecture auditée le ${formatDate(state.receipt.received_at, true)} · reçu ${state.receipt.audit_event_id}`) : null),
       el("span", "sv-source", el("strong", "", "Direct"), badge(live, tone), el("span", "muted", detail)));
     // An error line is created when its message appears or changes, never again while it lasts: it is an alert.
     const error = state.phase === "forbidden" ?

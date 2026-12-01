@@ -920,7 +920,7 @@ impl ManagedRuntime {
     pub fn binding(&self) -> &RuntimeAuthority {
         &self.binding
     }
-    pub(crate) fn bind_docker_launch_profile(
+    pub fn bind_docker_launch_profile(
         mut self,
         profile: RetainedDockerLaunchProfile,
     ) -> Result<Self> {

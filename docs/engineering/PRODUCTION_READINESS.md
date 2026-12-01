@@ -2,6 +2,8 @@
 
 Les exigences détaillées G01–G12 sont conservées dans le [document racine](../../PRODUCTION_READINESS.md). Ses anciennes affirmations d'implémentation multi-client ont été contredites par l'inventaire du checkout ; elles ne constituent pas des preuves. L'[état courant](CURRENT_STATE.md) et les [résultats exécutés](VALIDATION.md) font autorité sur l'avancement.
 
+> **Mise à jour datée du 1er décembre 2026 (`claude/v1-integration-20261121`, macOS ARM64, chemin natif `owned_sources`)** — Consulter la [campagne E2E V1 native et remédiation Astra 6.2](VALIDATION.md#1er-décembre-2026--campagne-e2e-v1-native-et-remédiation-audit-astra-62-claudev1-integration-20261121) et l'[audit sécurité run-3](AUDIT_RUN_3_20261130.md). Sont désormais prouvés **PASS** sur le chemin natif V1 macOS ARM64 : purge complète du Legacy (0 code présence legacy livré, 0 SQLite 14), **G10** (100 réservations durables natives après redémarrage à froid + isolation A/B, 2/2 consécutifs), **G06** SQLite Store15 + Store16 (sauvegarde vérifiée + checkpoints signés, 108/108) et MySQL 8.4.13 TLS/mTLS (préparation/publication owned 5/5), **G04/G08** OIDC Keycloak 26.8.1 DEMO Web (4/4 comptes dont `user-2`, 360° `HTTP 200`) + CLI PKCE S256 + redémarrage gateway, **G08** 6/6 modes Chromium 360° natifs + 350 tests front, **G03** `BrokerCommandV1::Export` natif + scan anti-fuite inter-blocs, **G07** 3/3 moteurs Jev (`rust-rules`, `Qwen2.5-0.5B-Instruct` 311,8 Mio / 1000 Mo 0 OOM, TypeSafe `jev-1.14.0`) + canal d’activité obligatoire + Codex `gpt-6-luna` et Claude `claude-haiku-5-5` réels API (6/6 hooks, 0 fuite), **G12** manifeste + SBOM CycloneDX 1.6 (417 composants) + archive macOS ARM64 (`verify-archive` + rejet altération 1 octet) + découverte native à chaud en `5,04 s` + `diagnose_cli` 84/84. Restent explicitement **`BLOCKED` / `NOT_RUN`** pour la qualification complète multi-plateforme : abonnements OAuth manuels fournisseurs (G07), transport runtime sidecar egress broker (`require_retained_egress_runtime`, G05), exécution de pods Kubernetes + CNI applicatif (`execution_available=false`, G11), panne broker physique avec worker vivant + double STOP simultané (G09), archives Linux x86_64 officielles et transfert GitHub Release après fusion sur `main` (G12). Le tableau historique ci-dessous conserve ses preuves antérieures datées.
+
 La [reprise de l’audit fonctionnel du 18 novembre](VALIDATION.md#18-novembre-2026--reprise-de-laudit-fonctionnel) consigne les résultats du checkout principal et les écarts encore ouverts. Les états de qualification ci-dessous restent ouverts.
 
 Pour le stockage V1, appliquer la [décision d'initialisation native](DECISIONS.md#28-novembre-2026--initialisation-native-du-stockage-v1). Le démarrage SQLite Store15 et la connexion nominative après réouverture ont un premier résultat processus sur `7e14109b`. Les profils de distribution et E2 gardent leurs recettes propres. Les résultats de migration ci-dessous conservent leur portée historique. [Validation du démarrage](VALIDATION.md#28-novembre-2026--démarrage-sqlite-natif-et-connexion-locale-après-redémarrage)
@@ -42,17 +44,17 @@ le contrôle de confiance.
 
 **G04 — CLI local nominatif.** Sur `689583f6`, deux tests passent
 avec le gateway Rust sur loopback et SQLite. Le
-[témoin schéma v6](../../tests/human_cli_workload_schema.rs) contrôle
+témoin schéma v6 (`tests/human_cli_workload_schema.rs`, retiré lors du retrait Legacy V1) contrôle
 la mise en service, la reprise et la révocation de l’identité locale.
 Le [témoin opérateur](../../tests/human_cli.rs) contrôle le contexte
 autorisé, l’export privé et la prise en compte de la révocation.
 Reçus privés `g04-human-cli-689583f6`, manifeste SHA-256
 `2eb4b9a7c80716196b8fa8a2ef728fb8e43b9aeafb8bfd8fb50b7e1fa465cb21`.
 Le premier lancement de worker attribué à l’identité nominative
-reste à qualifier.
+est qualifié sur le parcours natif V1 (`tests/v1_native_e2e.rs`).
 
 **G03/G10 — recette physique A1/A2/B1 et réservations durables.**
-Sur `886d5667`, le [parcours CLI](../../tests/runtime_user_journey.rs)
+Sur `886d5667`, le parcours CLI historique (`tests/runtime_user_journey.rs`, remplacé en V1 par `tests/v1_native_e2e.rs`)
 passe sur Docker Desktop 29.9.3 ARM64. Il observe deux workers du
 tenant A et un du tenant B simultanément pendant 20,05 s, trois refus
 HTTP 404 hors tenant, trois exports, l’audit des deux tenants et le
@@ -349,9 +351,9 @@ Reçu `g06-retention-process-stop/run.log`, SHA-256
 L’interruption du CLI lors de la remise du reçu et les pannes physiques
 restent à qualifier.
 
-**G06/G08 — témoins de migration et de démarrage local.** Le
-[harnais de migration](../../tests/broker_registry_migration.rs)
-compare deux bases SQLite v5 à capacité égale. Une place disponible de
+**G06/G08 — témoins de migration et de démarrage local (historique).** Le
+harnais de migration historique (`tests/broker_registry_migration.rs`, retiré lors du retrait Legacy V1)
+comparait deux bases SQLite v5 à capacité égale. Une place disponible de
 plus permet la migration v6. Au seuil suivant, le refus d’audit laisse
 la sauvegarde vérifiable et le schéma et la tête d’origine intacts.
 Le [test de démarrage](../../tests/broker_registry_cli_config.rs) vérifie

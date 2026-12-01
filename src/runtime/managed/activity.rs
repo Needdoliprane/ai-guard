@@ -49,7 +49,7 @@ const MAX_OUTSTANDING: usize = MAX_PENDING_HOOKS * 4;
 
 /// Closed diagnostics never retain stderr, inspection JSON, frames or OS text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ActivityExecError {
+pub enum ActivityExecError {
     Identity,
     Profile,
     Authority,
@@ -105,7 +105,7 @@ impl ManagedRuntime {
     /// Held specs also require the admitted runtime and exact inspected attempt.
     /// A successful spawn is not a handshake: call
     /// [`ActivityExecTransport::handshake`] next.
-    pub(crate) async fn open_activity_channel(
+    pub async fn open_activity_channel(
         &self,
         snapshot: OwnedContainerSnapshot,
         authorized: &ContainerSpec,
@@ -243,7 +243,7 @@ fn activity_exec_args(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ActivityExecState {
+pub enum ActivityExecState {
     /// Handshake pending or frames flowing.
     Open,
     /// The owner closed the helper's stdin; remaining frames may still drain.
@@ -255,21 +255,21 @@ pub(crate) enum ActivityExecState {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ActivityExecClosure {
-    pub(crate) local_joined: bool,
-    pub(crate) cli_exit_code: Option<i32>,
-    pub(crate) cli_kill_requested: bool,
+pub struct ActivityExecClosure {
+    pub local_joined: bool,
+    pub cli_exit_code: Option<i32>,
+    pub cli_kill_requested: bool,
 }
 
 /// Bounded, opaque summary of the helper's stderr.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ActivityStderrSummary {
-    pub(crate) observed_bytes: usize,
-    pub(crate) exceeded: bool,
-    pub(crate) unknown_diagnostic: bool,
-    pub(crate) io_failed: bool,
+pub struct ActivityStderrSummary {
+    pub observed_bytes: usize,
+    pub exceeded: bool,
+    pub unknown_diagnostic: bool,
+    pub io_failed: bool,
     /// Bits: protocol 1, timeout 2, unavailable 4, unsafe_filesystem 8, capacity 16.
-    pub(crate) diagnostic_kinds: u8,
+    pub diagnostic_kinds: u8,
 }
 
 async fn drain_stderr(mut input: ChildStderr) -> ActivityStderrSummary {
@@ -325,7 +325,7 @@ async fn drain_stderr(mut input: ChildStderr) -> ActivityStderrSummary {
 /// engine configuration. Frames read are order-checked ([`HelperSequence`]);
 /// an ack is written only for a hook seq read and not yet acked. It owns no
 /// worker terminal, quota, usage or audit authority.
-pub(crate) struct ActivityExecTransport {
+pub struct ActivityExecTransport {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     stdout: Option<ChildStdout>,
@@ -403,7 +403,7 @@ impl ActivityExecTransport {
 
     /// Read hello, answer ready, and return whether the helper confirmed the
     /// offered PermissionDenied extension. A legacy hello keeps baseline v1.
-    pub(crate) async fn handshake(&mut self) -> std::result::Result<bool, ActivityExecError> {
+    pub async fn handshake(&mut self) -> std::result::Result<bool, ActivityExecError> {
         if self.state != ActivityExecState::Open || self.ready_sent {
             return Err(ActivityExecError::Closed);
         }
@@ -439,7 +439,7 @@ impl ActivityExecTransport {
     /// Cancellation-safe: dropping this future between or inside frames keeps
     /// the partial frame for the next call. The first byte of a frame has no
     /// deadline; a started frame has 5 s.
-    pub(crate) async fn next_frame(
+    pub async fn next_frame(
         &mut self,
     ) -> std::result::Result<Option<HelperFrameV1>, ActivityExecError> {
         if matches!(
@@ -474,7 +474,7 @@ impl ActivityExecTransport {
 
     /// Acknowledge one outstanding hook seq. `Recorded` must only follow the
     /// owner's durable recording of that submission.
-    pub(crate) async fn acknowledge(
+    pub async fn acknowledge(
         &mut self,
         seq: u64,
         status: StatusV1,
@@ -505,7 +505,7 @@ impl ActivityExecTransport {
 
     /// Send EOF to the helper: it refuses waiting hooks, reports its final
     /// losses and ends. Keep reading [`Self::next_frame`] until `None`.
-    pub(crate) fn close_input(&mut self) {
+    pub fn close_input(&mut self) {
         drop(self.stdin.take());
         self.writer.close();
         if self.state == ActivityExecState::Open {
@@ -513,11 +513,11 @@ impl ActivityExecTransport {
         }
     }
 
-    pub(crate) fn state(&self) -> ActivityExecState {
+    pub fn state(&self) -> ActivityExecState {
         self.state
     }
 
-    pub(crate) fn stderr_summary(&self) -> Option<ActivityStderrSummary> {
+    pub fn stderr_summary(&self) -> Option<ActivityStderrSummary> {
         self.stderr_summary
     }
 
@@ -527,14 +527,14 @@ impl ActivityExecTransport {
 
     /// The owned, revalidated snapshot this channel was opened for. Frames
     /// from this transport concern that worker incarnation only.
-    pub(crate) fn snapshot(&self) -> &OwnedContainerSnapshot {
+    pub fn snapshot(&self) -> &OwnedContainerSnapshot {
         &self.snapshot
     }
 
     /// Close both pipes, then wait/kill only the CLI. One absolute 5 s deadline
     /// covers the child and stderr join. Cancellation leaves their handles here
     /// for an explicit retry; no destructor claims completion.
-    pub(crate) async fn close_and_join(&mut self) -> ActivityExecClosure {
+    pub async fn close_and_join(&mut self) -> ActivityExecClosure {
         self.close_input();
         drop(self.stdout.take());
         let deadline = Instant::now() + CLOSE_TIME;

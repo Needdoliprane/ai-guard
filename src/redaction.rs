@@ -115,6 +115,9 @@ impl Redactor {
                 .iter()
                 .all(|secret| self.secrets.contains(secret))
     }
+    pub(crate) fn secret_literals(&self) -> &[String] {
+        &self.secrets
+    }
     pub fn text(&self, input: &str) -> String {
         let mut s = input.to_string();
         for secret in &self.secrets {

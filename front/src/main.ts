@@ -207,6 +207,7 @@ function login(message = "") {
       ),
     ),
   );
+  if (message) token.focus();
   void inspectSso();
 }
 

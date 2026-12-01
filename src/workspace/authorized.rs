@@ -409,6 +409,16 @@ impl AuthorizedExportParent {
         name: &OsStr,
         limits: Limits,
     ) -> Result<ExportReport> {
+        self.extract_with_report_checking_secrets(reader, name, limits, &[])
+    }
+
+    pub(crate) fn extract_with_report_checking_secrets<R: Read>(
+        &self,
+        reader: R,
+        name: &OsStr,
+        limits: Limits,
+        known_secrets: &[String],
+    ) -> Result<ExportReport> {
         self.revalidate()?;
         let parent = self
             .anchor
@@ -419,7 +429,7 @@ impl AuthorizedExportParent {
         // Clone the authorized capability, never reopen its pathname to choose
         // a new creation authority after policy validation.
         let mut staging = anchored_export::Staging::new_with_ancestry(self.retained_ancestry()?)?;
-        let report = read_workspace_archive(reader, limits, Some(&staging))?;
+        let report = read_workspace_archive(reader, limits, Some(&staging), known_secrets)?;
         self.revalidate()?;
         staging
             .publish(name, self.path())

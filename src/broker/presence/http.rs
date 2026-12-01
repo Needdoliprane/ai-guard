@@ -1,7 +1,9 @@
 use super::*;
+#[cfg(test)]
 use crate::broker_registry::{BrokerIdentityViewV1, BrokerMutationResultV1, BrokerViewV1};
 use futures_util::StreamExt;
 use reqwest::{StatusCode, header};
+#[cfg(test)]
 use serde::de::DeserializeOwned;
 use std::time::Duration;
 
@@ -29,6 +31,7 @@ pub(crate) struct Limits {
     pub success: u64,
     pub error: u64,
 }
+#[cfg(test)]
 impl Limits {
     fn uniform(limit: u64) -> Self {
         Self {
@@ -39,6 +42,7 @@ impl Limits {
     }
 }
 impl Client {
+    #[cfg(test)]
     pub(super) fn new(p: &PresenceAuthority) -> Result<Self> {
         Self::build(&p.scope.gateway, p.ca.as_ref(), &p.token)
     }
@@ -81,6 +85,7 @@ impl Client {
     ) -> Result<Self> {
         Self::build(gateway, ca, token)
     }
+    #[cfg(test)]
     async fn exchange<T: DeserializeOwned>(
         &self,
         p: &PresenceAuthority,
@@ -89,6 +94,7 @@ impl Client {
     ) -> Result<T> {
         self.exchange_bounded(p, path, request, RECORD_BYTES).await
     }
+    #[cfg(test)]
     async fn exchange_bounded<T: DeserializeOwned>(
         &self,
         p: &PresenceAuthority,
@@ -190,12 +196,15 @@ impl Client {
         }
         Ok((status, bytes))
     }
+    #[cfg(test)]
     pub(super) async fn identity(&self, p: &PresenceAuthority) -> Result<BrokerIdentityViewV1> {
         self.exchange(p, "/api/v1/brokers/identity", None).await
     }
+    #[cfg(test)]
     pub(super) async fn view(&self, p: &PresenceAuthority) -> Result<BrokerViewV1> {
         self.exchange(p, "/api/v1/brokers/self", None).await
     }
+    #[cfg(test)]
     pub(super) async fn post(
         &self,
         p: &PresenceAuthority,
@@ -208,6 +217,7 @@ impl Client {
         )
         .await
     }
+    #[cfg(test)]
     pub(super) async fn checkpoint_view(
         &self,
         p: &PresenceAuthority,
@@ -220,6 +230,7 @@ impl Client {
         )
         .await
     }
+    #[cfg(test)]
     pub(super) async fn checkpoint_post(
         &self,
         p: &PresenceAuthority,
@@ -234,6 +245,7 @@ impl Client {
         .await
     }
 }
+#[cfg(test)]
 pub(super) fn remote_error(status: StatusCode, value: &Value) -> PresenceError {
     let code = value
         .get("error")

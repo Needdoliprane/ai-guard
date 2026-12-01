@@ -4,7 +4,7 @@ Ce document applique principalement G01, G02, G05, G06, G09 et G11 de [PRODUCTIO
 
 Les informations sont **Confirmé**, **Supposé** ou **À vérifier**. Les résultats d'essais emploient séparément `PASS`, `FAIL`, `BLOCKED`, `NOT_RUN` et `NOT_APPLICABLE`. Aucune qualification TLS/mTLS, Kubernetes ou NAS nouvelle n'est fournie ici.
 
-Références : [contrats cloud](docs/engineering/CLOUD_TENANCY.md), [tests local/cloud](LOCAL_CLOUD_TESTS.md), [mesure d'usage](docs/engineering/USAGE_METERING.md), [opérations locales](docs/operations.md), [API](docs/api.md) et [stratégie de tests](docs/engineering/TEST_STRATEGY.md).
+Références : [contrats cloud](docs/engineering/CLOUD_TENANCY.md), [tests local/cloud](docs/engineering/LOCAL_CLOUD_TESTS.md), [mesure d'usage](docs/engineering/USAGE_METERING.md), [opérations locales](docs/operations.md), [API](docs/api.md) et [stratégie de tests](docs/engineering/TEST_STRATEGY.md).
 
 ## 1. Profils d'exploitation
 

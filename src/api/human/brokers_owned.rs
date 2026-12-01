@@ -75,10 +75,8 @@ async fn page(
             .owned_human
             .clone()
             .ok_or_else(super::super::human_sources::unavailable)?;
-        let HumanProofSource::Local(source) = proof.source else {
-            return Err(super::super::human_sources::unavailable());
-        };
         let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
+        let source = owned_context_source(&state, &proof, &tenant)?;
         let key = OwnedBrokerQueryKey {
             profile: PROFILE,
             limit,

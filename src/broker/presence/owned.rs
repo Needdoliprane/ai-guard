@@ -14,8 +14,8 @@
 //! terminal observation, a fencing decision, a quota release, a worker
 //! authority or a usage fact, and an absent source declares nothing.
 use super::{
-    PreparedPresence, PresenceError, PresenceRunOwner, PresenceScope, RECORD_BYTES, Result,
-    admit_scope, http, normalized, private_bearer, run_owner, screen_text_with, screen_with,
+    PresenceError, PresenceRunOwner, PresenceScope, RECORD_BYTES, Result, admit_scope, http,
+    normalized, private_bearer, run_owner, screen_text_with, screen_with,
 };
 use crate::{
     broker_registry::{
@@ -712,60 +712,50 @@ impl PreparedOwnedPresence {
     }
 }
 
-/// A presence profile chosen by its explicit configuration key.
+/// An owned presence profile loaded by its explicit `broker_supervision_owned_v2`
+/// configuration key. Legacy presence configs without `profile` are refused.
 pub(crate) enum SelectedPresence {
-    Legacy(Box<PreparedPresence>),
     Owned(Box<PreparedOwnedPresence>),
 }
-/// The service-facing preparation contract shared by both profiles. Each call
-/// reaches exactly the selected profile; none converts one into the other.
 impl SelectedPresence {
     pub(crate) fn protected_files(&self) -> Vec<PrivateFile> {
         match self {
-            Self::Legacy(presence) => presence.protected_files(),
             Self::Owned(presence) => presence.protected_files(),
         }
     }
     pub(crate) fn protected_roots(&self) -> Vec<Directory> {
         match self {
-            Self::Legacy(presence) => presence.protected_roots(),
             Self::Owned(presence) => presence.protected_roots(),
         }
     }
     pub(crate) fn secret_literals(&self) -> Vec<String> {
         match self {
-            Self::Legacy(presence) => presence.secret_literals(),
             Self::Owned(presence) => presence.secret_literals(),
         }
     }
     pub(crate) fn journal_roots(&self) -> Vec<Directory> {
         match self {
-            Self::Legacy(presence) => presence.journal_roots(),
             Self::Owned(presence) => presence.journal_roots(),
         }
     }
     pub(crate) fn finalize(&mut self, values: &[String]) -> Result<()> {
         match self {
-            Self::Legacy(presence) => presence.finalize(values),
             Self::Owned(presence) => presence.finalize(values),
         }
     }
     pub(crate) fn revalidate(&self) -> Result<()> {
         match self {
-            Self::Legacy(presence) => presence.revalidate(),
             Self::Owned(presence) => presence.revalidate(),
         }
     }
     pub(crate) fn is_owned(&self) -> bool {
-        matches!(self, Self::Owned(_))
+        true
     }
 }
 
-/// Explicit, closed selection: a configuration whose top-level object names a
-/// `profile` must name exactly the owned profile and is loaded only by the
-/// owned loader; one without `profile` is loaded only by the legacy loader,
-/// which itself refuses that key. No other content is inspected to choose, and
-/// a refused owned configuration never falls back to the legacy profile.
+/// Explicit, closed V1 selection: a presence configuration MUST name the
+/// exact owned profile (`broker_supervision_owned_v2`). Configurations without
+/// `profile` (removed legacy format) or with any other value are refused.
 pub(crate) fn load_selected(
     path: &Path,
     scope: PresenceScope,
@@ -776,13 +766,11 @@ pub(crate) fn load_selected(
     let value: Value =
         serde_json::from_slice(source.bytes()).map_err(|_| PresenceError::InvalidConfig)?;
     match value.get("profile") {
-        None => PreparedPresence::load(path, scope, known_secrets)
-            .map(|prepared| SelectedPresence::Legacy(Box::new(prepared))),
         Some(Value::String(profile)) if profile == OWNED_SUPERVISION_PROFILE_V2 => {
             PreparedOwnedPresence::load(path, scope, known_secrets)
                 .map(|prepared| SelectedPresence::Owned(Box::new(prepared)))
         }
-        Some(_) => Err(PresenceError::InvalidConfig),
+        _ => Err(PresenceError::InvalidConfig),
     }
 }
 

@@ -566,17 +566,47 @@ impl Replay {
         Ok(())
     }
 
-    fn load_exports(&mut self, db: &Connection) -> anyhow::Result<()> {
+    fn load_exports_for(
+        &mut self,
+        db: &Connection,
+        operation_id: &str,
+        destination_ref: &str,
+    ) -> anyhow::Result<()> {
         let mut stmt = db.prepare(
             "SELECT e.payload FROM worker_mutations m
              JOIN events e ON e.seq=m.event_seq
-             WHERE m.action='export_request' ORDER BY m.event_seq",
+             WHERE m.action='export_request'
+               AND (
+                 m.operation_id=?1
+                 OR json_extract(e.payload, '$.data.input.request.destination_ref')=?2
+               )
+             ORDER BY m.event_seq",
         )?;
-        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+        for row in stmt.query_map(rusqlite::params![operation_id, destination_ref], |r| {
+            r.get::<_, String>(0)
+        })? {
             let event: Event = serde_json::from_str(&row?)?;
             let record = admission_codec::record_from(&event.data)?;
             if let Input::Export(r) = record.input {
                 self.exports.insert(r.operation_id.clone(), *r);
+            }
+        }
+        Ok(())
+    }
+
+    fn load_cleanup_for_helper(&mut self, db: &Connection, helper_id: &str) -> anyhow::Result<()> {
+        let mut stmt = db.prepare(
+            "SELECT e.payload FROM worker_mutations m
+             JOIN events e ON e.seq=m.event_seq
+             WHERE m.action='helper_cleanup'
+               AND json_extract(e.payload, '$.data.input.request.helper_id')=?1
+             ORDER BY m.event_seq",
+        )?;
+        for row in stmt.query_map([helper_id], |r| r.get::<_, String>(0))? {
+            let event: Event = serde_json::from_str(&row?)?;
+            let record = admission_codec::record_from(&event.data)?;
+            if let Input::HelperCleanup(r) = record.input {
+                self.cleanups.insert(r.helper_id.clone(), *r);
             }
         }
         Ok(())
@@ -697,11 +727,11 @@ impl Replay {
             Input::HelperCleanup(request) => {
                 state.load_claim(db, &request.helper_id)?;
                 state.load_observations_for_helper(db, &request.helper_id)?;
-                state.load_cleanups(db)?;
+                state.load_cleanup_for_helper(db, &request.helper_id)?;
             }
             Input::Export(request) => {
                 state.load_binding_by_worker(db, &request.worker_id)?;
-                state.load_exports(db)?;
+                state.load_exports_for(db, &request.operation_id, &request.destination_ref)?;
             }
         }
         Ok((state, workers))

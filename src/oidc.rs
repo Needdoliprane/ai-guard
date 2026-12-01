@@ -11,7 +11,34 @@ mod transport;
 
 pub use config::{OidcConfigV1, OidcLimitsV1, OidcTransportModeV1};
 use openidconnect::{Nonce, PkceCodeVerifier, core::CoreProviderMetadata};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Anonymous owned-close debt indicator on the public CLI OIDC profile:
+/// reveals only whether a close is owed and whether any tenant is latched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnedCloseDebtPresenceV1 {
+    pub owed: bool,
+    pub latched: bool,
+}
+
+/// Shared versioned DTO for `GET /auth/oidc/cli-profile` between the Rust
+/// gateway and the Rust CLI so the two ends never diverge on field presence.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcCliProfileV1 {
+    pub version: u32,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_admission_available: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_close_debt: Option<OwnedCloseDebtPresenceV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<OidcConfigV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_bundle_pem: Option<String>,
+}
 use std::{
     fmt,
     sync::{Arc, Mutex},

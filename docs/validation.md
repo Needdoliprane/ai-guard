@@ -1,115 +1,137 @@
-# Rapport de validation — 29 octobre 2026
+# ai-guard — rapport de validation
 
-## Conclusion et périmètre
+Date : **29 octobre 2026**. Périmètre : modèle multi-client, relais entre workers, relevé d'usage, interface, instructions des agents et renommage en **ai-guard**.
 
-Le MVP compile et ses suites logicielles passent. Les contrôles ont porté sur le code Rust, l'interface compilée, le navigateur, des échanges HTTP réels en loopback et des fixtures explicitement identifiées.
+## Conclusion et portée
 
-**Aucun moteur Docker/Podman n'était disponible dans l'environnement de réalisation. Les images n'ont donc pas été construites ni exécutées avec un moteur réel. Aucun compte Codex, Claude ou Jev n'a été utilisé.** La qualification externe définie dans [acceptance.md](acceptance.md) reste nécessaire. Cette distinction s'applique aussi aux restrictions réseau, capacités, seccomp, montages, cgroups et permissions de secrets du déploiement.
+Les vérifications logicielles de cette révision passent : **132 tests Rust, 24 tests frontend, analyse statique, compilation optimisée et parcours Chromium**. La cible reste un produit open source utilisable en production. Ce rapport ne qualifie pas encore une release de production : les gates applicables de [PRODUCTION_READINESS.md](engineering/PRODUCTION_READINESS.md) doivent être fermés avec leurs preuves.
 
-## Environnement logiciel
+**Docker et Podman ne sont pas disponibles dans l'environnement de réalisation. Les images et la recette à trois workers n'ont pas été exécutées sur un moteur réel.** Deux tests qui exigent ce moteur sont explicitement ignorés dans la suite ordinaire. Aucun cluster Kubernetes, compte fournisseur IA, service de paiement ou accès à la PKI du NAS n'a été utilisé.
+
+Les preuves distinguent les contrats logiciels, les processus Rust réellement lancés, les fixtures navigateur et les essais runtime restant à mener. Un moteur instrumenté sert aux régressions de protocole et de cycle de vie ; il ne démontre pas l'isolation du système hôte.
+
+## Environnement
 
 | Élément | Version ou état constaté |
 |---|---|
-| Plateforme des tests | Linux x86_64 |
-| Rust | 1.99.1 ; toolchain officielle, installation vérifiée par SHA-256 |
-| Cargo | Toolchain Rust 1.99.1 ; dépendances figées par `Cargo.lock` |
+| Plateforme | Linux x86_64 |
+| Rust | 1.99.1, figé dans `rust-toolchain.toml` |
+| Dépendances Rust | `Cargo.lock` livré ; dernière passe hors ligne sur cache préparé |
 | Node | 24.22.1 |
-| TypeScript / Vite | 5.9.3 / 7.3.1, `package-lock.json` livré |
+| TypeScript / Vite | 5.9.3 / 7.3.1 ; `front/package-lock.json` livré |
 | Navigateur | Chromium headless via Playwright |
-| Docker / Podman | Absents ; aucun résultat moteur revendiqué |
-| Réseau des tests | Loopback pour les contrats HTTP ; aucune requête authentifiée vers un fournisseur |
+| Docker / Podman / Kubernetes | Non exécutés ; aucune qualification revendiquée |
+| Échanges de test | HTTP loopback ; aucune requête authentifiée vers un fournisseur ou le NAS |
 
-## Résultats exécutés
+`--offline` signifie que les dépendances étaient déjà disponibles. Une machine vierge doit d'abord les télécharger. Les builds, Clippy et la passe finale des tests Rust utilisent `CARGO_INCREMENTAL=0`.
 
-| Contrôle | Résultat | Ce qu'il établit |
+## Résultats exécutés sur le projet renommé
+
+| Contrôle | Résultat | Portée |
 |---|---|---|
-| `cargo fmt --all` | Réussi | Format Rust appliqué. |
-| `cargo clippy --locked --offline --all-targets -- -D warnings` | Réussi, aucun avertissement | Analyse statique de toutes les cibles Rust. |
-| `CARGO_INCREMENTAL=0 cargo test --locked --offline` | **85 tests réussis, 0 échec, 1 ignoré** | Contrats, politiques, stockage, API, adaptateurs, chemins, archives, secrets et régressions de concurrence. |
-| `cargo build --release --locked --offline` | Réussi | Binaire Rust optimisé compilé pour l'environnement Linux de validation. |
-| `npm test` | **17 tests réussis, 0 échec** | Client API, filtres, dates, export, hiérarchie, valeurs inconnues et parseur SSE. |
-| `npm run build` | Réussi | Vérification TypeScript et bundle de production. |
-| `npm run test:browser` avec Chromium disponible | Réussi | Parcours de l'interface sur collecteur de fixtures dédié. |
-| Navigateur et services Rust réels | Réussi | Authentification, routes de lecture, proxy, SSE, XSS, export et intégrité sur une base QA temporaire. |
-| Broker Rust et gateway réel, runtime instrumenté | Refus avant tout appel du runtime | Une commande directement interdite n'invoque pas le faux moteur et produit une décision dans l'audit. |
-| Lecture statique des deux fichiers Compose | Réussie | Structure, services séparés, ports localhost, réseau interne, droits et montages configurés. |
+| `cargo fmt --all -- --check` | PASS | Format de toutes les cibles Rust. |
+| `cargo clippy --locked --offline --all-targets -- -D warnings` | PASS, aucun avertissement | Analyse statique Rust. |
+| `cargo test --locked --offline` | **132 PASS, 0 FAIL, 2 ignorés** | Bibliothèque, API, contrôle multi-client, audit, runtime instrumenté et régressions. |
+| `cargo build --release --locked --offline` | PASS | Binaire optimisé `ai-guard` pour la plateforme de validation. |
+| `npm test`, dans `front/` | **24 PASS, 0 FAIL** | API, modèle, SSE, contexte client, workers, grants et usage. |
+| `npm run build`, dans `front/` | PASS | Vérification TypeScript et bundle frontend. |
+| `npm run test:browser`, avec Chromium disponible | PASS | Parcours navigateur sur collecteur de fixtures contrôlé. |
+| `live_services` | PASS, inclus dans les 132 | Gateway et dashboard Rust réels, SQLite, auth déléguée et redémarrage. |
+| Revue indépendante ciblée | Correctifs vérifiés | Droits/tenant, credentials, audit des refus, deadline et conservation des preuves runtime. |
+| Kit d'instructions | PASS documentaire | Liens, chemins, noms et copies des quatre skills ; référence historique `DOCUMENTATION_VALIDATION.md`. |
 
-L'option `--offline` ci-dessus signifie que les dépendances étaient déjà présentes lors de cette passe. La passe finale Rust, y compris Clippy et le build release, a été exécutée avec `CARGO_INCREMENTAL=0`. Un premier `cargo build --locked` ou `npm ci` sur une machine vierge nécessite leur téléchargement. Le bundle contient environ 38,20 ko de JavaScript (14,24 ko gzip) et 28,79 ko de CSS (6,49 ko gzip) ; ces tailles ne mesurent pas la RAM des services ni celle du navigateur.
+Le bundle comprend environ **49,15 ko de JavaScript, 17,56 ko gzip**, et **31,39 ko de CSS, 6,95 ko gzip**. Ces tailles ne mesurent pas la RAM ou le coût d'exploitation.
 
-### Détail de la suite Rust
+### Détail des tests Rust
 
-| Cible | Tests réussis |
-|---|---:|
-| Tests unitaires de la bibliothèque | 31 |
-| `api_security` | 4 |
-| `audit_load` | 1 |
-| `audit_security` | 3 |
-| `declared_agents` | 12 |
-| `jev_contract` | 2 |
-| `review_regressions` | 5 |
-| `runtime_authorization` | 4 |
-| `runtime_operations` | 8 |
-| `runtime_races` | 3 |
-| `runtime_security` | 12 |
-| `runtime_smoke` | 0 ; **1 explicitement ignoré** |
+| Cible | Réussis | Ignorés |
+|---|---:|---:|
+| Bibliothèque | 31 | 0 |
+| `api_security` | 4 | 0 |
+| `audit_load` | 1 | 0 |
+| `audit_security` | 3 | 0 |
+| `control_plane` | 16 | 0 |
+| `declared_agents` | 12 | 0 |
+| `jev_contract` | 2 | 0 |
+| `live_services` | 1 | 0 |
+| `local_cloud_smoke` | 2 | 1 |
+| `name_compatibility` | 2 | 0 |
+| `review_regressions` | 5 | 0 |
+| `runtime_authorization` | 4 | 0 |
+| `runtime_lifecycle` | 4 | 0 |
+| `runtime_local_cloud` | 2 | 0 |
+| `runtime_operations` | 8 | 0 |
+| `runtime_races` | 3 | 0 |
+| `runtime_security` | 12 | 0 |
+| `runtime_smoke` | 0 | 1 |
+| `runtime_tenant` | 8 | 0 |
+| `tenant_api` | 5 | 0 |
+| `tenant_review` | 3 | 0 |
+| `tenant_storage` | 4 | 0 |
+| **Total** | **132** | **2** |
 
-Le test `audit_load` soumet **1 000 événements depuis 8 producteurs concurrents synthétiques**. Il contrôle ordre, intégrité et filtres. Il ne simule pas huit fournisseurs IA authentifiés et ne constitue pas une mesure représentative de débit ou de consommation en production.
+`main` et les doc-tests n'ajoutent aucun cas. Les deux tests réussis de `local_cloud_smoke` vérifient les préconditions du chemin de configuration ; ils ne lancent pas de conteneur. `audit_load` soumet 1 000 événements depuis huit producteurs synthétiques concurrents : ce n'est ni un benchmark de production, ni un essai de 100 workers.
 
-### Parcours navigateur
+## Comportements vérifiés
 
-Le parcours sur fixtures vérifie le refus puis l'acceptation d'un jeton, la recherche, la période figée, la pagination, l'export appliquant tous les filtres sans la pagination, les détails de commande/JSON, la hiérarchie déclarée, les thèmes clair/sombre et l'affichage mobile à 390 px. Il exerce aussi l'état vide, l'erreur API, le clavier, les textes HTML malveillants, la reconnexion SSE et la conservation du curseur.
+### Portée client et rôles
 
-Le jeton est vérifié absent des URL, du `localStorage` et du `sessionStorage`. Les tests de flux couvrent les coupures UTF-8, les limites de mémoire, les doublons et les événements incomplets.
+Les tests vérifient le choix du client par le credential authentifié, la base distincte et liée durablement à ce client, le refus de réattribution d'une base existante et la compatibilité des anciens événements locaux. Ils couvrent le filtrage des événements, projections, flux SSE, exports et usages, ainsi que le refus des identités worker sur les routes de contrôle ou de consultation générale.
 
-Un second parcours utilise le **gateway et le serveur dashboard Rust réellement lancés**, avec le build frontend et une base temporaire. Il a constaté :
+Les refus d'un rôle ou d'une portée connus sont audités dans le bon client. Des credentials invalides pour un header HTTP, notamment NUL, DEL et Unicode hors ASCII, sont refusés à la configuration. Ces régressions ont échoué avant correction puis passé.
 
-- accès anonyme refusé ; jeton viewer accepté ; ingestion par viewer refusée ;
-- routes de lecture disponibles et mutations refusées par le proxy du dashboard, sans ajout d'événement ;
-- en-têtes CSP, `nosniff`, `DENY` et `no-store` présents ;
-- événement QA effectivement reçu par SSE et affiché ;
-- chaîne HTML malveillante affichée comme texte, sans exécution ;
-- JSONL téléchargé et chaîne d'intégrité valide ;
-- aucune exception JavaScript ni violation CSP pendant ce parcours.
+### Contrôle, relais et usage
 
-Ce parcours ne lance aucun worker. Les captures, clés temporaires, fichiers de base de données et exports de QA sont exclus de l'archive livrée. La dernière évolution des filtres de période/export a été revalidée par les tests unitaires et le parcours navigateur sur fixtures ; elle ne transforme pas ce résultat en qualification Docker/Podman.
+Les réservations et quotas sont persistants et atomiques. Les transitions et leurs traces obligatoires partagent une transaction ; un échec d'audit n'accepte pas silencieusement la mutation. Les tests couvrent reprises identiques, conflits de contenu, grants dirigés, expiration et révocation, ainsi que le refus de relire un message devenu interdit.
 
-### Contrat Jev
+Le relais vérifie les identités et états des workers, sans accepter un tenant ou une source choisis dans le corps. Un nouveau grant ne réactive pas les messages d'un ancien grant révoqué. La mesure terminale ne s'ajoute qu'une fois, y compris après redémarrage. Le relevé reste **`billable=false`** : il comptabilise de l'allocation CPU/RAM multipliée par une durée rapportée par le contrôle de confiance, pas un prix ni une consommation CPU réellement observée.
 
-Les tests HTTP emploient un serveur local contrôlé et les schémas de l'API officielle. Ils vérifient la requête de choix, les décisions, le veto du moteur et l'échec conservatoire en cas d'indisponibilité ou de réponse inexploitable. Ils ne mesurent ni la qualité de jugement ni la disponibilité du modèle distant. Les sources du contrat sont listées dans [sources.md](sources.md).
+### Processus Rust réels
 
-## Défauts corrigés et contrôles conservés
+`live_services` lance le gateway et le dashboard par la CLI du binaire renommé, avec la configuration multi-client et des bases temporaires. Il vérifie la délégation d'authentification, le contexte A/B, le proxy de lecture, le refus des mutations et du relais par ce proxy, les envois idempotents, l'intégrité et la persistance de l'usage après redémarrage du gateway.
 
-La revue a donné lieu à des corrections vérifiées, notamment :
+Les identités de workers y sont synthétiques et aucun moteur n'est lancé. Le fichier HTML servi est une fixture minimale ; le parcours de l'interface compilée est testé séparément dans Chromium. Ce test ne prouve donc pas à lui seul un parcours navigateur de bout en bout avec trois conteneurs.
 
-- masquage de secrets présents dans des commandes textuelles, pas seulement dans les champs structurés ;
-- impossibilité pour des données déclarées de se promouvoir en observation ou d'augmenter les comptes observés ;
-- blocage durable des écritures après détection d'une corruption du journal, y compris avec accès concurrents ;
-- normalisation UTC des dates source avant le hash ;
-- calcul des demandes en attente à partir de leur dernière décision ;
-- originaux de secrets privés en `0600`, projections de montage séparées en `0444` sous un parent `0700`, rafraîchissement atomique et exclusion de ces projections de la copie du projet ;
-- refus d'écraser une destination d'export apparue entre la validation et la publication ;
-- absence de suppression après un `create` de conteneur non confirmé, et noms d'auxiliaires distincts pour deux opérations d'une même session ;
-- import/export refusant liens, fichiers spéciaux, traversées de chemins et dépassements ;
-- extraction, publication et nettoyage d'export liés à des descripteurs de répertoire, afin qu'une substitution du parent ne redirige pas les écritures dans l'original.
+### Cycle de vie et réconciliation
 
-Pour les deux problèmes de concurrence runtime/export, un harnais indépendant a reproduit l'erreur avant correction puis confirmé : création en échec sans suppression forcée du nom préexistant ; parent d'export substitué sans écriture dans l'original. Une seconde revue ciblée n'a pas identifié de défaut matériel restant dans ce périmètre. Cela ne vaut pas audit exhaustif ni preuve contre un noyau compromis.
+Les essais instrumentés et la revue indépendante confirment que le timeout reste actif pendant l'inspection et le callback de démarrage. Avec un délai d'une seconde, le harnais indépendant observe la demande d'arrêt à environ 1 002 ms pour le callback lent et 1 003 ms pour l'inspection lente ; ces chiffres décrivent le harnais, pas une latence garantie sur Docker/Podman.
 
-## Essais non exécutés
+Après une erreur de callback, le conteneur créé reste inspectable après la demande d'arrêt ; les timestamps ne sont pas détruits par un nettoyage prématuré. Le runner conserve aussi un conteneur terminé jusqu'à la persistance de l'observation terminale, de sa transition et de l'acquittement. Une durée ou un état ambigu conserve un besoin de réconciliation, sans usage nul fabriqué ni libération indue de quota.
 
-| Essai | Pourquoi il reste à effectuer |
+Les régressions existantes de création concurrente, d'export par descripteur, de non-écrasement, de traversée de chemins, de volumes et de masquage des secrets restent vertes.
+
+### Frontend
+
+Le parcours Chromium vérifie les écrans principal et mobile, l'authentification, la recherche, la période, la pagination, les exports, les détails, les thèmes, la navigation au clavier, l'échappement HTML, les états vide/erreur, la reconnexion SSE et son curseur. Le jeton reste absent des URL et des stockages persistants du navigateur.
+
+Les nouveaux scénarios montrent A1/A2 sans B1 dans le contexte A, quotas, grants expirés/révoqués et usage explicitement non facturable. Un backend ancien sans ces routes affiche leur indisponibilité. Une métrique absente ou trop grande pour être représentée exactement en JavaScript reste inconnue ; elle ne devient pas zéro ou un entier arrondi présenté comme exact. Le frontend interrompt une session nommée si un événement porte une portée client incompatible.
+
+### Nom et instructions
+
+Le binaire, les images, la configuration, les variables, le frontend et les skills portent le nom `ai-guard`. Les tests de compatibilité valident le type de télémétrie courant et son alias historique, ainsi que l'exclusion des anciens et nouveaux répertoires privés. Les domaines de hash persistants sont conservés pour ne pas invalider les historiques ; référence historique `RENAMING.md`.
+
+Les règles et les quatre skills ont été relus avec des scénarios de fuite entre clients, moteur absent, qualification prématurée et PKI sans paramètres. Leur découverte automatique n'a pas été testée dans les sessions Claude Code/Codex du mainteneur. Ces instructions sont des consignes de développement, pas une frontière d'isolation.
+
+## Essais et travaux restant à qualifier
+
+| Périmètre | État et preuve attendue |
 |---|---|
-| Construction des images et démarrage Compose Docker/Podman | Moteurs absents. Les références d'images ne sont pas épinglées par digest dans ce MVP. |
-| UID effectif, réseau `none`, capacités, seccomp et cgroups | Ces propriétés doivent être observées sur chaque runtime/système cible. |
-| Sessions réelles Codex/Claude et authentification fournisseur | Aucun compte ni version de CLI installé dans un worker réel. |
-| Décision réelle Jev | Pas d'activation, de compte ou de modèle choisi pour un appel distant. |
-| Sous-agents natifs fournisseurs | Intégration absente du MVP ; le contrat générique explicite est testé. |
-| Redémarrage du dashboard pendant un worker, timeout et arrêt brutal du daemon | Requièrent un moteur et des processus conteneurisés réels. |
-| macOS, ARM64, WSL, SELinux et différents fournisseurs Compose Podman | Non disponibles dans cet environnement ; voies de portabilité non qualifiées. |
-| Charge prolongée et métriques CPU/RAM/disque/réseau | Mesures non réalisées ; champs inconnus conservés comme tels. |
-| Audit complet WCAG et exposition distante | Hors du périmètre local livré. |
+| Images, Docker et Podman réels | NOT_RUN ; exécuter séparément les recettes sur les versions ciblées. |
+| Trois workers A1/A2/B1 | NOT_RUN sur moteur ; recette Rust livrée dans `local_cloud_smoke`. Réservation avant création, volumes de preuve conservés. |
+| Isolation système et réseau | Observer UID, capabilities, seccomp, cgroups, montages, trafic et limites sur chaque moteur. Une configuration ne suffit pas à prouver son application. |
+| Pannes daemon/hôte et reprise | Qualifier arrêt brutal, observation ambiguë et réconciliation sur moteur ; le journal logiciel ne prouve pas tous ces scénarios. |
+| Kubernetes | Adaptateur d'exécution non livré ; `kubernetes_runtime=false`. `runtime=kubernetes` dans le registre reste une métadonnée. |
+| Exposition cloud | Identité dynamique des workloads, TLS/mTLS, accès distant, politiques réseau et exploitation à compléter et qualifier. `deployment_mode=cloud` ne les déploie pas. |
+| Comptage financier | Ledger facturable, tarifs, arrondis, réconciliation de factures et paiement non livrés ; aucun tarif inventé. |
+| 100 workers/client | Objectif non mesuré ; trois workers et des requêtes synthétiques n'en sont pas une preuve. |
+| Sauvegarde, restauration, rétention, endurance | Exercices sur données et versions représentatives requis ; pas de RPO/RTO ou de SLO prouvé. |
+| Fournisseurs Codex/Claude/Jev | Contrats/fixtures seulement ; aucune session fournisseur authentifiée ou décision Jev distante exécutée. |
+| Portabilité, accessibilité, publication | macOS/ARM64/WSL/SELinux, audit WCAG, licence et canal de signalement à décider/qualifier selon le périmètre annoncé. |
 
-Le test `runtime_smoke` est volontairement marqué `#[ignore]`. La commande pour l'activer, ses prérequis et les 18 scénarios sont dans [acceptance.md](acceptance.md) et le [README](../README.md). Il produit de vraies sessions quand l'opérateur le lance sur sa machine et conserve leurs volumes pour inspection.
+Les commandes moteur sont dans [LOCAL_CLOUD_TESTS.md](engineering/LOCAL_CLOUD_TESTS.md), [TEST_STRATEGY.md](engineering/TEST_STRATEGY.md) et [acceptance.md](acceptance.md). Les paramètres à obtenir avant une intégration réelle de la PKI sont dans [INFRASTRUCTURE_PKI.md](engineering/INFRASTRUCTURE_PKI.md). Aucun test ignoré n'est compté comme réussite.
 
-## Contenu de la livraison
+## Livraison
 
-L'archive contient les sources Rust et TypeScript, tests, fixtures explicites, lockfiles, schéma JSON, politiques, Dockerfiles, Compose, bundle frontend et documentation. Les dépendances téléchargées, `target/`, les profils de navigateur, captures de QA, secrets et données d'audit temporaires sont exclus. Le binaire est reproductible par les commandes documentées ; aucun binaire dépendant de l'environnement de réalisation n'est distribué comme version universelle.
+L'archive contient le code Rust/TypeScript, tests et fixtures identifiés, lockfiles, schéma, politiques, Dockerfiles, recettes Compose, bundle frontend et documentation, avec `CLAUDE.md`, `AGENTS.md` et les deux jeux de skills de projet.
+
+Les dépendances téléchargées, `target/`, profils navigateur, captures de QA, secrets, bases temporaires et configurations privées sont exclus. Aucun binaire lié à la seule machine de validation n'est présenté comme une distribution universelle. Le prompt complet et le kit d'instructions sont aussi proposés séparément pour faciliter la reprise du travail.

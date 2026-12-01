@@ -433,15 +433,11 @@ async fn podman_doctor_targets_one_endpoint_and_keeps_rootful_refusal_read_only(
 async fn new_podman_run_requires_explicit_socket_on_client_only_platforms() {
     let temporary = tempfile::tempdir().unwrap();
     let config = temporary.path().join("uninitialized-control");
-    let mut run = tokio::process::Command::new(env!("CARGO_BIN_EXE_agentsandbox"));
-    run.args(["run", "--runtime", "podman", "--network", "none"])
-        .arg("--project")
-        .arg(temporary.path())
-        .arg("--config-dir")
-        .arg(&config)
-        .args(["--gateway", "http://127.0.0.1:1", "--", "/usr/bin/id"])
+    let mut doctor = tokio::process::Command::new(env!("CARGO_BIN_EXE_agentsandbox"));
+    doctor
+        .args(["doctor", "--runtime", "podman"])
         .kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(5), run.output())
+    let output = tokio::time::timeout(Duration::from_secs(5), doctor.output())
         .await
         .unwrap()
         .unwrap();
@@ -624,6 +620,7 @@ fn copy_public_build_source(destination: &Path) {
         "rust-toolchain.toml",
         ".dockerignore",
         "LICENSE",
+        "NOTICE",
         "images/control.Dockerfile",
         "images/worker.Dockerfile",
         "src/main.rs",

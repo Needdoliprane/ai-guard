@@ -304,11 +304,10 @@ fn evidence_reader_releases_the_initialization_lock_before_its_scan_and_reads_on
     assert!(live.integrity().unwrap().valid);
 }
 
-/// G05 store16-open (sec L1): the evidence reader keeps refusing a native
-/// Store16 until signed checkpoints over it are qualified, as an
-/// operational limit of the build, without changing the file.
+/// Native Store16 signed checkpoints verify the full E2 catalog, genesis
+/// limits, chain integrity and control projections without modifying the file.
 #[test]
-fn evidence_reader_refuses_a_native_store16_as_unsupported() {
+fn evidence_reader_accepts_and_verifies_a_native_store16() {
     let directory = private_directory();
     let path = std::fs::canonicalize(directory.path())
         .unwrap()
@@ -329,9 +328,9 @@ fn evidence_reader_refuses_a_native_store16_as_unsupported() {
     )
     .unwrap();
     let before = std::fs::read(&path).unwrap();
-    let Err(failure) = evidence::read_audit_evidence(&path, "A", &[1]) else {
-        panic!("signed checkpoint evidence was read from a native Store16");
-    };
-    assert_eq!(failure.code(), "audit_schema_unsupported");
+    let evidence = evidence::read_audit_evidence(&path, "A", &[1])
+        .expect("signed checkpoint evidence must verify on native Store16");
+    assert_eq!(evidence.audit_schema_version, 16);
+    assert!(evidence.event_count > 0);
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }

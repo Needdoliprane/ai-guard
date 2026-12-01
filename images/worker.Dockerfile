@@ -66,8 +66,18 @@ RUN if [ -n "$CODEX_VERSION" ]; then \
       && ln -s /opt/ai-guard-providers/bin/codex /usr/local/bin/codex; \
     fi \
     && if [ -n "$CLAUDE_CODE_VERSION" ]; then \
-      test -x /opt/ai-guard-providers/bin/claude \
-      && ln -s /opt/ai-guard-providers/bin/claude /usr/local/bin/claude; \
+      case "$(dpkg --print-architecture)" in \
+        amd64) CLAUDE_ARCH=x64 ;; \
+        arm64) CLAUDE_ARCH=arm64 ;; \
+        *) echo "unsupported Claude Code architecture" >&2; exit 1 ;; \
+      esac \
+      && CLAUDE_NATIVE="/opt/ai-guard-providers/lib/node_modules/@anthropic-ai/claude-code/node_modules/@anthropic-ai/claude-code-linux-${CLAUDE_ARCH}/claude" \
+      && if [ -x "$CLAUDE_NATIVE" ]; then \
+        ln -s "$CLAUDE_NATIVE" /usr/local/bin/claude; \
+      else \
+        test -x /opt/ai-guard-providers/bin/claude \
+        && ln -s /opt/ai-guard-providers/bin/claude /usr/local/bin/claude; \
+      fi; \
     fi
 # Builder and final image both use Debian bookworm (glibc 2.36). The bootstrap
 # is a native Rust binary; its source and credential configuration stay outside
@@ -81,7 +91,7 @@ COPY --from=provider-build --chown=0:0 --chmod=0555 /build/target/release/ai-gua
 COPY --from=provider-build --chown=0:0 --chmod=0555 /build/target/release/ai-guard-activity /usr/local/bin/ai-guard-activity
 COPY --chown=0:0 --chmod=0444 images/provider-activity/claude-code/managed-settings.v1.json images/provider-activity/claude-code/managed-settings.v1-onfailure.json /usr/share/ai-guard/provider-activity/claude-code/
 COPY --chown=0:0 --chmod=0444 images/provider-activity/codex/requirements.toml /usr/share/ai-guard/provider-activity/codex/
-COPY LICENSE /usr/share/licenses/ai-guard/LICENSE
+COPY LICENSE NOTICE /usr/share/licenses/ai-guard/
 RUN chmod -R a+rX /usr/share/licenses/ai-guard
 # Each installed client gets its managed hook configuration, root-owned and
 # read-only; the provider bootstrap refuses to start a client without it.

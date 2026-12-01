@@ -43,7 +43,6 @@ INSTALLATION="/absolute/private/ai-guard/new-installation"
   --oidc-config "$INSTALLATION/oidc.json" \
   --human-source-mode owned_sources \
   --human-sources-manifest "$INSTALLATION/closure/manifest.json" \
-  --human-credentials-envelope "$INSTALLATION/technical-credentials.json" \
   --human-control-config-revision 1 \
   --human-oidc-mapping-revision 1
 ```
@@ -63,24 +62,25 @@ their own qualification on the selected provider.
 ### Check native CLI admission
 
 `"$AIGUARD_BIN" human sso --gateway http://127.0.0.1:8787` first reads the gateway’s
-`/auth/oidc/cli-profile`. On this installation, `enabled:true` reports
-the configured provider and `native_admission_available:false` stops the
-CLI before it requests a ticket, contacts the provider or opens a browser.
-Use a CLI that recognizes this field. An older strict CLI rejects the response.
-With OIDC selected, the earlier owned gateway returned HTTP 503 on this route.
-Legacy profiles keep their existing response format. For human access, use a local credential already provisioned for the tenant
-or contact the operator.
+`/auth/oidc/cli-profile`. On a native Store15/Auth5 installation with OIDC configured,
+`enabled:true` reports the configured provider, `native_admission_available:true`
+advertises native PKCE S256 CLI admission, and `owned_close_debt` reports anonymous
+per-tenant close-debt presence via the shared `OidcCliProfileV1` contract.
+Use matching gateway and CLI builds so both sides decode the same versioned DTO.
+Legacy profiles are removed in native V1.
 
 An authorized administrator reading `/api/v1/human/admin/configuration`
-sees `native_intent_only` for the `oidc` key on the `identity` axis when the gateway serves
-the profile and anonymous login tickets. `selected_unavailable` means
-Auth5 is selected but the gateway has no bound provider. The API documents
+sees the active OIDC status on the `identity` axis (`selected_unavailable` when
+Auth5 is selected without a bound provider). The API documents
 ticket cancellation, expiry and audit failures. [OIDC API](../../api.md#profil-https-natif-store15auth5--native-store15auth5-https-profile)
 
-Behind this closed admission, the registered native handler admits a
-verified session for tests and future enablement only. Such a session
-reads identity and resources and prepares and launches sessions with the
-local mode's authorization; messages and conversation stay local-only.
+An admitted native OIDC session on SQLite (`owned_sources`) reads identity,
+resources, 360° summary, workers, owned brokers and read-only admin views
+(`quota`, `usage`, `memberships`, `grants`, `configuration`, `integrity`), and
+exercises session prepare, launch, messages, conversation and stop with the same
+server-side authorization as local mode; admin mutations (`memberships`/`grants`
+writes) and native CLI `refresh` remain explicitly refused (`owned_sources`
+invariant; web OIDC refresh is verified separately).
 Logout removes access first, even when the audit is unavailable or the
 write epoch stays busy; the close is then owed and recorded by the next
 owned admission or logout. Expiry is made durable lazily: an expired
@@ -89,9 +89,10 @@ owned admission of one of its tenants, the next logout or the next startup,
 which closes every session a previous process left durably `Active`. An owed
 close is held by the tenant charged with the session: only admissions that
 include that tenant wait for it, a refused admission writes nothing, and one
-tenant's backlog never latches another. `/auth/oidc/cli-profile` only says
-whether a close is owed and whether a tenant is latched; counts, the oldest
-age and the last reason are for an administrator reading the configuration.
+tenant's backlog never latches another (unattributed debt never leaks across
+tenants). `/auth/oidc/cli-profile` only says whether a close is owed and whether
+a tenant is latched; counts, the oldest age and the last reason are for an
+administrator reading the configuration.
 While a logout waits for its epoch (250 ms at most), a concurrent read can be
 refused: retry it. [Admitted OIDC
 session](../../api.md#session-oidc-native-admise-sur-un-profil-owned--admitted-native-oidc-session-on-an-owned-profile)
@@ -338,7 +339,7 @@ AIGUARD_BIN="/absolute/path/to/agentsandbox"
 
 For container-owned storage, execute this same Rust command inside a no-network one-shot container under the control UID and its prepared private volume; use `--input -` with public stdin to avoid a host-owner or filesystem bind mismatch. File input still requires the supported local control-filesystem/ACL semantics; an unsupported projection is refused even when mounted read-only. Stdin retains manifest validation, size/time bounds and private destination checks. Omit `--demo-defaults` for a generic manifest. This does **not** adapt the standalone DEMO Compose's hardcoded ports, origin or provider network; use reviewed matching service configuration. The generated `oidc.json` references `ca-bundle.pem` only when supplied. That public bundle configures provider trust, not browser OS trust or the separate CLI→gateway connection. Existing storage instead follows the explicit maintenance/mutation sections below.
 
-Once the gateway is running, use the [SetupV2 audit check](../local/README.md#verify-the-audit-for-a-setupv2-tenant) with the viewer credential file of the authorized tenant.
+Once the gateway is running, [verify the audit with a nominative operator credential](../local/README.md#verify-the-audit-with-a-nominative-operator-credential) authorized for the target tenant.
 
 ## Register public clients and the API audience
 

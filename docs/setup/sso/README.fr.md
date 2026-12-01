@@ -46,7 +46,6 @@ INSTALLATION="/absolute/private/ai-guard/new-installation"
   --oidc-config "$INSTALLATION/oidc.json" \
   --human-source-mode owned_sources \
   --human-sources-manifest "$INSTALLATION/closure/manifest.json" \
-  --human-credentials-envelope "$INSTALLATION/technical-credentials.json" \
   --human-control-config-revision 1 \
   --human-oidc-mapping-revision 1
 ```
@@ -68,28 +67,26 @@ sur le fournisseur sélectionné.
 ### Vérifier l’admission du CLI natif
 
 `"$AIGUARD_BIN" human sso --gateway http://127.0.0.1:8787` lit d’abord
-`/auth/oidc/cli-profile` sur le gateway. Sur cette installation,
-`enabled:true` indique le fournisseur configuré et
-`native_admission_available:false` arrête le CLI avant toute demande de
-ticket, tout contact avec le fournisseur ou toute ouverture du navigateur.
-Utilisez un CLI qui reconnaît ce champ. Un ancien CLI à lecture stricte
-rejette la réponse. Avec OIDC sélectionné, l’ancien gateway owned renvoyait
-HTTP 503 sur cette route. Le format des réponses legacy reste inchangé.
-Pour un accès humain, utilisez un credential local déjà provisionné pour
-le tenant ou contactez l’opérateur.
+`/auth/oidc/cli-profile` sur le gateway. Sur une installation native Store15/Auth5
+avec OIDC configuré, `enabled:true` indique le fournisseur configuré,
+`native_admission_available:true` annonce l’admission CLI PKCE S256 native et
+`owned_close_debt` expose la présence anonyme de dette de clôture via le contrat
+partagé `OidcCliProfileV1`. Utilisez des binaires gateway et CLI de même version
+afin de décoder le même DTO versionné. Les profils legacy sont retirés en V1 native.
 
 Un administrateur autorisé à lire `/api/v1/human/admin/configuration`
-voit `native_intent_only` pour la clé `oidc` de l’axe `identity` lorsque le gateway sert le
-profil et les tickets anonymes de connexion. `selected_unavailable` indique
-qu’Auth5 est sélectionné mais que le gateway ne dispose pas du fournisseur
-lié. L’API précise l’annulation, l’expiration des tickets et les erreurs
-d’audit. [API OIDC](../../api.md#profil-https-natif-store15auth5--native-store15auth5-https-profile)
+voit l’état OIDC actif sur l’axe `identity` (`selected_unavailable` indique
+qu’Auth5 est sélectionné sans fournisseur lié). L’API précise l’annulation,
+l’expiration des tickets et les erreurs d’audit. [API OIDC](../../api.md#profil-https-natif-store15auth5--native-store15auth5-https-profile)
 
-Derrière cette admission fermée, le handler natif enregistré n’admet une
-session vérifiée que pour les tests et une activation future. Une telle
-session lit l’identité et les ressources, prépare et lance des sessions
-avec l’autorisation du mode local ; messages et conversation restent
-réservés au credential local. La déconnexion retire d’abord l’accès,
+Une session OIDC native admise sur SQLite (`owned_sources`) lit l’identité, les
+ressources, la synthèse 360°, les workers, les brokers owned et les vues
+d’administration en lecture seule (`quota`, `usage`, `memberships`, `grants`,
+`configuration`, `integrity`), et exécute préparation, lancement, messages,
+conversation et arrêt de session avec la même autorisation serveur qu’en mode
+local ; les mutations d’administration et le renouvellement CLI natif (`refresh`)
+restent explicitement refusés (invariant `owned_sources` ; le renouvellement Web
+OIDC dispose de sa propre preuve). La déconnexion retire d’abord l’accès,
 même sans audit disponible ou avec l’epoch d’écriture occupé ; la clôture
 est alors due et inscrite par la prochaine admission ou déconnexion owned.
 L’expiration n’est rendue durable que paresseusement : le bearer d’une
@@ -349,7 +346,7 @@ AIGUARD_BIN="/absolute/path/to/agentsandbox"
 
 Pour un stockage conteneurisé, exécutez cette même commande Rust dans un conteneur ponctuel sans réseau sous l’UID du contrôle et avec son volume privé préparé ; `--input -` et stdin public évitent un bind dont le propriétaire hôte ou le filesystem est incompatible. L’entrée fichier exige toujours les sémantiques locales de filesystem/ACL prises en charge par le contrôle ; une projection non prise en charge est refusée même montée en lecture seule. Stdin conserve validation du manifeste, bornes de taille/durée et contrôles de destination privée. Omettez `--demo-defaults` pour un manifeste générique. Cela n’adapte **pas** les ports, origine ou réseau fournisseur codés dans le Compose DEMO autonome ; utilisez une configuration de services correspondante relue. L’`oidc.json` généré référence `ca-bundle.pem` seulement s’il est fourni. Ce bundle public configure la confiance fournisseur, pas la confiance OS du navigateur ou le trajet CLI→gateway distinct. Un stockage existant suit plutôt les sections de maintenance/mutation explicites ci-dessous.
 
-Une fois le gateway démarré, [vérifiez l'audit SetupV2](../local/README.fr.md#vérifier-laudit-dun-tenant-setupv2) avec le fichier viewer du tenant autorisé.
+Une fois le gateway démarré, [vérifiez l'audit avec un credential opérateur nominatif](../local/README.fr.md#vérifier-laudit-avec-un-credential-opérateur-nominatif) autorisé sur le tenant cible.
 
 ## Enregistrer les clients publics et l’audience API
 

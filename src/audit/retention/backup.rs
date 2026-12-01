@@ -37,8 +37,10 @@ pub const BACKUP_VERIFICATION_FORMAT: &str = "ai-guard.audit.backup-verification
 pub const DATABASE_FILE: &str = "tenant.sqlite";
 /// Published last: its presence marks a complete, verified backup.
 pub const MANIFEST_FILE: &str = "backup-manifest.json";
-/// The only native format whose catalog and control replay are served here.
-const SERVED_FORMAT: i64 = 15;
+/// Native Store formats whose catalog and control replay are served here.
+fn served_format(store_format: i64) -> bool {
+    matches!(store_format, 15 | 16)
+}
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const COPY_STEP_PAGES: i32 = 1024;
 const COPY_DEADLINE: Duration = Duration::from_secs(600);
@@ -117,10 +119,10 @@ fn prove_copy(db: &Connection, tenant_id: &str) -> anyhow::Result<Proven> {
     // schema object could intercept. Callers set trusted_schema=OFF.
     let store_format: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     anyhow::ensure!(
-        store_format == SERVED_FORMAT,
+        served_format(store_format),
         refused(
             code::BACKUP_REQUIRES_FORMAT,
-            "a verified backup is served for native format 15 Stores"
+            "a verified backup is served for native format 15 or 16 Stores"
         )
         .with("store_format", store_format)
     );
@@ -269,10 +271,10 @@ impl Store {
         let read_heads = || epochs.read(|access| self.with_modern_read(access, |tx| heads(tx)));
         let before = read_heads()?;
         anyhow::ensure!(
-            before.store_format == SERVED_FORMAT,
+            served_format(before.store_format),
             refused(
                 code::BACKUP_REQUIRES_FORMAT,
-                "a verified backup is served for native format 15 Stores"
+                "a verified backup is served for native format 15 or 16 Stores"
             )
             .with("store_format", before.store_format)
         );
@@ -815,6 +817,115 @@ mod c06_tests {
         assert_eq!(
             verify_audit_backup(&clean_dir, "tenant-a").unwrap().verdict,
             "verified"
+        );
+    }
+
+    #[test]
+    fn store16_audit_backup_creates_verifies_and_detects_tampering() {
+        let tmp = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let live_path = tmp.path().join("live16.sqlite");
+        let installation_id = uuid::Uuid::new_v4();
+        let egress_limits = crate::control::egress_flow::Source16EgressLimitsV1 {
+            max_open_flows: 1,
+            max_retained_flows: 2,
+        };
+        let desc = Store::create_fresh_owned_tenant_with_profile(
+            &live_path,
+            "tenant-a",
+            installation_id,
+            Redactor::new(vec![]),
+            10_000,
+            AuditCapacityPolicyV1::resolved(10_000),
+            crate::audit::fresh_tenant::FreshTenantProfile::Store16(egress_limits),
+        )
+        .unwrap();
+        let root_dir = Directory::open_existing(tmp.path()).unwrap();
+        let control_file = root_dir
+            .persistent_create("control.json", b"synthetic control")
+            .unwrap();
+        let config_files = vec![crate::human_authority::HumanConfigurationFileV1 {
+            kind: crate::human_authority::HumanConfigurationFileKindV1::ControlConfiguration,
+            storage_binding: crate::human_authority::startup::observe_human_storage_binding(
+                control_file.path(),
+            )
+            .unwrap(),
+        }];
+        let mut closure = crate::human_authority::HumanAuthorityClosureV1 {
+            version: 1,
+            installation_id,
+            closure_id: uuid::Uuid::new_v4(),
+            closure_revision: 1,
+            closure_digest: String::new(),
+            sources: vec![desc.clone()],
+            mysql_sources: Vec::new(),
+            configuration: crate::human_authority::HumanAuthorityConfigurationV1 {
+                control_config_revision: 1,
+                public_config_digest: "cd".repeat(32),
+                oidc: None,
+                files: config_files,
+            },
+            supported_storage_profile:
+                crate::human_authority::HumanStorageProfileV1::LocalPosixFlockV1,
+        };
+        closure.closure_digest = closure.compute_digest().unwrap();
+        let manifest_file = root_dir
+            .persistent_create("manifest.json", &serde_json::to_vec(&closure).unwrap())
+            .unwrap();
+        let cap = AuditCapacityPolicyV1::resolved(10_000);
+        let opts = crate::human_authority::startup::HumanOwnedSourceOptions::TenantStore {
+            redactor: Redactor::new(vec![]),
+            max_events: 10_000,
+            workload: crate::audit::WorkloadAuditPolicyV1::resolved(10_000, &cap),
+            capacity: cap,
+            retention: Default::default(),
+        };
+        let limits = std::collections::BTreeMap::from([(desc.source_id, egress_limits)]);
+        let bundle = crate::human_authority::startup::HumanOwnedStartupBundle::open_native_sqlite_for_maintenance_with_limits(
+            crate::human_authority::startup::HumanOwnedStartupRequest {
+                manifest: manifest_file,
+                configuration: crate::human_authority::HumanSourcesConfigurationV1::new(
+                    closure.sources,
+                    closure.configuration,
+                    vec![(
+                        crate::human_authority::HumanConfigurationFileKindV1::ControlConfiguration,
+                        control_file,
+                    )],
+                )
+                .unwrap(),
+                sources: std::collections::BTreeMap::from([(desc.source_id, opts)]),
+            },
+            desc.source_id,
+            &limits,
+        )
+        .unwrap();
+        let store = bundle.store().unwrap();
+        let token = bundle.owner().source_token(desc.source_id).unwrap();
+        let backup_dir = tmp.path().join("backup-16");
+        let epochs = OwnedEpochs {
+            owner: bundle.owner(),
+            source: &token,
+        };
+        let manifest = store
+            .create_audit_backup_scoped(&epochs, &backup_dir)
+            .unwrap();
+        assert_eq!(manifest.store_format, 16);
+        let ok = verify_audit_backup(&backup_dir, "tenant-a").unwrap();
+        assert_eq!(ok.verdict, "verified", "{ok:?}");
+
+        // Tampering 1 byte of the backed-up Store16 database must be refused.
+        let copy_db = backup_dir.join(DATABASE_FILE);
+        let mut bytes = std::fs::read(&copy_db).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&copy_db, &bytes).unwrap();
+        let tampered = verify_audit_backup(&backup_dir, "tenant-a").unwrap();
+        assert_eq!(tampered.verdict, "refused");
+        assert_eq!(
+            tampered.failure.as_ref().map(|f| f.code),
+            Some(code::BACKUP_DIGEST_MISMATCH)
         );
     }
 }

@@ -26,12 +26,16 @@ Use the Docker/Podman single-host procedure below as the base. Kubernetes requir
 
 Build the release CLI and images as in the [local guide](../local/README.md), including the exact coding-client versions needed by your organization. For offline operation, build or import every required image, model and dependency beforehand; keep an inventory of versions, digests and licenses. Use your own image registry or offline transfer process. No runtime should download a replacement or switch to a public cloud backend implicitly.
 
-Provision a private configuration directory owned by the trusted control account. The parent must already be suitable for that account; do not solve ownership errors by running all control operations as root. From the repository root, initialize it and create a new env file:
+Provision a private configuration directory owned by the trusted control account. The parent must already be suitable for that account; do not solve ownership errors by running all control operations as root. From the repository root, initialize a native V1 installation (per-tenant SQLite Store15 or MySQL TLS/mTLS, owned broker binding, and initial nominative local operator):
 
 ```sh
 AIGUARD_BIN="$PWD/target/release/agentsandbox"
 AIGUARD_CONFIG="/srv/ai-guard/config"
-"$AIGUARD_BIN" init --config-dir "$AIGUARD_CONFIG"
+"$AIGUARD_BIN" human-sources initialize-native \
+  --output-dir "$AIGUARD_CONFIG" \
+  --tenant-id tenant-a \
+  --initial-operator-name "Alice" \
+  --initial-operator-organization "your-org"
 (
   umask 077
   set -C
@@ -41,7 +45,7 @@ AIGUARD_CONFIG="/srv/ai-guard/config"
 
 Edit this private file to match the actual path, image and host ports. The [enterprise example](../../../.env.exemple.entreprise) is **Compose transport configuration**, with optional non-secret Jev URL/model settings. It does not create users, membership, OIDC policy or internal-model routing. Those belong to separately validated identity, tenant and inference configuration. Do not add imagined environment variables and assume that the CLI consumes them.
 
-Start the base services behind your chosen trusted ingress:
+Start the base services behind your chosen trusted ingress (with the gateway running in native `--human-source-mode owned_sources` and the dashboard in `--human-owned-mode`):
 
 ```sh
 docker compose --env-file "$AIGUARD_CONFIG/enterprise.env" -f deploy/docker/compose.yaml up -d
@@ -55,57 +59,13 @@ Read [versions, build identity and manual updates](../release/README.md#versions
 
 ## Configure tenants and permissions
 
-Create distinct tenant identities and distinct runner/viewer credentials; keep a separate SQLite database for each tenant. The [public registry example](../../../config/tenants.example.json) contains tenants A/B, container paths and exact quotas. Generate their four distinct credentials and create a new private registry copy:
+Native V1 enforces per-tenant isolation through owned sources (`--human-source-mode owned_sources`): each tenant has its own SQLite Store15 database (or dedicated MySQL database over TLS or mTLS), distinct durable namespace, central tenant worker quota, and explicit nominative human memberships and broker bindings. Legacy technical shared credentials (`runner_token_file`, `viewer_token_file`, `--tenants-file`, and dashboard `--shared-tenants`) have been removed in V1.
 
-```sh
-"$AIGUARD_BIN" init --config-dir "$AIGUARD_CONFIG/tenant-a"
-"$AIGUARD_BIN" init --config-dir "$AIGUARD_CONFIG/tenant-b"
-(
-  umask 077
-  set -C
-  cat config/tenants.example.json > "$AIGUARD_CONFIG/tenants.json"
-)
-```
-
-A trusted operator registry is selected with gateway `--tenants-file`. Each tenant entry follows this version1 schema; the public file supplies both entries:
-
-```json
-{
-  "version": 1,
-  "tenants": [
-    {
-      "tenant_id": "tenant-a",
-      "data": "/data/tenant-a.sqlite",
-      "runner_token_file": "/run/secrets/tenant-a-runner",
-      "viewer_token_file": "/run/secrets/tenant-a-viewer",
-      "worker_quota": {
-        "version": 1,
-        "max_active_workers": 3,
-        "max_cpu_millis": 6000,
-        "max_memory_bytes": 3221225472,
-        "max_timeout_seconds": 3600
-      }
-    }
-  ]
-}
-```
-
-These paths are **container paths** for a gateway container. In your reviewed deployment configuration, mount `$AIGUARD_CONFIG/tenants.json` read-only at `/run/config/tenants.json`, mount the four projections below as read-only secrets, and supply durable storage at the database paths:
-
-| Private host projection | Gateway secret path |
-|---|---|
-| `<config-dir>/tenant-a/mounted-secrets/runner` | `/run/secrets/tenant-a-runner` |
-| `<config-dir>/tenant-a/mounted-secrets/viewer` | `/run/secrets/tenant-a-viewer` |
-| `<config-dir>/tenant-b/mounted-secrets/runner` | `/run/secrets/tenant-b-runner` |
-| `<config-dir>/tenant-b/mounted-secrets/viewer` | `/run/secrets/tenant-b-viewer` |
-
-Never copy the same secret to another identity. Replace the base gateway command with `gateway --listen 0.0.0.0:8787 --container-listen --tenants-file /run/config/tenants.json --policy /app/policies/default.json`, removing the conflicting single-tenant `--data`, `--runner-token-file`, `--viewer-token-file` and local quota options. Replace the base single-tenant secret mounts with the four tenant projections. The dashboard's `--shared-tenants` mode forwards each authorized viewer scope instead of using one fixed tenant viewer token; remove its fixed `--viewer-token-file` option and unneeded fixed secret mount when choosing that mode. Do not combine mutually exclusive configurations. Retain your reviewed deployment files for every start/stop; the unmodified base command above starts a single-tenant stack.
-
-The tenant registry describes technical tenant credentials and quotas, not human membership. Human permissions are established separately from verified identity. A user may read their own sessions and explicitly shared resources; tenant-wide metadata, sensitive contents, exports, administration and execution are separate capabilities. A user's tenant comes from authenticated membership, never a free-form header, query, request body or worker label. Apply restrictions in Rust to lists, details, exports and live streams. Permission changes must remove newly forbidden data from views and caches.
-
-Keep `runner` in trusted control; neither an IdP role nor a browser user receives it. Workers use only their own bounded execution/relay identity. Human, broker, worker and AI-provider identities are distinct. Record initiator, effective actor and causal relation without treating an agent action as proof of an explicit human instruction. Historical shared-key events retain their original provenance.
-
-Set quotas centrally for the tenant, not once per broker. The example admits three workers; a useful local multi-tenant check is A1/A2 for tenant A and B1 for tenant B. The supported configuration ceiling of 100 workers per tenant is a sizing target, not a capacity guarantee for an arbitrary host. Worker count, CPU/RAM allocation and admission duration need distinct limits. Changing a quota does not by itself stop an existing worker. Allocation-time metering is not measured CPU consumption, a price or an invoice; preserve `billable=false` for that measurement.
+- Provision distinct tenant databases (`tenant-a`, `tenant-b`, …) under the trusted control root or dedicated MySQL profiles (see the [MySQL storage guide](../../../tests/e2e/mysql/README.md)).
+- Configure human permissions via nominative local accounts (`initialize-native` / `human-admin`) or verified OIDC claims mapping. A user may read their own sessions and explicitly shared resources; tenant-wide metadata, sensitive contents, exports, administration, and execution are separate capabilities enforced server-side in Rust across lists, details, exports, and SSE live streams.
+- A user's tenant comes strictly from authenticated membership, never from a free-form header, query, request body, or worker label. Permission or scope changes withdraw newly forbidden data from views, details, caches, and streams.
+- Enroll each broker through owned broker credentials and bindings kept strictly in trusted control; neither an IdP role nor a browser user receives broker execution credentials, and workers receive only their own bounded execution/relay identity. Human, broker, worker, and AI-provider identities remain distinct.
+- Set quotas centrally for each tenant (up to 100 durable worker reservations per tenant in the V1 G10 profile; a sizing target rather than an arbitrary host guarantee). Worker count, CPU/RAM allocation, and admission duration have distinct limits. Changing a quota does not stop an existing worker. Allocation-time metering is not measured CPU consumption, a price, or an invoice; preserve `billable=false` for that measurement.
 
 ## Connect local identity or an enterprise IdP
 

@@ -39,9 +39,7 @@ pub(super) async fn workers(
             .map_err(store_failure)?;
         let after = cursor.after_worker_id.as_deref();
         let page = if let Some(owned) = &state.owned_human {
-            let HumanProofSource::Local(source) = proof.source else {
-                return Err(super::super::human_sources::unavailable());
-            };
+            let source = owned_context_source(&state, &proof, &tenant)?;
             owned.human_workers(source, store, &scope, &frame, after, limit, &proof.redactor)?
         } else {
             store

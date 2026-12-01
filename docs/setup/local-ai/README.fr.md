@@ -75,14 +75,15 @@ Le profil local ne demande aucun credential API modèle sur le loopback. Ne pas 
 
 Choisir explicitement le backend `local-openai` du gateway ; son URL comprend `/v1/chat/completions`. Il accepte une réponse assistant non streamée contenant exactement `outcome` (`allow`, `deny`, `review` ou `unknown`) et `reason`. Réponses malformées, tronquées et appels d'outils sont refusés. Un Allow local reste consultatif et devient Review effectif : il ne peut autoriser une exécution. Le [guide du moteur de décision](../providers/README.fr.md#choisir-le-moteur-de-décision) explique décisions effectives et provenance.
 
-Pour un gateway sur le même hôte que la publication loopback du modèle, un contexte d'intégration isolé utilise son propre chemin d'audit privé et son port. Depuis la racine du dépôt, avec les variables `AIGUARD_BIN` et `AIGUARD_CONFIG` du guide local :
+Pour un gateway sur le même hôte que la publication loopback du modèle, un contexte d'intégration natif Store15 isolé utilise son propre registre de tenants, son manifeste et son port (préparés avec `agentsandbox initialize-native` et `broker-identity enroll`). Depuis la racine du dépôt :
 
 ```sh
 "$AIGUARD_BIN" gateway \
   --listen 127.0.0.1:18787 \
-  --data "$AIGUARD_CONFIG/local-judge-audit.sqlite" \
-  --runner-token-file "$AIGUARD_CONFIG/secrets/runner" \
-  --viewer-token-file "$AIGUARD_CONFIG/secrets/viewer" \
+  --human-source-mode owned_sources \
+  --tenants-file "$AIGUARD_CONFIG/tenants.json" \
+  --human-sources-manifest "$AIGUARD_CONFIG/human-sources.json" \
+  --human-control-config-revision 1 \
   --policy "$PWD/policies/default.json" \
   --jev-backend local-openai \
   --jev-local-url http://127.0.0.1:18090/v1/chat/completions \

@@ -4,7 +4,7 @@
 
 Date de référence : **29 octobre 2026**. Ce document définit les conditions de publication et d'exploitation d'**ai-guard**, produit open source, local-first, destiné à la production, avec une version cloud partageant majoritairement les mêmes contrats et le même domaine Rust. Il conserve le broker local, les workers isolés, la gateway d'audit, le dashboard séparé et le frontend TypeScript. Le contrôle multi-client Rust est implémenté ; l'orchestration cloud par adaptateur Kubernetes reste à réaliser et appartient à la V1 (G11, [décision du 29 novembre](docs/engineering/DECISIONS.md#29-novembre-2026--retrait-du-legacy-kubernetes-natif-et-copyright)). Ce document ne déclare pas la version courante qualifiée pour la production.
 
-Documents associés : [stratégie de tests](docs/engineering/TEST_STRATEGY.md), [infrastructure et PKI](INFRASTRUCTURE_PKI.md), [checklist de release](docs/engineering/RELEASE_CHECKLIST.md), [tenancy cloud](docs/engineering/CLOUD_TENANCY.md), [tests local/cloud](LOCAL_CLOUD_TESTS.md), [mesure d'usage](docs/engineering/USAGE_METERING.md), [architecture](docs/architecture.md), [opérations](docs/operations.md) et [rapport historique de validation](docs/validation.md).
+Documents associés : [stratégie de tests](docs/engineering/TEST_STRATEGY.md), [infrastructure et PKI](INFRASTRUCTURE_PKI.md), [checklist de release](docs/engineering/RELEASE_CHECKLIST.md), [tenancy cloud](docs/engineering/CLOUD_TENANCY.md), [tests local/cloud](docs/engineering/LOCAL_CLOUD_TESTS.md), [mesure d'usage](docs/engineering/USAGE_METERING.md), [architecture](docs/architecture.md), [opérations](docs/operations.md) et [rapport historique de validation](docs/validation.md).
 
 ## 1. Cible et règle de décision
 

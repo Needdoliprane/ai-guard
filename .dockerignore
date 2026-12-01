@@ -82,7 +82,6 @@ mounted-secrets
 
 # Documentation, configuration, deployment, tests and tooling are not inputs.
 *.md
-NOTICE
 config
 deploy
 docs

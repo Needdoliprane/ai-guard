@@ -197,6 +197,7 @@ pub(crate) fn fixture_template() -> SessionLaunchTemplateV1 {
         provider: "generic".into(),
         capture_output: false,
         egress: None,
+        provider_resolution: None,
     }
 }
 

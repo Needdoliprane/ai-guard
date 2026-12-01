@@ -623,11 +623,40 @@ pub fn extract_workspace<R: Read>(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn extract_workspace_checking_secrets<R: Read>(
+    reader: R,
+    destination: &Path,
+    original: &Path,
+    limits: Limits,
+    known_secrets: &[String],
+) -> Result<Manifest> {
+    Ok(extract_workspace_with_report_checking_secrets(
+        reader,
+        destination,
+        original,
+        limits,
+        known_secrets,
+    )?
+    .manifest)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn extract_workspace_with_report<R: Read>(
     reader: R,
     destination: &Path,
     original: &Path,
     limits: Limits,
+) -> Result<ExportReport> {
+    extract_workspace_with_report_checking_secrets(reader, destination, original, limits, &[])
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn extract_workspace_with_report_checking_secrets<R: Read>(
+    reader: R,
+    destination: &Path,
+    original: &Path,
+    limits: Limits,
+    known_secrets: &[String],
 ) -> Result<ExportReport> {
     let original = original
         .canonicalize()
@@ -651,7 +680,7 @@ pub fn extract_workspace_with_report<R: Read>(
     // Keep the validated directory open. Every creation, cleanup and rename is
     // relative to these descriptors, never to the now-mutable parent pathname.
     let mut staging = anchored_export::Staging::new(&parent)?;
-    let report = read_workspace_archive(reader, limits, Some(&staging))?;
+    let report = read_workspace_archive(reader, limits, Some(&staging), known_secrets)?;
     staging
         .publish(name, &parent)
         .context("cannot publish verified export")?;
@@ -669,7 +698,7 @@ struct ScannedArchive {
 /// depend on the continued existence of the original project directory.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn scan_workspace_archive<R: Read>(reader: R, limits: Limits) -> Result<Manifest> {
-    Ok(read_workspace_archive_scanned(reader, limits, None)?
+    Ok(read_workspace_archive_scanned(reader, limits, None, &[])?
         .report
         .manifest)
 }
@@ -679,7 +708,7 @@ pub(crate) fn scan_workspace_archive_with_directories<R: Read>(
     reader: R,
     limits: Limits,
 ) -> Result<(Manifest, BTreeSet<String>)> {
-    let scanned = read_workspace_archive_scanned(reader, limits, None)?;
+    let scanned = read_workspace_archive_scanned(reader, limits, None, &[])?;
     Ok((scanned.report.manifest, scanned.directories))
 }
 
@@ -688,8 +717,9 @@ fn read_workspace_archive<R: Read>(
     reader: R,
     limits: Limits,
     staging: Option<&anchored_export::Staging>,
+    known_secrets: &[String],
 ) -> Result<ExportReport> {
-    Ok(read_workspace_archive_scanned(reader, limits, staging)?.report)
+    Ok(read_workspace_archive_scanned(reader, limits, staging, known_secrets)?.report)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -697,7 +727,23 @@ fn read_workspace_archive_scanned<R: Read>(
     reader: R,
     limits: Limits,
     staging: Option<&anchored_export::Staging>,
+    known_secrets: &[String],
 ) -> Result<ScannedArchive> {
+    let active_secrets: Vec<&[u8]> = if staging.is_some() {
+        known_secrets
+            .iter()
+            .filter(|secret| secret.len() >= 4)
+            .map(String::as_bytes)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let overlap_cap = active_secrets
+        .iter()
+        .map(|secret| secret.len())
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(1);
     let mut archive = tar::Archive::new(reader.take(limits.max_archive_bytes() as u64));
     let mut seen = BTreeMap::new();
     let mut directories = BTreeSet::new();
@@ -791,6 +837,11 @@ fn read_workspace_archive_scanned<R: Read>(
         let observed_mode = entry.header().mode()? & 0o7777;
         let mut hasher = Sha256::new();
         let mut buffer = [0_u8; 16 * 1024];
+        let mut secret_window = if file.is_some() && !active_secrets.is_empty() {
+            Vec::with_capacity(overlap_cap + buffer.len())
+        } else {
+            Vec::new()
+        };
         let mut written = 0_u64;
         loop {
             let len = entry.read(&mut buffer)?;
@@ -803,6 +854,25 @@ fn read_workspace_archive_scanned<R: Read>(
             }
             hasher.update(&buffer[..len]);
             if let Some(file) = &mut file {
+                if !active_secrets.is_empty() {
+                    secret_window.extend_from_slice(&buffer[..len]);
+                    for secret in &active_secrets {
+                        if secret_window
+                            .windows(secret.len())
+                            .any(|slice| slice == *secret)
+                        {
+                            bail!(
+                                "exported file contains a known session credential; export refused"
+                            );
+                        }
+                    }
+                    if overlap_cap == 0 {
+                        secret_window.clear();
+                    } else if secret_window.len() > overlap_cap {
+                        let drop_prefix = secret_window.len() - overlap_cap;
+                        secret_window.drain(..drop_prefix);
+                    }
+                }
                 file.write_all(&buffer[..len])?;
             }
         }
@@ -2025,6 +2095,54 @@ mod export_policy_regression_tests {
                 "refusal must not leave an orphan staging directory"
             );
         }
+    }
+
+    #[test]
+    fn export_refuses_known_session_credential_split_across_chunk_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("project");
+        let exports = dir.path().join("exports");
+        fs::create_dir(&original).unwrap();
+        fs::create_dir(&exports).unwrap();
+        let canary = "ai-guard-canary-secret-token-9f8e7d6c5b4a";
+        let mut content = vec![b'A'; 16 * 1024 - 10];
+        content.extend_from_slice(canary.as_bytes());
+        content.extend_from_slice(b"\ntrailing\n");
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "notes.txt", content.as_slice())
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let destination = exports.join("blocked-export");
+        let err = extract_workspace_checking_secrets(
+            tar_bytes.as_slice(),
+            &destination,
+            &original,
+            Limits::default(),
+            &[canary.to_owned()],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("known session credential"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !destination.exists(),
+            "refused export must leave destination absent"
+        );
+        assert_eq!(
+            fs::read_dir(&exports).unwrap().count(),
+            0,
+            "refused export must leave no staging directory behind"
+        );
     }
 }
 pub fn diff_manifests(before: &Manifest, after: &Manifest) -> Vec<FileChange> {

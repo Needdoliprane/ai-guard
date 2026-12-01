@@ -21,7 +21,10 @@ use crate::{
 };
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 pub const COMMAND_FORMAT: &str = "ai-guard.audit.retention-command.v1";
 pub const ERROR_FORMAT: &str = "ai-guard.audit.retention-error.v1";
@@ -91,11 +94,28 @@ pub struct OwnedSourceArgs {
     pub human_oidc_mapping_revision: Option<u64>,
 }
 
+/// Owned startup request plus optional Store16 E2 egress limits resolved from
+/// the gateway's private files for offline maintenance and verified backups.
+pub struct OwnedMaintenanceStartup {
+    pub request: HumanOwnedStartupRequest,
+    pub source16_egress_limits:
+        BTreeMap<uuid::Uuid, crate::control::egress_flow::Source16EgressLimitsV1>,
+}
+
+impl From<HumanOwnedStartupRequest> for OwnedMaintenanceStartup {
+    fn from(request: HumanOwnedStartupRequest) -> Self {
+        Self {
+            request,
+            source16_egress_limits: BTreeMap::new(),
+        }
+    }
+}
+
 /// Resolves the owned startup request from the gateway's private files. The
 /// binary supplies it, since the private configuration loaders live there;
 /// this module opens only the selected tenant Store for maintenance.
 pub type OwnedOpener<'a> =
-    &'a dyn Fn(&OwnedSourceArgs, u64) -> anyhow::Result<HumanOwnedStartupRequest>;
+    &'a dyn Fn(&OwnedSourceArgs, u64) -> anyhow::Result<OwnedMaintenanceStartup>;
 
 /// Every reclaim keeps the signed checkpoint positions of the tenant live, so
 /// that `ai-guard-audit-checkpoint` keeps comparing the store with them. The
@@ -275,7 +295,10 @@ impl OwnedTenant {
             (1..=1_000_000).contains(&max_events),
             RetentionFailure::new(code::RANGE_INVALID, "--max-events must be 1 to 1000000")
         );
-        let request = opener(owned, max_events)?;
+        let OwnedMaintenanceStartup {
+            request,
+            source16_egress_limits,
+        } = opener(owned, max_events)?;
         // The published closure names the tenant sources; acquire verifies
         // the request against this same manifest before any opening.
         let closure =
@@ -297,9 +320,12 @@ impl OwnedTenant {
         };
         // Only this tenant's Store is opened and receives an incarnation; the
         // owner locks of the whole union are still held for the command.
-        let bundle =
-            HumanOwnedStartupBundle::open_native_sqlite_for_maintenance(request, source_id)
-                .map_err(opening_refusal)?;
+        let bundle = HumanOwnedStartupBundle::open_native_sqlite_for_maintenance_with_limits(
+            request,
+            source_id,
+            &source16_egress_limits,
+        )
+        .map_err(opening_refusal)?;
         Ok(Self { bundle })
     }
 

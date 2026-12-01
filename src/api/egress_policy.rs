@@ -40,13 +40,18 @@ pub(in crate::api) fn failure(error: E) -> (StatusCode, Json<Value>) {
     )
 }
 
-pub(super) fn map_human_error_kind((status, _): (StatusCode, Json<Value>)) -> E {
+pub(super) fn map_human_error_kind((status, Json(body)): (StatusCode, Json<Value>)) -> E {
     match status {
         StatusCode::UNAUTHORIZED => E::Unauthenticated,
         StatusCode::FORBIDDEN => E::Forbidden,
         StatusCode::BAD_REQUEST => E::InvalidRequest,
         StatusCode::CONFLICT => E::Conflict,
         StatusCode::TOO_MANY_REQUESTS => E::Capacity,
+        StatusCode::SERVICE_UNAVAILABLE
+            if body.pointer("/error/retry_action").and_then(Value::as_str) == Some("retry") =>
+        {
+            E::Busy
+        }
         _ => E::Unavailable,
     }
 }

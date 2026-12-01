@@ -275,6 +275,16 @@ impl ResolvedOwnedSources {
         Ok(request)
     }
 
+    pub(crate) fn into_maintenance_parts(
+        self,
+    ) -> Result<(
+        HumanOwnedStartupRequest,
+        BTreeMap<uuid::Uuid, Source16EgressLimitsV1>,
+    )> {
+        self.require_file_sources_only()?;
+        self.into_startup_parts()
+    }
+
     fn into_startup_parts(
         self,
     ) -> Result<(

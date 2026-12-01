@@ -333,14 +333,29 @@ async function runAccount(browser, config, account) {
     }
     const selectedMode = administrator ? "administration" : "personnel";
     const card = cards.filter({ has: page.getByRole("button", { name: "Ouvrir " + selectedMode + " · " + tenant, exact: true }) });
-    stage = "lecture autorisée des ressources";
-    const [read] = await Promise.all([
+    stage = "synthèse 360° et lecture autorisée des ressources";
+    const [landing] = await Promise.all([
       page.waitForResponse((response) => {
         const url = new URL(response.url());
-        return url.origin === config.dashboard.origin && url.pathname === resources;
+        return url.origin === config.dashboard.origin &&
+          (url.pathname === "/api/v1/human/summary" || url.pathname === resources);
       }),
       card.getByRole("button", { name: "Ouvrir " + selectedMode + " · " + tenant, exact: true }).click(),
     ]);
+    let read = landing;
+    let overviewHttp = null;
+    if (new URL(landing.url()).pathname === "/api/v1/human/summary") {
+      requireEvidence(landing.status() === 200, "La synthèse 360° n’a pas répondu HTTP 200 dans le contexte OIDC.");
+      overviewHttp = landing.status();
+      const [resourcesRead] = await Promise.all([
+        page.waitForResponse((response) => {
+          const url = new URL(response.url());
+          return url.origin === config.dashboard.origin && url.pathname === resources;
+        }),
+        page.getByRole("button", { name: "Ressources", exact: true }).click(),
+      ]);
+      read = resourcesRead;
+    }
     await page.getByRole("heading", { name: "Ressources autorisées.", exact: true }).waitFor();
     requireEvidence(read.status() === 200, "La lecture des ressources n’a pas réussi dans le contexte proposé.");
     await page.getByText("Lecture réussie", { exact: true }).first().waitFor();
@@ -360,6 +375,7 @@ async function runAccount(browser, config, account) {
     await checkClearedStorage(page);
     requireEvidence(!violations.length, "Le navigateur a tenté une requête hors du parcours autorisé.");
     return { account, status: "PASS", evidence: "oidc_identity_and_authorized_read", context: selectedMode,
+      ...(overviewHttp !== null ? { overview_http: overviewHttp } : {}),
       local_logout: "closed", logout_audit: "recorded", provider_logout: logoutStatus.provider_logout };
   } catch (error) {
     // Callback and IdP pages can embed ephemeral codes and state in their DOM. Capture only the cleaned dashboard.

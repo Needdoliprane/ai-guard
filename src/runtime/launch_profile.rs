@@ -35,7 +35,7 @@ fn endpoint(value: &str) -> bool {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct DockerLaunchProfileBindingV1 {
+pub struct DockerLaunchProfileBindingV1 {
     pub(crate) version: u32,
     pub(crate) kind: String,
     pub(crate) journal_scope_hash: String,
@@ -49,7 +49,7 @@ pub(crate) struct DockerLaunchProfileBindingV1 {
     pub(crate) invocation_fingerprint: String,
 }
 impl DockerLaunchProfileBindingV1 {
-    pub(crate) fn new(
+    pub fn new(
         scope: &str,
         parent: Uuid,
         intent: &str,
@@ -124,7 +124,7 @@ impl LaunchProfileSelection {
 }
 
 #[derive(Clone)]
-pub(crate) struct RetainedDockerLaunchProfile {
+pub struct RetainedDockerLaunchProfile {
     binding: DockerLaunchProfileBindingV1,
     directory: Directory,
     file: PrivateFile,
@@ -135,7 +135,7 @@ impl fmt::Debug for RetainedDockerLaunchProfile {
     }
 }
 impl RetainedDockerLaunchProfile {
-    pub(crate) fn create(job: &Directory, binding: &DockerLaunchProfileBindingV1) -> Result<Self> {
+    pub fn create(job: &Directory, binding: &DockerLaunchProfileBindingV1) -> Result<Self> {
         binding.validate()?;
         ensure!(
             job.persistent_child(DIRECTORY, false)?.is_none(),
@@ -201,7 +201,7 @@ impl RetainedDockerLaunchProfile {
         );
         Ok(())
     }
-    pub(crate) fn binding(&self) -> &DockerLaunchProfileBindingV1 {
+    pub fn binding(&self) -> &DockerLaunchProfileBindingV1 {
         &self.binding
     }
     pub(crate) fn directory_path(&self) -> &Path {

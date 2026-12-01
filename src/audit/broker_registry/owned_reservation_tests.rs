@@ -1470,6 +1470,7 @@ fn commit_owned_launch(
         provider: "generic".into(),
         capture_output: false,
         egress,
+        provider_resolution: None,
     };
     {
         let epoch = native.bundle().owner.try_write_epoch().unwrap();

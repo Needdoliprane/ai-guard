@@ -70,7 +70,7 @@ The 24-hour floor exists because a reclaimed event identifier is no longer in th
 A native Store is selected by `--tenant-id` among the owned sources of the installation, named by the same private files as the gateway. `--data` and these options are exclusive.
 
 ```sh
-OWNED=(--human-sources-manifest "$MANIFEST" --human-credentials-envelope "$ENVELOPE"
+OWNED=(--human-sources-manifest "$MANIFEST"
   --tenants-file "$TENANTS" --human-control-config-revision "$CONTROL_REVISION")
 # With OIDC selected, also: --oidc-config "$OIDC" --human-oidc-mapping-revision "$MAPPING_REVISION"
 ```
@@ -93,47 +93,40 @@ An owned epoch lasts at most 2 seconds, so a command holds one only for short ch
 
 `install` refuses every format 15 or 16 Store, including a format 15 store produced by an earlier conversion: V1 has no Legacy path ([decision](../../engineering/DECISIONS.md#29-novembre-2026--retrait-du-legacy-kubernetes-natif-et-copyright)). A native Store created before the capability existed has no retention marker and never gets one; recreate it, local bases being disposable. On a native Store the marker is validated like an installed one (control namespace and previous head); unlike the native catalog markers, its exact position in the creation prefix and the first receipt are not bound.
 
-## Procedure for a format 13 store
+## Step-by-step procedure (native V1 tenant Store)
 
-Run every command as the control account, with the same `--max-events` and `--audit-max-bytes` as the gateway. `install` and `apply` require `--confirm-control-stopped`: stop the gateway, dashboard and brokers of the tenant first. This is an operator attestation, not runtime fencing; the commands also hold the SQLite write lock for their whole transaction.
+Run every command as the control account, with the same `--max-events`, `--audit-max-bytes` and owned source arguments (`"${OWNED[@]}"`) as the gateway. Stop the gateway, dashboard and brokers of the tenant first; every subcommand requires `--confirm-control-stopped`. This is an operator attestation, not runtime fencing; the commands also hold the owner lock and the SQLite write lock for their checked transaction. Native V1 Stores already include the retention capability from creation (no legacy `install` or `--data` path exists in V1).
 
-1. **Optional, recommended with signed checkpoints.** Sign the current head (`ai-guard-audit-checkpoint create`) and let the anchor holder run `anchor advance --data`.
-2. **Install once**, with a new backup path:
-
-   ```sh
-   agentsandbox audit-retention install --data "$STORE" --tenant-id "$TENANT" \
-     --backup "$BACKUPS/before-retention.sqlite" --confirm-control-stopped
-   ```
-
-3. **Plan.** Nothing is written:
+1. **Optional, recommended with signed checkpoints.** Sign the current head (`ai-guard-audit-checkpoint create`) and let the anchor holder advance the independent anchor.
+2. **Plan.** Nothing is written:
 
    ```sh
-   agentsandbox audit-retention plan --data "$STORE" --tenant-id "$TENANT" --policy "$POLICY" \
-     --checkpoint-dir "$CHECKPOINTS"
+   agentsandbox audit-retention plan --tenant-id "$TENANT" "${OWNED[@]}" --policy "$POLICY" \
+     --checkpoint-dir "$CHECKPOINTS" --confirm-control-stopped
    ```
 
-   `plan` and `apply` require an explicit choice: pass every checkpoint directory of the tenant (`--checkpoint-dir`, repeated for continuation directories), or attest `--without-signed-checkpoints`. Without one of them the command refuses. A reclaimed event at a signed position would make `ai-guard-audit-checkpoint verify --data` refuse that position with `database_truncated`.
+   `plan` and `apply` require an explicit choice: pass every checkpoint directory of the tenant (`--checkpoint-dir`, repeated for continuation directories), or attest `--without-signed-checkpoints`. Without one of them the command refuses. A reclaimed event at a signed position would make `ai-guard-audit-checkpoint verify` refuse that position with `database_truncated`.
 
    Review `plan.first_seq`, `plan.last_seq`, `plan.reclaimed_events`, `plan.reclaimed_by_class`, `usage_before` and `usage_after_reclaim`. Keep `plan_sha256`.
-4. **Apply** the reviewed plan into a new directory under an existing private parent:
+3. **Apply** the reviewed plan into a new directory under an existing private parent:
 
    ```sh
-   agentsandbox audit-retention apply --data "$STORE" --tenant-id "$TENANT" --policy "$POLICY" \
+   agentsandbox audit-retention apply --tenant-id "$TENANT" "${OWNED[@]}" --policy "$POLICY" \
      --through-seq "$LAST_SEQ" --expect-plan "$PLAN_SHA256" --checkpoint-dir "$CHECKPOINTS" \
      --archive-dir "$ARCHIVES/segment-1" --confirm-control-stopped
    ```
 
-   `apply` recomputes the plan inside its transaction and refuses with `plan_mismatch` if anything changed; on a native Store, startup incarnation records written after the planned head are the only accepted change (see [Native V1 tenant Store](#native-v1-tenant-store)). It writes and re-reads the archive before it removes anything.
+   `apply` recomputes the plan inside its transaction and refuses with `plan_mismatch` if anything changed; on a native Store, startup incarnation records written after the planned head (at most 1,024) are the only accepted change (see [Native V1 tenant Store](#native-v1-tenant-store)). It writes and re-reads the archive before it removes anything.
    If the response is lost or `retention_commit_unconfirmed` is reported, keep the archive and retry the same command. Once the recorded plan and the archive both verify, the command returns the original receipt without reclaiming again. If it cannot confirm the receipt, run `verify` with the archive and review the result before planning another apply.
-5. **Preserve the archive.** Copy the archive directory to two durable locations and record its `manifest_sha256` out of band. Deleting an archive makes its prefix unverifiable.
-6. **Verify**, then restart the control plane:
+4. **Preserve the archive.** Copy the archive directory to two durable locations and record its `manifest_sha256` out of band. Deleting an archive makes its prefix unverifiable.
+5. **Verify**, then restart the control plane:
 
    ```sh
-   agentsandbox audit-retention verify --data "$STORE" --tenant-id "$TENANT" \
-     --archive-dir "$ARCHIVES/segment-1"
+   agentsandbox audit-retention verify --tenant-id "$TENANT" "${OWNED[@]}" \
+     --archive-dir "$ARCHIVES/segment-1" --confirm-control-stopped
    ```
 
-7. **Optional.** Sign the new head, which now includes the retention record.
+6. **Optional.** Sign the new head, which now includes the retention record.
 
 Run `plan` and `apply` again for each further segment; each new archive chains to the previous one.
 
@@ -157,7 +150,7 @@ While the gateway runs, `agentsandbox verify-audit --archive-dir A1 --archive-di
 `export` writes the same archive format for a contiguous live range, without reclaiming anything, into a new directory. `verify --archive-dir` then checks it against the live store. Use it to hand an auditor a verifiable copy of recent history.
 
 ```sh
-agentsandbox audit-retention export --data "$STORE" --tenant-id "$TENANT" --archive-dir "$EXPORTS/2026-11"
+agentsandbox audit-retention export --tenant-id "$TENANT" "${OWNED[@]}" --archive-dir "$EXPORTS/2026-11" --confirm-control-stopped
 ```
 
 ## Verified backup of a native Store
@@ -219,5 +212,5 @@ Each command prints one JSON document. Exit status `0` is success, `2` a refusal
 - `reclaim_referenced_event` stays as a defensive refusal shared by both paths. No native state reaches it, because every projection references structural events that are never reclaimed; no test exercises it.
 - Every command, read-only ones included (`plan`, `verify`, `export`, `audit-backup create`), records one incarnation event in the selected tenant Store, beyond its ordinary budget. Another tenant at its absolute physical cap no longer blocks this maintenance. A tenant whose own Store has reached its absolute physical cap cannot be opened, even alone, because the opening needs that incarnation; an opening mode that records none is a follow-up (`NOT_RUN`).
 - When `apply` accepts a plan reviewed at an earlier head, its retention record stores the reviewed plan hash but not that head: the hash can be recomputed only from the operator's `plan` output, which should be kept with the archive.
-- Opening the owned sources still requires the private technical credential envelope (`--human-credentials-envelope`) that the gateway requires today. These commands use no token from it; the envelope leaves with the removal of the shared technical credentials (engineering items R19/R20).
+- Native owned sources no longer accept `--human-credentials-envelope` (removed with shared technical credentials in V1); pass `--human-sources-manifest`, `--tenants-file`, and `--human-control-config-revision` directly.
 - A refused opening of the owned sources is an operational error (exit status `1`) whose message names no private value; preserve the sources, manifest and credentials and check the same items as for a refused gateway start.

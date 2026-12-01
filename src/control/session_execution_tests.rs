@@ -33,6 +33,7 @@ fn template() -> SessionLaunchTemplateV1 {
         provider: "generic".into(),
         capture_output: false,
         egress: None,
+        provider_resolution: None,
     }
 }
 

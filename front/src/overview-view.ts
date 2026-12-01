@@ -111,16 +111,23 @@ export class OverviewView {
   }
   async #read(asked: boolean) {
     if (this.#closed || this.#controller || (!asked && this.#host.budgetStopped())) return;
+    const requestedWindow = this.#host.preferences.window;
     const controller = new AbortController(); this.#controller = controller;
     if (!this.#summary) this.#phase = "loading";
     this.#render(); this.#host.onReadStateChange();
     try {
-      const summary = await this.#host.read(this.#host.preferences.window, controller.signal);
-      if (this.#closed || controller.signal.aborted) return;
+      const summary = await this.#host.read(requestedWindow, controller.signal);
+      if (
+        this.#closed ||
+        controller.signal.aborted ||
+        this.#controller !== controller ||
+        this.#host.preferences.window !== requestedWindow ||
+        summary.period.window !== requestedWindow
+      ) return;
       this.#summary = summary; this.#loadedAt = Date.now(); this.#phase = "ready"; this.#error = "";
       this.#say(asked ? `Synthèse relue à ${formatDate(summary.evaluated_at, true)}.` : this.#said ? null : "Synthèse chargée.");
     } catch (error) {
-      if (this.#closed || controller.signal.aborted || error instanceof HumanSuperseded) return;
+      if (this.#closed || controller.signal.aborted || this.#controller !== controller || error instanceof HumanSuperseded) return;
       if (error instanceof HumanApiError && error.status === 403) {
         // A refused read withdraws what this view showed before the identity is read again.
         this.#summary = null; this.#phase = "refused"; this.#error = error.message;
@@ -131,8 +138,10 @@ export class OverviewView {
         this.#say(this.#summary ? "Nouvelle lecture en échec : la dernière synthèse reste affichée, périmée." : "Synthèse indisponible.");
       }
     } finally {
-      if (this.#controller === controller) this.#controller = null;
-      if (!this.#closed) { this.#render(); this.#host.onReadStateChange(); this.#schedule(); }
+      if (this.#controller === controller) {
+        this.#controller = null;
+        if (!this.#closed) { this.#render(); this.#host.onReadStateChange(); this.#schedule(); }
+      }
     }
   }
   #say(sentence: string | null) {
@@ -147,7 +156,13 @@ export class OverviewView {
       const option = el("option", "", windowLabel[window]); option.value = window; option.selected = window === this.#host.preferences.window; return option;
     }));
     period.id = "ov-window"; period.dataset.focusKey = "ov-window";
-    period.addEventListener("change", () => { this.#host.preferences.window = period.value as SummaryWindow; void this.#read(true); });
+    period.addEventListener("change", () => {
+      this.#host.preferences.window = period.value as SummaryWindow;
+      // Supersede any in-flight read for a previous period so the displayed receipt always matches the selected window.
+      this.#controller?.abort();
+      this.#controller = null;
+      void this.#read(true);
+    });
     const cadence = el("select", "", ...OVERVIEW_CADENCES.map((value) => {
       const option = el("option", "", cadenceLabel(value)); option.value = String(value); option.selected = value === this.#host.preferences.cadence; return option;
     }));

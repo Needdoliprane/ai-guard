@@ -1553,6 +1553,7 @@ fn preflight_build_inputs(source: &Path) -> Result<()> {
         "Cargo.lock",
         "rust-toolchain.toml",
         "LICENSE",
+        "NOTICE",
         "src/main.rs",
         "src/lib.rs",
         "src/bin/ai-guard-provider.rs",

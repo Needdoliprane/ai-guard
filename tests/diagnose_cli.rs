@@ -2054,23 +2054,36 @@ fn identifiers_that_look_like_credentials() {
         arg(&providers),
     ]);
 
-    // A path longer than the display bound, with a credential-like component.
+    // A nested path with a credential-like component that fits OS PATH_MAX
+    // (1024 on macOS), plus an over-bound (>1024 byte) path tested without
+    // requiring OS mkdir past PATH_MAX.
     let mut deep = scenario.path("deep");
     fixtures::private_dir(&deep);
-    for component in ["a".repeat(240), "token=abc".to_owned(), "b".repeat(240)]
-        .iter()
-        .cycle()
-        .take(9)
-    {
+    for component in ["a".repeat(180), "token=abc".to_owned(), "b".repeat(180)] {
         deep = deep.join(component);
         fixtures::private_dir(&deep);
     }
-    assert!(arg(&deep).len() > 1024);
     let deep_registry = fixtures::hand_written_registry(&deep, &["tenant-a"]);
     let (deep_text, deep_json, deep_report) =
         scenario.diagnose_both(["--tenants-file", arg(&deep_registry), "--show-paths"]);
 
-    for run in [&text, &json, &deep_text, &deep_json] {
+    let overlong_path = deep
+        .join("c".repeat(240))
+        .join("d".repeat(240))
+        .join("e".repeat(240))
+        .join("tenants.json");
+    assert!(arg(&overlong_path).len() > 1024);
+    let (overlong_text, overlong_json, overlong_report) =
+        scenario.diagnose_both(["--tenants-file", arg(&overlong_path), "--show-paths"]);
+
+    for run in [
+        &text,
+        &json,
+        &deep_text,
+        &deep_json,
+        &overlong_text,
+        &overlong_json,
+    ] {
         assert!(
             matches!(run.code, 0 | 3 | 4),
             "a legal identifier or path never withholds the report: exit {}, {}",
@@ -2110,6 +2123,10 @@ fn identifiers_that_look_like_credentials() {
     finding(&deep_report, "output.value_masked");
     assert_eq!(deep_report["tenants"]["registry_total"], 1);
     assert!(!deep_text.stdout.contains("token=abc") && !deep_json.stdout.contains("token=abc"));
+    assert_eq!(overlong_report["inputs"][0]["display"], "[masked path]");
+    assert!(
+        !overlong_text.stdout.contains("token=abc") && !overlong_json.stdout.contains("token=abc")
+    );
 }
 
 // ---- T19 ------------------------------------------------------------------
@@ -7806,14 +7823,13 @@ fn long_values_are_masked_before_they_are_clipped() {
     assert_eq!(finding(&report, "output.value_masked")["status"], "warning");
 
     // A path above the bound of a path display, 1024 bytes, that holds
-    // nothing the filter rewrites: it is cut and marked, not masked.
-    let mut deep = scenario.path("deep");
+    // nothing the filter rewrites: it is cut and marked, not masked. Construct
+    // the over-bound path without requiring OS mkdir past PATH_MAX (1024 on macOS).
+    let deep = scenario.path("deep");
     fixtures::private_dir(&deep);
-    for _ in 0..5 {
-        deep = deep.join("d".repeat(240));
-        fixtures::private_dir(&deep);
-    }
-    let registry = fixtures::hand_written_registry(&deep, &["tenant-a"]);
+    let registry = (0..5)
+        .fold(deep, |path, _| path.join("d".repeat(240)))
+        .join("tenants.json");
     assert!(arg(&registry).len() > 1024);
     let (text, json, report) =
         scenario.diagnose_both(["--tenants-file", arg(&registry), "--show-paths"]);

@@ -1636,6 +1636,61 @@ fn c07_active_broker_candidates_fast_reject_revoked_and_control_auth_isolates_hu
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_owned_reads_on_same_sqlite_tenant_wait_in_process_contention_not_external_lock()
+{
+    let (_fixture, state) = fixture();
+    let router = gateway_router(state.clone());
+    let (status, identity) = get(&router, "/api/v1/human/identity", None).await;
+    assert_eq!(status, StatusCode::OK, "{identity}");
+    let context = identity["contexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["tenant_id"] == "B" && entry["mode"] == "personal")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Concurrent reads on the same SQLite Store must not fail with spurious
+    // 503 when colliding on the in-process Store.db mutex (e.g., SSE stream
+    // polling overlapping tab navigation or another operator's login).
+    for _ in 0..2 {
+        let r1 = router.clone();
+        let c1 = context.clone();
+        let r2 = router.clone();
+        let (res, id) = tokio::join!(
+            tokio::spawn(
+                async move { get(&r1, "/api/v1/human/resources?limit=25", Some(&c1)).await }
+            ),
+            tokio::spawn(async move { get(&r2, "/api/v1/human/identity", None).await }),
+        );
+        let (s1, b1) = res.unwrap();
+        let (s2, b2) = id.unwrap();
+        assert_eq!(s1, StatusCode::OK, "resources failed: {b1}");
+        assert_eq!(s2, StatusCode::OK, "identity failed: {b2}");
+    }
+
+    // External SQLite file lock (`BEGIN IMMEDIATE`) must still fail closed
+    // immediately without waiting for `READ_CONTENTION_WAIT`.
+    let path = state.owned_human.as_ref().unwrap().sources[1]
+        .descriptor()
+        .storage_binding
+        .path();
+    let lock = rusqlite::Connection::open(path).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = std::time::Instant::now();
+    let (status, body) = get(&router, "/api/v1/human/resources?limit=25", Some(&context)).await;
+    let elapsed = started.elapsed();
+    lock.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        elapsed < READ_CONTENTION_WAIT,
+        "external SQLite lock must fail immediately without waiting: {elapsed:?}"
+    );
+}
+
 #[path = "recent_tests.rs"]
 mod recent_contract_tests;
 

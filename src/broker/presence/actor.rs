@@ -1,6 +1,11 @@
 use super::*;
+#[cfg(test)]
 use crate::{audit::Store, broker_registry::*};
-use std::{future::Future, time::Duration};
+use std::future::Future;
+#[cfg(test)]
+use std::time::Duration;
+#[cfg(not(test))]
+use tokio::sync::watch;
 
 pub(super) async fn stopping(shutdown: &mut watch::Receiver<bool>) {
     loop {
@@ -21,6 +26,7 @@ pub(super) async fn interrupt<T>(
         result = future => result,
     }
 }
+#[cfg(test)]
 pub(super) async fn disk<T: Send + 'static>(
     p: &Arc<PreparedPresence>,
     io: &Arc<Semaphore>,
@@ -58,10 +64,12 @@ pub(super) async fn disk<T: Send + 'static>(
         Ok(value) => Ok(value),
     }
 }
+#[cfg(test)]
 fn stream(p: &PreparedPresence) -> Result<&storage::Stream> {
     p.stream.as_ref().ok_or(PresenceError::UnsafeState)
 }
 
+#[cfg(test)]
 pub(super) async fn run_owned(
     p: Arc<PreparedPresence>,
     shutdown: &mut watch::Receiver<bool>,
@@ -181,12 +189,14 @@ pub(super) async fn run_owned(
         .await?;
     }
 }
+#[cfg(test)]
 pub(super) fn same_grant(a: &BrokerV1, b: &BrokerV1) -> bool {
     let mut a = a.clone();
     a.heartbeat_revision = b.heartbeat_revision;
     a.last_heartbeat = b.last_heartbeat.clone();
     a == *b
 }
+#[cfg(test)]
 pub(super) fn validate_handshake(
     p: &PresenceAuthority,
     identity: &BrokerIdentityViewV1,

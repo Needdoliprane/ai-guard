@@ -223,7 +223,12 @@ impl Service {
                 | BrokerCommandV1::Result { .. }
                 | BrokerCommandV1::List { .. }
         );
-        if !read_only && !matches!(envelope.request, BrokerCommandV1::ExecuteLaunch { .. }) {
+        if !read_only
+            && !matches!(
+                envelope.request,
+                BrokerCommandV1::ExecuteLaunch { .. } | BrokerCommandV1::Export { .. }
+            )
+        {
             return Err(BrokerErrorCodeV1::Forbidden);
         }
         if matches!(
@@ -282,6 +287,30 @@ impl Service {
             } => {
                 self.execute_launch(profile, owned, writer, jobs, launch_operation_id)
                     .await
+            }
+            BrokerCommandV1::Export {
+                operation_id,
+                command_id,
+                destination,
+            } => {
+                self.material.screen(
+                    &serde_json::to_value(&destination)
+                        .map_err(|_| BrokerErrorCodeV1::InvalidInput)?,
+                    "",
+                )?;
+                self.export_with_authority(
+                    super::ExportDispatch {
+                        authority: ContextAuthority::Owned(owned),
+                        profile,
+                        scope,
+                        writer,
+                        jobs,
+                    },
+                    operation_id,
+                    command_id,
+                    destination,
+                )
+                .await
             }
             _ => Err(BrokerErrorCodeV1::Forbidden),
         }

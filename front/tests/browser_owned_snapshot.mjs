@@ -291,11 +291,20 @@ async function noSecret() {
   const text = await page.locator("body").innerText();
   must(!hasPrivate(Buffer.from(text)), "PRIVATE_MATERIAL_RENDERED");
 }
+const responseBodies = new WeakMap();
+function readResponseBody(response) {
+  let pending = responseBodies.get(response);
+  if (!pending) {
+    pending = response.body();
+    responseBodies.set(response, pending);
+  }
+  return pending;
+}
 async function captureResponse(response) {
   const path = new URL(response.url()).pathname;
   if (!path.startsWith("/api/v1/human/") || path === "/api/v1/human/stream") return;
   const method = response.request().method();
-  const bytes = await response.body(); must(bytes.length <= 262144, "WIRE_RESPONSE_SIZE");
+  const bytes = await readResponseBody(response); must(bytes.length <= 262144, "WIRE_RESPONSE_SIZE");
   must(!hasPrivate(bytes), "PRIVATE_MATERIAL_IN_WIRE");
   let body; try { body = JSON.parse(bytes.toString("utf8")); } catch { throw new Error("WIRE_RESPONSE_NOT_JSON"); }
   wires.push({ method, path: new URL(response.url()).pathname + new URL(response.url()).search,
@@ -308,7 +317,7 @@ async function waitForRead(path, status) {
     return item.request().method() === "GET" && (pathname === path || pathname + search === path);
   }, { timeout: remaining() });
   must(actual.status() === status, "UNEXPECTED_REAL_HTTP_STATUS");
-  const bytes = await actual.body(); must(bytes.length <= 262144 && !hasPrivate(bytes), "ACTION_WIRE_PRIVACY_OR_SIZE");
+  const bytes = await readResponseBody(actual); must(bytes.length <= 262144 && !hasPrivate(bytes), "ACTION_WIRE_PRIVACY_OR_SIZE");
   const body = JSON.parse(bytes.toString("utf8"));
   if (status === 200 && pageAction(path) !== null) requiredReceipt(body);
   return body;
@@ -356,7 +365,9 @@ async function openEgressAccount(account, allowed) {
   await page.getByLabel("Credential personnel local").fill(account.bearer);
   await button("Ouvrir mon espace").click();
   await heading("Choisir un contexte.").waitFor({ timeout: remaining() });
-  const resources = await readByAction("/api/v1/human/resources", 200, () => button("Ouvrir personnel · A").click());
+  await readByAction(summaryPath, 200, () => button("Ouvrir personnel · A").click());
+  await page.locator('.ov[data-state="ready"]').waitFor({ timeout: remaining() });
+  const resources = await readByAction("/api/v1/human/resources", 200, () => button("Ressources").click());
   await heading("Ressources autorisées.").waitFor({ timeout: remaining() });
   must(Array.isArray(resources.items), "EGRESS_RESOURCE_PAGE");
   const grant = resources.items.find((item) => item.resource.resource_id === ready.resource.resource_id);
@@ -568,7 +579,9 @@ async function screenshot(width, theme, mask = [], focus) {
 async function runOwnedSnapshot() {
   await page.getByLabel("Credential personnel local").fill(bearer); await button("Ouvrir mon espace").click();
   await heading("Choisir un contexte.").waitFor({ timeout: remaining() });
-  const initialResources = await readByAction("/api/v1/human/resources", 200, () => button("Ouvrir personnel · B").click());
+  await readByAction(summaryPath, 200, () => button("Ouvrir personnel · B").click());
+  await page.locator('.ov[data-state="ready"]').waitFor({ timeout: remaining() });
+  const initialResources = await readByAction("/api/v1/human/resources", 200, () => button("Ressources").click());
   await resourcesVisible(initialResources);
   const grant = initialResources.items.find((item) => item.resource.kind === ready.resource.kind && item.resource.resource_id === ready.resource.resource_id);
   must(grant?.permissions.metadata === true && grant.permissions.content === true && grant.permissions.export === true, "REAL_RESOURCE_GRANTS_REQUIRED");
@@ -627,9 +640,8 @@ async function runOwnedSnapshot() {
   await command("lock_own_sqlite"); const busyStart = requests.length;
   const refused = await refresh(503); const afterRefusal = requests.length;
   must(object(refused.error) && ["identity_unavailable", "audit_unavailable"].includes(refused.error.code) && !Object.hasOwn(refused, "items") && !Object.hasOwn(refused, "read_receipt"), "REAL_BUSY_RESPONSE_MUST_NOT_PUBLISH_DATA");
-  await journal().getByText("Événements inconnus", { exact: true }).waitFor({ timeout: remaining() });
-  must(await journalRows().count() === 0, "BUSY_SNAPSHOT_ROWS_NOT_WITHDRAWN");
-  must(!(await journal().innerText()).includes(previousReceipt), "BUSY_SNAPSHOT_RECEIPT_NOT_WITHDRAWN");
+  await journal().locator(".sv-source", { hasText: "Journal" }).getByText("Données périmées · dernière lecture conservée", { exact: true }).waitFor({ timeout: remaining() });
+  await journal().locator('.sv-error[role="alert"]').waitFor({ timeout: remaining() });
   must(!(await journal().locator(".sv-source", { hasText: "Direct" }).innerText()).includes("Direct connecté"), "BUSY_DIRECT_STILL_CONNECTED");
   const busyAt = Date.now(); must(remaining(3000) > 2500, "BUSY_OBSERVATION_BUDGET");
   await page.waitForTimeout(2500); await settle();
@@ -637,6 +649,7 @@ async function runOwnedSnapshot() {
   // The refused read stops the Journal: no automatic recent read, stream reopening or fallback afterwards.
   must(countRecent(busyStart) === 1 && requests.length === afterRefusal && metadataStreamsOnly(busyStart), "BUSY_TRIGGERED_FALLBACK_OR_RETRY");
   await command("unlock_own_sqlite"); body = await refresh(200); await snapshotVisible(body);
+  must(body.read_receipt.audit_event_id !== previousReceipt, "RECOVERY_MUST_COMMIT_NEW_DURABLE_RECEIPT");
   const detailRequests = requests.slice(journalStart).filter((row) => row.path.startsWith(eventDetailPrefix) && !recentPath(row.path));
   must(same(detailRequests, [{ method: "GET", path: detailPath + "?view=metadata" }]), "EXACT_ONE_METADATA_DETAIL_REQUEST");
   must(metadataStreamsOnly(journalStart) && !requests.slice(journalStart).some((row) => {
@@ -658,8 +671,11 @@ async function runOwnedWorkers() {
   const offer = admin?.operations?.find((entry) => entry.operation === "workers_read");
   must(offer?.permission === "granted" && offer.scope === "tenant" && offer.availability === "available", "WORKERS_ADMIN_OFFER");
 
+  // Native Store15 opens the 360° summary first. Wait for it before requesting the workers page.
+  await readByAction(summaryPath, 200, () => button("Ouvrir administration · B").click());
+  await page.locator('.ov[data-state="ready"]').waitFor({ timeout: remaining() });
   stage = "owned_worker_registry";
-  const result = await readByAction(workersPath, 200, () => button("Ouvrir administration · B").click());
+  const result = await readByAction(workersPath, 200, () => button("Workers").click());
   must(result.context_id === admin.id && result.authorization_version === admin.authorization_version &&
     result.source === "tenant_worker_broker_registry" && result.consistency === "snapshot_per_page" &&
     result.registry_status === "available" && result.runtime_inventory === "unknown" && result.has_more === false &&
@@ -1199,7 +1215,7 @@ finally {
       closed(receipts, ["version", "tenant_id", "complete", "limit", "records"], "RECEIPTS_SHAPE");
       must(receipts.version === 1 && receipts.tenant_id === (egressMode ? "A" : "B") && receipts.complete === true && receipts.limit === 1000 && Array.isArray(receipts.records) && receipts.records.length <= 1000, "RECEIPTS_INCOMPLETE");
       const byId = new Map();
-      const receiptActions = ["identity", "resources", "events", "event", "summary", "quota", "usage", workerReceiptKind];
+      const receiptActions = ["identity", "resources", "events", "event", "stream", "summary", "quota", "usage", workerReceiptKind];
       if (membershipMode) receiptActions.push("memberships");
       if (grantMode) receiptActions.push("memberships", "grants");
       for (const record of receipts.records) { closed(record, ["audit_event_id", "request_id", "action", "received_at"], "RECEIPT_RECORD"); must(receiptActions.includes(record.action) && typeof record.audit_event_id === "string" && typeof record.request_id === "string" && typeof record.received_at === "string", "RECEIPT_RECORD_TYPES"); byId.set(record.audit_event_id, record); }
@@ -1218,6 +1234,7 @@ finally {
       if (workersMode && !failure) {
         must(same(requests, [
           { method: "GET", path: "/api/v1/human/identity" },
+          { method: "GET", path: `${summaryPath}?window=24h` },
           { method: "GET", path: `${workersPath}?limit=25` },
         ]), "EXACT_ONE_WORKER_GET_WITHOUT_STREAM_OR_FEDERATION");
         must(compared === 1 && successfulPages[0].path === `${workersPath}?limit=25` &&

@@ -3,8 +3,10 @@
 //! The legacy and owned presence profiles share this owner, its sampler and
 //! its stop/join; the explicitly selected profile alone decides which runs.
 use super::*;
+#[cfg(test)]
+use crate::broker::presence::PreparedPresence;
 use crate::{
-    broker::presence::{PreparedPresence, PresenceRunOwner},
+    broker::presence::PresenceRunOwner,
     broker_registry::{BrokerAuthorityV1, BrokerCheckpointSnapshotV1, BrokerJobCheckpointV1},
 };
 use std::sync::Weak;
@@ -39,6 +41,7 @@ pub(super) trait PresencePublisher {
     ) -> PublicationResult<PresenceRunOwner>;
 }
 
+#[cfg(test)]
 impl PresencePublisher for PreparedPresence {
     fn checkpoint_source(&self) -> Option<CheckpointSource> {
         self.checkpoints_enabled().then(|| CheckpointSource {

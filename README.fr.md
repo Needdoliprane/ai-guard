@@ -28,7 +28,7 @@ AIGUARD_GATEWAY="http://127.0.0.1:8787"
 "$AIGUARD_BIN" build --runtime docker --source .
 ```
 
-`init` crée les credentials techniques runner/viewer et conserve ceux qui existent. Leurs sources privées restent sous `secrets/` ; les projections destinées aux conteneurs sont préparées séparément. Conserver configuration, credentials et données privés. Un répertoire créé par `setup prepare` pour le SSO suit une autre disposition : utiliser son [guide SSO](docs/setup/sso/README.fr.md) au lieu de l’initialiser par ce parcours.
+`init` prépare le répertoire privé de configuration du contrôle (`0700`) sans créer de jetons techniques partagés `runner` ou `viewer`. Les installations natives V1 reposent sur des identités humaines nominatives (comptes locaux via `initialize-native` ou OIDC/SSO via `setup prepare`) et des identités broker enrôlées (`broker-identity enroll`), chacune adossée à sa base native SQLite Store15/Store16 ou MySQL configurée. Conserver configuration, credentials et données privés. Voir le [guide d’identité locale](docs/setup/identity/README.fr.md) ou le [guide SSO](docs/setup/sso/README.fr.md) pour amorcer comptes et sources possédées.
 
 `build`, `up` et `down` préparent des copies privées bornées des entrées source sélectionnées avant de les remettre au moteur. Conserver le digest source affiché et le résultat réel de la commande. La [procédure de source préparée](docs/setup/local/README.fr.md#prepared-source) explique la liste fixe d’entrées, les exigences du répertoire temporaire, les refus et les copies conservées après une terminaison inconnue. Cette préparation ne prouve ni des images reproductibles ni une qualification runtime.
 
@@ -45,56 +45,19 @@ Le [diagnostic](docs/setup/diagnostics/README.fr.md) fonctionne en lecture seule
 "$AIGUARD_BIN" healthcheck --url "$AIGUARD_GATEWAY/healthz" --url http://127.0.0.1:4000/healthz
 ```
 
-Ouvrir `http://127.0.0.1:4000`. Pour ce parcours technique viewer, lire la valeur dans `$AIGUARD_CONFIG/secrets/viewer` avec un éditeur privé et la saisir uniquement dans le formulaire de connexion de confiance. Conserver le credential runner dans le contrôle de confiance. L’accès personnel nominatif suit sa procédure d’[identité locale](docs/setup/identity/README.fr.md) ou de [SSO](docs/setup/sso/README.fr.md).
+Ouvrir `http://127.0.0.1:4000` et se connecter avec un credential opérateur nominatif (credential personnel local provisionné par `initialize-native` ou connexion OIDC/SSO). Choisir le contexte personnel ou d’administration autorisé ; toutes les restrictions de rôle et de tenant sont appliquées côté serveur en Rust.
 
-Le nom de pile par défaut est `agentsandbox`, avec les ports loopback ci-dessus. `up` affiche les adresses après que les deux services ont accepté la clé viewer et retourné le même tenant. Pour une seconde pile, utiliser `--stack-name`, `--gateway-port` et `--dashboard-port` avec une configuration privée distincte. Transmettre son nom à `down` avec le même `--config-dir`, le même moteur et la même source. [Lancer une seconde pile](docs/setup/local/README.fr.md#named-stack) · [Consulter une pile CLI](docs/setup/local/README.fr.md#cli-up-stack)
+Le nom de pile par défaut est `agentsandbox`, avec les ports loopback ci-dessus. Pour une seconde pile, utiliser `--stack-name`, `--gateway-port` et `--dashboard-port` avec une configuration privée distincte. Transmettre son nom à `down` avec le même `--config-dir`, le même moteur et la même source. [Lancer une seconde pile](docs/setup/local/README.fr.md#named-stack) · [Consulter une pile CLI](docs/setup/local/README.fr.md#cli-up-stack)
 
 ## Lancer, suivre et examiner une session
 
-Pour l’accès nominatif, suivez la préparation de session, la reprise après perte du reçu de lancement et la vérification de la livraison d’une consigne. [Guide du dashboard owned](docs/setup/session-control/README.fr.md)
+Pour l’accès nominatif, suivre le [guide du dashboard owned](docs/setup/session-control/README.fr.md) pour préparer une cible de session, déclencher une exécution autorisée, vérifier les reçus durables, reprendre après perte du reçu de lancement et contrôler la livraison d’une consigne.
 
-Commencer par une petite commande sans compte fournisseur et sans accès réseau du worker. La CLI de confiance utilise son credential technique runner pour demander l’autorisation de la politique avant l’exécution :
+Chaque worker s’exécute dans un conteneur confiné sur une copie filtrée du workspace (`.env` et fichiers de contrôle exclus), avec `--pull=never`, racine en lecture seule, capacités retirées et `network=none` par défaut. Admission, démarrage observé, fin d’exécution et export sont des faits audités distincts :
 
-```sh
-"$AIGUARD_BIN" run --project "$AIGUARD_PROJECT" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY" --runtime docker --profile strict --network none --timeout 30 -- /usr/bin/id
-```
-
-Conserver l’UUID de session retourné. Dans le dashboard, examiner décision, observations runtime et couverture des changements de fichiers. Admission, démarrage observé et fin d’exécution sont des faits distincts ; un résultat refusé ou inconnu demande un diagnostic.
-
-```sh
-AIGUARD_SESSION="replace-with-the-returned-session-uuid"
-"$AIGUARD_BIN" worker-status --session "$AIGUARD_SESSION" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
-"$AIGUARD_BIN" verify-audit --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
-```
-
-`verify-audit` demande au gateway de vérifier sa chaîne de hachage locale. Les [checkpoints signés et vérifications anti-rollback avec ancre indépendante](docs/setup/audit-signatures/README.fr.md) constituent des opérations séparées. Pour modifier volontairement un fichier dans la copie de travail, suivre les [exemples de session locale](docs/setup/local/README.fr.md#exécuter-une-première-commande).
-
-Si le suivi est interrompu, conserver la session et son volume worker, garder les services de contrôle disponibles et réconcilier cette session enregistrée :
-
-```sh
-"$AIGUARD_BIN" worker-resume --session "$AIGUARD_SESSION" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY" --wait-seconds 30
-```
-
-La reprise n’accorde pas un second usage d’un claim de démarrage consommé. Suivre la [procédure de reprise](docs/setup/local/README.fr.md#réconcilier-le-worker-enregistré) si le résultat reste inconnu ; ne pas créer une autre tâche pour le masquer.
-
-Exporter la session sélectionnée uniquement vers une destination **neuve**, hors du projet original, dont le parent existe :
-
-```sh
-AIGUARD_EXPORT="$HOME/ai-guard-export-new"
-"$AIGUARD_BIN" export-workspace --session "$AIGUARD_SESSION" --output "$AIGUARD_EXPORT" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
-```
-
-Examiner les fichiers exportés et leur diff avant d’appliquer soi-même des changements. Leur contenu reste non fiable ; l’inspecter avant d’ouvrir des outils qui exécutent la configuration du projet. ai-guard ne réécrit jamais automatiquement le projet original.
-
-Avant d’arrêter la pile de contrôle, demander l’arrêt de chaque session active et vérifier son état runtime enregistré :
-
-```sh
-"$AIGUARD_BIN" worker-stop --session "$AIGUARD_SESSION" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
-"$AIGUARD_BIN" worker-status --session "$AIGUARD_SESSION" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
-"$AIGUARD_BIN" down --runtime docker --source . --config-dir "$AIGUARD_CONFIG"
-```
-
-Une demande d’arrêt durable ne prouve pas à elle seule que le worker s’est arrêté. Conserver les états inconnus pour rapprochement. `down` garde les données d’audit nommées ; conserver ensemble configuration, plans de session et volumes workers. Redémarrer avec la même commande `up`, puis refaire les contrôles de santé et de session. Suivre les [procédures d’exploitation et de reprise](docs/setup/local/README.fr.md#arrêter-conserver-les-données-et-redémarrer) avant sauvegarde ou migration ; ne pas supprimer de volumes pour réparer une erreur.
+- **Vérifier la chaîne locale** avec un credential opérateur nominatif disposant de `read_tenant_metadata` ([procédure de vérification d’audit](docs/setup/local/README.fr.md#vérifier-laudit-avec-un-credential-opérateur-nominatif)). Les [checkpoints signés et vérifications anti-rollback avec ancre indépendante](docs/setup/audit-signatures/README.fr.md) sont des opérations hors ligne distinctes.
+- **Examiner et exporter les changements** uniquement vers une destination **neuve** hors du projet original, avec retrait des bits d’exécution et sans jamais réécrire le projet original automatiquement ([examiner et exporter](docs/setup/local/README.fr.md#examiner-et-exporter-les-changements)).
+- **Réconcilier ou arrêter** une session interrompue sans réutiliser un claim de démarrage consommé ni supprimer de volumes pour masquer un état inconnu ([réconcilier](docs/setup/local/README.fr.md#réconcilier-le-worker-enregistré) · [arrêter et redémarrer](docs/setup/local/README.fr.md#arrêter-conserver-les-données-et-redémarrer)).
 
 ## Choisir identité, IA et déploiement
 

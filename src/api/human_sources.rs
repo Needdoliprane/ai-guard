@@ -155,6 +155,8 @@ impl Drop for HumanOwnedUsage {
 /// and the epoch's own checks are unchanged, and no Store work starts before
 /// the epoch is held.
 pub(super) const WRITER_GATE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+pub(super) const READ_CONTENTION_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(3_500);
 pub(super) const WRITER_GATE_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// Whether a Store error is the zero-wait contention refusal (`Store.db`,
@@ -165,10 +167,13 @@ pub(super) fn is_store_busy(error: &anyhow::Error) -> bool {
         == Some(&crate::audit::ReviewAccessFailure::Busy)
 }
 
-enum ReadAtFailure {
-    Busy,
-    Other((StatusCode, Json<Value>)),
+/// Whether a Store error is specifically in-process mutex contention (such as
+/// a concurrent SSE stream poll holding `Store.db` on the same gateway),
+/// excluding external SQLite `SQLITE_BUSY`/`SQLITE_LOCKED` file locks.
+fn is_in_process_store_busy(error: &anyhow::Error) -> bool {
+    crate::audit::is_in_process_busy(error)
 }
+
 /// Test builds count the busy polls of every writer, so a regression can wait
 /// until a writer is seen waiting.
 #[cfg(test)]
@@ -531,26 +536,9 @@ impl OwnedHumanGateway {
         &self,
         index: usize,
         store: &Store,
-        work: impl FnOnce(&crate::audit::HumanSourceAccess<'_>) -> anyhow::Result<T>,
+        work: impl FnMut(&crate::audit::HumanSourceAccess<'_>) -> anyhow::Result<T>,
     ) -> ApiResult<T> {
-        self.check()?;
-        let source = self.sources.get(index).ok_or_else(unavailable)?;
-        let epoch = self.owner.try_read_epoch().map_err(|error| {
-            if matches!(
-                error,
-                crate::human_authority::HumanAuthorityFailure::OwnerInvalid
-                    | crate::human_authority::HumanAuthorityFailure::StorageBindingMismatch
-                    | crate::human_authority::HumanAuthorityFailure::ConfigurationMismatch
-            ) {
-                self.coverage.store(INVALID, Ordering::Release);
-            }
-            epoch_failure(error)
-        })?;
-        let access = HumanSourceAccess::read(&epoch, source).map_err(|_| unavailable())?;
-        let result = self.read_at(index, store, &access, work)?;
-        epoch.check().map_err(|_| unavailable())?;
-        self.check()?;
-        Ok(result)
+        self.read_scoped(index, store, false, work)
     }
 
     #[cfg(feature = "mysql-storage")]
@@ -718,27 +706,37 @@ impl OwnedHumanGateway {
     /// step when a concurrent stream poll or page read briefly holds the owner
     /// gate or `Store.db` mutex. Never retries durable, integrity, stale
     /// discovery or business failures, and always drops the read epoch before
-    /// sleeping. Ordinary GET/stream reads stay zero-wait via [`Self::read`].
+    /// sleeping.
     fn read_for_writer<T>(
         &self,
         index: usize,
         store: &Store,
-        mut work: impl FnMut(&crate::audit::HumanSourceAccess<'_>) -> anyhow::Result<T>,
+        work: impl FnMut(&crate::audit::HumanSourceAccess<'_>) -> anyhow::Result<T>,
     ) -> ApiResult<T> {
-        let deadline = std::time::Instant::now() + WRITER_GATE_WAIT;
+        self.read_scoped(index, store, true, work)
+    }
+
+    fn acquire_read_epoch(
+        &self,
+        index: usize,
+        wait_on_gate: bool,
+        deadline: std::time::Instant,
+    ) -> ApiResult<(
+        crate::human_authority::HumanSourcesReadEpoch,
+        &crate::human_authority::OwnedSourceToken,
+    )> {
         loop {
             self.check()?;
             let source = self.sources.get(index).ok_or_else(unavailable)?;
-            let epoch = match self.owner.try_read_epoch() {
-                Ok(epoch) => epoch,
+            match self.owner.try_read_epoch() {
+                Ok(epoch) => return Ok((epoch, source)),
                 Err(crate::human_authority::HumanAuthorityFailure::GateBusy)
-                    if std::time::Instant::now() < deadline =>
+                    if wait_on_gate && std::time::Instant::now() < deadline =>
                 {
                     std::thread::sleep(
                         WRITER_GATE_POLL
                             .min(deadline.saturating_duration_since(std::time::Instant::now())),
                     );
-                    continue;
                 }
                 Err(error) => {
                     if matches!(
@@ -751,94 +749,133 @@ impl OwnedHumanGateway {
                     }
                     return Err(epoch_failure(error));
                 }
+            }
+        }
+    }
+
+    /// Execute one owned read with pre/post discovery-generation checks.
+    ///
+    /// Uses a single read epoch on the fast path; drops and reacquires a fresh
+    /// read epoch only when transient in-process mutex contention (or an epoch
+    /// expiry on slow fsync storage) requires a retry.
+    ///
+    /// - When `wait_gate` is false (ordinary HTTP/stream reads), a held write
+    ///   epoch (`GateBusy`) and an external SQLite lock (`SQLITE_BUSY`) fail
+    ///   closed immediately with 503; only transient in-process mutex contention
+    ///   (e.g., an overlapping SSE poll on the same gateway's `Store.db`)
+    ///   retries within `READ_CONTENTION_WAIT`, dropping the read epoch before
+    ///   sleeping.
+    /// - When `wait_gate` is true (a writer's authentication/authorization read),
+    ///   `GateBusy` and external `SQLITE_BUSY` retry within `WRITER_GATE_WAIT`,
+    ///   while transient in-process `Store.db` contention retries within
+    ///   `READ_CONTENTION_WAIT`.
+    /// - Once `work` succeeds, it is never re-executed: only the read-only
+    ///   post-check of `modern_discovery_generation` retries if contended.
+    fn read_scoped<T>(
+        &self,
+        index: usize,
+        store: &Store,
+        wait_gate: bool,
+        mut work: impl FnMut(&crate::audit::HumanSourceAccess<'_>) -> anyhow::Result<T>,
+    ) -> ApiResult<T> {
+        let now = std::time::Instant::now();
+        let gate_deadline = now + WRITER_GATE_WAIT;
+        let contention_deadline = now + READ_CONTENTION_WAIT;
+        let retry_deadline = |error: &anyhow::Error| -> Option<std::time::Instant> {
+            if is_in_process_store_busy(error) {
+                Some(contention_deadline)
+            } else if wait_gate && is_store_busy(error) {
+                Some(gate_deadline)
+            } else {
+                None
+            }
+        };
+        let is_epoch_expired = |error: &anyhow::Error| -> bool {
+            matches!(
+                error.downcast_ref::<crate::human_authority::HumanAuthorityFailure>(),
+                Some(crate::human_authority::HumanAuthorityFailure::EpochExpired)
+            )
+        };
+        let map_store_error = |error: anyhow::Error| {
+            if wait_gate && is_store_busy(&error) {
+                busy()
+            } else {
+                human::store_failure(error)
+            }
+        };
+        let (result, expected, mut epoch, mut source) =
+            loop {
+                let (epoch, source) = self.acquire_read_epoch(index, wait_gate, gate_deadline)?;
+                let access = HumanSourceAccess::read(&epoch, source).map_err(|_| unavailable())?;
+                let expected = self.discovery_generation(index).ok_or_else(unavailable)?;
+                match store.modern_discovery_generation(&access) {
+                    Ok(current) if current != expected => {
+                        self.require_rebuild();
+                        return Err(unavailable());
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        if let Some(deadline) = retry_deadline(&error)
+                            && std::time::Instant::now() < deadline
+                        {
+                            drop(epoch);
+                            std::thread::sleep(WRITER_GATE_POLL.min(
+                                deadline.saturating_duration_since(std::time::Instant::now()),
+                            ));
+                            continue;
+                        }
+                        return Err(map_store_error(error));
+                    }
+                }
+                match work(&access) {
+                    Ok(result) => break (result, expected, epoch, source),
+                    Err(error) => {
+                        if let Some(deadline) = retry_deadline(&error)
+                            && std::time::Instant::now() < deadline
+                        {
+                            drop(epoch);
+                            std::thread::sleep(WRITER_GATE_POLL.min(
+                                deadline.saturating_duration_since(std::time::Instant::now()),
+                            ));
+                            continue;
+                        }
+                        return Err(map_store_error(error));
+                    }
+                }
             };
+        // Post-check discovery generation without ever re-running `work`.
+        loop {
             let access = HumanSourceAccess::read(&epoch, source).map_err(|_| unavailable())?;
-            match self.try_read_at(index, store, &access, &mut work) {
-                Ok(result) => {
+            match store.modern_discovery_generation(&access) {
+                Ok(current) if current != expected => {
+                    self.require_rebuild();
+                    return Err(unavailable());
+                }
+                Ok(_) => {
                     epoch.check().map_err(|_| unavailable())?;
                     self.check()?;
                     return Ok(result);
                 }
-                Err(ReadAtFailure::Busy) if std::time::Instant::now() < deadline => {
-                    drop(epoch);
-                    std::thread::sleep(
-                        WRITER_GATE_POLL
-                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
-                    );
+                Err(error) => {
+                    let deadline = retry_deadline(&error)
+                        .or_else(|| is_epoch_expired(&error).then_some(contention_deadline));
+                    if let Some(deadline) = deadline
+                        && std::time::Instant::now() < deadline
+                    {
+                        drop(epoch);
+                        std::thread::sleep(
+                            WRITER_GATE_POLL
+                                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                        );
+                        let next = self.acquire_read_epoch(index, true, deadline)?;
+                        epoch = next.0;
+                        source = next.1;
+                        continue;
+                    }
+                    return Err(map_store_error(error));
                 }
-                Err(ReadAtFailure::Busy) => return Err(busy()),
-                Err(ReadAtFailure::Other(error)) => return Err(error),
             }
         }
-    }
-
-    fn read_at<T>(
-        &self,
-        index: usize,
-        store: &Store,
-        access: &HumanSourceAccess<'_>,
-        work: impl FnOnce(&HumanSourceAccess<'_>) -> anyhow::Result<T>,
-    ) -> ApiResult<T> {
-        self.check()?;
-        let expected = self.discovery_generation(index).ok_or_else(unavailable)?;
-        if store
-            .modern_discovery_generation(access)
-            .map_err(human::store_failure)?
-            != expected
-        {
-            self.require_rebuild();
-            return Err(unavailable());
-        }
-        let result = work(access).map_err(human::store_failure)?;
-        if store
-            .modern_discovery_generation(access)
-            .map_err(human::store_failure)?
-            != expected
-        {
-            self.require_rebuild();
-            return Err(unavailable());
-        }
-        self.check()?;
-        Ok(result)
-    }
-
-    fn try_read_at<T>(
-        &self,
-        index: usize,
-        store: &Store,
-        access: &HumanSourceAccess<'_>,
-        work: impl FnOnce(&HumanSourceAccess<'_>) -> anyhow::Result<T>,
-    ) -> Result<T, ReadAtFailure> {
-        self.check().map_err(ReadAtFailure::Other)?;
-        let expected = self
-            .discovery_generation(index)
-            .ok_or_else(|| ReadAtFailure::Other(unavailable()))?;
-        let map_store = |error: anyhow::Error| {
-            if is_store_busy(&error) {
-                ReadAtFailure::Busy
-            } else {
-                ReadAtFailure::Other(human::store_failure(error))
-            }
-        };
-        if store
-            .modern_discovery_generation(access)
-            .map_err(map_store)?
-            != expected
-        {
-            self.require_rebuild();
-            return Err(ReadAtFailure::Other(unavailable()));
-        }
-        let result = work(access).map_err(map_store)?;
-        if store
-            .modern_discovery_generation(access)
-            .map_err(map_store)?
-            != expected
-        {
-            self.require_rebuild();
-            return Err(ReadAtFailure::Other(unavailable()));
-        }
-        self.check().map_err(ReadAtFailure::Other)?;
-        Ok(result)
     }
     pub(super) fn authenticate(
         &self,

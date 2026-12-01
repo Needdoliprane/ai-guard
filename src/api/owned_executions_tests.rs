@@ -339,7 +339,7 @@ async fn enrolled_owned_brokers_are_admitted_and_every_member_validates_strictly
     Ok(())
 }
 
-async fn exchange(
+pub(in crate::api) async fn exchange(
     router: &Router,
     method: &str,
     path: &str,
@@ -1089,7 +1089,7 @@ async fn broker_authority(router: &Router, bearer: &str) -> anyhow::Result<Strin
         .clone())
 }
 
-async fn reserve_launch_via_http(
+pub(in crate::api) async fn reserve_launch_via_http(
     router: &Router,
     bearer: &str,
     launch_op: uuid::Uuid,
@@ -1174,7 +1174,7 @@ async fn reserve_launch_via_http(
     Ok((reserved, intent_hash))
 }
 
-async fn advance_to_running_via_http(
+pub(in crate::api) async fn advance_to_running_via_http(
     router: &Router,
     bearer: &str,
     reserved: &crate::broker_registry::owned_reservation::OwnedSupervisedReservationResultV1,

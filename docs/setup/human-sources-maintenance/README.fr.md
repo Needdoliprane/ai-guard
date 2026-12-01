@@ -199,7 +199,7 @@ agentsandbox human-sources upgrade-egress \
 
 Remplacer le tenant, l'UUID et les chemins par ceux de l'installation. Si la
 configuration courante utilise des références explicites, fournir à la place
-de l'activation `--human-sources-manifest`, `--human-credentials-envelope`,
+de l'activation `--human-sources-manifest`,
 `--tenants-file` et `--human-control-config-revision`. Reprendre aussi
 `--max-events` si personnalisé, ainsi que `--oidc-config` et
 `--human-oidc-mapping-revision` si sélectionnés.
@@ -286,7 +286,6 @@ hors de ces répertoires et de tous les répertoires sources.
 ```sh
 agentsandbox human-sources human-rights install \
   --human-sources-manifest /absolute/control/published/closure.json \
-  --human-credentials-envelope /absolute/control/published/technical-credentials.json \
   --tenants-file /absolute/control/config/tenants.json \
   --human-control-config-revision 7 \
   --tenant-id tenant-a \

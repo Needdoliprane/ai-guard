@@ -36,7 +36,7 @@ mod deadline_supervision;
 mod deadline_supervision_tests;
 mod invocation;
 pub mod kubernetes;
-pub(crate) mod launch_profile;
+pub mod launch_profile;
 mod managed;
 pub mod observation;
 pub(crate) use managed::relay::{RelayExecError, RelayExecPermit, RelayExecTransport};
@@ -53,7 +53,10 @@ pub mod terminal;
 #[cfg(unix)]
 pub(crate) use invocation::control_service_account;
 pub use invocation::{ExecutableDirectoryIdentityV1, ExecutableIdentityV1, InvocationBindingV1};
-pub(crate) use managed::activity::ActivityExecTransport;
+pub use managed::activity::{
+    ActivityExecClosure, ActivityExecError, ActivityExecState, ActivityExecTransport,
+    ActivityStderrSummary,
+};
 pub use managed::{
     ContainerHandle, ManagedPrearmedExecution, ManagedPrearmedOutcome, ManagedRetainedExecution,
     ManagedRuntime, ManagedRuntimeError, OwnedContainerSnapshot, RuntimeAuthority, StartDirective,
@@ -102,6 +105,13 @@ impl PrearmedStartControl {
             #[cfg(unix)]
             None,
         )
+    }
+    pub fn with_docker_launch_profile(
+        mut self,
+        launch_profile: launch_profile::DockerLaunchProfileBindingV1,
+    ) -> Self {
+        self.launch_profile = Some(Box::new(launch_profile));
+        self
     }
     pub(crate) fn with_launch_profile(
         guard: Box<dyn BeforeSpawnGuard>,

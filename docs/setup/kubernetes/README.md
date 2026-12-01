@@ -232,7 +232,10 @@ queries complete. Reads are not an atomic snapshot. Local TLS-peer and CLI
 regressions do not qualify a real cluster; real Docker Desktop permission and
 admission effects remain `NOT_RUN` for this change.
 
-## Run an audited admission preflight
+## Audited admission preflight (removed in V1; replaced by `kubernetes session` and `reconcile-held-create`)
+
+> [!NOTE]
+> The legacy `agentsandbox kubernetes preflight` and `agentsandbox broker control-info` subcommands (along with technical `runner_token_file` control credentials) were removed in V1. Active Kubernetes CLI subcommands in V1 are `agentsandbox kubernetes doctor`, `agentsandbox kubernetes inspect-workspace`, `agentsandbox kubernetes session`, and `agentsandbox kubernetes reconcile-held-create` over native owned broker bindings. The historical specification below is retained for context only.
 
 `agentsandbox kubernetes preflight` submits a closed Pod profile to the API
 admission chain without persisting a Pod or running an image, command or worker.

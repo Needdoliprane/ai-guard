@@ -1,25 +1,29 @@
 //! Authenticated presence of the trusted service, independent of job admission.
 //! Local receipts are immutable recovery evidence, never execution authority.
-use crate::{
-    broker_registry::{BrokerAuthorityV1, BrokerRuntimeKindV1},
-    control_fs::{Directory, PrivateFile},
-    redaction::Redactor,
-};
+#[cfg(test)]
+use crate::broker_registry::BrokerAuthorityV1;
+#[cfg(test)]
+use crate::control_fs::Directory;
+use crate::{broker_registry::BrokerRuntimeKindV1, control_fs::PrivateFile, redaction::Redactor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(test)]
+use std::sync::Arc;
 use std::{
     fmt,
     net::IpAddr,
     path::{Component, Path, PathBuf},
-    sync::Arc,
 };
+#[cfg(test)]
 use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 
 mod actor;
 mod run_owner;
 pub(crate) use run_owner::PresenceRunOwner;
+#[cfg(test)]
 mod checkpoint_publisher;
+#[cfg(test)]
 mod checkpoint_storage;
 #[cfg(test)]
 mod checkpoint_storage_tests;
@@ -34,6 +38,7 @@ mod http_tests;
 pub(crate) mod owned;
 #[cfg(test)]
 mod preparation_tests;
+#[cfg(test)]
 mod storage;
 
 pub(crate) type Result<T> = std::result::Result<T, PresenceError>;
@@ -45,9 +50,12 @@ pub(crate) enum PresenceError {
     UnsafeFilesystem,
     UnsafeState,
     Capacity,
+    #[cfg(test)]
     Authentication,
+    #[cfg(test)]
     Forbidden,
     Conflict,
+    #[cfg(test)]
     Clock,
     Protocol,
     Transport,
@@ -70,9 +78,12 @@ impl fmt::Display for PresenceError {
             Self::Capacity => {
                 "broker presence retained capacity is exhausted; contact the operator"
             }
+            #[cfg(test)]
             Self::Authentication => "broker presence authentication was refused",
+            #[cfg(test)]
             Self::Forbidden => "broker presence scope or grant was refused",
             Self::Conflict => "broker presence revisions require operator reconciliation",
+            #[cfg(test)]
             Self::Clock => "broker presence control clock requires operator reconciliation",
             Self::Protocol => "broker presence response failed validation",
             Self::Transport => "broker presence transport attempts were exhausted",
@@ -95,6 +106,7 @@ pub(crate) struct PresenceScope {
     pub runtime_kind: BrokerRuntimeKindV1,
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PresenceConfigV1 {
@@ -123,13 +135,16 @@ struct PresenceConfigV1 {
 fn interval_default() -> u32 {
     30
 }
+#[cfg(test)]
 fn operations_default() -> u32 {
     8192
 }
+#[cfg(test)]
 fn bytes_default() -> u64 {
     64 * 1024 * 1024
 }
 
+#[cfg(test)]
 struct PresenceAuthority {
     scope: PresenceScope,
     config: PresenceConfigV1,
@@ -140,20 +155,22 @@ struct PresenceAuthority {
     ca: Option<PrivateFile>,
 }
 
+#[cfg(test)]
 pub(crate) struct PreparedPresence {
     authority: Arc<PresenceAuthority>,
     state: Directory,
     stream: Option<storage::Stream>,
     checkpoint_state: Option<Directory>,
     checkpoint_stream: Option<checkpoint_storage::Stream>,
-    #[cfg(test)]
     disk_barrier: Option<Arc<http_tests::run_owner_tests::DiskBarrier>>,
 }
+#[cfg(test)]
 impl fmt::Debug for PreparedPresence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("PreparedPresence(<private>)")
     }
 }
+#[cfg(test)]
 impl PreparedPresence {
     /// Strictly read-only. In particular, no lock, anchor or state directory is
     /// created until every profile's protected material has been admitted.
@@ -287,13 +304,6 @@ impl PreparedPresence {
     pub(crate) fn secret_literals(&self) -> Vec<String> {
         vec![self.authority.token.clone()]
     }
-    /// The configured state directories, already opened read-only by `load`.
-    /// The service compares them with owned journals; nothing is created here.
-    pub(crate) fn journal_roots(&self) -> Vec<Directory> {
-        let mut roots = vec![self.state.clone()];
-        roots.extend(self.checkpoint_state.iter().cloned());
-        roots
-    }
     pub(crate) fn finalize(&mut self, values: &[String]) -> Result<()> {
         if self.stream.is_some() {
             return Err(PresenceError::UnsafeState);
@@ -325,6 +335,7 @@ impl PreparedPresence {
     }
 }
 
+#[cfg(test)]
 impl PresenceAuthority {
     fn revalidate(&self) -> Result<()> {
         for file in &self.files {
@@ -359,6 +370,7 @@ impl PresenceAuthority {
     }
 }
 
+#[cfg(test)]
 impl PreparedPresence {
     // Closed presence run loop; production wiring pending.
     #[allow(dead_code)]
@@ -420,6 +432,7 @@ impl PreparedPresence {
         run_owner::start(self, Some(snapshots), shutdown, attempts, io)
     }
 }
+#[cfg(test)]
 fn uuid(value: &str) -> Result<()> {
     crate::broker_registry::registry_uuid(value).map_err(|_| PresenceError::InvalidConfig)
 }

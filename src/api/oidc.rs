@@ -170,6 +170,8 @@ struct Registry {
     /// stay durably Active until a later startup reconciles them.
     owned_close_unattributed_dropped: u64,
     owned_close_last_failure: Option<gateway::CloseDebtReason>,
+    owned_close_last_failure_by_tenant:
+        HashMap<registry::RegistryTenantKey, gateway::CloseDebtReason>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -381,35 +383,24 @@ impl OidcGateway {
     /// The owned close debt of this process for an authorized administrator,
     /// as decimal counts and closed words under `OWNED_CLOSE_DEBT_KEYS`;
     /// `None` when the registry cannot be read. Never a session or a person.
+    #[cfg(test)]
     pub(super) fn owned_close_debt_entries(&self) -> Option<[(&'static str, String); 6]> {
         let registry = self.registry.lock().ok()?;
         let status = gateway::owned_close_debt_status(&registry);
-        let state = if status.latched {
-            "latched"
-        } else if status.count > 0 || status.unattributed_dropped > 0 {
-            "owed"
-        } else {
-            "none"
-        };
-        Some([
-            (OWNED_CLOSE_DEBT_KEYS[0], state.into()),
-            (OWNED_CLOSE_DEBT_KEYS[1], status.count.to_string()),
-            (OWNED_CLOSE_DEBT_KEYS[2], status.unattributed.to_string()),
-            (
-                OWNED_CLOSE_DEBT_KEYS[3],
-                status.unattributed_dropped.to_string(),
-            ),
-            (
-                OWNED_CLOSE_DEBT_KEYS[4],
-                status
-                    .oldest_age_seconds
-                    .map_or_else(|| "none".into(), |age| age.to_string()),
-            ),
-            (
-                OWNED_CLOSE_DEBT_KEYS[5],
-                status.last_failure.unwrap_or("none").into(),
-            ),
-        ])
+        Some(format_close_debt_entries(status))
+    }
+
+    /// The owned close debt scoped strictly to one tenant administrator:
+    /// counts, oldest age, latch and last failure reflect only closes attributed
+    /// to `tenant_id`. Platform-wide unattributed counts and other tenants'
+    /// debt or failures are never leaked into a tenant admin view.
+    pub(super) fn owned_close_debt_entries_for_tenant(
+        &self,
+        tenant_id: &str,
+    ) -> Option<[(&'static str, String); 6]> {
+        let registry = self.registry.lock().ok()?;
+        let status = gateway::owned_close_debt_status_for_tenant(&registry, tenant_id);
+        Some(format_close_debt_entries(status))
     }
 
     /// Record the closes owed since startup, best effort and bounded, under a
@@ -730,7 +721,9 @@ fn status_sync(State(state): State<GatewayState>, headers: HeaderMap) -> ApiResu
     }
     Ok(Json(body).into_response())
 }
-async fn cli_profile(State(state): State<GatewayState>) -> ApiResult<Json<Value>> {
+async fn cli_profile(
+    State(state): State<GatewayState>,
+) -> ApiResult<Json<crate::oidc::OidcCliProfileV1>> {
     if state.owned_human.is_some() && state.oidc.is_some() {
         return state
             .blocking_identity(|state| {
@@ -739,55 +732,72 @@ async fn cli_profile(State(state): State<GatewayState>) -> ApiResult<Json<Value>
                     .as_ref()
                     .ok_or_else(human_sources::unavailable)?;
                 owned.with_verified_authentication(|| {
-                    let mut profile = cli_profile_json(&state);
-                    profile.0["native_admission_available"] = Value::Bool(true);
+                    let mut profile = cli_profile_dto(&state);
+                    profile.native_admission_available = Some(true);
                     if let Some(oidc) = &state.oidc {
                         // Anonymous: whether a close is owed and whether a
                         // tenant is latched, nothing more.
                         let registry = oidc.registry.lock().map_err(|_| audit_unavailable())?;
-                        profile.0["owned_close_debt"] =
-                            gateway::owned_close_debt_presence(&registry);
+                        profile.owned_close_debt =
+                            Some(gateway::owned_close_debt_presence(&registry));
                     }
-                    Ok(profile)
+                    Ok(Json(profile))
                 })
             })
             .await;
     }
-    Ok(cli_profile_json(&state))
+    Ok(Json(cli_profile_dto(&state)))
 }
 
-fn cli_profile_json(state: &GatewayState) -> Json<Value> {
+fn cli_profile_dto(state: &GatewayState) -> crate::oidc::OidcCliProfileV1 {
     let Some(oidc) = &state.oidc else {
-        return Json(json!({"version":1,"enabled":false}));
+        return crate::oidc::OidcCliProfileV1 {
+            version: 1,
+            enabled: false,
+            native_admission_available: None,
+            owned_close_debt: None,
+            provider: None,
+            ca_bundle_pem: None,
+        };
     };
     // Allowlisted public provider DTO. Never serialize the gateway config.
-    let config = &oidc.config.provider;
-    let mut value = json!({"version":1,"enabled":true,"provider": {
-        "version":config.version,"issuer":config.issuer,"web_client_id":config.web_client_id,
-        "cli_client_id":config.cli_client_id,"api_audience":config.api_audience,
-        "authorization_endpoint":config.authorization_endpoint,"token_endpoint":config.token_endpoint,
-        "jwks_uri":config.jwks_uri,"web_redirect_uri":config.web_redirect_uri,
-        "cli_callback_path":config.cli_callback_path,"end_session_endpoint":config.end_session_endpoint,
-        "transport":config.transport,"limits":config.limits,
-    }});
-    for (key, uri) in [
+    crate::oidc::OidcCliProfileV1 {
+        version: 1,
+        enabled: true,
+        native_admission_available: None,
+        owned_close_debt: None,
+        provider: Some(oidc.config.provider.clone()),
+        ca_bundle_pem: oidc.ca_bundle_pem.clone(),
+    }
+}
+
+fn format_close_debt_entries(status: gateway::OwnedCloseDebtStatus) -> [(&'static str, String); 6] {
+    let state = if status.latched {
+        "latched"
+    } else if status.count > 0 || status.unattributed_dropped > 0 {
+        "owed"
+    } else {
+        "none"
+    };
+    [
+        (OWNED_CLOSE_DEBT_KEYS[0], state.into()),
+        (OWNED_CLOSE_DEBT_KEYS[1], status.count.to_string()),
+        (OWNED_CLOSE_DEBT_KEYS[2], status.unattributed.to_string()),
         (
-            "web_post_logout_redirect_uri",
-            &config.web_post_logout_redirect_uri,
+            OWNED_CLOSE_DEBT_KEYS[3],
+            status.unattributed_dropped.to_string(),
         ),
         (
-            "cli_post_logout_redirect_uri",
-            &config.cli_post_logout_redirect_uri,
+            OWNED_CLOSE_DEBT_KEYS[4],
+            status
+                .oldest_age_seconds
+                .map_or_else(|| "none".into(), |age| age.to_string()),
         ),
-    ] {
-        if let Some(uri) = uri {
-            value["provider"][key] = Value::String(uri.clone());
-        }
-    }
-    if let Some(pem) = &oidc.ca_bundle_pem {
-        value["ca_bundle_pem"] = Value::String(pem.clone());
-    }
-    Json(value)
+        (
+            OWNED_CLOSE_DEBT_KEYS[5],
+            status.last_failure.unwrap_or("none").into(),
+        ),
+    ]
 }
 fn not_configured() -> (StatusCode, Json<Value>) {
     human::failure(

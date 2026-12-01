@@ -75,14 +75,15 @@ The loopback endpoint has no model API credential in this local profile. Do not 
 
 Select the gateway's `local-openai` backend explicitly; its URL includes `/v1/chat/completions`. It accepts one non-streamed assistant answer containing exactly `outcome` (`allow`, `deny`, `review` or `unknown`) and `reason`. Malformed, truncated and tool-call responses are refused. A local Allow is advisory and becomes effective Review, so it cannot authorize execution. The [decision-engine guide](../providers/README.md#choose-the-decision-engine) covers effective decisions and provenance.
 
-For a gateway on the same host as the model's loopback publication, an isolated integration context uses its own private audit path and port. From the repository root, with the local guide's `AIGUARD_BIN` and `AIGUARD_CONFIG` variables:
+For a gateway on the same host as the model's loopback publication, an isolated native Store15 integration context uses its own private tenant registry, manifest and port (prepared with `agentsandbox initialize-native` and `broker-identity enroll`). From the repository root:
 
 ```sh
 "$AIGUARD_BIN" gateway \
   --listen 127.0.0.1:18787 \
-  --data "$AIGUARD_CONFIG/local-judge-audit.sqlite" \
-  --runner-token-file "$AIGUARD_CONFIG/secrets/runner" \
-  --viewer-token-file "$AIGUARD_CONFIG/secrets/viewer" \
+  --human-source-mode owned_sources \
+  --tenants-file "$AIGUARD_CONFIG/tenants.json" \
+  --human-sources-manifest "$AIGUARD_CONFIG/human-sources.json" \
+  --human-control-config-revision 1 \
   --policy "$PWD/policies/default.json" \
   --jev-backend local-openai \
   --jev-local-url http://127.0.0.1:18090/v1/chat/completions \

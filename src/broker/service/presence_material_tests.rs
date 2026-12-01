@@ -66,15 +66,64 @@ impl Fixture {
             if first.is_none() {
                 first = Some((key_path.clone(), token));
             }
-            let state = controls.join(format!("state-{index:03}"));
+            let state = root.join(format!("presence-state-{index:03}"));
             private_dir(&state);
+            let enrollment_path = controls.join(format!("enrollment-{index:03}.json"));
+            write(
+                &enrollment_path,
+                &serde_json::to_vec(&json!({
+                    "profile": "broker_supervision_owned_v2",
+                    "version": 2,
+                    "gateway_origin": "http://127.0.0.1:9",
+                    "closure_revision": 1,
+                    "subject": {
+                        "installation_id": "40000000-0000-4000-8000-000000000001",
+                        "closure_id": "40000000-0000-4000-8000-000000000002",
+                        "source_id": "40000000-0000-4000-8000-000000000003",
+                        "source_format": 15,
+                        "tenant_id": "material-tenant",
+                        "control_namespace_uuid": "50000000-0000-4000-8000-000000000001",
+                        "broker_id": Uuid::new_v4(),
+                        "incarnation_id": Uuid::new_v4(),
+                        "credential_id": Uuid::new_v4(),
+                        "binding_revision": 1,
+                        "grant_revision": 1
+                    },
+                    "authority": {
+                        "authority_id": format!("authority-{index}"),
+                        "runtime_kind": "docker"
+                    },
+                    "lease_seconds": 90,
+                    "grant_not_after": "2100-01-01T00:00:00.000Z",
+                    "credential_expires_at": "2100-01-01T00:00:00.000Z",
+                    "issued_at": "2026-11-14T10:00:00.000Z",
+                    "grant_receipt": {
+                        "operation_id": Uuid::new_v4(),
+                        "audit_seq": 1,
+                        "audit_hash": "a".repeat(64)
+                    },
+                    "binding_receipt": {
+                        "operation_id": Uuid::new_v4(),
+                        "audit_seq": 2,
+                        "audit_hash": "b".repeat(64)
+                    }
+                }))
+                .unwrap(),
+            );
             let presence = controls.join(format!("presence-{index:03}.json"));
             write(
                 &presence,
                 &serde_json::to_vec(&json!({
-                    "version":1,"broker_id":Uuid::new_v4(),"credential_id":Uuid::new_v4(),
-                    "incarnation_id":Uuid::new_v4(),"authority_id":format!("authority-{index}"),
-                    "broker_token_file":key_path,"state_dir":state
+                    "profile": "broker_supervision_owned_v2",
+                    "version": 2,
+                    "enrollment_file": enrollment_path,
+                    "bearer_file": key_path,
+                    "interval_seconds": 15,
+                    "heartbeat_journal": {
+                        "state_dir": state,
+                        "max_operations": 64,
+                        "max_state_bytes": 1_048_576
+                    }
                 }))
                 .unwrap(),
             );
@@ -227,14 +276,14 @@ async fn publisher_evidence_failure_keeps_trusted_service_material_usable() {
     // A local configuration collision with a different profile's key is
     // still fatal. It must not be confused with unavailable stream evidence.
     let unsafe_config = Fixture::new(2, false);
-    let path = unsafe_config.controls.join("presence-000.json");
+    let path = unsafe_config.controls.join("enrollment-000.json");
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    value["authority_id"] = serde_json::Value::String(
+    value["authority"]["authority_id"] = serde_json::Value::String(
         fs::read_to_string(unsafe_config.controls.join("broker-001")).unwrap(),
     );
     fs::rename(
         &path,
-        unsafe_config.controls.join("original-config-preserved"),
+        unsafe_config.controls.join("original-enrollment-preserved"),
     )
     .unwrap();
     write(&path, &serde_json::to_vec(&value).unwrap());
@@ -246,4 +295,31 @@ async fn publisher_evidence_failure_keeps_trusted_service_material_usable() {
     for state in &unsafe_config.states {
         assert!(fs::read_dir(state).unwrap().next().is_none());
     }
+
+    // Legacy presence configurations without the explicit owned profile key are refused.
+    let legacy_config = Fixture::new(1, false);
+    let legacy_presence = legacy_config.controls.join("presence-000.json");
+    fs::rename(
+        &legacy_presence,
+        legacy_config.controls.join("owned-presence-preserved"),
+    )
+    .unwrap();
+    write(
+        &legacy_presence,
+        &serde_json::to_vec(&json!({
+            "version": 1,
+            "broker_id": Uuid::new_v4(),
+            "credential_id": Uuid::new_v4(),
+            "incarnation_id": Uuid::new_v4(),
+            "authority_id": "legacy-authority",
+            "broker_token_file": legacy_config.broker_token,
+            "state_dir": legacy_config.states[0]
+        }))
+        .unwrap(),
+    );
+    let legacy_registry = Arc::new(Registry::load(&legacy_config.registry).unwrap());
+    assert!(
+        prepare_presence(legacy_registry).await.is_err(),
+        "legacy presence configuration without profile must be refused in V1"
+    );
 }

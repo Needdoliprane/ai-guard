@@ -29,7 +29,6 @@ AIGUARD_POLICY="/absolute/path/to/policies/default.json"
   --human-source-mode owned_sources \
   --tenants-file "$AIGUARD_INSTALLATION/tenants.json" \
   --human-sources-manifest "$AIGUARD_INSTALLATION/closure/manifest.json" \
-  --human-credentials-envelope "$AIGUARD_INSTALLATION/technical-credentials.json" \
   --human-control-config-revision 1 --policy "$AIGUARD_POLICY"
 ```
 

@@ -620,6 +620,13 @@ struct AuthorizedRequest {
     writer: WriterClient,
     jobs: Arc<ProfileJobs>,
 }
+pub(super) struct ExportDispatch {
+    pub(super) authority: ContextAuthority,
+    pub(super) profile: ControlProfileV1,
+    pub(super) scope: JournalScopeV1,
+    pub(super) writer: WriterClient,
+    pub(super) jobs: Arc<ProfileJobs>,
+}
 impl Response {
     fn reply(reply: BrokerReplyV1) -> Self {
         Self {
@@ -3288,6 +3295,36 @@ impl Service {
             writer,
             jobs,
         } = request;
+        let scope = verified.scope.clone();
+        self.export_with_authority(
+            ExportDispatch {
+                authority: ContextAuthority::Runner(Box::new(verified)),
+                profile,
+                scope,
+                writer,
+                jobs,
+            },
+            operation,
+            command,
+            destination,
+        )
+        .await
+    }
+
+    pub(super) async fn export_with_authority(
+        &self,
+        dispatch: ExportDispatch,
+        operation: Uuid,
+        command: Uuid,
+        destination: std::path::PathBuf,
+    ) -> Result<Response, BrokerErrorCodeV1> {
+        let ExportDispatch {
+            authority,
+            profile,
+            scope,
+            writer,
+            jobs,
+        } = dispatch;
         self.require_starts().await?;
         check_ids(operation, command)?;
         self.load_job(&writer, operation, &profile).await?;
@@ -3304,7 +3341,6 @@ impl Service {
         }
         let root = self.root.clone();
         let target_profile = profile.clone();
-        let scope = verified.scope.clone();
         let target = self
             .filesystem(move || {
                 targets::validate_and_persist(
@@ -3320,7 +3356,7 @@ impl Service {
             .await?;
         drop(identity);
         let context = self
-            .context(verified, profile, &job, _running.generation(), None)
+            .context_from(authority, profile, &job, _running.generation(), None)
             .await?;
         let _capacity = Arc::clone(&self.execution)
             .acquire_owned()

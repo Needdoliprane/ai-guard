@@ -43,12 +43,13 @@ const DOCKERIGNORE: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "
 const COMPOSE_FILE: &str = "deploy/docker/compose.yaml";
 
 /// Build inputs of the synthetic source.
-const INPUTS: [&str; 23] = [
+const INPUTS: [&str; 24] = [
     ".dockerignore",
     "Cargo.toml",
     "Cargo.lock",
     "rust-toolchain.toml",
     "LICENSE",
+    "NOTICE",
     "images/control.Dockerfile",
     "images/worker.Dockerfile",
     "src/main.rs",

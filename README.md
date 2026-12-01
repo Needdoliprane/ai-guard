@@ -28,7 +28,7 @@ AIGUARD_GATEWAY="http://127.0.0.1:8787"
 "$AIGUARD_BIN" build --runtime docker --source .
 ```
 
-`init` creates technical runner/viewer credentials and preserves existing ones. Their private source files stay under `secrets/`; container projections are prepared separately. Keep the configuration directory, credentials and data private. A directory created by SSO `setup prepare` has a different layout: use its [SSO guide](docs/setup/sso/README.md) rather than initializing it with this flow.
+`init` prepares the private control configuration directory (`0700`) without creating shared technical `runner` or `viewer` credentials. Native V1 installations use nominative human identities (local accounts via `initialize-native` or OIDC/SSO via `setup prepare`) and enrolled broker identities (`broker-identity enroll`), each with its own native Store15/Store16 SQLite database or configured MySQL storage. Keep the configuration directory, credentials and data private. See the [local identity guide](docs/setup/identity/README.md) or [SSO guide](docs/setup/sso/README.md) for bootstrapping accounts and owned sources.
 
 `build`, `up` and `down` prepare bounded private copies of their selected source inputs before handing them to the engine. Retain the printed source digest and actual command result. The [prepared-source procedure](docs/setup/local/README.md#prepared-source) explains the fixed input set, temporary-directory requirements, refusals and retained copies after an unknown termination. This preparation does not establish reproducible images or runtime qualification.
 
@@ -45,56 +45,19 @@ The [diagnostic](docs/setup/diagnostics/README.md) is read-only and offline by d
 "$AIGUARD_BIN" healthcheck --url "$AIGUARD_GATEWAY/healthz" --url http://127.0.0.1:4000/healthz
 ```
 
-Open `http://127.0.0.1:4000`. For this technical viewer flow, obtain the viewer value from `$AIGUARD_CONFIG/secrets/viewer` in a private editor and enter it only in the trusted connection form. Keep the runner credential in trusted control. Named personal access has its own [local identity](docs/setup/identity/README.md) or [SSO](docs/setup/sso/README.md) procedure.
+Open `http://127.0.0.1:4000` and sign in with your nominative operator credential (local personal credential provisioned by `initialize-native` or OIDC/SSO login). Select your authorized personal or administration context; all role and tenant restrictions are enforced server-side in Rust.
 
-The default stack name is `agentsandbox`, with the loopback ports above. `up` reports the addresses after both services accept the viewer key and return the same tenant. Use `--stack-name`, `--gateway-port` and `--dashboard-port` with a separate private configuration for a second stack. Pass its name to `down` with the same `--config-dir`, engine and source. [Run a second stack](docs/setup/local/README.md#named-stack) · [Inspect a CLI stack](docs/setup/local/README.md#cli-up-stack)
+The default stack name is `agentsandbox`, with the loopback ports above. Use `--stack-name`, `--gateway-port` and `--dashboard-port` with a separate private configuration for a second stack. Pass its name to `down` with the same `--config-dir`, engine and source. [Run a second stack](docs/setup/local/README.md#named-stack) · [Inspect a CLI stack](docs/setup/local/README.md#cli-up-stack)
 
 ## Run, follow and inspect a session
 
-For named access, see the steps to prepare a session, recover a lost launch response and check instruction delivery. [Owned dashboard session guide](docs/setup/session-control/README.md)
+For named operator access, follow the [owned dashboard session guide](docs/setup/session-control/README.md) to prepare a session target, launch an authorized execution, inspect durable receipts, recover a lost launch response and verify instruction delivery.
 
-Start with a small command that needs no provider account and has no worker network access. The trusted CLI uses its technical runner credential to request policy authorization before execution:
+Each worker runs in an isolated container from a filtered workspace copy (`.env` and control files excluded), with `--pull=never`, read-only root filesystem, dropped capabilities and `network=none` by default. Admission, observed start, completion and export are distinct audited facts:
 
-```sh
-"$AIGUARD_BIN" run --project "$AIGUARD_PROJECT" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY" --runtime docker --profile strict --network none --timeout 30 -- /usr/bin/id
-```
-
-Keep the returned session UUID. In the dashboard, inspect its decision, runtime observations and file-change coverage. Admission, an observed start and completion are separate facts; a refused or unknown result needs diagnosis.
-
-```sh
-AIGUARD_SESSION="replace-with-the-returned-session-uuid"
-"$AIGUARD_BIN" worker-status --session "$AIGUARD_SESSION" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
-"$AIGUARD_BIN" verify-audit --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
-```
-
-`verify-audit` asks the gateway to check its local hash chain. [Signed checkpoints and independently anchored rollback checks](docs/setup/audit-signatures/README.md) are separate operations. For a deliberate file change in the copied workspace, follow the [local session examples](docs/setup/local/README.md#execute-a-first-command).
-
-For an interrupted monitor, preserve the session and its worker volume, keep the control services available and reconcile that recorded session:
-
-```sh
-"$AIGUARD_BIN" worker-resume --session "$AIGUARD_SESSION" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY" --wait-seconds 30
-```
-
-Resume does not grant a second use of a consumed start. Follow the [recovery procedure](docs/setup/local/README.md#reconcile-the-recorded-worker) when the result remains unknown; do not create another task to hide it.
-
-Export the selected session only to a **new** destination outside the original project, with an existing parent:
-
-```sh
-AIGUARD_EXPORT="$HOME/ai-guard-export-new"
-"$AIGUARD_BIN" export-workspace --session "$AIGUARD_SESSION" --output "$AIGUARD_EXPORT" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
-```
-
-Review the exported files and diff before applying changes yourself. Exported content remains untrusted; inspect it before opening tools that execute project configuration. ai-guard never rewrites the original project automatically.
-
-Before shutting down the control stack, request a stop for each active session and check its recorded runtime state:
-
-```sh
-"$AIGUARD_BIN" worker-stop --session "$AIGUARD_SESSION" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
-"$AIGUARD_BIN" worker-status --session "$AIGUARD_SESSION" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
-"$AIGUARD_BIN" down --runtime docker --source . --config-dir "$AIGUARD_CONFIG"
-```
-
-A durable stop request alone is not proof that a worker stopped. Preserve unknown states for reconciliation. `down` retains named audit data; keep the configuration, session plans and worker volumes together. Restart with the same `up` command, then repeat health and session checks. Follow [operations and recovery](docs/setup/local/README.md#stop-preserve-data-and-restart) before backups or migrations; do not delete volumes to repair an error.
+- **Verify the local hash chain** with a nominative operator credential carrying `read_tenant_metadata` ([verify audit procedure](docs/setup/local/README.md#verify-the-audit-with-a-nominative-operator-credential)). [Signed checkpoints and independently anchored rollback checks](docs/setup/audit-signatures/README.md) are separate offline operations.
+- **Inspect and export changes** only into a **new** destination outside the original project, with executable bits stripped and the original project never modified automatically ([inspect and export](docs/setup/local/README.md#inspect-and-export-changes)).
+- **Reconcile or stop** an interrupted session without reusing a consumed start claim or deleting volumes to hide unknown states ([reconcile](docs/setup/local/README.md#reconcile-the-recorded-worker) · [stop and restart](docs/setup/local/README.md#stop-preserve-data-and-restart)).
 
 ## Choose identity, AI and deployment
 

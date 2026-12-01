@@ -1,4 +1,48 @@
-# Synthèse courante — 29 novembre 2026
+# Synthèse courante — 1er décembre 2026
+
+La branche d’intégration `claude/v1-integration-20261121` intègre la clôture de
+l’audit sécurité `run-3` ([`AUDIT_RUN_3_20261130.md`](AUDIT_RUN_3_20261130.md)),
+le retrait complet du code Legacy (>11 700 lignes supprimées, zéro
+`SelectedPresence::Legacy` ni code présence legacy dans les binaires livrés,
+zéro format SQLite 14, zéro compatibilité ascendante) et la remédiation des
+constats bloquants/majeurs de l’audit indépendant Codex Astra 6.2.
+
+Résultats prouvés sur le chemin natif V1 (`owned_sources`, macOS ARM64) au
+1er décembre 2026 ([détails dans `VALIDATION.md`](VALIDATION.md#1er-décembre-2026--campagne-e2e-v1-native-et-remédiation-audit-astra-62-claudev1-integration-20261121)) :
+- **Qualité** : `cargo fmt`, Clippy strict (`-D warnings`) avec et sans
+  `mysql-storage` à 0 avertissement ; `npm test` 350 PASS / 0 FAIL / 7 SKIP,
+  `npm run build` vert ; `tests/diagnose_cli.rs` **84/84 PASS** ; 6 binaires
+  release compilés sans avertissement.
+- **G10 natif** : `g10_hundred_durable_owned_reservations_survive_cold_restart_with_tenant_isolation`
+  **2/2 PASS consécutifs** (100 réservations durables après redémarrage à froid
+  et isolation A/B, zéro `human_authority_epoch_expired`).
+- **OIDC natif (Keycloak 26.8.1 DEMO réel)** : DTO partagé `OidcCliProfileV1`
+  (`owned_close_debt` cloisonné par tenant), 22 routes OIDC admises (dont 360°),
+  **Web 4/4 comptes PASS** (`admin-ai-guard`, `user-1`, **`user-2`** sans 503,
+  `admin` refusé) et **CLI PKCE S256 + redémarrage gateway PASS**.
+- **G06/G03/G08** : sauvegarde vérifiée et checkpoints signés acceptent
+  **Store15 et Store16** (108/108 PASS) ; MySQL 8.4.13 TLS/mTLS 5/5 PASS sur
+  préparation/publication owned ; `BrokerCommandV1::Export` admis avec scan
+  anti-fuite inter-blocs ; **6/6 modes Chromium 360° PASS**.
+- **G07 fournisseurs & 3 moteurs Jev** : `rust-rules`, `Qwen2.5-0.5B-Instruct`
+  conteneurisé (pic 311,8 Mio / 1000 Mo, 0 OOM) et Jev TypeSafe réel (`jev-latest`
+  → `jev-1.14.0`) **3/3 PASS** ; canal d’activité obligatoire offline **PASS**
+  (exit 2 fail-closed sans canal, exit 0 avec `open_activity_channel`) ;
+  **Codex CLI 0.165.0 (`gpt-6-luna`)** et **Claude Code 2.1.140 (`claude-haiku-5-5`)**
+  en mode API réel **PASS** chacun avec les 6 hooks capturés et 0 fuite de secret.
+- **G12 & découverte** : `third_party_notices --for-release` (337 crates),
+  manifeste + SBOM CycloneDX 1.6 (417 composants), archive macOS ARM64
+  `release verify-archive` PASS + rejet altération 1 octet (`DIVERGENT`),
+  parcours découverte natif à chaud en **`5,04 s`** (hors construction d’image).
+
+**Écarts restant explicitement ouverts (`BLOCKED` / `NOT_RUN`, non revendiqués qualifiés)** :
+abonnements OAuth manuels Codex/Claude, transport runtime du proxy egress broker
+(`require_retained_egress_runtime`), exécution complète de pods Kubernetes et
+filtrage CNI applicatif (G11 `execution_available=false`), panne broker physique
+avec worker vivant + double STOP simultané (G09), archives Linux x86_64 et
+transfert de release GitHub après fusion sur `main` (G12).
+
+## Synthèse historique — 29 novembre 2026
 
 Deux rejeux Linux ciblés ont corrigé quatorze échecs du premier run
 et validé le témoin de rebind. Les correctifs sont intégrés, y compris

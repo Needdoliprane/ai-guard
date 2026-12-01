@@ -29,18 +29,19 @@ pub(super) async fn summary(
         let frame = HumanSummaryFrameV1::new(&context.id, &context.authorization_version)
             .map_err(store_failure)?;
         let store = tenant.store.sqlite_api()?;
-        let body = match (&state.owned_human, &proof.source) {
-            (Some(owned), HumanProofSource::Local(source)) => owned.summary(
-                *source,
+        let body = if let Some(owned) = &state.owned_human {
+            let source = owned_context_source(&state, &proof, &tenant)?;
+            owned.summary(
+                source,
                 store,
                 &scope,
                 &frame,
                 window,
                 &tenant.worker_quota,
                 &proof.redactor,
-            )?,
-            (Some(_), _) => return Err(super::super::human_sources::unavailable()),
-            (None, _) => store
+            )?
+        } else {
+            store
                 .human_summary(
                     &scope,
                     &frame,
@@ -48,7 +49,7 @@ pub(super) async fn summary(
                     &tenant.worker_quota,
                     &proof.redactor,
                 )
-                .map_err(store_failure)?,
+                .map_err(store_failure)?
         };
         // Re-read credential, OIDC admission/mapping and membership/revision
         // after the checked transaction, before publishing its result.

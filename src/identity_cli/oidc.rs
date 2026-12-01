@@ -5,7 +5,7 @@ use super::{
     oidc_session::Session,
 };
 use crate::{
-    oidc::{OidcClientKind, OidcConfigV1, OidcProvider, VerifiedLogin},
+    oidc::{OidcClientKind, OidcProvider, VerifiedLogin},
     tls::ClientTrust,
 };
 use anyhow::{Result, ensure};
@@ -55,15 +55,7 @@ pub(super) fn print_json(value: &serde_json::Value) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("OIDC foreground output is unavailable"))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Profile {
-    version: u32,
-    enabled: bool,
-    native_admission_available: Option<bool>,
-    provider: Option<OidcConfigV1>,
-    ca_bundle_pem: Option<String>,
-}
+type Profile = crate::oidc::OidcCliProfileV1;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -61,6 +61,11 @@ pub struct SessionLaunchTemplateV1 {
     /// unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress: Option<EgressLaunchV1>,
+    /// Optional resolved provider selection bound to this target revision.
+    /// Absent on generic offline templates so historical template commitments
+    /// are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_resolution: Option<crate::provider::ProviderResolutionV1>,
 }
 
 impl SessionLaunchTemplateV1 {
@@ -74,6 +79,13 @@ impl SessionLaunchTemplateV1 {
     ) -> anyhow::Result<LaunchSpecV1> {
         invalid(!session_id.is_nil() && !authority_id.is_nil())?;
         hash(workspace_manifest_digest)?;
+        let (credential_binding_id, credential_names) = match &self.provider_resolution {
+            Some(resolution) => (
+                Some(resolution.credential_binding_id.to_string()),
+                resolution.credential_names.clone(),
+            ),
+            None => (None, Vec::new()),
+        };
         let spec = LaunchSpecV1 {
             version: 1,
             session_id: session_id.to_string(),
@@ -94,9 +106,9 @@ impl SessionLaunchTemplateV1 {
             workspace_import_policy_version: self.workspace_import_policy_version,
             provider: self.provider.clone(),
             capture_output: self.capture_output,
-            credential_binding_id: None,
-            credential_names: Vec::new(),
-            provider_resolution: None,
+            credential_binding_id,
+            credential_names,
+            provider_resolution: self.provider_resolution.clone(),
             egress: self.egress.clone(),
         };
         spec.validate()?;
@@ -106,17 +118,39 @@ impl SessionLaunchTemplateV1 {
 
     /// Closed native subset, then the shared launch validator.
     pub fn validate(&self) -> anyhow::Result<()> {
-        let profile_admitted = match &self.egress {
-            None => ["strict", "review"].contains(&self.profile.as_str()),
-            Some(egress) => {
-                egress.validate()?;
-                self.profile == "observe"
-            }
-        };
+        let (profile_admitted, provider_admitted, network_admitted) =
+            match (&self.provider_resolution, &self.egress) {
+                (Some(resolution), egress) => {
+                    resolution.validate()?;
+                    resolution.validate_argv(&self.command.argv)?;
+                    if let Some(egress) = egress {
+                        egress.validate()?;
+                    }
+                    (
+                        self.profile == "observe",
+                        self.provider == resolution.provider_name(),
+                        self.network == NetworkV1::Bridge
+                            || (self.network == NetworkV1::None && egress.is_some()),
+                    )
+                }
+                (None, None) => (
+                    ["strict", "review"].contains(&self.profile.as_str()),
+                    self.provider == "generic",
+                    self.network == NetworkV1::None,
+                ),
+                (None, Some(egress)) => {
+                    egress.validate()?;
+                    (
+                        self.profile == "observe",
+                        self.provider == "generic",
+                        self.network == NetworkV1::None,
+                    )
+                }
+            };
         invalid(
             self.version == 1
-                && self.provider == "generic"
-                && self.network == NetworkV1::None
+                && provider_admitted
+                && network_admitted
                 && self.security_preset.requires_no_engine_logs()
                 && !self.security_preset.is_interactive()
                 && profile_admitted
@@ -248,7 +282,7 @@ impl OwnedLaunchMaterialV1 {
             human_approved: false,
             approval_hash: None,
             execution_mode: None,
-            provider_resolution: None,
+            provider_resolution: template.provider_resolution.clone(),
         })
     }
 
@@ -410,6 +444,7 @@ pub(crate) fn test_material(
                 provider: "generic".into(),
                 capture_output: false,
                 egress: None,
+                provider_resolution: None,
             },
         },
     }
