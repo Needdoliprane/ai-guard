@@ -280,12 +280,16 @@ impl<'a> Execution<'a> {
             );
         }
         let credentials = credentials_from_job(&job, context.config())?;
-        let control = context.control().clone().with_secrets(
-            credentials
-                .as_ref()
-                .map(|c| c.secrets().to_vec())
-                .unwrap_or_default(),
-        );
+        let control = context
+            .control()
+            .clone()
+            .with_secrets(
+                credentials
+                    .as_ref()
+                    .map(|c| c.secrets().to_vec())
+                    .unwrap_or_default(),
+            )
+            .with_native_launch(job.intent().native_launch().cloned());
         let state = BrokerRunState::from_job(&job)?;
         ensure!(!state.options().interactive, "batch mode required");
         ensure!(

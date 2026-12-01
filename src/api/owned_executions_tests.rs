@@ -2754,3 +2754,222 @@ async fn owned_relay_retention_isolates_intra_tenant_brokers_senders_grants_and_
     assert_eq!(ret_a2.grants[0].channel, "beta-secret");
     Ok(())
 }
+
+/// End-to-end client-to-gateway test of `ExecutionControlV1::Owned` speaking
+/// directly to the real `control_router` over `broker_execution_owned_v1`:
+/// `LaunchMaterial` -> `Operation::Decision` (fresh + replay) ->
+/// `Operation::Admission` (`SupervisedReservation`, fresh + replay) ->
+/// `Operation::WorkerMutation(Prepare)` -> `post_worker_event(broker.batch.scan)`.
+#[tokio::test]
+async fn owned_execution_client_completes_decision_reservation_mutation_and_event_on_real_gateway()
+-> anyhow::Result<()> {
+    use crate::{
+        broker::{checkpoint::SupervisionOperationV1 as BrokerOp, intent::OwnedLaunchCommitmentV1},
+        control::{
+            AdmissionV1, SupervisedAdmissionV1, SupervisionProtocolV1, WorkerMutationV1,
+            WorkerTransitionV1, session_execution::OwnedLaunchMaterialV1,
+        },
+        runner::broker::{ExecutionControlV1, OwnedExecutionClient, OwnedExecutionTransport},
+    };
+
+    struct RouterTransport {
+        router: Router,
+        bearer: String,
+    }
+    impl OwnedExecutionTransport for RouterTransport {
+        fn send<'a>(
+            &'a self,
+            method: reqwest::Method,
+            path: &'a str,
+            body: Option<Vec<u8>>,
+            limits: (u64, u64, u64),
+        ) -> futures_util::future::BoxFuture<'a, anyhow::Result<(u16, Vec<u8>)>> {
+            Box::pin(async move {
+                let mut builder = axum::http::Request::builder()
+                    .method(Method::from_bytes(method.as_str().as_bytes())?)
+                    .uri(path)
+                    .header(header::AUTHORIZATION, format!("Bearer {}", self.bearer));
+                let body = match body {
+                    Some(bytes) => {
+                        builder = builder.header(header::CONTENT_TYPE, "application/json");
+                        Body::from(bytes)
+                    }
+                    None => Body::empty(),
+                };
+                let response = self.router.clone().oneshot(builder.body(body)?).await?;
+                let status = response.status().as_u16();
+                let limit = if status == 200 { limits.1 } else { limits.2 } as usize;
+                let bytes = axum::body::to_bytes(response.into_body(), limit).await?;
+                Ok((status, bytes.to_vec()))
+            })
+        }
+    }
+
+    let fixture =
+        super::fixture::NativeBrokerFixture::with_activated(super::fixture::FollowUp::None)?;
+    let router = super::super::control_transport::router(fixture.state.clone());
+    let bearer = fixture.broker_a.bearer.clone();
+    let launch_op = fixture.launches.a_open.operation_id;
+    let subject = broker_subject(&router, &bearer).await?;
+    let authority_id = uuid::Uuid::parse_str(&broker_authority(&router, &bearer).await?)?;
+
+    let transport: Arc<dyn OwnedExecutionTransport> = Arc::new(RouterTransport {
+        router: router.clone(),
+        bearer: bearer.clone(),
+    });
+    let base_client = Arc::new(
+        OwnedExecutionClient::new(
+            transport,
+            crate::redaction::Redactor::new(vec![bearer.clone()]),
+            authority_id,
+        )
+        .with_reservation_subject(subject),
+    );
+    let material_target = Target::launch(Operation::LaunchMaterial, launch_op).unwrap();
+    let material: OwnedLaunchMaterialV1 = base_client.exchange(material_target, None).await?;
+    let material_hash = material.material_hash()?;
+
+    let control =
+        ExecutionControlV1::Owned(base_client).with_native_launch(Some(OwnedLaunchCommitmentV1 {
+            launch_operation_id: launch_op,
+            material_hash,
+        }));
+
+    // 1. Initial decision (fresh + exact replay) through ExecutionControlV1::Owned.
+    let decision_request = material.decision_request()?;
+    let BrokerOp::Decision {
+        response: Some(decision_fresh),
+        ..
+    } = control
+        .exchange(BrokerOp::Decision {
+            request: decision_request.clone(),
+            response: None,
+        })
+        .await?
+    else {
+        panic!("fresh owned decision missing");
+    };
+    let BrokerOp::Decision {
+        response: Some(decision_replay),
+        ..
+    } = control
+        .exchange(BrokerOp::Decision {
+            request: decision_request.clone(),
+            response: None,
+        })
+        .await?
+    else {
+        panic!("replayed owned decision missing");
+    };
+    assert_eq!(
+        serde_json::to_value(decision_fresh.receipt())?,
+        serde_json::to_value(decision_replay.receipt())?,
+    );
+
+    // 2. Supervised reservation (fresh + exact replay) through ExecutionControlV1::Owned.
+    let launch_spec = material.execution.template.launch_spec(
+        material.session_id,
+        authority_id,
+        &"b".repeat(64),
+    )?;
+    let compact = uuid::Uuid::new_v4().simple().to_string();
+    let intent_hash = format!("{compact}{compact}");
+    let admission_request = SupervisedAdmissionV1 {
+        version: 1,
+        protocol: SupervisionProtocolV1::BrokerSupervisionV1,
+        intent_hash,
+        admission: AdmissionV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            decision_request,
+            receipt: decision_fresh.receipt().clone(),
+            launch: launch_spec,
+        },
+    };
+    let BrokerOp::Admission {
+        response: Some(admitted),
+        ..
+    } = control
+        .exchange(BrokerOp::Admission {
+            request: admission_request.clone(),
+            response: None,
+        })
+        .await?
+    else {
+        panic!("owned supervised reservation missing");
+    };
+    assert!(admitted.accepted);
+    let worker = admitted.worker.as_ref().expect("admitted worker");
+    let BrokerOp::Admission {
+        response: Some(admitted_replay),
+        ..
+    } = control
+        .exchange(BrokerOp::Admission {
+            request: admission_request,
+            response: None,
+        })
+        .await?
+    else {
+        panic!("replayed owned supervised reservation missing");
+    };
+    assert_eq!(
+        serde_json::to_value(&admitted.receipt)?,
+        serde_json::to_value(&admitted_replay.receipt)?,
+    );
+
+    // 3. Worker transition (Prepare) through ExecutionControlV1::Owned.
+    let BrokerOp::WorkerMutation {
+        response: Some(prepared),
+        ..
+    } = control
+        .exchange(BrokerOp::WorkerMutation {
+            request: WorkerMutationV1 {
+                version: 1,
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                worker_id: worker.worker_id.clone(),
+                attempt_id: worker.attempt.attempt_id.clone(),
+                expected_revision: worker.revision,
+                transition: WorkerTransitionV1::Prepare,
+            },
+            response: None,
+        })
+        .await?
+    else {
+        panic!("owned Prepare mutation missing");
+    };
+    assert_eq!(prepared.worker.revision, worker.revision + 1);
+
+    // 4. Worker-scoped ExecutionEvents through post_worker_event (fresh + replay).
+    let mut scan_event = crate::model::Event::new("broker.batch.scan");
+    scan_event.source = "broker".into();
+    scan_event.provenance = "declared".into();
+    scan_event.session_id = Some(material.session_id.to_string());
+    scan_event.data = json!({
+        "version": 1,
+        "worker_id": worker.worker_id,
+        "changed_files": 0,
+    });
+    let seq1 = control
+        .post_worker_event(
+            Some((
+                worker.worker_id.as_str(),
+                worker.attempt.attempt_id.as_str(),
+            )),
+            &scan_event,
+            false,
+        )
+        .await?;
+    let seq2 = control
+        .post_worker_event(
+            Some((
+                worker.worker_id.as_str(),
+                worker.attempt.attempt_id.as_str(),
+            )),
+            &scan_event,
+            false,
+        )
+        .await?;
+    assert!(seq1 > 0);
+    assert_eq!(seq1, seq2, "exact replay returns the same audit sequence");
+    Ok(())
+}

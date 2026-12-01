@@ -177,6 +177,7 @@ pub(super) fn check_material(
         || template.profile != profile.policy_profile
         || template.runtime_kind != runtime
         || profile.network != NetworkMode::None
+        || template.egress.is_some()
         || template.timeout_seconds > profile.max_timeout_seconds
         || (template.capture_output && !profile.allow_capture_output)
     {

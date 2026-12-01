@@ -78,8 +78,22 @@ fn a_native_launch_intent_carries_only_the_material_decision_request() {
     )
     .unwrap();
     let intent = prepared.intent();
+    assert_eq!(intent.version(), 3);
     assert_eq!(intent.operation_id(), operation);
     assert_eq!(intent.session(), material.session_id);
+    let expected_commitment = crate::broker::intent::OwnedLaunchCommitmentV1 {
+        launch_operation_id: launch,
+        material_hash: material.material_hash().unwrap(),
+    };
+    assert_eq!(intent.native_launch(), Some(&expected_commitment));
+    let roundtrip =
+        crate::broker::intent::ExecutionIntentV1::from_bytes(&intent.canonical_bytes().unwrap())
+            .unwrap();
+    assert_eq!(roundtrip.native_launch(), Some(&expected_commitment));
+    assert_eq!(
+        roundtrip.intent_hash().unwrap(),
+        intent.intent_hash().unwrap()
+    );
     assert_eq!(
         serde_json::to_value(intent.request_data()).unwrap(),
         serde_json::to_value(material.decision_request().unwrap()).unwrap(),

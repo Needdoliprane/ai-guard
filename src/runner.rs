@@ -1382,6 +1382,7 @@ pub(crate) fn execution_intent_from_plan_bytes(
         plan.provider_credential
             .map(|reference| (reference.binding_id, reference.file_name, reference.digest)),
         None,
+        None,
     )
 }
 

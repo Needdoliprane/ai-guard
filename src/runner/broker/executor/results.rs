@@ -779,18 +779,24 @@ impl Execution<'_> {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let worker = draft
+            .worker()
+            .ok()
+            .map(|worker| (worker.worker_id.clone(), worker.attempt.attempt_id.clone()));
+        let worker_ref = worker
+            .as_ref()
+            .map(|(worker_id, attempt_id)| (worker_id.as_str(), attempt_id.as_str()));
         let mut acknowledgements = Vec::with_capacity(pending.len());
         for entry in pending {
             let delivery = self.full3_result_deliverable(&draft, entry.event())?;
             if matches!(delivery, EventDelivery::AwaitTerminal) {
                 continue;
             }
-            let event = serde_json::to_value(entry.event())?;
-            let seq = if self.retirement_control_delivery(&job, &entry)? {
-                self.control.post_control_event(event).await?
-            } else {
-                self.control.post_event(event).await?
-            };
+            let control_only = self.retirement_control_delivery(&job, &entry)?;
+            let seq = self
+                .control
+                .post_worker_event(worker_ref, entry.event(), control_only)
+                .await?;
             if let EventDelivery::AfterTerminal(terminal_seq) = delivery {
                 ensure!(
                     seq > terminal_seq,
@@ -823,9 +829,22 @@ impl Execution<'_> {
             .writer
             .enqueue_event(self.operation, event.clone())
             .await?;
+        let worker = if self.control.owned_client().is_some() {
+            self.load().await.ok().and_then(|(_, draft)| {
+                draft
+                    .worker()
+                    .ok()
+                    .map(|worker| (worker.worker_id.clone(), worker.attempt.attempt_id.clone()))
+            })
+        } else {
+            None
+        };
+        let worker_ref = worker
+            .as_ref()
+            .map(|(worker_id, attempt_id)| (worker_id.as_str(), attempt_id.as_str()));
         let seq = self
             .control
-            .post_event(serde_json::to_value(&event)?)
+            .post_worker_event(worker_ref, &event, false)
             .await?;
         self.executor
             .writer

@@ -355,6 +355,11 @@ pub(crate) fn prepare_native_launch_submission(
         "broker control literal context exceeds its bounds"
     );
     let request = material.decision_request()?;
+    let material_hash = material.material_hash()?;
+    ensure!(
+        material.execution.template.egress.is_none(),
+        "owned egress channel is not available in the batch launch slice"
+    );
     let chosen = choose_plan_prepared(
         options,
         PlanPreparation::Broker {
@@ -388,6 +393,10 @@ pub(crate) fn prepare_native_launch_submission(
         plan.provider_input,
         None,
         None,
+        Some(crate::broker::intent::OwnedLaunchCommitmentV1 {
+            launch_operation_id: material.launch_operation_id,
+            material_hash,
+        }),
     )?;
     Ok(PreparedSubmission {
         intent,
@@ -466,6 +475,7 @@ fn prepare_submission(
         plan.provider_credential
             .map(|reference| (reference.binding_id, reference.file_name, reference.digest)),
         egress,
+        None,
     )?;
     Ok(PreparedSubmission {
         intent,

@@ -13,13 +13,24 @@
 //! The runner variant is the historical transport, unchanged; it is removed
 //! with the Legacy runner. No new behaviour targets it.
 use crate::{
-    broker::checkpoint::{DecisionAnswerV1, SupervisionOperationV1 as Operation},
+    broker::{
+        checkpoint::{DecisionAnswerV1, SupervisionOperationV1 as Operation},
+        intent::OwnedLaunchCommitmentV1,
+    },
     broker_registry::{
         owned_execution::{
             MAX_OWNED_EXECUTION_ERROR_BYTES, OwnedBrokerExecutionOperationV1 as Member,
             OwnedExecutionRemoteFailureV1, OwnedExecutionTargetV1, classify_execution_failure,
         },
+        owned_reservation::{
+            OWNED_RESERVATION_PROFILE_V1, OWNED_RESERVATION_VERSION_V1, OwnedReservationSubjectV1,
+            OwnedSupervisedReservationRequestV1, OwnedSupervisedReservationResultV1,
+        },
         owned_supervision::OwnedRemoteFailureV2,
+    },
+    control::session_execution::{
+        OwnedExecutionEventRequestV1, OwnedExecutionEventResultV1, OwnedInitialDecisionRequestV1,
+        OwnedInitialDecisionResultV1,
     },
     redaction::Redactor,
     runner::AuditClient,
@@ -129,13 +140,16 @@ pub(crate) struct OwnedExecutionClient {
     /// this binding prepares (decision of 29 November 2026, point 4). An
     /// owned channel never exists without it.
     authority: Uuid,
+    /// Engaged broker subject pins required to submit `SupervisedReservation`.
+    reservation_subject: Option<OwnedReservationSubjectV1>,
+    /// Committed native launch identity and material digest persisted in the
+    /// job's immutable `ExecutionIntentV1`.
+    native_launch: Option<OwnedLaunchCommitmentV1>,
 }
 
-/// The owned decision and supervised reservation members (G05/E3) are not
-/// wired yet. Until they are, an owned launch can never pass its Decision,
-/// so the broker completes its reservation as a durable rejection before
-/// any preparation, and the exchanges below refuse both members.
-pub(crate) const OWNED_DECISION_MEMBERS_AVAILABLE: bool = false;
+/// The owned decision and supervised reservation members (G05/E3) are wired on
+/// `broker_execution_owned_v1`.
+pub(crate) const OWNED_DECISION_MEMBERS_AVAILABLE: bool = true;
 
 impl fmt::Debug for OwnedExecutionClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -154,7 +168,16 @@ impl OwnedExecutionClient {
             transport,
             redactor,
             authority,
+            reservation_subject: None,
+            native_launch: None,
         }
+    }
+
+    /// Attach the engaged broker subject pins required for owned supervised
+    /// reservations.
+    pub(crate) fn with_reservation_subject(mut self, subject: OwnedReservationSubjectV1) -> Self {
+        self.reservation_subject = Some(subject);
+        self
     }
 
     /// Exact member exchange: the shared contract fixes the method, the path
@@ -307,7 +330,23 @@ impl ExecutionControlV1 {
                 transport: Arc::clone(&client.transport),
                 redactor: client.redactor.union(&Redactor::new(secrets)),
                 authority: client.authority,
+                reservation_subject: client.reservation_subject.clone(),
+                native_launch: client.native_launch.clone(),
             })),
+        }
+    }
+
+    /// Bind an owned execution channel to the job's committed native launch.
+    pub(crate) fn with_native_launch(self, launch: Option<OwnedLaunchCommitmentV1>) -> Self {
+        match (self, launch) {
+            (Self::Owned(client), Some(launch)) => Self::Owned(Arc::new(OwnedExecutionClient {
+                transport: Arc::clone(&client.transport),
+                redactor: client.redactor.clone(),
+                authority: client.authority,
+                reservation_subject: client.reservation_subject.clone(),
+                native_launch: Some(launch),
+            })),
+            (other, _) => other,
         }
     }
 
@@ -348,8 +387,53 @@ impl ExecutionControlV1 {
         }
     }
 
+    /// Deliver one worker-scoped execution or retirement event. On the owned
+    /// channel this uses the closed `ExecutionEvents` member bound to the
+    /// admitted `(worker_id, attempt_id)` rather than general ingestion.
+    pub(crate) async fn post_worker_event(
+        &self,
+        worker: Option<(&str, &str)>,
+        event: &crate::model::Event,
+        control_only: bool,
+    ) -> Result<i64> {
+        match self {
+            Self::Runner(client) => {
+                let value = serde_json::to_value(event)?;
+                if control_only {
+                    client.post_control_event(value).await
+                } else {
+                    client.post_event(value).await
+                }
+            }
+            Self::Owned(client) => {
+                let (worker_id, attempt_id) =
+                    worker.context("owned execution events require an admitted worker")?;
+                let request = OwnedExecutionEventRequestV1 {
+                    version: 1,
+                    worker_id: worker_id.to_owned(),
+                    attempt_id: attempt_id.to_owned(),
+                    event: event.clone(),
+                };
+                request.validate(worker_id)?;
+                let result: OwnedExecutionEventResultV1 = client
+                    .post_worker(Member::ExecutionEvents, worker_id, &request)
+                    .await?;
+                ensure!(
+                    result.version == 1
+                        && result.worker_id == worker_id
+                        && result.attempt_id == attempt_id
+                        && result.audit_seq > 0
+                        && crate::control::hash(&result.audit_hash).is_ok(),
+                    "owned execution event receipt differs from the admitted worker"
+                );
+                Ok(result.audit_seq)
+            }
+        }
+    }
+
     /// Control-plane audit event of the historical transport. The owned
     /// execution events member carries its own bounded kinds per worker.
+    #[cfg(test)]
     pub(crate) async fn post_control_event(&self, event: Value) -> Result<i64> {
         match self {
             Self::Runner(client) => client.post_control_event(event).await,
@@ -360,6 +444,7 @@ impl ExecutionControlV1 {
     }
 
     /// General event ingestion of the historical transport only.
+    #[cfg(test)]
     pub(crate) async fn post_event(&self, event: Value) -> Result<i64> {
         match self {
             Self::Runner(client) => client.post_event(event).await,
@@ -493,16 +578,76 @@ async fn runner_exchange(client: &AuditClient, input: Operation) -> Result<Opera
     })
 }
 
-/// The same exchanges on the owned execution members. The worker and arm
-/// identifiers of the route come from the exact typed request; the decision
-/// and the supervised reservation are refused until their members are wired.
+/// The same exchanges on the owned execution members. The launch, worker and
+/// arm identifiers of each route come strictly from the committed launch
+/// metadata or the exact typed request.
 async fn owned_exchange(client: &OwnedExecutionClient, input: Operation) -> Result<Operation> {
     Ok(match input {
-        // OWNED_DECISION_MEMBERS_AVAILABLE stays false until these are wired.
-        Operation::Decision { .. } | Operation::Admission { .. } => {
-            return Err(anyhow!(
-                "the owned decision and reservation members are not available to this broker"
-            ));
+        Operation::Decision { request, .. } => {
+            ensure!(
+                !request.human_approved && request.approval_hash.is_none(),
+                "owned initial decision refuses human approval parameters"
+            );
+            let launch = client
+                .native_launch
+                .as_ref()
+                .context("owned initial decision requires a committed native launch")?;
+            let wire = OwnedInitialDecisionRequestV1 {
+                version: 1,
+                material_hash: launch.material_hash.clone(),
+            };
+            wire.validate()?;
+            let target =
+                OwnedExecutionTargetV1::launch(Member::InitialDecision, launch.launch_operation_id)
+                    .map_err(|code| anyhow!("invalid owned execution target: {code}"))?;
+            let result: OwnedInitialDecisionResultV1 = client
+                .exchange(target, Some(serde_json::to_vec(&wire)?))
+                .await?;
+            ensure!(
+                result.version == 1
+                    && result.launch_operation_id == launch.launch_operation_id
+                    && result.material_hash == launch.material_hash
+                    && serde_json::to_value(&result.request)? == serde_json::to_value(&request)?,
+                "owned initial decision response differs from the committed launch"
+            );
+            let response = DecisionAnswerV1::new(result.decision, result.receipt)?;
+            Operation::Decision {
+                request,
+                response: Some(response),
+            }
+        }
+        Operation::Admission { request, .. } => {
+            let launch = client
+                .native_launch
+                .as_ref()
+                .context("owned supervised reservation requires a committed native launch")?;
+            let subject = client
+                .reservation_subject
+                .as_ref()
+                .context("owned supervised reservation requires an engaged broker subject")?;
+            let wire = OwnedSupervisedReservationRequestV1 {
+                version: OWNED_RESERVATION_VERSION_V1,
+                profile: OWNED_RESERVATION_PROFILE_V1.to_owned(),
+                subject: subject.clone(),
+                admission: request.clone(),
+                launch_operation_id: Some(launch.launch_operation_id),
+                launch_material_hash: Some(launch.material_hash.clone()),
+            };
+            wire.validate().map_err(|code| {
+                anyhow!("invalid owned supervised reservation request: {code:?}")
+            })?;
+            let target = OwnedExecutionTargetV1::broker(Member::SupervisedReservation)
+                .map_err(|code| anyhow!("invalid owned execution target: {code}"))?;
+            let result: OwnedSupervisedReservationResultV1 = client
+                .exchange(target, Some(serde_json::to_vec(&wire)?))
+                .await?;
+            result.verify_for(&wire).map_err(|code| {
+                anyhow!("owned supervised reservation response mismatch: {code:?}")
+            })?;
+            Operation::Admission {
+                request,
+                response: Some(result.admission),
+            }
         }
         Operation::WorkerMutation { request, .. } => {
             let response = client

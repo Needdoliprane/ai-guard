@@ -327,6 +327,27 @@ impl ProviderCredentialRefV1 {
     }
 }
 
+/// Immutable native launch commitment persisted in an owned broker job's
+/// intent so crash recovery and retries always address the exact committed
+/// launch operation and material digest.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnedLaunchCommitmentV1 {
+    pub launch_operation_id: Uuid,
+    pub material_hash: String,
+}
+impl fmt::Debug for OwnedLaunchCommitmentV1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OwnedLaunchCommitmentV1(<private>)")
+    }
+}
+impl OwnedLaunchCommitmentV1 {
+    fn validate(&self) -> IntentResult<()> {
+        require(!self.launch_operation_id.is_nil())?;
+        crate::control::hash(&self.material_hash).map_err(|_| IntentError::InvalidIntent)
+    }
+}
+
 #[derive(Clone, Serialize)]
 pub struct ExecutionIntentV1 {
     version: u32,
@@ -339,6 +360,8 @@ pub struct ExecutionIntentV1 {
     provider_credential: Option<ProviderCredentialRefV1>,
     #[serde(skip_serializing_if = "Option::is_none")]
     egress: Option<EgressLaunchV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_launch: Option<OwnedLaunchCommitmentV1>,
 }
 impl fmt::Debug for ExecutionIntentV1 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -358,6 +381,8 @@ struct IntentWire {
     provider_credential: Option<ProviderCredentialRefV1>,
     #[serde(default)]
     egress: Option<EgressLaunchV1>,
+    #[serde(default)]
+    native_launch: Option<OwnedLaunchCommitmentV1>,
 }
 impl<'de> Deserialize<'de> for ExecutionIntentV1 {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -374,6 +399,7 @@ impl<'de> Deserialize<'de> for ExecutionIntentV1 {
             provider_input: v.provider_input,
             provider_credential: v.provider_credential,
             egress: v.egress,
+            native_launch: v.native_launch,
         };
         intent
             .validate()
@@ -405,9 +431,16 @@ impl ExecutionIntentV1 {
         provider_input: Option<RunOptions>,
         credential: Option<(Uuid, String, String)>,
         egress: Option<EgressLaunchV1>,
+        native_launch: Option<OwnedLaunchCommitmentV1>,
     ) -> IntentResult<Self> {
         let intent = Self {
-            version: if egress.is_some() { 2 } else { 1 },
+            version: if native_launch.is_some() {
+                3
+            } else if egress.is_some() {
+                2
+            } else {
+                1
+            },
             plan_version,
             operation_id,
             session,
@@ -422,6 +455,7 @@ impl ExecutionIntentV1 {
                 })
             }),
             egress,
+            native_launch,
         };
         intent.validate()?;
         Ok(intent)
@@ -466,6 +500,9 @@ impl ExecutionIntentV1 {
     pub fn egress(&self) -> Option<&EgressLaunchV1> {
         self.egress.as_ref()
     }
+    pub fn native_launch(&self) -> Option<&OwnedLaunchCommitmentV1> {
+        self.native_launch.as_ref()
+    }
     pub(crate) fn request_data(&self) -> &DecisionRequest {
         &self.initial_request.0
     }
@@ -482,14 +519,21 @@ impl ExecutionIntentV1 {
 
     fn validate_shape(&self) -> IntentResult<()> {
         if !matches!(
-            (self.version, self.egress.is_some()),
-            (1, false) | (2, true)
+            (
+                self.version,
+                self.egress.is_some(),
+                self.native_launch.is_some()
+            ),
+            (1, false, false) | (2, true, false) | (3, _, true)
         ) || !(1..=3).contains(&self.plan_version)
         {
             return Err(IntentError::UnsupportedVersion);
         }
         require(!self.operation_id.is_nil() && !self.session.is_nil())?;
         self.initial_options.validate(false)?;
+        if let Some(launch) = &self.native_launch {
+            launch.validate()?;
+        }
         if let Some(egress) = &self.egress {
             egress.validate().map_err(|_| IntentError::InvalidIntent)?;
             let options = &self.initial_options.0;

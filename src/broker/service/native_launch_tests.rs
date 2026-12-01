@@ -508,11 +508,11 @@ async fn a_launch_is_reserved_once_and_replayed_from_the_journal() {
         replayed,
     } = first
     else {
-        panic!("the unwired decision member completes the reservation as a rejection");
+        panic!("without an enforcer the start gate completes the reservation as a rejection");
     };
     assert_eq!(operation_id, operation);
     assert_eq!(phase, RejectionPhaseV1::SubmissionPreparation);
-    assert_eq!(code, RejectionCodeV1::DecisionUnavailable);
+    assert_eq!(code, RejectionCodeV1::PreparationFailed);
     assert!(!replayed);
     assert_eq!(fixture.calls(), 1);
     // A lost reply: the same launch is answered from the durable journal,
@@ -766,14 +766,14 @@ async fn a_local_emergency_stop_takes_the_durable_stop_path_without_a_key() {
     );
 }
 
-/// Review M1 (29 November 2026): with the start gate open, an owned launch
-/// whose decision member is unwired is still rejected durably right after
-/// its reservation. Nothing reaches the start gate, the source, the
-/// submission preparation or the enforcer, and nothing waits for a
-/// reconciliation that no owned path could perform.
+/// With the start gate open and owned decision members wired, an owned launch
+/// whose source identity matches its target is accepted durably, records its
+/// immutable native launch commitment in the journal, and replays the exact
+/// acceptance without a second material read; a divergent source identity is
+/// rejected cleanly before acceptance.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_open_start_gate_still_rejects_an_unwired_owned_launch_before_any_preparation() {
+async fn an_open_start_gate_accepts_a_verified_owned_launch_and_replays_it() {
     // A short root keeps the peer's Unix paths within their native bound.
     let root = tempfile::Builder::new()
         .prefix("ag-m1-")
@@ -784,19 +784,20 @@ async fn an_open_start_gate_still_rejects_an_unwired_owned_launch_before_any_pre
         &root.path().canonicalize().unwrap(),
     )
     .await;
-    let launch_id = Uuid::new_v4();
-    let fixture = Fixture::with_enforcer(
-        vec![material(launch_id)],
+    // First, mismatched source_identity_hash still rejects cleanly before acceptance.
+    let bad_launch = Uuid::new_v4();
+    let bad_fixture = Fixture::with_enforcer(
+        vec![material(bad_launch)],
         Some(ServiceEnforcer::Native(enforcer.clone().into())),
     )
     .unwrap();
     assert_eq!(
-        fixture.service.require_starts().await,
+        bad_fixture.service.require_starts().await,
         Ok(()),
         "the start gate is open"
     );
-    let reply = fixture
-        .send(OWNED_ENVELOPE_VERSION, "", launch(launch_id))
+    let reply = bad_fixture
+        .send(OWNED_ENVELOPE_VERSION, "", launch(bad_launch))
         .await
         .unwrap();
     let BrokerReplyV1::Rejected {
@@ -807,33 +808,169 @@ async fn an_open_start_gate_still_rejects_an_unwired_owned_launch_before_any_pre
         ..
     } = reply
     else {
-        panic!("an unwired decision member rejects the reservation");
+        panic!("mismatched source identity rejects before acceptance");
     };
-    assert_eq!(operation_id, Fixture::operation(launch_id));
+    assert_eq!(operation_id, Fixture::operation(bad_launch));
     assert_eq!(phase, RejectionPhaseV1::SubmissionPreparation);
-    assert_eq!(code, RejectionCodeV1::DecisionUnavailable);
+    assert_eq!(code, RejectionCodeV1::PreparationFailed);
     assert!(!replayed);
-    assert_eq!(fixture.calls(), 1, "only the launch material was read");
-    let job = fixture
-        .service
-        .profile_jobs(PROFILE)
-        .unwrap()
-        .job(operation_id)
-        .unwrap();
-    assert!(job.source().unwrap().is_none(), "no source was opened");
+    assert_eq!(bad_fixture.calls(), 1, "only the launch material was read");
     assert_eq!(
         enforcer.status().await.unwrap().slot_count(),
         0,
         "the enforcer received nothing"
     );
-    // The durable rejection answers every replay; nothing is pending.
+
+    // Now build a fixture whose launch material commits to the exact authorized source identity.
+    let launch_id = Uuid::new_v4();
+    let fixture = Fixture::with_enforcer(
+        Vec::new(),
+        Some(ServiceEnforcer::Native(enforcer.clone().into())),
+    )
+    .unwrap();
+    let profile = fixture.service.registry.profile(PROFILE).unwrap().clone();
+    let source_path = fixture
+        .service
+        .registry
+        .native_launch_source(PROFILE, id(TARGET))
+        .unwrap()
+        .to_owned();
+    let expected_identity = AuthorizedSource::open(&source_path, &profile.source_roots)
+        .unwrap()
+        .identity_hash()
+        .unwrap();
+    let mut matching = material(launch_id);
+    matching.execution.source_identity_hash = expected_identity;
+    let matching_hash = matching.material_hash().unwrap();
+    let matching_bytes = serde_json::to_vec(&matching).unwrap();
+    // Install the matching material in a fresh fixture that shares the same enforcer.
+    // Re-open source on the new fixture's directory so the source identity matches that directory.
+    drop(fixture);
+    let directory = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let base = directory.path().canonicalize().unwrap();
+    for child in ["broker", "config", "sources", "sources/project", "exports"] {
+        Directory::open_or_create(&base.join(child)).unwrap();
+    }
+    let registry_root = Directory::open_or_create(&base.join("registry")).unwrap();
+    let file = registry_root
+        .persistent_create(
+            "registry.json",
+            &serde_json::to_vec(&registry_wire(&base)).unwrap(),
+        )
+        .unwrap();
+    file.persistent_sync().unwrap();
+    registry_root.sync().unwrap();
+    let registry = Registry::load(file.path()).unwrap();
+    let profile = registry.profile(PROFILE).unwrap().clone();
+    let real_identity =
+        AuthorizedSource::open(&base.join("sources/project"), &profile.source_roots)
+            .unwrap()
+            .identity_hash()
+            .unwrap();
+    let mut good_material = material(launch_id);
+    good_material.execution.source_identity_hash = real_identity;
+    let good_hash = good_material.material_hash().unwrap();
+    let _ = (matching_hash, matching_bytes);
+    let gateway = Arc::new(FixtureGateway {
+        responses: BTreeMap::from([(
+            material_path(launch_id),
+            serde_json::to_vec(&good_material).unwrap(),
+        )]),
+        calls: Mutex::new(Vec::new()),
+    });
+    let transport: Arc<dyn crate::runner::broker::OwnedExecutionTransport> = gateway.clone();
+    let channel = OwnedProfileExecution {
+        client: Arc::new(crate::runner::broker::OwnedExecutionClient::new(
+            transport,
+            Redactor::new(Vec::new()),
+            Uuid::from_u128(0x5eed_0000_0000_4000_8000_0000_0000_0001),
+        )),
+        broker_id: id(BROKER),
+    };
+    assert!(
+        registry
+            .owned_executions
+            .set(BTreeMap::from([(PROFILE.to_owned(), Arc::new(channel))]))
+            .is_ok()
+    );
+    let service = Arc::new(Service {
+        registry: Arc::new(registry),
+        root: Directory::open_existing(&base.join("broker")).unwrap(),
+        material: Arc::new(Material {
+            literals: Vec::new(),
+            files: Vec::new(),
+            parents: Vec::new(),
+            exclusions: FsExclusions::new(),
+            complete: true,
+        }),
+        profiles: BTreeMap::from([(PROFILE.into(), Arc::new(ProfileJobs::new()))]),
+        enforcer: Some(ServiceEnforcer::Native(enforcer.clone().into())),
+        stop_enforcer: None,
+        blocking: Arc::new(Semaphore::new(1)),
+        preparation: Arc::new(Semaphore::new(1)),
+        execution: Arc::new(Semaphore::new(1)),
+        cold_owners: retained_audit::ColdOwners::new(1).unwrap(),
+        full_owners: FullOwners::new(1).unwrap(),
+        stopping: Arc::new(AtomicBool::new(false)),
+        fenced: Arc::new(AtomicBool::new(false)),
+    });
+    let accepted = service
+        .dispatch(EnvelopeV1 {
+            version: OWNED_ENVELOPE_VERSION,
+            profile_id: PROFILE.into(),
+            credential: String::new(),
+            request: launch(launch_id),
+        })
+        .await
+        .unwrap();
+    assert!(
+        accepted.run.is_some(),
+        "accepted launch prepares deferred execution"
+    );
+    let BrokerReplyV1::Accepted {
+        operation_id,
+        replayed,
+        ..
+    } = accepted.reply
+    else {
+        panic!("matching native launch must be accepted");
+    };
+    assert_eq!(operation_id, Fixture::operation(launch_id));
+    assert!(!replayed);
+    assert_eq!(gateway.calls.lock().unwrap().len(), 1);
+    let scope = crate::broker::service::profile_journal_scope(&service.registry, &profile).unwrap();
+    let writer = service.writer(PROFILE, &scope).await.unwrap();
+    let stored = writer.load(operation_id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.intent().native_launch(),
+        Some(&crate::broker::intent::OwnedLaunchCommitmentV1 {
+            launch_operation_id: launch_id,
+            material_hash: good_hash,
+        })
+    );
+    // Replay returns the exact durable acceptance without reading material again.
+    let replayed = service
+        .dispatch(EnvelopeV1 {
+            version: OWNED_ENVELOPE_VERSION,
+            profile_id: PROFILE.into(),
+            credential: String::new(),
+            request: launch(launch_id),
+        })
+        .await
+        .unwrap();
+    assert!(replayed.run.is_none());
     assert!(matches!(
-        fixture
-            .send(OWNED_ENVELOPE_VERSION, "", launch(launch_id))
-            .await,
-        Ok(BrokerReplyV1::Rejected { replayed: true, .. })
+        replayed.reply,
+        BrokerReplyV1::Accepted {
+            operation_id: same,
+            replayed: true,
+            ..
+        } if same == operation_id
     ));
-    assert_eq!(fixture.calls(), 1);
+    assert_eq!(gateway.calls.lock().unwrap().len(), 1);
 }
 
 /// Review n9: the retirement reconciler does not skip an owned profile, it
@@ -1142,7 +1279,7 @@ mod poller_tests {
         assert_eq!(cursor.after, Some(2));
         assert!(cursor.deferred.is_empty(), "a final refusal is not kept");
         // The unknown launch was refused at its material read; the open one
-        // reached its durable rejection, the unwired decision member's.
+        // reached its durable rejection at the closed start gate (no enforcer).
         assert_eq!(
             fixture.service.native_execute(PROFILE, unknown).await,
             EntryOutcome::Refused(BrokerErrorCodeV1::NotFound)
@@ -1150,7 +1287,7 @@ mod poller_tests {
         assert!(matches!(
             fixture.send(OWNED_ENVELOPE_VERSION, "", launch(open)).await,
             Ok(BrokerReplyV1::Rejected {
-                code: RejectionCodeV1::DecisionUnavailable,
+                code: RejectionCodeV1::PreparationFailed,
                 replayed: true,
                 ..
             })

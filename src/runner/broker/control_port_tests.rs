@@ -221,19 +221,38 @@ async fn a_positive_answer_carrying_the_bearer_is_refused() {
 }
 
 #[tokio::test]
-async fn the_decision_reservation_and_general_events_are_refused_before_any_exchange() {
+async fn unattached_decision_reservation_and_general_events_are_refused_before_any_exchange() {
     let (fake, control) = control(200, receipt());
     let request: crate::model::DecisionRequest = serde_json::from_value(json!({
-        "request_id": "r", "profile": "strict",
+        "request_id": "11111111-1111-4111-8111-111111111111", "profile": "strict",
         "command": {"argv": ["/bin/true"], "cwd": "/workspace"},
         "project_id": null, "sandbox_id": null, "agent_id": null, "session_id": null,
         "correlation_id": null, "trace_id": null,
     }))
     .unwrap();
+    // Without a committed native launch, Decision refuses before any exchange.
     assert!(
         control
             .exchange(Operation::Decision {
-                request,
+                request: request.clone(),
+                response: None,
+            })
+            .await
+            .is_err()
+    );
+    // Even with a committed native launch, human_approved is refused before any exchange.
+    let launch = OwnedLaunchCommitmentV1 {
+        launch_operation_id: Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap(),
+        material_hash: "a".repeat(64),
+    };
+    let bound = control.clone().with_native_launch(Some(launch));
+    let mut approved = request;
+    approved.human_approved = true;
+    approved.approval_hash = Some("b".repeat(64));
+    assert!(
+        bound
+            .exchange(Operation::Decision {
+                request: approved,
                 response: None,
             })
             .await
@@ -445,5 +464,126 @@ async fn a_provider_activity_refusal_keeps_its_execution_code() {
     assert_eq!(
         fake.calls.lock().unwrap()[0].1,
         format!("/api/v1/owned/brokers/workers/{WORKER}/provider-activity")
+    );
+}
+
+#[tokio::test]
+async fn owned_decision_and_worker_events_verify_commitments_and_survive_secret_union() {
+    let launch_op = Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap();
+    let material_hash = "c".repeat(64);
+    let request: crate::model::DecisionRequest = serde_json::from_value(json!({
+        "request_id": "11111111-1111-4111-8111-111111111111",
+        "profile": "strict",
+        "command": {"argv": ["/bin/true"], "cwd": "/workspace"},
+        "project_id": "target-92a3b4c5-d6e7-4f80-8192-a3b4c5d6e7f8",
+        "sandbox_id": "8192a3b4-c5d6-4e7f-9081-92a3b4c5d6e7",
+        "agent_id": "generic-8192a3b4-c5d6-4e7f-9081-92a3b4c5d6e7",
+        "session_id": "8192a3b4-c5d6-4e7f-9081-92a3b4c5d6e7",
+        "correlation_id": launch_op.to_string(),
+        "trace_id": null,
+    }))
+    .unwrap();
+    let request_hash = crate::policy::request_hash(&request);
+    let decision_result = json!({
+        "version": 1,
+        "launch_operation_id": launch_op,
+        "material_hash": material_hash,
+        "request": request,
+        "decision": {
+            "outcome": "allow",
+            "engine": "deterministic",
+            "rule": "strict.allow",
+            "reason": "allowed",
+        },
+        "receipt": {
+            "version": 1,
+            "request_id": request.request_id,
+            "request_hash": request_hash,
+            "phase": "initial",
+            "audit_seq": 11,
+            "audit_hash": "d".repeat(64),
+        },
+        "replayed": false,
+    });
+    let (fake, base) = control(200, decision_result.clone());
+    let bound = base
+        .with_native_launch(Some(OwnedLaunchCommitmentV1 {
+            launch_operation_id: launch_op,
+            material_hash: material_hash.clone(),
+        }))
+        .with_secrets(vec!["job-secret-token-0123456789".into()]);
+    let answered = bound
+        .exchange(Operation::Decision {
+            request: request.clone(),
+            response: None,
+        })
+        .await
+        .unwrap();
+    let Operation::Decision {
+        response: Some(answer),
+        ..
+    } = answered
+    else {
+        panic!("owned decision acknowledgement missing");
+    };
+    assert_eq!(answer.receipt().audit_seq, 11);
+    assert_eq!(
+        fake.calls.lock().unwrap()[0].1,
+        format!("/api/v1/owned/brokers/launches/{launch_op}/decision")
+    );
+
+    // A tampered decision answer with a divergent material_hash is refused.
+    let mut tampered = decision_result;
+    tampered["material_hash"] = json!("e".repeat(64));
+    let (_fake, bad_control) = control(200, tampered);
+    let bad_bound = bad_control.with_native_launch(Some(OwnedLaunchCommitmentV1 {
+        launch_operation_id: launch_op,
+        material_hash,
+    }));
+    assert!(
+        bad_bound
+            .exchange(Operation::Decision {
+                request,
+                response: None,
+            })
+            .await
+            .is_err()
+    );
+
+    // Worker-scoped ExecutionEvents routes to /workers/{id}/events and refuses missing worker.
+    let event_id = "44444444-4444-4444-8444-444444444444";
+    let mut event = crate::model::Event::new("broker.batch.scan");
+    event.id = event_id.into();
+    event.source = "broker".into();
+    event.provenance = "declared".into();
+    event.session_id = Some("8192a3b4-c5d6-4e7f-9081-92a3b4c5d6e7".into());
+    event.data = json!({"version": 1, "worker_id": WORKER, "changed_files": 0});
+    let (ev_fake, ev_control) = control(
+        200,
+        json!({
+            "version": 1,
+            "worker_id": WORKER,
+            "attempt_id": ATTEMPT,
+            "event_id": event_id,
+            "audit_seq": 42,
+            "audit_hash": "f".repeat(64),
+            "replayed": false,
+        }),
+    );
+    assert!(
+        ev_control
+            .post_worker_event(None, &event, false)
+            .await
+            .is_err()
+    );
+    assert!(ev_fake.calls.lock().unwrap().is_empty());
+    let seq = ev_control
+        .post_worker_event(Some((WORKER, ATTEMPT)), &event, false)
+        .await
+        .unwrap();
+    assert_eq!(seq, 42);
+    assert_eq!(
+        ev_fake.calls.lock().unwrap()[0].1,
+        format!("/api/v1/owned/brokers/workers/{WORKER}/events")
     );
 }

@@ -317,11 +317,17 @@ impl Execution<'_> {
         // failure here still leaves this function owning the live Pending.
         let audit_result: Result<()> = async {
             let event_id = pending.intention_event_id();
-            let event = serde_json::to_value(pending.intention_event())?;
             let remaining = self.retirement_retry_remaining(arm, original_deadline)?;
-            let audit_seq = tokio::time::timeout(remaining, self.control.post_control_event(event))
-                .await
-                .context("retirement intention audit exceeded the original Arm deadline")??;
+            let audit_seq = tokio::time::timeout(
+                remaining,
+                self.control.post_worker_event(
+                    Some((arm.worker_id.as_str(), arm.attempt_id.as_str())),
+                    pending.intention_event(),
+                    true,
+                ),
+            )
+            .await
+            .context("retirement intention audit exceeded the original Arm deadline")??;
             let remaining = self.retirement_retry_remaining(arm, original_deadline)?;
             tokio::time::timeout(
                 remaining,
@@ -489,12 +495,25 @@ impl Execution<'_> {
 
     async fn deliver_pending_retirement_events(&self) {
         let delivery: Result<()> = async {
+            let worker = if self.control.owned_client().is_some() {
+                self.load().await.ok().and_then(|(_, draft)| {
+                    draft
+                        .worker()
+                        .ok()
+                        .map(|worker| (worker.worker_id.clone(), worker.attempt.attempt_id.clone()))
+                })
+            } else {
+                None
+            };
+            let worker_ref = worker
+                .as_ref()
+                .map(|(worker_id, attempt_id)| (worker_id.as_str(), attempt_id.as_str()));
             let stops = self.executor.writer.stops();
             let mut acknowledgements = Vec::new();
             for entry in stops.pending_retirement_events(self.operation).await? {
                 let seq = self
                     .control
-                    .post_control_event(serde_json::to_value(entry.event())?)
+                    .post_worker_event(worker_ref, entry.event(), true)
                     .await?;
                 acknowledgements.push((entry.event_id(), entry.input_hash().to_owned(), seq));
             }
@@ -559,21 +578,35 @@ impl Execution<'_> {
         }
         let event_id = pending.intention_event_id();
         let event = match intention {
-            Some(event) => serde_json::to_value(event)?,
-            None => {
-                let entry = checkpoint
-                    .outbox()
-                    .events()
-                    .iter()
-                    .find(|event| event.event_id() == event_id)
-                    .context("pending terminal retirement intention event missing from outbox")?;
-                serde_json::to_value(entry.event())?
-            }
+            Some(event) => event,
+            None => checkpoint
+                .outbox()
+                .events()
+                .iter()
+                .find(|event| event.event_id() == event_id)
+                .context("pending terminal retirement intention event missing from outbox")?
+                .event(),
         };
+        let worker = if self.control.owned_client().is_some() {
+            self.load().await.ok().and_then(|(_, draft)| {
+                draft
+                    .worker()
+                    .ok()
+                    .map(|worker| (worker.worker_id.clone(), worker.attempt.attempt_id.clone()))
+            })
+        } else {
+            None
+        };
+        let worker_ref = worker
+            .as_ref()
+            .map(|(worker_id, attempt_id)| (worker_id.as_str(), attempt_id.as_str()));
         let remaining = Self::terminal_retirement_remaining(deadline)?;
-        let audit_seq = tokio::time::timeout(remaining, self.control.post_control_event(event))
-            .await
-            .context("terminal retirement intention audit timed out")??;
+        let audit_seq = tokio::time::timeout(
+            remaining,
+            self.control.post_worker_event(worker_ref, event, true),
+        )
+        .await
+        .context("terminal retirement intention audit timed out")??;
         let remaining = Self::terminal_retirement_remaining(deadline)?;
         tokio::time::timeout(
             remaining,

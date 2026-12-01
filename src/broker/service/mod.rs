@@ -276,6 +276,11 @@ impl OwnedProfileExecution {
             transport,
             crate::redaction::Redactor::new(literals),
             enrolled,
+        )
+        .with_reservation_subject(
+            crate::broker_registry::owned_reservation::OwnedReservationSubjectV1::from_engaged(
+                subject,
+            ),
         );
         Ok(Self {
             client: Arc::new(client),
