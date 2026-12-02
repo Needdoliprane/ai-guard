@@ -36,7 +36,14 @@ Choisir un répertoire de contrôle privé (`0700`) **extérieur au projet et au
 
 ## 2. Diagnostiquer les prérequis et initialiser l'installation native
 
-Pour interroger un moteur Podman rootless en service, exécuter `"$AIGUARD_BIN" doctor --runtime podman`. Sur Docker Desktop rootful, l'option `--allow-rootful-runtime` de `doctor` indique l'acceptation explicite de ce profil.
+Pour interroger un moteur Podman rootless natif sur Linux ou FreeBSD, exécuter `"$AIGUARD_BIN" doctor --runtime podman`. Sur macOS, sélectionner le socket Unix de la machine Podman déjà démarrée (adapter le chemin ci-dessous si son socket se trouve ailleurs) :
+
+```sh
+PODMAN_SOCKET="$HOME/.local/share/containers/podman/machine/podman.sock"
+"$AIGUARD_BIN" doctor --runtime podman --runtime-endpoint "unix://$PODMAN_SOCKET"
+```
+
+Sur Docker Desktop rootful, l'option `--allow-rootful-runtime` de `doctor` indique l'acceptation explicite de ce profil.
 
 Initialiser l'installation native (base SQLite Store15 dédiée au tenant, espace de noms durable, compte opérateur local nominatif initial et credentials broker owned) :
 

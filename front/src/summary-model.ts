@@ -66,8 +66,28 @@ function closed(value: unknown, fields: readonly string[]): asserts value is Rec
   require(object(value) && Object.keys(value).length === fields.length && fields.every((field) => Object.hasOwn(value, field)));
 }
 const decimal = (value: unknown): value is string => typeof value === "string" && /^(0|[1-9][0-9]{0,38})$/.test(value);
-const instant = (value: unknown): value is string =>
-  typeof value === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?(Z|[+-]\d\d:\d\d)$/.test(value) && Number.isFinite(Date.parse(value));
+/** Strictly validates a calendar RFC3339 instant (up to 9 fractional digits) and returns UTC epoch nanoseconds. */
+export function parseRfc3339Nanoseconds(value: unknown): bigint | null {
+  if (typeof value !== "string" || value.length > 64) return null;
+  const parts = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$/.exec(value);
+  if (!parts) return null;
+  const [, year, month, day, hour, minute, second, fraction = "", zone] = parts;
+  if (!zone) return null;
+  const y = Number(year); const m = Number(month); const d = Number(day);
+  const hh = Number(hour); const mm = Number(minute); const ss = Number(second);
+  const days = [31, y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (m < 1 || m > 12 || d < 1 || d > days[m - 1]! || hh > 23 || mm > 59 || ss > 59) return null;
+  let offsetMinutes = 0;
+  if (zone !== "Z") {
+    const oh = Number(zone.slice(1, 3)); const om = Number(zone.slice(4, 6));
+    if (oh > 23 || om > 59) return null;
+    offsetMinutes = (zone[0] === "+" ? 1 : -1) * (oh * 60 + om);
+  }
+  const utcMs = Date.UTC(y, m - 1, d, hh, mm, ss) - offsetMinutes * 60_000;
+  if (!Number.isFinite(utcMs)) return null;
+  return BigInt(utcMs) * 1_000_000n + BigInt(fraction.padEnd(9, "0"));
+}
+const instant = (value: unknown): value is string => parseRfc3339Nanoseconds(value) !== null;
 const nullableInstant = (value: unknown) => value === null || instant(value);
 const hex64 = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 const oneOf = <T extends string>(values: readonly T[], value: unknown): value is T => (values as readonly unknown[]).includes(value);
@@ -103,10 +123,10 @@ function brokerRef(value: unknown): SummaryBrokerRef | null {
   return { broker_id: value.broker_id, state: value.state, last_received_at: value.last_received_at as string | null, lease_expires_at: value.lease_expires_at as string | null };
 }
 
-const SUMMARY_WINDOW_DURATION_MS: Record<Exclude<SummaryWindow, "all">, number> = {
-  "24h": 24 * 60 * 60 * 1000,
-  "7d": 7 * 24 * 60 * 60 * 1000,
-  "30d": 30 * 24 * 60 * 60 * 1000,
+const SUMMARY_WINDOW_DURATION_NS: Record<Exclude<SummaryWindow, "all">, bigint> = {
+  "24h": 24n * 60n * 60n * 1_000_000_000n,
+  "7d": 7n * 24n * 60n * 60n * 1_000_000_000n,
+  "30d": 30n * 24n * 60n * 60n * 1_000_000_000n,
 };
 
 export function parseHumanSummary(value: unknown, expected: { contextId: string; authorizationVersion: string }): HumanSummary {
@@ -120,10 +140,9 @@ export function parseHumanSummary(value: unknown, expected: { contextId: string;
   if (period.window === "all") {
     require(period.from === null);
   } else {
-    require(instant(period.from));
-    const fromMs = Date.parse(period.from);
-    const toMs = Date.parse(period.to as string);
-    require(Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs - fromMs === SUMMARY_WINDOW_DURATION_MS[period.window]);
+    const fromNs = parseRfc3339Nanoseconds(period.from);
+    const toNs = parseRfc3339Nanoseconds(period.to);
+    require(fromNs !== null && toNs !== null && toNs - fromNs === SUMMARY_WINDOW_DURATION_NS[period.window]);
   }
   const receipt = value.read_receipt;
   closed(receipt, ["request_id", "audit_event_id", "received_at"]);

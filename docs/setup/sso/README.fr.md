@@ -468,10 +468,13 @@ Le gateway borne en plus les tokens à 16 Kio et les transactions PKCE à 300 se
 ### Bornes d’admission des connexions (renouvellement CLI explicitement refusé sur `owned_sources`)
 
 Sur le profil natif `owned_sources`, le renouvellement CLI (`refresh`) n’est
-**pas proposé** dans le menu interactif `human sso` et reste explicitement refusé
-par le gateway (`503` / `command_refused`) : relancez une connexion `human sso`
-explicite (le renouvellement Web OIDC est pris en charge et qualifié séparément).
-Le tableau ci-dessous décrit les plafonds internes en mémoire du gateway pour les
+**pas proposé** dans le menu interactif `human sso` : une saisie manuelle de
+`refresh` est refusée localement par le CLI (`command_refused`, aucune requête
+HTTP émise et la session admise reste utilisable), tandis qu’un `POST` direct
+vers l’intention de renouvellement du gateway est refusé avec
+`503 identity_unavailable`. Relancez une connexion `human sso` explicite (le
+renouvellement Web OIDC est pris en charge et qualifié séparément). Le tableau
+ci-dessous décrit les plafonds internes en mémoire du gateway pour les
 connexions anonymes et la porte de renouvellement.
 
 | Borne dans un gateway en cours d'exécution | Plafond |

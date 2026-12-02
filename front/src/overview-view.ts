@@ -100,7 +100,7 @@ export class OverviewView {
   #visibility = () => {
     if (this.#closed) return;
     if (document.visibilityState !== "visible") { clearTimeout(this.#timer); this.#controller?.abort(); return; }
-    this.#schedule(true);
+    if (this.#host.preferences.cadence > 0 || this.#phase === "loading") this.#schedule(true);
   };
   #schedule(now = false) {
     clearTimeout(this.#timer);
@@ -243,7 +243,7 @@ export class OverviewView {
     row("resources", "Ressources", summary.sections.resources, (data) => states(data.by_kind, resourceLabel, RESOURCE_KINDS));
     row("decisions", `Décisions · ${windowLabel[summary.period.window]}`, summary.sections.decisions,
       (data) => states(data.by_outcome, decisionLabel, DECISION_OUTCOMES),
-      (data) => data.complete ? null : `Comptées depuis ${formatDate(data.oldest_counted_at, true)} seulement : budget de lecture du journal atteint.`);
+      (data) => data.complete ? null : `Résultat partiel : 20\u202f000 dernières entrées par séquence (plus ancienne observée : ${formatDate(data.oldest_counted_at, true)}) — budget de lecture du journal atteint.`);
     row("quota", "Quota du tenant", summary.sections.quota, (data) => [
       stat(data.held_workers, `workers réservés sur ${grouped(data.max_active_workers)}`),
       stat(data.held_cpu_millis, `milliCPU réservés sur ${grouped(data.max_cpu_millis)}`),

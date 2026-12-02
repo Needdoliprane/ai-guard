@@ -55,7 +55,7 @@ This is unrelated to broker business checkpoints and to the OIDC authentication 
 ## Prerequisites
 
 - The binary, built with the project toolchain: `cargo build --release --locked` produces `target/release/ai-guard-audit-checkpoint`.
-- An audit database at schema version 2 or later, in a private directory (`0700`) of the control account, with an ASCII file name and mode `0600`. A schema 1 database is refused with `audit_namespace_unavailable`; run the explicit maintenance `agentsandbox migrate-control --target-version 2` first.
+- An audit database at schema version 2 or later (native V1 uses Store15 initialized via `agentsandbox human-sources initialize-native`, or Store16), in a private directory (`0700`) of the control account, with an ASCII file name and mode `0600`. A historical schema 1 database is refused with `audit_namespace_unavailable` (the pre-V1 `migrate-control` subcommand is retired in V1 native; initialize a fresh native V1 installation or archive legacy databases under their original pre-V1 binary). Note that holding the database, signing key, and trust anchor under the same OS account is valid for local recipes only and does not provide independent compromise resistance.
 - A checkpoint directory and a key directory that are **not** the directory of the database. The key directory is never the checkpoint directory or a directory under it: the checkpoint directory is evidence that you copy, export and back up, and the private key must not travel with it.
 
 The examples use three locations; `key init` and `create --new-log` create the missing directories privately (`0700`):
@@ -391,8 +391,8 @@ Every error has a `code`, a `message`, a `detail` object and an `action`.
 | `database_truncated` | 2 | The database holds fewer events than a trusted signed position (`detail.position_source`, `detail.signed_at_log_index`) | Treat as rollback or truncation |
 | `database_diverged` | 2 | The database does not hold the signed hash at a trusted signed position | Treat the history as rewritten; preserve database and records |
 | `audit_chain_invalid` | 2 | The existing integrity reader already refuses the database, or the file is not a SQLite database | Preserve it and investigate |
-| `audit_schema_unversioned` | 2 | The database carries no schema version: it is empty or truncated, or a legacy database that the gateway has not upgraded yet (`detail.schema_objects`) | If a checkpoint was ever signed, treat as truncation; a legacy database is opened once by the gateway, then migrated with `migrate-control --target-version 2` |
-| `audit_namespace_unavailable` | 2 | Schema 1 database without control namespace | Run `migrate-control --target-version 2` |
+| `audit_schema_unversioned` | 2 | The database carries no schema version: it is empty or truncated, or a historical pre-V1 database (`detail.schema_objects`) | If a checkpoint was ever signed, treat as truncation; for a new V1 installation, initialize a fresh native Store15 with `human-sources initialize-native` (historical `migrate-control` is retired in V1) |
+| `audit_namespace_unavailable` | 2 | Historical schema 1 database without control namespace | Initialize a fresh native V1 installation (`human-sources initialize-native`) or retain the historical pre-V1 database under its original binary (`migrate-control` is retired in V1) |
 | `record_malformed`, `record_not_canonical`, `bundle_malformed` | 2 | A record or a bundle is not the strict, canonical form of its content | Obtain the records again |
 | `record_name_mismatch` | 2 | A record file, in a directory or given to `--previous-record`, holds a complete record other than the one its name announces (`detail.records`) | Treat the directory as altered: preserve it and compare it with an independent copy or export |
 | `no_independent_reference` | 2 | `--require-reference` and the anchor has no reference | Run `anchor advance` after a verification you accept |

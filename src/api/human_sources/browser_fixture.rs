@@ -776,7 +776,7 @@ fn seed_grant(opened: &NativeOpened, administrator: &PrincipalRefV1) -> Result<F
 }
 
 async fn seed(mode: FixtureMode) -> Result<(NativeFixture, FixtureSeed)> {
-    let fixture = NativeFixture::new_owned();
+    let fixture = NativeFixture::new_owned_local();
     if matches!(mode, FixtureMode::Workers | FixtureMode::Usage) {
         let seeded = seed_native_workers(&fixture, mode).await?;
         return Ok((fixture, seeded));

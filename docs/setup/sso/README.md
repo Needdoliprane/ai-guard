@@ -461,10 +461,13 @@ The gateway additionally limits tokens to 16 KiB and PKCE transactions to 300 se
 ### Login admission bounds (CLI refresh explicitly refused on `owned_sources`)
 
 On native `owned_sources`, interactive CLI `refresh` is **not offered** in the
-`human sso` menu and is explicitly refused by the gateway (`503` / `command_refused`):
-start a new explicit `human sso` login instead (Web OIDC refresh is supported and
-qualified separately). The in-memory accounting table below documents the gateway's
-internal capacity bounds for anonymous login work and the native refresh gate.
+`human sso` menu: typing `refresh` manually is rejected locally by the CLI
+(`command_refused`, zero HTTP request sent, and the current admitted session
+remains active), and a direct HTTP `POST` to the gateway refresh intent is
+refused with `503 identity_unavailable`. Start a new explicit `human sso` login
+instead (Web OIDC refresh is supported and qualified separately). The in-memory
+accounting table below documents the gateway's internal capacity bounds for
+anonymous login work and the native refresh gate.
 
 | Bound within one running gateway | Limit |
 |---|---|

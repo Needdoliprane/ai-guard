@@ -210,3 +210,53 @@ test("journal manual rolling period bounds both ends when browser and gateway cl
   ], { ...defaultEventFilter(), period: "24h", periodReference: null }, now);
   assert.deepEqual(result.map(({ metadata }) => metadata.id), ["at-start", "at-end"]);
 });
+
+test("manual overview cadence does not consume another read when a tab becomes visible", async (t) => {
+  let reads = 0;
+  const { view } = overview(t, new Set(["decisions"]), async () => { reads++; return summary(); });
+  view.start();
+  await settle();
+  assert.equal(reads, 1, "initial entry reads the selected context");
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await settle();
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await settle();
+  assert.equal(reads, 1, "returning to a manually refreshed tab must not issue an audited read");
+  await view.refresh();
+  assert.equal(reads, 2, "an explicit refresh is still available");
+});
+
+test("automatic overview cadence resumes with a fresh read on return to a visible tab", async (t) => {
+  let reads = 0;
+  const { view } = overview(t, new Set(["decisions"]), async () => { reads++; return summary(); });
+  view.start();
+  await settle();
+  const cadence = view.element.querySelectorAll("select").find((node) => node.id === "ov-cadence");
+  cadence.value = "30000";
+  cadence.dispatchEvent(new Event("change"));
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await settle();
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await settle();
+  assert.equal(reads, 2);
+});
+
+test("bounded decision summary states sequence-cap partial coverage without claiming continuous coverage", async (t) => {
+  const partial = summary();
+  partial.sections.decisions.data = {
+    by_outcome: { allow: "20000", deny: "0", review: "0" },
+    complete: false,
+    oldest_counted_at: "2026-11-28T12:00:00.001Z",
+  };
+  const { view } = overview(t, new Set(["decisions"]), async () => partial);
+  view.start();
+  await settle();
+  const row = view.element.querySelectorAll("tr").find((r) => r.dataset.ledgerRow === "decisions");
+  assert.ok(row);
+  assert.match(row.textContent, /budget|partiel|limite/i);
+  assert.doesNotMatch(row.textContent, /comptées depuis/i);
+});

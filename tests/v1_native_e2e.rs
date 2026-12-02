@@ -2833,7 +2833,7 @@ async fn owned_native_cli_export_authority_and_replay_e2e() -> Result<()> {
                                         format!(
                                             "{n} (total={}, bytes={len}): {}",
                                             revs.len(),
-                                            &s[len.saturating_sub(2400)..]
+                                            utf8_tail(&s, 2400)
                                         )
                                     })
                                 })
@@ -2922,7 +2922,11 @@ async fn owned_native_cli_export_authority_and_replay_e2e() -> Result<()> {
                                 .and_then(|(n, p)| {
                                     fs::read_to_string(p).ok().map(|s| {
                                         let len = s.len();
-                                        format!("{n} (total={}, bytes={len}): {}", revs.len(), &s[len.saturating_sub(2400)..])
+                                        format!(
+                                            "{n} (total={}, bytes={len}): {}",
+                                            revs.len(),
+                                            utf8_tail(&s, 2400)
+                                        )
                                     })
                                 })
                                 .unwrap_or_default();
@@ -3163,4 +3167,21 @@ fn an_owned_namespace_volume_created_by_this_test_is_selected_for_removal() {
         volume_cleanup_candidates(&owned, &before, &after),
         vec![&created.to_owned()]
     );
+}
+
+fn utf8_tail(text: &str, max_bytes: usize) -> &str {
+    let mut start = text.len().saturating_sub(max_bytes);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+#[test]
+fn utf8_tail_bounds_ascii_and_never_panics_on_unicode_boundary() {
+    assert_eq!(utf8_tail(&"x".repeat(2401), 2400).len(), 2400);
+    let unicode = format!("é{}", "x".repeat(2399));
+    let tail = utf8_tail(&unicode, 2400);
+    assert!(tail.len() <= 2400);
+    assert_eq!(tail, "x".repeat(2399));
 }

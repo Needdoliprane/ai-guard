@@ -29,15 +29,22 @@ publication. Le démarrage et les connexions fournisseur ont leurs preuves
 propres. [Installation HTTPS native](setup/sso/README.fr.md#préparer-la-v1-native-avec-un-fournisseur-https-approuvé)
 
 Sur ce profil Store15/Auth5, le gateway sert la configuration publique du
-CLI et des tickets anonymes de connexion à usage unique. Le CLI s’arrête
-au prévol lorsque `native_admission_available` vaut `false`. La connexion
-Web et l’admission nominative via l’IdP restent à raccorder.
+CLI, les tickets anonymes de connexion à usage unique, la connexion Web OIDC
+(avec renouvellement Web qualifié séparément) et l’admission nominative CLI
+PKCE S256 pour le fournisseur configuré. Le CLI s’arrête au prévol lorsque
+`native_admission_available` vaut `false`, et le renouvellement interactif CLI
+(`refresh`) reste explicitement refusé en mode `owned_sources`. La
+qualification d’un IdP d’entreprise tiers et d’un déploiement externe reste
+ouverte.
 [Prévol du CLI](setup/sso/README.fr.md#vérifier-ladmission-du-cli-natif)
 
-On this Store15/Auth5 profile, the gateway serves public CLI configuration
-and single-use anonymous login tickets. The CLI stops at preflight when
-`native_admission_available` is `false`. Web sign-in and named session
-admission through the IdP still require integration.
+On this Store15/Auth5 profile, the gateway serves public CLI configuration,
+single-use anonymous login tickets, Web OIDC sign-in (with Web refresh
+qualified separately), and named PKCE S256 CLI admission for the configured
+provider. The CLI stops at preflight when `native_admission_available` is
+`false`, and interactive CLI `refresh` remains explicitly refused in
+`owned_sources` mode. Qualification of external enterprise IdPs and production
+deployments remains open.
 [CLI preflight](setup/sso/README.md#check-native-cli-admission)
 
 ## Essayer sans configurer toute une infrastructure

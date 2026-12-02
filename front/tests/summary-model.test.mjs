@@ -130,3 +130,21 @@ test("a 24-hour summary accepts a coherent interval across a month boundary", ()
   reply.period = { window: "24h", from: "2026-11-30T12:00:00.000Z", to: reply.evaluated_at };
   assert.equal(parseHumanSummary(reply, expected).period.window, "24h");
 });
+
+test("summary validates exact nanosecond duration and calendar dates including equivalent offsets", () => {
+  const to = "2026-11-21T12:00:00.123456789Z";
+  const reply = summary();
+  reply.evaluated_at = to;
+  reply.period = { window: "24h", from: "2026-11-20T13:00:00.123456789+01:00", to };
+  assert.equal(parseHumanSummary(reply, expected).period.window, "24h");
+
+  const offBy1Ns = summary();
+  offBy1Ns.evaluated_at = to;
+  offBy1Ns.period = { window: "24h", from: "2026-11-20T12:00:00.123456788Z", to };
+  assert.throws(() => parseHumanSummary(offBy1Ns, expected));
+
+  const badLeap = summary();
+  badLeap.evaluated_at = "2026-02-29T12:00:00Z";
+  badLeap.period = { window: "24h", from: "2026-02-28T12:00:00Z", to: badLeap.evaluated_at };
+  assert.throws(() => parseHumanSummary(badLeap, expected));
+});

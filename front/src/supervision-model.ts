@@ -3,7 +3,7 @@
 import { OPERATION_FACTS, access as operationAccess, accessExplanation, accessState, adminDestinationState, can, destinationState, grantedUnavailable } from "./access-model.ts";
 import type { AccessState } from "./access-model.ts";
 import type { HumanBroker, HumanContext, HumanEvent, HumanOperation, HumanResource, HumanWorker, HumanWorkerAssociation, Principal, ResourceKind } from "./human-model.ts";
-import type { LedgerRow } from "./summary-model.ts";
+import { parseRfc3339Nanoseconds, type LedgerRow } from "./summary-model.ts";
 
 /** Presentation gating only, computed from the operation catalogue of the context. Rust authorizes every read; a missing flag means no request is sent. */
 export interface SupervisionAccess {
@@ -219,21 +219,25 @@ export function filterResources(resources: HumanResource[], filter: ResourceFilt
 export type EventPeriodFilter = "all" | "24h" | "7d" | "30d";
 export interface EventFilter { text: string; decision: "all" | "allow" | "deny" | "review" | "none"; provenance: "all" | HumanEvent["metadata"]["provenance"]; kind: "all" | ResourceKind; period?: EventPeriodFilter; periodReference?: string | null }
 export const defaultEventFilter = (): EventFilter => ({ text: "", decision: "all", provenance: "all", kind: "all", period: "all", periodReference: null });
-const periodWindowMs: Record<Exclude<EventPeriodFilter, "all">, number> = {
-  "24h": 24 * 60 * 60 * 1000,
-  "7d": 7 * 24 * 60 * 60 * 1000,
-  "30d": 30 * 24 * 60 * 60 * 1000,
+const periodWindowNs: Record<Exclude<EventPeriodFilter, "all">, bigint> = {
+  "24h": 24n * 60n * 60n * 1_000_000_000n,
+  "7d": 7n * 24n * 60n * 60n * 1_000_000_000n,
+  "30d": 30n * 24n * 60n * 60n * 1_000_000_000n,
 };
 export function filterEvents(events: HumanEvent[], filter: EventFilter, nowMs = Date.now()): HumanEvent[] {
   const terms = searchTerms(filter.text);
   const period = filter.period ?? "all";
   const hasReference = typeof filter.periodReference === "string" && filter.periodReference.length > 0;
-  const referenceMs = hasReference ? Date.parse(filter.periodReference as string) : nowMs;
-  const cutoff = period === "all" ? null : (Number.isFinite(referenceMs) ? referenceMs - periodWindowMs[period] : Number.NaN);
+  const referenceNs = period === "all"
+    ? null
+    : (hasReference
+      ? parseRfc3339Nanoseconds(filter.periodReference)
+      : (Number.isFinite(nowMs) ? BigInt(Math.trunc(nowMs)) * 1_000_000n : null));
+  const cutoffNs = period === "all" ? null : (referenceNs !== null ? referenceNs - periodWindowNs[period] : null);
   return events.filter(({ metadata }) => {
-    if (cutoff !== null) {
-      const received = Date.parse(metadata.received_at);
-      if (!Number.isFinite(received) || !Number.isFinite(cutoff) || received < cutoff || received > referenceMs) return false;
+    if (period !== "all") {
+      const receivedNs = parseRfc3339Nanoseconds(metadata.received_at);
+      if (receivedNs === null || referenceNs === null || cutoffNs === null || receivedNs < cutoffNs || receivedNs > referenceNs) return false;
     }
     return (filter.decision === "all" || (filter.decision === "none" ? metadata.decision === null : metadata.decision === filter.decision)) &&
       (filter.provenance === "all" || metadata.provenance === filter.provenance) &&
