@@ -10,7 +10,7 @@ Ce guide explique comment télécharger une release d'ai-guard, vérifier ce que
 
 | Fichier | Contenu |
 |---|---|
-| `ai-guard-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` | Binaires natifs (`bin/`, sans le générateur d'AC de démonstration, qui reste un outil local), `LICENSE`, `THIRD-PARTY-NOTICES`, `BUILD-INFO`. Construite sur Ubuntu 22.04. |
+| `ai-guard-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` | Binaires natifs (`bin/`, sans le générateur d'AC de démonstration, qui reste un outil local), `LICENSE`, `NOTICE`, `THIRD-PARTY-NOTICES`, `BUILD-INFO`. Construite sur Ubuntu 22.04. |
 | `ai-guard-vX.Y.Z-aarch64-apple-darwin.tar.gz` | Idem pour macOS sur puce Apple. Construite sur macOS 15. |
 | `ai-guard-vX.Y.Z-frontend.tar.gz` | Le bundle compilé du dashboard, avec la licence de Vite. |
 | `ai-guard-vX.Y.Z-release-metadata.tar.gz` | `manifest/release-manifest.json`, `manifest/sbom.cdx.json`, le `manifest/SHA256SUMS` propre à l'outil, `BUILD-INFO`, `LICENSE`. |
@@ -38,7 +38,7 @@ grep -F "  $FILE" SHA256SUMS | shasum -a 256 -c -      # Linux : sha256sum -c -
 
 ### Ce que ces vérifications prouvent, et ce qu'elles ne prouvent pas
 
-**Rien n'est signé cryptographiquement.** Il n'y a ni signature, ni attestation de build, ni provenance SLSA. `SHA256SUMS` est publié à côté des archives qu'il décrit : il détecte une corruption ou une confusion de fichiers, pas une page de release compromise, car qui peut modifier la release peut modifier les deux. Si ce risque compte pour vous, obtenez l'empreinte attendue de `SHA256SUMS` (ou de `release-manifest.json`) auprès d'un mainteneur par un canal de confiance distinct et comparez-la, ou construisez depuis les sources et comparez avec [`release verify`](README.fr.md#verify).
+**Rien n'est signé cryptographiquement.** Il n'y a ni signature, ni attestation de build, ni provenance SLSA. `SHA256SUMS` est publié à côté des archives qu'il décrit : il détecte une corruption ou une confusion de fichiers, pas une page de release compromise, car qui peut modifier la release peut modifier les deux. Pour contrôler une archive binaire téléchargée avec une valeur indépendante, obtenez le SHA-256 de cette archive ou du fichier `SHA256SUMS` à la racine de la release auprès d’un mainteneur par un canal de confiance distinct. Comparez directement l’empreinte de l’archive, ou validez d’abord l’empreinte de cette liste puis l’entrée de l’archive. Le fichier `release-manifest.json` distribué décrit la source et le SBOM et ne liste aucune archive compilée. Utilisez [`release verify --source-only`](README.fr.md#verify) pour vérifier ces métadonnées source.
 
 Chaque archive contient un fichier `BUILD-INFO`. Après extraction, vérifiez qu'il désigne le tag, le commit indiqué dans les notes de release et le run du workflow de release :
 

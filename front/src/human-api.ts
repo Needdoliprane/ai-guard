@@ -34,6 +34,22 @@ const codes = new Set(["authentication_required", "credential_invalid", "credent
   "channel_not_admitted", "session_closed", "binding_changed", "binding_expired", "delivery_unknown", "content_requires_redaction"]);
 const actions = new Set(["authenticate", "select_context", "review_permissions", "reduce_page", "retry", "contact_operator", "close_unused_streams", "reread"]);
 
+/** Maps a validated SSE terminal `event: error` payload to its contract HTTP status; malformed frames fail closed to 403. */
+function sseErrorStatus(value: unknown): number {
+  if (!object(value) || !object(value.error) || typeof value.error.code !== "string" || !codes.has(value.error.code) ||
+    !boundedText(value.error.message, 1024) || typeof value.error.retry_action !== "string" || !actions.has(value.error.retry_action)) {
+    return 403;
+  }
+  const code = value.error.code;
+  if (["authentication_required", "credential_invalid", "credential_expired", "identity_revoked"].includes(code)) return 401;
+  if (code === "audit_read_budget_exhausted" || code === "capacity_exhausted") return 429;
+  if (code === "identity_unavailable" || code === "audit_unavailable" || code === "stream_admission_unavailable") return 503;
+  if (code === "not_found") return 404;
+  if (code === "invalid_request" || code === "invalid_cursor") return 400;
+  if (code === "conflict") return 409;
+  return 403;
+}
+
 /** Native owned-source human API client. */
 export class HumanApiClient {
   #token: string;
@@ -485,11 +501,7 @@ export class HumanApiClient {
           if (new TextEncoder().encode(message.data).byteLength > 256 * 1024) throw new HumanContractError();
           if (message.event === "error") {
             const value = this.#parseText(message.data);
-            const code = object(value) && object(value.error) ? String(value.error.code) : "identity_unavailable";
-            const status = ["authentication_required", "credential_invalid", "credential_expired", "identity_revoked"].includes(code)
-              ? 401
-              : code === "audit_read_budget_exhausted" ? 429 : 403;
-            this.#reject(this.#parseError(value, status));
+            this.#reject(this.#parseError(value, sseErrorStatus(value)));
           }
           if (message.event !== "human_audit") return;
           const page = this.#validateEventPage(parseHumanEventPage(this.#parseText(message.data), false, "stream"), snapshot, selection);

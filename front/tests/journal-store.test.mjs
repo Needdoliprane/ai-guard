@@ -467,3 +467,69 @@ test("l’annonce du Journal est une phrase sans heure ni compte, muette pendant
   assert.equal(module.journalAnnouncement(refused.store.state), "Journal : lecture refusée, événements retirés.");
   refused.store.close();
 });
+
+test("par le client nominatif réel, une trame SSE 503 d’indisponibilité conserve la page et respecte retry_action sans simuler un 403", async (t) => {
+  present();
+  const cases = [
+    {
+      code: "identity_unavailable",
+      message: "The retained source is busy. Retry the same request.",
+      retry_action: "retry",
+      expectedLive: "retrying",
+      expectedTimers: [1000],
+      expectedListens: 2,
+    },
+    {
+      code: "audit_unavailable",
+      message: "The required identity or audit store is unavailable.",
+      retry_action: "contact_operator",
+      expectedLive: "refused",
+      expectedTimers: [],
+      expectedListens: 1,
+    },
+  ];
+  for (const scenario of cases) {
+    let listens = 0;
+    const invalidations = [];
+    const authLosses = [];
+    const api = new HumanApiClient("fixture-human-secret-123456789", {
+      onAuthentication: (error) => authLosses.push(error.code),
+      onContextInvalidated: (error) => invalidations.push(error.code),
+    }, async (path, init) => {
+      if (path.endsWith("/identity")) return Response.json({ ...identity(), contexts: [adminContext()] });
+      if (path.includes("/events/recent")) return Response.json(recentPage(newestFirst(10, 2)));
+      listens++;
+      if (listens === 2) {
+        return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true }));
+      }
+      return new Response(`event: error\ndata: ${JSON.stringify({ error: { code: scenario.code, message: scenario.message, retry_action: scenario.retry_action } })}\n\n`,
+        { status: 200, headers: { "content-type": "text/event-stream" } });
+    });
+    t.after(() => api.close());
+    await api.identity();
+    api.selectContext(contextId);
+    const time = clock();
+    const store = new module.JournalStore(api, time, () => {});
+    await store.open();
+    for (let turn = 0; turn < 50 && store.state.live === "connecting"; turn++) await tick();
+    assert.deepEqual(authLosses, []);
+    assert.deepEqual(invalidations, []);
+    assert.equal(api.context?.id, contextId, `${scenario.code} : le contexte reste retenu`);
+    assert.equal(store.state.phase, "ready", `${scenario.code} : pas de bascule en forbidden`);
+    assert.equal(store.state.stale, true, `${scenario.code} : la page conservée est marquée périmée`);
+    assert.equal(store.state.items.length, 2, `${scenario.code} : les événements affichés sont conservés`);
+    assert.ok(store.state.receipt, `${scenario.code} : le reçu de lecture reste visible`);
+    assert.equal(store.state.live, scenario.expectedLive);
+    assert.deepEqual([...time.timers.values()].map((entry) => entry.ms), scenario.expectedTimers);
+    if (scenario.retry_action === "retry") {
+      time.fire();
+      await tick();
+      assert.equal(listens, scenario.expectedListens, "la reprise rouvre une seconde écoute");
+    } else {
+      assert.equal(listens, scenario.expectedListens, "aucune reprise automatique sans action opérateur");
+      assert.match(store.state.liveMessage, /opérateur/i);
+    }
+    store.close();
+    api.close();
+  }
+});

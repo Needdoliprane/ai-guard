@@ -10,7 +10,7 @@ Use this guide to download an ai-guard release, check what you downloaded, insta
 
 | File | Content |
 |---|---|
-| `ai-guard-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` | Native binaries (`bin/`, without the demo CA generator, which stays a local tool), `LICENSE`, `THIRD-PARTY-NOTICES`, `BUILD-INFO`. Built on Ubuntu 22.04. |
+| `ai-guard-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` | Native binaries (`bin/`, without the demo CA generator, which stays a local tool), `LICENSE`, `NOTICE`, `THIRD-PARTY-NOTICES`, `BUILD-INFO`. Built on Ubuntu 22.04. |
 | `ai-guard-vX.Y.Z-aarch64-apple-darwin.tar.gz` | The same for macOS on Apple silicon. Built on macOS 15. |
 | `ai-guard-vX.Y.Z-frontend.tar.gz` | The compiled dashboard bundle, with the Vite licence. |
 | `ai-guard-vX.Y.Z-release-metadata.tar.gz` | `manifest/release-manifest.json`, `manifest/sbom.cdx.json`, the tool's own `manifest/SHA256SUMS`, `BUILD-INFO`, `LICENSE`. |
@@ -38,7 +38,7 @@ grep -F "  $FILE" SHA256SUMS | shasum -a 256 -c -      # Linux: sha256sum -c -
 
 ### What these checks prove, and what they do not
 
-**Nothing is cryptographically signed.** There is no signature, build attestation or SLSA provenance. `SHA256SUMS` is published beside the archives it describes, so it detects corruption and mix-ups but not a compromised release page: whoever can edit the release can edit both. If that matters to you, obtain the expected digest of `SHA256SUMS` (or of `release-manifest.json`) from a maintainer through a separate trusted channel and compare it, or build from source and compare with [`release verify`](README.md#verify).
+**Nothing is cryptographically signed.** There is no signature, build attestation or SLSA provenance. `SHA256SUMS` is published beside the archives it describes, so it detects corruption and mix-ups but not a compromised release page: whoever can edit the release can edit both. To check a downloaded binary archive against an independent value, obtain the SHA-256 of that archive or of the release’s top-level `SHA256SUMS` from a maintainer through a separate trusted channel. Compare the archive digest directly, or first validate the digest of that checksum list and then check the archive against its entry. The published `release-manifest.json` describes the source and SBOM and lists no built archives. Use [`release verify --source-only`](README.md#verify) to verify those source metadata.
 
 Each archive carries a `BUILD-INFO` file. After extraction, check that it names the tag, the commit shown in the release notes and the run of the release workflow:
 
