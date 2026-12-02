@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parseHumanSummary, humanSummaryUrl, countOf } from "../src/summary-model.ts";
+import { parseHumanSummary, humanSummaryUrl, countOf, parseRfc3339Nanoseconds } from "../src/summary-model.ts";
 
 const context = "c".repeat(64);
 const version = "a".repeat(64);
@@ -147,4 +147,21 @@ test("summary validates exact nanosecond duration and calendar dates including e
   badLeap.evaluated_at = "2026-02-29T12:00:00Z";
   badLeap.period = { window: "24h", from: "2026-02-28T12:00:00Z", to: badLeap.evaluated_at };
   assert.throws(() => parseHumanSummary(badLeap, expected));
+});
+
+test("parseRfc3339Nanoseconds preserves literal years 0000..0099 without mapping them to 1900..1999", () => {
+  const dayNs = 86_400_000_000_000n;
+  const end0099 = parseRfc3339Nanoseconds("0099-12-31T00:00:00Z");
+  const start0100 = parseRfc3339Nanoseconds("0100-01-01T00:00:00Z");
+  const end1999 = parseRfc3339Nanoseconds("1999-12-31T00:00:00Z");
+  assert.notEqual(end0099, null);
+  assert.notEqual(start0100, null);
+  assert.notEqual(end1999, null);
+  assert.equal(start0100 - end0099, dayNs);
+  assert.notEqual(end0099, end1999);
+
+  const reply = summary();
+  reply.evaluated_at = "0100-01-01T00:00:00Z";
+  reply.period = { window: "24h", from: "0099-12-31T00:00:00Z", to: reply.evaluated_at };
+  assert.equal(parseHumanSummary(reply, expected).period.window, "24h");
 });

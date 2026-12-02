@@ -83,7 +83,10 @@ export function parseRfc3339Nanoseconds(value: unknown): bigint | null {
     if (oh > 23 || om > 59) return null;
     offsetMinutes = (zone[0] === "+" ? 1 : -1) * (oh * 60 + om);
   }
-  const utcMs = Date.UTC(y, m - 1, d, hh, mm, ss) - offsetMinutes * 60_000;
+  const date = new Date(0);
+  date.setUTCFullYear(y, m - 1, d);
+  date.setUTCHours(hh, mm, ss, 0);
+  const utcMs = date.getTime() - offsetMinutes * 60_000;
   if (!Number.isFinite(utcMs)) return null;
   return BigInt(utcMs) * 1_000_000n + BigInt(fraction.padEnd(9, "0"));
 }

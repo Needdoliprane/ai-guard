@@ -9,7 +9,7 @@ This guide describes the offline maintenance command `agentsandbox audit-retenti
 | Deployment | What this guide delivers | Executed evidence |
 |---|---|---|
 | Native V1 SQLite tenant Store at format 15, created fresh and opened through its owned sources, on host paths of the control account | `plan`, `apply`, `verify` and `export` with the [owned-source options](#native-v1-tenant-store). The capability exists from the Store's creation; `install` refuses it | Software tests only (see engineering); not a runtime qualification |
-| Native SQLite Store at format 16 | **Not served yet**: the native SQLite16 owned startup and service writer are not available (engineering lot G05), so its owned sources cannot be opened for retention or backup | `BLOCKED` |
+| Native SQLite Store at format 16 | `audit-backup create` and `audit-backup verify` are served on format 16; retention pruning (`audit-retention`) and the served native SQLite16 gateway/service writer remain **not served yet** (engineering lot G05) | Software tests only for `audit-backup` (`store16_audit_backup_creates_verifies_and_detects_tampering`); retention `BLOCKED` |
 | SQLite store at format 13 (`--data`) | Every command below, on the historical path. V1 creates no format 13 store; this path leaves with the Legacy removal | Software tests on macOS ARM64 only (see engineering) |
 | SQLite store at format 14 | **Not served**: format 14 leaves the product | `NOT_APPLICABLE` |
 | MySQL tenant store (password or password + mTLS) | **Not served yet**: parity is a separate open lot | `NOT_RUN` |
@@ -196,7 +196,7 @@ Each command prints one JSON document. Exit status `0` is success, `2` a refusal
 | `snapshot_too_large` | The legacy view snapshot exceeds 8 MiB | Nothing was reclaimed |
 | `event_predates_archive` | An ordinary append declared at or before the archived horizon | The producer must send a new event |
 | `backup_destination_not_new`, `backup_destination_unavailable`, `backup_destination_reserved` | The backup directory exists, its parent is not a private directory, or it is inside the SQLite namespace | Choose a new path under a private parent (`0700`) |
-| `backup_requires_native_format` | The Store is not a native format 15 Store | Format 16 is not served yet |
+| `backup_requires_native_format` | The Store is not a native format 15 or format 16 Store | Use a native V1 Store at format 15 or format 16 |
 | `backup_head_drift`, `backup_write_failed`, `backup_invalid` (`create`) | The live head moved, the copy could not be written, or it did not verify | Nothing changed in the live Store; keep the incomplete directory for diagnosis, stop the control and retry into a new directory |
 | `backup_manifest_invalid`, `backup_digest_mismatch`, `backup_manifest_mismatch`, `backup_invalid`, `backup_tenant_mismatch`, `backup_unavailable` (`verify`) | The backup is incomplete, altered, of another tenant or unreadable | Use another copy of the backup |
 | `archive_missing`, `archive_manifest_mismatch`, `archive_chain_invalid`, `archive_digest_mismatch`, `retained_event_diverges`, `unaccounted_loss`, `duplicate_event_id`, `snapshot_mismatch`, `export_diverges` | `verify` refusals | Restore the archive from a copy; investigate before any further retention |
@@ -207,7 +207,7 @@ Each command prints one JSON document. Exit status `0` is success, `2` a refusal
 - Reclaimed human read audits are verified as chained bytes; they are not re-validated against the identity projection at their position.
 - Event capacity counts stored events; the chain length keeps growing. Human read and workload audit budgets restart at each segment boundary.
 - Structural events are never reclaimed by this version; see above.
-- Format 16 is **blocked** until the native SQLite16 owned startup and service writer are delivered (engineering lot G05); its retention and backup are not run. MySQL and the Compose volume are not served yet; format 14 leaves the product. `audit-backup` serves native format 15 Stores only, and no restore procedure is delivered in V1.
+- For format 16, `audit-backup` serves native format 15 and format 16 Stores (verified by software tests), while retention pruning (`audit-retention`) and the served native SQLite16 gateway/service writer remain **blocked** (engineering lot G05). MySQL and the Compose volume are not served yet; format 14 leaves the product, and no restore procedure is delivered in V1.
 - The read-only selection of a closed worker for sealing is **not served on a native Store** (`NOT_RUN`): it has no native caller, and its refusal of a pending export waits for native supervised worker admission (engineering items F/R1).
 - `reclaim_referenced_event` stays as a defensive refusal shared by both paths. No native state reaches it, because every projection references structural events that are never reclaimed; no test exercises it.
 - Every command, read-only ones included (`plan`, `verify`, `export`, `audit-backup create`), records one incarnation event in the selected tenant Store, beyond its ordinary budget. Another tenant at its absolute physical cap no longer blocks this maintenance. A tenant whose own Store has reached its absolute physical cap cannot be opened, even alone, because the opening needs that incarnation; an opening mode that records none is a follow-up (`NOT_RUN`).
