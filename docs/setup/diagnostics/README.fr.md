@@ -72,12 +72,14 @@ LAYOUT
           directory.
           scope    input config_dir
           basis    observed
-          action   If an installation exists elsewhere, pass it with --config-dir DIR or
-                   --installation-dir DIR. To create one here: for a local installation run
-                   agentsandbox init --config-dir "<config>"; for an SSO installation run
-                   agentsandbox setup prepare --input MANIFEST --output-dir NEW_DIR. If a
-                   preparation was interrupted, pass the retained staging directory that setup
-                   prepare printed as --installation-dir DIR.
+          action   If an installation exists elsewhere, pass it with --tenants-file FILE,
+                   --installation-dir DIR or --config-dir DIR. To create a native V1 local
+                   installation here run agentsandbox human-sources initialize-native --output-dir
+                   "<config>" --tenant-id default, then inspect it with ai-guard-diagnose
+                   --tenants-file DIR/tenants.json; for an SSO installation run agentsandbox setup
+                   prepare --input MANIFEST --output-dir NEW_DIR. If a preparation was interrupted,
+                   pass the retained staging directory that setup prepare printed as
+                   --installation-dir DIR.
 ```
 
 `"<config>"` tient lieu de votre répertoire. Ajouter `--show-paths` pour imprimer les chemins absolus, dans les faits et dans les actions. La sortie complète est [report.first-run.txt](examples/report.first-run.txt).

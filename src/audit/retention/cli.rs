@@ -169,7 +169,7 @@ struct ApplyArgs {
     #[command(flatten)]
     checkpoints: CheckpointArgs,
     /// Operator attestation: gateway, dashboard and brokers are stopped; not runtime fencing.
-    #[arg(long, required = true)]
+    #[arg(long)]
     confirm_control_stopped: bool,
 }
 
@@ -413,7 +413,10 @@ fn execute(
         RetentionCommand::Apply(args) => {
             anyhow::ensure!(
                 args.confirm_control_stopped,
-                "stop the control plane and all brokers before applying retention"
+                RetentionFailure::new(
+                    code::CONTROL_STOP_REQUIRED,
+                    "opening the owned sources records a startup incarnation; stop the gateway, dashboard and brokers, then pass --confirm-control-stopped",
+                )
             );
             let policy = AuditRetentionPolicyV1::load(&args.policy)?;
             let kept = kept_positions(&args.checkpoints, &args.store.tenant_id)?;

@@ -69,7 +69,7 @@ function errorMessage(error: unknown): string {
     : "Connexion au contrôle impossible. Vérifiez le service puis réessayez.";
 }
 
-function login(message = "") {
+function login(message = "", tone: "error" | "info" = "error") {
   const currentAuthenticationView = ++authenticationView;
   document.title = "ai-guard · Contrôle et supervision";
   const token = el("input", "text-input");
@@ -79,8 +79,8 @@ function login(message = "") {
   token.autocomplete = "off";
   token.spellcheck = false;
   token.setAttribute("aria-describedby", "token-help");
-  const error = el("div", "login-error", message);
-  error.setAttribute("role", "alert");
+  const error = el("div", tone === "info" ? "login-status" : "login-error", message);
+  error.setAttribute("role", tone === "info" ? "status" : "alert");
   error.hidden = !message;
   const submit = el(
     "button",
@@ -124,6 +124,8 @@ function login(message = "") {
         try { window.location.assign(await candidate.start()); }
         catch (cause) {
           if (currentAuthenticationView === authenticationView) {
+            error.className = "login-error";
+            error.setAttribute("role", "alert");
             error.textContent = errorMessage(cause);
             error.hidden = false;
             connect.disabled = false;
@@ -153,10 +155,10 @@ function login(message = "") {
     submit.textContent = "Connexion…";
     error.hidden = true;
     token.value = "";
-    const candidate = new HumanDashboard(root, value, { brand, themeButton }, (notice) => {
+    const candidate = new HumanDashboard(root, value, { brand, themeButton }, (notice, noticeTone) => {
       if (humanSession !== candidate) return;
       humanSession = null;
-      login(notice);
+      login(notice, noticeTone ?? "error");
     });
     humanSession = candidate;
     try { await candidate.start(); }
@@ -250,10 +252,13 @@ async function mountOidc(session: OidcSession): Promise<void> {
     void pending.then((result) => {
       if (authenticationView !== closedView) return;
       const provider = result.provider_logout === "accepted" ? "Fermeture auprès du fournisseur acceptée." :
+        result.provider_logout === "unavailable" ? "Fournisseur indisponible : sa session peut rester ouverte." :
+        result.provider_logout === "failed" ? "Fermeture auprès du fournisseur refusée : sa session peut rester ouverte." :
         "Fermeture auprès du fournisseur non confirmée ; sa session peut rester ouverte.";
-      login(`Session locale fermée. ${provider}${result.audit === "unavailable" ? " Audit de fermeture indisponible." : ""}`);
+      const clean = result.provider_logout === "accepted" && result.audit === "recorded";
+      login(`Session locale fermée. ${provider}${result.audit === "unavailable" ? " Audit de fermeture indisponible." : ""}`, clean ? "info" : "error");
     }).catch(() => {
-      if (authenticationView === closedView) login("Session locale fermée. Fournisseur et audit de fermeture non confirmés.");
+      if (authenticationView === closedView) login("Session locale fermée. Fournisseur et audit de fermeture non confirmés.", "error");
     });
   }, resume);
   humanSession = candidate;

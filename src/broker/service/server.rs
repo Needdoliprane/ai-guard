@@ -2747,10 +2747,27 @@ impl Service {
                     Some(Arc::clone(&source)),
                 )
                 .await?;
-            if start_profile == super::profile::PrearmedStartProfile::DockerMinimal {
-                prepared
-                    .select_minimal_docker_start_profile(context.runtime())
-                    .map_err(|_| BrokerErrorCodeV1::InvalidInput)?;
+            match start_profile {
+                super::profile::PrearmedStartProfile::DockerMinimal => {
+                    prepared
+                        .select_minimal_docker_start_profile(context.runtime())
+                        .map_err(|_| BrokerErrorCodeV1::InvalidInput)?;
+                }
+                super::profile::PrearmedStartProfile::PodmanMinimal => {
+                    if context.runtime().kind != crate::runtime::RuntimeKind::Podman
+                        || context.runtime().invocation().policy_version != 2
+                    {
+                        return Err(BrokerErrorCodeV1::InvalidInput);
+                    }
+                    let options = prepared.intent().initial_options().run_options();
+                    let endpoint = options
+                        .runtime_endpoint
+                        .as_deref()
+                        .ok_or(BrokerErrorCodeV1::InvalidInput)?;
+                    crate::runtime::selected_podman_target_args(endpoint)
+                        .map_err(|_| BrokerErrorCodeV1::InvalidInput)?;
+                }
+                super::profile::PrearmedStartProfile::Legacy => {}
             }
             if context.expected_generation() != preparation_generation
                 || job.cancel.current() != preparation_generation

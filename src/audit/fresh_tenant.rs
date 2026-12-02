@@ -375,6 +375,12 @@ impl Store {
             "native tenant requires an absolute private source filename"
         );
 
+        anyhow::ensure!(
+            path.as_os_str().as_encoded_bytes().len()
+                <= crate::operations::fresh_owned_sqlite::MAX_SQLITE_DATABASE_PATH_BYTES,
+            "sqlite_path_too_long: SQLite database path exceeds {} bytes (including -journal/-wal sidecars); choose a shorter parent directory",
+            crate::operations::fresh_owned_sqlite::MAX_SQLITE_DATABASE_PATH_BYTES
+        );
         let (backing, guard) = StoreStorage::create_new(path)?;
         let binding = backing.retained_binding()?;
         let parent = crate::control_fs::Directory::open_existing(&binding.parent_path)?;

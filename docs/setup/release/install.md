@@ -12,8 +12,8 @@ Use this guide to download an ai-guard release, check what you downloaded, insta
 |---|---|
 | `ai-guard-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` | Native binaries (`bin/`, without the demo CA generator, which stays a local tool), `LICENSE`, `NOTICE`, `THIRD-PARTY-NOTICES`, `BUILD-INFO`. Built on Ubuntu 22.04. |
 | `ai-guard-vX.Y.Z-aarch64-apple-darwin.tar.gz` | The same for macOS on Apple silicon. Built on macOS 15. |
-| `ai-guard-vX.Y.Z-frontend.tar.gz` | The compiled dashboard bundle, with the Vite licence. |
-| `ai-guard-vX.Y.Z-release-metadata.tar.gz` | `manifest/release-manifest.json`, `manifest/sbom.cdx.json`, the tool's own `manifest/SHA256SUMS`, `BUILD-INFO`, `LICENSE`. |
+| `ai-guard-vX.Y.Z-frontend.tar.gz` | The compiled dashboard bundle, `LICENSE`, `NOTICE`, and the Vite licence. |
+| `ai-guard-vX.Y.Z-release-metadata.tar.gz` | `manifest/release-manifest.json`, `manifest/sbom.cdx.json`, the tool's own `manifest/SHA256SUMS`, `BUILD-INFO`, `LICENSE`, `NOTICE`. |
 | `ai-guard-vX.Y.Z-sbom.cdx.json` | The same CycloneDX 1.6 inventory, standalone. |
 | `SHA256SUMS` | SHA-256 of every file above. |
 
@@ -67,7 +67,7 @@ Check the binary reports the same identity:
 
 **Linux x86_64.** The binaries are dynamically linked against glibc and were built on Ubuntu 22.04, so they need a glibc at least as recent as that system's (2.35). That floor has not been measured in this repository; check your system with `ldd --version`, and the real requirement of a binary with `objdump -T bin/agentsandbox | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1`. Distributions with an older glibc must build from source.
 
-**macOS (Apple silicon).** The binaries are neither signed nor notarised. A file downloaded with a browser carries a quarantine flag and Gatekeeper will refuse to run it. After you have checked the digest, remove the flag from the extracted directory:
+**macOS (Apple silicon).** The binaries carry only the linker's default ad-hoc code signature (no Apple Developer ID `TeamIdentifier`) and are not notarised. A file downloaded with a browser carries a quarantine flag and Gatekeeper will refuse to run it. After you have checked the digest, remove the flag from the extracted directory:
 
 ```sh
 xattr -dr com.apple.quarantine "ai-guard-$TAG-aarch64-apple-darwin"

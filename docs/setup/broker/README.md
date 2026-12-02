@@ -34,7 +34,9 @@ Rootless operation is the normal requirement. `allow_rootful_runtime: true` is a
 
 Broker RPCs authenticate their **presented** credential afresh against `GET /control/api/v1/control/protocol` on the published origin. The broker requires `role: "runner"`, the configured tenant and namespace, `schema_version` 3 through 13 and the `broker_supervision_v1` protocol. Submit, approve, resume and export also require `active: true`. Status, list, recovery-status and cancel can authenticate against an inactive compatible control; their other dependencies and safety checks still apply. The same Unix UID grants transport access. The gateway still authenticates the tenant.
 
-Read the real tenant, namespace, role and supervision state before writing the registry. Replace the binary, origin and private credential path with your installation values:
+> **Historical section (removed in V1):** `broker control-info` and `migrate-control` were removed with shared technical credentials and Legacy Store schemas (<= 14). On a V1 native `owned_sources` installation, skip this historical section and use `agentsandbox human-sources initialize-native`, `agentsandbox human-sources broker-identity enroll`, `agentsandbox broker source-identity`, and the [owned execution profile](#configure-an-owned-execution-profile) below.
+
+Historical reference only (not accepted by the V1 CLI): read the tenant, namespace, role and supervision state on a pre-V1 schema3–13 store:
 
 ```sh
 "/absolute/path/to/agentsandbox" broker control-info \
@@ -60,7 +62,9 @@ Update CLI, gateway and ingress together. An older gateway without the control r
 
 ### Upgrade storage explicitly
 
-Stop the gateway and every broker/consumer of the tenant database, including automatic restarts. `migrate-control --target-version` accepts the exact next version from 2 through 12; its default remains 2. Use a distinct new backup for every step. Schema5 adds mandatory nominative read audit, as described in [named local access](../identity/README.md). Schema6 adds workload bindings, broker registry, directed relay and a durable UTC floor; follow the [workload guide](../workloads/README.md) for explicit5→6 migration, protected audit budgets and HTTP role contracts. This does not connect workers to a runtime transport or activate supervision. For an existing schema3 source:
+> **Historical section (removed in V1):** `migrate-control` is not present in the V1 CLI; native V1 installations start fresh on Store15 via `agentsandbox human-sources initialize-native` (see [owned execution profile](#configure-an-owned-execution-profile)).
+
+Stop the gateway and every broker/consumer of the tenant database, including automatic restarts. `migrate-control --target-version` accepts the exact next version from 2 through 12; its default remains 2. Use a distinct new backup for every step. Schema5 adds mandatory nominative read audit, as described in [named local access](../identity/README.md). Schema6 adds workload bindings, broker registry, directed relay and a durable UTC floor; follow the [workload guide](../workloads/README.md) for explicit5→6 migration, protected audit budgets and HTTP role contracts. This does not connect workers to a runtime transport or activate supervision. For a historical pre-V1 schema3 source:
 
 ```sh
 "/absolute/path/to/agentsandbox" migrate-control \
@@ -128,7 +132,7 @@ The following is a **complete Registry wire version2 template** for a new Docker
 }
 ```
 
-All registry/profile/start-profile objects reject unknown fields. Registry2 requires `prearmed_start_profile` in **every** profile. Its closed form has exactly `version: 1` and `mode: "docker_minimal"` or `mode: "legacy"`. Missing selection, unknown version/mode/field and `docker_minimal` with Podman are errors, never requests for a fallback.
+All registry/profile/start-profile objects reject unknown fields. Registry2 requires `prearmed_start_profile` in **every** profile. Its closed form has exactly `version: 1` and `mode: "docker_minimal"`, `mode: "podman_minimal"`, or `mode: "legacy"`. Missing selection, unknown version/mode/field, `docker_minimal` with Podman, and `podman_minimal` with Docker are errors, never requests for a fallback.
 
 For a gateway using a private CA, Registry2 profiles accept the optional absolute
 `gateway_ca_bundle_file` reference shown in the [consumed operator example](examples/gateway-trust.json).
@@ -199,7 +203,7 @@ A native owned installation runs its sessions without any runner or viewer key. 
 
 | Field | Meaning and bounds |
 |---|---|
-| `owned_execution` | `true` selects the owned binding for every execution of this profile. Such a profile refuses `runner_token_file`, `providers_file`, `manual_credential_file`, `managed_clients: true`, `relay`, `egress`, `legacy_named_sources` and any network other than `none`; a missing `presence_file` is refused too. An owned profile requires `prearmed_start_profile` mode `docker_minimal`, and therefore the Docker runtime until a native Podman start profile exists; it never shares its `config_dir` with a historical profile of the same registry. A profile without it keeps its `runner_token_file`. |
+| `owned_execution` | `true` selects the owned binding for every execution of this profile. Such a profile refuses `runner_token_file`, `providers_file`, `manual_credential_file`, `managed_clients: true`, `relay`, `egress`, `legacy_named_sources` and any network other than `none`; a missing `presence_file` is refused too. An owned profile requires `prearmed_start_profile` mode `docker_minimal` (for Docker) or `podman_minimal` (for Podman); it never shares its `config_dir` with a historical profile of the same registry. A profile without it keeps its `runner_token_file`. |
 | `launch_sources` | Owned execution profiles only: up to 64 distinct non-nil `launch_target_id` values, each with one absolute source directory inside `source_roots`. The revision is not pinned: each launch engages its own, and the source identity it carries must match the directory reopened at preparation. |
 
 The local client of this profile uses IPC envelope version 2, which carries no credential field; the private listener only accepts the broker's own OS user. Version 2 admits `execute_launch` with a `launch_operation_id`, `export` (revalidating `LaunchSession` and `Export` authority on request, arm and helper claim), the read-only `status`, `result` and `list`, and `cancel` as the local emergency STOP. Submission, approval, resume and recovery remain refused on this profile until their native slices land (a recovery-only service also refuses `execute_launch`, `export`, `status`, `result` and `list` with `needs_reconciliation`). `execute_launch` reads the launch material that the control plane serves only to the designated broker. It checks the broker, profile, control namespace, deadline and the values this profile supplies (image, policy profile, runtime, network `none`, timeout and capture). It then reserves one journal operation per launch, derived from the installation, the profile and the launch. Repeating the command after a lost reply returns the same journal result without a second read, preparation or start. With the owned decision members wired (`OWNED_DECISION_MEMBERS_AVAILABLE = true`), the reservation proceeds through the start gate, source preparation and supervised execution; if a build disables owned decision members, it fails closed with a durable rejection `decision_unavailable` before the start gate.
@@ -292,10 +296,12 @@ The proposed service depends on an independently started, sealed Full3 role for 
 
 ### Recover authorised stops with admission closed
 
-For an existing installation that needs only to restore its proved stop targets, start the explicit restricted service:
+For an existing installation that needs only to restore its proved stop targets, start the explicit restricted service (pass `--enforcer-role <role>` if the installation was initialized with a named Full3 role such as `guard`; omitting it selects the default role name `enforcer`):
 
 ```sh
 "$AIGUARD_BIN" broker serve --config "$AIGUARD_BROKER_CONFIG" --recovery-only
+# If initialized with a named Full3 role (e.g. --enforcer-full3-new guard):
+"$AIGUARD_BIN" broker serve --config "$AIGUARD_BROKER_CONFIG" --recovery-only --enforcer-role guard
 ```
 
 This mode requires the existing private roots, role locks, IPC authentication and discovery namespaces. It does not initialise a new installation or regenerate missing authentication. An occupied lease or an incompatible live enforcer remains a refusal; this command never takes over or stops an existing process. Keep its state and use the supported connection to that process where available.

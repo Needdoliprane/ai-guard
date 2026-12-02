@@ -34,7 +34,9 @@ Le fonctionnement rootless est l'exigence normale. `allow_rootful_runtime: true`
 
 Les RPC du broker authentifient de nouveau leur credential **présenté** avec `GET /control/api/v1/control/protocol` sur l'origine publiée. Le broker exige `role: "runner"`, le tenant et le namespace configurés, `schema_version` 3 à 13 et le protocole `broker_supervision_v1`. Submit, approve, resume et export exigent aussi `active: true`. Status, list, recovery-status et cancel peuvent s'authentifier auprès d'un contrôle compatible inactif. Leurs autres dépendances et vérifications de sûreté restent applicables. Un même UID Unix donne accès au transport. Le gateway authentifie le tenant.
 
-Lire les vrais tenant, namespace, rôle et état de supervision avant de rédiger le registre. Remplacer le binaire, l'origine et le chemin de credential privé par les valeurs de l'installation :
+> **Section historique (retirée en V1) :** `broker control-info` et `migrate-control` ont été retirés avec les credentials techniques partagés et les schémas Legacy (<= 14). Sur une installation native V1 `owned_sources`, ignorer cette section historique et utiliser `agentsandbox human-sources initialize-native`, `agentsandbox human-sources broker-identity enroll`, `agentsandbox broker source-identity` et le [profil d'exécution owned](#configurer-un-profil-dexécution-owned) ci-dessous.
+
+Référence historique uniquement (non acceptée par la CLI V1) : lire les vrais tenant, namespace, rôle et état de supervision sur une ancienne base schéma3–13 :
 
 ```sh
 "/absolute/path/to/agentsandbox" broker control-info \
@@ -60,7 +62,9 @@ Mettre à jour ensemble CLI, gateway et ingress. Un ancien gateway sans route de
 
 ### Mettre à jour le stockage explicitement
 
-Arrêter le gateway et tous les brokers/consommateurs de la base du tenant, y compris les redémarrages automatiques. `migrate-control --target-version` accepte la version suivante exacte entre 2 et 12 ; son défaut reste 2. Utiliser une sauvegarde neuve distincte pour chaque étape. Le schéma5 ajoute l'audit nominatif obligatoire des lectures, décrit dans le guide [accès local nominatif](../identity/README.fr.md). Le schéma6 ajoute bindings workload, registre des brokers, relais dirigé et plancher UTC durable ; suivre le [guide workload](../workloads/README.fr.md) pour la migration explicite5→6, les budgets d'audit protégés et les contrats HTTP par rôle. Cela ne raccorde pas les workers à un transport runtime et n'active pas la supervision. Pour une source existante schéma3 :
+> **Section historique (retirée en V1) :** `migrate-control` n'existe plus dans la CLI V1 ; les installations natives V1 démarrent neuves sur Store15 via `agentsandbox human-sources initialize-native` (voir [profil d'exécution owned](#configurer-un-profil-dexécution-owned)).
+
+Arrêter le gateway et tous les brokers/consommateurs de la base du tenant, y compris les redémarrages automatiques. `migrate-control --target-version` accepte la version suivante exacte entre 2 et 12 ; son défaut reste 2. Utiliser une sauvegarde neuve distincte pour chaque étape. Le schéma5 ajoute l'audit nominatif obligatoire des lectures, décrit dans le guide [accès local nominatif](../identity/README.fr.md). Le schéma6 ajoute bindings workload, registre des brokers, relais dirigé et plancher UTC durable ; suivre le [guide workload](../workloads/README.fr.md) pour la migration explicite5→6, les budgets d'audit protégés et les contrats HTTP par rôle. Cela ne raccorde pas les workers à un transport runtime et n'active pas la supervision. Pour une ancienne source schéma3 pré-V1 :
 
 ```sh
 "/absolute/path/to/agentsandbox" migrate-control \
@@ -128,7 +132,7 @@ Ce qui suit est un **template complet du registre wire version2** pour une nouve
 }
 ```
 
-Tous les objets registre/profil/profil de démarrage refusent les champs inconnus. Registry2 exige `prearmed_start_profile` dans **chaque** profil. Sa forme fermée contient exactement `version: 1` et `mode: "docker_minimal"` ou `mode: "legacy"`. Choix absent, version/mode/champ inconnu et `docker_minimal` avec Podman sont des erreurs, jamais des demandes de repli.
+Tous les objets registre/profil/profil de démarrage refusent les champs inconnus. Registry2 exige `prearmed_start_profile` dans **chaque** profil. Sa forme fermée contient exactement `version: 1` et `mode: "docker_minimal"`, `mode: "podman_minimal"` ou `mode: "legacy"`. Choix absent, version/mode/champ inconnu, `docker_minimal` avec Podman et `podman_minimal` avec Docker sont des erreurs, jamais des demandes de repli.
 
 Pour un gateway utilisant une AC privée, les profils Registry2 acceptent la
 référence absolue facultative `gateway_ca_bundle_file` de l'[exemple opérateur
@@ -202,7 +206,7 @@ Une installation native owned exécute ses sessions sans clé runner ni viewer. 
 
 | Champ | Signification et bornes |
 |---|---|
-| `owned_execution` | `true` sélectionne le binding owned pour toute exécution de ce profil. Un tel profil refuse `runner_token_file`, `providers_file`, `manual_credential_file`, `managed_clients: true`, `relay`, `egress`, `legacy_named_sources` et tout réseau autre que `none` ; l'absence de `presence_file` est refusée aussi. Un profil owned exige `prearmed_start_profile` en mode `docker_minimal`, donc le runtime Docker tant qu'aucun profil de démarrage Podman natif n'existe ; il ne partage jamais son `config_dir` avec un profil historique du même registre. Un profil sans ce champ conserve son `runner_token_file`. |
+| `owned_execution` | `true` sélectionne le binding owned pour toute exécution de ce profil. Un tel profil refuse `runner_token_file`, `providers_file`, `manual_credential_file`, `managed_clients: true`, `relay`, `egress`, `legacy_named_sources` et tout réseau autre que `none` ; l'absence de `presence_file` est refusée aussi. Un profil owned exige `prearmed_start_profile` en mode `docker_minimal` (pour Docker) ou `podman_minimal` (pour Podman) ; il ne partage jamais son `config_dir` avec un profil historique du même registre. Un profil sans ce champ conserve son `runner_token_file`. |
 | `launch_sources` | Profils d'exécution owned seulement : au plus 64 `launch_target_id` distincts et non nuls, chacun avec un répertoire source absolu situé dans `source_roots`. La révision n'est pas épinglée : chaque lancement engage la sienne, et l'identité de source qu'il porte doit correspondre au répertoire rouvert à la préparation. |
 
 Le client local de ce profil utilise l'enveloppe IPC version 2, qui ne porte aucun champ credential ; l'écoute privée n'accepte que l'utilisateur système du broker. La version 2 admet `execute_launch` avec un `launch_operation_id`, `export` (avec revalidation des droits `LaunchSession` et `Export` à la demande, à l'armement et au claim du helper), les lectures `status`, `result` et `list`, et `cancel` comme STOP local d'urgence. Soumission, approbation, reprise et récupération restent refusées sur ce profil jusqu'à leurs tranches natives (un service en reprise seule refuse aussi `execute_launch`, `export`, `status`, `result` et `list` avec `needs_reconciliation`). `execute_launch` lit le matériau de lancement que le plan de contrôle sert au seul broker désigné. Il vérifie le broker, le profil, le namespace de contrôle, l'échéance et les valeurs fournies par ce profil (image, profil de politique, runtime, réseau `none`, durée et capture). Il réserve ensuite une seule opération de journal par lancement, dérivée de l'installation, du profil et du lancement. Répéter la commande après une réponse perdue rend le même résultat du journal, sans seconde lecture, préparation ni démarrage. Avec les membres de décision owned raccordés (`OWNED_DECISION_MEMBERS_AVAILABLE = true`), la réservation poursuit vers la porte de démarrage, la préparation de la source et l'exécution supervisée ; si un build désactive les membres de décision owned, elle échoue fermé par un rejet durable `decision_unavailable` avant la porte de démarrage.
@@ -295,10 +299,12 @@ Le service proposé dépend d’un rôle Full3 déjà démarré indépendamment,
 
 ### Reprendre les arrêts autorisés avec admission fermée
 
-Pour une installation existante qui doit uniquement restaurer ses cibles d'arrêt prouvées, démarrer explicitement le service restreint :
+Pour une installation existante qui doit uniquement restaurer ses cibles d'arrêt prouvées, démarrer explicitement le service restreint (passer `--enforcer-role <rôle>` si l'installation a été initialisée avec un rôle Full3 nommé tel que `guard` ; son omission sélectionne le nom par défaut `enforcer`) :
 
 ```sh
 "$AIGUARD_BIN" broker serve --config "$AIGUARD_BROKER_CONFIG" --recovery-only
+# Si initialisé avec un rôle Full3 nommé (ex. --enforcer-full3-new guard) :
+"$AIGUARD_BIN" broker serve --config "$AIGUARD_BROKER_CONFIG" --recovery-only --enforcer-role guard
 ```
 
 Ce mode exige les racines privées, verrous de rôle, authentification IPC et namespaces de découverte existants. Il n'initialise aucune nouvelle installation et ne régénère pas une authentification manquante. Une lease occupée ou un enforcer vivant incompatible reste un refus ; cette commande ne prend jamais le contrôle d'un processus existant et ne l'arrête pas. Préserver son état et utiliser sa connexion prise en charge lorsqu'elle est disponible.

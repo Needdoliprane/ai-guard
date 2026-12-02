@@ -558,13 +558,32 @@ impl Service {
                 )
                 .await?;
             // The registry admits an owned profile only with its minimal
-            // Docker start profile; no host configuration is ever used.
-            if start_profile != super::super::profile::PrearmedStartProfile::DockerMinimal {
-                return Err(BrokerErrorCodeV1::IncompatibleControl);
+            // start profile (`docker_minimal` for Docker, `podman_minimal` for
+            // Podman); no historical start profile is ever used.
+            match start_profile {
+                super::super::profile::PrearmedStartProfile::DockerMinimal => {
+                    prepared
+                        .select_minimal_docker_start_profile(context.runtime())
+                        .map_err(|_| BrokerErrorCodeV1::InvalidInput)?;
+                }
+                super::super::profile::PrearmedStartProfile::PodmanMinimal => {
+                    if context.runtime().kind != RuntimeKind::Podman
+                        || context.runtime().invocation().policy_version != 2
+                    {
+                        return Err(BrokerErrorCodeV1::InvalidInput);
+                    }
+                    let options = prepared.intent().initial_options().run_options();
+                    let endpoint = options
+                        .runtime_endpoint
+                        .as_deref()
+                        .ok_or(BrokerErrorCodeV1::InvalidInput)?;
+                    crate::runtime::selected_podman_target_args(endpoint)
+                        .map_err(|_| BrokerErrorCodeV1::InvalidInput)?;
+                }
+                super::super::profile::PrearmedStartProfile::Legacy => {
+                    return Err(BrokerErrorCodeV1::IncompatibleControl);
+                }
             }
-            prepared
-                .select_minimal_docker_start_profile(context.runtime())
-                .map_err(|_| BrokerErrorCodeV1::InvalidInput)?;
             if context.expected_generation() != preparation_generation
                 || job.cancel.current() != preparation_generation
             {

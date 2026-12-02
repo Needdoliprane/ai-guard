@@ -24,7 +24,7 @@ use std::{
 
 mod broker_run;
 #[cfg(unix)]
-mod fresh_owned_sqlite;
+pub(crate) mod fresh_owned_sqlite;
 #[cfg(unix)]
 pub mod native_compose;
 #[cfg(all(test, unix))]

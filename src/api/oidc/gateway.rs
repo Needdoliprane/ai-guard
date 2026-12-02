@@ -4207,6 +4207,29 @@ fn owned_logout_candidate(oidc: &OidcGateway, body: &Logout, raw: Option<&str>) 
     })
 }
 
+pub(super) enum OwnedLogoutOutcome {
+    Unknown,
+    Closed {
+        audit: &'static str,
+        kind: SessionKind,
+        logout_context: Option<OidcLogoutContext>,
+    },
+}
+
+#[cfg(test)]
+impl OwnedLogoutOutcome {
+    pub(super) fn into_json_without_provider(self) -> Json<Value> {
+        match self {
+            Self::Unknown => Json(
+                json!({"version":1,"local_session":"unknown","provider_logout":"not_attempted","audit":"unavailable"}),
+            ),
+            Self::Closed { audit, .. } => Json(
+                json!({"version":1,"local_session":"closed","provider_logout":"not_attempted","audit":audit}),
+            ),
+        }
+    }
+}
+
 fn owned_native_logout(
     state: &GatewayState,
     owned: &human_sources::OwnedHumanGateway,
@@ -4220,7 +4243,7 @@ fn owned_native_logout(
             human_sources::WriteEpochUnavailable,
         >,
     >,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<OwnedLogoutOutcome> {
     let key = body.authentication_id.to_string();
     let (session, intention) = {
         let mut registry = oidc.registry.lock().map_err(|_| audit_unavailable())?;
@@ -4231,9 +4254,7 @@ fn owned_native_logout(
                         && session.binding.access_fingerprint == Fingerprint::access_token(raw)
                 })
         }) else {
-            return Ok(Json(
-                json!({"version":1,"local_session":"unknown","provider_logout":"not_attempted","audit":"unavailable"}),
-            ));
+            return Ok(OwnedLogoutOutcome::Unknown);
         };
         if current.binding.kind == SessionKind::WebPkce {
             web(oidc, headers)?;
@@ -4303,9 +4324,11 @@ fn owned_native_logout(
             "unavailable"
         }
     };
-    Ok(Json(
-        json!({"version":1,"local_session":"closed","provider_logout":"not_attempted","audit":audit}),
-    ))
+    Ok(OwnedLogoutOutcome::Closed {
+        audit,
+        kind: session.binding.kind,
+        logout_context: session.logout_context,
+    })
 }
 
 pub(super) async fn logout(
@@ -4329,7 +4352,7 @@ pub(super) async fn logout(
         } else {
             None
         };
-        return state
+        let outcome = state
             .blocking_identity(move |state| {
                 let owned = state
                     .owned_human
@@ -4338,7 +4361,37 @@ pub(super) async fn logout(
                 let oidc = configured(&state)?;
                 owned_native_logout(&state, owned, &oidc, &headers, body, raw.as_deref(), epoch)
             })
-            .await;
+            .await?;
+        return match outcome {
+            OwnedLogoutOutcome::Unknown => Ok(Json(
+                json!({"version":1,"local_session":"unknown","provider_logout":"not_attempted","audit":"unavailable"}),
+            )),
+            OwnedLogoutOutcome::Closed {
+                audit,
+                kind,
+                logout_context,
+            } => {
+                // Local session closure and durable audit are already settled.
+                // For a Web PKCE session, invoke the configured provider
+                // end-session endpoint with its retained logout context; the
+                // native CLI performs its own provider logout directly.
+                let provider = if kind == SessionKind::NativeCli {
+                    "not_attempted"
+                } else if let Some(context) = logout_context {
+                    match oidc.provider.logout_idp(context).await {
+                        Ok(()) => "accepted",
+                        Err(OidcError::NotConfigured) => "unsupported",
+                        Err(OidcError::TransportUnavailable) => "unavailable",
+                        Err(_) => "failed",
+                    }
+                } else {
+                    "unsupported"
+                };
+                Ok(Json(
+                    json!({"version":1,"local_session":"closed","provider_logout":provider,"audit":audit}),
+                ))
+            }
+        };
     }
     let prepared = state.blocking_identity(move |state| {
     let oidc = configured(&state)?;

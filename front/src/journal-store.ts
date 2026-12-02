@@ -134,7 +134,7 @@ export class JournalStore {
       if (error instanceof HumanApiError && error.status === 403) {
         this.#withdraw(); state.phase = "forbidden";
       } else if (error instanceof HumanApiError && error.code === "not_found") {
-        state.phase = "refused"; state.items = []; state.hasOlder = false; state.olderError = null; this.#older = null;
+        state.phase = "refused"; state.items = []; state.receipt = null; state.loadedAt = null; state.stale = false; state.trimmed = false; state.received = 0; state.hasOlder = false; state.olderError = null; this.#older = null;
         state.error = { kind: "server", message: "Aucune ressource autorisée de ce contexte ne correspond à cette limite. Le contrôle ne distingue pas une ressource absente d’une ressource non accordée." };
       } else {
         state.error = sourceError(error); state.stale = state.items.length > 0; state.phase = state.items.length ? "ready" : "error";
@@ -253,7 +253,8 @@ export class JournalStore {
   /** Restricts the journal to one resource on the server, or removes the restriction. */
   setResource(resource: ResourceRef | null): Promise<void> {
     if (this.#state.closed) return Promise.resolve();
-    this.#state.resource = resource; this.#state.items = []; this.#state.hasOlder = false; this.#state.loadedAt = null;
+    this.#state.resource = resource; this.#state.items = []; this.#state.receipt = null; this.#state.stale = false;
+    this.#state.trimmed = false; this.#state.received = 0; this.#state.hasOlder = false; this.#state.loadedAt = null;
     this.#state.olderError = null; this.#older = null;
     return this.reload();
   }

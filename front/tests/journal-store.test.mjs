@@ -533,3 +533,27 @@ test("par le client nominatif réel, une trame SSE 503 d’indisponibilité cons
     api.close();
   }
 });
+
+test("le changement de filtre ressource retire immédiatement l’ancien reçu global pendant la lecture et après un 404", async () => {
+  present();
+  let mode = "global";
+  let pendingRead = null;
+  const { store } = open(() => {
+    if (mode === "global") return recentPage(newestFirst(10, 2));
+    if (mode === "hold") return new Promise((resolve, reject) => { pendingRead = { resolve, reject }; });
+    throw new HumanApiError(404, "not_found", "Ressource absente", "review_permissions");
+  });
+  await store.open();
+  assert.ok(store.state.receipt, "le reçu global est présent après la première lecture");
+  mode = "hold";
+  const switching = store.setResource({ kind: "session", resource_id: sessionId(2) });
+  assert.equal(store.state.receipt, null, "l’ancien reçu global est retiré dès le changement de filtre");
+  assert.equal(store.state.loadedAt, null);
+  assert.equal(store.state.items.length, 0);
+  pendingRead.reject(new HumanApiError(404, "not_found", "Ressource absente", "review_permissions"));
+  await switching;
+  assert.equal(store.state.phase, "refused");
+  assert.equal(store.state.receipt, null, "aucun reçu étranger n’est affiché après un 404");
+  assert.equal(store.state.loadedAt, null);
+  store.close();
+});

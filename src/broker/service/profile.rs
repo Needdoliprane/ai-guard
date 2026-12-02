@@ -94,6 +94,7 @@ pub(super) enum PrearmedStartProfile {
     #[default]
     Legacy,
     DockerMinimal,
+    PodmanMinimal,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +108,7 @@ struct StartProfileWireV1 {
 enum StartProfileMode {
     Legacy,
     DockerMinimal,
+    PodmanMinimal,
 }
 
 #[derive(Deserialize)]
@@ -251,6 +253,13 @@ impl ControlProfileV2 {
                 );
                 PrearmedStartProfile::DockerMinimal
             }
+            StartProfileMode::PodmanMinimal => {
+                ensure!(
+                    self.runtime == RuntimeKind::Podman,
+                    "minimal Podman start profile requires Podman"
+                );
+                PrearmedStartProfile::PodmanMinimal
+            }
         };
         let presence = self.presence_file.as_deref().map(normalized).transpose()?;
         if let Some(relay) = self.relay.as_mut() {
@@ -369,13 +378,17 @@ impl Registry {
                     }
                     let (profile, selection, presence, relay) = profile.resolve()?;
                     // An owned profile starts only through its own minimal
-                    // client configuration, never the host's nor the
-                    // historical start profile; until a native Podman start
-                    // profile exists, that also means Docker.
+                    // client configuration (`docker_minimal` for Docker or
+                    // `podman_minimal` for Podman), never the legacy start
+                    // profile.
                     ensure!(
                         !profile.owned_execution
-                            || selection == PrearmedStartProfile::DockerMinimal,
-                        "an owned execution profile requires the docker_minimal start profile"
+                            || matches!(
+                                selection,
+                                PrearmedStartProfile::DockerMinimal
+                                    | PrearmedStartProfile::PodmanMinimal
+                            ),
+                        "an owned execution profile requires the docker_minimal or podman_minimal start profile"
                     );
                     ensure!(
                         start_profiles
@@ -1175,7 +1188,7 @@ mod tests {
             "owned execution profile carries a runner key or an unqualified option";
         const TARGET: &str = "invalid or duplicate native broker launch target";
         type ProfileVariantMutation = fn(&mut serde_json::Value, &Path);
-        let variants: [(ProfileVariantMutation, &str); 12] = [
+        let variants: [(ProfileVariantMutation, &str); 13] = [
             (
                 |p, base| p["runner_token_file"] = json!(base.join("runner-token-not-opened")),
                 UNQUALIFIED,
@@ -1232,11 +1245,17 @@ mod tests {
             ),
             (
                 |p, _| p["prearmed_start_profile"] = json!({"version": 1, "mode": "legacy"}),
-                "an owned execution profile requires the docker_minimal start profile",
+                "an owned execution profile requires the docker_minimal or podman_minimal start profile",
             ),
             (
                 |p, _| p["runtime"] = json!("podman"),
                 "minimal Docker start profile requires Docker",
+            ),
+            (
+                |p, _| {
+                    p["prearmed_start_profile"] = json!({"version": 1, "mode": "podman_minimal"})
+                },
+                "minimal Podman start profile requires Podman",
             ),
         ];
         let refused = |wire: &serde_json::Value| -> String {
@@ -1268,6 +1287,21 @@ mod tests {
                 "an owned execution profile shares its config_dir with a historical profile"
             ),
             "{error}"
+        );
+
+        // An owned Podman profile with `podman_minimal` loads cleanly.
+        let mut owned_podman = owned.clone();
+        owned_podman["profiles"][0]["runtime"] = json!("podman");
+        owned_podman["profiles"][0]["runtime_program"] = json!("/opt/podman/bin/podman");
+        owned_podman["profiles"][0]["prearmed_start_profile"] =
+            json!({"version": 1, "mode": "podman_minimal"});
+        let podman_registry = load(&owned_podman).unwrap();
+        assert_eq!(
+            podman_registry.profile("strict-docker").unwrap().runtime,
+            RuntimeKind::Podman
+        );
+        assert!(
+            podman_registry.start_profile("strict-docker") == PrearmedStartProfile::PodmanMinimal
         );
 
         // A historical profile keeps its runner key and maps no native target;

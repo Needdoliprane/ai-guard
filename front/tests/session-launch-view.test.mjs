@@ -169,3 +169,45 @@ test("un contexte qui n’offre pas la préparation désactive l’action et le 
     assert.equal(calls, 0); assert.ok(hasText(view, "n’offre pas la préparation"));
   } finally { view.close(); }
 });
+
+test("la frappe caractère par caractère conserve les champs connectés et le focus, et la préparation en cours désactive le bouton", async (t) => {
+  installNodes(t);
+  let resolvePrepare;
+  const api = {
+    sessionPrepare: () => new Promise((resolve) => { resolvePrepare = resolve; }),
+    sessionLaunch: async () => launchReceipt(uuid),
+  };
+  const view = new SessionLaunchView({ context: launchContext(), api, onAccessDoubt: () => {}, onReadStateChange: () => {} });
+  document.body.append(view.element);
+  try {
+    view.start();
+    const targetInput = byKey(view, "sl-target");
+    const revisionInput = byKey(view, "sl-revision");
+    // Trigger an initial validation problem, then type char-by-char and verify the DOM node & focus survive every input event.
+    byKey(view, "sl-prepare").click();
+    assert.ok(hasText(view, "identifiant opaque"));
+    targetInput.focus();
+    for (const ch of secondUuid) {
+      targetInput.value += ch;
+      targetInput.dispatchEvent(new Event("input"));
+      assert.equal(document.activeElement, targetInput, "le focus reste sur le champ cible pendant la frappe");
+      assert.equal(byKey(view, "sl-target"), targetInput, "le nœud input cible reste attaché");
+    }
+    revisionInput.focus();
+    for (const ch of "123") {
+      revisionInput.value += ch;
+      revisionInput.dispatchEvent(new Event("input"));
+      assert.equal(document.activeElement, revisionInput, "le focus reste sur le champ révision pendant la frappe");
+      assert.equal(byKey(view, "sl-revision"), revisionInput, "le nœud input révision reste attaché");
+    }
+    assert.equal(targetInput.value, secondUuid);
+    assert.equal(revisionInput.value, "123");
+    const prepareBtn = byKey(view, "sl-prepare");
+    prepareBtn.click();
+    assert.equal(prepareBtn.disabled, true, "le bouton est désactivé pendant l’envoi de préparation");
+    assert.ok(hasText(view, "Préparation retenue par le contrôle…"), "le statut en cours est affiché pendant l’attente");
+    resolvePrepare(prepareReceipt(uuid));
+    await tick();
+    assert.ok(hasText(view, "Préparation retenue"));
+  } finally { view.close(); view.element.remove(); }
+});

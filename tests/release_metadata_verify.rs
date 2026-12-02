@@ -336,7 +336,7 @@ async fn verified_native_files_run_from_a_fresh_private_installation() {
                     && finding["action"]
                         .as_str()
                         .unwrap()
-                        .contains("agentsandbox init --config-dir")
+                        .contains("agentsandbox human-sources initialize-native --output-dir")
             })
     );
     assert!(!missing.exists());

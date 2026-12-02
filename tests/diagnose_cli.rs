@@ -349,7 +349,7 @@ fn first_run_states() {
     assert!(text_of(absent, "message").contains("default directory .agentsandbox"));
     let action = text_of(absent, "action");
     assert!(
-        action.contains("agentsandbox init --config-dir \"<config>\"")
+        action.contains("agentsandbox human-sources initialize-native --output-dir \"<config>\" --tenant-id default")
             && action.contains("agentsandbox setup prepare --input MANIFEST --output-dir NEW_DIR"),
         "the action names both ways to create an installation: {action}"
     );
@@ -398,7 +398,7 @@ fn first_run_states() {
     assert!(text.stdout.contains(&format!("\"{}\"", arg(&missing))));
     assert!(
         text_of(finding(&report, "layout.target_absent"), "action")
-            .contains(&format!("--config-dir \"{}\"", arg(&missing)))
+            .contains(&format!("--output-dir \"{}\"", arg(&missing)))
     );
 
     // An empty private directory is not an installation.

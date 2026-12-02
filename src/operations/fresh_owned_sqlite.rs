@@ -29,6 +29,33 @@ mod initial_operator;
 mod tests;
 
 const INITIAL_REVISION: u64 = 1;
+/// SQLite `unixFullPathname` caps paths at 512 bytes (including NUL) and adds
+/// sidecar suffixes up to `-journal` (8 bytes), leaving at most 503 bytes for
+/// the database file path itself.
+pub(crate) const MAX_SQLITE_DATABASE_PATH_BYTES: usize = 503;
+
+fn validate_sqlite_bootstrap_path(output: &Path) -> Result<()> {
+    let parent_path = output.parent().context("missing bootstrap parent")?;
+    let leaf = output
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("missing bootstrap destination name")?;
+    let raw_db = output.join("events.sqlite");
+    let raw_len = raw_db.as_os_str().as_encoded_bytes().len();
+    ensure!(
+        raw_len <= MAX_SQLITE_DATABASE_PATH_BYTES,
+        "sqlite_path_too_long: SQLite database path is {raw_len} bytes (maximum {MAX_SQLITE_DATABASE_PATH_BYTES} bytes including -journal/-wal sidecars); choose a shorter parent directory"
+    );
+    if let Ok(parent_dir) = Directory::open_existing(parent_path) {
+        let canonical_db = parent_dir.path().join(leaf).join("events.sqlite");
+        let canonical_len = canonical_db.as_os_str().as_encoded_bytes().len();
+        ensure!(
+            canonical_len <= MAX_SQLITE_DATABASE_PATH_BYTES,
+            "sqlite_path_too_long: canonical SQLite database path is {canonical_len} bytes (maximum {MAX_SQLITE_DATABASE_PATH_BYTES} bytes including -journal/-wal sidecars); choose a shorter parent directory"
+        );
+    }
+    Ok(())
+}
 
 /// An explicit local identity provisioned as the initial tenant's operator.
 pub struct InitialOwnedOperator<'a> {
@@ -219,6 +246,7 @@ pub(super) fn initialize_native(
 ) -> Result<FreshOwnedSqliteInstallation> {
     crate::tenancy::validate_tenant_id(tenant_id)?;
     validate_absolute_path(output)?;
+    validate_sqlite_bootstrap_path(output)?;
     let capacity = AuditCapacityPolicyV1::resolved(max_events);
     capacity.validate(max_events)?;
     if let Some(operator) = &initial_operator {

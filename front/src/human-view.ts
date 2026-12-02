@@ -73,7 +73,7 @@ export class HumanDashboard {
   #api: HumanApiClient;
   #root: HTMLElement;
   #chrome: HumanChrome;
-  #onLogout: (message: string) => void;
+  #onLogout: (message: string, tone?: "info" | "error") => void;
   #identity: HumanIdentity | null = null;
   #context: HumanContext | null = null;
   #resources = readState<HumanPage<HumanResource>>();
@@ -225,7 +225,7 @@ export class HumanDashboard {
     const more = start && end ? "both" : start ? "start" : end ? "end" : "";
     if (row.dataset.more !== more) row.dataset.more = more;
   }
-  constructor(root: HTMLElement, token: string, chrome: HumanChrome, onLogout: (message: string) => void, resume: HumanResumeIntent | null = null) {
+  constructor(root: HTMLElement, token: string, chrome: HumanChrome, onLogout: (message: string, tone?: "info" | "error") => void, resume: HumanResumeIntent | null = null) {
     this.#root = root; this.#chrome = chrome; this.#onLogout = onLogout; this.#resume = resume;
     this.#api = new HumanApiClient(token, {
       onAuthentication: (error) => { if (this.#mounted && !this.#closed) this.logout(error.message); },
@@ -363,9 +363,10 @@ export class HumanDashboard {
     });
   }
   logout(message?: string) {
+    const tone: "info" | "error" = message === undefined ? "info" : "error";
     const detail = message ?? (this.#identity?.authentication.method === "oidc_access_token" ?
       "Session OIDC locale fermée." : "Session personnelle fermée. Le credential local reste administré par le contrôle.");
-    this.close(); this.#onLogout(detail);
+    this.close(); this.#onLogout(detail, tone);
   }
   #purgeContext(keepDelegatedChange = false) {
     if (keepDelegatedChange) this.#delegatedChange.withdrawOffer();
@@ -759,8 +760,22 @@ export class HumanDashboard {
     } else if (mode === "events" && this.#selection && this.#canEvents()) {
       this.#mode = mode; this.#streamStatus = "Événements · lectures ponctuelles"; this.#refreshActive(false);
     }
-    this.#render(); this.#focusHeading();
-    if (this.#mode !== previousMode) this.#page?.querySelector("h1")?.scrollIntoView({ block: "start" });
+    this.#render();
+    const heading = this.#page?.querySelector<HTMLElement>("h1");
+    if (heading) {
+      const toolbar = this.#root.querySelector<HTMLElement>(".human-toolbar");
+      const minTop = (toolbar?.getBoundingClientRect?.().bottom ?? 0) + 12;
+      const rect = heading.getBoundingClientRect?.();
+      const occluded = !!rect && (rect.top < minTop || rect.bottom > (globalThis.innerHeight || 0));
+      if (this.#mode !== previousMode || occluded) {
+        if (typeof globalThis.scrollTo === "function" && rect) {
+          globalThis.scrollTo({ top: Math.max(0, (globalThis.scrollY || 0) + rect.top - minTop), behavior: "instant" });
+        } else {
+          heading.scrollIntoView?.({ block: "start" });
+        }
+      }
+      heading.focus({ preventScroll: true });
+    }
   }
   #focusHeading() { this.#page?.querySelector<HTMLElement>("h1")?.focus({ preventScroll: true }); }
   #refreshActive(automatic: boolean) {
@@ -874,7 +889,7 @@ export class HumanDashboard {
     if (live && live.parentElement === this.#page) {
       // The unified view keeps its own element across dashboard renders, so typed filters keep focus and caret.
       while (this.#page.firstChild && this.#page.firstChild !== live) this.#page.firstChild.remove();
-      live.before(...sections);
+      live.before(...sections.filter((node): node is HTMLElement => typeof node !== "string"));
     } else this.#page.replaceChildren(...sections, ...(live ? [live] : []));
     if (this.#focusResume) {
       const resume = this.#page.querySelector<HTMLElement>('[data-focus-key="human-resume"]:not(:disabled)');

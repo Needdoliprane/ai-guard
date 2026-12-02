@@ -295,6 +295,7 @@ svg.icon { width: 19px; height: 19px; flex-shrink: 0; vertical-align: middle; }
 .login-note .icon { width: 17px; height: 17px; margin-top: 2px; }
 .login-note p { font-size: 13px; line-height: 1.65; }
 .login-error { color: var(--red-text); background: var(--red-bg); border: 1px solid var(--red-border); border-radius: 4px; padding: 13px; margin-top: 16px; font-size: 14px; }
+.login-status { color: var(--text); background: var(--surface-alt); border: 1px solid var(--line-strong); border-radius: 4px; padding: 13px; margin-top: 16px; font-size: 14px; }
 .login-footer { display: flex; justify-content: space-between; gap: 20px; color: var(--muted); font-size: 11px; border-top: 1px solid var(--line); padding-top: 20px; }
 .control-status { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 22px; font-size: 13px; }
 .control-error, .control-explanation { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 14px; padding: 22px 24px; font-size: 14px; }

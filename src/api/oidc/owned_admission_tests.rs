@@ -1064,7 +1064,11 @@ impl LaunchFixture {
                 Some(&raw),
                 None,
             );
-            *slot.lock().unwrap() = Some(response.map(|json| json.0).map_err(|e| e.0));
+            *slot.lock().unwrap() = Some(
+                response
+                    .map(|outcome| outcome.into_json_without_provider().0)
+                    .map_err(|e| e.0),
+            );
         }));
         logged_out
     }

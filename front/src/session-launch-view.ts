@@ -40,6 +40,10 @@ export class SessionLaunchView {
   #announce = el("p", "sr-only"); #said = "";
   #targetInput = el("input", "text-input sl-input");
   #revisionInput = el("input", "text-input sl-input");
+  #problemSlot = el("div", "sl-notice-slot");
+  #offerSlot = el("div", "sl-notice-slot");
+  #prepareButton = button("Préparer le lancement", "button button-primary", () => { void this.#prepare(); });
+  #resetButton = button("Recommencer", "button button-secondary", () => this.#reset());
   #form = el("section", "panel sl-form");
   #status = el("section", "sl-status");
   #result = el("section", "sl-result");
@@ -53,8 +57,20 @@ export class SessionLaunchView {
     this.#revisionInput.type = "text"; this.#revisionInput.inputMode = "numeric"; this.#revisionInput.autocomplete = "off";
     this.#revisionInput.placeholder = "1"; this.#revisionInput.dataset.focusKey = "sl-revision";
     this.#revisionInput.setAttribute("aria-label", "Révision attendue de la cible");
-    this.#targetInput.addEventListener("input", () => { this.#problem = null; this.#paintForm(); });
-    this.#revisionInput.addEventListener("input", () => { this.#problem = null; this.#paintForm(); });
+    this.#targetInput.addEventListener("input", () => { if (this.#problem !== null) { this.#problem = null; this.#paintForm(); } });
+    this.#revisionInput.addEventListener("input", () => { if (this.#problem !== null) { this.#problem = null; this.#paintForm(); } });
+    this.#resetButton.dataset.focusKey = "sl-reset";
+    // Keep the form inputs permanently attached so typing never detaches or blurs the active field.
+    this.#form.append(
+      el("h2", "", "Nouvelle session IA"),
+      el("p", "muted", "Le contrôle résout la cible, le fournisseur, le mode d’authentification et les ressources. Le navigateur ne fournit qu’une référence opaque publiée par le contrôle : ni chemin hôte, ni argv, ni image, ni credential."),
+      el("div", "sl-field", el("label", "field-label", "Cible de lancement (identifiant opaque)"), this.#targetInput,
+        el("p", "field-help", "UUID publié par le contrôle pour le projet/source autorisé. Une cible inconnue ou inactive est refusée par le contrôle.")),
+      el("div", "sl-field", el("label", "field-label", "Révision attendue de la cible"), this.#revisionInput,
+        el("p", "field-help", "Révision publiée par le contrôle. Si elle a changé, le contrôle signale un conflit et la cible est relue.")),
+      this.#problemSlot,
+      this.#offerSlot,
+      el("div", "sl-actions", this.#prepareButton, this.#resetButton));
     this.element.append(this.#form, this.#announce, this.#status, this.#result);
     this.#render();
   }
@@ -80,24 +96,22 @@ export class SessionLaunchView {
     const prepared = this.#journey.phase === "prepared" || this.#journey.phase === "launched";
     const launchUnknown = this.#journey.launchUnknown;
     const retryPrepare = !launchUnknown && this.#journey.phase === "unknown" && this.#intent !== null;
-    const prepareLabel = retryPrepare ? "Réessayer la même préparation" : "Préparer le lancement";
-    const prepare = button(prepareLabel, "button button-primary", () => { void this.#prepare(); });
-    prepare.dataset.focusKey = retryPrepare ? "sl-prepare-retry" : "sl-prepare";
-    prepare.disabled = sending || !offers.prepare || prepared || launchUnknown;
-    const reset = button("Recommencer", "button button-secondary", () => this.#reset());
-    reset.dataset.focusKey = "sl-reset";
-    reset.disabled = sending || launchUnknown || (this.#journey.phase === "editing" && !this.#intent);
-    const fields: (HTMLElement | null)[] = [
-      el("h2", "", "Nouvelle session IA"),
-      el("p", "muted", "Le contrôle résout la cible, le fournisseur, le mode d’authentification et les ressources. Le navigateur ne fournit qu’une référence opaque publiée par le contrôle : ni chemin hôte, ni argv, ni image, ni credential."),
-      el("div", "sl-field", el("label", "field-label", "Cible de lancement (identifiant opaque)"), this.#targetInput,
-        el("p", "field-help", "UUID publié par le contrôle pour le projet/source autorisé. Une cible inconnue ou inactive est refusée par le contrôle.")),
-      el("div", "sl-field", el("label", "field-label", "Révision attendue de la cible"), this.#revisionInput,
-        el("p", "field-help", "Révision publiée par le contrôle. Si elle a changé, le contrôle signale un conflit et la cible est relue.")),
-      this.#problem ? el("p", "control-error", TARGET_PROBLEM_TEXT[this.#problem]) : null,
-      !offers.prepare ? el("p", "control-error", "Ce contexte n’offre pas la préparation de lancement : aucune requête n’est émise. Faites vérifier vos droits.") : null,
-      el("div", "sl-actions", prepare, reset)];
-    this.#form.replaceChildren(...fields.filter((node): node is HTMLElement => node !== null));
+    this.#prepareButton.textContent = retryPrepare ? "Réessayer la même préparation" : "Préparer le lancement";
+    this.#prepareButton.dataset.focusKey = retryPrepare ? "sl-prepare-retry" : "sl-prepare";
+    this.#prepareButton.disabled = sending || !offers.prepare || prepared || launchUnknown;
+    this.#resetButton.disabled = sending || launchUnknown || (this.#journey.phase === "editing" && !this.#intent);
+    if (this.#problem) {
+      const alert = el("p", "control-error", TARGET_PROBLEM_TEXT[this.#problem]);
+      alert.setAttribute("role", "alert");
+      this.#problemSlot.replaceChildren(alert);
+    } else {
+      this.#problemSlot.replaceChildren();
+    }
+    if (!offers.prepare) {
+      this.#offerSlot.replaceChildren(el("p", "control-error", "Ce contexte n’offre pas la préparation de lancement : aucune requête n’est émise. Faites vérifier vos droits."));
+    } else {
+      this.#offerSlot.replaceChildren();
+    }
   }
   #paintStatus() {
     const phase = this.#journey.phase;
@@ -222,11 +236,12 @@ export class SessionLaunchView {
       this.#intent = { target, revision, expiresAt, key: JSON.stringify([target, revision, expiresAt]) };
     }
     const intent = this.#intent;
-    this.#render();
     try {
-      await this.#journey.prepare(intent.key, (operationId) => this.#host.api.sessionPrepare(
+      const outcome = this.#journey.prepare(intent.key, (operationId) => this.#host.api.sessionPrepare(
         { version: 1, operation_id: operationId, launch_target_id: intent.target, expected_target_revision: intent.revision, expires_at: intent.expiresAt },
         this.#abort.signal));
+      this.#render();
+      await outcome;
     } catch (error) {
       if (error instanceof HumanSuperseded || this.#closed) return;
       if (launchContextLost(error)) { this.#host.onAccessDoubt(); return; }

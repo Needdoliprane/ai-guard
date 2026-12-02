@@ -12,8 +12,8 @@ Ce guide explique comment télécharger une release d'ai-guard, vérifier ce que
 |---|---|
 | `ai-guard-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` | Binaires natifs (`bin/`, sans le générateur d'AC de démonstration, qui reste un outil local), `LICENSE`, `NOTICE`, `THIRD-PARTY-NOTICES`, `BUILD-INFO`. Construite sur Ubuntu 22.04. |
 | `ai-guard-vX.Y.Z-aarch64-apple-darwin.tar.gz` | Idem pour macOS sur puce Apple. Construite sur macOS 15. |
-| `ai-guard-vX.Y.Z-frontend.tar.gz` | Le bundle compilé du dashboard, avec la licence de Vite. |
-| `ai-guard-vX.Y.Z-release-metadata.tar.gz` | `manifest/release-manifest.json`, `manifest/sbom.cdx.json`, le `manifest/SHA256SUMS` propre à l'outil, `BUILD-INFO`, `LICENSE`. |
+| `ai-guard-vX.Y.Z-frontend.tar.gz` | Le bundle compilé du dashboard, `LICENSE`, `NOTICE` et la licence de Vite. |
+| `ai-guard-vX.Y.Z-release-metadata.tar.gz` | `manifest/release-manifest.json`, `manifest/sbom.cdx.json`, le `manifest/SHA256SUMS` propre à l'outil, `BUILD-INFO`, `LICENSE`, `NOTICE`. |
 | `ai-guard-vX.Y.Z-sbom.cdx.json` | Le même inventaire CycloneDX 1.6, isolé. |
 | `SHA256SUMS` | SHA-256 de tous les fichiers ci-dessus. |
 
@@ -67,7 +67,7 @@ Vérifiez que le binaire annonce la même identité :
 
 **Linux x86_64.** Les binaires sont liés dynamiquement à la glibc et construits sur Ubuntu 22.04 ; ils exigent donc une glibc au moins aussi récente que celle de ce système (2.35). Ce plancher n'a pas été mesuré dans ce dépôt ; contrôlez votre système avec `ldd --version`, et l'exigence réelle d'un binaire avec `objdump -T bin/agentsandbox | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1`. Les distributions dont la glibc est plus ancienne doivent construire depuis les sources.
 
-**macOS (puce Apple).** Les binaires ne sont ni signés ni notarisés. Un fichier téléchargé avec un navigateur porte un indicateur de quarantaine, et Gatekeeper refusera de l'exécuter. Après avoir vérifié l'empreinte, retirez l'indicateur du dossier extrait :
+**macOS (puce Apple).** Les binaires ne portent que la signature ad hoc par défaut de l'éditeur de liens (aucune signature d'éditeur Apple Developer ID / `TeamIdentifier`) et ne sont pas notarisés. Un fichier téléchargé avec un navigateur porte un indicateur de quarantaine, et Gatekeeper refusera de l'exécuter. Après avoir vérifié l'empreinte, retirez l'indicateur du dossier extrait :
 
 ```sh
 xattr -dr com.apple.quarantine "ai-guard-$TAG-aarch64-apple-darwin"
