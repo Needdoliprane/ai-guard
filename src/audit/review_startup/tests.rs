@@ -440,7 +440,9 @@ fn startup_known_commit_floor_survives_late_epoch_expiry_without_ack() {
     let reached_known_commit = std::cell::Cell::new(false);
     let result = startup.append_incarnation_inner(&epoch, &source, Uuid::new_v4(), 0, || {
         reached_known_commit.set(true);
-        std::thread::sleep(std::time::Duration::from_millis(2_100));
+        std::thread::sleep(
+            crate::human_authority::MAX_EPOCH_TIME + std::time::Duration::from_millis(200),
+        );
         assert!(
             epoch.check().is_err(),
             "the admitted epoch must have expired"

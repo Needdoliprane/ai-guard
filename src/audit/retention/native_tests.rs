@@ -679,12 +679,12 @@ fn a_native_backup_proof_refuses_a_resealed_copy_whose_chain_ledger_or_format_di
         backup_cause(&ledger, "A")
     );
 
-    // A copy and manifest that both claim another format.
+    // A copy and manifest that both claim a retired non-native format.
     let format = homes.path().join("backup-format");
     create_backup(&opened, "A", &format).unwrap();
-    alter_copy(&format, "PRAGMA user_version=16");
+    alter_copy(&format, "PRAGMA user_version=14");
     reseal(&format, |manifest| {
-        manifest["store_format"] = serde_json::json!(16);
+        manifest["store_format"] = serde_json::json!(14);
     });
     assert_eq!(
         backup_code(&format, "A"),
@@ -1703,9 +1703,11 @@ fn an_expired_write_epoch_at_commit_reclaims_nothing_and_names_the_archive() {
     let planned = plan(&opened, "A").unwrap();
     let before = head(&opened, "A");
     let archive = homes.path().join("segment-expired");
-    // The reclaim transaction outlives its 2 s write epoch before COMMIT.
+    // The reclaim transaction outlives its write epoch before COMMIT.
     act_at(TestPoint::BeforeCommit, |_: &Store, _: &OwnedEpochs<'_>| {
-        std::thread::sleep(std::time::Duration::from_millis(2_200));
+        std::thread::sleep(
+            crate::human_authority::MAX_EPOCH_TIME + std::time::Duration::from_millis(200),
+        );
         Ok(())
     });
     let refused = apply(&opened, "A", &planned, &archive).unwrap_err();
@@ -1796,7 +1798,9 @@ fn after_an_unconfirmed_commit_a_new_opening_applies_the_reviewed_plan_into_a_ne
     let reviewed = offline_plan(&fixture, homes.path());
     let first = homes.path().join("segment-unconfirmed");
     act_at(TestPoint::BeforeCommit, |_: &Store, _: &OwnedEpochs<'_>| {
-        std::thread::sleep(std::time::Duration::from_millis(2_200));
+        std::thread::sleep(
+            crate::human_authority::MAX_EPOCH_TIME + std::time::Duration::from_millis(200),
+        );
         Ok(())
     });
     let (exit, refused) = offline_apply(&fixture, homes.path(), &reviewed, &first);

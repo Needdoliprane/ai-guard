@@ -434,8 +434,9 @@ fn v5_commit_floor_survives_late_ack_refusal() {
         ..intention(&b, AuthenticationActionV1::SessionAdmission)
     };
     let before = f.audit.inner.state.lock().unwrap().floor.clone();
-    *f.audit.inner.postcommit_hook.lock().unwrap() =
-        Some(Box::new(|| std::thread::sleep(Duration::from_millis(2100))));
+    *f.audit.inner.postcommit_hook.lock().unwrap() = Some(Box::new(|| {
+        std::thread::sleep(crate::human_authority::MAX_EPOCH_TIME + Duration::from_millis(200))
+    }));
     let candidates = AuthenticationTenantCandidatesV1::from_verified_memberships(
         b.principal.clone(),
         vec!["A".into()],
