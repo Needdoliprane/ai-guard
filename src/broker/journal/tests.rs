@@ -1812,3 +1812,50 @@ fn writer_lock_race_child() {
         result.as_ref().err()
     );
 }
+
+#[test]
+fn retirement_poll_between_reserve_and_revision_zero_preserves_acceptance() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let id = operation();
+    let ReserveResult::New(ticket) = journal.reserve(id, submit()).unwrap() else {
+        panic!("fresh reservation required");
+    };
+    let stops = super::StopJournal::from_full(&journal);
+
+    // Poll while the submitter still owns the live ticket. Joining establishes
+    // the interleaving without timing assumptions or a delayed writer.
+    std::thread::scope(|threads| {
+        threads
+            .spawn(|| {
+                assert!(matches!(stops.recovery_status(id), Err(JournalError::Busy)));
+                assert!(stops.pending_retirement_events(id).unwrap().is_empty());
+            })
+            .join()
+            .unwrap();
+    });
+
+    let prepared = intent_for(id);
+    let initial = CheckpointPayloadV1::initial(&prepared).unwrap();
+    journal
+        .accept(ticket, &prepared, BindingInputs::None, &initial)
+        .unwrap();
+    let job = stops.recovery_status(id).unwrap().unwrap();
+    assert_eq!(job.head().revision(), 0);
+}
+
+#[test]
+fn retirement_poll_does_not_hide_an_abandoned_reservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let id = operation();
+    let ReserveResult::New(ticket) = journal.reserve(id, submit()).unwrap() else {
+        panic!("fresh reservation required");
+    };
+    drop(ticket);
+    let stops = super::StopJournal::from_full(&journal);
+    assert!(matches!(
+        stops.pending_retirement_events(id),
+        Err(JournalError::Interrupted)
+    ));
+}

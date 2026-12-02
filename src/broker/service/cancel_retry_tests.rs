@@ -587,6 +587,7 @@ fn prepare_manual_arm_mode(
     };
     operations.push(SupervisionOperationV1::Admission {
         request: admission.clone(),
+        owned_subject: None,
         response: None,
     });
     append(&mut head, &initial, &[], &operations);
@@ -602,6 +603,7 @@ fn prepare_manual_arm_mode(
     let worker = admitted.worker.clone().unwrap();
     operations[1] = SupervisionOperationV1::Admission {
         request: admission.clone(),
+        owned_subject: None,
         response: Some(admitted.clone()),
     };
     append(&mut head, &initial, &[], &operations);

@@ -94,9 +94,10 @@ test("une relecture garde le focus sur la commande, et un refus retire la synth�
 
 test("changer de période pendant une lecture en vol annule l’ancienne et publie le reçu exact de la nouvelle", async (t) => {
   const requests = [];
+  const fromFor = (window) => ({ "24h": "2026-11-28T12:00:00Z", "7d": "2026-11-22T12:00:00Z", "30d": "2026-10-30T12:00:00Z", all: null })[window];
   const summaryFor = (window, requestId) => ({
     ...summary(),
-    period: { window, from: "2026-11-22T12:00:00Z", to: "2026-11-29T12:00:00Z" },
+    period: { window, from: fromFor(window), to: "2026-11-29T12:00:00Z" },
     read_receipt: { request_id: requestId, audit_event_id: "00000000-0000-4000-8000-000000000002", received_at: "2026-11-29T12:00:00Z" },
   });
   const { view } = overview(t, new Set(["decisions"]), (window, signal) => new Promise((resolve) => {
@@ -122,4 +123,90 @@ test("changer de période pendant une lecture en vol annule l’ancienne et publ
   assert.equal(view.element.dataset.state, "ready");
   assert.match(view.element.textContent, /77777777/);
   assert.match(view.element.textContent, /période 7 jours/);
+});
+
+test("changer de période après un état ready invalide immédiatement l’ancien reçu, et une période incohérente reste récupérable", async (t) => {
+  const requests = [];
+  const fromFor = (window) => ({ "24h": "2026-11-28T12:00:00Z", "7d": "2026-11-22T12:00:00Z", "30d": "2026-10-30T12:00:00Z", all: null })[window];
+  const summaryFor = (window, requestId, evaluatedAt = "2026-11-29T12:00:00Z") => ({
+    ...summary(evaluatedAt),
+    period: { window, from: fromFor(window), to: evaluatedAt },
+    read_receipt: { request_id: requestId, audit_event_id: "00000000-0000-4000-8000-000000000002", received_at: evaluatedAt },
+  });
+  const { view } = overview(t, new Set(["decisions"]), (window, signal) => new Promise((resolve) => {
+    requests.push({ window, signal, resolve });
+  }));
+  view.start(); await settle();
+  requests[0].resolve(summaryFor("24h", "24242424-2424-4242-8242-242424242424"));
+  await settle();
+  assert.equal(view.element.dataset.state, "ready");
+  assert.match(view.element.textContent, /24242424/);
+
+  // Switch to 7d while previous summary was ready: old 24h receipt MUST disappear immediately!
+  const select = view.element.querySelectorAll("select").find((node) => node.id === "ov-window");
+  select.value = "7d";
+  select.dispatchEvent(new Event("change"));
+  await settle();
+  assert.equal(view.element.dataset.state, "loading", "old ready receipt must be invalidated immediately on period change");
+  assert.doesNotMatch(view.element.textContent, /24242424/, "stale 24h receipt must not remain visible while loading 7d");
+
+  // Server answers with mismatched 24h period for 7d request: MUST exit loading into recoverable error!
+  requests[1].resolve(summaryFor("24h", "99999999-9999-4999-8999-999999999999"));
+  await settle();
+  assert.equal(view.element.dataset.state, "error", "mismatched period response must transition to recoverable error, never stay stuck loading");
+  assert.equal(view.reading, false);
+  assert.doesNotMatch(view.element.textContent, /99999999/);
+
+  // Explicit refresh recovers cleanly when server returns the requested 7d period.
+  const refresh = view.element.querySelectorAll("button").find((node) => node.dataset.focusKey === "ov-refresh");
+  refresh.click();
+  await settle();
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].window, "7d");
+  requests[2].resolve(summaryFor("7d", "77777777-7777-4777-8777-777777777777"));
+  await settle();
+  assert.equal(view.element.dataset.state, "ready");
+  assert.match(view.element.textContent, /77777777/);
+});
+
+test("filterEvents aligne la fenêtre du Journal sur la référence temporelle de la synthèse 360°", async () => {
+  const { filterEvents, defaultEventFilter } = await import("../src/supervision-model.ts");
+  const eventAt = (id, received_at) => ({
+    metadata: {
+      id, kind: "security.decision", source: "gateway", received_at,
+      resource: { kind: "session", resource_id: "s-1" },
+      decision: "allow", provenance: "observed", coverage: "complete",
+    },
+  });
+  const items = [
+    eventAt("too-old", "2026-11-28T11:59:59Z"),
+    eventAt("in-window", "2026-11-28T12:00:00Z"),
+    eventAt("at-ref", "2026-11-29T12:00:00Z"),
+    eventAt("after-ref", "2026-11-29T12:00:01Z"),
+  ];
+  const filtered = filterEvents(items, {
+    ...defaultEventFilter(),
+    period: "24h",
+    periodReference: "2026-11-29T12:00:00Z",
+  }, Date.parse("2026-12-02T00:00:00Z"));
+  assert.deepEqual(filtered.map((item) => item.metadata.id), ["in-window", "at-ref"]);
+});
+
+test("journal manual rolling period bounds both ends when browser and gateway clocks differ", async () => {
+  const { filterEvents, defaultEventFilter } = await import("../src/supervision-model.ts");
+  const now = Date.parse("2026-12-02T10:00:00Z");
+  const row = (id, received_at) => ({
+    metadata: {
+      id, kind: "qa.decision", source: "gateway", received_at,
+      resource: { kind: "session", resource_id: "s1" }, decision: "allow",
+      provenance: "observed", coverage: "complete",
+    },
+  });
+  const result = filterEvents([
+    row("before", "2026-12-01T09:59:59Z"),
+    row("at-start", "2026-12-01T10:00:00Z"),
+    row("at-end", "2026-12-02T10:00:00Z"),
+    row("future", "2026-12-04T10:00:00Z"),
+  ], { ...defaultEventFilter(), period: "24h", periodReference: null }, now);
+  assert.deepEqual(result.map(({ metadata }) => metadata.id), ["at-start", "at-end"]);
 });

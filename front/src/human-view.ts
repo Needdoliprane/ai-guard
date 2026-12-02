@@ -460,19 +460,24 @@ export class HumanDashboard {
       onReadStateChange: () => this.#updateRefreshState(),
       openSubject: this.#canWorkers() || this.#canBrokers() ? (subject) => this.#openSubject(subject) : null,
       canOpenSubject: (kind) => kind === "worker" ? this.#canWorkers() : this.#canBrokers(),
-      openLedger: (row) => this.#openLedger(row),
+      openLedger: (row, period) => this.#openLedger(row, period),
       canOpenLedger: (row) => ledgerDestination(this.#context, row) !== null });
     this.#overview = view; view.start();
   }
   /** From a summary row to its detailed view; the view reads again under its own authorization. */
-  #openLedger(row: LedgerRow) {
+  #openLedger(row: LedgerRow, period?: { window: OverviewPreferences["window"]; from: string | null; to: string } | null) {
     if (this.#closed || this.#mode !== "overview") return;
     const destination = ledgerDestination(this.#context, row);
     if (!destination) return;
     if (destination === "journal") {
+      const window = period?.window ?? this.#overviewPreferences.window;
       this.#journalPreferences = {
         ...defaultJournalPreferences(),
-        filter: { ...defaultEventFilter(), period: this.#overviewPreferences.window },
+        filter: {
+          ...defaultEventFilter(),
+          period: window,
+          periodReference: period && window !== "all" ? period.to : null,
+        },
       };
     }
     this.#openView(destination);
@@ -686,6 +691,7 @@ export class HumanDashboard {
   }
   #openView(mode: DashboardMode, conversationSessionId?: string) {
     if (this.#delegatedChange.phase === "sending") return;
+    const previousMode = this.#mode;
     // One view owns server data at a time: leaving the unified view aborts its reads and drops its rows.
     if (mode !== "supervision" && this.#mode === "supervision") this.#closeSupervision();
     if (mode !== "journal" && this.#mode === "journal") this.#closeJournal();
@@ -754,6 +760,7 @@ export class HumanDashboard {
       this.#mode = mode; this.#streamStatus = "Événements · lectures ponctuelles"; this.#refreshActive(false);
     }
     this.#render(); this.#focusHeading();
+    if (this.#mode !== previousMode) this.#page?.querySelector("h1")?.scrollIntoView({ block: "start" });
   }
   #focusHeading() { this.#page?.querySelector<HTMLElement>("h1")?.focus({ preventScroll: true }); }
   #refreshActive(automatic: boolean) {

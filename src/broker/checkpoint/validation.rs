@@ -483,11 +483,38 @@ impl BrokerCheckpointV2 {
                         )?;
                     }
                 }
-                SupervisionOperationV1::Admission { request, response } => {
+                SupervisionOperationV1::Admission {
+                    request,
+                    owned_subject,
+                    response,
+                } => {
                     admission_context(request, intent, binding)?;
                     ensure(equal(&request.admission.decision_request, context.request)?)?;
                     requested = Some(request);
                     require_admission_decision(previous, request)?;
+                    let expected_input_hash = match (intent.native_launch(), owned_subject) {
+                        (Some(native_launch), Some(subject)) => {
+                            subject.validate().map_err(|_| JournalError::InvalidInput)?;
+                            ensure(
+                                subject.installation_id == scope.installation_id().to_string()
+                                    && subject.tenant_id == scope.tenant_id()
+                                    && subject.control_namespace_uuid
+                                        == scope.control_namespace_uuid().to_string(),
+                            )?;
+                            let wire = crate::broker_registry::owned_reservation::OwnedSupervisedReservationRequestV1 {
+                                version: crate::broker_registry::owned_reservation::OWNED_RESERVATION_VERSION_V1,
+                                profile: crate::broker_registry::owned_reservation::OWNED_RESERVATION_PROFILE_V1
+                                    .to_owned(),
+                                subject: subject.clone(),
+                                admission: request.clone(),
+                                launch_operation_id: Some(native_launch.launch_operation_id),
+                                launch_material_hash: Some(native_launch.material_hash.clone()),
+                            };
+                            wire.input_hash().map_err(|_| JournalError::InvalidInput)?
+                        }
+                        (None, None) => checked(request.input_hash())?,
+                        _ => return Err(JournalError::InvalidInput),
+                    };
                     if let Some(response) = response {
                         ensure(
                             response.accepted == response.refusal.is_none()
@@ -496,7 +523,7 @@ impl BrokerCheckpointV2 {
                         bound_receipt(
                             &response.receipt,
                             &request.admission.operation_id,
-                            &checked(request.input_hash())?,
+                            &expected_input_hash,
                             response.worker.as_ref().map(|w| w.worker_id.as_str()),
                             response.worker.as_ref().map(|w| w.revision),
                         )?;

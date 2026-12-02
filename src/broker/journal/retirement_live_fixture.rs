@@ -466,6 +466,7 @@ fn live_fixture_with_gateway_inner(
         },
         SupervisionOperationV1::Admission {
             request: admission,
+            owned_subject: None,
             response: Some(admitted),
         },
         SupervisionOperationV1::WorkerMutation {

@@ -696,7 +696,7 @@ async function runOwnedWorkers() {
   const detail = JSON.parse(await dialog.locator("pre.code-block").textContent());
   must(detail.worker_id === item.worker_id && detail.attempt_id === item.attempt_id && detail.state === item.state, "REAL_WORKER_DETAIL");
   await noSecret();
-  observed.scenario1 = "owned_worker_registry_store14_dashboard_and_receipt";
+  observed.scenario1 = "owned_worker_registry_store15_dashboard_and_receipt";
 }
 
 async function runOwnedUsage() {
@@ -768,7 +768,7 @@ async function runOwnedUsage() {
     await rows.getByRole("cell", { name: "< 1", exact: true }).count() === 1 &&
     await rows.getByRole("cell", { name: "< 0,1 Gio", exact: true }).count() === 1, "DOM_SUBSECOND_ALLOCATION_IS_NOT_ZERO");
   await noSecret();
-  observed.scenario1 = "owned_tenant_usage_store14_dashboard_and_receipts";
+  observed.scenario1 = "owned_tenant_usage_store15_dashboard_and_receipts";
 }
 
 const membershipChangePath = () => `${membershipsPath}/${ready.membership.membership_id}`;

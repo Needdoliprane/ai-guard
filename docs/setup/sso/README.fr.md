@@ -68,11 +68,14 @@ sur le fournisseur sélectionné.
 
 `"$AIGUARD_BIN" human sso --gateway http://127.0.0.1:8787` lit d’abord
 `/auth/oidc/cli-profile` sur le gateway. Sur une installation native Store15/Auth5
-avec OIDC configuré, `enabled:true` indique le fournisseur configuré,
-`native_admission_available:true` annonce l’admission CLI PKCE S256 native et
-`owned_close_debt` expose la présence anonyme de dette de clôture via le contrat
-partagé `OidcCliProfileV1`. Utilisez des binaires gateway et CLI de même version
-afin de décoder le même DTO versionné. Les profils legacy sont retirés en V1 native.
+avec OIDC configuré, `enabled:true` indique le fournisseur configuré et
+`native_admission_available:true` annonce l’admission CLI PKCE S256 native via
+le contrat partagé `OidcCliProfileV1`. Le profil anonyme `GET /auth/oidc/cli-profile`
+n’expose pas `owned_close_debt` afin qu’aucun état global ou inter-tenant ne soit
+observable sans authentification ; le détail cloisonné par tenant reste strictement
+réservé à l’administrateur authentifié sur `GET /api/v1/human/admin/configuration`.
+Utilisez des binaires gateway et CLI de même version afin de décoder le même DTO
+versionné. Les profils legacy sont retirés en V1 native.
 
 Un administrateur autorisé à lire `/api/v1/human/admin/configuration`
 voit l’état OIDC actif sur l’axe `identity` (`selected_unavailable` indique
@@ -96,10 +99,10 @@ prochain démarrage, qui clôt chaque session qu’un processus précédent a
 laissée durablement `Active`. Une clôture due est portée par le tenant imputé
 de la session : seules les admissions qui comprennent ce tenant l’attendent,
 une admission refusée n’écrit rien, et l’arriéré d’un tenant n’en verrouille
-jamais un autre. `/auth/oidc/cli-profile` indique seulement si une clôture
-est due et si un tenant est verrouillé ; les nombres, l’âge de la plus
-ancienne et le dernier motif sont réservés à l’administrateur qui lit la
-configuration. Pendant qu’une déconnexion attend son epoch (250 ms au plus),
+jamais un autre. Le profil anonyme `/auth/oidc/cli-profile` n’expose aucun état
+de dette de clôture ; les nombres cloisonnés par tenant, l’âge de la plus ancienne
+et le dernier motif sont strictement réservés à l’administrateur authentifié sur
+`/api/v1/human/admin/configuration`. Pendant qu’une déconnexion attend son epoch (250 ms au plus),
 une lecture concurrente peut être refusée : la relancer.
 [Session OIDC
 admise](../../api.md#session-oidc-native-admise-sur-un-profil-owned--admitted-native-oidc-session-on-an-owned-profile)
@@ -462,14 +465,14 @@ Si `gateway.provider.limits` est présent, fournissez l’objet fermé complet d
 
 Le gateway borne en plus les tokens à 16 Kio et les transactions PKCE à 300 secondes. L’admission est bornée par l’expiration de l’access token, 1 heure absolue et 15 minutes d’inactivité ; un refresh ne prolonge pas l’échéance absolue. La remise Web doit être consommée en 30 secondes. Ce sont les bornes actuelles d’implémentation, pas des garanties mesurées de révocation de bout en bout ou de disponibilité.
 
-### Admission des connexions et refresh natifs
+### Bornes d’admission des connexions (renouvellement CLI explicitement refusé sur `owned_sources`)
 
-Le gateway en cours d'exécution garde des budgets en mémoire distincts pour les
-connexions anonymes et les refresh de sessions CLI natives déjà admises. Un
-refresh natif utilise sa classe seulement après vérification par le gateway de
-la session exacte, de l'empreinte du bearer, de la génération et de la liaison
-active. Un ID d'intention, un cookie ou un type de session déclaré ne constitue
-pas une identité authentifiée.
+Sur le profil natif `owned_sources`, le renouvellement CLI (`refresh`) n’est
+**pas proposé** dans le menu interactif `human sso` et reste explicitement refusé
+par le gateway (`503` / `command_refused`) : relancez une connexion `human sso`
+explicite (le renouvellement Web OIDC est pris en charge et qualifié séparément).
+Le tableau ci-dessous décrit les plafonds internes en mémoire du gateway pour les
+connexions anonymes et la porte de renouvellement.
 
 | Borne dans un gateway en cours d'exécution | Plafond |
 |---|---|
@@ -835,51 +838,11 @@ L’export demande un parent privé existant et une destination finale **neuve**
 
 ## Migrer un audit d’authentification existant
 
-**Historique.** La commande `migrate-authentication` a quitté le CLI V1. Conserver l’audit et ses sauvegardes.
+**Historique (retiré en V1 native).** La commande `migrate-authentication` a quitté le CLI V1 car une installation V1 neuve initialise directement Auth5 avec Store15. Les commandes historiques V1→V2, V2→V3 et V3→V4 ne sont plus présentes dans le binaire courant et ne sont pas exécutables sur ce checkout. Conservez tout ledger d’authentification historique et ses sauvegardes avec le binaire exact qui les a créés avant toute archive hors ligne ou réinitialisation propre.
 
-Le ledger d’authentification possède son format propre, indépendant des migrations du schéma tenant. Un gateway multi-tenant exige V4 et une configuration privée version2 ; la compatibilité mono-tenant explicite accepte V3/configuration version1 sans isolation de capacité. Une initialisation neuve suit la version de configuration choisie. Ouvrir ne migre jamais la base. Préservez UUID d’installation, clients approuvés, politique globale, credentials et bases tenants existants. Conservez la configuration version1 pour les cibles2/3 ; préparez un autre fichier version2 relu pour la cible4, référençant la même base et les mêmes identité/politique.
+Le ledger d’authentification possède son format propre, indépendant des migrations du schéma tenant. Un gateway V1 natif multi-tenant utilise Auth5 avec son plan de capacité durable ; ouvrir ne migre jamais automatiquement une base antérieure. Préservez UUID d’installation, clients approuvés, politique globale, credentials et bases tenants existants.
 
-Arrêtez gateway, tous les autres consommateurs et leurs redémarrages automatiques. Exécutez le binaire Rust correspondant sous l’UID du contrôle, dans un conteneur ponctuel sans réseau ayant accès au volume privé existant. Utilisez un parent de sauvegarde privé existant (`0700`) et un chemin final neuf par étape. Pour V1, activez d’abord les preuves initiales vérifiées :
-
-```sh
-agentsandbox migrate-authentication \
-  --target-version 2 \
-  --oidc-config /absolute/private/ai-guard/oidc.json \
-  --backup /absolute/private/backups/authentication-before-v2.sqlite \
-  --confirm-control-stopped
-```
-
-`--confirm-control-stopped` est l’attestation de l’opérateur, pas une vérification ni une preuve indépendante d’arrêt. La commande n’arrête aucun service et ne fournit aucun fencing runtime. Elle lit le JSON privé et ses références locales d’audit/d’AC publique facultative, sans discovery, échange de jeton ou réseau. Les références relatives restent relatives au parent du JSON. Aucun credential fournisseur, token runner ou `.env` n’est nécessaire.
-
-Pour V2, y compris le résultat de la première étape, activez les réserves terminales de déconnexion native :
-
-```sh
-agentsandbox migrate-authentication \
-  --target-version 3 \
-  --oidc-config /absolute/private/ai-guard/oidc.json \
-  --backup /absolute/private/backups/authentication-before-v3.sqlite \
-  --confirm-control-stopped
-```
-
-Pour V3, y compris une préparation multi-tenant terminée dont le gateway n’a jamais démarré, installez le plan fini avant le démarrage :
-
-```sh
-agentsandbox migrate-authentication \
-  --target-version 4 \
-  --oidc-config /absolute/private/ai-guard/oidc-v2.json \
-  --backup /absolute/private/backups/authentication-before-v4.sqlite \
-  --confirm-control-stopped
-```
-
-Créez `oidc-v2.json` dans un nouveau fichier privé, avec `version:2` à la racine et `authentication_audit.capacity_plan` ; conservez fichier original et reçus de reprise. Relisez ensemble exact des tenants et inégalité à deux dimensions ci-dessus. Redémarrez avec `--oidc-config` pointant vers ce fichier relu, sans `--initialize-oidc-audit`. Ce nom illustre la commande ; elle utilise le fichier explicitement sélectionné. La réouverture compare plan durable exact et politique originale. Ne modifiez pas les reçus completion/origin de préparation et ne relancez pas celle-ci après migration ; terminez d’abord toute préparation conservée avec son entrée originale.
-
-Sans `--target-version`, le sens historique V1→V2 reste appliqué, sans sélection du format le plus récent. Aucun format ne saute une étape. Gardez les consommateurs arrêtés et préservez chaque sauvegarde de format antérieur. Les cibles2/3 exigent configuration version1 ; la cible4 exige version2 avec son plan explicite.
-
-Chaque étape vérifie le format antérieur exact et une sauvegarde cohérente exclusivement neuve dans ce format. V1→V2 et V2→V3 conservent tête et compteurs. V3→V4 conserve chaque ancien payload/reçu, namespace et G original, puis commet ensemble entrée du plan et format : tête, records et octets avancent de cette entrée réelle. Elle réserve un record/32768octets pour chaque intention historique sans résultat, promesses refresh/logout en attente comprises. Ces tickets n’inventent aucun propriétaire tenant et n’autorisent que leur terminal brut exact une fois ; aucun résultat, ancien BEGIN natif typé ou succès d’exécution n’est fabriqué. Une ancienne session Active sans propriétaire comptable ne lance pas de nouveau refresh V4 ; une connexion vérifiée neuve établit son nouveau propriétaire sans réattribuer l’historique. Le redémarrage ne restaure ni anciens tokens ni keepers privés depuis ce ledger.
-
-Le rapport JSON indique `migration: verified_initial_v2`, `native_logout_v3` ou `tenant_capacity_v4` et les valeurs de vérification, sans token/réponse fournisseur. Si historique, réserves historiques, coût du plan et toutes les parts ne tiennent pas dans G inchangé, V3→V4 refuse. Source déjà à la cible, cible sautée/inconnue, sauvegarde existante, identité/politique invalide, configuration modifiée ou vérification échouée refusent aussi. Préservez source, configuration et éventuelle sauvegarde conservée ; corrigez la précondition avant un retry explicite vers une nouvelle destination de sauvegarde. Aucun repli d’initialisation, reset, emprunt ou remplacement automatique.
-
-Après atteinte de la cible nécessaire, conservez sauvegardes avec configurations et identités binaires correspondantes, puis redémarrez des consommateurs compatibles. Le builder commun du gateway vérifie l’ensemble exact des tenants V4, appels de bibliothèque compris ; V3 n’est accepté qu’avec un tenant. Les anciens binaires, writers V3 déjà ouverts compris, refusent V4 à leur transaction suivante ; ouvrir ne rétrograde rien. Une sauvegarde V3 exige encore une migration V3→V4 explicite avant démarrage multi-tenant après restauration. Validez la reprise dans une autre destination privée isolée neuve avant bascule ; n’écrasez jamais la source migrée pour tester une restauration. Tokens, sessions vivantes, autorité d’exécution et détection indépendante du rollback ne sont pas restaurés. Ces instructions décrivent l’implémentation ; elles ne qualifient ni IdP, combinaison de déploiement, release, archivage ou rétention.
+Historiquement (sur les binaires pré-V1 qui embarquaient `migrate-authentication`), chaque étape imposait l’arrêt du gateway et des consommateurs (`--confirm-control-stopped`, attestation opérateur uniquement), un parent de sauvegarde privé existant (`0700`) et un chemin neuf par étape, puis une progression séquentielle vers les cibles `2` (`verified_initial_v2`), `3` (`native_logout_v3`) et `4` (`tenant_capacity_v4`, avec `version: 2` et `authentication_audit.capacity_plan`) sans sauter de version. Tokens, sessions vivantes, autorité d’exécution et détection indépendante du rollback ne sont pas restaurés. Ces notes historiques documentent la lignée des formats antérieurs ; elles ne qualifient ni IdP, ni combinaison de déploiement, ni release, ni archivage ou rétention.
 
 ## Diagnostiquer et reprendre
 

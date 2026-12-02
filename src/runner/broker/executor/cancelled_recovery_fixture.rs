@@ -255,6 +255,7 @@ impl RecoveryFixture {
                 intent_hash: accepted.intent_hash().into(),
                 admission,
             },
+            owned_subject: None,
             response: None,
         };
         handle

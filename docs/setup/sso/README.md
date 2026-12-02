@@ -63,9 +63,12 @@ their own qualification on the selected provider.
 
 `"$AIGUARD_BIN" human sso --gateway http://127.0.0.1:8787` first reads the gateway’s
 `/auth/oidc/cli-profile`. On a native Store15/Auth5 installation with OIDC configured,
-`enabled:true` reports the configured provider, `native_admission_available:true`
-advertises native PKCE S256 CLI admission, and `owned_close_debt` reports anonymous
-per-tenant close-debt presence via the shared `OidcCliProfileV1` contract.
+`enabled:true` reports the configured provider and `native_admission_available:true`
+advertises native PKCE S256 CLI admission via the shared `OidcCliProfileV1` contract.
+Anonymous `GET /auth/oidc/cli-profile` omits `owned_close_debt` so no cross-tenant
+or global close-debt state is observable without authentication; tenant-scoped close-debt
+details remain strictly reserved to authenticated tenant administrators on
+`GET /api/v1/human/admin/configuration`.
 Use matching gateway and CLI builds so both sides decode the same versioned DTO.
 Legacy profiles are removed in native V1.
 
@@ -90,9 +93,9 @@ which closes every session a previous process left durably `Active`. An owed
 close is held by the tenant charged with the session: only admissions that
 include that tenant wait for it, a refused admission writes nothing, and one
 tenant's backlog never latches another (unattributed debt never leaks across
-tenants). `/auth/oidc/cli-profile` only says whether a close is owed and whether
-a tenant is latched; counts, the oldest age and the last reason are for an
-administrator reading the configuration.
+tenants). Anonymous `/auth/oidc/cli-profile` does not expose close-debt state;
+tenant-scoped counts, the oldest age and the last reason are strictly reserved
+for an authenticated tenant administrator reading `/api/v1/human/admin/configuration`.
 While a logout waits for its epoch (250 ms at most), a concurrent read can be
 refused: retry it. [Admitted OIDC
 session](../../api.md#session-oidc-native-admise-sur-un-profil-owned--admitted-native-oidc-session-on-an-owned-profile)
@@ -455,13 +458,13 @@ If `gateway.provider.limits` is present, supply the complete closed object from 
 
 The gateway additionally limits tokens to 16 KiB and PKCE transactions to 300 seconds. Admission is bounded by access-token expiry, an absolute limit of 1 hour and an inactivity limit of 15 minutes; refresh does not extend the absolute deadline. Web token delivery must be redeemed within 30 seconds. These are current implementation bounds, not measured end-to-end revocation or availability guarantees.
 
-### Login and native refresh admission
+### Login admission bounds (CLI refresh explicitly refused on `owned_sources`)
 
-The running gateway keeps separate in-memory budgets for anonymous login work
-and refreshes of already admitted native CLI sessions. A native refresh uses its
-class only after the gateway verifies the exact session, bearer fingerprint,
-generation and active binding. An intent ID, cookie or claimed session type is
-not an authenticated identity.
+On native `owned_sources`, interactive CLI `refresh` is **not offered** in the
+`human sso` menu and is explicitly refused by the gateway (`503` / `command_refused`):
+start a new explicit `human sso` login instead (Web OIDC refresh is supported and
+qualified separately). The in-memory accounting table below documents the gateway's
+internal capacity bounds for anonymous login work and the native refresh gate.
 
 | Bound within one running gateway | Limit |
 |---|---|
@@ -817,51 +820,11 @@ Export needs an existing private parent and a **new** final destination. It has 
 
 ## Migrate an existing authentication audit
 
-**Historical.** The V1 CLI omits `migrate-authentication`. Preserve the audit and its backups.
+**Historical (retired in V1 native).** The V1 CLI omits `migrate-authentication` because fresh V1 installations initialize Auth5 directly alongside Store15. The V1→V2, V2→V3, and V3→V4 `migrate-authentication` commands are no longer present in the current binary and are not executable on this checkout. Preserve any historical authentication audit ledger and its backups under the exact binary version that created them before planning an offline archive or clean re-initialization.
 
-The separate authentication ledger has its own format, independent of tenant schema migrations. A multi-tenant gateway requires V4 and private configuration version2; explicit mono-tenant compatibility accepts V3/configuration version1 without capacity isolation. New initialization follows the selected configuration version. Opening never migrates the database. Preserve the existing installation UUID, approved clients, global policy, credentials and tenant databases. Retain configuration version1 for targets2/3; prepare a separate reviewed version2 file for target4, referencing the same database and identity/policy.
+The separate authentication ledger has its own format, independent of tenant schema migrations. A multi-tenant V1 native gateway uses Auth5 with its durable capacity plan; opening never migrates an older database automatically. Preserve existing installation UUID, approved clients, global policy, credentials, and tenant databases.
 
-Stop the gateway, every other audit consumer and their automatic restarts. Run the matching Rust binary under the control UID in a one-off container with no network and access to the existing private control volume. Use an existing private backup parent (`0700`) and a new final backup path for each step. For V1, first enable verified initial proofs:
-
-```sh
-agentsandbox migrate-authentication \
-  --target-version 2 \
-  --oidc-config /absolute/private/ai-guard/oidc.json \
-  --backup /absolute/private/backups/authentication-before-v2.sqlite \
-  --confirm-control-stopped
-```
-
-`--confirm-control-stopped` is the operator's attestation, not a check or independent proof of stopped consumers. The command stops no service and provides no runtime fencing. It reads the private JSON and local audit/optional public CA references without discovery, token exchange or network requests. Relative references remain relative to the JSON parent. No provider credential, runner token or `.env` is needed.
-
-For V2, including the first step's result, enable native logout terminal reservations:
-
-```sh
-agentsandbox migrate-authentication \
-  --target-version 3 \
-  --oidc-config /absolute/private/ai-guard/oidc.json \
-  --backup /absolute/private/backups/authentication-before-v3.sqlite \
-  --confirm-control-stopped
-```
-
-For V3, including a completed multi-tenant preparation whose gateway has never started, install the finite plan before startup:
-
-```sh
-agentsandbox migrate-authentication \
-  --target-version 4 \
-  --oidc-config /absolute/private/ai-guard/oidc-v2.json \
-  --backup /absolute/private/backups/authentication-before-v4.sqlite \
-  --confirm-control-stopped
-```
-
-Create `oidc-v2.json` as a new private file with top-level `version:2` and `authentication_audit.capacity_plan`; retain the original file and recovery records. Review the exact tenant set and the two-dimensional inequality above. Restart with `--oidc-config` pointing to that reviewed file, without `--initialize-oidc-audit`. This filename is illustrative; the command uses the file explicitly selected. Reopen checks exact equality with the durable plan and original policy. Do not alter prepared completion/origin records or rerun preparation after migration; finish any retained preparation first under its original input.
-
-Omitting `--target-version` preserves historical V1→V2; it does not choose the newest format. No version may skip a step. Keep consumers stopped between steps and preserve every prior-format backup. Targets2/3 require configuration version1; target4 requires version2 with its explicit plan.
-
-Each step verifies the exact prior format and a coherent, exclusively new backup in that format. V1→V2 and V2→V3 preserve head and counters. V3→V4 preserves every old payload/receipt, namespace and original G, then commits the plan entry and format together: head, records and bytes advance by this real entry. It reserves one record/32768bytes for each historical intention without a result, including pending refresh/logout promises. These tickets have no invented tenant owner and permit only their exact raw terminal once; no result, past typed native BEGIN or successful execution is fabricated. An old Active session without an accounting owner cannot start a new V4 refresh; a fresh verified login establishes a new owner without reattributing history. Restart does not restore old tokens or private keepers from this ledger.
-
-The JSON report names `migration: verified_initial_v2`, `native_logout_v3` or `tenant_capacity_v4` and contains verification values, not tokens/provider replies. If history, historical allowances, the plan-entry cost and all parts do not fit unchanged G, V3→V4 refuses. An already-target source, skipped/unknown target, existing backup destination, invalid identity/policy, changed configuration or failed verification also refuses. Preserve source, configuration and any retained backup; correct the precondition before an explicit retry with a new backup destination. There is no automatic initialization, reset, borrowing or replacement fallback.
-
-After the required target is reached, retain backups with matching configurations and binary identities, then restart matched consumers. V4 startup checks the exact plan tenant set at the common gateway builder, including library assemblies; V3 is accepted only for a single tenant. Older binaries, including already-open V3 writers, refuse V4 at their next transaction; opening does not downgrade it. A V3 backup needs explicit V3→V4 migration before multi-tenant startup after restoration. Validate recovery in a new private isolated destination before cutover; never overwrite the migrated source to test restoration. No tokens, live sessions, execution authority or independent rollback detection are restored. These instructions describe the implementation; they do not qualify an IdP, deployment combination, release, archive or retention procedure.
+Historically (on pre-V1 binaries that shipped `migrate-authentication`), each step required stopping the gateway and every audit consumer (`--confirm-control-stopped`, operator attestation only), supplying an existing private backup parent (`0700`) and a new backup path, and stepping sequentially through target versions `2` (`verified_initial_v2`), `3` (`native_logout_v3`), and `4` (`tenant_capacity_v4`, with top-level `version: 2` and `authentication_audit.capacity_plan`) without skipping a step. No tokens, live sessions, execution authority, or independent rollback detection are restored across restarts or backups. These historical notes document prior format lineage; they do not qualify an IdP, deployment combination, release, archive, or retention procedure.
 
 ## Diagnose and recover
 

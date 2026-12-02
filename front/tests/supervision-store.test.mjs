@@ -621,3 +621,45 @@ test("par le client nominatif réel, la relecture après intervention de l’op�
   assert.equal(api.readBudgetStopped, true);
   store.close(); api.close();
 });
+
+test("empty page keeps its continuation and publishes a later worker", async () => {
+  const calls = [];
+  const { store } = open({
+    ...standard(),
+    workers: async (cursor) => {
+      calls.push(cursor);
+      return cursor ? workersPage(range(5, 1)) : workersPage([], { has_more: true, next_cursor: "next-a" });
+    },
+  });
+  try {
+    await store.open();
+    assert.deepEqual(ids(store), []);
+    assert.equal(store.state.workers.value.hasMore, true);
+    await store.loadMoreWorkers();
+    assert.deepEqual(calls, [null, "next-a"]);
+    assert.deepEqual(ids(store), [workerId(5)]);
+    assert.equal(store.state.workers.value.hasMore, false);
+  } finally { store.close(); }
+});
+
+test("rejected cursor keeps previous rows and a fresh read starts at the beginning", async () => {
+  const calls = [];
+  const { store } = open({
+    ...standard(),
+    workers: async (cursor) => {
+      calls.push(cursor);
+      if (cursor) throw new HumanApiError(400, "invalid_cursor", "Refresh from the first page.");
+      return workersPage(range(7, 1), { has_more: true, next_cursor: "old-page" });
+    },
+  });
+  try {
+    await store.open();
+    await store.loadMoreWorkers();
+    assert.deepEqual(ids(store), [workerId(7)]);
+    assert.ok(store.state.workers.error);
+    await store.refresh(false);
+    assert.deepEqual(calls, [null, "old-page", null]);
+    assert.deepEqual(ids(store), [workerId(7)]);
+    assert.equal(store.state.workers.error, null);
+  } finally { store.close(); }
+});

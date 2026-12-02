@@ -4100,8 +4100,9 @@ fn sweep_expired_owned(state: &GatewayState, oidc: &OidcGateway, scope: &SettleS
     }
 }
 
-/// The anonymous diagnostic: whether an owned close is owed and whether a
-/// tenant is latched. No count, age, reason, session or person.
+/// Process-wide close-debt presence summary for unit tests only; never exposed
+/// anonymously on `/auth/oidc/cli-profile`.
+#[cfg(test)]
 pub(super) fn owned_close_debt_presence(
     registry: &Registry,
 ) -> crate::oidc::OwnedCloseDebtPresenceV1 {

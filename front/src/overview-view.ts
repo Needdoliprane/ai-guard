@@ -33,7 +33,7 @@ export interface OverviewHost {
   canOpenSubject?: (kind: "worker" | "broker") => boolean;
   /** Opens the exact view behind a ledger row. Offered only when the catalogue serves that view to this context;
    *  the view reads again with its own authorization, so a link never carries a value or a right. */
-  openLedger?: (row: LedgerRow) => void;
+  openLedger?: (row: LedgerRow, period?: HumanSummary["period"] | null) => void;
   canOpenLedger?: (row: LedgerRow) => boolean;
 }
 
@@ -121,9 +121,16 @@ export class OverviewView {
         this.#closed ||
         controller.signal.aborted ||
         this.#controller !== controller ||
-        this.#host.preferences.window !== requestedWindow ||
-        summary.period.window !== requestedWindow
+        this.#host.preferences.window !== requestedWindow
       ) return;
+      if (summary.period.window !== requestedWindow) {
+        // Never leave the view stuck in loading after a mismatched period response.
+        this.#summary = null;
+        this.#phase = "error";
+        this.#error = `Réponse de synthèse incohérente : période ${windowLabel[summary.period.window]} reçue pour ${windowLabel[requestedWindow]}.`;
+        this.#say("Synthèse incohérente pour la période demandée : relisez.");
+        return;
+      }
       this.#summary = summary; this.#loadedAt = Date.now(); this.#phase = "ready"; this.#error = "";
       this.#say(asked ? `Synthèse relue à ${formatDate(summary.evaluated_at, true)}.` : this.#said ? null : "Synthèse chargée.");
     } catch (error) {
@@ -158,9 +165,13 @@ export class OverviewView {
     period.id = "ov-window"; period.dataset.focusKey = "ov-window";
     period.addEventListener("change", () => {
       this.#host.preferences.window = period.value as SummaryWindow;
-      // Supersede any in-flight read for a previous period so the displayed receipt always matches the selected window.
+      // Supersede any in-flight read and immediately withdraw the previous
+      // period's receipt so a stale receipt is never shown as ready.
       this.#controller?.abort();
       this.#controller = null;
+      this.#summary = null;
+      this.#phase = "loading";
+      this.#error = "";
       void this.#read(true);
     });
     const cadence = el("select", "", ...OVERVIEW_CADENCES.map((value) => {
@@ -258,7 +269,7 @@ export class OverviewView {
     const button = el("button", "button button-quiet", ledgerAction[key]);
     button.type = "button"; button.dataset.focusKey = `ov-open-ledger-${key}`; button.dataset.ledgerOpen = key;
     button.setAttribute("aria-label", `${ledgerAction[key]} · ${label}`);
-    button.addEventListener("click", () => { if (!this.#closed && this.#host.canOpenLedger?.(key) === true) open(key); });
+    button.addEventListener("click", () => { if (!this.#closed && this.#host.canOpenLedger?.(key) === true) open(key, this.#summary?.period ?? null); });
     return button;
   }
   #groups(data: Extract<HumanSummary["sections"]["workers"], { status: "ready" }>["data"]) {

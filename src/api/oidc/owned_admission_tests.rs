@@ -1295,6 +1295,42 @@ async fn owned_logout_landing_inside_a_prepare_rolls_it_back() -> anyhow::Result
     Ok(())
 }
 
+// Check the public contract independently from the selection of HTTP test cases below.
+#[test]
+fn owned_oidc_allowlist_excludes_methods_and_reads_closed_by_contract() {
+    const CLOSED_GET_ROUTES: &[&str] = &["/human/export"];
+
+    let routes = &crate::api::human::OWNED_OIDC_ROUTES;
+    for documented_read in ["/human/identity", "/human/admin/configuration"] {
+        assert!(
+            routes.contains(&(axum::http::Method::GET, documented_read)),
+            "missing documented OIDC read: GET {documented_read}"
+        );
+    }
+    for (method, path) in routes {
+        assert_ne!(
+            method.as_str(),
+            "HEAD",
+            "unexpected OIDC admission: HEAD {path}"
+        );
+        let administration =
+            path.starts_with("/human/admin/") || path.starts_with("/human/owned/admin/");
+        if administration {
+            assert_eq!(
+                method.as_str(),
+                "GET",
+                "unexpected OIDC administration method on {path}"
+            );
+        }
+        if method.as_str() == "GET" {
+            assert!(
+                !CLOSED_GET_ROUTES.contains(path),
+                "unexpected OIDC admission: GET {path}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn admitted_oidc_bearer_is_refused_on_every_owned_route_outside_the_allowlist()
 -> anyhow::Result<()> {
@@ -1464,6 +1500,9 @@ async fn an_owed_close_holds_back_only_its_own_tenants_admissions() -> anyhow::R
         controlled::signed_token(&issuer, &client, subject, None, &["reader"], id, 300)
     };
     let (_state, oidc, public, native) = owned_routers(&root).await?;
+    let profile = call(&public, "/auth/oidc/cli-profile", None, None).await?;
+    assert_eq!(profile.0, StatusCode::OK);
+    assert!(profile.1.get("owned_close_debt").is_none());
     let first = token("reader", "owed-a");
     admit_native_session(&public, &native, &first).await?;
     {
@@ -1484,6 +1523,10 @@ async fn an_owed_close_holds_back_only_its_own_tenants_admissions() -> anyhow::R
         let debt = OwnedCloseDebt::new(&oidc, binding, CloseKind::Logout, owner);
         owe_owned_close(&mut registry, debt);
     }
+    // One tenant now owes a close. Changing that private state must not
+    // change the public response, even for an unauthenticated observer.
+    let profile_with_debt = call(&public, "/auth/oidc/cli-profile", None, None).await?;
+    assert_eq!(profile_with_debt, profile);
     admit_native_session(&public, &native, &token("reader-b", "free-b")).await?;
     let ticket = call(
         &public,
@@ -1923,10 +1966,9 @@ async fn owned_startup_closes_every_session_a_previous_process_left_active() -> 
         );
         assert!(oidc.registry.lock().unwrap().owned_close_debt.is_empty());
         let profile = call(&public, "/auth/oidc/cli-profile", None, None).await?.1;
-        assert_eq!(
-            profile["owned_close_debt"],
-            json!({"owed":false,"latched":false}),
-            "{profile}"
+        assert!(
+            profile.get("owned_close_debt").is_none(),
+            "anonymous cli-profile must not expose global close-debt state: {profile}"
         );
         owned_records(&state)?
     };
@@ -2021,12 +2063,12 @@ async fn an_owned_logout_past_its_bounded_wait_owes_a_write_gate_busy_close() ->
         closed,
         json!({"version":1,"local_session":"closed","provider_logout":"not_attempted","audit":"unavailable"})
     );
-    // Anonymous: only that a close is owed; the reason is the administrator's.
+    // Anonymous CLI profile must not expose process-wide close-debt state;
+    // tenant-scoped close-debt details stay on the authenticated admin route.
     let profile = call(&public, "/auth/oidc/cli-profile", None, None).await?.1;
-    assert_eq!(
-        profile["owned_close_debt"],
-        json!({"owed":true,"latched":false}),
-        "{profile}"
+    assert!(
+        profile.get("owned_close_debt").is_none(),
+        "anonymous cli-profile must omit owned_close_debt: {profile}"
     );
     let entries = oidc.owned_close_debt_entries().unwrap();
     assert_eq!(
@@ -3110,10 +3152,196 @@ async fn gateway_oidc_cli_profile_decodes_with_shared_cli_dto() -> anyhow::Resul
         serde_json::from_value(body.clone()).expect("CLI DTO must decode real gateway profile");
     assert_eq!(decoded.version, 1);
     assert!(decoded.enabled);
-    assert!(decoded.owned_close_debt.is_some());
-    let debt = decoded.owned_close_debt.unwrap();
-    assert!(!debt.owed);
-    assert!(!debt.latched);
+    assert!(
+        decoded.owned_close_debt.is_none() && body.get("owned_close_debt").is_none(),
+        "anonymous cli-profile must not leak cross-tenant owned_close_debt: {body}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn dashboard_proxy_relays_admin_integrity_and_owned_session_stop_with_gateway_parity()
+-> anyhow::Result<()> {
+    let fixture = LaunchFixture::new().await?;
+    let (launcher, context) = fixture
+        .admit("launcher", &["launcher"], "dashboard-parity-launcher")
+        .await?;
+    fixture.provision_target(&["launcher"])?;
+
+    let front = fixture.root.join("front");
+    fs::create_dir_all(&front)?;
+    fs::write(
+        front.join("index.html"),
+        "<!doctype html><title>test</title>",
+    )?;
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let gw_origin = format!("http://{}", gw_listener.local_addr()?);
+    let gw_router = fixture.public.clone();
+    let gw_task = tokio::spawn(async move { axum::serve(gw_listener, gw_router).await });
+
+    let dash_router =
+        crate::api::dashboard_router_with_human_mode(&gw_origin, None, front, None, true)?;
+
+    // 1. GET /api/v1/human/admin/integrity: BOTH gateway and owned dashboard return
+    //    401 authentication_required when unauthenticated (NOT 503 identity_unavailable),
+    //    and identical 403 context_invalid/permission_denied for non-admin personal context.
+    let (gw_unauth_status, gw_unauth) =
+        call(&fixture.public, "/api/v1/human/admin/integrity", None, None).await?;
+    let (dash_unauth_status, dash_unauth) =
+        call(&dash_router, "/api/v1/human/admin/integrity", None, None).await?;
+    assert_eq!(gw_unauth_status, StatusCode::UNAUTHORIZED, "{gw_unauth}");
+    assert_eq!(
+        dash_unauth_status,
+        StatusCode::UNAUTHORIZED,
+        "dashboard must relay /admin/integrity as 401 unauth, not 503: {dash_unauth}"
+    );
+    let (gw_auth_status, gw_auth) = call_with_context(
+        &fixture.public,
+        "/api/v1/human/admin/integrity",
+        Some(&launcher),
+        None,
+        Some(&context),
+    )
+    .await?;
+    let (dash_auth_status, dash_auth) = call_with_context(
+        &dash_router,
+        "/api/v1/human/admin/integrity",
+        Some(&launcher),
+        None,
+        Some(&context),
+    )
+    .await?;
+    assert_eq!(gw_auth_status, StatusCode::FORBIDDEN, "{gw_auth}");
+    assert_eq!(dash_auth_status, gw_auth_status, "{dash_auth}");
+    assert_eq!(dash_auth["error"]["code"], gw_auth["error"]["code"]);
+
+    // 2. Prepare + launch a real session through the dashboard proxy, then STOP it
+    //    through the dashboard proxy (must relay 200 OK, NOT 405 Method Not Allowed!).
+    let prep_op = Uuid::new_v4();
+    let (prep_status, prepared) = call_with_context(
+        &dash_router,
+        OWNED_PREPARE_PATH,
+        Some(&launcher),
+        Some(json!({
+            "version": 1,
+            "operation_id": prep_op,
+            "launch_target_id": fixture.target,
+            "expected_target_revision": 1,
+            "expires_at": fixture.expires_at,
+        })),
+        Some(&context),
+    )
+    .await?;
+    assert_eq!(prep_status, StatusCode::OK, "{prepared}");
+    let (launch_status, launched) = call_with_context(
+        &dash_router,
+        OWNED_LAUNCH_PATH,
+        Some(&launcher),
+        Some(json!({
+            "version": 1,
+            "operation_id": Uuid::new_v4(),
+            "launch_target_id": fixture.target,
+            "expected_target_revision": 1,
+            "preparation_operation_id": prep_op,
+            "preparation_input_hash": prepared["input_hash"],
+        })),
+        Some(&context),
+    )
+    .await?;
+    assert_eq!(launch_status, StatusCode::OK, "{launched}");
+    let session_id = launched["session_id"].as_str().unwrap();
+
+    let stop_path = format!("/api/v1/human/owned/sessions/{session_id}/stop");
+    // Unauthenticated STOP returns 401 on BOTH gateway and dashboard (not 405).
+    let (gw_stop_unauth, _) = call(
+        &fixture.public,
+        &stop_path,
+        None,
+        Some(json!({"version": 1, "operation_id": Uuid::new_v4()})),
+    )
+    .await?;
+    let (dash_stop_unauth, dash_stop_unauth_body) = call(
+        &dash_router,
+        &stop_path,
+        None,
+        Some(json!({"version": 1, "operation_id": Uuid::new_v4()})),
+    )
+    .await?;
+    assert_eq!(gw_stop_unauth, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        dash_stop_unauth,
+        StatusCode::UNAUTHORIZED,
+        "dashboard STOP unauth must be 401, not 405: {dash_stop_unauth_body}"
+    );
+
+    // Authorized STOP through dashboard succeeds (200 OK) and returns exact receipt.
+    let stop_op = Uuid::new_v4();
+    let (dash_stop_status, dash_stopped) = call_with_context(
+        &dash_router,
+        &stop_path,
+        Some(&launcher),
+        Some(json!({"version": 1, "operation_id": stop_op})),
+        Some(&context),
+    )
+    .await?;
+    assert_eq!(
+        dash_stop_status,
+        StatusCode::OK,
+        "dashboard must relay POST /owned/sessions/{{id}}/stop: {dash_stopped}"
+    );
+    assert_eq!(dash_stopped["session_id"], session_id);
+    assert_eq!(dash_stopped["operation_id"], stop_op.to_string());
+
+    // Exact replay on gateway matches dashboard's receipt (full parity).
+    let (gw_stop_status, gw_stopped) = call_with_context(
+        &fixture.public,
+        &stop_path,
+        Some(&launcher),
+        Some(json!({"version": 1, "operation_id": stop_op})),
+        Some(&context),
+    )
+    .await?;
+    assert_eq!(gw_stop_status, StatusCode::OK, "{gw_stopped}");
+    assert_eq!(gw_stopped["audit_seq"], dash_stopped["audit_seq"]);
+    assert_eq!(gw_stopped["audit_hash"], dash_stopped["audit_hash"]);
+
+    // 3. Messages & SSE stream parity on BOTH gateway and dashboard.
+    let (gw_msg_unauth, _) = call(
+        &fixture.public,
+        "/api/v1/human/owned/sessions/messages",
+        None,
+        Some(json!({})),
+    )
+    .await?;
+    let (dash_msg_unauth, _) = call(
+        &dash_router,
+        "/api/v1/human/owned/sessions/messages",
+        None,
+        Some(json!({})),
+    )
+    .await?;
+    assert_eq!(gw_msg_unauth, StatusCode::UNAUTHORIZED);
+    assert_eq!(dash_msg_unauth, StatusCode::UNAUTHORIZED);
+
+    let (gw_stream_unauth, _) = call(
+        &fixture.public,
+        "/api/v1/human/stream?view=metadata",
+        None,
+        None,
+    )
+    .await?;
+    let (dash_stream_unauth, _) = call(
+        &dash_router,
+        "/api/v1/human/stream?view=metadata",
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(gw_stream_unauth, StatusCode::UNAUTHORIZED);
+    assert_eq!(dash_stream_unauth, StatusCode::UNAUTHORIZED);
+
+    gw_task.abort();
     Ok(())
 }
 

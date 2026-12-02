@@ -90,15 +90,18 @@ pub(super) struct Session {
     pending_native: Option<NativeIntent>,
     native_outcome: &'static str,
     native_request_ambiguous: bool,
+    refresh_offered: bool,
     queued_input: VecDeque<String>,
 }
 impl Session {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn admit(
         gateway: String,
         provider: OidcProvider,
         control: AuthHttp,
         login: VerifiedLogin,
         intent: NativeIntent,
+        refresh_offered: bool,
         input: &mut tokio::sync::mpsc::Receiver<Input>,
         cancellation: &mut Cancellation,
     ) -> Result<Option<Self>> {
@@ -299,6 +302,7 @@ impl Session {
             pending_native: None,
             native_outcome: "failed",
             native_request_ambiguous: false,
+            refresh_offered,
             queued_input,
         };
         if cancelled || cancellation.observed() {
@@ -345,10 +349,15 @@ impl Session {
             return Ok(());
         }
         self.client.revalidate()?;
+        let next_action = if self.refresh_offered {
+            "identity; context <offered ID>; resources; events; export; refresh; logout. Type help for options."
+        } else {
+            "identity; context <offered ID>; resources; events; export; logout. Type help for options."
+        };
         print_json(
             &json!({"version":1,"status":"session_ready","authentication_id":self.admission.authentication_id,
             "generation":self.admission.generation,"expires_at":self.admission.expires_at,
-            "next_action":"identity; context <offered ID>; resources; events; export; refresh; logout. Type help for options.",
+            "next_action":next_action,
             "storage":"foreground_memory_only","provider_authentication":"independent of Codex and Claude"}),
         )?;
         loop {
@@ -378,7 +387,7 @@ impl Session {
                 break;
             }
             if line.trim() == "help" {
-                help()?;
+                help(self.refresh_offered)?;
                 continue;
             }
             let command = words(&line).and_then(|words| Prompt::try_parse_from(std::iter::once("human-sso".to_owned()).chain(words))
@@ -392,6 +401,15 @@ impl Session {
                     continue;
                 }
             };
+            if matches!(&command, PromptCommand::Refresh) && !self.refresh_offered {
+                print_json(&json!({
+                    "version": 1,
+                    "status": "command_refused",
+                    "reason": "OIDC native CLI refresh is not supported in owned_sources mode; the current session remains active",
+                    "next_action": "Continue using the current session or logout and sign in again"
+                }))?;
+                continue;
+            }
             let refreshing = matches!(&command, PromptCommand::Refresh);
             // A queued logout/EOF supersedes an in-flight read, export or refresh.
             // Dropping the future prevents a late response from reopening state.
@@ -763,15 +781,25 @@ struct ExportArgs {
     #[arg(long)]
     output_dir: PathBuf,
 }
-fn help() -> Result<()> {
-    print_json(
-        &json!({"version":1,"status":"commands","commands":["identity","context <offered ID>",
+fn help(refresh_offered: bool) -> Result<()> {
+    let mut commands = vec![
+        "identity",
+        "context <offered ID>",
         "resources [--limit 1..100] [--cursor <opaque cursor>]",
         "events --view metadata|content --resource-kind session|sandbox|agent|project --resource-id <ID> [--limit 1..100] [--cursor <cursor>]",
         "export --view metadata|content --resource-kind session|sandbox|agent|project --resource-id <ID> --output-dir <new private destination>",
-        "resume-export --output-dir <same destination, foreground session and generation>","refresh","logout"],
-        "input":"Quote arguments containing spaces. No shell expansion is performed. EOF and Ctrl-C close the session."}),
-    )
+        "resume-export --output-dir <same destination, foreground session and generation>",
+    ];
+    if refresh_offered {
+        commands.push("refresh");
+    }
+    commands.push("logout");
+    print_json(&json!({
+        "version": 1,
+        "status": "commands",
+        "commands": commands,
+        "input": "Quote arguments containing spaces. No shell expansion is performed. EOF and Ctrl-C close the session."
+    }))
 }
 /// Command words only. No shell, variable expansion, substitution or execution.
 fn words(line: &str) -> Result<Vec<String>> {

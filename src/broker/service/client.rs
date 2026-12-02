@@ -200,6 +200,11 @@ async fn exchange(
         .connect_checked(&endpoints)
         .await
         .map_err(|_| anyhow!("broker is unavailable; request was not sent"))?;
+    let read_timeout = if matches!(command, BrokerCommandV1::Export { .. }) {
+        Duration::from_secs(300)
+    } else {
+        Duration::from_secs(60)
+    };
     let envelope = EnvelopeV1 {
         version,
         profile_id: profile_id.into(),
@@ -213,7 +218,7 @@ async fn exchange(
                 "broker request outcome is unknown; inspect or retry the same operation identity"
             )
         })?;
-    let answer:ReplyEnvelopeV1 = read_frame(&mut stream,512*1024,Duration::from_secs(60)).await
+    let answer: ReplyEnvelopeV1 = read_frame(&mut stream, 512 * 1024, read_timeout).await
         .map_err(|_| anyhow!("broker reply is unavailable or invalid; inspect or retry the same operation identity"))?;
     ensure!(answer.version == 1, "incompatible broker reply version");
     if let Some(operation) = expected_v2_operation {

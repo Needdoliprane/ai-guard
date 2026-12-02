@@ -2892,6 +2892,7 @@ async fn owned_execution_client_completes_decision_reservation_mutation_and_even
     } = control
         .exchange(BrokerOp::Admission {
             request: admission_request.clone(),
+            owned_subject: None,
             response: None,
         })
         .await?
@@ -2906,6 +2907,7 @@ async fn owned_execution_client_completes_decision_reservation_mutation_and_even
     } = control
         .exchange(BrokerOp::Admission {
             request: admission_request,
+            owned_subject: None,
             response: None,
         })
         .await?
@@ -3321,6 +3323,7 @@ async fn owned_egress_control_drives_e2_e3_pipeline_over_http_and_revokes_on_sto
                     launch: launch_spec,
                 },
             },
+            owned_subject: None,
             response: None,
         })
         .await?

@@ -524,7 +524,7 @@ After a durable cancellation, reconciliation of a previously Running or Stopping
 
 This observation performs no new start, helper, cleanup or enforcer retirement, and does not renew a deadline. Use `status` after the command acknowledgement: accepting Resume is not a terminal result. Resume still requires the normal active compatible control and Full service prerequisites above; `--recovery-only` does not enable it or reactivate an inactive control.
 
-The code covers Running and Stopping; targeted tests currently exercise Running only, using synthetic runtime observations and a 60-second fixture writer budget. Reliability under the product's normal 10-second writer reply budget remains unqualified. An error or lost acknowledgement may follow a durable terminal transition: inspect `status` before concluding failure or retrying. These results do not provide cold recovery of an inactive control. See the [validation scope](../../engineering/TEST_STRATEGY.md#réconciliation-après-cancel--sélection-logicielle-warm).
+The code covers Running and Stopping; targeted tests currently exercise Running only, using synthetic runtime observations. The broker's current writer reply budget is 60 seconds (`WRITER_TIMEOUT`), aligned with the IPC command timeout; historical warm-recovery benchmarks ran under the earlier 10-second constant. An error or lost acknowledgement may follow a durable terminal transition: inspect `status` before concluding failure or retrying. These results do not provide cold recovery of an inactive control. See the [validation scope](../../engineering/TEST_STRATEGY.md#réconciliation-après-cancel--sélection-logicielle-warm).
 
 ## Export into a new destination
 

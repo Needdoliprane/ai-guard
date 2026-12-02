@@ -775,6 +775,7 @@ pub(super) fn seed_before_create_issued(
             intent_hash: accepted.intent_hash().into(),
             admission,
         },
+        owned_subject: None,
         response: None,
     };
     handle.block_on(execution.patch(|draft| {

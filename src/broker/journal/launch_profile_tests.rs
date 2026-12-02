@@ -543,6 +543,7 @@ fn strict_helper_graph_fixture() -> (tempfile::TempDir, Journal, ExecutionIntent
         },
         SupervisionOperationV1::Admission {
             request: admission,
+            owned_subject: None,
             response: Some(admitted),
         },
         SupervisionOperationV1::WorkerMutation {

@@ -1098,6 +1098,7 @@ fn cancel_preserves_a_pending_store_admission_and_its_held_quota() {
     let admission = supervised_admission(&harness, &harness.request, decision_receipt);
     let admission_pending = SupervisionOperationV1::Admission {
         request: admission.clone(),
+        owned_subject: None,
         response: None,
     };
     let pending_operations = vec![decision_ack.clone(), admission_pending];
@@ -1182,6 +1183,7 @@ fn cancel_preserves_a_pending_store_admission_and_its_held_quota() {
             decision_ack.clone(),
             SupervisionOperationV1::Admission {
                 request: admission.clone(),
+                owned_subject: None,
                 response: Some(stored_admission.clone()),
             },
         ],
@@ -1225,6 +1227,7 @@ fn cancel_preserves_a_pending_store_admission_and_its_held_quota() {
         decision_ack.clone(),
         SupervisionOperationV1::Admission {
             request: admission.clone(),
+            owned_subject: None,
             response: Some(stored_admission.clone()),
         },
         SupervisionOperationV1::WorkerMutation {
@@ -1279,6 +1282,7 @@ fn cancel_preserves_a_pending_store_admission_and_its_held_quota() {
         decision_ack,
         SupervisionOperationV1::Admission {
             request: admission,
+            owned_subject: None,
             response: Some(stored_admission),
         },
         SupervisionOperationV1::WorkerMutation {

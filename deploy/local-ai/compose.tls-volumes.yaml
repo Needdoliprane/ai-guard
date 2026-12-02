@@ -10,9 +10,13 @@ services:
       - --ctx-size
       - "${AI_GUARD_LOCAL_AI_CONTEXT:-512}"
       - --batch-size
-      - "32"
+      - "${AI_GUARD_LOCAL_AI_BATCH_SIZE:-256}"
       - --ubatch-size
-      - "32"
+      - "${AI_GUARD_LOCAL_AI_UBATCH_SIZE:-256}"
+      - --threads
+      - "${AI_GUARD_LOCAL_AI_THREADS:-2}"
+      - --threads-batch
+      - "${AI_GUARD_LOCAL_AI_THREADS:-2}"
       - --parallel
       - "1"
       - --n-gpu-layers

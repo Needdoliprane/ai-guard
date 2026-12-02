@@ -103,6 +103,12 @@ function brokerRef(value: unknown): SummaryBrokerRef | null {
   return { broker_id: value.broker_id, state: value.state, last_received_at: value.last_received_at as string | null, lease_expires_at: value.lease_expires_at as string | null };
 }
 
+const SUMMARY_WINDOW_DURATION_MS: Record<Exclude<SummaryWindow, "all">, number> = {
+  "24h": 24 * 60 * 60 * 1000,
+  "7d": 7 * 24 * 60 * 60 * 1000,
+  "30d": 30 * 24 * 60 * 60 * 1000,
+};
+
 export function parseHumanSummary(value: unknown, expected: { contextId: string; authorizationVersion: string }): HumanSummary {
   closed(value, ["version", "context_id", "authorization_version", "mode", "evaluated_at", "period", "consistency", "sections", "read_receipt"]);
   require(value.version === 1 && value.context_id === expected.contextId && value.authorization_version === expected.authorizationVersion &&
@@ -110,8 +116,15 @@ export function parseHumanSummary(value: unknown, expected: { contextId: string;
     instant(value.evaluated_at) && value.consistency === "transaction_snapshot");
   const period = value.period;
   closed(period, ["window", "from", "to"]);
-  require(oneOf(SUMMARY_WINDOWS, period.window) && (period.window === "all" ? period.from === null : instant(period.from)) &&
-    period.to === value.evaluated_at);
+  require(oneOf(SUMMARY_WINDOWS, period.window) && period.to === value.evaluated_at);
+  if (period.window === "all") {
+    require(period.from === null);
+  } else {
+    require(instant(period.from));
+    const fromMs = Date.parse(period.from);
+    const toMs = Date.parse(period.to as string);
+    require(Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs - fromMs === SUMMARY_WINDOW_DURATION_MS[period.window]);
+  }
   const receipt = value.read_receipt;
   closed(receipt, ["request_id", "audit_event_id", "received_at"]);
   require(uuid(receipt.request_id) && uuid(receipt.audit_event_id) && instant(receipt.received_at));

@@ -734,13 +734,9 @@ async fn cli_profile(
                 owned.with_verified_authentication(|| {
                     let mut profile = cli_profile_dto(&state);
                     profile.native_admission_available = Some(true);
-                    if let Some(oidc) = &state.oidc {
-                        // Anonymous: whether a close is owed and whether a
-                        // tenant is latched, nothing more.
-                        let registry = oidc.registry.lock().map_err(|_| audit_unavailable())?;
-                        profile.owned_close_debt =
-                            Some(gateway::owned_close_debt_presence(&registry));
-                    }
+                    // Keep close-debt status strictly tenant-scoped on the
+                    // authenticated administrator route (`GET /api/v1/human/admin/configuration`);
+                    // never expose global or cross-tenant debt state anonymously.
                     Ok(Json(profile))
                 })
             })

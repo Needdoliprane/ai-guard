@@ -1507,6 +1507,7 @@ fn sqlite_decision_and_admission_ack_follow_pending_journal_revisions() {
     };
     let pending_admission = SupervisionOperationV1::Admission {
         request: supervised.clone(),
+        owned_subject: None,
         response: None,
     };
     let rev3 = BrokerCheckpointV2::new(
@@ -1544,6 +1545,7 @@ fn sqlite_decision_and_admission_ack_follow_pending_journal_revisions() {
                 decision_ack,
                 SupervisionOperationV1::Admission {
                     request: supervised,
+                    owned_subject: None,
                     response: Some(admission_result),
                 },
             ],
@@ -1973,6 +1975,7 @@ fn admission_pending_must_equal_approved_current_runner_request() {
                 decision_ack,
                 SupervisionOperationV1::Admission {
                     request: admission,
+                    owned_subject: None,
                     response: None,
                 },
             ],
@@ -2103,6 +2106,7 @@ fn prepared_managed_runner_can_match_a_pending_admission_without_worker() {
     );
     operations.push(SupervisionOperationV1::Admission {
         request: admission.clone(),
+        owned_subject: None,
         response: None,
     });
     let rev3 = append_v2(
@@ -2160,6 +2164,7 @@ fn prepared_managed_runner_can_match_a_pending_admission_without_worker() {
     assert!(refused.worker.is_none());
     operations[1] = SupervisionOperationV1::Admission {
         request: admission,
+        owned_subject: None,
         response: Some(refused),
     };
     let refused_checkpoint = BrokerCheckpointV2::new(
@@ -2288,6 +2293,7 @@ fn sqlite_store_receipts_cover_all_supervision_operation_variants() {
     let admission = supervised_admission(&intent, &request, decision_receipt);
     operations.push(SupervisionOperationV1::Admission {
         request: admission.clone(),
+        owned_subject: None,
         response: None,
     });
     head = append_v2(
@@ -2404,6 +2410,7 @@ fn sqlite_store_receipts_cover_all_supervision_operation_variants() {
 
     operations[1] = SupervisionOperationV1::Admission {
         request: admission.clone(),
+        owned_subject: None,
         response: Some(admitted.clone()),
     };
     head = append_v2(
@@ -3756,6 +3763,7 @@ async fn cancel_projection_retains_manual_bound_arm_after_blob_loss() {
     admission.admission.launch.credential_names = credential_names;
     operations.push(SupervisionOperationV1::Admission {
         request: admission.clone(),
+        owned_subject: None,
         response: None,
     });
     append(&mut head, &initial, &[], &operations);
@@ -3771,6 +3779,7 @@ async fn cancel_projection_retains_manual_bound_arm_after_blob_loss() {
     let mut worker = admitted.worker.clone().unwrap();
     operations[1] = SupervisionOperationV1::Admission {
         request: admission.clone(),
+        owned_subject: None,
         response: Some(admitted.clone()),
     };
     append(&mut head, &initial, &[], &operations);

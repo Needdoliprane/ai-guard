@@ -69,7 +69,10 @@ use uuid::Uuid;
 const FRAME_BYTES: u32 = 512 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
-const WRITER_TIMEOUT: Duration = Duration::from_secs(10);
+// Full-prefix `F_FULLFSYNC` revalidation on macOS APFS scales with revision
+// count (~50-75 revisions on a multi-helper job with export), matching the
+// 60s budget used in retained-journal cost measurements and IPC reads.
+const WRITER_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[path = "retained_audit.rs"]
 mod retained_audit;
@@ -4324,12 +4327,11 @@ impl Service {
         self: Arc<Self>,
         profile: ControlProfileV1,
     ) -> Result<(), BrokerErrorCodeV1> {
-        // This reconciliation authenticates with the historical runner key,
-        // which an owned execution profile does not have. Its native
-        // terminal and settlement path is a separate slice (T6); until then
-        // no owned job is ever accepted, so none can reach a Full3 worker.
-        // That invariant is checked here rather than assumed.
-        if profile.owned_execution {
+        // Before owned execution members are wired, no owned job may exist.
+        // Once owned decision/execution is available, owned profiles reconcile
+        // Full3 retirements and deliver pending worker-bound retirement audit
+        // events over their enrolled `ExecutionControlV1::Owned` channel.
+        if profile.owned_execution && !crate::runner::broker::OWNED_DECISION_MEMBERS_AVAILABLE {
             return self.refuse_unsettled_owned_jobs(&profile).await;
         }
         let jobs = self.profile_jobs(&profile.id)?;
@@ -4352,19 +4354,39 @@ impl Service {
         if !jobs.admit_retirement_audit(writer.outstanding()) {
             return Ok(());
         }
-        let material = Arc::clone(&self.material);
-        let credential_profile = profile.clone();
-        let credential = self
-            .filesystem(move || material.checked_reconciler(&credential_profile))
-            .await?;
-        let verified =
-            VerifiedProfile::authenticate(&self.registry, &profile.id, &credential, false).await?;
+        let (verified_scope, control) = if profile.owned_execution {
+            let owned = self
+                .registry
+                .owned_executions
+                .get()
+                .and_then(|channels| channels.get(&profile.id))
+                .cloned()
+                .ok_or(BrokerErrorCodeV1::Unavailable)?;
+            let scope = owned
+                .scope(&self.registry, &profile)
+                .map_err(|_| BrokerErrorCodeV1::IncompatibleControl)?;
+            (scope, owned.control(self.material.literals.clone()))
+        } else {
+            let material = Arc::clone(&self.material);
+            let credential_profile = profile.clone();
+            let credential = self
+                .filesystem(move || material.checked_reconciler(&credential_profile))
+                .await?;
+            let verified =
+                VerifiedProfile::authenticate(&self.registry, &profile.id, &credential, false)
+                    .await?;
+            (
+                verified.scope,
+                crate::runner::broker::ExecutionControlV1::Runner(
+                    verified.client.with_secrets(self.material.literals.clone()),
+                ),
+            )
+        };
         if canonical(writer.scope()).map_err(jobs::journal_error)?
-            != canonical(&verified.scope).map_err(jobs::journal_error)?
+            != canonical(&verified_scope).map_err(jobs::journal_error)?
         {
             return Err(BrokerErrorCodeV1::Conflict);
         }
-        let client = verified.client.with_secrets(self.material.literals.clone());
         let full = self.enforcer.as_ref().and_then(|_| {
             self.full_enforcer()
                 .ok()
@@ -4374,7 +4396,7 @@ impl Service {
         let mut operations = futures_util::stream::FuturesUnordered::new();
         for operation in jobs.retirement_audit_batch()? {
             let writer = writer.clone();
-            let client = client.clone();
+            let control = control.clone();
             let full = full.clone();
             let profile_jobs = Arc::clone(&jobs);
             operations.push(async move {
@@ -4609,10 +4631,33 @@ impl Service {
                 else {
                     return Ok::<(), BrokerErrorCodeV1>(());
                 };
-                let sequence = client
-                    .post_control_event(
-                        serde_json::to_value(event.event())
-                            .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?,
+                let worker_ids = if control.runner().is_none() {
+                    let snapshot = writer
+                        .recovery_status(operation)
+                        .await
+                        .map_err(jobs::journal_error)?
+                        .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+                    let event_id = event.event_id();
+                    let entry = snapshot
+                        .retirements()
+                        .iter()
+                        .find(|entry| {
+                            entry.request().intention_event_id() == event_id
+                                || entry.request().final_event_id() == event_id
+                        })
+                        .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+                    let arm = entry.request().identity().arm();
+                    Some((arm.worker_id.clone(), arm.attempt_id.clone()))
+                } else {
+                    None
+                };
+                let sequence = control
+                    .post_worker_event(
+                        worker_ids.as_ref().map(|(worker_id, attempt_id)| {
+                            (worker_id.as_str(), attempt_id.as_str())
+                        }),
+                        event.event(),
+                        true,
                     )
                     .await
                     .map_err(|_| BrokerErrorCodeV1::Unavailable)?;

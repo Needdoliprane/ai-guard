@@ -335,3 +335,198 @@ fn expired_supervision_access_refuses_before_any_durable_change() {
         Err(HumanAuthorityFailure::Closing)
     ));
 }
+
+#[test]
+fn supervision_export_and_cleanup_queries_use_indexes_with_constant_scan_cost() {
+    use rusqlite::{Connection, StatementStatus};
+
+    fn measure_profile(profile: crate::audit::fresh_tenant::FreshTenantProfile) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+            .unwrap();
+        let db_path = dir.path().join("tenant.sqlite");
+        Store::create_fresh_owned_tenant_with_profile(
+            &db_path,
+            "A",
+            Uuid::new_v4(),
+            Redactor::new(vec![]),
+            10_000,
+            crate::audit::AuditCapacityPolicyV1::resolved(10_000),
+            profile,
+        )
+        .unwrap();
+
+        let db = Connection::open(&db_path).unwrap();
+        // Verify both expression indexes exist in sqlite_master.
+        for index_name in [
+            "supervision_exports_destination",
+            "supervision_cleanups_helper",
+        ] {
+            let exists: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    [index_name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "missing index {index_name} on {profile:?}");
+        }
+
+        let insert_rows = |db: &Connection, start: usize, end: usize| {
+            let mut seq: i64 = db
+                .query_row("SELECT MAX(seq) FROM events", [], |r| r.get(0))
+                .unwrap();
+            let tx = db.unchecked_transaction().unwrap();
+            for i in start..end {
+                seq += 1;
+                let op_export = format!("op-export-{i}");
+                let dest_ref = format!("dest-ref-{i}");
+                let export_payload = serde_json::json!({
+                    "id": format!("evt-exp-{i}"),
+                    "timestamp": "2026-12-02T00:00:00Z",
+                    "source": "gateway",
+                    "kind": "control.supervision.transition",
+                    "provenance": "observed",
+                    "data": {
+                        "version": 2,
+                        "input": {
+                            "action": "export",
+                            "request": {
+                                "version": 1,
+                                "operation_id": op_export,
+                                "worker_id": "worker-1",
+                                "attempt_id": "attempt-1",
+                                "destination_ref": dest_ref,
+                                "destination_intent_hash": "d".repeat(64)
+                            }
+                        }
+                    }
+                })
+                .to_string();
+                tx.execute(
+                    "INSERT INTO events(seq,id,received_at,prev_hash,hash,payload,kind)
+                     VALUES(?1,?2,'2026-12-02T00:00:00Z','p','h',?3,'control.supervision.transition')",
+                    rusqlite::params![seq, format!("evt-exp-{i}"), export_payload],
+                )
+                .unwrap();
+
+                seq += 1;
+                let helper_id = format!("helper-id-{i}");
+                let cleanup_payload = serde_json::json!({
+                    "id": format!("evt-cln-{i}"),
+                    "timestamp": "2026-12-02T00:00:00Z",
+                    "source": "gateway",
+                    "kind": "control.supervision.transition",
+                    "provenance": "observed",
+                    "data": {
+                        "version": 2,
+                        "input": {
+                            "action": "helper_cleanup",
+                            "request": {
+                                "version": 1,
+                                "operation_id": format!("op-cleanup-{i}"),
+                                "helper_id": helper_id,
+                                "removed": true
+                            }
+                        }
+                    }
+                })
+                .to_string();
+                tx.execute(
+                    "INSERT INTO events(seq,id,received_at,prev_hash,hash,payload,kind)
+                     VALUES(?1,?2,'2026-12-02T00:00:00Z','p','h',?3,'control.supervision.transition')",
+                    rusqlite::params![seq, format!("evt-cln-{i}"), cleanup_payload],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        };
+
+        let check_query = |db: &Connection, sql: &str, param: &str, expected_index: &str| {
+            let plan: Vec<String> = db
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([param], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(
+                plan.iter().any(|line| line.contains(expected_index)),
+                "query plan did not use {expected_index}: {plan:?}"
+            );
+            let mut stmt = db.prepare(sql).unwrap();
+            let rows: Vec<String> = stmt
+                .query_map([param], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            let fullscan = stmt.get_status(StatementStatus::FullscanStep);
+            let vm_steps = stmt.get_status(StatementStatus::VmStep);
+            assert_eq!(
+                fullscan, 0,
+                "expected 0 fullscan steps for {expected_index}"
+            );
+            vm_steps
+        };
+
+        let export_sql = "SELECT payload FROM events
+             WHERE kind='control.supervision.transition'
+               AND json_extract(payload,'$.data.input.action')='export'
+               AND json_extract(payload,'$.data.input.request.destination_ref')=?1
+             ORDER BY seq";
+        let cleanup_sql = "SELECT payload FROM events
+             WHERE kind='control.supervision.transition'
+               AND json_extract(payload,'$.data.input.action')='helper_cleanup'
+               AND json_extract(payload,'$.data.input.request.helper_id')=?1
+             ORDER BY seq";
+
+        // 100 synthetic rows
+        insert_rows(&db, 0, 100);
+        let export_steps_100 = check_query(
+            &db,
+            export_sql,
+            "dest-ref-73",
+            "supervision_exports_destination",
+        );
+        let cleanup_steps_100 = check_query(
+            &db,
+            cleanup_sql,
+            "helper-id-73",
+            "supervision_cleanups_helper",
+        );
+
+        // Grow 10x to 1,000 synthetic rows: index lookup cost must stay O(1)!
+        insert_rows(&db, 100, 1000);
+        let export_steps_1000 = check_query(
+            &db,
+            export_sql,
+            "dest-ref-733",
+            "supervision_exports_destination",
+        );
+        let cleanup_steps_1000 = check_query(
+            &db,
+            cleanup_sql,
+            "helper-id-733",
+            "supervision_cleanups_helper",
+        );
+        assert!(
+            export_steps_1000 <= export_steps_100 + 20,
+            "export lookup scaled linearly: 100 rows={export_steps_100}, 1000 rows={export_steps_1000}"
+        );
+        assert!(
+            cleanup_steps_1000 <= cleanup_steps_100 + 20,
+            "cleanup lookup scaled linearly: 100 rows={cleanup_steps_100}, 1000 rows={cleanup_steps_1000}"
+        );
+    }
+
+    measure_profile(crate::audit::fresh_tenant::FreshTenantProfile::Store15);
+    measure_profile(crate::audit::fresh_tenant::FreshTenantProfile::Store16(
+        crate::control::egress_flow::Source16EgressLimitsV1 {
+            max_open_flows: 16,
+            max_retained_flows: 64,
+        },
+    ));
+}

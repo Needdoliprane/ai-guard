@@ -191,7 +191,9 @@ impl OwnSqliteLock {
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        connection.busy_timeout(Duration::ZERO)?;
+        // Wait briefly for an in-flight gateway SSE receipt transaction to
+        // commit before taking the simulated external SQLite write lock.
+        connection.busy_timeout(Duration::from_secs(3))?;
         if let Err(error) = connection.execute_batch("BEGIN IMMEDIATE") {
             if matches!(&error, rusqlite::Error::SqliteFailure(code, _) if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
             {

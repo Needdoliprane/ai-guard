@@ -6,7 +6,7 @@ use super::*;
 use crate::control::session_stop::{SessionStopReceiptV1, SessionStopRequestV1};
 
 /// Bound of the STOP body: a version and one operation identifier.
-pub(super) const SESSION_STOP_BODY_MAX_BYTES: usize = 1_024;
+pub(in crate::api) const SESSION_STOP_BODY_MAX_BYTES: usize = 1_024;
 
 pub(in crate::api) fn invalid_session_stop_request() -> (StatusCode, Json<Value>) {
     failure(

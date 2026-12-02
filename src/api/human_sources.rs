@@ -446,8 +446,8 @@ impl OwnedHumanGateway {
             .await
             .map_err(WriteEpochUnavailable::from)
     }
-    /// Wait, bounded and fairly, past one legal concurrent read epoch (up to
-    /// 2.5 s) for an owned authentication admission or refresh transition.
+    /// Wait, bounded and fairly, past one legal concurrent read epoch for an
+    /// owned authentication admission or refresh transition.
     pub(super) async fn authentication_write_epoch_for_transition(
         &self,
     ) -> Result<crate::human_authority::HumanSourcesWriteEpoch, WriteEpochUnavailable> {
@@ -457,7 +457,7 @@ impl OwnedHumanGateway {
             .as_ref()
             .ok_or(WriteEpochUnavailable::Unavailable)?;
         self.owner
-            .write_epoch_within(std::time::Duration::from_millis(2_500))
+            .write_epoch_within(crate::human_authority::MAX_TRANSITION_GATE_WAIT)
             .await
             .map_err(WriteEpochUnavailable::from)
     }

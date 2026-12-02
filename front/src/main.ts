@@ -101,13 +101,24 @@ function login(message = "") {
 
   const sso = el("div", "login-note");
   sso.setAttribute("aria-live", "polite");
-  const inspectSso = async () => {
-    sso.replaceChildren(el("p", "muted", "Vérification de la connexion SSO…"));
+  const ssoStatus = el("p", "muted");
+  const inspectSso = async (retry?: HTMLButtonElement) => {
+    if (retry?.getAttribute("aria-disabled") === "true") return;
+    if (retry) retry.setAttribute("aria-disabled", "true");
+    else sso.replaceChildren(ssoStatus);
+    ssoStatus.textContent = "Vérification de la connexion SSO…";
     const candidate = new OidcSession();
     try {
       const status = await candidate.status();
       if (currentAuthenticationView !== authenticationView) { candidate.close(); return; }
-      if (!status.enabled) { sso.replaceChildren(el("p", "muted", "SSO non activé sur ce contrôle.")); candidate.close(); return; }
+      const restoreFocus = retry === document.activeElement;
+      if (!status.enabled) {
+        ssoStatus.textContent = "SSO non activé sur ce contrôle.";
+        sso.replaceChildren(ssoStatus);
+        candidate.close();
+        if (restoreFocus) token.focus();
+        return;
+      }
       const connect = button(`Se connecter avec ${status.provider_label}`, "button button-secondary", async () => {
         connect.disabled = true; connect.textContent = "Connexion au fournisseur…";
         try { window.location.assign(await candidate.start()); }
@@ -121,13 +132,16 @@ function login(message = "") {
         }
       });
       sso.replaceChildren(connect, el("p", "field-help", `Source : ${status.issuer}. Les permissions restent établies par le contrôle.`));
+      if (restoreFocus) connect.focus();
     } catch {
       if (currentAuthenticationView !== authenticationView) return;
       candidate.close();
-      sso.replaceChildren(
-        el("p", "muted", "État SSO indisponible."),
-        button("Réessayer", "button button-secondary", () => { void inspectSso(); }),
-      );
+      ssoStatus.textContent = "État SSO indisponible.";
+      if (retry) retry.removeAttribute("aria-disabled");
+      else {
+        const retryButton = button("Réessayer", "button button-secondary", () => { void inspectSso(retryButton); });
+        sso.append(retryButton);
+      }
     }
   };
 

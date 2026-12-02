@@ -294,17 +294,19 @@ pub(in crate::audit) fn current_session_grant(
 /// Effect-point revalidation of the session's initiator (decision of 29
 /// November 2026 on broker-driven effects): the owner of the nominative
 /// Session grant is an active account with an active membership of the
-/// tenant, in the grant's organization, that still holds `LaunchSession`.
-/// For an OIDC initiator (`HumanOidc`), the live gateway admission predicate
-/// (`oidc`) MUST also verify that the committed launch's OIDC session is
-/// still admitted in memory with `LaunchSession` inside its capability
-/// ceiling; without a live predicate (or after logout, expiry, revocation or
-/// gateway restart), OIDC initiators fail closed with `PermissionDenied`.
-pub(in crate::audit) fn require_initiator(
+/// tenant, in the grant's organization, that still holds every capability in
+/// `required`. For an OIDC initiator (`HumanOidc`), the live gateway admission
+/// predicate (`oidc`) MUST also verify that the committed launch's OIDC session
+/// is still admitted in memory with every required capability inside its
+/// capability ceiling; without a live predicate (or after logout, expiry,
+/// revocation or gateway restart), OIDC initiators fail closed with
+/// `PermissionDenied`.
+fn require_initiator_with_capabilities(
     db: &Connection,
     tenant: &str,
     grant: &ResourceGrantV1,
     oidc: Option<OidcInitiatorAdmits<'_>>,
+    required: &[HumanCapabilityV1],
 ) -> anyhow::Result<()> {
     let principal = grant.owner.key()?;
     match &grant.owner {
@@ -313,11 +315,9 @@ pub(in crate::audit) fn require_initiator(
             let admits = oidc.ok_or(BrokerRegistryFailureV1::PermissionDenied)?;
             let session = launch_initiator_session(db, &grant.resource.resource_id, &principal)?
                 .ok_or(BrokerRegistryFailureV1::PermissionDenied)?;
-            permission(admits(
-                &grant.owner,
-                &session,
-                HumanCapabilityV1::LaunchSession,
-            ))?;
+            for &capability in required {
+                permission(admits(&grant.owner, &session, capability))?;
+            }
         }
         _ => return Err(BrokerRegistryFailureV1::PermissionDenied.into()),
     }
@@ -346,9 +346,26 @@ pub(in crate::audit) fn require_initiator(
             && membership.tenant_id == tenant
             && membership.principal.key()? == principal
             && membership.organization_scope == grant.organization_scope
-            && membership
-                .capabilities
-                .contains(&HumanCapabilityV1::LaunchSession),
+            && required
+                .iter()
+                .all(|capability| membership.capabilities.contains(capability)),
+    )
+}
+
+/// Effect-point revalidation of the session's initiator for launch/execution
+/// steps: requires `LaunchSession`.
+pub(in crate::audit) fn require_initiator(
+    db: &Connection,
+    tenant: &str,
+    grant: &ResourceGrantV1,
+    oidc: Option<OidcInitiatorAdmits<'_>>,
+) -> anyhow::Result<()> {
+    require_initiator_with_capabilities(
+        db,
+        tenant,
+        grant,
+        oidc,
+        &[HumanCapabilityV1::LaunchSession],
     )
 }
 
@@ -394,14 +411,15 @@ pub(in crate::audit) fn worker_attribution(
 /// by the shared registry check (a rotated binding stays admitted; a grant
 /// names one incarnation, so a later grant is a new incarnation, which never
 /// takes the worker over), and the current nominative Session grant with its
-/// initiator. Any revocation closes the operation as
-/// `PermissionDenied`; every other error keeps its class.
-pub(in crate::audit) fn require_current(
+/// initiator holding every capability in `required`. Any revocation closes the
+/// operation as `PermissionDenied`; every other error keeps its class.
+fn require_current_with_capabilities(
     db: &Connection,
     tenant: &str,
     attribution: &OwnedReservationAttributionV1,
     now: chrono::DateTime<chrono::Utc>,
     oidc: Option<OidcInitiatorAdmits<'_>>,
+    required: &[HumanCapabilityV1],
 ) -> anyhow::Result<()> {
     // Every retained event precedes this check.
     let retained = i64::MAX;
@@ -428,7 +446,7 @@ pub(in crate::audit) fn require_current(
     require_unstopped(db, &attribution.session_id)?;
     let grant = current_session_grant(db, tenant, &attribution.session_id)?
         .ok_or(BrokerRegistryFailureV1::PermissionDenied)?;
-    require_initiator(db, tenant, &grant, oidc)?;
+    require_initiator_with_capabilities(db, tenant, &grant, oidc, required)?;
     if let Some(launch_op) = &attribution.launch_operation_id {
         require_launch_target_current(db, tenant, launch_op)?;
     }
@@ -445,6 +463,46 @@ pub(in crate::audit) fn require_current(
         ))?;
     }
     Ok(())
+}
+
+/// The attribution is still current for a non-export execution step (requires
+/// `LaunchSession` on the session initiator).
+pub(in crate::audit) fn require_current(
+    db: &Connection,
+    tenant: &str,
+    attribution: &OwnedReservationAttributionV1,
+    now: chrono::DateTime<chrono::Utc>,
+    oidc: Option<OidcInitiatorAdmits<'_>>,
+) -> anyhow::Result<()> {
+    require_current_with_capabilities(
+        db,
+        tenant,
+        attribution,
+        now,
+        oidc,
+        &[HumanCapabilityV1::LaunchSession],
+    )
+}
+
+/// The attribution is still current for a workspace export step (`ExportRequest`,
+/// `Export` helper arm, or `Export` helper start claim): requires BOTH
+/// `LaunchSession` and `Export` on the session initiator's current active
+/// membership (and live OIDC capability ceiling for OIDC initiators).
+pub(in crate::audit) fn require_current_for_export(
+    db: &Connection,
+    tenant: &str,
+    attribution: &OwnedReservationAttributionV1,
+    now: chrono::DateTime<chrono::Utc>,
+    oidc: Option<OidcInitiatorAdmits<'_>>,
+) -> anyhow::Result<()> {
+    require_current_with_capabilities(
+        db,
+        tenant,
+        attribution,
+        now,
+        oidc,
+        &[HumanCapabilityV1::LaunchSession, HumanCapabilityV1::Export],
+    )
 }
 
 /// What a settlement presenter may settle. The attributed broker incarnation

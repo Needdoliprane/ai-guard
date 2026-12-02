@@ -59,8 +59,8 @@ impl Client {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(3))
-            .read_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(12))
+            .read_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(25))
             .pool_max_idle_per_host(0);
         if let Some(ca) = ca {
             builder = builder.tls_built_in_root_certs(false);

@@ -753,7 +753,27 @@ fn read_workspace_archive_scanned<R: Read>(
     let mut omitted_entries = 0_u64;
     for entry in archive.entries()? {
         let mut entry = entry.context("invalid workspace archive")?;
-        let path = validate_relative_path(&entry.path()?)?;
+        let path = {
+            let raw_path_bytes = entry.path_bytes();
+            let path = validate_relative_path(&entry.path()?)?;
+            if !active_secrets.is_empty() {
+                let normalized_bytes = path.as_os_str().as_encoded_bytes();
+                for secret in &active_secrets {
+                    if raw_path_bytes
+                        .windows(secret.len())
+                        .any(|slice| slice == *secret)
+                        || normalized_bytes
+                            .windows(secret.len())
+                            .any(|slice| slice == *secret)
+                    {
+                        bail!(
+                            "exported archive path contains a known session credential; export refused"
+                        );
+                    }
+                }
+            }
+            path
+        };
         let kind = entry.header().entry_type();
         if !kind.is_file() && !kind.is_dir() {
             bail!("archive links, sparse files, and special files are forbidden");
@@ -2143,6 +2163,82 @@ mod export_policy_regression_tests {
             0,
             "refused export must leave no staging directory behind"
         );
+    }
+
+    #[test]
+    fn export_refuses_known_session_credential_in_archive_entry_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("project");
+        let exports = dir.path().join("exports");
+        fs::create_dir(&original).unwrap();
+        fs::create_dir(&exports).unwrap();
+        let canary = "ai-guard-canary-path-token-1a2b3c4d5e6f";
+
+        // Case 1: secret embedded in a regular file entry name.
+        let mut file_tar = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut file_tar);
+            let body = b"harmless file content\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(
+                    &mut header,
+                    format!("sub/leak-{canary}.txt"),
+                    body.as_slice(),
+                )
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let dest_file = exports.join("blocked-file-name");
+        let err = extract_workspace_checking_secrets(
+            file_tar.as_slice(),
+            &dest_file,
+            &original,
+            Limits::default(),
+            &[canary.to_owned()],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("exported archive path contains a known session credential"),
+            "unexpected error for file entry name: {err}"
+        );
+        assert!(!dest_file.exists());
+        assert_eq!(fs::read_dir(&exports).unwrap().count(), 0);
+
+        // Case 2: secret embedded in a directory entry name.
+        let mut dir_tar = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut dir_tar);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, format!("dir-{canary}"), std::io::empty())
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let dest_dir = exports.join("blocked-dir-name");
+        let err = extract_workspace_checking_secrets(
+            dir_tar.as_slice(),
+            &dest_dir,
+            &original,
+            Limits::default(),
+            &[canary.to_owned()],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("exported archive path contains a known session credential"),
+            "unexpected error for directory entry name: {err}"
+        );
+        assert!(!dest_dir.exists());
+        assert_eq!(fs::read_dir(&exports).unwrap().count(), 0);
     }
 }
 pub fn diff_manifests(before: &Manifest, after: &Manifest) -> Vec<FileChange> {

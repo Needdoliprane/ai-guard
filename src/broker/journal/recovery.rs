@@ -681,6 +681,9 @@ impl StopJournal {
         writer: &mut Writer,
     ) -> JournalResult<Option<StopRead>> {
         let result = self.read_locked_inner(operation_id, writer);
+        if result.is_err() {
+            writer.verified_prefix = None;
+        }
         super::note_status_read_failure(&self.core, &result);
         result
     }
@@ -717,11 +720,14 @@ impl StopJournal {
         // Existence itself is observed even when the accepted prefix is later
         // found interrupted. A subsequent disappearance cannot become Absent.
         writer.observed_jobs.insert(operation_id);
-        let (recovered, rejected_hash, partial) = reader.read_job(
+        let previous_prefix = writer.verified_prefix.take();
+        let (recovered, rejected_hash, partial, updated_prefix) = reader.read_job_with_prefix(
             operation_id,
             &mut Usage::default(),
             &mut RecoveryBlobBytes::default(),
+            previous_prefix,
         )?;
+        writer.verified_prefix = updated_prefix;
         if writer
             .rejected_floors
             .get(&operation_id)
@@ -737,6 +743,16 @@ impl StopJournal {
         let Some(recovered) = recovered else {
             return Err(if writer.floors.contains_key(&operation_id) {
                 JournalError::Conflict
+            } else if writer
+                .tickets
+                .get(&operation_id)
+                .and_then(std::sync::Weak::upgrade)
+                .is_some()
+            {
+                // A live in-process reservation has not written rev-0 yet; it
+                // is in flight, not an interrupted crash, and must not taint
+                // status observation.
+                JournalError::Busy
             } else {
                 JournalError::Interrupted
             });
@@ -1083,9 +1099,11 @@ impl StopJournal {
         operation: Uuid,
     ) -> JournalResult<Vec<crate::broker::outbox::OutboxEventV1>> {
         let mut writer = self.core.writer.lock().map_err(|_| JournalError::Corrupt)?;
-        let (_, recovered, _) = self
-            .read_locked(operation, &mut writer)?
-            .ok_or(JournalError::InvalidInput)?;
+        let (_, recovered, _) = match self.read_locked(operation, &mut writer) {
+            Ok(Some(read)) => read,
+            Ok(None) | Err(JournalError::Busy) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
         let metadata = recovered.metadata.as_ref().ok_or(JournalError::Conflict)?;
         let Some(checkpoint) = metadata.checkpoint.retirement() else {
             // A confirmed V1–V4 checkpoint cannot own retirement events.
@@ -2567,11 +2585,42 @@ impl StopRecoveryReaderV1 {
         usage: &mut Usage,
         blobs: &mut RecoveryBlobBytes,
     ) -> JournalResult<(Option<RecoveredJobV1>, Option<String>, bool)> {
-        self.ordinary().read_job(operation_id, usage, blobs)
+        let (recovered, rejected, partial, _) =
+            self.read_job_with_prefix(operation_id, usage, blobs, None)?;
+        Ok((recovered, rejected, partial))
+    }
+
+    fn read_job_with_prefix(
+        &self,
+        operation_id: Uuid,
+        usage: &mut Usage,
+        blobs: &mut RecoveryBlobBytes,
+        previous_prefix: Option<super::VerifiedPrefix>,
+    ) -> JournalResult<PrefixedJobRead> {
+        self.ordinary()
+            .read_job_with_prefix(operation_id, usage, blobs, previous_prefix)
     }
 }
 
+type PrefixedJobRead = (
+    Option<RecoveredJobV1>,
+    Option<String>,
+    bool,
+    Option<super::VerifiedPrefix>,
+);
+
 impl RecoveryRead<'_> {
+    fn revalidate_prefix(&self, job: &Directory, fingerprints: &[String]) -> JournalResult<bool> {
+        for (revision, expected) in fingerprints.iter().enumerate() {
+            let file = self
+                .read_file(job, &revision_name(revision as u64), CHECKPOINT)?
+                .ok_or(JournalError::Interrupted)?;
+            if file.digest() != expected {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
     fn read_file(
         &self,
         directory: &Directory,
@@ -2613,6 +2662,18 @@ impl RecoveryRead<'_> {
         usage: &mut Usage,
         blobs: &mut RecoveryBlobBytes,
     ) -> JournalResult<(Option<RecoveredJobV1>, Option<String>, bool)> {
+        let (recovered, rejected, partial, _) =
+            self.read_job_with_prefix(operation_id, usage, blobs, None)?;
+        Ok((recovered, rejected, partial))
+    }
+
+    fn read_job_with_prefix(
+        &self,
+        operation_id: Uuid,
+        usage: &mut Usage,
+        blobs: &mut RecoveryBlobBytes,
+        previous_prefix: Option<super::VerifiedPrefix>,
+    ) -> JournalResult<PrefixedJobRead> {
         self.check_shared()?;
         let job = fscheck(self.jobs.persistent_child(&operation_id.to_string(), false))?
             .ok_or(JournalError::Interrupted)?;
@@ -2738,9 +2799,10 @@ impl RecoveryRead<'_> {
                         || inventory.entries.iter().any(|entry| {
                             !matches!(entry.name.as_str(), "reservation.json" | "rejected.json")
                         }),
+                    None,
                 ));
             }
-            return Ok((None, None, true));
+            return Ok((None, None, true, None));
         };
         self.control.record(accepted_file.bytes())?;
         let accepted: Accepted = parse(accepted_file.bytes())?;
@@ -2836,7 +2898,7 @@ impl RecoveryRead<'_> {
         partial |= revisions
             .iter()
             .any(|revision| *revision > current.head.revision);
-        let mut verifier = confirmed::ChainVerifierV1::new_with_launch_profile(
+        let verifier = confirmed::ChainVerifierV1::new_with_launch_profile(
             &self.scope,
             &self.control,
             &intent,
@@ -2844,13 +2906,38 @@ impl RecoveryRead<'_> {
             &accepted.initial_checkpoint,
             bindings.docker_launch_profile.as_ref(),
         )?;
-        for revision in 0..=current.head.revision {
+        let (mut verifier, mut fingerprints) = match previous_prefix {
+            Some(prefix)
+                if prefix.operation_id == accepted.operation_id
+                    && prefix.intent_hash == accepted.intent_hash
+                    && prefix.bindings_hash == accepted.bindings_hash
+                    && prefix.initial == accepted.initial_checkpoint
+                    && prefix.fingerprints.len() as u64 <= current.head.revision + 1
+                    && self.revalidate_prefix(&job, &prefix.fingerprints)? =>
+            {
+                (
+                    verifier.with_verified_prefix(prefix.confirmed),
+                    prefix.fingerprints,
+                )
+            }
+            _ => (verifier, Vec::new()),
+        };
+        for revision in fingerprints.len() as u64..=current.head.revision {
             let file = self
                 .read_file(&job, &revision_name(revision), CHECKPOINT)?
                 .ok_or(JournalError::Interrupted)?;
             verifier.push(revision, file.bytes())?;
+            fingerprints.push(file.digest().to_owned());
         }
         let confirmed = verifier.finish(&current.head)?;
+        let updated_prefix = Some(super::VerifiedPrefix {
+            operation_id: accepted.operation_id,
+            intent_hash: accepted.intent_hash.clone(),
+            bindings_hash: accepted.bindings_hash.clone(),
+            initial: accepted.initial_checkpoint.clone(),
+            fingerprints,
+            confirmed: confirmed.clone(),
+        });
         // Historical V1 managed execution has no durable supervision Arm. A
         // later empty runner checkpoint cannot prove that execution has stopped.
         partial |= confirmed.legacy_managed_seen;
@@ -3009,6 +3096,7 @@ impl RecoveryRead<'_> {
             }),
             None,
             partial,
+            updated_prefix,
         ))
     }
 }

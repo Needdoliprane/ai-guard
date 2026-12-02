@@ -315,7 +315,7 @@ fn decisions(
     to: &str,
 ) -> anyhow::Result<SummarySectionV1<SummaryDecisionsV1>> {
     let sql = format!(
-        "SELECT e.decision,e.received_at FROM events e JOIN identity_resources r ON r.resource_kind=CASE WHEN json_extract(e.payload,'$.session_id') IS NOT NULL THEN 'session' WHEN e.sandbox_id IS NOT NULL THEN 'sandbox' WHEN e.agent_id IS NOT NULL THEN 'agent' ELSE 'project' END AND r.resource_id=COALESCE(json_extract(e.payload,'$.session_id'),e.sandbox_id,e.agent_id,e.project_id) WHERE e.decision IS NOT NULL AND e.kind NOT GLOB 'control.identity.*' AND r.active=1 AND json_extract(r.payload_json,'$.organization_scope')=:organization AND e.received_at<=:to AND {} ORDER BY e.seq DESC LIMIT :limit",
+        "SELECT e.decision,e.received_at FROM events e JOIN identity_resources r ON r.resource_kind=CASE WHEN json_extract(e.payload,'$.session_id') IS NOT NULL THEN 'session' WHEN e.sandbox_id IS NOT NULL THEN 'sandbox' WHEN e.agent_id IS NOT NULL THEN 'agent' ELSE 'project' END AND r.resource_id=COALESCE(json_extract(e.payload,'$.session_id'),e.sandbox_id,e.agent_id,e.project_id) WHERE e.decision IS NOT NULL AND e.kind NOT GLOB 'control.identity.*' AND r.active=1 AND json_extract(r.payload_json,'$.organization_scope')=:organization AND (:from IS NULL OR e.received_at>=:from) AND e.received_at<=:to AND {} ORDER BY e.seq DESC LIMIT :limit",
         super::human::allowed_sql(scope, ResourcePermissionV1::Metadata)
     );
     let key = scope.principal().key()?;
@@ -325,6 +325,7 @@ fn decisions(
             named_params! {
                 ":organization": scope.organization_scope(),
                 ":principal": key,
+                ":from": from,
                 ":to": to,
                 ":limit": MAX_JOURNAL_ROWS + 1,
             },
@@ -336,14 +337,14 @@ fn decisions(
         .into_iter()
         .map(|outcome| (outcome.to_owned(), 0))
         .collect();
-    let mut oldest = None;
-    let mut reached_from = false;
+    let mut oldest: Option<String> = None;
     for (decision, received_at) in rows.into_iter().take(MAX_JOURNAL_ROWS as usize) {
-        if from.is_some_and(|from| received_at.as_str() < from) {
-            reached_from = true;
-            break;
+        if oldest
+            .as_deref()
+            .is_none_or(|current| received_at.as_str() < current)
+        {
+            oldest = Some(received_at);
         }
-        oldest = Some(received_at);
         if let Some(decision) = decision {
             let slot = by_outcome
                 .get_mut(&decision)
@@ -351,7 +352,7 @@ fn decisions(
             *slot += 1;
         }
     }
-    let complete = reached_from || !budget_reached;
+    let complete = !budget_reached;
     Ok(SummarySectionV1::Ready {
         coverage: SummaryCoverageV1::VerifiedJournal,
         data: SummaryDecisionsV1 {
@@ -723,5 +724,59 @@ mod tests {
         assert_eq!(data.memory_byte_nanoseconds, "3221225472");
         assert_eq!(data.method_version, 1);
         assert!(!data.billable);
+    }
+
+    #[test]
+    fn summary_window_counts_a_decision_after_a_backwards_clock_step() -> anyhow::Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE events(seq INTEGER PRIMARY KEY, received_at TEXT, decision TEXT,
+                                 kind TEXT, project_id TEXT, sandbox_id TEXT, agent_id TEXT, payload TEXT);
+             CREATE TABLE identity_resources(resource_kind TEXT, resource_id TEXT,
+                                             active INTEGER, payload_json TEXT);
+             INSERT INTO identity_resources VALUES ('project','project-qa',1,'{\"organization_scope\":\"org-qa\"}');",
+        )?;
+        for (seq, timestamp, outcome) in [
+            (1, "2026-12-01T00:00:00.001Z", "deny"),
+            (2, "2026-11-30T23:59:59.999Z", "allow"),
+        ] {
+            db.execute(
+                "INSERT INTO events VALUES (?1,?2,?3,'qa.decision','project-qa',NULL,NULL,'{}')",
+                rusqlite::params![seq, timestamp, outcome],
+            )?;
+        }
+        let principal = PrincipalRefV1::HumanLocal {
+            installation_id: "00000000-0000-4000-8000-000000000001".into(),
+            account_id: "00000000-0000-4000-8000-000000000002".into(),
+        };
+        let membership = MembershipV1 {
+            version: 1,
+            membership_id: "00000000-0000-4000-8000-000000000003".into(),
+            principal: principal.clone(),
+            tenant_id: "tenant-qa".into(),
+            organization_scope: "org-qa".into(),
+            revision: 1,
+            active: true,
+            capabilities: [HumanCapabilityV1::ReadTenantMetadata]
+                .into_iter()
+                .collect(),
+        };
+        let scope = authorize_context(&principal, &membership, ContextModeV1::Administration, 1)?;
+        let result = decisions(
+            &db,
+            &scope,
+            Some("2026-12-01T00:00:00.000Z"),
+            "2026-12-02T00:00:00.000Z",
+        )?;
+        let SummarySectionV1::Ready { data, .. } = result else {
+            panic!("authorized journal section must be available");
+        };
+        assert!(data.complete);
+        assert_eq!(data.by_outcome["allow"], "0");
+        assert_eq!(
+            data.by_outcome["deny"], "1",
+            "the in-window decision is in the older sequence"
+        );
+        Ok(())
     }
 }

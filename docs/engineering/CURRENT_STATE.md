@@ -1,11 +1,28 @@
-# Synthèse courante — 1er décembre 2026
+# Synthèse courante — 2 décembre 2026
 
 La branche d’intégration `claude/v1-integration-20261121` intègre la clôture de
 l’audit sécurité `run-3` ([`AUDIT_RUN_3_20261130.md`](AUDIT_RUN_3_20261130.md)),
-le retrait complet du code Legacy (>11 700 lignes supprimées, zéro
-`SelectedPresence::Legacy` ni code présence legacy dans les binaires livrés,
-zéro format SQLite 14, zéro compatibilité ascendante) et la remédiation des
-constats bloquants/majeurs de l’audit indépendant Codex Astra 6.2.
+le retrait des parcours d’exécution, de présence et de stockage Legacy (>11 700
+lignes supprimées : zéro `SelectedPresence::Legacy`, zéro présence legacy, zéro
+format SQLite 14 et zéro migration ascendante dans les binaires livrés ; les
+gardes de rejet internes qui refusent explicitement les anciens formats restent
+en place), ainsi que la remédiation complète des constats du contre-audit
+indépendant Codex Astra 6.2 (Tours 1 et 2).
+
+### Delta prouvé au 2 décembre 2026 (remédiation Tour 2 Astra 6.2, macOS ARM64, `owned_sources`)
+
+Détails complets dans [`VALIDATION.md`](VALIDATION.md#2-décembre-2026--remédiation-contre-audit-astra-62-tour-2-et-durcissement-du-parcours-broker-natif-claudev1-integration-20261121) :
+- **Autorité nominative d’export, scan tar et parcours CLI réel (`broker serve` → `execute-launch` → `broker export`)** :
+  - `require_current_for_export` impose désormais **à la fois** `LaunchSession` et `Export` (ainsi que le plafond OIDC live) sur `request_export`, `arm_execution(Export)` et `claim_helper_start(Export)` ; `read_workspace_archive_scanned` inspecte les noms d’entrées tar (bruts et normalisés) en plus des blocs de contenu.
+  - Preuve E2E réelle sur le binaire `--release` (`owned_native_cli_export_authority_and_replay_e2e`, Docker réel `agentsandbox-worker:local`, `335,18 s`) : refus confirmé avec `LaunchSession` seul (0 fichier créé), export réussi avec `LaunchSession` + `Export` (`files=3`, `.env` exclu, `manifest_digest` vérifié), rejeu exact idempotent, refus sur destination divergente et arbre source intact.
+  - Sept défauts réels du parcours broker natif `owned_sources` mis au jour et corrigés par cet E2E : réconciliation de retraite owned sur `ExecutionControlV1::Owned`, timeout HTTP broker `20 s`/`25 s`, validation de `owned_subject` sur `SupervisionOperationV1::Admission`, `StopJournal` sur réservation en vol (`Busy` au lieu d’`Interrupted`) + réutilisation de `VerifiedPrefix`, pile worker Tokio portée à `8 Mio` (`src/main.rs`), acceptation de la commande exacte admise sur `broker.batch.result` et ajout de `workspace.export.policy` dans `owned_execution_event`, et alignement des délais `WRITER_TIMEOUT` (`60 s`) / IPC `Export` (`300 s`).
+- **Parité proxy dashboard & matrice OIDC** : `GET /api/v1/human/admin/integrity` renvoie `401` sans authentification (parité gateway), `POST /api/v1/human/owned/sessions/{id}/stop` est relayé (`200`), et les 29 couples hors allowlist OIDC passent sans `503 audit_unavailable` (`MAX_EPOCH_TIME = 12 s`, `MAX_TRANSITION_GATE_WAIT = 12,5 s`).
+- **Dashboard 360°, UX P2 & 6/6 modes Chromium officiels** : suppression du reçu périmé et de l’état `loading` figé lors d’un changement de période 360°, alignement du filtre de période Journal sur `evaluated_at` (borne haute appliquée aussi en période roulante manuelle), validation stricte de la durée dans `parseHumanSummary`, projection `decisions` résistante au recul d’horloge (`src/audit/human_summary.rs`), 4 correctifs UX P2 (`UX3-01` à `UX3-04` : focus `h1` visible au changement de vue, barre mobile scrollable dès 4 destinations, bouton de reprise de contexte intact sur mobile, bouton « Réessayer » SSO focalisable sur `503` répété) ; `npm test` **358 PASS / 0 FAIL / 7 SKIP**, `npm run build` vert, **4/4 régressions UX P2 Chromium PASS** et **6/6 modes Chromium officiels PASS**.
+- **Surface publique, CLI OIDC & index SQLite** : retrait de `owned_close_debt` de `GET /auth/oidc/cli-profile` anonyme (invariance sous dette couverte par test), refus local de `refresh` en mode `owned_sources` sans fermer une session valide, délai de contrôle OIDC CLI porté à `20 s / 25 s` (**2/2 régressions OIDC CLI live PASS**), et index partiels d’expression `supervision_exports_destination` et `supervision_cleanups_helper` vérifiés `O(1)` (`FullscanStep == 0`) sur Store15 et Store16.
+- **Décision locale `Qwen2.5-0.5B-Instruct`** : préparation `/health` en `2 070 ms`, aller-retour décision gateway en **`3 564 ms`** (`status="evaluated"`, `outcome="deny"`, `model="qwen2.5-0.5b-q4km"`), mémoire cgroup **`318,7 Mio / 953,7 Mio`** (`MemLimit=1 Go`, `ReadonlyRootfs=true`, `OOMKilled=false`).
+- **`docs/quickstart.md`, hygiène documentaire & tests de cas limites** : commandes de `docs/quickstart.md` alignées (prérequis `front/dist`, `doctor --allow-rootful-runtime`, `ai-guard-diagnose --tenants-file`, `AIGUARD_OPERATOR_CREDENTIAL`, `--oidc-web-origin`) et vérifiées sur le binaire `--release`, alignement des guides `session-control`, `broker` (`WRITER_TIMEOUT = 60 s`) et `sso` (retrait des exemples `migrate-authentication`), nettoyage de volumes Docker strictement borné aux préfixes `aig-<namespace>-*-work` propres au test dans `tests/v1_native_e2e.rs` (`3/3`), `tests/workspace_edges.rs` (`3/3`), et `0` lien/ancre interne cassé dans la documentation active.
+
+## Synthèse datée — 1er décembre 2026
 
 Résultats prouvés sur le chemin natif V1 (`owned_sources`, macOS ARM64) au
 1er décembre 2026 ([détails dans `VALIDATION.md`](VALIDATION.md#1er-décembre-2026--campagne-e2e-v1-native-et-remédiation-audit-astra-62-claudev1-integration-20261121)) :

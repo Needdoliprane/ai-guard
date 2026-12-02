@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 #[path = "supervision/owned_admission.rs"]
 pub(in crate::audit) mod owned_admission;
 
-pub(in crate::audit) const SCHEMA: [(&str, &str, &str); 6] = [
+pub(in crate::audit) const SCHEMA: [(&str, &str, &str); 8] = [
     (
         "table",
         "supervision_meta",
@@ -42,6 +42,16 @@ pub(in crate::audit) const SCHEMA: [(&str, &str, &str); 6] = [
         "index",
         "helper_observations_helper",
         "CREATE INDEX helper_observations_helper ON helper_observations(helper_id,event_seq)",
+    ),
+    (
+        "index",
+        "supervision_exports_destination",
+        "CREATE INDEX supervision_exports_destination ON events(json_extract(payload,'$.data.input.request.destination_ref'),seq) WHERE kind='control.supervision.transition' AND json_extract(payload,'$.data.input.action')='export'",
+    ),
+    (
+        "index",
+        "supervision_cleanups_helper",
+        "CREATE INDEX supervision_cleanups_helper ON events(json_extract(payload,'$.data.input.request.helper_id'),seq) WHERE kind='control.supervision.transition' AND json_extract(payload,'$.data.input.action')='helper_cleanup'",
     ),
 ];
 pub(in crate::audit) const AUTO_INDEX_COUNTS: [(&str, u32); 5] = [
@@ -572,19 +582,26 @@ impl Replay {
         operation_id: &str,
         destination_ref: &str,
     ) -> anyhow::Result<()> {
-        let mut stmt = db.prepare(
+        let mut by_op = db.prepare(
             "SELECT e.payload FROM worker_mutations m
              JOIN events e ON e.seq=m.event_seq
-             WHERE m.action='export_request'
-               AND (
-                 m.operation_id=?1
-                 OR json_extract(e.payload, '$.data.input.request.destination_ref')=?2
-               )
-             ORDER BY m.event_seq",
+             WHERE m.operation_id=?1 AND m.action='export_request'",
         )?;
-        for row in stmt.query_map(rusqlite::params![operation_id, destination_ref], |r| {
-            r.get::<_, String>(0)
-        })? {
+        for row in by_op.query_map([operation_id], |r| r.get::<_, String>(0))? {
+            let event: Event = serde_json::from_str(&row?)?;
+            let record = admission_codec::record_from(&event.data)?;
+            if let Input::Export(r) = record.input {
+                self.exports.insert(r.operation_id.clone(), *r);
+            }
+        }
+        let mut by_dest = db.prepare(
+            "SELECT payload FROM events
+             WHERE kind='control.supervision.transition'
+               AND json_extract(payload,'$.data.input.action')='export'
+               AND json_extract(payload,'$.data.input.request.destination_ref')=?1
+             ORDER BY seq",
+        )?;
+        for row in by_dest.query_map([destination_ref], |r| r.get::<_, String>(0))? {
             let event: Event = serde_json::from_str(&row?)?;
             let record = admission_codec::record_from(&event.data)?;
             if let Input::Export(r) = record.input {
@@ -596,11 +613,11 @@ impl Replay {
 
     fn load_cleanup_for_helper(&mut self, db: &Connection, helper_id: &str) -> anyhow::Result<()> {
         let mut stmt = db.prepare(
-            "SELECT e.payload FROM worker_mutations m
-             JOIN events e ON e.seq=m.event_seq
-             WHERE m.action='helper_cleanup'
-               AND json_extract(e.payload, '$.data.input.request.helper_id')=?1
-             ORDER BY m.event_seq",
+            "SELECT payload FROM events
+             WHERE kind='control.supervision.transition'
+               AND json_extract(payload,'$.data.input.action')='helper_cleanup'
+               AND json_extract(payload,'$.data.input.request.helper_id')=?1
+             ORDER BY seq",
         )?;
         for row in stmt.query_map([helper_id], |r| r.get::<_, String>(0))? {
             let event: Event = serde_json::from_str(&row?)?;
@@ -1843,8 +1860,24 @@ impl Store {
                 let worker =
                     load_worker(tx, &request.worker_id)?.ok_or(ControlFailure::NotFound)?;
                 conflict(worker.state != WorkerStateV1::InDoubt)?;
-                owned_admission::require_current(tx, &self.tenant_id, attribution, now, oidc)
-                    .map_err(owned_admission::closed_as_conflict)?;
+                let current = if matches!(
+                    request.subject,
+                    ArmSubjectV1::Helper {
+                        purpose: HelperPurposeV1::Export,
+                        ..
+                    }
+                ) {
+                    owned_admission::require_current_for_export(
+                        tx,
+                        &self.tenant_id,
+                        attribution,
+                        now,
+                        oidc,
+                    )
+                } else {
+                    owned_admission::require_current(tx, &self.tenant_id, attribution, now, oidc)
+                };
+                current.map_err(owned_admission::closed_as_conflict)?;
                 Ok(None)
             },
         )?;
@@ -1903,8 +1936,24 @@ impl Store {
                     .filter(|entry| entry.request.worker_id == request.arm_receipt.worker_id)
                     .ok_or(ControlFailure::NotFound)?;
                 conflict(matches!(arm.request.subject, ArmSubjectV1::Helper { .. }))?;
-                owned_admission::require_current(tx, &self.tenant_id, attribution, now, oidc)
-                    .map_err(owned_admission::closed_as_conflict)?;
+                let current = if matches!(
+                    arm.request.subject,
+                    ArmSubjectV1::Helper {
+                        purpose: HelperPurposeV1::Export,
+                        ..
+                    }
+                ) {
+                    owned_admission::require_current_for_export(
+                        tx,
+                        &self.tenant_id,
+                        attribution,
+                        now,
+                        oidc,
+                    )
+                } else {
+                    owned_admission::require_current(tx, &self.tenant_id, attribution, now, oidc)
+                };
+                current.map_err(owned_admission::closed_as_conflict)?;
                 Ok(None)
             },
         )?;
@@ -1953,7 +2002,9 @@ impl Store {
     }
 
     /// Request an owned export inside the owned broker's checked transaction.
-    /// Rejects `InDoubt` workers and enforces live `require_current`.
+    /// Rejects `InDoubt` workers and enforces live `require_current_for_export`
+    /// (requiring current `Export` as well as `LaunchSession` on the session
+    /// initiator, bound to the worker attempt and destination).
     pub(in crate::audit) fn request_export_in(
         &self,
         tx: &CheckedTransaction<'_>,
@@ -1971,8 +2022,14 @@ impl Store {
                 let worker =
                     load_worker(tx, &request.worker_id)?.ok_or(ControlFailure::NotFound)?;
                 conflict(worker.state != WorkerStateV1::InDoubt)?;
-                owned_admission::require_current(tx, &self.tenant_id, attribution, now, oidc)
-                    .map_err(owned_admission::closed_as_conflict)?;
+                owned_admission::require_current_for_export(
+                    tx,
+                    &self.tenant_id,
+                    attribution,
+                    now,
+                    oidc,
+                )
+                .map_err(owned_admission::closed_as_conflict)?;
                 Ok(None)
             },
         )?;

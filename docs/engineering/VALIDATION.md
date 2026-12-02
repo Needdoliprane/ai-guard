@@ -1,5 +1,54 @@
 # Validation courante
 
+## 2 décembre 2026 — remédiation contre-audit Astra 6.2 (Tour 2) et durcissement du parcours broker natif (`claude/v1-integration-20261121`)
+
+Passe exécutée sur macOS ARM64 (Rust 1.99.1, Docker Desktop 29.9.3, Node 24, Chromium headless, zéro appel API fournisseur payant) sur la branche d’intégration `claude/v1-integration-20261121` pour clore tous les constats bloquants/majeurs du contre-audit Astra 6.2 (Tour 2 sur `2ea93260`) et prouver le parcours réel `broker serve` → `execute-launch` → `broker export` sur le binaire `--release`.
+
+### Preuves PASS de la passe du 2 décembre 2026
+
+- **Autorité nominative d’export, scan des noms tar et E2E CLI réel (`broker export`)** :
+  - `require_current_for_export` (`src/audit/supervision/owned_admission.rs`, `src/audit/supervision.rs`) impose `LaunchSession` **et** `Export` (ainsi que le plafond OIDC live) sur `request_export_in`, `arm_execution_in(Export)` et `claim_helper_start_in(Export)`.
+  - `read_workspace_archive_scanned` (`src/workspace.rs`) inspecte à la fois `entry.path_bytes()` brut et le chemin normalisé contre `active_secrets` avant toute création de fichier ou répertoire.
+  - Tests unitaires/Store (`owned_export_requires_current_export_capability_for_local_and_oidc_and_refuses_revocation`, `helper_claim_export_and_final_scan_refuse_stopped_session_and_logged_out_oidc`, `export_refuses_known_session_credential_in_archive_entry_name`, `export_refuses_known_session_credential_split_across_chunk_boundary`) : **4/4 PASS**.
+  - **E2E CLI réel sur binaire `--release` et Docker (`agentsandbox-worker:local`)** — `owned_native_cli_export_authority_and_replay_e2e` : **PASS (`335,18 s`)** :
+    - Cas `LaunchSession + Export` (`rev=0..93`) : worker Docker réel écrit `/workspace/exported-by-worker.txt`, `broker export` extrait `files=3` (`manifest_digest=162051da2486c68b98835d795bc744efc027fcb345b248532e17638174100f8f`, `.env` exclu), rejeu exact idempotent PASS, rejeu sur destination divergente refusé (0 fichier), arbre source intact.
+    - Cas `LaunchSession` sans `Export` (`rev=0..75`) : exécution terminale réussie puis `broker export` **refusé** (`0` fichier créé dans `exports_root`, source intacte).
+    - Hygiène vérifiée après exécution : `0` conteneur Docker, inventaire des volumes identique à l’état initial, `0` processus `__broker-enforcer` résiduel.
+  - **Correctifs broker natif mis au jour et vérifiés pendant cet E2E** :
+    1. `reconcile_retirement_audit_profile` (`src/broker/service/server.rs`) : livraison des retraites Full3 et événements liés au worker sur `ExecutionControlV1::Owned` lorsque `OWNED_DECISION_MEMBERS_AVAILABLE` est vrai (`broker::service::server::native_launch::tests` **20/20 PASS**).
+    2. Client HTTP présence/owned (`src/broker/presence/http.rs`) : `read_timeout(20 s)` / `timeout(25 s)` alignés au-dessus des bornes gateway `12 s` (`broker::presence::http_tests` **22/22 PASS**, 1 ignoré manuel).
+    3. Validation checkpoint `SupervisionOperationV1::Admission` (`src/broker/checkpoint.rs`, `src/broker/checkpoint/validation.rs`, `src/runner/broker/control_port.rs`, `src/runner/broker/executor.rs`) : transport et vérification de `owned_subject` + `OwnedSupervisedReservationRequestV1::input_hash()` sur les lancements natifs (`tests/broker_checkpoint.rs` **8/8 PASS**, `tests/broker_lifecycle.rs` **7/7 PASS**).
+    4. `StopJournal::read_locked_inner` / `pending_retirement_events` (`src/broker/journal/recovery.rs`) : une réservation en vol (`writer.tickets` actif) retourne `Busy` au lieu d’`Interrupted` (zéro contamination de `status_cache`) et `StopJournal` réutilise `writer.verified_prefix` avec revalidation SHA-256 par fichier (`broker::journal::` **50/50 PASS**, `broker::writer` **70/70 PASS**).
+    5. Pile worker Tokio portée à `8 Mio` dans `src/main.rs` (évite les débordements de pile 2 Mio en debug sur les phases composées broker).
+    6. `owned_execution_event` (`src/audit/broker_registry/owned_reservation.rs`) : accepte `command` uniquement sur `broker.batch.result` s’il correspond exactement à `decision.command` et `worker.launch.command`, refuse tout autre `command`, et admet `workspace.export.policy`.
+    7. Alignement des délais `WRITER_TIMEOUT = 60 s` (`src/broker/service/server.rs`) et lecture IPC `BrokerCommandV1::Export = 300 s` (`src/broker/service/client.rs`).
+- **Parité proxy dashboard & matrice de refus OIDC** :
+  - `dashboard_proxy_relays_admin_integrity_and_owned_session_stop_with_gateway_parity` : **PASS** (`GET /api/v1/human/admin/integrity` = `401`, `POST /api/v1/human/owned/sessions/{id}/stop` = `200`).
+  - `admitted_oidc_bearer_is_refused_on_every_owned_route_outside_the_allowlist` (29 couples) : **PASS** sans `503 audit_unavailable` (`MAX_EPOCH_TIME = 12 s`, `MAX_TRANSITION_GATE_WAIT = 12,5 s`).
+- **Dashboard 360°, UX P2, projection d’horloge & 6/6 modes Chromium officiels** :
+  - `front/src/overview-view.ts`, `front/src/summary-model.ts`, `front/src/supervision-model.ts`, `front/src/human-view.ts`, `front/src/human.css`, `front/src/main.ts`, `front/src/journal-view.ts` : reçu périmé supprimé au changement de période, fin du blocage `loading` sur réponse hors période, validation stricte de durée dans `parseHumanSummary`, borne haute appliquée aux périodes roulantes manuelles dans `filterEvents`, et 4 correctifs UX P2 (`UX3-01` défilement vers `h1` au changement de vue, `UX3-02` barre mobile scrollable dès 4 destinations, `UX3-03` bouton de reprise de contexte intact sur mobile, `UX3-04` bouton « Réessayer » SSO focalisable sur `503` répété).
+  - `src/audit/human_summary.rs` : `decisions()` filtre `(:from IS NULL OR e.received_at>=:from)` en SQL sans arrêt précoce sur recul d’horloge (`summary_window_counts_a_decision_after_a_backwards_clock_step` **PASS**).
+  - `cd front && npm test` : **358 réussis, 0 échec, 7 ignorés** ; `npm run build` : **PASS**.
+  - **4/4 régressions UX P2 Chromium** (`UX3-01` à `UX3-04`) : **PASS** sur `front/dist` compilé.
+  - **6/6 modes Chromium officiels** (`run-v1`, `run-workers-v1`, `run-usage-v1`, `run-membership-v1`, `run-grants-v1`, `run-egress-v1`) : **6/6 PASS** (libellés `Store15` alignés dans `front/tests/browser_owned_snapshot.mjs`).
+- **Surface publique anonyme, CLI OIDC & index SQLite** :
+  - Retrait de `owned_close_debt` de `GET /auth/oidc/cli-profile` anonyme (`src/api/oidc.rs`, `src/api/oidc/gateway.rs`), invariance sous dette et contrat d’allowlist OIDC vérifiés (`the_close_debt_gate_follows_the_charged_tenant_and_its_share`, `owned_oidc_allowlist_excludes_methods_and_reads_closed_by_contract` **PASS**).
+  - Index partiels d’expression `supervision_exports_destination` et `supervision_cleanups_helper` (`src/audit/supervision.rs`) : `supervision_export_and_cleanup_queries_use_indexes_with_constant_scan_cost` **PASS** sur Store15 et Store16 (`FullscanStep == 0`, `VmStep` constant ; 34/34 tests PASS).
+- **Décision locale conteneurisée `Qwen2.5-0.5B-Instruct`** :
+  - `owned_native_jev_local_openai_e2e` (`--threads 2 --threads-batch 2 --batch-size 256 --ubatch-size 256`) : **PASS**.
+  - Démarrage `/health` mesuré séparément : **`2 070 ms`** ; aller-retour décision gateway (`generation_ms`) : **`3 564 ms`** (`llama-server` interne `2 795,52 ms`, `99,07 tok/s` prompt, `34,80 tok/s` génération, `truncated=0`).
+  - Réponse : `backend="local_openai"`, `status="evaluated"`, `outcome="deny"`, `model="qwen2.5-0.5b-q4km"`, `qualification="not_qualified_to_authorize"`.
+  - Télémétrie cgroup réelle : **`MemUsage=318,7 Mio / 953,7 Mio` (`33,42 %`)**, `MemLimit=1 000 000 000`, `MemSwap=1 000 000 000`, `NanoCpus=2 000 000 000`, `PidsLimit=64`, `ReadonlyRootfs=true`, **`OOMKilled=false`**. Conteneur retiré proprement.
+- **CLI `refresh`, délais OIDC CLI, cas limites, `docs/quickstart.md` et documentation active** :
+  - `refresh_offered: !native_owned` (`src/identity_cli/oidc.rs`, `src/identity_cli/oidc_session.rs`) masque `refresh` du menu CLI en mode `owned_sources` et refuse localement toute saisie manuelle de `refresh` sans fermer ni invalider la session active (refus serveur conservé) ; `build_oidc_control_http` (`src/identity_cli/http.rs`, `20 s / 25 s`) aligne le délai de contrôle OIDC CLI au-dessus de l’epoch gateway (`12 s`). **2/2 régressions OIDC CLI live PASS** sur le binaire `agentsandbox` (`unsupported refresh is diagnosed locally and preserves an admitted owned CLI session`, `the CLI recovers a delayed successful admission exactly once and can close it`).
+  - Régressions complémentaires : `tests/workspace_edges.rs` (**3/3 PASS**), `broker::journal::tests::retirement_poll_*` (**2/2 PASS**), nettoyage de volumes Docker strictement borné aux préfixes `aig-<namespace>-*-work` propres au test dans `tests/v1_native_e2e.rs` (`volume_cleanup_candidates`, **3/3 PASS**), `cargo fmt --all -- --check` et Clippy strict (`-D warnings`) défaut + `--no-default-features` (**0 avertissement**).
+  - **Exécution en direct de `docs/quickstart.md`** sur le binaire `--release` (`version --json`, `human-sources initialize-native`, `ai-guard-diagnose --tenants-file`, `gateway`, `dashboard`, `GET /` `200`, `GET /api/v1/human/admin/integrity` `401`, `GET /api/v1/human/identity` `200`, `verify-audit` `valid=true`, arrêt propre et nettoyage) : **PASS**.
+  - Alignement des guides `docs/quickstart.md`, `docs/setup/session-control/README*.md`, `docs/setup/broker/README*.md` (`WRITER_TIMEOUT = 60 s`) et `docs/setup/sso/README*.md` (retrait des commandes `migrate-authentication` retirées en V1), et vérification des liens/ancres internes : **0 lien cassé, 0 ancre cassée**.
+
+### Limites inchangées (non revendiquées qualifiées)
+
+Les limites listées au 1er décembre 2026 restent explicitement ouvertes (`BLOCKED` / `NOT_RUN`) : abonnements OAuth manuels fournisseurs (G07), transport runtime sidecar egress broker (`require_retained_egress_runtime`, G05), exécution complète de pods Kubernetes et filtrage CNI applicatif (`execution_available=false`, G11), panne physique broker avec worker vivant + double STOP simultané (G09), archives Linux x86_64 et transfert GitHub Release après fusion sur `main` (G12).
+
 ## 1er décembre 2026 — campagne E2E V1 native et remédiation audit Astra 6.2 (`claude/v1-integration-20261121`)
 
 Campagne exécutée sur macOS ARM64 (Rust 1.99.1, Docker Desktop 29.9.3, Podman 6.1.4 rootless, Docker Desktop Kubernetes v1.36.1, Keycloak 26.8.1 DEMO, Chromium headless) sur la branche d’intégration `claude/v1-integration-20261121` après :

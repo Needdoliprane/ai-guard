@@ -105,7 +105,7 @@ macro_rules! operation_types {
         #[derive(Clone, Serialize)]
         #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
         #[allow(clippy::large_enum_variant, reason = "Owned DTO fields are fixed by the checkpoint contract; operation count and persisted bytes are bounded")]
-        pub enum SupervisionOperationV1 { $($variant { $($field: $kind),* }),* }
+        pub enum SupervisionOperationV1 { $($variant { $($(#[$attribute])* $field: $kind),* }),* }
         #[derive(Deserialize)]
         #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
         #[allow(clippy::large_enum_variant, reason = "This private wire preserves the same bounded owned DTO contract as SupervisionOperationV1")]
@@ -125,7 +125,12 @@ macro_rules! operation_types {
 }
 operation_types! {
     Decision { request: DecisionRequest, response: Option<DecisionAnswerV1> },
-    Admission { request: SupervisedAdmissionV1, response: Option<AdmissionResultV1> },
+    Admission {
+        request: SupervisedAdmissionV1,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owned_subject: Option<crate::broker_registry::owned_reservation::OwnedReservationSubjectV1>,
+        response: Option<AdmissionResultV1>,
+    },
     WorkerMutation { request: WorkerMutationV1, response: Option<MutationResultV1> },
     Arm { parent: WorkerV1, #[serde(deserialize_with = "deserialize_owned")] owned: OwnedContainerSnapshot, request: ArmV1, response: Option<ArmResultV1> },
     WorkerClaim { request: ArmedStartClaimV1, response: Option<MutationResultV1> },
@@ -515,8 +520,15 @@ impl SupervisionOperationV1 {
                     DecisionAnswerV1::new(response.decision.clone(), response.receipt.clone())?;
                 }
             }
-            Self::Admission { request, response } => {
+            Self::Admission {
+                request,
+                owned_subject,
+                response,
+            } => {
                 checked(request.validate())?;
+                if let Some(subject) = owned_subject {
+                    subject.validate().map_err(|_| JournalError::InvalidInput)?;
+                }
                 if let Some(response) = response {
                     receipt(&response.receipt)?;
                 }

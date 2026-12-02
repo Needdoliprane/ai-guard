@@ -821,6 +821,7 @@ async fn seed_start_issued(
             intent_hash: accepted.intent_hash().into(),
             admission,
         },
+        owned_subject: None,
         response: None,
     };
     execution

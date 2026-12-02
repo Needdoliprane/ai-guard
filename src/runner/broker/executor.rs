@@ -675,6 +675,7 @@ impl<'a> Execution<'a> {
             intent_hash: job.intent_hash().into(),
             admission: managed.admission.clone(),
         };
+        let owned_subject = self.control.owned_reservation_subject().cloned();
         self.stage(LocalFailurePhaseV1::Admission);
         self.executor.enforcer.require_admission_ready().await?;
         self.patch(|draft| {
@@ -686,6 +687,7 @@ impl<'a> Execution<'a> {
             draft.run.plan.managed = Some(managed.clone());
             draft.operations.push(Operation::Admission {
                 request: request.clone(),
+                owned_subject: owned_subject.clone(),
                 response: None,
             });
             Ok(())
@@ -693,6 +695,7 @@ impl<'a> Execution<'a> {
         .await?;
         self.rpc(Operation::Admission {
             request,
+            owned_subject,
             response: None,
         })
         .await?;

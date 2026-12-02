@@ -30,10 +30,12 @@ La première construction télécharge le runtime public et le poids de 491 400 
 | `AI_GUARD_LOCAL_AI_MEMORY_BYTES` | `1000000000` | Mémoire et mémoire+swap demandées pour le conteneur modèle. |
 | `AI_GUARD_LOCAL_AI_CPUS` | `2.0` | Limite CPU allouée, pas CPU consommé mesuré. |
 | `AI_GUARD_LOCAL_AI_CONTEXT` | `512` | Taille du contexte ; l'augmenter accroît la mémoire nécessaire. |
+| `AI_GUARD_LOCAL_AI_THREADS` | `2` | Nombre de threads (`--threads` / `--threads-batch`), aligné sur `AI_GUARD_LOCAL_AI_CPUS` pour éviter la contention cgroup CPU et le gonflement RSS. |
+| `AI_GUARD_LOCAL_AI_BATCH_SIZE` / `AI_GUARD_LOCAL_AI_UBATCH_SIZE` | `256` | Taille batch / ubatch pour évaluer le prompt en une passe dans le contexte 512 tokens. |
 | `AI_GUARD_LOCAL_AI_DEFAULT_TOKENS` | `64` | Longueur de prédiction par défaut, remplaçable par la requête. Ce n'est pas un quota obligatoire. |
 | `AI_GUARD_CONTROL_IMAGE` | `agentsandbox-control:local` | Image du relais Rust de confiance. |
 
-Le modèle utilise un slot, batch/ubatch 32, aucune couche GPU, UID 65532, rootfs en lecture seule, capabilities supprimées, no-new-privileges et limite de PID 64. Le relais possède une limite distincte de 192 MiB ; le budget modèle de 1 Go n'est pas la mémoire de toute l'installation. Les deux services désactivent les logs du moteur. Une configuration de ressources ne garantit pas qu'un modèle arbitraire tienne en mémoire. Le [réglage de requête llama.cpp](https://github.com/ggml-org/llama.cpp/blob/b11718/tools/server/server-context.cpp#L1801-L1802) prime sur le défaut de prédiction ; les quotas de sortie obligatoires relèvent de l'adaptateur Rust autorisé.
+Le modèle utilise un slot, 2 threads alignés sur la limite 2 CPU, batch/ubatch 256, aucune couche GPU, UID 65532, rootfs en lecture seule, capabilities supprimées, no-new-privileges et limite de PID 64. Le relais possède une limite distincte de 192 MiB ; le budget modèle de 1 Go n'est pas la mémoire de toute l'installation. Les deux services désactivent les logs du moteur. Une configuration de ressources ne garantit pas qu'un modèle arbitraire tienne en mémoire. Le [réglage de requête llama.cpp](https://github.com/ggml-org/llama.cpp/blob/b11718/tools/server/server-context.cpp#L1801-L1802) prime sur le défaut de prédiction ; les quotas de sortie obligatoires relèvent de l'adaptateur Rust autorisé.
 
 ## Construire et démarrer
 

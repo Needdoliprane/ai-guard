@@ -52,18 +52,21 @@
 @media (max-width: 740px) {
   .human-shell { --dock-height: 124px; }
   .human-toolbar { display: grid; grid-template-columns: 1fr; gap: 8px; padding: 12px var(--gutter); }
-  /* Three destinations before a context grants a view, five to eight after: never exactly four. */
+  /* Keep the three-destination chooser in equal-width columns. */
   .human-nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
   .human-toolbar .button { padding: 8px 6px; font-size: 11px; min-width: 0; }
-  /* From five destinations on, one row that scrolls sideways: the dock keeps one fixed height and never covers the page. */
-  .human-nav:has(> :nth-child(5)) { display: flex; gap: 6px; }
-  .human-nav:has(> :nth-child(5)) > .button { padding: 8px 12px; }
+  /* From four destinations on, one row that scrolls sideways: the dock keeps one fixed height and never covers the page. */
+  .human-nav:has(> :nth-child(4)) { display: flex; gap: 6px; }
+  .human-nav:has(> :nth-child(4)) > .button { padding: 8px 12px; }
   .human-shell .stream-pill { white-space: normal; max-width: 44%; text-align: right; }
   .human-resource-row, .human-event-row { flex-direction: column; padding: 18px; gap: 16px; }
   .human-context-card, .human-export { padding: 18px; }
   .human-resource-panel > .control-status, .human-event-panel > .control-status, .human-broker-panel > .control-status { padding: 0 18px; }
   .human-broker-evaluation, .human-broker-footnote { padding: 14px 18px; }
   .human-broker-details > div { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .human-broker-panel > .info-strip { flex-wrap: wrap; padding-inline: 18px; }
+  .human-broker-panel > .info-strip p { flex: 1 1 190px; }
+  .human-broker-panel > .info-strip .button { flex: none; }
 }
 
 /* Nouvelle session : the prepare→launch journey. Editorial surfaces, thin lines, 4px radius, Courier repères. */

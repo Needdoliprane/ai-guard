@@ -205,6 +205,7 @@ const OWNED_EXECUTION_EVENT_KINDS: &[&str] = &[
     "broker.batch.result",
     "broker.batch.scan",
     "broker.batch.export",
+    "workspace.export.policy",
     "broker.batch.failure",
     "observer.coverage",
 ];
@@ -1048,7 +1049,7 @@ impl Store {
     ) -> OwnedChecked<Result<OwnedExecutionEventResultV1, Refusal>> {
         if request.validate(worker_id).is_err()
             || !owned_execution_event_kind_allowed(&request.event.kind)
-            || request.event.command.is_some()
+            || (request.event.command.is_some() && request.event.kind != "broker.batch.result")
             || request.event.decision.is_some()
         {
             return Ok(Err(Refusal::InvalidRequest));
@@ -1096,6 +1097,14 @@ impl Store {
                     let sandbox_matches = request.event.sandbox_id.is_none()
                         || request.event.sandbox_id == decision.sandbox_id
                         || request.event.sandbox_id.as_deref() == Some(worker_id);
+                    let command_matches = match &request.event.command {
+                        None => true,
+                        Some(cmd) => {
+                            request.event.kind == "broker.batch.result"
+                                && decision.command.as_ref() == Some(cmd)
+                                && &worker.launch.command == cmd
+                        }
+                    };
                     if !optional_matches(&request.event.agent_id, &decision.agent_id)
                         || !optional_matches(
                             &request.event.parent_agent_id,
@@ -1108,6 +1117,7 @@ impl Store {
                         )
                         || !optional_matches(&request.event.trace_id, &decision.trace_id)
                         || !sandbox_matches
+                        || !command_matches
                     {
                         return Err(Step::Refused(Refusal::InvalidRequest));
                     }

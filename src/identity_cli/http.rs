@@ -18,16 +18,29 @@ pub(super) const MAX_PAGE_BYTES: usize = 262_144;
 const MAX_MEMORY_LITERALS: usize = 128;
 const MAX_MEMORY_LITERAL_BYTES: usize = 1_048_576;
 
+#[derive(Clone, Copy)]
 enum ReadTimeout {
     Standard,
     ResourcePage,
+    /// OIDC control-plane endpoints (`/auth/oidc/cli/*`, including admission)
+    /// execute under the gateway's SQLite authority epoch (`MAX_EPOCH_TIME = 12s`,
+    /// `MAX_TRANSITION_GATE_WAIT = 12.5s`) and must not be abandoned at 5s.
+    OidcControl,
 }
 
 impl ReadTimeout {
     fn duration(self, origin: &Url) -> Duration {
         match self {
+            Self::OidcControl => Duration::from_secs(20),
             Self::ResourcePage if is_loopback_origin(origin) => Duration::from_secs(10),
             _ => Duration::from_secs(5),
+        }
+    }
+
+    fn total_timeout(self) -> Duration {
+        match self {
+            Self::OidcControl => Duration::from_secs(25),
+            _ => Duration::from_secs(12),
         }
     }
 }
@@ -380,6 +393,13 @@ pub(super) fn build_http(origin: &Url, trust: &ClientTrust) -> Result<reqwest::C
     build_http_with_read_timeout(origin, trust, ReadTimeout::Standard)
 }
 
+pub(super) fn build_oidc_control_http(
+    origin: &Url,
+    trust: &ClientTrust,
+) -> Result<reqwest::Client> {
+    build_http_with_read_timeout(origin, trust, ReadTimeout::OidcControl)
+}
+
 fn build_http_with_read_timeout(
     origin: &Url,
     trust: &ClientTrust,
@@ -395,7 +415,7 @@ fn build_http_with_read_timeout(
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(3))
         .read_timeout(read_timeout.duration(origin))
-        .timeout(Duration::from_secs(12))
+        .timeout(read_timeout.total_timeout())
         .pool_max_idle_per_host(0)
         .build()
         .map_err(|_| anyhow::anyhow!("human HTTP client could not be initialized"))
@@ -700,6 +720,14 @@ mod tests {
             assert_eq!(
                 ReadTimeout::ResourcePage.duration(&origin),
                 Duration::from_secs(resource_seconds)
+            );
+            assert_eq!(
+                ReadTimeout::OidcControl.duration(&origin),
+                Duration::from_secs(20)
+            );
+            assert_eq!(
+                ReadTimeout::OidcControl.total_timeout(),
+                Duration::from_secs(25)
             );
         }
         Ok(())

@@ -115,7 +115,7 @@ export class JournalView {
     const decision = select<EventFilter["decision"]>([["all", "Toutes"], ["allow", "Autorisé"], ["deny", "Refusé"], ["review", "À examiner"], ["none", "Non fournie"]], filter.decision, (value) => { filter.decision = value; changed(); });
     const provenance = select<EventFilter["provenance"]>([["all", "Toutes"], ["observed", "Observé"], ["declared", "Déclaré"], ["inferred", "Inféré"]], filter.provenance, (value) => { filter.provenance = value; changed(); });
     const kind = select<EventFilter["kind"]>([["all", "Toutes"], ["session", "Sessions"], ["agent", "Agents"], ["sandbox", "Sandboxes"], ["project", "Projets"]], filter.kind, (value) => { filter.kind = value; changed(); });
-    const period = select<NonNullable<EventFilter["period"]>>([["all", "Toute la période"], ["24h", "24 heures"], ["7d", "7 jours"], ["30d", "30 jours"]], filter.period ?? "all", (value) => { filter.period = value; changed(); });
+    const period = select<NonNullable<EventFilter["period"]>>([["all", "Toute la période"], ["24h", "24 heures"], ["7d", "7 jours"], ["30d", "30 jours"]], filter.period ?? "all", (value) => { filter.period = value; filter.periodReference = null; changed(); });
     const reset = action("Réinitialiser", "jr-reset", () => {
       Object.assign(filter, defaultEventFilter()); search.value = ""; decision.value = "all"; provenance.value = "all"; kind.value = "all"; period.value = "all"; changed(); search.focus();
     });

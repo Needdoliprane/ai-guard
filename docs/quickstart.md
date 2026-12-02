@@ -16,7 +16,7 @@ Lire l'[état courant](engineering/CURRENT_STATE.md), le [registre de validation
 | Rust **1.99.1**, Cargo et rustup | Compiler les binaires Rust du contrôle de confiance (`rust-toolchain.toml`). | Oui. |
 | Docker + plugin Compose **ou** Podman rootless + `podman compose` | Construire les images de contrôle/worker et exécuter les workers confinés. | Oui, avec un moteur démarré. |
 | Navigateur | Consulter le dashboard unifié 360°. | Pour l'IHM ; la CLI fonctionne aussi sans elle. |
-| Node **24** et npm | Développer ou tester `front/` localement (déjà inclus dans le build Docker/Podman). | Uniquement pour le développement front. |
+| Node **24** et npm | Développer ou tester `front/` localement (déjà inclus dans le build Docker/Podman). | Oui pour construire les fichiers statiques du dashboard natif. La construction de l'image de contrôle fournit aussi ces fichiers. |
 | Codex CLI / Claude Code | Exécuter un agent IA dans un worker avec une version explicitement épinglée. | Facultatif ; aucune clé ou cache hôte n'est repris automatiquement. |
 
 Depuis la racine du dépôt :
@@ -24,6 +24,7 @@ Depuis la racine du dépôt :
 ```sh
 rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
 cargo build --release --locked --bins
+(cd front && npm ci && npm run build)
 AIGUARD_BIN="$PWD/target/release/agentsandbox"
 AIGUARD_DIAG="$PWD/target/release/ai-guard-diagnose"
 AIGUARD_CONTROL="$HOME/.ai-guard-native"
@@ -35,13 +36,7 @@ Choisir un répertoire de contrôle privé (`0700`) **extérieur au projet et au
 
 ## 2. Diagnostiquer les prérequis et initialiser l'installation native
 
-Vérifier passivement le moteur et le compte de contrôle sans lancer de worker :
-
-```sh
-"$AIGUARD_DIAG" --runtime docker --json
-```
-
-Pour **Podman rootless**, passer `--runtime podman`. Sur **Docker Desktop** (non rootless), passer explicitement l'exception `--allow-rootful-runtime` lorsque requis.
+Pour interroger un moteur Podman rootless en service, exécuter `"$AIGUARD_BIN" doctor --runtime podman`. Sur Docker Desktop rootful, l'option `--allow-rootful-runtime` de `doctor` indique l'acceptation explicite de ce profil.
 
 Initialiser l'installation native (base SQLite Store15 dédiée au tenant, espace de noms durable, compte opérateur local nominatif initial et credentials broker owned) :
 
@@ -52,6 +47,16 @@ Initialiser l'installation native (base SQLite Store15 dédiée au tenant, espac
   --initial-operator-name "Alice" \
   --initial-operator-organization "local-org"
 ```
+
+La sortie JSON indique le chemin privé dans `initial_operator.credential_file`. Affecter ce chemin à la variable des commandes suivantes. Pour cette arborescence native, `AIGUARD_OPERATOR_CREDENTIAL="$AIGUARD_CONTROL/closure/initial-operator/credential"`.
+
+Diagnostiquer ensuite le registre créé et le programme du moteur sans lancer de worker :
+
+```sh
+"$AIGUARD_DIAG" --tenants-file "$AIGUARD_CONTROL/tenants.json" --runtime docker --json
+```
+
+Pour Podman, choisir `--runtime podman`. Ce diagnostic passif inspecte le programme du moteur ; l'état du daemon reste inconnu.
 
 Pour un stockage distant **MySQL 8.4 (TLS ou mTLS)** à la place de SQLite local, voir le [guide MySQL](../tests/e2e/mysql/README.fr.md) et le [contrat de stockage](engineering/ARCHITECTURE_CONTRACT.md#stockage-sql-par-tenant).
 
@@ -75,9 +80,13 @@ Dans un second terminal (ou via Compose `deploy/docker/compose.yaml` / `deploy/p
 ```sh
 "$AIGUARD_BIN" dashboard \
   --listen 127.0.0.1:4000 \
-  --gateway http://127.0.0.1:8787 \
-  --static-dir "$PWD/front/dist"
+  --upstream http://127.0.0.1:8787 \
+  --front-dir "$PWD/front/dist" \
+  --shared-tenants \
+  --human-source-mode owned_sources
 ```
+
+Pour activer la connexion Web SSO, configurer le gateway selon le [guide SSO](setup/sso/README.fr.md#préparer-la-v1-native-avec-un-fournisseur-https-approuvé) et ajouter à la commande dashboard `--oidc-web-origin http://127.0.0.1:4000` si cette URL correspond exactement à l'origine Web configurée.
 
 ### Choisir le moteur de décision Jev
 
@@ -89,7 +98,7 @@ Les trois moteurs sont explicitement sélectionnables et audités (sans basculem
 | `local-openai` | Petit modèle local conteneurisé (`<= 4B`, `<= 1 Gio` RAM, ex. `Qwen2.5-0.5B-Instruct` via [`deploy/local-ai/compose.yaml`](../deploy/local-ai/compose.yaml)). | Modèle local faillible ; provenance `local_openai` explicite ; limite mémoire appliquée au conteneur. |
 | `typesafe` | Jev réel sur `POST https://api.typesafe.ai/v1/systemone` (`--jev-model jev-latest`, `--jev-key-file` privé `0600`). | Conserve le modèle effectivement retourné ; aucune clé Jev n'entre jamais dans un worker. |
 
-Voir les guides dédiés : [Modèle local Jev-like](setup/local-ai/README.fr.md) et [Jev TypeSafe](setup/jev/README.fr.md).
+Voir les guides dédiés : [Modèle local Jev-like](setup/local-ai/README.fr.md) et [Moteurs de décision et Jev TypeSafe](setup/providers/README.fr.md#choisir-le-moteur-de-décision) ([contrat API](api.md#adaptateur-jev-réel-optionnel)).
 
 ## 4. Ouvrir le dashboard unifié 360°
 
@@ -112,19 +121,32 @@ Le cycle natif d'exécution associe :
 4. **Exécution confinée** (UID/GID non privilégié `1000:1000`, `readonly`, capacités supprimées, `no-new-privileges`, réseau `none` par défaut ou sortie médiée/contrôlée explicitement),
 5. **Export vers une destination neuve** hors du projet original, vérifié par empreintes et synchronisé sur disque.
 
-Pour vérifier l'intégrité cryptographique de la chaîne d'audit SQLite Store15 à tout moment :
+Pour vérifier l'intégrité cryptographique de la chaîne d'audit SQLite Store15 via le gateway avec le fichier de credential retourné dans `initial_operator.credential_file` par `initialize-native` :
 
 ```sh
-"$AIGUARD_BIN" verify-audit --data "$AIGUARD_CONTROL/tenants/default.sqlite"
+"$AIGUARD_BIN" verify-audit \
+  --gateway http://127.0.0.1:8787 \
+  --credential-file "$AIGUARD_OPERATOR_CREDENTIAL"
 ```
 
-Pour lancer le parcours E2E natif automatisé de bout en bout (initialisation, décision, réservation, conteneur Docker/Podman réel, copie filtrée, export neuf et redémarrage à froid) :
+Suivre les [étapes de signature et d'ancrage](setup/audit-signatures/README.fr.md) et affecter à `AIGUARD_CHECKPOINTS` le répertoire des enregistrements et à `AIGUARD_ANCHOR` le chemin de l'ancre de confiance. Pour comparer ensuite la base SQLite locale (`$AIGUARD_CONTROL/events.sqlite`) aux checkpoints signés et à une ancre de confiance externe (`--anchor` et `--checkpoint-dir` sont requis ensemble avec `--data`) :
+
+```sh
+"$AIGUARD_BIN" verify-audit \
+  --gateway http://127.0.0.1:8787 \
+  --credential-file "$AIGUARD_OPERATOR_CREDENTIAL" \
+  --checkpoint-dir "$AIGUARD_CHECKPOINTS" \
+  --anchor "$AIGUARD_ANCHOR" \
+  --data "$AIGUARD_CONTROL/events.sqlite"
+```
+
+Le scénario suivant initialise le contrôle natif, vérifie la sauvegarde, exerce les décisions et la réservation, puis contrôle leur persistance après redémarrage du gateway :
 
 ```sh
 cargo test --locked --offline --test v1_native_e2e owned_native_rust_rules_decision_backup_and_cold_restart_e2e -- --exact --nocapture
 ```
 
-Voir [`tests/e2e/README.md`](../tests/e2e/README.md) pour les commandes complètes (moteur Docker/Podman réel, Qwen local, Jev réel, Codex/Claude API borné, MySQL TLS/mTLS, Keycloak OIDC et Kubernetes).
+La recette séparée `owned_native_real_engine_execution_and_audit_e2e` lance un worker sur Docker ou Podman, vérifie la copie filtrée, l'export dans une nouvelle destination et l'intégrité du projet original. Ses prérequis, sa commande et les autres parcours figurent dans [le guide de recette](../tests/e2e/README.md).
 
 ## 6. Utiliser Codex CLI ou Claude Code (API ou abonnement)
 

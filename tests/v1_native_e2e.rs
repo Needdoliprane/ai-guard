@@ -41,7 +41,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    process::{Child, ChildStderr, Command},
+    process::{Child, Command},
     time::timeout,
 };
 use uuid::Uuid;
@@ -135,7 +135,6 @@ struct NativeInstallation {
 
 struct RunningGateway {
     child: Child,
-    _stderr: BufReader<ChildStderr>,
     origin: String,
 }
 
@@ -199,9 +198,14 @@ impl RunningGateway {
         })
         .await??;
         ensure!(addr.ip().is_loopback(), "gateway must listen on loopback");
+        tokio::spawn(async move {
+            let mut line = String::new();
+            while stderr.read_line(&mut line).await.unwrap_or(0) > 0 {
+                line.clear();
+            }
+        });
         Ok(Self {
             child,
-            _stderr: stderr,
             origin: format!("http://{addr}"),
         })
     }
@@ -556,50 +560,61 @@ async fn prepare_and_launch(
     personal_ctx: &str,
     target_id: Uuid,
 ) -> Result<Uuid> {
+    let post_retry = |url: String, body: Value, label: &'static str| async move {
+        for attempt in 0..8 {
+            let res = client
+                .post(&url)
+                .bearer_auth(bearer)
+                .header("x-aiguard-context", personal_ctx)
+                .json(&body)
+                .send()
+                .await?;
+            let status = res.status();
+            let payload: Value = res.json().await?;
+            if status == reqwest::StatusCode::OK {
+                return Ok(payload);
+            }
+            if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                && payload["error"]["retry_action"].as_str() == Some("retry")
+                && attempt + 1 < 8
+            {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            bail!("{label} failed: {status} {payload}");
+        }
+        bail!("{label} exhausted retries");
+    };
     let prepare_op = Uuid::new_v4();
     let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(10))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let prep_res = client
-        .post(format!("{origin}/api/v1/human/owned/sessions/prepare"))
-        .bearer_auth(bearer)
-        .header("x-aiguard-context", personal_ctx)
-        .json(&json!({
+    let prep = post_retry(
+        format!("{origin}/api/v1/human/owned/sessions/prepare"),
+        json!({
             "version": 1,
             "operation_id": prepare_op,
             "launch_target_id": target_id,
             "expected_target_revision": 1,
             "expires_at": expires_at,
-        }))
-        .send()
-        .await?;
-    let status = prep_res.status();
-    let prep: Value = prep_res.json().await?;
-    ensure!(
-        status == reqwest::StatusCode::OK,
-        "prepare failed: {status} {prep}"
-    );
+        }),
+        "prepare",
+    )
+    .await?;
 
     let launch_op = Uuid::new_v4();
-    let launch_res = client
-        .post(format!("{origin}/api/v1/human/owned/sessions/launch"))
-        .bearer_auth(bearer)
-        .header("x-aiguard-context", personal_ctx)
-        .json(&json!({
+    let _launch = post_retry(
+        format!("{origin}/api/v1/human/owned/sessions/launch"),
+        json!({
             "version": 1,
             "operation_id": launch_op,
             "launch_target_id": target_id,
             "expected_target_revision": 1,
             "preparation_operation_id": prepare_op,
             "preparation_input_hash": prep["input_hash"],
-        }))
-        .send()
-        .await?;
-    let status = launch_res.status();
-    let launch: Value = launch_res.json().await?;
-    ensure!(
-        status == reqwest::StatusCode::OK,
-        "launch failed: {status} {launch}"
-    );
+        }),
+        "launch",
+    )
+    .await?;
     Ok(launch_op)
 }
 
@@ -901,7 +916,7 @@ async fn owned_native_jev_local_openai_e2e() -> Result<()> {
         "--jev-backend".into(),
         "local-openai".into(),
         "--jev-local-url".into(),
-        url,
+        url.clone(),
         "--jev-allow-local-http".into(),
         "--jev-local-model".into(),
         model.clone(),
@@ -910,6 +925,23 @@ async fn owned_native_jev_local_openai_e2e() -> Result<()> {
     ];
     let gw = RunningGateway::start(&install, &jev_args, &[]).await?;
     let client = http_client()?;
+    // Measure model endpoint readiness (/health) separately from decision generation time.
+    let health_url = format!(
+        "{}/health",
+        url.split("/v1/")
+            .next()
+            .unwrap_or(&url)
+            .trim_end_matches('/')
+    );
+    let ready_start = std::time::Instant::now();
+    let health = client.get(&health_url).send().await?;
+    ensure!(
+        health.status().is_success(),
+        "local model /health not ready before decision: {} ({health_url})",
+        health.status()
+    );
+    let readiness_ms = ready_start.elapsed().as_millis();
+
     let (personal, _) = human_contexts(&client, &gw.origin, &install.operator_bearer).await?;
     let launch_op = prepare_and_launch(
         &client,
@@ -919,12 +951,14 @@ async fn owned_native_jev_local_openai_e2e() -> Result<()> {
         target,
     )
     .await?;
+    let gen_start = std::time::Instant::now();
     let (_, _, dec) = broker_decide(&client, &gw.origin, &install.broker_bearer, launch_op).await?;
+    let generation_ms = gen_start.elapsed().as_millis();
     gw.stop().await?;
 
     let jev = read_decision_event_jev(&install.db_path(), dec.receipt.audit_seq)?;
     println!(
-        "v1_native_jev_local_openai decision={:?} jev={}",
+        "v1_native_jev_local_openai readiness_ms={readiness_ms} generation_ms={generation_ms} decision={:?} jev={}",
         dec.decision.outcome, jev
     );
     assert_eq!(jev["backend"], "local_openai");
@@ -932,6 +966,10 @@ async fn owned_native_jev_local_openai_e2e() -> Result<()> {
     assert_eq!(
         jev["status"], "evaluated",
         "expected local model evaluation, got {jev}"
+    );
+    assert!(
+        generation_ms < 12_000,
+        "local model decision exceeded 12s published timeout: {generation_ms}ms"
     );
 
     // Cold restart proves exact replay without contacting the model again.
@@ -2113,4 +2151,1016 @@ async fn owned_native_activity_channel_records_and_gates_offline_e2e() -> Result
     rm_args.extend(["volume".into(), "rm".into(), volume.clone()]);
     let _ = runtime.cli(&rm_args, Duration::from_secs(15)).await;
     check
+}
+
+/// Blocker V1 end-to-end CLI proof on the real compiled `agentsandbox` binary,
+/// real owned gateway, real owned `broker serve`, and real Docker engine
+/// (`agentsandbox-worker:local`):
+/// 1. User holding `LaunchSession` + `ReadMetadata` ONLY (no `Export`) launches
+///    and runs a real confined Docker job, then runs `agentsandbox broker export`
+///    -> MUST BE REFUSED with zero files published;
+/// 2. Operator provisioned with `LaunchSession` + `Export` launches and runs a
+///    real confined Docker job, then runs `agentsandbox broker export` -> MUST
+///    SUCCEED, publish worker changes into the brand-new destination, exclude
+///    `.env`, and leave the original directory untouched;
+/// 3. Exact replay of `agentsandbox broker export` with the identical
+///    `--command-id` and `--destination` (lost-reply recovery) -> MUST SUCCEED
+///    idempotently with identical `manifest_digest` and `files`;
+/// 4. Conflicting replay with the same `--command-id` and a different
+///    `--destination` -> MUST BE REFUSED with zero files published;
+/// 5. Original project tree files, modes, and SHA-256 digests stay byte-for-byte
+///    identical throughout, and every Docker container/volume created by the
+///    test is removed on exit (live post-launch revocation at request/arm/claim
+///    for local and OIDC principals is proven in
+///    `owned_export_requires_current_export_capability_for_local_and_oidc_and_refuses_revocation`).
+#[tokio::test]
+#[ignore = "requires local Docker daemon and agentsandbox-worker:local image"]
+async fn owned_native_cli_export_authority_and_replay_e2e() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeSet;
+
+    let (cli_bin, _) = resolve_cli_binary()?;
+    let (docker_bin, endpoint) = {
+        let env_ep = std::env::var("AI_GUARD_TEST_RUNTIME_ENDPOINT").ok();
+        let endpoint = env_ep.unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            let desktop = format!("{home}/.docker/run/docker.sock");
+            if Path::new(&desktop).exists() {
+                format!("unix://{desktop}")
+            } else {
+                "unix:///var/run/docker.sock".into()
+            }
+        });
+        let bin = if Path::new("/Applications/Docker.app/Contents/Resources/bin/docker").exists() {
+            "/Applications/Docker.app/Contents/Resources/bin/docker".to_owned()
+        } else {
+            "/usr/local/bin/docker".to_owned()
+        };
+        (bin, endpoint)
+    };
+    let image = std::env::var("AI_GUARD_TEST_WORKER_IMAGE")
+        .unwrap_or_else(|_| "agentsandbox-worker:local".into());
+    let image_inspect = Command::new(&docker_bin)
+        .args([
+            "--host", &endpoint, "image", "inspect", "--format", "{{.Id}}", &image,
+        ])
+        .output()
+        .await
+        .context("docker image inspect failed")?;
+    ensure!(
+        image_inspect.status.success(),
+        "worker image {image} not available on {endpoint}: {}",
+        String::from_utf8_lossy(&image_inspect.stderr)
+    );
+    let image_id = String::from_utf8(image_inspect.stdout)?.trim().to_owned();
+
+    let list_volumes = || {
+        let docker_bin = docker_bin.clone();
+        let endpoint = endpoint.clone();
+        async move {
+            let out = Command::new(&docker_bin)
+                .args(["--host", &endpoint, "volume", "ls", "-q"])
+                .output()
+                .await
+                .context("docker volume ls")?;
+            ensure!(out.status.success(), "docker volume ls failed");
+            Ok::<BTreeSet<String>, anyhow::Error>(
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        }
+    };
+    let pre_volumes = list_volumes().await?;
+    let owned_namespace_prefixes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    let run_case = |grant_export: bool| {
+        let cli_bin = cli_bin.clone();
+        let docker_bin = docker_bin.clone();
+        let endpoint = endpoint.clone();
+        let image = image.clone();
+        let image_id = image_id.clone();
+        let owned_namespace_prefixes = owned_namespace_prefixes.clone();
+        async move {
+            let root = private_tempdir()?;
+            let root_path = root.path().canonicalize()?;
+            let install_dir = root_path.join("installation");
+            let worker_argv = vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf 'CLI-EXPORT-OK\\n' > /workspace/exported-by-worker.txt".into(),
+            ];
+            let policy = Policy {
+                allowed_argv: vec![worker_argv.clone()],
+                ..Policy::default()
+            };
+            let policy_file = root_path.join("policy.json");
+            write_private_file(&policy_file, &serde_json::to_vec(&policy)?)?;
+            let rules_catalog = root_path.join("jev-rules.json");
+            write_private_file(
+                &rules_catalog,
+                &serde_json::to_vec(&json!({
+                    "version": 1,
+                    "allow_argv": [worker_argv],
+                    "deny_argv": []
+                }))?,
+            )?;
+
+            // 1. Initialize native installation (without or with `export`).
+            let mut init_args = vec![
+                "human-sources".into(),
+                "initialize-native".into(),
+                "--output-dir".into(),
+                install_dir.display().to_string(),
+                "--tenant-id".into(),
+                TENANT.into(),
+                "--initial-operator-name".into(),
+                if grant_export {
+                    "V1 Export Authorized".into()
+                } else {
+                    "V1 Launch Only".into()
+                },
+                "--initial-operator-organization".into(),
+                ORG.into(),
+            ];
+            if grant_export {
+                init_args.push("--initial-operator-capabilities".into());
+                init_args.push(
+                    "read-metadata,read-content,read-tenant-metadata,manage-memberships,manage-grants,read-broker-registry,read-worker-registry,read-memberships,read-configuration,launch-session,send-session-message,stop-session,settle-execution,export".into(),
+                );
+            }
+            let init = run_cli_json(&init_args, "initialize-native").await?;
+            let tenants_file =
+                PathBuf::from(init["tenants_file"].as_str().context("tenants_file")?);
+            let manifest_file = PathBuf::from(
+                init["human_sources_manifest"]
+                    .as_str()
+                    .context("manifest")?,
+            );
+            let control_revision = init["human_control_config_revision"]
+                .as_u64()
+                .context("control_revision")?;
+            let operator_bearer = fs::read_to_string(
+                init["initial_operator"]["credential_file"]
+                    .as_str()
+                    .context("operator credential_file")?,
+            )?
+            .trim()
+            .to_owned();
+
+            // Reserve a loopback address for the gateway so broker enrollment binds exact origin.
+            let probe_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let gw_addr = probe_listener.local_addr()?;
+            drop(probe_listener);
+            let gw_origin = format!("http://{gw_addr}");
+
+            // 2. Offline backup + verify + enroll owned broker for exact gateway origin.
+            let backup_dir = root_path.join("backup-1");
+            let backup_created = run_cli_json(
+                &[
+                    "audit-backup".into(),
+                    "create".into(),
+                    "--tenant-id".into(),
+                    TENANT.into(),
+                    "--tenants-file".into(),
+                    tenants_file.display().to_string(),
+                    "--human-sources-manifest".into(),
+                    manifest_file.display().to_string(),
+                    "--human-control-config-revision".into(),
+                    control_revision.to_string(),
+                    "--backup-dir".into(),
+                    backup_dir.display().to_string(),
+                    "--confirm-control-stopped".into(),
+                ],
+                "audit-backup create",
+            )
+            .await?;
+            let backup_sha256 = backup_created["manifest"]["database_sha256"]
+                .as_str()
+                .context("backup_sha256")?
+                .to_owned();
+            let backup_verified = run_cli_json(
+                &[
+                    "audit-backup".into(),
+                    "verify".into(),
+                    "--tenant-id".into(),
+                    TENANT.into(),
+                    "--backup-dir".into(),
+                    backup_dir.display().to_string(),
+                ],
+                "audit-backup verify",
+            )
+            .await?;
+            ensure!(backup_verified["verdict"] == "verified");
+
+            let authority_id = Uuid::new_v4();
+            let plan_dir = root_path.join("broker-plan");
+            let not_after = (chrono::Utc::now() + chrono::Duration::days(30))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let enrolled = run_cli_json(
+                &[
+                    "human-sources".into(),
+                    "broker-identity".into(),
+                    "enroll".into(),
+                    "--confirm-control-stopped".into(),
+                    "--tenants-file".into(),
+                    tenants_file.display().to_string(),
+                    "--human-sources-manifest".into(),
+                    manifest_file.display().to_string(),
+                    "--human-control-config-revision".into(),
+                    control_revision.to_string(),
+                    "--backup-file".into(),
+                    backup_dir.join("tenant.sqlite").display().to_string(),
+                    "--backup-sha256".into(),
+                    backup_sha256,
+                    "--tenant-id".into(),
+                    TENANT.into(),
+                    "--new-broker".into(),
+                    "--authority-id".into(),
+                    authority_id.to_string(),
+                    "--runtime-kind".into(),
+                    "docker".into(),
+                    "--lease-seconds".into(),
+                    "60".into(),
+                    "--grant-not-after".into(),
+                    not_after,
+                    "--gateway-origin".into(),
+                    gw_origin.clone(),
+                    "--plan-dir".into(),
+                    plan_dir.display().to_string(),
+                ],
+                "broker-identity enroll",
+            )
+            .await?;
+            let broker_id = Uuid::parse_str(enrolled["broker_id"].as_str().context("broker_id")?)?;
+            let enrollment_file = plan_dir.join("enrollment.json");
+            let bearer_file = plan_dir.join("bearer");
+            let enrollment_json: Value = serde_json::from_slice(&fs::read(&enrollment_file)?)?;
+            let installation_id = enrollment_json["subject"]["installation_id"]
+                .as_str()
+                .context("enrollment subject.installation_id")?
+                .to_owned();
+            let control_namespace_uuid = enrollment_json["subject"]["control_namespace_uuid"]
+                .as_str()
+                .context("enrollment subject.control_namespace_uuid")?
+                .to_owned();
+            let ns_parsed =
+                Uuid::parse_str(&control_namespace_uuid).context("parse control_namespace_uuid")?;
+            owned_namespace_prefixes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(format!("aig-{}-", ns_parsed.simple()));
+
+            // 3. Read operator principal once via real gateway, then stop gateway for target provisioning.
+            let spawn_gateway = |listen: String| {
+                let mut cmd = Command::new(&cli_bin);
+                cmd.env_clear()
+                    .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+                    .env("HOME", &root_path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .args([
+                        "gateway",
+                        "--listen",
+                        &listen,
+                        "--human-source-mode",
+                        "owned_sources",
+                        "--tenants-file",
+                    ])
+                    .arg(&tenants_file)
+                    .arg("--human-sources-manifest")
+                    .arg(&manifest_file)
+                    .args([
+                        "--human-control-config-revision",
+                        &control_revision.to_string(),
+                        "--policy",
+                    ])
+                    .arg(&policy_file)
+                    .args(["--jev-backend", "rust-rules", "--jev-rules-catalog"])
+                    .arg(&rules_catalog);
+                cmd
+            };
+            let start_gateway = |listen: String| async move {
+                let mut child = spawn_gateway(listen).spawn().context("spawn gateway")?;
+                let mut stderr = BufReader::new(child.stderr.take().context("stderr")?);
+                let addr: std::net::SocketAddr = timeout(Duration::from_secs(20), async {
+                    let mut seen = Vec::new();
+                    loop {
+                        let mut line = String::new();
+                        let n = stderr.read_line(&mut line).await?;
+                        ensure!(n > 0, "gateway exited early: {seen:?}");
+                        if let Some(rest) = line.strip_prefix("Gateway ") {
+                            return Ok::<_, anyhow::Error>(
+                                rest.split_whitespace().next().unwrap().parse()?,
+                            );
+                        }
+                        seen.push(line.trim().to_owned());
+                    }
+                })
+                .await??;
+                tokio::spawn(async move {
+                    let mut line = String::new();
+                    while stderr.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        line.clear();
+                    }
+                });
+                Ok::<_, anyhow::Error>(RunningGateway {
+                    child,
+                    origin: format!("http://{addr}"),
+                })
+            };
+
+            let client = http_client()?;
+            let operator_principal: PrincipalRefV1 = {
+                let gw = start_gateway("127.0.0.1:0".into()).await?;
+                let id_val: Value = client
+                    .get(format!("{}/api/v1/human/identity", gw.origin))
+                    .bearer_auth(&operator_bearer)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                let principal: PrincipalRefV1 =
+                    serde_json::from_value(id_val["principal"].clone())?;
+                gw.stop().await?;
+                principal
+            };
+
+            // 4. Prepare private source project, exports root, broker config & presence.
+            let sources_root = root_path.join("sources");
+            let source_proj = sources_root.join("project");
+            let exports_root = root_path.join("exports");
+            let broker_root = root_path.join("broker-root");
+            let broker_cfg_dir = root_path.join("broker-config");
+            let presence_state = root_path.join("presence-state");
+            for d in [
+                &sources_root,
+                &source_proj,
+                &exports_root,
+                &broker_root,
+                &broker_cfg_dir,
+                &presence_state,
+            ] {
+                fs::create_dir_all(d)?;
+                fs::set_permissions(d, fs::Permissions::from_mode(0o700))?;
+            }
+            write_private_file(&source_proj.join("README.md"), b"original-readme\n")?;
+            write_private_file(&source_proj.join("app.txt"), b"original-app-content\n")?;
+            write_private_file(
+                &source_proj.join(".env"),
+                b"SECRET_CANARY=never-export-me-778899\n",
+            )?;
+            let snapshot_tree = |dir: &Path| -> Result<Vec<(String, u32, String)>> {
+                let mut entries = Vec::new();
+                for entry in fs::read_dir(dir)? {
+                    let entry = entry?;
+                    let meta = fs::symlink_metadata(entry.path())?;
+                    let bytes = fs::read(entry.path())?;
+                    entries.push((
+                        entry.file_name().to_string_lossy().into_owned(),
+                        meta.permissions().mode() & 0o7777,
+                        hex::encode(Sha256::digest(&bytes)),
+                    ));
+                }
+                entries.sort();
+                Ok(entries)
+            };
+            let original_snapshot = snapshot_tree(&source_proj)?;
+
+            let target_id = Uuid::new_v4();
+            let presence_file = broker_cfg_dir.join("presence.json");
+            write_private_file(
+                &presence_file,
+                &serde_json::to_vec(&json!({
+                    "profile": "broker_supervision_owned_v2",
+                    "version": 2,
+                    "enrollment_file": enrollment_file,
+                    "bearer_file": bearer_file,
+                    "interval_seconds": 15,
+                    "heartbeat_journal": {
+                        "state_dir": presence_state,
+                        "max_operations": 64,
+                        "max_state_bytes": 1_048_576
+                    }
+                }))?,
+            )?;
+            let registry_file = broker_cfg_dir.join("registry.json");
+            write_private_file(
+                &registry_file,
+                &serde_json::to_vec(&json!({
+                    "version": 2,
+                    "installation_id": installation_id,
+                    "root": broker_root,
+                    "max_enforcer_slots": 8,
+                    "profiles": [{
+                        "id": "local",
+                        "gateway": gw_origin,
+                        "tenant_id": TENANT,
+                        "control_namespace_uuid": control_namespace_uuid,
+                        "config_dir": broker_cfg_dir,
+                        "owned_execution": true,
+                        "runner_token_file": null,
+                        "launch_sources": [{
+                            "launch_target_id": target_id,
+                            "source": source_proj,
+                        }],
+                        "runtime": "docker",
+                        "runtime_program": docker_bin,
+                        "runtime_endpoint": endpoint,
+                        "image": image,
+                        "policy_profile": "strict",
+                        "network": "none",
+                        "allow_rootful_runtime": true,
+                        "max_timeout_seconds": 120,
+                        "allow_capture_output": false,
+                        "managed_clients": false,
+                        "providers_file": null,
+                        "manual_credential_file": null,
+                        "source_roots": [sources_root],
+                        "export_roots": [exports_root],
+                        "prearmed_start_profile": {"version": 1, "mode": "docker_minimal"},
+                        "presence_file": presence_file
+                    }],
+                    "additional_control_secret_files": []
+                }))?,
+            )?;
+
+            // Compute exact source_identity_hash using the real CLI!
+            let src_id_json = run_cli_json(
+                &[
+                    "broker".into(),
+                    "source-identity".into(),
+                    "--broker-config".into(),
+                    registry_file.display().to_string(),
+                    "--profile".into(),
+                    "local".into(),
+                    "--launch-target-id".into(),
+                    target_id.to_string(),
+                ],
+                "broker source-identity",
+            )
+            .await?;
+            let source_identity_hash = src_id_json["source_identity_hash"]
+                .as_str()
+                .context("source_identity_hash")?
+                .to_owned();
+
+            // Provision launch target offline for operator_principal.
+            let target_cmd = ProvisionSessionLaunchTargetV1 {
+                version: 1,
+                operation_id: Uuid::new_v4(),
+                expected_revision: 0,
+                target: SessionLaunchTargetRecordV1 {
+                    version: 2,
+                    launch_target_id: target_id,
+                    revision: 1,
+                    tenant_id: TENANT.into(),
+                    organization_scope: ORG.into(),
+                    active: true,
+                    launchers: vec![operator_principal],
+                    execution: Some(SessionExecutionTargetV1 {
+                        version: 1,
+                        broker_id,
+                        broker_profile_id: "local".into(),
+                        source_identity_hash,
+                        template: SessionLaunchTemplateV1 {
+                            version: 1,
+                            command: CommandSpec {
+                                argv: worker_argv,
+                                cwd: "/workspace".into(),
+                            },
+                            profile: "strict".into(),
+                            runtime_kind: RuntimeKindV1::Docker,
+                            image_ref: image,
+                            image_id,
+                            network: NetworkV1::None,
+                            security_preset: SecurityPresetV1::FixedSandboxV2,
+                            cpu_millis: 2000,
+                            memory_bytes: 1_073_741_824,
+                            pids_limit: 256,
+                            timeout_seconds: 120,
+                            restart_policy: RestartPolicyV1::No,
+                            workspace_import_policy_version: 1,
+                            capture_output: false,
+                            egress: None,
+                            provider: "generic".into(),
+                            provider_resolution: None,
+                        },
+                    }),
+                },
+            };
+            let target_file = root_path.join("launch-target.json");
+            write_private_file(&target_file, &serde_json::to_vec(&target_cmd)?)?;
+            run_cli_json(
+                &[
+                    "human-sources".into(),
+                    "provision-session-target".into(),
+                    "--confirm-control-stopped".into(),
+                    "--tenants-file".into(),
+                    tenants_file.display().to_string(),
+                    "--human-sources-manifest".into(),
+                    manifest_file.display().to_string(),
+                    "--human-control-config-revision".into(),
+                    control_revision.to_string(),
+                    "--target-file".into(),
+                    target_file.display().to_string(),
+                ],
+                "provision-session-target",
+            )
+            .await?;
+
+            // 5. Start real owned gateway AND real owned `broker serve`.
+            let gw = start_gateway(gw_addr.to_string()).await?;
+            let mut broker_child = Command::new(&cli_bin)
+                .args(["broker", "serve", "--config"])
+                .arg(&registry_file)
+                .args(["--enforcer-full3-new", "guard"])
+                .env_clear()
+                .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+                .env("HOME", &root_path)
+                .env("TMPDIR", &root_path)
+                .current_dir(&root_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .kill_on_drop(true)
+                .spawn()
+                .context("spawn broker serve")?;
+
+            let test_result: Result<()> = async {
+                let (personal_ctx, admin_ctx) =
+                    human_contexts(&client, &gw.origin, &operator_bearer).await?;
+                let hb_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                loop {
+                    let resp = client
+                        .get(format!("{}/api/v1/human/owned/brokers", gw.origin))
+                        .bearer_auth(&operator_bearer)
+                        .header("x-aiguard-context", &admin_ctx)
+                        .send()
+                        .await?;
+                    let status = resp.status();
+                    let text = resp.text().await?;
+                    if status.is_success() {
+                        let page: Value = serde_json::from_str(&text)?;
+                        let ready = page["items"].as_array().is_some_and(|items| {
+                            items.iter().any(|item| {
+                                item["broker_id"].as_str() == Some(&broker_id.to_string())
+                                    && item["heartbeat"]["revision"]
+                                        .as_str()
+                                        .and_then(|s| s.parse::<u64>().ok())
+                                        .is_some_and(|r| r >= 1)
+                            })
+                        });
+                        if ready {
+                            break;
+                        }
+                    }
+                    if let Some(code) = broker_child.try_wait()? {
+                        bail!("broker serve exited early before heartbeat: {code} ({status} {text})");
+                    }
+                    ensure!(
+                        tokio::time::Instant::now() < hb_deadline,
+                        "timed out waiting for broker heartbeat ({status} {text})"
+                    );
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+
+                let run_broker_cli = |args: Vec<String>| {
+                    let cli_bin = cli_bin.clone();
+                    let root_path = root_path.clone();
+                    async move {
+                        let mut cmd = Command::new(&cli_bin);
+                        cmd.env_clear()
+                            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+                            .env("HOME", &root_path)
+                            .env("TMPDIR", &root_path)
+                            .stdin(Stdio::null())
+                            .kill_on_drop(true)
+                            .args(&args);
+                        timeout(Duration::from_secs(360), cmd.output())
+                            .await
+                            .context("broker CLI timed out")?
+                            .context("spawn broker CLI")
+                    }
+                };
+
+                // Launch session via real HTTP API, execute via real `broker execute-launch`!
+                let launch_op = prepare_and_launch(
+                    &client,
+                    &gw.origin,
+                    &operator_bearer,
+                    &personal_ctx,
+                    target_id,
+                )
+                .await?;
+                let exec_out = run_broker_cli(vec![
+                    "broker".into(),
+                    "execute-launch".into(),
+                    "--broker-config".into(),
+                    registry_file.display().to_string(),
+                    "--profile".into(),
+                    "local".into(),
+                    "--launch-operation-id".into(),
+                    launch_op.to_string(),
+                ])
+                .await?;
+                ensure!(
+                    exec_out.status.success(),
+                    "broker execute-launch failed: stdout={} stderr={}",
+                    String::from_utf8_lossy(&exec_out.stdout),
+                    String::from_utf8_lossy(&exec_out.stderr)
+                );
+                let accepted: Value = serde_json::from_slice(&exec_out.stdout)?;
+                let job_op = accepted["accepted"]["operation_id"]
+                    .as_str()
+                    .with_context(|| format!("execute-launch operation_id missing: {accepted}"))?
+                    .to_owned();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+                let mut last_seen_rev: Option<(u64, String)> = None;
+                loop {
+                    let st = run_broker_cli(vec![
+                        "broker".into(),
+                        "status".into(),
+                        "--broker-config".into(),
+                        registry_file.display().to_string(),
+                        "--profile".into(),
+                        "local".into(),
+                        "--operation-id".into(),
+                        job_op.clone(),
+                    ])
+                    .await?;
+                    if st.status.success() {
+                        let st_body: Value = serde_json::from_slice(&st.stdout)?;
+                        let st_obj = &st_body["status"]["status"];
+                        let rev = st_obj["head_revision"].as_u64().unwrap_or(0);
+                        let ws = st_obj["worker_state"].as_str().unwrap_or("none").to_owned();
+                        let running = st_obj["executor_task_running"].as_bool().unwrap_or(false);
+                        if last_seen_rev.as_ref().map(|(_, s)| s.as_str()) != Some(ws.as_str()) {
+                            eprintln!(
+                                "v1_native_cli_export_authority(grant_export={grant_export}) rev={rev} worker_state={ws} running={running}"
+                            );
+                        }
+                        last_seen_rev = Some((rev, ws.clone()));
+                        if !st_obj["executor_error"].is_null() && !running {
+                            let mut revs = Vec::new();
+                            let jbase = broker_root.join("journals/local/broker-journal-v1");
+                            if let Ok(scopes) = fs::read_dir(&jbase) {
+                                for s in scopes.flatten() {
+                                    if let Ok(entries) =
+                                        fs::read_dir(s.path().join("jobs").join(&job_op))
+                                    {
+                                        for e in entries.flatten() {
+                                            let n = e.file_name().to_string_lossy().into_owned();
+                                            if n.starts_with("rev-") {
+                                                revs.push((n, e.path()));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            revs.sort_by(|a, b| a.0.cmp(&b.0));
+                            let tail = revs
+                                .last()
+                                .and_then(|(n, p)| {
+                                    fs::read_to_string(p).ok().map(|s| {
+                                        let len = s.len();
+                                        format!(
+                                            "{n} (total={}, bytes={len}): {}",
+                                            revs.len(),
+                                            &s[len.saturating_sub(2400)..]
+                                        )
+                                    })
+                                })
+                                .unwrap_or_default();
+                            bail!("broker executor stopped with error: {st_body} tail={tail}");
+                        }
+                        if ws == "terminal" && !running {
+                            let res = run_broker_cli(vec![
+                                "broker".into(),
+                                "result".into(),
+                                "--broker-config".into(),
+                                registry_file.display().to_string(),
+                                "--profile".into(),
+                                "local".into(),
+                                "--operation-id".into(),
+                                job_op.clone(),
+                            ])
+                            .await?;
+                            ensure!(
+                                res.status.success(),
+                                "broker result failed after terminal status: stdout={} stderr={}",
+                                String::from_utf8_lossy(&res.stdout),
+                                String::from_utf8_lossy(&res.stderr)
+                            );
+                            let body: Value = serde_json::from_slice(&res.stdout)?;
+                            let outcome = &body["result"]["result"]["outcome"];
+                            ensure!(
+                                outcome["state"] == "terminal"
+                                    && outcome["result"]["exit_code"] == 0,
+                                "unexpected terminal job result: {body} status={st_body}"
+                            );
+                            break;
+                        }
+                        if !running && ws != "none" && ws != "terminal" {
+                            let res = run_broker_cli(vec![
+                                "broker".into(),
+                                "result".into(),
+                                "--broker-config".into(),
+                                registry_file.display().to_string(),
+                                "--profile".into(),
+                                "local".into(),
+                                "--operation-id".into(),
+                                job_op.clone(),
+                            ])
+                            .await?;
+                            let body_text = String::from_utf8_lossy(&res.stdout).into_owned();
+                            if body_text.contains("\"refused\"")
+                                || body_text.contains("\"cancelled\"")
+                                || body_text.contains("\"ambiguous\"")
+                            {
+                                bail!("job ended non-terminal: {body_text} status={st_body}");
+                            }
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            bail!("timed out waiting for terminal job {job_op}: status={st_body}");
+                        }
+                    } else {
+                        let st_err = format!(
+                            "exit={} stdout={} stderr={}",
+                            st.status,
+                            String::from_utf8_lossy(&st.stdout).trim(),
+                            String::from_utf8_lossy(&st.stderr).trim()
+                        );
+                        if !st_err.contains("unavailable") || tokio::time::Instant::now() >= deadline
+                        {
+                            let child_exit = broker_child.try_wait().ok().flatten();
+                            let mut revs = Vec::new();
+                            let jbase = broker_root.join("journals/local/broker-journal-v1");
+                            if let Ok(scopes) = fs::read_dir(&jbase) {
+                                for s in scopes.flatten() {
+                                    if let Ok(entries) =
+                                        fs::read_dir(s.path().join("jobs").join(&job_op))
+                                    {
+                                        for e in entries.flatten() {
+                                            let n = e.file_name().to_string_lossy().into_owned();
+                                            if n.starts_with("rev-") {
+                                                revs.push((n, e.path()));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            revs.sort_by(|a, b| a.0.cmp(&b.0));
+                            let tail = revs
+                                .last()
+                                .and_then(|(n, p)| {
+                                    fs::read_to_string(p).ok().map(|s| {
+                                        let len = s.len();
+                                        format!("{n} (total={}, bytes={len}): {}", revs.len(), &s[len.saturating_sub(2400)..])
+                                    })
+                                })
+                                .unwrap_or_default();
+                            bail!("broker status failed for job {job_op}: status_err={st_err} broker_exit={child_exit:?} tail={tail}");
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+
+                if !grant_export {
+                    // CASE 1: LaunchSession WITHOUT Export -> broker export MUST BE REFUSED.
+                    let denied_dest = exports_root.join("denied-no-export");
+                    let denied_out = run_broker_cli(vec![
+                        "broker".into(),
+                        "export".into(),
+                        "--broker-config".into(),
+                        registry_file.display().to_string(),
+                        "--profile".into(),
+                        "local".into(),
+                        "--operation-id".into(),
+                        job_op,
+                        "--command-id".into(),
+                        Uuid::new_v4().to_string(),
+                        "--destination".into(),
+                        denied_dest.display().to_string(),
+                    ])
+                    .await?;
+                    ensure!(
+                        !denied_out.status.success(),
+                        "broker export MUST fail with LaunchSession alone (without Export): stdout={} stderr={}",
+                        String::from_utf8_lossy(&denied_out.stdout),
+                        String::from_utf8_lossy(&denied_out.stderr)
+                    );
+                    ensure!(
+                        !denied_dest.exists(),
+                        "refused export must not create destination"
+                    );
+                    ensure!(
+                        fs::read_dir(&exports_root)?.count() == 0,
+                        "refused export must leave exports_root empty"
+                    );
+                    println!(
+                        "v1_native_cli_export_authority(no-export) REFUSED_OK stderr={}",
+                        String::from_utf8_lossy(&denied_out.stderr).trim()
+                    );
+                } else {
+                    // CASE 2: LaunchSession + Export -> broker export MUST SUCCEED.
+                    let ok_cmd = Uuid::new_v4();
+                    let ok_dest = exports_root.join("allowed-with-export");
+                    let ok_out = run_broker_cli(vec![
+                        "broker".into(),
+                        "export".into(),
+                        "--broker-config".into(),
+                        registry_file.display().to_string(),
+                        "--profile".into(),
+                        "local".into(),
+                        "--operation-id".into(),
+                        job_op.clone(),
+                        "--command-id".into(),
+                        ok_cmd.to_string(),
+                        "--destination".into(),
+                        ok_dest.display().to_string(),
+                    ])
+                    .await?;
+                    ensure!(
+                        ok_out.status.success(),
+                        "authorized broker export failed: dest_exists={} stdout={} stderr={}",
+                        ok_dest.exists(),
+                        String::from_utf8_lossy(&ok_out.stdout),
+                        String::from_utf8_lossy(&ok_out.stderr)
+                    );
+                    let ok_reply: Value = serde_json::from_slice(&ok_out.stdout)?;
+                    let ok_ack = &ok_reply["export_acknowledged"];
+                    ensure!(
+                        ok_ack["manifest_digest"].is_string()
+                            && ok_ack["files"].as_u64().is_some_and(|n| n >= 1),
+                        "unexpected export acknowledgement: {ok_reply}"
+                    );
+                    ensure!(
+                        fs::read_to_string(ok_dest.join("exported-by-worker.txt"))?
+                            == "CLI-EXPORT-OK\n",
+                        "exported file missing expected worker content"
+                    );
+                    ensure!(!ok_dest.join(".env").exists(), ".env leaked into export");
+
+                    // CASE 3: Lost-reply exact replay with identical command-id & destination -> SUCCEEDS.
+                    let replay_out = run_broker_cli(vec![
+                        "broker".into(),
+                        "export".into(),
+                        "--broker-config".into(),
+                        registry_file.display().to_string(),
+                        "--profile".into(),
+                        "local".into(),
+                        "--operation-id".into(),
+                        job_op.clone(),
+                        "--command-id".into(),
+                        ok_cmd.to_string(),
+                        "--destination".into(),
+                        ok_dest.display().to_string(),
+                    ])
+                    .await?;
+                    ensure!(
+                        replay_out.status.success(),
+                        "exact export replay failed: stdout={} stderr={}",
+                        String::from_utf8_lossy(&replay_out.stdout),
+                        String::from_utf8_lossy(&replay_out.stderr)
+                    );
+                    let replay_reply: Value = serde_json::from_slice(&replay_out.stdout)?;
+                    let replay_ack = &replay_reply["export_acknowledged"];
+                    ensure!(
+                        replay_ack["manifest_digest"] == ok_ack["manifest_digest"]
+                            && replay_ack["files"] == ok_ack["files"],
+                        "replay reply diverged: first={ok_reply} replay={replay_reply}"
+                    );
+
+                    // CASE 4: Conflicting replay with same command-id & different destination -> REFUSED.
+                    let conflict_dest = exports_root.join("conflict-destination");
+                    let conflict_out = run_broker_cli(vec![
+                        "broker".into(),
+                        "export".into(),
+                        "--broker-config".into(),
+                        registry_file.display().to_string(),
+                        "--profile".into(),
+                        "local".into(),
+                        "--operation-id".into(),
+                        job_op,
+                        "--command-id".into(),
+                        ok_cmd.to_string(),
+                        "--destination".into(),
+                        conflict_dest.display().to_string(),
+                    ])
+                    .await?;
+                    ensure!(
+                        !conflict_out.status.success(),
+                        "conflicting export replay MUST fail: stdout={} stderr={}",
+                        String::from_utf8_lossy(&conflict_out.stdout),
+                        String::from_utf8_lossy(&conflict_out.stderr)
+                    );
+                    ensure!(
+                        !conflict_dest.exists(),
+                        "conflicting export must not create destination"
+                    );
+                    println!(
+                        "v1_native_cli_export_authority(with-export) PASS manifest_digest={} files={}",
+                        ok_ack["manifest_digest"], ok_ack["files"]
+                    );
+                }
+
+                // CASE 5: Original project integrity byte-for-byte unchanged.
+                ensure!(
+                    snapshot_tree(&source_proj)? == original_snapshot,
+                    "original source tree was modified during export lifecycle"
+                );
+                Ok(())
+            }
+            .await;
+
+            if let Some(pid) = broker_child.id() {
+                // SAFETY: direct child process.
+                let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) };
+            }
+            let _ = timeout(Duration::from_secs(15), broker_child.wait()).await;
+            let _ = gw.stop().await;
+            test_result
+        }
+    };
+
+    let allowed_res = run_case(true).await;
+    let denied_res = if allowed_res.is_ok() {
+        run_case(false).await
+    } else {
+        Ok(())
+    };
+
+    // Unconditionally clean up ONLY Docker volumes owned by this test's fresh control namespaces.
+    let owned_prefixes = owned_namespace_prefixes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Ok(post_volumes) = list_volumes().await {
+        for vol in volume_cleanup_candidates(&owned_prefixes, &pre_volumes, &post_volumes) {
+            let _ = Command::new(&docker_bin)
+                .args(["--host", &endpoint, "volume", "rm", vol])
+                .output()
+                .await;
+        }
+    }
+
+    denied_res?;
+    allowed_res?;
+    Ok(())
+}
+
+fn volume_cleanup_candidates<'a>(
+    owned_namespace_prefixes: &[String],
+    before: &'a std::collections::BTreeSet<String>,
+    after: &'a std::collections::BTreeSet<String>,
+) -> Vec<&'a String> {
+    after
+        .difference(before)
+        .filter(|name| {
+            owned_namespace_prefixes
+                .iter()
+                .any(|prefix| name.starts_with(prefix) && name.ends_with("-work"))
+        })
+        .collect()
+}
+
+#[test]
+fn a_new_volume_from_another_process_is_never_selected_for_removal() {
+    let owned = vec!["aig-11111111111141118111111111111111-".to_owned()];
+    let before = std::collections::BTreeSet::from(["old".to_owned()]);
+    let mut after = before.clone();
+    after.insert("unrelated-job".to_owned());
+    after.insert(
+        "aig-22222222222242228222222222222222-33333333333343338333333333333333-work".to_owned(),
+    );
+    assert!(volume_cleanup_candidates(&owned, &before, &after).is_empty());
+}
+
+#[test]
+fn a_volume_present_at_both_snapshots_is_preserved() {
+    let existing = "aig-11111111111141118111111111111111-44444444444444448444444444444444-work";
+    let owned = vec!["aig-11111111111141118111111111111111-".to_owned()];
+    let before = std::collections::BTreeSet::from(["old".to_owned(), existing.to_owned()]);
+    assert!(volume_cleanup_candidates(&owned, &before, &before).is_empty());
+}
+
+#[test]
+fn an_owned_namespace_volume_created_by_this_test_is_selected_for_removal() {
+    let owned = vec!["aig-11111111111141118111111111111111-".to_owned()];
+    let created = "aig-11111111111141118111111111111111-55555555555545558555555555555555-work";
+    let before = std::collections::BTreeSet::from(["old".to_owned()]);
+    let mut after = before.clone();
+    after.insert(created.to_owned());
+    after.insert("third-party-volume".to_owned());
+    assert_eq!(
+        volume_cleanup_candidates(&owned, &before, &after),
+        vec![&created.to_owned()]
+    );
 }

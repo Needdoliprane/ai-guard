@@ -1988,6 +1988,7 @@ fn dashboard_router_with_bounds(
             .route(HUMAN_SESSION_PREPARE_PATH, post(dashboard_proxy))
             .route(HUMAN_SESSION_LAUNCH_PATH, post(dashboard_proxy))
             .route(HUMAN_SESSION_MESSAGE_PATH, post(dashboard_proxy))
+            .route(HUMAN_SESSION_STOP_ROUTE, post(dashboard_proxy))
     } else {
         router
     };
@@ -2263,12 +2264,14 @@ async fn dashboard_oidc_proxy(
 const HUMAN_SESSION_PREPARE_PATH: &str = "/api/v1/human/owned/sessions/prepare";
 const HUMAN_SESSION_LAUNCH_PATH: &str = "/api/v1/human/owned/sessions/launch";
 const HUMAN_SESSION_MESSAGE_PATH: &str = "/api/v1/human/owned/sessions/messages";
+const HUMAN_SESSION_STOP_ROUTE: &str = "/api/v1/human/owned/sessions/{session_id}/stop";
 
 #[derive(Clone, Copy)]
 enum DashboardSessionChange {
     Prepare,
     Launch,
     Message,
+    Stop,
 }
 
 impl DashboardSessionChange {
@@ -2277,6 +2280,17 @@ impl DashboardSessionChange {
             HUMAN_SESSION_PREPARE_PATH => Some(Self::Prepare),
             HUMAN_SESSION_LAUNCH_PATH => Some(Self::Launch),
             HUMAN_SESSION_MESSAGE_PATH => Some(Self::Message),
+            _ if path
+                .strip_prefix("/api/v1/human/owned/sessions/")
+                .and_then(|tail| tail.strip_suffix("/stop"))
+                .is_some_and(|id| {
+                    crate::control::session_control::canonical_uuid(id)
+                        .ok()
+                        .is_some_and(|uuid| !uuid.is_nil())
+                }) =>
+            {
+                Some(Self::Stop)
+            }
             _ => None,
         }
     }
@@ -2286,6 +2300,7 @@ impl DashboardSessionChange {
             Self::Prepare => human::SESSION_PREPARE_BODY_MAX_BYTES,
             Self::Launch => human::SESSION_LAUNCH_BODY_MAX_BYTES,
             Self::Message => human::SESSION_MESSAGE_BODY_MAX_BYTES,
+            Self::Stop => human::owned_session_actions::SESSION_STOP_BODY_MAX_BYTES,
         }
     }
 
@@ -2294,6 +2309,7 @@ impl DashboardSessionChange {
             Self::Prepare => human::invalid_session_prepare_request(),
             Self::Launch => human::invalid_session_launch_request(),
             Self::Message => human::invalid_session_message_request(),
+            Self::Stop => human::owned_session_actions::invalid_session_stop_request(),
         }
     }
 }
@@ -2355,6 +2371,7 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
             "/api/v1/human/admin/memberships",
             human_sources::HUMAN_GRANT_CHANGE_PATH,
             "/api/v1/human/admin/configuration",
+            "/api/v1/human/admin/integrity",
             "/api/v1/human/admin/quota",
             "/api/v1/human/admin/usage",
         ]
@@ -2685,6 +2702,7 @@ fn human_dashboard_path(path: &str) -> bool {
         "/api/human/admin/memberships",
         "/api/human/admin/grants",
         "/api/human/admin/configuration",
+        "/api/human/admin/integrity",
         "/api/human/resources",
         "/api/human/events",
         "/api/human/events/recent",

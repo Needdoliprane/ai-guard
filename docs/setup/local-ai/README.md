@@ -30,10 +30,12 @@ The first image build downloads the public runtime and the weight of 491,400,032
 | `AI_GUARD_LOCAL_AI_MEMORY_BYTES` | `1000000000` | Model-container memory and memory+swap request. |
 | `AI_GUARD_LOCAL_AI_CPUS` | `2.0` | Allocated CPU limit, not measured CPU consumption. |
 | `AI_GUARD_LOCAL_AI_CONTEXT` | `512` | Context size; increasing it raises memory requirements. |
+| `AI_GUARD_LOCAL_AI_THREADS` | `2` | Worker threads (`--threads` / `--threads-batch`), aligned with `AI_GUARD_LOCAL_AI_CPUS` to avoid CPU cgroup thrashing and RSS inflation. |
+| `AI_GUARD_LOCAL_AI_BATCH_SIZE` / `AI_GUARD_LOCAL_AI_UBATCH_SIZE` | `256` | Prompt batch / ubatch size for single-pass prompt evaluation within the 512-token context. |
 | `AI_GUARD_LOCAL_AI_DEFAULT_TOKENS` | `64` | Default prediction length; a request may override it. It is not a mandatory quota. |
 | `AI_GUARD_CONTROL_IMAGE` | `agentsandbox-control:local` | Trusted Rust ingress image. |
 
-The model runs one inference slot, batch/ubatch 32, no GPU layers, UID 65532, read-only rootfs, dropped capabilities, no-new-privileges and PID limit 64. The ingress has a separate 192 MiB limit; the 1 GB model budget is not the memory of the whole installation. Both services disable engine logging. Resource configuration is not a guarantee that an arbitrary model will fit. The [llama.cpp request setting](https://github.com/ggml-org/llama.cpp/blob/b11718/tools/server/server-context.cpp#L1801-L1802) takes precedence over the prediction default; mandatory output quotas belong in the authorized Rust adapter, not this default.
+The model runs one inference slot, 2 threads aligned with the 2-CPU limit, batch/ubatch 256, no GPU layers, UID 65532, read-only rootfs, dropped capabilities, no-new-privileges and PID limit 64. The ingress has a separate 192 MiB limit; the 1 GB model budget is not the memory of the whole installation. Both services disable engine logging. Resource configuration is not a guarantee that an arbitrary model will fit. The [llama.cpp request setting](https://github.com/ggml-org/llama.cpp/blob/b11718/tools/server/server-context.cpp#L1801-L1802) takes precedence over the prediction default; mandatory output quotas belong in the authorized Rust adapter, not this default.
 
 ## Build and start
 

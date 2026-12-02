@@ -49,8 +49,8 @@ const OWNER_LOCK_PROTOCOL: &[u8] =
     b"ai-guard-human-authority-owner\nversion=1\nprofile=local_posix_flock_v1\n";
 const MAX_OWNER_OPEN_TIME: Duration = Duration::from_secs(15);
 const MAX_GATE_WAIT: Duration = Duration::from_millis(250);
-pub(crate) const MAX_EPOCH_TIME: Duration = Duration::from_secs(6);
-const MAX_TRANSITION_GATE_WAIT: Duration = Duration::from_millis(6_500);
+pub(crate) const MAX_EPOCH_TIME: Duration = Duration::from_secs(12);
+pub(crate) const MAX_TRANSITION_GATE_WAIT: Duration = Duration::from_millis(12_500);
 
 /// Errors deliberately contain no path, source bytes or chained IO/parser error.
 #[derive(Clone, Copy, PartialEq, Eq)]

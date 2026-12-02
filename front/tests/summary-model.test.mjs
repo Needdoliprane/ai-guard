@@ -111,3 +111,22 @@ test("les unités affichées restent exactes au-delà de la précision flottante
   assert.equal(perSecond("18446744073709551616"), "18 446 744 073");
   assert.equal(perSecond("999999999"), "0");
 });
+
+test("a 24-hour summary rejects an inverted period even when to equals evaluated_at", () => {
+  const reply = summary();
+  reply.period.from = "2026-11-22T12:00:00.000Z";
+  assert.throws(() => parseHumanSummary(reply, expected));
+});
+
+test("a 24-hour summary rejects a seven-day interval bearing the 24-hour label", () => {
+  const reply = summary();
+  reply.period.from = "2026-11-14T12:00:00.000Z";
+  assert.throws(() => parseHumanSummary(reply, expected));
+});
+
+test("a 24-hour summary accepts a coherent interval across a month boundary", () => {
+  const reply = summary();
+  reply.evaluated_at = "2026-12-01T12:00:00.000Z";
+  reply.period = { window: "24h", from: "2026-11-30T12:00:00.000Z", to: reply.evaluated_at };
+  assert.equal(parseHumanSummary(reply, expected).period.window, "24h");
+});

@@ -368,6 +368,15 @@ impl ExecutionControlV1 {
         }
     }
 
+    /// The engaged broker subject pins carried by an owned channel for
+    /// supervised reservations; none for the historical runner.
+    pub(crate) fn owned_reservation_subject(&self) -> Option<&OwnedReservationSubjectV1> {
+        match self {
+            Self::Runner(_) => None,
+            Self::Owned(client) => client.reservation_subject.as_ref(),
+        }
+    }
+
     /// The historical transport for consumers whose own owned member is not
     /// wired yet (egress channel, relays). The owned channel answers `None`,
     /// and those consumers refuse fail-closed.
@@ -468,10 +477,19 @@ async fn runner_exchange(client: &AuditClient, input: Operation) -> Result<Opera
                 response: Some(response),
             }
         }
-        Operation::Admission { request, .. } => {
+        Operation::Admission {
+            request,
+            owned_subject,
+            ..
+        } => {
+            ensure!(
+                owned_subject.is_none(),
+                "historical runner admission must not carry an owned subject"
+            );
             let response = client.admit_supervised(&request).await?;
             Operation::Admission {
                 request,
+                owned_subject: None,
                 response: Some(response),
             }
         }
@@ -616,7 +634,11 @@ async fn owned_exchange(client: &OwnedExecutionClient, input: Operation) -> Resu
                 response: Some(response),
             }
         }
-        Operation::Admission { request, .. } => {
+        Operation::Admission {
+            request,
+            owned_subject,
+            ..
+        } => {
             let launch = client
                 .native_launch
                 .as_ref()
@@ -625,6 +647,10 @@ async fn owned_exchange(client: &OwnedExecutionClient, input: Operation) -> Resu
                 .reservation_subject
                 .as_ref()
                 .context("owned supervised reservation requires an engaged broker subject")?;
+            ensure!(
+                owned_subject.as_ref().is_none_or(|given| given == subject),
+                "owned supervised reservation subject differs from the engaged broker binding"
+            );
             let wire = OwnedSupervisedReservationRequestV1 {
                 version: OWNED_RESERVATION_VERSION_V1,
                 profile: OWNED_RESERVATION_PROFILE_V1.to_owned(),
@@ -646,6 +672,7 @@ async fn owned_exchange(client: &OwnedExecutionClient, input: Operation) -> Resu
             })?;
             Operation::Admission {
                 request,
+                owned_subject: Some(subject.clone()),
                 response: Some(result.admission),
             }
         }

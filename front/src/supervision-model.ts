@@ -217,8 +217,8 @@ export function filterResources(resources: HumanResource[], filter: ResourceFilt
       item.owner.kind === "human_local" ? item.owner.account_id : item.owner.subject]));
 }
 export type EventPeriodFilter = "all" | "24h" | "7d" | "30d";
-export interface EventFilter { text: string; decision: "all" | "allow" | "deny" | "review" | "none"; provenance: "all" | HumanEvent["metadata"]["provenance"]; kind: "all" | ResourceKind; period?: EventPeriodFilter }
-export const defaultEventFilter = (): EventFilter => ({ text: "", decision: "all", provenance: "all", kind: "all", period: "all" });
+export interface EventFilter { text: string; decision: "all" | "allow" | "deny" | "review" | "none"; provenance: "all" | HumanEvent["metadata"]["provenance"]; kind: "all" | ResourceKind; period?: EventPeriodFilter; periodReference?: string | null }
+export const defaultEventFilter = (): EventFilter => ({ text: "", decision: "all", provenance: "all", kind: "all", period: "all", periodReference: null });
 const periodWindowMs: Record<Exclude<EventPeriodFilter, "all">, number> = {
   "24h": 24 * 60 * 60 * 1000,
   "7d": 7 * 24 * 60 * 60 * 1000,
@@ -227,11 +227,13 @@ const periodWindowMs: Record<Exclude<EventPeriodFilter, "all">, number> = {
 export function filterEvents(events: HumanEvent[], filter: EventFilter, nowMs = Date.now()): HumanEvent[] {
   const terms = searchTerms(filter.text);
   const period = filter.period ?? "all";
-  const cutoff = period === "all" ? null : nowMs - periodWindowMs[period];
+  const hasReference = typeof filter.periodReference === "string" && filter.periodReference.length > 0;
+  const referenceMs = hasReference ? Date.parse(filter.periodReference as string) : nowMs;
+  const cutoff = period === "all" ? null : (Number.isFinite(referenceMs) ? referenceMs - periodWindowMs[period] : Number.NaN);
   return events.filter(({ metadata }) => {
     if (cutoff !== null) {
       const received = Date.parse(metadata.received_at);
-      if (!Number.isFinite(received) || received < cutoff) return false;
+      if (!Number.isFinite(received) || !Number.isFinite(cutoff) || received < cutoff || received > referenceMs) return false;
     }
     return (filter.decision === "all" || (filter.decision === "none" ? metadata.decision === null : metadata.decision === filter.decision)) &&
       (filter.provenance === "all" || metadata.provenance === filter.provenance) &&

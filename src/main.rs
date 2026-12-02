@@ -648,10 +648,14 @@ fn main() -> Result<()> {
     ) {
         std::process::exit(code);
     }
-    run()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
+        .build()
+        .context("build tokio runtime")?;
+    runtime.block_on(run())
 }
 
-#[tokio::main]
 async fn run() -> Result<()> {
     let matches = Cli::command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());

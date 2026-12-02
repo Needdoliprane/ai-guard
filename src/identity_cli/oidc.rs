@@ -101,7 +101,7 @@ impl AuthHttp {
         let origin = http::validate_origin(gateway)?;
         let gateway_trust = super::trust::load(&origin, ca_file)?;
         Ok(Self {
-            http: http::build_http(&origin, &gateway_trust)?,
+            http: http::build_oidc_control_http(&origin, &gateway_trust)?,
             origin,
             gateway_trust,
         })
@@ -392,6 +392,7 @@ pub async fn execute(args: SsoArgs) -> Result<()> {
         profile.native_admission_available != Some(false),
         "The gateway supports OIDC profile discovery and login intent preparation. Native session admission is unavailable. Use a provisioned local human credential or contact the operator."
     );
+    let native_owned = profile.native_admission_available == Some(true);
     let config = profile
         .provider
         .ok_or_else(|| anyhow::anyhow!("OIDC CLI profile is invalid"))?;
@@ -478,6 +479,7 @@ pub async fn execute(args: SsoArgs) -> Result<()> {
         control,
         login,
         intent,
+        !native_owned,
         &mut input,
         &mut cancellation,
     )

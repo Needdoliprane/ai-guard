@@ -290,6 +290,10 @@ impl OwnedProfileExecution {
         &self.client
     }
 
+    fn control(&self, literals: Vec<String>) -> ExecutionControlV1 {
+        ExecutionControlV1::Owned(Arc::clone(&self.client)).with_secrets(literals)
+    }
+
     fn broker_id(&self) -> Uuid {
         self.broker_id
     }
