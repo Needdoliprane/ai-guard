@@ -31,7 +31,7 @@ export function launchContextLost(error: unknown): boolean {
 }
 export const LAUNCH_OUTCOME_UNKNOWN = "Le résultat du premier envoi reste inconnu : réessayer reprend la même opération.";
 export const SESSION_PHASE_TEXT: Readonly<Record<Exclude<LaunchPhase, "editing" | "launched">, string>> = {
-  preparing: "Préparation retenue par le contrôle…",
+  preparing: "En attente de la réponse du contrôle…",
   prepared: "Préparation retenue. Elle ne lance rien et ne consomme aucune réservation.",
   launching: "Lancement de l’intention préparée exacte…",
   refused: "Refusé par le contrôle : vos droits sur ce périmètre sont à vérifier. Rien n’a été lancé.",

@@ -183,9 +183,13 @@ test("la frappe caractère par caractère conserve les champs connectés et le f
     view.start();
     const targetInput = byKey(view, "sl-target");
     const revisionInput = byKey(view, "sl-revision");
-    // Trigger an initial validation problem, then type char-by-char and verify the DOM node & focus survive every input event.
+    // Trigger an initial validation problem: error must appear once in role="alert" (not duplicated in role="status").
     byKey(view, "sl-prepare").click();
     assert.ok(hasText(view, "identifiant opaque"));
+    const alerts = view.element.descendants().filter((n) => n.attributes.get("role") === "alert" && n.textContent.includes("identifiant opaque"));
+    const statuses = view.element.descendants().filter((n) => n.attributes.get("role") === "status" && n.textContent.includes("identifiant opaque"));
+    assert.equal(alerts.length, 1, "l’erreur de validation apparaît dans une seule région alert");
+    assert.equal(statuses.length, 0, "l’erreur de validation n’est pas dupliquée dans la région status");
     targetInput.focus();
     for (const ch of secondUuid) {
       targetInput.value += ch;
@@ -205,7 +209,8 @@ test("la frappe caractère par caractère conserve les champs connectés et le f
     const prepareBtn = byKey(view, "sl-prepare");
     prepareBtn.click();
     assert.equal(prepareBtn.disabled, true, "le bouton est désactivé pendant l’envoi de préparation");
-    assert.ok(hasText(view, "Préparation retenue par le contrôle…"), "le statut en cours est affiché pendant l’attente");
+    assert.ok(hasText(view, "En attente de la réponse du contrôle…"), "le statut d’attente est affiché sans anticiper l’acceptation");
+    assert.equal(hasText(view, "Préparation retenue"), false, "aucune acceptation n’est annoncée avant la réponse du contrôle");
     resolvePrepare(prepareReceipt(uuid));
     await tick();
     assert.ok(hasText(view, "Préparation retenue"));

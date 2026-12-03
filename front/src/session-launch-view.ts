@@ -230,7 +230,7 @@ export class SessionLaunchView {
       const target = this.#targetInput.value.trim();
       const revisionText = this.#revisionInput.value.trim();
       this.#problem = targetReferenceProblem(target, revisionText);
-      if (this.#problem) { this.#paintForm(); this.#say(TARGET_PROBLEM_TEXT[this.#problem]); return; }
+      if (this.#problem) { this.#paintForm(); return; }
       const revision = Number(revisionText);
       const expiresAt = new Date(this.#now() + SESSION_PREPARE_TTL_MS).toISOString();
       this.#intent = { target, revision, expiresAt, key: JSON.stringify([target, revision, expiresAt]) };

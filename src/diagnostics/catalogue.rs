@@ -242,21 +242,21 @@ catalogue! {
     LayoutTargetAbsent = "layout.target_absent" {
         axis: Layout, status: Error, basis: Observed,
         message: "The inspected directory does not exist.",
-        action: "For a native V1 local installation run agentsandbox human-sources initialize-native --output-dir {target} --tenant-id default, then inspect it with ai-guard-diagnose --tenants-file DIR/tenants.json. For an SSO installation run agentsandbox setup prepare --input MANIFEST --output-dir NEW_DIR. If a preparation was interrupted, pass the retained staging directory that setup prepare printed as --installation-dir DIR.",
+        action: "For a native V1 local installation with an initial administrator run agentsandbox human-sources initialize-native --output-dir {target} --tenant-id default --initial-operator-name NAME --initial-operator-organization ORG (omit the operator options only if no initial administrator is needed), then inspect it with ai-guard-diagnose --tenants-file DIR/tenants.json. For an SSO installation run agentsandbox setup prepare --input MANIFEST --output-dir NEW_DIR. If a preparation was interrupted, pass the retained staging directory that setup prepare printed as --installation-dir DIR.",
         variants: &[
             TextVariant {
                 name: "default",
                 message: Some("No target was given and the default directory .agentsandbox does not exist in the current directory."),
-                action: Some("If an installation exists elsewhere, pass it with --config-dir DIR or --installation-dir DIR. For a native V1 local installation, pass --tenants-file FILE, or create one here with agentsandbox human-sources initialize-native --output-dir {target} --tenant-id default; for an SSO installation run agentsandbox setup prepare --input MANIFEST --output-dir NEW_DIR. If a preparation was interrupted, pass the retained staging directory that setup prepare printed as --installation-dir DIR."),
+                action: Some("If an installation exists elsewhere, pass it with --config-dir DIR or --installation-dir DIR. For a native V1 local installation, pass --tenants-file FILE, or create one here with agentsandbox human-sources initialize-native --output-dir {target} --tenant-id default --initial-operator-name NAME --initial-operator-organization ORG (omit the operator options only if no initial administrator is needed); for an SSO installation run agentsandbox setup prepare --input MANIFEST --output-dir NEW_DIR. If a preparation was interrupted, pass the retained staging directory that setup prepare printed as --installation-dir DIR."),
             },
             TextVariant {
                 name: "given",
                 message: Some("The directory given on the command line does not exist."),
-                action: Some("Check the path first: if the installation is elsewhere, run this tool again with that directory or --tenants-file FILE. To create a native V1 local installation at this path run agentsandbox human-sources initialize-native --output-dir {target} --tenant-id default, then inspect it with ai-guard-diagnose --tenants-file DIR/tenants.json; for an SSO installation run agentsandbox setup prepare --input MANIFEST --output-dir NEW_DIR. If a preparation was interrupted, pass the retained staging directory that setup prepare printed as --installation-dir DIR."),
+                action: Some("Check the path first: if the installation is elsewhere, run this tool again with that directory or --tenants-file FILE. To create a native V1 local installation with an initial administrator at this path run agentsandbox human-sources initialize-native --output-dir {target} --tenant-id default --initial-operator-name NAME --initial-operator-organization ORG (omit the operator options only if no initial administrator is needed), then inspect it with ai-guard-diagnose --tenants-file DIR/tenants.json; for an SSO installation run agentsandbox setup prepare --input MANIFEST --output-dir NEW_DIR. If a preparation was interrupted, pass the retained staging directory that setup prepare printed as --installation-dir DIR."),
             },
         ],
         commands: &[
-            product(&["human-sources", "initialize-native"], &["--output-dir", "--tenant-id"]),
+            product(&["human-sources", "initialize-native"], &["--output-dir", "--tenant-id", "--initial-operator-name", "--initial-operator-organization"]),
             product(&["setup", "prepare"], &["--input", "--output-dir"]),
             tool(&["--tenants-file", "--config-dir", "--installation-dir"]),
         ],
@@ -264,7 +264,7 @@ catalogue! {
     LayoutUnrecognized = "layout.unrecognized" {
         axis: Layout, status: Error, basis: Observed,
         message: "This directory exists but holds neither the historical layout nor a prepared installation: it is not an ai-guard installation.",
-        action: "Give the directory of an existing installation, or create a new one in a new directory with agentsandbox human-sources initialize-native --output-dir DIR --tenant-id default (local) or agentsandbox setup prepare --input MANIFEST --output-dir NEW_DIR (SSO).",
+        action: "Give the directory of an existing installation, or create a new one in a new directory with agentsandbox human-sources initialize-native --output-dir DIR --tenant-id default --initial-operator-name NAME --initial-operator-organization ORG (local, with an initial administrator) or agentsandbox setup prepare --input MANIFEST --output-dir NEW_DIR (SSO).",
         variants: &[
             TextVariant {
                 name: "gateway_files",
@@ -278,7 +278,7 @@ catalogue! {
             },
         ],
         commands: &[
-            product(&["human-sources", "initialize-native"], &["--output-dir", "--tenant-id"]),
+            product(&["human-sources", "initialize-native"], &["--output-dir", "--tenant-id", "--initial-operator-name", "--initial-operator-organization"]),
             product(&["setup", "prepare"], &["--input", "--output-dir"]),
             tool(&["--tenants-file", "--oidc-config"]),
         ],

@@ -72,14 +72,14 @@ LAYOUT
           directory.
           scope    input config_dir
           basis    observed
-          action   If an installation exists elsewhere, pass it with --tenants-file FILE,
-                   --installation-dir DIR or --config-dir DIR. To create a native V1 local
-                   installation here run agentsandbox human-sources initialize-native --output-dir
-                   "<config>" --tenant-id default, then inspect it with ai-guard-diagnose
-                   --tenants-file DIR/tenants.json; for an SSO installation run agentsandbox setup
-                   prepare --input MANIFEST --output-dir NEW_DIR. If a preparation was interrupted,
-                   pass the retained staging directory that setup prepare printed as
-                   --installation-dir DIR.
+          action   If an installation exists elsewhere, pass it with --config-dir DIR or
+                   --installation-dir DIR. For a native V1 local installation, pass --tenants-file
+                   FILE, or create one here with agentsandbox human-sources initialize-native
+                   --output-dir "<config>" --tenant-id default --initial-operator-name NAME
+                   --initial-operator-organization ORG (omit the operator options only if no initial
+                   administrator is needed); for an SSO installation run agentsandbox setup prepare
+                   --input MANIFEST --output-dir NEW_DIR. If a preparation was interrupted, pass the
+                   retained staging directory that setup prepare printed as --installation-dir DIR.
 ```
 
 `"<config>"` is a placeholder for your directory. Add `--show-paths` to print absolute paths, in the facts and in the actions. The complete output is [report.first-run.txt](examples/report.first-run.txt).
@@ -610,8 +610,8 @@ Native setup writes its marker before the intent and publishes the closure as it
 
 | Situation | Finding | Action |
 |---|---|---|
-| The directory does not exist | `layout.target_absent` | Check the path first, or pass the directory of an installation that exists elsewhere. Otherwise create an installation with `init` or `setup prepare`. |
-| The directory holds no recognised layout | `layout.unrecognized` | Give the directory passed to `init`, or the one created by `setup prepare`. For files without a setup record, use `--tenants-file` for `tenants.json` and `--oidc-config` for `oidc.json`. The two options work separately or together in file mode. When its name has the form of a staging name, its registry was read to tell what the directory is, and the message says so. |
+| The directory does not exist | `layout.target_absent` | Check the path first, or pass the directory or `--tenants-file` of an installation that exists elsewhere. Otherwise create a native V1 local installation with `agentsandbox human-sources initialize-native --output-dir DIR --tenant-id default --initial-operator-name NAME --initial-operator-organization ORG` (recommended for initial nominative administration) or an SSO installation with `setup prepare` (`init` applies only to historical layouts). |
+| The directory holds no recognised layout | `layout.unrecognized` | Pass `--tenants-file` for a native V1 local registry (`tenants.json`), `--oidc-config` for `oidc.json`, the directory created by `setup prepare`, or (for historical layouts only) the directory passed to `init`. The two file-mode options work separately or together. When its name has the form of a staging name, its registry was read to tell what the directory is, and the message says so. |
 | A prepared installation given as `--config-dir` | `layout.prepared_passed_as_config_dir` | Pass it as `--installation-dir`. |
 | A historical directory given as `--installation-dir` | `layout.historical_passed_as_installation_dir` | Pass it as `--config-dir`. |
 | Both layouts in one directory | `layout.mixed` | Preserve the directory. Do not initialise it again; use a separate directory for the legacy commands. |

@@ -1005,6 +1005,19 @@ impl LaunchFixture {
         Ok(())
     }
 
+    /// Advance only tenant A's SQLite control clock inside this test fixture so
+    /// preparation expiration tests stay deterministic under parallel load.
+    fn advance_tenant_a_clock(&self, seconds: i64) -> anyhow::Result<()> {
+        let tenant = self
+            .state
+            .tenants
+            .iter()
+            .find(|tenant| tenant.tenant_id == "tenant-a")
+            .unwrap();
+        tenant.store.sqlite()?.advance_test_clock(seconds);
+        Ok(())
+    }
+
     async fn prepare(
         &self,
         bearer: &str,
@@ -2508,9 +2521,11 @@ async fn cross_session_oidc_replay_and_consume_do_not_leak_state() -> anyhow::Re
     let (status, live_prepared) = fixture.prepare(&first, &first_context, live_op).await?;
     assert_eq!(status, StatusCode::OK, "{live_prepared}");
 
-    // Also prepare a short-lived preparation and wait for it to genuinely expire.
+    // Also prepare a bounded-lifetime preparation with ample headroom under
+    // parallel test load, then advance only this fixture's control clock past
+    // its deadline so expiration is deterministic.
     let expiring_op = Uuid::new_v4();
-    let short_deadline = (chrono::Utc::now() + chrono::Duration::seconds(2))
+    let short_deadline = (chrono::Utc::now() + chrono::Duration::seconds(60))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let (status, expiring_prepared) = call_with_context(
         &fixture.public,
@@ -2527,12 +2542,7 @@ async fn cross_session_oidc_replay_and_consume_do_not_leak_state() -> anyhow::Re
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "{expiring_prepared}");
-    let expiring_at =
-        chrono::DateTime::parse_from_rfc3339(expiring_prepared["expires_at"].as_str().unwrap())?
-            .with_timezone(&chrono::Utc);
-    while chrono::Utc::now() <= expiring_at {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    fixture.advance_tenant_a_clock(65)?;
 
     // Positive control: the original session itself gets `400 invalid_request`
     // because the preparation has expired.

@@ -386,6 +386,8 @@ pub struct Store {
     review_authority: Option<review_authority::RetainedReviewAuthority>,
     #[cfg(test)]
     read_test_observer: read_test_observer::ReadTestObserver,
+    #[cfg(test)]
+    test_clock_offset_seconds: std::sync::atomic::AtomicI64,
 }
 
 struct SupervisionOrigin {
@@ -1330,7 +1332,27 @@ impl Store {
             review_authority: None,
             #[cfg(test)]
             read_test_observer: read_test_observer::ReadTestObserver::default(),
+            #[cfg(test)]
+            test_clock_offset_seconds: std::sync::atomic::AtomicI64::new(0),
         }
+    }
+    pub(super) fn control_now(&self) -> chrono::DateTime<chrono::Utc> {
+        #[cfg(test)]
+        {
+            let offset = self
+                .test_clock_offset_seconds
+                .load(std::sync::atomic::Ordering::SeqCst);
+            chrono::Utc::now() + chrono::Duration::seconds(offset)
+        }
+        #[cfg(not(test))]
+        {
+            chrono::Utc::now()
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn advance_test_clock(&self, seconds: i64) {
+        self.test_clock_offset_seconds
+            .fetch_add(seconds, std::sync::atomic::Ordering::SeqCst);
     }
     /// Another connection to this live origin; no caller-selected identity or path.
     /// An independent open remains maintenance-only even for this same pathname.

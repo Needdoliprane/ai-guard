@@ -72,14 +72,14 @@ LAYOUT
           directory.
           scope    input config_dir
           basis    observed
-          action   If an installation exists elsewhere, pass it with --tenants-file FILE,
-                   --installation-dir DIR or --config-dir DIR. To create a native V1 local
-                   installation here run agentsandbox human-sources initialize-native --output-dir
-                   "<config>" --tenant-id default, then inspect it with ai-guard-diagnose
-                   --tenants-file DIR/tenants.json; for an SSO installation run agentsandbox setup
-                   prepare --input MANIFEST --output-dir NEW_DIR. If a preparation was interrupted,
-                   pass the retained staging directory that setup prepare printed as
-                   --installation-dir DIR.
+          action   If an installation exists elsewhere, pass it with --config-dir DIR or
+                   --installation-dir DIR. For a native V1 local installation, pass --tenants-file
+                   FILE, or create one here with agentsandbox human-sources initialize-native
+                   --output-dir "<config>" --tenant-id default --initial-operator-name NAME
+                   --initial-operator-organization ORG (omit the operator options only if no initial
+                   administrator is needed); for an SSO installation run agentsandbox setup prepare
+                   --input MANIFEST --output-dir NEW_DIR. If a preparation was interrupted, pass the
+                   retained staging directory that setup prepare printed as --installation-dir DIR.
 ```
 
 `"<config>"` tient lieu de votre répertoire. Ajouter `--show-paths` pour imprimer les chemins absolus, dans les faits et dans les actions. La sortie complète est [report.first-run.txt](examples/report.first-run.txt).
@@ -610,8 +610,8 @@ La préparation native écrit son marqueur avant l’intention et publie la clô
 
 | Situation | Constat | Action |
 |---|---|---|
-| Le répertoire n'existe pas | `layout.target_absent` | Vérifier d'abord le chemin, ou passer le répertoire d'une installation qui existe ailleurs. Sinon créer une installation par `init` ou `setup prepare`. |
-| Le répertoire ne contient aucune disposition reconnue | `layout.unrecognized` | Donner le répertoire passé à `init`, ou celui créé par `setup prepare`. Pour les fichiers sans enregistrement de setup, utiliser `--tenants-file` pour `tenants.json` et `--oidc-config` pour `oidc.json`. Les deux options s’utilisent séparément ou ensemble en mode fichier. Quand son nom a la forme d'un nom de staging, son registre a été lu pour dire ce qu'est le répertoire, et le message le dit. |
+| Le répertoire n'existe pas | `layout.target_absent` | Vérifier d'abord le chemin, ou passer le répertoire ou `--tenants-file` d'une installation qui existe ailleurs. Sinon créer une installation locale native V1 par `agentsandbox human-sources initialize-native --output-dir DIR --tenant-id default --initial-operator-name NAME --initial-operator-organization ORG` (recommandé pour disposer du premier administrateur nominatif) ou une installation SSO par `setup prepare` (`init` ne concerne que les dispositions historiques). |
+| Le répertoire ne contient aucune disposition reconnue | `layout.unrecognized` | Passer `--tenants-file` pour un registre natif V1 (`tenants.json`), `--oidc-config` pour `oidc.json`, le répertoire créé par `setup prepare`, ou (uniquement pour les dispositions historiques) celui passé à `init`. Les deux options en mode fichier s’utilisent séparément ou ensemble. Quand son nom a la forme d'un nom de staging, son registre a été lu pour dire ce qu'est le répertoire, et le message le dit. |
 | Une installation préparée donnée en `--config-dir` | `layout.prepared_passed_as_config_dir` | La passer en `--installation-dir`. |
 | Un répertoire historique donné en `--installation-dir` | `layout.historical_passed_as_installation_dir` | Le passer en `--config-dir`. |
 | Les deux dispositions dans un même répertoire | `layout.mixed` | Préserver le répertoire. Ne pas l'initialiser de nouveau ; employer un répertoire distinct pour les commandes historiques. |

@@ -537,7 +537,7 @@ impl Store {
             existing.unwrap_or(0) == command.expected_revision as i64,
             IdentityFailureV1::Conflict
         );
-        let clock = workload::capture_control_time(&tx)?;
+        let clock = workload::control_time_at(&tx, self.control_now())?;
         let mut event = Event::new(TARGET_PROVISION_KIND);
         event.id = provision_event_id(command.operation_id);
         event.timestamp = crate::broker_registry::format_time(clock.at());
@@ -642,7 +642,7 @@ impl Store {
             initiator.oidc_session.is_some() == initiator.not_after.is_some(),
             IdentityFailureV1::InvalidRequest
         );
-        let clock = workload::capture_control_time(&tx)?;
+        let clock = workload::control_time_at(&tx, self.control_now())?;
         let requested = chrono::DateTime::parse_from_rfc3339(&request.expires_at)
             .map_err(|_| failure(IdentityFailureV1::InvalidRequest))?
             .with_timezone(&chrono::Utc);
@@ -812,7 +812,7 @@ impl Store {
         // caller never receives the retained receipt.
         let current = authorize_prepare(&tx, scope, &self.tenant_id)?;
         initiator.validate(&current)?;
-        let clock = workload::capture_control_time(&tx)?;
+        let clock = workload::control_time_at(&tx, self.control_now())?;
         let input_hash = request.input_hash()?;
         let operation_id = request.operation_id.to_string();
         if let Some(row) = launch_row(&tx, &operation_id)? {
