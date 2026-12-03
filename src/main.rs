@@ -196,6 +196,9 @@ struct GatewayArgs {
     /// Explicit public CA bundle; replaces embedded roots for this backend only.
     #[arg(long, env = "JEV_CA_FILE", hide_env_values = true)]
     jev_ca_file: Option<PathBuf>,
+    /// Optional Mode 2 AIFM-023 control plane configuration; omitted means Standalone Mode 1.
+    #[arg(long)]
+    aifm_config: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -530,6 +533,7 @@ async fn serve_owned_human_gateway(
     args: &GatewayArgs,
     tenants: Vec<gateway_config::ConfiguredTenant>,
     policy: Policy,
+    policy_bytes: Vec<u8>,
     jev: Option<JevBackend>,
     redactor: Redactor,
 ) -> Result<()> {
@@ -549,7 +553,8 @@ async fn serve_owned_human_gateway(
         redactor.clone(),
     )?
     .open_owned_gateway(args.require_native_compose_binding)?;
-    serve_prepared_owned_human_gateway(args, tenants, prepared, policy, jev, redactor).await
+    serve_prepared_owned_human_gateway(args, tenants, prepared, policy, policy_bytes, jev, redactor)
+        .await
 }
 
 async fn serve_prepared_owned_human_gateway(
@@ -557,6 +562,7 @@ async fn serve_prepared_owned_human_gateway(
     tenants: Vec<gateway_config::ConfiguredTenant>,
     prepared: gateway_config::human_sources::OwnedGatewaySources,
     policy: Policy,
+    policy_bytes: Vec<u8>,
     jev: Option<JevBackend>,
     redactor: Redactor,
 ) -> Result<()> {
@@ -566,7 +572,20 @@ async fn serve_prepared_owned_human_gateway(
         .filter(|tenant| tenant.storage.is_owned_mysql())
         .map(|tenant| tenant.tenant_id.clone())
         .collect::<Vec<_>>();
+    let aifm_attachment = match args.aifm_config.as_deref() {
+        Some(aifm_path) => Some(agentsandbox::aifm::AifmService::open_from_config(
+            aifm_path,
+            policy.clone(),
+            &policy_bytes,
+            Some(args.policy.clone()),
+            &redactor,
+        )?),
+        None => None,
+    };
     let mut state = GatewayState::for_owned_human_sources(prepared.bundle, policy, jev, redactor)?;
+    if let Some((aifm_service, live_policy, aifm_redactor)) = aifm_attachment {
+        state = state.with_aifm(aifm_service, live_policy, aifm_redactor);
+    }
     // Construction reserves cleanup before any later fallible builder/bind.
     let server = GatewayServer::new_owned(
         state.control_recovery_retirement(),
@@ -801,10 +820,12 @@ async fn run() -> Result<()> {
             if let Some(backend) = &jev {
                 backend.validate_redaction(&redactor)?;
             }
-            let policy: Policy = serde_json::from_slice(&read_trusted_policy_file(&args.policy)?)
-                .context("Politique locale invalide")?;
+            let policy_bytes = read_trusted_policy_file(&args.policy)?;
+            let policy: Policy =
+                serde_json::from_slice(&policy_bytes).context("Politique locale invalide")?;
             gateway_config::validate_policies_for(&tenants, args.max_events, args.audit_max_bytes)?;
-            return serve_owned_human_gateway(&args, tenants, policy, jev, redactor).await;
+            return serve_owned_human_gateway(&args, tenants, policy, policy_bytes, jev, redactor)
+                .await;
         }
         Command::Dashboard(args) => {
             validate_bind(args.listen, args.container_listen)?;

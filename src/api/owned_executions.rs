@@ -280,14 +280,21 @@ async fn operate(
             }
             work.charge_write_quota()?;
             let screen = work.redactor().clone();
-            let policy = Arc::clone(&work.state().policy);
+            let policy = work.state().policy.load_full();
             let quota = work.worker_quota().clone();
             let result = work
                 .run(move |store, access, window, facts, broker| {
                     with_oidc_admits(oidc.as_deref(), |check| {
                         store
                             .owned_supervised_reservation(
-                                access, window, facts, broker, &request, &screen, &policy, &quota,
+                                access,
+                                window,
+                                facts,
+                                broker,
+                                &request,
+                                &screen,
+                                &policy.policy,
+                                &quota,
                                 check,
                             )
                             .map(|inner| inner.map_err(reservation_refusal))

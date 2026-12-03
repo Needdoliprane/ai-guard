@@ -1,0 +1,468 @@
+//! Closed versioned DTOs and error envelopes for the AIFM-023 control plane.
+use axum::http::StatusCode;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub const POLICY_REVISION_REQUEST_V1: &str = "ai-guard.policy-revision-request.v1";
+pub const POLICY_REVISION_OBSERVATION_V1: &str = "ai-guard.policy-revision-observation.v1";
+pub const POLICY_ACTIVATION_REQUEST_V1: &str = "ai-guard.policy-activation-request.v1";
+pub const POLICY_ACTIVATION_OBSERVATION_V1: &str = "ai-guard.policy-activation-observation.v1";
+pub const POLICY_OBSERVATION_V1: &str = "ai-guard.policy-observation.v1";
+pub const MISSION_OPERATION_REQUEST_V1: &str = "ai-guard.mission-operation-request.v1";
+pub const MISSION_OBSERVATION_V1: &str = "ai-guard.mission-observation.v1";
+pub const MISSION_CANCEL_REQUEST_V1: &str = "ai-guard.mission-cancel-request.v1";
+pub const MISSION_REMOVE_REQUEST_V1: &str = "ai-guard.mission-remove-request.v1";
+pub const AIFM_ERROR_V1: &str = "ai-guard.aifm-error.v1";
+
+pub fn valid_sha256_prefixed(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hex_part| {
+        hex_part.len() == 64
+            && hex_part
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+pub fn valid_git_commit_sha(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn valid_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && (value.as_bytes()[0].is_ascii_lowercase() || value.as_bytes()[0].is_ascii_digit())
+        && value.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
+pub fn valid_positive_i64(value: u64) -> bool {
+    value >= 1 && value <= i64::MAX as u64
+}
+
+pub fn valid_nonempty_text(value: &str, max_len: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_len
+        && !value.trim().is_empty()
+        && !value.chars().any(char::is_control)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PutPolicyRevisionRequestV1 {
+    pub schema_version: String,
+    pub operation_id: Uuid,
+    pub revision: u64,
+    pub content_base64: String,
+    pub content_sha256: String,
+    pub profile: String,
+    pub administrator_id: Uuid,
+}
+
+impl PutPolicyRevisionRequestV1 {
+    pub fn validate(&self, path_revision: u64) -> Result<(), &'static str> {
+        if self.schema_version != POLICY_REVISION_REQUEST_V1 {
+            return Err("invalid schema_version");
+        }
+        if self.operation_id.is_nil() || self.administrator_id.is_nil() {
+            return Err("nil UUID");
+        }
+        if !valid_positive_i64(self.revision) || self.revision != path_revision {
+            return Err("revision invalid or mismatches path");
+        }
+        if self.content_base64.is_empty() || self.content_base64.len() > 512 * 1024 {
+            return Err("content_base64 empty or exceeds limit");
+        }
+        if !valid_sha256_prefixed(&self.content_sha256) {
+            return Err("invalid content_sha256");
+        }
+        if !valid_name(&self.profile) {
+            return Err("invalid profile");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyRevisionObservationV1 {
+    pub schema_version: String,
+    pub operation_id: Uuid,
+    pub revision: u64,
+    pub content_sha256: String,
+    pub administrator_id: Uuid,
+    pub profile: String,
+    pub state: String,
+    pub observed_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyActivationRequestV1 {
+    pub schema_version: String,
+    pub operation_id: Uuid,
+    pub revision: u64,
+    pub content_sha256: String,
+    pub expected_generation: u64,
+    pub administrator_id: Uuid,
+}
+
+impl PolicyActivationRequestV1 {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.schema_version != POLICY_ACTIVATION_REQUEST_V1 {
+            return Err("invalid schema_version");
+        }
+        if self.operation_id.is_nil() || self.administrator_id.is_nil() {
+            return Err("nil UUID");
+        }
+        if !valid_positive_i64(self.revision) || !valid_positive_i64(self.expected_generation) {
+            return Err("invalid revision or expected_generation");
+        }
+        if !valid_sha256_prefixed(&self.content_sha256) {
+            return Err("invalid content_sha256");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyActivationObservationV1 {
+    pub schema_version: String,
+    pub operation_id: Uuid,
+    pub revision: u64,
+    pub content_sha256: String,
+    pub administrator_id: Uuid,
+    pub expected_generation: u64,
+    pub state: String,
+    pub instance_id: Uuid,
+    pub policy_generation: u64,
+    pub activated_at: i64,
+    pub observed_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyObservationV1 {
+    pub schema_version: String,
+    pub installation_id: Uuid,
+    pub revision: u64,
+    pub content_sha256: String,
+    pub policy_generation: u64,
+    pub observed_at: i64,
+    pub instance_id: Uuid,
+    pub freshness_window_seconds: u64,
+    pub fresh: bool,
+    pub replica_divergent: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MissionAssignmentV1 {
+    pub mission_id: Uuid,
+    pub tenant_id: Uuid,
+    pub project_id: Uuid,
+    pub run_id: Uuid,
+    pub attempt_id: Uuid,
+    pub generation: u64,
+    pub workflow: String,
+    pub revision: u64,
+    pub installation_id: Uuid,
+    pub policy_digest: String,
+    pub image_digest: String,
+    pub expires_at: i64,
+}
+
+impl MissionAssignmentV1 {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.mission_id.is_nil()
+            || self.tenant_id.is_nil()
+            || self.project_id.is_nil()
+            || self.run_id.is_nil()
+            || self.attempt_id.is_nil()
+            || self.installation_id.is_nil()
+        {
+            return Err("mission assignment contains nil UUID");
+        }
+        if !valid_positive_i64(self.generation)
+            || !valid_positive_i64(self.revision)
+            || self.expires_at <= 0
+        {
+            return Err("mission assignment contains invalid numeric bound");
+        }
+        if !valid_name(&self.workflow) {
+            return Err("invalid workflow name");
+        }
+        if !valid_sha256_prefixed(&self.policy_digest) || !valid_sha256_prefixed(&self.image_digest)
+        {
+            return Err("invalid policy_digest or image_digest");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MissionOperationRequestV1 {
+    pub schema_version: String,
+    pub operation_id: Uuid,
+    pub mission: MissionAssignmentV1,
+    pub workflow_digest: String,
+    pub expected_policy_generation: u64,
+    pub profile: String,
+    pub source_commit: String,
+}
+
+impl MissionOperationRequestV1 {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.schema_version != MISSION_OPERATION_REQUEST_V1 {
+            return Err("invalid schema_version");
+        }
+        if self.operation_id.is_nil() {
+            return Err("nil operation_id");
+        }
+        self.mission.validate()?;
+        if !valid_sha256_prefixed(&self.workflow_digest) {
+            return Err("invalid workflow_digest");
+        }
+        if !valid_positive_i64(self.expected_policy_generation) {
+            return Err("invalid expected_policy_generation");
+        }
+        if !valid_name(&self.profile) {
+            return Err("invalid profile");
+        }
+        if !valid_git_commit_sha(&self.source_commit) {
+            return Err("invalid source_commit");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkloadIdentityV1 {
+    pub issuer: String,
+    pub subject: String,
+    pub tenant_id: Uuid,
+    pub installation_id: Uuid,
+    pub instance_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionOperationStateV1 {
+    Accepted,
+    PodObserved,
+    Refused,
+    Failed,
+    Cancelled,
+    Removed,
+}
+
+impl MissionOperationStateV1 {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::PodObserved => "pod_observed",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Removed => "removed",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "accepted" => Some(Self::Accepted),
+            "pod_observed" => Some(Self::PodObserved),
+            "refused" => Some(Self::Refused),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            "removed" => Some(Self::Removed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MissionObservationV1 {
+    pub schema_version: String,
+    pub operation_id: Uuid,
+    pub admission_id: Uuid,
+    pub accepted: bool,
+    pub state: MissionOperationStateV1,
+    pub generation: u64,
+    pub policy_generation: u64,
+    pub cluster_id: String,
+    pub namespace: String,
+    pub job_name: String,
+    pub job_uid: Option<String>,
+    pub pod_name: Option<String>,
+    pub pod_uid: Option<String>,
+    pub pod_replacement_detected: bool,
+    pub identity: Option<WorkloadIdentityV1>,
+    pub observed_at: i64,
+    pub mission: MissionAssignmentV1,
+    pub tenant_id: Uuid,
+    pub installation_id: Uuid,
+    pub workflow_digest: String,
+    pub profile: String,
+    pub source_commit: String,
+    pub last_request_id: Uuid,
+    pub last_request_action: String,
+    pub terminal: bool,
+    pub terminal_reason: Option<String>,
+    pub resources_absent: bool,
+    pub cleanup_confirmed: bool,
+    pub revocation_reason: Option<String>,
+    pub revoked_at: Option<i64>,
+}
+
+/// Wire-compatible superset of AIFM C12's `Admission` observation consumed by
+/// `GuardClient.observe_admission(mission_id)`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MissionAdmissionViewV1 {
+    pub schema_version: String,
+    pub operation_id: Uuid,
+    pub admission_id: Uuid,
+    pub accepted: bool,
+    pub state: MissionOperationStateV1,
+    pub generation: u64,
+    pub policy_generation: u64,
+    pub cluster_id: String,
+    pub namespace: String,
+    pub job_name: String,
+    pub job_uid: Option<String>,
+    pub pod_name: Option<String>,
+    pub pod_uid: Option<String>,
+    pub pod_replacement_detected: bool,
+    pub mission: MissionAssignmentV1,
+    pub identity: Option<WorkloadIdentityV1>,
+    pub observed_at: i64,
+    pub revocation_reason: Option<String>,
+    pub revoked_at: Option<i64>,
+}
+
+impl From<MissionObservationV1> for MissionAdmissionViewV1 {
+    fn from(value: MissionObservationV1) -> Self {
+        Self {
+            schema_version: MISSION_OBSERVATION_V1.into(),
+            operation_id: value.operation_id,
+            admission_id: value.admission_id,
+            accepted: value.accepted,
+            state: value.state,
+            generation: value.generation,
+            policy_generation: value.policy_generation,
+            cluster_id: value.cluster_id,
+            namespace: value.namespace,
+            job_name: value.job_name,
+            job_uid: value.job_uid,
+            pod_name: value.pod_name,
+            pod_uid: value.pod_uid,
+            pod_replacement_detected: value.pod_replacement_detected,
+            mission: value.mission,
+            identity: value.identity,
+            observed_at: value.observed_at,
+            revocation_reason: value.revocation_reason,
+            revoked_at: value.revoked_at,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MissionMutationRequestV1 {
+    pub schema_version: String,
+    pub request_id: Uuid,
+    pub expected_generation: u64,
+    pub job_uid: Option<String>,
+    pub pod_uid: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl MissionMutationRequestV1 {
+    pub fn validate(&self, expected_schema: &str, operation_id: Uuid) -> Result<(), &'static str> {
+        if self.schema_version != expected_schema {
+            return Err("invalid mutation schema_version");
+        }
+        if self.request_id.is_nil() || self.request_id == operation_id {
+            return Err("mutation request_id must be a distinct non-nil UUID");
+        }
+        if !valid_positive_i64(self.expected_generation) {
+            return Err("invalid expected_generation");
+        }
+        for uid in [&self.job_uid, &self.pod_uid].into_iter().flatten() {
+            if !Uuid::parse_str(uid)
+                .is_ok_and(|parsed| !parsed.is_nil() && parsed.to_string() == *uid)
+            {
+                return Err("invalid resource UID");
+            }
+        }
+        if let Some(reason) = &self.reason
+            && !valid_nonempty_text(reason, 256)
+        {
+            return Err("invalid mutation reason");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AifmErrorCodeV1 {
+    InvalidRequest,
+    Unauthorized,
+    Forbidden,
+    NotFound,
+    Conflict,
+    QuotaExceeded,
+    SandboxNotQualified,
+    PolicyDivergent,
+    ServiceUnavailable,
+}
+
+impl AifmErrorCodeV1 {
+    pub fn status_code(self) -> StatusCode {
+        match self {
+            Self::InvalidRequest => StatusCode::BAD_REQUEST,
+            Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::Conflict => StatusCode::CONFLICT,
+            Self::QuotaExceeded => StatusCode::TOO_MANY_REQUESTS,
+            Self::SandboxNotQualified | Self::PolicyDivergent | Self::ServiceUnavailable => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        }
+    }
+
+    pub fn retryable(self) -> bool {
+        matches!(self, Self::PolicyDivergent | Self::ServiceUnavailable)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AifmErrorEnvelopeV1 {
+    pub schema_version: String,
+    pub code: AifmErrorCodeV1,
+    pub retryable: bool,
+    pub correlation_id: Uuid,
+}
+
+impl AifmErrorEnvelopeV1 {
+    pub fn new(code: AifmErrorCodeV1, correlation_id: Uuid) -> Self {
+        Self {
+            schema_version: AIFM_ERROR_V1.into(),
+            code,
+            retryable: code.retryable(),
+            correlation_id,
+        }
+    }
+}

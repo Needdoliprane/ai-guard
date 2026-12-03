@@ -563,7 +563,10 @@ async fn modern_route_matrix_closes_before_body_extractors_and_store() {
                 .replace("{operation_id}", "synthetic")
                 .replace("{arm_id}", "synthetic")
                 .replace("{membership_id}", "synthetic")
-                .replace("{session_id}", "915e4e07-26a2-4d71-a45f-3b602a8dcf93");
+                .replace("{session_id}", "915e4e07-26a2-4d71-a45f-3b602a8dcf93")
+                .replace("{installation_id}", "915e4e07-26a2-4d71-a45f-3b602a8dcf93")
+                .replace("{revision}", "1")
+                .replace("{mission_id}", "915e4e07-26a2-4d71-a45f-3b602a8dcf93");
             let request = axum::http::Request::builder()
                 .method(*method)
                 .uri(&path)

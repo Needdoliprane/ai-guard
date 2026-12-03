@@ -8,7 +8,7 @@ use crate::{
     },
     jev::{JevBackend, JevClient, SelectionSource},
     model::*,
-    policy::{self, Policy},
+    policy::{self, LivePolicyHandle, Policy},
     redaction::Redactor,
     tenancy::validate_tenant_id,
     tenant_store::TenantStore,
@@ -40,6 +40,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod aifm;
 #[cfg(test)]
 mod audit_capacity_tests;
 mod auth;
@@ -288,7 +289,7 @@ pub struct GatewayState {
     tenants: Arc<Vec<TenantState>>,
     credential_index: Arc<CredentialIndex>,
     valid_credentials: bool,
-    policy: Arc<Policy>,
+    policy: Arc<LivePolicyHandle>,
     jev: Option<Arc<JevBackend>>,
     redactor: Arc<Redactor>,
     human: Arc<human::HumanAccessState>,
@@ -297,6 +298,7 @@ pub struct GatewayState {
     io_scope: Arc<store_io::Scope>,
     control_recovery_epoch: Arc<auth::ControlRecoveryAuthEpochV2>,
     owned_human: Option<Arc<human_sources::OwnedHumanGateway>>,
+    aifm: Option<Arc<crate::aifm::AifmService>>,
 }
 impl GatewayState {
     #[cfg(test)]
@@ -352,6 +354,20 @@ impl GatewayState {
         }
         self.oidc = Some(Arc::new(oidc));
         Ok(self)
+    }
+
+    /// Opt-in Mode 2 AIFM-023 control plane attachment. Mode 1 Standalone
+    /// leaves `aifm` as `None` and keeps Store15/16 untouched.
+    pub fn with_aifm(
+        mut self,
+        service: Arc<crate::aifm::AifmService>,
+        live_policy: Arc<LivePolicyHandle>,
+        redactor: Redactor,
+    ) -> Self {
+        self.policy = live_policy;
+        self.redactor = Arc::new(self.redactor.union(&redactor));
+        self.aifm = Some(service);
+        self
     }
     /// Quotas come only from trusted server configuration, never request data.
     pub fn with_worker_quotas(
@@ -566,7 +582,7 @@ impl GatewayState {
                     tenants: Arc::new(Vec::new()),
                     credential_index: Arc::new(CredentialIndex::default()),
                     valid_credentials: false,
-                    policy: Arc::new(policy),
+                    policy: LivePolicyHandle::static_from(policy, None),
                     jev: jev.map(Arc::new),
                     redactor: Arc::new(redactor),
                     human: Arc::new(human::HumanAccessState::disabled()),
@@ -575,6 +591,7 @@ impl GatewayState {
                     io_scope: Arc::default(),
                     control_recovery_epoch: Arc::new(auth::ControlRecoveryAuthEpochV2::new()),
                     owned_human: None,
+                    aifm: None,
                 };
             }
         };
@@ -603,7 +620,7 @@ impl GatewayState {
             ),
             credential_index: Arc::new(credential_index),
             valid_credentials,
-            policy: Arc::new(policy),
+            policy: LivePolicyHandle::static_from(policy, None),
             jev: jev.map(Arc::new),
             redactor: Arc::new(redactor),
             human: Arc::new(human),
@@ -612,6 +629,7 @@ impl GatewayState {
             io_scope: Arc::default(),
             control_recovery_epoch: Arc::new(auth::ControlRecoveryAuthEpochV2::new()),
             owned_human: None,
+            aifm: None,
         }
     }
     pub fn for_tenants(
@@ -716,7 +734,7 @@ impl GatewayState {
             ),
             credential_index: Arc::new(credential_index),
             valid_credentials: true,
-            policy: Arc::new(policy),
+            policy: LivePolicyHandle::static_from(policy, None),
             jev: jev.map(Arc::new),
             redactor: Arc::new(redactor),
             human: Arc::new(human),
@@ -725,6 +743,7 @@ impl GatewayState {
             io_scope: Arc::default(),
             control_recovery_epoch: Arc::new(auth::ControlRecoveryAuthEpochV2::new()),
             owned_human: None,
+            aifm: None,
         })
     }
     fn control_binding(
@@ -1043,6 +1062,7 @@ fn gateway_base_router(state: GatewayState) -> Router {
                 .merge(owned_executions::routes())
                 .merge(kubernetes::routes())
                 .merge(kubernetes_sessions::routes())
+                .merge(aifm::routes())
                 .merge(human::routes()),
         )
         .nest("/api", routes)
@@ -1259,7 +1279,8 @@ async fn decide(
 }
 
 async fn fresh_policy(s: &GatewayState, request: &DecisionRequest) -> (Decision, Value) {
-    let mut decision = policy::evaluate(&s.policy, request);
+    let active_policy = s.policy.load();
+    let mut decision = policy::evaluate(&active_policy.policy, request);
     let mut jev = s.jev.as_ref().map_or(Value::Null, |backend| {
         backend.metadata("skipped_local_policy")
     });
@@ -1397,18 +1418,25 @@ async fn reserve_worker(
         .await?;
     let (decision, jev) = if replay {
         (
-            policy::evaluate(&s.policy, &admission.decision_request),
+            policy::evaluate(&s.policy.load().policy, &admission.decision_request),
             Value::Null,
         )
     } else {
         fresh_policy(&s, &admission.decision_request).await
     };
+    let active_policy = s.policy.load_full();
     let result = tenant
         .blocking(false, move |tenant| {
             tenant
                 .store
                 .sqlite_api()?
-                .admit_worker(&admission, &s.policy, decision, jev, &tenant.worker_quota)
+                .admit_worker(
+                    &admission,
+                    &active_policy.policy,
+                    decision,
+                    jev,
+                    &tenant.worker_quota,
+                )
                 .map_err(control_error)
         })
         .await?;

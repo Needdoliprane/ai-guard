@@ -23,9 +23,10 @@ pub(super) use session::{CreatedClaimResponseV2, CreatedSessionResponseV2};
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_PREFLIGHT_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_CREATE_REQUEST_BYTES: usize = 32 * 1024;
+const MAX_DELETE_REQUEST_BYTES: usize = 4 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 
-pub(super) struct Transport {
+pub(crate) struct Transport {
     client: Client,
     endpoint: String,
     credentials: KubernetesCredentials,
@@ -239,6 +240,129 @@ impl Transport {
             Err(error) => HeldCreateResponse::Uncertain(error),
         })
     }
+
+    /// Bounded JSON GET for fixed Kubernetes control-plane paths.
+    /// Returns `(200, Value)` or `(404, Value::Null)`; rejects other statuses.
+    pub(crate) async fn get_json(&self, path: &str) -> KubernetesResult<(u16, serde_json::Value)> {
+        if !valid_fixed_api_path(path) {
+            return Err(KubernetesError::InvalidAuthority);
+        }
+        let _permit = self
+            .permits
+            .try_acquire()
+            .map_err(|_| KubernetesError::Busy)?;
+        self.credentials.revalidate()?;
+        let response = self
+            .client
+            .get(format!("{}{path}", self.endpoint))
+            .header("accept", "application/json")
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let status = response.status().as_u16();
+        if status == reqwest::StatusCode::NOT_FOUND.as_u16() {
+            let _ = read_response_bytes(response).await;
+            return Ok((status, serde_json::Value::Null));
+        }
+        if status != reqwest::StatusCode::OK.as_u16() {
+            return Err(KubernetesError::ApiRejected(status));
+        }
+        let bytes = read_response_bytes(response).await?;
+        let value =
+            crate::json::decode_unique(&bytes, 64).map_err(|_| KubernetesError::InvalidResponse)?;
+        Ok((status, value))
+    }
+
+    /// Bounded JSON POST for fixed Kubernetes control-plane paths.
+    /// Returns `(200|201|202, Value)` or `(409, Value::Null)`; rejects other statuses.
+    pub(crate) async fn post_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> KubernetesResult<(u16, serde_json::Value)> {
+        if !valid_fixed_api_path(path) {
+            return Err(KubernetesError::InvalidAuthority);
+        }
+        let bytes = serde_json::to_vec(body).map_err(|_| KubernetesError::InvalidResponse)?;
+        if bytes.is_empty() || bytes.len() > MAX_PREFLIGHT_REQUEST_BYTES {
+            return Err(KubernetesError::InvalidResponse);
+        }
+        let _permit = self
+            .permits
+            .try_acquire()
+            .map_err(|_| KubernetesError::Busy)?;
+        self.credentials.revalidate()?;
+        let response = self
+            .client
+            .post(format!("{}{path}", self.endpoint))
+            .header("accept", "application/json")
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let status = response.status().as_u16();
+        if status == reqwest::StatusCode::CONFLICT.as_u16() {
+            let _ = read_response_bytes(response).await;
+            return Ok((status, serde_json::Value::Null));
+        }
+        if !matches!(
+            response.status(),
+            reqwest::StatusCode::OK | reqwest::StatusCode::CREATED | reqwest::StatusCode::ACCEPTED
+        ) {
+            return Err(KubernetesError::ApiRejected(status));
+        }
+        let response_bytes = read_response_bytes(response).await?;
+        let value = crate::json::decode_unique(&response_bytes, 64)
+            .map_err(|_| KubernetesError::InvalidResponse)?;
+        Ok((status, value))
+    }
+
+    /// Bounded JSON DELETE with preconditions body for fixed Kubernetes paths.
+    /// Returns `200|202|404|409|412`; rejects other statuses.
+    pub(crate) async fn delete_json_with_body(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> KubernetesResult<u16> {
+        if !valid_fixed_api_path(path) {
+            return Err(KubernetesError::InvalidAuthority);
+        }
+        let bytes = serde_json::to_vec(body).map_err(|_| KubernetesError::InvalidResponse)?;
+        if bytes.is_empty() || bytes.len() > MAX_DELETE_REQUEST_BYTES {
+            return Err(KubernetesError::InvalidResponse);
+        }
+        let _permit = self
+            .permits
+            .try_acquire()
+            .map_err(|_| KubernetesError::Busy)?;
+        self.credentials.revalidate()?;
+        let response = self
+            .client
+            .delete(format!("{}{path}", self.endpoint))
+            .header("accept", "application/json")
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let status = response.status().as_u16();
+        if matches!(status, 200 | 202 | 404 | 409 | 412) {
+            let _ = read_response_bytes(response).await;
+            Ok(status)
+        } else {
+            Err(KubernetesError::ApiRejected(status))
+        }
+    }
+}
+
+fn valid_fixed_api_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() <= 512
+        && !path.contains("..")
+        && !path.contains('\0')
+        && !path.chars().any(char::is_whitespace)
+        && !path.chars().any(char::is_control)
 }
 
 async fn read_response<T: DeserializeOwned>(response: reqwest::Response) -> KubernetesResult<T> {

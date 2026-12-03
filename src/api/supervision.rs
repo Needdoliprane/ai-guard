@@ -148,7 +148,7 @@ async fn reserve(
         .await?;
     let (decision, jev) = if replay {
         (
-            policy::evaluate(&s.policy, &request.admission.decision_request),
+            policy::evaluate(&s.policy.load().policy, &request.admission.decision_request),
             Value::Null,
         )
     } else {
@@ -169,12 +169,19 @@ async fn reserve(
         }
         fresh_policy(&s, &request.admission.decision_request).await
     };
+    let active_policy = s.policy.load_full();
     let result = tenant
         .blocking(false, move |tenant| {
             tenant
                 .store
                 .sqlite_api()?
-                .admit_supervised(&request, &s.policy, decision, jev, &tenant.worker_quota)
+                .admit_supervised(
+                    &request,
+                    &active_policy.policy,
+                    decision,
+                    jev,
+                    &tenant.worker_quota,
+                )
                 .map_err(control_error)
         })
         .await?;

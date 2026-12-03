@@ -19,12 +19,14 @@ use uuid::Uuid;
 
 pub(crate) mod admission;
 pub(crate) mod bootstrap;
+pub mod job;
 mod observation;
 mod preflight;
 mod prerequisites;
 #[cfg(test)]
 #[path = "kubernetes/prerequisites_tests.rs"]
 mod prerequisites_tests;
+pub mod runtime_class;
 pub(crate) mod session;
 pub(crate) mod session_admission;
 pub(crate) mod session_attach;
@@ -47,6 +49,11 @@ pub(crate) mod session_supervisor;
 pub(crate) mod session_test_peer;
 pub mod session_worker;
 mod transport;
+pub use job::{
+    BackendFuture, DeleteJobOutcome, JobLaunchSpec, KubernetesJobBackend, KubernetesJobError,
+    MissionResourceProfileV1, MissionRuntimeBackend, ObservedJob, ObservedJobPod,
+    ProjectedTokenSpec, deterministic_job_name,
+};
 pub use observation::{
     KubernetesConfiguredLimitsV1, KubernetesPodHandle, KubernetesPodObservationV1,
     KubernetesProcessObservationV1, KubernetesProcessStateV1,
@@ -60,6 +67,7 @@ pub use prerequisites::{
     KubernetesPermissionActionV1, KubernetesPermissionCoverageV1, KubernetesPermissionDecisionV1,
     KubernetesPermissionReviewStatusV1, KubernetesPrerequisitesV1,
 };
+pub use runtime_class::RuntimeClassObservation;
 pub use session_claim::KubernetesSessionStorageRequestV2;
 pub use session_instance::KubernetesSessionWorkspaceClaimV2;
 use transport::Transport;
