@@ -58,7 +58,7 @@ Ce mécanisme est sans rapport avec les checkpoints métier des brokers et avec 
 - Une base d'audit au schéma 2 ou supérieur (la V1 native utilise Store15 initialisé par `agentsandbox human-sources initialize-native`, ou Store16), dans un répertoire privé (`0700`) du compte de contrôle, avec un nom de fichier ASCII et le mode `0600`. Une base historique au schéma 1 est refusée avec `audit_namespace_unavailable` (la sous-commande pré-V1 `migrate-control` est supprimée en V1 native ; initialiser une installation V1 neuve ou conserver la base historique avec son binaire pré-V1 d'origine). Détenir la base, la clé de signature et l'ancre sur le même compte système convient à une recette locale, sans indépendance face au compte de contrôle.
 - Un répertoire de points de contrôle et un répertoire de clé qui ne sont **pas** le répertoire de la base. Le répertoire de clé n'est jamais le répertoire des points de contrôle ni un répertoire situé dessous : le répertoire des points de contrôle est une preuve que l'on copie, exporte et sauvegarde, et la clé privée ne doit pas voyager avec lui.
 
-Les exemples emploient trois emplacements ; `key init` et `create --new-log` créent les répertoires manquants en privé (`0700`) :
+Choisir un répertoire privé existant pour `SIGNING` et un nom de répertoire neuf sous un parent existant pour `TRANSFER`. Le compte de contrôle y prépare la clé publique à transmettre.
 
 ```sh
 AUDIT_DB=/path/to/control/audit.sqlite   # le fichier --data du gateway
@@ -81,6 +81,7 @@ Le répertoire ne doit pas exister ; il est créé en mode `0700`, et un chemin 
 Exporter le document de clé publique pour le détenteur de l'ancre, et transmettre l'empreinte par un **canal distinct** (lecture à voix haute, impression, autre support) :
 
 ```sh
+mkdir -m 0700 "$TRANSFER"
 ai-guard-audit-checkpoint key show --key-dir "$SIGNING/key-1" --out "$TRANSFER/key-1.public-key.json"
 ```
 

@@ -58,7 +58,7 @@ This is unrelated to broker business checkpoints and to the OIDC authentication 
 - An audit database at schema version 2 or later (native V1 uses Store15 initialized via `agentsandbox human-sources initialize-native`, or Store16), in a private directory (`0700`) of the control account, with an ASCII file name and mode `0600`. A historical schema 1 database is refused with `audit_namespace_unavailable` (the pre-V1 `migrate-control` subcommand is retired in V1 native; initialize a fresh native V1 installation or archive legacy databases under their original pre-V1 binary). Note that holding the database, signing key, and trust anchor under the same OS account is valid for local recipes only and does not provide independent compromise resistance.
 - A checkpoint directory and a key directory that are **not** the directory of the database. The key directory is never the checkpoint directory or a directory under it: the checkpoint directory is evidence that you copy, export and back up, and the private key must not travel with it.
 
-The examples use three locations; `key init` and `create --new-log` create the missing directories privately (`0700`):
+Choose an existing private directory for `SIGNING` and an unused directory name under an existing parent for `TRANSFER`. The control account prepares the public-key handover there.
 
 ```sh
 AUDIT_DB=/path/to/control/audit.sqlite   # the --data file of the gateway
@@ -81,6 +81,7 @@ The directory must not exist; it is created with mode `0700`, and an existing pa
 Export the public key document for the anchor holder, and transmit the fingerprint through a **separate channel** (read it aloud, print it, send it by another medium):
 
 ```sh
+mkdir -m 0700 "$TRANSFER"
 ai-guard-audit-checkpoint key show --key-dir "$SIGNING/key-1" --out "$TRANSFER/key-1.public-key.json"
 ```
 
