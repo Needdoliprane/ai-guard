@@ -265,6 +265,7 @@ export class JournalStore {
       // Events cut off by the bound are a partial coverage even when this page was the last one of the control.
       const cut = merged.length > JOURNAL_MAX_EVENTS;
       state.items = merged.slice(0, JOURNAL_MAX_EVENTS);
+      state.loadedAt = this.#clock.now(); state.receipt = page.read_receipt;
       state.hasOlder = page.has_more && state.items.length < JOURNAL_MAX_EVENTS;
       this.#older = state.hasOlder ? page.next_cursor : null;
       state.trimmed = cut || page.has_more && state.items.length >= JOURNAL_MAX_EVENTS; state.error = null;
