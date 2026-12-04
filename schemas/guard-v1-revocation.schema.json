@@ -34,9 +34,9 @@
         },
         "subject_key": { "type": "string", "minLength": 1, "maxLength": 512 },
         "scope": { "enum": ["global", "project"] },
-        "project_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
+        "project_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 256 },
         "reason": { "type": "string", "minLength": 1, "maxLength": 512 },
-        "revision": { "type": "integer", "minimum": 1 },
+        "revision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
         "actor_id": { "type": "string", "minLength": 1, "maxLength": 256 }
       }
     },

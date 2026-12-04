@@ -1161,6 +1161,35 @@ pub fn check_no_sensitive_text(
     Ok(())
 }
 
+/// Inspect every incoming string before using an identifier in a reply or audit projection.
+pub(crate) fn check_document_text(
+    value: &Value,
+    redactor: &crate::redaction::Redactor,
+) -> Result<(), WireValidationError> {
+    match value {
+        Value::String(text) => check_no_sensitive_text(text, redactor),
+        Value::Array(values) => values
+            .iter()
+            .try_for_each(|v| check_document_text(v, redactor)),
+        Value::Object(object) => object
+            .values()
+            .try_for_each(|v| check_document_text(v, redactor)),
+        _ => Ok(()),
+    }
+}
+
+/// Keep a receipt usable when its prefix and a valid identifier exceed the wire limit.
+pub(crate) fn bounded_revocation_ref(remote_ref: String) -> String {
+    if remote_ref.len() <= MAX_WIRE_STR_LEN {
+        return remote_ref;
+    }
+    use sha2::{Digest, Sha256};
+    format!(
+        "aig-sha256-{}",
+        hex::encode(Sha256::digest(remote_ref.as_bytes()))
+    )
+}
+
 pub fn validate_attributes(
     attributes: &BTreeMap<String, String>,
     redactor: &crate::redaction::Redactor,

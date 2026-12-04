@@ -46,7 +46,7 @@
     "constraints": {
       "type": "array",
       "maxItems": 64,
-      "items": { "$ref": "guard-v1-evaluate-response.schema.json#/$defs/guard_constraint" }
+      "items": { "$ref": "urn:ai-guard:unleash:guard-v1:evaluate-response#/$defs/guard_constraint" }
     },
     "audit_ref": { "type": "string", "minLength": 1, "maxLength": 256 },
     "request_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },

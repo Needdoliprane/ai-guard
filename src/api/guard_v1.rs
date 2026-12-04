@@ -32,8 +32,8 @@ use crate::{
             GuardHealthResponseV1, GuardHealthResponseV1_1, GuardPolicySummaryResponseV1,
             GuardRevocationRequestV1, GuardRevocationResponseV1, ReasonEntryV1_1,
             SUPPORTED_EFFECT_CLASSES, WireGuardDecision, WireHealthStatus, WireValidationError,
-            check_no_sensitive_text, sanitize_response_text, validate_non_empty_wire_field,
-            validate_revocation_subject,
+            bounded_revocation_ref, check_document_text, check_no_sensitive_text,
+            sanitize_response_text, validate_non_empty_wire_field, validate_revocation_subject,
         },
     },
     model::Outcome,
@@ -42,8 +42,8 @@ use crate::{
 use axum::{
     Router,
     body::{Body, to_bytes},
-    extract::{Path, Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    extract::{FromRequestParts, Path, Request, State, rejection::PathRejection},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -187,14 +187,56 @@ pub(super) fn routes() -> Router<GatewayState> {
         .route("/v1/revocations/{revocation_id}", get(get_revocation))
         .route("/v1/policy/summary", get(policy_summary))
         .route("/v1/audit/{audit_ref}", get(get_audit_reference))
+        .method_not_allowed_fallback(|headers: HeaderMap| async move {
+            outer_rejection(
+                &headers,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "Méthode HTTP non prise en charge.",
+            )
+        })
 }
 
 struct GuardCallContext {
+    started_at: Instant,
     contract: ContractVersion,
     request_id_header: Option<String>,
     client_timeout_ms: Option<u64>,
     tenant_index: usize,
     tenant: TenantState,
+}
+
+impl FromRequestParts<GatewayState> for GuardCallContext {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &GatewayState) -> Result<Self, Response> {
+        let is_write = parts.method == Method::POST;
+        let ctx = authenticate_guard_request(
+            state,
+            &parts.headers,
+            parts.extensions.get::<PeerClientCert>(),
+            is_write,
+        )
+        .map_err(|response| *response)?;
+        if parts.uri.query().is_some() {
+            return Err(map_validation_error(
+                WireValidationError::InvalidRequest(
+                    "Cet endpoint ne prend aucun paramètre de requête.",
+                ),
+                ctx.contract,
+                ctx.request_id_header.as_deref(),
+                None,
+            ));
+        }
+        if is_write {
+            check_json_content_type(
+                &parts.headers,
+                ctx.contract,
+                ctx.request_id_header.as_deref(),
+            )
+            .map_err(|response| *response)?;
+        }
+        Ok(ctx)
+    }
 }
 
 fn now_unix_ms() -> i64 {
@@ -267,7 +309,9 @@ fn error_response(
             message: message.into(),
             retryable,
             retry_after_s,
-            request_id: body_request_id.or_else(|| request_id_header.map(str::to_owned)),
+            request_id: body_request_id
+                .filter(|id| validate_non_empty_wire_field(id, 512).is_ok())
+                .or_else(|| request_id_header.map(str::to_owned)),
             audit_ref,
             existing_request_hash,
         },
@@ -276,6 +320,27 @@ fn error_response(
         br#"{"schema_version":"unleash.guard.v1","error":{"code":"INTERNAL_ERROR","message":"serialization failed","retryable":false,"retry_after_s":null,"request_id":null}}"#.to_vec()
     });
     build_json_response(status, bytes, contract, request_id_header, retry_after_s)
+}
+
+/// These refusals occur before the route has checked a correlation ID.
+pub(super) fn outer_rejection(
+    headers: &HeaderMap,
+    status: StatusCode,
+    message: &'static str,
+) -> Response {
+    let contract = negotiate_contract(headers, None).unwrap_or(ContractVersion::V1);
+    error_response(
+        status,
+        GuardErrorCodeV1::InvalidRequest,
+        message,
+        false,
+        None,
+        contract,
+        None,
+        None,
+        None,
+        None,
+    )
 }
 
 fn ok_json_response<T: Serialize>(
@@ -341,7 +406,10 @@ fn error_box(
     ))
 }
 
-fn parse_request_id_header(headers: &HeaderMap) -> Result<Option<String>, Box<Response>> {
+fn parse_request_id_header(
+    headers: &HeaderMap,
+    redactor: &crate::redaction::Redactor,
+) -> Result<Option<String>, Box<Response>> {
     let Some(raw) = headers.get(HEADER_REQUEST_ID) else {
         return Ok(None);
     };
@@ -359,7 +427,10 @@ fn parse_request_id_header(headers: &HeaderMap) -> Result<Option<String>, Box<Re
             None,
         ));
     };
-    if text.trim().is_empty() || text.len() > 512 || text.chars().any(char::is_control) {
+    if headers.get_all(HEADER_REQUEST_ID).iter().count() != 1
+        || validate_non_empty_wire_field(text, 512).is_err()
+        || check_no_sensitive_text(text, redactor).is_err()
+    {
         return Err(error_box(
             StatusCode::BAD_REQUEST,
             GuardErrorCodeV1::InvalidRequest,
@@ -397,11 +468,13 @@ fn negotiate_contract(
             None,
         ));
     };
-    ContractVersion::parse(text).ok_or_else(|| {
+    let version = ContractVersion::parse(text)
+        .filter(|_| headers.get_all(HEADER_CONTRACT).iter().count() == 1);
+    version.ok_or_else(|| {
         error_box(
             StatusCode::BAD_REQUEST,
             GuardErrorCodeV1::UnsupportedContractVersion,
-            format!("Version de contrat non supportée : {text}."),
+            "Version de contrat inconnue ou ambiguë.",
             false,
             None,
             ContractVersion::V1,
@@ -425,7 +498,9 @@ fn parse_timeout_header(
         .to_str()
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|v| (100..=60_000).contains(v));
+        .filter(|v| {
+            (100..=60_000).contains(v) && headers.get_all(HEADER_TIMEOUT_MS).iter().count() == 1
+        });
     match parsed {
         Some(ms) => Ok(Some(ms)),
         None => Err(error_box(
@@ -451,9 +526,13 @@ fn authenticate_guard_request(
     peer_cert: Option<&PeerClientCert>,
     require_runner: bool,
 ) -> Result<GuardCallContext, Box<Response>> {
-    let request_id_header = parse_request_id_header(headers)?;
-    let contract = negotiate_contract(headers, request_id_header.as_deref())?;
-    let client_timeout_ms = parse_timeout_header(headers, contract, request_id_header.as_deref())?;
+    let started_at = Instant::now();
+    // Keep valid correlation on auth refusals. Unauthenticated callers get the
+    // same auth outcome even when their other headers are invalid.
+    let parsed_id = parse_request_id_header(headers, &state.redactor);
+    let request_id_header = parsed_id.as_ref().ok().and_then(|id| id.as_deref());
+    let negotiated = negotiate_contract(headers, request_id_header);
+    let contract = negotiated.as_ref().copied().unwrap_or(ContractVersion::V1);
 
     if !state.valid_credentials {
         return Err(error_box(
@@ -463,7 +542,7 @@ fn authenticate_guard_request(
             true,
             None,
             contract,
-            request_id_header.as_deref(),
+            request_id_header,
             None,
             None,
             None,
@@ -478,7 +557,7 @@ fn authenticate_guard_request(
             false,
             None,
             contract,
-            request_id_header.as_deref(),
+            request_id_header,
             None,
             None,
             None,
@@ -498,7 +577,7 @@ fn authenticate_guard_request(
             false,
             None,
             contract,
-            request_id_header.as_deref(),
+            request_id_header,
             None,
             None,
             None,
@@ -513,7 +592,7 @@ fn authenticate_guard_request(
             true,
             None,
             contract,
-            request_id_header.as_deref(),
+            request_id_header,
             None,
             None,
             None,
@@ -528,7 +607,7 @@ fn authenticate_guard_request(
             false,
             None,
             contract,
-            request_id_header.as_deref(),
+            request_id_header,
             None,
             None,
             None,
@@ -551,14 +630,18 @@ fn authenticate_guard_request(
             false,
             None,
             contract,
-            request_id_header.as_deref(),
+            request_id_header,
             None,
             None,
             None,
         ));
     }
 
+    let request_id_header = parsed_id?;
+    let contract = negotiated?;
+    let client_timeout_ms = parse_timeout_header(headers, contract, request_id_header.as_deref())?;
     Ok(GuardCallContext {
+        started_at,
         contract,
         request_id_header,
         client_timeout_ms,
@@ -582,9 +665,18 @@ fn check_json_content_type(
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            media == "application/json" || media.ends_with("+json")
+            media == "application/json"
+                || media.split_once('/').is_some_and(|(kind, subtype)| {
+                    !kind.contains('*')
+                        && !subtype.contains('*')
+                        && HeaderName::from_bytes(kind.as_bytes()).is_ok()
+                        && HeaderName::from_bytes(subtype.as_bytes()).is_ok()
+                        && subtype
+                            .strip_suffix("+json")
+                            .is_some_and(|base| !base.is_empty())
+                })
         });
-    if ok {
+    if ok && headers.get_all(header::CONTENT_TYPE).iter().count() == 1 {
         Ok(())
     } else {
         Err(error_box(
@@ -606,21 +698,34 @@ async fn read_strict_json_value(
     body: Body,
     contract: ContractVersion,
     request_id_header: Option<&str>,
+    redactor: &crate::redaction::Redactor,
 ) -> Result<Value, Box<Response>> {
-    let bytes = to_bytes(body, MAX_GUARD_REQUEST_BYTES).await.map_err(|_| {
-        error_box(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            GuardErrorCodeV1::PayloadTooLarge,
-            "Corps de requête supérieur à la limite de 256 KiB.",
-            false,
-            None,
-            contract,
-            request_id_header,
-            None,
-            None,
-            None,
-        )
-    })?;
+    let bytes = to_bytes(body, MAX_GUARD_REQUEST_BYTES)
+        .await
+        .map_err(|error| {
+            if std::error::Error::source(&error)
+                .is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>())
+            {
+                return error_box(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    GuardErrorCodeV1::PayloadTooLarge,
+                    "Corps de requête supérieur à la limite de 256 KiB.",
+                    false,
+                    None,
+                    contract,
+                    request_id_header,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            Box::new(map_validation_error(
+                WireValidationError::InvalidRequest("Lecture du corps JSON interrompue."),
+                contract,
+                request_id_header,
+                None,
+            ))
+        })?;
     if std::str::from_utf8(&bytes).is_err() {
         return Err(error_box(
             StatusCode::BAD_REQUEST,
@@ -635,7 +740,7 @@ async fn read_strict_json_value(
             None,
         ));
     }
-    crate::json::decode_unique(&bytes, 32).map_err(|err| {
+    let value: Value = crate::json::decode_unique(&bytes, 32).map_err(|err| {
         let msg = err.to_string();
         if msg.contains("duplicate JSON field") {
             error_box(
@@ -664,7 +769,28 @@ async fn read_strict_json_value(
                 None,
             )
         }
-    })
+    })?;
+    if let Some(version) = value.get("schema_version").and_then(Value::as_str)
+        && version != contract.as_str()
+    {
+        return Err(Box::new(map_validation_error(
+            WireValidationError::UnsupportedContract,
+            contract,
+            request_id_header,
+            None,
+        )));
+    }
+    if !jcs::has_only_safe_integers(&value) {
+        return Err(Box::new(map_validation_error(
+            WireValidationError::InvalidRequest("Entier hors de la plage interopérable I-JSON."),
+            contract,
+            request_id_header,
+            None,
+        )));
+    }
+    check_document_text(&value, redactor)
+        .map_err(|err| Box::new(map_validation_error(err, contract, request_id_header, None)))?;
+    Ok(value)
 }
 
 fn deserialize_strict<T: serde::de::DeserializeOwned>(
@@ -849,14 +975,7 @@ fn capabilities_body() -> GuardCapabilitiesBodyV1 {
     }
 }
 
-async fn health(State(state): State<GatewayState>, request: Request) -> Response {
-    let peer_cert = request.extensions().get::<PeerClientCert>().cloned();
-    let ctx = match authenticate_guard_request(&state, request.headers(), peer_cert.as_ref(), false)
-    {
-        Ok(ctx) => ctx,
-        Err(resp) => return *resp,
-    };
-
+async fn health(State(state): State<GatewayState>, ctx: GuardCallContext) -> Response {
     let store_ok = run_guard_store(&state, &ctx, false, |store, access| {
         Ok(store.guard_v1_health_check(access))
     })
@@ -948,13 +1067,7 @@ async fn health(State(state): State<GatewayState>, request: Request) -> Response
     }
 }
 
-async fn capabilities(State(state): State<GatewayState>, request: Request) -> Response {
-    let peer_cert = request.extensions().get::<PeerClientCert>().cloned();
-    let ctx = match authenticate_guard_request(&state, request.headers(), peer_cert.as_ref(), false)
-    {
-        Ok(ctx) => ctx,
-        Err(resp) => return *resp,
-    };
+async fn capabilities(State(state): State<GatewayState>, ctx: GuardCallContext) -> Response {
     let tenant_cfg = state.guard_v1.config.for_tenant(&ctx.tenant.tenant_id);
     let body = capabilities_body();
     let mut resp = GuardCapabilitiesResponseV1 {
@@ -1123,14 +1236,13 @@ fn compute_server_budget_ms(
     }
 }
 
-async fn evaluate(State(state): State<GatewayState>, request: Request) -> Response {
-    let started_at = Instant::now();
-    let (parts, body) = request.into_parts();
-    let peer_cert = parts.extensions.get::<PeerClientCert>().cloned();
-    let ctx = match authenticate_guard_request(&state, &parts.headers, peer_cert.as_ref(), true) {
-        Ok(ctx) => ctx,
-        Err(resp) => return *resp,
-    };
+async fn evaluate(
+    State(state): State<GatewayState>,
+    ctx: GuardCallContext,
+    request: Request,
+) -> Response {
+    let started_at = ctx.started_at;
+    let body = request.into_body();
 
     let tenant_cfg = state
         .guard_v1
@@ -1157,44 +1269,17 @@ async fn evaluate(State(state): State<GatewayState>, request: Request) -> Respon
         );
     }
 
-    if let Err(resp) = check_json_content_type(
-        &parts.headers,
+    let raw_value = match read_strict_json_value(
+        body,
         ctx.contract,
         ctx.request_id_header.as_deref(),
-    ) {
-        return *resp;
-    }
-
-    let raw_value =
-        match read_strict_json_value(body, ctx.contract, ctx.request_id_header.as_deref()).await {
-            Ok(v) => v,
-            Err(resp) => return *resp,
-        };
-
-    // Validate body schema_version against negotiated x-unleash-guard-contract before strict DTO parse
-    // so mismatched contract versions cleanly report UNSUPPORTED_CONTRACT_VERSION.
-    if let Some(sv) = raw_value.get("schema_version").and_then(Value::as_str)
-        && sv != ctx.contract.as_str()
+        &state.redactor,
+    )
+    .await
     {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            GuardErrorCodeV1::UnsupportedContractVersion,
-            format!(
-                "schema_version '{sv}' incompatible avec le contrat négocié '{}'.",
-                ctx.contract.as_str()
-            ),
-            false,
-            None,
-            ctx.contract,
-            ctx.request_id_header.as_deref(),
-            raw_value
-                .get("request_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            None,
-            None,
-        );
-    }
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
 
     let input = match ctx.contract {
         ContractVersion::V1 => {
@@ -1763,7 +1848,7 @@ fn build_revocation_response(
         schema_version: CONTRACT_V1.to_owned(),
         request_id: row.request_id.clone(),
         revocation_id: row.revocation_id.clone(),
-        remote_ref: row.remote_ref.clone(),
+        remote_ref: bounded_revocation_ref(row.remote_ref.clone()),
         status: "revoked".to_owned(),
         subject_kind: row.subject_kind.clone(),
         subject_key: row.subject_key.clone(),
@@ -1794,13 +1879,12 @@ fn build_revocation_response(
     ok_json_response(&resp, contract, request_id_header)
 }
 
-async fn create_revocation(State(state): State<GatewayState>, request: Request) -> Response {
-    let (parts, body) = request.into_parts();
-    let peer_cert = parts.extensions.get::<PeerClientCert>().cloned();
-    let ctx = match authenticate_guard_request(&state, &parts.headers, peer_cert.as_ref(), true) {
-        Ok(ctx) => ctx,
-        Err(resp) => return *resp,
-    };
+async fn create_revocation(
+    State(state): State<GatewayState>,
+    ctx: GuardCallContext,
+    request: Request,
+) -> Response {
+    let body = request.into_body();
 
     let tenant_cfg = state
         .guard_v1
@@ -1825,19 +1909,17 @@ async fn create_revocation(State(state): State<GatewayState>, request: Request) 
         );
     }
 
-    if let Err(resp) = check_json_content_type(
-        &parts.headers,
+    let raw_value = match read_strict_json_value(
+        body,
         ctx.contract,
         ctx.request_id_header.as_deref(),
-    ) {
-        return *resp;
-    }
-
-    let raw_value =
-        match read_strict_json_value(body, ctx.contract, ctx.request_id_header.as_deref()).await {
-            Ok(v) => v,
-            Err(resp) => return *resp,
-        };
+        &state.redactor,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
     let req: GuardRevocationRequestV1 =
         match deserialize_strict(raw_value, ctx.contract, ctx.request_id_header.as_deref()) {
             Ok(r) => r,
@@ -1846,9 +1928,6 @@ async fn create_revocation(State(state): State<GatewayState>, request: Request) 
 
     let body_req_id = req.request_id.clone();
     let validate_result = (|| -> Result<(), WireValidationError> {
-        if !matches!(req.schema_version.as_str(), CONTRACT_V1 | CONTRACT_V1_1) {
-            return Err(WireValidationError::UnsupportedContract);
-        }
         validate_non_empty_wire_field(&req.request_id, 512)?;
         validate_non_empty_wire_field(&req.revocation_id, 512)?;
         validate_non_empty_wire_field(&req.subject_kind, 64)?;
@@ -1870,7 +1949,7 @@ async fn create_revocation(State(state): State<GatewayState>, request: Request) 
                         "project_id is required when scope is project",
                     ));
                 };
-                validate_non_empty_wire_field(pid, 512)?;
+                validate_non_empty_wire_field(pid, 256)?;
                 check_no_sensitive_text(pid, &state.redactor)?;
             }
             _ => {
@@ -1972,28 +2051,16 @@ async fn create_revocation(State(state): State<GatewayState>, request: Request) 
     }
 }
 
-fn is_valid_path_token(raw: &str, max_len: usize) -> bool {
-    !raw.is_empty()
-        && raw.len() <= max_len
-        && !raw.contains("..")
-        && !raw.contains('/')
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
-}
-
 async fn get_revocation(
     State(state): State<GatewayState>,
-    Path(revocation_id): Path<String>,
-    request: Request,
+    ctx: GuardCallContext,
+    id: Result<Path<String>, PathRejection>,
 ) -> Response {
-    let peer_cert = request.extensions().get::<PeerClientCert>().cloned();
-    let ctx = match authenticate_guard_request(&state, request.headers(), peer_cert.as_ref(), false)
-    {
-        Ok(ctx) => ctx,
-        Err(resp) => return *resp,
-    };
-    if !is_valid_path_token(&revocation_id, 512) {
+    // Axum decoded one URI segment. The lookup binds it as an opaque SQL identifier.
+    let Some(Path(revocation_id)) = id
+        .ok()
+        .filter(|Path(id)| validate_non_empty_wire_field(id, 512).is_ok())
+    else {
         return error_response(
             StatusCode::BAD_REQUEST,
             GuardErrorCodeV1::InvalidRequest,
@@ -2006,7 +2073,7 @@ async fn get_revocation(
             None,
             None,
         );
-    }
+    };
 
     let lookup_id = revocation_id.clone();
     let found = match run_guard_store(&state, &ctx, false, move |store, access| {
@@ -2043,14 +2110,7 @@ async fn get_revocation(
     )
 }
 
-async fn policy_summary(State(state): State<GatewayState>, request: Request) -> Response {
-    let peer_cert = request.extensions().get::<PeerClientCert>().cloned();
-    let ctx = match authenticate_guard_request(&state, request.headers(), peer_cert.as_ref(), false)
-    {
-        Ok(ctx) => ctx,
-        Err(resp) => return *resp,
-    };
-
+async fn policy_summary(State(state): State<GatewayState>, ctx: GuardCallContext) -> Response {
     let active_revocations_count = match run_guard_store(&state, &ctx, false, |store, access| {
         store.guard_v1_active_revocations_count(access)
     })
@@ -2123,17 +2183,14 @@ async fn policy_summary(State(state): State<GatewayState>, request: Request) -> 
 
 async fn get_audit_reference(
     State(state): State<GatewayState>,
-    Path(audit_ref): Path<String>,
-    request: Request,
+    ctx: GuardCallContext,
+    reference: Result<Path<String>, PathRejection>,
 ) -> Response {
-    let peer_cert = request.extensions().get::<PeerClientCert>().cloned();
-    let ctx = match authenticate_guard_request(&state, request.headers(), peer_cert.as_ref(), false)
-    {
-        Ok(ctx) => ctx,
-        Err(resp) => return *resp,
-    };
-
-    if !is_valid_path_token(&audit_ref, 256) {
+    // "eval:" is the longest lookup prefix and a GuardPort identifier is at most 512 bytes.
+    let Some(Path(audit_ref)) = reference
+        .ok()
+        .filter(|Path(id)| validate_non_empty_wire_field(id, 517).is_ok())
+    else {
         return error_response(
             StatusCode::BAD_REQUEST,
             GuardErrorCodeV1::InvalidRequest,
@@ -2146,7 +2203,7 @@ async fn get_audit_reference(
             None,
             None,
         );
-    }
+    };
 
     let lookup_ref = audit_ref.clone();
     let lookup = match run_guard_store(&state, &ctx, false, move |store, access| {

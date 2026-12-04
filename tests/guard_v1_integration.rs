@@ -2667,3 +2667,6 @@ fn schemas_and_canonical_vectors_are_valid_and_verified() {
         }
     }
 }
+
+#[path = "guard_v1_integration/http_contract.rs"]
+mod http_contract;

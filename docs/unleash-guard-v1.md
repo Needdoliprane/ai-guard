@@ -34,6 +34,8 @@ L'authentification Bearer et le contrôle éventuel du certificat mTLS s'exécut
 - `x-unleash-guard-contract: unleash.guard.v1.1` : enveloppe structurée étendue (`policy_revision`, `policy_digest`, `capabilities`, `subject`, `isolation_requirements`, `approval_resolution`, `reasons[]`, `audit_ref`, `request_hash`).
 - Toute version inconnue ou incohérente entre l'en-tête et `schema_version` renvoie `400 UNSUPPORTED_CONTRACT_VERSION`.
 
+Les POST vérifient l’accord entre la version du corps et celle de l’en-tête. Les deux contrats ont des réponses distinctes pour `health` et `evaluate`. Les ressources communes conservent leur schéma v1 et leur domaine HMAC. Sur une route active, les paramètres de requête inattendus, une méthode non prise en charge et les refus HTTP du gateway donnent une erreur structurée. Le contrôle des rôles et du type de contenu précède la lecture des 256 Kio autorisés. Les échecs de négociation TLS interviennent avant HTTP. Une réponse HEAD ne contient aucun corps.
+
 ### Schémas JSON Draft 2020-12 et vecteurs cryptographiques
 
 Tous les schémas fermés (`additionalProperties: false`) et vecteurs canoniques RFC 8785 JCS + HMAC-SHA256 sont versionnés sous [`schemas/`](../schemas/) :

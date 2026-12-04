@@ -79,7 +79,7 @@
           "pattern": "^sha256:[0-9a-f]{64}$"
         },
         "capabilities": {
-          "$ref": "guard-v1-capabilities.schema.json#/$defs/capabilities_body"
+          "$ref": "urn:ai-guard:unleash:guard-v1:capabilities#/$defs/capabilities_body"
         },
         "checked_at_ms": {
           "type": "integer",

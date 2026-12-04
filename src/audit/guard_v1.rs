@@ -424,6 +424,19 @@ fn lookup_eval_idempotency_tx(
     Ok(GuardIdempotencyCheck::New)
 }
 
+// The general event correlation field accepts 256 bytes. The exact wire ID
+// remains in the Guard event data and in its indexed receipt.
+fn event_correlation(wire_id: &str) -> String {
+    const PREFIX: &str = "guard-sha256:";
+    if wire_id.len() <= 256 && !wire_id.starts_with(PREFIX) {
+        return wire_id.to_owned();
+    }
+    format!(
+        "{PREFIX}{}",
+        hex::encode(Sha256::digest(wire_id.as_bytes()))
+    )
+}
+
 impl Store {
     fn begin_guard_tx<'a>(
         &'a self,
@@ -568,7 +581,7 @@ impl Store {
         event.source = "ai-guard-gateway".into();
         event.provenance = "observed".into();
         event.coverage = "native".into();
-        event.correlation_id = Some(new_eval.evaluation_id.to_owned());
+        event.correlation_id = Some(event_correlation(new_eval.evaluation_id));
         event.project_id = new_eval.project_id.map(str::to_owned);
         event.agent_id = new_eval.agent_id.map(str::to_owned);
         event.decision = Some(Decision {
@@ -691,12 +704,13 @@ impl Store {
         }
         ensure_guard_v1_initialized(self, &tx)?;
 
-        let remote_ref = format!("aig-rev-{}", req.revocation_id);
+        let remote_ref =
+            crate::guard_v1::wire::bounded_revocation_ref(format!("aig-rev-{}", req.revocation_id));
         let mut event = Event::new(REVOCATION_KIND);
         event.source = "ai-guard-gateway".into();
         event.provenance = "observed".into();
         event.coverage = "native".into();
-        event.correlation_id = Some(req.revocation_id.clone());
+        event.correlation_id = Some(event_correlation(&req.revocation_id));
         event.project_id = req.project_id.clone();
         event.data = json!({
             "request_id": req.request_id,

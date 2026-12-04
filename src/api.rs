@@ -926,7 +926,7 @@ impl TenantState {
 }
 
 pub async fn security_headers(request: Request, next: Next) -> Response {
-    security_headers_inner(request, next, false, false).await
+    security_headers_inner(request, next, false, false, false).await
 }
 async fn gateway_security_headers(
     State(state): State<GatewayState>,
@@ -958,7 +958,11 @@ async fn gateway_security_headers(
                 && request.uri().path() == "/auth/oidc/status"
                 && oidc::public_status_origin(request.headers(), &oidc.config.web_origin)
     });
-    let response = security_headers_inner(request, next, trusted_origin, callback).await;
+    let guard_route = control_transport::matched_template(&request).is_some_and(|template| {
+        guard_v1::is_guard_v1_template(template, state.guard_v1.path_prefix())
+    });
+    let response =
+        security_headers_inner(request, next, trusted_origin, callback, guard_route).await;
     write_rate_retry_header(response).await
 }
 
@@ -1024,11 +1028,18 @@ async fn security_headers_inner(
     next: Next,
     trusted_origin: bool,
     oidc_navigation: bool,
+    guard_route: bool,
 ) -> Response {
+    let reject = |status, message| {
+        let response = if guard_route {
+            guard_v1::outer_rejection(request.headers(), status, message)
+        } else {
+            error(status, message).into_response()
+        };
+        apply_security_headers(response)
+    };
     if request.uri().to_string().len() > 4096 {
-        return apply_security_headers(
-            error(StatusCode::URI_TOO_LONG, "URI trop longue.").into_response(),
-        );
+        return reject(StatusCode::URI_TOO_LONG, "URI trop longue.");
     }
     if let Some(origin) = request.headers().get(header::ORIGIN) {
         let safe = origin
@@ -1043,9 +1054,7 @@ async fn security_headers_inner(
                     })
             });
         if !safe && !trusted_origin && !oidc_navigation {
-            return apply_security_headers(
-                error(StatusCode::FORBIDDEN, "Origine non autorisée.").into_response(),
-            );
+            return reject(StatusCode::FORBIDDEN, "Origine non autorisée.");
         }
     }
     if !oidc_navigation
@@ -1054,9 +1063,7 @@ async fn security_headers_inner(
             .get("sec-fetch-site")
             .is_some_and(|h| h == "cross-site")
     {
-        return apply_security_headers(
-            error(StatusCode::FORBIDDEN, "Requête cross-site refusée.").into_response(),
-        );
+        return reject(StatusCode::FORBIDDEN, "Requête cross-site refusée.");
     }
     apply_security_headers(next.run(request).await)
 }
@@ -2191,7 +2198,14 @@ async fn dashboard_security_headers(
                 && request.uri().path() == "/auth/oidc/status"
                 && oidc::public_status_origin(request.headers(), origin)
     });
-    security_headers_inner(request, next, trusted, callback || completion_navigation).await
+    security_headers_inner(
+        request,
+        next,
+        trusted,
+        callback || completion_navigation,
+        false,
+    )
+    .await
 }
 async fn dashboard_oidc_proxy(
     State(state): State<DashboardState>,
