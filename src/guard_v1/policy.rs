@@ -11,7 +11,7 @@ use crate::guard_v1::{
     wire::{
         ApprovalResolutionV1_1, GuardEvaluateRequestV1, GuardEvaluateRequestV1_1, ReasonEntryV1_1,
         WireGuardDecision, WireValidationError, check_no_sensitive_text, is_valid_action_kind,
-        validate_attributes, validate_non_empty_wire_field,
+        validate_attributes, validate_non_empty_wire_field, validate_revocation_subject,
     },
 };
 use crate::policy::Policy;
@@ -20,7 +20,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::IpAddr,
+    net::{IpAddr, Ipv6Addr},
     path::Path,
 };
 
@@ -30,6 +30,8 @@ pub const DEFAULT_ALLOW_TTL_MS: u64 = 60_000;
 pub const MAX_ALLOW_TTL_MS: u64 = 300_000;
 pub const DEFAULT_APPROVAL_TTL_MS: u64 = 300_000;
 pub const DEFAULT_RATE_LIMIT_PER_SEC: u32 = 200;
+// These fields are also written into the correlation columns validated by Event::validate.
+const MAX_EVENT_IDENTITY_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -460,6 +462,7 @@ pub struct NormalizedEvaluateInput {
     pub principal_id: String,
     pub cause_ref: String,
     pub invocation_id: Option<String>,
+    pub attempt_id: Option<String>,
     pub replay_worker_id: Option<String>,
     pub agent_id: Option<String>,
     pub mission_id: Option<String>,
@@ -513,6 +516,7 @@ impl NormalizedEvaluateInput {
             .ok_or(WireValidationError::InvalidRequest(
                 "missing required attribute evaluation_id",
             ))?;
+        validate_non_empty_wire_field(&eval_id, 512)?;
         let verb = req
             .attributes
             .get("verb")
@@ -576,50 +580,28 @@ impl NormalizedEvaluateInput {
             .map_err(|_| WireValidationError::InvalidRequest("invalid resource_count"))?;
 
         let agent_id = req.attributes.get("agent_id").cloned();
-        if matches!(subject_kind.as_str(), "replay" | "control_plane") && agent_id.is_some() {
-            return Err(WireValidationError::InvalidRequest(
-                "agent_id is forbidden for replay or control_plane subjects",
-            ));
-        }
         let mission_id = req.attributes.get("mission_id").cloned();
         let role_id = req.attributes.get("role_id").cloned();
-        let role_version = match req.attributes.get("role_version") {
-            Some(v) => Some(
-                v.parse::<u64>()
-                    .map_err(|_| WireValidationError::InvalidRequest("invalid role_version"))?,
-            ),
-            None => None,
-        };
+        let role_version = attribute_version(&req.attributes, "role_version")?;
         let skill_id = req.attributes.get("skill_id").cloned();
-        let skill_version = match req.attributes.get("skill_version") {
-            Some(v) => Some(
-                v.parse::<u64>()
-                    .map_err(|_| WireValidationError::InvalidRequest("invalid skill_version"))?,
-            ),
-            None => None,
-        };
-        let invocation_id = req
-            .attributes
-            .get("invocation_id")
-            .cloned()
-            .or_else(|| cause_ref.strip_prefix("invocation:").map(str::to_owned));
-        let replay_worker_id = req
-            .attributes
-            .get("replay_worker_id")
-            .cloned()
-            .or_else(|| cause_ref.strip_prefix("replay_worker:").map(str::to_owned));
+        let skill_version = attribute_version(&req.attributes, "skill_version")?;
 
-        // Collect resource_ref_0..N in deterministic numeric order.
-        let mut numbered: Vec<(usize, String)> = Vec::new();
-        for (k, v) in &req.attributes {
-            if let Some(idx_str) = k.strip_prefix("resource_ref_")
-                && let Ok(idx) = idx_str.parse::<usize>()
-            {
-                numbered.push((idx, v.clone()));
-            }
-        }
-        numbered.sort_by_key(|(idx, _)| *idx);
-        let resources: Vec<String> = numbered.into_iter().map(|(_, v)| v).collect();
+        let visible_count = req
+            .attributes
+            .keys()
+            .filter(|k| k.starts_with("resource_ref_"))
+            .count();
+        validate_resource_count(visible_count, resource_count)?;
+        let resources = (0..visible_count)
+            .map(|index| {
+                req.attributes
+                    .get(&format!("resource_ref_{index}"))
+                    .cloned()
+                    .ok_or(WireValidationError::InvalidRequest(
+                        "resource references must be numbered consecutively from zero",
+                    ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         // Optional Phase 2 approval fields encoded in v1 attributes.
         let approval_resolution = parse_v1_approval_attributes(&req.attributes)?;
@@ -638,7 +620,7 @@ impl NormalizedEvaluateInput {
         )
         .map_err(|_| WireValidationError::InvalidRequest("canonical request hashing failed"))?;
 
-        Ok(Self {
+        Self {
             request_id: req.request_id.clone(),
             authorization_evaluation_id: eval_id,
             action_id: req.action_id.clone(),
@@ -647,15 +629,16 @@ impl NormalizedEvaluateInput {
             subject_kind,
             principal_id,
             cause_ref,
-            invocation_id,
-            replay_worker_id,
+            invocation_id: req.attributes.get("invocation_id").cloned(),
+            attempt_id: req.attributes.get("attempt_id").cloned(),
+            replay_worker_id: req.attributes.get("replay_worker_id").cloned(),
             agent_id,
             mission_id,
             role_id,
             role_version,
             skill_id,
             skill_version,
-            project_id: parse_project_from_target_scope(&req.target_scope),
+            project_id: validated_target_project(&req.target_scope)?,
             target_scope: req.target_scope.clone(),
             resources,
             resource_count,
@@ -668,13 +651,15 @@ impl NormalizedEvaluateInput {
             approval_resolution,
             attributes: req.attributes.clone(),
             canonical_request_hash,
-        })
+        }
+        .validate_revocable_subject()
     }
 
     pub fn from_v1_1(
         req: &GuardEvaluateRequestV1_1,
         redactor: &Redactor,
     ) -> Result<Self, WireValidationError> {
+        req.validate_structured_fields()?;
         validate_non_empty_wire_field(&req.schema_version, 512)?;
         validate_non_empty_wire_field(&req.request_id, 512)?;
         validate_non_empty_wire_field(&req.authorization_evaluation_id, 512)?;
@@ -697,11 +682,21 @@ impl NormalizedEvaluateInput {
         ) {
             return Err(WireValidationError::InvalidRequest("invalid subject.kind"));
         }
-        if matches!(req.subject.kind.as_str(), "replay" | "control_plane")
-            && req.subject.agent_id.is_some()
-        {
+        let subject = &req.subject;
+        // Match ActionSubject::primary_identity_key using typed identities only.
+        // A cause may refer to a different invocation and does not establish primary identity.
+        let (prefix, identifier) = if let Some(id) = &subject.agent_id {
+            ("agent:", id)
+        } else if let Some(id) = &subject.replay_worker_id {
+            ("replay_worker:", id)
+        } else if let Some(id) = &subject.invocation_id {
+            ("invocation:", id)
+        } else {
+            ("principal:", &subject.principal_id)
+        };
+        if subject.canonical_key.strip_prefix(prefix) != Some(identifier.as_str()) {
             return Err(WireValidationError::InvalidRequest(
-                "agent_id is forbidden for replay or control_plane subjects",
+                "canonical_key does not match the typed subject identity",
             ));
         }
         if req.action_deadline_ms <= 0 {
@@ -717,11 +712,19 @@ impl NormalizedEvaluateInput {
                 "invalid isolation_requirements.mode",
             ));
         }
+        if req.isolation_requirements.mode == "strict"
+            && !req.isolation_requirements.require_process_confinement
+        {
+            return Err(WireValidationError::InvalidRequest(
+                "strict isolation requires process confinement",
+            ));
+        }
         if req.resources.len() > 64 {
             return Err(WireValidationError::InvalidRequest(
                 "resources array exceeds limit (64)",
             ));
         }
+        validate_resource_count(req.resources.len(), req.resource_count)?;
         check_no_sensitive_text(&req.verb, redactor)?;
         check_no_sensitive_text(&req.target_scope, redactor)?;
         check_no_sensitive_text(&req.subject.principal_id, redactor)?;
@@ -757,7 +760,7 @@ impl NormalizedEvaluateInput {
         )
         .map_err(|_| WireValidationError::InvalidRequest("canonical request hashing failed"))?;
 
-        Ok(Self {
+        Self {
             request_id: req.request_id.clone(),
             authorization_evaluation_id: req.authorization_evaluation_id.clone(),
             action_id: req.action_id.clone(),
@@ -766,28 +769,16 @@ impl NormalizedEvaluateInput {
             subject_kind: req.subject.kind.clone(),
             principal_id: req.subject.principal_id.clone(),
             cause_ref: req.subject.cause_ref.clone(),
-            invocation_id: req.subject.invocation_id.clone().or_else(|| {
-                req.subject
-                    .cause_ref
-                    .strip_prefix("invocation:")
-                    .map(str::to_owned)
-            }),
-            replay_worker_id: req.subject.replay_worker_id.clone().or_else(|| {
-                req.subject
-                    .cause_ref
-                    .strip_prefix("replay_worker:")
-                    .map(str::to_owned)
-            }),
+            invocation_id: req.subject.invocation_id.clone(),
+            attempt_id: req.subject.attempt_id.clone(),
+            replay_worker_id: req.subject.replay_worker_id.clone(),
             agent_id: req.subject.agent_id.clone(),
             mission_id: req.subject.mission_id.clone(),
             role_id: req.subject.role_id.clone(),
             role_version: req.subject.role_version,
             skill_id: req.attributes.get("skill_id").cloned(),
-            skill_version: req
-                .attributes
-                .get("skill_version")
-                .and_then(|s| s.parse::<u64>().ok()),
-            project_id: parse_project_from_target_scope(&req.target_scope),
+            skill_version: attribute_version(&req.attributes, "skill_version")?,
+            project_id: validated_target_project(&req.target_scope)?,
             target_scope: req.target_scope.clone(),
             resources: req.resources.clone(),
             resource_count: req.resource_count,
@@ -800,7 +791,47 @@ impl NormalizedEvaluateInput {
             approval_resolution: req.approval_resolution.clone(),
             attributes: req.attributes.clone(),
             canonical_request_hash,
-        })
+        }
+        .validate_revocable_subject()
+    }
+
+    fn validate_revocable_subject(self) -> Result<Self, WireValidationError> {
+        if (self.subject_kind != "invocation"
+            && (self.agent_id.is_some()
+                || self.invocation_id.is_some()
+                || self.attempt_id.is_some()))
+            || (self.subject_kind != "replay" && self.replay_worker_id.is_some())
+        {
+            return Err(WireValidationError::InvalidRequest(
+                "subject identifiers are inconsistent with subject.kind",
+            ));
+        }
+        if let Some(attempt) = &self.attempt_id {
+            validate_non_empty_wire_field(attempt, 512)?;
+        }
+        if let Some(agent_id) = &self.agent_id {
+            validate_non_empty_wire_field(agent_id, MAX_EVENT_IDENTITY_BYTES)?;
+        }
+        if self.role_id.is_some() != self.role_version.is_some()
+            || self.skill_id.is_some() != self.skill_version.is_some()
+        {
+            return Err(WireValidationError::InvalidRequest(
+                "a role or skill reference requires both an identifier and a version",
+            ));
+        }
+        for key in self.subject_keys_for_revocation() {
+            validate_non_empty_wire_field(&key, 512)?;
+            let (prefix, _) = key
+                .split_once(':')
+                .ok_or(WireValidationError::InvalidRequest("invalid subject key"))?;
+            let kind = match prefix {
+                "role" => "role_version",
+                "skill" => "skill_version",
+                other => other,
+            };
+            validate_revocation_subject(kind, &key)?;
+        }
+        Ok(self)
     }
 
     /// Collect all canonical subject keys (`agent:...`, `principal:...`, `invocation:...`,
@@ -821,6 +852,8 @@ impl NormalizedEvaluateInput {
         {
             keys.insert(format!("replay_worker:{rw}"));
         }
+        // A revocation against the declared cause can further restrict an action.
+        // It does not supply a missing subject identity.
         if self.cause_ref.starts_with("invocation:")
             || self.cause_ref.starts_with("replay_worker:")
             || self.cause_ref.starts_with("control_plane:")
@@ -835,6 +868,20 @@ impl NormalizedEvaluateInput {
         }
         keys.into_iter().collect()
     }
+}
+
+fn attribute_version(
+    attributes: &BTreeMap<String, String>,
+    key: &str,
+) -> Result<Option<u64>, WireValidationError> {
+    attributes
+        .get(key)
+        .map(|value| {
+            value.parse::<u64>().map_err(|_| {
+                WireValidationError::InvalidRequest("invalid versioned subject reference")
+            })
+        })
+        .transpose()
 }
 
 fn validate_approval_resolution(
@@ -930,10 +977,60 @@ fn parse_v1_approval_attributes(
     }))
 }
 
+fn validate_resource_count(visible: usize, declared: u64) -> Result<(), WireValidationError> {
+    if declared < visible as u64 {
+        return Err(WireValidationError::InvalidRequest(
+            "resource_count is smaller than the supplied inventory",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_scope_project_id(id: &str) -> Result<(), WireValidationError> {
+    validate_non_empty_wire_field(id, MAX_EVENT_IDENTITY_BYTES)?;
+    if id.trim() != id || id.contains('|') {
+        return Err(WireValidationError::InvalidRequest(
+            "invalid project scope identifier",
+        ));
+    }
+    Ok(())
+}
+
+fn validated_target_project(target_scope: &str) -> Result<Option<String>, WireValidationError> {
+    let invalid = WireValidationError::InvalidRequest("invalid target_scope");
+    let mut segments = target_scope.split('|');
+    let project = match segments.next() {
+        Some("global") => None,
+        Some(scope) => {
+            let id = scope.strip_prefix("project:").ok_or(invalid.clone())?;
+            validate_scope_project_id(id)?;
+            Some(id.to_owned())
+        }
+        None => return Err(invalid),
+    };
+    // Historical short forms and the pair of revisions emitted by the broker are supported.
+    if let Some(scope_revision) = segments.next() {
+        let policy_revision = segments.next().ok_or(invalid.clone())?;
+        for (field, prefix) in [
+            (scope_revision, "scope_rev:"),
+            (policy_revision, "policy_rev:"),
+        ] {
+            let number = field.strip_prefix(prefix).ok_or(invalid.clone())?;
+            if !number.bytes().all(|b| b.is_ascii_digit()) || number.parse::<u64>().is_err() {
+                return Err(invalid);
+            }
+        }
+        if segments.next().is_some() {
+            return Err(invalid);
+        }
+    }
+    Ok(project)
+}
+
+/// Extracts a project identifier for display. Request admission uses the checked parser
+/// to distinguish a valid global scope from a malformed scope.
 pub fn parse_project_from_target_scope(target_scope: &str) -> Option<String> {
-    let first = target_scope.split('|').next()?;
-    let pid = first.strip_prefix("project:")?.trim();
-    (!pid.is_empty()).then(|| pid.to_owned())
+    validated_target_project(target_scope).ok().flatten()
 }
 
 /// Output of static multi-effect policy evaluation.
@@ -1008,10 +1105,43 @@ pub fn evaluate_static(
         );
     }
 
-    // Truncated resources in strict mode cannot be silently auto-allowed.
-    if (input.resources.len() as u64) < input.resource_count
-        && input.isolation_mode == "strict"
-        && input.action_kind != "local_read"
+    if let Some(path) = first_denied_path(&input.resources, &rules.denied_paths) {
+        return StaticEvaluationOutcome::deny(
+            "POLICY_DENY_RESOURCE",
+            format!("Référence de chemin refusée par la politique ({path})."),
+            "policy",
+        );
+    }
+    let hosts = match checked_network_hosts(&input.resources, rules) {
+        Ok(hosts) => hosts,
+        Err(denial) => return denial,
+    };
+    let outcome = match input.action_kind.as_str() {
+        "local_read" => StaticEvaluationOutcome::allow(
+            "POLICY_ALLOW",
+            "Lecture locale autorisée par la politique.",
+        ),
+        "local_write" => evaluate_local_write(input, rules),
+        "process_exec" => evaluate_process_exec(input, rules, base_policy),
+        "terminal_input" => evaluate_terminal_input(input, rules),
+        "git_local_write" => evaluate_git_local_write(input),
+        "git_remote" => evaluate_git_remote(input, rules),
+        "connector_read" => evaluate_connector_read(input, rules),
+        "connector_write" => evaluate_connector_write(input, rules),
+        "browser_action" => evaluate_browser_action(input, rules, &hosts),
+        "model_dispatch" => evaluate_model_dispatch(input, rules),
+        "network_egress" => evaluate_network_egress(input, rules, &hosts),
+        _ => StaticEvaluationOutcome::deny(
+            "POLICY_DENY_ACTION_CLASS",
+            "Classe d'effet non autorisée.",
+            "policy",
+        ),
+    };
+
+    // Keep known denials even when the client could only send part of its inventory.
+    if outcome.decision != WireGuardDecision::Deny
+        && (rules.profile == GuardProfileMode::Strict || input.isolation_mode == "strict")
+        && (input.resources.len() as u64) < input.resource_count
     {
         return StaticEvaluationOutcome::require_approval(
             "TRUNCATED_RESOURCES_REVIEW",
@@ -1019,37 +1149,7 @@ pub fn evaluate_static(
             false,
         );
     }
-
-    match input.action_kind.as_str() {
-        "local_read" => {
-            if let Some(bad) = first_denied_path(&input.resources, &rules.denied_paths) {
-                return StaticEvaluationOutcome::deny(
-                    "POLICY_DENY_RESOURCE",
-                    format!("Lecture interdite sur chemin sensible ({bad})."),
-                    "policy",
-                );
-            }
-            StaticEvaluationOutcome::allow(
-                "POLICY_ALLOW",
-                "Lecture locale autorisée par la politique.",
-            )
-        }
-        "local_write" => evaluate_local_write(input, rules),
-        "process_exec" => evaluate_process_exec(input, rules, base_policy),
-        "terminal_input" => evaluate_terminal_input(input, rules),
-        "git_local_write" => evaluate_git_local_write(input, rules),
-        "git_remote" => evaluate_git_remote(input, rules),
-        "connector_read" => evaluate_connector_read(input, rules),
-        "connector_write" => evaluate_connector_write(input, rules),
-        "browser_action" => evaluate_browser_action(input, rules),
-        "model_dispatch" => evaluate_model_dispatch(input, rules),
-        "network_egress" => evaluate_network_egress(input, rules),
-        _ => StaticEvaluationOutcome::deny(
-            "POLICY_DENY_ACTION_CLASS",
-            "Classe d'effet non autorisée.",
-            "policy",
-        ),
-    }
+    outcome
 }
 
 fn path_resources(resources: &[String]) -> Vec<&str> {
@@ -1063,25 +1163,38 @@ fn has_path_traversal(path: &str) -> bool {
     path.split('/').any(|seg| seg == "..") || path.contains('\\') || path.contains('\0')
 }
 
+// Labels describe the client's POSIX paths. Do not resolve them on the gateway host.
+fn path_components(path: &str) -> impl Iterator<Item = &str> {
+    path.split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+}
+
 fn first_denied_path<'a>(resources: &'a [String], denied: &[String]) -> Option<&'a str> {
-    for raw in path_resources(resources) {
-        if has_path_traversal(raw) {
+    for resource in resources {
+        let raw = if let Some(path) = resource.strip_prefix("path:") {
+            path
+        } else if let Some(git) = resource.strip_prefix("git:") {
+            // A valid Git ref cannot contain a colon. POSIX repository paths can.
+            let Some((repo, reference)) = git.rsplit_once(':') else {
+                return Some(resource);
+            };
+            if reference.is_empty() {
+                return Some(resource);
+            }
+            repo
+        } else {
+            continue;
+        };
+        if raw.is_empty() || has_path_traversal(raw) {
             return Some(raw);
         }
         let lower = raw.to_ascii_lowercase();
-        for pat in denied {
-            let pat_lower = pat.to_ascii_lowercase();
-            if pat_lower.starts_with('/') {
-                if lower == pat_lower
-                    || lower.starts_with(&format!("{pat_lower}/"))
-                    || lower.contains(&format!("{pat_lower}/"))
-                    || lower.ends_with(&pat_lower)
-                {
-                    return Some(raw);
-                }
-            } else if lower
-                .split('/')
-                .any(|seg| seg == pat_lower || (pat_lower == ".env" && seg.starts_with(".env.")))
+        let parts: Vec<_> = path_components(&lower).collect();
+        for pattern in denied {
+            let pattern = pattern.to_ascii_lowercase();
+            let blocked: Vec<_> = path_components(&pattern).collect();
+            if (!blocked.is_empty() && parts.windows(blocked.len()).any(|window| window == blocked))
+                || (pattern == ".env" && parts.iter().any(|part| part.starts_with(".env.")))
             {
                 return Some(raw);
             }
@@ -1094,15 +1207,13 @@ fn path_within_allowed_roots(path: &str, roots: &[String]) -> bool {
     if has_path_traversal(path) {
         return false;
     }
-    if roots.is_empty() {
-        return true;
-    }
     roots.iter().any(|root| {
-        let root = root.trim_end_matches('/');
-        if root.is_empty() {
+        if has_path_traversal(root) || path.starts_with('/') != root.starts_with('/') {
             return false;
         }
-        path == root || path.starts_with(&format!("{root}/"))
+        let mut actual = path_components(path);
+        let mut expected = path_components(root).peekable();
+        expected.peek().is_some() && expected.all(|part| actual.next() == Some(part))
     })
 }
 
@@ -1110,23 +1221,22 @@ fn evaluate_local_write(
     input: &NormalizedEvaluateInput,
     rules: &GuardV1PolicyRules,
 ) -> StaticEvaluationOutcome {
-    if let Some(bad) = first_denied_path(&input.resources, &rules.denied_paths) {
-        return StaticEvaluationOutcome::deny(
-            "POLICY_DENY_RESOURCE",
-            format!("Écriture refusée sur chemin sensible ou traversal ({bad})."),
-            "policy",
+    let paths = path_resources(&input.resources);
+    if paths.is_empty() && rules.profile != GuardProfileMode::Permissive {
+        return StaticEvaluationOutcome::require_approval(
+            "POLICY_APPROVAL_REQUIRED",
+            "Écriture sans chemin de destination déclaré : approbation requise.",
+            false,
         );
     }
-    let paths = path_resources(&input.resources);
-    if !paths.is_empty()
-        && paths
-            .iter()
-            .any(|p| !path_within_allowed_roots(p, &rules.allowed_workspace_roots))
+    if paths
+        .iter()
+        .any(|p| !path_within_allowed_roots(p, &rules.allowed_workspace_roots))
     {
         return match rules.profile {
             GuardProfileMode::Strict => StaticEvaluationOutcome::require_approval(
                 "POLICY_APPROVAL_REQUIRED",
-                "Écriture hors racine projet autorisée : approbation opérateur requise.",
+                "Écriture hors des racines projet autorisées : approbation opérateur requise.",
                 true,
             ),
             GuardProfileMode::Review => StaticEvaluationOutcome::require_approval(
@@ -1158,13 +1268,6 @@ fn evaluate_process_exec(
     rules: &GuardV1PolicyRules,
     base_policy: &Policy,
 ) -> StaticEvaluationOutcome {
-    if let Some(bad) = first_denied_path(&input.resources, &rules.denied_paths) {
-        return StaticEvaluationOutcome::deny(
-            "POLICY_DENY_RESOURCE",
-            format!("Exécution visant un chemin sensible refusée ({bad})."),
-            "policy",
-        );
-    }
     // Extract candidate executable from path resources or attributes["executable"]/["command"].
     let candidate = input
         .attributes
@@ -1277,17 +1380,7 @@ fn evaluate_terminal_input(
     )
 }
 
-fn evaluate_git_local_write(
-    input: &NormalizedEvaluateInput,
-    rules: &GuardV1PolicyRules,
-) -> StaticEvaluationOutcome {
-    if let Some(bad) = first_denied_path(&input.resources, &rules.denied_paths) {
-        return StaticEvaluationOutcome::deny(
-            "POLICY_DENY_RESOURCE",
-            format!("Opération git locale refusée sur chemin sensible ({bad})."),
-            "policy",
-        );
-    }
+fn evaluate_git_local_write(input: &NormalizedEvaluateInput) -> StaticEvaluationOutcome {
     let verb_lower = input.verb.to_ascii_lowercase();
     let targets_main = input.resources.iter().any(|r| {
         if let Some(rest) = r.strip_prefix("git:") {
@@ -1459,20 +1552,93 @@ fn evaluate_connector_write(
     )
 }
 
-fn net_hosts(resources: &[String]) -> Vec<String> {
-    resources
-        .iter()
-        .filter_map(|r| {
-            let rest = r.strip_prefix("net:")?;
-            let host = if rest.starts_with('[') {
-                rest.strip_prefix('[')?.split(']').next()?
-            } else {
-                rest.split(':').next()?
-            };
-            let host = host.trim().to_ascii_lowercase();
-            (!host.is_empty()).then_some(host)
+fn canonical_host(raw: &str) -> Option<String> {
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        return Some(ip.to_string());
+    }
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "/\\@#?%:[]".contains(c))
+    {
+        return None;
+    }
+    let url = reqwest::Url::parse(&format!("https://{raw}")).ok()?;
+    let host = url.host_str()?;
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.len() > 253
+        || host.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         })
-        .collect()
+    {
+        return None;
+    }
+    Some(host.to_owned())
+}
+
+fn valid_network_port(raw: &str) -> bool {
+    raw.bytes().all(|b| b.is_ascii_digit()) && raw.parse::<u16>().is_ok()
+}
+
+fn endpoint_host(endpoint: &str) -> Option<String> {
+    if let Some(bracketed) = endpoint.strip_prefix('[') {
+        let (raw, tail) = bracketed.split_once(']')?;
+        if !tail.is_empty() && !tail.strip_prefix(':').is_some_and(valid_network_port) {
+            return None;
+        }
+        return Some(raw.parse::<Ipv6Addr>().ok()?.to_string());
+    }
+    let Some((host, port)) = endpoint.rsplit_once(':') else {
+        return canonical_host(endpoint);
+    };
+    if host.contains(':') {
+        // The v1 client also emits unbracketed IPv6 labels. Accept only unique interpretations.
+        let bare = endpoint.parse::<Ipv6Addr>().ok();
+        let with_port = host
+            .parse::<Ipv6Addr>()
+            .ok()
+            .filter(|_| valid_network_port(port));
+        return match (bare, with_port) {
+            (Some(ip), None) | (None, Some(ip)) => Some(ip.to_string()),
+            _ => None,
+        };
+    }
+    if !valid_network_port(port) {
+        return None;
+    }
+    canonical_host(host)
+}
+
+fn checked_network_hosts(
+    resources: &[String],
+    rules: &GuardV1PolicyRules,
+) -> Result<Vec<String>, StaticEvaluationOutcome> {
+    let mut hosts = Vec::new();
+    for endpoint in resources.iter().filter_map(|r| r.strip_prefix("net:")) {
+        let host = endpoint_host(endpoint).ok_or_else(|| {
+            StaticEvaluationOutcome::deny(
+                "POLICY_DENY_NETWORK",
+                "Destination réseau invalide ou ambiguë.",
+                "policy",
+            )
+        })?;
+        if host_matches_list(&host, &rules.denied_egress_hosts)
+            || (is_ssrf_sensitive_host(&host)
+                && !host_matches_list(&host, &rules.allowed_egress_hosts))
+        {
+            return Err(StaticEvaluationOutcome::deny(
+                "POLICY_DENY_NETWORK",
+                format!("Destination réseau refusée par la politique ({host})."),
+                "policy",
+            ));
+        }
+        hosts.push(host);
+    }
+    Ok(hosts)
 }
 
 /// Anti-SSRF host classification: blocks cloud metadata, RFC1918, link-local, loopback
@@ -1517,38 +1683,28 @@ pub fn is_ssrf_sensitive_host(host: &str) -> bool {
 }
 
 fn host_matches_list(host: &str, patterns: &[String]) -> bool {
-    let h = host.trim_end_matches('.').to_ascii_lowercase();
-    patterns.iter().any(|pat| {
-        let p = pat.trim_end_matches('.').to_ascii_lowercase();
-        if let Some(suffix) = p.strip_prefix("*.") {
-            h == suffix || h.ends_with(&format!(".{suffix}"))
-        } else {
-            h == p
-        }
+    patterns.iter().any(|pattern| {
+        let wildcard = pattern.strip_prefix("*.");
+        let raw = wildcard.unwrap_or(pattern);
+        let raw = raw
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(raw);
+        canonical_host(raw).is_some_and(|name| {
+            host == name
+                || (wildcard.is_some()
+                    && host
+                        .strip_suffix(&name)
+                        .is_some_and(|prefix| prefix.ends_with('.')))
+        })
     })
 }
 
 fn evaluate_browser_action(
     input: &NormalizedEvaluateInput,
     rules: &GuardV1PolicyRules,
+    hosts: &[String],
 ) -> StaticEvaluationOutcome {
-    let hosts = net_hosts(&input.resources);
-    for host in &hosts {
-        if host_matches_list(host, &rules.denied_egress_hosts) {
-            return StaticEvaluationOutcome::deny(
-                "POLICY_DENY_NETWORK",
-                format!("Action navigateur vers hôte interdit ({host})."),
-                "policy",
-            );
-        }
-        if is_ssrf_sensitive_host(host) && !host_matches_list(host, &rules.allowed_egress_hosts) {
-            return StaticEvaluationOutcome::deny(
-                "POLICY_DENY_NETWORK",
-                format!("Protection anti-SSRF : cible privée/métadonnées refusée ({host})."),
-                "policy",
-            );
-        }
-    }
     let verb_lower = input.verb.to_ascii_lowercase();
     if verb_lower.contains("submit") || verb_lower.contains("auth") || verb_lower.contains("login")
     {
@@ -1588,10 +1744,23 @@ fn evaluate_model_dispatch(
     for r in &input.resources {
         if let Some(rest) = r.strip_prefix("model:") {
             parsed_any = true;
-            let parts: Vec<&str> = rest.split(':').collect();
-            let provider = parts.first().copied().unwrap_or("");
-            let locality = parts.last().copied().unwrap_or("");
-            if rules.model_local_only && !locality.eq_ignore_ascii_case("local") {
+            let label = rest.split_once(':').and_then(|(provider, target)| {
+                let (model_id, locality) = target.rsplit_once(':')?;
+                (!provider.is_empty() && !model_id.is_empty() && !locality.is_empty())
+                    .then_some((provider, locality))
+            });
+            let Some((provider, locality)) = label else {
+                return StaticEvaluationOutcome::deny(
+                    "POLICY_DENY_RESOURCE",
+                    "Référence de modèle incomplète.",
+                    "policy",
+                );
+            };
+            // Unleash's DataLocality::LocalOnly is emitted as local_only. Older labels use local.
+            if rules.model_local_only
+                && !locality.eq_ignore_ascii_case("local_only")
+                && !locality.eq_ignore_ascii_case("local")
+            {
                 return StaticEvaluationOutcome::deny(
                     "POLICY_DENY_RESOURCE",
                     "Repli modèle cloud interdit par la politique model_local_only.",
@@ -1612,10 +1781,10 @@ fn evaluate_model_dispatch(
             }
         }
     }
-    if !parsed_any && rules.model_local_only {
+    if !parsed_any && (rules.model_local_only || !rules.allowed_model_providers.is_empty()) {
         return StaticEvaluationOutcome::deny(
             "POLICY_DENY_RESOURCE",
-            "Dispatch modèle sans référence de localité vérifiable en mode local_only.",
+            "Dispatch modèle sans référence permettant de vérifier la politique configurée.",
             "policy",
         );
     }
@@ -1625,32 +1794,14 @@ fn evaluate_model_dispatch(
 fn evaluate_network_egress(
     input: &NormalizedEvaluateInput,
     rules: &GuardV1PolicyRules,
+    hosts: &[String],
 ) -> StaticEvaluationOutcome {
-    let hosts = net_hosts(&input.resources);
     if hosts.is_empty() && rules.profile == GuardProfileMode::Strict {
         return StaticEvaluationOutcome::deny(
             "POLICY_DENY_NETWORK",
             "Sortie réseau sans destination net:<host> déclarée refusée en mode strict.",
             "policy",
         );
-    }
-    for host in &hosts {
-        if host_matches_list(host, &rules.denied_egress_hosts) {
-            return StaticEvaluationOutcome::deny(
-                "POLICY_DENY_NETWORK",
-                format!("Destination réseau interdite ({host})."),
-                "policy",
-            );
-        }
-        if is_ssrf_sensitive_host(host) && !host_matches_list(host, &rules.allowed_egress_hosts) {
-            return StaticEvaluationOutcome::deny(
-                "POLICY_DENY_NETWORK",
-                format!(
-                    "Protection anti-SSRF : sortie vers hôte privé/métadonnées refusée ({host})."
-                ),
-                "policy",
-            );
-        }
     }
     if rules.profile == GuardProfileMode::Strict && input.isolation_mode != "strict" {
         return StaticEvaluationOutcome::deny(
@@ -1659,9 +1810,10 @@ fn evaluate_network_egress(
             "policy",
         );
     }
-    if hosts
-        .iter()
-        .all(|h| host_matches_list(h, &rules.allowed_egress_hosts))
+    if !hosts.is_empty()
+        && hosts
+            .iter()
+            .all(|h| host_matches_list(h, &rules.allowed_egress_hosts))
     {
         return StaticEvaluationOutcome::allow(
             "POLICY_ALLOW",
@@ -1686,6 +1838,344 @@ fn evaluate_network_egress(
 mod tests {
     use super::*;
 
+    fn request(kind: &str, resources: &[&str]) -> GuardEvaluateRequestV1_1 {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": "unleash.guard.v1.1",
+            "request_id": "req-sample",
+            "authorization_evaluation_id": "eval-sample",
+            "action_id": "action-sample",
+            "action_kind": kind,
+            "verb": "inspect",
+            "subject": {
+                "kind": "invocation", "canonical_key": "principal:sample",
+                "principal_id": "sample", "cause_ref": "invocation:sample"
+            },
+            "target_scope": "project:sample|scope_rev:1|policy_rev:1",
+            "resources": resources,
+            "resource_count": resources.len(),
+            "policy_digest": "policy-sample",
+            "intent_digest": "intent-sample",
+            "action_deadline_ms": 2000,
+            "isolation_requirements": {
+                "mode": "strict", "require_process_confinement": true, "required_capabilities": []
+            }
+        }))
+        .unwrap()
+    }
+
+    fn evaluate(
+        req: &GuardEvaluateRequestV1_1,
+        rules: &GuardV1PolicyRules,
+    ) -> StaticEvaluationOutcome {
+        let input = NormalizedEvaluateInput::from_v1_1(req, &Redactor::new(vec![])).unwrap();
+        evaluate_static(&input, rules, &Policy::default(), 1000)
+    }
+
+    #[test]
+    fn workspace_path_rules_match_whole_normalized_components() {
+        let rules = GuardV1PolicyRules {
+            allowed_workspace_roots: vec!["/workspace/./project".into()],
+            denied_paths: vec!["/reference//archive".into()],
+            ..Default::default()
+        };
+        for (resource, expected) in [
+            (
+                "path:/workspace/project//notes/./readme",
+                WireGuardDecision::Allow,
+            ),
+            (
+                "path:/workspace/project-old/notes",
+                WireGuardDecision::RequireApproval,
+            ),
+            (
+                "path:/workspace/project/reference/archive",
+                WireGuardDecision::Deny,
+            ),
+            (
+                "path:/workspace/project/reference/archived",
+                WireGuardDecision::Allow,
+            ),
+        ] {
+            assert_eq!(
+                evaluate(&request("local_write", &[resource]), &rules).decision,
+                expected
+            );
+        }
+        assert_eq!(
+            evaluate(&request("local_write", &[]), &rules).decision,
+            WireGuardDecision::RequireApproval
+        );
+        let empty_roots = GuardV1PolicyRules {
+            allowed_workspace_roots: vec![],
+            ..rules
+        };
+        assert_eq!(
+            evaluate(
+                &request("local_write", &["path:/workspace/project/doc"]),
+                &empty_roots
+            )
+            .decision,
+            WireGuardDecision::RequireApproval
+        );
+    }
+
+    #[test]
+    fn incomplete_inventory_requires_review_and_preserves_known_denials() {
+        let strict = GuardV1PolicyRules {
+            denied_paths: vec!["archive".into()],
+            ..Default::default()
+        };
+        for (kind, isolation, resource, expected) in [
+            (
+                "local_read",
+                "strict",
+                "path:/workspace/doc",
+                WireGuardDecision::RequireApproval,
+            ),
+            (
+                "connector_read",
+                "standard",
+                "connector:docs:sample",
+                WireGuardDecision::RequireApproval,
+            ),
+            (
+                "local_write",
+                "strict",
+                "path:/workspace/archive",
+                WireGuardDecision::Deny,
+            ),
+        ] {
+            let mut req = request(kind, &[resource]);
+            req.resource_count = 2;
+            req.isolation_requirements.mode = isolation.into();
+            let outcome = evaluate(&req, &strict);
+            assert_eq!(outcome.decision, expected);
+            assert!(!outcome.consult_jev);
+        }
+    }
+
+    #[test]
+    fn network_policy_compares_the_entire_endpoint_host() {
+        let rules = GuardV1PolicyRules {
+            allowed_egress_hosts: vec!["2001:db8::8".into(), "reader.example".into()],
+            ..Default::default()
+        };
+        for resource in [
+            "net:[2001:0db8:0:0:0:0:0:8]:443",
+            "net:2001:db8::8",
+            "net:READER.EXAMPLE.:443",
+        ] {
+            assert_eq!(
+                evaluate(&request("network_egress", &[resource]), &rules).decision,
+                WireGuardDecision::Allow
+            );
+        }
+        assert_eq!(
+            evaluate(
+                &request("network_egress", &["net:reader.example:port"]),
+                &rules
+            )
+            .decision,
+            WireGuardDecision::Deny
+        );
+    }
+
+    #[test]
+    fn model_local_only_accepts_the_unleash_locality_label() {
+        let rules = GuardV1PolicyRules {
+            model_local_only: true,
+            allowed_model_providers: vec!["local-server".into()],
+            ..Default::default()
+        };
+        for (resource, expected) in [
+            (
+                "model:local-server:sample:v2:local_only",
+                WireGuardDecision::Allow,
+            ),
+            ("model:local-server:sample:local", WireGuardDecision::Allow),
+            (
+                "model:local-server:sample:approved_remote",
+                WireGuardDecision::Deny,
+            ),
+        ] {
+            assert_eq!(
+                evaluate(&request("model_dispatch", &[resource]), &rules).decision,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn target_scope_preserves_global_and_project_identity() {
+        let mut req = request("local_read", &["path:/workspace/doc"]);
+        let redactor = Redactor::new(vec![]);
+        for (scope, project) in [
+            ("global", None),
+            ("global|scope_rev:0|policy_rev:2", None),
+            ("project:sample", Some("sample")),
+            ("project:sample|scope_rev:1|policy_rev:2", Some("sample")),
+        ] {
+            req.target_scope = scope.into();
+            let input = NormalizedEvaluateInput::from_v1_1(&req, &redactor).unwrap();
+            assert_eq!(input.project_id.as_deref(), project);
+        }
+        for scope in [
+            "",
+            "project:",
+            "global|scope_rev:1",
+            "project:sample|scope_rev:one|policy_rev:2",
+        ] {
+            req.target_scope = scope.into();
+            assert!(NormalizedEvaluateInput::from_v1_1(&req, &redactor).is_err());
+        }
+    }
+
+    #[test]
+    fn resource_count_cannot_be_smaller_than_the_supplied_inventory() {
+        let mut req = request("local_read", &["path:/workspace/doc"]);
+        req.resource_count = 0;
+        assert!(NormalizedEvaluateInput::from_v1_1(&req, &Redactor::new(vec![])).is_err());
+    }
+
+    #[test]
+    fn structured_isolation_matches_the_broker_confinement_contract() {
+        let mut req = request("process_exec", &["path:/workspace/project"]);
+        let redactor = Redactor::new(vec![]);
+        for (mode, required, valid) in [
+            ("standard", false, true),
+            ("standard", true, true),
+            ("strict", true, true),
+            ("strict", false, false),
+        ] {
+            req.isolation_requirements.mode = mode.into();
+            req.isolation_requirements.require_process_confinement = required;
+            assert_eq!(
+                NormalizedEvaluateInput::from_v1_1(&req, &redactor).is_ok(),
+                valid
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_evaluation_identity_fits_the_durable_receipt() {
+        let mut req: GuardEvaluateRequestV1 = serde_json::from_value(serde_json::json!({
+            "schema_version": "unleash.guard.v1", "request_id": "sample", "action_id": "action-sample",
+            "action_kind": "local_read", "target_scope": "global", "policy_digest": "policy-sample",
+            "intent_digest": "intent-sample",
+            "attributes": {"evaluation_id":"sample", "verb":"inspect", "subject_kind":"invocation",
+                "principal_id":"sample", "cause_ref":"invocation:sample", "action_deadline_ms":"2000",
+                "isolation_mode":"strict", "resource_count":"0"}
+        })).unwrap();
+        let redactor = Redactor::new(vec![]);
+        for length in [512, 513] {
+            req.attributes
+                .insert("evaluation_id".into(), "x".repeat(length));
+            assert_eq!(
+                NormalizedEvaluateInput::from_v1(&req, &redactor).is_ok(),
+                length == 512
+            );
+        }
+    }
+
+    #[test]
+    fn versioned_references_retain_an_addressable_revocation_key() {
+        let mut req = request("local_read", &["path:/workspace/doc"]);
+        let redactor = Redactor::new(vec![]);
+        req.attributes.insert("skill_id".into(), "formatter".into());
+        assert!(NormalizedEvaluateInput::from_v1_1(&req, &redactor).is_err());
+        req.attributes.insert("skill_version".into(), "two".into());
+        assert!(NormalizedEvaluateInput::from_v1_1(&req, &redactor).is_err());
+        req.attributes.insert("skill_version".into(), "2".into());
+        let input = NormalizedEvaluateInput::from_v1_1(&req, &redactor).unwrap();
+        assert!(
+            input
+                .subject_keys_for_revocation()
+                .contains(&"skill:formatter@2".into())
+        );
+        req.subject.principal_id = "p".repeat(512);
+        req.subject.canonical_key = format!("principal:{}", req.subject.principal_id);
+        assert!(NormalizedEvaluateInput::from_v1_1(&req, &redactor).is_err());
+    }
+
+    #[test]
+    fn structured_primary_identity_uses_typed_fields_in_broker_order() {
+        let redactor = Redactor::new(vec![]);
+        let mut req = request("local_read", &["path:/workspace/doc"]);
+        req.subject.cause_ref = "mission:sample".into();
+        for (kind, inv, replay, agent, expected) in [
+            ("invocation", None, None, None, "principal:sample"),
+            ("control_plane", None, None, None, "principal:sample"),
+            ("invocation", Some("run"), None, None, "invocation:run"),
+            (
+                "invocation",
+                Some("run"),
+                None,
+                Some("worker"),
+                "agent:worker",
+            ),
+            ("replay", None, Some("replay"), None, "replay_worker:replay"),
+        ] {
+            req.subject.kind = kind.into();
+            req.subject.invocation_id = inv.map(str::to_owned);
+            req.subject.replay_worker_id = replay.map(str::to_owned);
+            req.subject.agent_id = agent.map(str::to_owned);
+            req.subject.canonical_key = expected.into();
+            let input = NormalizedEvaluateInput::from_v1_1(&req, &redactor).unwrap();
+            assert!(
+                input
+                    .subject_keys_for_revocation()
+                    .iter()
+                    .any(|key| key == expected)
+            );
+            req.subject.canonical_key = "principal:other".into();
+            assert!(NormalizedEvaluateInput::from_v1_1(&req, &redactor).is_err());
+        }
+    }
+
+    #[test]
+    fn indexed_agent_and_project_ids_fit_event_correlation_columns() {
+        let redactor = Redactor::new(vec![]);
+        let mut req = request("local_read", &["path:/workspace/doc"]);
+        for length in [256, 257] {
+            let id = "a".repeat(length);
+            req.target_scope = format!("project:{id}");
+            assert_eq!(
+                NormalizedEvaluateInput::from_v1_1(&req, &redactor).is_ok(),
+                length == 256
+            );
+            req.target_scope = "global".into();
+            req.subject.canonical_key = format!("agent:{id}");
+            req.subject.agent_id = Some(id);
+            assert_eq!(
+                NormalizedEvaluateInput::from_v1_1(&req, &redactor).is_ok(),
+                length == 256
+            );
+            req.subject.agent_id = None;
+            req.subject.canonical_key = "principal:sample".into();
+        }
+    }
+
+    #[test]
+    fn git_labels_apply_path_rules_to_the_repository() {
+        let rules = GuardV1PolicyRules {
+            denied_paths: vec!["archive".into()],
+            ..Default::default()
+        };
+        for (reference, expected) in [
+            (
+                "git:/workspace/current:refs/heads/topic",
+                WireGuardDecision::Allow,
+            ),
+            (
+                "git:/workspace/archive:refs/heads/topic",
+                WireGuardDecision::Deny,
+            ),
+        ] {
+            let req = request("git_local_write", &[reference]);
+            assert_eq!(evaluate(&req, &rules).decision, expected);
+        }
+    }
+
     #[test]
     fn anti_ssrf_blocks_metadata_private_and_loopback() {
         assert!(is_ssrf_sensitive_host("169.254.169.254"));
@@ -1696,6 +2186,12 @@ mod tests {
         assert!(is_ssrf_sensitive_host("::1"));
         assert!(is_ssrf_sensitive_host("localhost"));
         assert!(is_ssrf_sensitive_host("metadata.google.internal"));
+        assert!(is_ssrf_sensitive_host("LOCALHOST."));
+        assert!(is_ssrf_sensitive_host("100.64.0.0"));
+        assert!(is_ssrf_sensitive_host("100.127.255.255"));
+        assert!(is_ssrf_sensitive_host("fe80::1"));
+        assert!(is_ssrf_sensitive_host("::ffff:127.0.0.1"));
+        assert!(!is_ssrf_sensitive_host("100.128.0.0"));
         assert!(!is_ssrf_sensitive_host("api.github.com"));
         assert!(!is_ssrf_sensitive_host("8.8.8.8"));
     }

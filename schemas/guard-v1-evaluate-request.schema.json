@@ -49,7 +49,14 @@
         "isolation_mode",
         "resource_count"
       ],
-      "propertyNames": { "minLength": 1, "maxLength": 128 },
+      "properties": {
+        "evaluation_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "agent_id": { "type": "string", "minLength": 1, "maxLength": 256 }
+      },
+      "propertyNames": {
+        "minLength": 1, "maxLength": 128,
+        "not": { "enum": ["tenant", "tenant_id", "credential_role"] }
+      },
       "additionalProperties": { "type": "string", "maxLength": 4096 }
     }
   }

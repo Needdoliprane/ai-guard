@@ -53,10 +53,10 @@
         "invocation_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
         "attempt_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
         "replay_worker_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
-        "agent_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
+        "agent_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 256 },
         "mission_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
         "role_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
-        "role_version": { "type": ["integer", "null"], "minimum": 1 }
+        "role_version": { "type": ["integer", "null"], "minimum": 1, "maximum": 9007199254740991 }
       }
     },
     "target_scope": { "type": "string", "minLength": 1, "maxLength": 4096 },
@@ -65,10 +65,10 @@
       "maxItems": 64,
       "items": { "type": "string", "minLength": 1, "maxLength": 4096 }
     },
-    "resource_count": { "type": "integer", "minimum": 0 },
+    "resource_count": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
     "policy_digest": { "type": "string", "minLength": 1, "maxLength": 512 },
     "intent_digest": { "type": "string", "minLength": 1, "maxLength": 512 },
-    "action_deadline_ms": { "type": "integer", "minimum": 1 },
+    "action_deadline_ms": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
     "isolation_requirements": {
       "type": "object",
       "additionalProperties": false,
@@ -109,7 +109,7 @@
             "previous_evaluation_id": { "type": "string", "minLength": 1, "maxLength": 512 },
             "decision": { "enum": ["approved", "denied"] },
             "actor_id": { "type": "string", "minLength": 1, "maxLength": 512 },
-            "decided_at_ms": { "type": "integer", "minimum": 1 },
+            "decided_at_ms": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
             "note": { "type": ["string", "null"], "maxLength": 512 },
             "approval_digest": { "type": "string", "minLength": 1, "maxLength": 512 }
           }
@@ -119,7 +119,12 @@
     "attributes": {
       "type": "object",
       "maxProperties": 64,
-      "propertyNames": { "minLength": 1, "maxLength": 128 },
+      "propertyNames": {
+        "minLength": 1, "maxLength": 128,
+        "not": { "enum": ["tenant", "tenant_id", "credential_role", "subject", "subject_kind",
+          "canonical_key", "principal_id", "cause_ref", "invocation_id", "attempt_id",
+          "replay_worker_id", "agent_id", "mission_id", "role_id", "role_version"] }
+      },
       "additionalProperties": { "type": "string", "maxLength": 4096 }
     }
   }

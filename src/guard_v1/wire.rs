@@ -475,6 +475,85 @@ pub struct GuardEvaluateRequestV1_1 {
     pub attributes: BTreeMap<String, String>,
 }
 
+impl GuardEvaluateRequestV1_1 {
+    pub(crate) fn validate_structured_fields(&self) -> Result<(), WireValidationError> {
+        let subject = &self.subject;
+        validate_non_empty_wire_field(&subject.canonical_key, MAX_WIRE_STR_LEN)?;
+        for value in [
+            &subject.invocation_id,
+            &subject.attempt_id,
+            &subject.replay_worker_id,
+            &subject.agent_id,
+            &subject.mission_id,
+            &subject.role_id,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            validate_non_empty_wire_field(value, MAX_WIRE_STR_LEN)?;
+        }
+        if subject.role_version == Some(0) {
+            return Err(WireValidationError::InvalidRequest(
+                "role_version must be positive",
+            ));
+        }
+        for value in &self.resources {
+            validate_non_empty_wire_field(value, MAX_ATTRIBUTE_VALUE_LEN)?;
+        }
+        if self
+            .isolation_requirements
+            .required_capabilities
+            .iter()
+            .any(|capability| {
+                !matches!(
+                    capability.as_str(),
+                    "filesystem_write_scoping"
+                        | "forbidden_paths_read_deny"
+                        | "network_egress_proxy_only"
+                        | "clean_environment"
+                        | "subprocess_inheritance"
+                )
+            })
+        {
+            return Err(WireValidationError::InvalidRequest(
+                "unknown isolation capability",
+            ));
+        }
+        if self
+            .approval_resolution
+            .as_ref()
+            .and_then(|approval| approval.note.as_ref())
+            .is_some_and(|note| note.len() > MAX_WIRE_STR_LEN)
+        {
+            return Err(WireValidationError::InvalidRequest(
+                "approval note exceeds its field limit",
+            ));
+        }
+        if self.attributes.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                "subject"
+                    | "subject_kind"
+                    | "canonical_key"
+                    | "principal_id"
+                    | "cause_ref"
+                    | "invocation_id"
+                    | "attempt_id"
+                    | "replay_worker_id"
+                    | "agent_id"
+                    | "mission_id"
+                    | "role_id"
+                    | "role_version"
+            )
+        }) {
+            return Err(WireValidationError::InvalidRequest(
+                "subject identity belongs in the structured subject",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReasonEntryV1_1 {
@@ -1092,6 +1171,11 @@ pub fn validate_attributes(
         ));
     }
     for (key, value) in attributes {
+        if matches!(key.as_str(), "tenant" | "tenant_id" | "credential_role") {
+            return Err(WireValidationError::InvalidRequest(
+                "tenant and gateway role are established by authentication",
+            ));
+        }
         if key.trim().is_empty()
             || key.len() > MAX_ATTRIBUTE_KEY_LEN
             || key.chars().any(char::is_control)
@@ -1142,12 +1226,16 @@ pub fn validate_revocation_subject(
         ));
     }
     if matches!(subject_kind, "role_version" | "skill_version") {
-        let Some((id, ver)) = rest.split_once('@') else {
+        let Some((id, ver)) = rest.rsplit_once('@') else {
             return Err(WireValidationError::InvalidRequest(
                 "role_version/skill_version subject_key must follow <id>@<version>",
             ));
         };
-        if id.trim().is_empty() || ver.parse::<u64>().is_err() {
+        if id.trim().is_empty()
+            || !ver
+                .parse::<u64>()
+                .is_ok_and(|version| version.to_string() == ver)
+        {
             return Err(WireValidationError::InvalidRequest(
                 "invalid versioned subject_key",
             ));

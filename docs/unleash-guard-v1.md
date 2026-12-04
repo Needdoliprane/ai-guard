@@ -118,6 +118,8 @@ Le listener applique la même échéance à la négociation TLS et à la récept
 
 Les fichiers secrets référencés (`hmac_key_file`, `runner_token_file`, `viewer_token_file`) sont lus par `control_fs::read_trusted_projected_file` et fusionnés dans le `Redactor` avant ouverture des bases SQLite.
 
+Les règles de chemin comparent des segments POSIX. Une racine et un nom voisin restent distincts. En profil ou isolation stricte, un inventaire de ressources incomplet impose une revue après vérification des refus obligatoires sur les ressources connues. Une adresse IPv6 avec port se note entre crochets. Le classement réseau porte sur le nom ou l’adresse déclarés. La décision sur une ressource ne prouve ni résolution DNS ni connexion effective. Le profil de modèle local accepte la valeur `local_only` d’Unleash et la valeur historique `local`.
+
 ## 4. Stockage SQLite, migration et intégrité (`Store::validate_schema`)
 
 AI-Guard utilise le mécanisme natif de **famille de capacités activée par événement genesis** (sans imposer de migration destructive ni casser les formats existants `user_version` 2..=16) :
