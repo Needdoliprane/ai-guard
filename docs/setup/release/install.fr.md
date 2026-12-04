@@ -11,13 +11,15 @@ Ce guide explique comment télécharger une release d'ai-guard, vérifier ce que
 | Fichier | Contenu |
 |---|---|
 | `ai-guard-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` | Binaires natifs (`bin/`, sans le générateur d'AC de démonstration, qui reste un outil local), `LICENSE`, `NOTICE`, `THIRD-PARTY-NOTICES`, `BUILD-INFO`. Construite sur Ubuntu 22.04. |
+| `ai-guard-vX.Y.Z-aarch64-unknown-linux-gnu.tar.gz` | Idem pour Linux ARM64 (inclus par défaut avec `platforms=all`). Construite sur Ubuntu 24.04 ARM64. |
 | `ai-guard-vX.Y.Z-aarch64-apple-darwin.tar.gz` | Idem pour macOS sur puce Apple. Construite sur macOS 15. |
+| `ai-guard-vX.Y.Z-x86_64-apple-darwin.tar.gz` | Idem pour macOS Intel (inclus par défaut avec `platforms=all`). Construite sur macOS 15 Intel. |
 | `ai-guard-vX.Y.Z-frontend.tar.gz` | Le bundle compilé du dashboard, `LICENSE`, `NOTICE` et la licence de Vite. |
 | `ai-guard-vX.Y.Z-release-metadata.tar.gz` | `manifest/release-manifest.json`, `manifest/sbom.cdx.json`, le `manifest/SHA256SUMS` propre à l'outil, `BUILD-INFO`, `LICENSE`, `NOTICE`. |
 | `ai-guard-vX.Y.Z-sbom.cdx.json` | Le même inventaire CycloneDX 1.6, isolé. |
 | `SHA256SUMS` | SHA-256 de tous les fichiers ci-dessus. |
 
-Les autres plateformes ne sont pas construites. Windows et Linux sur ARM n'ont pas d'archive.
+Windows n'a pas d'archive. Lorsque le workflow est lancé avec `platforms=core`, seules les archives natives Linux x86_64 et macOS puce Apple sont jointes avec le frontend et les métadonnées.
 
 ## Télécharger et vérifier
 

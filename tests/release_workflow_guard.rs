@@ -150,15 +150,20 @@ fn native_archive_needs_a_nonempty_third_party_notices_member() {
     let green = archive(&dir.path().join("green"), &root, &native(Some("notices\n")));
     let (ok, output) = check(&green, &root, &target);
     assert!(ok, "green native archive refused: {output}");
-    let apple_target = "aarch64-apple-darwin";
-    let apple_root = format!("ai-guard-{TAG}-{apple_target}");
-    let apple = archive(
-        &dir.path().join("apple"),
-        &apple_root,
-        &native(Some("notices\n")),
-    );
-    let (ok, output) = check(&apple, &apple_root, apple_target);
-    assert!(ok, "green Apple native archive refused: {output}");
+    for (target, label) in [
+        ("aarch64-unknown-linux-gnu", "Linux ARM64"),
+        ("aarch64-apple-darwin", "Apple silicon"),
+        ("x86_64-apple-darwin", "Intel macOS"),
+    ] {
+        let target_root = format!("ai-guard-{TAG}-{target}");
+        let pkg = archive(
+            &dir.path().join(target),
+            &target_root,
+            &native(Some("notices\n")),
+        );
+        let (ok, output) = check(&pkg, &target_root, target);
+        assert!(ok, "green {label} native archive refused: {output}");
+    }
 
     let missing = archive(&dir.path().join("missing"), &root, &native(None));
     let (ok, output) = check(&missing, &root, &target);
@@ -265,7 +270,9 @@ fn every_release_archive_requires_a_nonempty_project_notice() {
     let dir = tempfile::tempdir().unwrap();
     for (target, mut members) in [
         ("x86_64-unknown-linux-gnu", native(Some("notices\n"))),
+        ("aarch64-unknown-linux-gnu", native(Some("notices\n"))),
         ("aarch64-apple-darwin", native(Some("notices\n"))),
+        ("x86_64-apple-darwin", native(Some("notices\n"))),
         ("frontend", frontend(true)),
         ("release-metadata", metadata(true)),
     ] {
@@ -634,4 +641,62 @@ fn qualification_validates_the_release_tag_and_uploads_only_an_allow_list() {
     assert!(runs.contains("sysctl_fallback_used"));
     // The job that runs sudo and the tests never receives a write token.
     assert!(!qualification.contains("contents: write"));
+}
+
+#[test]
+fn manual_release_workflow_supports_tag_dispatch_inputs_and_multi_platform_builds() {
+    let release = workflow("release.yaml");
+    for input in [
+        "tag:",
+        "version:",
+        "release_name:",
+        "prerelease:",
+        "draft:",
+        "release_notes:",
+        "platforms:",
+    ] {
+        assert!(
+            release.contains(input),
+            "release.yaml missing workflow_dispatch input {input}"
+        );
+    }
+
+    let verify = run_blocks(&job(&release, "verify")).join("\n");
+    assert!(
+        verify.contains("refs/tags/*") && verify.contains("refs/heads/main"),
+        "verify must allow manual dispatch on an existing release tag or on main"
+    );
+    for target in [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+    ] {
+        assert!(
+            verify.contains(target),
+            "verify build matrix must cover {target}"
+        );
+    }
+
+    let tag_job = run_blocks(&job(&release, "tag")).join("\n");
+    assert!(
+        tag_job.contains("TAG_MODE") && tag_job.contains("existing"),
+        "tag job must verify existing dispatched tags against the commit SHA"
+    );
+
+    let draft_job = run_blocks(&job(&release, "draft")).join("\n");
+    assert!(
+        draft_job.contains("--prerelease") && draft_job.contains("--title \"$RELEASE_TITLE\""),
+        "draft job must wire prerelease and title inputs"
+    );
+    let final_check = draft_job
+        .find("final=$(find_release)")
+        .expect("final draft check");
+    let publish = draft_job
+        .find("-F draft=false")
+        .expect("post-verification publish option");
+    assert!(
+        final_check < publish,
+        "draft release must only be published after final asset and digest verification"
+    );
 }
