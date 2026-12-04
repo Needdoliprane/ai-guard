@@ -266,6 +266,103 @@ fn frontend_archive_keeps_its_vite_attribution_requirement() {
 }
 
 #[test]
+fn non_native_release_metadata_refuses_unlisted_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = format!("ai-guard-{TAG}-release-metadata");
+    for path in ["README.txt", "manifest/README.txt"] {
+        let mut members = metadata(true);
+        members.push(Member {
+            path,
+            content: "release notes fixture\n",
+            mode: 0o644,
+        });
+        let file = archive(dir.path(), &root, &members);
+        let (ok, output) = check(&file, &root, "release-metadata");
+        assert!(!ok && output.contains(path), "unexpected {path}: {output}");
+    }
+}
+
+#[test]
+fn non_native_release_frontend_accepts_shipped_icons_and_assets_and_refuses_extra_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = format!("ai-guard-{TAG}-frontend");
+    let mut members = frontend(true);
+    for path in [
+        "favicon.svg",
+        "favicon.ico",
+        "apple-touch-icon.png",
+        "assets/index-BH-7UWYv.js",
+        "assets/index-BvklI-JP.css",
+        "assets/vendor-D4A9_y8-.js",
+    ] {
+        members.push(Member {
+            path,
+            content: "public fixture\n",
+            mode: 0o644,
+        });
+    }
+    let issued = archive(dir.path(), &root, &members);
+    let (ok, output) = check(&issued, &root, "frontend");
+    assert!(ok, "shipped frontend layout refused: {output}");
+    for path in [
+        "README.txt",
+        "assets/README.txt",
+        "assets/fiche.css",
+        "licenses/README.txt",
+    ] {
+        members.push(Member {
+            path,
+            content: "public fixture\n",
+            mode: 0o644,
+        });
+        let file = archive(dir.path(), &root, &members);
+        let (ok, output) = check(&file, &root, "frontend");
+        assert!(!ok && output.contains(path), "unexpected {path}: {output}");
+        members.pop();
+    }
+    members.retain(|member| !member.path.ends_with(".js"));
+    let file = archive(dir.path(), &root, &members);
+    let (ok, output) = check(&file, &root, "frontend");
+    assert!(!ok && output.contains("JavaScript asset"), "{output}");
+}
+
+#[test]
+fn non_native_release_refuses_each_execute_bit_on_regular_files() {
+    let dir = tempfile::tempdir().unwrap();
+    for (target, mut members, path, execute_bit) in [
+        ("release-metadata", metadata(true), "NOTICE", 0o100),
+        (
+            "release-metadata",
+            metadata(true),
+            "manifest/SHA256SUMS",
+            0o010,
+        ),
+        ("release-metadata", metadata(true), "BUILD-INFO", 0o001),
+        (
+            "frontend",
+            frontend(true),
+            "licenses/vite-LICENSE.md",
+            0o100,
+        ),
+        ("frontend", frontend(true), "assets/app.js", 0o010),
+        ("frontend", frontend(true), "NOTICE", 0o001),
+    ] {
+        let member = members
+            .iter_mut()
+            .find(|member| member.path == path)
+            .unwrap();
+        member.mode |= execute_bit;
+        let root = format!("ai-guard-{TAG}-{target}");
+        let file = archive(dir.path(), &root, &members);
+        let (ok, output) = check(&file, &root, target);
+        assert!(
+            !ok && output.contains(path) && output.contains("executable"),
+            "{target} {path} (execute bit {execute_bit:o}): {output}"
+        );
+    }
+}
+
+#[test]
 fn every_release_archive_requires_a_nonempty_project_notice() {
     let dir = tempfile::tempdir().unwrap();
     for (target, mut members) in [
@@ -318,7 +415,6 @@ fn release_archive_requires_one_directory_root_and_unique_ordinary_members() {
         ("release/manifest/release-manifest.json", regular),
         ("release/manifest/sbom.cdx.json", regular),
         ("release/manifest/SHA256SUMS", regular),
-        ("release/README.txt", regular),
         ("release/NOTICE", regular),
     ];
     let root = ("release/", directory);
@@ -337,7 +433,7 @@ fn release_archive_requires_one_directory_root_and_unique_ordinary_members() {
             let mut header = Header::new_ustar();
             header.set_entry_type(kind);
             header.set_size(bytes.len() as u64);
-            header.set_mode(0o755);
+            header.set_mode(if kind.is_dir() { 0o755 } else { 0o644 });
             archive.append_data(&mut header, path, bytes).unwrap();
         }
         archive.into_inner().unwrap().finish().unwrap();

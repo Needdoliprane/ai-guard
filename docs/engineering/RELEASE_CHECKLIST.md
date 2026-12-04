@@ -58,6 +58,23 @@ Les rapports historiques restent conservés et identifiés. Le dossier final ind
 - **Provenance et inventaire (décision du 21 novembre 2026).** Le job `metadata` doit réussir avant le job `tag`. Si le manifeste ou le SBOM ne peuvent pas être produits, le workflow s’arrête avant toute création de tag. Il construit le CLI depuis le commit vérifié, lance `agentsandbox release manifest` puis `release verify --source-only`, et publie `release-manifest.json`, `sbom.cdx.json` et la somme propre à l’outil dans l’archive `…-release-metadata.tar.gz`, avec le SBOM CycloneDX 1.6 isolé. Le `SHA256SUMS` de la release couvre toutes les archives et le SBOM ; les archives sont liées au manifeste par ce seul fichier. Chaque archive porte un `BUILD-INFO` avec tag, commit, run et dépôt (et la cible pour les archives natives) que le brouillon compare octet par octet. Les archives natives contiennent `THIRD-PARTY-NOTICES` (crates de `Cargo.lock`, textes de licence), vérifié non vide. Le générateur d’AC de démonstration (`ai-guard-demo-pki`) est exclu des archives par la liste `EXCLUDED_BINARIES` du job `verify` (il reste compilable localement) ; la liste des binaires livrés est dérivée de Cargo moins cette exclusion, et un test Rust refuse une exclusion périmée. **Aucune signature cryptographique, attestation ou provenance SLSA n’est produite** ; cette limite et la procédure de vérification sont publiées dans le [guide d’installation](../setup/release/install.fr.md) ([EN](../setup/release/install.md)). Le test Rust `tests/release_workflow_guard.rs` vérifie les membres sur de vraies archives de test et le câblage des jobs sans appeler GitHub.
 - **Notices tierces.** Au 22 novembre 2026, les quatre paquets Cargo sans texte de licence ont un texte amont enregistré à la révision exacte du paquet. Les notices natives indiquent que la distribution retient l’option MIT pour `r-efi` 5.3.0 et 6.0.0. Leurs fichiers `AUTHORS` contiennent le texte MIT et les titulaires. `rsqlite-vfs` 0.2.0 reprend la licence MIT de la racine du workspace. `keyed_priority_queue` 0.4.2 reprend son fichier `LICENSE.md`. Pour chaque ligne `supplement:`, le garde vérifie l’empreinte SHA-256 et exige un texte UTF-8 non blanc de 256 Kio au plus. Le garde refuse les expressions sans revue et les crates sans expression ni texte. Le job `metadata` et la génération des notices natives passent `--for-release` et refusent toute entrée `no-text:` avant de lire les dépendances. Les commandes de développement sans cette option conservent les exceptions revues. [Liste et provenance des textes](../../.github/third-party-license-expressions.txt)
 
+Les métadonnées ont un inventaire fermé de six fichiers. La racine contient
+`BUILD-INFO`, `LICENSE` et `NOTICE`. Le répertoire `manifest/` contient
+`release-manifest.json`, `sbom.cdx.json` et `SHA256SUMS`. Dans les archives
+de métadonnées et du frontend, tout fichier ordinaire a ses trois bits
+d’exécution à zéro. Les répertoires conservent leurs droits de traversée.
+
+Le frontend conserve ces trois fichiers de racine, `index.html` et
+`licenses/vite-LICENSE.md`. Les éditions du bundle peuvent aussi fournir
+`favicon.svg`, `favicon.ico` et `apple-touch-icon.png`. Sous `assets/`, le CLI
+accepte les fichiers JS et CSS nommés par Vite (`nom-XXXXXXXX.js` ou
+`nom-XXXXXXXX.css`, avec huit caractères alphanumériques ASCII, tiret ou
+tiret bas), ainsi que le nom de compatibilité `app.js`. Au moins un fichier JS
+est requis. Les noms et les tailles établissent la conformité de structure.
+Pour vérifier la liste exacte des fichiers générés et leurs octets pour un
+build donné, comparer l’archive à son empreinte SHA-256 obtenue par un canal
+de confiance. [Vérifier le téléchargement](../setup/release/install.fr.md)
+
 La recette locale sur les archives CI de `1c9e8e01` vérifie que le
 `LICENSE` Linux x86-64 correspond au commit et que les notices Linux
 et macOS ARM64 sont identiques. Les quatre textes complémentaires

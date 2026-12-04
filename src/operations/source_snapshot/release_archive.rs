@@ -249,7 +249,7 @@ fn verify_members(archive: &Path, root: &str, target: &str, native_bins: &str) -
             }
         }
     }
-    for path in required {
+    for &path in &required {
         ensure!(
             matches!(members.get(path), Some(Member::File { size, .. }) if *size > 0),
             "expected one nonempty regular member: {path}"
@@ -261,23 +261,72 @@ fn verify_members(archive: &Path, root: &str, target: &str, native_bins: &str) -
             "expected one nonempty owner-executable regular member: {path}"
         );
     }
+    if matches!(target, "release-metadata" | "frontend") {
+        verify_non_native_layout(target, &required, &members)?;
+    }
+    Ok(())
+}
+
+fn verify_non_native_layout(
+    target: &str,
+    required: &[&str],
+    members: &BTreeMap<String, Member>,
+) -> Result<()> {
+    let mut has_script = false;
+    for (path, member) in members {
+        if let Member::File { mode, .. } = member {
+            ensure!(
+                mode & 0o111 == 0,
+                "unexpected executable file in {target} archive: {path:?}"
+            );
+        }
+        if required.contains(&path.as_str()) {
+            continue;
+        }
+        let allowed = match (target, member) {
+            ("release-metadata", Member::Directory) => path == "manifest",
+            ("frontend", Member::Directory) => matches!(path.as_str(), "assets" | "licenses"),
+            ("frontend", Member::File { size, .. }) if *size > 0 => {
+                if let Some(extension) = frontend_asset_extension(path) {
+                    has_script |= extension == "js";
+                    true
+                } else {
+                    matches!(
+                        path.as_str(),
+                        "favicon.svg" | "favicon.ico" | "apple-touch-icon.png"
+                    )
+                }
+            }
+            _ => false,
+        };
+        ensure!(allowed, "Unexpected {target} archive member {path:?}");
+    }
     if target == "frontend" {
         ensure!(
-            members.iter().any(|(path, member)| {
-                path.strip_prefix("assets/")
-                    .is_some_and(|asset| asset.ends_with(".js") && asset.len() > 3)
-                    && matches!(member, Member::File { size, .. } if *size > 0)
-            }),
+            has_script,
             "expected a nonempty regular JavaScript asset under assets/"
         );
     }
-    if target == "release-metadata" {
-        ensure!(
-            !members.contains_key("index.html") && !members.contains_key("THIRD-PARTY-NOTICES"),
-            "unexpected frontend or notices member in the metadata archive"
-        );
-    }
     Ok(())
+}
+
+fn frontend_asset_extension(path: &str) -> Option<&str> {
+    let filename = path.strip_prefix("assets/")?;
+    let (stem, extension) = filename.rsplit_once('.')?;
+    if !matches!(extension, "js" | "css") {
+        return None;
+    }
+    if filename == "app.js" {
+        return Some(extension);
+    }
+    // Vite's eight-character suffix can itself contain a hyphen.
+    let (prefix, hash) = stem.split_at_checked(stem.len().checked_sub(8)?)?;
+    let entry = prefix.strip_suffix('-')?;
+    (valid_component(entry)
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
+    .then_some(extension)
 }
 
 fn valid_component(value: &str) -> bool {
