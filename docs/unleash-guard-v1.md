@@ -138,7 +138,9 @@ AI-Guard utilise le mécanisme natif de **famille de capacités activée par év
 
 L’ouverture du Store rejoue les projections. Une lecture réutilise la validation du snapshot courant et la renouvelle après un changement détecté. La consultation du reçu contrôle aussi l’intégrité SQLite et la chaîne. Un Store occupé ou sans autorité de lecture entraîne une indisponibilité. Une incohérence d’audit constatée donne une erreur d’intégrité.
 
-Le contrôle compare les colonnes métier de chaque projection Guard à son événement. Pour une nouvelle évaluation, l’événement engage aussi les octets de la réponse conservée. Les événements antérieurs à cette empreinte permettent de vérifier la décision et son motif principal. La restitution des raisons détaillées utilise les données effectivement vérifiables. La sauvegarde du Store16 inclut les événements historiques et les projections. La rétention de cette version physique demeure fermée.
+Le contrôle compare les colonnes métier de chaque projection Guard à son événement. Pour une nouvelle évaluation, l’événement engage aussi les octets de la réponse conservée. Les événements antérieurs à cette empreinte permettent de vérifier la décision et son motif principal. La restitution des raisons détaillées utilise les données effectivement vérifiables. La sauvegarde du Store16 inclut les événements historiques et les projections.
+
+Sur un Store16 natif, `audit-retention plan` vérifie l’origine de la base et consulte le catalogue hérité au format 15. Avec un historique de moins de 24 heures, la commande a renvoyé le code de sortie `2` et `nothing_to_reclaim`. La phase `reclaim_segment` de `apply` contrôle le format physique et refuse le format 16. La purge effective de ce format reste hors qualification.
 
 ## 5. Budgets de timeout (Unleash vs Jev) et rate limiting
 
