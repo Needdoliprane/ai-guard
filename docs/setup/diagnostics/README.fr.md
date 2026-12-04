@@ -783,7 +783,7 @@ Les types Rust de ce dépôt (`diagnostics::report::ReportV1`) ne décodent que 
 | `summary` | `status` (`ok`, `error` ou `unknown`), `exit_code`, `counts` par statut (`ok`, `info`, `warning`, `error`, `unknown`, `not_checked`, `not_available`), `truncated`, et `omitted` : `reference_entries`, `data_entries`, `tenant_ids`. |
 | `inputs` | Une entrée par entrée : `name`, `origin` (`cli` ou `default`) et `display`. Les options de sélection sont les entrées `client`, `auth_mode`, `client_profile` et `model`, listées quand elles sont données. |
 | `layouts` | Une entrée par répertoire ou registre inspecté : `input`, `kind`, `preparation`, `oidc_file_version`. |
-| `topology` | Un registre décodé fournit `tenant_model: "registry"` et le nombre de tenants distincts dans `tenant_count`. Sans registre décodé, la valeur est `null`. Les anciens rapports de version 1 peuvent contenir `single_local`. |
+| `topology` | Avec un registre décodé, `tenant_model` vaut `registry` et `tenant_count` donne le nombre de tenants distincts. Sans registre décodé, le champ `topology` tout entier vaut `null`. Les anciens rapports de version 1 peuvent utiliser `single_local` pour `tenant_model`. |
 | `identity` | `technical_key_references` comptées en `present`, `absent` et `unknown` ; `sso`, `null` quand aucun fichier OIDC n'a été décodé. |
 | `tenants` | `registry` et `plan`, listes d'identifiants ; `registry_total` et `plan_total`, le nombre d'identifiants distincts que déclare chaque fichier ; `correspondence` (`match`, `mismatch` ou `null`). |
 | `credential_references` | Une entrée par fichier référencé. |

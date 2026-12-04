@@ -783,7 +783,7 @@ The Rust types of this repository (`diagnostics::report::ReportV1`) decode the r
 | `summary` | `status` (`ok`, `error` or `unknown`), `exit_code`, `counts` by status (`ok`, `info`, `warning`, `error`, `unknown`, `not_checked`, `not_available`), `truncated`, and `omitted`: `reference_entries`, `data_entries`, `tenant_ids`. |
 | `inputs` | One entry per input: `name`, `origin` (`cli` or `default`) and `display`. The selection options are the inputs `client`, `auth_mode`, `client_profile` and `model`, listed when they are given. |
 | `layouts` | One entry per inspected directory or registry: `input`, `kind`, `preparation`, `oidc_file_version`. |
-| `topology` | A decoded registry yields `tenant_model: "registry"` and its distinct `tenant_count`. Without a decoded registry the value is `null`. Older version 1 reports can contain `single_local`. |
+| `topology` | A decoded registry sets `tenant_model` to `registry` and `tenant_count` to the number of distinct tenants. Without a decoded registry, the entire `topology` field is `null`. Earlier version 1 reports may use `single_local` for `tenant_model`. |
 | `identity` | `technical_key_references` counted as `present`, `absent` and `unknown`; `sso`, `null` when no OIDC file was decoded. |
 | `tenants` | `registry` and `plan`, lists of identifiers; `registry_total` and `plan_total`, the number of distinct identifiers each file declares; `correspondence` (`match`, `mismatch` or `null`). |
 | `credential_references` | One entry per referenced file. |
