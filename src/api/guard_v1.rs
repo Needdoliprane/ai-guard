@@ -348,6 +348,22 @@ fn ok_json_response<T: Serialize>(
     contract: ContractVersion,
     request_id_header: Option<&str>,
 ) -> Response {
+    // Older stores can contain full-width SQLite integers. Unsigned responses
+    // must preserve the same integer identities as the HMAC signing projection.
+    if !serde_json::to_value(payload).is_ok_and(|value| jcs::has_only_safe_integers(&value)) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            GuardErrorCodeV1::InternalError,
+            "La réponse ne peut pas être représentée exactement en JSON GuardPort.",
+            false,
+            None,
+            contract,
+            request_id_header,
+            None,
+            None,
+            None,
+        );
+    }
     match serde_json::to_vec(payload) {
         Ok(bytes) if bytes.len() <= MAX_GUARD_RESPONSE_BYTES => {
             build_json_response(StatusCode::OK, bytes, contract, request_id_header, None)
@@ -2476,4 +2492,58 @@ async fn get_audit_reference(
         );
     }
     ok_json_response(&resp, ctx.contract, ctx.request_id_header.as_deref())
+}
+
+#[cfg(test)]
+mod historical_receipt_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stored_revocation_uses_the_same_integer_range_with_or_without_hmac() {
+        let mut row = StoredGuardRevocation {
+            revocation_id: "rev-old".into(),
+            request_id: "req-old".into(),
+            remote_ref: "aig-rev-old".into(),
+            request_hash: format!("sha256:{}", "0".repeat(64)),
+            subject_kind: "principal".into(),
+            subject_key: "principal:sample".into(),
+            scope: "global".into(),
+            project_id: None,
+            reason: "Maintenance".into(),
+            revision: jcs::MAX_SAFE_INTEGER,
+            actor_id: "operator".into(),
+            revoked_at_ms: 1000,
+            audit_seq: 2,
+            audit_hash: "0".repeat(64),
+        };
+        for revision in [jcs::MAX_SAFE_INTEGER, jcs::MAX_SAFE_INTEGER + 1] {
+            row.revision = revision;
+            for key in [None, Some(b"fixture".as_slice())] {
+                let response = build_revocation_response(
+                    &row,
+                    "sample",
+                    &row.request_id,
+                    ContractVersion::V1,
+                    key,
+                    Some(&row.request_id),
+                );
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), MAX_GUARD_RESPONSE_BYTES)
+                    .await
+                    .unwrap();
+                if revision == jcs::MAX_SAFE_INTEGER {
+                    assert_eq!(status, StatusCode::OK);
+                    let receipt: GuardRevocationResponseV1 =
+                        serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(receipt.revision, revision);
+                    assert_eq!(receipt.signature_sha256.is_some(), key.is_some());
+                } else {
+                    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+                    let error: GuardErrorResponseV1 = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(error.error.code, GuardErrorCodeV1::InternalError);
+                    assert_eq!(error.error.request_id.as_deref(), Some("req-old"));
+                }
+            }
+        }
+    }
 }

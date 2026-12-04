@@ -865,10 +865,11 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
         let tx = match self.begin_guard_tx(&mut db, access) {
             Ok(tx) => tx,
+            Err(error) if self.permanently_healthy() => return Err(error),
             Err(_) => return Ok(GuardAuditLookup::IntegrityError),
         };
         // The chain verifier includes the full SQLite integrity check on this snapshot.
-        if !Self::check_integrity(&tx).is_ok_and(|integrity| integrity.valid) {
+        if !Self::check_integrity(&tx)?.valid {
             let _ = tx.rollback();
             return Ok(GuardAuditLookup::IntegrityError);
         }

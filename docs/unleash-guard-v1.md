@@ -52,7 +52,7 @@ Tous les schémas fermés (`additionalProperties: false`) et vecteurs canoniques
 - [guard-v1-error.schema.json](../schemas/guard-v1-error.schema.json)
 - [guard-v1-jcs-hmac-vectors.json](../schemas/guard-v1-jcs-hmac-vectors.json)
 
-Les deux côtés utilisent `serde_jcs 0.2.0` pour produire les octets à signer suivant le RFC 8785. Les nombres du protocole qui représentent une révision, un compteur ou un temps doivent rester des entiers exacts entre −(2⁵³−1) et 2⁵³−1. Le signataire refuse une projection historique hors de cet intervalle. Une échéance absente est omise du document signé. La forme signée de `deny` diffère ainsi de celle d’un `allow` avec une échéance.
+Les deux côtés utilisent `serde_jcs 0.2.0` pour produire les octets à signer suivant le RFC 8785. Les nombres du protocole qui représentent une révision, un compteur ou un temps doivent rester des entiers exacts entre −(2⁵³−1) et 2⁵³−1. Une réponse historique hors de cet intervalle est refusée, que la signature HMAC soit activée ou non. Une échéance absente est omise du document signé. La forme signée de `deny` diffère ainsi de celle d’un `allow` avec une échéance.
 
 ## 3. Transport TLS 1.2+ / TLS 1.3 et mTLS natif
 
@@ -135,6 +135,8 @@ AI-Guard utilise le mécanisme natif de **famille de capacités activée par év
    - `Store::validate_schema` vérifie la liste blanche exacte des tables, index explicites et auto-index SQLite, la concordance `guard_v1_meta.genesis_seq/hash`, et l'égalité exacte du nombre de lignes entre `events` et les projections `guard_v1_*`.
    - `audit::control::validate_projections` rejoue chaque événement `control.guard_v1.*` contre sa projection.
    - `GET /v1/audit/{audit_ref}` exécute `PRAGMA integrity_check` et vérifie l'intégrité complète de la chaîne `prev_hash`/`hash` ; toute altération renvoie `500 AUDIT_INTEGRITY_ERROR` et fait passer `GET /v1/health` à `"status": "unavailable"`.
+
+L’ouverture du Store rejoue les projections. Une lecture réutilise la validation du snapshot courant et la renouvelle après un changement détecté. La consultation du reçu contrôle aussi l’intégrité SQLite et la chaîne. Un Store occupé ou sans autorité de lecture entraîne une indisponibilité. Une incohérence d’audit constatée donne une erreur d’intégrité.
 
 Le contrôle compare les colonnes métier de chaque projection Guard à son événement. Pour une nouvelle évaluation, l’événement engage aussi les octets de la réponse conservée. Les événements antérieurs à cette empreinte permettent de vérifier la décision et son motif principal. La restitution des raisons détaillées utilise les données effectivement vérifiables. La sauvegarde du Store16 inclut les événements historiques et les projections. La rétention de cette version physique demeure fermée.
 

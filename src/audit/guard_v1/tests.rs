@@ -2,6 +2,29 @@ use super::*;
 use crate::audit::kubernetes_session::native_gates_tests::{Native, TENANT};
 
 #[test]
+fn native_audit_distinguishes_admission_and_integrity_failures() -> anyhow::Result<()> {
+    let native = Native::create_store16(&[TENANT])?;
+    let source = native.descriptor.source_id;
+    let bundle = native.open()?;
+    let store = &bundle.stores[&source];
+    let Err(refusal) = store.guard_v1_get_audit_reference(None, "req:fixture") else {
+        anyhow::bail!("native Store16 requires owned source access");
+    };
+    assert!(review_access::admission_refusal(&refusal, false));
+    assert!(store.healthy());
+
+    let token = bundle.owner.source_token(source)?;
+    let epoch = bundle.owner.try_read_epoch()?;
+    let access = HumanSourceAccess::read(&epoch, &token)?;
+    store.latch_integrity_failure_for_test();
+    assert!(matches!(
+        store.guard_v1_get_audit_reference(Some(&access), "req:fixture")?,
+        GuardAuditLookup::IntegrityError
+    ));
+    Ok(())
+}
+
+#[test]
 fn historical_evaluation_lookup_uses_the_committed_primary_reason() -> anyhow::Result<()> {
     let vectors: Value = serde_json::from_str(include_str!(
         "../../../schemas/guard-v1-jcs-hmac-vectors.json"
