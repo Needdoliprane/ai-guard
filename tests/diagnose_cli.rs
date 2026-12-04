@@ -491,6 +491,19 @@ fn historical_config_dir_requires_an_explicit_registry_to_count_tenants() {
         json!({"tenant_model": "registry", "tenant_count": 2})
     );
     assert!(entries(&report["mode"], "files_read_for_content").contains(&json!("tenant_registry")));
+
+    fixtures::overwrite(&registry, b"{}");
+    let (_, json, report) = scenario.diagnose_both([
+        "--config-dir",
+        arg(&config),
+        "--tenants-file",
+        arg(&registry),
+    ]);
+    assert_eq!(json.code, 3);
+    assert!(report["topology"].is_null());
+    assert!(entries(&report["mode"], "files_read_for_content").contains(&json!("tenant_registry")));
+    assert_eq!(finding(&report, "registry.json_invalid")["status"], "error");
+    assert!(find(&report, "topology.single_local_tenant").is_none());
 }
 
 // ---- T03 ------------------------------------------------------------------

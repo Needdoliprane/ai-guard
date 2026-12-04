@@ -1260,7 +1260,7 @@ impl<'a> Inspection<'a> {
                 tenant_model: TenantModel::Registry,
                 tenant_count: count(declared.len()),
             }),
-            None if historical => {
+            None if historical && registry_facts.is_none() => {
                 // A historical directory does not establish a V1 tenant count.
                 context.report(Draft::new(
                     FindingCode::TopologySingleLocalTenant,
