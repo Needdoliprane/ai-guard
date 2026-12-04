@@ -6,6 +6,84 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[test]
+fn release_checklist_matches_ci_and_selected_archive_contents() {
+    let checklist = include_str!("../docs/engineering/RELEASE_CHECKLIST.md");
+    let ci = run_blocks(&job(&workflow("ci.yaml"), "rust-check")).join("\n");
+    let clippy = checklist
+        .lines()
+        .find(|line| line.contains("Clippy") && line.contains("`-D warnings`"))
+        .expect("checklist Clippy profiles");
+    assert!(
+        clippy.contains("par défaut (`mysql-storage`)")
+            && clippy.contains("`--no-default-features`")
+    );
+    assert!(
+        include_str!("../Cargo.toml")
+            .lines()
+            .any(|line| line == r#"default = ["mysql-storage"]"#)
+    );
+    for features in ["", " --no-default-features"] {
+        let command =
+            format!("cargo clippy --locked --offline --all-targets{features} -- -D warnings");
+        assert!(ci.lines().any(|line| line == command), "{command}");
+    }
+
+    let release = workflow("release.yaml");
+    let verify = job(&release, "verify");
+    let selection = run_blocks(&verify).join("\n");
+    let archives = run_blocks(&job(&release, "archive_checks")).join("\n");
+    assert!(
+        archives.contains(r#"for target in "${native_targets[@]}" frontend release-metadata; do"#)
+    );
+    let archive_step = checklist
+        .lines()
+        .find(|line| {
+            line.contains("`archive_checks`")
+                && line.contains("`agentsandbox release verify-archive`")
+        })
+        .expect("checklist archive verification");
+    for (profile, native_count, total) in [("core", 2, "quatre"), ("all", 4, "six")] {
+        let case = format!("{profile})");
+        let targets = selection
+            .lines()
+            .skip_while(|line| *line != case)
+            .nth(1)
+            .and_then(|line| line.strip_prefix("native_targets=\""))
+            .and_then(|line| line.strip_suffix('"'))
+            .expect("selected native targets");
+        assert_eq!(
+            targets.split_whitespace().count(),
+            native_count,
+            "{profile}"
+        );
+        assert!(
+            archive_step.contains(&format!("{total} avec `platforms={profile}`")),
+            "{profile} must count native archives, frontend and release metadata"
+        );
+    }
+
+    let excluded = verify
+        .iter()
+        .find_map(|line| line.trim().strip_prefix("EXCLUDED_BINARIES: "))
+        .expect("declared distribution exclusion");
+    assert_eq!(excluded, "ai-guard-demo-pki");
+    assert!(
+        checklist
+            .lines()
+            .any(|line| line.contains(&format!("`{excluded}`"))
+                && line.contains("exclu des archives"))
+    );
+    let native_rule = archive_step
+        .split(". ")
+        .find(|sentence| sentence.contains("exécutable par le propriétaire"))
+        .expect("native archive member rule");
+    assert!(
+        native_rule.contains("`EXCLUDED_BINARIES`"),
+        "the native member rule must apply the distribution exclusions: {native_rule}"
+    );
+}
+
 const TAG: &str = "v0.0.1";
 
 fn workflow(name: &str) -> String {
