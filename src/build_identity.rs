@@ -319,6 +319,7 @@ pub fn early_output(
         return None;
     }
     Some(match args {
+        [_, flag] if flag == "--help" || flag == "-h" => return None,
         [_] => Ok(text_identity(component)),
         [_, format] if format == "--json" => {
             serde_json::to_string(&BuildStatusV1::current(component))

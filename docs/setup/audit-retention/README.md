@@ -95,7 +95,7 @@ Native V1 Stores carry the retention capability from creation; the historical `a
 
 ## Step-by-step procedure (native V1 tenant Store)
 
-Run every command as the control account, with the same `--max-events`, `--audit-max-bytes` and owned source arguments (`"${OWNED[@]}"`) as the gateway. Stop the gateway, dashboard and brokers of the tenant first; every subcommand requires `--confirm-control-stopped`. This is an operator attestation, not runtime fencing; the commands also hold the owner lock and the SQLite write lock for their checked transaction. Native V1 Stores already include the retention capability from creation (no legacy `install` or `--data` path exists in V1).
+Run every command as the control account, with the same `--max-events` and owned source arguments (`"${OWNED[@]}"`) as the gateway. Stop the gateway, dashboard and brokers of the tenant first; every subcommand requires `--confirm-control-stopped`. This is an operator attestation, not runtime fencing; the commands also hold the owner lock and the SQLite write lock for their checked transaction. Native V1 Stores already include the retention capability from creation (no legacy `install` or `--data` path exists in V1).
 
 1. **Optional, recommended with signed checkpoints.** Sign the current head (`ai-guard-audit-checkpoint create`) and let the anchor holder advance the independent anchor.
 2. **Plan.** Nothing is written:

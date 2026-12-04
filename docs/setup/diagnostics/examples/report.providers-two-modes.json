@@ -53,10 +53,7 @@
       "oidc_file_version": null
     }
   ],
-  "topology": {
-    "tenant_model": "single_local",
-    "tenant_count": 1
-  },
+  "topology": null,
   "identity": {
     "technical_key_references": null,
     "sso": null

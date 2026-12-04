@@ -153,7 +153,7 @@ impl Drop for HumanOwnedUsage {
 /// checks are unchanged, and no Store work starts before the epoch is held.
 pub(super) const WRITER_GATE_WAIT: std::time::Duration = std::time::Duration::from_millis(5_000);
 pub(super) const READ_CONTENTION_WAIT: std::time::Duration =
-    std::time::Duration::from_millis(5_000);
+    std::time::Duration::from_millis(10_000);
 pub(super) const WRITER_GATE_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// Whether a Store error is the zero-wait contention refusal (`Store.db`,
@@ -840,6 +840,9 @@ impl OwnedHumanGateway {
                 }
             };
         // Post-check discovery generation without ever re-running `work`.
+        // Use a fresh bounded contention window so a slow fsync inside `work`
+        // never exhausts the post-check retry budget before it starts.
+        let post_deadline = std::time::Instant::now() + READ_CONTENTION_WAIT;
         loop {
             let access = HumanSourceAccess::read(&epoch, source).map_err(|_| unavailable())?;
             match store.modern_discovery_generation(&access) {
@@ -853,8 +856,14 @@ impl OwnedHumanGateway {
                     return Ok(result);
                 }
                 Err(error) => {
-                    let deadline = retry_deadline(&error)
-                        .or_else(|| is_epoch_expired(&error).then_some(contention_deadline));
+                    let deadline = if is_in_process_store_busy(&error)
+                        || (wait_gate && is_store_busy(&error))
+                        || is_epoch_expired(&error)
+                    {
+                        Some(post_deadline)
+                    } else {
+                        None
+                    };
                     if let Some(deadline) = deadline
                         && std::time::Instant::now() < deadline
                     {

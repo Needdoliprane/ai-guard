@@ -316,11 +316,7 @@ async fn open_gate_fixture_with_setup(
     tempfile::TempDir,
     super::super::full_owner_tests::NativeChild,
 ) {
-    let root = tempfile::Builder::new()
-        .prefix("ag-nl-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(std::env::var_os("AI_GUARD_TEST_D5_IPC_ROOT").unwrap_or_else(|| "/tmp".into()))
-        .unwrap();
+    let root = crate::test_support::broker_ipc_tempdir::fixture("ag-nl-", "fo/enforcer");
     let (enforcer, peer) = super::super::full_owner_tests::empty_full_enforcer_in(
         &root.path().canonicalize().unwrap(),
     )
@@ -845,11 +841,7 @@ async fn a_local_emergency_stop_takes_the_durable_stop_path_without_a_key() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_start_gate_accepts_a_verified_owned_launch_and_replays_it() {
     // A short root keeps the peer's Unix paths within their native bound.
-    let root = tempfile::Builder::new()
-        .prefix("ag-m1-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(std::env::var_os("AI_GUARD_TEST_D5_IPC_ROOT").unwrap_or_else(|| "/tmp".into()))
-        .unwrap();
+    let root = crate::test_support::broker_ipc_tempdir::fixture("ag-m1-", "fo/enforcer");
     let (enforcer, _peer) = super::super::full_owner_tests::empty_full_enforcer_in(
         &root.path().canonicalize().unwrap(),
     )
@@ -1676,6 +1668,93 @@ async fn owned_launch_refuses_control_secret_straddling_16kib_and_filename_leavi
         })
     ));
     assert_no_staged_tar(&fixture_b.base);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full3_fresh_cold_restart_accepts_settled_journal_and_refuses_unsettled_jobs() {
+    let settled_op = Uuid::new_v4();
+    let (fixture, _root, _peer) = open_gate_fixture(Vec::new(), Vec::new()).await;
+    let profile = fixture.service.registry.profile(PROFILE).unwrap().clone();
+
+    // 1. Negative control: an accepted job at revision 0 (never reached terminal,
+    // failure, or cancellation) MUST keep blocking fresh Full3 genesis.
+    let _accepted = seed_accepted_owned_job(&fixture.service, &profile, settled_op);
+    let Err(err) = super::verify_fresh_installation(
+        &fixture.service.root,
+        &fixture.service.registry,
+        &fixture.service.material,
+    ) else {
+        panic!("unsettled rev-0 job must refuse fresh Full3 genesis");
+    };
+    assert!(
+        format!("{err:#}").contains("fresh enforcer requires empty or fully settled"),
+        "unexpected error: {err:#}"
+    );
+
+    // 2. Durably cancel the job (zero Arms, no worker ever created -> settled),
+    // simulating clean settlement before a foreground SIGINT shutdown.
+    let scope =
+        crate::broker::service::profile_journal_scope(&fixture.service.registry, &profile).unwrap();
+    let journals = fixture
+        .service
+        .root
+        .persistent_child("journals", false)
+        .unwrap()
+        .unwrap();
+    let dir = journals.persistent_child(PROFILE, false).unwrap().unwrap();
+    let journal = Journal::open(
+        &dir,
+        scope,
+        &fixture.service.material.exclusions,
+        crate::broker::journal::JournalLimitsV1::default(),
+        ControlSecrets::new(Vec::new()).unwrap(),
+    )
+    .unwrap();
+    let cancel_cmd = Uuid::new_v4();
+    let stops = crate::broker::journal::StopJournal::from_full(&journal);
+    stops
+        .append_cancel_from(
+            settled_op,
+            cancel_cmd,
+            Some(crate::broker::lifecycle::CancelOriginV1::TrustedControlLocal { local_uid: 501 }),
+        )
+        .unwrap();
+    drop(stops);
+    drop(journal);
+
+    // 3. After clean settlement, verify_fresh_installation accepts the non-empty
+    // confirmed journal, and restore_stops promotes it directly to an unfenced
+    // Full writer that both reads the settled history and admits new jobs.
+    let reports = super::verify_fresh_installation(
+        &fixture.service.root,
+        &fixture.service.registry,
+        &fixture.service.material,
+    )
+    .expect("fully settled confirmed journal must permit fresh Full3 cold restart");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].jobs().len(), 1);
+    assert!(reports[0].jobs()[0].is_settled_for_fresh_genesis());
+    drop(reports);
+
+    fixture.service.restore_stops().await;
+    assert!(
+        !fixture.service.fenced.load(Ordering::SeqCst),
+        "cold restart on a settled journal must keep admissions unfenced"
+    );
+    assert!(matches!(
+        fixture
+            .send(
+                OWNED_ENVELOPE_VERSION,
+                "",
+                BrokerCommandV1::Status {
+                    operation_id: settled_op,
+                },
+            )
+            .await,
+        Ok(BrokerReplyV1::Status { status })
+            if status.operation_id == settled_op && status.cancel_requested
+    ));
 }
 
 mod poller_tests {

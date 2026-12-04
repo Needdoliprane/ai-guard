@@ -433,10 +433,7 @@ fn fresh_historical_directory_is_explained() {
         finding(&report, "layout.historical_config_dir")["status"],
         "warning"
     );
-    assert_eq!(
-        report["topology"],
-        json!({"tenant_model": "single_local", "tenant_count": 1})
-    );
+    assert!(report["topology"].is_null());
     assert_eq!(
         finding(&report, "topology.single_local_tenant")["status"],
         "warning"
@@ -462,6 +459,51 @@ fn fresh_historical_directory_is_explained() {
 
     assert_documented("report.local-fresh.json", &json.stdout);
     assert_documented("report.local-fresh.txt", &text.stdout);
+}
+
+#[test]
+fn historical_config_dir_requires_an_explicit_registry_to_count_tenants() {
+    let scenario = Scenario::new();
+    let config = scenario.historical("local");
+    let registry = fixtures::hand_written_registry(&config, &["tenant-a", "tenant-b"]);
+
+    let (text, json, report) = scenario.diagnose_both(["--config-dir", arg(&config)]);
+    assert_eq!(json.code, 0);
+    assert!(report["topology"].is_null());
+    assert!(!text.stdout.contains("tenant model  single local"));
+    assert!(
+        !entries(&report["mode"], "files_read_for_content").contains(&json!("tenant_registry"))
+    );
+    assert!(
+        text_of(finding(&report, "topology.single_local_tenant"), "action")
+            .contains("--tenants-file")
+    );
+
+    let (_, json, report) = scenario.diagnose_both([
+        "--config-dir",
+        arg(&config),
+        "--tenants-file",
+        arg(&registry),
+    ]);
+    assert_eq!(json.code, 0);
+    assert_eq!(
+        report["topology"],
+        json!({"tenant_model": "registry", "tenant_count": 2})
+    );
+    assert!(entries(&report["mode"], "files_read_for_content").contains(&json!("tenant_registry")));
+
+    fixtures::overwrite(&registry, b"{}");
+    let (_, json, report) = scenario.diagnose_both([
+        "--config-dir",
+        arg(&config),
+        "--tenants-file",
+        arg(&registry),
+    ]);
+    assert_eq!(json.code, 3);
+    assert!(report["topology"].is_null());
+    assert!(entries(&report["mode"], "files_read_for_content").contains(&json!("tenant_registry")));
+    assert_eq!(finding(&report, "registry.json_invalid")["status"], "error");
+    assert!(find(&report, "topology.single_local_tenant").is_none());
 }
 
 // ---- T03 ------------------------------------------------------------------

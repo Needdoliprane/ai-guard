@@ -4,14 +4,52 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: New version tag matching Cargo and frontend (for example v0.1.0)
-        required: true
+        description: Release tag matching Cargo and frontend (for example v0.1.0 or v0.1.0-rc.1). Leave empty when running directly on a Git tag ref.
+        required: false
         type: string
+        default: ''
+      version:
+        description: Optional release version without leading v (for example 0.1.0 or 0.1.0-rc.1). Verified against tag, Cargo.toml and front/package.json.
+        required: false
+        type: string
+        default: ''
+      release_name:
+        description: Optional GitHub Release title (defaults to the release tag)
+        required: false
+        type: string
+        default: ''
+      prerelease:
+        description: Mark the GitHub Release as a pre-release (auto detects a -suffix such as -rc.1)
+        required: false
+        type: choice
+        default: auto
+        options:
+          - auto
+          - 'true'
+          - 'false'
+      draft:
+        description: Keep the GitHub Release as a draft for review before publishing
+        required: false
+        type: boolean
+        default: true
+      release_notes:
+        description: Optional release notes summary prepended above commit and CI provenance
+        required: false
+        type: string
+        default: ''
+      platforms:
+        description: Native target set to build (all = Linux x86_64/ARM64 + macOS ARM64/Intel; core = Linux x86_64 + macOS ARM64)
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - core
 
 permissions: {}
 
 concurrency:
-  group: release-${{ inputs.tag }}
+  group: release-${{ inputs.tag || inputs.version || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -22,29 +60,152 @@ jobs:
       actions: read
       contents: read
     env:
-      RELEASE_TAG: ${{ inputs.tag }}
+      INPUT_TAG: ${{ inputs.tag }}
+      INPUT_VERSION: ${{ inputs.version }}
+      INPUT_RELEASE_NAME: ${{ inputs.release_name }}
+      INPUT_PRERELEASE: ${{ inputs.prerelease }}
+      INPUT_DRAFT: ${{ inputs.draft }}
+      INPUT_RELEASE_NOTES: ${{ inputs.release_notes }}
+      INPUT_PLATFORMS: ${{ inputs.platforms }}
       # Binaries built by `cargo build --bins` that are not shipped in the native archives. The
       # test-CA generator stays a local tool (AGENTS.md); list names separated by spaces.
       EXCLUDED_BINARIES: ai-guard-demo-pki
     outputs:
       tag: ${{ steps.gate.outputs.tag }}
+      version: ${{ steps.gate.outputs.version }}
+      tag_mode: ${{ steps.gate.outputs.tag_mode }}
       sha: ${{ steps.gate.outputs.sha }}
       ci_url: ${{ steps.gate.outputs.ci_url }}
       native_binaries: ${{ steps.gate.outputs.native_binaries }}
+      native_targets: ${{ steps.gate.outputs.native_targets }}
+      build_matrix: ${{ steps.gate.outputs.build_matrix }}
+      prerelease: ${{ steps.gate.outputs.prerelease }}
+      keep_draft: ${{ steps.gate.outputs.keep_draft }}
+      release_title: ${{ steps.gate.outputs.release_title }}
       license_sha256: ${{ steps.gate.outputs.license_sha256 }}
       notice_sha256: ${{ steps.gate.outputs.notice_sha256 }}
     steps:
       - name: Validate manual release selection
+        id: select
         shell: bash
         run: |
-          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
-            echo "::error::Run this workflow on main"
+          set -euo pipefail
+          tag_re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$'
+          ver_re='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$'
+
+          if [[ -n "$INPUT_VERSION" ]]; then
+            if [[ ${#INPUT_VERSION} -gt 63 || ! "$INPUT_VERSION" =~ $ver_re ]]; then
+              echo "::error::Invalid version input; use semver without leading v such as 0.1.0 or 0.1.0-rc.1"
+              exit 1
+            fi
+          fi
+          if [[ -n "$INPUT_TAG" ]]; then
+            if [[ ${#INPUT_TAG} -gt 64 || ! "$INPUT_TAG" =~ $tag_re ]]; then
+              echo "::error::Choose a version tag such as v0.1.0 or v0.1.0-rc.1"
+              exit 1
+            fi
+          fi
+
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            ref_tag=${GITHUB_REF#refs/tags/}
+            if [[ ${#ref_tag} -gt 64 || ! "$ref_tag" =~ $tag_re ]]; then
+              echo "::error::Selected Git tag must match vX.Y.Z or vX.Y.Z-prerelease"
+              exit 1
+            fi
+            if [[ -n "$INPUT_TAG" && "$INPUT_TAG" != "$ref_tag" ]]; then
+              echo "::error::Input tag ($INPUT_TAG) must match the selected Git tag ref ($ref_tag)"
+              exit 1
+            fi
+            release_tag="$ref_tag"
+            tag_mode=existing
+          elif [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            if [[ -n "$INPUT_TAG" ]]; then
+              release_tag="$INPUT_TAG"
+            elif [[ -n "$INPUT_VERSION" ]]; then
+              release_tag="v$INPUT_VERSION"
+            else
+              echo "::error::Provide tag or version when running this workflow on main"
+              exit 1
+            fi
+            tag_mode=create
+          else
+            echo "::error::Run this workflow on main or on an existing release tag (refs/tags/vX.Y.Z)"
             exit 1
           fi
-          if [[ ${#RELEASE_TAG} -gt 64 || ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
-            echo "::error::Choose a new version tag such as v0.1.0 or v0.1.0-rc.1"
+
+          release_version="${release_tag#v}"
+          if [[ -n "$INPUT_VERSION" && "$INPUT_VERSION" != "$release_version" ]]; then
+            echo "::error::Input version ($INPUT_VERSION) does not match resolved tag ($release_tag)"
             exit 1
           fi
+
+          case "$INPUT_PRERELEASE" in
+            true)  is_prerelease=true ;;
+            false) is_prerelease=false ;;
+            auto|'')
+              if [[ "$release_tag" == *-* ]]; then
+                is_prerelease=true
+              else
+                is_prerelease=false
+              fi
+              ;;
+            *)
+              echo "::error::Invalid prerelease choice: $INPUT_PRERELEASE"
+              exit 1
+              ;;
+          esac
+
+          case "$INPUT_DRAFT" in
+            true|'') keep_draft=true ;;
+            false)   keep_draft=false ;;
+            *)
+              echo "::error::Invalid draft flag: $INPUT_DRAFT"
+              exit 1
+              ;;
+          esac
+
+          release_title="${INPUT_RELEASE_NAME:-$release_tag}"
+          if [[ ${#release_title} -gt 128 ]] || [[ "$release_title" =~ [[:cntrl:]] ]]; then
+            echo "::error::Release title must be a single line of at most 128 printable characters"
+            exit 1
+          fi
+
+          if [[ ${#INPUT_RELEASE_NOTES} -gt 8192 ]]; then
+            echo "::error::Release notes input exceeds 8192 bytes"
+            exit 1
+          fi
+          while IFS= read -r line; do
+            if [[ "$line" == "ai-guard-release: "* ]]; then
+              echo "::error::Release notes must not contain a line starting with 'ai-guard-release: '"
+              exit 1
+            fi
+          done <<< "$INPUT_RELEASE_NOTES"
+
+          case "${INPUT_PLATFORMS:-all}" in
+            all)
+              native_targets="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin"
+              build_matrix='{"include":[{"runner":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu"},{"runner":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu"},{"runner":"macos-15","target":"aarch64-apple-darwin"},{"runner":"macos-15-intel","target":"x86_64-apple-darwin"}]}'
+              ;;
+            core)
+              native_targets="x86_64-unknown-linux-gnu aarch64-apple-darwin"
+              build_matrix='{"include":[{"runner":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu"},{"runner":"macos-15","target":"aarch64-apple-darwin"}]}'
+              ;;
+            *)
+              echo "::error::Unsupported platforms selection: $INPUT_PLATFORMS"
+              exit 1
+              ;;
+          esac
+
+          {
+            printf 'tag=%s\n' "$release_tag"
+            printf 'version=%s\n' "$release_version"
+            printf 'tag_mode=%s\n' "$tag_mode"
+            printf 'prerelease=%s\n' "$is_prerelease"
+            printf 'keep_draft=%s\n' "$keep_draft"
+            printf 'release_title=%s\n' "$release_title"
+            printf 'native_targets=%s\n' "$native_targets"
+            printf 'build_matrix=%s\n' "$build_matrix"
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -54,14 +215,36 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.select.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.select.outputs.version }}
+          TAG_MODE: ${{ steps.select.outputs.tag_mode }}
+          IS_PRERELEASE: ${{ steps.select.outputs.prerelease }}
+          KEEP_DRAFT: ${{ steps.select.outputs.keep_draft }}
+          RELEASE_TITLE: ${{ steps.select.outputs.release_title }}
+          NATIVE_TARGETS: ${{ steps.select.outputs.native_targets }}
+          BUILD_MATRIX: ${{ steps.select.outputs.build_matrix }}
         run: |
-          run=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yaml/runs" \
-            -f branch=main -f event=push -f head_sha="$GITHUB_SHA" -F per_page=1 \
-            --jq '.workflow_runs[0] // {}')
-          if ! jq -e --arg sha "$GITHUB_SHA" \
-            '.head_sha == $sha and .status == "completed" and .conclusion == "success"' <<< "$run" >/dev/null; then
-            echo "::error::The latest main push CI on this exact commit must finish successfully"
-            exit 1
+          set -euo pipefail
+          find_green_ci() {
+            local branch=$1
+            local run
+            run=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yaml/runs" \
+              -f branch="$branch" -f event=push -f head_sha="$GITHUB_SHA" -F per_page=1 \
+              --jq '.workflow_runs[0] // {}')
+            if jq -e --arg sha "$GITHUB_SHA" \
+              '.head_sha == $sha and .status == "completed" and .conclusion == "success"' <<< "$run" >/dev/null; then
+              printf '%s\n' "$run"
+              return 0
+            fi
+            return 1
+          }
+          if ! run=$(find_green_ci main); then
+            if [[ "$TAG_MODE" == existing && "$IS_PRERELEASE" == true ]] && run=$(find_green_ci dev); then
+              :
+            else
+              echo "::error::The latest main push CI on this exact commit must finish successfully (dev push CI is also accepted for existing pre-release tags)"
+              exit 1
+            fi
           fi
           ci_prefix="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/"
           if ! ci_url=$(jq -er --arg prefix "$ci_prefix" '
@@ -71,7 +254,7 @@ jobs:
             echo "::error::The CI run must report its GitHub Actions URL"
             exit 1
           fi
-          version=${RELEASE_TAG#v}
+          version="$RELEASE_VERSION"
           metadata=$(cargo metadata --locked --offline --no-deps --format-version 1)
           jq -e --arg version "$version" '.packages[] | select(.name == "agentsandbox") | .version == $version' <<< "$metadata" >/dev/null
           native_binaries=$(jq -er --arg excluded "$EXCLUDED_BINARIES" '
@@ -94,10 +277,23 @@ jobs:
             echo "::error::Cannot hash NOTICE from the selected commit"
             exit 1
           fi
-          printf 'tag=%s\nsha=%s\nci_url=%s\nnative_binaries=%s\nlicense_sha256=%s\nnotice_sha256=%s\n' \
-            "$RELEASE_TAG" "$GITHUB_SHA" "$ci_url" "$native_binaries" "${license_sum%% *}" "${notice_sum%% *}" >> "$GITHUB_OUTPUT"
+          {
+            printf 'tag=%s\n' "$RELEASE_TAG"
+            printf 'version=%s\n' "$RELEASE_VERSION"
+            printf 'tag_mode=%s\n' "$TAG_MODE"
+            printf 'sha=%s\n' "$GITHUB_SHA"
+            printf 'ci_url=%s\n' "$ci_url"
+            printf 'native_binaries=%s\n' "$native_binaries"
+            printf 'native_targets=%s\n' "$NATIVE_TARGETS"
+            printf 'build_matrix=%s\n' "$BUILD_MATRIX"
+            printf 'prerelease=%s\n' "$IS_PRERELEASE"
+            printf 'keep_draft=%s\n' "$KEEP_DRAFT"
+            printf 'release_title=%s\n' "$RELEASE_TITLE"
+            printf 'license_sha256=%s\n' "${license_sum%% *}"
+            printf 'notice_sha256=%s\n' "${notice_sum%% *}"
+          } >> "$GITHUB_OUTPUT"
 
-  # Describe the exact source before any tag exists: if this job fails, nothing is tagged.
+  # Describe the exact source before any tag is created or built: if this job fails, nothing is tagged.
   # The manifest is source-only; the archives are bound later by SHA256SUMS in the draft job.
   metadata:
     needs: verify
@@ -180,14 +376,16 @@ jobs:
       contents: write
     outputs:
       object_sha: ${{ steps.tag.outputs.object_sha }}
+      object_type: ${{ steps.tag.outputs.object_type }}
     steps:
-      - name: Create or recover this run's annotated tag
+      - name: Create, recover, or verify the release tag
         id: tag
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
           RELEASE_SHA: ${{ needs.verify.outputs.sha }}
+          TAG_MODE: ${{ needs.verify.outputs.tag_mode }}
         run: |
           set -euo pipefail
           tag_ref="refs/tags/$RELEASE_TAG"
@@ -210,10 +408,33 @@ jobs:
               else map(select(.ref == $ref))
               end
             ')
-          if [[ "$exact_ref" == '[]' ]]; then
+
+          if [[ "$TAG_MODE" == "existing" ]]; then
+            if [[ "$exact_ref" == '[]' ]]; then
+              echo "::error::The dispatched Git tag ref no longer exists: $tag_ref"
+              exit 1
+            fi
+            object_type=$(jq -er 'select(length == 1) | .[0].object.type | select(. == "tag" or . == "commit")' <<< "$exact_ref")
+            object_sha=$(jq -er 'select(length == 1) | .[0].object.sha | select(type == "string" and test("^[0-9a-f]{40}$"))' <<< "$exact_ref")
+            if [[ "$object_type" == "tag" ]]; then
+              tag_object=$(gh api "$endpoint/tags/$object_sha")
+              if ! jq -e --arg tag "$RELEASE_TAG" --arg commit "$RELEASE_SHA" --arg object "$object_sha" '
+                .tag == $tag and .sha == $object and .object.type == "commit" and .object.sha == $commit
+              ' <<< "$tag_object" >/dev/null; then
+                echo "::error::The existing annotated tag does not resolve to the dispatched commit"
+                exit 1
+              fi
+            else
+              if [[ "$object_sha" != "$RELEASE_SHA" ]]; then
+                echo "::error::The existing lightweight tag does not point to the dispatched commit"
+                exit 1
+              fi
+            fi
+          elif [[ "$exact_ref" == '[]' ]]; then
             tag_object=$(gh api --method POST "$endpoint/tags" \
               -f tag="$RELEASE_TAG" -f message="$marker" -f object="$RELEASE_SHA" -f type=commit)
             object_sha=$(jq -er '.sha | select(type == "string" and test("^[0-9a-f]{40}$"))' <<< "$tag_object")
+            object_type=tag
             verify_tag_object <<< "$tag_object"
             created_ref=$(gh api --method POST "$endpoint/refs" -f ref="$tag_ref" -f sha="$object_sha")
             jq -e --arg ref "$tag_ref" --arg object "$object_sha" '
@@ -221,9 +442,10 @@ jobs:
             ' <<< "$created_ref" >/dev/null
           else
             if [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
-              echo "::error::A tag already exists; choose a new version"
+              echo "::error::A tag already exists; choose a new version or run this workflow directly on that tag"
               exit 1
             fi
+            object_type=tag
             object_sha=$(jq -er '
               select(length == 1) | .[0].object | select(.type == "tag") |
               .sha | select(type == "string" and test("^[0-9a-f]{40}$"))
@@ -234,7 +456,7 @@ jobs:
               exit 1
             fi
           fi
-          printf 'object_sha=%s\n' "$object_sha" >> "$GITHUB_OUTPUT"
+          printf 'object_sha=%s\nobject_type=%s\n' "$object_sha" "$object_type" >> "$GITHUB_OUTPUT"
 
   build:
     needs: [verify, tag]
@@ -244,12 +466,7 @@ jobs:
       contents: read
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-          - runner: macos-15
-            target: aarch64-apple-darwin
+      matrix: ${{ fromJSON(needs.verify.outputs.build_matrix) }}
     env:
       RELEASE_TAG: ${{ needs.verify.outputs.tag }}
       RELEASE_SHA: ${{ needs.verify.outputs.sha }}
@@ -266,6 +483,7 @@ jobs:
       - name: Build and package native binaries
         shell: bash
         run: |
+          set -euo pipefail
           test "$(git rev-parse "refs/tags/$RELEASE_TAG")" = "$RELEASE_TAG_OBJECT"
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
           test "$(rustc -vV | sed -n 's/^host: //p')" = "$RUST_TARGET"
@@ -315,6 +533,7 @@ jobs:
         shell: bash
         working-directory: front
         run: |
+          set -euo pipefail
           export AI_GUARD_VERSION="${RELEASE_TAG#v}"
           npm ci --no-audit --no-fund
           npm run build
@@ -333,6 +552,7 @@ jobs:
       - name: Record archive checksums
         shell: bash
         run: |
+          set -euo pipefail
           cd "$RUNNER_TEMP/release-assets"
           for archive in *.tar.gz; do
             test -s "$archive"
@@ -358,6 +578,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ needs.verify.outputs.tag }}
       NATIVE_BINARIES: ${{ needs.verify.outputs.native_binaries }}
+      NATIVE_TARGETS: ${{ needs.verify.outputs.native_targets }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -372,11 +593,14 @@ jobs:
         id: members
         shell: bash
         run: |
+          set -euo pipefail
           cli="$RUNNER_TEMP/archive-verifier/agentsandbox"
           chmod 0700 "$cli"
           cd "$RUNNER_TEMP/release-download"
+          read -r -a native_targets <<< "$NATIVE_TARGETS"
+          test "${#native_targets[@]}" -gt 0
           archives=()
-          for target in x86_64-unknown-linux-gnu aarch64-apple-darwin frontend release-metadata; do
+          for target in "${native_targets[@]}" frontend release-metadata; do
             name="ai-guard-$RELEASE_TAG-$target"
             archive="$name.tar.gz"
             test -s "$archive"
@@ -401,6 +625,12 @@ jobs:
       RELEASE_TAG: ${{ needs.verify.outputs.tag }}
       RELEASE_SHA: ${{ needs.verify.outputs.sha }}
       RELEASE_TAG_OBJECT: ${{ needs.tag.outputs.object_sha }}
+      RELEASE_TAG_TYPE: ${{ needs.tag.outputs.object_type }}
+      RELEASE_TITLE: ${{ needs.verify.outputs.release_title }}
+      IS_PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+      KEEP_DRAFT: ${{ needs.verify.outputs.keep_draft }}
+      RELEASE_NOTES: ${{ inputs.release_notes }}
+      NATIVE_TARGETS: ${{ needs.verify.outputs.native_targets }}
       CI_URL: ${{ needs.verify.outputs.ci_url }}
       VERIFIED_ASSETS_SHA256: ${{ needs.archive_checks.outputs.assets_sha256 }}
       LICENSE_SHA256: ${{ needs.verify.outputs.license_sha256 }}
@@ -411,23 +641,28 @@ jobs:
           pattern: release-*
           path: ${{ runner.temp }}/release-download
           merge-multiple: true
-      - name: Verify assets and prepare the draft GitHub Release
+      - name: Verify assets and prepare the GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           verify_tag() {
             local ref
             ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG")
-            jq -e --arg ref "refs/tags/$RELEASE_TAG" --arg object "$RELEASE_TAG_OBJECT" '
-              .ref == $ref and .object.type == "tag" and .object.sha == $object
+            jq -e --arg ref "refs/tags/$RELEASE_TAG" --arg type "$RELEASE_TAG_TYPE" --arg object "$RELEASE_TAG_OBJECT" '
+              .ref == $ref and .object.type == $type and .object.sha == $object
             ' <<< "$ref" >/dev/null
           }
 
           cd "$RUNNER_TEMP/release-download"
-          archives=(
-            "ai-guard-$RELEASE_TAG-x86_64-unknown-linux-gnu.tar.gz"
-            "ai-guard-$RELEASE_TAG-aarch64-apple-darwin.tar.gz"
+          read -r -a native_targets <<< "$NATIVE_TARGETS"
+          test "${#native_targets[@]}" -gt 0
+          archives=()
+          for target in "${native_targets[@]}"; do
+            archives+=("ai-guard-$RELEASE_TAG-$target.tar.gz")
+          done
+          archives+=(
             "ai-guard-$RELEASE_TAG-frontend.tar.gz"
             "ai-guard-$RELEASE_TAG-release-metadata.tar.gz"
           )
@@ -497,20 +732,29 @@ jobs:
           owner="ai-guard-release: $RELEASE_TAG $RELEASE_SHA $GITHUB_RUN_ID"
           upload_prefix="https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/"
 
+          while IFS= read -r line; do
+            if [[ "$line" == "ai-guard-release: "* ]]; then
+              echo "::error::Release notes must not contain a line starting with 'ai-guard-release: '"
+              exit 1
+            fi
+          done <<< "$RELEASE_NOTES"
+
           find_release() {
             gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
               jq -ce --arg tag "$RELEASE_TAG" '
                 [.[][] | select(.tag_name == $tag) | {
-                  id, draft, body, upload_url,
+                  id, draft, prerelease, body, upload_url,
                   assets: (.assets | map({id, name, state, size, digest}) | sort_by(.name))
                 }]
               '
           }
 
           require_owned_draft() {
-            if ! jq -e --arg owner "$owner" --argjson expected "$expected" --arg prefix "$upload_prefix" '
+            if ! jq -e --arg owner "$owner" --argjson expected "$expected" --arg prefix "$upload_prefix" \
+              --arg prerelease "$IS_PRERELEASE" '
               length == 1 and (.[0] |
-                .draft == true and (.id | type == "number" and (tostring | test("^[1-9][0-9]*$"))) and
+                .draft == true and .prerelease == ($prerelease == "true") and
+                (.id | type == "number" and (tostring | test("^[1-9][0-9]*$"))) and
                 .upload_url == ($prefix + (.id | tostring) + "/assets{?name,label}") and
                 ((.body // "" | split("\n") | map(select(startswith("ai-guard-release: ")))) == [$owner]) and
                 ((.assets | map(.name) | unique | length) == (.assets | length)) and
@@ -525,11 +769,24 @@ jobs:
           verify_tag
           draft=$(find_release)
           if [[ "$draft" == '[]' ]]; then
-            printf 'Commit %s\n\nCI %s\n\n%s\n' "$RELEASE_SHA" "$CI_URL" "$owner" > "$RUNNER_TEMP/release-notes"
+            {
+              if [[ -n "$RELEASE_NOTES" ]]; then
+                printf '%s\n\n' "$RELEASE_NOTES"
+              fi
+              printf 'Commit %s\n\nCI %s\n\n%s\n' "$RELEASE_SHA" "$CI_URL" "$owner"
+            } > "$RUNNER_TEMP/release-notes"
             verify_tag
-            gh release create "$RELEASE_TAG" \
-              --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "$RELEASE_TAG" \
+            create_args=(
+              --repo "$GITHUB_REPOSITORY"
+              --verify-tag
+              --draft
+              --title "$RELEASE_TITLE"
               --notes-file "$RUNNER_TEMP/release-notes"
+            )
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              create_args+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" "${create_args[@]}"
             draft=$(find_release)
           fi
           require_owned_draft "$draft"
@@ -574,3 +831,10 @@ jobs:
             .[0] | .id == $id and ((.assets | map(.name)) == ($expected | keys))
           ' <<< "$final" >/dev/null
           verify_tag
+          if [[ "$KEEP_DRAFT" == "false" ]]; then
+            published=$(gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$draft_id" -F draft=false)
+            jq -e --argjson id "$draft_id" --arg tag "$RELEASE_TAG" --arg prerelease "$IS_PRERELEASE" '
+              .id == $id and .tag_name == $tag and .draft == false and .prerelease == ($prerelease == "true")
+            ' <<< "$published" >/dev/null
+            verify_tag
+          fi

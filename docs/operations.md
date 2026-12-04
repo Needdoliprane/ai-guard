@@ -22,7 +22,7 @@ Choisir le mode d'identité séparément du fournisseur IA : [accès local nomin
 - Le gateway utilise par défaut `127.0.0.1:8787` et le dashboard `127.0.0.1:4000`. Pour une seconde pile Compose, attribuer deux ports libres avec `--gateway-port` et `--dashboard-port` et choisir un `--stack-name` et un `--config-dir` distincts ([lancer une seconde pile](setup/local/README.fr.md#named-stack)).
 - Le code de copie, de verrous et de fichiers privés nécessite Unix. Les quatre couples Linux x86_64/macOS ARM64 × Docker/Podman exigent chacun leurs propres preuves.
 
-Les tags des images de base suivent une version Rust précise, une version majeure Node et une suite Debian. Ils ne constituent pas un verrouillage par digest. Pour une livraison reproductible jusqu'aux paquets système, fixer et vérifier les digests et les dépôts APT dans la chaîne de build de l'équipe ([guide de publication](setup/release/README.fr.md)).
+Les Dockerfiles du contrôle et du worker épinglent chaque image de base externe par son digest SHA-256. Les paquets système proviennent des dépôts APT configurés au moment de la construction. Pour reproduire cette partie de l'image, conserver un instantané des dépôts et les versions de paquets utilisées. [Guide de publication](setup/release/README.fr.md)
 
 ## Initialisation et démarrage natifs (V1)
 

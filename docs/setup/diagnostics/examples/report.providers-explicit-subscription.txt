@@ -25,7 +25,6 @@ LAYOUT
                    in V1; use agentsandbox broker for worker lifecycle operations.
 
 TOPOLOGY
-  tenant model  single local; 1 tenant
   [warning] topology.single_local_tenant
           No tenant registry was inspected with this historical config directory. In V1,
           agentsandbox gateway refuses to start without owned human sources

@@ -9,13 +9,12 @@ import { CADENCES, SupervisionStore, sessionAnnouncement, summarize } from "./su
 import { checkpointFacts, checkpointLabel, formatBrokerDate } from "./human-owned-brokers.ts";
 import { accessStateLabel } from "./access-model.ts";
 import { sessionStopAvailable } from "./delegation-model.ts";
-import { isNonNilCanonicalUuid } from "./session-message-model.ts";
 import { SessionStopWidget } from "./session-stop-view.ts";
 import { accessLines, activityLabel, associationLabel, brokerAuthorityLabel, brokerStateLabel, defaultFleetFilter, FILTER_ANNOUNCE_MS, filterBrokers, filterResources, filterWorkers, fleetCoverage, freshness,
   heartbeatOfPreviousIncarnation, isDefaultFleetFilter, joinFleet, resourceKindLabel, SEARCH_MAX_LENGTH, sessionResource, shownOfLoaded, sortWorkers, sourceAnnouncement, windowSummary,
   workerActivity, workerFlagLabel, workerFlags, workersOfSession, workerStateLabel } from "./supervision-model.ts";
 import "./supervision.css";
-import type { HumanBroker, HumanContext, HumanEvent, HumanResource, HumanWorker, HumanWorkerAssociation, HumanWorkerTimeStatus, ResourceKind, ResourceRef } from "./human-model.ts";
+import type { HumanBroker, HumanContext, HumanEvent, HumanResource, HumanWorker, HumanWorkerAssociation, HumanWorkerTimeStatus, Principal, ResourceKind, ResourceRef } from "./human-model.ts";
 import type { FleetFilter, FleetGroup, ResourceFilter, WorkerOrder } from "./supervision-model.ts";
 import type { Source, SourceError, SupervisionClock, SupervisionReads, WorkerWindow } from "./supervision-store.ts";
 
@@ -26,6 +25,7 @@ export const defaultSupervisionPreferences = (): SupervisionPreferences =>
   ({ fleet: defaultFleetFilter(), order: "activity", brokers: { text: "" }, resources: { text: "", kind: "all" }, cadence: CADENCES[0], rendered: RENDER_STEP });
 export interface SupervisionHost {
   reads: SupervisionReads; context: HumanContext; preferences: SupervisionPreferences;
+  principal?: Principal | null;
   /** False while the control reports that its list of contexts may be missing some scopes. */
   contextsComplete: () => boolean;
   /** Leaves the view for the context list, where the control's current offer is read again. */
@@ -639,23 +639,12 @@ export class SupervisionView {
     const close = button("", "icon-button", () => dialog.close(), "x"); close.setAttribute("aria-label", "Fermer les détails");
     const body = el("div", "detail-body"); body.tabIndex = -1;
     const stopHost = el("div", "detail-body sv-stop-host");
-    const sendStop = this.#host.reads.sessionStop;
-    let stopWidget: SessionStopWidget | null = null;
-    if (detail.kind === "resource" && detail.resourceKind === "session" && isNonNilCanonicalUuid(detail.id) &&
-        sessionStopAvailable(this.#host.context) && sendStop) {
-      stopWidget = new SessionStopWidget({
-        sessionId: detail.id,
-        sendStop: (id, opId, signal) => sendStop.call(this.#host.reads, id, opId, signal),
-        onAccessDoubt: () => this.#host.onAccessDoubt(),
-        onReadStateChange: () => this.#host.onReadStateChange(),
-      });
-      stopHost.append(stopWidget.element);
-    }
+    stopHost.hidden = true;
     const announce = el("p", "sr-only sv-announce"); announce.setAttribute("role", "status"); announce.setAttribute("aria-live", "polite");
     dialog.append(el("div", "detail-header", el("div", "", heading, el("p", "mono sv-id", detail.id)), close), body);
-    if (stopWidget) dialog.append(stopHost);
+    if (detail.kind === "resource" && detail.resourceKind === "session") dialog.append(stopHost);
     dialog.append(announce);
-    this.#dialog = dialog; this.#detail = detail; this.#dialogBody = body; this.#dialogStop = stopWidget; this.#dialogAnnounce = announce; this.#dialogSaid = "";
+    this.#dialog = dialog; this.#detail = detail; this.#dialogBody = body; this.#dialogAnnounce = announce; this.#dialogSaid = "";
     document.body.append(dialog); this.#renderDialog();
     if (this.#dialog !== dialog) return;
     dialog.showModal();
@@ -675,10 +664,32 @@ export class SupervisionView {
   }
   #closeDialog() {
     const dialog = this.#dialog; if (!dialog) return;
+    this.#dialogStop?.close(); this.#dialogStop = null;
     if (dialog.open) { dialog.close(); return; }
     // Never shown: there is no close event to wait for.
-    this.#dialogStop?.close(); this.#dialogStop = null;
     dialog.remove(); this.#dialog = null; this.#detail = null; this.#dialogBody = null; this.#dialogAnnounce = null;
+  }
+  #updateDialogStop(item: HumanResource) {
+    const box = this.#dialog?.querySelector<HTMLElement>(".sv-stop-host");
+    if (!box) return;
+    const sendStop = this.#host.reads.sessionStop;
+    if (!sendStop || !sessionStopAvailable(this.#host.context, item, this.#host.principal ?? null)) {
+      if (this.#dialogStop) {
+        const hadFocus = box.contains(document.activeElement);
+        this.#dialogStop.close(); this.#dialogStop = null;
+        box.replaceChildren(); box.hidden = true;
+        if (hadFocus) this.#dialogBody?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (this.#dialogStop) return;
+    this.#dialogStop = new SessionStopWidget({
+      sessionId: item.resource.resource_id,
+      sendStop: (id, opId, signal) => sendStop.call(this.#host.reads, id, opId, signal),
+      onAccessDoubt: () => this.#host.onAccessDoubt(),
+      onReadStateChange: () => this.#host.onReadStateChange(),
+    });
+    box.append(this.#dialogStop.element); box.hidden = false;
   }
   #events(sessionId: string) {
     const state = this.#store.state; const read = state.session?.sessionId === sessionId ? state.session : null;
@@ -781,7 +792,10 @@ export class SupervisionView {
     let content: (HTMLElement | null)[] | null = null;
     if (detail.kind === "worker") { const item = state.workers.value?.items.find((row) => row.worker_id === detail.id); content = item ? this.#workerDetail(item) : null; }
     else if (detail.kind === "broker") { const item = state.brokers.value?.items.find((row) => row.broker_id === detail.id); content = item ? this.#brokerDetail(item, this.#groups().find((group) => group.key === detail.id)) : null; }
-    else { const item = state.resources.value?.items.find((row) => row.resource.kind === detail.resourceKind && row.resource.resource_id === detail.id); content = item ? this.#resourceDetail(item) : null; }
+    else {
+      const item = state.resources.value?.items.find((row) => row.resource.kind === detail.resourceKind && row.resource.resource_id === detail.id);
+      if (item) { this.#updateDialogStop(item); content = this.#resourceDetail(item); }
+    }
     // A row that left the authorized window takes its detail with it.
     if (!content) { this.#closeDialog(); return; }
     // Only the sections whose content changed are replaced: a publication takes neither a text selection nor the

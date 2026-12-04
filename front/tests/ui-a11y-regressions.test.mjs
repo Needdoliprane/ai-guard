@@ -14,7 +14,7 @@ import { SessionLaunchView } from "../src/session-launch-view.ts";
 import { JournalStore } from "../src/journal-store.ts";
 import { discoveryRequestAllowed, readDiscoveryConfig } from "./browser_oidc_live.mjs";
 import { requestAllowed, readRefreshConfig } from "./browser_oidc_refresh.mjs";
-import { catalogue, context, identity, own, secondUuid, uuid } from "./human-fixtures.mjs";
+import { catalogue, context, errorResponse, identity, own, secondUuid, tenantScope, uuid, worker, workerIdentity, workerPage } from "./human-fixtures.mjs";
 import { configurationBody, membershipPage } from "./admin-fixtures.mjs";
 import { installNodes } from "./session-dom-fixture.mjs";
 import { eventOf, recentPage, sessionId } from "./supervision-fixtures.mjs";
@@ -83,7 +83,7 @@ test("07-001 / 07-002 / 07-003 / 07-004 / 07-006 / 07-012 / 07-017 : règles CSS
   assert.match(overview, /\.ov-groups td::before\s*\{\s*content:\s*attr\(data-label\)/);
 
   // 07-002 + 07-012: block caption on mobile + focus-visible on .ov-scroll.
-  assert.match(overview, /\.ov-ledger caption\s*\{\s*display:\s*block;\s*width:\s*100%;\s*\}/);
+  assert.match(overview, /\.ov-ledger caption:not\(\.sr-only\)\s*\{\s*display:\s*block;\s*width:\s*100%;\s*\}/);
   assert.match(overview, /\.ov-scroll:focus-visible\s*\{[^}]*outline:/);
 
   // 07-003: journal table defines explicit widths for all 6 columns including col 4, and cards up to 1100px.
@@ -251,13 +251,18 @@ test("07-029 : HTTP 502/503 (même contact_operator) et coupure réseau du direc
   assert.match(store.state.liveMessage, /Connexion au contrôle interrompue/);
   store.close();
 
-  // JournalView renders explicit "Reconnecter maintenant" button when retrying.
+  // Drive the same timers and button as the JournalView on screen.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const viewStreams = [];
+  let pageReads = 0;
   const viewReads = {
     readBudgetStopped: false,
-    recentEvents: async () => recentPage([eventOf(11, { kind: "session", resource_id: sessionId(1) })]),
-    listen: (_sel, signal, _onPage, _onStatus) => new Promise((resolve, reject) => {
-      viewStreams.push({ signal, reject });
+    recentEvents: async () => {
+      pageReads++;
+      return recentPage([eventOf(11, { kind: "session", resource_id: sessionId(1) })]);
+    },
+    listen: (selection, signal, _onPage, onStatus) => new Promise((resolve, reject) => {
+      viewStreams.push({ selection, onStatus, reject });
       signal.addEventListener("abort", () => resolve(), { once: true });
     }),
   };
@@ -279,6 +284,34 @@ test("07-029 : HTTP 502/503 (même contact_operator) et coupure réseau du direc
   assert.ok(reconnect && reconnect.textContent === "Reconnecter maintenant", "bouton Reconnecter maintenant affiché");
   reconnect.click();
   assert.equal(viewStreams.length, 2, "clic Reconnecter maintenant rouvre immédiatement le flux");
+
+  const sources = jView.element.querySelector(".sv-sources");
+  const unavailable = () => new HumanApiError(503, "identity_unavailable", "The human gateway is unavailable.", "contact_operator");
+  for (const delay of [1000, 2000, 4000, 8000, 16000, 30000]) {
+    const before = viewStreams.length;
+    viewStreams.at(-1).reject(unavailable());
+    await tick();
+    assert.match(sources.textContent, /nouvelle tentative automatique/i);
+    t.mock.timers.tick(delay);
+    assert.equal(viewStreams.length, before + 1);
+  }
+  viewStreams.at(-1).reject(unavailable());
+  await tick();
+  assert.match(sources.textContent, /après 6 tentatives/);
+  assert.doesNotMatch(sources.textContent, /nouvelle tentative automatique/i);
+  assert.match(sources.textContent, /Reconnecter maintenant/);
+  const exhausted = viewStreams.length;
+  t.mock.timers.tick(120_000);
+  await tick();
+  assert.equal(viewStreams.length, exhausted, "le navigateur ne relance plus le direct tout seul");
+
+  jView.element.querySelector('[data-focus-key="jr-reconnect"]').click();
+  assert.equal(viewStreams.length, exhausted + 1);
+  assert.equal(viewStreams.at(-1).selection.cursor, viewStreams[0].selection.cursor);
+  assert.equal(pageReads, 1, "la reprise manuelle conserve la page et sa position");
+  viewStreams.at(-1).onStatus("live");
+  assert.match(sources.textContent, /Direct connecté/);
+  assert.doesNotMatch(sources.textContent, /après 6 tentatives/);
 });
 
 test("08-001 / 08-002 / 08-004 / 08-006 / 08-008 : formulaire <form>, labels/a11y, focus, copie honnête et préservation operation_id", async (t) => {
@@ -352,6 +385,7 @@ test("08-001 / 08-002 / 08-004 / 08-006 / 08-008 : formulaire <form>, labels/a11
   assert.equal(document.activeElement, view.element.querySelector(".sl-status"), "focus sur .sl-status après refus");
   view.element.querySelector('[data-focus-key="sl-reset"]').click();
   assert.equal(document.activeElement, target, "focus rendu à #sl-target après Recommencer");
+  assert.equal(view.element.querySelector(".sr-only").textContent, "", "le refus précédent quitte la région d’annonce");
 
   // 08-006: preparation receipt renders all fields including operation_id.
   target.value = secondUuid;
@@ -439,6 +473,79 @@ test("07-005 / 08-003 / 08-004 / 08-010 / 06-002 : HumanDashboard focus post-log
   assert.equal(notice.textContent, "Choisissez un contexte autorisé en cours de validité.", "motif serveur traduit en français");
   assert.ok(scrollCalls.length > 0 && scrollCalls.at(-1).top === 0, "scroll vers le haut pour révéler la notice sous les barres fixes");
   assert.equal(document.activeElement, notice, "focus déplacé sur .notice (role=alert)");
+});
+
+async function openWorkerRegistry(t, readWorkers) {
+  let dashboard;
+  t.after(() => dashboard?.close());
+  const account = workerIdentity();
+  account.contexts[0].operations = catalogue({ workers_read: tenantScope });
+  const root = installNodes(t, { fetch: async (path) => {
+    if (path === "/api/v1/human/identity") return Response.json(account);
+    if (path === "/api/v1/human/workers?limit=25") return readWorkers();
+    assert.fail("Lecture inattendue : " + path);
+  } });
+  dashboard = new HumanDashboard(root, "fixture-worker-registry", {
+    brand: () => document.createElement("span"),
+    themeButton: () => document.createElement("button"),
+  }, () => assert.fail("Déconnexion inattendue"));
+  await dashboard.start();
+  root.querySelector('[data-focus-key="context-0"]').click();
+  await tick();
+  return root;
+}
+
+test("le registre Workers traduit les états et affiche les réservations dans des unités lisibles", async (t) => {
+  const items = [
+    worker({ state: "start_issued" }),
+    worker({ worker_id: secondUuid, state: "in_doubt", cpu_millis: 1250, memory_bytes: "536870912" }),
+  ];
+  const root = await openWorkerRegistry(t, () => Response.json(workerPage(items)));
+  const rows = root.querySelector("tbody").querySelectorAll("tr");
+  assert.equal(rows[0].querySelectorAll("td")[1].textContent, "Démarrage émis");
+  assert.match(rows[0].textContent, /2 CPU · 1 Gio/);
+  assert.match(rows[0].textContent, /Consommation réelle inconnue · non facturable/);
+  assert.equal(rows[1].querySelectorAll("td")[1].textContent, "Incertain");
+  assert.match(rows[1].textContent, /1,25 CPU · 512 Mio/);
+});
+
+test("la reprise du budget rend à la pastille le statut du registre courant", async (t) => {
+  let exhausted = true;
+  const root = await openWorkerRegistry(t, () => exhausted
+    ? errorResponse(429, "audit_read_budget_exhausted", "contact_operator")
+    : Response.json(workerPage()));
+  assert.equal(root.querySelector(".stream-pill").textContent, "Lecture automatique suspendue");
+  exhausted = false;
+  root.querySelector('[data-focus-key="human-operator-retry"]').click();
+  await tick();
+  assert.ok(root.querySelector("tbody"));
+  assert.equal(root.querySelector(".human-budget-stop"), null);
+  assert.equal(root.querySelector(".stream-pill").textContent, "Registre · lectures ponctuelles");
+});
+
+test("le rafraîchissement du registre garde le focus et ignore les doubles activations", async (t) => {
+  let reads = 0;
+  let finish;
+  const root = await openWorkerRegistry(t, async () => {
+    if (++reads === 2) await new Promise((resolve) => { finish = resolve; });
+    return Response.json(workerPage());
+  });
+  const refresh = () => root.querySelector('[data-focus-key="human-refresh"]');
+  refresh().focus();
+  refresh().click();
+  assert.ok(document.activeElement === refresh(), "le bouton reste focalisé pendant la lecture");
+  assert.equal(refresh().getAttribute("aria-disabled"), "true");
+  refresh().click();
+  assert.equal(reads, 2);
+  finish();
+  await tick();
+  assert.ok(document.activeElement === refresh(), "le bouton reste focalisé après la lecture");
+  assert.equal(refresh().getAttribute("aria-disabled"), "false");
+});
+
+test("la navigation d’un contexte administratif s’annonce comme telle", async (t) => {
+  const root = await openWorkerRegistry(t, () => Response.json(workerPage()));
+  assert.equal(root.querySelector("nav").getAttribute("aria-label"), "Espace d’administration");
 });
 
 test("07-014 / 08-010 : favicons valides, liens index.html, allowlists OIDC et login aria-busy/status", () => {

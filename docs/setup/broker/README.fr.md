@@ -283,7 +283,12 @@ AIGUARD_ENFORCER_ROLE="full3-local"
 # Premier démarrage (crée un rôle Full3 scellé neuf) :
 "$AIGUARD_BIN" broker serve --config "$AIGUARD_BROKER_CONFIG" --enforcer-full3-new "$AIGUARD_ENFORCER_ROLE"
 
-# Redémarrages suivants (se connecte au rôle Full3 scellé existant) :
+# Redémarrage à froid après un arrêt propre au premier plan (tous les jobs du journal confirmé soldés) :
+# choisir un nouveau nom de rôle scellé neuf pour conserver l'historique confirmé et rouvrir les admissions :
+"$AIGUARD_BIN" broker serve --config "$AIGUARD_BROKER_CONFIG" --enforcer-full3-new "${AIGUARD_ENFORCER_ROLE}-2"
+
+# Reconnexion à un rôle Full3 scellé déjà actif et supervisé indépendamment
+# (une reprise à froid de gardien laisse les nouvelles admissions clôturées jusqu'à réconciliation) :
 "$AIGUARD_BIN" broker serve --config "$AIGUARD_BROKER_CONFIG" --enforcer-full3-existing "$AIGUARD_ENFORCER_ROLE"
 ```
 

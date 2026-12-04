@@ -11,7 +11,8 @@ import { RENDER_STEP, SupervisionView, defaultSupervisionPreferences } from "./s
 import { JournalView, defaultJournalPreferences } from "./journal-view.ts";
 import { OverviewView, defaultOverviewPreferences, type LedgerRow } from "./overview-view.ts";
 import type { OverviewPreferences } from "./overview-view.ts";
-import { brokerAuthorityLabel, defaultEventFilter, defaultFleetFilter, grantKey, landingDestination, ledgerDestination, principalKey, supervisionAccess } from "./supervision-model.ts";
+import { brokerAuthorityLabel, defaultEventFilter, defaultFleetFilter, grantKey, landingDestination, ledgerDestination, principalKey, supervisionAccess, workerStateLabel } from "./supervision-model.ts";
+import { grouped } from "./summary-model.ts";
 import { GrantEditor, MembershipEditor } from "./delegation-views.ts";
 import { SessionLaunchView, type PendingSessionOperation } from "./session-launch-view.ts";
 import { sessionLaunchAvailable } from "./session-launch-model.ts";
@@ -57,6 +58,13 @@ const RESUME_INTERRUPTED = "Reprise interrompue : l’onglet a été masqué ava
 const IDENTITY_REVALIDATION_FAILED = "Revalidation des accès impossible. ";
 const DELEGATED_ACCESS_CHANGED = `Vos accès actuels ne permettent plus de reprendre ce changement. ${DELEGATED_OUTCOME_UNKNOWN}`;
 function badge(label: string, tone = "neutral") { return el("span", `badge badge-${tone}`, label); }
+function workerMemoryLabel(bytes: string): string {
+  const amount = BigInt(bytes);
+  for (const [unit, size] of [["Gio", 1n << 30n], ["Mio", 1n << 20n], ["Kio", 1n << 10n]] as const) {
+    if (amount >= size && amount % size === 0n) return `${grouped((amount / size).toString())} ${unit}`;
+  }
+  return `${grouped(bytes)} o`;
+}
 function action(label: string, key: string, call: () => void, disabled = false) {
   const node = button(label, "button button-secondary", call); node.dataset.focusKey = key; node.disabled = disabled; return node;
 }
@@ -273,7 +281,7 @@ export class HumanDashboard {
       onReadBudgetExhausted: () => {
         this.#exportAbort.abort();
         this.#resources.stale = true; this.#events.stale = true; this.#brokers.stale = true; this.#workers.stale = true;
-        this.#streamStatus = "Lecture automatique suspendue"; this.#supervision?.budgetStopped(); this.#sessionConversation?.suspend(); this.#render();
+        this.#supervision?.budgetStopped(); this.#sessionConversation?.suspend(); this.#render();
       },
     });
     this.#delegatedChange = new DelegatedChangeRecovery(this.#api);
@@ -448,7 +456,7 @@ export class HumanDashboard {
   #openSupervision() {
     const context = this.#context; if (!context) return;
     this.#closeSupervision();
-    this.#supervision = new SupervisionView({ reads: this.#api, context, contextsComplete: () => this.#identity?.contexts_complete === true,
+    this.#supervision = new SupervisionView({ reads: this.#api, context, principal: this.#identity?.principal ?? null, contextsComplete: () => this.#identity?.contexts_complete === true,
       preferences: this.#supervisionPreferences, onReviewAccess: () => this.#openView("contexts"),
       onAccessDoubt: () => { void this.#revalidateAccess(); },
       onReadStateChange: () => this.#updateRefreshState(),
@@ -859,13 +867,15 @@ export class HumanDashboard {
   }
   #refreshReading() {
     return this.#identityLoading || this.#delegatedChange.phase === "sending" ||
+      this.#mode === "workers" && this.#workers.loading || this.#mode === "brokers" && this.#brokers.loading ||
       this.#mode === "supervision" && this.#supervision?.reading === true ||
       this.#mode === "journal" && this.#journal?.reading === true || this.#mode === "overview" && this.#overview?.reading === true ||
       this.#mode === "sessions" && (this.#sessionLaunch?.reading === true || this.#sessionConversation?.reading === true) ||
       isAdminMode(this.#mode) && this.#admin?.view.reading === true;
   }
   #updateRefreshState() {
-    this.#navigation?.querySelector('[data-focus-key="human-refresh"]')?.setAttribute("aria-disabled", String(this.#refreshReading()));
+    const refresh = this.#navigation?.querySelector<HTMLButtonElement>('[data-focus-key="human-refresh"]');
+    if (refresh) refresh.setAttribute("aria-disabled", String(refresh.disabled || this.#refreshReading()));
   }
   #shell() {
     const logout = action("Se déconnecter", "human-logout", () => this.logout());
@@ -874,7 +884,7 @@ export class HumanDashboard {
     this.#expiryLabel = el("span", "human-context-expiry mono");
     this.#expiryLabel.hidden = true;
     this.#streamLabel = el("span", "stream-pill", "Aucun contexte sélectionné");
-    this.#navigation = el("nav", "human-toolbar"); this.#navigation.setAttribute("aria-label", "Espace personnel");
+    this.#navigation = el("nav", "human-toolbar");
     this.#notice = el("div", "notice"); this.#notice.setAttribute("role", "alert"); this.#notice.tabIndex = -1;
     this.#page = el("main", "page human-page"); this.#page.id = "human-content";
     const skip = el("a", "skip-link", "Aller au contenu"); skip.href = "#human-content";
@@ -894,7 +904,10 @@ export class HumanDashboard {
       bdi(this.#identity?.display_name ?? "Compte personnel"),
       this.#context ? ` · ${modeName(this.#context)} · ${this.#context.tenant_id}` : "",
     );
-    this.#streamLabel!.textContent = this.#context ? this.#streamStatus : "Aucun contexte sélectionné";
+    const readStatus = this.#api.readBudgetStopped ? "Lecture automatique suspendue" : this.#streamStatus;
+    this.#streamLabel!.textContent = this.#context ? readStatus : "Aucun contexte sélectionné";
+    this.#navigation.setAttribute("aria-label", this.#context?.mode === "administration" ? "Espace d’administration" :
+      this.#context ? "Espace personnel" : "Choix du contexte");
     this.#updateExpiryLabel();
     const titleMap: Record<DashboardMode, string> = {
       contexts: "Choisir un contexte · ai-guard",
@@ -934,8 +947,8 @@ export class HumanDashboard {
       if (this.#refreshReading()) return;
       if (this.#mode === "contexts") void this.#loadIdentity();
       else this.#refreshActive(false);
-    }, this.#api.readBudgetStopped || (this.#mode === "brokers" && (this.#brokers.loading || this.#brokerForbidden) || this.#mode === "workers" && (this.#workers.loading || this.#workerForbidden)));
-    refresh.setAttribute("aria-disabled", String(this.#refreshReading()));
+    }, this.#api.readBudgetStopped || this.#mode === "brokers" && this.#brokerForbidden || this.#mode === "workers" && this.#workerForbidden);
+    refresh.setAttribute("aria-disabled", String(refresh.disabled || this.#refreshReading()));
     this.#navigation.replaceChildren(row, refresh);
     row.scrollLeft = scrolled;
     if (this.#navigation.dataset.mode !== this.#mode) row.querySelector<HTMLElement>('[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -1253,14 +1266,14 @@ export class HumanDashboard {
       el("thead", "", el("tr", "", ...["Worker / session déclarée", "État du contrôle", "Dernière observation runtime", "Associations historiques", "Réservation", "Détail"].map((title) => el("th", "", title)))));
     const rows = state.value?.items.map((item) => el("tr", "",
       el("td", "", el("p", "mono control-id", item.worker_id), el("p", "muted", `Session déclarée\u00a0: ${item.session_id}`), el("p", "muted", `Révision ${item.revision} · ${item.runtime_kind}`)),
-      el("td", "", badge(item.state), item.allocation_inconsistent ? badge("Allocation incohérente", "amber") : null),
+      el("td", "", badge(workerStateLabel[item.state]), item.allocation_inconsistent ? badge("Allocation incohérente", "amber") : null),
       el("td", "", item.last_observation ? el("div", "", badge(`Observé\u00a0: ${item.last_observation.status}`),
         el("p", "muted", `Relevé\u00a0: ${workerTimeLabel(item.last_observation.observed_at, item.last_observation.observed_at_status)}`),
         el("p", "muted", `Début fourni\u00a0: ${workerTimeLabel(item.last_observation.started_at, item.last_observation.started_at_status)}`),
         el("p", "muted", `Fin fournie\u00a0: ${workerTimeLabel(item.last_observation.finished_at, item.last_observation.finished_at_status)}`),
         el("p", "mono", `Code de sortie\u00a0: ${item.last_observation.exit_code ?? "Non fourni"}`)) : el("p", "muted", "Observation inconnue")),
       el("td", "", this.#workerAssociation(item.launch_broker, "Autorité du lancement"), this.#workerAssociation(item.observation_broker, "Autorité de l’inspection")),
-      el("td", "", badge(item.quota_held ? "Quota réservé" : "Quota non réservé"), el("p", "muted", `${item.cpu_millis} milliCPU · ${item.memory_bytes} octets alloués`), el("p", "muted", "Consommation réelle inconnue · non facturable")),
+      el("td", "", badge(item.quota_held ? "Quota réservé" : "Quota non réservé"), el("p", "muted", `${(item.cpu_millis / 1000).toLocaleString("fr-FR")} CPU · ${workerMemoryLabel(item.memory_bytes)} alloués`), el("p", "muted", "Consommation réelle inconnue · non facturable")),
       el("td", "", action("Détails", `human-worker-${item.worker_id}`, () => this.#showWorker(item))))) ?? [];
     table.append(el("tbody", "", ...rows));
     const scroll = el("div", "human-broker-scroll", table); scroll.tabIndex = 0; scroll.setAttribute("role", "region"); scroll.setAttribute("aria-label", "Tableau des workers autorisés, défilement horizontal");
@@ -1390,9 +1403,14 @@ export class HumanDashboard {
       if (this.#closed || generation !== this.#generation) return;
       state.value = page; state.cursor = cursor; state.history = history; state.loadedAt = new Date().toISOString();
       state.error = ""; state.stale = false;
+      const stopping = this.#dialogStop?.sessionId;
+      if (stopping && !page.items.some((item) => item.resource.resource_id === stopping && this.#offersStop(item))) this.#dialog?.close();
       const selected = this.#selection;
       const updated = selected && page.items.find((item) => item.resource.kind === selected.item.resource.kind && item.resource.resource_id === selected.item.resource.resource_id);
-      if (updated && selected && (!updated.permissions.metadata || selected.view === "content" && !updated.permissions.content)) this.#denySelection("Les droits de cette ressource ont changé. Choisissez une consultation autorisée.");
+      if (selected && !updated) {
+        this.#denySelection("La ressource sélectionnée ne figure pas sur la page relue. Choisissez une ressource affichée pour continuer.");
+        this.#revealNotice();
+      } else if (updated && selected && (!updated.permissions.metadata || selected.view === "content" && !updated.permissions.content)) this.#denySelection("Les droits de cette ressource ont changé. Choisissez une consultation autorisée.");
       else if (updated && this.#selection) {
         this.#selection.item = updated;
         if (!updated.permissions.export) {
@@ -1404,7 +1422,9 @@ export class HumanDashboard {
     } catch (error) {
       if (this.#closed || generation !== this.#generation || error instanceof HumanSuperseded) return;
       if (error instanceof HumanApiError && error.code === "permission_denied") {
-        state.value = null; if (this.#selection) this.#denySelection(error.message);
+        state.value = null;
+        if (this.#dialogStop) this.#dialog?.close();
+        if (this.#selection) this.#denySelection(error.message);
       }
       state.error = failure(error); state.stale = true;
     } finally { state.loading = false; if (!this.#closed && generation === this.#generation) this.#render(); }
@@ -1413,6 +1433,9 @@ export class HumanDashboard {
     const principal = this.#identity?.principal;
     return this.#canSessionMessage() && !!principal && item.resource.kind === "session" &&
       isNonNilCanonicalUuid(item.resource.resource_id) && principalKey(item.owner) === principalKey(principal);
+  }
+  #offersStop(item: HumanResource) {
+    return sessionStopAvailable(this.#context, item, this.#identity?.principal ?? null);
   }
   #renderResources() {
     const state = this.#resources;
@@ -1436,16 +1459,16 @@ export class HumanDashboard {
                 if (this.#mode === "resources" && this.#resources.value?.items.includes(item) && this.#canReadConversation(item))
                   this.#openView("sessions", item.resource.resource_id);
               }) : null,
-              item.resource.kind === "session" && sessionStopAvailable(this.#context) && isNonNilCanonicalUuid(item.resource.resource_id) ?
-                action("Arrêter la session", `resource-stop-${index}`, () => this.#showSessionStop(item.resource.resource_id)) : null,
+              this.#offersStop(item) ? action("Arrêter la session", `resource-stop-${index}`, () => this.#showSessionStop(item)) : null,
               badge(item.permissions.export ? this.#exportUnserved() ? "Droit d’export accordé · indisponible pour ce profil" : "Export autorisé selon la projection" : "Export non autorisé"),
               // Delegated sharing: offered in the administration context when the catalogue grants and serves grants_manage.
               this.#context?.mode === "administration" && delegationOffers(this.#context).grants && this.#delegatedChange.phase === null ?
                 action("Gérer les partages", `resource-grants-${index}`, () => this.#editGrant(item.resource)) : null)))),
       this.#pagination(state, (next, previous) => { void this.#loadResources(next, previous); }));
   }
-  #showSessionStop(sessionId: string) {
-    if (!sessionStopAvailable(this.#context) || !isNonNilCanonicalUuid(sessionId)) return;
+  #showSessionStop(item: HumanResource) {
+    if (this.#mode !== "resources" || !this.#resources.value?.items.includes(item) || !this.#offersStop(item)) return;
+    const sessionId = item.resource.resource_id;
     const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.#dialogStop?.close(); this.#dialogStop = null;
     this.#dialog?.close(); this.#dialog?.remove();
@@ -1517,7 +1540,10 @@ export class HumanDashboard {
   }
   #selectionStopNode(selection: { item: HumanResource; view: HumanView }): HTMLElement | null {
     const ref = selection.item.resource;
-    if (ref.kind !== "session" || !sessionStopAvailable(this.#context) || !isNonNilCanonicalUuid(ref.resource_id)) return null;
+    if (!this.#offersStop(selection.item)) {
+      this.#selectionStop?.close(); this.#selectionStop = null; this.#selectionStopSessionId = null;
+      return null;
+    }
     if (!this.#selectionStop || this.#selectionStopSessionId !== ref.resource_id) {
       this.#selectionStop?.close();
       this.#selectionStopSessionId = ref.resource_id;

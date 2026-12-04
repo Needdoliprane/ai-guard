@@ -66,6 +66,7 @@ export class SessionStopWidget {
   }
 
   get reading(): boolean { return this.#phase === "sending"; }
+  get sessionId(): string { return this.#host.sessionId; }
   get pendingOperationId(): string | null { return this.#phase === "sending" || (this.#phase === "error" && this.#retryable) ? this.#operationId : null; }
 
   close() {

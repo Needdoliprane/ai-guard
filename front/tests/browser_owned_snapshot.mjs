@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { saveBrowserFailure } from "./browser_failure.mjs";
+import { checkAdminViewport } from "./admin-table-geometry.mjs";
 
 process.umask(0o077);
 const fixtureMode = process.env.AI_GUARD_OWNED_BROWSER_FIXTURE;
@@ -919,6 +920,15 @@ async function runOwnedMembership() {
   const result = await readByAction(membershipPagePath, 200, () => button("Utilisateurs").click());
   must(result.context_id === admin.id && result.authorization_version === admin.authorization_version &&
     result.source === "tenant_identity_memberships" && Array.isArray(result.items), "MEMBERSHIP_PAGE_SCOPE");
+  const originalViewport = page.viewportSize();
+  try {
+    for (const [width, height] of [[320, 720], [375, 812], [568, 320], [667, 375]]) {
+      await page.setViewportSize({ width, height });
+      await checkAdminViewport(page);
+    }
+  } finally {
+    await page.setViewportSize(originalViewport);
+  }
   const target = result.items.find(({ membership_id }) => membership_id === ready.membership.membership_id);
   must(target?.display_name === ready.membership.display_name && target.revision === ready.membership.revision &&
     target.organization_scope === admin.organization_scope && target.own === false && target.active === true &&

@@ -360,6 +360,38 @@ fn unchanged_continuation_checks_the_destination_without_writing() {
 }
 
 #[test]
+fn signing_guides_export_the_public_key_to_a_fresh_handover() {
+    let binary = Path::new(env!("CARGO_BIN_EXE_ai-guard-audit-checkpoint"));
+    let path = std::env::join_paths([binary.parent().unwrap(), Path::new("/bin")]).unwrap();
+    for guide in [
+        include_str!("../docs/setup/audit-signatures/README.md"),
+        include_str!("../docs/setup/audit-signatures/README.fr.md"),
+    ] {
+        let (_, start) = guide.split_once("\n## 1. ").unwrap();
+        let (section, _) = start.split_once("\n## 2. ").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let signing = private_child(root.path(), "signing");
+        let transfer = root.path().join("public handover");
+        for block in section.split("\n```sh\n").skip(1) {
+            let (script, _) = block.split_once("\n```").unwrap();
+            let output = Command::new("/bin/sh")
+                .args(["-eu", "-c", script])
+                .env_clear()
+                .env("PATH", &path)
+                .env("SIGNING", &signing)
+                .env("TRANSFER", &transfer)
+                .current_dir(root.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "guide command failed: {script}");
+        }
+        let public = std::fs::read(transfer.join("key-1.public-key.json")).unwrap();
+        let document: Value = serde_json::from_slice(&public).unwrap();
+        assert!(document["key_id"].as_str().is_some_and(|id| id.len() == 64));
+    }
+}
+
+#[test]
 fn operator_journey_create_export_verify_offline() {
     let site = Site::new();
 

@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "support/broker_ipc_tempdir.rs"]
+mod broker_ipc_tempdir;
+
 use agentsandbox::{
     broker::{
         enforcer::{EnforcerClient, EnforcerStopClient},
@@ -18,20 +21,11 @@ use std::{
 };
 use tokio::process::{Child, Command};
 
-#[cfg(target_os = "macos")]
-const PRIVATE_TMP: &str = "/private/tmp";
-#[cfg(not(target_os = "macos"))]
-const PRIVATE_TMP: &str = "/tmp";
-
 const POLL: Duration = Duration::from_millis(20);
 
 #[tokio::test]
 async fn explicit_recovery_cli_uses_existing_auth_and_keeps_full_closed() {
-    let fixture = tempfile::Builder::new()
-        .prefix("erv-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(PRIVATE_TMP)
-        .unwrap();
+    let fixture = broker_ipc_tempdir::fixture("erv-", "enforcer");
     let base = fixture.path().canonicalize().unwrap();
     let executable = PathBuf::from(env!("CARGO_BIN_EXE_agentsandbox"))
         .canonicalize()
@@ -169,11 +163,7 @@ async fn explicit_recovery_cli_uses_existing_auth_and_keeps_full_closed() {
 
 #[tokio::test]
 async fn legacy_unsealed_broker_enforcer_modes_are_refused_in_v1() {
-    let fixture = tempfile::Builder::new()
-        .prefix("elg-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(PRIVATE_TMP)
-        .unwrap();
+    let fixture = broker_ipc_tempdir::fixture("elg-", "enforcer");
     let base = fixture.path().canonicalize().unwrap();
     let executable = PathBuf::from(env!("CARGO_BIN_EXE_agentsandbox"))
         .canonicalize()

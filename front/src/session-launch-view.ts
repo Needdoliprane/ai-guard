@@ -7,7 +7,6 @@ import { formatDate } from "./format.ts";
 import { HumanSuperseded, type HumanApiClient } from "./human-api.ts";
 import { translateControlMessage } from "./human-messages.ts";
 import type { HumanContext } from "./human-model.ts";
-import { sessionStopAvailable } from "./delegation-model.ts";
 import { isNonNilCanonicalUuid } from "./session-message-model.ts";
 import { SESSION_PREPARE_TTL_MS, TARGET_PROBLEM_TEXT, preparationExpired, sessionLaunchOffers, targetReferenceProblems,
   type SessionConversationBinding, type SessionLaunchReceipt, type SessionPrepareReceipt } from "./session-launch-model.ts";
@@ -150,7 +149,7 @@ export class SessionLaunchView {
     this.#intent = null; this.#journey = new SessionLaunchJourney(); this.element.replaceChildren();
   }
   #now() { return this.#host.now?.() ?? Date.now(); }
-  #say(text: string | null) { if (text && this.#said !== text) { this.#said = text; this.#announce.textContent = text; } }
+  #say(text: string) { if (this.#said !== text) { this.#said = text; this.#announce.textContent = text; } }
 
   #render() {
     if (this.#closed) return;
@@ -268,7 +267,7 @@ export class SessionLaunchView {
       this.#status.replaceChildren(el("p", "sl-phase", SESSION_PHASE_TEXT[phase]));
       this.#say(SESSION_PHASE_TEXT[phase]); return;
     }
-    if (phase === "launched") { this.#status.replaceChildren(); return; }
+    if (phase === "launched") { this.#status.replaceChildren(); this.#say("Lancement accepté par le contrôle."); return; }
     // A distinct refusal: the category is always named, then the control's own message and its retry action.
     const error = this.#journey.error;
     const retry = error?.retryAction === "contact_operator" ? " Action requise\u00a0: contactez l’opérateur." :
@@ -336,7 +335,7 @@ export class SessionLaunchView {
     const title = el("h3", "", "Lancement accepté");
     title.tabIndex = -1;
     title.dataset.focusKey = "sl-launch-receipt";
-    const stopNode = this.#sessionStopNode(receipt.session_id);
+    const stopNode = this.#sessionStopNode(receipt);
     const inputHashEl = el("span", "mono mono-wrap", shortHash(receipt.input_hash));
     inputHashEl.title = receipt.input_hash;
     return el("div", "panel sl-card",
@@ -355,9 +354,12 @@ export class SessionLaunchView {
       this.#conversationCard(binding),
       stopNode);
   }
-  #sessionStopNode(sessionId: string): HTMLElement | null {
+  #sessionStopNode(receipt: SessionLaunchReceipt): HTMLElement | null {
+    const sessionId = receipt.session_id;
     const sendStop = this.#host.api.sessionStop;
-    if (!sendStop || !sessionStopAvailable(this.#host.context) || !isNonNilCanonicalUuid(sessionId)) return null;
+    // The control returns this launch receipt only to its authenticated initiator, including on an exact replay.
+    if (!sendStop || this.#host.context.mode !== "personal" || receipt.conversation.tenant_id !== this.#host.context.tenant_id ||
+      !isNonNilCanonicalUuid(sessionId)) return null;
     if (!this.#stopWidget || this.#stopSessionId !== sessionId) {
       this.#stopWidget?.close();
       this.#stopSessionId = sessionId;
@@ -400,6 +402,7 @@ export class SessionLaunchView {
     this.#journey.reset(); this.#intent = null; this.#problems = [];
     this.#recoveredOperation = null; this.#recoveryNotice = "";
     this.#abort = new AbortController(); clearTimeout(this.#expiryTimer);
+    this.#say("");
     this.#render();
     this.#targetInput.focus({ preventScroll: true });
     this.#targetInput.scrollIntoView?.({ block: "nearest" });

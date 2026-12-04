@@ -19,6 +19,10 @@ const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const HASH_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
+#[cfg(unix)]
+#[path = "../tests/support/broker_ipc_tempdir.rs"]
+pub(crate) mod broker_ipc_tempdir;
+
 #[path = "../tests/support/mod.rs"]
 pub(crate) mod support;
 

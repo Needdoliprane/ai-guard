@@ -5,10 +5,11 @@
 // editor offers, by those same published rules, so that a person is not invited to ask for a change the control
 // refuses. The rules are stated over capabilities (what an actor may hand over); they never open a view or a read:
 // the editors themselves are offered only from the operation catalogue (`delegationOffers`).
-import { CAPABILITIES, HumanContractError, type Capability, type HumanContext, type HumanIdentity, type Principal } from "./human-model.ts";
+import { CAPABILITIES, HumanContractError, type Capability, type HumanContext, type HumanIdentity, type HumanResource, type Principal } from "./human-model.ts";
 import { HumanApiError, HumanSuperseded, type HumanApiClient } from "./human-api.ts";
 import { access, can } from "./access-model.ts";
 import { grantKey, principalKey } from "./supervision-model.ts";
+import { isNonNilCanonicalUuid } from "./session-message-model.ts";
 import { adminUrls, grantChangeBody, membershipChangeBody, GRANT_SHARES_MAX, SHARE_PERMISSIONS, type GrantChange, type GrantChangeReceipt,
   type GrantShare, type HumanGrant, type Membership, type MembershipChange, type MembershipChangeReceipt, type SharePermission } from "./admin-model.ts";
 
@@ -35,9 +36,11 @@ export const PERMISSION_LABELS: Readonly<Record<SharePermission, string>> = { me
 const holds = (context: HumanContext, capability: Capability) => context.capabilities.includes(capability);
 const has = (list: readonly Capability[], capability: Capability) => list.includes(capability);
 
-/** Personal context holding `stop_session` (presentation gating only; Rust revalidates ownership/share). */
-export function sessionStopAvailable(context: HumanContext | null): boolean {
-  return context?.mode === "personal" && holds(context, "stop_session");
+/** The current authorized resource names its owner. A different principal requires a metadata share and the STOP capability. */
+export function sessionStopAvailable(context: HumanContext | null, item: HumanResource, principal: Principal | null): boolean {
+  if (context?.mode !== "personal" || item.resource.kind !== "session" || !isNonNilCanonicalUuid(item.resource.resource_id)) return false;
+  return (principal !== null && principalKey(item.owner) === principalKey(principal)) ||
+    (item.permissions.metadata && holds(context, "stop_session"));
 }
 
 export interface CapabilityChoice {

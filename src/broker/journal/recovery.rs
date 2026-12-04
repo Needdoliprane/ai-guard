@@ -88,6 +88,7 @@ pub struct RecoveredJobV1 {
     outbox_receipts: HashMap<(Uuid, Option<i64>), OutboxReceiptV1>,
     cancel_boundaries: HashMap<Uuid, usize>,
     pending_arms: usize,
+    settled_for_fresh_genesis: bool,
     metadata: Option<Box<StopMetadata>>,
     retirements: Vec<crate::broker::retirement_checkpoint::RetirementEntryV1>,
 }
@@ -2261,6 +2262,13 @@ impl RecoveredJobV1 {
     pub fn has_live_stops(&self) -> bool {
         self.stops.iter().any(|stop| !stop.observed_terminal)
     }
+    /// True only when the verified job history proves that zero active or
+    /// unretired runtime/guardian authority can remain (complete chain, zero
+    /// unretired or pending Arms, all retirements finalized, zero pending
+    /// supervision RPCs, and durably terminal/settled worker or pre-start state).
+    pub fn is_settled_for_fresh_genesis(&self) -> bool {
+        self.settled_for_fresh_genesis
+    }
 }
 impl RecoveredStopV1 {
     pub(crate) fn full3_registration_binding(
@@ -3069,6 +3077,15 @@ impl RecoveryRead<'_> {
             io(self.directory.sync())?;
         }
         self.check_shared()?;
+        let retirements = confirmed
+            .payload
+            .retirement()
+            .map_or_else(Vec::new, |value| value.retirements().to_vec());
+        let settled_for_fresh_genesis = !partial
+            && stops.is_empty()
+            && pending_arms == 0
+            && retirements.iter().all(|entry| entry.finalized().is_some())
+            && job_checkpoint_settled_for_fresh_genesis(&confirmed.payload, &cancel_command_ids);
         Ok((
             Some(RecoveredJobV1 {
                 operation_id,
@@ -3081,10 +3098,8 @@ impl RecoveryRead<'_> {
                 outbox_receipts: confirmed.outbox_receipts,
                 cancel_boundaries: confirmed.cancel_boundaries,
                 pending_arms,
-                retirements: confirmed
-                    .payload
-                    .retirement()
-                    .map_or_else(Vec::new, |value| value.retirements().to_vec()),
+                settled_for_fresh_genesis,
+                retirements,
                 metadata: Some(Box::new(StopMetadata {
                     intent,
                     binding: bindings.binding,
@@ -3099,6 +3114,100 @@ impl RecoveryRead<'_> {
             updated_prefix,
         ))
     }
+}
+
+/// Conservative proof that a verified accepted job checkpoint with zero
+/// unretired/pending Arms has reached a durable terminal or settled pre-start
+/// state so a fresh Full3 guardian may open new admissions on cold restart
+/// without abandoning any live runtime or mid-flight operation.
+fn job_checkpoint_settled_for_fresh_genesis(
+    checkpoint: &LoadedCheckpoint,
+    cancel_command_ids: &[Uuid],
+) -> bool {
+    use crate::broker::lifecycle::LocalFailurePhaseV1;
+
+    if checkpoint.runner().broker_context().managed {
+        return false;
+    }
+    if checkpoint.supervised().is_some_and(|sup| {
+        sup.supervision()
+            .operations()
+            .iter()
+            .any(|op| !op.has_response())
+    }) {
+        return false;
+    }
+    let worker = checkpoint.runner().broker_context().worker;
+    if let Some(worker) = worker {
+        if worker.allocation_inconsistent {
+            return false;
+        }
+        match worker.state {
+            WorkerStateV1::Terminal | WorkerStateV1::Cancelled => return !worker.quota_held,
+            WorkerStateV1::Created
+            | WorkerStateV1::StartIssued
+            | WorkerStateV1::Running
+            | WorkerStateV1::Stopping
+            | WorkerStateV1::InDoubt => return false,
+            WorkerStateV1::Reserved | WorkerStateV1::Preparing => {
+                if worker.attempt.container_id.is_some() {
+                    return false;
+                }
+            }
+        }
+    }
+    // No worker ever started (worker absent or Reserved/Preparing without
+    // container_id): require explicit durable settlement (cancel, pre-start
+    // failure without post-start activity, or policy denial).
+    let has_worker_activity = checkpoint.supervised().is_some_and(|sup| {
+        sup.supervision().operations().iter().any(|op| match op {
+            SupervisionOperationV1::Arm { request, .. } => {
+                matches!(&request.subject, ArmSubjectV1::Worker)
+            }
+            SupervisionOperationV1::WorkerClaim { .. }
+            | SupervisionOperationV1::WorkerMutation { .. } => true,
+            _ => false,
+        })
+    });
+    if has_worker_activity {
+        return false;
+    }
+    if !cancel_command_ids.is_empty() {
+        return true;
+    }
+    let has_prestart_failure = checkpoint.lifecycle().is_some_and(|lc| {
+        let any_failure = lc
+            .commands()
+            .iter()
+            .any(|cmd| matches!(cmd.request(), LocalCommandRequestV1::FailureObserved { .. }));
+        let any_post_start_failure = lc.commands().iter().any(|cmd| {
+            matches!(
+                cmd.request(),
+                LocalCommandRequestV1::FailureObserved {
+                    phase: LocalFailurePhaseV1::Worker
+                        | LocalFailurePhaseV1::FinalScan
+                        | LocalFailurePhaseV1::Export
+                        | LocalFailurePhaseV1::Cleanup,
+                    ..
+                }
+            )
+        });
+        any_failure && !any_post_start_failure
+    });
+    if has_prestart_failure {
+        return true;
+    }
+    checkpoint.supervised().is_some_and(|sup| {
+        sup.supervision().operations().iter().any(|op| {
+            matches!(
+                op,
+                SupervisionOperationV1::Decision {
+                    response: Some(answer),
+                    ..
+                } if answer.decision().outcome == crate::model::Outcome::Deny
+            )
+        })
+    })
 }
 
 /// Metadata-only counterpart of the checks in load_binding. It cannot qualify a

@@ -114,7 +114,10 @@ fn verify_members(archive: &Path, root: &str, target: &str, native_bins: &str) -
             required.extend(["index.html", "licenses/vite-LICENSE.md"]);
             MAX_FRONTEND_DECOMPRESSED_BYTES
         }
-        "x86_64-unknown-linux-gnu" | "aarch64-apple-darwin" => {
+        "x86_64-unknown-linux-gnu"
+        | "aarch64-unknown-linux-gnu"
+        | "aarch64-apple-darwin"
+        | "x86_64-apple-darwin" => {
             required.push("THIRD-PARTY-NOTICES");
             for program in native_bins.split_ascii_whitespace() {
                 ensure!(
