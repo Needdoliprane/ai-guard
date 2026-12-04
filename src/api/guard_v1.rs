@@ -1040,13 +1040,7 @@ fn build_evaluate_response_from_row(
             let policy_revision = row.policy_version.parse::<u64>().unwrap_or(1);
             let reasons = serde_json::from_str::<GuardEvaluateResponseV1_1>(&row.response_json)
                 .map(|saved| saved.reasons)
-                .unwrap_or_else(|_| {
-                    vec![ReasonEntryV1_1 {
-                        code: row.reason_code.clone(),
-                        message: row.reason_message.clone(),
-                        source: "policy".to_owned(),
-                    }]
-                });
+                .unwrap_or_default();
             let mut resp = GuardEvaluateResponseV1_1 {
                 schema_version: CONTRACT_V1_1.to_owned(),
                 request_id: incoming_request_id.to_owned(),

@@ -516,9 +516,6 @@ impl SupervisionLease {
             && workers == 0)
     }
 }
-/// Run SQLite's full `PRAGMA integrity_check` (including B-tree index
-/// cross-checks that `PRAGMA quick_check` skips), collecting every row and
-/// returning `Ok(None)` only when the sole result row is `"ok"`.
 pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
@@ -530,6 +527,8 @@ pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+/// Run SQLite's full `PRAGMA integrity_check`, including B-tree index
+/// cross-checks. Success requires exactly one row containing `"ok"`.
 pub(crate) fn sqlite_integrity_check(db: &Connection) -> anyhow::Result<Option<String>> {
     let mut stmt = db.prepare("PRAGMA integrity_check")?;
     let rows = stmt

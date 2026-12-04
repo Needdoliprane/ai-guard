@@ -127,10 +127,12 @@ AI-Guard utilise le mécanisme natif de **famille de capacités activée par év
    - ajoute l'événement chaîné `control.guard_v1.genesis` dans `events` (chaîne `agentsandbox:audit:v1\0`),
    - crée les tables `guard_v1_meta`, `guard_v1_evaluations`, `guard_v1_revocations` et les index `guard_v1_evaluations_action`, `guard_v1_revocations_subject`,
    - enregistre l'événement `control.guard_v1.evaluate` ou `control.guard_v1.revocation` dans `events` et sa projection indexée.
-3. À chaque ouverture ultérieure (`Store::open`, redémarrage passerelle) et à chaque `GET /v1/audit/{audit_ref}` :
+3. À chaque ouverture ultérieure (ouverture possédée pour Store16, ouverture historique pour les formats qu’elle accepte) et à chaque `GET /v1/audit/{audit_ref}` :
    - `Store::validate_schema` vérifie la liste blanche exacte des tables, index explicites et auto-index SQLite, la concordance `guard_v1_meta.genesis_seq/hash`, et l'égalité exacte du nombre de lignes entre `events` et les projections `guard_v1_*`.
    - `audit::control::validate_projections` rejoue chaque événement `control.guard_v1.*` contre sa projection.
-   - `GET /v1/audit/{audit_ref}` exécute `PRAGMA quick_check` et vérifie l'intégrité complète de la chaîne `prev_hash`/`hash` ; toute altération renvoie `500 AUDIT_INTEGRITY_ERROR` et fait passer `GET /v1/health` à `"status": "unavailable"`.
+   - `GET /v1/audit/{audit_ref}` exécute `PRAGMA integrity_check` et vérifie l'intégrité complète de la chaîne `prev_hash`/`hash` ; toute altération renvoie `500 AUDIT_INTEGRITY_ERROR` et fait passer `GET /v1/health` à `"status": "unavailable"`.
+
+Le contrôle compare les colonnes métier de chaque projection Guard à son événement. Pour une nouvelle évaluation, l’événement engage aussi les octets de la réponse conservée. Les événements antérieurs à cette empreinte permettent de vérifier la décision et son motif principal. La restitution des raisons détaillées utilise les données effectivement vérifiables. La sauvegarde du Store16 inclut les événements historiques et les projections. La rétention de cette version physique demeure fermée.
 
 ## 5. Budgets de timeout (Unleash vs Jev) et rate limiting
 

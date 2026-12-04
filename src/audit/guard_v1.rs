@@ -14,6 +14,9 @@ pub(crate) const GENESIS_KIND: &str = "control.guard_v1.genesis";
 pub(crate) const EVALUATE_KIND: &str = "control.guard_v1.evaluate";
 pub(crate) const REVOCATION_KIND: &str = "control.guard_v1.revocation";
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) const SCHEMA: [(&str, &str, &str); 5] = [
     (
         "table",
@@ -106,35 +109,86 @@ pub(crate) fn validate_capability(db: &Connection, version: i64) -> anyhow::Resu
 }
 
 pub(crate) fn validate_replay_event(db: &Connection, stored: &StoredEvent) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        stored.event.source == "ai-guard-gateway"
+            && stored.event.provenance == "observed"
+            && stored.event.coverage == "native",
+        "invalid GuardPort event provenance"
+    );
     match stored.event.kind.as_str() {
         GENESIS_KIND => {
-            let seq: i64 = db.query_row(
-                "SELECT genesis_seq FROM guard_v1_meta WHERE singleton=1",
+            let (seq, version, tenant): (i64, i64, String) = db.query_row(
+                "SELECT m.genesis_seq,m.schema_version,t.tenant_id FROM guard_v1_meta m
+                 JOIN tenant_binding t ON t.singleton=m.singleton WHERE m.singleton=1",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             anyhow::ensure!(
-                seq == stored.seq,
+                seq == stored.seq
+                    && stored.event.data
+                        == json!({
+                            "schema_version": version,
+                            "protocol": crate::guard_v1::GUARD_PORT_PROTOCOL_VERSION,
+                            "tenant_id": tenant,
+                        }),
                 "duplicate or mismatched guard_v1 genesis"
             );
             Ok(())
         }
         EVALUATE_KIND => {
-            let exists: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM guard_v1_evaluations WHERE audit_seq=?1 AND audit_hash=?2)",
+            let row = db.query_row(
+                &format!("{EVAL_SELECT} WHERE audit_seq=?1 AND audit_hash=?2"),
                 params![stored.seq, stored.hash],
-                |row| row.get(0),
+                read_eval_row,
             )?;
-            anyhow::ensure!(exists, "guard_v1 evaluate event missing projection row");
+            let mut projection = json!({
+                "request_id": row.request_id,
+                "evaluation_id": row.evaluation_id,
+                "action_id": row.action_id,
+                "request_hash": row.request_hash,
+                "decision": row.decision.as_str(),
+                "reason_code": row.reason_code,
+                "reason_message": row.reason_message,
+                "policy_version": row.policy_version,
+                "expires_at_ms": row.expires_at_ms,
+                "intent_digest": row.intent_digest,
+                "target_scope": row.target_scope,
+                "observed_at_ms": row.observed_at_ms,
+            });
+            if stored.event.data.get("response_sha256").is_some() {
+                projection["response_sha256"] =
+                    json!(hex::encode(Sha256::digest(row.response_json.as_bytes())));
+            }
+            anyhow::ensure!(
+                stored.event.data == projection,
+                "guard_v1 evaluation projection differs from its event"
+            );
             Ok(())
         }
         REVOCATION_KIND => {
-            let exists: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM guard_v1_revocations WHERE audit_seq=?1 AND audit_hash=?2)",
+            let row = db.query_row(
+                &format!("{REV_SELECT} WHERE audit_seq=?1 AND audit_hash=?2"),
                 params![stored.seq, stored.hash],
-                |row| row.get(0),
+                read_revocation_row,
             )?;
-            anyhow::ensure!(exists, "guard_v1 revocation event missing projection row");
+            let projection = json!({
+                "request_id": row.request_id,
+                "revocation_id": row.revocation_id,
+                "remote_ref": row.remote_ref,
+                "request_hash": row.request_hash,
+                "subject_kind": row.subject_kind,
+                "subject_key": row.subject_key,
+                "scope": row.scope,
+                "project_id": row.project_id,
+                "reason": row.reason,
+                "revision": row.revision,
+                "actor_id": row.actor_id,
+                "revoked_at_ms": row.revoked_at_ms,
+            });
+            anyhow::ensure!(
+                stored.event.data == projection,
+                "guard_v1 revocation projection differs from its event"
+            );
             Ok(())
         }
         _ => anyhow::bail!("unknown control.guard_v1 event kind"),
@@ -218,6 +272,18 @@ pub struct NewGuardEvaluation<'a> {
     pub observed_at_ms: i64,
 }
 
+// Projections contain the same values the audit commits. Refuse an admission
+// whose redacted event could no longer corroborate its projected fields.
+fn prepare_guard_event(redactor: &Redactor, event: Event) -> anyhow::Result<(Event, String)> {
+    let original = serde_json::to_value(&event)?;
+    let (event, payload) = event_codec::prepare_event(redactor, event)?;
+    anyhow::ensure!(
+        serde_json::to_value(&event)? == original,
+        "GuardPort event requires redaction"
+    );
+    Ok((event, payload))
+}
+
 fn ensure_guard_v1_initialized(store: &Store, tx: &Transaction<'_>) -> anyhow::Result<()> {
     if enabled(tx)? {
         return Ok(());
@@ -231,7 +297,7 @@ fn ensure_guard_v1_initialized(store: &Store, tx: &Transaction<'_>) -> anyhow::R
         "protocol": crate::guard_v1::GUARD_PORT_PROTOCOL_VERSION,
         "tenant_id": store.tenant_id(),
     });
-    let (event, payload) = event_codec::prepare_event(&store.redactor, genesis)?;
+    let (event, payload) = prepare_guard_event(&store.redactor, genesis)?;
     let stored = store.append_in_transaction(tx, event, payload)?;
     for (_, _, ddl) in SCHEMA {
         tx.execute_batch(ddl)?;
@@ -304,7 +370,13 @@ fn read_revocation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredGuardR
     })
 }
 
-const EVAL_SELECT: &str = "SELECT request_id,evaluation_id,action_id,request_hash,decision,reason_code,reason_message,policy_version,expires_at_ms,response_json,intent_digest,target_scope,audit_seq,audit_hash,observed_at_ms FROM guard_v1_evaluations";
+// Earlier receipts committed the primary reason but not the detailed response.
+// Present only the committed fields when reading those historical evaluations.
+const EVAL_SELECT: &str = "SELECT request_id,evaluation_id,action_id,request_hash,decision,
+    reason_code,reason_message,policy_version,expires_at_ms,
+    CASE WHEN (SELECT json_type(payload,'$.data.response_sha256') FROM events
+               WHERE seq=guard_v1_evaluations.audit_seq) IS NULL THEN '' ELSE response_json END,
+    intent_digest,target_scope,audit_seq,audit_hash,observed_at_ms FROM guard_v1_evaluations";
 const REV_SELECT: &str = "SELECT revocation_id,request_id,remote_ref,request_hash,subject_kind,subject_key,scope,project_id,reason,revision,actor_id,revoked_at_ms,audit_seq,audit_hash FROM guard_v1_revocations";
 
 fn lookup_eval_idempotency_tx(
@@ -485,6 +557,11 @@ impl Store {
                 return Ok(other);
             }
         }
+        let response: Value = serde_json::from_str(new_eval.response_json)?;
+        anyhow::ensure!(
+            self.redactor.value_unclipped(&response) == response,
+            "GuardPort response requires redaction"
+        );
         ensure_guard_v1_initialized(self, &tx)?;
 
         let mut event = Event::new(EVALUATE_KIND);
@@ -517,8 +594,9 @@ impl Store {
             "intent_digest": new_eval.intent_digest,
             "target_scope": new_eval.target_scope,
             "observed_at_ms": new_eval.observed_at_ms,
+            "response_sha256": hex::encode(Sha256::digest(new_eval.response_json.as_bytes())),
         });
-        let (event, payload) = event_codec::prepare_event(&self.redactor, event)?;
+        let (event, payload) = prepare_guard_event(&self.redactor, event)?;
         let stored = self.append_in_transaction(&tx, event, payload)?;
 
         tx.execute(
@@ -634,7 +712,7 @@ impl Store {
             "actor_id": req.actor_id,
             "revoked_at_ms": revoked_at_ms,
         });
-        let (event, payload) = event_codec::prepare_event(&self.redactor, event)?;
+        let (event, payload) = prepare_guard_event(&self.redactor, event)?;
         let stored = self.append_in_transaction(&tx, event, payload)?;
         let revision_i64 = i64::try_from(req.revision)
             .context("revocation revision exceeds SQLite integer range")?;
@@ -736,13 +814,8 @@ impl Store {
             Ok(tx) => tx,
             Err(_) => return Ok(GuardAuditLookup::IntegrityError),
         };
-        // Explicitly re-verify SQLite integrity + full hash chain on every audit ref read.
-        if sqlite_integrity_check(&tx)?.is_some() {
-            let _ = tx.rollback();
-            return Ok(GuardAuditLookup::IntegrityError);
-        }
-        let integrity = Self::check_integrity(&tx)?;
-        if !integrity.valid {
+        // The chain verifier includes the full SQLite integrity check on this snapshot.
+        if !Self::check_integrity(&tx).is_ok_and(|integrity| integrity.valid) {
             let _ = tx.rollback();
             return Ok(GuardAuditLookup::IntegrityError);
         }
@@ -835,8 +908,7 @@ impl Store {
         let Ok(tx) = self.begin_guard_tx(&mut db, access) else {
             return false;
         };
-        let ok = sqlite_integrity_check(&tx).is_ok_and(|err| err.is_none())
-            && Self::check_integrity(&tx).is_ok_and(|i| i.valid);
+        let ok = Self::check_integrity(&tx).is_ok_and(|integrity| integrity.valid);
         let _ = tx.rollback();
         ok
     }
