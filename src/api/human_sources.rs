@@ -1720,6 +1720,59 @@ impl OwnedHumanGateway {
         self.check().map_err(|_| E::Unavailable)?;
         Ok(receipt)
     }
+
+    /// Acquire a borrowed `HumanSourceAccess` on an owned tenant SQLite store for
+    /// GuardPort v1 read or write transactions.
+    pub(super) fn with_guard_store_access<T>(
+        &self,
+        index: usize,
+        write: bool,
+        work: impl FnOnce(&HumanSourceAccess<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.check()
+            .map_err(|_| anyhow::anyhow!("owned human gateway unavailable"))?;
+        let source = self
+            .sources
+            .get(index)
+            .ok_or_else(|| anyhow::anyhow!("owned human source index out of range"))?;
+        if write {
+            let epoch = writer_epoch(&self.owner).map_err(|error| {
+                if matches!(
+                    error,
+                    HumanAuthorityFailure::OwnerInvalid
+                        | HumanAuthorityFailure::StorageBindingMismatch
+                        | HumanAuthorityFailure::ConfigurationMismatch
+                ) {
+                    self.coverage.store(INVALID, Ordering::Release);
+                }
+                anyhow::anyhow!("owned guard_v1 write epoch unavailable")
+            })?;
+            let access = HumanSourceAccess::write(&epoch, source)?;
+            let out = work(&access)?;
+            epoch.validate_source(source)?;
+            self.check()
+                .map_err(|_| anyhow::anyhow!("owned human gateway retired"))?;
+            Ok(out)
+        } else {
+            let epoch = self.owner.try_read_epoch().map_err(|error| {
+                if matches!(
+                    error,
+                    HumanAuthorityFailure::OwnerInvalid
+                        | HumanAuthorityFailure::StorageBindingMismatch
+                        | HumanAuthorityFailure::ConfigurationMismatch
+                ) {
+                    self.coverage.store(INVALID, Ordering::Release);
+                }
+                anyhow::anyhow!("owned guard_v1 read epoch unavailable")
+            })?;
+            let access = HumanSourceAccess::read(&epoch, source)?;
+            let out = work(&access)?;
+            epoch.check()?;
+            self.check()
+                .map_err(|_| anyhow::anyhow!("owned human gateway retired"))?;
+            Ok(out)
+        }
+    }
 }
 
 impl GatewayState {
@@ -1977,6 +2030,7 @@ impl GatewayState {
             control_recovery_epoch: Arc::new(auth::ControlRecoveryAuthEpochV2::new()),
             owned_human: Some(owned),
             aifm: None,
+            guard_v1: Arc::new(guard_v1::GuardV1Runtime::default()),
         })
     }
 }
@@ -2366,6 +2420,12 @@ pub(super) async fn route_gate(
     // unexpected query strings return 400 INVALID_REQUEST (never 503).
     if aifm::is_aifm_template(template) {
         if state.aifm.is_none() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        return next.run(request).await;
+    }
+    if guard_v1::is_guard_v1_template(template, state.guard_v1.path_prefix()) {
+        if !state.guard_v1.explicit_enabled() {
             return StatusCode::NOT_FOUND.into_response();
         }
         return next.run(request).await;

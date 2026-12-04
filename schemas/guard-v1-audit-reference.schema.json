@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ai-guard:unleash:guard-v1:audit-reference",
+  "title": "Unleash GuardPort v1 Audit Reference Response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "audit_id",
+    "kind",
+    "status",
+    "observed_at_ms",
+    "audit_seq",
+    "audit_hash",
+    "request_id",
+    "evaluation_id",
+    "revocation_id",
+    "request_hash",
+    "decision",
+    "reason_code",
+    "policy_version",
+    "expires_at_ms"
+  ],
+  "properties": {
+    "schema_version": { "const": "unleash.guard.v1" },
+    "audit_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "kind": { "enum": ["evaluate", "revocation"] },
+    "status": { "enum": ["committed", "expired", "superseded"] },
+    "observed_at_ms": { "type": "integer", "minimum": 1 },
+    "audit_seq": { "type": "integer", "minimum": 1 },
+    "audit_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "request_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "evaluation_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
+    "revocation_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
+    "request_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "decision": { "enum": ["allow", "deny", "require_approval", null] },
+    "reason_code": { "type": ["string", "null"], "maxLength": 512 },
+    "policy_version": { "type": ["string", "null"], "pattern": "^[0-9]+$", "maxLength": 512 },
+    "expires_at_ms": { "type": ["integer", "null"], "minimum": 1 },
+    "signature_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

@@ -426,6 +426,10 @@ fn validate_projections(
             control16_catalog::suffix::check_separate_event(&stored, genesis)?;
             continue;
         }
+        if stored.event.kind.starts_with(super::guard_v1::PREFIX) {
+            super::guard_v1::validate_replay_event(db, &stored)?;
+            continue;
+        }
         if stored.event.kind.starts_with("control.audit_retention.") {
             // Replayed in full by retention::ledger::validate above.
             anyhow::ensure!(

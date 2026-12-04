@@ -1,5 +1,20 @@
 # Validation courante
 
+## 4 décembre 2026 — intégration Unleash ↔ AI-Guard (`GuardPort v1` / `EXT-GUARD`, branche `feat/unleash-guard-v1`)
+
+Passe exécutée sur macOS ARM64 (Rust 1.99.1, zéro appel API fournisseur payant, zéro crate Cargo ajoutée, zéro modification du dépôt Unleash `503d7a5c` / mandat `d5ed90ab`) sur la base `322eac43` :
+
+- **Façade dédiée `/v1/*` coexistant sans régression** : `GET /v1/health` (strict `unleash.guard.v1` à 6 champs max + `unleash.guard.v1.1` négocié), `GET /v1/capabilities`, `POST /v1/evaluate` (10 `EffectsClass` + `local_read`, `constraints: []`, idempotence duale `request_id`/`evaluation_id` + `409 IDEMPOTENCY_CONFLICT`, workflow `require_approval` 2 phases), `POST /v1/revocations` & `GET /v1/revocations/{id}`, `GET /v1/policy/summary`, `GET /v1/audit/{audit_ref}` (`src/api/guard_v1.rs`, `src/guard_v1/*`, `src/audit/guard_v1.rs`).
+- **Transport TLS 1.2+/1.3 + mTLS natif & budgets Jev** : `--tls-cert`, `--tls-key`, `--mtls-ca-cert` (`WebPkiClientVerifier` + `PeerClientCert` `403 MTLS_IDENTITY_MISMATCH`), `--guard-v1-config`, `--guard-v1-prefix`, timeout dynamique `JevBackend::evaluate_guard_with_timeout`, `429 RATE_LIMITED` + `Retry-After: 1..=60`.
+- **Livrables contractuels** : 10 schémas Draft 2020-12 (`additionalProperties: false`) sous `schemas/guard-v1-*.schema.json`, 8 vecteurs canoniques RFC 8785 JCS + HMAC-SHA256 (`schemas/guard-v1-jcs-hmac-vectors.json`), [docs/unleash-guard-v1.md](../unleash-guard-v1.md) et [docs/engineering/UNLEASH_GUARD_V1_HANDOFF.md](UNLEASH_GUARD_V1_HANDOFF.md).
+- **Preuves exécutées localement (macOS ARM64)** :
+  - `cargo fmt --all -- --check` **PASS**, `cargo clippy --locked --offline --all-targets --features mysql-storage -- -D warnings` **0 avertissement**, `cargo clippy --locked --offline --all-targets --no-default-features -- -D warnings` **0 avertissement**.
+  - `cargo test --locked --offline --test guard_v1_integration` : **14 passed, 0 failed (`1,07 s`)** (`AIG-V1-01`..`AIG-V1-13` + validation schémas & vecteurs).
+  - `cargo test --locked --offline --lib -- guard_v1::` : **4 passed, 0 failed**.
+  - Non-régression : `aifm_023_integration` **28/28**, `api_security` **4/4**, `decision_event_authority` **3/3**, `decision_idempotence` **9/9**, `jev_contract` **3/3**, `release_metadata_verify` **9/9**, `release_workflow_guard` **14/14**, `modern_route_matrix_closes_before_body_extractors_and_store` **1/1**.
+  - **Preuve croisée E2E réelle contre Unleash `503d7a5c`** (`HttpGuardAdapter` + `ActionBroker` ↔ vrai binaire `agentsandbox gateway` Store16 `owned_sources` sur TLS 1.3 + mTLS strict + HMAC) : parité HMAC des vecteurs `v1` par `wire::verify_hmac`, `check_health` (`Healthy`, `Revision(12)`), 16/16 cas des 10 `EffectsClass`, `ActionBroker` `GuardRequired` vs `GuardOptional`, `429` → `Unavailable` (jamais `Deny`), révocation distante + redémarrage complet du processus gateway → `Deny(SUBJECT_REVOKED)`.
+- **Limites explicites** : stockage `/v1/*` limité aux tenants SQLite en V1 ; `supports_suspend_resume`, `supports_execute_authorized_action` et `supports_remote_policy_write` restent `false` ; la qualification avec `unleash-daemon` complet sur topologie distribuée reste à mener lors du goal d'intégration côté Unleash.
+
 ## 4 décembre 2026 — intégration `run-13` Cible B + fusion Cible A `7772bdb2` (`feat/aifm-023-k8s-unleash`)
 
 Passe exécutée sur macOS ARM64 (Rust 1.99.1, zéro appel API fournisseur payant, zéro crate Cargo ajoutée) sur la base `ffdc5759` pour intégrer les **6 patches `run-13` Cible B (arbre exact vérifié `9f853cc7afd840bc4fa082328cd82b17a4ed9cdf`)** puis fusionner proprement **Cible A `7772bdb2`** (`0` conflit de code) :

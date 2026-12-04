@@ -232,6 +232,42 @@ impl JevBackend {
         bounded_json(&metadata).map_err(|_| JevError::ResponseTooLarge)?;
         Ok(BackendEvaluation { outcome, metadata })
     }
+
+    /// Evaluate a GuardPort v1 multi-effect summary bounded strictly by `timeout`.
+    pub(crate) async fn evaluate_guard_with_timeout(
+        &self,
+        guard_state: Value,
+        redactor: &Redactor,
+        timeout: std::time::Duration,
+    ) -> Result<BackendEvaluation, BackendFailure> {
+        let redactor = self.redactor(redactor);
+        self.validate_redaction(&redactor)?;
+        let (outcome, details) = match &self.engine {
+            Engine::TypeSafe(client) => {
+                let answer = client
+                    .decide_guard_with_timeout(guard_state, &redactor, timeout)
+                    .await?;
+                let outcome = answer.outcome.clone();
+                let details = redactor.value_unclipped(
+                    &serde_json::to_value(answer).map_err(|_| JevError::InvalidResponse)?,
+                );
+                (outcome, details)
+            }
+            Engine::RustRules(_) => (
+                Outcome::Review,
+                json!({"outcome": Outcome::Review, "reason": "rust_rules_guard_v1_requires_human_review"}),
+            ),
+            Engine::LocalOpenAI(_) => (
+                Outcome::Review,
+                json!({"outcome": Outcome::Review, "reason": "local_openai_guard_v1_requires_human_review"}),
+            ),
+        };
+        let mut metadata = self.metadata("evaluated");
+        if let (Some(dst), Some(src)) = (metadata.as_object_mut(), details.as_object()) {
+            dst.extend(src.clone());
+        }
+        Ok(BackendEvaluation { outcome, metadata })
+    }
 }
 
 #[cfg(test)]

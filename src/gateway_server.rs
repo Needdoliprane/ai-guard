@@ -5,7 +5,10 @@
 //! acceptors. The supervisor retains the serving futures and blocking-usage
 //! drain until they finish; dropping a caller never aborts a serving sibling.
 use crate::api::{GatewayControlRecoveryRetirementV2, GatewayHumanRetirement};
-use crate::http_listener_bounds::{ConnectionAdmission, ListenerBounds, serve_connection};
+use crate::http_listener_bounds::{
+    ConnectionAdmission, ListenerBounds, serve_connection, serve_tls_connection,
+};
+use crate::tls::ServerIdentity;
 use anyhow::{Context, Result};
 use axum::Router;
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
@@ -103,6 +106,18 @@ impl GatewayServer {
         shutdown: impl Future<Output = ()> + Send + 'static,
         on_bound: impl FnOnce(SocketAddr, Option<SocketAddr>) -> Result<()> + Send + 'static,
     ) -> Result<()> {
+        self.serve_with_tls(public, control, None, shutdown, on_bound)
+            .await
+    }
+
+    pub async fn serve_with_tls(
+        self,
+        public: (SocketAddr, Router),
+        control: Option<(SocketAddr, Router)>,
+        public_tls: Option<ServerIdentity>,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+        on_bound: impl FnOnce(SocketAddr, Option<SocketAddr>) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
         // Proposed compatibility values, not a measured resource guarantee.
         // Maintainers can select public/control policies independently through
         // serve_with_listener_bounds without changing any authentication owner.
@@ -110,9 +125,10 @@ impl GatewayServer {
             ListenerBounds::new(256, Duration::from_secs(5))?.with_max_pending_headers(64)?;
         let control_bounds =
             ListenerBounds::new(128, Duration::from_secs(5))?.with_max_pending_headers(64)?;
-        self.serve_with_listener_bounds(
+        self.serve_with_listener_bounds_and_tls(
             (public.0, public.1, public_bounds),
             control.map(|(address, router)| (address, router, control_bounds)),
+            public_tls,
             shutdown,
             on_bound,
         )
@@ -120,9 +136,21 @@ impl GatewayServer {
     }
 
     pub async fn serve_with_listener_bounds(
+        self,
+        public: (SocketAddr, Router, ListenerBounds),
+        control: Option<(SocketAddr, Router, ListenerBounds)>,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+        on_bound: impl FnOnce(SocketAddr, Option<SocketAddr>) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        self.serve_with_listener_bounds_and_tls(public, control, None, shutdown, on_bound)
+            .await
+    }
+
+    pub async fn serve_with_listener_bounds_and_tls(
         mut self,
         public: (SocketAddr, Router, ListenerBounds),
         control: Option<(SocketAddr, Router, ListenerBounds)>,
+        public_tls: Option<ServerIdentity>,
         shutdown: impl Future<Output = ()> + Send + 'static,
         on_bound: impl FnOnce(SocketAddr, Option<SocketAddr>) -> Result<()> + Send + 'static,
     ) -> Result<()> {
@@ -137,9 +165,9 @@ impl GatewayServer {
                 human,
             };
             let result = async {
-                let public_address = bound.bind(public).await?;
+                let public_address = bound.bind_with_tls(public, public_tls).await?;
                 let control_address = match control {
-                    Some(surface) => Some(bound.bind(surface).await?),
+                    Some(surface) => Some(bound.bind_with_tls(surface, None).await?),
                     None => None,
                 };
                 anyhow::ensure!(!*bound.stop.borrow(), "gateway startup was cancelled");
@@ -205,9 +233,10 @@ impl BoundOwners {
         self.stop.send_replace(true);
     }
 
-    async fn bind(
+    async fn bind_with_tls(
         &mut self,
         (address, router, bounds): (SocketAddr, Router, ListenerBounds),
+        tls: Option<ServerIdentity>,
     ) -> Result<SocketAddr> {
         let stopped = wait_for_stop(self.stop.subscribe());
         tokio::pin!(stopped);
@@ -217,13 +246,14 @@ impl BoundOwners {
             listener = TcpListener::bind(address) => listener.context("gateway listener bind failed")?,
         };
         let address = listener.local_addr()?;
-        self.owners.push(http_owner(
+        self.owners.push(http_owner_with_tls(
             listener,
             router,
             self.stop.clone(),
             Arc::clone(&self.retirement),
             self.human.clone(),
             bounds,
+            tls,
         ));
         Ok(address)
     }
@@ -240,13 +270,14 @@ async fn wait_for_stop(mut stop: watch::Receiver<bool>) {
     let _ = stop.wait_for(|stopped| *stopped).await;
 }
 
-fn http_owner(
+fn http_owner_with_tls(
     listener: TcpListener,
     router: Router,
     stop: watch::Sender<bool>,
     retirement: Arc<GatewayControlRecoveryRetirementV2>,
     human: Option<Arc<GatewayHumanRetirement>>,
     bounds: ListenerBounds,
+    tls: Option<ServerIdentity>,
 ) -> ServingOwner {
     http_owner_bounded_inner(
         listener,
@@ -255,6 +286,7 @@ fn http_owner(
         retirement,
         human,
         bounds,
+        tls,
         #[cfg(test)]
         None,
     )
@@ -277,10 +309,12 @@ fn http_owner_inner(
         retirement,
         human,
         ListenerBounds::new(128, Duration::from_secs(15)).unwrap(),
+        None,
         before_error_stop,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn http_owner_bounded_inner(
     mut listener: TcpListener,
     router: Router,
@@ -288,8 +322,10 @@ fn http_owner_bounded_inner(
     retirement: Arc<GatewayControlRecoveryRetirementV2>,
     human: Option<Arc<GatewayHumanRetirement>>,
     bounds: ListenerBounds,
+    tls: Option<ServerIdentity>,
     #[cfg(test)] mut before_error_stop: Option<Box<dyn FnOnce() + Send>>,
 ) -> ServingOwner {
+    let acceptor = tls.map(|id| id.acceptor());
     async move {
         let mut connections = JoinSet::new();
         let admission = ConnectionAdmission::new(bounds);
@@ -326,7 +362,16 @@ fn http_owner_bounded_inner(
                     }
                 },
             };
-            connections.spawn(serve_connection(accepted, router.clone(), stop.subscribe()));
+            if let Some(acceptor) = &acceptor {
+                connections.spawn(serve_tls_connection(
+                    accepted,
+                    acceptor.clone(),
+                    router.clone(),
+                    stop.subscribe(),
+                ));
+            } else {
+                connections.spawn(serve_connection(accepted, router.clone(), stop.subscribe()));
+            }
         };
         // Stop accepting before graceful drain; both sibling owners receive
         // the same stop only after the shared epoch has been retired.

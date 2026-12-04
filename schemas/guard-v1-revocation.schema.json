@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ai-guard:unleash:guard-v1:revocation",
+  "title": "Unleash GuardPort v1 Revocation Request and Response",
+  "$defs": {
+    "revocation_request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "request_id",
+        "revocation_id",
+        "subject_kind",
+        "subject_key",
+        "scope",
+        "reason",
+        "revision",
+        "actor_id"
+      ],
+      "properties": {
+        "schema_version": { "enum": ["unleash.guard.v1", "unleash.guard.v1.1"] },
+        "request_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "revocation_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "subject_kind": {
+          "enum": [
+            "agent",
+            "invocation",
+            "replay_worker",
+            "principal",
+            "role_version",
+            "skill_version",
+            "control_plane"
+          ]
+        },
+        "subject_key": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "scope": { "enum": ["global", "project"] },
+        "project_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "revision": { "type": "integer", "minimum": 1 },
+        "actor_id": { "type": "string", "minLength": 1, "maxLength": 256 }
+      }
+    },
+    "revocation_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "request_id",
+        "revocation_id",
+        "remote_ref",
+        "status",
+        "subject_kind",
+        "subject_key",
+        "scope",
+        "project_id",
+        "reason",
+        "revision",
+        "revoked_at_ms",
+        "audit_ref"
+      ],
+      "properties": {
+        "schema_version": { "const": "unleash.guard.v1" },
+        "request_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "revocation_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "remote_ref": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "status": { "const": "revoked" },
+        "subject_kind": {
+          "enum": [
+            "agent",
+            "invocation",
+            "replay_worker",
+            "principal",
+            "role_version",
+            "skill_version",
+            "control_plane"
+          ]
+        },
+        "subject_key": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "scope": { "enum": ["global", "project"] },
+        "project_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "revision": { "type": "integer", "minimum": 1 },
+        "revoked_at_ms": { "type": "integer", "minimum": 1 },
+        "audit_ref": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "signature_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/revocation_request" },
+    { "$ref": "#/$defs/revocation_response" }
+  ]
+}

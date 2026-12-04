@@ -1,0 +1,140 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ai-guard:unleash:guard-v1:capabilities",
+  "title": "Unleash GuardPort v1 Capabilities Response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "protocol_version",
+    "contract_versions",
+    "mapping_profiles",
+    "default_mapping_profile",
+    "supports_revocation",
+    "supports_suspend_resume",
+    "supports_execute_authorized_action",
+    "supports_remote_approval",
+    "supports_remote_policy_write",
+    "supports_policy_summary",
+    "supports_audit_reference",
+    "supported_obligations",
+    "supported_effect_classes",
+    "max_timeout_ms",
+    "recommended_timeout_ms",
+    "checked_at_ms"
+  ],
+  "properties": {
+    "schema_version": { "const": "unleash.guard.v1" },
+    "protocol_version": { "const": "unleash.guard_port.v1" },
+    "contract_versions": {
+      "type": "array",
+      "items": { "enum": ["unleash.guard.v1", "unleash.guard.v1.1"] },
+      "minItems": 1
+    },
+    "mapping_profiles": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 128 },
+      "minItems": 1
+    },
+    "default_mapping_profile": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "supports_revocation": { "type": "boolean" },
+    "supports_suspend_resume": { "type": "boolean" },
+    "supports_execute_authorized_action": { "type": "boolean" },
+    "supports_remote_approval": { "type": "boolean" },
+    "supports_remote_policy_write": { "type": "boolean" },
+    "supports_policy_summary": { "type": "boolean" },
+    "supports_audit_reference": { "type": "boolean" },
+    "supported_obligations": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 128 }
+    },
+    "supported_effect_classes": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "local_write",
+          "process_exec",
+          "terminal_input",
+          "git_local_write",
+          "git_remote",
+          "connector_read",
+          "connector_write",
+          "browser_action",
+          "model_dispatch",
+          "network_egress"
+        ]
+      }
+    },
+    "max_timeout_ms": { "type": "integer", "minimum": 100, "maximum": 60000 },
+    "recommended_timeout_ms": { "type": "integer", "minimum": 100, "maximum": 60000 },
+    "checked_at_ms": { "type": "integer", "minimum": 1 },
+    "signature_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  },
+  "$defs": {
+    "capabilities_body": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "contract_versions",
+        "mapping_profiles",
+        "default_mapping_profile",
+        "supports_revocation",
+        "supports_suspend_resume",
+        "supports_execute_authorized_action",
+        "supports_remote_approval",
+        "supports_remote_policy_write",
+        "supports_policy_summary",
+        "supports_audit_reference",
+        "supported_obligations",
+        "supported_effect_classes",
+        "max_timeout_ms",
+        "recommended_timeout_ms"
+      ],
+      "properties": {
+        "protocol_version": { "const": "unleash.guard_port.v1" },
+        "contract_versions": {
+          "type": "array",
+          "items": { "enum": ["unleash.guard.v1", "unleash.guard.v1.1"] },
+          "minItems": 1
+        },
+        "mapping_profiles": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "minItems": 1
+        },
+        "default_mapping_profile": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "supports_revocation": { "type": "boolean" },
+        "supports_suspend_resume": { "type": "boolean" },
+        "supports_execute_authorized_action": { "type": "boolean" },
+        "supports_remote_approval": { "type": "boolean" },
+        "supports_remote_policy_write": { "type": "boolean" },
+        "supports_policy_summary": { "type": "boolean" },
+        "supports_audit_reference": { "type": "boolean" },
+        "supported_obligations": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 128 }
+        },
+        "supported_effect_classes": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "local_write",
+              "process_exec",
+              "terminal_input",
+              "git_local_write",
+              "git_remote",
+              "connector_read",
+              "connector_write",
+              "browser_action",
+              "model_dispatch",
+              "network_egress"
+            ]
+          }
+        },
+        "max_timeout_ms": { "type": "integer", "minimum": 100, "maximum": 60000 },
+        "recommended_timeout_ms": { "type": "integer", "minimum": 100, "maximum": 60000 }
+      }
+    }
+  }
+}

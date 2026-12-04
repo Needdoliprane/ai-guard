@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ai-guard:unleash:guard-v1_1:evaluate-request",
+  "title": "Unleash GuardPort v1.1 Evaluate Request (negotiated unleash.guard.v1.1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "request_id",
+    "authorization_evaluation_id",
+    "action_id",
+    "action_kind",
+    "verb",
+    "subject",
+    "target_scope",
+    "resources",
+    "resource_count",
+    "policy_digest",
+    "intent_digest",
+    "action_deadline_ms",
+    "isolation_requirements"
+  ],
+  "properties": {
+    "schema_version": { "const": "unleash.guard.v1.1" },
+    "request_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "authorization_evaluation_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "action_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "action_kind": {
+      "enum": [
+        "local_read",
+        "local_write",
+        "process_exec",
+        "terminal_input",
+        "git_local_write",
+        "git_remote",
+        "connector_read",
+        "connector_write",
+        "browser_action",
+        "model_dispatch",
+        "network_egress"
+      ]
+    },
+    "verb": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "subject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "canonical_key", "principal_id", "cause_ref"],
+      "properties": {
+        "kind": { "enum": ["invocation", "replay", "control_plane"] },
+        "canonical_key": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "principal_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "cause_ref": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "invocation_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
+        "attempt_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
+        "replay_worker_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
+        "agent_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
+        "mission_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
+        "role_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
+        "role_version": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "target_scope": { "type": "string", "minLength": 1, "maxLength": 4096 },
+    "resources": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "type": "string", "minLength": 1, "maxLength": 4096 }
+    },
+    "resource_count": { "type": "integer", "minimum": 0 },
+    "policy_digest": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "intent_digest": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "action_deadline_ms": { "type": "integer", "minimum": 1 },
+    "isolation_requirements": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "require_process_confinement", "required_capabilities"],
+      "properties": {
+        "mode": { "enum": ["standard", "strict"] },
+        "require_process_confinement": { "type": "boolean" },
+        "required_capabilities": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "filesystem_write_scoping",
+              "forbidden_paths_read_deny",
+              "network_egress_proxy_only",
+              "clean_environment",
+              "subprocess_inheritance"
+            ]
+          }
+        }
+      }
+    },
+    "approval_resolution": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "approval_id",
+            "previous_evaluation_id",
+            "decision",
+            "actor_id",
+            "decided_at_ms",
+            "approval_digest"
+          ],
+          "properties": {
+            "approval_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+            "previous_evaluation_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+            "decision": { "enum": ["approved", "denied"] },
+            "actor_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+            "decided_at_ms": { "type": "integer", "minimum": 1 },
+            "note": { "type": ["string", "null"], "maxLength": 512 },
+            "approval_digest": { "type": "string", "minLength": 1, "maxLength": 512 }
+          }
+        }
+      ]
+    },
+    "attributes": {
+      "type": "object",
+      "maxProperties": 64,
+      "propertyNames": { "minLength": 1, "maxLength": 128 },
+      "additionalProperties": { "type": "string", "maxLength": 4096 }
+    }
+  }
+}

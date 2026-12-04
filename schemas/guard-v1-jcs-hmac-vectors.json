@@ -1,0 +1,203 @@
+{
+  "description": "Deterministic RFC 8785 JCS + HMAC-SHA256 test vectors for Unleash <-> AI-Guard GuardPort v1 / v1.1 interoperability.",
+  "hmac_algorithm": "HMAC-SHA256(key, domain_ascii || 0x00 || rfc8785_jcs_utf8(payload_without_signature))",
+  "test_hmac_key_utf8": "unleash-guard-v1-test-hmac-key-0123456789abcdef",
+  "test_hmac_key_hex": "756e6c656173682d67756172642d76312d746573742d686d61632d6b65792d30313233343536373839616263646566",
+  "vectors": [
+    {
+      "id": "health_v1_healthy",
+      "domain_ascii": "unleash.guard.health_response.v1",
+      "domain_hex_with_nul": "756e6c656173682e67756172642e6865616c74685f726573706f6e73652e763100",
+      "payload_without_signature": {
+        "schema_version": "unleash.guard.v1",
+        "status": "healthy",
+        "contract_version": "unleash.guard.v1",
+        "policy_version": "12",
+        "checked_at_ms": 1764860400123
+      },
+      "jcs_utf8": "{\"checked_at_ms\":1764860400123,\"contract_version\":\"unleash.guard.v1\",\"policy_version\":\"12\",\"schema_version\":\"unleash.guard.v1\",\"status\":\"healthy\"}",
+      "jcs_hex": "7b22636865636b65645f61745f6d73223a313736343836303430303132332c22636f6e74726163745f76657273696f6e223a22756e6c656173682e67756172642e7631222c22706f6c6963795f76657273696f6e223a223132222c22736368656d615f76657273696f6e223a22756e6c656173682e67756172642e7631222c22737461747573223a226865616c746879227d",
+      "expected_signature_sha256": "fb263c41b4ce2ff2de26196c778297c2026bc3c815817697a07bbf759a1ee340"
+    },
+    {
+      "id": "evaluate_v1_allow_with_expiry",
+      "domain_ascii": "unleash.guard.evaluate_response.v1",
+      "domain_hex_with_nul": "756e6c656173682e67756172642e6576616c756174655f726573706f6e73652e763100",
+      "payload_without_signature": {
+        "schema_version": "unleash.guard.v1",
+        "request_id": "0193a8c0-0001-7000-8000-000000000001",
+        "decision": "allow",
+        "evaluation_id": "0193a8c0-0006-7000-8000-000000000006",
+        "policy_version": "12",
+        "reason_code": "POLICY_ALLOW",
+        "reason_message": "Local workspace write allowed under strict confinement.",
+        "expires_at_ms": 1764860460000,
+        "constraints": []
+      },
+      "jcs_utf8": "{\"constraints\":[],\"decision\":\"allow\",\"evaluation_id\":\"0193a8c0-0006-7000-8000-000000000006\",\"expires_at_ms\":1764860460000,\"policy_version\":\"12\",\"reason_code\":\"POLICY_ALLOW\",\"reason_message\":\"Local workspace write allowed under strict confinement.\",\"request_id\":\"0193a8c0-0001-7000-8000-000000000001\",\"schema_version\":\"unleash.guard.v1\"}",
+      "jcs_hex": "7b22636f6e73747261696e7473223a5b5d2c226465636973696f6e223a22616c6c6f77222c226576616c756174696f6e5f6964223a2230313933613863302d303030362d373030302d383030302d303030303030303030303036222c22657870697265735f61745f6d73223a313736343836303436303030302c22706f6c6963795f76657273696f6e223a223132222c22726561736f6e5f636f6465223a22504f4c4943595f414c4c4f57222c22726561736f6e5f6d657373616765223a224c6f63616c20776f726b737061636520777269746520616c6c6f77656420756e6465722073747269637420636f6e66696e656d656e742e222c22726571756573745f6964223a2230313933613863302d303030312d373030302d383030302d303030303030303030303031222c22736368656d615f76657273696f6e223a22756e6c656173682e67756172642e7631227d",
+      "expected_signature_sha256": "022eb8f7ec0f8f3029c1487c82b1bbcb56937ced8521f13c4eab3933218d8357"
+    },
+    {
+      "id": "evaluate_v1_deny_omits_expires_at_ms",
+      "domain_ascii": "unleash.guard.evaluate_response.v1",
+      "domain_hex_with_nul": "756e6c656173682e67756172642e6576616c756174655f726573706f6e73652e763100",
+      "payload_without_signature": {
+        "schema_version": "unleash.guard.v1",
+        "request_id": "0193a8c0-0001-7000-8000-000000000002",
+        "decision": "deny",
+        "evaluation_id": "0193a8c0-0006-7000-8000-000000000007",
+        "policy_version": "12",
+        "reason_code": "SUBJECT_REVOKED",
+        "reason_message": "Subject revoked durably.",
+        "constraints": []
+      },
+      "jcs_utf8": "{\"constraints\":[],\"decision\":\"deny\",\"evaluation_id\":\"0193a8c0-0006-7000-8000-000000000007\",\"policy_version\":\"12\",\"reason_code\":\"SUBJECT_REVOKED\",\"reason_message\":\"Subject revoked durably.\",\"request_id\":\"0193a8c0-0001-7000-8000-000000000002\",\"schema_version\":\"unleash.guard.v1\"}",
+      "jcs_hex": "7b22636f6e73747261696e7473223a5b5d2c226465636973696f6e223a2264656e79222c226576616c756174696f6e5f6964223a2230313933613863302d303030362d373030302d383030302d303030303030303030303037222c22706f6c6963795f76657273696f6e223a223132222c22726561736f6e5f636f6465223a225355424a4543545f5245564f4b4544222c22726561736f6e5f6d657373616765223a225375626a656374207265766f6b65642064757261626c792e222c22726571756573745f6964223a2230313933613863302d303030312d373030302d383030302d303030303030303030303032222c22736368656d615f76657273696f6e223a22756e6c656173682e67756172642e7631227d",
+      "expected_signature_sha256": "d6f8b87b37f0d55553266b315767c2b8261a932c9123a31135f9d23d3f3628a8"
+    },
+    {
+      "id": "capabilities_v1",
+      "domain_ascii": "unleash.guard.capabilities_response.v1",
+      "domain_hex_with_nul": "756e6c656173682e67756172642e6361706162696c69746965735f726573706f6e73652e763100",
+      "payload_without_signature": {
+        "schema_version": "unleash.guard.v1",
+        "protocol_version": "unleash.guard_port.v1",
+        "contract_versions": [
+          "unleash.guard.v1",
+          "unleash.guard.v1.1"
+        ],
+        "mapping_profiles": [
+          "unleash.guard_mapping.none_accepted.v1",
+          "unleash.guard_mapping.approval_v1"
+        ],
+        "default_mapping_profile": "unleash.guard_mapping.none_accepted.v1",
+        "supports_revocation": true,
+        "supports_suspend_resume": false,
+        "supports_execute_authorized_action": false,
+        "supports_remote_approval": true,
+        "supports_remote_policy_write": false,
+        "supports_policy_summary": true,
+        "supports_audit_reference": true,
+        "supported_obligations": [],
+        "supported_effect_classes": [
+          "local_write",
+          "process_exec",
+          "terminal_input",
+          "git_local_write",
+          "git_remote",
+          "connector_read",
+          "connector_write",
+          "browser_action",
+          "model_dispatch",
+          "network_egress"
+        ],
+        "max_timeout_ms": 60000,
+        "recommended_timeout_ms": 5000,
+        "checked_at_ms": 1764860400123
+      },
+      "jcs_utf8": "{\"checked_at_ms\":1764860400123,\"contract_versions\":[\"unleash.guard.v1\",\"unleash.guard.v1.1\"],\"default_mapping_profile\":\"unleash.guard_mapping.none_accepted.v1\",\"mapping_profiles\":[\"unleash.guard_mapping.none_accepted.v1\",\"unleash.guard_mapping.approval_v1\"],\"max_timeout_ms\":60000,\"protocol_version\":\"unleash.guard_port.v1\",\"recommended_timeout_ms\":5000,\"schema_version\":\"unleash.guard.v1\",\"supported_effect_classes\":[\"local_write\",\"process_exec\",\"terminal_input\",\"git_local_write\",\"git_remote\",\"connector_read\",\"connector_write\",\"browser_action\",\"model_dispatch\",\"network_egress\"],\"supported_obligations\":[],\"supports_audit_reference\":true,\"supports_execute_authorized_action\":false,\"supports_policy_summary\":true,\"supports_remote_approval\":true,\"supports_remote_policy_write\":false,\"supports_revocation\":true,\"supports_suspend_resume\":false}",
+      "jcs_hex": "7b22636865636b65645f61745f6d73223a313736343836303430303132332c22636f6e74726163745f76657273696f6e73223a5b22756e6c656173682e67756172642e7631222c22756e6c656173682e67756172642e76312e31225d2c2264656661756c745f6d617070696e675f70726f66696c65223a22756e6c656173682e67756172645f6d617070696e672e6e6f6e655f61636365707465642e7631222c226d617070696e675f70726f66696c6573223a5b22756e6c656173682e67756172645f6d617070696e672e6e6f6e655f61636365707465642e7631222c22756e6c656173682e67756172645f6d617070696e672e617070726f76616c5f7631225d2c226d61785f74696d656f75745f6d73223a36303030302c2270726f746f636f6c5f76657273696f6e223a22756e6c656173682e67756172645f706f72742e7631222c227265636f6d6d656e6465645f74696d656f75745f6d73223a353030302c22736368656d615f76657273696f6e223a22756e6c656173682e67756172642e7631222c22737570706f727465645f6566666563745f636c6173736573223a5b226c6f63616c5f7772697465222c2270726f636573735f65786563222c227465726d696e616c5f696e707574222c226769745f6c6f63616c5f7772697465222c226769745f72656d6f7465222c22636f6e6e6563746f725f72656164222c22636f6e6e6563746f725f7772697465222c2262726f777365725f616374696f6e222c226d6f64656c5f6469737061746368222c226e6574776f726b5f656772657373225d2c22737570706f727465645f6f626c69676174696f6e73223a5b5d2c22737570706f7274735f61756469745f7265666572656e6365223a747275652c22737570706f7274735f657865637574655f617574686f72697a65645f616374696f6e223a66616c73652c22737570706f7274735f706f6c6963795f73756d6d617279223a747275652c22737570706f7274735f72656d6f74655f617070726f76616c223a747275652c22737570706f7274735f72656d6f74655f706f6c6963795f7772697465223a66616c73652c22737570706f7274735f7265766f636174696f6e223a747275652c22737570706f7274735f73757370656e645f726573756d65223a66616c73657d",
+      "expected_signature_sha256": "464abc3f90873bebc6905095be409bc4ca982264bd1a9c5269792d5e260c4444"
+    },
+    {
+      "id": "revocation_v1",
+      "domain_ascii": "unleash.guard.revocation_response.v1",
+      "domain_hex_with_nul": "756e6c656173682e67756172642e7265766f636174696f6e5f726573706f6e73652e763100",
+      "payload_without_signature": {
+        "schema_version": "unleash.guard.v1",
+        "request_id": "0193a8c0-1000-7000-8000-000000000001",
+        "revocation_id": "0193a8c0-1000-7000-8000-000000000002",
+        "remote_ref": "aig-rev-0193a8c0-1000-7000-8000-000000000002",
+        "status": "revoked",
+        "subject_kind": "agent",
+        "subject_key": "agent:0193a8c0-0004-7000-8000-000000000004",
+        "scope": "global",
+        "project_id": null,
+        "reason": "Anomalous shell tool behavior detected.",
+        "revision": 42,
+        "revoked_at_ms": 1764860415000,
+        "audit_ref": "audit:tenant-a:seq:108"
+      },
+      "jcs_utf8": "{\"audit_ref\":\"audit:tenant-a:seq:108\",\"project_id\":null,\"reason\":\"Anomalous shell tool behavior detected.\",\"remote_ref\":\"aig-rev-0193a8c0-1000-7000-8000-000000000002\",\"request_id\":\"0193a8c0-1000-7000-8000-000000000001\",\"revision\":42,\"revocation_id\":\"0193a8c0-1000-7000-8000-000000000002\",\"revoked_at_ms\":1764860415000,\"schema_version\":\"unleash.guard.v1\",\"scope\":\"global\",\"status\":\"revoked\",\"subject_key\":\"agent:0193a8c0-0004-7000-8000-000000000004\",\"subject_kind\":\"agent\"}",
+      "jcs_hex": "7b2261756469745f726566223a2261756469743a74656e616e742d613a7365713a313038222c2270726f6a6563745f6964223a6e756c6c2c22726561736f6e223a22416e6f6d616c6f7573207368656c6c20746f6f6c206265686176696f722064657465637465642e222c2272656d6f74655f726566223a226169672d7265762d30313933613863302d313030302d373030302d383030302d303030303030303030303032222c22726571756573745f6964223a2230313933613863302d313030302d373030302d383030302d303030303030303030303031222c227265766973696f6e223a34322c227265766f636174696f6e5f6964223a2230313933613863302d313030302d373030302d383030302d303030303030303030303032222c227265766f6b65645f61745f6d73223a313736343836303431353030302c22736368656d615f76657273696f6e223a22756e6c656173682e67756172642e7631222c2273636f7065223a22676c6f62616c222c22737461747573223a227265766f6b6564222c227375626a6563745f6b6579223a226167656e743a30313933613863302d303030342d373030302d383030302d303030303030303030303034222c227375626a6563745f6b696e64223a226167656e74227d",
+      "expected_signature_sha256": "7bea453550ad8526b490ebf22464b86a92031b35317e26327af1d76f89b1e538"
+    },
+    {
+      "id": "policy_summary_v1",
+      "domain_ascii": "unleash.guard.policy_summary_response.v1",
+      "domain_hex_with_nul": "756e6c656173682e67756172642e706f6c6963795f73756d6d6172795f726573706f6e73652e763100",
+      "payload_without_signature": {
+        "schema_version": "unleash.guard.v1",
+        "policy_version": "12",
+        "policy_revision": 12,
+        "policy_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "profile": "strict",
+        "remote_write_supported": false,
+        "external_admin_url": null,
+        "summary": "Strict policy active.",
+        "jev_enabled": false,
+        "active_revocations_count": 1,
+        "checked_at_ms": 1764860420000
+      },
+      "jcs_utf8": "{\"active_revocations_count\":1,\"checked_at_ms\":1764860420000,\"external_admin_url\":null,\"jev_enabled\":false,\"policy_digest\":\"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"policy_revision\":12,\"policy_version\":\"12\",\"profile\":\"strict\",\"remote_write_supported\":false,\"schema_version\":\"unleash.guard.v1\",\"summary\":\"Strict policy active.\"}",
+      "jcs_hex": "7b226163746976655f7265766f636174696f6e735f636f756e74223a312c22636865636b65645f61745f6d73223a313736343836303432303030302c2265787465726e616c5f61646d696e5f75726c223a6e756c6c2c226a65765f656e61626c6564223a66616c73652c22706f6c6963795f646967657374223a227368613235363a63636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363222c22706f6c6963795f7265766973696f6e223a31322c22706f6c6963795f76657273696f6e223a223132222c2270726f66696c65223a22737472696374222c2272656d6f74655f77726974655f737570706f72746564223a66616c73652c22736368656d615f76657273696f6e223a22756e6c656173682e67756172642e7631222c2273756d6d617279223a2253747269637420706f6c696379206163746976652e227d",
+      "expected_signature_sha256": "e3a27cd832040fd9c1edffe3fe4d541ba86529e0b65ebe2b5831960709429994"
+    },
+    {
+      "id": "audit_reference_v1",
+      "domain_ascii": "unleash.guard.audit_response.v1",
+      "domain_hex_with_nul": "756e6c656173682e67756172642e61756469745f726573706f6e73652e763100",
+      "payload_without_signature": {
+        "schema_version": "unleash.guard.v1",
+        "audit_id": "audit:tenant-a:seq:108",
+        "kind": "evaluate",
+        "status": "committed",
+        "observed_at_ms": 1764860415123,
+        "audit_seq": 108,
+        "audit_hash": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "request_id": "0193a8c0-0001-7000-8000-000000000001",
+        "evaluation_id": "0193a8c0-0006-7000-8000-000000000006",
+        "revocation_id": null,
+        "request_hash": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "decision": "allow",
+        "reason_code": "POLICY_ALLOW",
+        "policy_version": "12",
+        "expires_at_ms": 1764860460000
+      },
+      "jcs_utf8": "{\"audit_hash\":\"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"audit_id\":\"audit:tenant-a:seq:108\",\"audit_seq\":108,\"decision\":\"allow\",\"evaluation_id\":\"0193a8c0-0006-7000-8000-000000000006\",\"expires_at_ms\":1764860460000,\"kind\":\"evaluate\",\"observed_at_ms\":1764860415123,\"policy_version\":\"12\",\"reason_code\":\"POLICY_ALLOW\",\"request_hash\":\"sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"request_id\":\"0193a8c0-0001-7000-8000-000000000001\",\"revocation_id\":null,\"schema_version\":\"unleash.guard.v1\",\"status\":\"committed\"}",
+      "jcs_hex": "7b2261756469745f68617368223a227368613235363a64646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464222c2261756469745f6964223a2261756469743a74656e616e742d613a7365713a313038222c2261756469745f736571223a3130382c226465636973696f6e223a22616c6c6f77222c226576616c756174696f6e5f6964223a2230313933613863302d303030362d373030302d383030302d303030303030303030303036222c22657870697265735f61745f6d73223a313736343836303436303030302c226b696e64223a226576616c75617465222c226f627365727665645f61745f6d73223a313736343836303431353132332c22706f6c6963795f76657273696f6e223a223132222c22726561736f6e5f636f6465223a22504f4c4943595f414c4c4f57222c22726571756573745f68617368223a227368613235363a65656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565222c22726571756573745f6964223a2230313933613863302d303030312d373030302d383030302d303030303030303030303031222c227265766f636174696f6e5f6964223a6e756c6c2c22736368656d615f76657273696f6e223a22756e6c656173682e67756172642e7631222c22737461747573223a22636f6d6d6974746564227d",
+      "expected_signature_sha256": "ca7ae5f97b5323e80fb0dc01f055d13f77e523369587d619306e4c4dca37331a"
+    },
+    {
+      "id": "evaluate_v1_1_allow",
+      "domain_ascii": "unleash.guard.evaluate_response.v1_1",
+      "domain_hex_with_nul": "756e6c656173682e67756172642e6576616c756174655f726573706f6e73652e76315f3100",
+      "payload_without_signature": {
+        "schema_version": "unleash.guard.v1.1",
+        "request_id": "0193a8c0-0001-7000-8000-000000000003",
+        "authorization_evaluation_id": "0193a8c0-0006-7000-8000-000000000009",
+        "decision": "allow",
+        "evaluation_id": "0193a8c0-0006-7000-8000-000000000009",
+        "policy_version": "12",
+        "policy_revision": 12,
+        "reason_code": "POLICY_ALLOW",
+        "reason_message": "Allowed under v1.1.",
+        "reasons": [
+          {
+            "code": "POLICY_ALLOW",
+            "message": "Allowed under v1.1.",
+            "source": "policy"
+          }
+        ],
+        "expires_at_ms": 1764860460000,
+        "constraints": [],
+        "audit_ref": "audit:tenant-a:seq:109",
+        "request_hash": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "jcs_utf8": "{\"audit_ref\":\"audit:tenant-a:seq:109\",\"authorization_evaluation_id\":\"0193a8c0-0006-7000-8000-000000000009\",\"constraints\":[],\"decision\":\"allow\",\"evaluation_id\":\"0193a8c0-0006-7000-8000-000000000009\",\"expires_at_ms\":1764860460000,\"policy_revision\":12,\"policy_version\":\"12\",\"reason_code\":\"POLICY_ALLOW\",\"reason_message\":\"Allowed under v1.1.\",\"reasons\":[{\"code\":\"POLICY_ALLOW\",\"message\":\"Allowed under v1.1.\",\"source\":\"policy\"}],\"request_hash\":\"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"request_id\":\"0193a8c0-0001-7000-8000-000000000003\",\"schema_version\":\"unleash.guard.v1.1\"}",
+      "jcs_hex": "7b2261756469745f726566223a2261756469743a74656e616e742d613a7365713a313039222c22617574686f72697a6174696f6e5f6576616c756174696f6e5f6964223a2230313933613863302d303030362d373030302d383030302d303030303030303030303039222c22636f6e73747261696e7473223a5b5d2c226465636973696f6e223a22616c6c6f77222c226576616c756174696f6e5f6964223a2230313933613863302d303030362d373030302d383030302d303030303030303030303039222c22657870697265735f61745f6d73223a313736343836303436303030302c22706f6c6963795f7265766973696f6e223a31322c22706f6c6963795f76657273696f6e223a223132222c22726561736f6e5f636f6465223a22504f4c4943595f414c4c4f57222c22726561736f6e5f6d657373616765223a22416c6c6f77656420756e6465722076312e312e222c22726561736f6e73223a5b7b22636f6465223a22504f4c4943595f414c4c4f57222c226d657373616765223a22416c6c6f77656420756e6465722076312e312e222c22736f75726365223a22706f6c696379227d5d2c22726571756573745f68617368223a227368613235363a66666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666222c22726571756573745f6964223a2230313933613863302d303030312d373030302d383030302d303030303030303030303033222c22736368656d615f76657273696f6e223a22756e6c656173682e67756172642e76312e31227d",
+      "expected_signature_sha256": "8ad0469da76b76948559fb97615bea0f5fff7ab288cab0e8878c78743470bbf7"
+    }
+  ]
+}

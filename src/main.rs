@@ -199,6 +199,21 @@ struct GatewayArgs {
     /// Optional Mode 2 AIFM-023 control plane configuration; omitted means Standalone Mode 1.
     #[arg(long)]
     aifm_config: Option<PathBuf>,
+    /// Native TLS server certificate chain PEM (TLS 1.2+ / TLS 1.3 via rustls).
+    #[arg(long, requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+    /// Native TLS server private key PEM (requires --tls-cert).
+    #[arg(long, requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
+    /// Mandatory client CA certificate PEM for strict mTLS (`WebPkiClientVerifier`).
+    #[arg(long, requires_all = ["tls_cert", "tls_key"])]
+    mtls_ca_cert: Option<PathBuf>,
+    /// Optional Unleash GuardPort v1 / v1.1 (`EXT-GUARD`) configuration JSON file.
+    #[arg(long)]
+    guard_v1_config: Option<PathBuf>,
+    /// Optional URL path prefix (e.g. `/tenant-a`) mounted in addition to `/v1/*`.
+    #[arg(long, requires = "guard_v1_config")]
+    guard_v1_prefix: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -537,6 +552,31 @@ async fn serve_owned_human_gateway(
     jev: Option<JevBackend>,
     redactor: Redactor,
 ) -> Result<()> {
+    let guard_v1_config = match args.guard_v1_config.as_deref() {
+        Some(path) => {
+            let mut cfg = agentsandbox::guard_v1::policy::GuardV1Config::load_from_file(path)?;
+            if let Some(prefix) = &args.guard_v1_prefix {
+                cfg.path_prefix = Some(prefix.clone());
+                cfg.validate()?;
+            }
+            Some(cfg)
+        }
+        None => None,
+    };
+    let redactor = match &guard_v1_config {
+        Some(cfg) => redactor.union(&Redactor::new(cfg.redaction_secrets())),
+        None => redactor,
+    };
+    let public_tls = match (&args.tls_cert, &args.tls_key) {
+        (Some(cert), Some(key)) => Some(
+            agentsandbox::tls::ServerIdentity::from_files_with_client_ca(
+                cert,
+                key,
+                args.mtls_ca_cert.as_deref(),
+            )?,
+        ),
+        _ => None,
+    };
     let prepared = gateway_config::human_sources::resolve_owned_gateway_sources(
         args.human_sources_manifest
             .as_deref()
@@ -553,10 +593,21 @@ async fn serve_owned_human_gateway(
         redactor.clone(),
     )?
     .open_owned_gateway(args.require_native_compose_binding)?;
-    serve_prepared_owned_human_gateway(args, tenants, prepared, policy, policy_bytes, jev, redactor)
-        .await
+    serve_prepared_owned_human_gateway(
+        args,
+        tenants,
+        prepared,
+        policy,
+        policy_bytes,
+        jev,
+        redactor,
+        guard_v1_config,
+        public_tls,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_prepared_owned_human_gateway(
     args: &GatewayArgs,
     tenants: Vec<gateway_config::ConfiguredTenant>,
@@ -565,6 +616,8 @@ async fn serve_prepared_owned_human_gateway(
     policy_bytes: Vec<u8>,
     jev: Option<JevBackend>,
     redactor: Redactor,
+    guard_v1_config: Option<agentsandbox::guard_v1::policy::GuardV1Config>,
+    public_tls: Option<agentsandbox::tls::ServerIdentity>,
 ) -> Result<()> {
     let policies = GatewaySessionPolicies::from_tenants(&tenants);
     let mysql_tenants = tenants
@@ -590,6 +643,17 @@ async fn serve_prepared_owned_human_gateway(
     } else {
         None
     };
+    let guard_v1_enabled = guard_v1_config.is_some();
+    if let Some(cfg) = guard_v1_config {
+        state = state.with_guard_v1(cfg)?;
+    }
+    let tls_banner = public_tls.as_ref().map(|id| {
+        if id.requires_client_auth() {
+            "TLS 1.2+/1.3 + strict mTLS"
+        } else {
+            "TLS 1.2+/1.3"
+        }
+    });
     // Construction reserves cleanup before any later fallible builder/bind.
     let server = GatewayServer::new_owned(
         state.control_recovery_retirement(),
@@ -619,8 +683,14 @@ async fn serve_prepared_owned_human_gateway(
         .control_listen
         .map(|address| (address, api::gateway_control_router(state.clone())));
     let router = api::gateway_router(state);
-    server.serve((args.listen,router),control,shutdown_signal()?,move |listen,_|{
+    server.serve_with_tls((args.listen,router),control,public_tls,shutdown_signal()?,move |listen,_|{
         eprintln!("Gateway {} — owned human sources; identity/resources adopted; remaining modern routes closed",listen);
+        if let Some(transport) = tls_banner {
+            eprintln!("Gateway public listener transport: {transport}");
+        }
+        if guard_v1_enabled {
+            eprintln!("Unleash GuardPort v1/v1.1 facade enabled (/v1/*)");
+        }
         if let Some((tenant_id, installation_id)) = aifm_banner {
             eprintln!(
                 "AIFM-023 control plane enabled (tenant={tenant_id}, installation={installation_id})"

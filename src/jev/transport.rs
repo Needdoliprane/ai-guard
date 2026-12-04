@@ -99,51 +99,87 @@ impl JsonTransport {
     }
 
     pub(super) async fn post(&self, body: &Value) -> Result<Vec<u8>, BackendFailure> {
+        self.post_inner(body, None).await
+    }
+
+    pub(super) async fn post_with_timeout(
+        &self,
+        body: &Value,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<u8>, BackendFailure> {
+        self.post_inner(body, Some(timeout)).await
+    }
+
+    async fn post_inner(
+        &self,
+        body: &Value,
+        timeout_override: Option<std::time::Duration>,
+    ) -> Result<Vec<u8>, BackendFailure> {
         let bytes = bounded_json(body)?;
         let mut request = self
             .client
             .post(self.endpoint.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(bytes);
+        if let Some(limit) = timeout_override {
+            request = request.timeout(limit);
+        }
         if let Some(key) = &self.key {
             request = request.bearer_auth(key);
         }
-        let mut response = request
-            .send()
-            .await
-            .map_err(|error| transport_failure(&error, TransportPhase::Send, None))?;
-        let status = response.status();
-        if !response.status().is_success() {
-            return Err(BackendFailure {
-                error: JevError::TransportUnavailable,
-                diagnostic: Some(TransportDiagnostic {
-                    hop: DiagnosticHop::ConfiguredEndpoint,
-                    phase: TransportPhase::Send,
-                    kind: TransportKind::HttpStatus,
-                    http_status: Some(status.as_u16()),
-                }),
-            });
-        }
-        if response
-            .content_length()
-            .is_some_and(|bytes| bytes > MAX_BODY as u64)
-        {
-            return Err(JevError::ResponseTooLarge.into());
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|error| {
-            transport_failure(&error, TransportPhase::ResponseBody, Some(status.as_u16()))
-        })? {
-            if bytes
-                .len()
-                .checked_add(chunk.len())
-                .is_none_or(|length| length > MAX_BODY)
+        let exchange = async {
+            let mut response = request
+                .send()
+                .await
+                .map_err(|error| transport_failure(&error, TransportPhase::Send, None))?;
+            let status = response.status();
+            if !response.status().is_success() {
+                return Err(BackendFailure {
+                    error: JevError::TransportUnavailable,
+                    diagnostic: Some(TransportDiagnostic {
+                        hop: DiagnosticHop::ConfiguredEndpoint,
+                        phase: TransportPhase::Send,
+                        kind: TransportKind::HttpStatus,
+                        http_status: Some(status.as_u16()),
+                    }),
+                });
+            }
+            if response
+                .content_length()
+                .is_some_and(|bytes| bytes > MAX_BODY as u64)
             {
                 return Err(JevError::ResponseTooLarge.into());
             }
-            bytes.extend_from_slice(&chunk);
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|error| {
+                transport_failure(&error, TransportPhase::ResponseBody, Some(status.as_u16()))
+            })? {
+                if bytes
+                    .len()
+                    .checked_add(chunk.len())
+                    .is_none_or(|length| length > MAX_BODY)
+                {
+                    return Err(JevError::ResponseTooLarge.into());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(bytes)
+        };
+        if let Some(limit) = timeout_override {
+            tokio::time::timeout(limit, exchange)
+                .await
+                .map_err(|_| BackendFailure {
+                    error: JevError::TransportUnavailable,
+                    diagnostic: Some(TransportDiagnostic {
+                        hop: DiagnosticHop::ConfiguredEndpoint,
+                        phase: TransportPhase::Send,
+                        kind: TransportKind::Timeout,
+                        http_status: None,
+                    }),
+                })?
+        } else {
+            exchange.await
         }
-        Ok(bytes)
     }
 }
 

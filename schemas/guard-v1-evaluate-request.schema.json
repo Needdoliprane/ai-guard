@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ai-guard:unleash:guard-v1:evaluate-request",
+  "title": "Unleash GuardPort v1 Evaluate Request (unleash.guard.v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "request_id",
+    "action_id",
+    "action_kind",
+    "target_scope",
+    "policy_digest",
+    "intent_digest",
+    "attributes"
+  ],
+  "properties": {
+    "schema_version": { "const": "unleash.guard.v1" },
+    "request_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "action_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "action_kind": {
+      "enum": [
+        "local_read",
+        "local_write",
+        "process_exec",
+        "terminal_input",
+        "git_local_write",
+        "git_remote",
+        "connector_read",
+        "connector_write",
+        "browser_action",
+        "model_dispatch",
+        "network_egress"
+      ]
+    },
+    "target_scope": { "type": "string", "minLength": 1, "maxLength": 4096 },
+    "policy_digest": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "intent_digest": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "attributes": {
+      "type": "object",
+      "maxProperties": 64,
+      "required": [
+        "evaluation_id",
+        "verb",
+        "subject_kind",
+        "principal_id",
+        "cause_ref",
+        "action_deadline_ms",
+        "isolation_mode",
+        "resource_count"
+      ],
+      "propertyNames": { "minLength": 1, "maxLength": 128 },
+      "additionalProperties": { "type": "string", "maxLength": 4096 }
+    }
+  }
+}

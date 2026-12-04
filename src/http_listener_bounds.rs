@@ -400,6 +400,24 @@ impl ConnectionAdmission {
 pub(crate) async fn serve_connection(
     connection: AcceptedConnection,
     router: Router,
+    stopping: watch::Receiver<bool>,
+) {
+    serve_io_connection(connection, None, router, stopping).await;
+}
+
+pub(crate) async fn serve_tls_connection(
+    connection: AcceptedConnection,
+    acceptor: tokio_rustls::TlsAcceptor,
+    router: Router,
+    stopping: watch::Receiver<bool>,
+) {
+    serve_io_connection(connection, Some(acceptor), router, stopping).await;
+}
+
+async fn serve_io_connection(
+    connection: AcceptedConnection,
+    tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    router: Router,
     mut stopping: watch::Receiver<bool>,
 ) {
     let AcceptedConnection {
@@ -436,10 +454,70 @@ pub(crate) async fn serve_connection(
     if let Some(pending) = &pending_headers {
         pending.track(accepted, &first);
     }
+
+    enum BoundStream {
+        Plain(LeasedIo),
+        Tls(Box<tokio_rustls::server::TlsStream<LeasedIo>>),
+    }
+    impl AsyncRead for BoundStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.get_mut() {
+                Self::Plain(io) => Pin::new(io).poll_read(cx, buf),
+                Self::Tls(io) => Pin::new(io.as_mut()).poll_read(cx, buf),
+            }
+        }
+    }
+    impl AsyncWrite for BoundStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            match self.get_mut() {
+                Self::Plain(io) => Pin::new(io).poll_write(cx, buf),
+                Self::Tls(io) => Pin::new(io.as_mut()).poll_write(cx, buf),
+            }
+        }
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            match self.get_mut() {
+                Self::Plain(io) => Pin::new(io).poll_flush(cx),
+                Self::Tls(io) => Pin::new(io.as_mut()).poll_flush(cx),
+            }
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            match self.get_mut() {
+                Self::Plain(io) => Pin::new(io).poll_shutdown(cx),
+                Self::Tls(io) => Pin::new(io.as_mut()).poll_shutdown(cx),
+            }
+        }
+    }
+
+    let (stream, peer_cert): (BoundStream, Option<crate::tls::PeerClientCert>) =
+        if let Some(acceptor) = tls_acceptor {
+            let Ok(Ok(tls_stream)) = tokio::time::timeout_at(deadline, acceptor.accept(io)).await
+            else {
+                return;
+            };
+            let cert = tls_stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .map(|leaf| crate::tls::PeerClientCert::from_der(leaf.as_ref()));
+            (BoundStream::Tls(Box::new(tls_stream)), cert)
+        } else {
+            (BoundStream::Plain(io), None)
+        };
+
     let signal = first.clone();
     let router = router.layer(middleware::from_fn(
         move |mut request: Request, next: Next| {
             let signal = signal.clone();
+            let peer_cert = peer_cert.clone();
             async move {
                 // Pure transport observation. A parsed request after the original
                 // deadline never reaches any business/authentication handler.
@@ -449,6 +527,9 @@ pub(crate) async fn serve_connection(
                 request
                     .extensions_mut()
                     .insert(axum::extract::ConnectInfo(peer_addr));
+                if let Some(cert) = peer_cert {
+                    request.extensions_mut().insert(cert);
+                }
                 let count = signal.requests.fetch_add(1, Ordering::AcqRel) + 1;
                 let mut response = next.run(request).await;
                 if count >= signal.max_requests {
@@ -469,7 +550,7 @@ pub(crate) async fn serve_connection(
         .header_read_timeout(Some(first_header_timeout));
     // Same auto-protocol/upgrades entry point used by the locked Axum serve.
     let service = TowerToHyperService::new(router);
-    let serving = builder.serve_connection_with_upgrades(TokioIo::new(io), service);
+    let serving = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
     tokio::pin!(serving);
     let first_deadline = tokio::time::sleep_until(deadline);
     tokio::pin!(first_deadline);
@@ -570,6 +651,60 @@ pub async fn serve(
     }
     if task_failed {
         return Err(io::Error::other("HTTP connection task failed"));
+    }
+    Ok(())
+}
+
+/// Serve a Router over TLS 1.2+/1.3 (and optional mTLS) with the same listener
+/// bounds, slow-header protection, and verified `PeerClientCert` extension injection.
+pub async fn serve_tls(
+    mut listener: TcpListener,
+    router: Router,
+    identity: crate::tls::ServerIdentity,
+    shutdown: impl Future<Output = ()> + Send,
+    bounds: ListenerBounds,
+) -> io::Result<()> {
+    let acceptor = identity.acceptor();
+    let admission = ConnectionAdmission::new(bounds);
+    let (stop, _) = watch::channel(false);
+    let mut tasks = JoinSet::<()>::new();
+    let mut task_failed = false;
+    let mut accept_failure = None;
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => { break; }
+            joined = tasks.join_next(), if !tasks.is_empty() => {
+                if joined.is_some_and(|result| result.is_err()) { task_failed = true; }
+            }
+            accepted = admission.accept(&mut listener) => {
+                match accepted {
+                    Ok(connection) => {
+                        tasks.spawn(serve_tls_connection(
+                            connection,
+                            acceptor.clone(),
+                            router.clone(),
+                            stop.subscribe(),
+                        ));
+                    }
+                    Err(error) => { accept_failure = Some(error); break; }
+                }
+            }
+        }
+    }
+    drop(listener);
+    let _ = stop.send(true);
+    while let Some(joined) = tasks.join_next().await {
+        if joined.is_err() {
+            task_failed = true;
+        }
+    }
+    if let Some(error) = accept_failure {
+        return Err(error);
+    }
+    if task_failed {
+        return Err(io::Error::other("TLS connection task failed"));
     }
     Ok(())
 }

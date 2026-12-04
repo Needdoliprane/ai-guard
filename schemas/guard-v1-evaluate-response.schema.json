@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ai-guard:unleash:guard-v1:evaluate-response",
+  "title": "Unleash GuardPort v1 Evaluate Response (strict unleash.guard.v1 — zero extra root fields)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "request_id",
+    "decision",
+    "evaluation_id",
+    "policy_version",
+    "reason_code",
+    "reason_message",
+    "constraints"
+  ],
+  "properties": {
+    "schema_version": { "const": "unleash.guard.v1" },
+    "request_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "decision": { "enum": ["allow", "deny", "require_approval"] },
+    "evaluation_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "policy_version": { "type": "string", "pattern": "^[0-9]+$", "minLength": 1, "maxLength": 512 },
+    "reason_code": { "type": "string", "maxLength": 512 },
+    "reason_message": { "type": "string", "maxLength": 512 },
+    "expires_at_ms": { "type": "integer", "minimum": 1 },
+    "constraints": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "$ref": "#/$defs/guard_constraint" }
+    },
+    "signature_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  },
+  "$defs": {
+    "guard_constraint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["constraint_id", "kind", "parameters", "continuous"],
+      "properties": {
+        "constraint_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "kind": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "parameters": {
+          "type": "object",
+          "propertyNames": { "minLength": 1, "maxLength": 512 },
+          "additionalProperties": { "type": "string", "maxLength": 512 }
+        },
+        "contradiction_group": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
+        "continuous": { "type": "boolean" }
+      }
+    }
+  }
+}

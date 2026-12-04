@@ -180,6 +180,7 @@ pub(crate) use control::supervision::owned_admission::OidcInitiatorAdmits;
 mod control16_catalog;
 pub(crate) mod egress;
 pub mod egress_decisions;
+pub mod guard_v1;
 pub(crate) mod human;
 mod human_brokers;
 mod human_modern;
@@ -864,6 +865,16 @@ fn validate_schema_for(db: &Connection, admission: CatalogAdmission) -> anyhow::
     } else {
         &kubernetes_session::effects::AUTO_INDEX_COUNTS
     };
+    let guard_v1_capability: &[(&str, &str, &str)] = if version >= 2 && guard_v1::enabled(db)? {
+        &guard_v1::SCHEMA
+    } else {
+        &[]
+    };
+    let guard_v1_indexes: &[(&str, u32)] = if guard_v1_capability.is_empty() {
+        &[]
+    } else {
+        &guard_v1::AUTO_INDEX_COUNTS
+    };
     let automatic = AUTO_INDEX_COUNTS
         .iter()
         .chain(
@@ -930,14 +941,18 @@ fn validate_schema_for(db: &Connection, admission: CatalogAdmission) -> anyhow::
                 .filter(move |_| prepare),
         )
         .chain(effect_indexes.iter())
+        .chain(guard_v1_indexes.iter())
         .chain(extension_indexes.iter())
         .filter(|(table, _)| matches!(*table, "events" | "tenant_binding") || version >= 2)
         .flat_map(|(table, count)| {
             (1..=*count).map(move |ordinal| (format!("sqlite_autoindex_{table}_{ordinal}"), *table))
         })
         .collect::<Vec<_>>();
-    let inherited_objects =
-        || schema_objects(version, retention, prepare).chain(effect_capability.iter());
+    let inherited_objects = || {
+        schema_objects(version, retention, prepare)
+            .chain(effect_capability.iter())
+            .chain(guard_v1_capability.iter())
+    };
     let normalize_inherited: fn(&str) -> String = if native16 {
         normalized_native16_inherited_schema
     } else {
@@ -1010,6 +1025,10 @@ fn validate_schema_for(db: &Connection, admission: CatalogAdmission) -> anyhow::
                             | "runner_review_bindings_active_tenant"
                     ) {
                         "runner_review_bindings"
+                    } else if name == "guard_v1_evaluations_action" {
+                        "guard_v1_evaluations"
+                    } else if name == "guard_v1_revocations_subject" {
+                        "guard_v1_revocations"
                     } else {
                         "events"
                     },
@@ -1042,6 +1061,7 @@ fn validate_schema_for(db: &Connection, admission: CatalogAdmission) -> anyhow::
     human_workers::validate_capability(db, version)?;
     human_rights::validate_capability(db, version)?;
     session_prepare::validate_capability(db, version)?;
+    guard_v1::validate_capability(db, version)?;
     // Old profiles, including audit-only1, must never contain a future
     // reserved egress family. Exact15's complete replay runs under control.
     if version != 15 {

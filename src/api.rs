@@ -51,6 +51,7 @@ mod build_identity_http_tests;
 mod control_transport;
 mod egress;
 mod egress_policy;
+mod guard_v1;
 #[cfg(test)]
 mod held_policy_tests;
 mod human;
@@ -299,6 +300,7 @@ pub struct GatewayState {
     control_recovery_epoch: Arc<auth::ControlRecoveryAuthEpochV2>,
     owned_human: Option<Arc<human_sources::OwnedHumanGateway>>,
     aifm: Option<Arc<crate::aifm::AifmService>>,
+    guard_v1: Arc<guard_v1::GuardV1Runtime>,
 }
 impl GatewayState {
     #[cfg(test)]
@@ -366,6 +368,29 @@ impl GatewayState {
         self.redactor = Arc::new(self.redactor.union(&redactor));
         self.aifm = Some(service);
         self
+    }
+
+    /// Attach explicit Unleash GuardPort v1 / v1.1 (`EXT-GUARD`) configuration.
+    /// Merges configured HMAC keys and machine tokens into the gateway redactor.
+    pub fn with_guard_v1(
+        mut self,
+        config: crate::guard_v1::policy::GuardV1Config,
+    ) -> anyhow::Result<Self> {
+        let tenant_order: Vec<String> = self.tenants.iter().map(|t| t.tenant_id.clone()).collect();
+        let secrets = config.redaction_secrets();
+        let runtime = guard_v1::GuardV1Runtime::new(config, &tenant_order)?;
+        if !secrets.is_empty() {
+            let merged = self.redactor.union(&Redactor::new(secrets));
+            if self.owned_human.is_none() {
+                let tenants = Arc::make_mut(&mut self.tenants);
+                for tenant in tenants.iter_mut() {
+                    tenant.store = tenant.store.clone().bind_redaction(&merged)?;
+                }
+            }
+            self.redactor = Arc::new(merged);
+        }
+        self.guard_v1 = Arc::new(runtime);
+        Ok(self)
     }
     /// Quotas come only from trusted server configuration, never request data.
     pub fn with_worker_quotas(
@@ -590,6 +615,7 @@ impl GatewayState {
                     control_recovery_epoch: Arc::new(auth::ControlRecoveryAuthEpochV2::new()),
                     owned_human: None,
                     aifm: None,
+                    guard_v1: Arc::new(guard_v1::GuardV1Runtime::default()),
                 };
             }
         };
@@ -628,6 +654,7 @@ impl GatewayState {
             control_recovery_epoch: Arc::new(auth::ControlRecoveryAuthEpochV2::new()),
             owned_human: None,
             aifm: None,
+            guard_v1: Arc::new(guard_v1::GuardV1Runtime::default()),
         }
     }
     pub fn for_tenants(
@@ -742,6 +769,7 @@ impl GatewayState {
             control_recovery_epoch: Arc::new(auth::ControlRecoveryAuthEpochV2::new()),
             owned_human: None,
             aifm: None,
+            guard_v1: Arc::new(guard_v1::GuardV1Runtime::default()),
         })
     }
     fn control_binding(
@@ -1069,12 +1097,19 @@ fn gateway_base_router(state: GatewayState) -> Router {
     if state.aifm.is_some() {
         v1_routes = v1_routes.merge(aifm::routes());
     }
-    Router::new()
+    let mut router = Router::new()
         .route("/healthz", get(gateway_health))
         .route("/api/v1/status", get(gateway_build_status))
         .nest("/auth/oidc", oidc::routes())
         .nest(API_PREFIX, v1_routes)
-        .nest("/api", routes)
+        .nest("/api", routes);
+    if state.owned_human.is_none() || state.guard_v1.explicit_enabled() {
+        router = router.merge(guard_v1::routes());
+        if let Some(prefix) = state.guard_v1.path_prefix() {
+            router = router.nest(prefix, guard_v1::routes());
+        }
+    }
+    router
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             human_sources::route_gate,

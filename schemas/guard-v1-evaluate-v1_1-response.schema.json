@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ai-guard:unleash:guard-v1_1:evaluate-response",
+  "title": "Unleash GuardPort v1.1 Evaluate Response (negotiated unleash.guard.v1.1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "request_id",
+    "authorization_evaluation_id",
+    "decision",
+    "evaluation_id",
+    "policy_version",
+    "policy_revision",
+    "reason_code",
+    "reason_message",
+    "reasons",
+    "constraints",
+    "audit_ref",
+    "request_hash"
+  ],
+  "properties": {
+    "schema_version": { "const": "unleash.guard.v1.1" },
+    "request_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "authorization_evaluation_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "decision": { "enum": ["allow", "deny", "require_approval"] },
+    "evaluation_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "policy_version": { "type": "string", "pattern": "^[0-9]+$", "minLength": 1, "maxLength": 512 },
+    "policy_revision": { "type": "integer", "minimum": 1 },
+    "reason_code": { "type": "string", "maxLength": 512 },
+    "reason_message": { "type": "string", "maxLength": 512 },
+    "reasons": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "message", "source"],
+        "properties": {
+          "code": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "message": { "type": "string", "maxLength": 512 },
+          "source": { "enum": ["policy", "revocation", "jev", "deadline", "approval"] }
+        }
+      }
+    },
+    "expires_at_ms": { "type": "integer", "minimum": 1 },
+    "constraints": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "$ref": "guard-v1-evaluate-response.schema.json#/$defs/guard_constraint" }
+    },
+    "audit_ref": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "request_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "signature_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

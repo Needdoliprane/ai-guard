@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ai-guard:unleash:guard-v1:error",
+  "title": "Unleash GuardPort v1 Closed Error Response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "error"],
+  "properties": {
+    "schema_version": { "enum": ["unleash.guard.v1", "unleash.guard.v1.1"] },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message", "retryable", "retry_after_s", "request_id"],
+      "properties": {
+        "code": {
+          "enum": [
+            "INVALID_REQUEST",
+            "DUPLICATE_JSON_KEY",
+            "UNKNOWN_FIELD",
+            "UNSUPPORTED_CONTRACT_VERSION",
+            "SECRET_REJECTED",
+            "INVALID_DEADLINE",
+            "UNAUTHORIZED",
+            "FORBIDDEN_ROLE",
+            "TENANT_MISMATCH",
+            "MTLS_IDENTITY_MISMATCH",
+            "NOT_FOUND",
+            "IDEMPOTENCY_CONFLICT",
+            "REVISION_CONFLICT",
+            "APPROVAL_STATE_CONFLICT",
+            "PAYLOAD_TOO_LARGE",
+            "UNSUPPORTED_MEDIA_TYPE",
+            "RATE_LIMITED",
+            "INTERNAL_ERROR",
+            "AUDIT_INTEGRITY_ERROR",
+            "UPSTREAM_JEV_UNAVAILABLE",
+            "SERVICE_UNAVAILABLE",
+            "BUDGET_EXHAUSTED"
+          ]
+        },
+        "message": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "retryable": { "type": "boolean" },
+        "retry_after_s": { "type": ["integer", "null"], "minimum": 1, "maximum": 60 },
+        "request_id": { "type": ["string", "null"], "maxLength": 512 },
+        "audit_ref": { "type": "string", "maxLength": 256 },
+        "existing_request_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+      }
+    }
+  }
+}

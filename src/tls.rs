@@ -146,10 +146,189 @@ impl ClientTrust {
     }
 }
 
+/// Verified client leaf certificate identity extracted on an mTLS connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerClientCert {
+    pub sha256_prefixed: String,
+    pub common_names: Vec<String>,
+    pub san_dns: Vec<String>,
+    pub san_uris: Vec<String>,
+}
+
+impl PeerClientCert {
+    /// Parse leaf certificate DER bytes to extract SHA-256 fingerprint, Subject CNs,
+    /// and SubjectAltName DNS / URI entries without external ASN.1 crates.
+    pub fn from_der(der: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        let sha256_prefixed = format!("sha256:{}", hex::encode(Sha256::digest(der)));
+        let (common_names, san_dns, san_uris) = parse_x509_identities(der).unwrap_or_default();
+        Self {
+            sha256_prefixed,
+            common_names,
+            san_dns,
+            san_uris,
+        }
+    }
+
+    pub fn matches_allowed(&self, allowed: &str) -> bool {
+        if let Some(hex_part) = allowed.strip_prefix("sha256:") {
+            return self
+                .sha256_prefixed
+                .strip_prefix("sha256:")
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(hex_part));
+        }
+        self.common_names.iter().any(|cn| cn == allowed)
+            || self
+                .san_dns
+                .iter()
+                .any(|dns| dns.eq_ignore_ascii_case(allowed))
+            || self.san_uris.iter().any(|uri| uri == allowed)
+    }
+}
+
+fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let &tag = input.first()?;
+    let &first_len = input.get(1)?;
+    let (len, header_len) = if first_len & 0x80 == 0 {
+        (first_len as usize, 2usize)
+    } else {
+        let count = (first_len & 0x7f) as usize;
+        if count == 0 || count > 4 {
+            return None;
+        }
+        let len_bytes = input.get(2..2 + count)?;
+        let mut len = 0usize;
+        for &b in len_bytes {
+            len = (len << 8) | (b as usize);
+        }
+        (len, 2 + count)
+    };
+    let end = header_len.checked_add(len)?;
+    let value = input.get(header_len..end)?;
+    let rest = input.get(end..)?;
+    Some((tag, value, rest))
+}
+
+fn parse_x509_identities(der: &[u8]) -> Option<(Vec<String>, Vec<String>, Vec<String>)> {
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    let (tag, cert_body, _) = read_der_tlv(der)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let (tbs_tag, mut tbs, _) = read_der_tlv(cert_body)?;
+    if tbs_tag != 0x30 {
+        return None;
+    }
+    // Optional [0] EXPLICIT version
+    if tbs.first() == Some(&0xa0) {
+        let (_, _, rest) = read_der_tlv(tbs)?;
+        tbs = rest;
+    }
+    // serialNumber, signature, issuer, validity
+    for _ in 0..4 {
+        let (_, _, rest) = read_der_tlv(tbs)?;
+        tbs = rest;
+    }
+    // subject (SEQUENCE)
+    let (subj_tag, subject_der, mut rest) = read_der_tlv(tbs)?;
+    let mut common_names = Vec::new();
+    if subj_tag == 0x30 {
+        extract_cns_from_name(subject_der, &mut common_names);
+    }
+    // subjectPublicKeyInfo
+    if let Some((_, _, after_spki)) = read_der_tlv(rest) {
+        rest = after_spki;
+    }
+    // Scan optional [1], [2], [3] EXPLICIT extensions
+    let mut san_dns = Vec::new();
+    let mut san_uris = Vec::new();
+    while !rest.is_empty() {
+        let (field_tag, field_val, next) = read_der_tlv(rest)?;
+        rest = next;
+        if field_tag == 0xa3
+            && let Some((0x30, mut exts, _)) = read_der_tlv(field_val)
+        {
+            while !exts.is_empty() {
+                let (ext_tag, mut ext_body, next_ext) = read_der_tlv(exts)?;
+                exts = next_ext;
+                if ext_tag != 0x30 {
+                    continue;
+                }
+                let (oid_tag, oid_bytes, after_oid) = read_der_tlv(ext_body)?;
+                ext_body = after_oid;
+                // OID 2.5.29.17 (id-ce-subjectAltName) = 55 1d 11
+                if oid_tag != 0x06 || oid_bytes != [0x55, 0x1d, 0x11] {
+                    continue;
+                }
+                // Optional critical BOOLEAN (0x01)
+                if ext_body.first() == Some(&0x01) {
+                    let (_, _, after_crit) = read_der_tlv(ext_body)?;
+                    ext_body = after_crit;
+                }
+                // extnValue OCTET STRING (0x04) wrapping GeneralNames SEQUENCE (0x30)
+                if let Some((0x04, octets, _)) = read_der_tlv(ext_body)
+                    && let Some((0x30, mut names, _)) = read_der_tlv(octets)
+                {
+                    while !names.is_empty() {
+                        let (gn_tag, gn_val, next_gn) = read_der_tlv(names)?;
+                        names = next_gn;
+                        if let Ok(text) = std::str::from_utf8(gn_val) {
+                            match gn_tag {
+                                0x82 => san_dns.push(text.to_owned()),
+                                0x86 => san_uris.push(text.to_owned()),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some((common_names, san_dns, san_uris))
+}
+
+fn extract_cns_from_name(mut name_der: &[u8], out: &mut Vec<String>) {
+    while !name_der.is_empty() {
+        let Some((0x31, mut rdn, next_rdn)) = read_der_tlv(name_der) else {
+            break;
+        };
+        name_der = next_rdn;
+        while !rdn.is_empty() {
+            let Some((0x30, atv, next_atv)) = read_der_tlv(rdn) else {
+                break;
+            };
+            rdn = next_atv;
+            let Some((0x06, oid, after_oid)) = read_der_tlv(atv) else {
+                continue;
+            };
+            // OID 2.5.4.3 (commonName) = 55 04 03
+            if oid == [0x55, 0x04, 0x03]
+                && let Some((_, val, _)) = read_der_tlv(after_oid)
+                && let Ok(text) = std::str::from_utf8(val)
+            {
+                out.push(text.to_owned());
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
-pub struct ServerIdentity(Arc<rustls::ServerConfig>);
+pub struct ServerIdentity {
+    config: Arc<rustls::ServerConfig>,
+    client_auth_required: bool,
+}
 impl ServerIdentity {
     pub fn from_pem(chain: &[u8], key: &[u8]) -> Result<Self, TlsError> {
+        Self::from_pem_with_client_ca(chain, key, None)
+    }
+
+    /// Build a strict TLS 1.2+ / TLS 1.3 server identity, optionally requiring
+    /// verified mTLS client certificates signed by `client_ca`.
+    pub fn from_pem_with_client_ca(
+        chain: &[u8],
+        key: &[u8],
+        client_ca: Option<&[u8]>,
+    ) -> Result<Self, TlsError> {
         let chain = certificates(chain)?;
         let key_blocks = sections(
             key,
@@ -160,21 +339,64 @@ impl ServerIdentity {
             return Err(TlsError);
         }
         let key = PrivateKeyDer::from_pem_slice(key_blocks[0]).map_err(|_| TlsError)?;
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| TlsError)?
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .map_err(|_| TlsError)?;
-        Ok(Self(Arc::new(config)))
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(|_| TlsError)?;
+        let (config, client_auth_required) = if let Some(ca_pem) = client_ca {
+            let ca_certs = certificates(ca_pem)?;
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in ca_certs {
+                roots.add(cert).map_err(|_| TlsError)?;
+            }
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider,
+            )
+            .build()
+            .map_err(|_| TlsError)?;
+            let cfg = builder
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(chain, key)
+                .map_err(|_| TlsError)?;
+            (cfg, true)
+        } else {
+            let cfg = builder
+                .with_no_client_auth()
+                .with_single_cert(chain, key)
+                .map_err(|_| TlsError)?;
+            (cfg, false)
+        };
+        Ok(Self {
+            config: Arc::new(config),
+            client_auth_required,
+        })
     }
+
     pub fn from_files(chain: &Path, key: &Path) -> Result<Self, TlsError> {
-        Self::from_pem(
-            &read_material(chain, MAX_CERT_BYTES)?,
-            &read_material(key, MAX_KEY_BYTES)?,
-        )
+        Self::from_files_with_client_ca(chain, key, None)
+    }
+
+    pub fn from_files_with_client_ca(
+        chain: &Path,
+        key: &Path,
+        client_ca: Option<&Path>,
+    ) -> Result<Self, TlsError> {
+        let chain_bytes = read_material(chain, MAX_CERT_BYTES)?;
+        let key_bytes = read_material(key, MAX_KEY_BYTES)?;
+        let ca_bytes = match client_ca {
+            Some(path) => Some(read_material(path, MAX_CERT_BYTES)?),
+            None => None,
+        };
+        Self::from_pem_with_client_ca(&chain_bytes, &key_bytes, ca_bytes.as_deref())
+    }
+
+    pub fn requires_client_auth(&self) -> bool {
+        self.client_auth_required
+    }
+
+    pub(crate) fn acceptor(&self) -> TlsAcceptor {
+        TlsAcceptor::from(Arc::clone(&self.config))
     }
 }
 
@@ -346,7 +568,7 @@ pub async fn serve(
     ));
     let listener = Listener {
         socket: listener,
-        acceptor: TlsAcceptor::from(identity.0),
+        acceptor: identity.acceptor(),
         connections: Arc::new(Semaphore::new(32)),
         handshakes: Arc::new(Semaphore::new(8)),
         pending: JoinSet::new(),
