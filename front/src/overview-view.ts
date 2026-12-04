@@ -6,7 +6,7 @@ import "./overview.css";
 import { formatDate } from "./format.ts";
 import type { HumanContext } from "./human-model.ts";
 import { HumanApiError, HumanSuperseded } from "./human-api.ts";
-import { translateControlMessage } from "./human-messages.ts";
+import { translateControlError, translateControlMessage } from "./human-messages.ts";
 import {
   BROKER_STATES, DECISION_OUTCOMES, MEMBERSHIP_STATES, RESOURCE_KINDS, SUMMARY_WINDOWS, WORKER_STATES, countOf, gibibytes, grouped, perSecond,
   type AttentionKind, type Counts, type HumanSummary, type LedgerRow, type SummarySection, type SummaryWindow, type SummaryUnavailable,
@@ -155,8 +155,7 @@ export class OverviewView {
         this.#host.onAccessDoubt();
       } else {
         this.#phase = "error";
-        this.#error = error instanceof HumanApiError ? translateControlMessage(error.message, error.code) :
-          error instanceof Error ? translateControlMessage(error.message) : "Lecture impossible.";
+        this.#error = translateControlError(error);
         this.#say(this.#summary ? "Nouvelle lecture en échec : la dernière synthèse reste affichée, périmée." : "Synthèse indisponible.");
       }
     } finally {

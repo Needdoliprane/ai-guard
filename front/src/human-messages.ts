@@ -56,6 +56,13 @@ const RAW_ENGLISH_PREFIX = /^(?:The |Select |Invalid |Permission |Access |Authen
  * Translates raw English control-plane error strings to clear French while leaving already-localized French
  * messages and custom messages untouched.
  */
+export function translateControlError(error: unknown): string {
+  if (!(error instanceof Error)) return "Une erreur est survenue côté contrôle.";
+  if (error.name === "TimeoutError") return "Délai de lecture dépassé. Réessayez.";
+  const code = "code" in error && typeof error.code === "string" ? error.code : undefined;
+  return translateControlMessage(error.message, code);
+}
+
 export function translateControlMessage(message: string, code?: string): string {
   const trimmed = message.trim();
   if (!trimmed) return (code && CODE_FALLBACKS[code]) || "Une erreur est survenue côté contrôle.";

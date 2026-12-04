@@ -4,7 +4,7 @@
 import { bdi, el, type Child } from "./dom.ts";
 import { formatDate } from "./format.ts";
 import { HumanApiError, HumanSuperseded } from "./human-api.ts";
-import { translateControlMessage } from "./human-messages.ts";
+import { translateControlError, translateControlMessage } from "./human-messages.ts";
 import { accessExplanation, can } from "./access-model.ts";
 import type { HumanContext, Principal, ReadReceipt } from "./human-model.ts";
 import type { HumanConfiguration, HumanQuota, Membership, MembershipPage, UsagePage } from "./admin-model.ts";
@@ -70,8 +70,7 @@ abstract class AdminView<T> {
         this.#announce.textContent = "Lecture refusée par le contrôle : vos accès sont relus.";
       } else {
         this.#phase = "error";
-        this.#error = error instanceof HumanApiError ? translateControlMessage(error.message, error.code) :
-          error instanceof Error ? translateControlMessage(error.message) : "Lecture impossible.";
+        this.#error = translateControlError(error);
         this.#announce.textContent = this.value ? "Nouvelle lecture en échec : la dernière lecture reste affichée, périmée." : "Lecture indisponible.";
       }
     } finally {
@@ -252,7 +251,7 @@ export class UsageView extends AdminView<QuotaUsageRead> {
       panel.dataset.state = error ? (value ? "stale" : "error") : "ready";
       if (value) panel.append(provenance(value));
       if (error) panel.append(el("p", value ? "control-warning" : "control-error",
-        `${value ? "Données périmées · dernière lecture conservée." : "Lecture indisponible."} ${error.message}`));
+        `${value ? "Données périmées · dernière lecture conservée." : "Lecture indisponible."} ${translateControlError(error)}`));
     }
     return panel;
   }
