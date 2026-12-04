@@ -3,7 +3,7 @@
 Date : 4 décembre 2026 (mise à jour de remédiation `fable-audit-1` / `12-B` sur branche `feat/aifm-023-k8s-unleash`, base `86d71265` fusionnée avec `claude/v1-integration-20261121`).
 Autorité : [décision du mainteneur du 2 décembre 2026](DECISIONS.md#2-décembre-2026--intégration-aifm-023-kubernetes-unleash-et-dualité-standalone--composant-aifm), [spécification canonique EN](../aifm-integration.md) et [spécification canonique FR](../aifm-integration.fr.md).
 
-> **Portée honnête de cette fiche (`11-010`)** : ce document consigne les contrats exacts, frontières de confiance, exemples JSON fermés expurgés, remédiations `fable-audit-1` / `12-B` et prérequis de coordination du lot `AIFM-023`. Les vérifications automatisées exécutées dans `tests/aifm_023_integration.rs` utilisent exclusivement des **mocks HTTPS/mTLS locaux en loopback** pour l'API Kubernetes, AIFM C12 et Unleash ; **elles ne prouvent ni l'isolation noyau gVisor (`runsc`), ni l'application effective de `NetworkPolicy` par un CNI réel, ni la projection kubelet de jetons, ni l'exécution sur cluster Kubernetes réel**. Le gate **G11 reste explicitement `BLOCKED`** dans [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md).
+> Les tests de ce lot utilisent deux serveurs sur loopback. `MockK8sServer` sert l'API Kubernetes en HTTPS. `MockC12Server` demande un certificat client et appelle le routeur d'admission dans le processus de test. `MockUnleashDaemon` simule la publication et la relecture Unleash en mémoire. La fonction Rust `run_j05_format_lot_suite` calcule le résultat de formatage J05 dans le même processus. Le gate G11 reste `BLOCKED` pour le cluster réel, gVisor, le CNI et les services inter-machines. [Tests du lot](../../tests/aifm_023_integration.rs) · [Qualification G11](PRODUCTION_READINESS.md)
 
 ## 1. Construction, origine et architecture duale
 
@@ -334,23 +334,23 @@ Un accès inter-tenant, un mauvais `{installation_id}`, un rôle insuffisant ou 
 
 ## 5. Matrice de vérification : mocks loopback locaux vs cluster réel (G11)
 
-La séparation entre **tests logiciels sur mocks loopback locaux** (`tests/aifm_023_integration.rs`) et **qualification sur cluster Kubernetes réel + gVisor + CNI + services réels C12/Unleash (G11)** est absolue. Aucun test sur mock ne prouve l'isolation noyau gVisor (`runsc`), l'application d'une `NetworkPolicy` par un CNI réel, ni la projection kubelet de jetons.
+Les lignes ci-dessous indiquent ce qui a effectivement été exercé le 2 décembre. L'application des politiques réseau par le CNI, la projection kubelet et l'isolation gVisor doivent être observées sur le cluster de qualification.
 
 ### 5.1 Scénarios d'acceptation AIFM-023
 
 | # | Scénario d'acceptation AIFM-023 | Vérification logicielle sur mocks loopback (`tests/aifm_023_integration.rs`, base datée `86d71265` du 2 déc. 2026) | Qualification cluster réel + gVisor + inter-machines (G11) |
 |---|---|---|---|
-| 0 | Mode 1 Standalone (`--aifm-config` absent) : `404` uniforme sans `Allow`, non-interférence et Store15/16 intact | **PASS (MOCK LOOPBACK)** — `case_01_mode1_standalone_non_interference`, `case_12_aifm_config_file_loading_and_token_redaction` | N/A (qualifié localement via V1 Standalone) |
+| 0 | Mode 1 Standalone, fermeture des routes Mode 2 et schéma du Store | Sur `86d71265`, `case_01_mode1_standalone_non_interference` vérifiait les méthodes prévues sur le routeur de test historique et l’absence de tables AIFM. Les assertions sur le routeur owned, les autres méthodes et l’en-tête `Allow` figurent dans `ffdc5759`. Leur résultat doit être rattaché à une exécution de ce gel. | Vérification locale du Mode 1 |
 | 1 | Dérive de politique (`expected_policy_generation >= 1`, digest, dérive disque/réplica, politique périmée, reprise après redémarrage) | **PASS (MOCK LOOPBACK)** — `case_02_policy_drift_divergence_stale_cas_and_restart` | `NOT_RUN / BLOCKED` |
 | 2 | Refus d'authentification (`401`), de rôle (`read`/`policy_admin`/`mission_operator`), scope (`403`) et quota (`429 QUOTA_EXCEEDED`, `retryable=true`) | **PASS (MOCK LOOPBACK)** — `case_03_auth_rbac_tenant_isolation_and_quota` | `NOT_RUN / BLOCKED` |
 | 3 | Rejeu idempotent (`202`/`200`), conflit de contenu divergent (`409`) et durcissement manifeste Job | **PASS (MOCK LOOPBACK)** — `case_04_idempotent_submit_divergent_conflict_and_manifest_hardening` | `NOT_RUN / BLOCKED` |
 | 4 | Réconciliation d'une réponse CREATE perdue avant tout second lancement | **PASS (MOCK LOOPBACK)** — `case_05_lost_create_response_reconciliation` | `NOT_RUN / BLOCKED` |
 | 5 | Pod `Pending` (`pod_uid: null`) puis observé (`ownerReferences`) puis remplacé (zéro double détenteur) | **PASS (MOCK LOOPBACK)** — `case_06_pod_pending_observed_and_replacement_zero_double_holder` | `NOT_RUN / BLOCKED` |
-| 6 | Refus TLS/mTLS invalide, jeton invalide, mauvaise audience, mauvais issuer, mission expirée ou admission révoquée | **PASS (MOCK LOOPBACK)** — `case_07_invalid_tls_token_audience_issuer_expired_and_revoked` | `NOT_RUN / BLOCKED` |
-| 7 | Publication de `abc@8` après attribution de `abc@7` : `fetch` sert les octets exacts de `abc@7` et Unleash confirme sa version locale `1` | **PASS (MOCK LOOPBACK)** — `case_08_abc7_stable_after_abc8_and_unleash_local_version_1` | `NOT_RUN / BLOCKED` |
-| 8 | Perte d'ACK C12, ACK concurrent divergent et barrière `claim-start` (`emit_once` / `already_consumed`, compteur métier `0` avant confirmation puis `1`) | **PASS (MOCK LOOPBACK)** — `case_09_lost_ack_conflicting_ack_and_emit_once_claim` | `NOT_RUN / BLOCKED` |
+| 6 | TLS/mTLS, jeton, audience, issuer, expiration et révocation | `case_07_invalid_tls_token_audience_issuer_expired_and_revoked` vérifie les refus du serveur C12 de test et consulte le routeur ai-guard pour l'admission. | `NOT_RUN / BLOCKED` |
+| 7 | Attribution de `abc@7` suivie d’une publication `abc@8` | `case_08_abc7_stable_after_abc8_and_unleash_local_version_1` vérifie les octets servis par le serveur C12 de test. Le simulateur Unleash calcule la version locale `1` en mémoire. | `NOT_RUN / BLOCKED` |
+| 8 | Perte d’ACK, ACK divergent et barrière `claim-start` | `case_09_lost_ack_conflicting_ack_and_emit_once_claim` exerce le serveur C12 de test. Un compteur en mémoire enregistre l’émission simulée. | `NOT_RUN / BLOCKED` |
 | 9 | Annulation (`cancel`), révocation immédiate d'admission et suppression `remove` avec `preconditions.uid` (préservation d'un Job recréé d'UID étranger, libération quota après absence confirmée) | **PASS (MOCK LOOPBACK)** — `case_10_cancel_uid_precondition_conflict_and_confirmed_remove_quota_release` | `NOT_RUN / BLOCKED` |
-| 10 | gVisor absent (`503 SANDBOX_NOT_QUALIFIED`, `retryable=false`, 0 Job créé), OOM, deadline et parcours nominal `j05` `format_lot` (`LOT07 -> LOT-07`, 0 UID résiduel) | **PASS (MOCK LOOPBACK)** — `case_11_j05_gvisor_qualification_failure_modes_and_nominal_format_lot_e2e` | `NOT_RUN / BLOCKED` |
+| 10 | Prévol gVisor, OOM, échéance et résultat J05 | `case_11_j05_gvisor_qualification_failure_modes_and_nominal_format_lot_e2e` traite les réponses du simulateur Kubernetes. La transformation `LOT07` vers `LOT-07` est calculée par la fonction de test `run_j05_format_lot_suite`. | `NOT_RUN / BLOCKED` |
 
 > **Rappel d'honnêteté sur les preuves** : la passe historique datée du 2 décembre 2026 (`86d71265`) a exécuté 12 cas mockés dans `tests/aifm_023_integration.rs` et 7 tests unitaires ciblés. Les correctifs et régressions `fable-audit-1` / `12-B` listés en section 5.2 doivent être exécutés et consignés sur le commit intégré final avant toute affirmation de PASS sur la branche mise à jour ; **aucune exécution mockée ne ferme G11**.
 

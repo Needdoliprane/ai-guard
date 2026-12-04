@@ -1892,13 +1892,19 @@ async fn case_01_mode1_standalone_non_interference() {
     {
         for uri in &aifm_uris {
             for method in &all_methods {
+                let body_polls = Arc::new(AtomicUsize::new(0));
+                let observed = Arc::clone(&body_polls);
+                let body = Body::from_stream(futures_util::stream::once(async move {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, std::io::Error>("{}")
+                }));
                 let resp = candidate_router
                     .clone()
                     .oneshot(
                         Request::builder()
                             .method(method.clone())
                             .uri(uri)
-                            .body(Body::empty())
+                            .body(body)
                             .unwrap(),
                     )
                     .await
@@ -1918,6 +1924,16 @@ async fn case_01_mode1_standalone_non_interference() {
                         .and_then(|v| v.to_str().ok()),
                     Some("no-store"),
                     "Mode 1 ({router_label}) 404 must retain security headers"
+                );
+                assert_eq!(
+                    body_polls.load(Ordering::SeqCst),
+                    0,
+                    "Mode 1 ({router_label}) read the body of {method} {uri}"
+                );
+                let content = resp.into_body().collect().await.unwrap().to_bytes();
+                assert!(
+                    content.is_empty(),
+                    "Mode 1 returned content for {method} {uri}"
                 );
             }
         }
