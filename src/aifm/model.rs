@@ -436,6 +436,27 @@ pub enum AifmErrorCodeV1 {
 }
 
 impl AifmErrorCodeV1 {
+    fn message(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid request",
+            Self::Unauthorized => "machine authentication is required",
+            Self::Forbidden => "the request is not permitted",
+            Self::NotFound => "resource not found",
+            Self::RequestTimeout => "request body read timed out",
+            Self::Conflict => "request conflicts with current durable state or policy generation",
+            Self::PayloadTooLarge => "request body exceeds the allowed size",
+            Self::QuotaExceeded => "active mission quota reached",
+            Self::TooManyRequests => "credential concurrency limit reached",
+            Self::SandboxNotQualified => {
+                "gVisor RuntimeClass or j05 deny-all NetworkPolicy is not qualified"
+            }
+            Self::PolicyDivergent => "active policy is stale or inconsistent",
+            Self::ServiceUnavailable => {
+                "transient Kubernetes transport or companion store unavailability"
+            }
+        }
+    }
+
     pub fn status_code(self) -> StatusCode {
         match self {
             Self::InvalidRequest => StatusCode::BAD_REQUEST,
@@ -469,6 +490,7 @@ impl AifmErrorCodeV1 {
 pub struct AifmErrorEnvelopeV1 {
     pub schema_version: String,
     pub code: AifmErrorCodeV1,
+    pub message: String,
     pub retryable: bool,
     pub correlation_id: Uuid,
 }
@@ -478,8 +500,38 @@ impl AifmErrorEnvelopeV1 {
         Self {
             schema_version: AIFM_ERROR_V1.into(),
             code,
+            message: code.message().to_owned(),
             retryable: code.retryable(),
             correlation_id,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn documented_error_envelopes_match_wire_format() {
+        let guides = [
+            include_str!("../../docs/aifm-integration.md"),
+            include_str!("../../docs/aifm-integration.fr.md"),
+            include_str!("../../docs/engineering/AIFM_023_HANDOFF_RETURN.md"),
+        ];
+        for guide in guides {
+            let mut checked = 0;
+            for block in guide.split("\n```json\n").skip(1) {
+                let (json, _) = block.split_once("\n```").unwrap();
+                let example: serde_json::Value = serde_json::from_str(json).unwrap();
+                if example["schema_version"] == AIFM_ERROR_V1 {
+                    let code = serde_json::from_value(example["code"].clone()).unwrap();
+                    let id = serde_json::from_value(example["correlation_id"].clone()).unwrap();
+                    let actual = serde_json::to_value(AifmErrorEnvelopeV1::new(code, id)).unwrap();
+                    assert_eq!(actual, example);
+                    checked += 1;
+                }
+            }
+            assert!(checked > 0, "guide must include a public error example");
         }
     }
 }

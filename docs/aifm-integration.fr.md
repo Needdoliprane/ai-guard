@@ -227,7 +227,8 @@ Toutes les réponses d'erreur applicatives Mode 2 utilisent l'enveloppe JSON fer
 | `408` | `REQUEST_TIMEOUT` (délai corps lent) | `true` | Lecture du corps de requête trop lente au-delà de la borne configurée |
 | `409` | `CONFLICT` | `false` | Même `revision` politique avec contenu divergent, payload divergent pour un `operation_id`/`request_id` existant, écart CAS `expected_generation`, dérive génération/digest de politique à la soumission ou conflit `preconditions.uid` Kubernetes |
 | `413` | `PAYLOAD_TOO_LARGE` (`Content-Length` / corps excessif) | `false` | Corps dépassant `64 Kio` sur les routes de contrôle ou `2 Mio` sur `PUT /policy-revisions/{revision}` |
-| `429` | `QUOTA_EXCEEDED` | `true` | Quota de missions actives (`max_active_missions`) saturé ou plafond de concurrence par credential dépassé |
+| `429` | `QUOTA_EXCEEDED` | `true` | Quota de missions actives (`max_active_missions`) atteint |
+| `429` | `TOO_MANY_REQUESTS` | `true` | Le nombre de requêtes simultanées a atteint la limite de ce credential |
 | `503` | `SANDBOX_NOT_QUALIFIED` | `false` | `RuntimeClass` gVisor (`node.k8s.io/v1`) absente, divergente ou en suppression, ou `NetworkPolicy` `deny-all` vérifiée absente pour `j05` (**0 Job créé**) |
 | `503` | `POLICY_DIVERGENT` | `true` | Politique active périmée (`fresh: false`) ou divergente entre mémoire, store SQLite compagnon et fichier surveillé (`replica_divergent: true`) |
 | `503` | `SERVICE_UNAVAILABLE` | `true` | Erreur transitoire de transport/saturation/délai API Kubernetes, store SQLite compagnon indisponible ou échec du `GET` Kubernetes avec `job_uid` inconnu lors d'un `remove` |

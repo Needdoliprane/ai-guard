@@ -227,7 +227,8 @@ All Mode 2 application error responses return the closed JSON envelope `ai-guard
 | `408` | `REQUEST_TIMEOUT` (transport/body timeout) | `true` | Slow request body upload exceeded the bounded body-read timeout |
 | `409` | `CONFLICT` | `false` | Same policy `revision` with different content, divergent payload for existing `operation_id`/`request_id`, CAS `expected_generation` mismatch, active policy generation/digest drift on submit, or Kubernetes `preconditions.uid` conflict |
 | `413` | `PAYLOAD_TOO_LARGE` (oversized `Content-Length` / body) | `false` | Request exceeds `64 KiB` on control endpoints or `2 MiB` on `PUT /policy-revisions/{revision}` |
-| `429` | `QUOTA_EXCEEDED` | `true` | Active mission quota (`max_active_missions`) saturated or per-credential concurrency cap exceeded |
+| `429` | `QUOTA_EXCEEDED` | `true` | Active mission quota (`max_active_missions`) reached |
+| `429` | `TOO_MANY_REQUESTS` | `true` | This credential has reached its limit of concurrent requests |
 | `503` | `SANDBOX_NOT_QUALIFIED` | `false` | Missing, mismatched, or deleting gVisor `RuntimeClass` (`node.k8s.io/v1`) or missing verified deny-all `NetworkPolicy` for `j05` (**0 Job created**) |
 | `503` | `POLICY_DIVERGENT` | `true` | Active policy is stale (`fresh: false`) or diverges from companion SQLite store / watched file (`replica_divergent: true`) |
 | `503` | `SERVICE_UNAVAILABLE` | `true` | Transient Kubernetes API transport/busy/timeout failure, companion SQLite store unavailable, or Kubernetes `GET` failure while `job_uid` is unknown during `remove` |

@@ -258,7 +258,7 @@ Toutes les erreurs applicatives Mode 2 renvoient `{ "schema_version": "ai-guard.
 }
 ```
 
-#### Refus `409 CONFLICT` (`retryable: false`), `429 QUOTA_EXCEEDED` (`retryable: true`) et `503 SERVICE_UNAVAILABLE` (`retryable: true`)
+#### Conflit, quota de missions, concurrence par credential et indisponibilité temporaire
 
 ```json
 {
@@ -274,9 +274,19 @@ Toutes les erreurs applicatives Mode 2 renvoient `{ "schema_version": "ai-guard.
 {
   "schema_version": "ai-guard.aifm-error.v1",
   "code": "QUOTA_EXCEEDED",
-  "message": "active mission quota or credential concurrency limit reached",
+  "message": "active mission quota reached",
   "retryable": true,
   "correlation_id": "99999999-9999-4999-8999-999999999997"
+}
+```
+
+```json
+{
+  "schema_version": "ai-guard.aifm-error.v1",
+  "code": "TOO_MANY_REQUESTS",
+  "message": "credential concurrency limit reached",
+  "retryable": true,
+  "correlation_id": "99999999-9999-4999-8999-999999999995"
 }
 ```
 
