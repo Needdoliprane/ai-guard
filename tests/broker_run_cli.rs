@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "support/broker_ipc_tempdir.rs"]
+mod broker_ipc_tempdir;
+
 use agentsandbox::{
     broker::{
         local_ipc::{EndpointRecordV1, PrivateListener, read_frame, write_frame},
@@ -55,16 +58,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        #[cfg(target_os = "macos")]
-        let base = "/private/tmp";
-        #[cfg(not(target_os = "macos"))]
-        let base = "/tmp";
-
-        let temporary = tempfile::Builder::new()
-            .prefix("br")
-            .permissions(Permissions::from_mode(0o700))
-            .tempdir_in(base)
-            .unwrap();
+        let temporary = broker_ipc_tempdir::fixture("br", "root/broker");
         let directory = temporary.path().canonicalize().unwrap();
         let root = directory.join("root");
         let project = directory.join("project");
@@ -356,6 +350,39 @@ fn expect_submit(command: BrokerCommandV1, project: &Path) -> SubmitV1 {
     assert_eq!(argv.as_slice(), ["/usr/bin/id"]);
     assert!(!input.capture_output);
     input
+}
+
+#[test]
+fn broker_fixture_uses_the_supplied_short_tmpdir() {
+    const CHILD: &str = "AI_GUARD_TEST_BROKER_TMPDIR_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let expected = std::env::temp_dir().canonicalize().unwrap();
+        let fixture = Fixture::new();
+        assert_eq!(fixture._temporary.path().parent(), Some(expected.as_path()));
+        return;
+    }
+
+    let outer = Fixture::new();
+    let parent = outer._temporary.path().parent().unwrap();
+    // Distinguish the old global /tmp behavior even on a default installation.
+    // A configured parent that already fits need not fit a second nested socket.
+    let requested = if fs::canonicalize("/tmp").ok().as_deref() == Some(parent) {
+        outer.root.as_path()
+    } else {
+        parent
+    };
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "broker_fixture_uses_the_supplied_short_tmpdir"])
+        .env_remove("AI_GUARD_TEST_D5_IPC_ROOT")
+        .env("TMPDIR", requested)
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "child fixture chose a different parent: {}",
+        String::from_utf8_lossy(&result.stdout)
+    );
 }
 
 #[tokio::test]

@@ -316,11 +316,7 @@ async fn open_gate_fixture_with_setup(
     tempfile::TempDir,
     super::super::full_owner_tests::NativeChild,
 ) {
-    let root = tempfile::Builder::new()
-        .prefix("ag-nl-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(std::env::var_os("AI_GUARD_TEST_D5_IPC_ROOT").unwrap_or_else(|| "/tmp".into()))
-        .unwrap();
+    let root = crate::test_support::broker_ipc_tempdir::fixture("ag-nl-", "fo/enforcer");
     let (enforcer, peer) = super::super::full_owner_tests::empty_full_enforcer_in(
         &root.path().canonicalize().unwrap(),
     )
@@ -845,11 +841,7 @@ async fn a_local_emergency_stop_takes_the_durable_stop_path_without_a_key() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_start_gate_accepts_a_verified_owned_launch_and_replays_it() {
     // A short root keeps the peer's Unix paths within their native bound.
-    let root = tempfile::Builder::new()
-        .prefix("ag-m1-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(std::env::var_os("AI_GUARD_TEST_D5_IPC_ROOT").unwrap_or_else(|| "/tmp".into()))
-        .unwrap();
+    let root = crate::test_support::broker_ipc_tempdir::fixture("ag-m1-", "fo/enforcer");
     let (enforcer, _peer) = super::super::full_owner_tests::empty_full_enforcer_in(
         &root.path().canonicalize().unwrap(),
     )

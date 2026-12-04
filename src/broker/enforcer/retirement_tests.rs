@@ -5,11 +5,7 @@ use crate::{
 };
 use serde_json::json;
 use std::sync::{OnceLock, Weak};
-use std::{
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-    sync::mpsc::sync_channel,
-};
+use std::{os::unix::fs::PermissionsExt, path::Path, sync::mpsc::sync_channel};
 
 #[path = "native_admission_tests.rs"]
 mod native_admission_tests;
@@ -19,31 +15,6 @@ mod prospective_tests;
 
 #[path = "retirement_continuation_regression_tests.rs"]
 mod continuation_regressions;
-
-/// Startup-only opt-in for short Unix socket fixture paths in read-only-root
-/// QA. Keep the historical /tmp default instead of macOS's often long TMPDIR.
-fn short_ipc_fixture_root() -> PathBuf {
-    let configured = std::env::var_os("AI_GUARD_TEST_D5_IPC_ROOT").map(PathBuf::from);
-    let requested = configured.as_deref().unwrap_or_else(|| Path::new("/tmp"));
-    assert!(
-        requested.is_absolute(),
-        "AI_GUARD_TEST_D5_IPC_ROOT must name an absolute directory"
-    );
-    let canonical = std::fs::canonicalize(requested)
-        .expect("AI_GUARD_TEST_D5_IPC_ROOT or default /tmp must exist");
-    assert!(
-        canonical.is_dir(),
-        "the D5 IPC fixture root must be a directory"
-    );
-    if configured.is_some() {
-        assert_eq!(
-            requested,
-            canonical.as_path(),
-            "AI_GUARD_TEST_D5_IPC_ROOT must already be canonical"
-        );
-    }
-    canonical
-}
 
 // Explicitly SYNTHETIC Ready for IPC capability tests only. The real original
 // thread and NativeOwners handoff/join remain in use. No runtime is invoked,
@@ -173,11 +144,7 @@ impl OriginalIpcFixture {
     }
     pub(super) async fn start_with_capacity(installation_id: Uuid, max_slots: u32) -> Self {
         use crate::broker::local_ipc::PrivateListener;
-        let files = tempfile::Builder::new()
-            .prefix("f3r-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(short_ipc_fixture_root())
-            .unwrap();
+        let files = crate::test_support::broker_ipc_tempdir::fixture("f3r-", "role");
         let parent = Directory::open_existing(files.path()).unwrap();
         let ledger = Arc::new(
             RetirementLedger::initialize_new(
@@ -1291,11 +1258,7 @@ fn prepare_and_revoke_or_stop_and_closing_have_exactly_one_winner() {
 #[tokio::test]
 async fn explicit_full3_and_stop3_use_separate_authenticated_connections() {
     use super::super::{EnforcerStopClientV3, client::EnforcerFullClientV3};
-    let files = tempfile::Builder::new()
-        .prefix("f3-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(short_ipc_fixture_root())
-        .unwrap();
+    let files = crate::test_support::broker_ipc_tempdir::fixture("f3-", "role");
     let parent = Directory::open_existing(files.path()).unwrap();
     let owned_parent = parent.clone();
     let installation = Uuid::new_v4();
@@ -1352,11 +1315,7 @@ async fn explicit_full3_and_stop3_use_separate_authenticated_connections() {
 #[tokio::test]
 async fn explicit_full3_refuses_a_live_legacy_role_without_fallback_or_rekey() {
     use super::super::{EnforcerClient, client::EnforcerFullClientV3};
-    let files = tempfile::Builder::new()
-        .prefix("f3l-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(short_ipc_fixture_root())
-        .unwrap();
+    let files = crate::test_support::broker_ipc_tempdir::fixture("f3l-", "legacy");
     let parent = Directory::open_existing(files.path()).unwrap();
     let owned = parent.clone();
     let server = tokio::spawn(async move {
