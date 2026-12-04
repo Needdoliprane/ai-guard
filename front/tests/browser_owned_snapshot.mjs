@@ -323,6 +323,17 @@ async function waitForRead(path, status) {
   if (status === 200 && pageAction(path) !== null) requiredReceipt(body);
   return body;
 }
+async function openDestination(value, label, keyboard = false) {
+  const picker = page.getByRole("combobox", { name: "Changer de page" });
+  if (await picker.isVisible()) {
+    await picker.selectOption(value);
+    await page.getByRole("button", { name: "Ouvrir la page sélectionnée" }).press("Enter");
+  } else if (keyboard) {
+    await button(label).press("Enter");
+  } else {
+    await button(label).click();
+  }
+}
 async function readByAction(path, status, action) {
   const response = waitForRead(path, status);
   response.catch(() => {}); // An action failure must not leave an unhandled waiter.
@@ -363,12 +374,12 @@ async function refresh(status) {
 }
 
 async function openEgressAccount(account, allowed) {
-  await page.getByLabel("Credential personnel local").fill(account.bearer);
+  await page.getByLabel("Jeton d’accès personnel").fill(account.bearer);
   await button("Ouvrir mon espace").click();
   await heading("Choisir un contexte.").waitFor({ timeout: remaining() });
   await readByAction(summaryPath, 200, () => button("Ouvrir personnel · A").click());
   await page.locator('.ov[data-state="ready"]').waitFor({ timeout: remaining() });
-  const resources = await readByAction("/api/v1/human/resources", 200, () => button("Ressources").click());
+  const resources = await readByAction("/api/v1/human/resources", 200, () => openDestination("resources", "Ressources"));
   await heading("Ressources autorisées.").waitFor({ timeout: remaining() });
   must(Array.isArray(resources.items), "EGRESS_RESOURCE_PAGE");
   const grant = resources.items.find((item) => item.resource.resource_id === ready.resource.resource_id);
@@ -452,7 +463,7 @@ async function runEgressJournal() {
   stage = "egress_owner_snapshot";
   await openEgressAccount(ready.owner, true);
   const journalStart = requests.length;
-  let body = await readByAction("/api/v1/human/events/recent", 200, () => button("Journal").click());
+  let body = await readByAction("/api/v1/human/events/recent", 200, () => openDestination("journal", "Journal"));
   await egressSnapshot(body, [replacement]);
   must(countRecent(journalStart) === 1 && streamRequests(journalStart).length === 1 && metadataStreamsOnly(journalStart), "EGRESS_INITIAL_JOURNAL_READ_AND_LIVE");
 
@@ -475,7 +486,7 @@ async function runEgressJournal() {
   await egressSnapshot(body, [{ receipt, ...revocation }, replacement]);
   stage = "egress_synthetic_closure";
   for (const [width, theme] of [[1440, "light"], [390, "dark"]]) {
-    await screenshot(width, theme, [page.getByLabel("Credential personnel local")],
+    await screenshot(width, theme, [page.getByLabel("Jeton d’accès personnel")],
       journal().locator(`tr[data-event-id="${ready.synthetic_closure_id}"]`));
     must(await page.locator("html").getAttribute("data-theme") === theme
       && page.viewportSize()?.width === width, "EGRESS_CLOSURE_VIEWPORT_THEME");
@@ -486,10 +497,10 @@ async function runEgressJournal() {
   stage = "egress_reader_without_share";
   await button("Se déconnecter").click();
   authenticatedDashboard = false;
-  await page.getByLabel("Credential personnel local").waitFor({ timeout: remaining() });
+  await page.getByLabel("Jeton d’accès personnel").waitFor({ timeout: remaining() });
   await openEgressAccount(ready.reader, false);
   const readerStart = requests.length;
-  body = await readByAction("/api/v1/human/events/recent", 200, () => button("Journal").click());
+  body = await readByAction("/api/v1/human/events/recent", 200, () => openDestination("journal", "Journal"));
   await egressSnapshot(body, []);
   must(!body.items.some((item) => item.metadata.resource.resource_id === ready.resource.resource_id)
     && await journal().locator(`tr[data-event-id="${receipt.event_id}"], tr[data-event-id="${replacement.receipt.event_id}"]`).count() === 0
@@ -521,7 +532,8 @@ function relativeLuminance(channels) {
   return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
 }
 async function currentNavigationContrast(width, theme) {
-  const current = page.locator('.human-nav .button[aria-current="page"]');
+  const picker = page.getByRole("combobox", { name: "Changer de page" });
+  const current = await picker.isVisible() ? picker : page.locator('.human-nav .button[aria-current="page"]');
   must(await current.count() === 1 && await current.isEnabled() && await current.getAttribute("aria-disabled") !== "true", "CURRENT_NAVIGATION_MUST_BE_ENABLED");
   await page.mouse.move(width - 1, 999);
   await current.evaluate((element) => { if (document.activeElement === element) element.blur(); });
@@ -563,8 +575,11 @@ async function screenshot(width, theme, mask = [], focus) {
   await currentNavigationContrast(width, theme);
   const geometry = await page.evaluate(() => {
     const dock = document.querySelector(".human-toolbar").getBoundingClientRect();
-    const row = document.querySelector(".human-nav"); const nav = row.getBoundingClientRect();
-    const current = row.querySelector('[aria-current="page"]').getBoundingClientRect();
+    const picker = document.querySelector(".human-route-select");
+    const compact = picker?.checkVisibility() === true;
+    const row = compact ? picker : document.querySelector(".human-nav");
+    const nav = row.getBoundingClientRect();
+    const current = compact ? nav : row.querySelector('[aria-current="page"]').getBoundingClientRect();
     return { viewport: innerWidth, document: document.documentElement.scrollWidth, body: document.body.scrollWidth,
       headingTop: document.querySelector(".page-heading").getBoundingClientRect().top, dockBottom: dock.bottom,
       currentVisible: current.left >= nav.left - 1 && current.right <= nav.right + 1,
@@ -578,17 +593,17 @@ async function screenshot(width, theme, mask = [], focus) {
 }
 
 async function runOwnedSnapshot() {
-  await page.getByLabel("Credential personnel local").fill(bearer); await button("Ouvrir mon espace").click();
+  await page.getByLabel("Jeton d’accès personnel").fill(bearer); await button("Ouvrir mon espace").click();
   await heading("Choisir un contexte.").waitFor({ timeout: remaining() });
   await readByAction(summaryPath, 200, () => button("Ouvrir personnel · B").click());
   await page.locator('.ov[data-state="ready"]').waitFor({ timeout: remaining() });
-  const initialResources = await readByAction("/api/v1/human/resources", 200, () => button("Ressources").click());
+  const initialResources = await readByAction("/api/v1/human/resources", 200, () => openDestination("resources", "Ressources"));
   await resourcesVisible(initialResources);
   const grant = initialResources.items.find((item) => item.resource.kind === ready.resource.kind && item.resource.resource_id === ready.resource.resource_id);
   must(grant?.permissions.metadata === true && grant.permissions.content === true && grant.permissions.export === true, "REAL_RESOURCE_GRANTS_REQUIRED");
   observed.initial_unknown_profile_stream_attempts = streamRequests(0).length;
   const journalStart = requests.length;
-  let body = await readByAction("/api/v1/human/events/recent", 200, () => button("Journal").click()); await snapshotVisible(body);
+  let body = await readByAction("/api/v1/human/events/recent", 200, () => openDestination("journal", "Journal")); await snapshotVisible(body);
   must(countRecent(journalStart) === 1 && streamRequests(journalStart).length === 1 && metadataStreamsOnly(journalStart), "JOURNAL_START_READ_AND_LIVE");
   const quietStart = requests.length, quietAt = Date.now(); must(remaining(QUIET_MS + 1000) > QUIET_MS, "QUIET_WINDOW_BUDGET");
   await page.waitForTimeout(QUIET_MS); await settle();
@@ -600,8 +615,11 @@ async function runOwnedSnapshot() {
 
   stage = "navigation_and_coverage";
   const navigationStart = requests.length;
-  await button("Ressources").focus();
-  const resources = await readByAction("/api/v1/human/resources", 200, () => button("Ressources").press("Enter"));
+  const picker = page.getByRole("combobox", { name: "Changer de page" });
+  const compact = await picker.isVisible();
+  await (compact ? picker : button("Ressources")).focus();
+  const resources = await readByAction("/api/v1/human/resources", 200, () =>
+    openDestination("resources", "Ressources", true));
   await resourcesVisible(resources);
   const actualGrant = resources.items.find((item) => item.resource.resource_id === ready.resource.resource_id);
   must(actualGrant?.permissions.content === true && actualGrant.permissions.export === true, "RESOURCE_RIGHTS_MUST_NOT_BE_MUTATED");
@@ -626,12 +644,13 @@ async function runOwnedSnapshot() {
     detailPage.items[0].metadata.resource.resource_id === ready.resource.resource_id, "REAL_METADATA_DETAIL_SCOPE");
   const dialog = page.getByRole("dialog");
   await dialog.getByText(/^Métadonnées uniquement · Reçu du contrôle le /u).waitFor({ timeout: remaining() });
-  const renderedDetail = JSON.parse(await dialog.locator("pre.code-block").textContent());
+  await dialog.getByText("Toutes les métadonnées (JSON)", { exact: true }).click();
+  const renderedDetail = JSON.parse(await dialog.locator("pre.code-block").innerText());
   must(renderedDetail.metadata.id === eventId && renderedDetail.content === null, "DOM_REAL_METADATA_DETAIL");
   await dialog.getByRole("button", { name: "Fermer les détails", exact: true }).click();
   await page.waitForFunction(() => document.activeElement?.getAttribute("data-focus-key") === "human-event-0", undefined, { timeout: remaining() });
-  await button("Journal").focus(); body = await readByAction("/api/v1/human/events/recent", 200, () => button("Journal").press("Enter")); await snapshotVisible(body);
-  must(await heading("Journal des événements autorisés.").evaluate((node) => document.activeElement === node), "NAVIGATION_HEADING_FOCUS_LOST");
+  await (compact ? picker : button("Journal")).focus(); body = await readByAction("/api/v1/human/events/recent", 200, () => openDestination("journal", "Journal", true)); await snapshotVisible(body);
+  must(await heading("Journal d’audit.").evaluate((node) => document.activeElement === node), "NAVIGATION_HEADING_FOCUS_LOST");
   // Ressources and the metadata detail open no stream; only the Journal reopens its own from its sealed start.
   must(metadataStreamsOnly(navigationStart) && streamRequests(navigationStart).length === 1, "NAVIGATION_OPENED_UNSEALED_OR_CONTENT_STREAM"); await noSecret();
   observed.scenario2 = "real_metadata_detail_with_grants_unchanged_closed_content_export_and_keyboard_focus";
@@ -662,7 +681,7 @@ async function runOwnedSnapshot() {
 }
 
 async function runOwnedWorkers() {
-  await page.getByLabel("Credential personnel local").fill(bearer);
+  await page.getByLabel("Jeton d’accès personnel").fill(bearer);
   const identity = await readByAction("/api/v1/human/identity", 200, () => button("Ouvrir mon espace").click());
   await heading("Choisir un contexte.").waitFor({ timeout: remaining() });
   must(identity.authentication?.method === "local_credential" && Array.isArray(identity.contexts) &&
@@ -676,7 +695,7 @@ async function runOwnedWorkers() {
   await readByAction(summaryPath, 200, () => button("Ouvrir administration · B").click());
   await page.locator('.ov[data-state="ready"]').waitFor({ timeout: remaining() });
   stage = "owned_worker_registry";
-  const result = await readByAction(workersPath, 200, () => button("Workers").click());
+  const result = await readByAction(workersPath, 200, () => openDestination("workers", "Workers"));
   must(result.context_id === admin.id && result.authorization_version === admin.authorization_version &&
     result.source === "tenant_worker_broker_registry" && result.consistency === "snapshot_per_page" &&
     result.registry_status === "available" && result.runtime_inventory === "unknown" && result.has_more === false &&
@@ -694,14 +713,15 @@ async function runOwnedWorkers() {
   await row.getByRole("button", { name: "Détails", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Métadonnées du worker", exact: true });
   await dialog.getByText(`Reçu durable ${receipt.audit_event_id}`, { exact: false }).waitFor({ timeout: remaining() });
-  const detail = JSON.parse(await dialog.locator("pre.code-block").textContent());
+  await dialog.getByText("Toutes les métadonnées (JSON)", { exact: true }).click();
+  const detail = JSON.parse(await dialog.locator("pre.code-block").innerText());
   must(detail.worker_id === item.worker_id && detail.attempt_id === item.attempt_id && detail.state === item.state, "REAL_WORKER_DETAIL");
   await noSecret();
   observed.scenario1 = "owned_worker_registry_store15_dashboard_and_receipt";
 }
 
 async function runOwnedUsage() {
-  await page.getByLabel("Credential personnel local").fill(bearer);
+  await page.getByLabel("Jeton d’accès personnel").fill(bearer);
   const identity = await readByAction("/api/v1/human/identity", 200, () => button("Ouvrir mon espace").click());
   await heading("Choisir un contexte.").waitFor({ timeout: remaining() });
   must(identity.authentication?.method === "local_credential" && Array.isArray(identity.contexts), "OWNED_USAGE_IDENTITY");
@@ -718,7 +738,7 @@ async function runOwnedUsage() {
   const [quotaResult, usageResult] = await Promise.all([
     waitForRead(quotaPath, 200),
     waitForRead(usagePagePath, 200),
-    button("Quotas et usage").click(),
+    openDestination("usage", "Quotas et usage"),
   ]);
   for (const result of [quotaResult, usageResult]) {
     must(result.version === 1 && result.context_id === admin.id && result.authorization_version === admin.authorization_version, "REAL_ACCOUNTING_SCOPE");
@@ -748,6 +768,17 @@ async function runOwnedUsage() {
     [node.querySelector(".ov-num")?.textContent, node.querySelector(".ov-stat-label")?.textContent]));
   must(same(stats, [["1", "workers réservés sur 5"], ["2\u202f000", "milliCPU réservés sur 7\u202f000"],
     ["1,0 Gio", "mémoire réservée sur 4,0 Gio"]]), "DOM_DURABLE_QUOTA_AND_LIMITS");
+  const gauges = await quota.locator(".ov-stat svg").evaluateAll((nodes) => nodes.map((node) => ({
+    role: node.getAttribute("role"), label: node.getAttribute("aria-label"), title: node.querySelector("title")?.textContent,
+    width: node.querySelector("rect")?.getAttribute("width"), viewBox: node.getAttribute("viewBox"),
+  })));
+  const { quota: q } = quotaResult;
+  const ratios = [[q.held_workers, q.max_active_workers], [q.held_cpu_millis, q.max_cpu_millis], [q.held_memory_bytes, q.max_memory_bytes]];
+  must(gauges.length === ratios.length && gauges.every(({ role, label, title, width, viewBox }, index) => {
+    const [held, maximum] = ratios[index];
+    return role === "img" && label && label === title && viewBox === "0 0 1000 8" &&
+      width === String(BigInt(held) * 1000n / BigInt(maximum));
+  }), "DOM_RESERVATION_GAUGES_MATCH_DURABLE_QUOTA");
   must((await quota.innerText()).includes("Durée maximale d’un worker : 7\u202f200 s."), "DOM_CONFIGURED_WORKER_TIMEOUT");
   for (const [panel, result, receipt] of [[quota, quotaResult, quotaReceipt], [usage, usageResult, usageReceipt]]) {
     const evaluatedAt = await page.evaluate((date) =>
@@ -909,7 +940,7 @@ async function loseFirstMembershipResponse(route) {
 
 async function runOwnedMembership() {
   const identityPath = "/api/v1/human/identity";
-  await page.getByLabel("Credential personnel local").fill(bearer);
+  await page.getByLabel("Jeton d’accès personnel").fill(bearer);
   const identity = await readByAction(identityPath, 200, () => button("Ouvrir mon espace").click());
   const admin = membershipAdministrator(identity);
   await heading("Choisir un contexte.").waitFor({ timeout: remaining() });
@@ -917,7 +948,7 @@ async function runOwnedMembership() {
   await page.locator('.ov[data-state="ready"]').waitFor({ timeout: remaining() });
 
   stage = "owned_membership_prepare";
-  const result = await readByAction(membershipPagePath, 200, () => button("Utilisateurs").click());
+  const result = await readByAction(membershipPagePath, 200, () => openDestination("memberships", "Utilisateurs"));
   must(result.context_id === admin.id && result.authorization_version === admin.authorization_version &&
     result.source === "tenant_identity_memberships" && Array.isArray(result.items), "MEMBERSHIP_PAGE_SCOPE");
   const originalViewport = page.viewportSize();
@@ -936,6 +967,22 @@ async function runOwnedMembership() {
   const view = page.locator(".ov-memberships");
   const row = view.locator(`tr[data-membership-id="${target.membership_id}"]`);
   await row.getByText(target.display_name, { exact: true }).waitFor({ timeout: remaining() });
+  const memberTable = view.locator("table.ov-groups-memberships");
+  must(same(await memberTable.getByRole("columnheader").allTextContents(), ["Compte", "Appartenance", "Capacités", "Action"]),
+    "MEMBERSHIP_TABLE_COLUMNS");
+  const capabilityCell = row.locator('td[data-label="Capacités"]');
+  const visibleCapabilities = (await capabilityCell.innerText()).split(" · ").sort();
+  must(same(visibleCapabilities, ["Contenus", "Métadonnées"]), "MEMBERSHIP_VISIBLE_RIGHTS_MATCH_CONTROL");
+  const detailed = result.items.find((item) => item.capabilities.length > 2);
+  if (detailed) {
+    const rights = memberTable.locator(`tr[data-membership-id="${detailed.membership_id}"] td[data-label="Capacités"] details`);
+    const summary = rights.locator("summary");
+    must(await summary.innerText() === `${detailed.capabilities.length} capacités`, "MEMBERSHIP_DISCLOSURE_COUNT");
+    await summary.focus(); await summary.press("Enter");
+    must(await rights.locator("li:visible").count() === detailed.capabilities.length, "MEMBERSHIP_DISCLOSURE_OPENS_ALL_RIGHTS");
+    await summary.press("Enter");
+    must(await rights.locator("li:visible").count() === 0, "MEMBERSHIP_DISCLOSURE_CLOSES");
+  }
   await row.getByRole("button", { name: "Modifier", exact: true }).click({ timeout: remaining() });
   const dialog = page.getByRole("dialog", { name: "Modifier l’appartenance", exact: true });
   const content = dialog.getByRole("checkbox", { name: "Contenus", exact: true });
@@ -1001,7 +1048,7 @@ async function runOwnedMembership() {
 
 async function runOwnedGrantRecovery() {
   const identityPath = "/api/v1/human/identity";
-  await page.getByLabel("Credential personnel local").fill(bearer);
+  await page.getByLabel("Jeton d’accès personnel").fill(bearer);
   const identity = await readByAction(identityPath, 200, () => button("Ouvrir mon espace").click());
   const admin = grantAdministrator(identity);
   await heading("Choisir un contexte.").waitFor({ timeout: remaining() });
@@ -1009,7 +1056,7 @@ async function runOwnedGrantRecovery() {
   await page.locator('.ov[data-state="ready"]').waitFor({ timeout: remaining() });
 
   stage = "owned_grant_prepare";
-  const resourcePage = await readByAction("/api/v1/human/resources", 200, () => button("Ressources").click());
+  const resourcePage = await readByAction("/api/v1/human/resources", 200, () => openDestination("resources", "Ressources"));
   must(resourcePage.context_id === admin.id && resourcePage.authorization_version === admin.authorization_version &&
     Array.isArray(resourcePage.items), "GRANT_RESOURCE_PAGE_SCOPE");
   const resource = resourcePage.items.find(({ resource: ref }) => same(ref, ready.grant.resource));

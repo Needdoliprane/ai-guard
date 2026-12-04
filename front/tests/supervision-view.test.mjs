@@ -4,9 +4,9 @@ import { test } from "node:test";
 import { HumanApiError } from "../src/human-api.ts";
 import { OWNED_WORKER_PROFILE } from "../src/human-model.ts";
 import { formatDate } from "../src/format.ts";
-import { catalogue, tenantScope } from "./human-fixtures.mjs";
+import { catalogue, organization, tenantScope } from "./human-fixtures.mjs";
 import { installNodes } from "./session-dom-fixture.mjs";
-import { adminContext, broker, brokerId, brokersPage, fleetWorker, registered, workersPage } from "./supervision-fixtures.mjs";
+import { adminContext, broker, brokerId, brokersPage, fleetWorker, registered, resourcesPage, sessionResource, workersPage } from "./supervision-fixtures.mjs";
 
 // Node exercises the view's DOM without applying its stylesheet.
 const css = new URL("../src/supervision.css", import.meta.url).href;
@@ -129,4 +129,43 @@ test("le détail d’un broker distingue une lecture en échec d’une page work
   } finally {
     view.close();
   }
+});
+
+test("les raccourcis pointent vers les registres proposés et la couverture conserve son état à la relecture", async (t) => {
+  const body = installNodes(t);
+  let reachable = true;
+  const view = new SupervisionView({
+    reads: { readProfiles: { worker_registry: OWNED_WORKER_PROFILE }, readBudgetStopped: false,
+      workers: async () => {
+        if (!reachable) throw new HumanApiError(503, "identity_unavailable", "Contrôle indisponible.", "retry");
+        return workersPage([fleetWorker(1)]);
+      }, brokers: async () => brokersPage([]), resources: async () => resourcesPage([sessionResource(1)]) },
+    context: adminContext(undefined, { operations: catalogue({ resources_read: organization, workers_read: tenantScope, brokers_read: tenantScope }) }),
+    preferences: { ...defaultSupervisionPreferences(), cadence: 0 },
+    contextsComplete: () => false, onReviewAccess() {}, onAccessDoubt() {},
+    onReadStateChange() {}, openRegistry() {}, hasRegistry: () => true, openJournal: null,
+  });
+  body.append(view.element);
+  try {
+    const links = view.element.querySelector("nav").querySelectorAll("a");
+    const headings = view.element.querySelectorAll("h2");
+    assert.deepEqual(links.map((link) => link.textContent), ["Brokers", "Workers", "Ressources"]);
+    for (const link of links) {
+      const heading = headings.find((node) => `#${node.id}` === link.getAttribute("href"));
+      assert.equal(heading?.tabIndex, -1);
+    }
+    const coverage = view.element.querySelector(".sv-coverage");
+    const summary = coverage.querySelector("summary");
+    assert.match(summary.textContent, /Couverture partielle · Contextes incomplets · Inventaire runtime inconnu/);
+    coverage.open = true;
+    await view.refresh();
+    assert.equal(view.element.querySelector(".sv-coverage"), coverage);
+    assert.equal(coverage.open, true);
+    assert.match(coverage.querySelector("ul").textContent, /aucun broker enregistré à cette lecture réussie/);
+    const correlation = () => view.element.querySelectorAll("td").find((cell) => cell.dataset.label === "Corrélation").textContent;
+    assert.equal(correlation(), "1 worker déclare cette session · fenêtre chargée");
+    reachable = false;
+    await view.refresh();
+    assert.equal(correlation(), "1 worker déclare cette session · dernière fenêtre chargée, données périmées");
+  } finally { view.close(); }
 });

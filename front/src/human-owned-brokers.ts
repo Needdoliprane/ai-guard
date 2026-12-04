@@ -141,3 +141,25 @@ export function checkpointFacts(item: HumanBroker): [string, string][] {
     ["Couverture du checkpoint", "Publication déclarée · réception observée · couverture partielle"],
     ["Références du checkpoint", `${value.reference_count} référence(s) déclarée(s) dans cette publication${value.has_more ? " · d’autres références existent" : ""} ; ce compte ne mesure pas l’activité ni les workers du tenant.`]];
 }
+
+/** Fraction of the received heartbeat lease remaining at the control's evaluation. */
+export function brokerLeaseRemaining(item: HumanBroker, evaluatedAt: string) {
+  const heartbeat = item.last_heartbeat;
+  if (item.state !== "current" || !item.owned || item.owned.clock_uncertain || !heartbeat ||
+    heartbeat.incarnation_id !== item.incarnation_id) return null;
+  const toNanoseconds = (value: string) => {
+    const time = instant(value);
+    // A leap-second representation can't be placed on this linear duration scale.
+    return time && time.nanoseconds < 1000000000n ? time.seconds * 1000000000n + time.nanoseconds : null;
+  };
+  const received = toNanoseconds(heartbeat.received_at);
+  const expires = toNanoseconds(heartbeat.lease_expires_at);
+  const evaluation = toNanoseconds(evaluatedAt);
+  if (received === null || expires === null || evaluation === null || received > evaluation || evaluation >= expires) return null;
+  const duration = expires - received;
+  if (duration > BigInt(item.owned.lease_seconds) * 1000000000n) return null;
+  const remaining = expires - evaluation;
+  const seconds = remaining / 1000000000n;
+  const text = remaining % 1000000000n === 0n ? `${seconds} s` : `Moins de ${seconds + 1n} s`;
+  return { remaining, duration, label: `${text} à l’évaluation serveur` };
+}

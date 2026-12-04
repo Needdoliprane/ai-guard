@@ -306,7 +306,7 @@ async function runAccount(browser, config, account) {
     stage = "retour OIDC et identité nominative";
     await page.getByRole("heading", { name: "Choisir un contexte.", exact: true }).waitFor();
     await page.waitForURL(config.dashboard.href);
-    await page.getByText("COMPTE OIDC / CONSULTATION NOMINATIVE", { exact: true }).waitFor();
+    await page.getByText("Compte OIDC", { exact: true }).waitFor();
     await page.getByText(account + " — DEMO", { exact: true }).and(page.locator(".authenticated-scope")).waitFor();
     requireEvidence(responses.get("GET " + callback) === 303 &&
       responses.get("GET " + complete) === 200 && tokenDeliveries === 1 &&
@@ -324,8 +324,9 @@ async function runAccount(browser, config, account) {
       "Une liste de contextes partielle ne permet pas de vérifier les permissions DEMO.");
     for (const mode of expectedModes) {
       const contextCard = cards.filter({ has: page.getByRole("heading", { name: mode + " · " + tenant, exact: true }) });
-      const capabilityText = await contextCard.getByText(/^Capacités serveur : /).textContent();
-      const capabilities = capabilityText?.replace("Capacités serveur : ", "").split(", ").sort() ?? [];
+      await contextCard.locator("summary").filter({ hasText: /^Capacités accordées/ }).click();
+      const capabilityText = await contextCard.getByText(/^Capacités serveur/).innerText();
+      const capabilities = capabilityText.replace(/^Capacités serveur\s*:\s*/u, "").split(", ").sort();
       const expected = ["read_metadata", "read_content", "export"];
       if (mode === "Administration") expected.push("read_tenant_metadata");
       requireEvidence(capabilities.join(",") === expected.sort().join(","),

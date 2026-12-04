@@ -20,6 +20,29 @@ const sendContext = () => ({ ...context("context-send", "personal"), operations:
 const byKey = (view, key) => view.element.descendants().find((node) => node.dataset.focusKey === key);
 const hasText = (view, text) => view.element.descendants().some((node) => node.textContent.includes(text));
 
+test("la consigne reste attachée pendant la correction et compte les octets UTF-8 saisis", (t) => {
+  const body = installNodes(t);
+  const view = new SessionMessageView({ context: sendContext(), api: {}, onAccessDoubt() {}, onReadStateChange() {} }, destination());
+  body.append(view.element);
+  t.after(() => view.close());
+  const input = byKey(view, "sm-content");
+  const field = input.parentElement;
+  assert.ok(input.id);
+  assert.equal(field.querySelector("label").htmlFor, input.id);
+  byKey(view, "sm-send").click();
+  assert.equal(input.getAttribute("aria-invalid"), "true");
+  assert.equal(document.activeElement, input);
+  for (const [character, bytes] of [["é", 2], ["🙂", 6]]) {
+    input.value += character;
+    input.dispatchEvent(new Event("input"));
+    assert.equal(input.parentElement, field);
+    assert.equal(document.activeElement, input);
+    assert.equal(input.getAttribute("aria-invalid"), "false");
+    const count = field.descendants().find((node) => node.id === input.getAttribute("aria-describedby"));
+    assert.equal(count.textContent, `${bytes} / 8192 octets`);
+  }
+});
+
 test("l’envoi porte la destination exacte et n’est jamais présenté comme exécuté", async (t) => {
   installNodes(t);
   const calls = [];
@@ -49,6 +72,7 @@ test("un résultat inconnu conserve l’opération : réessayer rejoue la même,
     view.start(); byKey(view, "sm-content").value = "Consigne unique.";
     byKey(view, "sm-send").click(); await tick();
     assert.ok(hasText(view, "premier envoi reste inconnu"));
+    assert.equal(byKey(view, "sm-content").readOnly, true, "la consigne rejouée est celle affichée");
     const retry = byKey(view, "sm-send-retry"); assert.ok(retry && !retry.disabled, "le rejeu est offert");
     retry.click(); await tick();
     assert.equal(calls.length, 2);

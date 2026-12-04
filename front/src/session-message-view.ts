@@ -8,9 +8,9 @@ import { button, el } from "./dom.ts";
 import { formatDate } from "./format.ts";
 import { HumanSuperseded, type HumanApiClient } from "./human-api.ts";
 import { HumanContractError, type HumanContext } from "./human-model.ts";
-import { CONTENT_PROBLEM_TEXT, MESSAGE_NOT_EXECUTED, MESSAGE_STATUS_BADGE, MESSAGE_STATUS_TEXT, MESSAGE_UNKNOWN_WARNING,
+import { CONTENT_PROBLEM_TEXT, MESSAGE_NOT_EXECUTED, MESSAGE_STATUS_BADGE, MESSAGE_STATUS_TEXT, MESSAGE_UNKNOWN_WARNING, SESSION_MESSAGE_CONTENT_BYTES,
   destinationExpired, messageContentProblem, sessionMessageOffers, type ContentProblem, type SessionMessageDestination,
-  type SessionMessageReceipt } from "./session-message-model.ts";
+  type SessionMessageReceipt, type SessionMessageStatus } from "./session-message-model.ts";
 import { MESSAGE_PHASE_TEXT, SessionMessageJourney, messageContextLost, messageDestinationRefusal,
   type MessageDestinationRefusal } from "./session-message-flow.ts";
 
@@ -29,6 +29,9 @@ function row(label: string, value: HTMLElement | string) {
   return el("div", "sl-row", el("span", "sl-row-label", label), typeof value === "string" ? el("span", "sl-row-value", value) : value);
 }
 function badge(label: string, tone = "neutral") { return el("span", `badge badge-${tone}`, label); }
+const deliveryLabel: Record<SessionMessageStatus, string> = {
+  queued: "En file", transmitted: "Transmise", acknowledged: "Acquittée", unknown: "Livraison inconnue",
+};
 
 export class SessionMessageView {
   readonly element = el("div", "sl sm");
@@ -46,6 +49,9 @@ export class SessionMessageView {
   #problem: ContentProblem | null = null;
   #announce = el("p", "sr-only"); #said = "";
   #contentInput = el("textarea", "text-input sm-textarea");
+  #contentError = el("p", "control-error");
+  #contentCount = el("p", "field-help");
+  #field = el("div", "sl-field");
   #form = el("section", "panel sl-form");
   #status = el("section", "sl-status");
   #result = el("section", "sl-result");
@@ -55,8 +61,13 @@ export class SessionMessageView {
     this.#announce.setAttribute("role", "status"); this.#announce.setAttribute("aria-live", "polite");
     this.#contentInput.rows = 4; this.#contentInput.autocomplete = "off"; this.#contentInput.spellcheck = false;
     this.#contentInput.placeholder = "Une courte consigne pour la session…"; this.#contentInput.dataset.focusKey = "sm-content";
-    this.#contentInput.setAttribute("aria-label", "Courte consigne à envoyer à la session");
-    this.#contentInput.addEventListener("input", () => { this.#problem = null; this.#paintForm(); });
+    this.#contentInput.id = "sm-content";
+    const label = el("label", "field-label", "Consigne");
+    label.htmlFor = this.#contentInput.id;
+    this.#contentCount.id = "sm-content-count";
+    this.#contentError.id = "sm-content-error";
+    this.#field.append(label, this.#contentInput, this.#contentCount, this.#contentError);
+    this.#contentInput.addEventListener("input", () => { this.#problem = null; this.#paintContent(); });
     this.element.append(this.#form, this.#announce, this.#status, this.#result);
     this.#render();
   }
@@ -108,6 +119,8 @@ export class SessionMessageView {
     const expired = destination ? destinationExpired(destination, this.#now()) : false;
     const phase = this.#journey.phase;
     const retry = phase === "unknown" && this.#intent;
+    this.#contentInput.readOnly = this.#journey.sending || phase === "sent" || Boolean(retry);
+    this.#paintContent();
     const sendLabel = retry ? "Réessayer le même envoi" : "Envoyer la consigne";
     const send = button(sendLabel, "button button-primary", () => { void this.#send(); });
     send.dataset.focusKey = retry ? "sm-send-retry" : "sm-send";
@@ -116,24 +129,32 @@ export class SessionMessageView {
     reset.dataset.focusKey = "sm-reset"; reset.disabled = this.reading || (phase === "editing" && !this.#intent);
     const fields: (HTMLElement | null)[] = [
       el("h2", "", "Envoyer une consigne"),
-      el("p", "muted", "Une courte consigne vers une session existante. Le contrôle revérifie le droit distinct SendSessionMessage, l’ACL de la session, la liaison retenue (STOP, échéance, époque) et le masquage avant l’audit durable. Le corps est une donnée métier du tenant ; il n’est jamais dupliqué dans l’audit, les URL, argv ou les journaux."),
       this.#destinationCard(),
-      el("div", "sl-field", el("label", "field-label", "Consigne (texte court)"), this.#contentInput,
-        el("p", "field-help", "8192 octets maximum. Seuls le saut de ligne et la tabulation sont admis comme caractères de contrôle. Le masquage des secrets est appliqué par le contrôle avant enregistrement.")),
-      this.#problem ? el("p", "control-error", CONTENT_PROBLEM_TEXT[this.#problem]) : null,
+      this.#field,
+      el("details", "", el("summary", "", "Enregistrement de la consigne"),
+        el("p", "field-help", "Le contrôle revérifie vos droits et le canal, puis masque les secrets avant l’enregistrement. Le texte reste dans les données du tenant. L’audit conserve le reçu.")),
       !offers.send ? el("p", "control-error", "Ce contexte n’offre pas l’envoi de consigne : aucune requête n’est émise. La lecture, l’administration et l’approbation de lancement ne l’impliquent pas. Faites vérifier vos droits.") : null,
-      !destination && offers.send ? el("p", "muted", "Aucune session retenue. Choisissez un canal actif pour envoyer une consigne.") : null,
       expired ? el("p", "control-error", "L’échéance d’origine de la session est dépassée : elle garde priorité sur toute nouvelle consigne. Relisez la session.") : null,
-      el("div", "sl-actions", send, reset)];
+      el("div", "sl-actions", send, this.outcomeUnknown ? null : reset)];
     this.#form.replaceChildren(...fields.filter((node): node is HTMLElement => node !== null));
+  }
+  #paintContent() {
+    const content = this.#contentInput.value;
+    const limit = SESSION_MESSAGE_CONTENT_BYTES;
+    // Avoid allocating an encoded copy of a paste already known to exceed the limit.
+    const bytes = content.length <= limit ? new TextEncoder().encode(content).length : null;
+    this.#contentCount.textContent = bytes === null ? `Limite de ${limit} octets dépassée.` : `${bytes} / ${limit} octets`;
+    this.#contentError.hidden = !this.#problem;
+    this.#contentError.textContent = this.#problem ? CONTENT_PROBLEM_TEXT[this.#problem] : "";
+    this.#contentInput.setAttribute("aria-invalid", String(Boolean(this.#problem)));
+    this.#contentInput.setAttribute("aria-describedby", this.#problem ? "sm-content-count sm-content-error" : "sm-content-count");
   }
   #destinationCard() {
     const destination = this.#destination;
-    if (!destination) return el("div", "sl-conversation", el("h4", "", "Destination"), el("p", "muted", "Aucun canal sélectionné."));
+    if (!destination) return el("p", "muted", "Aucune session retenue. Choisissez un canal actif.");
     const unknown = (value: string | null) => value === null ? el("span", "muted", "Inconnu · en attente de l’admission du broker") : mono(value);
     return el("div", "sl-conversation",
       el("h4", "", "Destination retenue"),
-      el("p", "muted", "L’envoi cible l’époque d’entrée affichée. Le contrôle vérifie cette époque avant d’enregistrer la consigne."),
       el("div", "sl-rows",
         row("Session", mono(destination.sessionId)),
         row("Époque d’entrée", String(destination.inputEpoch)),
@@ -155,7 +176,7 @@ export class SessionMessageView {
     const category = readOnlyRecovery ? "Le résultat de l’envoi épinglé reste inconnu." : MESSAGE_PHASE_TEXT[phase];
     const children: (HTMLElement | string)[] = [el("p", "control-error", category)];
     if (error) children.push(el("p", "muted", `${error.message}${retry}`));
-    if (readOnlyRecovery) {
+    if (this.outcomeUnknown) {
       const lookup = button("Relire le reçu", "button button-secondary", () => { void this.#refreshStatus(); });
       lookup.dataset.focusKey = "sm-unknown-refresh"; lookup.disabled = this.reading;
       const abandon = button("Abandonner la reprise", "button button-secondary", () => {
@@ -164,10 +185,6 @@ export class SessionMessageView {
       abandon.dataset.focusKey = "sm-unknown-abandon"; abandon.disabled = this.reading;
       children.push(el("div", "sl-actions", lookup, abandon),
         el("p", "muted", "L’abandon est local. L’opération peut déjà avoir été enregistrée."));
-    }
-    if (phase === "conflict" || phase === "not_found" || phase === "invalid" || phase === "refused" || phase === "capacity") {
-      const again = button("Nouvelle consigne", "button button-secondary", () => this.#reset());
-      again.dataset.focusKey = "sm-refusal-reset"; children.push(el("div", "sl-actions", again));
     }
     this.#status.replaceChildren(...children);
     this.#say(category);
@@ -182,7 +199,7 @@ export class SessionMessageView {
     const refresh = button("Relire le statut", "button button-secondary", () => { void this.#refreshStatus(); });
     refresh.dataset.focusKey = "sm-status-refresh"; refresh.disabled = this.reading;
     const card = el("div", "panel sl-card",
-      el("div", "sl-card-head", el("h3", "", "Consigne enregistrée"), badge(status, MESSAGE_STATUS_BADGE[status]),
+      el("div", "sl-card-head", el("h3", "", "Consigne enregistrée"), badge(deliveryLabel[status], MESSAGE_STATUS_BADGE[status]),
         receipt.replayed ? badge("Rejeu exact", "blue") : badge("Durable", "teal")),
       el("p", "muted", MESSAGE_STATUS_TEXT[status]),
       el("p", "control-warning sl-warning", MESSAGE_NOT_EXECUTED),
@@ -204,8 +221,10 @@ export class SessionMessageView {
   }
   #reset() {
     if (this.reading) return;
+    if (this.#journey.phase === "sent") this.#contentInput.value = "";
     this.#resetJourney();
     this.#render();
+    this.#contentInput.focus();
   }
   #resetJourney() {
     this.#abort.abort(); this.#abort = new AbortController(); this.#readingReceipt = false;
@@ -219,7 +238,7 @@ export class SessionMessageView {
     if (this.#journey.phase !== "unknown" || !this.#intent) {
       const content = this.#contentInput.value;
       this.#problem = messageContentProblem(content);
-      if (this.#problem) { this.#paintForm(); this.#say(CONTENT_PROBLEM_TEXT[this.#problem]); return; }
+      if (this.#problem) { this.#paintContent(); this.#contentInput.focus(); return; }
       this.#intent = { content, key: JSON.stringify([destination.sessionId, destination.inputEpoch, content]) };
     }
     const intent = this.#intent;

@@ -1,5 +1,7 @@
 import type { HumanEvent } from "./human-model.ts";
 
+export const decisionLabel = { allow: "Autorisé", deny: "Refusé", review: "À examiner" } as const;
+
 /** Only the two policy registry mutations published for an authorized session. */
 export function journalPolicyEventLabel(metadata: HumanEvent["metadata"]): string | null {
   if (metadata.source !== "gateway" || metadata.provenance !== "observed" ||

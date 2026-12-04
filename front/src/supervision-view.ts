@@ -117,6 +117,11 @@ function workerCorrelationNotice(source: Source<WorkerWindow>): string | null {
   if (source.phase === "forbidden") return "Lecture du registre des workers refusée : correspondance inconnue.";
   return source.value === null ? "Registre des workers non chargé : correspondance inconnue." : null;
 }
+function sessionWorkerSummary(source: Source<WorkerWindow>, count: number) {
+  const match = count === 0 ? "Aucun worker ne déclare cette session" : count === 1 ?
+    "1 worker déclare cette session" : `${count} workers déclarent cette session`;
+  return `${match} · ${source.stale ? "dernière fenêtre chargée, données périmées" : "fenêtre chargée"}${source.value?.hasMore ? " · autres pages inconnues" : ""}`;
+}
 function workerGroupDescription(source: Source<WorkerWindow>, count: number, associated = true): string {
   const window = source.value;
   if (!window) {
@@ -162,7 +167,8 @@ export class SupervisionView {
   #counts: Record<List, string> = { workers: "", brokers: "", resources: "" }; #countsSaid: Record<List, string> = { workers: "", brokers: "", resources: "" };
   /** Lists whose search or filter the person just changed: their count is said by the pause, not by a read. */
   #paused = new Set<List>(); #pauseTimer: ReturnType<typeof setTimeout> | undefined;
-  #sourcesBox = el("div", "sv-sources"); #errorsBox = el("div", "sv-errors"); #coverageBox = el("div", "sv-coverage");
+  #sourcesBox = el("div", "sv-sources"); #errorsBox = el("div", "sv-errors"); #coverageBox = el("details", "sv-coverage");
+  #coverageTitle = el("summary", "", "Couverture partielle · Inventaire runtime inconnu"); #coverageNotes = el("ul", "sv-notes");
   #refreshButton = reader("Actualiser maintenant", "sv-refresh", () => { void this.#ask(() => this.#store.refresh(false)); }); #autoNote = el("p", "muted sv-auto");
   #brokers = el("section", "panel sv-panel"); #workers = el("section", "panel sv-panel"); #resources = el("section", "panel sv-panel");
   #brokerTools = el("div", "sv-toolbar sv-toolbar-short"); #brokerSummary = summaryLine(); #brokerBody = el("div", "sv-body");
@@ -197,13 +203,28 @@ export class SupervisionView {
     this.#store = new SupervisionStore(host.reads, host.context, browserClock, () => { this.#render(); host.onReadStateChange(); }, () => host.onAccessDoubt());
     if (this.#preferences.cadence !== CADENCES[0]) this.#store.setCadence(this.#preferences.cadence);
     this.#announce.setAttribute("role", "status"); this.#announce.setAttribute("aria-live", "polite");
-    this.#statusFacts.tabIndex = -1; this.#statusFacts.append(this.#sourcesBox, this.#errorsBox, this.#coverageBox);
+    this.#coverageBox.append(this.#coverageTitle, this.#coverageNotes);
+    this.#statusFacts.tabIndex = -1; this.#statusFacts.append(this.#sourcesBox, this.#errorsBox);
     const access = this.#store.state.access;
     this.#buildStatusControls(); this.#buildAccess(); this.#buildBrokerPanel(); this.#buildWorkerPanel(); this.#buildResourcePanel();
-    this.element.append(this.#status, this.#access);
-    if (access.brokers || access.brokersUnavailable || access.workers) this.element.append(this.#brokers);
-    if (access.workers || access.workersUnavailable) this.element.append(this.#workers);
-    this.element.append(this.#resources);
+    const sections: [string, string, HTMLElement][] = [];
+    if (access.brokers || access.brokersUnavailable || access.workers) sections.push(["Brokers", "sv-brokers", this.#brokers]);
+    if (access.workers || access.workersUnavailable) sections.push(["Workers", "sv-workers", this.#workers]);
+    sections.push(["Ressources", "sv-resources", this.#resources]);
+    const links = el("nav", "sv-jumps");
+    links.setAttribute("aria-label", "Registres de supervision");
+    const references = el("div", "sv-references", this.#coverageBox, this.#access);
+    if (sections.length > 1) references.append(links);
+    this.#status.append(references);
+    this.element.append(this.#status);
+    for (const [label, id, section] of sections) {
+      const heading = section.querySelector("h2");
+      if (heading) {
+        heading.id = id; heading.tabIndex = -1;
+        const link = el("a", "", label); link.setAttribute("href", `#${id}`); links.append(link);
+      }
+      this.element.append(section);
+    }
     this.#render();
   }
   start() {
@@ -260,9 +281,13 @@ export class SupervisionView {
     const filter = this.#preferences.brokers;
     const search = searchInput(filter.text, "Identifiant, incarnation, état, autorité", (value) => { filter.text = value; this.#renderBrokers(); this.#countAfterPause("brokers"); });
     this.#brokerTools.append(field("Rechercher dans les brokers chargés", search, "sv-broker-search"));
-    this.#brokers.append(el("div", "panel-heading", el("div", "", el("h2", "", "Brokers et autorités"),
-      el("p", "", "Registre central du tenant : baux et autorités déclarées. Un bail courant ne prouve aucun worker en fonctionnement ; un bail périmé ou révoqué ne prouve ni arrêt ni libération de quota."))));
-    if (this.#store.state.access.brokers) this.#brokers.append(this.#brokerTools, this.#brokerSummary);
+    const heading = el("div", "panel-heading sv-registry-heading", el("div", "", el("h2", "", "Brokers et autorités"),
+      el("p", "", "Baux et autorités déclarées au contrôle. L’activité des workers et la libération du quota restent inconnues à partir du seul bail.")));
+    this.#brokers.append(heading);
+    if (this.#store.state.access.brokers) {
+      heading.append(this.#brokerTools);
+      this.#brokers.append(this.#brokerSummary);
+    }
     this.#brokers.append(this.#brokerBody);
     this.#brokerFooter.append(action("Ouvrir le registre exact des brokers", "sv-open-brokers", () => this.#host.openRegistry("brokers")));
   }
@@ -299,9 +324,9 @@ export class SupervisionView {
       field("Observation runtime", observed, "sv-worker-observed"), field("Tri", order, "sv-worker-order"), el("div", "sv-tool-actions", flagged, reset));
     this.#workers.append(
       el("div", "panel-heading", el("div", "", el("h2", "", "Workers"),
-        el("p", "", "Registre durable du tenant. L’état du contrôle et la dernière observation runtime restent deux faits distincts ; un cycle ouvert n’est pas une exécution observée. Consommation réelle inconnue, allocation non facturable."))),
+        el("p", "", "État du contrôle et observation runtime sont présentés séparément. Consommation réelle inconnue, allocation non facturable."))),
       this.#workerTools, this.#workerSummary, this.#workerBody,
-      el("p", "sv-note muted", "Le registre est trié par identifiant côté contrôle, sans filtre d’état : au-delà de la fenêtre chargée, des workers à cycle ouvert peuvent exister sans apparaître ici."));
+      el("p", "sv-note muted", "Les filtres portent sur les pages chargées. Des cycles ouverts peuvent figurer sur les pages suivantes du registre, trié par identifiant."));
   }
   #buildResourcePanel() {
     const filter = this.#preferences.resources;
@@ -316,7 +341,7 @@ export class SupervisionView {
     }
     this.#resources.append(
       el("div", "panel-heading", el("div", "", el("h2", "", "Ressources autorisées"),
-        el("p", "", "Sessions, agents, sandboxes et projets que ce contexte peut lire. Une ressource visible ne donne aucun droit implicite sur son contenu ou son export."))),
+        el("p", "", "Sessions, agents, sandboxes et projets accessibles. Contenu et export exigent des droits distincts."))),
       this.#resourceTools, this.#resourceSummary, this.#resourceBody);
   }
   #filtersChanged(announce = true) {
@@ -427,19 +452,20 @@ export class SupervisionView {
   #renderStatus() {
     const state = this.#store.state;
     const summaries = { workers: summarize(state.workers), brokers: summarize(state.brokers), resources: summarize(state.resources) };
-    const coverage = fleetCoverage({ ...summaries, contextsComplete: this.#host.contextsComplete() });
+    const contextsComplete = this.#host.contextsComplete();
+    const coverage = fleetCoverage({ ...summaries, contextsComplete });
     const unavailableLabel = state.access.workersUnavailable && state.access.brokersUnavailable ? "les profils workers et brokers sont indisponibles" :
       state.access.workersUnavailable ? "le profil workers est indisponible" :
       state.access.brokersUnavailable ? "le profil brokers est indisponible" : null;
     const auto = state.autoPaused === "not_granted" ? unavailableLabel ?
       `Aucun registre disponible pour ce contexte : ${unavailableLabel}. Aucune lecture automatique ; l’activité reste inconnue.` :
       "Aucun registre n’est accordé à ce contexte : rien n’est relu automatiquement. Les ressources sont relues par « Actualiser maintenant »." :
-      state.cadence === 0 ? "Actualisation manuelle : aucune lecture sans action de votre part." :
+      state.cadence === 0 ? "Lecture manuelle des registres et des ressources." :
       state.autoPaused === "hidden" ? "Actualisation automatique suspendue : onglet masqué." :
       state.autoPaused === "window" ? "Actualisation automatique suspendue : la fenêtre dépasse deux pages. Utilisez Actualiser pour relire toute la fenêtre." :
       state.autoPaused === "budget" ? "Actualisation automatique arrêtée : budget durable de lecture atteint." :
       state.autoPaused === "forbidden" ? "Actualisation automatique arrêtée : lecture refusée par le contrôle." :
-      `Actualisation automatique de la flotte toutes les ${cadenceLabel(state.cadence)} lorsque cet onglet est visible ; les ressources sont relues sur action explicite.`;
+      `Flotte relue toutes les ${cadenceLabel(state.cadence)}, onglet visible. Ressources sur demande.`;
     const fleet = [state.workers, state.brokers].filter((item) => !["not_granted", "unavailable"].includes(item.phase));
     const fleetError = fleet.find((item) => item.error)?.error ?? null;
     setText(this.#autoNote, auto);
@@ -459,8 +485,11 @@ export class SupervisionView {
     // « Réessayer » keeps its line and the focus while a read is in flight. The mark is set on the displayed
     // node, outside the markup that decides whether the line is created again.
     for (const retry of this.#errorsBox.querySelectorAll<HTMLElement>('[data-focus-key$="-retry"]')) retry.setAttribute("aria-disabled", String(reading));
-    replaceIfChanged(this.#coverageBox, badge("Couverture partielle", "amber"),
-      el("ul", "sv-notes", ...coverage.notes.map((note) => { const item = el("li", "", note.text); item.dataset.tone = note.tone; return item; })));
+    setText(this.#coverageTitle, contextsComplete ? "Couverture partielle · Inventaire runtime inconnu" :
+      "Couverture partielle · Contextes incomplets · Inventaire runtime inconnu");
+    replaceIfChanged(this.#coverageNotes, ...coverage.notes.map((note) => {
+      const item = el("li", "", note.text); item.dataset.tone = note.tone; return item;
+    }));
     // Said by #announceRead once the lists are rendered, with the counts this read changed.
     this.#sentence = sourceAnnouncement({ workers: { ...summaries.workers, busy: state.workers.busy }, brokers: { ...summaries.brokers, busy: state.brokers.busy },
       resources: { ...summaries.resources, busy: state.resources.busy } });
@@ -590,15 +619,14 @@ export class SupervisionView {
     // The rows it loaded pushed the control down: it kept the focus, so it stays in sight for the next page.
     if (reveal && this.#loadMore.isConnected) this.#loadMore.scrollIntoView({ block: "nearest" });
   }
-  #resourceRow(item: HumanResource, related: number, workerNotice: string | null) {
+  #resourceRow(item: HumanResource, correlation: string | null) {
     return tableRow(cell("Type", badge(resourceKindLabel[item.resource.kind])),
       cell("Identifiant", el("p", "mono sv-id", item.resource.resource_id)),
       cell("Propriétaire", el("p", "muted", item.owner.kind === "human_local" ? `Compte local ${item.owner.account_id}` : `${item.owner.subject} · ${item.owner.issuer}`)),
       cell("Droits de ce contexte", el("p", "muted", [["métadonnées", item.permissions.metadata], ["contenu", item.permissions.content], ["export", item.permissions.export]]
         .map(([name, granted]) => `${name} ${granted ? "oui" : "non"}`).join(" · "))),
-      cell("Corrélation", item.resource.kind === "session" ? el("p", "muted", workerNotice ??
-        (related ? `${related} worker(s) de la fenêtre chargée déclarent cette session` : "Aucun worker de la fenêtre chargée ne déclare cette session")) :
-        el("p", "muted", item.resource.kind === "agent" ? "Relation agent / session / sous-agent non fournie par le contrat nominatif · inconnue" : "Aucune relation fournie par le contrat nominatif")),
+      cell("Corrélation", el("p", "muted", correlation ?? (item.resource.kind === "agent" ?
+        "Relations de l’agent avec sessions et sous-agents inconnues" : "Relation non fournie par le contrôle"))),
       cell("Détail", action("Détails", `sv-resource-${item.resource.kind}-${item.resource.resource_id}`, () => this.#open({ kind: "resource", resourceKind: item.resource.kind, id: item.resource.resource_id }))));
   }
   #renderResources() {
@@ -610,8 +638,8 @@ export class SupervisionView {
     syncRows(this.#resourceTable.body, filtered.map((item) => {
       const session = item.resource.kind === "session";
       const related = session ? workersOfSession(workers, item.resource.resource_id).length : 0;
-      const notice = session ? workerNotice : null;
-      return { key: `${item.resource.kind}\n${item.resource.resource_id}`, signature: `${signatureOf(item)}\n${related}\n${notice}`, build: () => this.#resourceRow(item, related, notice) };
+      const correlation = session ? workerNotice ?? sessionWorkerSummary(state.workers, related) : null;
+      return { key: `${item.resource.kind}\n${item.resource.resource_id}`, signature: `${signatureOf(item)}\n${correlation}`, build: () => this.#resourceRow(item, correlation) };
     }));
     setText(this.#resourceTable.caption, "Ressources explicitement autorisées · registre des droits du contrôle");
     this.#counts.resources = window ? `${shownOfLoaded("resources", filtered.length, window.items.length)}.` : "";
@@ -775,13 +803,14 @@ export class SupervisionView {
         ["Révision", item.revision], ["Métadonnées", item.permissions.metadata ? "Autorisées" : "Non autorisées"], ["Contenu", item.permissions.content ? "Autorisé" : "Non autorisé"],
         ["Export", item.permissions.export ? "Autorisé selon la projection" : "Non autorisé"]]),
       session ? el("h3", "", "Workers déclarant cette session") : null,
+      session && !workerNotice && related.length ? el("p", "muted", sessionWorkerSummary(state.workers, related.length)) : null,
       !session ? el("p", "muted", item.resource.kind === "agent" ? "Relation agent ↔ session et agent ↔ sous-agent : non fournie par le contrat nominatif, donc inconnue. Elle n’est jamais déduite d’un nom ou d’un modèle." :
         "Aucune relation vers un worker ou une session n’est fournie par le contrat nominatif pour ce type de ressource.") :
         state.workers.phase === "not_granted" ? el("p", "muted", "Registre des workers non accordé à ce contexte.") :
         workerNotice ? el("p", "muted", workerNotice) :
         related.length ? el("ul", "sv-plain", ...related.map((worker) => el("li", "", action(`Ouvrir le worker ${worker.worker_id}`, `sv-detail-worker-${worker.worker_id}`, () => this.#open({ kind: "worker", id: worker.worker_id })),
           el("span", "muted", ` ${workerStateLabel[worker.state]} · référence de session déclarée`)))) :
-          el("p", "muted", `Aucun worker de la fenêtre chargée ne déclare cette session${state.workers.value?.hasMore ? " ; d’autres pages existent au contrôle" : ""}.`),
+          el("p", "muted", sessionWorkerSummary(state.workers, 0)),
       session ? this.#events(item.resource.resource_id) : null,
     ];
   }

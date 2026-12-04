@@ -33,12 +33,23 @@
 .ov-groups th, .ov-groups td { padding: 12px 14px 12px 0; border-top: 1px solid var(--line); text-align: left; vertical-align: top; }
 .ov-groups thead th { font: 11px/1.3 "Courier New", Courier, monospace; color: var(--muted); font-weight: 400; border-top: 0; white-space: nowrap; }
 .ov-groups td .badge, .ov-groups td .button { white-space: nowrap; }
-.ov-groups-memberships th:nth-child(1), .ov-groups-memberships td:nth-child(1) { min-width: 140px; }
-.ov-groups-memberships th:nth-child(2), .ov-groups-memberships td:nth-child(2) { min-width: 170px; }
-.ov-groups-memberships th:nth-child(3), .ov-groups-memberships td:nth-child(3) { min-width: 180px; }
-.ov-groups-memberships th:nth-child(4), .ov-groups-memberships td:nth-child(4) { min-width: 100px; white-space: nowrap; }
-.ov-groups-memberships th:nth-child(5), .ov-groups-memberships td:nth-child(5) { min-width: 88px; white-space: nowrap; }
-.ov-groups-memberships th:nth-child(6), .ov-groups-memberships td:nth-child(6) { min-width: 110px; }
+.ov-member-search { min-height: 44px; max-width: 100%; padding: 6px 12px; color: var(--text); background: var(--surface); border: 1px solid var(--line-strong); border-radius: 4px; font: 14px/1.3 Arial, Helvetica, sans-serif; }
+.ov-zero-states { flex: 1 1 100%; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.ov-filter-count { font-size: 13px; }
+.ov-groups-memberships tr[hidden] { display: none; }
+.ov-member-identity, .ov-setting { display: grid; justify-items: start; gap: 5px; overflow-wrap: anywhere; }
+.ov-member-identity .mono { font-size: 12px; }
+.ov-groups-memberships th:nth-child(2) { width: 18%; }
+.ov-groups-memberships td:last-child { max-width: 17em; }
+.ov-disclosure > summary { cursor: pointer; padding: 6px 0; }
+.ov-cap-list { margin: 4px 0; padding-left: 1.2em; }
+.ov-cap-list li + li { margin-top: 4px; }
+.ov-quota-meter { flex: 1 1 138px; align-content: start; min-width: 0; max-width: 22em; overflow-wrap: anywhere; }
+.ov-quota-track { display: block; width: 100%; max-width: 22em; height: 6px; margin-block: 5px; background: var(--surface-alt); border: 1px solid var(--muted); box-sizing: border-box; }
+.ov-quota-track rect { fill: currentColor; }
+.ov-byte-count, .ov-quota-status { font: 11px/1.5 "Courier New", Courier, monospace; color: var(--muted); }
+.ov-config-table { min-width: 0; }
+.ov-body > .ov-toolbar:empty { display: none; }
 .ov-caps { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .ov-inline { display: inline-block; margin-right: 14px; white-space: nowrap; }
 .ov-caps .ov-inline { margin-right: 0; }
@@ -105,4 +116,23 @@
   .dg-share { grid-template-columns: 1fr; }
   .dg-diff > div { grid-template-columns: 1fr; gap: 4px; }
   .dg-actions .button { flex: 1 1 100%; }
+}
+
+@media (max-width: 400px) {
+  .ov-groups td { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .ov-groups td > * { grid-column: 1; }
+  .ov-groups td .badge, .ov-groups td .button, .ov-inline { white-space: normal; }
+  .ov-panel { padding: 16px; }
+}
+
+@media (max-width: 740px) {
+  .ov-config-table tr { gap: 5px; }
+  .ov-config-table td { grid-template-columns: max-content minmax(0, 1fr); gap: 10px; }
+  .ov-config-table td > * { grid-column: 2; }
+  .ov-config-table td:first-child { display: block; }
+  .ov-config-table td:first-child::before { display: none; }
+  .ov-setting { gap: 2px; }
+  .ov-groups-memberships tr { gap: 7px; }
+  .ov-groups-memberships td { grid-template-columns: minmax(70px, 30%) minmax(0, 1fr); gap: 8px; }
+  .ov-groups-memberships td > * { grid-column: 2; }
 }

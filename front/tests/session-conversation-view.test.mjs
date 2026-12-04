@@ -64,6 +64,19 @@ async function mount(t, read, write = () => assert.fail("aucun envoi attendu"),
   return { root, byKey, click, calls, accessReads };
 }
 
+test("le délai de lecture du canal propose une relecture explicite", async (t) => {
+  const { root, click, calls } = await mount(t, () => { throw new DOMException("timeout", "TimeoutError"); });
+  click("human-nav-resources");
+  await tick();
+  click("resource-conversation-0");
+  await tick();
+  assert.match(root.textContent, /délai de lecture du canal est dépassé/);
+  assert.equal(calls.length, 1);
+  click("sc-refresh");
+  await tick();
+  assert.equal(calls.length, 2);
+});
+
 test("la ligne propriétaire ouvre Sessions et seul le canal actif sélectionné peut recevoir une consigne", async (t) => {
   let facts = { ...exactFacts, status: "prepared", provider: null, protocol: null };
   const sent = [];
