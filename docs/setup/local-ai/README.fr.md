@@ -77,7 +77,7 @@ Le profil local ne demande aucun credential API modèle sur le loopback. Ne pas 
 
 Choisir explicitement le backend `local-openai` du gateway ; son URL comprend `/v1/chat/completions`. Il accepte une réponse assistant non streamée contenant exactement `outcome` (`allow`, `deny`, `review` ou `unknown`) et `reason`. Réponses malformées, tronquées et appels d'outils sont refusés. Un Allow local reste consultatif et devient Review effectif : il ne peut autoriser une exécution. Le [guide du moteur de décision](../providers/README.fr.md#choisir-le-moteur-de-décision) explique décisions effectives et provenance.
 
-Pour un gateway sur le même hôte que la publication loopback du modèle, un contexte d'intégration natif Store15 isolé utilise son propre registre de tenants, son manifeste et son port (préparés avec `agentsandbox human-sources initialize-native` et `agentsandbox broker-identity enroll`). Depuis la racine du dépôt :
+Pour un gateway sur le même hôte que la publication loopback du modèle, un contexte d'intégration natif Store15 isolé utilise son propre registre de tenants, son manifeste et son port (préparés avec `agentsandbox human-sources initialize-native` et `agentsandbox human-sources broker-identity enroll`). Depuis la racine du dépôt :
 
 ```sh
 "$AIGUARD_BIN" gateway \

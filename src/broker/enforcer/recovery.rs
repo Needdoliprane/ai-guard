@@ -1216,20 +1216,26 @@ pub(super) async fn serve_listener(
                 }
             },
             _ = maintenance.tick() => {
-                if state.ever_had_watcher.load(Ordering::SeqCst)
+                let had_watcher = state.ever_had_watcher.load(Ordering::SeqCst);
+                #[cfg(unix)]
+                let reparented_to_init = unsafe { libc::getppid() } == 1;
+                #[cfg(not(unix))]
+                let reparented_to_init = false;
+                if (had_watcher || reparented_to_init)
                     && state.active_full_watchers.load(Ordering::SeqCst) == 0
                     && tasks.is_empty()
                     && !state.has_active_cells()
                 {
                     let since = *disconnected_idle_since.get_or_insert_with(Instant::now);
-                    #[cfg(unix)]
-                    let grace = if unsafe { libc::getppid() } == 1 {
+                    let grace = if had_watcher && reparented_to_init {
                         Duration::from_secs(5)
+                    } else if reparented_to_init {
+                        // Startup aborted before the first watcher attached; retire once
+                        // the detached helper has zero cells and no live parent broker.
+                        Duration::from_secs(10)
                     } else {
                         Duration::from_secs(15)
                     };
-                    #[cfg(not(unix))]
-                    let grace = Duration::from_secs(15);
                     if since.elapsed() >= grace {
                         state.release_settled_prospective_for_exit();
                         state.shutdown_requested.store(true, Ordering::SeqCst);

@@ -98,7 +98,7 @@ Les bases natives V1 portent la capacité de rétention dès leur création ; la
 Exécuter chaque commande avec le compte de contrôle, les mêmes `--max-events` et arguments de sources possédées (`"${OWNED[@]}"`) que le gateway. Arrêter d’abord le gateway, le dashboard et les brokers du tenant ; chaque sous-commande exige `--confirm-control-stopped`. C’est une attestation de l’opérateur, pas un fencing à l’exécution ; les commandes tiennent aussi le verrou du propriétaire et le verrou d’écriture SQLite pendant leur transaction vérifiée. Les bases natives V1 intègrent déjà la capacité de rétention dès leur création (aucun `install` ni chemin `--data` Legacy n’existe en V1).
 
 1. **Facultatif, recommandé avec les points de contrôle signés.** Signer la tête courante (`ai-guard-audit-checkpoint create`) et laisser le détenteur de l’ancre avancer l’ancre indépendante.
-2. **Planifier.** Rien n’est écrit :
+2. **Planifier.** L’ouverture du Store du tenant inscrit un événement `control.review_authority.incarnation`. La planification préserve les événements à archiver et le registre des segments.
 
    ```sh
    agentsandbox audit-retention plan --tenant-id "$TENANT" "${OWNED[@]}" --policy "$POLICY" \
@@ -132,7 +132,7 @@ Relancer `plan` et `apply` pour chaque segment suivant ; chaque nouvelle archive
 
 ## Vérifier de bout en bout
 
-`verify` ne fait que lire. Il contrôle :
+`verify` inscrit un événement `control.review_authority.incarnation` à l’ouverture du Store du tenant. La vérification préserve les archives et les événements existants et porte sur les éléments suivants.
 
 - la chaîne vivante, y compris le préfixe clairsemé : chaque événement conservé se hache sur lui-même, chaque segment conserve exactement ses événements comptés et sa borne ;
 - que chaque segment a son archive, dont le registre vivant enregistre l’empreinte du manifeste ;

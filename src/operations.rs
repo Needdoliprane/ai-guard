@@ -351,7 +351,8 @@ pub enum ReleaseCommand {
         #[arg(long)]
         source_only: bool,
     },
-    /// Validate the directory tree and required members of a release tar.gz without extracting.
+    /// Validate the allowed release archive layout without extracting it.
+    /// Compare a trusted SHA-256 digest to verify exact archive bytes.
     VerifyArchive {
         #[arg(long)]
         archive: PathBuf,

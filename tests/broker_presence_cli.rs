@@ -103,6 +103,7 @@ struct TemporaryHeartbeatRefusals {
     remaining: Mutex<usize>,
     observed: Semaphore,
     heartbeat_posts: Mutex<Vec<Vec<u8>>>,
+    unexpected_upstream_503s: Mutex<Vec<String>>,
 }
 
 impl TemporaryHeartbeatRefusals {
@@ -111,6 +112,7 @@ impl TemporaryHeartbeatRefusals {
             remaining: Mutex::new(count),
             observed: Semaphore::new(0),
             heartbeat_posts: Mutex::new(Vec::new()),
+            unexpected_upstream_503s: Mutex::new(Vec::new()),
         }
     }
 }
@@ -170,7 +172,7 @@ async fn proxy_handler(State(state): State<ProxyState>, request: Request<Body>) 
     }
 
     let url = format!("{}{}", state.upstream, path_and_query);
-    let mut outbound = state.http.request(method, url).body(body);
+    let mut outbound = state.http.request(method.clone(), url).body(body);
     for (name, value) in &headers {
         if matches!(
             *name,
@@ -192,6 +194,14 @@ async fn proxy_handler(State(state): State<ProxyState>, request: Request<Body>) 
     let status = upstream_resp.status();
     let resp_headers = upstream_resp.headers().clone();
     let resp_bytes = upstream_resp.bytes().await.unwrap_or_default();
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        state
+            .faults
+            .unexpected_upstream_503s
+            .lock()
+            .unwrap()
+            .push(format!("{method} {path_and_query}"));
+    }
     let mut builder = Response::builder().status(status);
     for (name, value) in &resp_headers {
         if matches!(
@@ -580,15 +590,24 @@ impl OwnedControlHarness {
         Ok(page["items"].as_array().cloned().unwrap_or_default())
     }
 
-    async fn broker_heartbeat_revision(&self, broker_id: &str) -> Result<Option<u64>> {
+    async fn broker_heartbeat_revisions(&self) -> Result<std::collections::BTreeMap<String, u64>> {
         let items = self.owned_brokers_items().await?;
-        Ok(items.into_iter().find_map(|item| {
-            if item["broker_id"].as_str() == Some(broker_id) {
-                item["heartbeat"]["revision"].as_str()?.parse::<u64>().ok()
-            } else {
-                None
+        let mut revisions = std::collections::BTreeMap::new();
+        for item in items {
+            if let (Some(id), Some(rev)) = (
+                item["broker_id"].as_str(),
+                item["heartbeat"]["revision"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u64>().ok()),
+            ) {
+                revisions.insert(id.to_owned(), rev);
             }
-        }))
+        }
+        Ok(revisions)
+    }
+
+    async fn broker_heartbeat_revision(&self, broker_id: &str) -> Result<Option<u64>> {
+        Ok(self.broker_heartbeat_revisions().await?.remove(broker_id))
     }
 
     async fn wait_for_heartbeat(
@@ -598,20 +617,93 @@ impl OwnedControlHarness {
         limit: Duration,
     ) -> Result<u64> {
         let deadline = Instant::now() + limit;
+        let mut last_error: Option<String> = None;
         loop {
-            if let Ok(Some(rev)) = self.broker_heartbeat_revision(broker_id).await
-                && rev >= 1
-            {
-                return Ok(rev);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                bail!(
+                    "timed out waiting for owned heartbeat for broker {broker_id} (last_error={last_error:?})"
+                );
+            }
+            match timeout(remaining, self.broker_heartbeat_revision(broker_id)).await {
+                Ok(Ok(Some(rev))) if rev >= 1 => return Ok(rev),
+                Ok(Ok(_)) => last_error = None,
+                Ok(Err(err)) => last_error = Some(err.to_string()),
+                Err(_) => {
+                    bail!(
+                        "timed out waiting for owned heartbeat for broker {broker_id} (last_error={last_error:?})"
+                    );
+                }
             }
             if let Some(status) = child.try_wait()? {
                 bail!("broker serve exited early before heartbeat: {status}");
             }
-            ensure!(
-                Instant::now() < deadline,
-                "timed out waiting for owned heartbeat for broker {broker_id}"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            let sleep_for =
+                Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now()));
+            if sleep_for.is_zero() {
+                bail!(
+                    "timed out waiting for owned heartbeat for broker {broker_id} (last_error={last_error:?})"
+                );
+            }
+            tokio::time::sleep(sleep_for).await;
+        }
+    }
+
+    async fn wait_for_two_heartbeats(
+        &self,
+        id_a: &str,
+        child_a: &mut Child,
+        id_b: &str,
+        child_b: &mut Child,
+        limit: Duration,
+    ) -> Result<(u64, u64)> {
+        let deadline = Instant::now() + limit;
+        let mut last_error: Option<String> = None;
+        let mut last_revs = (0u64, 0u64);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                bail!(
+                    "timed out waiting for owned heartbeats ({id_a}={}, {id_b}={}, last_error={last_error:?})",
+                    last_revs.0,
+                    last_revs.1
+                );
+            }
+            match timeout(remaining, self.broker_heartbeat_revisions()).await {
+                Ok(Ok(revs)) => {
+                    let rev_a = revs.get(id_a).copied().unwrap_or(0);
+                    let rev_b = revs.get(id_b).copied().unwrap_or(0);
+                    last_revs = (rev_a, rev_b);
+                    last_error = None;
+                    if rev_a >= 1 && rev_b >= 1 {
+                        return Ok((rev_a, rev_b));
+                    }
+                }
+                Ok(Err(err)) => last_error = Some(err.to_string()),
+                Err(_) => {
+                    bail!(
+                        "timed out waiting for owned heartbeats ({id_a}={}, {id_b}={}, last_error={last_error:?})",
+                        last_revs.0,
+                        last_revs.1
+                    );
+                }
+            }
+            if let Some(status) = child_a.try_wait()? {
+                bail!("broker A serve exited early before heartbeat: {status}");
+            }
+            if let Some(status) = child_b.try_wait()? {
+                bail!("broker B serve exited early before heartbeat: {status}");
+            }
+            let sleep_for =
+                Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now()));
+            if sleep_for.is_zero() {
+                bail!(
+                    "timed out waiting for owned heartbeats ({id_a}={}, {id_b}={}, last_error={last_error:?})",
+                    last_revs.0,
+                    last_revs.1
+                );
+            }
+            tokio::time::sleep(sleep_for).await;
         }
     }
 
@@ -1098,13 +1190,69 @@ async fn human_federation_reads_two_live_broker_presences_without_workers() -> R
     let out_b = tokio::spawn(drain_bounded(child_b.stdout.take().unwrap()));
     let err_b = tokio::spawn(drain_bounded(child_b.stderr.take().unwrap()));
 
-    let rev_a = harness
-        .wait_for_heartbeat(&id_a, &mut child_a, Duration::from_secs(45))
-        .await?;
-    let rev_b = harness
-        .wait_for_heartbeat(&id_b, &mut child_b, Duration::from_secs(45))
-        .await?;
+    let (rev_a, rev_b) = match harness
+        .wait_for_two_heartbeats(
+            &id_a,
+            &mut child_a,
+            &id_b,
+            &mut child_b,
+            Duration::from_secs(45),
+        )
+        .await
+    {
+        Ok(revs) => revs,
+        Err(error) => {
+            if shutdown_child(&mut child_a, &root_a).await.is_err() {
+                let _ = child_a.start_kill();
+                let _ = child_a.wait().await;
+            }
+            if shutdown_child(&mut child_b, &root_b).await.is_err() {
+                let _ = child_b.start_kill();
+                let _ = child_b.wait().await;
+            }
+            let oa = out_a
+                .await
+                .ok()
+                .map(|d| String::from_utf8_lossy(&d.retained).into_owned())
+                .unwrap_or_default();
+            let ea = err_a
+                .await
+                .ok()
+                .map(|d| String::from_utf8_lossy(&d.retained).into_owned())
+                .unwrap_or_default();
+            let ob = out_b
+                .await
+                .ok()
+                .map(|d| String::from_utf8_lossy(&d.retained).into_owned())
+                .unwrap_or_default();
+            let eb = err_b
+                .await
+                .ok()
+                .map(|d| String::from_utf8_lossy(&d.retained).into_owned())
+                .unwrap_or_default();
+            let unexpected = harness
+                .faults
+                .unexpected_upstream_503s
+                .lock()
+                .unwrap()
+                .clone();
+            harness.stop().await;
+            bail!(
+                "federated heartbeats failed: {error}; unexpected_503s={unexpected:?}; out_a={oa:?}; err_a={ea:?}; out_b={ob:?}; err_b={eb:?}"
+            );
+        }
+    };
     ensure!(rev_a >= 1 && rev_b >= 1);
+    let unexpected_503s = harness
+        .faults
+        .unexpected_upstream_503s
+        .lock()
+        .unwrap()
+        .clone();
+    ensure!(
+        unexpected_503s.is_empty(),
+        "unexpected upstream 503 during federated broker presence: {unexpected_503s:?}"
+    );
 
     let items = harness.owned_brokers_items().await?;
     ensure!(

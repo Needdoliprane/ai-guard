@@ -98,7 +98,7 @@ Native V1 Stores carry the retention capability from creation; the historical `a
 Run every command as the control account, with the same `--max-events` and owned source arguments (`"${OWNED[@]}"`) as the gateway. Stop the gateway, dashboard and brokers of the tenant first; every subcommand requires `--confirm-control-stopped`. This is an operator attestation, not runtime fencing; the commands also hold the owner lock and the SQLite write lock for their checked transaction. Native V1 Stores already include the retention capability from creation (no legacy `install` or `--data` path exists in V1).
 
 1. **Optional, recommended with signed checkpoints.** Sign the current head (`ai-guard-audit-checkpoint create`) and let the anchor holder advance the independent anchor.
-2. **Plan.** Nothing is written:
+2. **Plan.** Opening the tenant Store records a `control.review_authority.incarnation` event. Planning preserves the events to be archived and the segment ledger.
 
    ```sh
    agentsandbox audit-retention plan --tenant-id "$TENANT" "${OWNED[@]}" --policy "$POLICY" \
@@ -132,7 +132,7 @@ Run `plan` and `apply` again for each further segment; each new archive chains t
 
 ## Verify end to end
 
-`verify` reads only. It checks:
+`verify` records a `control.review_authority.incarnation` event when it opens the tenant Store. Verification preserves the archives and existing events while checking the following.
 
 - the live chain, including the sparse prefix: each kept event hashes to itself, each segment keeps exactly its accounted events and its boundary;
 - that every segment has its archive, whose manifest digest the live ledger records;

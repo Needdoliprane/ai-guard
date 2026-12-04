@@ -6,6 +6,84 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[test]
+fn release_checklist_matches_ci_and_selected_archive_contents() {
+    let checklist = include_str!("../docs/engineering/RELEASE_CHECKLIST.md");
+    let ci = run_blocks(&job(&workflow("ci.yaml"), "rust-check")).join("\n");
+    let clippy = checklist
+        .lines()
+        .find(|line| line.contains("Clippy") && line.contains("`-D warnings`"))
+        .expect("checklist Clippy profiles");
+    assert!(
+        clippy.contains("par défaut (`mysql-storage`)")
+            && clippy.contains("`--no-default-features`")
+    );
+    assert!(
+        include_str!("../Cargo.toml")
+            .lines()
+            .any(|line| line == r#"default = ["mysql-storage"]"#)
+    );
+    for features in ["", " --no-default-features"] {
+        let command =
+            format!("cargo clippy --locked --offline --all-targets{features} -- -D warnings");
+        assert!(ci.lines().any(|line| line == command), "{command}");
+    }
+
+    let release = workflow("release.yaml");
+    let verify = job(&release, "verify");
+    let selection = run_blocks(&verify).join("\n");
+    let archives = run_blocks(&job(&release, "archive_checks")).join("\n");
+    assert!(
+        archives.contains(r#"for target in "${native_targets[@]}" frontend release-metadata; do"#)
+    );
+    let archive_step = checklist
+        .lines()
+        .find(|line| {
+            line.contains("`archive_checks`")
+                && line.contains("`agentsandbox release verify-archive`")
+        })
+        .expect("checklist archive verification");
+    for (profile, native_count, total) in [("core", 2, "quatre"), ("all", 4, "six")] {
+        let case = format!("{profile})");
+        let targets = selection
+            .lines()
+            .skip_while(|line| *line != case)
+            .nth(1)
+            .and_then(|line| line.strip_prefix("native_targets=\""))
+            .and_then(|line| line.strip_suffix('"'))
+            .expect("selected native targets");
+        assert_eq!(
+            targets.split_whitespace().count(),
+            native_count,
+            "{profile}"
+        );
+        assert!(
+            archive_step.contains(&format!("{total} avec `platforms={profile}`")),
+            "{profile} must count native archives, frontend and release metadata"
+        );
+    }
+
+    let excluded = verify
+        .iter()
+        .find_map(|line| line.trim().strip_prefix("EXCLUDED_BINARIES: "))
+        .expect("declared distribution exclusion");
+    assert_eq!(excluded, "ai-guard-demo-pki");
+    assert!(
+        checklist
+            .lines()
+            .any(|line| line.contains(&format!("`{excluded}`"))
+                && line.contains("exclu des archives"))
+    );
+    let native_rule = archive_step
+        .split(". ")
+        .find(|sentence| sentence.contains("exécutable par le propriétaire"))
+        .expect("native archive member rule");
+    assert!(
+        native_rule.contains("`EXCLUDED_BINARIES`"),
+        "the native member rule must apply the distribution exclusions: {native_rule}"
+    );
+}
+
 const TAG: &str = "v0.0.1";
 
 fn workflow(name: &str) -> String {
@@ -266,6 +344,104 @@ fn frontend_archive_keeps_its_vite_attribution_requirement() {
 }
 
 #[test]
+fn non_native_release_metadata_refuses_unlisted_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = format!("ai-guard-{TAG}-release-metadata");
+    for path in ["README.txt", "manifest/README.txt"] {
+        let mut members = metadata(true);
+        members.push(Member {
+            path,
+            content: "release notes fixture\n",
+            mode: 0o644,
+        });
+        let file = archive(dir.path(), &root, &members);
+        let (ok, output) = check(&file, &root, "release-metadata");
+        assert!(!ok && output.contains(path), "unexpected {path}: {output}");
+    }
+}
+
+#[test]
+fn non_native_release_frontend_accepts_shipped_icons_and_assets_and_refuses_extra_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = format!("ai-guard-{TAG}-frontend");
+    let mut members = frontend(true);
+    members.retain(|member| member.path != "assets/app.js");
+    for path in [
+        "favicon.svg",
+        "favicon.ico",
+        "apple-touch-icon.png",
+        "assets/index-BH-7UWYv.js",
+        "assets/index-BvklI-JP.css",
+        "assets/vendor-D4A9_y8-.js",
+    ] {
+        members.push(Member {
+            path,
+            content: "public fixture\n",
+            mode: 0o644,
+        });
+    }
+    let issued = archive(dir.path(), &root, &members);
+    let (ok, output) = check(&issued, &root, "frontend");
+    assert!(ok, "shipped frontend layout refused: {output}");
+    for path in [
+        "README.txt",
+        "assets/README.txt",
+        "assets/fiche.css",
+        "licenses/README.txt",
+    ] {
+        members.push(Member {
+            path,
+            content: "public fixture\n",
+            mode: 0o644,
+        });
+        let file = archive(dir.path(), &root, &members);
+        let (ok, output) = check(&file, &root, "frontend");
+        assert!(!ok && output.contains(path), "unexpected {path}: {output}");
+        members.pop();
+    }
+    members.retain(|member| !member.path.ends_with(".js"));
+    let file = archive(dir.path(), &root, &members);
+    let (ok, output) = check(&file, &root, "frontend");
+    assert!(!ok && output.contains("JavaScript asset"), "{output}");
+}
+
+#[test]
+fn non_native_release_refuses_each_execute_bit_on_regular_files() {
+    let dir = tempfile::tempdir().unwrap();
+    for (target, mut members, path, execute_bit) in [
+        ("release-metadata", metadata(true), "NOTICE", 0o100),
+        (
+            "release-metadata",
+            metadata(true),
+            "manifest/SHA256SUMS",
+            0o010,
+        ),
+        ("release-metadata", metadata(true), "BUILD-INFO", 0o001),
+        (
+            "frontend",
+            frontend(true),
+            "licenses/vite-LICENSE.md",
+            0o100,
+        ),
+        ("frontend", frontend(true), "assets/app.js", 0o010),
+        ("frontend", frontend(true), "NOTICE", 0o001),
+    ] {
+        let member = members
+            .iter_mut()
+            .find(|member| member.path == path)
+            .unwrap();
+        member.mode |= execute_bit;
+        let root = format!("ai-guard-{TAG}-{target}");
+        let file = archive(dir.path(), &root, &members);
+        let (ok, output) = check(&file, &root, target);
+        assert!(
+            !ok && output.contains(path) && output.contains("executable"),
+            "{target} {path} (execute bit {execute_bit:o}): {output}"
+        );
+    }
+}
+
+#[test]
 fn every_release_archive_requires_a_nonempty_project_notice() {
     let dir = tempfile::tempdir().unwrap();
     for (target, mut members) in [
@@ -318,7 +494,6 @@ fn release_archive_requires_one_directory_root_and_unique_ordinary_members() {
         ("release/manifest/release-manifest.json", regular),
         ("release/manifest/sbom.cdx.json", regular),
         ("release/manifest/SHA256SUMS", regular),
-        ("release/README.txt", regular),
         ("release/NOTICE", regular),
     ];
     let root = ("release/", directory);
@@ -337,7 +512,7 @@ fn release_archive_requires_one_directory_root_and_unique_ordinary_members() {
             let mut header = Header::new_ustar();
             header.set_entry_type(kind);
             header.set_size(bytes.len() as u64);
-            header.set_mode(0o755);
+            header.set_mode(if kind.is_dir() { 0o755 } else { 0o644 });
             archive.append_data(&mut header, path, bytes).unwrap();
         }
         archive.into_inner().unwrap().finish().unwrap();
@@ -641,6 +816,59 @@ fn qualification_validates_the_release_tag_and_uploads_only_an_allow_list() {
     assert!(runs.contains("sysctl_fallback_used"));
     // The job that runs sudo and the tests never receives a write token.
     assert!(!qualification.contains("contents: write"));
+}
+
+#[test]
+fn manual_release_notes_limit_counts_utf8_bytes() {
+    let steps = run_blocks(&job(&workflow("release.yaml"), "verify"));
+    let selection = steps
+        .iter()
+        .find(|step| step.contains("INPUT_RELEASE_NOTES"))
+        .and_then(|step| step.strip_prefix("|\n"))
+        .expect("manual release selection script");
+    let scratch = tempfile::tempdir().unwrap();
+    let at_limit = "é".repeat(4096);
+    for (ending, expected_code) in [("", 0), (".", 1), ("é", 1)] {
+        let notes = format!("{at_limit}{ending}");
+        let receipt = scratch.path().join(format!("output-{}", notes.len()));
+        let result = Command::new("/bin/bash")
+            .arg("-c")
+            .arg(selection)
+            .env_clear()
+            .envs([
+                ("PATH", "/usr/bin:/bin"),
+                ("LC_ALL", "C.UTF-8"),
+                ("GITHUB_REF", "refs/heads/main"),
+                ("INPUT_VERSION", "0.0.1"),
+                ("INPUT_TAG", ""),
+                ("INPUT_RELEASE_NAME", ""),
+                ("INPUT_PRERELEASE", "auto"),
+                ("INPUT_DRAFT", "true"),
+                ("INPUT_PLATFORMS", "core"),
+            ])
+            .env("TMPDIR", scratch.path())
+            .env("GITHUB_OUTPUT", &receipt)
+            .env("INPUT_RELEASE_NOTES", &notes)
+            .output()
+            .expect("run manual selection without Git or GitHub");
+        assert_eq!(
+            result.status.code(),
+            Some(expected_code),
+            "release notes of {} UTF-8 bytes",
+            notes.len()
+        );
+        if expected_code == 0 {
+            assert!(
+                fs::read_to_string(receipt)
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == "tag=v0.0.1")
+            );
+        } else {
+            assert!(String::from_utf8_lossy(&result.stdout).contains("exceeds 8192 bytes"));
+            assert!(!receipt.exists());
+        }
+    }
 }
 
 #[test]

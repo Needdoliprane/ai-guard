@@ -287,7 +287,7 @@ fn publish_endpoint(
         .map_err(fs_error)?
         .ok_or(IpcError::UnsafeFilesystem)?;
     // Publication only writes metadata for the verified retained namespace.
-    endpoint.validate_at(&endpoints)?;
+    let generation = endpoint.checked_directory(&endpoints)?;
     let announcements = root
         .persistent_child("announcements", create_namespaces)
         .map_err(fs_error)?
@@ -306,13 +306,14 @@ fn publish_endpoint(
     if bytes.len() as u64 > MAX_RECORD_BYTES {
         return Err(IpcError::TooLarge);
     }
-    // No mutable pointer or overwrite. Partial evidence is never repaired;
-    // clients never fall back from a partial highest announcement.
-    let file = announcements
-        .persistent_create(&record_name(next), &bytes)
+    // Readers enumerate every name in announcements. Finish the record in
+    // this listener's own private generation before exposing its final name.
+    let staged = generation
+        .persistent_create("announcement.pending", &bytes)
         .map_err(fs_error)?;
-    file.persistent_sync().map_err(fs_error)?;
-    announcements.sync().map_err(fs_error)?;
+    announcements
+        .publish_record_exclusive(&staged, &record_name(next))
+        .map_err(fs_error)?;
     endpoint.validate_at(&endpoints)
 }
 
@@ -376,4 +377,79 @@ pub(crate) fn load_endpoint(role_root: &Directory) -> IpcResult<Option<EndpointR
     }
     role_root.revalidate().map_err(fs_error)?;
     Ok(Some(record.endpoint))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{broker::local_ipc::PrivateListener, control_fs::persistent::BEFORE_RECORD_WRITE};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn concurrent_discovery_only_reads_complete_announcements() -> anyhow::Result<()> {
+        let temporary = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let root = Directory::open_existing(&temporary.path().canonicalize()?)?;
+        let lease = RoleLease::acquire(&root)?;
+        let endpoints = lease.listener_root()?;
+        let mut previous = None;
+        for _ in 0..2 {
+            let listener = PrivateListener::bind_new(&endpoints)?;
+            let reader = root.clone();
+            BEFORE_RECORD_WRITE.set(Some(Box::new(move || {
+                let visible = load_endpoint(&reader)
+                    .expect("an unfinished write must not invalidate endpoint discovery");
+                assert_eq!(visible.map(|record| record.epoch()), previous);
+            })));
+            lease.publish_endpoint(listener.endpoint())?;
+            assert!(BEFORE_RECORD_WRITE.take().is_none());
+            previous = Some(listener.endpoint().epoch());
+            assert_eq!(load_endpoint(&root)?.map(|record| record.epoch()), previous);
+        }
+
+        // A partial record already present under its final name stays a refusal.
+        let announcements = root.persistent_child("announcements", false)?.unwrap();
+        announcements.persistent_create("e-0003.json", b"")?;
+        assert!(matches!(
+            load_endpoint(&root),
+            Err(IpcError::UnsafeFilesystem)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_announcement_publication_preserves_an_existing_final_name()
+    -> anyhow::Result<()> {
+        let temporary = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let root = Directory::open_existing(&temporary.path().canonicalize()?)?;
+        let lease = RoleLease::acquire(&root)?;
+        let listener = PrivateListener::bind_new(&lease.listener_root()?)?;
+        let announcements = root.persistent_child("announcements", true)?.unwrap();
+        let competing = announcements.clone();
+        BEFORE_RECORD_WRITE.set(Some(Box::new(move || {
+            competing
+                .persistent_create("e-0001.json", b"existing QA entry")
+                .unwrap();
+        })));
+
+        assert!(matches!(
+            lease.publish_endpoint(listener.endpoint()),
+            Err(IpcError::UnsafeFilesystem)
+        ));
+        assert_eq!(
+            announcements
+                .persistent_read("e-0001.json", MAX_RECORD_BYTES, &[])?
+                .unwrap()
+                .bytes(),
+            b"existing QA entry"
+        );
+        assert!(matches!(
+            load_endpoint(&root),
+            Err(IpcError::UnsafeFilesystem)
+        ));
+        Ok(())
+    }
 }

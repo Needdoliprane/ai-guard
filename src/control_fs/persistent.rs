@@ -367,6 +367,13 @@ mod enforcer_partial_append {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Observe the real interval between an exclusive create and the first write.
+    pub(crate) static BEFORE_RECORD_WRITE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl Directory {
     pub(crate) fn create_enforcer_root(&self, name: &str) -> Result<ExclusiveEnforcerRoot> {
         self.revalidate()?;
@@ -654,6 +661,10 @@ impl Directory {
                 // SAFETY: successful openat transfers exactly one owned descriptor.
                 let mut file = unsafe { File::from_raw_fd(fd) };
                 check_private_file(&file)?;
+                #[cfg(test)]
+                if let Some(observe) = BEFORE_RECORD_WRITE.take() {
+                    observe();
+                }
                 file.write_all(bytes)
                     .context("persistent record write failed")?;
                 let facts = check_private_file(&file)?;

@@ -229,7 +229,7 @@ async fn serve<T, F>(
 ) -> Response
 where
     T: Serialize + Send + 'static,
-    F: FnOnce(
+    F: FnMut(
             &crate::audit::Store,
             &crate::audit::kubernetes_session::OwnedSessionScope<'_>,
             &TenantState,
@@ -356,7 +356,7 @@ async fn confirm(request: Request) -> Response {
             )?;
             Ok(SessionConfirmationResponseV2 {
                 version: 2,
-                request_id: confirmation.request_id,
+                request_id: confirmation.request_id.clone(),
                 identity,
                 current,
             })
