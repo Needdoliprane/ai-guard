@@ -1,5 +1,22 @@
 # Validation courante
 
+## 4 décembre 2026 — intégration `run-14` Cible A (7 patches) et clôture `R14-04` / `04-007` résiduel (`claude/v1-integration-20261121`)
+
+Passe exécutée sur macOS ARM64 (Rust 1.99.1, zéro appel API fournisseur payant, zéro crate Cargo ajoutée) sur la base `7772bdb2` pour intégrer les **7 patches `run-14` Cible A** et corriger les deux défauts résiduels ouverts par la campagne (`R14-04` et `04-007` orphelin pré-watcher) :
+
+- **Intégration des 7 patches `run-14` Cible A (arbre exact vérifié `dd12416945fabc69eef7c419c5c555171d49ab33`)** : borne UTF-8 en octets sur `release_notes` (`R14-01`), alignement `RELEASE_CHECKLIST.md` (`R14-02` + test de garde), commandes opérateur natives et effets d’incarnation de rétention (`10-010`/`10-017`, `audit_retention_cli`, `human_sources_bootstrap`), inventaire fermé et bits non exécutables des archives `metadata` / `frontend` et attribution Vite (`01-001`), publication atomique exclusive des annonces d’endpoint broker Full3 (`R14-03`, `broker::discovery::tests`).
+- **P2 `R14-04` — Contention `503` sur la présence fédérée sous charge concurrente** :
+  - `src/api/auth/owned_broker_supervision.rs` et `src/api/auth/owned_broker_supervision/execution.rs` exécutent les opérations de supervision, sessions Kubernetes et exécution broker possédées sur `store_io::Lane::Control` (déjà bornées par les sémaphores dédiés `tenant.control_capacity.{presence,broker_sessions,broker_executions}` dans `control_transport`), au lieu de saturer le budget `Lane::Read` à 4 permis par tenant partagé avec les lecteurs humains.
+  - `src/audit/broker_registry/owned_supervision.rs` (`OwnedBrokerWindow::db_contended`, fenêtre d’attente in-epoch réduite de `200 ms` à `25 ms`) et `src/api/human_sources/broker_candidates.rs` (`owned_broker_job` en boucle `FnMut` bornée à `WRITER_GATE_WAIT = 5 s`) relâchent immédiatement l’époque de lecture et réessaient proprement hors époque en cas de contention in-process sur `Store.db` **avant** `BEGIN IMMEDIATE` (sans jamais réexécuter une transaction commencée ni retarder un écrivain prioritaire).
+  - `tests/broker_presence_cli.rs` durcit le harnais (échéance absolue commune depuis le lancement, une lecture agrégée par itération, conservation de la dernière erreur HTTP, arrêt propre en cas d’échec et assertion stricte de zéro `503` amont inattendu).
+- **Résiduel `04-007` — Gardien orphelin sans watcher initial** : `src/broker/enforcer/recovery.rs` (`serve_listener`) autorise la sortie propre après `10 s` d’inactivité lorsqu’un gardien détaché a été reparenté à PID 1 (`getppid() == 1`), sans cellule active, sans tâche en cours et sans aucun watcher actif même avant son premier watcher.
+- **Preuves exécutées localement (macOS ARM64, `TMPDIR=/private/tmp`)** :
+  - `cargo fmt --all -- --check` **PASS**, `cargo clippy --locked --offline --all-targets --features mysql-storage -- -D warnings` **0 avertissement**, `cargo clippy --locked --offline --all-targets --no-default-features -- -D warnings` **0 avertissement**.
+  - Régressions unitaires ciblées (`owned_broker_job_survives_db_contention_and_saturated_human_read_lane`, `concurrent_owned_broker_activity_allows_human_identity_and_writer_and_closing_is_retryable`, `broker::discovery::tests`) : **4/4 PASS** (`13,17 s`).
+  - `broker_presence_cli` groupé : **5/5 PASS** (`32,82 s`), puis 2 rejeux isolés consécutifs `human_federation_reads_two_live_broker_presences_without_workers` : **PASS** (`22,50 s` et `21,10 s`), **0 réponse `503` amont inattendue**, **0 processus `agentsandbox` résiduel**.
+  - `release_workflow_guard` : **19/19 PASS** (`3,59 s`), `audit_retention_cli` : **2/2 PASS** (`8,81 s`), `human_sources_bootstrap` : **2/2 PASS** (`0,15 s`), `third_party_notices -- check --for-release` : **337 crates acceptées**.
+- **Limites conservées explicitement** : moteurs Docker/Podman/Keycloak indisponibles pendant la passe locale ; `G05`, `G07`, `G09`, `G11` (cluster réel) et `G12` (run GitHub Actions réel) restent hors qualification.
+
 ## 4 décembre 2026 — intégration `run-13` Cible A, clôture reprise à froid `09-013` et workflow release multi-plateforme (`claude/v1-integration-20261121`)
 
 Passe exécutée sur macOS ARM64 (Rust 1.99.1, Node 25, zéro appel API fournisseur payant, zéro crate Cargo ajoutée) sur la base `bf6af532` pour intégrer les **15 patches `run-13` Cible A**, clore les défauts résiduels (`09-013`, `R13-B-02`, `R13-A-02`, `03-015`, `03-016`, `01-003`, `10-010`, `10-017`) et enrichir le workflow manuel `.github/workflows/release.yaml` :

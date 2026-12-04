@@ -390,7 +390,7 @@ mod tests {
         let temporary = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()?;
-        let root = Directory::open_existing(temporary.path())?;
+        let root = Directory::open_existing(&temporary.path().canonicalize()?)?;
         let lease = RoleLease::acquire(&root)?;
         let endpoints = lease.listener_root()?;
         let mut previous = None;
@@ -424,7 +424,7 @@ mod tests {
         let temporary = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()?;
-        let root = Directory::open_existing(temporary.path())?;
+        let root = Directory::open_existing(&temporary.path().canonicalize()?)?;
         let lease = RoleLease::acquire(&root)?;
         let listener = PrivateListener::bind_new(&lease.listener_root()?)?;
         let announcements = root.persistent_child("announcements", true)?.unwrap();

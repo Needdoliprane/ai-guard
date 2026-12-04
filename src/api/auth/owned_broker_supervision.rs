@@ -232,7 +232,7 @@ impl OwnedBrokerSupervisionIdentity {
     fn revalidated<T: Serialize>(
         &self,
         mutating: bool,
-        target: impl FnOnce(
+        mut target: impl FnMut(
             &Store,
             &HumanSourceAccess<'_>,
             &OwnedBrokerWindow<'_>,
@@ -304,7 +304,7 @@ impl OwnedBrokerSupervisionWork {
     ) -> OwnedChecked<T>
     where
         T: Serialize + Send + 'static,
-        F: FnOnce(
+        F: FnMut(
                 &Store,
                 &HumanSourceAccess<'_>,
                 &OwnedBrokerWindow<'_>,
@@ -319,11 +319,15 @@ impl OwnedBrokerSupervisionWork {
         let owned = Arc::clone(&self.identity.owned);
         let shared = Arc::clone(&self.identity.state.io);
         let tenant = Arc::clone(&self.identity.tenant.io);
+        // Owned broker supervision already carries a dedicated per-tenant
+        // presence permit from control_transport. Running on Lane::Control
+        // keeps federated broker presence isolated from the 4-slot human
+        // Lane::Read budget.
         let outcome = store_io::run(
             shared,
             Some(tenant),
-            store_io::Lane::Read,
-            true,
+            store_io::Lane::Control,
+            false,
             move || {
                 // The Arc retains the presence permit and the accepted usage in
                 // this actual job even if the response future is abandoned.
@@ -446,7 +450,7 @@ impl OwnedBrokerSupervisionIdentity {
     fn session_revalidated<T: Serialize>(
         &self,
         mutating: bool,
-        target: impl FnOnce(
+        mut target: impl FnMut(
             &Store,
             &crate::audit::kubernetes_session::OwnedSessionScope<'_>,
             &TenantState,
@@ -524,7 +528,7 @@ impl OwnedKubernetesSessionWork {
     ) -> Result<T, OwnedSessionRefusal>
     where
         T: Serialize + Send + 'static,
-        F: FnOnce(
+        F: FnMut(
                 &Store,
                 &crate::audit::kubernetes_session::OwnedSessionScope<'_>,
                 &TenantState,
@@ -542,8 +546,8 @@ impl OwnedKubernetesSessionWork {
         let outcome = store_io::run(
             shared,
             Some(tenant),
-            store_io::Lane::Read,
-            true,
+            store_io::Lane::Control,
+            false,
             move || Ok(self.identity.session_revalidated(mutating, target)),
         )
         .await;
