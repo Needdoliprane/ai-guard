@@ -8,6 +8,9 @@ Use the [engineering ledger](../../engineering/CURRENT_STATE.md), [validation](.
 
 ## Prepare storage without activating execution
 
+> [!NOTE]
+> **Historical (removed in V1):** `agentsandbox migrate-control` and sequential legacy SQLite schema migrations (2→7) were removed in native V1. New installations initialize a fresh Store15/Store16 owned source with `agentsandbox human-sources initialize-native` (see [Identity](../identity/README.md)) and enroll brokers with `agentsandbox human-sources broker-identity enroll` (see [Owned federation control](../federation-control/README.md)). Keep any pre-V1 format 2–14 database archived read-only rather than attempting an in-place migration.
+
 Use the reviewed control binary, the existing tenant database and its private control account. Stop the gateway, all brokers and every other database consumer, including automatic restarts. Preserve their runtime/enforcement anchors; a stopped gateway does not prove a worker stopped. `--confirm-control-stopped` is an operator attestation, not runtime fencing.
 
 | Schema | Reader and feature boundary |
@@ -36,6 +39,9 @@ For an existing schema 5 store, replace every installation reference below. The 
 For older sources, apply each next migration with a separate new backup: 2→3→4→5→6, following [offline storage maintenance](../../operations.md#répertoire-sqlite-privé). Update all readers together; older binaries refuse newer schemas. Preserve tenant binding, namespace, events, consumed claims, credentials and verified backups. Never replace migration with a SQLite `user_version` edit. For container-owned storage, use the existing control UID/GID and its inspected existing data volume with other consumers stopped; the [identity guide](../identity/README.md#prepare-storage-and-authority) explains that maintenance boundary. Do not guess a volume name or initialize a replacement store.
 
 ## Enable named broker registry reads
+
+> [!NOTE]
+> **Historical (removed in V1):** `agentsandbox migrate-control` (schema 6→7) was removed in native V1. Store15/Store16 owned sources initialized via `agentsandbox human-sources initialize-native` already include the owned human broker view (`GET /api/v1/human/owned/brokers`); see [Owned federation control](../federation-control/README.md).
 
 Schema7 adds the separately authorized human projection of this existing registry. It uses the **same tenant SQLite database**, broker records and human audit capacity; it adds no worker transport or automatic broker registration. Keep gateway, broker/STOP readers, native clients and the built dashboard matched to the version accepting7. Those readers retain the historical5/6 contracts; older binaries that do not recognize7 cannot reopen it. The new capability is not granted by migration, defaults or historical preparation replay.
 
@@ -130,6 +136,9 @@ The gateway derives tenant and role from the presented Bearer proof. There is no
 Human local credentials and OIDC sessions remain separate, as do AI-provider credentials. Neither an IdP administrator nor an ai-guard application role creates a runner or workload credential. These APIs do not establish a named human initiator or authenticate a complete agent/delegation chain. Follow [named access](../identity/README.md) or [SSO](../sso/README.md) for human access.
 
 ## Prepare and record a credential operation from the CLI
+
+> [!NOTE]
+> **Historical (removed in V1):** `agentsandbox workload prepare|status|apply|resume` and shared technical `runner` credentials were removed in native V1. For V1 owned broker credentials and lifecycle (`enroll`, `rotate`, `revoke`, `resume`, `status`), use `agentsandbox human-sources broker-identity` documented in [Owned federation control](../federation-control/README.md).
 
 Use the Rust operator CLI from the trusted control environment. Build the
 current `agentsandbox` binary, prepare storage schema6 or7 as above and keep
@@ -303,6 +312,9 @@ and preapproved binding/grant; reading identity or self metadata alone does
 not publish presence, prove runtime health or complete federation.
 
 ## Prepare a broker grant or revocation from the CLI
+
+> [!NOTE]
+> **Historical (removed in V1):** `agentsandbox workload prepare|apply|resume|status` was removed in native V1. Manage owned broker grants and revocations offline with `agentsandbox human-sources broker-identity {enroll,rotate,revoke,resume,status}` in [Owned federation control](../federation-control/README.md).
 
 Use the same private control file and `workload prepare/apply/resume/status`
 commands as for a credential. The two operations are distinct: issuing a

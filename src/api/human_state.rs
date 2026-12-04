@@ -13,6 +13,12 @@ use std::{
 };
 
 pub(super) const CONTEXT_TTL: Duration = Duration::from_secs(300);
+/// Within this initial freshness window, repeated `obtain` calls reuse the
+/// existing live context without churning its ID or AEAD cursor key. Once a
+/// context ages past this window, an explicit `GET /api/v1/human/identity`
+/// mints a fresh context with a renewed TTL window (still capped by credential
+/// or OIDC session expiry).
+const CONTEXT_REUSE_FRESH_WINDOW: Duration = Duration::from_secs(30);
 pub(super) const MAX_CONTEXTS: usize = 4096;
 pub(super) const MAX_OWNER_CONTEXTS: usize = 64;
 const PADDED_BYTES: usize = 512;
@@ -574,10 +580,25 @@ impl ContextRegistry {
             return Err(StateFailure::Unavailable);
         }
         Self::purge_expired(&mut entries);
-        if let Some(entry) = entries.values().find(|entry| entry.binding == binding) {
-            entry.ensure_valid()?;
-            return Ok(Arc::clone(entry));
+        let lifetime = lifetime.min(CONTEXT_TTL);
+        if lifetime.is_zero() {
+            return Err(StateFailure::Expired);
         }
+        let existing_id = entries
+            .iter()
+            .find(|(_, entry)| entry.binding == binding)
+            .map(|(id, entry)| (id.clone(), Arc::clone(entry)));
+        let replace_id = if let Some((id, entry)) = existing_id {
+            entry.ensure_valid()?;
+            let elapsed = entry.created.elapsed();
+            let remaining = entry.lifetime.saturating_sub(elapsed);
+            if elapsed < CONTEXT_REUSE_FRESH_WINDOW || lifetime <= remaining {
+                return Ok(entry);
+            }
+            Some((id, entry))
+        } else {
+            None
+        };
         if entries.values().any(|entry| {
             entry.binding.digest == binding.digest
                 && entry.binding.principal_key == binding.principal_key
@@ -587,24 +608,25 @@ impl ContextRegistry {
         }) {
             return Err(StateFailure::Revoked);
         }
+        let replacing = usize::from(replace_id.is_some());
         let own = entries
             .values()
             .filter(|entry| {
                 entry.binding.digest == binding.digest
                     || entry.binding.principal_key == binding.principal_key
             })
-            .count();
+            .count()
+            .saturating_sub(replacing);
         let tenant_own = entries
             .values()
             .filter(|entry| entry.binding.tenant_id == binding.tenant_id)
-            .count();
-        if entries.len() >= MAX_CONTEXTS || own >= MAX_OWNER_CONTEXTS || tenant_own >= *tenant_limit
+            .count()
+            .saturating_sub(replacing);
+        if entries.len().saturating_sub(replacing) >= MAX_CONTEXTS
+            || own >= MAX_OWNER_CONTEXTS
+            || tenant_own >= *tenant_limit
         {
             return Err(StateFailure::Capacity);
-        }
-        let lifetime = lifetime.min(CONTEXT_TTL);
-        if lifetime.is_zero() {
-            return Err(StateFailure::Expired);
         }
         let id = random_bytes().map_err(|_| StateFailure::Unavailable)?;
         let version = random_bytes().map_err(|_| StateFailure::Unavailable)?;
@@ -632,6 +654,10 @@ impl ContextRegistry {
             cipher: CursorCipher::new(&key)?,
             key_fingerprint: fingerprint,
         });
+        if let Some((old_id, old_entry)) = replace_id {
+            old_entry.active.store(false, Ordering::Release);
+            entries.remove(&old_id);
+        }
         entries.insert(id_hex, Arc::clone(&entry));
         Ok(entry)
     }
@@ -1118,5 +1144,65 @@ mod tests {
             ),
             "the independent broker UUID contract remains nonnil"
         );
+    }
+
+    #[test]
+    fn aged_context_renews_to_fresh_ttl_on_explicit_obtain_even_at_capacity() {
+        let registry = ContextRegistry::for_tenants(["tenant-a"]).unwrap();
+        let mut entry = registry
+            .obtain(binding(), CONTEXT_TTL, "initial-expiry".into())
+            .unwrap();
+        let original_id = entry.id.clone();
+        let original_version = entry.authorization_version.clone();
+        let original_fingerprint = entry.key_fingerprint;
+
+        // Simulate 180s elapsed (120s remaining out of 300s) without sleeping.
+        registry.entries.lock().unwrap().remove(&original_id);
+        let unique = Arc::get_mut(&mut entry).unwrap();
+        unique.created = unique
+            .created
+            .checked_sub(Duration::from_secs(180))
+            .unwrap();
+        registry
+            .entries
+            .lock()
+            .unwrap()
+            .insert(original_id.clone(), Arc::clone(&entry));
+
+        // If the caller's remaining session cap (e.g. OIDC deadline) is shorter
+        // than the existing context's remaining lifetime, do not extend it.
+        let capped = registry
+            .obtain(
+                binding(),
+                Duration::from_secs(90),
+                "shorter-oidc-expiry".into(),
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&entry, &capped));
+        assert_eq!(capped.expires_at, "initial-expiry");
+        drop(capped);
+
+        // Fill remaining per-owner slots so the owner is at MAX_OWNER_CONTEXTS.
+        for number in 1..MAX_OWNER_CONTEXTS as u128 {
+            let mut other = binding();
+            other.membership_id = uuid::Uuid::from_u128(number).to_string();
+            registry
+                .obtain(other, CONTEXT_TTL, "other-expiry".into())
+                .unwrap();
+        }
+
+        // Explicit renewal (GET /api/v1/human/identity) replaces the aged entry
+        // in-place with a brand new 300s context without hitting Capacity.
+        let renewed = registry
+            .obtain(binding(), CONTEXT_TTL, "fresh-300s-expiry".into())
+            .unwrap();
+        assert_ne!(renewed.id, original_id);
+        assert_ne!(renewed.authorization_version, original_version);
+        assert_ne!(renewed.key_fingerprint, original_fingerprint);
+        assert_eq!(renewed.expires_at, "fresh-300s-expiry");
+        assert!(
+            renewed.lifetime.saturating_sub(renewed.created.elapsed()) > Duration::from_secs(290)
+        );
+        assert!(matches!(entry.ensure_valid(), Err(StateFailure::Revoked)));
     }
 }

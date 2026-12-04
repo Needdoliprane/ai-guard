@@ -2,6 +2,7 @@ import "./style.css";
 import { el, button, icon } from "./dom.ts";
 import { HumanDashboard } from "./human-view.ts";
 import { HumanApiError } from "./human-api.ts";
+import { translateControlMessage } from "./human-messages.ts";
 import { HumanContractError } from "./human-model.ts";
 import { OidcSession, OidcSessionError } from "./oidc-session.ts";
 import { FRONTEND_IDENTITY } from "./frontend-version.ts";
@@ -64,14 +65,15 @@ function labelValue(label: string, value: string): HTMLElement {
 }
 
 function errorMessage(error: unknown): string {
-  return error instanceof HumanApiError || error instanceof HumanContractError || error instanceof OidcSessionError
+  if (error instanceof HumanApiError) return translateControlMessage(error.message, error.code);
+  return error instanceof HumanContractError || error instanceof OidcSessionError
     ? error.message
     : "Connexion au contrôle impossible. Vérifiez le service puis réessayez.";
 }
 
 function login(message = "", tone: "error" | "info" = "error") {
   const currentAuthenticationView = ++authenticationView;
-  document.title = "ai-guard · Contrôle et supervision";
+  document.title = "Connexion · ai-guard";
   const token = el("input", "text-input");
   token.id = "human-token";
   token.type = "password";
@@ -82,6 +84,10 @@ function login(message = "", tone: "error" | "info" = "error") {
   const error = el("div", tone === "info" ? "login-status" : "login-error", message);
   error.setAttribute("role", tone === "info" ? "status" : "alert");
   error.hidden = !message;
+  const authStatus = el("p", "login-status");
+  authStatus.setAttribute("role", "status");
+  authStatus.setAttribute("aria-live", "polite");
+  authStatus.hidden = true;
   const submit = el(
     "button",
     "button button-primary login-submit",
@@ -97,7 +103,7 @@ function login(message = "", tone: "error" | "info" = "error") {
     "Utilisez le credential nominatif préparé par l’opérateur. Le contrôle établit votre identité et vos accès.",
   );
   help.id = "token-help";
-  const form = el("form", "login-form", label, token, help, error, submit);
+  const form = el("form", "login-form", label, token, help, error, authStatus, submit);
 
   const sso = el("div", "login-note");
   sso.setAttribute("aria-live", "polite");
@@ -120,20 +126,29 @@ function login(message = "", tone: "error" | "info" = "error") {
         return;
       }
       const connect = button(`Se connecter avec ${status.provider_label}`, "button button-secondary", async () => {
-        connect.disabled = true; connect.textContent = "Connexion au fournisseur…";
+        connect.disabled = true;
+        connect.setAttribute("aria-busy", "true");
+        sso.setAttribute("aria-busy", "true");
+        connect.textContent = "Connexion au fournisseur…";
+        authStatus.textContent = "Connexion au fournisseur…";
+        authStatus.hidden = false;
         try { window.location.assign(await candidate.start()); }
         catch (cause) {
           if (currentAuthenticationView === authenticationView) {
+            authStatus.hidden = true;
+            authStatus.textContent = "";
             error.className = "login-error";
             error.setAttribute("role", "alert");
             error.textContent = errorMessage(cause);
             error.hidden = false;
             connect.disabled = false;
+            connect.removeAttribute("aria-busy");
+            sso.removeAttribute("aria-busy");
             connect.textContent = "Réessayer la connexion SSO";
           }
         }
       });
-      sso.replaceChildren(connect, el("p", "field-help", `Source : ${status.issuer}. Les permissions restent établies par le contrôle.`));
+      sso.replaceChildren(connect, el("p", "field-help", `Source\u00a0: ${status.issuer}. Les permissions restent établies par le contrôle.`));
       if (restoreFocus) connect.focus();
     } catch {
       if (currentAuthenticationView !== authenticationView) return;
@@ -151,8 +166,13 @@ function login(message = "", tone: "error" | "info" = "error") {
     event.preventDefault();
     const value = token.value.trim();
     if (!value) return;
+    form.setAttribute("aria-busy", "true");
+    submit.setAttribute("aria-busy", "true");
+    submit.setAttribute("aria-disabled", "true");
     submit.disabled = true;
     submit.textContent = "Connexion…";
+    authStatus.textContent = "Connexion…";
+    authStatus.hidden = false;
     error.hidden = true;
     token.value = "";
     const candidate = new HumanDashboard(root, value, { brand, themeButton }, (notice, noticeTone) => {

@@ -1725,7 +1725,21 @@ async fn first_cancel_without_manual_blob_persists_before_delivery_and_replays()
     let receipt_hash = projection.receipt().input_hash().to_owned();
     let receipt_head = projection.receipt().head().clone();
     drop(projection);
-    assert!(matches!(first, Err(BrokerErrorCodeV1::NeedsReconciliation)));
+    assert!(matches!(
+        first,
+        Ok(Response {
+            reply: BrokerReplyV1::CancelAcknowledged {
+                operation_id,
+                command_id,
+                revision,
+                delivery_status: CommandDeliveryStatusV1::NeedsReconciliation,
+                ..
+            },
+            ..
+        }) if operation_id == fixture.operation
+            && command_id == command
+            && revision == receipt_head.revision()
+    ));
     let generation = fixture
         .jobs
         .job(fixture.operation)
@@ -1760,7 +1774,21 @@ async fn first_cancel_without_manual_blob_persists_before_delivery_and_replays()
         )
         .await;
     assert!(
-        matches!(replay, Err(BrokerErrorCodeV1::NeedsReconciliation)),
+        matches!(
+            replay,
+            Ok(Response {
+                reply: BrokerReplyV1::CancelAcknowledged {
+                    operation_id,
+                    command_id,
+                    revision,
+                    delivery_status: CommandDeliveryStatusV1::NeedsReconciliation,
+                    ..
+                },
+                ..
+            }) if operation_id == fixture.operation
+                && command_id == command
+                && revision == receipt_head.revision()
+        ),
         "coverage remains explicitly incomplete after known delivery"
     );
     let replayed = fixture
@@ -1888,7 +1916,15 @@ async fn cold_cancel_route_survives_invalid_sibling_without_opening_full_writer(
     );
     assert!(matches!(
         result,
-        Err(BrokerErrorCodeV1::NeedsReconciliation)
+        Ok(Response {
+            reply: BrokerReplyV1::CancelAcknowledged {
+                operation_id,
+                command_id,
+                delivery_status: CommandDeliveryStatusV1::NeedsReconciliation,
+                ..
+            },
+            ..
+        }) if operation_id == operation && command_id == command
     ));
     assert_eq!(
         probe.attempts().len(),
@@ -2013,7 +2049,18 @@ async fn acknowledged_cancel_retry_redelivers_without_revoking_later_execution()
             command,
         )
         .await;
-    assert!(matches!(first, Err(BrokerErrorCodeV1::NeedsReconciliation)));
+    assert!(matches!(
+        first,
+        Ok(Response {
+            reply: BrokerReplyV1::CancelAcknowledged {
+                operation_id,
+                command_id,
+                delivery_status: CommandDeliveryStatusV1::NeedsReconciliation,
+                ..
+            },
+            ..
+        }) if operation_id == fixture.operation && command_id == command
+    ));
     let job = fixture.jobs.job(fixture.operation).unwrap();
     assert_eq!(
         probe.attempts(),
@@ -2102,6 +2149,83 @@ async fn acknowledged_cancel_retry_redelivers_without_revoking_later_execution()
         ],
         "a durable Cancel ACK is not a delivered stop: replay must retry delivery after the first failure"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancel_from_returns_durable_ack_and_pending_delivery_status_on_delivery_reconciliation() {
+    let fixture = Fixture::new();
+    let command = Uuid::from_u128(0x77777777777747778777777777777777);
+    let _probe = DeliveryScope::begin();
+    let first = fixture
+        .service
+        .cancel(
+            fixture.writer.stops(),
+            Arc::clone(&fixture.jobs),
+            fixture.operation,
+            command,
+        )
+        .await
+        .expect("durably committed cancel must not fail as an unaccepted error");
+    let receipt = fixture
+        .journal
+        .command_receipt(fixture.operation, command)
+        .unwrap()
+        .expect("cancel receipt must be durably recorded");
+    match &first.reply {
+        BrokerReplyV1::CancelAcknowledged {
+            operation_id,
+            command_id,
+            input_hash,
+            revision,
+            checkpoint_hash,
+            delivery_status,
+        } => {
+            assert_eq!(*operation_id, fixture.operation);
+            assert_eq!(*command_id, command);
+            assert_eq!(input_hash, receipt.input_hash());
+            assert_eq!(*revision, receipt.head().revision());
+            assert_eq!(checkpoint_hash, receipt.head().hash());
+            assert_eq!(
+                *delivery_status,
+                CommandDeliveryStatusV1::NeedsReconciliation
+            );
+        }
+        other => panic!(
+            "expected CancelAcknowledged with delivery_status=needs_reconciliation, got {}",
+            serde_json::to_string(other).unwrap()
+        ),
+    }
+    let rendered = serde_json::to_value(&first.reply).unwrap();
+    assert_eq!(
+        rendered["cancel_acknowledged"]["delivery_status"],
+        json!("needs_reconciliation")
+    );
+    assert_eq!(
+        rendered["cancel_acknowledged"]["revision"],
+        json!(receipt.head().revision())
+    );
+    // Second call with the same command succeeds delivery and returns canonical CommandAcknowledged.
+    let second = fixture
+        .service
+        .cancel(
+            fixture.writer.stops(),
+            Arc::clone(&fixture.jobs),
+            fixture.operation,
+            command,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        second.reply,
+        BrokerReplyV1::CommandAcknowledged {
+            operation_id,
+            command_id,
+            revision,
+            ..
+        } if operation_id == fixture.operation
+            && command_id == command
+            && revision == receipt.head().revision()
+    ));
 }
 
 #[path = "recovery_epoch_tests.rs"]

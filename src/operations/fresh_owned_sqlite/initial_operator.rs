@@ -35,7 +35,9 @@ impl InitialOwnedOperator<'_> {
                 .into_iter()
                 .all(|(value, maximum)| !value.trim().is_empty()
                     && value.len() <= maximum
-                    && !value.chars().any(char::is_control)),
+                    && !value
+                        .chars()
+                        .any(crate::identity::is_forbidden_identity_char)),
             "invalid initial operator name or organization"
         );
         ensure!(
@@ -224,6 +226,33 @@ fn interruption_after_initial_commit_preserves_credential_without_publishing() -
         })?;
     assert_eq!(identity_operations, 3);
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn initial_operator_validation_rejects_bidi_controls_in_name_and_organization() {
+    for bad in [
+        "Eve Admin\u{202E}",
+        "Alice\u{200E}",
+        "Bob\u{061C}",
+        "Carol\u{2066}",
+    ] {
+        assert!(
+            InitialOwnedOperator::administrator(bad, "acme")
+                .validate()
+                .is_err(),
+            "name {bad:?} must be rejected"
+        );
+        assert!(
+            InitialOwnedOperator::administrator("Alice Admin", bad)
+                .validate()
+                .is_err(),
+            "organization {bad:?} must be rejected"
+        );
+    }
+    InitialOwnedOperator::administrator("Alice Admin", "acme-org")
+        .validate()
+        .unwrap();
 }
 
 impl PreparedInitialOperator {

@@ -92,6 +92,7 @@ fn install(actor: Arc<StopActor>, clock: Option<Arc<NativeHostClock>>) -> Enforc
                 }
             };
             actor.native_ready.store(true, Ordering::SeqCst);
+            let mut reopen_failures: u32 = 0;
             let managed = loop {
                 match actor.failures.execute(
                     &runtime,
@@ -103,12 +104,16 @@ fn install(actor: Arc<StopActor>, clock: Option<Arc<NativeHostClock>>) -> Enforc
                     Some(settled) => break settled.value,
                     None => {
                         failed(&actor);
-                        std::thread::sleep(Duration::from_secs(1));
+                        reopen_failures = reopen_failures.saturating_add(1);
+                        std::thread::sleep(crate::broker::enforcer::stop_backoff(
+                            reopen_failures.saturating_sub(1),
+                        ));
                     }
                 }
             };
             let mut stopping = false;
             let mut last_ns = None;
+            let mut stop_failures: u32 = 0;
             loop {
                 stopping |= stop_due(&actor.registration, clock.as_deref(), &mut last_ns)
                     || actor.stop.load(Ordering::SeqCst);
@@ -125,8 +130,11 @@ fn install(actor: Arc<StopActor>, clock: Option<Arc<NativeHostClock>>) -> Enforc
                         target(&actor),
                         managed.stop_snapshot_owned_native(&actor.registration.owned),
                     );
+                    let mut settled_stopped = false;
                     let failed = match result {
                         Some(settled) => {
+                            let confirmed_stopped = settled.value.kill_failure.is_none()
+                                && crate::runtime::stopped_process(&settled.value.observation);
                             actor
                                 .failures
                                 .observed_stop(target(&actor), settled.value.observation);
@@ -136,10 +144,18 @@ fn install(actor: Arc<StopActor>, clock: Option<Arc<NativeHostClock>>) -> Enforc
                                     .returned(target(&actor), cause, settled.proof);
                                 true
                             } else {
+                                settled_stopped = confirmed_stopped;
                                 false
                             }
                         }
-                        None => true,
+                        None => {
+                            if actor.failures.last_settled_container_absent() {
+                                settled_stopped = true;
+                                false
+                            } else {
+                                true
+                            }
+                        }
                     };
                     if let Ok(mut value) = actor.value.lock() {
                         value.phase = StopPhaseV1::Quarantined;
@@ -147,6 +163,20 @@ fn install(actor: Arc<StopActor>, clock: Option<Arc<NativeHostClock>>) -> Enforc
                             value.stop_failures = value.stop_failures.saturating_add(1);
                         }
                     }
+                    if settled_stopped {
+                        // Container confirmed stopped or absent; exit this
+                        // recovery stop loop cleanly instead of spinning every 250ms.
+                        return;
+                    }
+                    if failed {
+                        stop_failures = stop_failures.saturating_add(1);
+                    } else {
+                        stop_failures = 0;
+                    }
+                    std::thread::sleep(crate::broker::enforcer::stop_backoff(
+                        stop_failures.saturating_sub(1),
+                    ));
+                    continue;
                 }
                 // A stopped observation never drains an older start. Keep
                 // this exact immutable snapshot/context and original deadline.

@@ -150,8 +150,10 @@ impl DurableAuthenticationAudit {
             let tx = probe.transaction_with_behavior(TransactionBehavior::Deferred)?;
             backing.verify(&tx)?;
             let replay = format::replay(&tx, installation_id, &policy, &redactor, None)?;
-            let quick: String = tx.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
-            ensure!(quick == "ok", AuthenticationAuditFailureV1::Integrity);
+            ensure!(
+                crate::audit::sqlite_integrity_check(&tx)?.is_none(),
+                AuthenticationAuditFailureV1::Integrity
+            );
             backing.verify(&tx)?;
             tx.commit()?;
             replay.verified
@@ -820,8 +822,10 @@ impl DurableAuthenticationAudit {
             restored == *expected,
             AuthenticationAuditFailureV1::Integrity
         );
-        let quick: String = destination.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
-        ensure!(quick == "ok", AuthenticationAuditFailureV1::Integrity);
+        ensure!(
+            crate::audit::sqlite_integrity_check(&destination)?.is_none(),
+            AuthenticationAuditFailureV1::Integrity
+        );
         backing.verify(&destination)?;
         destination.close().map_err(|(_, error)| error)?;
         // This is a new, now closed inode protected by the retained guard.

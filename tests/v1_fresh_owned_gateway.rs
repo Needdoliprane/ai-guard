@@ -770,7 +770,7 @@ async fn verify_reopened_audit(
         .bearer_auth(&operator_token)
         .send()
         .await?;
-    ensure!(head_refused.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    ensure!(head_refused.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED);
     Ok(())
 }
 

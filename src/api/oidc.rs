@@ -482,7 +482,6 @@ impl OidcGateway {
         if !self.has_fresh_session_digest(&digest)? {
             return Err(credential_invalid());
         }
-        self.audit.verify().map_err(|_| audit_unavailable())?;
         self.authenticate_digest(digest, None)
     }
 
@@ -521,10 +520,10 @@ impl OidcGateway {
         if !session_fresh(session) {
             return Err(credential_invalid());
         }
+        self.active_binding_at(&session.binding, source)?;
         if session.proof.mapping_revision != self.config.mapping.revision {
             return Err(credential_invalid());
         }
-        self.active_binding_at(&session.binding, source)?;
         if session.rotating {
             return Err(credential_invalid());
         }
@@ -532,8 +531,14 @@ impl OidcGateway {
         Ok(session.proof.clone())
     }
     pub(super) fn reauthenticate(&self, proof: &OidcHumanProof) -> ApiResult<()> {
-        self.audit.verify().map_err(|_| audit_unavailable())?;
-        self.reauthenticate_at(proof, None)
+        match self.reauthenticate_at(proof, None) {
+            Ok(()) => Ok(()),
+            Err(error) if error.0 == StatusCode::UNAUTHORIZED => {
+                self.audit.verify().map_err(|_| audit_unavailable())?;
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn reauthenticate_owned(

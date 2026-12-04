@@ -54,10 +54,27 @@ pub use server::{
 const MAX_SLOTS: u32 = 1024;
 const MAX_FRAME: u32 = 512 * 1024;
 const MAX_SLOT_QUERY: usize = 32;
-const IO_TIMEOUT: Duration = Duration::from_secs(3);
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(45);
-const HEALTH_WINDOW: Duration = Duration::from_millis(750);
+const HEALTH_WINDOW: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(100);
+
+const STOP_BACKOFF: [Duration; 7] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+];
+
+pub(in crate::broker::enforcer) fn stop_backoff(consecutive_failures: u32) -> Duration {
+    let index = usize::try_from(consecutive_failures)
+        .unwrap_or(STOP_BACKOFF.len() - 1)
+        .min(STOP_BACKOFF.len() - 1);
+    STOP_BACKOFF[index]
+}
 
 pub type EnforcerResult<T> = Result<T, EnforcerError>;
 

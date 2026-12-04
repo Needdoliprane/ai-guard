@@ -201,10 +201,16 @@ impl FindingCode {
 catalogue! {
     // ---- layout -----------------------------------------------------------
     LayoutHistoricalConfigDir = "layout.historical_config_dir" {
-        axis: Layout, status: Info, basis: Observed,
-        message: "This directory has the historical layout created by agentsandbox init: private control directories (secrets, mounted-secrets, sessions and pending) and optional decision-engine projections.",
-        action: "No action is needed. The commands init, up, down, run, worker-status, worker-resume, worker-stop, export-workspace and providers read this layout.",
-        commands: &[product(&["init"], &[])],
+        axis: Layout, status: Warning, basis: Observed,
+        message: "This directory has the historical layout created by agentsandbox init (secrets, mounted-secrets, sessions and pending). In V1, init alone does not create an owned tenant Store or a nominative operator.",
+        action: "To initialize the local V1 Compose stack on a fresh volume, run agentsandbox up --config-dir {target} --initialize-new --initial-operator-name NAME --initial-operator-organization ORG. For a host-native SQLite installation under an existing mode 0700 private parent, run agentsandbox human-sources initialize-native --output-dir DIR --tenant-id default --initial-operator-name NAME --initial-operator-organization ORG and inspect its tenants.json with ai-guard-diagnose --tenants-file FILE. Direct legacy worker commands are removed in V1; use agentsandbox broker for worker lifecycle operations.",
+        commands: &[
+            product(&["init"], &[]),
+            product(&["up"], &["--config-dir", "--initialize-new", "--initial-operator-name", "--initial-operator-organization"]),
+            product(&["human-sources", "initialize-native"], &["--output-dir", "--tenant-id", "--initial-operator-name", "--initial-operator-organization"]),
+            product(&["broker"], &[]),
+            tool(&["--tenants-file"]),
+        ],
     }
     LayoutPreparedInstallation = "layout.prepared_installation" {
         axis: Layout, status: Info, basis: Observed,
@@ -242,21 +248,21 @@ catalogue! {
     LayoutTargetAbsent = "layout.target_absent" {
         axis: Layout, status: Error, basis: Observed,
         message: "The inspected directory does not exist.",
-        action: "For a native V1 local installation run agentsandbox human-sources initialize-native --output-dir {target} --tenant-id default, then inspect it with ai-guard-diagnose --tenants-file DIR/tenants.json. For an SSO installation run agentsandbox setup prepare --input MANIFEST --output-dir NEW_DIR. If a preparation was interrupted, pass the retained staging directory that setup prepare printed as --installation-dir DIR.",
+        action: "For a native V1 local installation with an initial administrator, create an existing mode 0700 private parent directory first (install -d -m 0700 PRIVATE_PARENT) and run agentsandbox human-sources initialize-native --output-dir {target} --tenant-id default --initial-operator-name NAME --initial-operator-organization ORG (omit the operator options only if no initial administrator is needed), then inspect it with ai-guard-diagnose --tenants-file DIR/tenants.json. For an SSO installation run agentsandbox setup prepare --input MANIFEST --output-dir NEW_DIR. If a preparation was interrupted, pass the retained staging directory that setup prepare printed as --installation-dir DIR.",
         variants: &[
             TextVariant {
                 name: "default",
                 message: Some("No target was given and the default directory .agentsandbox does not exist in the current directory."),
-                action: Some("If an installation exists elsewhere, pass it with --config-dir DIR or --installation-dir DIR. For a native V1 local installation, pass --tenants-file FILE, or create one here with agentsandbox human-sources initialize-native --output-dir {target} --tenant-id default; for an SSO installation run agentsandbox setup prepare --input MANIFEST --output-dir NEW_DIR. If a preparation was interrupted, pass the retained staging directory that setup prepare printed as --installation-dir DIR."),
+                action: Some("If an installation exists elsewhere, pass it with --config-dir DIR or --installation-dir DIR. For a native V1 local installation, pass --tenants-file FILE, or first create a mode 0700 private parent directory (install -d -m 0700 PRIVATE_PARENT) and run agentsandbox human-sources initialize-native --output-dir {target} --tenant-id default --initial-operator-name NAME --initial-operator-organization ORG (omit the operator options only if no initial administrator is needed); for an SSO installation run agentsandbox setup prepare --input MANIFEST --output-dir NEW_DIR. If a preparation was interrupted, pass the retained staging directory that setup prepare printed as --installation-dir DIR."),
             },
             TextVariant {
                 name: "given",
                 message: Some("The directory given on the command line does not exist."),
-                action: Some("Check the path first: if the installation is elsewhere, run this tool again with that directory or --tenants-file FILE. To create a native V1 local installation at this path run agentsandbox human-sources initialize-native --output-dir {target} --tenant-id default, then inspect it with ai-guard-diagnose --tenants-file DIR/tenants.json; for an SSO installation run agentsandbox setup prepare --input MANIFEST --output-dir NEW_DIR. If a preparation was interrupted, pass the retained staging directory that setup prepare printed as --installation-dir DIR."),
+                action: Some("Check the path first: if the installation is elsewhere, run this tool again with that directory or --tenants-file FILE. To create a native V1 local installation with an initial administrator at this path, first create a mode 0700 private parent directory (install -d -m 0700 PRIVATE_PARENT) and run agentsandbox human-sources initialize-native --output-dir {target} --tenant-id default --initial-operator-name NAME --initial-operator-organization ORG (omit the operator options only if no initial administrator is needed), then inspect it with ai-guard-diagnose --tenants-file DIR/tenants.json; for an SSO installation run agentsandbox setup prepare --input MANIFEST --output-dir NEW_DIR. If a preparation was interrupted, pass the retained staging directory that setup prepare printed as --installation-dir DIR."),
             },
         ],
         commands: &[
-            product(&["human-sources", "initialize-native"], &["--output-dir", "--tenant-id"]),
+            product(&["human-sources", "initialize-native"], &["--output-dir", "--tenant-id", "--initial-operator-name", "--initial-operator-organization"]),
             product(&["setup", "prepare"], &["--input", "--output-dir"]),
             tool(&["--tenants-file", "--config-dir", "--installation-dir"]),
         ],
@@ -264,7 +270,7 @@ catalogue! {
     LayoutUnrecognized = "layout.unrecognized" {
         axis: Layout, status: Error, basis: Observed,
         message: "This directory exists but holds neither the historical layout nor a prepared installation: it is not an ai-guard installation.",
-        action: "Give the directory of an existing installation, or create a new one in a new directory with agentsandbox human-sources initialize-native --output-dir DIR --tenant-id default (local) or agentsandbox setup prepare --input MANIFEST --output-dir NEW_DIR (SSO).",
+        action: "Give the directory of an existing installation, or create a new one in a new directory with agentsandbox human-sources initialize-native --output-dir DIR --tenant-id default --initial-operator-name NAME --initial-operator-organization ORG (local, with an initial administrator) or agentsandbox setup prepare --input MANIFEST --output-dir NEW_DIR (SSO).",
         variants: &[
             TextVariant {
                 name: "gateway_files",
@@ -278,7 +284,7 @@ catalogue! {
             },
         ],
         commands: &[
-            product(&["human-sources", "initialize-native"], &["--output-dir", "--tenant-id"]),
+            product(&["human-sources", "initialize-native"], &["--output-dir", "--tenant-id", "--initial-operator-name", "--initial-operator-organization"]),
             product(&["setup", "prepare"], &["--input", "--output-dir"]),
             tool(&["--tenants-file", "--oidc-config"]),
         ],
@@ -335,8 +341,8 @@ catalogue! {
     }
     LayoutLegacyCommandsDoNotReadThisLayout = "layout.legacy_commands_do_not_read_this_layout" {
         axis: Layout, status: Info, basis: Inferred,
-        message: "The commands init, up, down, run, worker-status, worker-resume, worker-stop, export-workspace and providers read a historical config directory. Online audit checks with verify-audit authenticate with a nominative operator credential file rather than reading this layout directly.",
-        action: "Use a separate historical config directory for those legacy commands. For an online tenant audit check, run agentsandbox verify-audit --credential-file FILE --gateway URL with a nominative operator credential holding ReadTenantMetadata. The gateway reads the installation through its registry and its OIDC file.",
+        message: "The local Compose commands init, up, down and providers read a historical config directory, not a prepared installation directory. Online audit checks with verify-audit authenticate with a nominative operator credential file rather than reading this layout directly.",
+        action: "Use a separate config directory for init, up, down and providers. For an online tenant audit check, run agentsandbox verify-audit --credential-file FILE --gateway URL with a nominative operator credential holding ReadTenantMetadata. The gateway reads the installation through its registry and its OIDC file.",
         commands: &[product(&["verify-audit"], &["--credential-file", "--gateway"])],
     }
     LayoutReferencesOutsideInspectedRoot = "layout.references_outside_inspected_root" {
@@ -380,16 +386,21 @@ catalogue! {
 
     // ---- topology ---------------------------------------------------------
     TopologySingleLocalTenant = "topology.single_local_tenant" {
-        axis: Topology, status: Info, basis: Inferred,
+        axis: Topology, status: Warning, basis: Inferred,
         consumer: "agentsandbox gateway",
-        message: "A gateway started without a tenant registry serves one tenant, named local.",
-        action: "No action is needed. For several tenants, start the gateway with a tenant registry.",
-        commands: &[product(&["gateway"], &[])],
+        message: "No tenant registry was inspected with this historical config directory. In V1, agentsandbox gateway refuses to start without owned human sources (--human-sources-manifest, --tenants-file and --human-control-config-revision).",
+        action: "Pass the native installation's tenants.json to ai-guard-diagnose --tenants-file FILE to inspect its declared tenants, or initialize a native V1 installation with agentsandbox human-sources initialize-native or agentsandbox up --initialize-new.",
+        commands: &[
+            product(&["gateway"], &["--human-sources-manifest", "--tenants-file", "--human-control-config-revision"]),
+            product(&["human-sources", "initialize-native"], &[]),
+            product(&["up"], &["--initialize-new"]),
+            tool(&["--tenants-file"]),
+        ],
     }
     TopologyRegistryTenants = "topology.registry_tenants" {
         axis: Topology, status: Info, basis: Declared,
         consumer: "agentsandbox gateway",
-        message: "The tenant registry declares the tenants counted in this report. Each tenant has its own store and its own technical keys.",
+        message: "The tenant registry declares the tenants counted in this report. Each tenant has its own isolated store.",
         action: "No action is needed.",
         commands: &[product(&["gateway"], &[])],
     }
@@ -668,7 +679,7 @@ catalogue! {
         axis: Tenants, status: Error, basis: Inferred,
         consumer: "agentsandbox gateway",
         message: "A tenant entry has a missing or empty store reference or key file reference.",
-        action: "Write the references of each listed tenant: its store and, when using legacy technical tokens instead of owned nominative identities, both non-empty key files.",
+        action: "Write the store reference of each listed tenant and omit runner_token_file and viewer_token_file for owned nominative tenants (partial or empty key file references are refused).",
         commands: &[product(&["gateway"], &[])],
     }
     RegistryStorageInvalid = "registry.storage_invalid" {
@@ -785,7 +796,7 @@ catalogue! {
             TextVariant {
                 name: "single_local",
                 message: Some("A historical config directory and an OIDC file were inspected without a tenant registry, so the tenant set and the capacity plan were not compared."),
-                action: Some("A gateway started without a registry serves the single tenant local: a version 1 file needs no capacity plan, and the plan of a version 2 file must name exactly local. If the gateway is started with a registry, pass it with --tenants-file FILE."),
+                action: Some("In V1, a gateway with owned human sources requires an explicit tenant registry rather than an implicit local tenant. Pass the installation's registry with --tenants-file FILE, or inspect the prepared installation with --installation-dir DIR."),
             },
         ],
         commands: &[tool(&["--tenants-file", "--oidc-config", "--installation-dir"])],

@@ -19,7 +19,10 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use sha2::{Digest, Sha256};
-use std::{fmt, path::Path};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 /// Control channel of one execution: owned broker binding or runner transport.
@@ -678,4 +681,151 @@ fn credentials_from_binding(
     };
     credentials.validate_retained()?;
     Ok(Some(credentials))
+}
+
+/// Remove a staged `<config_dir>/sessions/<operation_id>.tar` archive using
+/// anchored, no-follow directory checks so sensitive tar copies never linger
+/// after import completion or failure. Returns `Ok(true)` if removed.
+pub(crate) fn purge_staged_session_archive(config_dir: &Path, operation_id: Uuid) -> Result<bool> {
+    ensure!(
+        !operation_id.is_nil(),
+        "session archive operation identity must not be nil"
+    );
+    let config = match Directory::open_existing(config_dir) {
+        Ok(dir) => dir,
+        Err(error) if is_not_found_error(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let sessions = match config.open_existing_child("sessions") {
+        Ok(dir) => dir,
+        Err(error) if is_not_found_error(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let archive_name = format!("{operation_id}.tar");
+    if sessions
+        .private_entry(std::ffi::OsStr::new(&archive_name))?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let dir_fd = sessions.try_clone_file()?;
+        let c_name = std::ffi::CString::new(archive_name.as_str())
+            .context("invalid staged session archive name")?;
+        // SAFETY: `dir_fd` owns a validated private directory FD opened with
+        // O_NOFOLLOW|O_DIRECTORY and `c_name` is a single validated filename.
+        let unlinked = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
+        if unlinked < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return Ok(false);
+            }
+            return Err(err).context("failed to unlink staged session archive");
+        }
+        sessions.sync()?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let target = sessions.path().join(&archive_name);
+        match std::fs::remove_file(&target) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err).context("failed to unlink staged session archive"),
+        }
+    }
+}
+
+fn is_not_found_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|source| {
+        source
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+/// RAII cleanup guard ensuring `<config_dir>/sessions/<operation_id>.tar` is
+/// unlinked immediately on import/execution failure, panic, or normal completion.
+pub(crate) struct StagedSessionArchiveGuard {
+    config_dir: PathBuf,
+    operation_id: Uuid,
+    armed: bool,
+}
+
+impl StagedSessionArchiveGuard {
+    pub(crate) fn new(config_dir: PathBuf, operation_id: Uuid) -> Self {
+        Self {
+            config_dir,
+            operation_id,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn purge_now(&mut self) -> Result<bool> {
+        self.armed = false;
+        purge_staged_session_archive(&self.config_dir, self.operation_id)
+    }
+}
+
+impl Drop for StagedSessionArchiveGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = purge_staged_session_archive(&self.config_dir, self.operation_id);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod staged_archive_cleanup_tests {
+    use super::*;
+    use std::{fs, io::Write, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn staged_session_archive_guard_purges_on_drop_and_after_successful_import() {
+        let temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let config_dir = temp.path().canonicalize().unwrap().join("config");
+        let config = Directory::open_or_create(&config_dir).unwrap();
+        let sessions = config.child("sessions").unwrap();
+
+        // (a) Drop / failure path: RAII guard unlinks `<config_dir>/sessions/<op>.tar`.
+        let failed_op = Uuid::new_v4();
+        let failed_name = format!("{failed_op}.tar");
+        {
+            let mut file = sessions
+                .create_private_entry(std::ffi::OsStr::new(&failed_name))
+                .unwrap();
+            file.write_all(b"synthetic staged archive").unwrap();
+            file.sync_all().unwrap();
+            let _guard = StagedSessionArchiveGuard::new(config_dir.clone(), failed_op);
+            assert!(sessions.path().join(&failed_name).exists());
+        }
+        assert!(
+            !sessions.path().join(&failed_name).exists(),
+            "RAII guard drop must unlink staged .tar archive on failure/abort"
+        );
+
+        // (b) Successful import path: explicit purge_now unlinks staged .tar immediately.
+        let imported_op = Uuid::new_v4();
+        let imported_name = format!("{imported_op}.tar");
+        {
+            let mut file = sessions
+                .create_private_entry(std::ffi::OsStr::new(&imported_name))
+                .unwrap();
+            file.write_all(b"synthetic imported archive").unwrap();
+            file.sync_all().unwrap();
+        }
+        let mut guard = StagedSessionArchiveGuard::new(config_dir.clone(), imported_op);
+        assert!(guard.purge_now().unwrap());
+        assert!(
+            !sessions.path().join(&imported_name).exists(),
+            "successful import cleanup must remove staged .tar from disk"
+        );
+        // Second purge is an idempotent no-op.
+        assert!(!purge_staged_session_archive(&config_dir, imported_op).unwrap());
+    }
 }

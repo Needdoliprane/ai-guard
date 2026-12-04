@@ -60,7 +60,7 @@ export function discoveryRequestAllowed(raw, method, config) {
     if (url.pathname === callback) return true;
     if (url.pathname.startsWith("/api/v1/human/")) return true;
     if (url.pathname === "/favicon.svg") return url.search === "" || url.search === "?v=ovpt-20261030";
-    return !url.search && (["/", complete, oidcStatus, "/api/v1/status",
+    return !url.search && (["/", complete, oidcStatus, "/favicon.ico", "/apple-touch-icon.png", "/api/v1/status",
       "/api/v1/gateway/status"].includes(url.pathname) || /^\/assets\/[\w.-]+$/.test(url.pathname));
   }
   if (url.origin !== config.issuer.origin) return false;

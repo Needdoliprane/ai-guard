@@ -5,22 +5,32 @@
 import { button, el } from "./dom.ts";
 import { formatDate } from "./format.ts";
 import { HumanSuperseded, type HumanApiClient } from "./human-api.ts";
+import { translateControlMessage } from "./human-messages.ts";
 import type { HumanContext } from "./human-model.ts";
-import { SESSION_PREPARE_TTL_MS, TARGET_PROBLEM_TEXT, preparationExpired, sessionLaunchOffers, targetReferenceProblem,
+import { sessionStopAvailable } from "./delegation-model.ts";
+import { isNonNilCanonicalUuid } from "./session-message-model.ts";
+import { SESSION_PREPARE_TTL_MS, TARGET_PROBLEM_TEXT, preparationExpired, sessionLaunchOffers, targetReferenceProblems,
   type SessionConversationBinding, type SessionLaunchReceipt, type SessionPrepareReceipt } from "./session-launch-model.ts";
 import { LAUNCH_OUTCOME_UNKNOWN, SESSION_PHASE_TEXT, SessionLaunchJourney, launchContextLost } from "./session-launch-flow.ts";
+import { SessionStopWidget } from "./session-stop-view.ts";
 
+export interface PendingSessionOperation {
+  kind: "prepare" | "launch";
+  operationId: string;
+}
 export interface SessionLaunchHost {
   context: HumanContext;
-  api: Pick<HumanApiClient, "sessionPrepare" | "sessionLaunch">;
+  api: Pick<HumanApiClient, "sessionPrepare" | "sessionLaunch"> & Partial<Pick<HumanApiClient, "sessionPreparation" | "sessionStop">>;
   /** A refusal whose reason could not be read: the host reads the identity again and withdraws what became forbidden. */
   onAccessDoubt: () => void;
   onReadStateChange: () => void;
   /** A committed launch receipt: the host may derive the real conversation destination of the send-instruction journey. */
   onLaunched?: (receipt: SessionLaunchReceipt) => void;
+  /** Operation preserved across a context expiration so the operator can check or reconcile its status. */
+  recoveredOperation?: PendingSessionOperation | null;
   now?: () => number;
 }
-const mono = (text: string) => el("span", "mono", text);
+const mono = (text: string) => el("span", "mono mono-wrap", text);
 const shortHash = (hash: string) => `${hash.slice(0, 12)}…${hash.slice(-8)}`;
 function row(label: string, value: HTMLElement | string) {
   return el("div", "sl-row", el("span", "sl-row-label", label), typeof value === "string" ? el("span", "sl-row-value", value) : value);
@@ -36,50 +46,107 @@ export class SessionLaunchView {
   #expiryTimer: ReturnType<typeof setTimeout> | undefined;
   /** The exact prepare intent last sent, kept so a retry replays the identical body (same operation, same deadline). */
   #intent: { target: string; revision: number; expiresAt: string; key: string } | null = null;
-  #problem: "target" | "revision" | null = null;
+  #problems: ("target" | "revision")[] = [];
+  #recoveredOperation: PendingSessionOperation | null = null;
+  #reconcilingRecovery = false;
+  #recoveryNotice = "";
+  #stopWidget: SessionStopWidget | null = null;
+  #stopSessionId: string | null = null;
   #announce = el("p", "sr-only"); #said = "";
   #targetInput = el("input", "text-input sl-input");
   #revisionInput = el("input", "text-input sl-input");
   #problemSlot = el("div", "sl-notice-slot");
   #offerSlot = el("div", "sl-notice-slot");
-  #prepareButton = button("Préparer le lancement", "button button-primary", () => { void this.#prepare(); });
-  #resetButton = button("Recommencer", "button button-secondary", () => this.#reset());
+  #recoverySlot = el("div", "sl-notice-slot");
+  #prepareButton = el("button", "button button-primary", "Préparer le lancement");
+  #resetButton = button("Recommencer", "button button-secondary", () => { if (!this.#journey.sending) this.#reset(); });
+  #formEl = el("form", "sl-form-fields");
   #form = el("section", "panel sl-form");
   #status = el("section", "sl-status");
   #result = el("section", "sl-result");
 
   constructor(host: SessionLaunchHost) {
     this.#host = host;
+    this.#recoveredOperation = host.recoveredOperation ?? null;
     this.#announce.setAttribute("role", "status"); this.#announce.setAttribute("aria-live", "polite");
+    this.#status.tabIndex = -1;
+    this.#formEl.noValidate = true;
+    this.#formEl.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void this.#prepare();
+    });
+
+    this.#targetInput.id = "sl-target";
     this.#targetInput.type = "text"; this.#targetInput.autocomplete = "off"; this.#targetInput.spellcheck = false;
     this.#targetInput.placeholder = "00000000-0000-0000-0000-000000000000"; this.#targetInput.dataset.focusKey = "sl-target";
-    this.#targetInput.setAttribute("aria-label", "Identifiant opaque de la cible de lancement");
+    this.#targetInput.setAttribute("aria-describedby", "sl-target-help");
+
+    this.#revisionInput.id = "sl-revision";
     this.#revisionInput.type = "text"; this.#revisionInput.inputMode = "numeric"; this.#revisionInput.autocomplete = "off";
     this.#revisionInput.placeholder = "1"; this.#revisionInput.dataset.focusKey = "sl-revision";
-    this.#revisionInput.setAttribute("aria-label", "Révision attendue de la cible");
-    this.#targetInput.addEventListener("input", () => { if (this.#problem !== null) { this.#problem = null; this.#paintForm(); } });
-    this.#revisionInput.addEventListener("input", () => { if (this.#problem !== null) { this.#problem = null; this.#paintForm(); } });
+    this.#revisionInput.setAttribute("aria-describedby", "sl-revision-help");
+
+    this.#targetInput.addEventListener("input", () => {
+      if (this.#problems.includes("target")) {
+        this.#problems = this.#problems.filter((item) => item !== "target");
+        this.#paintForm();
+      }
+    });
+    this.#revisionInput.addEventListener("input", () => {
+      if (this.#problems.includes("revision")) {
+        this.#problems = this.#problems.filter((item) => item !== "revision");
+        this.#paintForm();
+      }
+    });
+
+    this.#prepareButton.type = "submit";
+    this.#prepareButton.dataset.focusKey = "sl-prepare";
+    this.#prepareButton.addEventListener("click", (event) => {
+      event.preventDefault();
+      if (!this.#journey.sending && !this.#prepareButton.disabled && this.#prepareButton.getAttribute?.("aria-disabled") !== "true") {
+        void this.#prepare();
+      }
+    });
     this.#resetButton.dataset.focusKey = "sl-reset";
+
+    const targetLabel = el("label", "field-label", "Cible de lancement (identifiant opaque)");
+    targetLabel.htmlFor = this.#targetInput.id;
+    const targetHelp = el("p", "field-help", "UUID de la cible de lancement fourni par l’opérateur pour le projet/source autorisé. Une cible inconnue ou inactive est refusée par le contrôle.");
+    targetHelp.id = "sl-target-help";
+
+    const revisionLabel = el("label", "field-label", "Révision attendue de la cible");
+    revisionLabel.htmlFor = this.#revisionInput.id;
+    const revisionHelp = el("p", "field-help", "Numéro de révision fourni par l’opérateur avec l’identifiant de la cible. En cas de conflit de révision, demandez la révision à jour à l’opérateur avant de préparer à nouveau.");
+    revisionHelp.id = "sl-revision-help";
+
     // Keep the form inputs permanently attached so typing never detaches or blurs the active field.
-    this.#form.append(
-      el("h2", "", "Nouvelle session IA"),
-      el("p", "muted", "Le contrôle résout la cible, le fournisseur, le mode d’authentification et les ressources. Le navigateur ne fournit qu’une référence opaque publiée par le contrôle : ni chemin hôte, ni argv, ni image, ni credential."),
-      el("div", "sl-field", el("label", "field-label", "Cible de lancement (identifiant opaque)"), this.#targetInput,
-        el("p", "field-help", "UUID publié par le contrôle pour le projet/source autorisé. Une cible inconnue ou inactive est refusée par le contrôle.")),
-      el("div", "sl-field", el("label", "field-label", "Révision attendue de la cible"), this.#revisionInput,
-        el("p", "field-help", "Révision publiée par le contrôle. Si elle a changé, le contrôle signale un conflit et la cible est relue.")),
+    // Status and validation alerts appear ABOVE the actions so they remain visible above the fold.
+    this.#formEl.append(
+      el("div", "sl-field", targetLabel, this.#targetInput, targetHelp),
+      el("div", "sl-field", revisionLabel, this.#revisionInput, revisionHelp),
+      this.#recoverySlot,
       this.#problemSlot,
       this.#offerSlot,
+      this.#status,
       el("div", "sl-actions", this.#prepareButton, this.#resetButton));
-    this.element.append(this.#form, this.#announce, this.#status, this.#result);
+    this.#form.append(
+      el("h2", "", "Nouvelle session IA"),
+      el("p", "muted", "Le contrôle résout la cible, le fournisseur, le mode d’authentification et les ressources. Le navigateur ne fournit qu’une référence opaque communiquée par l’opérateur : ni chemin hôte, ni argv, ni image, ni credential."),
+      this.#formEl);
+    this.element.append(this.#form, this.#announce, this.#result);
     this.#render();
   }
-  get reading() { return this.#journey.sending; }
+  get reading() { return this.#journey.sending || this.#reconcilingRecovery || this.#stopWidget?.reading === true; }
+  /** Active or unresolved prepare/launch operation identifier to preserve across context expiration. */
+  pendingOperation(): PendingSessionOperation | null {
+    return this.#journey.pendingOperation() ?? this.#recoveredOperation;
+  }
   start() { this.#render(); }
   /** The journey holds no periodic read; an explicit refresh re-renders its current state and expiry. */
   refresh() { this.#render(); return Promise.resolve(); }
   close() {
     this.#closed = true; this.#abort.abort(); clearTimeout(this.#expiryTimer);
+    this.#stopWidget?.close(); this.#stopWidget = null; this.#stopSessionId = null;
     this.#intent = null; this.#journey = new SessionLaunchJourney(); this.element.replaceChildren();
   }
   #now() { return this.#host.now?.() ?? Date.now(); }
@@ -98,19 +165,100 @@ export class SessionLaunchView {
     const retryPrepare = !launchUnknown && this.#journey.phase === "unknown" && this.#intent !== null;
     this.#prepareButton.textContent = retryPrepare ? "Réessayer la même préparation" : "Préparer le lancement";
     this.#prepareButton.dataset.focusKey = retryPrepare ? "sl-prepare-retry" : "sl-prepare";
-    this.#prepareButton.disabled = sending || !offers.prepare || prepared || launchUnknown;
-    this.#resetButton.disabled = sending || launchUnknown || (this.#journey.phase === "editing" && !this.#intent);
-    if (this.#problem) {
-      const alert = el("p", "control-error", TARGET_PROBLEM_TEXT[this.#problem]);
+    // Keep the button focusable with aria-disabled while in-flight so focus never drops to <body> (docs/ui.md).
+    this.#prepareButton.disabled = !offers.prepare || prepared || launchUnknown;
+    this.#prepareButton.setAttribute("aria-disabled", String(sending || this.#prepareButton.disabled));
+    this.#prepareButton.setAttribute("aria-busy", String(sending));
+
+    this.#resetButton.disabled = launchUnknown || (this.#journey.phase === "editing" && !this.#intent && !this.#recoveredOperation);
+    this.#resetButton.setAttribute("aria-disabled", String(sending || this.#resetButton.disabled));
+
+    const targetInvalid = this.#problems.includes("target");
+    const revisionInvalid = this.#problems.includes("revision");
+    if (targetInvalid) {
+      this.#targetInput.setAttribute("aria-invalid", "true");
+      this.#targetInput.setAttribute("aria-errormessage", "sl-target-error");
+      this.#targetInput.setAttribute("aria-describedby", "sl-target-help sl-target-error");
+    } else {
+      this.#targetInput.removeAttribute?.("aria-invalid");
+      this.#targetInput.removeAttribute?.("aria-errormessage");
+      this.#targetInput.setAttribute("aria-describedby", "sl-target-help");
+    }
+    if (revisionInvalid) {
+      this.#revisionInput.setAttribute("aria-invalid", "true");
+      this.#revisionInput.setAttribute("aria-errormessage", "sl-revision-error");
+      this.#revisionInput.setAttribute("aria-describedby", "sl-revision-help sl-revision-error");
+    } else {
+      this.#revisionInput.removeAttribute?.("aria-invalid");
+      this.#revisionInput.removeAttribute?.("aria-errormessage");
+      this.#revisionInput.setAttribute("aria-describedby", "sl-revision-help");
+    }
+
+    if (this.#problems.length) {
+      const alert = el("div", "control-error", ...this.#problems.map((problem) => {
+        const line = el("p", "", TARGET_PROBLEM_TEXT[problem]);
+        line.id = problem === "target" ? "sl-target-error" : "sl-revision-error";
+        return line;
+      }));
       alert.setAttribute("role", "alert");
       this.#problemSlot.replaceChildren(alert);
     } else {
       this.#problemSlot.replaceChildren();
     }
+
+    if (this.#recoveredOperation) {
+      const op = this.#recoveredOperation;
+      const canVerify = op.kind === "prepare" && offers.prepare && typeof this.#host.api.sessionPreparation === "function";
+      const verifyBtn = canVerify ? button("Vérifier l’état de la préparation", "button button-secondary", () => {
+        if (!this.#reconcilingRecovery) void this.#reconcilePreparation(op.operationId);
+      }) : null;
+      if (verifyBtn) {
+        verifyBtn.dataset.focusKey = "sl-recover-prepare";
+        verifyBtn.setAttribute("aria-disabled", String(this.#reconcilingRecovery));
+      }
+      const dismissBtn = button("Effacer ce rappel", "button button-quiet", () => {
+        this.#recoveredOperation = null;
+        this.#recoveryNotice = "";
+        this.#paintForm();
+      });
+      dismissBtn.dataset.focusKey = "sl-recover-dismiss";
+      const box = el("div", "notice notice-info retention-notice",
+        el("div", "",
+          el("p", "", `Opération ${op.kind === "launch" ? "de lancement" : "de préparation"} interrompue lors de l’expiration du contexte précédent\u00a0: `, mono(op.operationId), "."),
+          this.#recoveryNotice ? el("p", "muted", this.#recoveryNotice) : null,
+          el("div", "sl-actions", verifyBtn, dismissBtn)));
+      box.setAttribute("role", "status");
+      this.#recoverySlot.replaceChildren(box);
+    } else {
+      this.#recoverySlot.replaceChildren();
+    }
+
     if (!offers.prepare) {
       this.#offerSlot.replaceChildren(el("p", "control-error", "Ce contexte n’offre pas la préparation de lancement : aucune requête n’est émise. Faites vérifier vos droits."));
     } else {
       this.#offerSlot.replaceChildren();
+    }
+  }
+  async #reconcilePreparation(operationId: string) {
+    if (this.#closed || this.#reconcilingRecovery || !this.#host.api.sessionPreparation) return;
+    this.#reconcilingRecovery = true;
+    this.#recoveryNotice = "Vérification de la préparation retenue auprès du contrôle…";
+    this.#render();
+    try {
+      const receipt = await this.#host.api.sessionPreparation(operationId, this.#abort.signal);
+      if (this.#closed) return;
+      this.#recoveredOperation = null;
+      this.#recoveryNotice = "";
+      this.#journey.preparation = receipt;
+      this.#journey.phase = "prepared";
+      this.#say("Préparation retenue retrouvée auprès du contrôle.");
+    } catch (error) {
+      if (this.#closed || error instanceof HumanSuperseded) return;
+      if (launchContextLost(error)) { this.#host.onAccessDoubt(); return; }
+      this.#recoveryNotice = error instanceof Error ? translateControlMessage(error.message) : "Impossible de vérifier cette préparation.";
+    } finally {
+      this.#reconcilingRecovery = false;
+      if (!this.#closed) this.#render();
     }
   }
   #paintStatus() {
@@ -123,12 +271,12 @@ export class SessionLaunchView {
     if (phase === "launched") { this.#status.replaceChildren(); return; }
     // A distinct refusal: the category is always named, then the control's own message and its retry action.
     const error = this.#journey.error;
-    const retry = error?.retryAction === "contact_operator" ? " Action requise : contactez l’opérateur." :
+    const retry = error?.retryAction === "contact_operator" ? " Action requise\u00a0: contactez l’opérateur." :
       error?.retryAction === "review_permissions" ? " Faites vérifier vos permissions sur ce périmètre." :
-      error?.retryAction === "reread" ? " Relisez la cible avant de recommencer." : "";
+      error?.retryAction === "reread" ? " Vérifiez l’identifiant et la révision à jour auprès de l’opérateur avant de recommencer." : "";
     const category = SESSION_PHASE_TEXT[phase];
     const children: (HTMLElement | string)[] = [el("p", "control-error", category)];
-    if (error) children.push(el("p", "muted", `${error.message}${retry}`));
+    if (error) children.push(el("p", "muted", `${translateControlMessage(error.message, error.code)}${retry}`));
     if (phase === "unknown" && category !== LAUNCH_OUTCOME_UNKNOWN) children.push(el("p", "muted", LAUNCH_OUTCOME_UNKNOWN));
     if (phase === "conflict" || phase === "not_found" || phase === "invalid" || phase === "refused") {
       const again = button("Recommencer", "button button-secondary", () => this.#reset());
@@ -140,6 +288,7 @@ export class SessionLaunchView {
   #paintResult() {
     const phase = this.#journey.phase;
     if (phase === "launched" && this.#journey.receipt) { this.#result.replaceChildren(this.#launchCard(this.#journey.receipt)); return; }
+    if (this.#stopWidget) { this.#stopWidget.close(); this.#stopWidget = null; this.#stopSessionId = null; }
     const preparation = this.#journey.preparation;
     if (preparation && (phase === "prepared" || phase === "launching" || phase === "unknown")) {
       this.#result.replaceChildren(this.#prepareCard(preparation)); return;
@@ -152,9 +301,17 @@ export class SessionLaunchView {
     const sending = this.#journey.phase === "launching";
     const retryLaunch = this.#journey.launchUnknown;
     this.#scheduleExpiry(receipt);
-    const launch = button(retryLaunch ? "Réessayer le même lancement" : "Lancer la session", "button button-primary", () => { void this.#launch(); });
+    const launch = button(retryLaunch ? "Réessayer le même lancement" : "Lancer la session", "button button-primary", () => {
+      if (!this.#journey.sending && !launch.disabled && launch.getAttribute?.("aria-disabled") !== "true") void this.#launch();
+    });
     launch.dataset.focusKey = retryLaunch ? "sl-launch-retry" : "sl-launch";
-    launch.disabled = sending || !offers.launch || (!retryLaunch && (expired || this.#journey.phase === "unknown"));
+    launch.disabled = !offers.launch || (!retryLaunch && (expired || this.#journey.phase === "unknown"));
+    launch.setAttribute("aria-disabled", String(sending || launch.disabled));
+    launch.setAttribute("aria-busy", String(sending));
+    const hashEl = el("span", "mono mono-wrap", shortHash(receipt.input_hash));
+    hashEl.title = receipt.input_hash;
+    const auditEl = el("span", "mono mono-wrap", `séquence ${receipt.audit_seq} · ${shortHash(receipt.audit_hash)}`);
+    auditEl.title = receipt.audit_hash;
     const card = el("div", "panel sl-card",
       el("div", "sl-card-head", el("h3", "", "Préparation retenue"), receipt.replayed ? badge("Rejeu exact", "blue") : badge("Durable", "teal"),
         expired ? badge("Expirée", "amber") : null),
@@ -163,9 +320,10 @@ export class SessionLaunchView {
         row("Cible", mono(receipt.launch_target_id)),
         row("Révision retenue", String(receipt.target_revision)),
         row("Identifiant de préparation", mono(receipt.preparation_id)),
-        row("Empreinte de l’intention", el("span", "mono", shortHash(receipt.input_hash))),
+        row("Opération de préparation", mono(receipt.operation_id)),
+        row("Empreinte de l’intention", hashEl),
         row("Expire le", formatDate(receipt.expires_at, true)),
-        row("Audit durable", `séquence ${receipt.audit_seq} · ${shortHash(receipt.audit_hash)}`)),
+        row("Audit durable", auditEl)),
       !offers.launch ? el("p", "control-error", "Ce contexte n’offre pas le lancement de session : la préparation est retenue mais aucun lancement n’est émis. Faites vérifier vos droits.") : null,
       expired ? el("p", "control-error", retryLaunch
         ? "La préparation a expiré. Réessayez le même lancement pour retrouver son résultat auprès du contrôle."
@@ -178,18 +336,39 @@ export class SessionLaunchView {
     const title = el("h3", "", "Lancement accepté");
     title.tabIndex = -1;
     title.dataset.focusKey = "sl-launch-receipt";
+    const stopNode = this.#sessionStopNode(receipt.session_id);
+    const inputHashEl = el("span", "mono mono-wrap", shortHash(receipt.input_hash));
+    inputHashEl.title = receipt.input_hash;
     return el("div", "panel sl-card",
       el("div", "sl-card-head", title, receipt.replayed ? badge("Rejeu exact", "blue") : badge("Durable", "teal")),
       el("p", "control-warning sl-warning", "Lancement accepté ≠ worker en cours d’exécution. Ce reçu prouve l’autorité de lancement durable et le grant nominatif ; l’admission supervisée du broker et le démarrage observé par le runtime restent des faits distincts, non observés ici."),
       el("div", "sl-rows",
         row("Session", mono(receipt.session_id)),
         row("Identifiant de lancement", mono(receipt.launch_id)),
+        row("Opération de lancement", mono(receipt.operation_id)),
         row("Cible", mono(receipt.launch_target_id)),
         row("Révision", String(receipt.target_revision)),
+        row("Empreinte de l’intention", inputHashEl),
         row("Grant nominatif", `révision ${receipt.grant_revision} · audit ${receipt.grant_audit_seq}`),
         row("Audit de lancement", `séquence ${receipt.audit_seq} · ${shortHash(receipt.audit_hash)}`),
         row("Préparation consommée", mono(receipt.preparation_operation_id))),
-      this.#conversationCard(binding));
+      this.#conversationCard(binding),
+      stopNode);
+  }
+  #sessionStopNode(sessionId: string): HTMLElement | null {
+    const sendStop = this.#host.api.sessionStop;
+    if (!sendStop || !sessionStopAvailable(this.#host.context) || !isNonNilCanonicalUuid(sessionId)) return null;
+    if (!this.#stopWidget || this.#stopSessionId !== sessionId) {
+      this.#stopWidget?.close();
+      this.#stopSessionId = sessionId;
+      this.#stopWidget = new SessionStopWidget({
+        sessionId,
+        sendStop: (id, opId, signal) => sendStop.call(this.#host.api, id, opId, signal),
+        onAccessDoubt: () => this.#host.onAccessDoubt(),
+        onReadStateChange: () => this.#host.onReadStateChange(),
+      });
+    }
+    return this.#stopWidget.element;
   }
   #conversationCard(binding: SessionConversationBinding) {
     const unknown = (value: string | null) => value === null ? el("span", "muted", "Inconnu · en attente de l’admission du broker") : mono(value);
@@ -218,9 +397,12 @@ export class SessionLaunchView {
   }
   #reset() {
     if (this.#journey.sending || this.#journey.launchUnknown) return;
-    this.#journey.reset(); this.#intent = null; this.#problem = null;
+    this.#journey.reset(); this.#intent = null; this.#problems = [];
+    this.#recoveredOperation = null; this.#recoveryNotice = "";
     this.#abort = new AbortController(); clearTimeout(this.#expiryTimer);
     this.#render();
+    this.#targetInput.focus({ preventScroll: true });
+    this.#targetInput.scrollIntoView?.({ block: "nearest" });
   }
   async #prepare() {
     const offers = sessionLaunchOffers(this.#host.context);
@@ -229,8 +411,14 @@ export class SessionLaunchView {
     if (this.#journey.phase !== "unknown" || !this.#intent) {
       const target = this.#targetInput.value.trim();
       const revisionText = this.#revisionInput.value.trim();
-      this.#problem = targetReferenceProblem(target, revisionText);
-      if (this.#problem) { this.#paintForm(); this.#say(TARGET_PROBLEM_TEXT[this.#problem]); return; }
+      this.#problems = targetReferenceProblems(target, revisionText);
+      if (this.#problems.length) {
+        this.#paintForm();
+        const firstInvalid = this.#problems[0] === "target" ? this.#targetInput : this.#revisionInput;
+        firstInvalid.focus({ preventScroll: true });
+        firstInvalid.scrollIntoView?.({ block: "nearest" });
+        return;
+      }
       const revision = Number(revisionText);
       const expiresAt = new Date(this.#now() + SESSION_PREPARE_TTL_MS).toISOString();
       this.#intent = { target, revision, expiresAt, key: JSON.stringify([target, revision, expiresAt]) };
@@ -241,19 +429,28 @@ export class SessionLaunchView {
         { version: 1, operation_id: operationId, launch_target_id: intent.target, expected_target_revision: intent.revision, expires_at: intent.expiresAt },
         this.#abort.signal));
       this.#render();
+      this.#status.scrollIntoView?.({ block: "nearest" });
       await outcome;
     } catch (error) {
       if (error instanceof HumanSuperseded || this.#closed) return;
       if (launchContextLost(error)) { this.#host.onAccessDoubt(); return; }
     }
-    if (!this.#closed) this.#render();
+    if (this.#closed) return;
+    this.#render();
+    if (this.#journey.phase === "prepared") {
+      const launchBtn = this.#result.querySelector?.<HTMLElement>('[data-focus-key="sl-launch"]');
+      launchBtn?.focus({ preventScroll: true });
+      (launchBtn ?? this.#result).scrollIntoView?.({ block: "nearest" });
+    } else if (this.#journey.phase !== "editing") {
+      this.#status.focus({ preventScroll: true });
+      this.#status.scrollIntoView?.({ block: "nearest" });
+    }
   }
   async #launch() {
     const preparation = this.#journey.preparation;
     const offers = sessionLaunchOffers(this.#host.context);
     if (this.#closed || this.#journey.sending || !preparation || !offers.launch) return;
     if (!this.#journey.launchUnknown && (this.#journey.phase !== "prepared" || preparationExpired(preparation, this.#now()))) return;
-    const restoreFocus = this.#result.contains(document.activeElement);
     const key = JSON.stringify([preparation.operation_id, preparation.input_hash]);
     try {
       const outcome = this.#journey.launch(key, (operationId) => this.#host.api.sessionLaunch(
@@ -261,6 +458,7 @@ export class SessionLaunchView {
           expected_target_revision: preparation.target_revision, preparation_operation_id: preparation.operation_id,
           preparation_input_hash: preparation.input_hash }, this.#abort.signal));
       this.#render();
+      this.#status.scrollIntoView?.({ block: "nearest" });
       await outcome;
     } catch (error) {
       if (error instanceof HumanSuperseded || this.#closed) return;
@@ -269,9 +467,17 @@ export class SessionLaunchView {
     if (this.#closed) return;
     if (this.#journey.phase === "launched" && this.#journey.receipt) this.#host.onLaunched?.(this.#journey.receipt);
     this.#render();
-    if (restoreFocus && this.element.isConnected && document.activeElement === document.body) {
-      const next = this.#journey.phase === "launched" ? "sl-launch-receipt" : this.#journey.launchUnknown ? "sl-launch-retry" : null;
-      if (next) this.#result.querySelector<HTMLElement>(`[data-focus-key="${next}"]`)?.focus();
+    if (this.#journey.phase === "launched") {
+      const receiptTitle = this.#result.querySelector?.<HTMLElement>('[data-focus-key="sl-launch-receipt"]');
+      receiptTitle?.focus({ preventScroll: true });
+      (receiptTitle ?? this.#result).scrollIntoView?.({ block: "nearest" });
+    } else if (this.#journey.launchUnknown) {
+      const retry = this.#result.querySelector?.<HTMLElement>('[data-focus-key="sl-launch-retry"]');
+      retry?.focus({ preventScroll: true });
+      (retry ?? this.#status).scrollIntoView?.({ block: "nearest" });
+    } else if (this.#journey.phase !== "prepared") {
+      this.#status.focus({ preventScroll: true });
+      this.#status.scrollIntoView?.({ block: "nearest" });
     }
   }
 }

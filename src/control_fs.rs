@@ -166,12 +166,13 @@ impl Directory {
         self.revalidate()?;
         let encoded = child_name(name)?;
         let file = open_child_directory(&self.0.file, &encoded, create)?;
-        let facts = check_directory(&file, true)?;
+        let child_path = self.0.path.join(name);
+        let facts = check_directory_at(&file, true, Some(&child_path))?;
         let mut chain = self.0.chain.clone();
         chain.push(Identity::of(&facts));
         let anchor = Anchor {
             file,
-            path: self.0.path.join(name),
+            path: child_path,
             chain,
             private: true,
         };
@@ -669,12 +670,14 @@ fn walk(path: &Path, create: bool, private: bool) -> Result<Anchor> {
         .custom_flags(DIRECTORY_FLAGS)
         .open("/")
         .context("control filesystem root cannot be opened")?;
-    let facts = check_directory(&file, names.is_empty() && private)?;
+    let mut current = PathBuf::from("/");
+    let facts = check_directory_at(&file, names.is_empty() && private, Some(&current))?;
     let mut chain = vec![Identity::of(&facts)];
     for (index, name) in names.iter().enumerate() {
         let encoded = child_name(name)?;
         let next = open_child_directory(&file, &encoded, create)?;
-        let facts = check_directory(&next, private && index + 1 == names.len())?;
+        current.push(name);
+        let facts = check_directory_at(&next, private && index + 1 == names.len(), Some(&current))?;
         // The child's root/control ownership and non-mutable policy is checked
         // even when its parent is the explicitly allowed root-owned sticky dir.
         chain.push(Identity::of(&facts));
@@ -807,22 +810,39 @@ fn check_executable(file: &File) -> Result<Metadata> {
 /// ancestry; this does not authorize a new pathname or distrust source content.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn check_export_directory(file: &File) -> Result<()> {
-    check_directory(file, false).map(|_| ()).context(
+    check_directory_at(file, false, None).map(|_| ()).context(
         "unsafe export parent or ancestor; choose a root/effective-UID-owned path without group/other modification and with supported filesystem/ACL permissions; existing paths are never repaired",
     )
 }
 
 fn check_directory(file: &File, private: bool) -> Result<Metadata> {
+    check_directory_at(file, private, None)
+}
+
+fn check_directory_at(file: &File, private: bool, path: Option<&Path>) -> Result<Metadata> {
     let facts = file
         .metadata()
         .context("control directory metadata unavailable")?;
     ensure!(facts.is_dir(), "control path component must be a directory");
     validate_filesystem_permissions(file)?;
     if private {
-        ensure!(
-            facts.uid() == effective_uid() && facts.mode() & 0o7777 == 0o700,
-            "private control directory requires effective-UID ownership and mode 0700; use a new private destination, existing paths are never repaired"
-        );
+        let mode = facts.mode() & 0o7777;
+        let uid = facts.uid();
+        if uid != effective_uid() || mode != 0o700 {
+            match path {
+                Some(path) => anyhow::bail!(
+                    "private control directory {} (uid {}, mode {:04o}) requires effective-UID ownership and mode 0700; use a new private destination, existing paths are never repaired",
+                    path.display(),
+                    uid,
+                    mode
+                ),
+                None => anyhow::bail!(
+                    "private control directory (uid {}, mode {:04o}) requires effective-UID ownership and mode 0700; use a new private destination, existing paths are never repaired",
+                    uid,
+                    mode
+                ),
+            }
+        }
     } else {
         ensure!(
             facts.uid() == 0 || facts.uid() == effective_uid(),
@@ -1285,5 +1305,29 @@ mod descriptor_tests {
         }
         assert!(check_darwin_filesystem(b"apfs", 0).is_err());
         assert!(check_darwin_filesystem(b"smbfs", local).is_err());
+    }
+
+    #[test]
+    fn non_private_directory_error_names_rejected_path_and_octal_mode() {
+        let temporary = tempfile::tempdir().unwrap();
+        let base = temporary.path().canonicalize().unwrap();
+        let bad_dir = base.join("too-open");
+        std::fs::create_dir(&bad_dir).unwrap();
+        std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = Directory::open_existing(&bad_dir)
+            .expect_err("mode 0755 private directory must be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains(&bad_dir.display().to_string()),
+            "missing rejected path in error: {message}"
+        );
+        assert!(
+            message.contains("0755"),
+            "missing observed octal mode in error: {message}"
+        );
+        assert!(
+            message.contains("mode 0700"),
+            "missing required mode 0700 in error: {message}"
+        );
     }
 }

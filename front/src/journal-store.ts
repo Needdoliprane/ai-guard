@@ -1,6 +1,8 @@
 // State of the Journal: the newest authorized events first, then a live stream that starts exactly after
 // the page that was read. No DOM and no CSS. One store lives for one selected context.
 import { HumanApiError, HumanSuperseded } from "./human-api.ts";
+import { translateControlMessage } from "./human-messages.ts";
+import { HumanContractError } from "./human-model.ts";
 import { sourceError } from "./supervision-store.ts";
 import type { HumanEvent, HumanEventPage, HumanRecentEventPage, HumanSelection, ReadReceipt, ResourceRef } from "./human-model.ts";
 import type { SourceError, SupervisionClock } from "./supervision-store.ts";
@@ -173,12 +175,44 @@ export class JournalStore {
         this.#withdraw(); state.phase = "forbidden"; this.#publish(); return;
       }
       this.#markLiveGap();
-      if (error instanceof HumanApiError && error.retryAction === "retry") { this.#retryLive(generation, sourceError(error).message); return; }
+      const transientHttp = error instanceof HumanApiError && (
+        error.retryAction === "retry" ||
+        error.status === 502 ||
+        error.status === 504 ||
+        (error.status === 503 && !["read_profile_unavailable", "not_in_this_build"].includes(error.code))
+      );
+      const transportError = !(error instanceof HumanApiError) && !(error instanceof HumanContractError);
+      if (transientHttp || transportError) {
+        const reason = error instanceof HumanApiError && (error.status === 502 || error.status === 503 || error.status === 504)
+          ? "Connexion au contrôle interrompue — nouvelle tentative automatique…"
+          : error instanceof HumanApiError
+            ? translateControlMessage(error.message, error.code)
+            : "Connexion au contrôle interrompue — nouvelle tentative automatique…";
+        this.#retryLive(generation, reason);
+        return;
+      }
       state.live = "refused";
       state.liveMessage = error instanceof HumanApiError && error.retryAction === "close_unused_streams" ?
-        "Trop de flux ouverts pour ce compte. Fermez les onglets inutilisés, puis relisez depuis les plus récents." : sourceError(error).message;
+        "Trop de flux ouverts pour ce compte. Fermez les onglets inutilisés, puis relisez depuis les plus récents." :
+        error instanceof HumanApiError && error.code === "audit_read_budget_exhausted" ?
+          "Budget durable de lecture atteint : le direct est arrêté." :
+          sourceError(error).message;
       this.#publish();
     });
+  }
+  /** Immediately reconnects the live stream on explicit user action, resetting bounded retry backoff. */
+  reconnectLive(): void {
+    const state = this.#state;
+    if (state.closed || state.busy || state.phase !== "ready" || this.#reads.readBudgetStopped || !this.#clock.visible()) return;
+    if (this.#retryTimer !== null) { this.#clock.clearTimer(this.#retryTimer); this.#retryTimer = null; }
+    this.#retries = 0;
+    this.#suspended = false;
+    if (!this.#position) { void this.reload(); return; }
+    this.#stream.abort();
+    this.#stream = new AbortController();
+    state.liveMessage = "";
+    this.#listen(this.#position, this.#generation);
+    this.#publish();
   }
   /**
    * The control answered "retry" (gateway unreachable through the dashboard, capacity full for a moment):

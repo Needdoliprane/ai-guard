@@ -35,6 +35,11 @@ export const PERMISSION_LABELS: Readonly<Record<SharePermission, string>> = { me
 const holds = (context: HumanContext, capability: Capability) => context.capabilities.includes(capability);
 const has = (list: readonly Capability[], capability: Capability) => list.includes(capability);
 
+/** Personal context holding `stop_session` (presentation gating only; Rust revalidates ownership/share). */
+export function sessionStopAvailable(context: HumanContext | null): boolean {
+  return context?.mode === "personal" && holds(context, "stop_session");
+}
+
 export interface CapabilityChoice {
   capability: Capability; label: string;
   /** Carried by the membership now: it can always be kept or removed. */

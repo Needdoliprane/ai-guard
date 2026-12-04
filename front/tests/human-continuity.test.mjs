@@ -32,6 +32,7 @@ test("seule une expiration ou une rotation de session crée une intention, pour 
   assert.ok(!serialized.includes("context-old") && !serialized.includes(future(0)), "ni identifiant de contexte ni échéance de l’ancien contexte");
   assert.ok(capture({ cause: "session_rotated" }), "une rotation de jetons OIDC est reprenable");
   assert.ok(capture({ view: "journal" }));
+  assert.ok(capture({ view: "sessions" }), "la vue Sessions est reprenable après expiration du contexte");
   // The summary keeps only its period and cadence: it is resumable with them, like the other two views.
   const overview = capture({ view: "overview", payload: { overview: { window: "7d", cadence: 0 } } });
   assert.equal(overview.view, "overview"); assert.deepEqual(overview.payload, { overview: { window: "7d", cadence: 0 } });

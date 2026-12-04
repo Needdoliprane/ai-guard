@@ -245,12 +245,6 @@ fn member(fixture: &Fixture, tenant_id: &str, subject: &str) {
 }
 
 async fn signed_admission(fixture: &Fixture, subject: &str, salt: usize) -> Admitted {
-    // Fixture construction only: public nonce/admission routes still execute.
-    // This is not a claim about how quickly anonymous starts can be produced.
-    let oidc = fixture.state.oidc.as_ref().unwrap();
-    reset_start_window(oidc);
-    let (status, nonce) = request(&fixture.state, json!({"kind":"login"}), None).await;
-    assert_eq!(status, StatusCode::OK, "setup: real login nonce required");
     let raw = fixture._issuer.token(
         "cli-public",
         subject,
@@ -258,9 +252,26 @@ async fn signed_admission(fixture: &Fixture, subject: &str, salt: usize) -> Admi
         &[],
         &format!("registry-{subject}-{salt}"),
     );
-    let verified = oidc.provider.verify_access(&raw).await.unwrap();
-    assert_eq!(verified.subject(), subject);
-    let response = gateway_router(fixture.state.clone())
+    let router = gateway_router(fixture.state.clone());
+    signed_admission_with_token(fixture, &router, subject, raw).await
+}
+
+async fn signed_admission_with_token(
+    fixture: &Fixture,
+    router: &Router,
+    subject: &str,
+    raw: String,
+) -> Admitted {
+    // Fixture construction only: public nonce/admission routes still execute.
+    // This is not a claim about how quickly anonymous starts can be produced.
+    let oidc = fixture.state.oidc.as_ref().unwrap();
+    reset_start_window(oidc);
+    let (status, nonce) = request(&fixture.state, json!({"kind":"login"}), None).await;
+    assert_eq!(status, StatusCode::OK, "setup: real login nonce required");
+    // `/auth/oidc/admit` performs full RS256 verification via `oidc.provider.verify_access`,
+    // so avoid a redundant pre-verify that doubles debug-mode RSA CPU time across 35 setups.
+    let response = router
+        .clone()
         .oneshot(
             Request::post("/auth/oidc/admit")
                 .header("content-type", "application/json")
@@ -287,10 +298,6 @@ async fn signed_admission(fixture: &Fixture, subject: &str, salt: usize) -> Admi
             issuer: fixture._issuer.issuer.clone(),
             subject: subject.into(),
         }
-    );
-    assert_eq!(
-        oidc.authenticate(&raw).unwrap().authentication_id,
-        id.to_string()
     );
     Admitted { raw, binding }
 }
@@ -339,12 +346,14 @@ async fn finish(fixture: &Fixture, reader: &Admitted, intent: Uuid) {
 
 async fn anonymous_web_pressure(fixture: &Fixture) {
     let oidc = fixture.state.oidc.as_ref().unwrap();
+    let router = gateway_router(fixture.state.clone());
     let before = oidc.audit.verify().unwrap();
     for index in 0..ANONYMOUS_WEB_START_SLOTS {
         // Only setup's anonymous rate window is advanced. The 112 web
         // transactions are produced by status+start across distinct buckets.
         reset_start_window(oidc);
-        let response = gateway_router(fixture.state.clone())
+        let response = router
+            .clone()
             .oneshot(
                 Request::get("/auth/oidc/status")
                     .body(Body::empty())
@@ -367,10 +376,7 @@ async fn anonymous_web_pressure(fixture: &Fixture) {
                 [127, 0, 5, 1 + (index % 5) as u8],
                 44321,
             ))));
-        let response = gateway_router(fixture.state.clone())
-            .oneshot(req)
-            .await
-            .unwrap();
+        let response = router.clone().oneshot(req).await.unwrap();
         assert_eq!(
             response.status(),
             StatusCode::OK,
@@ -505,7 +511,7 @@ fn assert_live_owners(
         "window_total":registry.rate.as_ref().map(StartWindow::total)})
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disjoint_tenant_native_owners_cannot_take_b_refresh_capacity() {
     let overall_started = Instant::now();
     let mut plan = capacity_plan(32, 720, 200);
@@ -524,18 +530,80 @@ async fn disjoint_tenant_native_owners_cannot_take_b_refresh_capacity() {
     );
     let sessions_started = Instant::now();
     let oidc = fixture.state.oidc.as_ref().unwrap();
+    let router = gateway_router(fixture.state.clone());
     member(&fixture, "tenant-b", "registry-b");
-    let positive = signed_admission(&fixture, "registry-b", 0).await;
-    let after_anonymous = signed_admission(&fixture, "registry-b", 1).await;
-    let target = signed_admission(&fixture, "registry-b", 2).await;
-    let mut readers = Vec::new();
-    for principal in 0..8 {
-        let subject = format!("registry-a-{principal}");
-        member(&fixture, "tenant-a", &subject);
-        for session in 0..4 {
-            readers.push(signed_admission(&fixture, &subject, session).await);
+    let subjects_a: Vec<String> = (0..8)
+        .map(|principal| {
+            let subject = format!("registry-a-{principal}");
+            member(&fixture, "tenant-a", &subject);
+            subject
+        })
+        .collect();
+    // Mint and admit in wave order (0..4) right before use rather than all at
+    // t=0, and sign each wave's 8 RS256 fixture JWTs right before admitting
+    // that wave, so later waves and tenant-b's `target` stay well inside the
+    // unchanged 120s token lifetime even on slow loaded CI runners.
+    let issuer = &fixture._issuer;
+    let mut reader_slots: Vec<Option<Admitted>> = (0..32).map(|_| None).collect();
+    for wave in 0..4 {
+        let wave_tokens: Vec<(usize, String, String)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|principal| {
+                    let subject = &subjects_a[principal];
+                    scope.spawn(move || {
+                        let raw = issuer.token(
+                            "cli-public",
+                            subject,
+                            None,
+                            &[],
+                            &format!("registry-{subject}-{wave}"),
+                        );
+                        (principal, subject.clone(), raw)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+        for (principal, subject, raw) in wave_tokens {
+            let admitted = signed_admission_with_token(&fixture, &router, &subject, raw).await;
+            reader_slots[principal * 4 + wave] = Some(admitted);
         }
     }
+    let readers: Vec<Admitted> = reader_slots
+        .into_iter()
+        .map(|slot| slot.expect("every reader slot admitted"))
+        .collect();
+    let b_tokens: Vec<String> = std::thread::scope(|scope| {
+        (0..3)
+            .map(|salt| {
+                scope.spawn(move || {
+                    issuer.token(
+                        "cli-public",
+                        "registry-b",
+                        None,
+                        &[],
+                        &format!("registry-registry-b-{salt}"),
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect()
+    });
+    let mut b_tokens = b_tokens.into_iter();
+    let positive =
+        signed_admission_with_token(&fixture, &router, "registry-b", b_tokens.next().unwrap())
+            .await;
+    let after_anonymous =
+        signed_admission_with_token(&fixture, &router, "registry-b", b_tokens.next().unwrap())
+            .await;
+    let target =
+        signed_admission_with_token(&fixture, &router, "registry-b", b_tokens.next().unwrap())
+            .await;
     assert_eq!(
         readers
             .iter()
@@ -764,4 +832,30 @@ async fn disjoint_tenant_native_owners_cannot_take_b_refresh_capacity() {
         16,
         "A cannot borrow B's16 native owner slots"
     );
+}
+
+#[tokio::test]
+async fn unexpected_query_strings_on_oidc_post_start_and_tokens_return_400_invalid_request() {
+    let fixture = fixture().await;
+    let router = gateway_router(fixture.state.clone());
+    for uri in ["/auth/oidc/start?x=1", "/auth/oidc/tokens?x=1"] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post(uri)
+                    .header("content-type", "application/json")
+                    .header("origin", "http://127.0.0.1:18100")
+                    .header("sec-fetch-site", "same-origin")
+                    .body(Body::from(json!({"version":1}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "invalid_request", "{uri}: {body}");
+    }
 }

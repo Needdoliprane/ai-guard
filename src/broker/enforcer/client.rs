@@ -3940,14 +3940,15 @@ mod stage_diagnostic_tests {
             observed_utc: None,
         };
         let original = sample(1);
+        let health_ns = HEALTH_WINDOW.as_nanos();
         let deadline = WorkerReleaseDeadline {
             prepared_floor_ns: 100,
-            deadline_ns: 2_000_000_000,
+            deadline_ns: health_ns + 1_000_000_000,
         };
-        let before = sample(1_999_999_999);
+        let before = sample(deadline.deadline_ns - 1);
         assert!(deadline.check(&original, &before, &before).is_ok());
         assert_eq!(
-            deadline.check(&original, &before, &sample(2_000_000_000)),
+            deadline.check(&original, &before, &sample(deadline.deadline_ns)),
             Err(NativeConnectRefusal::Expired)
         );
         assert!(deadline.check(&original, &sample(10), &sample(99)).is_err());
@@ -3958,7 +3959,7 @@ mod stage_diagnostic_tests {
         );
         assert!(
             deadline
-                .check(&original, &sample(100), &sample(750_000_101))
+                .check(&original, &sample(100), &sample(100 + health_ns + 1))
                 .is_err()
         );
 

@@ -468,7 +468,7 @@ test("l’annonce du Journal est une phrase sans heure ni compte, muette pendant
   refused.store.close();
 });
 
-test("par le client nominatif réel, une trame SSE 503 d’indisponibilité conserve la page et respecte retry_action sans simuler un 403", async (t) => {
+test("par le client nominatif réel, une trame SSE 503 d’indisponibilité conserve la page et bascule en reconnexion bornée (07-029) sans simuler un 403", async (t) => {
   present();
   const cases = [
     {
@@ -483,9 +483,9 @@ test("par le client nominatif réel, une trame SSE 503 d’indisponibilité cons
       code: "audit_unavailable",
       message: "The required identity or audit store is unavailable.",
       retry_action: "contact_operator",
-      expectedLive: "refused",
-      expectedTimers: [],
-      expectedListens: 1,
+      expectedLive: "retrying",
+      expectedTimers: [1000],
+      expectedListens: 2,
     },
   ];
   for (const scenario of cases) {
@@ -520,15 +520,11 @@ test("par le client nominatif réel, une trame SSE 503 d’indisponibilité cons
     assert.equal(store.state.items.length, 2, `${scenario.code} : les événements affichés sont conservés`);
     assert.ok(store.state.receipt, `${scenario.code} : le reçu de lecture reste visible`);
     assert.equal(store.state.live, scenario.expectedLive);
+    assert.match(store.state.liveMessage, /Connexion au contrôle interrompue/);
     assert.deepEqual([...time.timers.values()].map((entry) => entry.ms), scenario.expectedTimers);
-    if (scenario.retry_action === "retry") {
-      time.fire();
-      await tick();
-      assert.equal(listens, scenario.expectedListens, "la reprise rouvre une seconde écoute");
-    } else {
-      assert.equal(listens, scenario.expectedListens, "aucune reprise automatique sans action opérateur");
-      assert.match(store.state.liveMessage, /opérateur/i);
-    }
+    time.fire();
+    await tick();
+    assert.equal(listens, scenario.expectedListens, "la reprise rouvre une seconde écoute");
     store.close();
     api.close();
   }

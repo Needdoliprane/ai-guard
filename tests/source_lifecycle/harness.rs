@@ -421,7 +421,7 @@ pub fn live_version(bytes: &[u8]) -> Option<u64> {
 }
 
 /// Files `preflight_build_inputs` requires in a build source.
-pub const REQUIRED: [&str; 20] = [
+pub const REQUIRED: [&str; 22] = [
     "Cargo.toml",
     "Cargo.lock",
     "rust-toolchain.toml",
@@ -441,6 +441,8 @@ pub const REQUIRED: [&str; 20] = [
     "front/src/main.ts",
     "front/src/style.css",
     "front/public/favicon.svg",
+    "front/public/favicon.ico",
+    "front/public/apple-touch-icon.png",
     "policies/default.json",
 ];
 /// Further files the build allowlist (`.dockerignore`) admits.

@@ -1,9 +1,10 @@
 // Administration views of the 360° dashboard: memberships, quota and usage, configuration.
 // Each view reads the offered Rust routes with the selected context, shows their provenance and read time, keeps the last
 // successful page dated and marked stale after a failure, and withdraws everything on a refusal or on close.
-import { el } from "./dom.ts";
+import { bdi, el, type Child } from "./dom.ts";
 import { formatDate } from "./format.ts";
 import { HumanApiError, HumanSuperseded } from "./human-api.ts";
+import { translateControlMessage } from "./human-messages.ts";
 import { accessExplanation, can } from "./access-model.ts";
 import type { HumanContext, Principal, ReadReceipt } from "./human-model.ts";
 import type { HumanConfiguration, HumanQuota, Membership, MembershipPage, UsagePage } from "./admin-model.ts";
@@ -65,10 +66,12 @@ abstract class AdminView<T> {
     } catch (error) {
       if (this.#closed || controller.signal.aborted || error instanceof HumanSuperseded) return;
       if (error instanceof HumanApiError && error.status === 403) {
-        this.value = null; this.#phase = "refused"; this.#error = error.message;
+        this.value = null; this.#phase = "refused"; this.#error = translateControlMessage(error.message, error.code);
         this.#announce.textContent = "Lecture refusée par le contrôle : vos accès sont relus.";
       } else {
-        this.#phase = "error"; this.#error = error instanceof Error ? error.message : "Lecture impossible.";
+        this.#phase = "error";
+        this.#error = error instanceof HumanApiError ? translateControlMessage(error.message, error.code) :
+          error instanceof Error ? translateControlMessage(error.message) : "Lecture impossible.";
         this.#announce.textContent = this.value ? "Nouvelle lecture en échec : la dernière lecture reste affichée, périmée." : "Lecture indisponible.";
       }
     } finally {
@@ -94,6 +97,18 @@ abstract class AdminView<T> {
   }
 }
 function th(label: string) { const node = el("th", "", label); node.scope = "col"; return node; }
+function labeledCell(label: string, className: string, ...children: Child[]) {
+  const node = el("td", className, ...children);
+  node.dataset.label = label;
+  return node;
+}
+function scrollRegion(table: HTMLElement, ariaLabel: string) {
+  const region = el("div", "ov-scroll", table);
+  region.tabIndex = 0;
+  region.setAttribute("role", "region");
+  region.setAttribute("aria-label", ariaLabel);
+  return region;
+}
 function principalLabel(principal: Principal) {
   return principal.kind === "human_local" ? `Compte local ${principal.account_id.slice(0, 8)}` : `OIDC ${principal.subject}`;
 }
@@ -102,7 +117,7 @@ const capabilityLabel: Record<string, string> = {
   manage_memberships: "Gestion des appartenances", manage_grants: "Gestion des partages", read_broker_registry: "Registre des brokers",
   read_worker_registry: "Registre des workers", approve_launch: "Approbation de lancement", read_memberships: "Lecture des appartenances",
   read_configuration: "Configuration", launch_session: "Lancement de session", send_session_message: "Consigne à une session",
-  approve_egress: "Approbation des sorties réseau", settle_execution: "Règlement d’exécution",
+  approve_egress: "Approbation des sorties réseau", stop_session: "Arrêt de session", settle_execution: "Règlement d’exécution",
 };
 
 export interface MembershipsHost extends AdminHost {
@@ -134,31 +149,36 @@ export class MembershipsView extends AdminView<MembershipRead> {
     else this.focusRefresh({ block: "center", inline: "nearest", behavior: "instant" });
   }
   protected render({ page, position: { cursor, history } }: MembershipRead) {
-    const table = el("table", "ov-groups");
-    table.append(el("caption", "", "Appartenances de l’organisation"),
+    const title = "Appartenances de l’organisation";
+    const table = el("table", "ov-groups ov-groups-memberships");
+    table.append(el("caption", "sr-only", title),
       el("thead", "", el("tr", "", th("Compte"), th("Principal"), th("Capacités"), th("État"), th("Révision"), th("Action"))));
     const body = el("tbody");
     for (const item of page.items) {
       const tr = el("tr"); tr.dataset.membershipId = item.membership_id;
-      const action = item.own ? el("span", "muted", "Votre appartenance : changement réservé au contrôle") :
+      const action = item.own ? el("span", "muted", "Votre appartenance\u00a0: changement réservé au contrôle") :
         this.#membershipHost.change ? (() => {
           const button = el("button", "button button-quiet", "Modifier"); button.type = "button";
           button.dataset.focusKey = `ov-member-${item.membership_id}`;
           button.addEventListener("click", () => this.#membershipHost.change?.(item)); return button;
         })() : el("span", "muted", "Lecture seule");
-      tr.append(el("td", "", el("strong", "", item.display_name), item.account_active ? "" : el("span", "badge badge-amber", "Compte inactif")),
-        el("td", "mono", principalLabel(item.principal)),
-        el("td", "", ...(item.capabilities.length ? item.capabilities.map((capability) => el("span", "ov-inline", capabilityLabel[capability] ?? capability)) : [el("span", "muted", "Aucune")])),
-        el("td", "", item.active ? el("span", "badge badge-teal", "Active") : el("span", "badge badge-amber", "Inactive")),
-        el("td", "mono", item.revision), el("td", "", action));
+      tr.append(
+        labeledCell("Compte", "", el("div", "", el("strong", "", bdi(item.display_name)), item.account_active ? "" : el("span", "badge badge-amber", "Compte inactif"))),
+        labeledCell("Principal", "mono", el("span", "mono-wrap", principalLabel(item.principal))),
+        labeledCell("Capacités", "", el("div", "ov-caps", ...(item.capabilities.length ? item.capabilities.map((capability) => el("span", "ov-inline", capabilityLabel[capability] ?? capability)) : [el("span", "muted", "Aucune")]))),
+        labeledCell("État", "", item.active ? el("span", "badge badge-teal", "Active") : el("span", "badge badge-amber", "Inactive")),
+        labeledCell("Révision", "mono", el("span", "", item.revision)),
+        labeledCell("Action", "", action));
       body.append(tr);
     }
     table.append(body);
     const pager = el("div", "ov-toolbar");
     if (history.length) pager.append(this.#pageButton("Page précédente", "previous", { cursor: history.at(-1) ?? null, history: history.slice(0, -1) }));
     if (page.has_more && page.next_cursor) pager.append(this.#pageButton("Page suivante", "next", { cursor: page.next_cursor, history: [...history, cursor] }));
-    return [page.items.length ? el("div", "ov-scroll", table) : el("p", "", "Aucune appartenance dans cette page de l’organisation."),
-      el("p", "muted", "Création de compte et d’identifiant : opérateur hors ligne. Les droits réservés au contrôle ne sont jamais accordés depuis cette vue."), pager];
+    return [
+      el("h2", "ov-table-heading", title),
+      page.items.length ? scrollRegion(table, "Tableau des appartenances de l’organisation, défilement horizontal") : el("p", "", "Aucune appartenance dans cette page de l’organisation."),
+      el("p", "muted", "Création de compte et d’identifiant\u00a0: opérateur hors ligne. Les droits réservés au contrôle ne sont jamais accordés depuis cette vue."), pager];
   }
   #pageButton(label: string, direction: "previous" | "next", position: MembershipPosition) {
     const button = el("button", "button button-quiet", label);
@@ -258,15 +278,16 @@ export class UsageView extends AdminView<QuotaUsageRead> {
       if (!read.error) allocations.append(el("p", "muted", accessExplanation(this.host.context, "usage_read")));
       return allocations;
     }
+    const subtitle = "Allocations terminales observées · méthode 1 · billable=false";
     const table = el("table", "ov-groups");
-    table.append(el("caption", "", "Allocations terminales observées · méthode 1 · billable=false"),
+    table.append(el("caption", "sr-only", subtitle),
       el("thead", "", el("tr", "", th("Worker"), th("Fin observée"), th("Durée allouée"), th("milliCPU·s"), th("Mémoire (Gio·s)"), th("Autorité · runtime"))));
     const body = el("tbody");
     const zeroMemory = gibibytes("0");
     for (const item of usage.items) {
       const tr = el("tr"); tr.dataset.attemptId = item.attempt_id;
       const seconds = perSecond(item.duration_ns);
-      const duration = el("td", "mono", `${seconds} s`);
+      const duration = labeledCell("Durée allouée", "mono", el("span", "", `${seconds} s`));
       if (seconds === "0" && item.duration_ns !== "0") {
         const exact = `${grouped(item.duration_ns)} ns`;
         const short = el("span", "", "< 1 s");
@@ -278,15 +299,21 @@ export class UsageView extends AdminView<QuotaUsageRead> {
       const memory = gibibytes(perSecond(item.memory_byte_nanoseconds).replace(/\D/g, "") || "0");
       const cpuAllocation = cpu === "0" && item.cpu_millicore_nanoseconds !== "0" ? "< 1" : cpu;
       const memoryAllocation = memory === zeroMemory && item.memory_byte_nanoseconds !== "0" ? "< 0,1 Gio" : memory;
-      tr.append(el("td", "mono", item.worker_id), el("td", "", el("time", "mono", formatDate(item.finished_at, true))),
-        duration, el("td", "mono", cpuAllocation), el("td", "mono", memoryAllocation),
-        el("td", "", el("span", "mono", item.source.authority_id), el("span", "muted", ` · ${item.source.runtime_kind}`)));
+      tr.append(
+        labeledCell("Worker", "mono", el("span", "mono-wrap", item.worker_id)),
+        labeledCell("Fin observée", "", el("time", "mono", formatDate(item.finished_at, true))),
+        duration,
+        labeledCell("milliCPU·s", "mono", el("span", "", cpuAllocation)),
+        labeledCell("Mémoire (Gio·s)", "mono", el("span", "", memoryAllocation)),
+        labeledCell("Autorité · runtime", "", el("span", "", el("span", "mono mono-wrap", item.source.authority_id), el("span", "muted", ` · ${item.source.runtime_kind}`))));
       body.append(tr);
     }
     table.append(body);
-    allocations.append(usage.items.length ? el("div", "ov-scroll", table) :
-      el("p", "", "Aucune allocation terminale dans cette page. La durée reste inconnue en l’absence d’une observation terminale complète."),
-      el("p", "muted", "Ni prix, ni facture : temps d’allocation CPU/mémoire relevé à la fin observée."));
+    allocations.append(
+      el("p", "ov-table-subtitle", subtitle),
+      usage.items.length ? scrollRegion(table, "Tableau des allocations terminales observées, défilement horizontal") :
+        el("p", "", "Aucune allocation terminale dans cette page. La durée reste inconnue en l’absence d’une observation terminale complète."),
+      el("p", "muted", "Ni prix, ni facture\u00a0: temps d’allocation CPU/mémoire relevé à la fin observée."));
     if (usage.has_more && usage.next_cursor) {
       const button = el("button", "button button-quiet", "Allocations suivantes"); button.type = "button";
       button.disabled = this.reading;
@@ -313,17 +340,20 @@ export class ConfigurationView extends AdminView<HumanConfiguration> {
   protected fetch(signal: AbortSignal) { return this.#configurationHost.read(signal); }
   protected readStamp(value: HumanConfiguration) { return value; }
   protected render(value: HumanConfiguration) {
+    const title = "Configuration effective";
     const table = el("table", "ov-ledger");
-    table.append(el("caption", "", "Configuration effective"), el("thead", "", el("tr", "", th("Axe"), th("Réglage"), th("Provenance"))));
+    table.append(el("caption", "sr-only", title), el("thead", "", el("tr", "", th("Axe"), th("Réglage"), th("Provenance"))));
     const body = el("tbody");
     for (const entry of value.entries) {
       const head = el("th", "", axisLabel[entry.axis] ?? entry.axis); head.scope = "row";
-      const tr = el("tr", "", head, el("td", "", el("span", "muted", `${entry.key} · `), el("strong", "mono", entry.value)),
+      const tr = el("tr", "", head, el("td", "", el("span", "muted", `${entry.key} · `), el("strong", "mono mono-wrap", entry.value)),
         el("td", entry.provenance === "unknown" ? "muted" : "", provenanceLabel[entry.provenance]));
       tr.dataset.configurationKey = `${entry.axis}/${entry.key}`; body.append(tr);
     }
     table.append(body);
-    return [el("div", "ov-scroll", table),
-      el("p", "muted", "Types et modes seulement : aucune adresse, aucun chemin, aucun identifiant secret ni contenu de fichier n’est publié.")];
+    return [
+      el("h2", "ov-table-heading", title),
+      scrollRegion(table, "Tableau de la configuration effective, défilement horizontal"),
+      el("p", "muted", "Types et modes seulement\u00a0: aucune adresse, aucun chemin, aucun identifiant secret ni contenu de fichier n’est publié.")];
   }
 }

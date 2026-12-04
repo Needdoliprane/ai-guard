@@ -19,8 +19,9 @@ use crate::{
         },
         journal::{
             AcceptedJobV1, CancelStopProjectionV1, ControlSecrets, FsExclusions, Journal,
-            JournalLimitsV1, JournalScopeV1, JournalStatusV1, RejectionCodeV1, RejectionPhaseV1,
-            RejectionReceiptV1, ReservationMode, ReserveResult, StopJobSnapshotV1, canonical,
+            JournalError, JournalLimitsV1, JournalScopeV1, JournalStatusV1, RejectionCodeV1,
+            RejectionPhaseV1, RejectionReceiptV1, ReservationMode, ReserveResult,
+            StopJobSnapshotV1, canonical,
             recovery::{
                 Full3StartWorkerStateV1, Full3WorkerTerminalEvidenceV1, StopRecoveryReaderV1,
                 StopRecoveryReportV1,
@@ -41,10 +42,11 @@ use crate::{
     model::Event,
     redaction::Redactor,
     runner::broker::{
-        BatchExecutor, BatchOutcome, BrokerRunState, deliver_cancellation,
-        prepare_broker_submission_with_egress, require_retained_egress_runtime,
+        BatchExecutor, BatchOutcome, BrokerRunState, StagedSessionArchiveGuard,
+        deliver_cancellation, prepare_broker_submission_with_egress,
+        require_retained_egress_runtime,
     },
-    workspace::AuthorizedSource,
+    workspace::{AuthorizedSource, ImportSecretRegistrationGuard},
 };
 use anyhow::{Result, anyhow, ensure};
 use futures_util::StreamExt;
@@ -52,7 +54,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -438,9 +440,101 @@ impl FullOwners {
     }
 }
 
+/// Whether an executor failure happened strictly before any worker container
+/// was created or armed (`runtime_effect` known: no worker started), so the
+/// job failure can be recorded cleanly without permanently latching the broker
+/// into `NeedsReconciliation` / degraded shutdown.
+fn known_prestart_failure(durable: &AcceptedJobV1) -> bool {
+    use crate::{
+        broker::{checkpoint::SupervisionOperationV1, lifecycle::LocalFailurePhaseV1},
+        control::{ArmSubjectV1, WorkerStateV1},
+    };
+    let context = durable.checkpoint().broker_context();
+    let worker_never_created = context.worker.as_ref().is_none_or(|worker| {
+        worker.attempt.container_id.is_none()
+            && matches!(
+                worker.state,
+                WorkerStateV1::Reserved | WorkerStateV1::Preparing
+            )
+            && !worker.allocation_inconsistent
+    });
+    if !worker_never_created {
+        return false;
+    }
+    let has_worker_activity = durable.broker_checkpoint_v2().is_some_and(|cp| {
+        cp.supervision().operations().iter().any(|op| match op {
+            SupervisionOperationV1::Arm { request, .. } => {
+                matches!(&request.subject, ArmSubjectV1::Worker)
+            }
+            SupervisionOperationV1::WorkerClaim { .. }
+            | SupervisionOperationV1::WorkerMutation { .. } => true,
+            _ => false,
+        })
+    });
+    if has_worker_activity {
+        return false;
+    }
+    let has_post_start_failure = durable.broker_checkpoint_v3().is_some_and(|cp| {
+        cp.commands().iter().any(|cmd| {
+            matches!(
+                cmd.request(),
+                LocalCommandRequestV1::FailureObserved {
+                    phase: LocalFailurePhaseV1::Worker
+                        | LocalFailurePhaseV1::FinalScan
+                        | LocalFailurePhaseV1::Export
+                        | LocalFailurePhaseV1::Cleanup,
+                    ..
+                }
+            )
+        })
+    });
+    !has_post_start_failure
+}
+
+fn scan_source_import_secrets(
+    source: &AuthorizedSource,
+    material: &Material,
+    extra_secret: Option<&str>,
+    operation: Uuid,
+) -> Result<()> {
+    let mut excluded_files = Vec::with_capacity(material.parents.len());
+    for parent in &material.parents {
+        excluded_files.push(parent.try_clone_file()?);
+    }
+    let excluded_refs: Vec<&std::fs::File> = excluded_files.iter().collect();
+    let mut literals = material.literals.clone();
+    if let Some(secret) = extra_secret
+        && !secret.is_empty()
+    {
+        literals.push(secret.to_owned());
+    }
+    if let Err(error) = crate::workspace::scan_authorized_source_secrets(
+        source,
+        crate::workspace::Limits::default(),
+        &excluded_refs,
+        &literals,
+    ) {
+        if crate::workspace::is_import_secret_policy_refusal(&error) {
+            write_bounded_broker_diagnostic(&json!({
+                "version": 1,
+                "component": "broker",
+                "event": "import_secret_policy_refused",
+                "operation_id": operation,
+                "reason_code": BrokerErrorCodeV1::Forbidden,
+            }));
+            return Err(anyhow::Error::new(BrokerErrorCodeV1::Forbidden));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 struct DeferredRun {
     owner: FullOwnerSlot,
     executor: BatchExecutor,
+    writer: WriterClient,
+    config_dir: PathBuf,
+    import_secrets: Option<ImportSecretRegistrationGuard>,
     operation: Uuid,
     context: AuthenticatedBatchContext,
     job: Arc<Job>,
@@ -453,6 +547,9 @@ impl DeferredRun {
         let Self {
             owner,
             executor,
+            writer,
+            config_dir,
+            import_secrets,
             operation,
             context,
             job,
@@ -464,8 +561,11 @@ impl DeferredRun {
         // Admission already reserved this non-clone slot before its reply.
         // Starting consumes it; it never competes for a new slot after ACK.
         let result = owner.start(async move {
+            let mut staged_archive = StagedSessionArchiveGuard::new(config_dir, operation);
             if stopping.load(Ordering::SeqCst) {
                 job.result(Some(BrokerErrorCodeV1::Unavailable));
+                let _ = staged_archive.purge_now();
+                drop(import_secrets);
                 // No executor was entered. The caller-visible refusal leaves
                 // no unconfirmed task effect for the shutdown owner to join.
                 return Ok(());
@@ -474,10 +574,12 @@ impl DeferredRun {
             let result = match outcome {
                 Ok(BatchOutcome::AwaitingReview) => {
                     job.result(None);
+                    let _ = staged_archive.purge_now();
                     Ok(())
                 }
                 Ok(BatchOutcome::AbandonedBeforeClaim(abandoned)) => {
                     job.result(None);
+                    let _ = staged_archive.purge_now();
                     // These are retained Created/F facts; dropping their data
                     // owners neither cleans the instance nor releases quota.
                     drop(abandoned);
@@ -486,16 +588,32 @@ impl DeferredRun {
                 Ok(_) => {
                     job.result(None);
                     let _ = job.set_source(None);
+                    let _ = staged_archive.purge_now();
                     Ok(())
                 }
                 Err(_) => {
-                    job.result(Some(BrokerErrorCodeV1::NeedsReconciliation));
-                    Err(BrokerErrorCodeV1::NeedsReconciliation)
+                    let _ = staged_archive.purge_now();
+                    // Distinguish known pre-start failures (no worker container
+                    // created, runtime effect known) from unknown runtime
+                    // effects so a transient import/preparation failure does
+                    // not permanently wedge the broker into NeedsReconciliation.
+                    let prestart = matches!(
+                        writer.load(operation).await,
+                        Ok(Some(ref durable)) if known_prestart_failure(durable)
+                    );
+                    if prestart {
+                        job.result(Some(BrokerErrorCodeV1::Unavailable));
+                        let _ = job.set_source(None);
+                        Ok(())
+                    } else {
+                        job.result(Some(BrokerErrorCodeV1::NeedsReconciliation));
+                        Err(BrokerErrorCodeV1::NeedsReconciliation)
+                    }
                 }
             };
-            // Explicit captures keep both capabilities for the complete run,
+            // Explicit captures keep all capabilities for the complete run,
             // including every early-return path before this normal completion.
-            drop((_running, _capacity));
+            drop((import_secrets, staged_archive, _running, _capacity));
             result
         });
         if let Err(error) = result {
@@ -2136,10 +2254,14 @@ impl Service {
         if !(1..=100).contains(&limit) || after.is_some_and(|id| id.is_nil()) {
             return Err(BrokerErrorCodeV1::InvalidInput);
         }
-        // A normal service must not change admission/fence state because of a
-        // cold inventory read. Only explicit recovery mode may bootstrap Stops;
-        // an already-retained Full/Stops queue is reused without conversion.
-        if !self.recovery_only() && self.profile_jobs(&profile.id)?.writer.get().is_none() {
+        // A normal unfenced service must not change admission/fence state
+        // because of a cold inventory read. Explicit recovery mode or an
+        // already-fenced service may open an existing Stops/Full queue without
+        // creating any fresh profile journal.
+        if !self.recovery_only()
+            && !self.fenced.load(Ordering::SeqCst)
+            && self.profile_jobs(&profile.id)?.writer.get().is_none()
+        {
             return Err(BrokerErrorCodeV1::NeedsReconciliation);
         }
         let capabilities = self.profile_writers(&profile.id, scope, false).await?;
@@ -2378,11 +2500,39 @@ impl Service {
                 )
                 .await;
         }
+        if self.recovery_only() {
+            match &envelope.request {
+                BrokerCommandV1::Status { operation_id } => {
+                    let capabilities = self
+                        .profile_writers(&profile.id, &verified.scope, false)
+                        .await?;
+                    let jobs = self.profile_jobs(&profile.id)?;
+                    return match capabilities.full() {
+                        Some(full) => self.status_reply(&full, &jobs, *operation_id).await,
+                        None => {
+                            self.status_reply_stop_only(&capabilities.stops(), &jobs, *operation_id)
+                                .await
+                        }
+                    };
+                }
+                BrokerCommandV1::List { after, limit } => {
+                    let capabilities = self
+                        .profile_writers(&profile.id, &verified.scope, false)
+                        .await?;
+                    let jobs = self.profile_jobs(&profile.id)?;
+                    return match capabilities.full() {
+                        Some(full) => Self::list_reply(&full, &jobs, *after, *limit).await,
+                        None => {
+                            Self::list_reply_stop_only(&capabilities.stops(), &jobs, *after, *limit)
+                                .await
+                        }
+                    };
+                }
+                _ => {}
+            }
+        }
         let writer = if matches!(&envelope.request, BrokerCommandV1::Result { .. }) {
-            if self.recovery_only()
-                || self.fenced.load(Ordering::SeqCst)
-                || self.stopping.load(Ordering::SeqCst)
-            {
+            if self.recovery_only() || self.stopping.load(Ordering::SeqCst) {
                 return Err(BrokerErrorCodeV1::NeedsReconciliation);
             }
             self.profile_writers(&profile.id, &verified.scope, false)
@@ -2488,19 +2638,101 @@ impl Service {
         profile_jobs: &ProfileJobs,
         operation_id: Uuid,
     ) -> Result<Response, BrokerErrorCodeV1> {
-        if self.fenced.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst) {
-            writer.invalidate_status_projection();
-        }
-        let durable = writer
-            .last_confirmed_status(operation_id)
-            .await
-            .map_err(jobs::journal_error)?;
         let local = profile_jobs.known(operation_id);
+        if self.stopping.load(Ordering::SeqCst) {
+            writer.invalidate_status_projection();
+            return Err(BrokerErrorCodeV1::Unavailable);
+        }
+        if self.fenced.load(Ordering::SeqCst) {
+            writer.invalidate_status_projection();
+            let durable = writer
+                .status(operation_id)
+                .await
+                .map_err(jobs::journal_error)?;
+            return Ok(Response::reply(BrokerReplyV1::Status {
+                status: jobs::status(operation_id, durable, local.as_deref()),
+            }));
+        }
+        let durable = match writer.last_confirmed_status(operation_id).await {
+            Ok(durable) => durable,
+            Err(JournalError::Corrupt | JournalError::Io) if !writer.status_cache_corrupted() => {
+                // Status cache was closed by an earlier fence that was later
+                // lifted after reconciliation; verify the full journal strictly.
+                let strict = writer
+                    .status(operation_id)
+                    .await
+                    .map_err(jobs::journal_error)?;
+                return Ok(Response::reply(BrokerReplyV1::Status {
+                    status: jobs::status(operation_id, strict, local.as_deref()),
+                }));
+            }
+            Err(error) => return Err(jobs::journal_error(error)),
+        };
         Ok(Response::reply(BrokerReplyV1::Status {
             status: match durable {
                 Some(projection) => jobs::last_confirmed_status(&projection, local.as_deref()),
                 None => jobs::status(operation_id, None, local.as_deref()),
             },
+        }))
+    }
+    /// Read-only status projection when only a StopsOnly journal writer is open.
+    async fn status_reply_stop_only(
+        &self,
+        stops: &StopWriterClient,
+        profile_jobs: &ProfileJobs,
+        operation_id: Uuid,
+    ) -> Result<Response, BrokerErrorCodeV1> {
+        if operation_id.is_nil() {
+            return Err(BrokerErrorCodeV1::InvalidInput);
+        }
+        let local = profile_jobs.known(operation_id);
+        let snapshot = stops
+            .recovery_status(operation_id)
+            .await
+            .map_err(jobs::journal_error)?;
+        let status = match snapshot {
+            Some(snapshot) => {
+                let mut status = jobs::base_status(operation_id, JobStateV1::Accepted);
+                status.head_revision = Some(snapshot.head().revision());
+                status.head_hash = Some(snapshot.head().hash().to_owned());
+                status.cancel_requested = !snapshot.cancel_receipts().is_empty();
+                if let Some(local) = local.as_deref() {
+                    (status.executor_task_running, status.executor_error) =
+                        local.execution_status();
+                }
+                status
+            }
+            None => jobs::status(operation_id, None, local.as_deref()),
+        };
+        Ok(Response::reply(BrokerReplyV1::Status { status }))
+    }
+    /// Read-only list projection when only a StopsOnly journal writer is open.
+    async fn list_reply_stop_only(
+        stops: &StopWriterClient,
+        profile_jobs: &ProfileJobs,
+        after: Option<Uuid>,
+        limit: u32,
+    ) -> Result<Response, BrokerErrorCodeV1> {
+        if !(1..=100).contains(&limit) || after.is_some_and(|id| id.is_nil()) {
+            return Err(BrokerErrorCodeV1::InvalidInput);
+        }
+        let page = stops
+            .recovery_inventory(after, limit)
+            .await
+            .map_err(jobs::journal_error)?;
+        let mut entries = Vec::with_capacity(page.entries().len());
+        for entry in page.entries() {
+            let mut status = jobs::base_status(entry.operation_id(), JobStateV1::Accepted);
+            status.head_revision = Some(entry.head().revision());
+            status.head_hash = Some(entry.head().hash().to_owned());
+            if let Some(local) = profile_jobs.known(entry.operation_id()) {
+                (status.executor_task_running, status.executor_error) = local.execution_status();
+            }
+            entries.push(status);
+        }
+        Ok(Response::reply(BrokerReplyV1::Page {
+            entries,
+            next_after: page.next_after(),
         }))
     }
     /// Versioned batch result of one job of the authenticated profile.
@@ -2510,7 +2742,7 @@ impl Service {
         profile_jobs: &ProfileJobs,
         operation_id: Uuid,
     ) -> Result<Response, BrokerErrorCodeV1> {
-        if self.fenced.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst) {
+        if self.stopping.load(Ordering::SeqCst) {
             return Err(BrokerErrorCodeV1::NeedsReconciliation);
         }
         // Sample before the durable read so a concurrently finishing
@@ -2520,16 +2752,46 @@ impl Service {
             .as_deref()
             .map(Job::execution_status)
             .unwrap_or_default();
-        let durable = writer
-            .result_status(operation_id)
-            .await
-            .map_err(jobs::journal_error)?;
-        if self.fenced.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst) {
+        if self.fenced.load(Ordering::SeqCst) {
+            let durable = writer
+                .status(operation_id)
+                .await
+                .map_err(jobs::journal_error)?;
+            let projected = result::project(operation_id, durable, execution);
+            return match &projected.outcome {
+                JobResultOutcomeV1::Terminal { .. }
+                | JobResultOutcomeV1::Refused { .. }
+                | JobResultOutcomeV1::Cancelled => {
+                    Ok(Response::reply(BrokerReplyV1::Result { result: projected }))
+                }
+                _ => Err(BrokerErrorCodeV1::NeedsReconciliation),
+            };
+        }
+        let durable = match writer.result_status(operation_id).await {
+            Ok(durable) => durable,
+            Err(JournalError::Corrupt | JournalError::Io) if !writer.status_cache_corrupted() => {
+                writer
+                    .status(operation_id)
+                    .await
+                    .map_err(jobs::journal_error)?
+            }
+            Err(error) => return Err(jobs::journal_error(error)),
+        };
+        if self.stopping.load(Ordering::SeqCst) {
             return Err(BrokerErrorCodeV1::NeedsReconciliation);
         }
-        Ok(Response::reply(BrokerReplyV1::Result {
-            result: result::project(operation_id, durable, execution),
-        }))
+        let projected = result::project(operation_id, durable, execution);
+        if self.fenced.load(Ordering::SeqCst)
+            && !matches!(
+                &projected.outcome,
+                JobResultOutcomeV1::Terminal { .. }
+                    | JobResultOutcomeV1::Refused { .. }
+                    | JobResultOutcomeV1::Cancelled
+            )
+        {
+            return Err(BrokerErrorCodeV1::NeedsReconciliation);
+        }
+        Ok(Response::reply(BrokerReplyV1::Result { result: projected }))
     }
     /// One bounded page of the authenticated profile's journal.
     async fn list_reply(
@@ -2714,18 +2976,29 @@ impl Service {
             }
             self.validate_control().await?;
             let source_profile = profile.clone();
+            let scan_material = Arc::clone(&self.material);
+            let scan_credential = credential.to_owned();
             let (source, options) = self
                 .filesystem(move || {
                     let source = Arc::new(AuthorizedSource::open(
                         &submit.project,
                         &source_profile.source_roots,
                     )?);
+                    scan_source_import_secrets(
+                        &source,
+                        &scan_material,
+                        Some(scan_credential.as_str()),
+                        operation,
+                    )?;
                     let options = submit.options(&source_profile, &source)?;
                     Ok((source, options))
                 })
                 .await?;
+            let config_dir = profile.config_dir.clone();
+            let source_path = source.path().to_path_buf();
             let mut literals = self.material.literals.clone();
             literals.push(credential.to_owned());
+            let registered_literals = literals.clone();
             let session_id = Uuid::new_v4();
             let mut prepared = self
                 .filesystem(move || {
@@ -2776,16 +3049,22 @@ impl Service {
             }
             job.set_source(Some(source))?;
             let executor = self.executor(writer.clone())?;
-            Ok::<_, BrokerErrorCodeV1>((prepared, context, executor))
+            let import_secrets = crate::workspace::register_import_secret_policy(
+                vec![source_path, config_dir.join("sessions")],
+                registered_literals,
+            );
+            Ok::<_, BrokerErrorCodeV1>((prepared, context, executor, config_dir, import_secrets))
         }
         .await;
         drop(preparation);
-        let (prepared, context, executor) = match prepared {
+        let (prepared, context, executor, config_dir, import_secrets) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 job.result(Some(error));
                 let code = if job.cancel.current() != preparation_generation {
                     RejectionCodeV1::CancelledBeforeAcceptance
+                } else if error == BrokerErrorCodeV1::Forbidden {
+                    RejectionCodeV1::SecretPolicyRefused
                 } else {
                     RejectionCodeV1::PreparationFailed
                 };
@@ -2813,6 +3092,9 @@ impl Service {
             run: Some(DeferredRun {
                 owner,
                 executor,
+                writer,
+                config_dir,
+                import_secrets: Some(import_secrets),
                 operation,
                 context,
                 job,
@@ -3018,6 +3300,13 @@ impl Service {
         } else {
             job.source()?
         };
+        let config_dir = profile.config_dir.clone();
+        let import_secrets = source.as_ref().map(|src| {
+            crate::workspace::register_import_secret_policy(
+                vec![src.path().to_path_buf(), config_dir.join("sessions")],
+                self.material.literals.clone(),
+            )
+        });
         let context = self
             .context(verified, profile, &job, running.generation(), source)
             .await?;
@@ -3025,7 +3314,7 @@ impl Service {
             .acquire_owned()
             .await
             .map_err(|_| BrokerErrorCodeV1::Unavailable)?;
-        let executor = self.executor(writer).inspect_err(|code| {
+        let executor = self.executor(writer.clone()).inspect_err(|code| {
             job.result(Some(*code));
         })?;
         Ok(Response {
@@ -3034,6 +3323,9 @@ impl Service {
             run: Some(DeferredRun {
                 owner,
                 executor,
+                writer,
+                config_dir,
+                import_secrets,
                 operation,
                 context,
                 job,
@@ -3150,15 +3442,40 @@ impl Service {
         };
         let projection = Arc::new(projection);
         let generation = job.cancel.current();
-        let acknowledgement = self
+        let receipt = projection.receipt().clone();
+        let delivery = self
             .deliver_cancel(writer.scope(), Arc::clone(&projection), &job.cancel)
-            .await
-            .inspect_err(|code| job.result(Some(*code)))?;
-        let mut response = Response::reply(command_ack(operation, &acknowledgement));
-        if jobs
-            .writer
-            .get()
-            .is_some_and(ProfileWriterCapabilities::is_stop_only)
+            .await;
+        let (reply, delivered) = match delivery {
+            Ok(acknowledgement) => (command_ack(operation, &acknowledgement), true),
+            Err(BrokerErrorCodeV1::NeedsReconciliation | BrokerErrorCodeV1::Unavailable) => {
+                // Cancellation is already durably committed in the journal.
+                // Return its durable receipt with explicit pending-delivery
+                // status instead of falsely reporting the request as rejected.
+                job.result(Some(BrokerErrorCodeV1::NeedsReconciliation));
+                (
+                    BrokerReplyV1::CancelAcknowledged {
+                        operation_id: operation,
+                        command_id: receipt.command_id(),
+                        input_hash: receipt.input_hash().into(),
+                        revision: receipt.head().revision(),
+                        checkpoint_hash: receipt.head().hash().into(),
+                        delivery_status: CommandDeliveryStatusV1::NeedsReconciliation,
+                    },
+                    false,
+                )
+            }
+            Err(code) => {
+                job.result(Some(code));
+                return Err(code);
+            }
+        };
+        let mut response = Response::reply(reply);
+        if delivered
+            && jobs
+                .writer
+                .get()
+                .is_some_and(ProfileWriterCapabilities::is_stop_only)
             && self.stop_enforcer.is_some()
         {
             response.cancel_observation = Some(DeferredCancelObservation {
@@ -3259,18 +3576,28 @@ impl Service {
             let state = BrokerRunState::from_job(&durable).map_err(jobs::journal_error)?;
             let project = state.options().project.clone();
             let source_profile = profile.clone();
+            let scan_material = Arc::clone(&self.material);
             Some(
                 self.filesystem(move || {
                     crate::runner::broker::require_fresh_source(&durable)?;
-                    Ok(Arc::new(AuthorizedSource::open(
+                    let source = Arc::new(AuthorizedSource::open(
                         &project,
                         &source_profile.source_roots,
-                    )?))
+                    )?);
+                    scan_source_import_secrets(&source, &scan_material, None, operation)?;
+                    Ok(source)
                 })
                 .await?,
             )
         };
         job.set_source(source.clone())?;
+        let config_dir = profile.config_dir.clone();
+        let import_secrets = source.as_ref().map(|src| {
+            crate::workspace::register_import_secret_policy(
+                vec![src.path().to_path_buf(), config_dir.join("sessions")],
+                self.material.literals.clone(),
+            )
+        });
         let context = self
             .context(verified, profile, &job, running.generation(), source)
             .await?;
@@ -3278,7 +3605,7 @@ impl Service {
             .acquire_owned()
             .await
             .map_err(|_| BrokerErrorCodeV1::Unavailable)?;
-        let executor = self.executor(writer).inspect_err(|code| {
+        let executor = self.executor(writer.clone()).inspect_err(|code| {
             job.result(Some(*code));
         })?;
         Ok(Response {
@@ -3293,6 +3620,9 @@ impl Service {
             run: Some(DeferredRun {
                 owner,
                 executor,
+                writer,
+                config_dir,
+                import_secrets,
                 operation,
                 context,
                 job,
@@ -3345,9 +3675,30 @@ impl Service {
             writer,
             jobs,
         } = dispatch;
-        self.require_starts().await?;
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(BrokerErrorCodeV1::Unavailable);
+        }
+        let starts_open = self.require_starts().await.is_ok();
         check_ids(operation, command)?;
-        self.load_job(&writer, operation, &profile).await?;
+        let precheck = self.load_job(&writer, operation, &profile).await?;
+        if !starts_open {
+            // Even while starts are fenced, allow exporting already-terminal
+            // completed jobs when an enforcer handle is available to run the
+            // export helper cleanly. Refuse any non-terminal job.
+            let terminal_completed = precheck
+                .checkpoint()
+                .broker_context()
+                .worker
+                .as_ref()
+                .is_some_and(|worker| {
+                    worker.state == crate::control::WorkerStateV1::Terminal
+                        && !worker.quota_held
+                        && !worker.allocation_inconsistent
+                });
+            if !terminal_completed || self.enforcer.is_none() {
+                return Err(BrokerErrorCodeV1::NeedsReconciliation);
+            }
+        }
         let job = jobs.job(operation)?;
         let _running = job.enter()?;
         let identity = jobs.identity_gate().await?;
@@ -4255,6 +4606,9 @@ impl Service {
                         let _ = DeferredRun {
                             owner,
                             executor,
+                            writer: writer.clone(),
+                            config_dir: profile.config_dir.clone(),
+                            import_secrets: None,
                             operation,
                             context,
                             job,

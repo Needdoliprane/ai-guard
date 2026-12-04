@@ -51,71 +51,9 @@ Only an authorized personal context (local nominative credential or admitted nat
 
 ## Prepare and confirm on Legacy SQLite
 
-The Legacy CLI uses a local named account and a personal context with `launch_session`. The operator provisions a fixed target for that account and organization. This procedure covers preparation and confirmation. Broker admission and runtime startup remain open for this profile.
+> [!NOTE]
+> **Historical (removed in V1):** Legacy SQLite stores (formats 10–13), `--human-source-mode legacy`, `--audit-capacity-file`, `agentsandbox enable-legacy-session-prepare`, `agentsandbox human provision-legacy-session-target`, `agentsandbox human prepare-legacy-session`, and `agentsandbox human confirm-legacy-session` were removed in native V1. New installations initialize a fresh Store15/Store16 owned source and follow [Dashboard with owned sources](#dashboard-with-owned-sources) and [Provision a native session target](#provision-a-native-session-target). See also [Identity](../identity/README.md) and [SSO](../sso/README.md).
 
-### Operator maintenance
-
-1. Use the existing tenant SQLite database at format 10–13. Stop the gateway, brokers and automatic restarts before setting `--confirm-control-stopped`. If needed, install the `human_rights_v2` marker first with `migrate-human-rights` and its own fresh backup. [Human rights migration](../identity/README.md#enable-the-human-rights-capabilities)
-2. Set `tenant_db` and `tenant_id` to the source database path and tenant. Choose an unused `prepare_backup` path in a private directory, then install the separate preparation capability.
-
-   ```sh
-   agentsandbox enable-legacy-session-prepare \
-     --data "$tenant_db" --tenant-id "$tenant_id" \
-     --backup "$prepare_backup" --confirm-control-stopped
-   ```
-
-   Use the same audit capacity settings for both maintenance commands. The defaults match the gateway at 100,000 events and 256 MiB. Pass `--max-events` or `--audit-max-bytes` when the gateway configures a different limit, with the latter specified in bytes. If the gateway uses a private `--audit-capacity-file`, pass that file. With a tenant registry, save the tenant’s `audit_capacity_policy` object on its own in a private JSON file and pass that file. An incompatible ceiling or policy is refused before SQLite is opened. When a valid policy leaves the ordinary budget full, the write is refused to preserve the STOP and identity reserves.
-
-   Keep the verified backup and the JSON report. `from_version` and `to_version` both report the existing store format. `backup_path`, `genesis_seq` and `genesis_hash` identify the backup and marker. A second installation is refused. If the report is lost, preserve the backup and inspect the tenant audit for `control.legacy_session_prepare.genesis` before retrying. The current migration to `owned_sources` refuses a database carrying this marker. [Human source maintenance](../human-sources-maintenance/README.md)
-
-3. With the control still stopped, provision the target from a private JSON file referenced by `target_file`. Use `expected_revision: 0` and catalogue revision `1` for a new target. The target records the permitted local accounts, the broker incarnation and grant revision, and a fixed `generic` launch specification using `fixed_sandbox_v2` and `network: none` with no provider credential. [Target format](../../../src/control/session_control.rs) · [Broker grants](../workloads/README.md#prepare-a-broker-grant-or-revocation-from-the-cli)
-
-   ```sh
-   agentsandbox human provision-legacy-session-target \
-     --data "$tenant_db" --tenant-id "$tenant_id" \
-     --target-file "$target_file" --confirm-control-stopped
-   ```
-
-   To bind a target revision to the broker's local project, add `--broker-registry "$broker_registry"`. Use the broker host and the mount it will use for that project. Keep the Registry2 JSON in a private directory with file mode `0600`. In the profile named by the target's `broker_profile_id`, add a `legacy_named_sources` entry with the exact `launch_target_id`, the new catalogue revision as `target_revision`, and the absolute `source` under one of the profile's `source_roots`. The profile must match the database tenant and control namespace.
-
-   The option derives the source identity and publishes a V2 target from a V1 input. For a V2 input it checks the supplied `source_identity_hash` against the same local mapping. Use the same file and option for a retry. Without the option, a historical V1 file remains V1 and an authorized operator can provision or replay an existing V2 file with its retained hash. Publish a new revision to change the source or add source identity to an existing V1 target. A filesystem that cannot report the source directory's creation time causes refusal before publication. Keep `workspace_manifest_digest` in the launch specification. It still identifies the filtered contents.
-
-   Upgrade readers before the first V2 target is published. Readers that predate the new target record refuse that history even when the SQLite schema version matches. Authorized tenant audit readers can see the opaque source hash. Keep host paths in the private broker registry.
-
-   The JSON receipt returns `target_id`, `target_revision`, `audit_seq` and `audit_hash`. Reusing the same target file and revision returns the same audit receipt with `replayed: true`. Give the named user the target ID and revision. Resume the Legacy gateway for the human requests below.
-
-   Publishing an active target, preparing a launch and confirming it for the first time require a valid workload credential for the broker and incarnation named by the grant. After a revocation, restore a valid broker binding. Publish a new target revision when the grant revision changes.
-
-### Named request and replay
-
-Use the Legacy gateway origin in `gateway` and your private local `credential_file`. Keep the credential and request files under a private directory in regular files owned by the invoking account with mode `0600`. HTTP is available on loopback. For HTTPS with a private CA, pass `--gateway-ca-file` with the approved public CA bundle to each command.
-
-```sh
-agentsandbox human identity --gateway "$gateway" --credential-file "$credential_file"
-```
-
-Use the ID of the personal context in `context`. Save `prepare_request` as a private JSON file with `version` set to `1`, a new UUID `operation_id`, the operator’s `launch_target_id` and `expected_target_revision`, and an RFC 3339 `expires_at` within the validity of the context and credential.
-
-```sh
-agentsandbox human prepare-legacy-session --gateway "$gateway" \
-  --credential-file "$credential_file" --context "$context" --request-file "$prepare_request"
-```
-
-Review the target, revision, expiry and audit receipt. The preparation leaves the worker and quota untouched and creates no session grant. Save `confirmation_request` as a private JSON file with `version: 1`, a new `operation_id`, and the same `launch_target_id` and `expected_target_revision`. Copy the original preparation request’s `operation_id` to `preparation_operation_id` and the receipt’s `input_hash` to `preparation_input_hash`.
-
-```sh
-agentsandbox human confirm-legacy-session --gateway "$gateway" \
-  --credential-file "$credential_file" --context "$context" --request-file "$confirmation_request"
-```
-
-The confirmation receipt records `binding_ref`, `session_id`, `audit_seq` and `audit_hash`. It attests to a retained confirmation only. The broker admission, grant, worker reservation and start claim have yet to occur.
-
-New confirmations use audit record version 2. The control retains the authorization revision and the earliest expiry of the preparation, personal context and local credential. Receipt replay preserves those bounds. A version 1 confirmation remains replayable with an unknown admission expiry.
-
-Update readers before the first version 2 confirmation. A reader that predates the record reports the source as unhealthy after this write, even at the same SQLite schema version. Use the compatible backup and reconcile the retained authority before a downgrade. [Operations guide](../../operations.md)
-
-After a lost response, keep the request file and replay the same command with the original operation ID and content. A successful replay sets `replayed: true` and returns the original audit receipt. The gateway rechecks the local identity, membership and current target permissions. Use `human identity` to obtain a fresh personal context if needed. Replaying Prepare still requires a valid request expiry. The gateway can return an already committed confirmation after the preparation expires. A conflicting request or an authorization refusal leaves the original outcome unresolved.
-
-For `migration_required`, check that the preparation marker is installed. For `context_revoked` or `permission_denied`, check the current membership, personal context and target access before retrying. For `conflict`, reread the target revision and the retained request before choosing another operation.
+In pre-V1 installations, the Legacy SQLite path required installing a separate `control.legacy_session_prepare.genesis` marker on a format 10–13 database, provisioning a fixed target offline, and submitting legacy CLI prepare/confirm JSON requests. None of those commands or legacy flags remain active in V1; keep any historical format 10–13 database read-only and archived rather than attempting to open it with a V1 native owned gateway.
 
 Native session preparation, launch, messaging and STOP are covered on Store15/Store16 by the native unit and E2E suites (historical legacy-migration tests were retired in native V1). [Native session tests](../../../src/audit/owned_session_tests.rs) · [Native E2E suite](../../../tests/v1_native_e2e.rs) · [Session contract](../../engineering/SESSION_CONTROL.md) · [Qualification gates](../../engineering/PRODUCTION_READINESS.md)

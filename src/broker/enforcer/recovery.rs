@@ -18,7 +18,7 @@ use hmac::{Hmac, Mac};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, AtomicUsize},
     time::Instant,
 };
 use tokio::{net::UnixStream, sync::watch};
@@ -607,6 +607,8 @@ pub(super) struct RecoveryState {
     full_connections: Arc<tokio::sync::Semaphore>,
     stop_connections: Arc<tokio::sync::Semaphore>,
     pub(super) shutdown_requested: AtomicBool,
+    pub(super) active_full_watchers: AtomicUsize,
+    pub(super) ever_had_watcher: AtomicBool,
     slots: Mutex<BTreeMap<String, Arc<StopActor>>>,
     progress: AtomicU64,
     clock_healthy: AtomicBool,
@@ -681,6 +683,8 @@ impl RecoveryState {
             full_connections: Arc::new(tokio::sync::Semaphore::new(MAX_FULL_CONNECTIONS)),
             stop_connections: Arc::new(tokio::sync::Semaphore::new(MAX_STOP_CONNECTIONS)),
             shutdown_requested: AtomicBool::new(false),
+            active_full_watchers: AtomicUsize::new(0),
+            ever_had_watcher: AtomicBool::new(false),
             slots: Mutex::new(BTreeMap::new()),
             progress: AtomicU64::new(1),
             clock_healthy: AtomicBool::new(false),
@@ -692,6 +696,28 @@ impl RecoveryState {
             idle_shutdown_test_gate: Mutex::new(None),
         }
     }
+    fn has_active_cells(&self) -> bool {
+        let has_stop_slots = self
+            .slots
+            .lock()
+            .map(|slots| !slots.is_empty())
+            .unwrap_or(true);
+        let has_full_cells = self
+            .full
+            .lock()
+            .map(|full| full.as_ref().is_some_and(|owner| owner.has_active_cells()))
+            .unwrap_or(true);
+        has_stop_slots || has_full_cells
+    }
+
+    fn release_settled_prospective_for_exit(&self) {
+        if let Ok(full) = self.full.lock()
+            && let Some(owner) = full.as_ref()
+        {
+            owner.release_settled_prospective_for_exit();
+        }
+    }
+
     fn install_recovery_budget(&mut self, budget: u32) -> EnforcerResult<()> {
         if budget > MAX_SLOTS {
             return Err(EnforcerError::InvalidInput);
@@ -1178,6 +1204,7 @@ pub(super) async fn serve_listener(
     let mut tasks = tokio::task::JoinSet::new();
     let mut progress = tokio::time::interval(Duration::from_millis(25));
     let mut maintenance = tokio::time::interval(POLL);
+    let mut disconnected_idle_since: Option<Instant> = None;
     loop {
         tokio::select! {
             _ = progress.tick() => {
@@ -1189,6 +1216,28 @@ pub(super) async fn serve_listener(
                 }
             },
             _ = maintenance.tick() => {
+                if state.ever_had_watcher.load(Ordering::SeqCst)
+                    && state.active_full_watchers.load(Ordering::SeqCst) == 0
+                    && tasks.is_empty()
+                    && !state.has_active_cells()
+                {
+                    let since = *disconnected_idle_since.get_or_insert_with(Instant::now);
+                    #[cfg(unix)]
+                    let grace = if unsafe { libc::getppid() } == 1 {
+                        Duration::from_secs(5)
+                    } else {
+                        Duration::from_secs(15)
+                    };
+                    #[cfg(not(unix))]
+                    let grace = Duration::from_secs(15);
+                    if since.elapsed() >= grace {
+                        state.release_settled_prospective_for_exit();
+                        state.shutdown_requested.store(true, Ordering::SeqCst);
+                        return Ok(());
+                    }
+                } else {
+                    disconnected_idle_since = None;
+                }
                 let actors = match state.slots.lock() {
                     Ok(slots) => slots.values().filter(|actor| !actor.worker_owned.load(Ordering::SeqCst)).cloned().collect::<Vec<_>>(),
                     Err(_) => { state.transport_failed(); continue; },

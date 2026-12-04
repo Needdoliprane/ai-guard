@@ -362,6 +362,15 @@ impl Service {
                 if let Some(observation) = response.cancel_observation {
                     observation.start(self);
                 }
+                if matches!(
+                    response.reply,
+                    BrokerReplyV1::CancelAcknowledged {
+                        delivery_status: CommandDeliveryStatusV1::NeedsReconciliation,
+                        ..
+                    }
+                ) {
+                    return EntryOutcome::Deferred(BrokerErrorCodeV1::NeedsReconciliation);
+                }
                 EntryOutcome::Settled
             }
             Err(code) if stop_retry(code) => EntryOutcome::Deferred(code),

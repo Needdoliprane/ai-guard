@@ -51,71 +51,9 @@ Seul un contexte personnel autorisé (credential local nominatif ou session OIDC
 
 ## Préparer et confirmer sur SQLite Legacy
 
-Le CLI Legacy utilise un compte local nominatif et un contexte personnel doté de `launch_session`. L’opérateur provisionne une cible fixe pour ce compte et son organisation. Cette procédure couvre la préparation et la confirmation. L’admission par le broker et le démarrage par le runtime restent ouverts pour ce profil.
+> [!NOTE]
+> **Historique (supprimé en V1) :** Les stores SQLite Legacy (formats 10 à 13), `--human-source-mode legacy`, `--audit-capacity-file`, `agentsandbox enable-legacy-session-prepare`, `agentsandbox human provision-legacy-session-target`, `agentsandbox human prepare-legacy-session` et `agentsandbox human confirm-legacy-session` ont été supprimés en V1 native. Les nouvelles installations initialisent une source owned neuve Store15/Store16 et suivent [Dashboard avec sources owned](#dashboard-avec-sources-owned) et [Provisionner une cible de session native](#provisionner-une-cible-de-session-native). Voir aussi [Identité](../identity/README.fr.md) et [SSO](../sso/README.fr.md).
 
-### Maintenance opérateur
-
-1. Utilisez la base SQLite existante du tenant, de format 10 à 13. Arrêtez le gateway, les brokers et les redémarrages automatiques avant d’indiquer `--confirm-control-stopped`. Si nécessaire, installez d’abord le marqueur `human_rights_v2` avec `migrate-human-rights` et une nouvelle sauvegarde distincte. [Migration des droits humains](../identity/README.fr.md#activer-les-capacités-des-droits-humains)
-2. Renseignez `tenant_db` et `tenant_id` avec le chemin de la base et le tenant. Choisissez un chemin `prepare_backup` libre dans un répertoire privé, puis installez la capacité de préparation distincte.
-
-   ```sh
-   agentsandbox enable-legacy-session-prepare \
-     --data "$tenant_db" --tenant-id "$tenant_id" \
-     --backup "$prepare_backup" --confirm-control-stopped
-   ```
-
-   Utilisez les mêmes paramètres de capacité d’audit pour les deux commandes de maintenance. Les valeurs par défaut suivent celles du gateway à 100 000 événements et 256 Mio. Passez `--max-events` ou `--audit-max-bytes` si le gateway configure une autre limite et indiquez la seconde en octets. Si le gateway utilise un fichier privé `--audit-capacity-file`, passez ce fichier. Avec un registre de tenants, enregistrez uniquement l’objet `audit_capacity_policy` de ce tenant dans un fichier JSON privé et passez ce fichier. Une incompatibilité entre plafond et politique est refusée avant l’ouverture de SQLite. Lorsque la politique est valide et le budget ordinaire plein, l’écriture est refusée pour préserver les réserves STOP et identité.
-
-   Conservez la sauvegarde vérifiée et le rapport JSON. `from_version` et `to_version` indiquent tous deux le format de la base existante. `backup_path`, `genesis_seq` et `genesis_hash` identifient la sauvegarde et le marqueur. Une seconde installation est refusée. En cas de perte du rapport, conservez la sauvegarde et recherchez `control.legacy_session_prepare.genesis` dans l’audit du tenant avant toute nouvelle tentative. La migration actuelle vers `owned_sources` refuse une base qui porte ce marqueur. [Maintenance des sources humaines](../human-sources-maintenance/README.fr.md)
-
-3. Avec le contrôle toujours arrêté, provisionnez la cible depuis un fichier JSON privé désigné par `target_file`. Pour une nouvelle cible, utilisez `expected_revision: 0` et la révision de catalogue `1`. La cible fixe les comptes locaux autorisés, l’incarnation du broker et la révision de son grant, ainsi qu’une spécification de lancement `generic` avec `fixed_sandbox_v2` et `network: none`, sans credential fournisseur. [Format de la cible](../../../src/control/session_control.rs) · [Grants broker](../workloads/README.fr.md#préparer-un-grant-ou-une-révocation-de-broker-par-cli)
-
-   ```sh
-   agentsandbox human provision-legacy-session-target \
-     --data "$tenant_db" --tenant-id "$tenant_id" \
-     --target-file "$target_file" --confirm-control-stopped
-   ```
-
-   Pour lier une révision de cible au projet local du broker, ajoutez `--broker-registry "$broker_registry"`. Utilisez l’hôte du broker et le montage prévu pour le projet. Conservez le registre JSON V2 dans un répertoire privé et le fichier en mode `0600`. Dans le profil désigné par le `broker_profile_id` de la cible, ajoutez une entrée `legacy_named_sources` avec le `launch_target_id` exact, la nouvelle révision du catalogue dans `target_revision` et le chemin absolu `source` sous l’une des racines `source_roots` du profil. Le tenant et le namespace de contrôle du profil doivent correspondre à ceux de la base.
-
-   L’option calcule l’identité de la source et publie une cible V2 à partir d’un fichier V1. Pour un fichier V2, elle vérifie le `source_identity_hash` fourni contre le même mappage local. Rejouez avec le même fichier et la même option. Sans l’option, un fichier historique V1 conserve son format et un opérateur autorisé peut provisionner ou rejouer un fichier V2 existant avec son empreinte retenue. Publiez une nouvelle révision pour changer de source ou ajouter son identité à une cible V1 existante. Si le système de fichiers ne fournit pas la date de création du répertoire source, la commande refuse la publication. Conservez `workspace_manifest_digest` dans la spécification de lancement pour identifier le contenu filtré.
-
-   Mettez à jour les lecteurs avant la première publication d’une cible V2. Un lecteur antérieur refuse cet historique même lorsque la version du schéma SQLite concorde. Les lecteurs autorisés de l’audit du tenant peuvent voir l’empreinte opaque. Conservez les chemins hôte dans le registre privé du broker.
-
-   Le reçu JSON contient `target_id`, `target_revision`, `audit_seq` et `audit_hash`. Réutiliser le même fichier de cible et la même révision restitue le reçu d’audit d’origine avec `replayed: true`. Transmettez l’identifiant et la révision de la cible à l’utilisateur nominatif. Remettez le gateway Legacy en service pour les demandes humaines ci-dessous.
-
-   La publication d’une cible active, la préparation d’un lancement et sa première confirmation nécessitent un credential workload valide pour le broker et l’incarnation désignés par le grant. Après une révocation, rétablissez un binding de broker valide. Publiez une nouvelle révision de cible si la révision du grant change.
-
-### Demande nominative et rejeu
-
-Indiquez l’origine du gateway Legacy dans `gateway` et votre fichier privé de credential local dans `credential_file`. Conservez le credential et les demandes dans des fichiers réguliers de mode `0600` appartenant au compte qui exécute le CLI, dans un répertoire privé. HTTP est disponible sur loopback. Pour HTTPS avec une AC privée, passez `--gateway-ca-file` avec la chaîne publique d’AC approuvée à chaque commande.
-
-```sh
-agentsandbox human identity --gateway "$gateway" --credential-file "$credential_file"
-```
-
-Reprenez l’identifiant du contexte personnel dans `context`. Enregistrez `prepare_request` dans un fichier JSON privé avec `version` à `1`, un nouvel UUID `operation_id`, les valeurs `launch_target_id` et `expected_target_revision` fournies par l’opérateur, et une échéance RFC 3339 `expires_at` dans la durée de validité du contexte et du credential.
-
-```sh
-agentsandbox human prepare-legacy-session --gateway "$gateway" \
-  --credential-file "$credential_file" --context "$context" --request-file "$prepare_request"
-```
-
-Vérifiez la cible, la révision, l’échéance et le reçu d’audit. La préparation laisse le worker et le quota intacts et ne crée aucun grant de session. Enregistrez `confirmation_request` dans un fichier JSON privé avec `version: 1`, un nouvel `operation_id` et les mêmes `launch_target_id` et `expected_target_revision`. Recopiez l’`operation_id` de la demande de préparation dans `preparation_operation_id` et l’`input_hash` du reçu dans `preparation_input_hash`.
-
-```sh
-agentsandbox human confirm-legacy-session --gateway "$gateway" \
-  --credential-file "$credential_file" --context "$context" --request-file "$confirmation_request"
-```
-
-Le reçu de confirmation contient `binding_ref`, `session_id`, `audit_seq` et `audit_hash`. Il atteste uniquement d’une confirmation retenue. L’admission par le broker, le grant, la réservation du worker et le claim de démarrage restent à établir.
-
-Les nouvelles confirmations utilisent la version 2 de l’enregistrement d’audit. Le contrôle conserve la révision d’autorisation et la plus proche des échéances de la préparation, du contexte personnel et du credential local. Le rejeu du reçu conserve ces bornes. Une confirmation de version 1 reste rejouable avec une échéance d’admission inconnue.
-
-Mettez à jour les lecteurs avant la première confirmation de version 2. Un lecteur antérieur déclare la source non saine après cette écriture, même à version de schéma SQLite identique. Utilisez la sauvegarde compatible et réconciliez l’autorité retenue avant un retour de version. [Guide d’exploitation](../../operations.md)
-
-En cas de réponse perdue, conservez le fichier de demande et rejouez la même commande avec l’identifiant d’opération et le contenu d’origine. Un rejeu réussi indique `replayed: true` et restitue le reçu d’audit d’origine. Le gateway revérifie l’identité locale, l’appartenance et les droits courants sur la cible. Utilisez `human identity` pour obtenir un contexte personnel frais si nécessaire. Rejouer Prepare exige une échéance de demande encore valide. Le gateway peut restituer une confirmation déjà validée après l’expiration de la préparation. Une demande divergente ou un refus d’autorisation laissent l’issue initiale indéterminée.
-
-Pour `migration_required`, vérifiez l’installation du marqueur de préparation. Pour `context_revoked` ou `permission_denied`, vérifiez l’appartenance, le contexte personnel et l’accès courant à la cible avant de réessayer. Pour `conflict`, relisez la révision de la cible et la demande retenue avant de choisir une autre opération.
+Dans les installations pré-V1, le chemin SQLite Legacy imposait l'installation d'un marqueur distinct `control.legacy_session_prepare.genesis` sur une base au format 10–13, le provisionnement hors ligne d'une cible fixe et l'envoi de requêtes JSON CLI héritées de préparation/confirmation. Aucune de ces commandes ni de ces options legacy ne reste active en V1 ; conserver toute base historique 10–13 en archive en lecture seule plutôt que d'essayer de l'ouvrir avec un gateway owned natif V1.
 
 La préparation, le lancement, la messagerie et le STOP natifs de session sont couverts sur Store15/Store16 par les suites natives unitaires et E2E (les anciens tests de migration legacy ont été retirés en V1 native). [Tests de session natifs](../../../src/audit/owned_session_tests.rs) · [Suite E2E native](../../../tests/v1_native_e2e.rs) · [Contrat de session](../../engineering/SESSION_CONTROL.fr.md) · [Gates de qualification](../../engineering/PRODUCTION_READINESS.md)

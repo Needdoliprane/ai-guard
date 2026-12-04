@@ -222,11 +222,16 @@ impl Service {
             BrokerCommandV1::Status { .. }
                 | BrokerCommandV1::Result { .. }
                 | BrokerCommandV1::List { .. }
+                | BrokerCommandV1::RecoveryStatus { .. }
+                | BrokerCommandV1::RecoveryStatusV2 { .. }
+                | BrokerCommandV1::RecoveryInventory { .. }
         );
         if !read_only
             && !matches!(
                 envelope.request,
-                BrokerCommandV1::ExecuteLaunch { .. } | BrokerCommandV1::Export { .. }
+                BrokerCommandV1::ExecuteLaunch { .. }
+                    | BrokerCommandV1::Export { .. }
+                    | BrokerCommandV1::Resume { .. }
             )
         {
             return Err(BrokerErrorCodeV1::Forbidden);
@@ -238,54 +243,96 @@ impl Service {
         ) {
             return Err(BrokerErrorCodeV1::InvalidInput);
         }
-        // Owned recovery is its own slice: a restricted service serves none.
-        if self.recovery_only() {
-            return Err(BrokerErrorCodeV1::NeedsReconciliation);
-        }
         if read_only {
             self.validate_registry().await?;
         } else {
             self.validate_control().await?;
         }
-        let owned = self
-            .registry
-            .owned_executions
-            .get()
-            .and_then(|channels| channels.get(&profile.id))
-            .cloned()
-            .ok_or(BrokerErrorCodeV1::Unavailable)?;
-        let scope = owned
-            .scope(&self.registry, &profile)
+        let scope = crate::broker::service::profile_journal_scope(&self.registry, &profile)
             .map_err(|_| BrokerErrorCodeV1::IncompatibleControl)?;
-        let writer = if matches!(&envelope.request, BrokerCommandV1::Result { .. }) {
-            if self.fenced.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst) {
-                return Err(BrokerErrorCodeV1::NeedsReconciliation);
-            }
-            self.profile_writers(&profile.id, &scope, false)
-                .await?
-                .full()
-                .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?
-        } else {
-            self.writer(&profile.id, &scope).await?
-        };
-        let jobs = self.profile_jobs(&profile.id)?;
-        if !read_only && self.stopping.load(Ordering::SeqCst) {
-            return Err(BrokerErrorCodeV1::Unavailable);
-        }
         match envelope.request {
-            BrokerCommandV1::Status { operation_id } => {
-                self.status_reply(&writer, &jobs, operation_id).await
+            BrokerCommandV1::RecoveryStatus { operation_id } => {
+                Box::pin(self.recovery_status_for_profile(&profile, &scope, operation_id)).await
             }
-            BrokerCommandV1::Result { operation_id, .. } => {
-                self.result_reply(&writer, &jobs, operation_id).await
+            BrokerCommandV1::RecoveryStatusV2 { operation_id } => {
+                Box::pin(self.recovery_status_v2_for_profile(&profile, &scope, operation_id)).await
+            }
+            BrokerCommandV1::RecoveryInventory { after, limit } => {
+                Box::pin(self.recovery_inventory_for_profile(&profile, &scope, after, limit)).await
+            }
+            BrokerCommandV1::Resume {
+                operation_id,
+                command_id,
+            } => Box::pin(self.owned_resume(&profile, &scope, operation_id, command_id)).await,
+            BrokerCommandV1::Status { operation_id } => {
+                let jobs = self.profile_jobs(&profile.id)?;
+                let capabilities = self
+                    .profile_writers(&profile.id, &scope, !self.recovery_only())
+                    .await?;
+                match capabilities.full() {
+                    Some(full) => Box::pin(self.status_reply(&full, &jobs, operation_id)).await,
+                    None => {
+                        Box::pin(self.status_reply_stop_only(
+                            &capabilities.stops(),
+                            &jobs,
+                            operation_id,
+                        ))
+                        .await
+                    }
+                }
             }
             BrokerCommandV1::List { after, limit } => {
-                Self::list_reply(&writer, &jobs, after, limit).await
+                let jobs = self.profile_jobs(&profile.id)?;
+                let capabilities = self
+                    .profile_writers(&profile.id, &scope, !self.recovery_only())
+                    .await?;
+                match capabilities.full() {
+                    Some(full) => Box::pin(Self::list_reply(&full, &jobs, after, limit)).await,
+                    None => {
+                        Box::pin(Self::list_reply_stop_only(
+                            &capabilities.stops(),
+                            &jobs,
+                            after,
+                            limit,
+                        ))
+                        .await
+                    }
+                }
+            }
+            BrokerCommandV1::Result { operation_id, .. } => {
+                if self.recovery_only() || self.stopping.load(Ordering::SeqCst) {
+                    return Err(BrokerErrorCodeV1::NeedsReconciliation);
+                }
+                let writer = self
+                    .profile_writers(&profile.id, &scope, false)
+                    .await?
+                    .full()
+                    .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+                let jobs = self.profile_jobs(&profile.id)?;
+                Box::pin(self.result_reply(&writer, &jobs, operation_id)).await
             }
             BrokerCommandV1::ExecuteLaunch {
                 launch_operation_id,
             } => {
-                self.execute_launch(profile, owned, writer, jobs, launch_operation_id)
+                if self.recovery_only() {
+                    return Err(BrokerErrorCodeV1::NeedsReconciliation);
+                }
+                if self.stopping.load(Ordering::SeqCst) {
+                    return Err(BrokerErrorCodeV1::Unavailable);
+                }
+                let owned = self
+                    .registry
+                    .owned_executions
+                    .get()
+                    .and_then(|channels| channels.get(&profile.id))
+                    .cloned()
+                    .ok_or(BrokerErrorCodeV1::Unavailable)?;
+                let owned_scope = owned
+                    .scope(&self.registry, &profile)
+                    .map_err(|_| BrokerErrorCodeV1::IncompatibleControl)?;
+                let writer = self.writer(&profile.id, &owned_scope).await?;
+                let jobs = self.profile_jobs(&profile.id)?;
+                Box::pin(self.execute_launch(profile, owned, writer, jobs, launch_operation_id))
                     .await
             }
             BrokerCommandV1::Export {
@@ -293,27 +340,167 @@ impl Service {
                 command_id,
                 destination,
             } => {
+                if self.recovery_only() {
+                    return Err(BrokerErrorCodeV1::NeedsReconciliation);
+                }
+                if self.stopping.load(Ordering::SeqCst) {
+                    return Err(BrokerErrorCodeV1::Unavailable);
+                }
+                let owned = self
+                    .registry
+                    .owned_executions
+                    .get()
+                    .and_then(|channels| channels.get(&profile.id))
+                    .cloned()
+                    .ok_or(BrokerErrorCodeV1::Unavailable)?;
+                let owned_scope = owned
+                    .scope(&self.registry, &profile)
+                    .map_err(|_| BrokerErrorCodeV1::IncompatibleControl)?;
+                let writer = self.writer(&profile.id, &owned_scope).await?;
+                let jobs = self.profile_jobs(&profile.id)?;
                 self.material.screen(
                     &serde_json::to_value(&destination)
                         .map_err(|_| BrokerErrorCodeV1::InvalidInput)?,
                     "",
                 )?;
-                self.export_with_authority(
+                Box::pin(self.export_with_authority(
                     super::ExportDispatch {
                         authority: ContextAuthority::Owned(owned),
                         profile,
-                        scope,
+                        scope: owned_scope,
                         writer,
                         jobs,
                     },
                     operation_id,
                     command_id,
                     destination,
-                )
+                ))
                 .await
             }
             _ => Err(BrokerErrorCodeV1::Forbidden),
         }
+    }
+
+    /// Operator-authorized local IPC reconciliation and fence lift for an owned
+    /// profile. Verifies control integrity, enforcer admission readiness, and
+    /// absence of unresolved running unknowns before lifting `self.fenced`.
+    async fn owned_resume(
+        self: &Arc<Self>,
+        profile: &ControlProfileV1,
+        scope: &JournalScopeV1,
+        operation_id: Uuid,
+        command_id: Uuid,
+    ) -> Result<Response, BrokerErrorCodeV1> {
+        check_ids(operation_id, command_id)?;
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(BrokerErrorCodeV1::Unavailable);
+        }
+        if self.recovery_only() || !self.material.complete {
+            return Err(BrokerErrorCodeV1::NeedsReconciliation);
+        }
+        self.full_enforcer()?
+            .require_admission_ready()
+            .await
+            .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
+        let capabilities = self.profile_writers(&profile.id, scope, false).await?;
+        let writer = capabilities
+            .full()
+            .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+        let jobs = self.profile_jobs(&profile.id)?;
+        if jobs.has_retained_retirement() {
+            return Err(BrokerErrorCodeV1::NeedsReconciliation);
+        }
+        let mut after = None;
+        loop {
+            let page = capabilities
+                .stops()
+                .recovery_inventory(after, 100)
+                .await
+                .map_err(jobs::journal_error)?;
+            if page.incomplete() || !page.issues().is_empty() || page.issues_truncated() {
+                return Err(BrokerErrorCodeV1::NeedsReconciliation);
+            }
+            for entry in page.entries() {
+                let entry_job = self
+                    .load_job(&writer, entry.operation_id(), profile)
+                    .await?;
+                let has_unresolved_worker = entry_job
+                    .checkpoint()
+                    .broker_context()
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| {
+                        worker.allocation_inconsistent
+                            || matches!(
+                                worker.state,
+                                crate::control::WorkerStateV1::Created
+                                    | crate::control::WorkerStateV1::StartIssued
+                                    | crate::control::WorkerStateV1::Running
+                                    | crate::control::WorkerStateV1::Stopping
+                                    | crate::control::WorkerStateV1::InDoubt
+                            )
+                    });
+                let has_pending_retirement = entry_job
+                    .broker_checkpoint_v5()
+                    .is_some_and(|cp| cp.retirements().iter().any(|r| r.finalized().is_none()));
+                if has_unresolved_worker || has_pending_retirement {
+                    return Err(BrokerErrorCodeV1::NeedsReconciliation);
+                }
+            }
+            after = page.next_after();
+            if after.is_none() {
+                break;
+            }
+        }
+        let (revision, checkpoint_hash) = match writer
+            .load(operation_id)
+            .await
+            .map_err(jobs::journal_error)?
+        {
+            Some(durable) => {
+                jobs::require_profile(&durable, profile)?;
+                self.reject_export_command_reuse(&durable, command_id)
+                    .await?;
+                if durable
+                    .broker_checkpoint_v3()
+                    .is_some_and(|cp| cp.commands().iter().any(|c| c.command_id() == command_id))
+                {
+                    return Err(BrokerErrorCodeV1::Conflict);
+                }
+                (durable.head().revision(), durable.head().hash().to_owned())
+            }
+            None => match writer
+                .status(operation_id)
+                .await
+                .map_err(jobs::journal_error)?
+            {
+                Some(JournalStatusV1::Rejected(receipt)) => (0, receipt.record_hash().to_owned()),
+                _ => return Err(BrokerErrorCodeV1::InvalidInput),
+            },
+        };
+        let was_fenced = self.fenced.swap(false, Ordering::SeqCst);
+        write_bounded_broker_diagnostic(&json!({
+            "version": 1,
+            "component": "broker",
+            "event": "owned_recovery_resumed",
+            "profile": self.profile_label(&profile.id),
+            "operation_id": operation_id,
+            "fence_lifted": was_fenced,
+        }));
+        let input_hash = hex::encode(
+            Sha256::new()
+                .chain_update(b"ai-guard:owned-resume:v1\0")
+                .chain_update(operation_id.as_bytes())
+                .chain_update(command_id.as_bytes())
+                .finalize(),
+        );
+        Ok(Response::reply(BrokerReplyV1::CommandAcknowledged {
+            operation_id,
+            command_id,
+            input_hash,
+            revision,
+            checkpoint_hash,
+        }))
     }
 
     /// The broker's local emergency STOP of an owned job. The private listener
@@ -431,6 +618,21 @@ impl Service {
             self.material.screen(&document, "")?;
             serde_json::to_vec(&document).map_err(|_| BrokerErrorCodeV1::Unavailable)?
         };
+        // Check start readiness before reserving any journal slot or owner
+        // capacity so a fenced or degraded broker surfaces the real error code
+        // (e.g. `needs_reconciliation`, `unavailable`) without wedging a launch
+        // reservation or masking it as `preparation_failed`.
+        if let Err(code) = self.require_starts().await {
+            write_bounded_broker_diagnostic(&json!({
+                "version": 1,
+                "component": "broker",
+                "event": "launch_admission_refused",
+                "stage": "start_gate",
+                "operation_id": operation,
+                "reason_code": code,
+            }));
+            return Err(code);
+        }
         let job = jobs.job(operation)?;
         let preparation_generation = job.cancel.current();
         let owner = self.reserve_full_owner()?;
@@ -521,27 +723,45 @@ impl Service {
             self.validate_control().await?;
             let source_profile = profile.clone();
             let expected_identity = material.execution.source_identity_hash.clone();
+            let scan_material = Arc::clone(&self.material);
             let (source, options) = self
                 .filesystem(move || {
-                    let source = Arc::new(AuthorizedSource::open(
-                        &submit.project,
-                        &source_profile.source_roots,
-                    )?);
+                    let source = Arc::new(
+                        AuthorizedSource::open(&submit.project, &source_profile.source_roots)
+                            .map_err(|_| anyhow::Error::new(BrokerErrorCodeV1::InvalidInput))?,
+                    );
                     // The launch names its source only by this opaque
                     // identity; a moved or replaced directory is refused.
-                    ensure!(
-                        source.identity_hash()? == expected_identity,
-                        "native launch source identity differs from its target"
-                    );
-                    let options = submit.options(&source_profile, &source)?;
+                    let actual_identity = source
+                        .identity_hash()
+                        .map_err(|_| anyhow::Error::new(BrokerErrorCodeV1::InvalidInput))?;
+                    if actual_identity != expected_identity {
+                        return Err(anyhow::Error::new(BrokerErrorCodeV1::InvalidInput));
+                    }
+                    scan_source_import_secrets(&source, &scan_material, None, operation).map_err(
+                        |error| {
+                            if error.downcast_ref::<BrokerErrorCodeV1>().is_some() {
+                                error
+                            } else {
+                                anyhow::Error::new(BrokerErrorCodeV1::InvalidInput)
+                            }
+                        },
+                    )?;
+                    let options = submit
+                        .options(&source_profile, &source)
+                        .map_err(|_| anyhow::Error::new(BrokerErrorCodeV1::InvalidInput))?;
                     Ok((source, options))
                 })
                 .await?;
+            let config_dir = profile.config_dir.clone();
+            let source_path = source.path().to_path_buf();
             let literals = self.material.literals.clone();
+            let registered_literals = literals.clone();
             let launch = material.clone();
             let mut prepared = self
                 .filesystem(move || {
                     prepare_native_launch_submission(options, operation, &launch, &literals)
+                        .map_err(|_| anyhow::Error::new(BrokerErrorCodeV1::InvalidInput))
                 })
                 .await?;
             if job.cancel.current() != preparation_generation {
@@ -591,20 +811,37 @@ impl Service {
             }
             job.set_source(Some(source))?;
             let executor = self.executor(writer.clone())?;
-            Ok::<_, BrokerErrorCodeV1>((prepared, context, executor))
+            let import_secrets = crate::workspace::register_import_secret_policy(
+                vec![source_path, config_dir.join("sessions")],
+                registered_literals,
+            );
+            Ok::<_, BrokerErrorCodeV1>((prepared, context, executor, config_dir, import_secrets))
         }
         .await;
         drop(preparation);
-        let (prepared, context, executor) = match prepared {
+        let (prepared, context, executor, config_dir, import_secrets) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 job.result(Some(error));
                 let code = if job.cancel.current() != preparation_generation {
                     RejectionCodeV1::CancelledBeforeAcceptance
                 } else {
-                    RejectionCodeV1::PreparationFailed
+                    match error {
+                        BrokerErrorCodeV1::NeedsReconciliation => {
+                            RejectionCodeV1::NeedsReconciliation
+                        }
+                        BrokerErrorCodeV1::Unavailable => RejectionCodeV1::Unavailable,
+                        BrokerErrorCodeV1::Forbidden => RejectionCodeV1::SecretPolicyRefused,
+                        _ => RejectionCodeV1::PreparationFailed,
+                    }
                 };
                 let receipt = complete_rejection(&writer, operation, ticket, &job, code).await?;
+                if matches!(
+                    error,
+                    BrokerErrorCodeV1::NeedsReconciliation | BrokerErrorCodeV1::Unavailable
+                ) {
+                    return Err(error);
+                }
                 return Ok(Response::reply(rejected(&receipt, false)));
             }
         };
@@ -628,6 +865,9 @@ impl Service {
             run: Some(DeferredRun {
                 owner,
                 executor,
+                writer,
+                config_dir,
+                import_secrets: Some(import_secrets),
                 operation,
                 context,
                 job,

@@ -19,8 +19,8 @@
     "exit_code": 0,
     "counts": {
       "ok": 2,
-      "info": 3,
-      "warning": 1,
+      "info": 1,
+      "warning": 3,
       "error": 0,
       "unknown": 0,
       "not_checked": 11,
@@ -250,7 +250,7 @@
     {
       "code": "layout.historical_config_dir",
       "axis": "layout",
-      "status": "info",
+      "status": "warning",
       "basis": "observed",
       "scope": {
         "kind": "input",
@@ -261,8 +261,8 @@
         "consumer": null,
         "assumes": []
       },
-      "message": "This directory has the historical layout created by agentsandbox init: private control directories (secrets, mounted-secrets, sessions and pending) and optional decision-engine projections.",
-      "action": "No action is needed. The commands init, up, down, run, worker-status, worker-resume, worker-stop, export-workspace and providers read this layout.",
+      "message": "This directory has the historical layout created by agentsandbox init (secrets, mounted-secrets, sessions and pending). In V1, init alone does not create an owned tenant Store or a nominative operator.",
+      "action": "To initialize the local V1 Compose stack on a fresh volume, run agentsandbox up --config-dir \"<config>\" --initialize-new --initial-operator-name NAME --initial-operator-organization ORG. For a host-native SQLite installation under an existing mode 0700 private parent, run agentsandbox human-sources initialize-native --output-dir DIR --tenant-id default --initial-operator-name NAME --initial-operator-organization ORG and inspect its tenants.json with ai-guard-diagnose --tenants-file FILE. Direct legacy worker commands are removed in V1; use agentsandbox broker for worker lifecycle operations.",
       "requires": null,
       "subjects": null,
       "details": null
@@ -308,7 +308,7 @@
     {
       "code": "topology.single_local_tenant",
       "axis": "topology",
-      "status": "info",
+      "status": "warning",
       "basis": "inferred",
       "scope": {
         "kind": "input",
@@ -319,8 +319,8 @@
         "consumer": "agentsandbox gateway",
         "assumes": []
       },
-      "message": "A gateway started without a tenant registry serves one tenant, named local.",
-      "action": "No action is needed. For several tenants, start the gateway with a tenant registry.",
+      "message": "No tenant registry was inspected with this historical config directory. In V1, agentsandbox gateway refuses to start without owned human sources (--human-sources-manifest, --tenants-file and --human-control-config-revision).",
+      "action": "Pass the native installation's tenants.json to ai-guard-diagnose --tenants-file FILE to inspect its declared tenants, or initialize a native V1 installation with agentsandbox human-sources initialize-native or agentsandbox up --initialize-new.",
       "requires": null,
       "subjects": null,
       "details": null

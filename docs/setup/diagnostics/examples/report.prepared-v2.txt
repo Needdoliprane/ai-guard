@@ -20,7 +20,7 @@ TOPOLOGY
   tenant model  registry; 1 tenant
   [info] topology.registry_tenants
           The tenant registry declares the tenants counted in this report. Each tenant has its own
-          store and its own technical keys.
+          isolated store.
           scope    file tenant_registry
           basis    declared from tenants.json (tenants)
           applies  agentsandbox gateway

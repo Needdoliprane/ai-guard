@@ -1,9 +1,11 @@
 // Asynchronous state of the unified supervision view. No DOM and no CSS: importable by the Node tests.
 // One store lives for one selected context. It owns every read it started and forgets them all on close.
 import { HumanApiError, HumanSuperseded } from "./human-api.ts";
+import { translateControlMessage } from "./human-messages.ts";
 import { HumanContractError } from "./human-model.ts";
 import { supervisionAccess } from "./supervision-model.ts";
 import type { HumanBroker, HumanBrokerPage, HumanContext, HumanEvent, HumanReadProfiles, HumanRecentEventPage, HumanPage, HumanResource, HumanSelection, HumanWorker, HumanWorkerPage, ReadReceipt } from "./human-model.ts";
+import type { SessionStopReceipt } from "./session-stop-model.ts";
 import type { SourcePhase, SourceSummary, SupervisionAccess } from "./supervision-model.ts";
 
 /** The reads of HumanApiClient this view may use. Nothing else of the client is reachable from here. */
@@ -14,6 +16,7 @@ export interface SupervisionReads {
   brokers(cursor: string | null, signal?: AbortSignal, limit?: number): Promise<HumanBrokerPage>;
   resources(cursor: string | null, signal?: AbortSignal, limit?: number): Promise<HumanPage<HumanResource>>;
   recentEvents(selection: HumanSelection, signal?: AbortSignal): Promise<HumanRecentEventPage>;
+  sessionStop?(sessionId: string, operationId: string, signal?: AbortSignal): Promise<SessionStopReceipt>;
 }
 export interface SupervisionClock {
   now(): number; visible(): boolean;
@@ -68,12 +71,13 @@ const contextCodes = ["context_required", "context_invalid", "context_expired", 
 
 export function sourceError(error: unknown): SourceError {
   if (error instanceof HumanApiError) {
+    const message = translateControlMessage(error.message, error.code);
     if (error.status === 429 && error.code === "audit_read_budget_exhausted")
       return { kind: "budget", message: "Budget durable de lecture atteint. Les lectures automatiques sont arrêtées ; contactez l’opérateur." };
-    if (error.status === 429) return { kind: "capacity", message: `Capacité temporairement atteinte côté contrôle. ${error.message} Réessayez dans un instant.` };
-    if (error.retryAction === "contact_operator") return { kind: "operator", message: `${error.message} Action requise : contactez l’opérateur.` };
-    if (error.code === "identity_unavailable") return { kind: "unreachable", message: `Contrôle injoignable depuis le dashboard. ${error.message}` };
-    return { kind: "server", message: error.message };
+    if (error.status === 429) return { kind: "capacity", message: `Capacité temporairement atteinte côté contrôle. ${message} Réessayez dans un instant.` };
+    if (error.retryAction === "contact_operator") return { kind: "operator", message: `${message} Action requise\u00a0: contactez l’opérateur.` };
+    if (error.code === "identity_unavailable") return { kind: "unreachable", message: `Contrôle injoignable depuis le dashboard. ${message}` };
+    return { kind: "server", message };
   }
   if (error instanceof HumanContractError) return { kind: "contract", message: error.message };
   if (error instanceof Error && /^Réponse trop volumineuse/.test(error.message)) return { kind: "server", message: error.message };

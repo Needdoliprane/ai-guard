@@ -430,7 +430,31 @@ impl Store {
         mutating: bool,
         work: impl FnOnce(&CheckedTransaction<'_>, &AuthorizedControlTimeV1) -> Result<T, E>,
     ) -> Result<T, E> {
-        let mut db = self.db.lock().map_err(|_| Code::SupervisionUnavailable)?;
+        // Never queue on a blocking pthread lock while holding a
+        // HumanSourcesReadEpoch: that starves zero-wait human reads and blocks
+        // waiting writers (admin revocations / STOP). Retry briefly with
+        // try_lock and yield immediately if a writer is waiting on the gate.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        let mut db = loop {
+            match self.db.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(Code::SupervisionUnavailable.into());
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if access.has_writer_waiting()
+                        || access.check(StoreOperationClass::Business).is_err()
+                        || std::time::Instant::now() >= deadline
+                    {
+                        return Err(Code::SupervisionUnavailable.into());
+                    }
+                    std::thread::sleep(
+                        std::time::Duration::from_millis(2)
+                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                    );
+                }
+            }
+        };
         let tx = self
             .begin_checked_scoped(&mut db, access, StoreOperationClass::Business)
             .map_err(|error| classify(self, &error))?;

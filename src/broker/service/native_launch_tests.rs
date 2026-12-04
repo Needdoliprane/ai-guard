@@ -132,6 +132,7 @@ fn material_path(launch: Uuid) -> String {
 
 struct Fixture {
     _directory: tempfile::TempDir,
+    base: std::path::PathBuf,
     config: std::path::PathBuf,
     service: Arc<Service>,
     gateway: Arc<FixtureGateway>,
@@ -162,12 +163,31 @@ impl Fixture {
         pages: Vec<(Member, serde_json::Value)>,
         enforcer: Option<ServiceEnforcer>,
     ) -> Result<Self> {
+        Self::build_with_setup(materials, pages, enforcer, Vec::new(), |_| Ok(()))
+    }
+
+    fn build_with_setup(
+        mut materials: Vec<OwnedLaunchMaterialV1>,
+        pages: Vec<(Member, serde_json::Value)>,
+        enforcer: Option<ServiceEnforcer>,
+        literals: Vec<String>,
+        setup: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Self> {
         let directory = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()?;
         let base = directory.path().canonicalize()?;
         for child in ["broker", "config", "sources", "sources/project", "exports"] {
             Directory::open_or_create(&base.join(child))?;
+        }
+        setup(&base)?;
+        if !literals.is_empty() {
+            let identity =
+                AuthorizedSource::open(&base.join("sources/project"), &[base.join("sources")])?
+                    .identity_hash()?;
+            for item in &mut materials {
+                item.execution.source_identity_hash = identity.clone();
+            }
         }
         let registry_root = Directory::open_or_create(&base.join("registry"))?;
         let file = registry_root
@@ -218,7 +238,7 @@ impl Fixture {
             registry: Arc::new(registry),
             root: Directory::open_existing(&base.join("broker"))?,
             material: Arc::new(Material {
-                literals: Vec::new(),
+                literals,
                 files: Vec::new(),
                 parents: Vec::new(),
                 exclusions: FsExclusions::new(),
@@ -238,6 +258,7 @@ impl Fixture {
         });
         Ok(Self {
             _directory: directory,
+            base,
             config: file.path().to_owned(),
             service,
             gateway,
@@ -250,18 +271,17 @@ impl Fixture {
         credential: &str,
         request: BrokerCommandV1,
     ) -> Result<BrokerReplyV1, BrokerErrorCodeV1> {
-        self.service
-            .dispatch(EnvelopeV1 {
-                version,
-                profile_id: PROFILE.into(),
-                credential: credential.into(),
-                request,
-            })
-            .await
-            .map(|response| {
-                assert!(response.run.is_none(), "no execution can start here");
-                response.reply
-            })
+        Box::pin(self.service.dispatch(EnvelopeV1 {
+            version,
+            profile_id: PROFILE.into(),
+            credential: credential.into(),
+            request,
+        }))
+        .await
+        .map(|response| {
+            assert!(response.run.is_none(), "no execution can start here");
+            response.reply
+        })
     }
 
     fn calls(&self) -> usize {
@@ -271,6 +291,49 @@ impl Fixture {
     fn operation(launch: Uuid) -> Uuid {
         native_job_operation(id(INSTALLATION), PROFILE, launch)
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn open_gate_fixture(
+    materials: Vec<OwnedLaunchMaterialV1>,
+    pages: Vec<(Member, serde_json::Value)>,
+) -> (
+    Fixture,
+    tempfile::TempDir,
+    super::super::full_owner_tests::NativeChild,
+) {
+    open_gate_fixture_with_setup(materials, pages, Vec::new(), |_| Ok(())).await
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn open_gate_fixture_with_setup(
+    materials: Vec<OwnedLaunchMaterialV1>,
+    pages: Vec<(Member, serde_json::Value)>,
+    literals: Vec<String>,
+    setup: impl FnOnce(&Path) -> Result<()>,
+) -> (
+    Fixture,
+    tempfile::TempDir,
+    super::super::full_owner_tests::NativeChild,
+) {
+    let root = tempfile::Builder::new()
+        .prefix("ag-nl-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::env::var_os("AI_GUARD_TEST_D5_IPC_ROOT").unwrap_or_else(|| "/tmp".into()))
+        .unwrap();
+    let (enforcer, peer) = super::super::full_owner_tests::empty_full_enforcer_in(
+        &root.path().canonicalize().unwrap(),
+    )
+    .await;
+    let fixture = Fixture::build_with_setup(
+        materials,
+        pages,
+        Some(ServiceEnforcer::Native(enforcer.into())),
+        literals,
+        setup,
+    )
+    .unwrap();
+    (fixture, root, peer)
 }
 
 fn launch(command: Uuid) -> BrokerCommandV1 {
@@ -448,14 +511,17 @@ async fn an_owned_profile_admits_only_its_native_commands_without_a_credential()
             Some(BrokerErrorCodeV1::Unauthorized)
         );
     }
-    // The historical submission and recovery are not native; Cancel is the
-    // local emergency STOP, covered by its own test.
+    // The historical submission and approval are not native; Cancel is the
+    // local emergency STOP and RecoveryStatus/RecoveryInventory/Resume are
+    // authorized owned recovery commands, each covered by its own test.
     for request in [
         BrokerCommandV1::Submit {
             payload: "{}".into(),
         },
-        BrokerCommandV1::RecoveryStatus {
+        BrokerCommandV1::Approve {
             operation_id: Uuid::new_v4(),
+            command_id: Uuid::new_v4(),
+            request_hash: "a".repeat(64),
         },
     ] {
         assert_eq!(
@@ -491,10 +557,12 @@ async fn an_owned_profile_admits_only_its_native_commands_without_a_credential()
     assert_eq!(fixture.calls(), 0, "no refusal reads launch material");
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_launch_is_reserved_once_and_replayed_from_the_journal() {
     let launch_id = Uuid::new_v4();
-    let fixture = Fixture::new(vec![material(launch_id)]).unwrap();
+    let (fixture, _enforcer_root, _peer) =
+        open_gate_fixture(vec![material(launch_id)], Vec::new()).await;
     let operation = Fixture::operation(launch_id);
     let first = fixture
         .send(OWNED_ENVELOPE_VERSION, "", launch(launch_id))
@@ -508,7 +576,7 @@ async fn a_launch_is_reserved_once_and_replayed_from_the_journal() {
         replayed,
     } = first
     else {
-        panic!("without an enforcer the start gate completes the reservation as a rejection");
+        panic!("mismatched source identity completes the reservation as a rejection");
     };
     assert_eq!(operation_id, operation);
     assert_eq!(phase, RejectionPhaseV1::SubmissionPreparation);
@@ -590,10 +658,12 @@ async fn a_launch_for_another_broker_or_an_unmapped_target_reserves_nothing() {
     assert_eq!(fixture.calls(), 4);
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_owned_client_reaches_the_launch_over_the_private_listener_without_a_key() {
     let launch_id = Uuid::new_v4();
-    let fixture = Fixture::new(vec![material(launch_id)]).unwrap();
+    let (fixture, _enforcer_root, _enforcer_peer) =
+        open_gate_fixture(vec![material(launch_id)], Vec::new()).await;
     // The registry client of an owned profile opens without any key file.
     assert!(
         crate::broker::service::BrokerClient::open_from_config(&fixture.config, PROFILE.into())
@@ -976,10 +1046,12 @@ async fn an_open_start_gate_accepts_a_verified_owned_launch_and_replays_it() {
 /// Review n9: the retirement reconciler does not skip an owned profile, it
 /// checks that no accepted job exists there. Rejected launches leave nothing
 /// to retire and never fence the service.
-#[tokio::test(flavor = "current_thread")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_owned_profile_with_only_rejected_launches_has_nothing_to_retire() {
     let launch_id = Uuid::new_v4();
-    let fixture = Fixture::new(vec![material(launch_id)]).unwrap();
+    let (fixture, _enforcer_root, _peer) =
+        open_gate_fixture(vec![material(launch_id)], Vec::new()).await;
     let profile = fixture.service.registry.profile(PROFILE).unwrap().clone();
     // Before any reservation, there is no journal to scan.
     assert_eq!(
@@ -1082,10 +1154,12 @@ async fn an_accepted_owned_job_fences_the_service_at_retirement() {
     assert!(fixture.service.fenced.load(Ordering::SeqCst));
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_human_stop_of_a_never_accepted_launch_needs_no_cancellation() {
     let launch_id = Uuid::new_v4();
-    let fixture = Fixture::new(vec![material(launch_id)]).unwrap();
+    let (fixture, _enforcer_root, _peer) =
+        open_gate_fixture(vec![material(launch_id)], Vec::new()).await;
     // The launch is reserved here and rejected: its decision member is unwired.
     assert!(matches!(
         fixture
@@ -1124,6 +1198,484 @@ async fn a_human_stop_of_a_never_accepted_launch_needs_no_cancellation() {
         native_stop_command(operation),
         native_stop_command(Uuid::new_v4())
     );
+}
+
+fn seed_accepted_owned_job(
+    service: &Service,
+    profile: &ControlProfileV1,
+    operation: Uuid,
+) -> AcceptedJobV1 {
+    use crate::broker::journal::{BindingInputs, JournalLimitsV1};
+    let scope = crate::broker::service::profile_journal_scope(&service.registry, profile).unwrap();
+    let journals = service
+        .root
+        .persistent_child("journals", true)
+        .unwrap()
+        .unwrap();
+    let directory = journals.persistent_child(PROFILE, true).unwrap().unwrap();
+    let journal = Journal::open(
+        &directory,
+        scope,
+        &service.material.exclusions,
+        JournalLimitsV1::default(),
+        ControlSecrets::new(Vec::new()).unwrap(),
+    )
+    .unwrap();
+    let mut plan: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/broker_intent-plan-v3.json"
+    )))
+    .unwrap();
+    plan["version"] = json!(1);
+    plan["operation_id"] = json!(operation.to_string());
+    plan["options"]["config_dir"] = json!(profile.config_dir);
+    plan["options"]["gateway"] = json!(profile.gateway);
+    plan["options"]["runtime"] = json!(profile.runtime);
+    plan["options"]["runtime_program"] = json!(profile.runtime_program);
+    plan["options"]["runtime_endpoint"] = json!(profile.runtime_endpoint);
+    plan["options"]["image"] = json!(profile.image);
+    plan["options"]["profile"] = json!(profile.policy_profile);
+    plan["options"]["network"] = json!(profile.network);
+    plan["options"]["allow_rootful_runtime"] = json!(profile.allow_rootful_runtime);
+    plan["options"]["timeout"] = json!(u64::from(profile.max_timeout_seconds).min(60));
+    plan["options"]["provider"] = json!("generic");
+    plan["options"]["argv"] = json!(["/usr/bin/id"]);
+    for field in [
+        "client",
+        "auth_mode",
+        "client_profile",
+        "providers_file",
+        "prompt",
+        "model",
+    ] {
+        plan["options"].as_object_mut().unwrap().remove(field);
+    }
+    plan["request"]["profile"] = json!("strict");
+    plan["request"]["agent_id"] = json!("generic-22222222-2222-4222-8222-222222222222");
+    plan["request"]["command"]["argv"] = json!(["/usr/bin/id"]);
+    plan["request"]
+        .as_object_mut()
+        .unwrap()
+        .remove("provider_resolution");
+    plan["provider_input"] = serde_json::Value::Null;
+    plan["provider_credential"] = serde_json::Value::Null;
+    let intent = crate::broker::intent::ExecutionIntentV1::from_plan_bytes(
+        &serde_json::to_vec(&plan).unwrap(),
+    )
+    .unwrap();
+    let ReserveResult::New(ticket) = journal
+        .reserve(operation, br#"{"owned_recovery_fixture":true}"#)
+        .unwrap()
+    else {
+        panic!("expected fresh journal reservation");
+    };
+    let initial = crate::runner::CheckpointPayloadV1::initial(&intent).unwrap();
+    journal
+        .accept(ticket, &intent, BindingInputs::None, &initial)
+        .unwrap()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fenced_or_no_enforcer_launch_returns_needs_reconciliation_without_reserving() {
+    let launch_id = Uuid::new_v4();
+    let fixture = Fixture::new(vec![material(launch_id)]).unwrap();
+    let err = fixture
+        .send(OWNED_ENVELOPE_VERSION, "", launch(launch_id))
+        .await
+        .err();
+    assert_eq!(
+        err,
+        Some(BrokerErrorCodeV1::NeedsReconciliation),
+        "closed start gate must return NeedsReconciliation rather than masking as preparation_failed"
+    );
+    let profile = fixture.service.registry.profile(PROFILE).unwrap().clone();
+    let scope =
+        crate::broker::service::profile_journal_scope(&fixture.service.registry, &profile).unwrap();
+    let writer = fixture.service.writer(PROFILE, &scope).await.unwrap();
+    assert!(
+        writer
+            .status(Fixture::operation(launch_id))
+            .await
+            .unwrap()
+            .is_none(),
+        "refused launch must leave no journal reservation"
+    );
+    assert!(
+        fixture.service.reserve_full_owner().is_ok(),
+        "refused launch must hold no full owner slot"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn known_prestart_failure_classifies_prestart_vs_post_start_without_wedging_broker() {
+    use crate::broker::lifecycle::{LocalFailureCodeV1, LocalFailurePhaseV1};
+
+    let fixture = Fixture::new(Vec::new()).unwrap();
+    let profile = fixture.service.registry.profile(PROFILE).unwrap().clone();
+    let op_prestart = Uuid::new_v4();
+    let op_poststart = Uuid::new_v4();
+    let seeded_pre = seed_accepted_owned_job(&fixture.service, &profile, op_prestart);
+    let _seeded_post = seed_accepted_owned_job(&fixture.service, &profile, op_poststart);
+    assert!(
+        known_prestart_failure(&seeded_pre),
+        "accepted job with no created worker is a known pre-start state"
+    );
+    let scope =
+        crate::broker::service::profile_journal_scope(&fixture.service.registry, &profile).unwrap();
+    let writer = fixture.service.writer(PROFILE, &scope).await.unwrap();
+    writer
+        .append_command(
+            op_prestart,
+            Uuid::new_v4(),
+            LocalCommandRequestV1::FailureObserved {
+                phase: LocalFailurePhaseV1::Import,
+                code: LocalFailureCodeV1::Unavailable,
+            },
+        )
+        .await
+        .unwrap();
+    let after_import = writer.load(op_prestart).await.unwrap().unwrap();
+    assert!(
+        known_prestart_failure(&after_import),
+        "import failure before worker creation must not wedge the broker"
+    );
+    writer
+        .append_command(
+            op_prestart,
+            Uuid::new_v4(),
+            LocalCommandRequestV1::FailureObserved {
+                phase: LocalFailurePhaseV1::ImportVerification,
+                code: LocalFailureCodeV1::IoFailed,
+            },
+        )
+        .await
+        .unwrap();
+    let after_verify = writer.load(op_prestart).await.unwrap().unwrap();
+    assert!(known_prestart_failure(&after_verify));
+
+    writer
+        .append_command(
+            op_poststart,
+            Uuid::new_v4(),
+            LocalCommandRequestV1::FailureObserved {
+                phase: LocalFailurePhaseV1::Worker,
+                code: LocalFailureCodeV1::Unavailable,
+            },
+        )
+        .await
+        .unwrap();
+    let after_worker = writer.load(op_poststart).await.unwrap().unwrap();
+    assert!(
+        !known_prestart_failure(&after_worker),
+        "post-start worker failure must keep fail-closed reconciliation"
+    );
+    assert!(!fixture.service.full_owners.has_failure());
+    assert!(!fixture.service.fenced.load(Ordering::SeqCst));
+    assert!(fixture.base.join("config").exists());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fenced_owned_broker_serves_reads_terminal_result_export_gate_and_owned_recovery_resume() {
+    let rejected_launch = Uuid::new_v4();
+    let fenced_launch = Uuid::new_v4();
+    let (fixture, _enforcer_root, _peer) = open_gate_fixture(
+        vec![material(rejected_launch), material(fenced_launch)],
+        Vec::new(),
+    )
+    .await;
+    let profile = fixture.service.registry.profile(PROFILE).unwrap().clone();
+    let accepted_op = Uuid::new_v4();
+    let _accepted = seed_accepted_owned_job(&fixture.service, &profile, accepted_op);
+    let rejected_op = Fixture::operation(rejected_launch);
+    assert!(matches!(
+        fixture
+            .send(OWNED_ENVELOPE_VERSION, "", launch(rejected_launch))
+            .await,
+        Ok(BrokerReplyV1::Rejected {
+            operation_id,
+            code: RejectionCodeV1::PreparationFailed,
+            ..
+        }) if operation_id == rejected_op
+    ));
+
+    // Fence admission and verify owned read-only + recovery + launch error propagation.
+    fixture.service.fenced.store(true, Ordering::SeqCst);
+
+    // 1. Launch while fenced returns real NeedsReconciliation (not masked preparation_failed)
+    // and leaves no reservation.
+    assert_eq!(
+        fixture
+            .send(OWNED_ENVELOPE_VERSION, "", launch(fenced_launch))
+            .await
+            .err(),
+        Some(BrokerErrorCodeV1::NeedsReconciliation)
+    );
+
+    // 2. Read-only list, status, and terminal/refused result remain available while fenced.
+    let BrokerReplyV1::Page { entries, .. } = fixture
+        .send(
+            OWNED_ENVELOPE_VERSION,
+            "",
+            BrokerCommandV1::List {
+                after: None,
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Page from fenced owned list");
+    };
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.operation_id == accepted_op)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.operation_id == rejected_op)
+    );
+
+    assert!(matches!(
+        fixture
+            .send(
+                OWNED_ENVELOPE_VERSION,
+                "",
+                BrokerCommandV1::Status {
+                    operation_id: rejected_op,
+                },
+            )
+            .await,
+        Ok(BrokerReplyV1::Status { status }) if status.state == JobStateV1::Rejected
+    ));
+    assert!(matches!(
+        fixture
+            .send(
+                OWNED_ENVELOPE_VERSION,
+                "",
+                BrokerCommandV1::Status {
+                    operation_id: accepted_op,
+                },
+            )
+            .await,
+        Ok(BrokerReplyV1::Status { status }) if status.state == JobStateV1::Accepted
+    ));
+    assert!(matches!(
+        fixture
+            .send(
+                OWNED_ENVELOPE_VERSION,
+                "",
+                BrokerCommandV1::Result {
+                    version: JOB_RESULT_VERSION,
+                    operation_id: rejected_op,
+                },
+            )
+            .await,
+        Ok(BrokerReplyV1::Result { result })
+            if matches!(result.outcome, JobResultOutcomeV1::Refused { .. })
+    ));
+    // Non-terminal job result and export stay fenced until reconciled.
+    assert_eq!(
+        fixture
+            .send(
+                OWNED_ENVELOPE_VERSION,
+                "",
+                BrokerCommandV1::Result {
+                    version: JOB_RESULT_VERSION,
+                    operation_id: accepted_op,
+                },
+            )
+            .await
+            .err(),
+        Some(BrokerErrorCodeV1::NeedsReconciliation)
+    );
+    assert_eq!(
+        fixture
+            .send(
+                OWNED_ENVELOPE_VERSION,
+                "",
+                BrokerCommandV1::Export {
+                    operation_id: accepted_op,
+                    command_id: Uuid::new_v4(),
+                    destination: fixture.base.join("exports/out"),
+                },
+            )
+            .await
+            .err(),
+        Some(BrokerErrorCodeV1::NeedsReconciliation)
+    );
+
+    // 3. Owned recovery-status and recovery-inventory work on owned profiles.
+    assert!(matches!(
+        fixture
+            .send(
+                OWNED_ENVELOPE_VERSION,
+                "",
+                BrokerCommandV1::RecoveryStatus {
+                    operation_id: accepted_op,
+                },
+            )
+            .await,
+        Ok(BrokerReplyV1::RecoveryStatus { status }) if status.operation_id == accepted_op
+    ));
+    assert!(matches!(
+        fixture
+            .send(
+                OWNED_ENVELOPE_VERSION,
+                "",
+                BrokerCommandV1::RecoveryInventory {
+                    after: None,
+                    limit: 10,
+                },
+            )
+            .await,
+        Ok(BrokerReplyV1::RecoveryInventory { inventory })
+            if inventory.entries.iter().any(|entry| entry.operation_id == accepted_op)
+    ));
+
+    // 4. Resume refuses unknown operations without lifting the fence, and lifts
+    // the fence once reconciliation invariants hold.
+    assert_eq!(
+        fixture
+            .send(
+                OWNED_ENVELOPE_VERSION,
+                "",
+                BrokerCommandV1::Resume {
+                    operation_id: Uuid::new_v4(),
+                    command_id: Uuid::new_v4(),
+                },
+            )
+            .await
+            .err(),
+        Some(BrokerErrorCodeV1::InvalidInput)
+    );
+    assert!(fixture.service.fenced.load(Ordering::SeqCst));
+
+    let resume_command = Uuid::new_v4();
+    assert!(matches!(
+        fixture
+            .send(
+                OWNED_ENVELOPE_VERSION,
+                "",
+                BrokerCommandV1::Resume {
+                    operation_id: accepted_op,
+                    command_id: resume_command,
+                },
+            )
+            .await,
+        Ok(BrokerReplyV1::CommandAcknowledged {
+            operation_id,
+            command_id,
+            ..
+        }) if operation_id == accepted_op && command_id == resume_command
+    ));
+    assert!(
+        !fixture.service.fenced.load(Ordering::SeqCst),
+        "owned resume must lift the fence after verifying clean reconciliation state"
+    );
+
+    // Negative control: without an admission-ready enforcer, owned resume refuses and stays fenced.
+    let no_enforcer = Fixture::new(Vec::new()).unwrap();
+    let no_enforcer_profile = no_enforcer
+        .service
+        .registry
+        .profile(PROFILE)
+        .unwrap()
+        .clone();
+    let op_no_enforcer = Uuid::new_v4();
+    let _ = seed_accepted_owned_job(&no_enforcer.service, &no_enforcer_profile, op_no_enforcer);
+    no_enforcer.service.fenced.store(true, Ordering::SeqCst);
+    assert_eq!(
+        no_enforcer
+            .send(
+                OWNED_ENVELOPE_VERSION,
+                "",
+                BrokerCommandV1::Resume {
+                    operation_id: op_no_enforcer,
+                    command_id: Uuid::new_v4(),
+                },
+            )
+            .await
+            .err(),
+        Some(BrokerErrorCodeV1::NeedsReconciliation)
+    );
+    assert!(no_enforcer.service.fenced.load(Ordering::SeqCst));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_launch_refuses_control_secret_straddling_16kib_and_filename_leaving_no_tar() {
+    const CANARY: &str = "AG_OWNED_IMPORT_CANARY_03011_SECRET";
+
+    let assert_no_staged_tar = |base: &Path| {
+        let sessions = base.join("config/sessions");
+        if sessions.exists() {
+            let tar_count = std::fs::read_dir(&sessions)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("tar"))
+                .count();
+            assert_eq!(tar_count, 0, "refused import must leave no staged .tar");
+        }
+    };
+
+    // Case A: secret straddling 16 KiB read chunk boundary (offset 16364).
+    let launch_boundary = Uuid::new_v4();
+    let (fixture_a, _root_a, _peer_a) = open_gate_fixture_with_setup(
+        vec![material(launch_boundary)],
+        Vec::new(),
+        vec![CANARY.to_owned()],
+        |base| {
+            let mut payload = vec![b'a'; 16364];
+            payload.extend_from_slice(CANARY.as_bytes());
+            std::fs::write(base.join("sources/project/straddle.txt"), payload)?;
+            Ok(())
+        },
+    )
+    .await;
+    assert!(matches!(
+        fixture_a
+            .send(OWNED_ENVELOPE_VERSION, "", launch(launch_boundary))
+            .await,
+        Ok(BrokerReplyV1::Rejected {
+            phase: RejectionPhaseV1::SubmissionPreparation,
+            code: RejectionCodeV1::SecretPolicyRefused,
+            replayed: false,
+            ..
+        })
+    ));
+    assert_no_staged_tar(&fixture_a.base);
+
+    // Case B: secret embedded in filename (`note-<canary>.txt`).
+    let launch_name = Uuid::new_v4();
+    let (fixture_b, _root_b, _peer_b) = open_gate_fixture_with_setup(
+        vec![material(launch_name)],
+        Vec::new(),
+        vec![CANARY.to_owned()],
+        |base| {
+            std::fs::write(
+                base.join("sources/project")
+                    .join(format!("note-{CANARY}.txt")),
+                b"benign content",
+            )?;
+            Ok(())
+        },
+    )
+    .await;
+    assert!(matches!(
+        fixture_b
+            .send(OWNED_ENVELOPE_VERSION, "", launch(launch_name))
+            .await,
+        Ok(BrokerReplyV1::Rejected {
+            phase: RejectionPhaseV1::SubmissionPreparation,
+            code: RejectionCodeV1::SecretPolicyRefused,
+            replayed: false,
+            ..
+        })
+    ));
+    assert_no_staged_tar(&fixture_b.base);
 }
 
 mod poller_tests {
@@ -1251,7 +1803,8 @@ mod poller_tests {
         assert!(!cursor.backlog_reported);
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refused_launch_is_skipped_and_the_launch_behind_it_still_runs() {
         let (unknown, open) = (Uuid::new_v4(), Uuid::new_v4());
         let entry = |launch: Uuid, seq: i64| {
@@ -1268,8 +1821,8 @@ mod poller_tests {
             "entries": [entry(unknown, 1), entry(open, 2)],
             "next_after_seq": null,
         });
-        let fixture =
-            Fixture::with_pages(vec![material(open)], vec![(Member::LaunchInbox, page)]).unwrap();
+        let (fixture, _enforcer_root, _peer) =
+            open_gate_fixture(vec![material(open)], vec![(Member::LaunchInbox, page)]).await;
         let owned = owned(&fixture);
         let mut cursor = InboxCursor::default();
         fixture
@@ -1279,7 +1832,7 @@ mod poller_tests {
         assert_eq!(cursor.after, Some(2));
         assert!(cursor.deferred.is_empty(), "a final refusal is not kept");
         // The unknown launch was refused at its material read; the open one
-        // reached its durable rejection at the closed start gate (no enforcer).
+        // reached its durable preparation rejection (mismatched source identity).
         assert_eq!(
             fixture.service.native_execute(PROFILE, unknown).await,
             EntryOutcome::Refused(BrokerErrorCodeV1::NotFound)

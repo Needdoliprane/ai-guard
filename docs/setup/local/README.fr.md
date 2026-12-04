@@ -343,37 +343,42 @@ Un refus 401/403 d'une lecture active ferme la session viewer et retire ses donn
 
 ## Exécuter une première commande
 
-Les commandes suivantes utilisent le credential runner technique conservé dans `AIGUARD_CONFIG`, indépendamment d'une connexion humaine au dashboard. Elles ne créent pas d'initiation ou de délégation humaine authentifiée ; le [contrat d'exécution humaine via le broker](../../engineering/HUMAN_EXECUTION.md) reste proposé. Commencer par une petite commande hors ligne avec la politique stricte et le réseau du worker coupé :
+Les commandes directes sans broker `agentsandbox run` (sans `--broker-root`, `--broker-config` ni `--broker-selection`), `worker-status`, `worker-resume`, `worker-stop`, `export-workspace`, ainsi que les clés partagées `runner` créées par `init`, sont **Historiques (supprimées en V1)**.
+
+En V1, l'exécution passe par un broker owned configuré avec un rôle explicite de gardien Full3 et une identité broker enregistrée :
+
+1. Enregistrer l'identité du broker sur les sources owned arrêtées (`agentsandbox human-sources broker-identity enroll`, voir [contrôle de fédération](../federation-control/README.fr.md)) puis écrire un profil d'exécution owned Registry v2 privé (voir [le guide broker](../broker/README.fr.md#écrire-le-registre-opérateur-privé)).
+2. Démarrer le broker avec un rôle Full3 neuf au premier démarrage (ou `--enforcer-full3-existing <rôle>` au redémarrage) :
 
 ```sh
-"$AIGUARD_BIN" run --project "$AIGUARD_PROJECT" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY" --runtime docker --profile strict --network none --timeout 30 -- /usr/bin/id
+"$AIGUARD_BIN" broker serve --config "$AIGUARD_BROKER_CONFIG" --enforcer-full3-new full3-local
 ```
 
-Avec Podman, remplacer `--runtime docker` par `--runtime podman` dans chaque `run`. Conserver l'UUID de session retourné. Examiner la décision et la fin observée dans le dashboard, puis consulter le registre et vérifier la chaîne locale d'audit :
+3. Provisionner une cible de session native, préparer et confirmer le lancement via le plan de contrôle (voir [contrôle des sessions](../session-control/README.fr.md#provisionner-une-cible-de-session-native)), puis exécuter le lancement engagé sur le broker owned et consulter son statut :
 
 ```sh
-AIGUARD_SESSION="replace-with-the-returned-session-uuid"
-"$AIGUARD_BIN" worker-status --session "$AIGUARD_SESSION" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
-"$AIGUARD_BIN" verify-audit --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
+"$AIGUARD_BIN" broker execute-launch --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --launch-operation-id "$AIGUARD_LAUNCH_OP"
+"$AIGUARD_BIN" broker status --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_LAUNCH_OP"
 ```
 
-`verify-audit` vérifie la chaîne de hash locale du gateway. Distinguer ce résultat des points de contrôle signés indépendants et de l'ancrage externe. Une admission réussie se distingue aussi du démarrage runtime et de la fin d'une commande.
-
-Pour produire un changement volontaire uniquement dans la copie de travail :
+4. Vérifier la chaîne d'audit du tenant avec le credential opérateur nominatif créé par `up --initialize-new` (ou `human-sources initialize-native`) :
 
 ```sh
-"$AIGUARD_BIN" run --project "$AIGUARD_PROJECT" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY" --runtime docker --profile observe --network none --timeout 30 -- /usr/bin/touch /workspace/ai-guard-example.txt
+"$AIGUARD_BIN" verify-audit --gateway "$AIGUARD_GATEWAY" --credential-file "$AIGUARD_CONFIG/native-local/credential"
 ```
 
-Cette autre session reçoit une nouvelle copie du projet. `observe` ne signifie pas que tous les effets transitifs sont médiés ou compris. Choisir `review` lorsqu'une demande exige une approbation humaine : examiner la demande exacte puis reprendre son hash complet avec `--approve-hash` en la soumettant à nouveau. Des entrées modifiées nécessitent une nouvelle décision ; ne jamais approuver un hash sans rapport pour contourner un refus.
+`verify-audit` vérifie la chaîne de hash locale du gateway. Distinguer ce résultat des points de contrôle signés indépendants et de l'ancrage externe. Une admission réussie se distingue aussi du démarrage runtime et de la fin d'une commande. Avec Podman, configurer `"runtime": "podman"` dans le profil broker plutôt que de passer `--runtime` à une commande historique supprimée.
+
+> [!NOTE]
+> **Historique (supprimé en V1) :** Les anciens parcours pré-V1 exécutaient `"$AIGUARD_BIN" run --project ... --config-dir ...` directement avec un credential technique partagé `runner`, interrogeaient `worker-status` et lançaient `verify-audit --config-dir` sans `--credential-file`. Ces commandes directes héritées sont supprimées en V1 ; suivre [le contrôle des sessions](../session-control/README.fr.md) et [le guide broker](../broker/README.fr.md).
 
 ### Arrêt et fin d'un batch
 
-Pour un batch non interactif, les demandes d'arrêt et l'échéance de travail restent prises en compte pendant une inspection du moteur ou l'attente de l'acquittement de démarrage. La fin exige des faits terminaux natifs pour l'instance créée. Le chemin runtime direct valide l'état de cette instance ; l'exécution gérée vérifie aussi l'autorité runtime retenue, la configuration de la sandbox et l'allocation. La sortie du CLI du moteur ou la fermeture d'un tube de sortie ne prouvent pas, seules, la fin du worker.
+Pour un batch non interactif, les demandes d'arrêt et l'échéance de travail restent prises en compte pendant une inspection du moteur ou l'attente de l'acquittement de démarrage. La fin exige des faits terminaux natifs pour l'instance créée. L'exécution gérée par le broker valide l'autorité runtime retenue, la configuration de la sandbox et l'allocation. La sortie du CLI du moteur ou la fermeture d'un tube de sortie ne prouvent pas, seules, la fin du worker.
 
-Dès que ces faits terminaux sont validés, l'échéance de travail est fermée avant d'attendre un éventuel acquittement de démarrage encore en cours. Un timeout ou un arrêt déjà sélectionné garde son motif initial. L'audit obligatoire, le même acquittement en cours et la collecte des entrées/sorties doivent encore se terminer ; cette exécution ne recommence pas un acquittement déjà tenté, même s'il a échoué. Un acquittement lent après une fin prouvée ne crée pas un nouveau timeout de travail. Les faits terminaux manquants, une collecte incomplète et les erreurs restent explicites, avec les données de session et les sorties partielles conservées pour réconciliation. Préserver session, configuration et volume worker ; utiliser le statut et la reprise du worker enregistré avant de tenter un autre démarrage.
+Dès que ces faits terminaux sont validés, l'échéance de travail est fermée avant d'attendre un éventuel acquittement de démarrage encore en cours. Un timeout ou un arrêt déjà sélectionné garde son motif initial. L'audit obligatoire, le même acquittement en cours et la collecte des entrées/sorties doivent encore se terminer ; cette exécution ne recommence pas un acquittement déjà tenté, même s'il a échoué. Un acquittement lent après une fin prouvée ne crée pas un nouveau timeout de travail. Les faits terminaux manquants, une collecte incomplète et les erreurs restent explicites, avec les données de session et les sorties partielles conservées pour réconciliation. Préserver session, configuration et volume worker ; utiliser les commandes de statut et de reprise du broker avant de tenter un autre démarrage.
 
-Le timeout configuré n'est ni un budget global de temps écoulé ni une garantie d'arrêt temps réel, même réglé à une seconde. Inspection, contrôles d'autorité, audit et drainage peuvent prendre plus longtemps, notamment si le poste ou le moteur est bloqué. Ce comportement batch ne couvre ni les sessions terminal interactives ni le transport du broker armé par un gardien indépendant, et ne rend pas sûre l'annulation externe d'une tâche ou la terminaison brutale du CLI.
+Le timeout configuré n'est ni un budget global de temps écoulé ni une garantie d'arrêt temps réel, même réglé à une seconde. Inspection, contrôles d'autorité, audit et drainage peuvent prendre plus longtemps, notamment si le poste ou le moteur est bloqué. Ce comportement batch ne couvre pas les sessions terminal interactives et ne rend pas sûre l'annulation externe d'une tâche ou la terminaison brutale du CLI.
 
 ## Vérifier l'audit avec un credential opérateur nominatif
 
@@ -388,13 +393,15 @@ Fournir `--context <CONTEXT_ID>` si l'opérateur détient plusieurs contextes d'
 
 ## Examiner et exporter les changements
 
-Sélectionner la session qui a créé le fichier et utiliser son UUID. Le parent d'export doit exister et la destination doit être **neuve**, hors du projet original. Ne pas exporter dans une copie de travail existante.
+Sélectionner l'UUID d'opération broker terminée (`AIGUARD_OPERATION`). Le parent d'export doit exister, appartenir à une racine d'export autorisée dans le profil broker, et la destination doit être **neuve**, hors du projet original. Ne pas exporter dans une copie de travail existante.
 
 ```sh
-AIGUARD_SESSION="replace-with-the-file-session-uuid"
+AIGUARD_OPERATION="replace-with-the-operation-uuid"
 AIGUARD_EXPORT="$HOME/ai-guard-export-new"
-"$AIGUARD_BIN" export-workspace --session "$AIGUARD_SESSION" --output "$AIGUARD_EXPORT" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
+"$AIGUARD_BIN" broker export --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_OPERATION" --destination "$AIGUARD_EXPORT"
 ```
+
+(`agentsandbox export-workspace` est **Historique (supprimé en V1)** ; utiliser `agentsandbox broker export` comme ci-dessus et dans [le guide broker](../broker/README.fr.md#exporter-vers-une-destination-neuve).)
 
 Examiner les fichiers exportés et leur diff avant de reporter des changements choisis dans le projet. ai-guard ne réécrit pas l'original automatiquement. Un export en erreur n'est pas un diff vide ; si une destination a été publiée avant une erreur ultérieure, l'examiner et la conserver avant de choisir une autre destination neuve.
 
@@ -613,7 +620,7 @@ Lorsqu'une vérification des fichiers de la base conserve une erreur OS typée `
 
 SQLite peut avoir déjà committé avant l'échec du contrôle final des fichiers. Conserver l'identité de l'événement ou de l'opération et son contenu exact. Utiliser le chemin de rejeu idempotent existant de cette opération lorsqu'il existe : le résultat durable est réutilisé sans autre événement ni nouveau débit du quota. Une nouvelle identité ou session constitue une nouvelle opération, et un claim de démarrage consommé reste consommé. Une réponse en erreur ne signifie pas qu'aucune mutation n'a été committée.
 
-`EIO`, une identité de fichier substituée, une corruption et un verrou de supervision empoisonné maintiennent l'invalidation permanente de l'origine. Ni l'apparente réparation des fichiers, ni les actualisations, ni `worker-resume` ne peuvent la réactiver ; aucune option opérateur ne le force. Préserver données et références de session pour le diagnostic. La reprise des descripteurs, le statut HTTP, les contrôles de santé et une chaîne d'audit valide ne prouvent ni la disponibilité du moteur ni l'arrêt d'un worker. Continuer à utiliser les observations runtime enregistrées ; les [preuves de validation datées](../../engineering/VALIDATION.md) délimitent la qualification obtenue.
+`EIO`, une identité de fichier substituée, une corruption et un verrou de supervision empoisonné maintiennent l'invalidation permanente de l'origine. Ni l'apparente réparation des fichiers, ni les actualisations, ni la reprise broker ne peuvent la réactiver ; aucune option opérateur ne le force. Préserver données et références de session pour le diagnostic. La reprise des descripteurs, le statut HTTP, les contrôles de santé et une chaîne d'audit valide ne prouvent ni la disponibilité du moteur ni l'arrêt d'un worker. Continuer à utiliser les observations runtime enregistrées ; les [preuves de validation datées](../../engineering/VALIDATION.md) délimitent la qualification obtenue.
 
 ### Taille du Store, durée d'ouverture et epoch owned
 
@@ -640,31 +647,29 @@ Les quatre premières lignes sont des temps CPU mesurés avec `cargo test` sur m
 
 ### Réconcilier le worker enregistré
 
-La reprise ordinaire utilise l'autorité moteur enregistrée pour la session :
+En V1, consulter et réconcilier les opérations gérées par le broker via le CLI broker owned (voir [le guide broker](../broker/README.fr.md)) :
 
 ```sh
-"$AIGUARD_BIN" worker-status --session "$AIGUARD_SESSION" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
-"$AIGUARD_BIN" worker-resume --session "$AIGUARD_SESSION" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY" --wait-seconds 30
+"$AIGUARD_BIN" broker status --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_OPERATION"
+"$AIGUARD_BIN" broker recovery-status --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_OPERATION"
+"$AIGUARD_BIN" broker resume --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_OPERATION"
 ```
 
-La reprise réconcilie une session interrompue ; elle n'accorde pas une deuxième utilisation d'un claim de démarrage consommé. Admission interactive et attachement du terminal ont leurs propres exigences de continuité. Si l'autorité conservée demande un exécutable explicite, utiliser le chemin `--runtime-program` approuvé ; `--adopt-runtime-program` lie délibérément une autorité historique et ne constitue pas une option générique de relance.
+Lorsqu'une reprise à froid limitée à STOP est nécessaire après une panne du broker, démarrer explicitement le broker avec `broker serve --config "$AIGUARD_BROKER_CONFIG" --recovery-only --enforcer-role <rôle>` et lister les opérations confirmées du journal avec `broker recovery-inventory`. `broker resume` réconcilie une opération interrompue ; elle n'accorde pas une deuxième utilisation d'un claim de démarrage consommé et ne prolonge pas l'échéance de travail. Préserver la racine du journal broker, l'état du gardien et le volume du worker en cas de panne d'audit ou de stockage, sans éditer ni supprimer de fichiers pour forcer un succès.
 
-Pour le parcours direct `run`/`worker-resume`, le scan fiable des fichiers précède la télémétrie déclarée par le worker. Examiner `workspace.diff.completed` et `observer.coverage` : le préfixe de fichiers est borné par 200 événements et le journal privé de 3 Mio ; les changements omis restent explicites. Des affichages masqués égaux conservent des identifiants opaques distincts et sont signalés ambigus dans ce préfixe. La couverture distingue événements préparés et ACK durables ; elle ne promet pas l'exhaustivité de l'activité fournisseur.
-
-Conserver `sessions/<session>.postprocessing-v1.json` dans le `<config-dir>` privé d'origine, avec son plan et le volume du worker. La reprise rejoue les événements retenus avec leurs IDs et contenus d'origine. Sans batch préparé, une session terminale dont `changed_files` est inconnu peut être rescannée avec l'autorité moteur enregistrée ; c'est une nouvelle observation de reprise, pas une reconstruction des sorties historiques. Une capture déclarée perdue reste inconnue même si les fichiers sont récupérés. La CLI reste en échec pour un post-traitement non résolu ou un diagnostic d'exécution externe ; répéter la reprise ne transforme pas une capture absente en activité vide. Préserver le journal en cas de panne d'audit ou de stockage, sans l'éditer ou le supprimer pour forcer un succès.
-
-Le nouveau CLI exige la route runner `POST /control/api/v1/control/events` sur l'origine publiée avant lancement. Mettre à jour CLI et gateway ensemble si elle manque. Ingestion et contrôle ont chacun une fenêtre distincte d'une seconde, de 200 écritures par tenant ; cela ne réserve pas la capacité durable de l'audit. Les événements rejouables réessayent uniquement un refus de débit typé, tandis que le callback obligatoire d'audit de démarrage garde une tentative par POST. Le [contrat API](../../api.md#ingestion-et-faits-du-contrôle--ingestion-and-control-facts) donne les limites exactes. Ces journaux du CLI direct ne migrent pas l'outbox V4 du broker permanent et ne changent pas les plans stricts 1/2/3. Leur présence ne prouve aucune qualification runtime, reprise après panne ou production.
+> [!NOTE]
+> **Historique (supprimé en V1) :** Les commandes directes `worker-status`, `worker-resume` et les journaux de rejeu `sessions/<session>.postprocessing-v1.json` sont supprimés en V1. Consulter [le guide broker](../broker/README.fr.md) et [le contrôle des sessions](../session-control/README.fr.md) pour le cycle de vie broker owned V1.
 
 ## Arrêter, conserver les données et redémarrer
 
-Demander l'arrêt de chaque worker actif avant celui de la pile de contrôle :
+Demander l'arrêt de chaque session active via le plan de contrôle (`POST /api/v1/human/owned/sessions/{session_id}/stop` ou le dashboard) ou envoyer un arrêt local d'urgence via le broker owned (`broker cancel`) et vérifier son statut avant d'arrêter la pile de contrôle :
 
 ```sh
-"$AIGUARD_BIN" worker-stop --session "$AIGUARD_SESSION" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
-"$AIGUARD_BIN" worker-status --session "$AIGUARD_SESSION" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
-docker compose --env-file "$AIGUARD_CONFIG/local.env" -f deploy/docker/compose.yaml stop
+"$AIGUARD_BIN" broker cancel --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_OPERATION"
+"$AIGUARD_BIN" broker status --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_OPERATION"
+"$AIGUARD_BIN" down --runtime docker --source . --config-dir "$AIGUARD_CONFIG"
 ```
 
-Une demande d'arrêt durable ne prouve pas l'état runtime terminal. Confirmer l'observation ou conserver l'état inconnu pour réconciliation. Avec Podman, utiliser la commande et le fichier Compose correspondants. Redémarrer la pile conservée par la même commande `up -d`, puis contrôler à nouveau disponibilité et sessions.
+(`worker-stop` et `worker-status` sont **Historiques (supprimées en V1)**.) Une demande d'arrêt durable ne prouve pas l'état runtime terminal. Confirmer l'observation ou conserver l'état inconnu pour réconciliation. Avec Podman, remplacer `--runtime docker` par `--runtime podman` (ou utiliser la commande `podman compose ... stop` correspondante). Redémarrer la pile conservée par `agentsandbox up --runtime docker --source . --config-dir "$AIGUARD_CONFIG"` (sans `--initialize-new`), puis contrôler à nouveau disponibilité et audit.
 
 `stop` conserve conteneurs et volumes nommés. `down` sans `-v` retire conteneurs/réseaux de la pile en conservant l'audit nommé ; aucune de ces opérations ne remplace l'arrêt des workers. Ne pas utiliser `down -v`, `prune`, un autre nom de projet ou l'effacement d'une base pour réparer une erreur. Conserver ensemble `<config-dir>` (credentials, plans, bindings et état de session), volume d'audit de la pile et volumes workers retenus. Sauvegarder SQLite de façon cohérente à l'arrêt, avec l'état WAL pertinent ; ne pas copier une base active comme un fichier ordinaire. Consulter l'[exploitation entreprise](../enterprise/README.fr.md#exploiter-et-reprendre) avant migration ou restauration.

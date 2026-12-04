@@ -1710,8 +1710,10 @@ impl Store {
                 && backed.head_hash == expected.head_hash,
             "migration backup does not match preflight audit"
         );
-        let quick: String = destination.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-        anyhow::ensure!(quick == "ok", "migration backup SQLite integrity failure");
+        anyhow::ensure!(
+            sqlite_integrity_check(&destination)?.is_none(),
+            "migration backup SQLite integrity failure"
+        );
         backup_backing.verify(&destination)?;
         destination.close().map_err(|(_, error)| error)?;
         // The destination is fresh and its SQLite connection is now closed.

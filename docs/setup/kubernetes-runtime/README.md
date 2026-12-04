@@ -900,10 +900,13 @@ session routes:
 - `POST .../terminals` records an observed Pod end.
 - `POST .../settlements` releases the quota.
 
+> [!NOTE]
+> **Historical (removed in V1):** `agentsandbox enable-kubernetes-session-effects` and legacy SQLite store formats 11–13 were removed in native V1. Native V1 Store15/Store16 owned installations use the owned Kubernetes broker session routes (`/api/v1/owned/brokers/kubernetes/session-reservations/...`, see [Owned federation control](../federation-control/README.md#owned-supervision-routes-control-side)) without any separate legacy ledger migration command.
+
 `SessionProtocolV2.effects_available` is `true` when the tenant has an effect
-policy and its SQLite store (format 11–13) contains the ledger's durable
-activation marker. A failed store read returns an error. Enable the ledger once
-per tenant store, offline, using a new private backup path.
+policy and its SQLite store (format 11–13, historical) contains the ledger's durable
+activation marker. A failed store read returns an error. In pre-V1 installations, the ledger was enabled once
+per tenant store, offline, using a new private backup path:
 
 ```sh
 agentsandbox enable-kubernetes-session-effects \

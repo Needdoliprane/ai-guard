@@ -503,9 +503,30 @@ fn uuid(value: &str) -> anyhow::Result<()> {
     );
     Ok(())
 }
+/// Characters forbidden in human identity text (`display_name`,
+/// `organization_scope`, initial operator labels): Unicode control characters
+/// plus bidirectional override/isolate/mark controls and invisible format marks
+/// that can spoof rendered names or scopes.
+pub fn is_forbidden_identity_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200B}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
 fn text(value: &str, max: usize) -> anyhow::Result<()> {
     anyhow::ensure!(
-        !value.trim().is_empty() && value.len() <= max && !value.chars().any(char::is_control),
+        !value.trim().is_empty()
+            && value.len() <= max
+            && !value.chars().any(is_forbidden_identity_char),
         "invalid identity text"
     );
     Ok(())

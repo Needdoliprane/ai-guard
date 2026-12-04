@@ -97,13 +97,33 @@ async fn owned_events_metadata_refuses_unadopted_views_and_routes() {
     }
     let observed =
         crate::audit::read_test_observer::observe(state.tenants[1].store.sqlite().unwrap());
-    for (method, path) in [
-        ("HEAD", "/api/v1/human/events".to_owned()),
-        ("HEAD", format!("/api/v1/human/events/{event_id}")),
-        ("GET", "/api/v1/human/export".to_owned()),
+    for (method, path, expected_status) in [
+        (
+            "HEAD",
+            "/api/v1/human/events".to_owned(),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            "HEAD",
+            format!("/api/v1/human/events/{event_id}"),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            "GET",
+            "/api/v1/human/export".to_owned(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
         // The owned stream serves metadata only; content closes before the Store.
-        ("GET", "/api/v1/human/stream?view=content".to_owned()),
-        ("HEAD", "/api/v1/human/stream".to_owned()),
+        (
+            "GET",
+            "/api/v1/human/stream?view=content".to_owned(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "HEAD",
+            "/api/v1/human/stream".to_owned(),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
     ] {
         let request = axum::http::Request::builder()
             .method(method)
@@ -122,11 +142,7 @@ async fn owned_events_metadata_refuses_unadopted_views_and_routes() {
                 .await
                 .unwrap()
                 .unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{method} {path}"
-        );
+        assert_eq!(response.status(), expected_status, "{method} {path}");
     }
     assert!(observed.try_recv().is_err());
     assert_eq!(snapshot(&database), before);

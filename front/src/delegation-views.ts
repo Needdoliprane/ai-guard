@@ -2,9 +2,10 @@
 // of its request come from delegation-model.ts; Rust authorizes and applies every change.
 // Each editor is a modal detail: a step to edit, a step that lists the exact change, then one request whose
 // operation identifier survives retries until the control answers for good.
-import { button, el } from "./dom.ts";
+import { bdi, button, el } from "./dom.ts";
 import { formatDate } from "./format.ts";
 import { HumanApiError, HumanSuperseded } from "./human-api.ts";
+import { isolateBidiText, translateControlMessage } from "./human-messages.ts";
 import type { Capability, HumanContext, Principal, ResourceRef } from "./human-model.ts";
 import { SHARE_PERMISSIONS, type GrantChange, type GrantChangeReceipt, type HumanGrant, type Membership, type MembershipChange,
   type MembershipChangeReceipt, type MembershipPage, type SharePermission } from "./admin-model.ts";
@@ -26,14 +27,15 @@ abstract class EditorDialog {
   protected abort = new AbortController();
   protected step: "edit" | "confirm" = "edit";
   #trigger: HTMLElement | null = null; #closed = false; #onClosed: () => void;
-  constructor(title: string, subtitle: string, onClosed: () => void) {
+  constructor(title: string, subtitle: string | HTMLElement, onClosed: () => void) {
     this.#onClosed = onClosed;
     this.dialog = el("dialog", "detail-dialog dg-dialog");
     const heading = el("h2", "", title); heading.id = `dg-title-${Math.random().toString(36).slice(2)}`;
     this.dialog.setAttribute("aria-labelledby", heading.id);
     const close = button("", "icon-button", () => this.close(), "x"); close.setAttribute("aria-label", "Fermer l’éditeur");
     this.status.setAttribute("role", "status"); this.status.setAttribute("aria-live", "polite");
-    this.dialog.append(el("div", "detail-header", el("div", "", el("p", "eyebrow", "CHANGEMENT DÉLÉGUÉ"), heading, el("p", "muted", subtitle)), close), this.body);
+    const subtitleNode = typeof subtitle === "string" ? el("p", "muted", subtitle) : subtitle;
+    this.dialog.append(el("div", "detail-header", el("div", "", el("p", "eyebrow", "CHANGEMENT DÉLÉGUÉ"), heading, subtitleNode), close), this.body);
     this.dialog.addEventListener("close", () => this.close());
   }
   get closed() { return this.#closed; }
@@ -93,7 +95,7 @@ export class MembershipEditor extends EditorDialog {
   #draft: MembershipDraft;
   #flow: ChangeFlow<MembershipChangeReceipt>;
   constructor(host: MembershipEditorHost) {
-    super("Modifier l’appartenance", `${host.membership.display_name} · ${principalLabel(host.membership.principal)} · révision ${host.membership.revision}`, host.onClosed);
+    super("Modifier l’appartenance", el("p", "muted", bdi(host.membership.display_name), ` · ${principalLabel(host.membership.principal)} · révision ${host.membership.revision}`), host.onClosed);
     this.#host = host;
     this.#draft = membershipDraft(host.membership);
     this.#flow = new ChangeFlow<MembershipChangeReceipt>({
@@ -204,7 +206,8 @@ export class GrantEditor extends EditorDialog {
     } catch (error) {
       if (this.closed || error instanceof HumanSuperseded) return;
       if (error instanceof HumanApiError && error.status === 403) { this.#host.onRefused(); return; }
-      this.#readError = error instanceof Error && error.message ? error.message : "Le contrôle n’a pas fourni les données demandées.";
+      this.#readError = error instanceof HumanApiError ? translateControlMessage(error.message, error.code) :
+        error instanceof Error && error.message ? translateControlMessage(error.message) : "Le contrôle n’a pas fourni les données demandées.";
     } finally { this.#reading = false; if (!this.closed) { this.render(); if (afterConflict) this.focusStep(); } }
   }
   #freshFlow() {
@@ -256,14 +259,14 @@ export class GrantEditor extends EditorDialog {
               this.render();
             });
         });
-        return el("li", "dg-share", el("div", "", el("strong", "", share.display_name), el("span", "muted", ` · ${principalLabel(share.principal)}`)),
+        return el("li", "dg-share", el("div", "", el("strong", "", bdi(share.display_name)), el("span", "muted", ` · ${principalLabel(share.principal)}`)),
           el("div", "dg-permissions", ...permissions),
           this.action("Retirer ce partage", `dg-remove-${principalKey(share.principal)}`, () => {
             this.#draft = this.#draft.filter((item) => item !== share); this.render(); }, settled));
       });
       const candidates = shareCandidates(this.#members, grant, self, this.#draft);
       if (!candidates.some((member) => member.membership_id === this.#candidate)) this.#candidate = candidates[0]?.membership_id ?? "";
-      const select = el("select", "", ...candidates.map((member) => { const option = el("option", "", `${member.display_name} · ${principalLabel(member.principal)}`); option.value = member.membership_id; option.selected = member.membership_id === this.#candidate; return option; }));
+      const select = el("select", "", ...candidates.map((member) => { const option = el("option", "", `${isolateBidiText(member.display_name)} · ${principalLabel(member.principal)}`); option.value = member.membership_id; option.selected = member.membership_id === this.#candidate; return option; }));
       select.id = "dg-candidate"; select.dataset.focusKey = "dg-candidate"; select.disabled = settled || !candidates.length;
       select.addEventListener("change", () => { this.#candidate = select.value; });
       const newPermissions = SHARE_PERMISSIONS.map((permission) => check(PERMISSION_LABELS[permission], `dg-new-${permission}`,
@@ -274,7 +277,7 @@ export class GrantEditor extends EditorDialog {
       const addable = this.#candidatePermissions.filter((permission) => permissionAddable(context, permission));
       const field = el("label", "field", "Membre de l’organisation", select); field.htmlFor = select.id;
       this.paint(this.stepTitle("Partages de la ressource"), provenance,
-        el("p", "", `Propriétaire : ${grant.owner_display_name} · ${principalLabel(grant.owner)}. Il ne reçoit pas de partage et ne change pas ici.`),
+        el("p", "", "Propriétaire\u00a0: ", bdi(grant.owner_display_name), ` · ${principalLabel(grant.owner)}. Il ne reçoit pas de partage et ne change pas ici.`),
         rows.length ? el("ul", "dg-shares", ...rows) : el("p", "muted", "Aucun partage : seul le propriétaire et les lecteurs de l’organisation y accèdent selon leurs droits."),
         el("section", "dg-add", el("h3", "", "Ajouter un partage"),
           candidates.length ? field : el("p", "muted", "Aucun autre membre actif de cette page ne peut recevoir de partage. Vous-même et le propriétaire n’apparaissent jamais ici."),
@@ -297,9 +300,9 @@ export class GrantEditor extends EditorDialog {
     const sending = phase === "sending";
     this.paint(this.stepTitle("Vérifier le changement"), provenance,
       el("ul", "dg-diff-list",
-        ...diff.added.map((share) => el("li", "", `Nouveau partage : ${share.display_name} · ${permissions(share.permissions)}`)),
-        ...diff.changed.map((share) => el("li", "", `${share.display_name} : ${share.added.length ? `ajout ${permissions(share.added)}` : ""}${share.added.length && share.removed.length ? " · " : ""}${share.removed.length ? `retrait ${permissions(share.removed)}` : ""}`)),
-        ...diff.removed.map((share) => el("li", "", `Partage retiré : ${share.display_name} perd l’accès partagé (${permissions(share.permissions)})`))),
+        ...diff.added.map((share) => el("li", "", "Nouveau partage\u00a0: ", bdi(share.display_name), ` · ${permissions(share.permissions)}`)),
+        ...diff.changed.map((share) => el("li", "", bdi(share.display_name), `\u00a0: ${share.added.length ? `ajout ${permissions(share.added)}` : ""}${share.added.length && share.removed.length ? " · " : ""}${share.removed.length ? `retrait ${permissions(share.removed)}` : ""}`)),
+        ...diff.removed.map((share) => el("li", "", "Partage retiré\u00a0: ", bdi(share.display_name), ` perd l’accès partagé (${permissions(share.permissions)})`))),
       el("p", "muted", "La liste remplace celle de la révision lue. Un partage retiré quitte les vues du membre à sa prochaine lecture. Vos accès sont ensuite relus et ce contexte est choisi de nouveau."),
       this.#flow.pendingOperation ? el("p", "mono dg-operation", `Opération ${this.#flow.pendingOperation}`) : null,
       el("div", "dg-actions",

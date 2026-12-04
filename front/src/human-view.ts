@@ -1,6 +1,7 @@
-import { button, el, icon } from "./dom.ts";
+import { bdi, button, el, icon } from "./dom.ts";
 import { formatDate } from "./format.ts";
 import { HumanApiClient, HumanApiError, HumanSuperseded } from "./human-api.ts";
+import { formatContextRemaining, isolateBidiText, translateControlMessage } from "./human-messages.ts";
 import { HumanContractError, hasCanonicalEventId } from "./human-model.ts";
 import { ADMIN_DESTINATIONS, accessExplanation, adminDestinationState, can, destinationState, unservedEventReads } from "./access-model.ts";
 import type { AdminDestination } from "./access-model.ts";
@@ -12,12 +13,13 @@ import { OverviewView, defaultOverviewPreferences, type LedgerRow } from "./over
 import type { OverviewPreferences } from "./overview-view.ts";
 import { brokerAuthorityLabel, defaultEventFilter, defaultFleetFilter, grantKey, landingDestination, ledgerDestination, principalKey, supervisionAccess } from "./supervision-model.ts";
 import { GrantEditor, MembershipEditor } from "./delegation-views.ts";
-import { SessionLaunchView } from "./session-launch-view.ts";
+import { SessionLaunchView, type PendingSessionOperation } from "./session-launch-view.ts";
 import { sessionLaunchAvailable } from "./session-launch-model.ts";
 import { SessionConversationView } from "./session-conversation-view.ts";
 import { isNonNilCanonicalUuid, sessionMessageAvailable } from "./session-message-model.ts";
+import { SessionStopWidget } from "./session-stop-view.ts";
 import { CAPABILITY_LABELS, DELEGATED_OUTCOME_UNKNOWN, DelegatedChangeRecovery, delegatedContextLost, delegatedReplayRefusal,
-  delegationOffers } from "./delegation-model.ts";
+  delegationOffers, sessionStopAvailable } from "./delegation-model.ts";
 import type { Membership } from "./admin-model.ts";
 import { captureIntent, deferredReadAllowed, resumeCandidate, resumeRetryDelay } from "./human-continuity.ts";
 import type { ResumeIntent } from "./human-continuity.ts";
@@ -45,7 +47,7 @@ function workerTimeLabel(value: string | null, status: HumanWorkerTimeStatus) {
 type DashboardMode = "contexts" | "overview" | AdminDestination | "supervision" | "journal" | "sessions" | "resources" | "events" | "brokers" | "workers";
 const ADMIN_MODES = Object.keys(ADMIN_DESTINATIONS) as AdminDestination[];
 const isAdminMode = (mode: DashboardMode): mode is AdminDestination => (ADMIN_MODES as readonly string[]).includes(mode);
-interface ViewPreferences { supervision: SupervisionPreferences; journal: JournalPreferences; overview: OverviewPreferences }
+interface ViewPreferences { supervision: SupervisionPreferences; journal: JournalPreferences; overview: OverviewPreferences; pendingSessionOp?: PendingSessionOperation | null }
 /** Opaque to the session owner: it only hands it from a replaced dashboard to its successor. */
 export type HumanResumeIntent = ResumeIntent<ViewPreferences>;
 /** Shown while a resume the person confirmed waits for the control to propose a context that is not elapsed. */
@@ -59,8 +61,11 @@ function action(label: string, key: string, call: () => void, disabled = false) 
   const node = button(label, "button button-secondary", call); node.dataset.focusKey = key; node.disabled = disabled; return node;
 }
 function failure(error: unknown) {
-  return error instanceof HumanApiError ? `${error.message}${error.retryAction === "contact_operator" ? " Action requise : contactez l’opérateur." : ""}` :
-    error instanceof HumanContractError ? error.message :
+  if (error instanceof HumanApiError) {
+    const localized = translateControlMessage(error.message, error.code);
+    return `${localized}${error.retryAction === "contact_operator" ? " Action requise\u00a0: contactez l’opérateur." : ""}`;
+  }
+  return error instanceof HumanContractError ? error.message :
     error instanceof Error && /^(Export arrêté|Réponse trop volumineuse)/.test(error.message) ? error.message :
       "Lecture impossible. Vérifiez la connexion au contrôle puis réessayez.";
 }
@@ -103,6 +108,12 @@ export class HumanDashboard {
   #sessionConversation: SessionConversationView | null = null;
   /** The persistent container of the sessions destination, keeping both journeys across navigation within a context. */
   #sessionsPage: HTMLElement | null = null;
+  /** Session operation preserved across context expiration until displayed or cleared in Sessions. */
+  #recoveredSessionOp: PendingSessionOperation | null = null;
+  /** Persistent STOP widget for the currently selected session resource in Événements. */
+  #selectionStop: SessionStopWidget | null = null;
+  #selectionStopSessionId: string | null = null;
+  #dialogStop: SessionStopWidget | null = null;
   /** A subject asked from the summary: opened once, by the destination that reads it, if it is in the loaded window. */
   #pendingSupervisionDetail: { kind: "worker"; id: string } | null = null;
   #pendingBroker: string | null = null;
@@ -153,9 +164,11 @@ export class HumanDashboard {
   #page: HTMLElement | null = null;
   #notice: HTMLElement | null = null;
   #scopeLabel: HTMLElement | null = null;
+  #expiryLabel: HTMLElement | null = null;
   #streamLabel: HTMLElement | null = null;
   #navigation: HTMLElement | null = null;
   #poll: ReturnType<typeof setInterval> | undefined;
+  #expiryTick: ReturnType<typeof setInterval> | undefined;
   #closed = false;
   #mounted = false;
   #visibilityGeneration = 0;
@@ -228,24 +241,33 @@ export class HumanDashboard {
   constructor(root: HTMLElement, token: string, chrome: HumanChrome, onLogout: (message: string, tone?: "info" | "error") => void, resume: HumanResumeIntent | null = null) {
     this.#root = root; this.#chrome = chrome; this.#onLogout = onLogout; this.#resume = resume;
     this.#api = new HumanApiClient(token, {
-      onAuthentication: (error) => { if (this.#mounted && !this.#closed) this.logout(error.message); },
+      onAuthentication: (error) => { if (this.#mounted && !this.#closed) this.logout(translateControlMessage(error.message, error.code)); },
       onContextInvalidated: (error, identity) => {
         if (!this.#mounted || this.#closed) return;
         const readingIdentity = this.#identityLoading;
         const changePending = this.#delegatedChange.phase !== null && delegatedContextLost(error);
         const review = changePending && identity ? this.#delegatedChange.revalidate(identity, Date.now()) : undefined;
         const keepChange = changePending && this.#delegatedChange.phase !== null;
+        const pendingSessionOp = this.#sessionLaunch?.pendingOperation() ?? this.#recoveredSessionOp;
         // Captured before the purge and holding no server row: at most the view and the typed filters.
         const intent = captureIntent({ cause: error.code, principal: this.#identity?.principal ?? null, context: this.#context, view: this.#mode,
-          now: Date.now(), budgetStopped: this.#api.readBudgetStopped, payload: { supervision: this.#supervisionPreferences, journal: this.#journalPreferences, overview: this.#overviewPreferences } });
+          now: Date.now(), budgetStopped: this.#api.readBudgetStopped, payload: { supervision: this.#supervisionPreferences, journal: this.#journalPreferences, overview: this.#overviewPreferences, pendingSessionOp } });
         this.#purgeContext(keepChange); this.#resume = intent;
+        if (pendingSessionOp) this.#recoveredSessionOp = pendingSessionOp;
         if (changePending && identity) {
           this.#identity = identity;
           this.#identityOffersWithdrawn = false;
         } else if (keepChange || error.code === "permission_denied") this.#identityOffersWithdrawn = true;
-        this.#message = review === "withdrawn" ? DELEGATED_ACCESS_CHANGED : keepChange ? DELEGATED_OUTCOME_UNKNOWN : error.message;
+        const translated = translateControlMessage(error.message, error.code);
+        this.#message = review === "withdrawn" ? DELEGATED_ACCESS_CHANGED :
+          keepChange ? DELEGATED_OUTCOME_UNKNOWN :
+          pendingSessionOp ? `Le contexte a expiré pendant l’opération de session ; resélectionnez un contexte autorisé pour vérifier l’état de l’opération ${pendingSessionOp.operationId}.` :
+          translated;
         this.#mode = "contexts"; this.#render();
-        if (changePending && document.visibilityState === "visible") this.#focusHeading();
+        if (document.visibilityState === "visible") {
+          if (changePending) this.#focusHeading();
+          else this.#revealNotice();
+        }
         if (!readingIdentity && !this.#api.readBudgetStopped && this.#delegatedChange.phase !== "sending") void this.#loadIdentity();
       },
       onReadBudgetExhausted: () => {
@@ -260,13 +282,16 @@ export class HumanDashboard {
     this.#identity = await this.#api.identity();
     if (this.#closed) throw new HumanSuperseded();
     this.#mounted = true; this.#shell(); this.#evaluateResume(); this.#render();
+    if (!this.#resumeOffer && document.visibilityState === "visible") this.#focusHeading();
     this.#poll = setInterval(() => this.#refreshActive(true), 30000);
     document.addEventListener("visibilitychange", this.#visibility);
     window.addEventListener("resize", this.#navigationResize);
   }
   close() {
     this.#closed = true; this.#purgeContext(); this.#api.close(); this.#identity = null;
-    clearInterval(this.#poll); this.#page?.replaceChildren(); if (this.#mounted) this.#root.replaceChildren();
+    clearInterval(this.#poll); clearInterval(this.#expiryTick); this.#expiryTick = undefined;
+    this.#recoveredSessionOp = null;
+    this.#page?.replaceChildren(); if (this.#mounted) this.#root.replaceChildren();
     document.removeEventListener("visibilitychange", this.#visibility);
     window.removeEventListener("resize", this.#navigationResize);
   }
@@ -274,7 +299,7 @@ export class HumanDashboard {
   continuity(): HumanResumeIntent | null {
     if (this.#closed) return null;
     return this.#resume ?? captureIntent({ cause: "session_rotated", principal: this.#identity?.principal ?? null, context: this.#context, view: this.#mode,
-      now: Date.now(), budgetStopped: this.#api.readBudgetStopped, payload: { supervision: this.#supervisionPreferences, journal: this.#journalPreferences, overview: this.#overviewPreferences } });
+      now: Date.now(), budgetStopped: this.#api.readBudgetStopped, payload: { supervision: this.#supervisionPreferences, journal: this.#journalPreferences, overview: this.#overviewPreferences, pendingSessionOp: this.#sessionLaunch?.pendingOperation() ?? this.#recoveredSessionOp } });
   }
   /**
    * After an identity read with a pending intention: offer the one equivalent context the control proposes,
@@ -351,7 +376,9 @@ export class HumanDashboard {
     try { if (!this.#selectOfferedContext(offer.id)) return; }
     catch (error) { this.#resumeOffer = null; this.#identityError = failure(error); this.#render(); return; }
     const { view, payload } = intent;
-    this.#supervisionPreferences = payload.supervision; this.#journalPreferences = payload.journal; this.#overviewPreferences = payload.overview; this.#openView(view);
+    this.#supervisionPreferences = payload.supervision; this.#journalPreferences = payload.journal; this.#overviewPreferences = payload.overview;
+    if (payload.pendingSessionOp) this.#recoveredSessionOp = payload.pendingSessionOp;
+    this.#openView(view);
   }
   /** Reads the accesses for a pending resume. A read that fails or does not start ends a confirmation already given. */
   #readForResume() {
@@ -381,6 +408,9 @@ export class HumanDashboard {
     this.#closeJournal(); this.#journalPreferences = defaultJournalPreferences();
     this.#closeOverview(); this.#overviewPreferences = defaultOverviewPreferences(); this.#closeAdmin();
     this.#closeSessions();
+    this.#selectionStop?.close(); this.#selectionStop = null; this.#selectionStopSessionId = null;
+    this.#dialogStop?.close(); this.#dialogStop = null;
+    clearInterval(this.#expiryTick); this.#expiryTick = undefined;
     this.#pendingSupervisionDetail = null; this.#pendingBroker = null;
     this.#resume = null; this.#resumeOffer = null; this.#resumeAttempts = 0; clearTimeout(this.#resumeTimer);
     this.#resumeConfirmed = false; this.#resumeInterrupted = false; clearTimeout(this.#offerTimer);
@@ -500,7 +530,9 @@ export class HumanDashboard {
     const page = el("div", "sessions-stack");
     this.#sessionsPage = page;
     if (this.#canSessionLaunch()) {
-      const view = new SessionLaunchView({ context, api: this.#api,
+      const recoveredOperation = this.#recoveredSessionOp;
+      this.#recoveredSessionOp = null;
+      const view = new SessionLaunchView({ context, api: this.#api, recoveredOperation,
         onAccessDoubt: () => { if (!this.#closed && this.#sessionLaunch === view) void this.#loadIdentity(); },
         onReadStateChange: () => this.#updateRefreshState() });
       this.#sessionLaunch = view; page.append(view.element); view.start();
@@ -564,7 +596,7 @@ export class HumanDashboard {
         this.#delegatedChange.submitMembership(principal, current, membership.membership_id, change, signal)),
       onApplied: (receipt) => {
         if (this.#editor !== editor) return;
-        void this.#followChange("memberships", `Changement enregistré : appartenance de ${membership.display_name} en révision ${receipt.membership_revision} · révision d’autorisation ${receipt.authorization_revision} · position d’audit ${receipt.audit_seq}.`);
+        void this.#followChange("memberships", `Changement enregistré\u00a0: appartenance de ${isolateBidiText(membership.display_name)} en révision ${receipt.membership_revision} · révision d’autorisation ${receipt.authorization_revision} · position d’audit ${receipt.audit_seq}.`);
       },
       onStale: () => { if (this.#editor === editor && this.#mode === "memberships") void this.#admin?.view.refresh(); },
       onRefused: () => {
@@ -778,6 +810,40 @@ export class HumanDashboard {
     }
   }
   #focusHeading() { this.#page?.querySelector<HTMLElement>("h1")?.focus({ preventScroll: true }); }
+  /** Scrolls the alert notice cleanly below the fixed bars and moves keyboard focus to it when visible. */
+  #revealNotice() {
+    if (typeof globalThis.scrollTo === "function") {
+      globalThis.scrollTo({ top: 0, behavior: "instant" });
+    }
+    if (this.#notice && !this.#notice.hidden && this.#message) {
+      this.#notice.scrollIntoView?.({ block: "nearest" });
+      this.#notice.focus({ preventScroll: true });
+    } else {
+      this.#focusHeading();
+    }
+  }
+  #updateExpiryLabel() {
+    if (!this.#expiryLabel) return;
+    if (!this.#context) {
+      this.#expiryLabel.hidden = true;
+      this.#expiryLabel.textContent = "";
+      delete this.#expiryLabel.dataset.urgent;
+      return;
+    }
+    const status = formatContextRemaining(this.#context.expires_at, Date.now());
+    this.#expiryLabel.hidden = false;
+    this.#expiryLabel.textContent = status.label;
+    this.#expiryLabel.dataset.urgent = String(status.urgent);
+  }
+  #startExpiryTick() {
+    clearInterval(this.#expiryTick);
+    this.#expiryTick = undefined;
+    if (!this.#context || this.#closed) return;
+    this.#expiryTick = setInterval(() => {
+      if (this.#closed || !this.#context) { clearInterval(this.#expiryTick); this.#expiryTick = undefined; return; }
+      this.#updateExpiryLabel();
+    }, 1000);
+  }
   #refreshActive(automatic: boolean) {
     if (this.#closed || this.#api.readBudgetStopped || automatic && document.visibilityState !== "visible") return;
     // The unified view runs its own bounded cycle; only an explicit action reads from here.
@@ -804,15 +870,17 @@ export class HumanDashboard {
   #shell() {
     const logout = action("Se déconnecter", "human-logout", () => this.logout());
     logout.classList.add("header-logout"); logout.replaceChildren(icon("logout"), el("span", "", "Se déconnecter")); logout.setAttribute("aria-label", "Se déconnecter");
-    this.#scopeLabel = el("strong", "authenticated-scope", this.#identity?.display_name);
+    this.#scopeLabel = el("strong", "authenticated-scope", bdi(this.#identity?.display_name ?? "Compte personnel"));
+    this.#expiryLabel = el("span", "human-context-expiry mono");
+    this.#expiryLabel.hidden = true;
     this.#streamLabel = el("span", "stream-pill", "Aucun contexte sélectionné");
     this.#navigation = el("nav", "human-toolbar"); this.#navigation.setAttribute("aria-label", "Espace personnel");
-    this.#notice = el("div", "notice"); this.#notice.setAttribute("role", "alert");
+    this.#notice = el("div", "notice"); this.#notice.setAttribute("role", "alert"); this.#notice.tabIndex = -1;
     this.#page = el("main", "page human-page"); this.#page.id = "human-content";
     const skip = el("a", "skip-link", "Aller au contenu"); skip.href = "#human-content";
     this.#root.replaceChildren(skip, el("div", "app-shell human-shell",
       el("header", "topbar", el("div", "header-inner", this.#chrome.brand(),
-        el("div", "header-scope", this.#scopeLabel, this.#streamLabel),
+        el("div", "header-scope", this.#scopeLabel, this.#streamLabel, this.#expiryLabel),
         el("div", "topbar-actions", this.#chrome.themeButton(), logout))),
       this.#navigation, el("div", "main-shell", this.#notice, this.#page)));
   }
@@ -822,8 +890,27 @@ export class HumanDashboard {
       this.#page.contains(document.activeElement) ? this.#page : null;
     const active = focusScope ? document.activeElement as HTMLElement : null;
     const key = active?.dataset.focusKey;
-    this.#scopeLabel!.textContent = `${this.#identity?.display_name ?? "Compte personnel"}${this.#context ? ` · ${modeName(this.#context)} · ${this.#context.tenant_id}` : ""}`;
+    this.#scopeLabel!.replaceChildren(
+      bdi(this.#identity?.display_name ?? "Compte personnel"),
+      this.#context ? ` · ${modeName(this.#context)} · ${this.#context.tenant_id}` : "",
+    );
     this.#streamLabel!.textContent = this.#context ? this.#streamStatus : "Aucun contexte sélectionné";
+    this.#updateExpiryLabel();
+    const titleMap: Record<DashboardMode, string> = {
+      contexts: "Choisir un contexte · ai-guard",
+      overview: this.#context?.mode === "administration" ? "Vue 360° · ai-guard" : "Mon espace · ai-guard",
+      memberships: "Utilisateurs · ai-guard",
+      usage: "Quotas et usage · ai-guard",
+      configuration: "Configuration · ai-guard",
+      supervision: "Supervision · ai-guard",
+      journal: "Journal · ai-guard",
+      sessions: "Sessions · ai-guard",
+      resources: "Ressources · ai-guard",
+      events: "Événements · ai-guard",
+      brokers: "Brokers · ai-guard",
+      workers: "Workers · ai-guard",
+    };
+    document.title = titleMap[this.#mode];
     this.#notice.hidden = !this.#message;
     if (this.#notice.textContent !== this.#message) this.#notice.textContent = this.#message;
     const changeSending = this.#delegatedChange.phase === "sending";
@@ -879,8 +966,8 @@ export class HumanDashboard {
         }, changeSending || this.#identityLoading || this.#brokers.loading || this.#workers.loading || this.#resources.loading || this.#events.loading))] : []),
       this.#context ? el("div", "info-strip human-context-summary", icon("shield"), el("div", "",
         el("strong", "", `${modeName(this.#context)} · ${this.#context.tenant_id}`),
-        el("p", "", `Organisation : ${this.#context.organization_scope}`),
-        el("p", "", `Contexte valable jusqu’au ${formatDate(this.#context.expires_at, true)}. Source : identité authentifiée du contrôle.`))) : "",
+        el("p", "", "Organisation\u00a0: ", bdi(this.#context.organization_scope)),
+        el("p", "", `Contexte valable jusqu’au ${formatDate(this.#context.expires_at, true)}. Source\u00a0: identité authentifiée du contrôle.`))) : "",
       this.#mode === "supervision" || this.#mode === "journal" || this.#mode === "sessions" ? "" : this.#mode === "overview" ? (this.#overview ? "" : this.#renderUnavailable("Synthèse indisponible pour ce contexte", ["summary_read"], "human-overview-access")) :
         isAdminMode(this.#mode) ? (this.#admin ? "" : this.#renderUnavailable({ memberships: "Utilisateurs indisponibles pour ce contexte", usage: "Quotas et usage indisponibles pour ce contexte",
           configuration: "Configuration indisponible pour ce contexte" }[this.#mode], ADMIN_DESTINATIONS[this.#mode], `human-${this.#mode}-access`)) : this.#mode === "contexts" ? this.#renderContexts() : this.#mode === "resources" ? this.#renderResources() : this.#mode === "brokers" ? this.#renderBrokers() : this.#mode === "workers" ? this.#renderWorkers() : this.#renderEvents()];
@@ -999,7 +1086,7 @@ export class HumanDashboard {
         status.append(el("p", "", `${revision} · `, offer.active ? "Appartenance active" : "Appartenance désactivée"),
           el("p", "", `Capacités demandées — ${offer.capabilities.map((capability) => CAPABILITY_LABELS[capability]).join(", ") || "aucune"}`));
       }
-      status.append(action(`Réessayer la même opération · tenant ${offer.tenant} · organisation ${offer.organization}`,
+      status.append(action(`Réessayer la même opération · tenant ${offer.tenant} · organisation ${isolateBidiText(offer.organization)}`,
         focusKey, () => { void this.#retryDelegatedChange(); }));
     }
     status.append(el("p", "muted", "L’abandon retire la reprise de cette session. Tout effet déjà enregistré par le contrôle est conservé."),
@@ -1013,6 +1100,7 @@ export class HumanDashboard {
     if (!selected) return null;
     const { context, keepChange } = selected;
     this.#purgeContext(keepChange); this.#context = context;
+    this.#startExpiryTick();
     this.#message = keepChange ? DELEGATED_OUTCOME_UNKNOWN : "";
     return context;
   }
@@ -1032,7 +1120,9 @@ export class HumanDashboard {
     const lost = this.#resume?.cause === "session_rotated" ? "Votre session a été renouvelée et les données affichées ont été retirées." :
       "Le contexte précédent a expiré et ses données ont été retirées.";
     // An identity read temporarily prevents activation without moving focus.
-    const resumed = this.#resume?.view === "journal" ? "le journal" : this.#resume?.view === "overview" ? offer?.mode === "administration" ? "la vue 360°" : "mon espace" : "la supervision";
+    const resumed = this.#resume?.view === "journal" ? "le journal" :
+      this.#resume?.view === "sessions" ? "les sessions" :
+      this.#resume?.view === "overview" ? (offer?.mode === "administration" ? "la vue 360°" : "mon espace") : "la supervision";
     const confirm = offer ? action(`Reprendre ${resumed} · ${modeName(offer).toLowerCase()} · ${offer.tenant_id}`, "human-resume",
       () => { if (!this.#identityLoading) this.#acceptResume(); }, changeSending) : null;
     confirm?.setAttribute("aria-disabled", String(contextChoiceDisabled));
@@ -1043,15 +1133,15 @@ export class HumanDashboard {
       confirm) : null;
     resume?.setAttribute("role", "status");
     return el("section", "human-contexts", resume,
-      el("p", "muted", `Identité authentifiée : ${this.#identity?.display_name ?? "Inconnue"}. Les contextes personnel et administration sont proposés par le serveur selon vos appartenances.`),
+      el("p", "muted", "Identité authentifiée\u00a0: ", bdi(this.#identity?.display_name ?? "Inconnue"), ". Les contextes personnel et administration sont proposés par le serveur selon vos appartenances."),
       this.#identityLoading ? el("p", "control-status", "Lecture des accès…") : "",
       this.#identityError ? this.#error(this.#identityError, () => { void this.#loadIdentity(); }) : "",
       coverage,
       !this.#context && !contexts.length && complete === true && !this.#identityLoading && !this.#identityError ? empty("Aucun contexte autorisé", "Votre compte est authentifié mais aucun contexte actif n’est proposé. Faites vérifier vos appartenances par l’opérateur.") : "",
       ...contexts.map((context, index) => el("article", "panel human-context-card",
-        el("h2", "", `${modeName(context)} · ${context.tenant_id}`), el("p", "muted", `Organisation : ${context.organization_scope}`),
+        el("h2", "", `${modeName(context)} · ${context.tenant_id}`), el("p", "muted", "Organisation\u00a0: ", bdi(context.organization_scope)),
         el("p", "muted", `Valable jusqu’au ${formatDate(context.expires_at, true)}`),
-        el("p", "mono", `Capacités serveur : ${context.capabilities.join(", ") || "aucune"}`),
+        el("p", "mono", `Capacités serveur\u00a0: ${context.capabilities.join(", ") || "aucune"}`),
         action(`Ouvrir ${modeName(context).toLowerCase()} · ${context.tenant_id}`, `context-${index}`, () => {
           try {
             const selected = this.#selectOfferedContext(context.id);
@@ -1162,13 +1252,13 @@ export class HumanDashboard {
     table.append(el("caption", "", "Métadonnées du registre durable · cette page n’est ni un total du tenant ni un inventaire runtime complet."),
       el("thead", "", el("tr", "", ...["Worker / session déclarée", "État du contrôle", "Dernière observation runtime", "Associations historiques", "Réservation", "Détail"].map((title) => el("th", "", title)))));
     const rows = state.value?.items.map((item) => el("tr", "",
-      el("td", "", el("p", "mono control-id", item.worker_id), el("p", "muted", `Session déclarée : ${item.session_id}`), el("p", "muted", `Révision ${item.revision} · ${item.runtime_kind}`)),
+      el("td", "", el("p", "mono control-id", item.worker_id), el("p", "muted", `Session déclarée\u00a0: ${item.session_id}`), el("p", "muted", `Révision ${item.revision} · ${item.runtime_kind}`)),
       el("td", "", badge(item.state), item.allocation_inconsistent ? badge("Allocation incohérente", "amber") : null),
-      el("td", "", item.last_observation ? el("div", "", badge(`Observé : ${item.last_observation.status}`),
-        el("p", "muted", `Relevé : ${workerTimeLabel(item.last_observation.observed_at, item.last_observation.observed_at_status)}`),
-        el("p", "muted", `Début fourni : ${workerTimeLabel(item.last_observation.started_at, item.last_observation.started_at_status)}`),
-        el("p", "muted", `Fin fournie : ${workerTimeLabel(item.last_observation.finished_at, item.last_observation.finished_at_status)}`),
-        el("p", "mono", `Code de sortie : ${item.last_observation.exit_code ?? "Non fourni"}`)) : el("p", "muted", "Observation inconnue")),
+      el("td", "", item.last_observation ? el("div", "", badge(`Observé\u00a0: ${item.last_observation.status}`),
+        el("p", "muted", `Relevé\u00a0: ${workerTimeLabel(item.last_observation.observed_at, item.last_observation.observed_at_status)}`),
+        el("p", "muted", `Début fourni\u00a0: ${workerTimeLabel(item.last_observation.started_at, item.last_observation.started_at_status)}`),
+        el("p", "muted", `Fin fournie\u00a0: ${workerTimeLabel(item.last_observation.finished_at, item.last_observation.finished_at_status)}`),
+        el("p", "mono", `Code de sortie\u00a0: ${item.last_observation.exit_code ?? "Non fourni"}`)) : el("p", "muted", "Observation inconnue")),
       el("td", "", this.#workerAssociation(item.launch_broker, "Autorité du lancement"), this.#workerAssociation(item.observation_broker, "Autorité de l’inspection")),
       el("td", "", badge(item.quota_held ? "Quota réservé" : "Quota non réservé"), el("p", "muted", `${item.cpu_millis} milliCPU · ${item.memory_bytes} octets alloués`), el("p", "muted", "Consommation réelle inconnue · non facturable")),
       el("td", "", action("Détails", `human-worker-${item.worker_id}`, () => this.#showWorker(item))))) ?? [];
@@ -1232,10 +1322,10 @@ export class HumanDashboard {
         el("td", "", this.#brokerAuthorities(item)),
         el("td", "", heartbeat ? el("div", "", el("p", "", formatBrokerDate(heartbeat.received_at, true)), el("p", "muted", "Heartbeat déclaré · réception observée"),
           heartbeat.incarnation_id !== item.incarnation_id ? badge("Heartbeat d’une ancienne incarnation", "amber") : null) : el("p", "muted", "Aucun heartbeat reçu dans le registre")),
-        el("td", "", el("p", "muted", `Autorisation : ${formatBrokerDate(item.not_after, true)}`),
-          heartbeat ? el("p", "muted", `Bail déclaré : ${formatBrokerDate(heartbeat.lease_expires_at, true)}`) : null),
+        el("td", "", el("p", "muted", `Autorisation\u00a0: ${formatBrokerDate(item.not_after, true)}`),
+          heartbeat ? el("p", "muted", `Bail déclaré\u00a0: ${formatBrokerDate(heartbeat.lease_expires_at, true)}`) : null),
         el("td", "", el("p", "", checkpointLabel(item)), item.owned?.checkpoint.status === "received" ?
-          el("p", "muted", `Réception observée : ${formatBrokerDate(item.owned.checkpoint.received_at, true)} · couverture déclarée partielle`) :
+          el("p", "muted", `Réception observée\u00a0: ${formatBrokerDate(item.owned.checkpoint.received_at, true)} · couverture déclarée partielle`) :
           el("p", "muted", "L’activité reste inconnue")),
         el("td", "", action("Détails du broker", `broker-detail-${index}`, () => this.#showBroker(item))));
     })));
@@ -1346,17 +1436,50 @@ export class HumanDashboard {
                 if (this.#mode === "resources" && this.#resources.value?.items.includes(item) && this.#canReadConversation(item))
                   this.#openView("sessions", item.resource.resource_id);
               }) : null,
+              item.resource.kind === "session" && sessionStopAvailable(this.#context) && isNonNilCanonicalUuid(item.resource.resource_id) ?
+                action("Arrêter la session", `resource-stop-${index}`, () => this.#showSessionStop(item.resource.resource_id)) : null,
               badge(item.permissions.export ? this.#exportUnserved() ? "Droit d’export accordé · indisponible pour ce profil" : "Export autorisé selon la projection" : "Export non autorisé"),
               // Delegated sharing: offered in the administration context when the catalogue grants and serves grants_manage.
               this.#context?.mode === "administration" && delegationOffers(this.#context).grants && this.#delegatedChange.phase === null ?
                 action("Gérer les partages", `resource-grants-${index}`, () => this.#editGrant(item.resource)) : null)))),
       this.#pagination(state, (next, previous) => { void this.#loadResources(next, previous); }));
   }
+  #showSessionStop(sessionId: string) {
+    if (!sessionStopAvailable(this.#context) || !isNonNilCanonicalUuid(sessionId)) return;
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    this.#dialogStop?.close(); this.#dialogStop = null;
+    this.#dialog?.close(); this.#dialog?.remove();
+    const heading = el("h2", "", "Arrêter la session"); heading.id = "human-session-stop-title";
+    const dialog = el("dialog", "detail-dialog"); dialog.setAttribute("aria-labelledby", heading.id);
+    const close = button("", "icon-button", () => dialog.close(), "x"); close.setAttribute("aria-label", "Fermer");
+    const widget = new SessionStopWidget({
+      sessionId,
+      sendStop: (id, opId, signal) => this.#api.sessionStop(id, opId, signal),
+      onAccessDoubt: () => { void this.#loadIdentity(); },
+      onReadStateChange: () => this.#updateRefreshState(),
+    });
+    this.#dialogStop = widget;
+    dialog.append(el("div", "detail-header", el("div", "", heading, el("p", "mono control-id", sessionId)), close),
+      el("div", "detail-body", widget.element));
+    document.body.append(dialog); this.#dialog = dialog; dialog.showModal();
+    dialog.addEventListener("close", () => {
+      if (this.#dialogStop === widget) { widget.close(); this.#dialogStop = null; }
+      if (this.#dialog === dialog) this.#dialog = null;
+      dialog.remove();
+      if (this.#closed || document.querySelector("dialog[open]")) return;
+      const key = trigger?.dataset.focusKey;
+      const replacement = key ? [...this.#page?.querySelectorAll<HTMLElement>("[data-focus-key]") ?? []].find((node) => node.dataset.focusKey === key) : null;
+      (trigger?.isConnected ? trigger : replacement ?? this.#page?.querySelector<HTMLElement>("h1"))?.focus({ preventScroll: true });
+    }, { once: true });
+  }
   #select(item: HumanResource, view: HumanView) {
     if (!this.#canResources() || !this.#canEvents() || this.#mode !== "resources" || !item.permissions.metadata ||
       view === "content" && (!this.#canContent() || !item.permissions.content)) return;
     this.#selectionGeneration++; this.#selectionAbort.abort(); this.#selectionAbort = new AbortController();
-    this.#exportAbort.abort(); this.#detailAbort.abort(); this.#dialog?.close(); this.#dialog?.remove(); this.#dialog = null;
+    this.#exportAbort.abort(); this.#detailAbort.abort();
+    this.#selectionStop?.close(); this.#selectionStop = null; this.#selectionStopSessionId = null;
+    this.#dialogStop?.close(); this.#dialogStop = null;
+    this.#dialog?.close(); this.#dialog?.remove(); this.#dialog = null;
     if (this.#downloadUrl) URL.revokeObjectURL(this.#downloadUrl); this.#downloadUrl = null;
     this.#events = readState(); this.#exporting = false; this.#exportMessage = "";
     this.#selection = { item, view }; this.#mode = "events"; this.#message = "";
@@ -1365,10 +1488,13 @@ export class HumanDashboard {
   }
   #denySelection(message: string) {
     this.#selectionGeneration++; this.#selectionAbort.abort(); this.#selectionAbort = new AbortController();
-    this.#exportAbort.abort(); this.#detailAbort.abort(); this.#dialog?.close(); this.#dialog?.remove(); this.#dialog = null;
+    this.#exportAbort.abort(); this.#detailAbort.abort();
+    this.#selectionStop?.close(); this.#selectionStop = null; this.#selectionStopSessionId = null;
+    this.#dialogStop?.close(); this.#dialogStop = null;
+    this.#dialog?.close(); this.#dialog?.remove(); this.#dialog = null;
     if (this.#downloadUrl) URL.revokeObjectURL(this.#downloadUrl); this.#downloadUrl = null;
     this.#selection = null; this.#events = readState(); this.#exporting = false; this.#exportMessage = "";
-    this.#message = message; this.#mode = this.#canResources() ? "resources" : "contexts"; this.#render();
+    this.#message = translateControlMessage(message); this.#mode = this.#canResources() ? "resources" : "contexts"; this.#render();
   }
   async #loadEvents(cursor = this.#events.cursor, history = this.#events.history, operatorRetry = false) {
     const selection = this.#selection;
@@ -1389,28 +1515,43 @@ export class HumanDashboard {
       state.error = failure(error); state.stale = true;
     } finally { state.loading = false; if (!this.#closed && generation === this.#generation && selected === this.#selectionGeneration) this.#render(); }
   }
+  #selectionStopNode(selection: { item: HumanResource; view: HumanView }): HTMLElement | null {
+    const ref = selection.item.resource;
+    if (ref.kind !== "session" || !sessionStopAvailable(this.#context) || !isNonNilCanonicalUuid(ref.resource_id)) return null;
+    if (!this.#selectionStop || this.#selectionStopSessionId !== ref.resource_id) {
+      this.#selectionStop?.close();
+      this.#selectionStopSessionId = ref.resource_id;
+      this.#selectionStop = new SessionStopWidget({
+        sessionId: ref.resource_id,
+        sendStop: (id, opId, signal) => this.#api.sessionStop(id, opId, signal),
+        onAccessDoubt: () => { void this.#loadIdentity(); },
+        onReadStateChange: () => this.#updateRefreshState(),
+      });
+    }
+    return el("div", "human-export", this.#selectionStop.element);
+  }
   #renderEvents() {
     const selection = this.#selection; const state = this.#events;
     if (!selection) return empty("Sélection requise", "Choisissez une ressource autorisée.");
     return el("section", "panel human-event-panel", el("div", "panel-heading", el("div", "", el("h2", "", `${kindName[selection.item.resource.kind]} · ${selection.view === "metadata" ? "Métadonnées" : "Contenu autorisé"}`),
       el("p", "mono control-id", selection.item.resource.resource_id),
-      el("p", "", "Portée : cette ressource, dans le contexte sélectionné. Les événements proviennent du journal autorisé ; aucune chaîne complète ni observation runtime n’est déduite."))),
+      el("p", "", "Portée\u00a0: cette ressource, dans le contexte sélectionné. Les événements proviennent du journal autorisé ; aucune chaîne complète ni observation runtime n’est déduite."))),
       this.#status(state),
       state.error ? this.#error(state.error, () => { void this.#loadEvents(); }) : "",
       state.error && selection.view === "content" ? el("div", "", el("p", "muted", "Le contenu n’a pas été lu. Vous pouvez demander les métadonnées depuis Ressources."),
         action("Revenir aux ressources", "human-content-resources", () => this.#openView("resources"))) : null,
       this.#contentUnserved() && this.#exportUnserved() ? el("p", "muted", "Métadonnées uniquement pour ce profil. Le contenu et l’export sont indisponibles.") : null,
       state.value?.archived_through_seq ? el("p", "notice notice-info retention-notice",
-        `Historique archivé hors ligne jusqu’à l’événement n° ${state.value.archived_through_seq} : les événements retirés de la base vivante n’apparaissent ni dans ce journal ni dans ses exports. Leur vérification exige les archives de l’opérateur.`) : null,
+        `Historique archivé hors ligne jusqu’à l’événement n° ${state.value.archived_through_seq}\u00a0: les événements retirés de la base vivante n’apparaissent ni dans ce journal ni dans ses exports. Leur vérification exige les archives de l’opérateur.`) : null,
       !state.value ? empty(state.loading ? "Chargement des événements…" : "Événements inconnus", "Une lecture absente ou refusée ne constitue pas une absence d’activité.") :
         !state.value.items.length ? empty("Aucun événement sur cette page", "Aucune trace reçue pour cette sélection autorisée, à cette lecture.") :
           el("div", "human-event-list", ...state.value.items.map((item, index) => el("article", "human-event-row",
             el("div", "", el("h3", "", item.metadata.kind), el("p", "muted", formatDate(item.metadata.timestamp, true)),
-              el("p", "muted", `Source : ${item.metadata.source} · Reçu le ${formatDate(item.metadata.received_at, true)}`),
-              el("div", "detail-badges", badge(`Provenance : ${item.metadata.provenance}`), badge(`Couverture : ${item.metadata.coverage}`),
-                item.metadata.decision ? badge(`Décision : ${item.metadata.decision}`) : badge("Décision non fournie"))),
+              el("p", "muted", `Source\u00a0: ${item.metadata.source} · Reçu le ${formatDate(item.metadata.received_at, true)}`),
+              el("div", "detail-badges", badge(`Provenance\u00a0: ${item.metadata.provenance}`), badge(`Couverture\u00a0: ${item.metadata.coverage}`),
+                item.metadata.decision ? badge(`Décision\u00a0: ${item.metadata.decision}`) : badge("Décision non fournie"))),
             action("Détails", `human-event-${index}`, () => { void this.#showEvent(item); }, !this.#canShowEvent(selection, item))))),
-      this.#pagination(state, (next, previous) => { void this.#loadEvents(next, previous); }), this.#renderExport());
+      this.#pagination(state, (next, previous) => { void this.#loadEvents(next, previous); }), this.#selectionStopNode(selection), this.#renderExport());
   }
   #canShowEvent(selection: { item: HumanResource; view: HumanView }, item: HumanEvent) {
     return this.#mode === "events" && this.#canEvents() && selection.item.permissions.metadata &&

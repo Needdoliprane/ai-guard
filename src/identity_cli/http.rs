@@ -20,6 +20,11 @@ const MAX_MEMORY_LITERAL_BYTES: usize = 1_048_576;
 
 #[derive(Clone, Copy)]
 enum ReadTimeout {
+    /// Local-credential human endpoints (`identity`, `events`, `export`,
+    /// `resume-export`) execute under the gateway's SQLite authority epoch
+    /// (`MAX_EPOCH_TIME = 12s`, `READ_CONTENTION_WAIT = 5s`) and use the same
+    /// epoch-aware timeout as OIDC control calls so transient contention never
+    /// collapses into a 5s client timeout.
     Standard,
     ResourcePage,
     /// OIDC control-plane endpoints (`/auth/oidc/cli/*`, including admission)
@@ -29,18 +34,15 @@ enum ReadTimeout {
 }
 
 impl ReadTimeout {
-    fn duration(self, origin: &Url) -> Duration {
+    fn duration(self, _origin: &Url) -> Duration {
         match self {
-            Self::OidcControl => Duration::from_secs(20),
-            Self::ResourcePage if is_loopback_origin(origin) => Duration::from_secs(10),
-            _ => Duration::from_secs(5),
+            Self::Standard | Self::ResourcePage | Self::OidcControl => Duration::from_secs(20),
         }
     }
 
     fn total_timeout(self) -> Duration {
         match self {
-            Self::OidcControl => Duration::from_secs(25),
-            _ => Duration::from_secs(12),
+            Self::Standard | Self::ResourcePage | Self::OidcControl => Duration::from_secs(25),
         }
     }
 }
@@ -321,8 +323,12 @@ impl Client {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<(T, usize)> {
-        let response = request.send().await.map_err(|_| {
-            anyhow::anyhow!("human request failed: connection, TLS or timeout; retain the selected context and retry explicitly")
+        let response = request.send().await.map_err(|error| {
+            if error.is_timeout() {
+                anyhow::anyhow!("human request timed out waiting for the gateway; retain the selected context and retry explicitly")
+            } else {
+                anyhow::anyhow!("human request failed: connection, TLS or timeout; retain the selected context and retry explicitly")
+            }
         })?;
         let status = response.status();
         let header_bytes: usize = response
@@ -345,10 +351,10 @@ impl Client {
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .unwrap_or("");
-        ensure!(
-            content_type.split(';').next() == Some("application/json"),
-            "human endpoint returned an unsupported response format"
-        );
+        let is_json = content_type
+            .split(';')
+            .next()
+            .is_some_and(|part| part.trim().eq_ignore_ascii_case("application/json"));
         let no_store = response
             .headers()
             .get(header::CACHE_CONTROL)
@@ -358,10 +364,16 @@ impl Client {
                     .split(',')
                     .any(|part| part.trim().eq_ignore_ascii_case("no-store"))
             });
-        ensure!(
-            no_store,
-            "human endpoint did not confirm private no-store delivery"
-        );
+        if status.is_success() {
+            ensure!(
+                is_json,
+                "human endpoint returned an unsupported response format"
+            );
+            ensure!(
+                no_store,
+                "human endpoint did not confirm private no-store delivery"
+            );
+        }
         let mut stream = response.bytes_stream();
         let mut bytes = Vec::new();
         while let Some(chunk) = stream.next().await {
@@ -377,7 +389,8 @@ impl Client {
         if !status.is_success() {
             // Never echo an error body, URL or remote text. Even a compromised
             // peer cannot cause a supplied bearer to reach the user's terminal.
-            return Err(public_error(status.as_u16(), &bytes));
+            let body = if is_json { bytes.as_slice() } else { &[] };
+            return Err(public_error(status.as_u16(), body));
         }
         ensure!(
             status == reqwest::StatusCode::OK,
@@ -704,31 +717,100 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_resource_pages_on_loopback_ips_get_the_longer_read_timeout() -> Result<()> {
-        for (gateway, resource_seconds) in [
-            ("http://127.0.0.1:18080", 10),
-            ("https://[::1]", 10),
-            ("https://localhost", 5),
-            ("https://192.0.2.1", 5),
-            ("https://gateway.example", 5),
+    fn local_credential_and_oidc_read_timeouts_cover_gateway_authority_epochs() -> Result<()> {
+        for gateway in [
+            "http://127.0.0.1:18080",
+            "https://[::1]",
+            "https://localhost",
+            "https://192.0.2.1",
+            "https://gateway.example",
         ] {
             let origin = validate_origin(gateway)?;
-            assert_eq!(
-                ReadTimeout::Standard.duration(&origin),
-                Duration::from_secs(5)
+            for kind in [
+                ReadTimeout::Standard,
+                ReadTimeout::ResourcePage,
+                ReadTimeout::OidcControl,
+            ] {
+                assert_eq!(kind.duration(&origin), Duration::from_secs(20));
+                assert_eq!(kind.total_timeout(), Duration::from_secs(25));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gateway_503_responses_surface_http_status_and_error_code_without_collapsing_to_transport()
+    -> Result<()> {
+        use axum::{
+            Router,
+            http::{StatusCode, header::CONTENT_TYPE},
+            routing::get,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir())?)?;
+        let cred_path = dir.path().join("operator.cred");
+        let token = format!("aigh1_{}", "a".repeat(64));
+        std::fs::write(&cred_path, format!("{token}\n"))?;
+        std::fs::set_permissions(&cred_path, std::fs::Permissions::from_mode(0o600))?;
+
+        for (body, content_type, expected_code, expected_action) in [
+            (
+                r#"{"error":{"code":"identity_unavailable","message":"busy","retry_action":"retry"}}"#,
+                "application/json",
+                "identity_unavailable",
+                "retry",
+            ),
+            (
+                r#"{"error":{"code":"audit_unavailable","message":"down","retry_action":"contact_operator"}}"#,
+                "application/json; charset=utf-8",
+                "audit_unavailable",
+                "contact_operator",
+            ),
+            (
+                "upstream temporarily unavailable",
+                "text/plain",
+                "protocol_error",
+                "contact_operator",
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let app = Router::new().route(
+                "/api/v1/human/identity",
+                get(move || async move {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(CONTENT_TYPE, content_type)],
+                        body,
+                    )
+                }),
             );
-            assert_eq!(
-                ReadTimeout::ResourcePage.duration(&origin),
-                Duration::from_secs(resource_seconds)
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let client = Client::new(&ConnectionArgs {
+                gateway: format!("http://{addr}"),
+                gateway_ca_file: None,
+                credential_file: cred_path.clone(),
+            })?;
+            let error = client
+                .get::<HumanIdentityV1>("identity", None, &[])
+                .await
+                .expect_err("503 response must return an error");
+            server.abort();
+            let message = error.to_string();
+            assert!(
+                message.contains("HTTP 503")
+                    && message.contains(expected_code)
+                    && message.contains(&format!("retry_action={expected_action}")),
+                "unexpected 503 error message: {message}"
             );
-            assert_eq!(
-                ReadTimeout::OidcControl.duration(&origin),
-                Duration::from_secs(20)
-            );
-            assert_eq!(
-                ReadTimeout::OidcControl.total_timeout(),
-                Duration::from_secs(25)
-            );
+            assert!(!message.contains("connection, TLS or timeout"));
+            assert!(!message.contains(&token));
         }
         Ok(())
     }

@@ -31,11 +31,11 @@ export function launchContextLost(error: unknown): boolean {
 }
 export const LAUNCH_OUTCOME_UNKNOWN = "Le résultat du premier envoi reste inconnu : réessayer reprend la même opération.";
 export const SESSION_PHASE_TEXT: Readonly<Record<Exclude<LaunchPhase, "editing" | "launched">, string>> = {
-  preparing: "Préparation retenue par le contrôle…",
+  preparing: "En attente de la réponse du contrôle…",
   prepared: "Préparation retenue. Elle ne lance rien et ne consomme aucune réservation.",
   launching: "Lancement de l’intention préparée exacte…",
   refused: "Refusé par le contrôle : vos droits sur ce périmètre sont à vérifier. Rien n’a été lancé.",
-  conflict: "Conflit : l’intention diffère de celle déjà retenue, la préparation a été consommée ou la révision de la cible a changé. Relisez la cible avant de recommencer.",
+  conflict: "Conflit : l’intention diffère de celle déjà retenue, la préparation a été consommée ou la révision de la cible a changé. Vérifiez la révision à jour auprès de l’opérateur avant de recommencer.",
   invalid: "Demande invalide : elle ne respecte pas le contrat. Rien n’a été lancé.",
   not_found: "Cible ou préparation introuvable dans ce périmètre. Vérifiez la référence publiée par le contrôle.",
   unknown: LAUNCH_OUTCOME_UNKNOWN,
@@ -62,6 +62,12 @@ export class SessionLaunchJourney {
   get launchOperationId(): string | null { return this.#launchPending?.id ?? null; }
   get launchUnknown(): boolean { return this.phase === "unknown" && this.#launchPending !== null; }
   get sending(): boolean { return this.phase === "preparing" || this.phase === "launching"; }
+  /** Active or unresolved operation identifier to preserve across context expiration. */
+  pendingOperation(): { kind: "prepare" | "launch"; operationId: string } | null {
+    if (this.#launchPending) return { kind: "launch", operationId: this.#launchPending.id };
+    if (this.#preparePending) return { kind: "prepare", operationId: this.#preparePending.id };
+    return null;
+  }
 
   /** The identifier the next prepare of this exact intent carries; a new intent gets a new identifier. */
   operationIdFor(key: string): string {
@@ -93,7 +99,7 @@ export class SessionLaunchJourney {
       if (error instanceof HumanSuperseded) { this.phase = this.preparation ? "prepared" : "editing"; throw error; }
       this.phase = launchFailure(error);
       this.error = error instanceof HumanApiError ? error : null;
-      if (this.phase !== "unknown") this.#preparePending = null;
+      if (this.phase !== "unknown" && !launchContextLost(error)) this.#preparePending = null;
     }
     return this.phase;
   }
@@ -114,7 +120,7 @@ export class SessionLaunchJourney {
       // The control can refuse the replay before reading the retained receipt.
       this.phase = reconciling ? "unknown" : launchFailure(error);
       this.error = error instanceof HumanApiError ? error : null;
-      if (this.phase !== "unknown") this.#launchPending = null;
+      if (this.phase !== "unknown" && !launchContextLost(error)) this.#launchPending = null;
     }
     return this.phase;
   }

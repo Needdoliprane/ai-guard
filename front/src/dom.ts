@@ -18,6 +18,9 @@ export function text(node: Node, value: unknown) {
   node.textContent =
     value === null || value === undefined ? "Inconnu" : String(value);
 }
+export function bdi(value: string, className = ""): HTMLElement {
+  return el("bdi", className, value);
+}
 export function button(
   label: string,
   className: string,

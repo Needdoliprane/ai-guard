@@ -8,6 +8,9 @@ Consulter [l'état constaté](../../engineering/CURRENT_STATE.md), [la validatio
 
 ## Préparer le stockage sans activer l'exécution
 
+> [!NOTE]
+> **Historique (supprimé en V1) :** `agentsandbox migrate-control` et les migrations séquentielles SQLite legacy (2→7) ont été supprimés en V1 native. Les nouvelles installations initialisent une source owned neuve Store15/Store16 avec `agentsandbox human-sources initialize-native` (voir [Identité](../identity/README.fr.md)) et enrôlent les brokers avec `agentsandbox human-sources broker-identity enroll` (voir [Contrôle de fédération owned](../federation-control/README.fr.md)). Conserver toute base historique 2–14 en archive en lecture seule plutôt que de tenter une migration en place.
+
 Utiliser le binaire de contrôle relu, la base existante du tenant et son compte privé de contrôle. Arrêter le gateway, tous les brokers et les autres consommateurs de la base, y compris les redémarrages automatiques. Préserver leurs ancres runtime/enforcement ; un gateway arrêté ne prouve pas qu'un worker est arrêté. `--confirm-control-stopped` est une attestation opérateur, pas un mécanisme de fencing runtime.
 
 | Schéma | Frontière des lecteurs et fonctions |
@@ -36,6 +39,9 @@ Pour une base existante de schéma 5, remplacer chaque référence d'installatio
 Pour les sources plus anciennes, appliquer chaque migration suivante avec une sauvegarde neuve distincte : 2→3→4→5→6, suivant [la maintenance hors ligne](../../operations.md#répertoire-sqlite-privé). Mettre tous les lecteurs à jour ensemble ; les anciens binaires refusent les nouveaux schémas. Préserver binding du tenant, namespace, événements, claims consommés, credentials et sauvegardes vérifiées. Une édition SQLite de `user_version` ne remplace jamais une migration. Pour le stockage appartenant à un conteneur, utiliser l'UID/GID du contrôle existant et son volume existant inspecté, autres consommateurs arrêtés ; le [guide d'identité](../identity/README.fr.md#préparer-le-stockage-et-lautorité) explique cette frontière de maintenance. Ne pas deviner un nom de volume ni initialiser une base de remplacement.
 
 ## Activer la lecture nominative du registre brokers
+
+> [!NOTE]
+> **Historique (supprimé en V1) :** `agentsandbox migrate-control` (schéma 6→7) a été supprimé en V1 native. Les sources owned Store15/Store16 initialisées par `agentsandbox human-sources initialize-native` incluent déjà la vue humaine des brokers owned (`GET /api/v1/human/owned/brokers`) ; voir [Contrôle de fédération owned](../federation-control/README.fr.md).
 
 Le schéma7 ajoute la projection humaine autorisée séparément de ce registre existant. Elle utilise la **même base SQLite du tenant**, les mêmes brokers et la capacité d'audit humain ; elle n'ajoute ni transport worker ni enregistrement automatique de broker. Mettre ensemble gateway, lecteurs broker/STOP, clients natifs et dashboard compilé à la version acceptant7. Ces lecteurs conservent les contrats historiques5/6 ; les anciens binaires ignorant7 ne peuvent pas le rouvrir. Migration, valeurs par défaut et rejeu d'ancienne préparation n'accordent pas la nouvelle capacité.
 
@@ -133,6 +139,9 @@ Le gateway déduit tenant et rôle de la preuve Bearer présentée. Aucun header
 Credentials humains locaux et sessions OIDC restent distincts, comme les credentials fournisseurs IA. Ni un administrateur IdP ni un rôle applicatif ai-guard ne créent de credential runner ou workload. Ces API n'établissent ni initiateur humain nominatif ni chaîne complète authentifiée agent/délégation. Suivre [l'accès nominatif](../identity/README.fr.md) ou [le SSO](../sso/README.fr.md) pour les accès humains.
 
 ## Préparer et enregistrer une opération de credential par CLI
+
+> [!NOTE]
+> **Historique (supprimé en V1) :** `agentsandbox workload prepare|status|apply|resume` et les credentials techniques partagés `runner` ont été supprimés en V1 native. Pour les identités et le cycle de vie des brokers owned V1 (`enroll`, `rotate`, `revoke`, `resume`, `status`), utiliser `agentsandbox human-sources broker-identity` documenté dans [Contrôle de fédération owned](../federation-control/README.fr.md).
 
 Utilisez la CLI opérateur Rust depuis le périmètre de contrôle de confiance.
 Construisez le binaire `agentsandbox` courant, préparez le schéma6 ou7
@@ -313,6 +322,9 @@ approuvés ; lire identité ou métadonnées self seul ne publie pas de présenc
 ne prouve pas la santé runtime et ne livre pas la fédération.
 
 ## Préparer un grant ou une révocation de broker par CLI
+
+> [!NOTE]
+> **Historique (supprimé en V1) :** `agentsandbox workload prepare|apply|resume|status` a été supprimé en V1 native. Gérer hors ligne les grants et révocations des brokers owned via `agentsandbox human-sources broker-identity {enroll,rotate,revoke,resume,status}` dans [Contrôle de fédération owned](../federation-control/README.fr.md).
 
 Utiliser le même fichier de contrôle privé et les commandes
 `workload prepare/apply/resume/status` que pour un credential. Les deux

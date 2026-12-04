@@ -45,7 +45,9 @@ pub(crate) use managed::relay::{
     RelayExecState,
     egress::{EgressExecIo, EgressExecOwner},
 };
-pub(crate) use managed::selected_podman_target_args;
+pub(crate) use managed::{
+    is_container_absent_error, selected_podman_target_args, stopped_process, validate_endpoint,
+};
 pub(crate) mod model_tls;
 mod prestart;
 pub mod retained_cli;
@@ -687,6 +689,8 @@ impl ContainerSpec {
             "256".into(),
             "--memory".into(),
             "1g".into(),
+            "--memory-swap".into(),
+            "1g".into(),
             "--cpus".into(),
             "2".into(),
             "--workdir".into(),
@@ -866,6 +870,15 @@ impl RuntimeCommandFailure {
     }
     pub(crate) fn add_private_redactions(&mut self, values: Vec<String>) {
         self.private_redactions.extend(values);
+    }
+    /// Whether the engine reported that the inspected/targeted container no
+    /// longer exists (or was never created) on this daemon.
+    pub(crate) fn indicates_container_absent(&self) -> bool {
+        let lower = String::from_utf8_lossy(&self.stderr.bytes).to_ascii_lowercase();
+        lower.contains("no such object")
+            || lower.contains("no such container")
+            || lower.contains("no container with name or id")
+            || lower.contains("container does not exist")
     }
 }
 impl std::fmt::Display for RuntimeCommandFailure {
@@ -3717,5 +3730,30 @@ mod podman_compose_target_tests {
         let native_env = env_of(&native);
         assert!(!native_env.contains_key("DOCKER_HOST"));
         assert!(!native_env.contains_key("CONTAINER_HOST"));
+    }
+
+    #[test]
+    fn worker_create_args_cap_memory_swap_equal_to_memory() {
+        let spec = ContainerSpec::new(
+            Uuid::new_v4(),
+            ContainerPurpose::Run,
+            "worker:synthetic",
+            vec!["/usr/bin/id".into()],
+            NetworkMode::None,
+        )
+        .unwrap();
+        for kind in [RuntimeKind::Docker, RuntimeKind::Podman] {
+            let args = spec.create_args(kind).unwrap();
+            let memory_pos = args
+                .iter()
+                .position(|arg| arg == "--memory")
+                .expect("worker create args must include --memory");
+            assert_eq!(args.get(memory_pos + 1).map(String::as_str), Some("1g"));
+            let swap_pos = args
+                .iter()
+                .position(|arg| arg == "--memory-swap")
+                .expect("worker create args must include --memory-swap");
+            assert_eq!(args.get(swap_pos + 1).map(String::as_str), Some("1g"));
+        }
     }
 }

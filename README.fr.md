@@ -12,7 +12,7 @@ La qualification pour la production reste ouverte. Consulter les résultats dat�
 
 ## Démarrer en local
 
-Il faut Git, la toolchain Rust sélectionnée par [rust-toolchain.toml](rust-toolchain.toml), un moteur Docker démarré avec Compose et un répertoire de projet à copier. Le mode rootless est exigé par défaut. Pour utiliser Docker Desktop ou un autre moteur qui ne déclare pas ce mode, ajouter `--allow-rootful-runtime` à `doctor`, `build`, `up` et à chaque `run`. Lorsque le diagnostic du moteur retourne `rootless=false`, `up` écrit un avertissement sur la sortie d’erreur standard. Pour installer Podman en mode rootless avec un fournisseur Compose compatible, suivre le [guide local](docs/setup/local/README.fr.md).
+Il faut Git, la toolchain Rust sélectionnée par [rust-toolchain.toml](rust-toolchain.toml), un moteur Docker démarré avec Compose et un répertoire de projet à copier. Le mode rootless est exigé par défaut. Pour utiliser Docker Desktop ou un autre moteur qui ne déclare pas ce mode, ajouter `--allow-rootful-runtime` à `doctor`, `build` et `up` (et définir `"allow_rootful_runtime": true` dans le profil du broker owned). Lorsque le diagnostic du moteur retourne `rootless=false`, `up` écrit un avertissement sur la sortie d’erreur standard. Pour installer Podman en mode rootless avec un fournisseur Compose compatible, suivre le [guide local](docs/setup/local/README.fr.md).
 
 Exécuter depuis la racine de la distribution source. Remplacer `AIGUARD_PROJECT` par un chemin absolu existant. Garder la configuration privée hors de ce projet et de ce checkout. Préparer les dépendances de construction et les images avant de déconnecter une installation hors ligne.
 
@@ -40,24 +40,31 @@ Avant de démarrer les services, inspecter la configuration :
 
 Le [diagnostic](docs/setup/diagnostics/README.fr.md) fonctionne en lecture seule et hors ligne par défaut. Il ne lance rien et signale ce qui n’est pas vérifié ou disponible. Il décrit par leurs métadonnées les fichiers que les fichiers inspectés désignent comme credential et signale ceux qu’il a ouverts avant d’identifier leur rôle. Il ne valide ni le contenu des credentials, ni l’accès au compte, ni l’intégrité SQLite, ni les checkpoints signés. Résoudre les erreurs et inconnues et lire les limites même lorsque le rapport affiche `OK`. Ajouter `--json` pour le rapport structuré.
 
+La première initialisation sur un volume projet vide exige `--initialize-new` ainsi que l’identité nominative de l’opérateur local initial :
+
 ```sh
+# Premier démarrage (initialise le Store local V1 et l'opérateur nominatif) :
+"$AIGUARD_BIN" up --runtime docker --source . --config-dir "$AIGUARD_CONFIG" \
+  --initialize-new --initial-operator-name "Alice" --initial-operator-organization "local-org"
+
+# Redémarrages ultérieurs de la pile déjà initialisée :
 "$AIGUARD_BIN" up --runtime docker --source . --config-dir "$AIGUARD_CONFIG"
 "$AIGUARD_BIN" healthcheck --url "$AIGUARD_GATEWAY/healthz" --url http://127.0.0.1:4000/healthz
 ```
 
-Ouvrir `http://127.0.0.1:4000` et se connecter avec un credential opérateur nominatif (credential personnel local provisionné par `initialize-native` ou connexion OIDC/SSO). Choisir le contexte personnel ou d’administration autorisé ; toutes les restrictions de rôle et de tenant sont appliquées côté serveur en Rust.
+Ouvrir `http://127.0.0.1:4000` et se connecter avec le credential opérateur nominatif privé créé par `--initialize-new` dans `$AIGUARD_CONFIG/native-local/credential` (ou avec un credential local créé par `initialize-native` / connexion OIDC SSO). Choisir le contexte personnel ou d’administration autorisé ; toutes les restrictions de rôle et de tenant sont appliquées côté serveur en Rust.
 
 Le nom de pile par défaut est `agentsandbox`, avec les ports loopback ci-dessus. Pour une seconde pile, utiliser `--stack-name`, `--gateway-port` et `--dashboard-port` avec une configuration privée distincte. Transmettre son nom à `down` avec le même `--config-dir`, le même moteur et la même source. [Lancer une seconde pile](docs/setup/local/README.fr.md#named-stack) · [Consulter une pile CLI](docs/setup/local/README.fr.md#cli-up-stack)
 
 ## Lancer, suivre et examiner une session
 
-Pour l’accès nominatif, suivre le [guide du dashboard owned](docs/setup/session-control/README.fr.md) pour préparer une cible de session, déclencher une exécution autorisée, vérifier les reçus durables, reprendre après perte du reçu de lancement et contrôler la livraison d’une consigne.
+Pour l’accès nominatif, suivre le [guide du dashboard owned](docs/setup/session-control/README.fr.md) et le [guide du broker de confiance](docs/setup/broker/README.fr.md#configurer-un-profil-dexécution-owned) pour enrôler un broker owned (`broker serve --enforcer-full3-new <role>`), provisionner et lancer une cible de session, vérifier les reçus durables, reprendre après perte du reçu de lancement et contrôler la livraison d’une consigne. Les commandes directes héritées `run` (sans `--broker-*`), `worker-status`, `worker-resume`, `worker-stop` et `export-workspace` ont été supprimées en V1.
 
 Chaque worker s’exécute dans un conteneur confiné sur une copie filtrée du workspace (`.env` et fichiers de contrôle exclus), avec `--pull=never`, racine en lecture seule, capacités retirées et `network=none` par défaut. Admission, démarrage observé, fin d’exécution et export sont des faits audités distincts :
 
-- **Vérifier la chaîne locale** avec un credential opérateur nominatif disposant de `read_tenant_metadata` ([procédure de vérification d’audit](docs/setup/local/README.fr.md#vérifier-laudit-avec-un-credential-opérateur-nominatif)). Les [checkpoints signés et vérifications anti-rollback avec ancre indépendante](docs/setup/audit-signatures/README.fr.md) sont des opérations hors ligne distinctes.
-- **Examiner et exporter les changements** uniquement vers une destination **neuve** hors du projet original, avec retrait des bits d’exécution et sans jamais réécrire le projet original automatiquement ([examiner et exporter](docs/setup/local/README.fr.md#examiner-et-exporter-les-changements)).
-- **Réconcilier ou arrêter** une session interrompue sans réutiliser un claim de démarrage consommé ni supprimer de volumes pour masquer un état inconnu ([réconcilier](docs/setup/local/README.fr.md#réconcilier-le-worker-enregistré) · [arrêter et redémarrer](docs/setup/local/README.fr.md#arrêter-conserver-les-données-et-redémarrer)).
+- **Vérifier la chaîne locale** avec un credential opérateur nominatif disposant de `read_tenant_metadata` (`--credential-file "$AIGUARD_CONFIG/native-local/credential"`, [procédure de vérification d’audit](docs/setup/local/README.fr.md#vérifier-laudit-avec-un-credential-opérateur-nominatif)). Les [checkpoints signés et vérifications anti-rollback avec ancre indépendante](docs/setup/audit-signatures/README.fr.md) sont des opérations hors ligne distinctes.
+- **Examiner et exporter les changements** via `agentsandbox broker export` uniquement vers une destination **neuve** hors du projet original, avec retrait des bits d’exécution et sans jamais réécrire le projet original automatiquement ([examiner et exporter](docs/setup/local/README.fr.md#examiner-et-exporter-les-changements)).
+- **Consulter, réconcilier ou arrêter** une session active ou interrompue via le plan de contrôle owned et `agentsandbox broker status` / `broker cancel` sans réutiliser un claim de démarrage consommé ni supprimer de volumes pour masquer un état inconnu ([réconcilier](docs/setup/local/README.fr.md#réconcilier-le-worker-enregistré) · [arrêter et redémarrer](docs/setup/local/README.fr.md#arrêter-conserver-les-données-et-redémarrer)).
 
 ## Choisir identité, IA et déploiement
 

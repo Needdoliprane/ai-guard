@@ -143,7 +143,10 @@ impl AuthorizedControlTimeV1 {
         self.at
     }
 }
-fn control_time_at(db: &Connection, raw: DateTime<Utc>) -> anyhow::Result<AuthorizedControlTimeV1> {
+pub(super) fn control_time_at(
+    db: &Connection,
+    raw: DateTime<Utc>,
+) -> anyhow::Result<AuthorizedControlTimeV1> {
     let at = canonical_control_time(raw)?;
     validate_control_time_floor(db, at, None)?;
     Ok(AuthorizedControlTimeV1 { raw, at })
@@ -670,6 +673,10 @@ impl Store {
             return Ok(None);
         };
         let binding: WorkloadBinding = serde_json::from_str(&json)?;
+        anyhow::ensure!(
+            crate::audit::constant_time_eq(binding.sha256_digest.as_bytes(), digest.as_bytes()),
+            "workload credential digest mismatch"
+        );
         binding_active(&binding, now)?;
         let identity = match &binding.subject {
             WorkloadSubjectV1::Broker {

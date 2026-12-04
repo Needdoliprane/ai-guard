@@ -2,10 +2,15 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{Read, Write},
     path::{Component, Path, PathBuf},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use walkdir::WalkDir;
 
@@ -80,6 +85,223 @@ impl std::fmt::Display for ExportPublicationUnknown {
     }
 }
 impl std::error::Error for ExportPublicationUnknown {}
+
+/// Host-to-worker import refused because an entry path or file content matched
+/// a protected control secret literal. Never echoes the secret value.
+#[derive(Debug)]
+pub(crate) struct ImportSecretPolicyRefusal {
+    reason: &'static str,
+}
+
+impl std::fmt::Display for ImportSecretPolicyRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.reason)
+    }
+}
+impl std::error::Error for ImportSecretPolicyRefusal {}
+
+pub(crate) fn is_import_secret_policy_refusal(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|source| source.downcast_ref::<ImportSecretPolicyRefusal>().is_some())
+}
+
+struct SecretScanner<'a> {
+    secrets: Vec<&'a [u8]>,
+    overlap_cap: usize,
+}
+
+impl<'a> SecretScanner<'a> {
+    fn new(known_secrets: &'a [String]) -> Self {
+        let secrets: Vec<&'a [u8]> = known_secrets
+            .iter()
+            .filter(|secret| secret.len() >= 4)
+            .map(String::as_bytes)
+            .collect();
+        let overlap_cap = secrets
+            .iter()
+            .map(|secret| secret.len())
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        Self {
+            secrets,
+            overlap_cap,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        !self.secrets.is_empty()
+    }
+
+    fn overlap_cap(&self) -> usize {
+        self.overlap_cap
+    }
+
+    fn check_path_bytes(&self, raw_bytes: &[u8], normalized: &Path) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        let normalized_bytes = normalized.as_os_str().as_encoded_bytes();
+        self.secrets.iter().any(|secret| {
+            raw_bytes
+                .windows(secret.len())
+                .any(|slice| slice == *secret)
+                || normalized_bytes
+                    .windows(secret.len())
+                    .any(|slice| slice == *secret)
+        })
+    }
+
+    fn check_chunk(&self, window: &mut Vec<u8>, chunk: &[u8]) -> bool {
+        if !self.is_active() || chunk.is_empty() {
+            return false;
+        }
+        window.extend_from_slice(chunk);
+        if self
+            .secrets
+            .iter()
+            .any(|secret| window.windows(secret.len()).any(|slice| slice == *secret))
+        {
+            return true;
+        }
+        if self.overlap_cap == 0 {
+            window.clear();
+        } else if window.len() > self.overlap_cap {
+            let drop_prefix = window.len() - self.overlap_cap;
+            window.drain(..drop_prefix);
+        }
+        false
+    }
+}
+
+struct ThreadImportSecretPolicy {
+    secrets: Vec<String>,
+    scan_only: bool,
+}
+
+thread_local! {
+    static ACTIVE_IMPORT_SECRETS: RefCell<Option<ThreadImportSecretPolicy>> =
+        const { RefCell::new(None) };
+}
+
+struct RegisteredImportSecrets {
+    secrets: Vec<String>,
+    scope_paths: Vec<PathBuf>,
+}
+
+fn registered_import_secrets() -> &'static Mutex<BTreeMap<u64, RegisteredImportSecrets>> {
+    static REGISTRY: OnceLock<Mutex<BTreeMap<u64, RegisteredImportSecrets>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+static NEXT_IMPORT_SECRET_REGISTRATION: AtomicU64 = AtomicU64::new(1);
+
+/// RAII registration of control secrets scoped to specific source/staging paths
+/// so host->worker archive preparation enforces literal secret scanning even
+/// when invoked across worker/blocking threads.
+pub(crate) struct ImportSecretRegistrationGuard {
+    id: u64,
+}
+
+impl Drop for ImportSecretRegistrationGuard {
+    fn drop(&mut self) {
+        let mut guard = registered_import_secrets()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&self.id);
+    }
+}
+
+pub(crate) fn register_import_secret_policy(
+    scope_paths: Vec<PathBuf>,
+    known_secrets: Vec<String>,
+) -> ImportSecretRegistrationGuard {
+    let id = NEXT_IMPORT_SECRET_REGISTRATION.fetch_add(1, Ordering::Relaxed);
+    let secrets: Vec<String> = known_secrets
+        .into_iter()
+        .filter(|secret| secret.len() >= 4)
+        .collect();
+    if !secrets.is_empty() && !scope_paths.is_empty() {
+        let mut guard = registered_import_secrets()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(
+            id,
+            RegisteredImportSecrets {
+                secrets,
+                scope_paths,
+            },
+        );
+    }
+    ImportSecretRegistrationGuard { id }
+}
+
+fn scoped_registered_secrets(source: &Path, staging_dir: Option<&Path>) -> Vec<String> {
+    let guard = registered_import_secrets()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut collected = Vec::new();
+    for entry in guard.values() {
+        let matches = entry.scope_paths.iter().any(|registered| {
+            registered == source || staging_dir.is_some_and(|staging| registered == staging)
+        });
+        if matches {
+            collected.extend(entry.secrets.iter().cloned());
+        }
+    }
+    collected
+}
+
+fn with_thread_import_secret_policy<T>(
+    known_secrets: &[String],
+    scan_only: bool,
+    action: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    struct Reset(Option<ThreadImportSecretPolicy>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE_IMPORT_SECRETS.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let previous = ACTIVE_IMPORT_SECRETS.with(|cell| {
+        cell.borrow_mut().replace(ThreadImportSecretPolicy {
+            secrets: known_secrets.to_vec(),
+            scan_only,
+        })
+    });
+    let _reset = Reset(previous);
+    action()
+}
+
+#[cfg(test)]
+fn prepare_workspace_in_checking_secrets(
+    source: &Path,
+    limits: Limits,
+    staging_dir: &Path,
+    known_secrets: &[String],
+) -> Result<PreparedWorkspace> {
+    with_thread_import_secret_policy(known_secrets, false, || {
+        prepare_workspace_excluding_in(source, limits, &[], Some(staging_dir))
+    })
+}
+
+pub(crate) fn scan_authorized_source_secrets(
+    source: &AuthorizedSource,
+    limits: Limits,
+    excluded_roots: &[&File],
+    known_secrets: &[String],
+) -> Result<()> {
+    if !known_secrets.iter().any(|secret| secret.len() >= 4) {
+        return Ok(());
+    }
+    with_thread_import_secret_policy(known_secrets, true, || {
+        let _ = source.prepare(limits, excluded_roots)?;
+        Ok(())
+    })
+}
 
 // Bound both explicit and implicit directory depth before creating an entry.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -464,9 +686,18 @@ fn collect_workspace_from_root_in(
             bail!("project ancestry exceeds the supported control-exclusion bound");
         }
     }
-    let mut archive = match staging_dir {
-        Some(dir) => tempfile::NamedTempFile::new_in(dir)?,
-        None => tempfile::NamedTempFile::new()?,
+    let (thread_secrets, scan_only) = ACTIVE_IMPORT_SECRETS.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|policy| (policy.secrets.clone(), policy.scan_only))
+            .unwrap_or_else(|| (Vec::new(), false))
+    });
+    let mut combined_secrets = thread_secrets;
+    combined_secrets.extend(scoped_registered_secrets(source, staging_dir));
+    let scanner = SecretScanner::new(&combined_secrets);
+    let mut archive = match (scan_only, staging_dir) {
+        (false, Some(dir)) => tempfile::NamedTempFile::new_in(dir)?,
+        _ => tempfile::NamedTempFile::new()?,
     };
     let mut builder = tar::Builder::new(archive.as_file_mut());
     let mut manifest = Manifest::new();
@@ -484,7 +715,8 @@ fn collect_workspace_from_root_in(
         if entry.depth() == 0 {
             continue;
         }
-        let relative = validate_relative_path(entry.path().strip_prefix(source)?)?;
+        let raw_relative = entry.path().strip_prefix(source)?;
+        let relative = validate_relative_path(raw_relative)?;
         let name = entry
             .file_name()
             .to_str()
@@ -498,6 +730,12 @@ fn collect_workspace_from_root_in(
                 walker.skip_current_dir();
             }
             continue;
+        }
+        if scanner.check_path_bytes(raw_relative.as_os_str().as_encoded_bytes(), &relative) {
+            return Err(ImportSecretPolicyRefusal {
+                reason: "import archive path matches a protected control secret; import refused by secret policy",
+            }
+            .into());
         }
         if entry.file_type().is_symlink() {
             bail!("source symlink refused: {}", relative.display());
@@ -529,10 +767,12 @@ fn collect_workspace_from_root_in(
         header.set_gid(1000);
         header.set_mtime(0);
         if metadata.is_dir() {
-            header.set_entry_type(tar::EntryType::Directory);
-            header.set_size(0);
-            header.set_mode(0o755);
-            builder.append_data(&mut header, &relative, std::io::empty())?;
+            if !scan_only {
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_size(0);
+                header.set_mode(0o755);
+                builder.append_data(&mut header, &relative, std::io::empty())?;
+            }
             directories.insert(relative.to_string_lossy().into_owned());
         } else if metadata.is_file() {
             #[cfg(unix)]
@@ -545,18 +785,46 @@ fn collect_workspace_from_root_in(
             if metadata.len() > limits.max_file_bytes {
                 bail!("file exceeds size limit: {}", relative.display());
             }
-            let mut contents = Vec::with_capacity(metadata.len() as usize);
-            (&mut file)
-                .take(limits.max_file_bytes + 1)
-                .read_to_end(&mut contents)?;
-            if contents.len() as u64 > limits.max_file_bytes {
-                bail!("file grew beyond the size limit: {}", relative.display());
-            }
-            bytes = bytes
-                .checked_add(contents.len() as u64)
-                .context("workspace size overflow")?;
-            if bytes > limits.max_bytes {
-                bail!("workspace exceeds the total byte limit");
+            let mut contents = if scan_only {
+                Vec::new()
+            } else {
+                Vec::with_capacity(metadata.len() as usize)
+            };
+            let mut hasher = Sha256::new();
+            let mut buffer = [0_u8; 16 * 1024];
+            let mut secret_window = if scanner.is_active() {
+                Vec::with_capacity(scanner.overlap_cap() + buffer.len())
+            } else {
+                Vec::new()
+            };
+            let mut file_bytes = 0_u64;
+            loop {
+                let read = file.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                file_bytes = file_bytes
+                    .checked_add(read as u64)
+                    .context("workspace size overflow")?;
+                if file_bytes > limits.max_file_bytes {
+                    bail!("file grew beyond the size limit: {}", relative.display());
+                }
+                bytes = bytes
+                    .checked_add(read as u64)
+                    .context("workspace size overflow")?;
+                if bytes > limits.max_bytes {
+                    bail!("workspace exceeds the total byte limit");
+                }
+                if scanner.check_chunk(&mut secret_window, &buffer[..read]) {
+                    return Err(ImportSecretPolicyRefusal {
+                        reason: "import file content matches a protected control secret; import refused by secret policy",
+                    }
+                    .into());
+                }
+                if !scan_only {
+                    hasher.update(&buffer[..read]);
+                    contents.extend_from_slice(&buffer[..read]);
+                }
             }
             let mut mode = 0o644;
             #[cfg(unix)]
@@ -566,25 +834,31 @@ fn collect_workspace_from_root_in(
                     mode = 0o755;
                 }
             }
-            header.set_entry_type(tar::EntryType::Regular);
-            header.set_size(contents.len() as u64);
-            header.set_mode(mode);
-            builder.append_data(&mut header, &relative, contents.as_slice())?;
-            manifest.insert(
-                relative.to_string_lossy().into_owned(),
-                Fingerprint {
-                    sha256: hex::encode(Sha256::digest(&contents)),
-                    bytes: contents.len() as u64,
-                    mode: Some(mode),
-                },
-            );
+            if !scan_only {
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(contents.len() as u64);
+                header.set_mode(mode);
+                builder.append_data(&mut header, &relative, contents.as_slice())?;
+                manifest.insert(
+                    relative.to_string_lossy().into_owned(),
+                    Fingerprint {
+                        sha256: hex::encode(hasher.finalize()),
+                        bytes: contents.len() as u64,
+                        mode: Some(mode),
+                    },
+                );
+            }
         } else {
             bail!("special source file refused: {}", relative.display());
         }
     }
-    builder.finish()?;
-    drop(builder);
-    archive.as_file_mut().flush()?;
+    if !scan_only {
+        builder.finish()?;
+        drop(builder);
+        archive.as_file_mut().flush()?;
+    } else {
+        drop(builder);
+    }
     Ok(PreparedWorkspace {
         archive,
         manifest,
@@ -729,21 +1003,7 @@ fn read_workspace_archive_scanned<R: Read>(
     staging: Option<&anchored_export::Staging>,
     known_secrets: &[String],
 ) -> Result<ScannedArchive> {
-    let active_secrets: Vec<&[u8]> = if staging.is_some() {
-        known_secrets
-            .iter()
-            .filter(|secret| secret.len() >= 4)
-            .map(String::as_bytes)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let overlap_cap = active_secrets
-        .iter()
-        .map(|secret| secret.len())
-        .max()
-        .unwrap_or(0)
-        .saturating_sub(1);
+    let scanner = SecretScanner::new(known_secrets);
     let mut archive = tar::Archive::new(reader.take(limits.max_archive_bytes() as u64));
     let mut seen = BTreeMap::new();
     let mut directories = BTreeSet::new();
@@ -756,21 +1016,8 @@ fn read_workspace_archive_scanned<R: Read>(
         let path = {
             let raw_path_bytes = entry.path_bytes();
             let path = validate_relative_path(&entry.path()?)?;
-            if !active_secrets.is_empty() {
-                let normalized_bytes = path.as_os_str().as_encoded_bytes();
-                for secret in &active_secrets {
-                    if raw_path_bytes
-                        .windows(secret.len())
-                        .any(|slice| slice == *secret)
-                        || normalized_bytes
-                            .windows(secret.len())
-                            .any(|slice| slice == *secret)
-                    {
-                        bail!(
-                            "exported archive path contains a known session credential; export refused"
-                        );
-                    }
-                }
+            if scanner.check_path_bytes(&raw_path_bytes, &path) {
+                bail!("exported archive path contains a known session credential; export refused");
             }
             path
         };
@@ -857,8 +1104,8 @@ fn read_workspace_archive_scanned<R: Read>(
         let observed_mode = entry.header().mode()? & 0o7777;
         let mut hasher = Sha256::new();
         let mut buffer = [0_u8; 16 * 1024];
-        let mut secret_window = if file.is_some() && !active_secrets.is_empty() {
-            Vec::with_capacity(overlap_cap + buffer.len())
+        let mut secret_window = if scanner.is_active() {
+            Vec::with_capacity(scanner.overlap_cap() + buffer.len())
         } else {
             Vec::new()
         };
@@ -873,26 +1120,10 @@ fn read_workspace_archive_scanned<R: Read>(
                 bail!("archive entry exceeds its declared size");
             }
             hasher.update(&buffer[..len]);
+            if scanner.check_chunk(&mut secret_window, &buffer[..len]) {
+                bail!("exported file contains a known session credential; export refused");
+            }
             if let Some(file) = &mut file {
-                if !active_secrets.is_empty() {
-                    secret_window.extend_from_slice(&buffer[..len]);
-                    for secret in &active_secrets {
-                        if secret_window
-                            .windows(secret.len())
-                            .any(|slice| slice == *secret)
-                        {
-                            bail!(
-                                "exported file contains a known session credential; export refused"
-                            );
-                        }
-                    }
-                    if overlap_cap == 0 {
-                        secret_window.clear();
-                    } else if secret_window.len() > overlap_cap {
-                        let drop_prefix = secret_window.len() - overlap_cap;
-                        secret_window.drain(..drop_prefix);
-                    }
-                }
                 file.write_all(&buffer[..len])?;
             }
         }
@@ -2239,6 +2470,112 @@ mod export_policy_regression_tests {
         );
         assert!(!dest_dir.exists());
         assert_eq!(fs::read_dir(&exports).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn import_rejects_control_secret_straddling_16kib_boundary_and_leaves_no_tar() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let staging = temp.path().join("sessions");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        let canary = "aig_import_secret_canary_boundary_9941";
+        let mut payload = vec![b'A'; 16_364];
+        payload.extend_from_slice(canary.as_bytes());
+        payload.extend_from_slice(&[b'Z'; 128]);
+        fs::write(project.join("straddle.txt"), &payload).unwrap();
+
+        let err = prepare_workspace_in_checking_secrets(
+            &project,
+            Limits::default(),
+            &staging,
+            &[canary.to_owned()],
+        )
+        .err()
+        .expect("import must refuse file content containing control secret across 16 KiB boundary");
+        assert!(
+            is_import_secret_policy_refusal(&err),
+            "expected ImportSecretPolicyRefusal, got: {err:#}"
+        );
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("secret policy"),
+            "refusal must explicitly name secret policy: {rendered}"
+        );
+        assert!(
+            !rendered.contains(canary),
+            "refusal must never echo the protected secret literal"
+        );
+        assert_eq!(
+            fs::read_dir(&staging).unwrap().count(),
+            0,
+            "refused import must leave no staged .tar on disk"
+        );
+    }
+
+    #[test]
+    fn import_rejects_control_secret_in_filename_and_leaves_no_tar() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let project = base.join("project");
+        let staging = base.join("sessions");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        let canary = "aig_import_name_canary_7723";
+        fs::write(project.join(format!("note-{canary}.txt")), b"benign body").unwrap();
+
+        let err = prepare_workspace_in_checking_secrets(
+            &project,
+            Limits::default(),
+            &staging,
+            &[canary.to_owned()],
+        )
+        .err()
+        .expect("import must refuse filename containing control secret");
+        assert!(
+            is_import_secret_policy_refusal(&err),
+            "expected ImportSecretPolicyRefusal, got: {err:#}"
+        );
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("secret policy"),
+            "refusal must explicitly name secret policy: {rendered}"
+        );
+        assert!(
+            !rendered.contains(canary),
+            "refusal must never echo the protected secret literal"
+        );
+        assert_eq!(
+            fs::read_dir(&staging).unwrap().count(),
+            0,
+            "refused import must leave no staged .tar on disk"
+        );
+
+        // Also confirm AuthorizedSource preflight scan and scoped registration reject the same file.
+        #[cfg(unix)]
+        {
+            let source = AuthorizedSource::open(&project, std::slice::from_ref(&project)).unwrap();
+            let err = scan_authorized_source_secrets(
+                &source,
+                Limits::default(),
+                &[],
+                &[canary.to_owned()],
+            )
+            .unwrap_err();
+            assert!(is_import_secret_policy_refusal(&err));
+            assert!(!format!("{err:#}").contains(canary));
+
+            let _guard = register_import_secret_policy(
+                vec![source.path().to_path_buf(), staging.clone()],
+                vec![canary.to_owned()],
+            );
+            let err = source
+                .prepare(Limits::default(), &[])
+                .err()
+                .expect("scoped registration must block AuthorizedSource::prepare too");
+            assert!(is_import_secret_policy_refusal(&err));
+            assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+        }
     }
 }
 pub fn diff_manifests(before: &Manifest, after: &Manifest) -> Vec<FileChange> {
