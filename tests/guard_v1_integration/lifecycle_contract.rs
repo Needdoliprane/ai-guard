@@ -401,3 +401,195 @@ async fn extended_policy_reasons_fit_the_response_contract() {
     assert_eq!(reason["message"], decision["reason_message"]);
     assert!(reason["message"].as_str().unwrap().len() <= 512);
 }
+
+fn single_tenant_app_for_store(store: Arc<Store>, rules: GuardV1PolicyRules) -> Router {
+    let mut cfg = GuardV1Config::default();
+    cfg.tenants.insert(
+        "tenant-a".into(),
+        GuardV1TenantConfig {
+            hmac_key: Some(HMAC_KEY_A.to_vec()),
+            runner_token: None,
+            viewer_token: None,
+            mtls_allowed_identities: Vec::new(),
+            rules,
+        },
+    );
+    let state = GatewayState::for_tenants_with_backend(
+        vec![TenantGateway {
+            tenant_id: "tenant-a".into(),
+            store,
+            runner_token: RUNNER_A.into(),
+            viewer_token: VIEWER_A.into(),
+        }],
+        Policy::default(),
+        None,
+        Redactor::new(vec![]),
+    )
+    .unwrap()
+    .with_guard_v1(cfg)
+    .unwrap();
+    gateway_router(state)
+}
+
+#[tokio::test]
+async fn secondary_replay_request_id_is_durably_queryable_and_reserved_across_restart() {
+    let dir = private_tempdir();
+    let db = dir.path().join("tenant-a.sqlite");
+    let rules = default_test_rules();
+    let eval = write_request();
+    let primary_eval_req = eval["request_id"].as_str().unwrap().to_owned();
+    let eval_id = eval["attributes"]["evaluation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let secondary_eval_req = Uuid::new_v4().to_string();
+
+    let rev = revocation("principal", "principal:secondary-replay", 1);
+    let primary_rev_req = rev["request_id"].as_str().unwrap().to_owned();
+    let rev_id = rev["revocation_id"].as_str().unwrap().to_owned();
+    let secondary_rev_req = Uuid::new_v4().to_string();
+
+    // Session 1: commit primary evaluation + revocation, then replay both under new request_ids.
+    {
+        let store = Arc::new(
+            Store::open_for_tenant(&db, "tenant-a", Redactor::new(vec![]), 10_000).unwrap(),
+        );
+        let app = single_tenant_app_for_store(Arc::clone(&store), rules.clone());
+
+        let (status, first_eval) = post_value(&app, "/v1/evaluate", &eval, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first_eval["decision"], "allow");
+
+        let mut replay_eval = eval.clone();
+        replay_eval["request_id"] = json!(secondary_eval_req);
+        let (status, replayed_eval) = post_value(&app, "/v1/evaluate", &replay_eval, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(replayed_eval["evaluation_id"], eval_id);
+        assert_eq!(replayed_eval["request_id"], secondary_eval_req);
+
+        // Repeating the exact same secondary replay request_id stays idempotent without duplicate alias events.
+        let (status, replayed_again) = post_value(&app, "/v1/evaluate", &replay_eval, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(replayed_again["evaluation_id"], eval_id);
+
+        let (status, first_rev) = post_value(&app, "/v1/revocations", &rev, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first_rev["revocation_id"], rev_id);
+
+        let mut replay_rev = rev.clone();
+        replay_rev["request_id"] = json!(secondary_rev_req);
+        let (status, replayed_rev) = post_value(&app, "/v1/revocations", &replay_rev, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(replayed_rev["revocation_id"], rev_id);
+        assert_eq!(replayed_rev["request_id"], secondary_rev_req);
+
+        // Exactly one evaluate event, one revocation event, and two alias events committed.
+        let events = store.events(&EventQuery::default()).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.event.kind == "control.guard_v1.evaluate")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.event.kind == "control.guard_v1.revocation")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.event.kind == "control.guard_v1.request_alias")
+                .count(),
+            2
+        );
+    }
+
+    // Session 2: full Store reopen + integrity validation.
+    let reopened =
+        Arc::new(Store::open_for_tenant(&db, "tenant-a", Redactor::new(vec![]), 10_000).unwrap());
+    assert!(reopened.integrity().unwrap().valid);
+    let app = single_tenant_app_for_store(reopened, rules);
+
+    // Both primary and secondary request_ids resolve to the exact same committed receipts.
+    for (reference, expected_kind, expected_primary) in [
+        (
+            format!("req:{primary_eval_req}"),
+            "evaluate",
+            &primary_eval_req,
+        ),
+        (
+            format!("req:{secondary_eval_req}"),
+            "evaluate",
+            &primary_eval_req,
+        ),
+        (format!("eval:{eval_id}"), "evaluate", &primary_eval_req),
+        (
+            format!("req:{primary_rev_req}"),
+            "revocation",
+            &primary_rev_req,
+        ),
+        (
+            format!("req:{secondary_rev_req}"),
+            "revocation",
+            &primary_rev_req,
+        ),
+        (format!("rev:{rev_id}"), "revocation", &primary_rev_req),
+    ] {
+        let (status, _, bytes) = send_req(
+            &app,
+            Method::GET,
+            &format!("/v1/audit/{reference}"),
+            Some(VIEWER_A),
+            Some(CONTRACT_V1),
+            None,
+            &[],
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "audit lookup failed for {reference}"
+        );
+        let receipt: GuardAuditReferenceResponseV1 = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(receipt.kind, expected_kind);
+        assert_eq!(&receipt.request_id, expected_primary);
+    }
+
+    // Reusing either secondary request_id for ANY other evaluation or revocation conflicts with 409.
+    let mut conflicting_eval = write_request();
+    conflicting_eval["request_id"] = json!(secondary_eval_req);
+    let (status, err) = post_value(&app, "/v1/evaluate", &conflicting_eval, &[]).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err["error"]["code"], "IDEMPOTENCY_CONFLICT");
+
+    let mut conflicting_rev_from_eval_alias = revocation("principal", "principal:other-1", 1);
+    conflicting_rev_from_eval_alias["request_id"] = json!(secondary_eval_req);
+    let (status, err) = post_value(
+        &app,
+        "/v1/revocations",
+        &conflicting_rev_from_eval_alias,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err["error"]["code"], "IDEMPOTENCY_CONFLICT");
+
+    let mut conflicting_eval_from_rev_alias = write_request();
+    conflicting_eval_from_rev_alias["request_id"] = json!(secondary_rev_req);
+    let (status, err) =
+        post_value(&app, "/v1/evaluate", &conflicting_eval_from_rev_alias, &[]).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err["error"]["code"], "IDEMPOTENCY_CONFLICT");
+
+    let mut conflicting_rev = revocation("principal", "principal:other-2", 1);
+    conflicting_rev["request_id"] = json!(secondary_rev_req);
+    let (status, err) = post_value(&app, "/v1/revocations", &conflicting_rev, &[]).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err["error"]["code"], "IDEMPOTENCY_CONFLICT");
+}

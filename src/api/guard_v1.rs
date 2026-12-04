@@ -1453,6 +1453,77 @@ async fn evaluate(
 
     match precheck.idempotency {
         GuardIdempotencyCheck::Replay(existing) => {
+            let active_rev = precheck
+                .revocation
+                .as_ref()
+                .filter(|_| existing.decision != WireGuardDecision::Deny);
+            let expired_allow = active_rev.is_none()
+                && existing.decision == WireGuardDecision::Allow
+                && existing
+                    .expires_at_ms
+                    .is_none_or(|exp| exp <= now_unix_ms());
+            if !expired_allow && existing.request_id != input.request_id {
+                let req_id_bind = input.request_id.clone();
+                let eval_id_bind = input.authorization_evaluation_id.clone();
+                let req_hash_bind = input.canonical_request_hash.clone();
+                let subjects_bind = subject_keys.clone();
+                let project_bind = input.project_id.clone();
+                let bind_now_ms = now_unix_ms();
+                let bound = match run_guard_store(&state, &ctx, true, move |store, access| {
+                    store.guard_v1_bind_evaluation_replay_request(
+                        access,
+                        &req_id_bind,
+                        &eval_id_bind,
+                        &req_hash_bind,
+                        &subjects_bind,
+                        project_bind.as_deref(),
+                        bind_now_ms,
+                    )
+                })
+                .await
+                {
+                    Ok(snapshot) => snapshot,
+                    Err(resp) => return *resp,
+                };
+                return match bound.idempotency {
+                    GuardIdempotencyCheck::Replay(row) => build_evaluate_response_from_row(
+                        &row,
+                        bound.revocation.as_ref(),
+                        &ctx.tenant.tenant_id,
+                        &input.request_id,
+                        ctx.contract,
+                        tenant_cfg.hmac_key.as_deref(),
+                        ctx.request_id_header.as_deref(),
+                    ),
+                    GuardIdempotencyCheck::Conflict {
+                        existing_request_hash,
+                        audit_ref,
+                    } => error_response(
+                        StatusCode::CONFLICT,
+                        GuardErrorCodeV1::IdempotencyConflict,
+                        "request_id ou evaluation_id déjà engagé avec un payload canonique différent.",
+                        false,
+                        None,
+                        ctx.contract,
+                        ctx.request_id_header.as_deref(),
+                        Some(input.request_id),
+                        Some(audit_ref),
+                        Some(existing_request_hash),
+                    ),
+                    GuardIdempotencyCheck::New => error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        GuardErrorCodeV1::InternalError,
+                        "État de rejeu d'évaluation inattendu.",
+                        false,
+                        None,
+                        ctx.contract,
+                        ctx.request_id_header.as_deref(),
+                        Some(input.request_id),
+                        None,
+                        None,
+                    ),
+                };
+            }
             return build_evaluate_response_from_row(
                 &existing,
                 precheck.revocation.as_ref(),

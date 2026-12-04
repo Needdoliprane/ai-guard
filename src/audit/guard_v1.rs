@@ -13,6 +13,7 @@ pub(crate) const PREFIX: &str = "control.guard_v1.";
 pub(crate) const GENESIS_KIND: &str = "control.guard_v1.genesis";
 pub(crate) const EVALUATE_KIND: &str = "control.guard_v1.evaluate";
 pub(crate) const REVOCATION_KIND: &str = "control.guard_v1.revocation";
+pub(crate) const REQUEST_ALIAS_KIND: &str = "control.guard_v1.request_alias";
 
 #[cfg(test)]
 mod tests;
@@ -199,6 +200,75 @@ pub(crate) fn validate_replay_event(db: &Connection, stored: &StoredEvent) -> an
             anyhow::ensure!(
                 stored.event.data == projection,
                 "guard_v1 revocation projection differs from its event"
+            );
+            Ok(())
+        }
+        REQUEST_ALIAS_KIND => {
+            let alias: RequestAliasRecord = serde_json::from_value(stored.event.data.clone())
+                .context("invalid GuardPort request alias event data")?;
+            anyhow::ensure!(
+                stored.event.data == serde_json::to_value(&alias)?,
+                "guard_v1 request alias contains unexpected fields"
+            );
+            anyhow::ensure!(
+                stored.event.correlation_id.as_deref()
+                    == Some(event_correlation(&alias.request_id).as_str()),
+                "guard_v1 request alias correlation_id mismatch"
+            );
+            match alias.target_kind.as_str() {
+                "evaluation" => {
+                    let row = db.query_row(
+                        &format!("{EVAL_SELECT} WHERE evaluation_id=?1 AND audit_seq=?2 AND audit_hash=?3"),
+                        params![alias.target_id, alias.target_audit_seq, alias.target_audit_hash],
+                        read_eval_row,
+                    )?;
+                    anyhow::ensure!(
+                        row.request_hash == alias.request_hash
+                            && row.request_id != alias.request_id
+                            && stored.seq > row.audit_seq,
+                        "guard_v1 evaluation request alias differs from its target receipt"
+                    );
+                }
+                "revocation" => {
+                    let row = db.query_row(
+                        &format!(
+                            "{REV_SELECT} WHERE revocation_id=?1 AND audit_seq=?2 AND audit_hash=?3"
+                        ),
+                        params![
+                            alias.target_id,
+                            alias.target_audit_seq,
+                            alias.target_audit_hash
+                        ],
+                        read_revocation_row,
+                    )?;
+                    anyhow::ensure!(
+                        row.request_hash == alias.request_hash
+                            && row.request_id != alias.request_id
+                            && stored.seq > row.audit_seq,
+                        "guard_v1 revocation request alias differs from its target receipt"
+                    );
+                }
+                _ => anyhow::bail!("unknown guard_v1 request alias target_kind"),
+            }
+            let primary_collision: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM guard_v1_evaluations WHERE request_id=?1)
+                     OR EXISTS(SELECT 1 FROM guard_v1_revocations WHERE request_id=?1)",
+                [&alias.request_id],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                !primary_collision,
+                "guard_v1 request alias collides with a primary request_id"
+            );
+            let prior_alias: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE kind=?1 AND seq<?2
+                    AND json_extract(payload,'$.data.request_id')=?3)",
+                params![REQUEST_ALIAS_KIND, stored.seq, &alias.request_id],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                !prior_alias,
+                "duplicate guard_v1 request alias for the same request_id"
             );
             Ok(())
         }
@@ -402,29 +472,154 @@ const EVAL_SELECT: &str = "SELECT request_id,evaluation_id,action_id,request_has
       WHERE seq=guard_v1_evaluations.audit_seq) FROM guard_v1_evaluations";
 const REV_SELECT: &str = "SELECT revocation_id,request_id,remote_ref,request_hash,subject_kind,subject_key,scope,project_id,reason,revision,actor_id,revoked_at_ms,audit_seq,audit_hash FROM guard_v1_revocations";
 
-fn request_receipts(db: &Connection, request_id: &str) -> anyhow::Result<Vec<(i64, String)>> {
-    let mut statement = db.prepare(
-        "SELECT audit_seq,request_hash FROM guard_v1_evaluations WHERE request_id=?1
-         UNION ALL SELECT audit_seq,request_hash FROM guard_v1_revocations WHERE request_id=?1",
-    )?;
-    Ok(statement
-        .query_map([request_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestAliasRecord {
+    request_id: String,
+    target_kind: String,
+    target_id: String,
+    request_hash: String,
+    target_audit_seq: i64,
+    target_audit_hash: String,
+}
+
+#[derive(Clone, Debug)]
+struct RequestReceipt {
+    audit_seq: i64,
+    audit_hash: String,
+    request_hash: String,
+    target_kind: &'static str,
+    target_id: String,
+}
+
+fn request_receipts(db: &Connection, request_id: &str) -> anyhow::Result<Vec<RequestReceipt>> {
+    let mut receipts = Vec::new();
+    {
+        let mut statement = db.prepare(
+            "SELECT audit_seq,audit_hash,request_hash,evaluation_id FROM guard_v1_evaluations WHERE request_id=?1",
+        )?;
+        for row in statement.query_map([request_id], |r| {
+            Ok(RequestReceipt {
+                audit_seq: r.get(0)?,
+                audit_hash: r.get(1)?,
+                request_hash: r.get(2)?,
+                target_kind: "evaluation",
+                target_id: r.get(3)?,
+            })
+        })? {
+            receipts.push(row?);
+        }
+    }
+    {
+        let mut statement = db.prepare(
+            "SELECT audit_seq,audit_hash,request_hash,revocation_id FROM guard_v1_revocations WHERE request_id=?1",
+        )?;
+        for row in statement.query_map([request_id], |r| {
+            Ok(RequestReceipt {
+                audit_seq: r.get(0)?,
+                audit_hash: r.get(1)?,
+                request_hash: r.get(2)?,
+                target_kind: "revocation",
+                target_id: r.get(3)?,
+            })
+        })? {
+            receipts.push(row?);
+        }
+    }
+    {
+        let mut statement = db.prepare(
+            "SELECT json_extract(payload,'$.data.target_audit_seq'),
+                    json_extract(payload,'$.data.target_audit_hash'),
+                    json_extract(payload,'$.data.request_hash'),
+                    json_extract(payload,'$.data.target_kind'),
+                    json_extract(payload,'$.data.target_id')
+               FROM events
+              WHERE kind=?1
+                AND json_extract(payload,'$.data.request_id')=?2",
+        )?;
+        for row in statement.query_map(params![REQUEST_ALIAS_KIND, request_id], |r| {
+            let kind: String = r.get(3)?;
+            let target_kind = match kind.as_str() {
+                "evaluation" => "evaluation",
+                "revocation" => "revocation",
+                _ => {
+                    return Err(rusqlite::Error::FromSqlConversionFailure(
+                        3,
+                        rusqlite::types::Type::Text,
+                        Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "invalid guard_v1 request alias target_kind",
+                        )),
+                    ));
+                }
+            };
+            Ok(RequestReceipt {
+                audit_seq: r.get(0)?,
+                audit_hash: r.get(1)?,
+                request_hash: r.get(2)?,
+                target_kind,
+                target_id: r.get(4)?,
+            })
+        })? {
+            receipts.push(row?);
+        }
+    }
+    Ok(receipts)
 }
 
 fn request_conflict<T>(
     db: &Connection,
     tenant_id: &str,
     request_id: &str,
+    expected_kind: &'static str,
+    expected_target_id: &str,
     request_hash: &str,
 ) -> anyhow::Result<Option<GuardIdempotencyCheck<T>>> {
     Ok(request_receipts(db, request_id)?
         .into_iter()
-        .find(|(_, hash)| hash != request_hash)
-        .map(|(seq, hash)| GuardIdempotencyCheck::Conflict {
-            existing_request_hash: hash,
-            audit_ref: format!("audit:{tenant_id}:seq:{seq}"),
+        .find(|receipt| {
+            receipt.request_hash != request_hash
+                || receipt.target_kind != expected_kind
+                || receipt.target_id != expected_target_id
+        })
+        .map(|receipt| GuardIdempotencyCheck::Conflict {
+            existing_request_hash: receipt.request_hash,
+            audit_ref: format!("audit:{tenant_id}:seq:{}", receipt.audit_seq),
         }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_request_alias_tx(
+    store: &Store,
+    tx: &Transaction<'_>,
+    request_id: &str,
+    target_kind: &'static str,
+    target_id: &str,
+    request_hash: &str,
+    target_audit_seq: i64,
+    target_audit_hash: &str,
+) -> anyhow::Result<bool> {
+    let existing = request_receipts(tx, request_id)?;
+    if !existing.is_empty() {
+        return Ok(false);
+    }
+    let record = RequestAliasRecord {
+        request_id: request_id.to_owned(),
+        target_kind: target_kind.to_owned(),
+        target_id: target_id.to_owned(),
+        request_hash: request_hash.to_owned(),
+        target_audit_seq,
+        target_audit_hash: target_audit_hash.to_owned(),
+    };
+    let mut event = Event::new(REQUEST_ALIAS_KIND);
+    event.source = "ai-guard-gateway".into();
+    event.provenance = "observed".into();
+    event.coverage = "native".into();
+    event.correlation_id = Some(event_correlation(request_id));
+    event.data = serde_json::to_value(&record)?;
+    let (event, payload) = prepare_guard_event(&store.redactor, event)?;
+    let _ = store.append_in_transaction(tx, event, payload)?;
+    Ok(true)
 }
 
 fn lookup_eval_idempotency_tx(
@@ -437,7 +632,14 @@ fn lookup_eval_idempotency_tx(
     if !enabled(db)? {
         return Ok(GuardIdempotencyCheck::New);
     }
-    if let Some(conflict) = request_conflict(db, tenant_id, request_id, request_hash)? {
+    if let Some(conflict) = request_conflict(
+        db,
+        tenant_id,
+        request_id,
+        "evaluation",
+        evaluation_id,
+        request_hash,
+    )? {
         return Ok(conflict);
     }
     if let Some(existing) = db
@@ -537,6 +739,65 @@ impl Store {
         })
     }
 
+    /// Atomically bind a secondary replay `request_id` to an already-committed evaluation
+    /// before returning `200 OK`, ensuring durable `GET /v1/audit/req:<id>` lookup and
+    /// `409 IDEMPOTENCY_CONFLICT` protection against divergent reuse.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn guard_v1_bind_evaluation_replay_request(
+        &self,
+        access: Option<&HumanSourceAccess<'_>>,
+        request_id: &str,
+        evaluation_id: &str,
+        request_hash: &str,
+        subject_keys: &[String],
+        project_id: Option<&str>,
+        now_ms: i64,
+    ) -> anyhow::Result<GuardEvaluationSnapshot> {
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
+        let tx = self.begin_guard_tx(&mut db, access)?;
+        let revocation = active_revocation(&tx, subject_keys, project_id)?;
+        let idempotency = lookup_eval_idempotency_tx(
+            &tx,
+            self.tenant_id(),
+            request_id,
+            evaluation_id,
+            request_hash,
+        )?;
+        let mut committed = false;
+        if let GuardIdempotencyCheck::Replay(ref existing) = idempotency {
+            let active_rev = revocation
+                .as_ref()
+                .filter(|_| existing.decision != WireGuardDecision::Deny);
+            let expired_allow = active_rev.is_none()
+                && existing.decision == WireGuardDecision::Allow
+                && existing.expires_at_ms.is_none_or(|exp| exp <= now_ms);
+            if !expired_allow && existing.request_id != request_id {
+                committed = record_request_alias_tx(
+                    self,
+                    &tx,
+                    request_id,
+                    "evaluation",
+                    &existing.evaluation_id,
+                    &existing.request_hash,
+                    existing.audit_seq,
+                    &existing.audit_hash,
+                )?;
+            }
+        }
+        if committed {
+            self.commit_checked(tx)?;
+        } else {
+            tx.rollback()?;
+        }
+        Ok(GuardEvaluationSnapshot {
+            idempotency,
+            revocation,
+        })
+    }
+
     /// Look up a prior Phase 1 `require_approval` evaluation by `evaluation_id`.
     pub(crate) fn guard_v1_get_evaluation(
         &self,
@@ -585,6 +846,39 @@ impl Store {
             new_eval.request_hash,
         )? {
             GuardIdempotencyCheck::New => {}
+            GuardIdempotencyCheck::Replay(existing) => {
+                let active_rev = revocation
+                    .as_ref()
+                    .filter(|_| existing.decision != WireGuardDecision::Deny);
+                let expired_allow = active_rev.is_none()
+                    && existing.decision == WireGuardDecision::Allow
+                    && existing
+                        .expires_at_ms
+                        .is_none_or(|exp| exp <= chrono::Utc::now().timestamp_millis());
+                let committed = if !expired_allow && existing.request_id != new_eval.request_id {
+                    record_request_alias_tx(
+                        self,
+                        &tx,
+                        new_eval.request_id,
+                        "evaluation",
+                        &existing.evaluation_id,
+                        &existing.request_hash,
+                        existing.audit_seq,
+                        &existing.audit_hash,
+                    )?
+                } else {
+                    false
+                };
+                if committed {
+                    self.commit_checked(tx)?;
+                } else {
+                    tx.rollback()?;
+                }
+                return Ok(GuardEvaluationSnapshot {
+                    idempotency: GuardIdempotencyCheck::Replay(existing),
+                    revocation,
+                });
+            }
             other => {
                 tx.rollback()?;
                 return Ok(GuardEvaluationSnapshot {
@@ -717,9 +1011,14 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
         let tx = self.begin_guard_tx(&mut db, access)?;
         if enabled(&tx)? {
-            if let Some(conflict) =
-                request_conflict(&tx, self.tenant_id(), &req.request_id, request_hash)?
-            {
+            if let Some(conflict) = request_conflict(
+                &tx,
+                self.tenant_id(),
+                &req.request_id,
+                "revocation",
+                &req.revocation_id,
+                request_hash,
+            )? {
                 tx.rollback()?;
                 return Ok(conflict);
             }
@@ -731,10 +1030,29 @@ impl Store {
                 )
                 .optional()?
             {
-                tx.rollback()?;
                 if existing.request_hash == request_hash {
+                    let committed = if existing.request_id != req.request_id {
+                        record_request_alias_tx(
+                            self,
+                            &tx,
+                            &req.request_id,
+                            "revocation",
+                            &existing.revocation_id,
+                            &existing.request_hash,
+                            existing.audit_seq,
+                            &existing.audit_hash,
+                        )?
+                    } else {
+                        false
+                    };
+                    if committed {
+                        self.commit_checked(tx)?;
+                    } else {
+                        tx.rollback()?;
+                    }
                     return Ok(GuardIdempotencyCheck::Replay(existing));
                 }
+                tx.rollback()?;
                 return Ok(GuardIdempotencyCheck::Conflict {
                     existing_request_hash: existing.request_hash,
                     audit_ref: format!("audit:{}:seq:{}", self.tenant_id(), existing.audit_seq),
@@ -914,29 +1232,57 @@ impl Store {
             .optional()?
             .map_or(GuardAuditLookup::NotFound, GuardAuditLookup::Evaluate)
         } else if let Some(req_id) = audit_ref.strip_prefix("req:") {
-            // Older stores may contain the same canonical ID in both tables.
-            if request_receipts(&tx, req_id)?.len() > 1 {
-                GuardAuditLookup::Ambiguous
-            } else if let Some(ev) = tx
-                .query_row(
-                    &format!("{EVAL_SELECT} WHERE request_id=?1"),
-                    [req_id],
-                    read_eval_row,
-                )
-                .optional()?
-            {
-                GuardAuditLookup::Evaluate(ev)
-            } else if let Some(rev) = tx
-                .query_row(
-                    &format!("{REV_SELECT} WHERE request_id=?1"),
-                    [req_id],
-                    read_revocation_row,
-                )
-                .optional()?
-            {
-                GuardAuditLookup::Revocation(rev)
-            } else {
-                GuardAuditLookup::NotFound
+            let receipts = request_receipts(&tx, req_id)?;
+            let mut distinct_targets = Vec::new();
+            for receipt in receipts {
+                if !distinct_targets.iter().any(|existing: &RequestReceipt| {
+                    existing.target_kind == receipt.target_kind
+                        && existing.target_id == receipt.target_id
+                }) {
+                    distinct_targets.push(receipt);
+                }
+            }
+            match distinct_targets.as_slice() {
+                [] => GuardAuditLookup::NotFound,
+                [only] => match only.target_kind {
+                    "evaluation" => match tx
+                        .query_row(
+                            &format!("{EVAL_SELECT} WHERE evaluation_id=?1"),
+                            [&only.target_id],
+                            read_eval_row,
+                        )
+                        .optional()?
+                    {
+                        Some(ev)
+                            if ev.audit_seq == only.audit_seq
+                                && ev.audit_hash == only.audit_hash
+                                && ev.request_hash == only.request_hash =>
+                        {
+                            GuardAuditLookup::Evaluate(ev)
+                        }
+                        _ => GuardAuditLookup::IntegrityError,
+                    },
+                    "revocation" => match tx
+                        .query_row(
+                            &format!("{REV_SELECT} WHERE revocation_id=?1"),
+                            [&only.target_id],
+                            read_revocation_row,
+                        )
+                        .optional()?
+                    {
+                        Some(rev)
+                            if rev.audit_seq == only.audit_seq
+                                && rev.audit_hash == only.audit_hash
+                                && rev.request_hash == only.request_hash =>
+                        {
+                            GuardAuditLookup::Revocation(rev)
+                        }
+                        _ => GuardAuditLookup::IntegrityError,
+                    },
+                    _ => GuardAuditLookup::IntegrityError,
+                },
+                // Older stores may contain the same canonical ID in both tables.
+                _ => GuardAuditLookup::Ambiguous,
             }
         } else if let Some(rev_id) = audit_ref.strip_prefix("rev:") {
             tx.query_row(
