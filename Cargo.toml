@@ -40,6 +40,7 @@ ring = "=0.17.14"
 rusqlite = { version = "0.41.1", features = ["bundled", "backup", "limits"] }
 serde = { version = "1", features = ["derive"] }
 serde_ignored = "0.1.14"
+serde_jcs = "=0.2.0"
 serde_json = { version = "1", features = ["raw_value"] }
 serde_urlencoded = "=0.7.1"
 sha2 = "0.10"

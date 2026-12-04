@@ -194,14 +194,17 @@ impl Default for GuardV1PolicyRules {
 
 impl GuardV1PolicyRules {
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.policy_revision >= 1, "policy_revision must be >= 1");
+        ensure!(
+            (1..=jcs::MAX_SAFE_INTEGER).contains(&self.policy_revision),
+            "policy_revision must be a positive, exact JCS integer"
+        );
         ensure!(
             self.default_allow_ttl_ms > 0 && self.default_allow_ttl_ms <= MAX_ALLOW_TTL_MS,
             "default_allow_ttl_ms must be in 1..={MAX_ALLOW_TTL_MS}"
         );
         ensure!(
-            self.default_approval_ttl_ms > 0,
-            "default_approval_ttl_ms must be > 0"
+            (1..=jcs::MAX_SAFE_INTEGER).contains(&self.default_approval_ttl_ms),
+            "default_approval_ttl_ms must be a positive, exact JCS integer"
         );
         ensure!(
             (100..=60_000).contains(&self.default_server_budget_ms),

@@ -48,6 +48,8 @@ Tous les schémas fermés (`additionalProperties: false`) et vecteurs canoniques
 - [guard-v1-error.schema.json](../schemas/guard-v1-error.schema.json)
 - [guard-v1-jcs-hmac-vectors.json](../schemas/guard-v1-jcs-hmac-vectors.json)
 
+Les deux côtés utilisent `serde_jcs 0.2.0` pour produire les octets à signer suivant le RFC 8785. Les nombres du protocole qui représentent une révision, un compteur ou un temps doivent rester des entiers exacts entre −(2⁵³−1) et 2⁵³−1. Le signataire refuse une projection historique hors de cet intervalle. Une échéance absente est omise du document signé. La forme signée de `deny` diffère ainsi de celle d’un `allow` avec une échéance.
+
 ## 3. Transport TLS 1.2+ / TLS 1.3 et mTLS natif
 
 La passerelle `agentsandbox gateway` accepte désormais les drapeaux natifs `tokio-rustls` (sans dépendance OpenSSL système, TLS < 1.2 interdit) :

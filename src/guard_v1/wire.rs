@@ -159,7 +159,7 @@ struct CanonicalHealthPayloadV1<'a> {
 
 impl GuardHealthResponseV1 {
     pub fn canonical_signing_bytes(&self) -> anyhow::Result<Vec<u8>> {
-        jcs::to_jcs_vec(&CanonicalHealthPayloadV1 {
+        jcs::guard_canonical_bytes(&CanonicalHealthPayloadV1 {
             schema_version: &self.schema_version,
             status: self.status,
             contract_version: &self.contract_version,
@@ -209,7 +209,7 @@ struct CanonicalHealthPayloadV1_1<'a> {
 
 impl GuardHealthResponseV1_1 {
     pub fn canonical_signing_bytes(&self) -> anyhow::Result<Vec<u8>> {
-        jcs::to_jcs_vec(&CanonicalHealthPayloadV1_1 {
+        jcs::guard_canonical_bytes(&CanonicalHealthPayloadV1_1 {
             schema_version: &self.schema_version,
             status: self.status,
             contract_version: &self.contract_version,
@@ -301,7 +301,7 @@ struct CanonicalCapabilitiesPayload<'a> {
 
 impl GuardCapabilitiesResponseV1 {
     pub fn canonical_signing_bytes(&self) -> anyhow::Result<Vec<u8>> {
-        jcs::to_jcs_vec(&CanonicalCapabilitiesPayload {
+        jcs::guard_canonical_bytes(&CanonicalCapabilitiesPayload {
             schema_version: &self.schema_version,
             protocol_version: &self.protocol_version,
             contract_versions: &self.contract_versions,
@@ -383,7 +383,7 @@ struct CanonicalEvaluatePayloadV1<'a> {
 
 impl GuardEvaluateResponseV1 {
     pub fn canonical_signing_bytes(&self) -> anyhow::Result<Vec<u8>> {
-        jcs::to_jcs_vec(&CanonicalEvaluatePayloadV1 {
+        jcs::guard_canonical_bytes(&CanonicalEvaluatePayloadV1 {
             schema_version: &self.schema_version,
             request_id: &self.request_id,
             decision: self.decision,
@@ -527,7 +527,7 @@ struct CanonicalEvaluatePayloadV1_1<'a> {
 
 impl GuardEvaluateResponseV1_1 {
     pub fn canonical_signing_bytes(&self) -> anyhow::Result<Vec<u8>> {
-        jcs::to_jcs_vec(&CanonicalEvaluatePayloadV1_1 {
+        jcs::guard_canonical_bytes(&CanonicalEvaluatePayloadV1_1 {
             schema_version: &self.schema_version,
             request_id: &self.request_id,
             authorization_evaluation_id: &self.authorization_evaluation_id,
@@ -613,7 +613,7 @@ struct CanonicalRevocationPayload<'a> {
 
 impl GuardRevocationResponseV1 {
     pub fn canonical_signing_bytes(&self) -> anyhow::Result<Vec<u8>> {
-        jcs::to_jcs_vec(&CanonicalRevocationPayload {
+        jcs::guard_canonical_bytes(&CanonicalRevocationPayload {
             schema_version: &self.schema_version,
             request_id: &self.request_id,
             revocation_id: &self.revocation_id,
@@ -677,7 +677,7 @@ struct CanonicalPolicySummaryPayload<'a> {
 
 impl GuardPolicySummaryResponseV1 {
     pub fn canonical_signing_bytes(&self) -> anyhow::Result<Vec<u8>> {
-        jcs::to_jcs_vec(&CanonicalPolicySummaryPayload {
+        jcs::guard_canonical_bytes(&CanonicalPolicySummaryPayload {
             schema_version: &self.schema_version,
             policy_version: &self.policy_version,
             policy_revision: self.policy_revision,
@@ -747,7 +747,7 @@ struct CanonicalAuditReferencePayload<'a> {
 
 impl GuardAuditReferenceResponseV1 {
     pub fn canonical_signing_bytes(&self) -> anyhow::Result<Vec<u8>> {
-        jcs::to_jcs_vec(&CanonicalAuditReferencePayload {
+        jcs::guard_canonical_bytes(&CanonicalAuditReferencePayload {
             schema_version: &self.schema_version,
             audit_id: &self.audit_id,
             kind: &self.kind,

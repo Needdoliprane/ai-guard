@@ -1,8 +1,4 @@
-//! RFC 8785 JSON Canonicalization Scheme (JCS) and domain-separated HMAC-SHA256.
-//!
-//! Pure Rust implementation using existing workspace crates (`serde_json`, `hmac`,
-//! `sha2`, `hex`) for byte-for-byte parity with `serde_jcs` and
-//! `unleash-guard-adapter::wire`.
+//! RFC 8785 JSON canonicalization and domain-separated HMAC-SHA256 for GuardPort.
 
 use anyhow::{Result, ensure};
 use hmac::{Hmac, Mac};
@@ -12,109 +8,39 @@ use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Serialize any `Serialize` value to RFC 8785 JCS UTF-8 bytes.
+/// Largest JSON integer uniquely represented alongside its neighbors in IEEE 754 binary64.
+pub(crate) const MAX_SAFE_INTEGER: u64 = (1_u64 << 53) - 1;
+
+/// Serialize a value to RFC 8785 JCS UTF-8 bytes with the same encoder as the GuardPort client.
 pub fn to_jcs_vec<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    let json_val = serde_json::to_value(value)?;
-    let mut out = Vec::with_capacity(256);
-    write_jcs_value(&json_val, &mut out)?;
-    Ok(out)
+    Ok(serde_jcs::to_vec(value)?)
 }
 
-/// Serialize a `serde_json::Value` to RFC 8785 JCS UTF-8 bytes.
+/// Serialize a parsed JSON document to RFC 8785 JCS UTF-8 bytes.
 pub fn value_to_jcs_vec(value: &Value) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(256);
-    write_jcs_value(value, &mut out)?;
-    Ok(out)
+    to_jcs_vec(value)
 }
 
-fn write_jcs_value(value: &Value, out: &mut Vec<u8>) -> Result<()> {
+/// GuardPort numeric fields represent exact integers, including revisions, counts and timestamps.
+pub(crate) fn has_only_safe_integers(value: &Value) -> bool {
     match value {
-        Value::Null => out.extend_from_slice(b"null"),
-        Value::Bool(true) => out.extend_from_slice(b"true"),
-        Value::Bool(false) => out.extend_from_slice(b"false"),
-        Value::Number(num) => write_jcs_number(num, out)?,
-        Value::String(s) => write_jcs_string(s, out),
-        Value::Array(items) => {
-            out.push(b'[');
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push(b',');
-                }
-                write_jcs_value(item, out)?;
-            }
-            out.push(b']');
-        }
-        Value::Object(map) => {
-            // RFC 8785 §3.2.3: sort property names by UTF-16 code units.
-            let mut entries: Vec<(&str, &Value)> =
-                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
-            out.push(b'{');
-            for (idx, (k, v)) in entries.into_iter().enumerate() {
-                if idx > 0 {
-                    out.push(b',');
-                }
-                write_jcs_string(k, out);
-                out.push(b':');
-                write_jcs_value(v, out)?;
-            }
-            out.push(b'}');
-        }
+        Value::Number(number) => number
+            .as_i64()
+            .is_some_and(|integer| integer.unsigned_abs() <= MAX_SAFE_INTEGER),
+        Value::Array(values) => values.iter().all(has_only_safe_integers),
+        Value::Object(fields) => fields.values().all(has_only_safe_integers),
+        _ => true,
     }
-    Ok(())
 }
 
-fn write_jcs_number(num: &serde_json::Number, out: &mut Vec<u8>) -> Result<()> {
-    if let Some(i) = num.as_i64() {
-        out.extend_from_slice(i.to_string().as_bytes());
-        return Ok(());
-    }
-    if let Some(u) = num.as_u64() {
-        out.extend_from_slice(u.to_string().as_bytes());
-        return Ok(());
-    }
-    let f = num
-        .as_f64()
-        .ok_or_else(|| anyhow::anyhow!("non-representable JSON number"))?;
-    ensure!(f.is_finite(), "non-finite JSON number is forbidden in JCS");
-    if f == 0.0 {
-        out.push(b'0');
-        return Ok(());
-    }
-    // Exact integer float formatting matching ES6/RFC 8785 when within safe integer range.
-    if f.fract() == 0.0 && f.abs() < 1e21 {
-        let formatted = format!("{f:.0}");
-        out.extend_from_slice(formatted.as_bytes());
-    } else {
-        out.extend_from_slice(num.to_string().as_bytes());
-    }
-    Ok(())
-}
-
-/// RFC 8785 §3.2.2.2 string serialization: only `\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`,
-/// and `\u00xx` (lowercase hex) for other control characters `U+0000..=U+001F`.
-fn write_jcs_string(s: &str, out: &mut Vec<u8>) {
-    out.push(b'"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.extend_from_slice(b"\\\""),
-            '\\' => out.extend_from_slice(b"\\\\"),
-            '\x08' => out.extend_from_slice(b"\\b"),
-            '\x0c' => out.extend_from_slice(b"\\f"),
-            '\n' => out.extend_from_slice(b"\\n"),
-            '\r' => out.extend_from_slice(b"\\r"),
-            '\t' => out.extend_from_slice(b"\\t"),
-            c if (c as u32) < 0x20 => {
-                let code = c as u32;
-                out.extend_from_slice(format!("\\u{code:04x}").as_bytes());
-            }
-            c => {
-                let mut buf = [0u8; 4];
-                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-            }
-        }
-    }
-    out.push(b'"');
+/// Preserve integer identity before computing a GuardPort signature or idempotency digest.
+pub(super) fn guard_canonical_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    let document = serde_json::to_value(value)?;
+    ensure!(
+        has_only_safe_integers(&document),
+        "GuardPort numeric fields must be exactly representable safe integers"
+    );
+    value_to_jcs_vec(&document)
 }
 
 /// Compute `HMAC-SHA256(key, domain || message)` encoded as 64 lowercase hex characters.
@@ -150,7 +76,7 @@ pub fn verify_hmac_sha256_hex_with_domain(
 
 /// Compute `"sha256:<64hex>"` over `domain || jcs(value)`.
 pub fn domain_jcs_sha256_prefixed<T: Serialize>(domain: &[u8], value: &T) -> Result<String> {
-    let canonical = to_jcs_vec(value)?;
+    let canonical = guard_canonical_bytes(value)?;
     let mut hasher = Sha256::new();
     hasher.update(domain);
     hasher.update(&canonical);
@@ -161,6 +87,56 @@ pub fn domain_jcs_sha256_prefixed<T: Serialize>(domain: &[u8], value: &T) -> Res
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn canonicalizes_binary64_using_rfc_8785_decimal_boundaries() {
+        // IEEE 754 bit patterns and their ECMAScript decimal forms (RFC 8785, Appendix B).
+        for (bits, expected) in [
+            (0x8000_0000_0000_0000, "0"),
+            (0x0000_0000_0000_0001, "5e-324"),
+            (0x3eb0_c6f7_a0b5_ed8d, "0.000001"),
+            (0x4430_0000_0000_0000, "295147905179352830000"),
+            (0x444b_1ae4_d6e2_ef50, "1e+21"),
+            (0x7fef_ffff_ffff_ffff, "1.7976931348623157e+308"),
+        ] {
+            let val = json!(f64::from_bits(bits));
+            let actual = String::from_utf8(value_to_jcs_vec(&val).unwrap()).unwrap();
+            assert_eq!(actual, expected, "IEEE 754 bits {bits:016x}");
+        }
+        assert_eq!(
+            to_jcs_vec(&9_007_199_254_740_993_u64).unwrap(),
+            b"9007199254740992"
+        );
+    }
+
+    #[test]
+    fn guard_digests_and_signatures_require_exact_integer_fields() {
+        use crate::guard_v1::wire::{GuardHealthResponseV1, WireHealthStatus};
+
+        let last_safe = 9_007_199_254_740_991_i64;
+        let mut health = GuardHealthResponseV1 {
+            schema_version: crate::guard_v1::CONTRACT_V1.to_owned(),
+            status: WireHealthStatus::Healthy,
+            contract_version: crate::guard_v1::CONTRACT_V1.to_owned(),
+            policy_version: "1".to_owned(),
+            checked_at_ms: last_safe,
+            signature_sha256: None,
+        };
+        assert!(health.canonical_signing_bytes().is_ok());
+        health.checked_at_ms += 1;
+        assert!(health.canonical_signing_bytes().is_err());
+        let record = json!({"revisions": [1, last_safe + 2]});
+        assert!(domain_jcs_sha256_prefixed(b"fixture\0", &record).is_err());
+    }
+
+    #[test]
+    fn jcs_uses_short_control_escapes_and_preserves_unicode() {
+        let text = "\0\u{0007}\u{0008}\t\n\u{000b}\u{000c}\r\u{001f}/\\\"😀";
+        assert_eq!(
+            String::from_utf8(to_jcs_vec(&text).unwrap()).unwrap(),
+            r#""\u0000\u0007\b\t\n\u000b\f\r\u001f/\\\"😀""#
+        );
+    }
 
     #[test]
     fn jcs_sorts_keys_by_utf16_and_omits_whitespace() {
