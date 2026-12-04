@@ -183,11 +183,9 @@ export class JournalStore {
       );
       const transportError = !(error instanceof HumanApiError) && !(error instanceof HumanContractError);
       if (transientHttp || transportError) {
-        const reason = error instanceof HumanApiError && (error.status === 502 || error.status === 503 || error.status === 504)
-          ? "Connexion au contrôle interrompue — nouvelle tentative automatique…"
-          : error instanceof HumanApiError
-            ? translateControlMessage(error.message, error.code)
-            : "Connexion au contrôle interrompue — nouvelle tentative automatique…";
+        const reason = error instanceof HumanApiError && ![502, 503, 504].includes(error.status)
+          ? translateControlMessage(error.message, error.code)
+          : null;
         this.#retryLive(generation, reason);
         return;
       }
@@ -217,19 +215,21 @@ export class JournalStore {
   /**
    * The control answered "retry" (gateway unreachable through the dashboard, capacity full for a moment):
    * a disconnection, not a refusal. The stream is reopened from the last delivered position with a growing
-   * delay; after the last attempt it stops and says so, and the person restarts from the newest.
+   * delay. After the last attempt the stream waits for an explicit reconnection at that position.
    */
-  #retryLive(generation: number, reason: string) {
+  #retryLive(generation: number, reason: string | null) {
     const state = this.#state;
     if (this.#liveSince !== null && this.#clock.now() - this.#liveSince >= LIVE_STABLE_MS) this.#retries = 0;
     this.#liveSince = null;
     const delay = LIVE_RETRY_DELAYS[this.#retries];
     if (delay === undefined) {
       state.live = "off"; this.#retries = 0;
-      state.liveMessage = `Le direct n’a pas pu être rétabli après ${LIVE_RETRY_DELAYS.length} tentatives. ${reason} Relisez depuis les plus récents pour le rouvrir.`;
+      const detail = reason ? ` ${reason}` : "";
+      state.liveMessage = `Le direct n’a pas pu être rétabli après ${LIVE_RETRY_DELAYS.length} tentatives.${detail} Choisissez « Reconnecter maintenant » pour reprendre depuis la dernière position.`;
       this.#publish(); return;
     }
-    this.#retries++; state.live = "retrying"; state.liveMessage = reason;
+    this.#retries++; state.live = "retrying";
+    state.liveMessage = reason ?? "Connexion au contrôle interrompue — nouvelle tentative automatique…";
     this.#retryTimer = this.#clock.setTimer(() => {
       this.#retryTimer = null;
       if (generation !== this.#generation || state.closed) return;

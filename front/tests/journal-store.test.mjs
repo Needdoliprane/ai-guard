@@ -364,7 +364,9 @@ test("un refus temporaire du direct est une déconnexion : relances bornées dep
   }
   assert.deepEqual(delays, [1000, 2000, 4000, 8000, 16000, 30000], "délais croissants et bornés");
   assert.equal(store.state.live, "off", "après la dernière tentative le direct s’arrête et le dit");
-  assert.match(store.state.liveMessage, /n’a pas pu être rétabli/); assert.equal(store.state.stale, true); assert.equal(time.timers.size, 0);
+  assert.match(store.state.liveMessage, /n’a pas pu être rétabli/);
+  assert.match(store.state.liveMessage, /La capacité du flux en direct est temporairement atteinte/);
+  assert.equal(store.state.stale, true); assert.equal(time.timers.size, 0);
   assert.equal(source.calls.filter((call) => call.name === "recentEvents").length, 1, "aucune page n’est relue par ces relances");
   // The explicit action restarts from the newest; a real refusal still stops at once.
   await store.reload(); assert.equal(store.state.live, "connecting"); assert.equal(store.state.liveMessage, "");

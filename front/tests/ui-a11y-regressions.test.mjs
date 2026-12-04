@@ -251,13 +251,18 @@ test("07-029 : HTTP 502/503 (même contact_operator) et coupure réseau du direc
   assert.match(store.state.liveMessage, /Connexion au contrôle interrompue/);
   store.close();
 
-  // JournalView renders explicit "Reconnecter maintenant" button when retrying.
+  // Drive the same timers and button as the JournalView on screen.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const viewStreams = [];
+  let pageReads = 0;
   const viewReads = {
     readBudgetStopped: false,
-    recentEvents: async () => recentPage([eventOf(11, { kind: "session", resource_id: sessionId(1) })]),
-    listen: (_sel, signal, _onPage, _onStatus) => new Promise((resolve, reject) => {
-      viewStreams.push({ signal, reject });
+    recentEvents: async () => {
+      pageReads++;
+      return recentPage([eventOf(11, { kind: "session", resource_id: sessionId(1) })]);
+    },
+    listen: (selection, signal, _onPage, onStatus) => new Promise((resolve, reject) => {
+      viewStreams.push({ selection, onStatus, reject });
       signal.addEventListener("abort", () => resolve(), { once: true });
     }),
   };
@@ -279,6 +284,34 @@ test("07-029 : HTTP 502/503 (même contact_operator) et coupure réseau du direc
   assert.ok(reconnect && reconnect.textContent === "Reconnecter maintenant", "bouton Reconnecter maintenant affiché");
   reconnect.click();
   assert.equal(viewStreams.length, 2, "clic Reconnecter maintenant rouvre immédiatement le flux");
+
+  const sources = jView.element.querySelector(".sv-sources");
+  const unavailable = () => new HumanApiError(503, "identity_unavailable", "The human gateway is unavailable.", "contact_operator");
+  for (const delay of [1000, 2000, 4000, 8000, 16000, 30000]) {
+    const before = viewStreams.length;
+    viewStreams.at(-1).reject(unavailable());
+    await tick();
+    assert.match(sources.textContent, /nouvelle tentative automatique/i);
+    t.mock.timers.tick(delay);
+    assert.equal(viewStreams.length, before + 1);
+  }
+  viewStreams.at(-1).reject(unavailable());
+  await tick();
+  assert.match(sources.textContent, /après 6 tentatives/);
+  assert.doesNotMatch(sources.textContent, /nouvelle tentative automatique/i);
+  assert.match(sources.textContent, /Reconnecter maintenant/);
+  const exhausted = viewStreams.length;
+  t.mock.timers.tick(120_000);
+  await tick();
+  assert.equal(viewStreams.length, exhausted, "le navigateur ne relance plus le direct tout seul");
+
+  jView.element.querySelector('[data-focus-key="jr-reconnect"]').click();
+  assert.equal(viewStreams.length, exhausted + 1);
+  assert.equal(viewStreams.at(-1).selection.cursor, viewStreams[0].selection.cursor);
+  assert.equal(pageReads, 1, "la reprise manuelle conserve la page et sa position");
+  viewStreams.at(-1).onStatus("live");
+  assert.match(sources.textContent, /Direct connecté/);
+  assert.doesNotMatch(sources.textContent, /après 6 tentatives/);
 });
 
 test("08-001 / 08-002 / 08-004 / 08-006 / 08-008 : formulaire <form>, labels/a11y, focus, copie honnête et préservation operation_id", async (t) => {
