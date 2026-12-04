@@ -1261,18 +1261,14 @@ impl<'a> Inspection<'a> {
                 tenant_count: count(declared.len()),
             }),
             None if historical => {
-                // Stated for the directory the legacy gateway is started
-                // with: no registry, one tenant.
+                // A historical directory does not establish a V1 tenant count.
                 context.report(Draft::new(
                     FindingCode::TopologySingleLocalTenant,
                     Scope::Input {
                         input: InputName::ConfigDir,
                     },
                 ));
-                Some(Topology {
-                    tenant_model: TenantModel::SingleLocal,
-                    tenant_count: 1,
-                })
+                None
             }
             None => None,
         };

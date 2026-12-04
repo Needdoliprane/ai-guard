@@ -430,7 +430,7 @@ Les axes sont indépendants. Une faute sur un axe ne change pas ce qu'un autre a
 | Axe | Contenu |
 |---|---|
 | `layout` | La disposition que contient chaque répertoire inspecté, et l'état d'une préparation. |
-| `topology` | Tenant local unique, ou tenants d'un registre. |
+| `topology` | Modèle et nombre de tenants distincts déclarés par un registre décodé. |
 | `identity` | Références de clés techniques par présence ; paramètres publics d'un fichier OIDC. |
 | `tenants` | Le registre, le plan de capacité et leur correspondance exacte. |
 | `credential_references` | Chaque fichier de clé, credential fournisseur et enregistrement de setup référencé, par ses métadonnées. |
@@ -481,7 +481,7 @@ Le premier et le quatrième de ces refus sont produits par des lancements de l'o
 
 | Option | Défaut | Sens |
 |---|---|---|
-| `--config-dir DIR` | `.agentsandbox`, seulement quand aucune option de cible n'est donnée | Répertoire de configuration historique, tel que donné à `init`, `run` et `providers`. Son `providers.json` est inspecté aussi, sauf si `--providers-file` nomme un autre fichier. |
+| `--config-dir DIR` | `.agentsandbox`, seulement quand aucune option de cible n'est donnée | Répertoire de configuration historique, tel que donné à `init`, `run` et `providers`. Son `providers.json` est inspecté aussi, sauf si `--providers-file` nomme un autre fichier. Passer `--tenants-file DIR/tenants.json` pour compter les tenants déclarés dans ce fichier. |
 | `--installation-dir DIR` | aucun | Répertoire créé par `setup prepare`, ou son répertoire de staging conservé. Son propre registre et son propre fichier OIDC sont inspectés. |
 | `--tenants-file FILE` | aucun | Registre de tenants, tel que donné au gateway. |
 | `--oidc-config FILE` | aucun | Fichier OIDC, tel que donné au gateway. |
@@ -783,7 +783,7 @@ Les types Rust de ce dépôt (`diagnostics::report::ReportV1`) ne décodent que 
 | `summary` | `status` (`ok`, `error` ou `unknown`), `exit_code`, `counts` par statut (`ok`, `info`, `warning`, `error`, `unknown`, `not_checked`, `not_available`), `truncated`, et `omitted` : `reference_entries`, `data_entries`, `tenant_ids`. |
 | `inputs` | Une entrée par entrée : `name`, `origin` (`cli` ou `default`) et `display`. Les options de sélection sont les entrées `client`, `auth_mode`, `client_profile` et `model`, listées quand elles sont données. |
 | `layouts` | Une entrée par répertoire ou registre inspecté : `input`, `kind`, `preparation`, `oidc_file_version`. |
-| `topology` | `tenant_model` (`single_local` ou `registry`) et `tenant_count` ; `null` quand rien ne la décrit. |
+| `topology` | Un registre décodé fournit `tenant_model: "registry"` et le nombre de tenants distincts dans `tenant_count`. Sans registre décodé, la valeur est `null`. Les anciens rapports de version 1 peuvent contenir `single_local`. |
 | `identity` | `technical_key_references` comptées en `present`, `absent` et `unknown` ; `sso`, `null` quand aucun fichier OIDC n'a été décodé. |
 | `tenants` | `registry` et `plan`, listes d'identifiants ; `registry_total` et `plan_total`, le nombre d'identifiants distincts que déclare chaque fichier ; `correspondence` (`match`, `mismatch` ou `null`). |
 | `credential_references` | Une entrée par fichier référencé. |

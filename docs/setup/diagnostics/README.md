@@ -430,7 +430,7 @@ The axes are independent. A fault on one axis does not change what another axis 
 | Axis | Content |
 |---|---|
 | `layout` | Which layout each inspected directory holds, and the state of a preparation. |
-| `topology` | Single local tenant, or the tenants of a registry. |
+| `topology` | Tenant model and count of distinct tenants declared by a decoded registry. |
 | `identity` | Technical key references by presence; the public parameters of an OIDC file. |
 | `tenants` | The registry, the capacity plan and their exact correspondence. |
 | `credential_references` | Every referenced key file, provider credential and setup record, by metadata. |
@@ -481,7 +481,7 @@ The first and the fourth of these refusals are produced by runs of the tool. The
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--config-dir DIR` | `.agentsandbox`, only when no target option is given | Historical config directory, as given to `init`, `run` and `providers`. Its `providers.json` is inspected too, unless `--providers-file` names another file. |
+| `--config-dir DIR` | `.agentsandbox`, only when no target option is given | Historical config directory, as given to `init`, `run` and `providers`. Its `providers.json` is inspected too, unless `--providers-file` names another file. Pass `--tenants-file DIR/tenants.json` to count tenants declared in that file. |
 | `--installation-dir DIR` | none | Directory created by `setup prepare`, or its retained staging directory. Its own registry and OIDC file are inspected. |
 | `--tenants-file FILE` | none | Tenant registry, as given to the gateway. |
 | `--oidc-config FILE` | none | OIDC file, as given to the gateway. |
@@ -783,7 +783,7 @@ The Rust types of this repository (`diagnostics::report::ReportV1`) decode the r
 | `summary` | `status` (`ok`, `error` or `unknown`), `exit_code`, `counts` by status (`ok`, `info`, `warning`, `error`, `unknown`, `not_checked`, `not_available`), `truncated`, and `omitted`: `reference_entries`, `data_entries`, `tenant_ids`. |
 | `inputs` | One entry per input: `name`, `origin` (`cli` or `default`) and `display`. The selection options are the inputs `client`, `auth_mode`, `client_profile` and `model`, listed when they are given. |
 | `layouts` | One entry per inspected directory or registry: `input`, `kind`, `preparation`, `oidc_file_version`. |
-| `topology` | `tenant_model` (`single_local` or `registry`) and `tenant_count`; `null` when nothing describes it. |
+| `topology` | A decoded registry yields `tenant_model: "registry"` and its distinct `tenant_count`. Without a decoded registry the value is `null`. Older version 1 reports can contain `single_local`. |
 | `identity` | `technical_key_references` counted as `present`, `absent` and `unknown`; `sso`, `null` when no OIDC file was decoded. |
 | `tenants` | `registry` and `plan`, lists of identifiers; `registry_total` and `plan_total`, the number of distinct identifiers each file declares; `correspondence` (`match`, `mismatch` or `null`). |
 | `credential_references` | One entry per referenced file. |

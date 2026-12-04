@@ -418,6 +418,7 @@ pub struct Topology {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TenantModel {
+    /// Historical value retained for decoding earlier version 1 reports.
     SingleLocal,
     Registry,
 }
