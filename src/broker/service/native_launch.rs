@@ -265,10 +265,11 @@ impl Service {
                 command_id,
             } => Box::pin(self.owned_resume(&profile, &scope, operation_id, command_id)).await,
             BrokerCommandV1::Status { operation_id } => {
+                if self.recovery_only() {
+                    return Err(BrokerErrorCodeV1::NeedsReconciliation);
+                }
                 let jobs = self.profile_jobs(&profile.id)?;
-                let capabilities = self
-                    .profile_writers(&profile.id, &scope, !self.recovery_only())
-                    .await?;
+                let capabilities = self.profile_writers(&profile.id, &scope, true).await?;
                 match capabilities.full() {
                     Some(full) => Box::pin(self.status_reply(&full, &jobs, operation_id)).await,
                     None => {
@@ -282,10 +283,11 @@ impl Service {
                 }
             }
             BrokerCommandV1::List { after, limit } => {
+                if self.recovery_only() {
+                    return Err(BrokerErrorCodeV1::NeedsReconciliation);
+                }
                 let jobs = self.profile_jobs(&profile.id)?;
-                let capabilities = self
-                    .profile_writers(&profile.id, &scope, !self.recovery_only())
-                    .await?;
+                let capabilities = self.profile_writers(&profile.id, &scope, true).await?;
                 match capabilities.full() {
                     Some(full) => Box::pin(Self::list_reply(&full, &jobs, after, limit)).await,
                     None => {

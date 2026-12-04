@@ -276,7 +276,7 @@ struct Owner {
     gate: Arc<RwLock<()>>,
     writers_waiting: AtomicUsize,
     state: Arc<Mutex<OwnerState>>,
-    drained: Notify,
+    drained: Arc<Notify>,
 }
 
 /// Decrements `Owner::writers_waiting` on drop (including early return or panic)
@@ -313,7 +313,7 @@ struct OwnerState {
 }
 
 struct EpochLease {
-    owner: Arc<Owner>,
+    owner: Option<Arc<Owner>>,
     incarnation: Uuid,
     deadline: Instant,
 }
@@ -471,7 +471,7 @@ impl OwnedHumanSources {
                 closing: false,
                 active: 0,
             })),
-            drained: Notify::new(),
+            drained: Arc::new(Notify::new()),
         });
         owner.revalidate()?;
         check_open_deadline(deadline)?;
@@ -804,7 +804,9 @@ impl HumanSourcesReadEpoch {
     }
 
     pub(crate) fn has_writer_waiting(&self) -> bool {
-        self.lease.owner.writers_waiting.load(Ordering::Acquire) > 0
+        self.lease
+            .owner()
+            .is_some_and(|owner| owner.writers_waiting.load(Ordering::Acquire) > 0)
     }
 
     pub fn validate_source(&self, token: &OwnedSourceToken) -> Result<(), HumanAuthorityFailure> {
@@ -889,7 +891,7 @@ impl Owner {
             .checked_add(1)
             .ok_or(HumanAuthorityFailure::GateBusy)?;
         Ok(EpochLease {
-            owner: self.clone(),
+            owner: Some(self.clone()),
             incarnation: self.incarnation,
             deadline,
         })
@@ -992,16 +994,21 @@ impl Owner {
 }
 
 impl EpochLease {
+    fn owner(&self) -> Option<&Arc<Owner>> {
+        self.owner.as_ref()
+    }
+
     fn check(&self) -> Result<(), HumanAuthorityFailure> {
+        let owner = self.owner().ok_or(HumanAuthorityFailure::OwnerInvalid)?;
         // Expiration alone is not an owner fault and must never latch it.
         if Instant::now() >= self.deadline {
             return Err(HumanAuthorityFailure::EpochExpired);
         }
-        if self.incarnation != self.owner.incarnation {
-            self.owner.latch_invalid();
+        if self.incarnation != owner.incarnation {
+            owner.latch_invalid();
             return Err(HumanAuthorityFailure::OwnerInvalid);
         }
-        self.owner.revalidate()?;
+        owner.revalidate()?;
         if Instant::now() >= self.deadline {
             return Err(HumanAuthorityFailure::EpochExpired);
         }
@@ -1009,9 +1016,10 @@ impl EpochLease {
     }
 
     fn validate_source(&self, token: &OwnedSourceToken) -> Result<(), HumanAuthorityFailure> {
-        if !Arc::ptr_eq(&self.owner, &token.owner)
+        let owner = self.owner().ok_or(HumanAuthorityFailure::OwnerInvalid)?;
+        if !Arc::ptr_eq(owner, &token.owner)
             || self.incarnation != token.incarnation
-            || !self.owner.sources.contains_key(&token.source_id)
+            || !owner.sources.contains_key(&token.source_id)
         {
             return Err(HumanAuthorityFailure::SourceMismatch);
         }
@@ -1022,9 +1030,10 @@ impl EpochLease {
         &self,
         token: &OwnedMysqlSourceToken,
     ) -> Result<(), HumanAuthorityFailure> {
-        if !Arc::ptr_eq(&self.owner, &token.owner)
+        let owner = self.owner().ok_or(HumanAuthorityFailure::OwnerInvalid)?;
+        if !Arc::ptr_eq(owner, &token.owner)
             || self.incarnation != token.incarnation
-            || !self.owner.mysql_sources.contains_key(&token.source_id)
+            || !owner.mysql_sources.contains_key(&token.source_id)
         {
             return Err(HumanAuthorityFailure::SourceMismatch);
         }
@@ -1034,21 +1043,30 @@ impl EpochLease {
 
 impl Drop for EpochLease {
     fn drop(&mut self) {
-        match self.owner.state.lock() {
-            Ok(mut state) => {
-                if let Some(active) = state.active.checked_sub(1) {
-                    state.active = active;
-                } else {
-                    state.invalid = true;
-                }
-            }
+        let Some(owner) = self.owner.take() else {
+            return;
+        };
+        let state_arc = Arc::clone(&owner.state);
+        let drained = Arc::clone(&owner.drained);
+        // Hold `state_arc` while dropping this lease's `Arc<Owner>` so `drain()`
+        // can never observe `active == 0` while this thread still holds an OS
+        // owner reference/flock. `Owner` drop never locks `state_arc`.
+        let mut state = match state_arc.lock() {
+            Ok(state) => state,
             Err(poisoned) => {
                 let mut state = poisoned.into_inner();
-                state.active = state.active.saturating_sub(1);
                 state.invalid = true;
+                state
             }
+        };
+        drop(owner);
+        if let Some(active) = state.active.checked_sub(1) {
+            state.active = active;
+        } else {
+            state.invalid = true;
         }
-        self.owner.drained.notify_waiters();
+        drop(state);
+        drained.notify_waiters();
     }
 }
 
