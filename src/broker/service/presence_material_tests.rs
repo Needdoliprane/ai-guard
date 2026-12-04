@@ -163,6 +163,59 @@ impl Fixture {
     }
 }
 
+#[test]
+fn import_checks_preserve_every_declared_nonempty_control_literal() -> Result<()> {
+    let fixture = Fixture::new(1, false);
+    let markers = ["!", "??", "@@@"];
+    let mut files = Vec::new();
+    for (index, marker) in markers.iter().enumerate() {
+        let file = fixture.controls.join(format!("declared-{index}"));
+        write(&file, marker.as_bytes());
+        files.push(file);
+    }
+    let mut wire: serde_json::Value = serde_json::from_slice(&fs::read(&fixture.registry)?)?;
+    let profile = &mut wire["profiles"][0];
+    profile.as_object_mut().unwrap().remove("runner_token_file");
+    profile["owned_execution"] = json!(true);
+    profile["prearmed_start_profile"]["mode"] = json!("docker_minimal");
+    wire["additional_control_secret_files"] = json!(files);
+    let registry_path = fixture.controls.join("owned-import.json");
+    write(&registry_path, &serde_json::to_vec(&wire)?);
+    let material = Material::load(&Registry::load(&registry_path)?)?;
+    assert!(material.complete);
+    let source = AuthorizedSource::open(&fixture.project, std::slice::from_ref(&fixture.project))?;
+    let sample = fixture.project.join("notes.txt");
+    fs::write(&sample, b"ordinary text")?;
+    crate::workspace::scan_authorized_source_secrets(
+        &source,
+        Limits::default(),
+        &[],
+        &material.literals,
+    )?;
+
+    for marker in markers {
+        fs::write(&sample, marker)?;
+        let error = crate::workspace::scan_authorized_source_secrets(
+            &source,
+            Limits::default(),
+            &[],
+            &material.literals,
+        )
+        .expect_err("preflight must apply all declared literals");
+        assert!(crate::workspace::is_import_secret_policy_refusal(&error));
+        let _policy = crate::workspace::register_import_secret_policy(
+            vec![source.path().to_owned()],
+            material.literals.clone(),
+        );
+        let error = source
+            .prepare(Limits::default(), &[])
+            .err()
+            .expect("scoped import must apply all declared literals");
+        assert!(crate::workspace::is_import_secret_policy_refusal(&error));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn real_service_presence_material_blocks_secret_copy_and_changed_credentials() {
     let fixture = Fixture::new(1, true);

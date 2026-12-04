@@ -112,10 +112,9 @@ struct SecretScanner<'a> {
 }
 
 impl<'a> SecretScanner<'a> {
-    fn new(known_secrets: &'a [String]) -> Self {
+    fn new(known_secrets: impl Iterator<Item = &'a String>) -> Self {
         let secrets: Vec<&'a [u8]> = known_secrets
-            .iter()
-            .filter(|secret| secret.len() >= 4)
+            .filter(|secret| !secret.is_empty())
             .map(String::as_bytes)
             .collect();
         let overlap_cap = secrets
@@ -220,7 +219,7 @@ pub(crate) fn register_import_secret_policy(
     let id = NEXT_IMPORT_SECRET_REGISTRATION.fetch_add(1, Ordering::Relaxed);
     let secrets: Vec<String> = known_secrets
         .into_iter()
-        .filter(|secret| secret.len() >= 4)
+        .filter(|secret| !secret.is_empty())
         .collect();
     if !secrets.is_empty() && !scope_paths.is_empty() {
         let mut guard = registered_import_secrets()
@@ -294,7 +293,7 @@ pub(crate) fn scan_authorized_source_secrets(
     excluded_roots: &[&File],
     known_secrets: &[String],
 ) -> Result<()> {
-    if !known_secrets.iter().any(|secret| secret.len() >= 4) {
+    if known_secrets.iter().all(String::is_empty) {
         return Ok(());
     }
     with_thread_import_secret_policy(known_secrets, true, || {
@@ -694,7 +693,7 @@ fn collect_workspace_from_root_in(
     });
     let mut combined_secrets = thread_secrets;
     combined_secrets.extend(scoped_registered_secrets(source, staging_dir));
-    let scanner = SecretScanner::new(&combined_secrets);
+    let scanner = SecretScanner::new(combined_secrets.iter());
     let mut archive = match (scan_only, staging_dir) {
         (false, Some(dir)) => tempfile::NamedTempFile::new_in(dir)?,
         _ => tempfile::NamedTempFile::new()?,
@@ -1003,7 +1002,8 @@ fn read_workspace_archive_scanned<R: Read>(
     staging: Option<&anchored_export::Staging>,
     known_secrets: &[String],
 ) -> Result<ScannedArchive> {
-    let scanner = SecretScanner::new(known_secrets);
+    // Export checks candidate session credentials against its existing minimum length.
+    let scanner = SecretScanner::new(known_secrets.iter().filter(|secret| secret.len() >= 4));
     let mut archive = tar::Archive::new(reader.take(limits.max_archive_bytes() as u64));
     let mut seen = BTreeMap::new();
     let mut directories = BTreeSet::new();
