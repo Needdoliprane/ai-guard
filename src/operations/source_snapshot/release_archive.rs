@@ -388,6 +388,15 @@ mod tests {
         encoder.finish().unwrap()
     }
 
+    fn assert_metadata_rejected(path: &Path, root: &str, expected: &str) {
+        let error = verify(path, root, "release-metadata", "").unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(expected),
+            "expected {expected:?}, got {message}"
+        );
+    }
+
     #[test]
     fn verify_rejects_gzip_zero_bomb_and_decompressed_oversize_member() {
         let tmp = tempfile::tempdir().unwrap();
@@ -444,14 +453,14 @@ mod tests {
 
         let many_path = tmp.path().join("many-20k.tar.gz");
         std::fs::write(&many_path, gz(&base_tar_bytes(root, 20_000))).unwrap();
-        assert!(verify(&many_path, root, "release-metadata", "").is_err());
+        assert_metadata_rejected(&many_path, root, "exceeds maximum member count");
 
-        for (label, bad_mode) in [
-            ("setuid", 0o4755),
-            ("setgid", 0o2755),
-            ("sticky", 0o1755),
-            ("group-write", 0o664),
-            ("world-write", 0o646),
+        for (label, bad_mode, expected) in [
+            ("setuid", 0o4755, "forbidden special mode bits"),
+            ("setgid", 0o2755, "forbidden special mode bits"),
+            ("sticky", 0o1755, "forbidden special mode bits"),
+            ("group-write", 0o664, "group- or world-writable"),
+            ("world-write", 0o646, "group- or world-writable"),
         ] {
             let mut builder = tar::Builder::new(Vec::new());
             add_dir(&mut builder, root, 0o755);
@@ -464,15 +473,12 @@ mod tests {
                 "manifest/sbom.cdx.json",
                 "manifest/SHA256SUMS",
             ] {
-                add_file(&mut builder, &format!("{root}/{req}"), b"ok\n", 0o644);
+                let mode = if req == "NOTICE" { bad_mode } else { 0o644 };
+                add_file(&mut builder, &format!("{root}/{req}"), b"ok\n", mode);
             }
-            add_file(&mut builder, &format!("{root}/extra"), b"ok\n", bad_mode);
             let bad_path = tmp.path().join(format!("{label}.tar.gz"));
             std::fs::write(&bad_path, gz(&builder.into_inner().unwrap())).unwrap();
-            assert!(
-                verify(&bad_path, root, "release-metadata", "").is_err(),
-                "expected rejection for unsafe mode {label} ({bad_mode:#o})"
-            );
+            assert_metadata_rejected(&bad_path, root, expected);
         }
     }
 

@@ -287,6 +287,7 @@ fn non_native_release_frontend_accepts_shipped_icons_and_assets_and_refuses_extr
     let dir = tempfile::tempdir().unwrap();
     let root = format!("ai-guard-{TAG}-frontend");
     let mut members = frontend(true);
+    members.retain(|member| member.path != "assets/app.js");
     for path in [
         "favicon.svg",
         "favicon.ico",
