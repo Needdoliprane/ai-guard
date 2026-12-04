@@ -111,6 +111,16 @@ async fn bounded_io_preserves_capacity_and_first_refusal_between_dispatches() {
     );
 }
 
+#[test]
+fn held_journal_fixture_uses_the_canonical_process_temp_dir() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let expected_parent = fs::canonicalize(std::env::temp_dir()).unwrap();
+    assert_eq!(root.parent(), Some(expected_parent.as_path()));
+    let mode = fs::metadata(root).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
 struct Fixture {
     root: TempDir,
     intent: KubernetesCreateIntentV1,
@@ -120,15 +130,13 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let temporary = if cfg!(target_os = "linux") {
-            std::env::temp_dir()
-        } else {
-            "/private/tmp".into()
-        };
+        let temporary = fs::canonicalize(std::env::temp_dir()).unwrap();
         let root = tempfile::Builder::new()
             .prefix("ai-guard-held-journal-")
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(temporary)
             .unwrap();
+        // A restrictive umask can also remove owner access at creation.
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let authority = KubernetesAuthorityV1::new(
             Uuid::from_u128(1),
