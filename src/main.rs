@@ -648,16 +648,16 @@ fn main() -> Result<()> {
     ) {
         std::process::exit(code);
     }
+    let matches = Cli::command().get_matches();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(8 * 1024 * 1024)
         .build()
         .context("build tokio runtime")?;
-    runtime.block_on(run())
+    runtime.block_on(run(matches))
 }
 
-async fn run() -> Result<()> {
-    let matches = Cli::command().get_matches();
+async fn run(matches: clap::ArgMatches) -> Result<()> {
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     if let Command::Operator(OperatorCommand::Run(command)) = &mut cli.command {
         command.set_explicit_timeout(

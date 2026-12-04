@@ -114,3 +114,18 @@ fn agentsandbox_static_json_has_the_same_delivery_identity_as_the_library() {
     assert!(invalid.stdout.is_empty());
     assert!(!String::from_utf8_lossy(&invalid.stderr).contains("synthetic-private-input"));
 }
+
+#[test]
+fn version_subcommand_help_lists_json_without_configuration() {
+    for flag in ["--help", "-h"] {
+        let output = invoke(TOOLS[0].0, &["version", flag]);
+        assert_eq!(output.status.code(), Some(0), "{flag}");
+        assert!(output.stderr.is_empty());
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.contains("Usage: agentsandbox version"));
+        assert!(help.contains("--json"));
+    }
+    let ambiguous = invoke(TOOLS[0].0, &["version", "--help", "--json"]);
+    assert_eq!(ambiguous.status.code(), Some(2));
+    assert!(ambiguous.stdout.is_empty());
+}
