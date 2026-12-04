@@ -1407,7 +1407,10 @@ export class HumanDashboard {
       if (stopping && !page.items.some((item) => item.resource.resource_id === stopping && this.#offersStop(item))) this.#dialog?.close();
       const selected = this.#selection;
       const updated = selected && page.items.find((item) => item.resource.kind === selected.item.resource.kind && item.resource.resource_id === selected.item.resource.resource_id);
-      if (updated && selected && (!updated.permissions.metadata || selected.view === "content" && !updated.permissions.content)) this.#denySelection("Les droits de cette ressource ont changé. Choisissez une consultation autorisée.");
+      if (selected && !updated) {
+        this.#denySelection("La ressource sélectionnée ne figure pas sur la page relue. Choisissez une ressource affichée pour continuer.");
+        this.#revealNotice();
+      } else if (updated && selected && (!updated.permissions.metadata || selected.view === "content" && !updated.permissions.content)) this.#denySelection("Les droits de cette ressource ont changé. Choisissez une consultation autorisée.");
       else if (updated && this.#selection) {
         this.#selection.item = updated;
         if (!updated.permissions.export) {

@@ -19,6 +19,7 @@ export async function load(url, ctx, next) {
   return next(url, ctx);
 }`)}`, import.meta.url);
 const { SupervisionView, defaultSupervisionPreferences } = await import("../src/supervision-view.ts");
+const { HumanDashboard } = await import("../src/human-view.ts");
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const hash = "a".repeat(64);
@@ -27,6 +28,46 @@ const stopId = "33333333-3333-4333-8333-333333333333";
 const opId = "44444444-4444-4444-8444-444444444444";
 const launchOpId = "55555555-5555-4555-8555-555555555555";
 const future = new Date(Date.now() + 600_000).toISOString();
+
+test("a refreshed page withdraws a selected session and its STOP while other pages remain available", async (t) => {
+  const personal = {
+    ...context("context-a", "personal"),
+    operations: catalogue({ resources_read: own, events_read_metadata: own }),
+  };
+  const reread = Promise.withResolvers();
+  let resourceReads = 0;
+  let dashboard;
+  t.after(() => dashboard?.close());
+  const root = installNodes(t, { fetch: async (path, options) => {
+    if (path === "/api/v1/human/identity") return Response.json({ ...identity(), contexts: [personal] });
+    if (path.startsWith("/api/v1/human/resources")) {
+      resourceReads++;
+      return resourceReads === 1 ? Response.json(page(personal.id, [resource(secondUuid)])) : reread.promise;
+    }
+    if (path.startsWith("/api/v1/human/events") && (options.method ?? "GET") === "GET") return Response.json(page(personal.id));
+    assert.fail("Unexpected request " + path);
+  } });
+  dashboard = new HumanDashboard(root, "fixture-owner", {
+    brand: () => document.createElement("span"), themeButton: () => document.createElement("button"),
+  }, () => assert.fail("Unexpected logout"));
+  const byKey = (key) => root.querySelector(`[data-focus-key="${key}"]`);
+  await dashboard.start();
+  byKey("context-0").click();
+  await tick();
+  byKey("human-refresh").click();
+  await tick();
+  assert.equal(resourceReads, 2);
+  byKey("resource-metadata-0").click();
+  await tick();
+  const stop = byKey(`ss-open-${secondUuid}`);
+  assert.ok(stop, "the current owner can stop the selected session");
+  stop.focus();
+  reread.resolve(Response.json(page(personal.id, [resource(uuid)], { has_more: true, next_cursor: "another-page" })));
+  await tick();
+  assert.ok(!byKey(`ss-open-${secondUuid}`), "STOP requires the selected session to remain visible in the refreshed page");
+  assert.ok(byKey("human-nav-events").disabled, "the previous selection can no longer be opened");
+  assert.match(document.activeElement.textContent, /page relue/);
+});
 
 const stopReceipt = (overrides = {}) => ({
   version: 1,
