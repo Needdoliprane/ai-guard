@@ -131,6 +131,9 @@ fn prove_copy(db: &Connection, tenant_id: &str) -> anyhow::Result<Proven> {
         validate_schema(db, false).context("catalog")?;
         let found = heads(db).context("heads")?;
         Store::validate_metadata(db, tenant_id).context("tenant binding")?;
+        if let Some(detail) = crate::audit::sqlite_integrity_check(db).context("integrity_check")? {
+            anyhow::bail!("integrity_check: SQLite integrity check failed: {detail}");
+        }
         let integrity = Store::check_integrity(db).context("chain")?;
         anyhow::ensure!(
             integrity.valid
@@ -139,9 +142,6 @@ fn prove_copy(db: &Connection, tenant_id: &str) -> anyhow::Result<Proven> {
             "chain: the copied chain does not verify to its head"
         );
         control::validate(db).context("control projections and retention ledger")?;
-        if let Some(detail) = crate::audit::sqlite_integrity_check(db).context("integrity_check")? {
-            anyhow::bail!("integrity_check: SQLite integrity check failed: {detail}");
-        }
         // The durable source anchor names the installation and the source.
         let anchor = review_authority::replay(db)
             .context("source anchor")?
@@ -1137,6 +1137,16 @@ mod c06_tests {
         assert_eq!(
             report.failure.as_ref().map(|f| f.code),
             Some(code::BACKUP_INVALID)
+        );
+        let cause = report
+            .failure
+            .as_ref()
+            .and_then(|f| f.detail.get("cause"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(
+            cause.starts_with("integrity_check:"),
+            "expected SQLite integrity_check cause, got: {cause:?}"
         );
     }
 }

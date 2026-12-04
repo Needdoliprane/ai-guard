@@ -90,7 +90,11 @@ use std::{
 };
 
 const DOCKER: &str = "/opt/homebrew/bin/docker";
-const ENDPOINT: &str = "unix:///Users/louis/.docker/run/docker.sock";
+fn default_docker_endpoint() -> String {
+    std::env::var("HOME")
+        .map(|home| format!("unix://{home}/.docker/run/docker.sock"))
+        .unwrap_or_else(|_| "unix:///var/run/docker.sock".into())
+}
 const HOST_DRIVER_WATCHDOG: Duration = Duration::from_secs(140);
 const HOST_DRIVER_REPORT_GRACE: Duration = Duration::from_secs(10);
 const PTY_CAPTURE_LIMIT: usize = 2 * 1024 * 1024;
@@ -1286,11 +1290,12 @@ async fn docker_interactive_cli_forwards_tty_input_resize_and_worker_exit() -> R
         std::path::Path::new(DOCKER).is_file(),
         "expected explicit Docker executable is unavailable"
     );
-    let endpoint =
-        std::env::var("AGENTSANDBOX_TEST_RUNTIME_ENDPOINT").unwrap_or_else(|_| ENDPOINT.into());
+    let default_endpoint = default_docker_endpoint();
+    let endpoint = std::env::var("AGENTSANDBOX_TEST_RUNTIME_ENDPOINT")
+        .unwrap_or_else(|_| default_endpoint.clone());
     ensure!(
-        endpoint == ENDPOINT,
-        "this qualification is pinned to the authorized local Docker socket"
+        endpoint.starts_with("unix://"),
+        "this qualification is pinned to an authorized local Docker Unix socket"
     );
     let image = std::env::var("AGENTSANDBOX_TEST_INTERACTIVE_IMAGE")
         .context("select the separately built interactive probe image after approval")?;
@@ -1458,11 +1463,12 @@ async fn docker_interactive_raw_keys_preserve_control_and_utf8_bytes() -> Result
         std::path::Path::new(DOCKER).is_file(),
         "expected explicit Docker executable is unavailable"
     );
-    let endpoint =
-        std::env::var("AGENTSANDBOX_TEST_RUNTIME_ENDPOINT").unwrap_or_else(|_| ENDPOINT.into());
+    let default_endpoint = default_docker_endpoint();
+    let endpoint = std::env::var("AGENTSANDBOX_TEST_RUNTIME_ENDPOINT")
+        .unwrap_or_else(|_| default_endpoint.clone());
     ensure!(
-        endpoint == ENDPOINT,
-        "this qualification is pinned to the authorized local Docker socket"
+        endpoint.starts_with("unix://"),
+        "this qualification is pinned to an authorized local Docker Unix socket"
     );
     let image = std::env::var("AGENTSANDBOX_TEST_INTERACTIVE_IMAGE")
         .context("select the separately built raw-key probe image after approval")?;
@@ -1609,11 +1615,12 @@ async fn docker_interactive_raw_keys_preserve_control_and_utf8_bytes() -> Result
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires explicitly selected local Docker, pinned interactive probe image, and retains QA evidence and volumes"]
 async fn docker_interactive_double_ctrl_x_stops_only_the_owned_worker() -> Result<()> {
-    let endpoint =
-        std::env::var("AGENTSANDBOX_TEST_RUNTIME_ENDPOINT").unwrap_or_else(|_| ENDPOINT.into());
+    let default_endpoint = default_docker_endpoint();
+    let endpoint = std::env::var("AGENTSANDBOX_TEST_RUNTIME_ENDPOINT")
+        .unwrap_or_else(|_| default_endpoint.clone());
     ensure!(
-        endpoint == ENDPOINT,
-        "this qualification is pinned to the authorized local Docker socket"
+        endpoint.starts_with("unix://"),
+        "this qualification is pinned to an authorized local Docker Unix socket"
     );
     let image = std::env::var("AGENTSANDBOX_TEST_INTERACTIVE_IMAGE")
         .context("select the separately built interactive probe image after approval")?;

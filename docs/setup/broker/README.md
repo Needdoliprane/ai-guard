@@ -280,7 +280,12 @@ AIGUARD_ENFORCER_ROLE="full3-local"
 # First start (creates a fresh sealed Full3 enforcer role):
 "$AIGUARD_BIN" broker serve --config "$AIGUARD_BROKER_CONFIG" --enforcer-full3-new "$AIGUARD_ENFORCER_ROLE"
 
-# Subsequent restarts (connects to the existing sealed Full3 role):
+# Cold restart after a clean foreground shutdown (all confirmed journal jobs settled):
+# create a new fresh sealed role name to preserve the confirmed journal history and reopen admissions:
+"$AIGUARD_BIN" broker serve --config "$AIGUARD_BROKER_CONFIG" --enforcer-full3-new "${AIGUARD_ENFORCER_ROLE}-2"
+
+# Reconnect to an already-running, independently supervised sealed Full3 role
+# (cold guardian recovery leaves new admissions fenced until reconciled):
 "$AIGUARD_BIN" broker serve --config "$AIGUARD_BROKER_CONFIG" --enforcer-full3-existing "$AIGUARD_ENFORCER_ROLE"
 ```
 

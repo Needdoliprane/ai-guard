@@ -346,6 +346,7 @@ fn excluded_name(name: &str) -> bool {
         ".npmrc",
         ".pypirc",
         ".netrc",
+        ".envrc",
         "id_rsa",
         "id_ed25519",
         "id_ecdsa",
@@ -354,6 +355,7 @@ fn excluded_name(name: &str) -> bool {
     .contains(&name.as_str())
         || name == ".env"
         || name.starts_with(".env.")
+        || name.ends_with(".env")
         || name.starts_with("credentials.")
         || [".pem", ".key", ".p12", ".pfx", ".keystore"]
             .iter()
@@ -385,24 +387,28 @@ fn export_policy_name(name: &str) -> String {
     folded
 }
 
-// Share the export reserved-name projection at this narrow private boundary.
+// Share the sensitive-subpath projection at this narrow private boundary.
 // Agent rules/commands and ordinary directories named audit remain source.
 fn excluded_private_audit_path(path: &Path) -> bool {
     let mut claude = false;
+    let mut docker = false;
     for component in path.components() {
         let Component::Normal(name) = component else {
             claude = false;
+            docker = false;
             continue;
         };
         let Some(name) = name.to_str() else {
             claude = false;
+            docker = false;
             continue;
         };
         let name = export_policy_name(name);
-        if claude && name == "audit" {
+        if (claude && name == "audit") || (docker && name == "config.json") {
             return true;
         }
         claude = name == ".claude";
+        docker = name == ".docker";
     }
     false
 }
@@ -871,7 +877,11 @@ fn collect_workspace_from_root_in(
 
 pub fn validate_relative_path(path: &Path) -> Result<PathBuf> {
     let text = path.to_str().context("archive path must be UTF-8")?;
-    if text.contains('\\') || text.contains(':') || text.contains('\0') || text.len() > 4096 {
+    if text.contains('\\')
+        || text.contains(':')
+        || text.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+        || text.len() > 4096
+    {
         bail!("unsafe archive path");
     }
     let mut result = PathBuf::new();
@@ -2576,6 +2586,48 @@ mod export_policy_regression_tests {
             assert!(is_import_secret_policy_refusal(&err));
             assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
         }
+    }
+
+    #[test]
+    fn workspace_import_excludes_envrc_dotenv_docker_config_and_rejects_control_chars() {
+        for bad in [
+            "bad\nname.txt",
+            "bad\rname.txt",
+            "bad\tname.txt",
+            "bad\x1bname.txt",
+        ] {
+            assert!(
+                validate_relative_path(Path::new(bad)).is_err(),
+                "control character in {bad:?} must be rejected"
+            );
+        }
+        assert!(excluded_name(".envrc"));
+        assert!(excluded_name("prod.env"));
+        assert!(excluded_private_audit_path(Path::new(
+            ".docker/config.json"
+        )));
+        assert!(excluded_private_audit_path(Path::new(
+            "sub/.docker/config.json"
+        )));
+        assert!(!excluded_private_audit_path(Path::new("config.json")));
+
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let project = root.path().join("project");
+        fs::create_dir_all(project.join(".docker")).unwrap();
+        fs::write(project.join(".envrc"), b"export SECRET=1").unwrap();
+        fs::write(project.join("prod.env"), b"SECRET=2").unwrap();
+        fs::write(project.join(".docker/config.json"), b"{\"auths\":{}}").unwrap();
+        fs::write(project.join("keep.txt"), b"hello").unwrap();
+
+        let source = AuthorizedSource::open(&project, std::slice::from_ref(&project)).unwrap();
+        let prepared = source.prepare(Limits::default(), &[]).unwrap();
+        assert!(prepared.manifest.contains_key("keep.txt"));
+        assert!(!prepared.manifest.contains_key(".envrc"));
+        assert!(!prepared.manifest.contains_key("prod.env"));
+        assert!(!prepared.manifest.contains_key(".docker/config.json"));
     }
 }
 pub fn diff_manifests(before: &Manifest, after: &Manifest) -> Vec<FileChange> {

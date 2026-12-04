@@ -5179,12 +5179,18 @@ fn verify_fresh_installation(
             "fresh enforcer journal inventory is incomplete"
         );
         if let Some(report) = report {
-            // Conservative initial cutover: only an empty confirmed profile is
-            // accepted. Existing jobs keep their original guardian authority.
-            // No empty/unknown projection is treated as proof of no old Arm.
+            // Fresh genesis requires a complete confirmed journal whose every
+            // recorded job is durably settled with zero live or unretired Arms.
+            // Any unsettled job keeps its original guardian authority and
+            // refuses fresh genesis.
             ensure!(
-                !report.incomplete() && report.jobs().is_empty(),
-                "fresh enforcer requires empty confirmed journal profiles"
+                !report.incomplete()
+                    && report.issues().is_empty()
+                    && report
+                        .jobs()
+                        .iter()
+                        .all(|job| job.is_settled_for_fresh_genesis()),
+                "fresh enforcer requires empty or fully settled confirmed journal profiles"
             );
             report.revalidate()?;
             reports.push(report);

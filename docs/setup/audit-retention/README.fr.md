@@ -95,7 +95,7 @@ Les bases natives V1 portent la capacité de rétention dès leur création ; la
 
 ## Procédure étape par étape (base native V1 d’un tenant)
 
-Exécuter chaque commande avec le compte de contrôle, les mêmes `--max-events`, `--audit-max-bytes` et arguments de sources possédées (`"${OWNED[@]}"`) que le gateway. Arrêter d’abord le gateway, le dashboard et les brokers du tenant ; chaque sous-commande exige `--confirm-control-stopped`. C’est une attestation de l’opérateur, pas un fencing à l’exécution ; les commandes tiennent aussi le verrou du propriétaire et le verrou d’écriture SQLite pendant leur transaction vérifiée. Les bases natives V1 intègrent déjà la capacité de rétention dès leur création (aucun `install` ni chemin `--data` Legacy n’existe en V1).
+Exécuter chaque commande avec le compte de contrôle, les mêmes `--max-events` et arguments de sources possédées (`"${OWNED[@]}"`) que le gateway. Arrêter d’abord le gateway, le dashboard et les brokers du tenant ; chaque sous-commande exige `--confirm-control-stopped`. C’est une attestation de l’opérateur, pas un fencing à l’exécution ; les commandes tiennent aussi le verrou du propriétaire et le verrou d’écriture SQLite pendant leur transaction vérifiée. Les bases natives V1 intègrent déjà la capacité de rétention dès leur création (aucun `install` ni chemin `--data` Legacy n’existe en V1).
 
 1. **Facultatif, recommandé avec les points de contrôle signés.** Signer la tête courante (`ai-guard-audit-checkpoint create`) et laisser le détenteur de l’ancre avancer l’ancre indépendante.
 2. **Planifier.** Rien n’est écrit :
