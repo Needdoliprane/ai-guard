@@ -26,7 +26,7 @@ En mode autonome, le gateway renvoie un 404 vide, sans en-tête `Allow`, pour le
 | `GET /v1/policy/summary` | `200` | `200` | `401 UNAUTHORIZED` |
 | `GET /v1/audit/{audit_ref}` | `200` | `200` | `401 UNAUTHORIZED` |
 
-L'authentification Bearer et le contrôle éventuel du certificat mTLS s'exécutent **avant** la lecture du corps JSON et la résolution des paramètres de route. Le `tenant_id` provient exclusivement du jeton authentifié (jamais du payload).
+L'authentification Bearer et le contrôle éventuel du certificat mTLS s'exécutent **avant** la lecture du corps JSON et la résolution des paramètres de route. Le `tenant_id` provient exclusivement du jeton authentifié (jamais du payload). Le gateway refuse les attributs réservés `tenant`, `tenant_id` et `credential_role` avec `400 INVALID_REQUEST` avant tout enregistrement de décision.
 
 ### Versionnement négocié (`v1` fermé vs `v1.1` étendu)
 

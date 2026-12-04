@@ -1911,8 +1911,43 @@ async fn aig_v1_11_rbac_runner_vs_viewer_and_multi_tenant_isolation() {
         "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "strict",
         &["path:/projects/alpha/b.rs"],
-        &[("tenant_id", "tenant-a")], // spoofing attempt MUST be ignored!
+        &[],
     );
+
+    // The authenticated tenant owns the receipt. Reject a body-supplied selector before writing it.
+    let mut supplied_selector = b_eval.clone();
+    supplied_selector["attributes"]["tenant_id"] = json!("tenant-a");
+    let (status, _, body) = send_req(
+        &app,
+        Method::POST,
+        "/v1/evaluate",
+        Some(RUNNER_B),
+        Some(CONTRACT_V1),
+        Some(&shared_req_id),
+        &[],
+        Some("application/json"),
+        Some(serde_json::to_vec(&supplied_selector).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error: GuardErrorResponseV1 = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error.error.code, GuardErrorCodeV1::InvalidRequest);
+    for viewer in [VIEWER_A, VIEWER_B] {
+        let (status, _, _) = send_req(
+            &app,
+            Method::GET,
+            &format!("/v1/audit/eval:{b_eval_id}"),
+            Some(viewer),
+            Some(CONTRACT_V1),
+            None,
+            &[],
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
     let (st_b, _, _) = send_req(
         &app,
         Method::POST,
