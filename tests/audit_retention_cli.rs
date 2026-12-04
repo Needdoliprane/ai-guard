@@ -130,6 +130,47 @@ fn os(value: &str) -> &OsStr {
     OsStr::new(value)
 }
 
+fn audit_positions(install: &Path) -> Vec<(i64, String, String)> {
+    let database = install.join("tenants").join(TENANT).join("audit.sqlite");
+    let connection = rusqlite::Connection::open_with_flags(
+        database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    let mut statement = connection
+        .prepare("SELECT seq, kind, hash FROM events ORDER BY seq")
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn check_documented_opening(install: &Path, before: &[(i64, String, String)], instruction: &str) {
+    let after = audit_positions(install);
+    let suffix = after
+        .strip_prefix(before)
+        .expect("existing events are preserved");
+    let [(_, kind, _)] = suffix else {
+        panic!("one new audit event per native opening, found {suffix:?}");
+    };
+    assert_eq!(kind, "control.review_authority.incarnation");
+    for guide in [
+        include_str!("../docs/setup/audit-retention/README.md"),
+        include_str!("../docs/setup/audit-retention/README.fr.md"),
+    ] {
+        let line = guide
+            .lines()
+            .find(|line| line.starts_with(instruction))
+            .expect(instruction);
+        assert!(
+            line.contains(kind.as_str()),
+            "the operator instruction must identify the event written on opening: {line}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn native_owned_backup_export_verify_and_plan_through_the_binary() {
     let dir = support::private_tempdir();
@@ -259,6 +300,7 @@ async fn native_owned_backup_export_verify_and_plan_through_the_binary() {
     assert_eq!(exported.status.code(), Some(0), "{exported:?}");
     assert_eq!(document(&exported)["archive"]["purpose"], "export");
 
+    let before_verify = audit_positions(&install);
     let verified_export = run_cli(
         "audit-retention",
         &[
@@ -289,6 +331,7 @@ async fn native_owned_backup_export_verify_and_plan_through_the_binary() {
     let verified_export = document(&verified_export);
     assert_eq!(verified_export["verdict"], "verified");
     assert_eq!(verified_export["exports_verified"], 1);
+    check_documented_opening(&install, &before_verify, "`verify` ");
 
     // Tampering with the exported events fails verification with exit code 2.
     let records = export_dir.join("events.jsonl");
@@ -325,6 +368,7 @@ async fn native_owned_backup_export_verify_and_plan_through_the_binary() {
         &policy,
         br#"{"version":1,"min_age_seconds":86400,"keep_recent_events":1,"max_segment_events":1000,"classes":["ordinary","human_read"]}"#,
     );
+    let before_plan = audit_positions(&install);
     let planned = run_cli(
         "audit-retention",
         &[
@@ -350,6 +394,7 @@ async fn native_owned_backup_export_verify_and_plan_through_the_binary() {
     .await;
     assert_eq!(planned.status.code(), Some(2), "{planned:?}");
     assert_eq!(document(&planned)["code"], "nothing_to_reclaim");
+    check_documented_opening(&install, &before_plan, "2. **Plan");
 }
 
 #[tokio::test]
