@@ -562,37 +562,46 @@ impl DeferredRun {
         // Starting consumes it; it never competes for a new slot after ACK.
         let result = owner.start(async move {
             let mut staged_archive = StagedSessionArchiveGuard::new(config_dir, operation);
-            if stopping.load(Ordering::SeqCst) {
-                job.result(Some(BrokerErrorCodeV1::Unavailable));
-                let _ = staged_archive.purge_now();
-                drop(import_secrets);
-                // No executor was entered. The caller-visible refusal leaves
-                // no unconfirmed task effect for the shutdown owner to join.
-                return Ok(());
+            let outcome = if stopping.load(Ordering::SeqCst) {
+                None
+            } else {
+                Some(executor.run(operation, &context).await)
+            };
+            if staged_archive.purge_now().is_err() {
+                let code = BrokerErrorCodeV1::NeedsReconciliation;
+                write_bounded_broker_diagnostic(&json!({
+                    "version": 1,
+                    "component": "broker",
+                    "event": "staged_archive_cleanup_failed",
+                    "operation_id": operation,
+                    "reason_code": code,
+                }));
+                job.result(Some(code));
+                return Err(code);
             }
-            let outcome = executor.run(operation, &context).await;
             let result = match outcome {
-                Ok(BatchOutcome::AwaitingReview) => {
-                    job.result(None);
-                    let _ = staged_archive.purge_now();
+                None => {
+                    // The service stopped before entering the executor.
+                    job.result(Some(BrokerErrorCodeV1::Unavailable));
                     Ok(())
                 }
-                Ok(BatchOutcome::AbandonedBeforeClaim(abandoned)) => {
+                Some(Ok(BatchOutcome::AwaitingReview)) => {
                     job.result(None);
-                    let _ = staged_archive.purge_now();
+                    Ok(())
+                }
+                Some(Ok(BatchOutcome::AbandonedBeforeClaim(abandoned))) => {
+                    job.result(None);
                     // These are retained Created/F facts; dropping their data
                     // owners neither cleans the instance nor releases quota.
                     drop(abandoned);
                     Ok(())
                 }
-                Ok(_) => {
+                Some(Ok(_)) => {
                     job.result(None);
                     let _ = job.set_source(None);
-                    let _ = staged_archive.purge_now();
                     Ok(())
                 }
-                Err(_) => {
-                    let _ = staged_archive.purge_now();
+                Some(Err(_)) => {
                     // Distinguish known pre-start failures (no worker container
                     // created, runtime effect known) from unknown runtime
                     // effects so a transient import/preparation failure does

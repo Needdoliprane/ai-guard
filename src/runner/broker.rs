@@ -706,6 +706,8 @@ pub(crate) fn purge_staged_session_archive(config_dir: &Path, operation_id: Uuid
         .private_entry(std::ffi::OsStr::new(&archive_name))?
         .is_none()
     {
+        // A previous unlink may have succeeded before synchronizing its parent failed.
+        sessions.sync()?;
         return Ok(false);
     }
     #[cfg(unix)]
@@ -720,6 +722,7 @@ pub(crate) fn purge_staged_session_archive(config_dir: &Path, operation_id: Uuid
         if unlinked < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::NotFound {
+                sessions.sync()?;
                 return Ok(false);
             }
             return Err(err).context("failed to unlink staged session archive");
@@ -764,8 +767,9 @@ impl StagedSessionArchiveGuard {
     }
 
     pub(crate) fn purge_now(&mut self) -> Result<bool> {
+        let removed = purge_staged_session_archive(&self.config_dir, self.operation_id)?;
         self.armed = false;
-        purge_staged_session_archive(&self.config_dir, self.operation_id)
+        Ok(removed)
     }
 }
 
@@ -781,6 +785,32 @@ impl Drop for StagedSessionArchiveGuard {
 mod staged_archive_cleanup_tests {
     use super::*;
     use std::{fs, io::Write, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn staged_session_archive_retries_failed_purge_after_private_mode_is_restored() -> Result<()> {
+        let temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let config_dir = temp.path().canonicalize()?.join("config");
+        let sessions = Directory::open_or_create(&config_dir)?.child("sessions")?;
+        let operation = Uuid::new_v4();
+        let name = format!("{operation}.tar");
+        let archive = sessions.path().join(&name);
+        let file = sessions.create_private_entry(std::ffi::OsStr::new(&name))?;
+        file.set_permissions(fs::Permissions::from_mode(0o400))?;
+        drop(file);
+
+        let mut guard = StagedSessionArchiveGuard::new(config_dir, operation);
+        assert!(guard.purge_now().is_err());
+        assert!(archive.try_exists()?);
+        fs::set_permissions(&archive, fs::Permissions::from_mode(0o600))?;
+        drop(guard);
+        assert!(
+            !archive.try_exists()?,
+            "a rejected first purge must leave the guard armed"
+        );
+        Ok(())
+    }
 
     #[test]
     fn staged_session_archive_guard_purges_on_drop_and_after_successful_import() {
