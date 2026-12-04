@@ -1,5 +1,24 @@
 # Validation courante
 
+## 4 décembre 2026 — intégration `run-15` (12 patches), clôture du rejeu `request_id` secondaire et fusion Cible B `0fc29ef6` (`feat/unleash-guard-v1`)
+
+Passe exécutée sur macOS ARM64 (Rust 1.99.1, `TMPDIR=/private/tmp`, zéro appel API fournisseur payant, zéro modification sur les dépôts externes `Unleash` ou `ovpt-aifm`) sur la base `110938ea` :
+
+- **Intégration des 12 patches `run-15` (arbre exact vérifié `789d0fc4dbd5d3d8a018b875fa7f5c6c02d597d0`)** : encodeur JCS `serde_jcs 0.2.0` (`ryu-js 0.2.2`, cache hors ligne et garde-fou licences 339 crates OK) + bornes d’entiers exacts IEEE 754 `2^53 - 1` (`15-05`), fermeture opaque `404` des namespaces machine désactivés en Mode 1 y compris avec en-têtes navigateur (`15-07`), documentation du schéma dédié `ai-guard.mission-admission.v1` et enveloppes d’erreur C12, décodage complet des noms X.509 / multi-RDN / SAN et annulation des handshakes TLS en arrêt (`15-08`), vérification complète du contenu des projections GuardPort contre la chaîne `events` et `response_sha256` (`15-03`), normalisation POSIX + localité modèle `local_only` + inventaire complet des ressources (`15-04`), négociation HTTP et schémas Draft 2020-12 fermés (`15-06`), contrôle transactionnel du budget/politique/révocation au `COMMIT` + liaison complète du contexte d’approbation Phase 1 → Phase 2 + idempotence `request_id` inter-tables (`15-01`/`15-02`/`15-09`), exactitude des reçus historiques et séparation `503 SERVICE_UNAVAILABLE` vs `500 AUDIT_INTEGRITY_ERROR` (`15-03`), rectificatif Store15 vs Store16 dans le handoff (`15-10`) et planification rétention Store16, rejet du sélecteur de tenant dans `attributes` sans écriture dans aucun store.
+- **Clôture de l’écart P1 ouvert par la revue indépendante `run-15` (identifiant de transport secondaire)** :
+  - `src/audit/guard_v1.rs` et `src/api/guard_v1.rs` persistent tout `request_id` secondaire admis lors d’un rejeu idempotent d’évaluation ou de révocation via un événement chaîné `control.guard_v1.request_alias` dans `events` (sans nouvelle table SQLite, 100 % compatible Store15/Store16, sans dupliquer l’événement de décision/révocation, et validé au rejeu par `validate_replay_event`).
+  - `GET /v1/audit/req:<secondary_request_id>` résout durablement le reçu engagé même après redémarrage complet du `Store`, et toute réutilisation ultérieure de ce `request_id` secondaire pour une autre évaluation ou révocation échoue en `409 IDEMPOTENCY_CONFLICT` (`secondary_replay_request_id_is_durably_queryable_and_reserved_across_restart` **PASS**, `docs/unleash-guard-v1.md` mis à jour).
+- **Fusion propre de Cible B (`0fc29ef6`)** : hérite des 7 patches `run-14` et des correctifs `R14-04` (isolation `Lane::Control` + rejeu pré-transaction `Store.db`) et `04-007` (sortie propre des gardiens orphelins reparentés PID 1).
+- **Preuves exécutées localement (macOS ARM64, `TMPDIR=/private/tmp`)** :
+  - `cargo fmt --all -- --check` **PASS**, `cargo clippy --locked --offline --all-targets --features mysql-storage -- -D warnings` **0 avertissement**, `cargo clippy --locked --offline --all-targets --no-default-features -- -D warnings` **0 avertissement**.
+  - `cargo test --locked --offline --test guard_v1_integration` : **36/36 PASS** (`1,36 s`).
+  - `cargo test --locked --offline --test aifm_023_integration` : **29/29 PASS** (`13,32 s`).
+  - `cargo test --locked --offline --test broker_presence_cli` : **5/5 PASS** (`33,38 s`, 0 erreur `503` amont inattendue).
+  - `cargo test --locked --offline --test release_workflow_guard` : **19/19 PASS** (`3,79 s`) ; `jev_contract` : **3/3 PASS** (`0,15 s`).
+  - Tests unitaires ciblés (`guard_v1::`, `tls::tests`, `api::human_sources::tests::modern_route_matrix`) : **41 passed, 0 failed, 1 ignored** (`5,53 s`).
+  - `third_party_notices -- check --for-release` : **339 linked crates accepted** (incluant `serde_jcs 0.2.0` et `ryu-js 0.2.2`).
+- **Limites inter-dépôts et infrastructure conservées explicitement** : côté **OVPT AIFM** (`e05b40f7`), `GuardClient.observe_admission` attend encore `ai-guard.mission-observation.v1` au lieu de `ai-guard.mission-admission.v1` et la politique C12 omet `sh`/`bash`/`curl`/`wget` ; côté **Unleash** (`503d7a5c`), l’adaptateur ne transporte pas encore tous les sujets révocables / POST `/v1/revocations` / Phase 2 distante / `x-unleash-timeout-ms` ; moteurs Docker/Podman/Keycloak, G11 sur cluster Kubernetes réel et G12 sur GitHub Actions restent hors qualification.
+
 ## 4 décembre 2026 — intégration Unleash ↔ AI-Guard (`GuardPort v1` / `EXT-GUARD`, branche `feat/unleash-guard-v1`)
 
 Passe exécutée sur macOS ARM64 (Rust 1.99.1, zéro appel API fournisseur payant, zéro crate Cargo ajoutée, zéro modification du dépôt Unleash `503d7a5c` / mandat `d5ed90ab`) sur la base `322eac43` :

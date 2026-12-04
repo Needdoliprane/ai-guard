@@ -1036,9 +1036,22 @@ async fn aig_v1_05_dual_idempotency_and_409_conflict() {
         &r3.canonical_signing_bytes().unwrap(),
         r3.signature_sha256.as_deref().unwrap(),
     ));
+    // Secondary replay request_id commits one durable alias event without duplicating the decision.
+    let events_after_secondary = store.events(&EventQuery::default()).unwrap();
+    assert_eq!(events_after_secondary.len(), count_after_first + 1);
     assert_eq!(
-        store.events(&EventQuery::default()).unwrap().len(),
-        count_after_first
+        events_after_secondary
+            .iter()
+            .filter(|e| e.event.kind == "control.guard_v1.evaluate")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events_after_secondary
+            .iter()
+            .filter(|e| e.event.kind == "control.guard_v1.request_alias")
+            .count(),
+        1
     );
 
     // Divergent intent_digest under same request_id -> 409 IDEMPOTENCY_CONFLICT
