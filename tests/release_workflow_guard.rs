@@ -644,6 +644,59 @@ fn qualification_validates_the_release_tag_and_uploads_only_an_allow_list() {
 }
 
 #[test]
+fn manual_release_notes_limit_counts_utf8_bytes() {
+    let steps = run_blocks(&job(&workflow("release.yaml"), "verify"));
+    let selection = steps
+        .iter()
+        .find(|step| step.contains("INPUT_RELEASE_NOTES"))
+        .and_then(|step| step.strip_prefix("|\n"))
+        .expect("manual release selection script");
+    let scratch = tempfile::tempdir().unwrap();
+    let at_limit = "é".repeat(4096);
+    for (ending, expected_code) in [("", 0), (".", 1), ("é", 1)] {
+        let notes = format!("{at_limit}{ending}");
+        let receipt = scratch.path().join(format!("output-{}", notes.len()));
+        let result = Command::new("/bin/bash")
+            .arg("-c")
+            .arg(selection)
+            .env_clear()
+            .envs([
+                ("PATH", "/usr/bin:/bin"),
+                ("LC_ALL", "C.UTF-8"),
+                ("GITHUB_REF", "refs/heads/main"),
+                ("INPUT_VERSION", "0.0.1"),
+                ("INPUT_TAG", ""),
+                ("INPUT_RELEASE_NAME", ""),
+                ("INPUT_PRERELEASE", "auto"),
+                ("INPUT_DRAFT", "true"),
+                ("INPUT_PLATFORMS", "core"),
+            ])
+            .env("TMPDIR", scratch.path())
+            .env("GITHUB_OUTPUT", &receipt)
+            .env("INPUT_RELEASE_NOTES", &notes)
+            .output()
+            .expect("run manual selection without Git or GitHub");
+        assert_eq!(
+            result.status.code(),
+            Some(expected_code),
+            "release notes of {} UTF-8 bytes",
+            notes.len()
+        );
+        if expected_code == 0 {
+            assert!(
+                fs::read_to_string(receipt)
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == "tag=v0.0.1")
+            );
+        } else {
+            assert!(String::from_utf8_lossy(&result.stdout).contains("exceeds 8192 bytes"));
+            assert!(!receipt.exists());
+        }
+    }
+}
+
+#[test]
 fn manual_release_workflow_supports_tag_dispatch_inputs_and_multi_platform_builds() {
     let release = workflow("release.yaml");
     for input in [
