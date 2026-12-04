@@ -7,6 +7,12 @@
 
 ---
 
+## Rectificatif du 4 décembre 2026 pour le gel `110938ea`
+
+Le journal historique ci-dessous désigne le stockage créé par `human-sources initialize-native` comme un Store16. Au gel, cette commande sélectionne `FreshTenantProfile::Store15` dans `src/gateway_config/human_sources.rs`. Le format constaté par `PRAGMA user_version` est 15. Les résultats de cette recette concernent le Store15. Une recette Store16 doit demander explicitement `FreshTenantProfile::Store16` au constructeur de sources possédées, contrôler la version 16 et son événement de genèse sur la base créée, puis démarrer le gateway avec ces sources.
+
+Les nombres de dépendances et de tests des sections suivantes se rapportent à la livraison initiale. La série de remédiation aligne l’encodeur avec `serde_jcs 0.2.0` du client et ajoute sa dépendance transitive `ryu-js 0.2.2` au verrou. Les tests de conformité étendent les huit vecteurs publiés à des nombres dont la représentation décimale diffère entre encodeurs.
+
 ## 1. Résumé de l'implémentation livrée
 
 | Domaine | Fichiers créés / modifiés | Résumé |
