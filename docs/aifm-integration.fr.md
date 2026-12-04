@@ -170,7 +170,7 @@ Les **10** routes ci-dessous sont exposées exclusivement sous `/api/v1/installa
   - `mission` : objet complet `MissionAssignmentV1`
   - `identity` : `WorkloadIdentityV1` vérifiée (`issuer`, `subject`, `tenant_id`, `installation_id`, `instance_id = pod_uid observé`), ou `null` avant observation du Pod
   - `observed_at` (Unix `i64`), `revocation_reason` (nullable), `revoked_at` (Unix `i64` nullable)
-- **Consommateur** : directement consommée par `observe_admission(mission_id)` côté AIFM C12. Recontrôle `now >= mission.expires_at` après la réconciliation Kubernetes asynchrone afin qu'une mission expirée ne soit jamais retournée avec `accepted: true`.
+- Le gateway revérifie l’expiration de la mission après réconciliation Kubernetes. Dans OVPT AIFM `17300b33`, `GuardClient.observe_admission` attend `ai-guard.mission-observation.v1` sur cette route. Il renvoie `GuardUnavailable` même pour un Pod admis dont l’observation est à jour. C12 doit reconnaître le schéma d’admission sur cet endpoint pour exploiter le résultat.
 
 ### 9. `POST /api/v1/installations/{installation_id}/mission-operations/{operation_id}/cancel`
 
@@ -358,7 +358,7 @@ sequenceDiagram
 
 ### Invariants de coordination C12 et Unleash
 
-1. **Vérification d'admission par C12** : AIFM C12 ne fait jamais confiance à une auto-déclaration du worker ; il appelle `observe_admission(mission_id)` sur `GET /api/v1/installations/{installation_id}/missions/{mission_id}/admission` (`schema_version: "ai-guard.mission-admission.v1"`) et vérifie `accepted == true`, `identity.instance_id == pod_uid observé`, `issuer`, `subject`, `tenant_id`, `installation_id` et `mission`.
+1. C12 doit consulter l’endpoint d’admission décrit en section 8 et vérifier `accepted == true`, `identity.instance_id == pod_uid observé`, `issuer`, `subject`, `tenant_id`, `installation_id` et `mission` avant de remettre la mission au worker.
 2. **Barrière `emit_once` / `already_consumed`** : aucune tâche métier ne démarre avant réception explicite d'`emit_once` sur le contrat prévu `claim-start` ; un rejeu après perte d'ACK reçoit `already_consumed` et interdit tout double démarrage.
 3. **Séparation des versions AIFM vs Unleash (`c6ce57da`)** : une release AIFM (ex. `abc@7`) est distincte de la version locale initiale (`1`) d'un daemon Unleash neuf. La publication de `abc@8` après attribution de `abc@7` laisse intacts les octets `fetch` de `abc@7` et bloque toute resoumission régressive tardive.
 4. **Fixture synthétique `j05`** : le parcours nominal `j05` exerce `format_lot` (`LOT07 -> LOT-07`) dans un conteneur isolé gVisor, réseau `deny-all`, sans jeton projeté et sans `initContainer` `bootstrap`.

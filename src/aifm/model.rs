@@ -327,8 +327,7 @@ pub struct MissionObservationV1 {
     pub revoked_at: Option<i64>,
 }
 
-/// Wire-compatible superset of AIFM C12's `Admission` observation consumed by
-/// `GuardClient.observe_admission(mission_id)`.
+/// Wire projection served by the installation-scoped mission admission endpoint.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MissionAdmissionViewV1 {

@@ -170,7 +170,7 @@ All **10** endpoints below are served exclusively under `/api/v1/installations/{
   - `mission`: complete `MissionAssignmentV1` object
   - `identity`: verified `WorkloadIdentityV1` (`issuer`, `subject`, `tenant_id`, `installation_id`, `instance_id = observed pod_uid`), or `null` before Pod observation
   - `observed_at` (Unix `i64`), `revocation_reason` (nullable), `revoked_at` (nullable Unix `i64`)
-- **Consumer**: consumed directly by AIFM C12 `observe_admission(mission_id)`. Re-evaluates `now >= mission.expires_at` after async Kubernetes reconciliation so an expired mission is never returned with `accepted: true`.
+- The gateway checks the mission expiry again after Kubernetes reconciliation. In OVPT AIFM `17300b33`, `GuardClient.observe_admission` expects `ai-guard.mission-observation.v1` on this route. It returns `GuardUnavailable` even for a current, accepted Pod. C12 must recognize the admission schema on this endpoint before it can consume that result.
 
 ### 9. `POST /api/v1/installations/{installation_id}/mission-operations/{operation_id}/cancel`
 
@@ -358,7 +358,7 @@ sequenceDiagram
 
 ### C12 and Unleash Coordination Invariants
 
-1. **Admission verification by C12**: AIFM C12 never trusts worker self-declarations; it calls `observe_admission(mission_id)` against `GET /api/v1/installations/{installation_id}/missions/{mission_id}/admission` (`schema_version: "ai-guard.mission-admission.v1"`) and checks `accepted == true`, `identity.instance_id == observed pod_uid`, `issuer`, `subject`, `tenant_id`, `installation_id`, and `mission`.
+1. C12 must read the admission endpoint documented in section 8 and verify `accepted == true`, `identity.instance_id == observed pod_uid`, `issuer`, `subject`, `tenant_id`, `installation_id` and `mission` before releasing the assignment to the worker.
 2. **`emit_once` / `already_consumed` barrier**: zero business tasks start before receiving `emit_once` on the planned `claim-start` contract; replay after ACK loss receives `already_consumed` and forbids duplicate execution.
 3. **AIFM vs Unleash (`c6ce57da`) version separation**: an AIFM release (e.g. `abc@7`) is distinct from a fresh Unleash daemon's initial local version (`1`). Publishing `abc@8` after assigning `abc@7` keeps `abc@7` fetch bytes immutable while rejecting regressive late re-submissions.
 4. **Synthetic `j05` fixture**: nominal `j05` exercises `format_lot` (`LOT07 -> LOT-07`) inside a gVisor-isolated, `deny-all` network worker with zero projected token and zero bootstrap `initContainer`.

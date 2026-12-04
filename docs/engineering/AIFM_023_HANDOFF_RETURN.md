@@ -32,7 +32,7 @@ Les **10** routes Mode 2 sont servies exclusivement sous `/api/v1/installations/
 | 5 | `GET /policy-observation` | `read`, `policy_admin`, `mission_operator` | Lecture live de `ai-guard.policy-observation.v1` (`fresh`, `replica_divergent`, `instance_id`, `policy_generation`) ; bloque tout démarrage (`503 POLICY_DIVERGENT`) si périmée ou divergente |
 | 6 | `POST /mission-operations` | `mission_operator` | Schéma fermé `ai-guard.mission-operation-request.v1` ; 3 profils canoniques seuls (`j05`, `readiness-probe`, `bootstrap-abc-v1`) ; `202 Accepted` Job créé (`200 OK` rejeu exact), `429 QUOTA_EXCEEDED` (`retryable=true`), `503 SANDBOX_NOT_QUALIFIED` (`retryable=false`, gVisor ou `NetworkPolicy` `j05` absent, 0 Job créé), `503 SERVICE_UNAVAILABLE` (`retryable=true`) ; intention pré-CREATE durable |
 | 7 | `GET /mission-operations/{operation_id}` | `read`, `mission_operator` | Schéma fermé `ai-guard.mission-observation.v1` ; `job_uid`/`pod_uid` `null` avant observation Kubernetes réelle vérifiée par `ownerReferences` ; détection de remplacement de Pod (`accepted: false`) |
-| 8 | `GET /missions/{mission_id}/admission` | `read`, `mission_operator` | Schéma fermé `MissionAdmissionViewV1` (`schema_version: "ai-guard.mission-admission.v1"`) consommé par `observe_admission(mission_id)` côté C12 ; `identity.instance_id = pod_uid` ; recontrôle d'expiration post-observation |
+| 8 | `GET /missions/{mission_id}/admission` | `read`, `mission_operator` | Schéma fermé `ai-guard.mission-admission.v1`. Le gateway lie `identity.instance_id` au Pod observé et revérifie l’expiration. Le raccord de C12 à ce schéma est suivi en section 6. |
 | 9 | `POST /mission-operations/{operation_id}/cancel` | `mission_operator` | Schéma fermé `ai-guard.mission-cancel-request.v1` (`request_id`, `expected_generation`, `job_uid`/`pod_uid` optionnels, `reason` optionnel masqué par `Redactor` avant persistance) ; retourne `202 Accepted` (`200 OK` rejeu) ; révocation immédiate d'admission sans libérer le quota |
 | 10 | `POST /mission-operations/{operation_id}/remove` | `mission_operator` | Schéma fermé `ai-guard.mission-remove-request.v1` (`request_id`, `expected_generation`, `job_uid`/`pod_uid` optionnels, `reason` masqué) ; retourne `202 Accepted` (`200 OK` rejeu) ; propage `503 SERVICE_UNAVAILABLE` si le `GET` K8s échoue avec `job_uid` inconnu ; `DELETE` avec `preconditions.uid` réconciliant sans dommage un Job recréé d'UID étranger ; libération quota uniquement après absence confirmée |
 
@@ -199,7 +199,7 @@ Lorsque `replica_divergent` vaut `true`, la réponse inclut aussi `durable_polic
 }
 ```
 
-#### Admission consommée par AIFM C12 (`GET /missions/{mission_id}/admission` — `ai-guard.mission-admission.v1`)
+#### Réponse destinée à AIFM C12 (`GET /missions/{mission_id}/admission` — `ai-guard.mission-admission.v1`)
 
 ```json
 {
@@ -373,6 +373,8 @@ Les lignes ci-dessous indiquent ce qui a effectivement été exercé le 2 décem
 | `11-017` | **Sémantique de redémarrage `--policy`** : refus fail-closed si source durable `"file"` et `--policy` modifié sur disque ; annonce explicite que `--policy` est graine initiale supplantée si source durable `"api"` | Régressions de redémarrage Mode 2 couvrant les deux cas `"file"` modifié et `"api"` actif | `NOT_RUN / BLOCKED` |
 
 ## 6. Points de coordination inter-équipes restants
+
+Sur OVPT AIFM `17300b33`, `infra/orchestration/guard_client.py` attend `ai-guard.mission-observation.v1` dans `GuardClient.observe_admission`. Un reçu valide du gateway renvoie donc `GuardUnavailable` chez ce client. L’équipe C12 doit vérifier le discriminant propre à l’endpoint d’admission et conserver les contrôles de mission, de fraîcheur et de Pod. Sur cette même révision, le client classe les erreurs par statut HTTP avant de lire l’enveloppe. Les deux causes de 429 sont visibles dans la réponse du gateway. Les mutations qui les reçoivent entrent en réconciliation avec leur identifiant d’origine.
 
 1. **AIFM C12 (`ab422e31`) — gel du contrat `claim-start`** : livrer et figer côté C12 la route `claim-start` distinguant `emit_once` et `already_consumed` en complément de `fetch`, `acknowledge` et `acknowledgement`, et valider le client `observe_admission(mission_id)` contre `schema_version: "ai-guard.mission-admission.v1"`.
 2. **AIFM ↔ ai-guard — gel de l'objet `Assignment` et des claims d'identité** : confirmer la liste exacte des champs de `mission` (`MissionAssignmentV1`), `projected_token_audience`, `workload_issuer` et les bornes `expires_at` / `policy_freshness_window_seconds`.
