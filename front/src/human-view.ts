@@ -456,7 +456,7 @@ export class HumanDashboard {
   #openSupervision() {
     const context = this.#context; if (!context) return;
     this.#closeSupervision();
-    this.#supervision = new SupervisionView({ reads: this.#api, context, contextsComplete: () => this.#identity?.contexts_complete === true,
+    this.#supervision = new SupervisionView({ reads: this.#api, context, principal: this.#identity?.principal ?? null, contextsComplete: () => this.#identity?.contexts_complete === true,
       preferences: this.#supervisionPreferences, onReviewAccess: () => this.#openView("contexts"),
       onAccessDoubt: () => { void this.#revalidateAccess(); },
       onReadStateChange: () => this.#updateRefreshState(),
@@ -1403,6 +1403,8 @@ export class HumanDashboard {
       if (this.#closed || generation !== this.#generation) return;
       state.value = page; state.cursor = cursor; state.history = history; state.loadedAt = new Date().toISOString();
       state.error = ""; state.stale = false;
+      const stopping = this.#dialogStop?.sessionId;
+      if (stopping && !page.items.some((item) => item.resource.resource_id === stopping && this.#offersStop(item))) this.#dialog?.close();
       const selected = this.#selection;
       const updated = selected && page.items.find((item) => item.resource.kind === selected.item.resource.kind && item.resource.resource_id === selected.item.resource.resource_id);
       if (updated && selected && (!updated.permissions.metadata || selected.view === "content" && !updated.permissions.content)) this.#denySelection("Les droits de cette ressource ont changé. Choisissez une consultation autorisée.");
@@ -1417,7 +1419,9 @@ export class HumanDashboard {
     } catch (error) {
       if (this.#closed || generation !== this.#generation || error instanceof HumanSuperseded) return;
       if (error instanceof HumanApiError && error.code === "permission_denied") {
-        state.value = null; if (this.#selection) this.#denySelection(error.message);
+        state.value = null;
+        if (this.#dialogStop) this.#dialog?.close();
+        if (this.#selection) this.#denySelection(error.message);
       }
       state.error = failure(error); state.stale = true;
     } finally { state.loading = false; if (!this.#closed && generation === this.#generation) this.#render(); }
@@ -1426,6 +1430,9 @@ export class HumanDashboard {
     const principal = this.#identity?.principal;
     return this.#canSessionMessage() && !!principal && item.resource.kind === "session" &&
       isNonNilCanonicalUuid(item.resource.resource_id) && principalKey(item.owner) === principalKey(principal);
+  }
+  #offersStop(item: HumanResource) {
+    return sessionStopAvailable(this.#context, item, this.#identity?.principal ?? null);
   }
   #renderResources() {
     const state = this.#resources;
@@ -1449,16 +1456,16 @@ export class HumanDashboard {
                 if (this.#mode === "resources" && this.#resources.value?.items.includes(item) && this.#canReadConversation(item))
                   this.#openView("sessions", item.resource.resource_id);
               }) : null,
-              item.resource.kind === "session" && sessionStopAvailable(this.#context) && isNonNilCanonicalUuid(item.resource.resource_id) ?
-                action("Arrêter la session", `resource-stop-${index}`, () => this.#showSessionStop(item.resource.resource_id)) : null,
+              this.#offersStop(item) ? action("Arrêter la session", `resource-stop-${index}`, () => this.#showSessionStop(item)) : null,
               badge(item.permissions.export ? this.#exportUnserved() ? "Droit d’export accordé · indisponible pour ce profil" : "Export autorisé selon la projection" : "Export non autorisé"),
               // Delegated sharing: offered in the administration context when the catalogue grants and serves grants_manage.
               this.#context?.mode === "administration" && delegationOffers(this.#context).grants && this.#delegatedChange.phase === null ?
                 action("Gérer les partages", `resource-grants-${index}`, () => this.#editGrant(item.resource)) : null)))),
       this.#pagination(state, (next, previous) => { void this.#loadResources(next, previous); }));
   }
-  #showSessionStop(sessionId: string) {
-    if (!sessionStopAvailable(this.#context) || !isNonNilCanonicalUuid(sessionId)) return;
+  #showSessionStop(item: HumanResource) {
+    if (this.#mode !== "resources" || !this.#resources.value?.items.includes(item) || !this.#offersStop(item)) return;
+    const sessionId = item.resource.resource_id;
     const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.#dialogStop?.close(); this.#dialogStop = null;
     this.#dialog?.close(); this.#dialog?.remove();
@@ -1530,7 +1537,10 @@ export class HumanDashboard {
   }
   #selectionStopNode(selection: { item: HumanResource; view: HumanView }): HTMLElement | null {
     const ref = selection.item.resource;
-    if (ref.kind !== "session" || !sessionStopAvailable(this.#context) || !isNonNilCanonicalUuid(ref.resource_id)) return null;
+    if (!this.#offersStop(selection.item)) {
+      this.#selectionStop?.close(); this.#selectionStop = null; this.#selectionStopSessionId = null;
+      return null;
+    }
     if (!this.#selectionStop || this.#selectionStopSessionId !== ref.resource_id) {
       this.#selectionStop?.close();
       this.#selectionStopSessionId = ref.resource_id;

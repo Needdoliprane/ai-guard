@@ -7,7 +7,6 @@ import { formatDate } from "./format.ts";
 import { HumanSuperseded, type HumanApiClient } from "./human-api.ts";
 import { translateControlMessage } from "./human-messages.ts";
 import type { HumanContext } from "./human-model.ts";
-import { sessionStopAvailable } from "./delegation-model.ts";
 import { isNonNilCanonicalUuid } from "./session-message-model.ts";
 import { SESSION_PREPARE_TTL_MS, TARGET_PROBLEM_TEXT, preparationExpired, sessionLaunchOffers, targetReferenceProblems,
   type SessionConversationBinding, type SessionLaunchReceipt, type SessionPrepareReceipt } from "./session-launch-model.ts";
@@ -336,7 +335,7 @@ export class SessionLaunchView {
     const title = el("h3", "", "Lancement accepté");
     title.tabIndex = -1;
     title.dataset.focusKey = "sl-launch-receipt";
-    const stopNode = this.#sessionStopNode(receipt.session_id);
+    const stopNode = this.#sessionStopNode(receipt);
     const inputHashEl = el("span", "mono mono-wrap", shortHash(receipt.input_hash));
     inputHashEl.title = receipt.input_hash;
     return el("div", "panel sl-card",
@@ -355,9 +354,12 @@ export class SessionLaunchView {
       this.#conversationCard(binding),
       stopNode);
   }
-  #sessionStopNode(sessionId: string): HTMLElement | null {
+  #sessionStopNode(receipt: SessionLaunchReceipt): HTMLElement | null {
+    const sessionId = receipt.session_id;
     const sendStop = this.#host.api.sessionStop;
-    if (!sendStop || !sessionStopAvailable(this.#host.context) || !isNonNilCanonicalUuid(sessionId)) return null;
+    // The control returns this launch receipt only to its authenticated initiator, including on an exact replay.
+    if (!sendStop || this.#host.context.mode !== "personal" || receipt.conversation.tenant_id !== this.#host.context.tenant_id ||
+      !isNonNilCanonicalUuid(sessionId)) return null;
     if (!this.#stopWidget || this.#stopSessionId !== sessionId) {
       this.#stopWidget?.close();
       this.#stopSessionId = sessionId;
