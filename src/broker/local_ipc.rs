@@ -125,7 +125,7 @@ impl EndpointRecordV1 {
         Ok(())
     }
 
-    fn checked_directory(&self, root: &Directory) -> IpcResult<Directory> {
+    pub(super) fn checked_directory(&self, root: &Directory) -> IpcResult<Directory> {
         self.validate_shape()?;
         root.revalidate().map_err(|_| IpcError::UnsafeFilesystem)?;
         if self.0.owner_uid != effective_uid() {

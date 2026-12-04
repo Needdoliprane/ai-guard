@@ -48,3 +48,57 @@ fn legacy_owned_activation_option_is_rejected_before_file_access() {
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 }
+
+#[test]
+fn operator_guides_name_executable_native_setup_commands() {
+    let enterprise = [
+        include_str!("../docs/setup/enterprise/README.md"),
+        include_str!("../docs/setup/enterprise/README.fr.md"),
+    ];
+    let local_ai = [
+        include_str!("../docs/setup/local-ai/README.md"),
+        include_str!("../docs/setup/local-ai/README.fr.md"),
+    ];
+    for (guides, second_option) in [
+        (enterprise, "--grant-read-content"),
+        (local_ai, "--new-broker"),
+    ] {
+        for guide in guides {
+            let instruction = guide
+                .lines()
+                .find(|line| {
+                    line.split('`')
+                        .skip(1)
+                        .step_by(2)
+                        .any(|span| span.contains("initialize-native"))
+                })
+                .expect("inline guidance for the native installation");
+            let commands: Vec<_> = instruction.split('`').skip(1).step_by(2).collect();
+            assert_eq!(commands.len(), 2, "{instruction}");
+            for (command, required_option) in commands
+                .iter()
+                .zip(["--initial-operator-name", second_option])
+            {
+                let mut args = command.split_whitespace();
+                assert_eq!(args.next(), Some("agentsandbox"), "{command}");
+                let help = Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
+                    .env_clear()
+                    .args(args)
+                    .arg("--help")
+                    .output()
+                    .unwrap();
+                assert!(
+                    help.status.success(),
+                    "{command}: {}",
+                    String::from_utf8_lossy(&help.stderr)
+                );
+                assert!(
+                    String::from_utf8(help.stdout)
+                        .unwrap()
+                        .contains(required_option),
+                    "{command} must document {required_option}"
+                );
+            }
+        }
+    }
+}

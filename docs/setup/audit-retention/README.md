@@ -98,7 +98,7 @@ Native V1 Stores carry the retention capability from creation; the historical `a
 Run every command as the control account, with the same `--max-events` and owned source arguments (`"${OWNED[@]}"`) as the gateway. Stop the gateway, dashboard and brokers of the tenant first; every subcommand requires `--confirm-control-stopped`. This is an operator attestation, not runtime fencing; the commands also hold the owner lock and the SQLite write lock for their checked transaction. Native V1 Stores already include the retention capability from creation (no legacy `install` or `--data` path exists in V1).
 
 1. **Optional, recommended with signed checkpoints.** Sign the current head (`ai-guard-audit-checkpoint create`) and let the anchor holder advance the independent anchor.
-2. **Plan.** Nothing is written:
+2. **Plan.** Opening the tenant Store records a `control.review_authority.incarnation` event. Planning preserves the events to be archived and the segment ledger.
 
    ```sh
    agentsandbox audit-retention plan --tenant-id "$TENANT" "${OWNED[@]}" --policy "$POLICY" \
@@ -132,7 +132,7 @@ Run `plan` and `apply` again for each further segment; each new archive chains t
 
 ## Verify end to end
 
-`verify` reads only. It checks:
+`verify` records a `control.review_authority.incarnation` event when it opens the tenant Store. Verification preserves the archives and existing events while checking the following.
 
 - the live chain, including the sparse prefix: each kept event hashes to itself, each segment keeps exactly its accounted events and its boundary;
 - that every segment has its archive, whose manifest digest the live ledger records;
@@ -163,7 +163,7 @@ agentsandbox audit-backup create --tenant-id "$TENANT" "${OWNED[@]}" \
 agentsandbox audit-backup verify --tenant-id "$TENANT" --backup-dir "$BACKUPS/2026-11-29"
 ```
 
-`create` opens the owned sources like the other native commands (startup incarnation, `--confirm-control-stopped`), reads the live head under a first short read epoch, copies the Store with the SQLite backup API into `tenant.sqlite`, then proves the copy: exact catalog, tenant binding, chain verified from its genesis including a sparse retained prefix, control projections, retention ledger and `PRAGMA quick_check`. It reads the live head again under a second short read epoch, and only then writes `backup-manifest.json` (`ai-guard.audit.backup.v1`): tenant, installation and source identifiers, format, head sequence and hash, stored events, archived prefix and segment count, size and SHA-256 of the copy. A directory without a manifest is not a backup; a refused `create` names it as `incomplete_backup`. `create` and `verify` accept both native formats 15 and 16 (`backup_requires_native_format` refuses older or non-native formats); retention pruning (`audit-retention`) maintains its own format gates separately.
+`create` opens the owned sources like the other native commands (startup incarnation, `--confirm-control-stopped`), reads the live head under a first short read epoch, copies the Store with the SQLite backup API into `tenant.sqlite`, then proves the copy: exact catalog, tenant binding, chain verified from its genesis including a sparse retained prefix, control projections, retention ledger and `PRAGMA integrity_check`. It reads the live head again under a second short read epoch, and only then writes `backup-manifest.json` (`ai-guard.audit.backup.v1`): tenant, installation and source identifiers, format, head sequence and hash, stored events, archived prefix and segment count, size and SHA-256 of the copy. A directory without a manifest is not a backup; a refused `create` names it as `incomplete_backup`. `create` and `verify` accept both native formats 15 and 16 (`backup_requires_native_format` refuses older or non-native formats); retention pruning (`audit-retention`) maintains its own format gates separately.
 
 `verify` opens no live source and needs no stop. It disables trusted schema objects, checks the manifest, the size and SHA-256 of the copy, then the copy itself (header and exact catalog before any other query) against the heads of the manifest and against the installation and source named by the copy's durable anchor, and that the copy is unchanged after these read-only checks. It proves that a backup is consistent with its manifest, not that it is authentic: the manifest is not signed, so whoever can rewrite both files can produce a consistent pair. Record the manifest SHA-256 out of band and keep at least two copies of each backup directory, like the retention archives.
 

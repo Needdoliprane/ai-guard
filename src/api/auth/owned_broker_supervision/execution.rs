@@ -133,7 +133,7 @@ impl OwnedBrokerExecutionWork {
     pub(in crate::api) async fn run<T, F>(self: Arc<Self>, target: F) -> OwnedExecutionChecked<T>
     where
         T: Serialize + Send + 'static,
-        F: FnOnce(
+        F: FnMut(
                 &Store,
                 &HumanSourceAccess<'_>,
                 &OwnedBrokerWindow<'_>,
@@ -148,15 +148,15 @@ impl OwnedBrokerExecutionWork {
     }
 
     /// Runs a non-mutating phase of a multi-phase member (such as Phase 1
-    /// replay lookup / decision request preparation) on the read lane without
-    /// withholding refusals as if a mutation may have committed.
+    /// replay lookup / decision request preparation) on the control lane
+    /// without withholding refusals as if a mutation may have committed.
     pub(in crate::api) async fn run_read<T, F>(
         self: Arc<Self>,
         target: F,
     ) -> OwnedExecutionChecked<T>
     where
         T: Serialize + Send + 'static,
-        F: FnOnce(
+        F: FnMut(
                 &Store,
                 &HumanSourceAccess<'_>,
                 &OwnedBrokerWindow<'_>,
@@ -172,7 +172,7 @@ impl OwnedBrokerExecutionWork {
     async fn run_mode<T, F>(self: Arc<Self>, mutating: bool, target: F) -> OwnedExecutionChecked<T>
     where
         T: Serialize + Send + 'static,
-        F: FnOnce(
+        F: FnMut(
                 &Store,
                 &HumanSourceAccess<'_>,
                 &OwnedBrokerWindow<'_>,
@@ -185,18 +185,21 @@ impl OwnedBrokerExecutionWork {
         let owned = Arc::clone(&self.identity.owned);
         let shared = Arc::clone(&self.identity.state.io);
         let tenant = Arc::clone(&self.identity.tenant.io);
-        // A committing member takes the control lane, so that execution
-        // writes never starve the presence heartbeats and human reads.
-        let lane = if mutating {
-            store_io::Lane::Control
-        } else {
-            store_io::Lane::Read
-        };
-        let outcome = store_io::run(shared, Some(tenant), lane, true, move || {
-            // The Arc retains the permit and the accepted usage in this
-            // actual job even if the response future is abandoned.
-            Ok(self.identity.revalidated(mutating, target))
-        })
+        // Owned broker execution already holds a dedicated per-tenant
+        // broker_executions permit from control_transport. Running on
+        // Lane::Control keeps broker inbox polling and execution writes
+        // isolated from the 4-slot human Lane::Read budget.
+        let outcome = store_io::run(
+            shared,
+            Some(tenant),
+            store_io::Lane::Control,
+            false,
+            move || {
+                // The Arc retains the permit and the accepted usage in this
+                // actual job even if the response future is abandoned.
+                Ok(self.identity.revalidated(mutating, target))
+            },
+        )
         .await;
         let value = match outcome {
             Ok(value) => value.map_err(ExecutionCode::from_supervision)?,

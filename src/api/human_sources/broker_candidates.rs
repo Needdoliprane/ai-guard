@@ -118,66 +118,86 @@ impl OwnedHumanGateway {
         store: &Store,
         token: &str,
         mutating: bool,
-        work: impl FnOnce(&HumanSourceAccess<'_>, &OwnedBrokerWindow<'_>) -> OwnedChecked<T>,
+        mut work: impl FnMut(&HumanSourceAccess<'_>, &OwnedBrokerWindow<'_>) -> OwnedChecked<T>,
     ) -> OwnedChecked<T> {
         self.owned_coverage()?;
         let source = self.sources.get(index).ok_or(Code::SourceRebuildRequired)?;
         // Never hold a HumanSourcesReadEpoch while Store.db is busy or a writer
-        // is waiting on the owner gate; wait politely outside the epoch first.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1_500);
-        let epoch = loop {
-            self.owned_coverage()?;
-            if (self.owner.has_writer_waiting() || store.is_db_busy())
-                && std::time::Instant::now() < deadline
-            {
-                std::thread::sleep(
-                    WRITER_GATE_POLL
-                        .min(deadline.saturating_duration_since(std::time::Instant::now())),
-                );
-                continue;
-            }
-            match self.owner.try_read_epoch() {
-                Ok(epoch) => {
-                    if store.is_db_busy() && std::time::Instant::now() < deadline {
-                        drop(epoch);
+        // is waiting on the owner gate; wait politely outside the epoch first,
+        // and if Store.db becomes contended before BEGIN IMMEDIATE, drop the
+        // epoch and retry within the bounded window without ever re-running a
+        // started transaction.
+        let deadline = std::time::Instant::now() + WRITER_GATE_WAIT;
+        let (epoch, value) = loop {
+            let epoch = loop {
+                self.owned_coverage()?;
+                if (self.owner.has_writer_waiting() || store.is_db_busy())
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(
+                        WRITER_GATE_POLL
+                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                    );
+                    continue;
+                }
+                match self.owner.try_read_epoch() {
+                    Ok(epoch) => {
+                        if store.is_db_busy() && std::time::Instant::now() < deadline {
+                            drop(epoch);
+                            std::thread::sleep(WRITER_GATE_POLL.min(
+                                deadline.saturating_duration_since(std::time::Instant::now()),
+                            ));
+                            continue;
+                        }
+                        break epoch;
+                    }
+                    Err(HumanAuthorityFailure::GateBusy)
+                        if std::time::Instant::now() < deadline =>
+                    {
                         std::thread::sleep(
                             WRITER_GATE_POLL
                                 .min(deadline.saturating_duration_since(std::time::Instant::now())),
                         );
-                        continue;
                     }
-                    break epoch;
+                    Err(failure) => {
+                        if matches!(
+                            failure,
+                            HumanAuthorityFailure::OwnerInvalid
+                                | HumanAuthorityFailure::StorageBindingMismatch
+                                | HumanAuthorityFailure::ConfigurationMismatch
+                        ) {
+                            self.coverage.store(INVALID, Ordering::Release);
+                        }
+                        return Err(authority(failure));
+                    }
                 }
-                Err(HumanAuthorityFailure::GateBusy) if std::time::Instant::now() < deadline => {
+            };
+            let access = HumanSourceAccess::read(&epoch, source)
+                .map_err(|error| store.owned_failure_code(&error))?;
+            let expected = self
+                .discovery_generation(index)
+                .ok_or(Code::SourceRebuildRequired)?;
+            let window = OwnedBrokerWindow::new(expected, token);
+            let outcome = work(&access, &window);
+            if window.stale() {
+                self.require_rebuild();
+            }
+            match outcome {
+                Ok(value) => break (epoch, value),
+                Err(_)
+                    if window.db_contended()
+                        && !window.stale()
+                        && std::time::Instant::now() < deadline =>
+                {
+                    drop(epoch);
                     std::thread::sleep(
                         WRITER_GATE_POLL
                             .min(deadline.saturating_duration_since(std::time::Instant::now())),
                     );
                 }
-                Err(failure) => {
-                    if matches!(
-                        failure,
-                        HumanAuthorityFailure::OwnerInvalid
-                            | HumanAuthorityFailure::StorageBindingMismatch
-                            | HumanAuthorityFailure::ConfigurationMismatch
-                    ) {
-                        self.coverage.store(INVALID, Ordering::Release);
-                    }
-                    return Err(authority(failure));
-                }
+                Err(code) => return Err(code),
             }
         };
-        let access = HumanSourceAccess::read(&epoch, source)
-            .map_err(|error| store.owned_failure_code(&error))?;
-        let expected = self
-            .discovery_generation(index)
-            .ok_or(Code::SourceRebuildRequired)?;
-        let window = OwnedBrokerWindow::new(expected, token);
-        let outcome = work(&access, &window);
-        if window.stale() {
-            self.require_rebuild();
-        }
-        let value = outcome?;
         epoch
             .check()
             .map_err(authority)

@@ -252,8 +252,8 @@ async fn operate(
                                 launch,
                                 &request,
                                 &request_hash,
-                                decision,
-                                jev,
+                                decision.clone(),
+                                jev.clone(),
                                 check,
                             )
                         })

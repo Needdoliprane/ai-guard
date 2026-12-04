@@ -98,7 +98,7 @@ Les bases natives V1 portent la capacité de rétention dès leur création ; la
 Exécuter chaque commande avec le compte de contrôle, les mêmes `--max-events` et arguments de sources possédées (`"${OWNED[@]}"`) que le gateway. Arrêter d’abord le gateway, le dashboard et les brokers du tenant ; chaque sous-commande exige `--confirm-control-stopped`. C’est une attestation de l’opérateur, pas un fencing à l’exécution ; les commandes tiennent aussi le verrou du propriétaire et le verrou d’écriture SQLite pendant leur transaction vérifiée. Les bases natives V1 intègrent déjà la capacité de rétention dès leur création (aucun `install` ni chemin `--data` Legacy n’existe en V1).
 
 1. **Facultatif, recommandé avec les points de contrôle signés.** Signer la tête courante (`ai-guard-audit-checkpoint create`) et laisser le détenteur de l’ancre avancer l’ancre indépendante.
-2. **Planifier.** Rien n’est écrit :
+2. **Planifier.** L’ouverture du Store du tenant inscrit un événement `control.review_authority.incarnation`. La planification préserve les événements à archiver et le registre des segments.
 
    ```sh
    agentsandbox audit-retention plan --tenant-id "$TENANT" "${OWNED[@]}" --policy "$POLICY" \
@@ -132,7 +132,7 @@ Relancer `plan` et `apply` pour chaque segment suivant ; chaque nouvelle archive
 
 ## Vérifier de bout en bout
 
-`verify` ne fait que lire. Il contrôle :
+`verify` inscrit un événement `control.review_authority.incarnation` à l’ouverture du Store du tenant. La vérification préserve les archives et les événements existants et porte sur les éléments suivants.
 
 - la chaîne vivante, y compris le préfixe clairsemé : chaque événement conservé se hache sur lui-même, chaque segment conserve exactement ses événements comptés et sa borne ;
 - que chaque segment a son archive, dont le registre vivant enregistre l’empreinte du manifeste ;
@@ -163,7 +163,7 @@ agentsandbox audit-backup create --tenant-id "$TENANT" "${OWNED[@]}" \
 agentsandbox audit-backup verify --tenant-id "$TENANT" --backup-dir "$BACKUPS/2026-11-29"
 ```
 
-`create` ouvre les sources possédées comme les autres commandes natives (incarnation de démarrage, `--confirm-control-stopped`), lit la tête vivante sous un premier epoch de lecture court, copie la base avec l’API de sauvegarde SQLite dans `tenant.sqlite`, puis prouve la copie : catalogue exact, liaison au tenant, chaîne vérifiée depuis sa genèse y compris un préfixe conservé clairsemé, projections de contrôle, registre de rétention et `PRAGMA quick_check`. Elle relit la tête vivante sous un second epoch de lecture court, et seulement ensuite écrit `backup-manifest.json` (`ai-guard.audit.backup.v1`) : identifiants du tenant, de l’installation et de la source, format, séquence et hash de tête, événements stockés, préfixe archivé et nombre de segments, taille et SHA-256 de la copie. Un répertoire sans manifeste n’est pas une sauvegarde ; un `create` refusé le nomme `incomplete_backup`. `create` et `verify` acceptent les deux formats natifs 15 et 16 (`backup_requires_native_format` refuse les formats plus anciens ou non natifs) ; les opérations de rétention (`audit-retention`) conservent leur propre portée de formats séparément.
+`create` ouvre les sources possédées comme les autres commandes natives (incarnation de démarrage, `--confirm-control-stopped`), lit la tête vivante sous un premier epoch de lecture court, copie la base avec l’API de sauvegarde SQLite dans `tenant.sqlite`, puis prouve la copie : catalogue exact, liaison au tenant, chaîne vérifiée depuis sa genèse y compris un préfixe conservé clairsemé, projections de contrôle, registre de rétention et `PRAGMA integrity_check`. Elle relit la tête vivante sous un second epoch de lecture court, et seulement ensuite écrit `backup-manifest.json` (`ai-guard.audit.backup.v1`) : identifiants du tenant, de l’installation et de la source, format, séquence et hash de tête, événements stockés, préfixe archivé et nombre de segments, taille et SHA-256 de la copie. Un répertoire sans manifeste n’est pas une sauvegarde ; un `create` refusé le nomme `incomplete_backup`. `create` et `verify` acceptent les deux formats natifs 15 et 16 (`backup_requires_native_format` refuse les formats plus anciens ou non natifs) ; les opérations de rétention (`audit-retention`) conservent leur propre portée de formats séparément.
 
 `verify` n’ouvre aucune source vivante et n’exige aucun arrêt. Elle désactive les objets de schéma de confiance, vérifie le manifeste, la taille et le SHA-256 de la copie, puis la copie elle-même (en-tête et catalogue exact avant toute autre requête) face aux têtes du manifeste et à l’installation et la source nommées par l’ancre durable de la copie, et que la copie reste inchangée après ces contrôles en lecture seule. Elle prouve qu’une sauvegarde est cohérente avec son manifeste, pas qu’elle est authentique : le manifeste n’est pas signé, et qui peut réécrire les deux fichiers peut produire une paire cohérente. Consigner le SHA-256 du manifeste hors bande et conserver au moins deux copies de chaque répertoire de sauvegarde, comme pour les archives de rétention.
 

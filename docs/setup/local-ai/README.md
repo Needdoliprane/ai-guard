@@ -77,7 +77,7 @@ The loopback endpoint has no model API credential in this local profile. Do not 
 
 Select the gateway's `local-openai` backend explicitly; its URL includes `/v1/chat/completions`. It accepts one non-streamed assistant answer containing exactly `outcome` (`allow`, `deny`, `review` or `unknown`) and `reason`. Malformed, truncated and tool-call responses are refused. A local Allow is advisory and becomes effective Review, so it cannot authorize execution. The [decision-engine guide](../providers/README.md#choose-the-decision-engine) covers effective decisions and provenance.
 
-For a gateway on the same host as the model's loopback publication, an isolated native Store15 integration context uses its own private tenant registry, manifest and port (prepared with `agentsandbox human-sources initialize-native` and `agentsandbox broker-identity enroll`). From the repository root:
+For a gateway on the same host as the model's loopback publication, an isolated native Store15 integration context uses its own private tenant registry, manifest and port (prepared with `agentsandbox human-sources initialize-native` and `agentsandbox human-sources broker-identity enroll`). From the repository root:
 
 ```sh
 "$AIGUARD_BIN" gateway \

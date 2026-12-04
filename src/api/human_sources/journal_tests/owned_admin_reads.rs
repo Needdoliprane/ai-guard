@@ -2425,3 +2425,77 @@ async fn concurrent_owned_broker_activity_allows_human_identity_and_writer_and_c
     assert_eq!(rebuild["error"]["code"], "identity_unavailable");
     assert_eq!(rebuild["error"]["retry_action"], "contact_operator");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owned_broker_job_survives_db_contention_and_saturated_human_read_lane() {
+    let (_fixture, state, _router, _context, _path, _body) = delegated_change().await;
+    let owned = Arc::clone(state.owned_human.as_ref().unwrap());
+    let tenant_index = state
+        .tenants
+        .iter()
+        .position(|tenant| tenant.tenant_id == "B")
+        .unwrap();
+    let store = Arc::clone(state.tenants[tenant_index].store.sqlite().unwrap());
+    let facts =
+        crate::audit::OwnedRetainedSourceFacts::from_token(&owned.sources[tenant_index]).unwrap();
+
+    // Exhaust every human Lane::Read permit on both shared and tenant gates:
+    // owned broker supervision on Lane::Control must remain completely unaffected.
+    let mut held_shared = Vec::new();
+    while let Ok(permit) = state.io.admit(store_io::Lane::Read, false) {
+        held_shared.push(permit);
+    }
+    let mut held_tenant = Vec::new();
+    while let Ok(permit) = state.tenants[tenant_index]
+        .io
+        .admit(store_io::Lane::Read, false)
+    {
+        held_tenant.push(permit);
+    }
+    assert!(!held_shared.is_empty() && !held_tenant.is_empty());
+
+    // Hold Store.db for 350 ms (exceeding the short 25 ms in-epoch try_lock
+    // spin) while an owned broker job runs concurrently: it must drop its read
+    // epoch, retry cleanly outside the epoch, and return the real auth refusal
+    // (AuthenticationRequired for an unknown bearer), never SupervisionUnavailable.
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder_store = Arc::clone(&store);
+    let holder = std::thread::spawn(move || {
+        holder_store.modern_test_hold_mutex(ready_tx, release_rx);
+    });
+    ready_rx.recv().unwrap();
+
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(350));
+        let _ = release_tx.send(());
+    });
+
+    let shared = Arc::clone(&state.io);
+    let tenant_io = Arc::clone(&state.tenants[tenant_index].io);
+    let result = store_io::run(
+        shared,
+        Some(tenant_io),
+        store_io::Lane::Control,
+        false,
+        move || {
+            Ok(owned.owned_broker_job(
+                tenant_index,
+                &store,
+                "aigw1_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                false,
+                |access, window| store.owned_window_authenticate(access, window, &facts),
+            ))
+        },
+    )
+    .await
+    .expect("Lane::Control must stay admitted even when Lane::Read is saturated");
+
+    releaser.join().unwrap();
+    holder.join().unwrap();
+    assert_eq!(
+        result.unwrap_err(),
+        crate::broker_registry::owned_supervision::OwnedSupervisionErrorCodeV2::AuthenticationRequired,
+        "transient Store.db contention must retry outside the epoch instead of failing with SupervisionUnavailable"
+    );
+}

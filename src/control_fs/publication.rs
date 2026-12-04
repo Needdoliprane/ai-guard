@@ -1,4 +1,4 @@
-//! Exclusive directory publication for newly prepared local configuration.
+//! Exclusive publication of prepared private records and configuration directories.
 //! No existing file/directory is repaired, overwritten or removed on failure.
 use super::*;
 #[cfg(test)]
@@ -8,6 +8,43 @@ thread_local! {pub(crate) static FAIL_AFTER_RENAME:std::cell::Cell<bool>=const{s
 pub(crate) enum PublicationFailure {
     NotPublished,
     DurabilityUnknown,
+}
+
+fn rename_exclusive(
+    source_parent: &File,
+    source: &std::ffi::CStr,
+    target_parent: &File,
+    target: &std::ffi::CStr,
+) -> std::io::Result<()> {
+    // SAFETY: retained parent FDs and checked single components. Both native
+    // operations refuse to replace any entry already present under the final name.
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::renameat2(
+            source_parent.as_raw_fd(),
+            source.as_ptr(),
+            target_parent.as_raw_fd(),
+            target.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let result = unsafe {
+        libc::renameatx_np(
+            source_parent.as_raw_fd(),
+            source.as_ptr(),
+            target_parent.as_raw_fd(),
+            target.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let result = -1;
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 impl Directory {
@@ -80,33 +117,8 @@ impl Directory {
         .map_err(|_| PublicationFailure::NotPublished)?;
         let target =
             child_name(OsStr::new(target)).map_err(|_| PublicationFailure::NotPublished)?;
-        // SAFETY: retained parent FD and checked single-component names;
-        // the platform flag forbids replacing any existing target entry.
-        #[cfg(target_os = "linux")]
-        let renamed = unsafe {
-            libc::renameat2(
-                self.0.file.as_raw_fd(),
-                source.as_ptr(),
-                self.0.file.as_raw_fd(),
-                target.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        #[cfg(target_os = "macos")]
-        let renamed = unsafe {
-            libc::renameatx_np(
-                self.0.file.as_raw_fd(),
-                source.as_ptr(),
-                self.0.file.as_raw_fd(),
-                target.as_ptr(),
-                libc::RENAME_EXCL,
-            )
-        };
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let renamed = -1;
-        if renamed != 0 {
-            return Err(PublicationFailure::NotPublished);
-        }
+        rename_exclusive(&self.0.file, &source, &self.0.file, &target)
+            .map_err(|_| PublicationFailure::NotPublished)?;
         #[cfg(test)]
         if FAIL_AFTER_RENAME.with(|flag| flag.replace(false)) {
             return Err(PublicationFailure::DurabilityUnknown);
@@ -127,5 +139,30 @@ impl Directory {
         self.sync()
             .map_err(|_| PublicationFailure::DurabilityUnknown)?;
         Ok(())
+    }
+
+    /// Publish an immutable record from a retained staging directory. After
+    /// the rename a sync or validation failure leaves the final entry intact.
+    pub(crate) fn publish_record_exclusive(
+        &self,
+        staged: &PrivateFile,
+        target: &str,
+    ) -> Result<()> {
+        let source = child_name(&staged.0.name)?;
+        let target_name = child_name(OsStr::new(target))?;
+        self.revalidate()?;
+        staged.persistent_sync()?;
+        rename_exclusive(&staged.0.parent.file, &source, &self.0.file, &target_name)
+            .context("exclusive record publication failed")?;
+        let published = self
+            .persistent_read(target, staged.bytes().len() as u64, &[])?
+            .context("published record is unavailable")?;
+        ensure!(
+            Identity::of(&published.0.facts) == Identity::of(&staged.0.facts)
+                && published.bytes() == staged.bytes(),
+            "published record identity or bytes changed"
+        );
+        self.sync()?;
+        Directory(staged.0.parent.clone()).sync()
     }
 }

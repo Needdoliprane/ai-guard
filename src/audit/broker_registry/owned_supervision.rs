@@ -55,6 +55,7 @@ pub(crate) struct OwnedBrokerWindow<'a> {
     expected: HumanDiscoveryGeneration,
     token: &'a str,
     stale: Cell<bool>,
+    db_contended: Cell<bool>,
 }
 
 impl<'a> OwnedBrokerWindow<'a> {
@@ -63,6 +64,7 @@ impl<'a> OwnedBrokerWindow<'a> {
             expected,
             token,
             stale: Cell::new(false),
+            db_contended: Cell::new(false),
         }
     }
 
@@ -71,6 +73,17 @@ impl<'a> OwnedBrokerWindow<'a> {
     /// requirement, which closes the human contexts like a stale read.
     pub(crate) fn stale(&self) -> bool {
         self.stale.get()
+    }
+
+    /// True only when in-process `Store.db` mutex contention refused entry
+    /// before `BEGIN IMMEDIATE`, so the caller may drop its read epoch and
+    /// retry outside the epoch without ever repeating a started transaction.
+    pub(crate) fn db_contended(&self) -> bool {
+        self.db_contended.get()
+    }
+
+    fn mark_db_contended(&self) {
+        self.db_contended.set(true);
     }
 }
 
@@ -433,8 +446,10 @@ impl Store {
         // Never queue on a blocking pthread lock while holding a
         // HumanSourcesReadEpoch: that starves zero-wait human reads and blocks
         // waiting writers (admin revocations / STOP). Retry briefly with
-        // try_lock and yield immediately if a writer is waiting on the gate.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        // try_lock, and yield immediately (marking pre-transaction contention
+        // so owned_broker_job can drop its read epoch and retry cleanly) when
+        // another thread holds Store.db or a writer is waiting on the gate.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(25);
         let mut db = loop {
             match self.db.try_lock() {
                 Ok(guard) => break guard,
@@ -442,10 +457,13 @@ impl Store {
                     return Err(Code::SupervisionUnavailable.into());
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {
-                    if access.has_writer_waiting()
-                        || access.check(StoreOperationClass::Business).is_err()
-                        || std::time::Instant::now() >= deadline
-                    {
+                    if access.check(StoreOperationClass::Business).is_err() {
+                        return Err(Code::SupervisionUnavailable.into());
+                    }
+                    if access.has_writer_waiting() || std::time::Instant::now() >= deadline {
+                        if let Some(window) = window {
+                            window.mark_db_contended();
+                        }
                         return Err(Code::SupervisionUnavailable.into());
                     }
                     std::thread::sleep(

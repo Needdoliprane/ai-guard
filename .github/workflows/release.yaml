@@ -33,7 +33,7 @@ on:
         type: boolean
         default: true
       release_notes:
-        description: Optional release notes summary prepended above commit and CI provenance
+        description: Optional release notes summary of up to 8192 UTF-8 bytes, prepended above commit and CI provenance
         required: false
         type: string
         default: ''
@@ -170,7 +170,8 @@ jobs:
             exit 1
           fi
 
-          if [[ ${#INPUT_RELEASE_NOTES} -gt 8192 ]]; then
+          notes_bytes=$(printf '%s' "$INPUT_RELEASE_NOTES" | wc -c)
+          if (( notes_bytes > 8192 )); then
             echo "::error::Release notes input exceeds 8192 bytes"
             exit 1
           fi
