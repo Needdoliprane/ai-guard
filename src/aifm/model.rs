@@ -511,14 +511,15 @@ impl AifmErrorEnvelopeV1 {
 mod tests {
     use super::*;
 
+    const GUIDES: [&str; 3] = [
+        include_str!("../../docs/aifm-integration.md"),
+        include_str!("../../docs/aifm-integration.fr.md"),
+        include_str!("../../docs/engineering/AIFM_023_HANDOFF_RETURN.md"),
+    ];
+
     #[test]
     fn documented_error_envelopes_match_wire_format() {
-        let guides = [
-            include_str!("../../docs/aifm-integration.md"),
-            include_str!("../../docs/aifm-integration.fr.md"),
-            include_str!("../../docs/engineering/AIFM_023_HANDOFF_RETURN.md"),
-        ];
-        for guide in guides {
+        for guide in GUIDES {
             let mut checked = 0;
             for block in guide.split("\n```json\n").skip(1) {
                 let (json, _) = block.split_once("\n```").unwrap();
@@ -533,5 +534,67 @@ mod tests {
             }
             assert!(checked > 0, "guide must include a public error example");
         }
+    }
+
+    #[test]
+    fn documented_policy_fields_and_request_limits_match_the_wire() {
+        let limit = AifmErrorCodeV1::TooManyRequests;
+        let code = serde_json::to_value(limit).unwrap();
+        let credential_limit = format!(
+            "`{} {}`",
+            limit.status_code().as_u16(),
+            code.as_str().unwrap()
+        );
+        for guide in GUIDES {
+            let notices: Vec<_> = guide
+                .lines()
+                .filter(|line| {
+                    line.contains("credential")
+                        && line.contains("concurr")
+                        && line.contains("`429 ")
+                })
+                .collect();
+            assert!(!notices.is_empty());
+            for notice in notices {
+                assert!(notice.contains(&credential_limit), "{notice}");
+            }
+            assert!(guide.contains("`durable_policy_generation`"));
+            let limits: Vec<_> = guide
+                .lines()
+                .filter(|line| line.contains("`reason`") && line.contains("256"))
+                .collect();
+            assert!(!limits.is_empty());
+            for limit in limits {
+                assert!(
+                    limit.contains("256 UTF-8 bytes") || limit.contains("256 octets UTF-8"),
+                    "{limit}"
+                );
+            }
+        }
+
+        // Exercise the same cancel/remove payloads that the operator can copy from the handoff.
+        let mut checked = 0;
+        for block in GUIDES[2].split("\n```json\n").skip(1) {
+            let (json, _) = block.split_once("\n```").unwrap();
+            let example: serde_json::Value = serde_json::from_str(json).unwrap();
+            if matches!(
+                example["schema_version"].as_str(),
+                Some(MISSION_CANCEL_REQUEST_V1 | MISSION_REMOVE_REQUEST_V1)
+            ) {
+                let mut request: MissionMutationRequestV1 =
+                    serde_json::from_value(example).unwrap();
+                for (characters, accepted) in [(128, true), (129, false)] {
+                    request.reason = Some("é".repeat(characters));
+                    assert_eq!(
+                        request
+                            .validate(&request.schema_version, Uuid::from_u128(42))
+                            .is_ok(),
+                        accepted
+                    );
+                }
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 2);
     }
 }

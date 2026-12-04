@@ -59,7 +59,7 @@ Every credential declared in `--aifm-config` must match the single served `(tena
 3. **Rate-capped refusal auditing (`11-008`)**: `401 UNAUTHORIZED` and `403 FORBIDDEN` refusals on Mode 2 endpoints are persisted in `aifm_audit_events` (scrubbed by `Redactor`) under a bounded rate cap so probing floods cannot exhaust companion SQLite disk or I/O capacity.
 4. **Worker isolation**: no Mode 2 machine credential (`read`, `policy_admin`, `mission_operator`), no Kubernetes API credential, and no ai-guard control secret is ever injected into a worker Pod (neither via env vars, argv, nor mounted Secret/ConfigMap). Every configured bearer token is registered in the gateway `Redactor`.
 5. **No privilege bridge**: Mode 2 machine credentials grant zero access to `/api/v1/human/*`, the 360° dashboard, or Standalone broker routes. Conversely, human local/OIDC credentials grant zero access to Mode 2 machine routes.
-6. **Closed wire framing**: every Mode 2 endpoint rejects unexpected query strings (`400 INVALID_REQUEST`), enforces strict `Content-Type: application/json` on mutations, rejects duplicate JSON keys at any depth, caps JSON nesting depth (`32`), enforces closed `#[serde(deny_unknown_fields)]` DTOs, bounds request body upload time (`408 REQUEST_TIMEOUT` on slow body), caps `Content-Length` / body size (`413 PAYLOAD_TOO_LARGE` above `64 KiB` on control routes or `2 MiB` on `PUT /policy-revisions/{revision}`), and applies per-credential concurrency limits (`429 QUOTA_EXCEEDED`).
+6. **Closed wire framing**: every Mode 2 endpoint rejects unexpected query strings (`400 INVALID_REQUEST`), enforces strict `Content-Type: application/json` on mutations, rejects duplicate JSON keys at any depth, caps JSON nesting depth (`32`), enforces closed `#[serde(deny_unknown_fields)]` DTOs, bounds request body upload time (`408 REQUEST_TIMEOUT` on slow body), caps `Content-Length` / body size (`413 PAYLOAD_TOO_LARGE` above `64 KiB` on control routes or `2 MiB` on `PUT /policy-revisions/{revision}`), and applies per-credential concurrency limits (`429 TOO_MANY_REQUESTS`).
 
 ## Mode 2 HTTP Control Plane — All 10 Endpoints
 
@@ -122,6 +122,7 @@ All **10** endpoints below are served exclusively under `/api/v1/installations/{
   - `revision`: active policy revision (`u64`, `>= 1`)
   - `content_sha256`: canonical `"sha256:<64 hex>"` of the active policy
   - `policy_generation`: monotonic active generation (`u64`, `>= 1`)
+  - `durable_policy_generation`: generation recorded in the companion SQLite store. The response includes this field only when `replica_divergent` is true.
   - `observed_at`: Unix timestamp (`i64`) of the live in-memory observation
   - `instance_id`: unique UUID generated per live gateway process instance
   - `freshness_window_seconds`: configured freshness window (`1..=300`)
@@ -180,7 +181,7 @@ All **10** endpoints below are served exclusively under `/api/v1/installations/{
   - `expected_generation`: positive integer (`>= 1`)
   - `job_uid`: optional canonical UUID (`string | null`)
   - `pod_uid`: optional canonical UUID (`string | null`)
-  - `reason`: optional non-empty text (`<= 256` chars, no control chars) — **redacted via `Redactor` before SQLite/audit persistence**
+  - `reason`: optional, non-empty text of up to 256 UTF-8 bytes, without control characters — **redacted via `Redactor` before SQLite/audit persistence**
 - **Behavior & response**:
   - Persists cancellation intent and **immediately revokes admission** (`accepted: false`, `revocation_reason`, `revoked_at`) so C12 `observe_admission(mission_id)` rejects the worker immediately.
   - Issues UID-preconditioned Kubernetes Job deletion when `job_uid` is known.
@@ -196,7 +197,7 @@ All **10** endpoints below are served exclusively under `/api/v1/installations/{
   - `expected_generation`: positive integer (`>= 1`)
   - `job_uid`: optional canonical UUID (`string | null`)
   - `pod_uid`: optional canonical UUID (`string | null`)
-  - `reason`: optional non-empty text (`<= 256` chars, no control chars) — **redacted via `Redactor` before SQLite/audit persistence**
+  - `reason`: optional, non-empty text of up to 256 UTF-8 bytes, without control characters — **redacted via `Redactor` before SQLite/audit persistence**
 - **Safe deletion & reconciliation guarantees**:
   1. If `job_uid` is still unknown (lost CREATE response), queries Kubernetes `GET .../jobs/{job_name}` first. **If that Kubernetes `GET` fails while `job_uid` is unknown, the handler propagates `503 SERVICE_UNAVAILABLE` (`retryable: true`)** — it never assumes the Job is absent.
   2. Calls `DELETE /apis/batch/v1/namespaces/{ns}/jobs/{job_name}` with `DeleteOptions` `{ "apiVersion": "meta.k8s.io/v1", "kind": "DeleteOptions", "preconditions": { "uid": "<job_uid>" }, "propagationPolicy": "Background" }`.

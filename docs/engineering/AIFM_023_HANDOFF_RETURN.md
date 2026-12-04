@@ -39,7 +39,7 @@ Les **10** routes Mode 2 sont servies exclusivement sous `/api/v1/installations/
 ### Frontières de sécurité non négociables
 
 - **Credentials machine séparés et exclusivement par fichier** : `read`, `policy_admin` et `mission_operator` doivent correspondre exactement au couple servi `(tenant_id, installation_id)` de `AifmConfigV1` et charger leur secret depuis un fichier privé `0600` (`token_file`, **jamais de `token` inline**). Ils ne remplacent jamais les anciens credentials `runner`/`viewer`, ne donnent aucun accès aux routes humaines `/api/v1/human/*` et ne sont jamais transmis aux workers. Les refus `401`/`403` sont audités sous plafond de débit (`11-008`).
-- **Périmètre, cadrage et erreurs fermées** : un accès inter-tenant, un mauvais `{installation_id}`, un rôle insuffisant, un `administrator_id != principal_id`, une mission expirée, une image non approuvée ou une violation du plafond de privilèges renvoient **`403 FORBIDDEN`**. Toute query inattendue renvoie `400 INVALID_REQUEST`, un corps trop lent `408`, un `Content-Length` excessif `413` (`> 64 Kio` ou `> 2 Mio` sur `PUT /policy-revisions/{revision}`), une saturation de quota ou de concurrence par credential `429 QUOTA_EXCEEDED` (`retryable: true`).
+- **Périmètre, cadrage et erreurs fermées** : un accès inter-tenant, un mauvais `{installation_id}`, un rôle insuffisant, un `administrator_id != principal_id`, une mission expirée, une image non approuvée ou une violation du plafond de privilèges renvoient **`403 FORBIDDEN`**. Toute query inattendue renvoie `400 INVALID_REQUEST`, un corps trop lent `408`, un `Content-Length` excessif `413` (`> 64 Kio` ou `> 2 Mio` sur `PUT /policy-revisions/{revision}`). Le quota de missions actives renvoie `429 QUOTA_EXCEEDED`. La limite de concurrence par credential renvoie `429 TOO_MANY_REQUESTS`. Les deux réponses indiquent `retryable: true`.
 - **Séparation plafond de privilèges / constructeur Kubernetes (`11-003`)** :
   - `Policy::parse_strict_aifm` contrôle le schéma fermé (`allowed_argv`, `denied_executables`), bloque shells, wrappers, interpréteurs et binaires d'escalade sur `allowed_executables` et l'ensemble d'`argv`, impose le plancher de `denied_executables` et rejette wildcards et chemins relatifs.
   - Le constructeur de Job Kubernetes (`KubernetesJobBackend` / `JobLaunchSpec`) applique indépendamment la qualification `RuntimeClass` gVisor, le prévol `NetworkPolicy` `deny-all` pour `j05`, l'allowlist d'images épinglées `@sha256:...`, `automountServiceAccountToken: false`, non-root, rootfs en lecture seule, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`, `parallelism: 1`, `completions: 1`, `backoffLimit: 0`, `restartPolicy: Never`.
@@ -113,6 +113,8 @@ Les **10** routes Mode 2 sont servies exclusivement sous `/api/v1/installations/
   "replica_divergent": false
 }
 ```
+
+Lorsque `replica_divergent` vaut `true`, la réponse inclut aussi `durable_policy_generation`, la génération enregistrée dans la base SQLite compagnon.
 
 #### Soumission d'une mission (`POST /mission-operations` — `ai-guard.mission-operation-request.v1`)
 
@@ -330,7 +332,7 @@ Un accès inter-tenant, un mauvais `{installation_id}`, un rôle insuffisant ou 
 }
 ```
 
-`reason` est optionnel et **expurgé par `Redactor` avant toute persistance SQLite/audit**. Après `POST /cancel` (`202 Accepted`), `GET .../missions/{mission_id}/admission` répond immédiatement avec `accepted: false`, `revocation_reason` et `revoked_at` renseignés, tandis que l'état terminal et le retrait effectif dans `mission-observation.v1` attendent la constatation Kubernetes. Sur `POST /remove` (`202 Accepted`), si `job_uid` est inconnu et que le `GET` Kubernetes échoue, le gateway propage `503 SERVICE_UNAVAILABLE` ; si un Job d'UID étranger a été recréé sous le même nom, la précondition `preconditions.uid` le préserve intact et la réconciliation filtre strictement par `job_uid` d'origine.
+Le champ optionnel `reason` accepte jusqu’à 256 octets UTF-8. `Redactor` masque les données sensibles avant toute persistance SQLite/audit. Après `POST /cancel` (`202 Accepted`), `GET .../missions/{mission_id}/admission` répond immédiatement avec `accepted: false`, `revocation_reason` et `revoked_at` renseignés, tandis que l'état terminal et le retrait effectif dans `mission-observation.v1` attendent la constatation Kubernetes. Sur `POST /remove` (`202 Accepted`), si `job_uid` est inconnu et que le `GET` Kubernetes échoue, le gateway propage `503 SERVICE_UNAVAILABLE` ; si un Job d'UID étranger a été recréé sous le même nom, la précondition `preconditions.uid` le préserve intact et la réconciliation filtre strictement par `job_uid` d'origine.
 
 ## 5. Matrice de vérification : mocks loopback locaux vs cluster réel (G11)
 

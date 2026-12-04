@@ -59,7 +59,7 @@ Chaque credential déclaré dans `--aifm-config` doit correspondre exactement au
 3. **Audit plafonné des refus (`11-008`)** : les refus `401 UNAUTHORIZED` et `403 FORBIDDEN` sur les routes Mode 2 sont enregistrés durablement dans `aifm_audit_events` (expurgés par `Redactor`) sous un plafond de débit borné afin qu'une rafale de sondes ne puisse pas saturer le disque ou SQLite.
 4. **Étanchéité vis-à-vis des workers** : aucun credential machine Mode 2 (`read`, `policy_admin`, `mission_operator`), aucun credential d'accès à l'API Kubernetes et aucun secret de contrôle ai-guard n'est jamais injecté dans un Pod worker (ni par variable d'environnement, ni par argument, ni par Secret/ConfigMap monté). Chaque jeton Bearer configuré est enregistré dans le `Redactor` du gateway.
 5. **Absence d'escalade** : un credential machine Mode 2 n'accorde aucun accès aux routes humaines `/api/v1/human/*`, au dashboard 360° ni aux routes broker Standalone. Réciproquement, une identité humaine locale/OIDC n'accorde aucun accès aux 10 routes machine Mode 2.
-6. **Cadrage HTTP/JSON fermé** : chaque route Mode 2 refuse toute chaîne de requête inattendue (`400 INVALID_REQUEST`), impose `Content-Type: application/json` sur les mutations, rejette les clés JSON dupliquées à toute profondeur, borne la profondeur JSON (`32`), impose des DTO fermés `#[serde(deny_unknown_fields)]`, borne le délai de lecture du corps (`408 REQUEST_TIMEOUT` en cas de corps lent), borne la taille / `Content-Length` (`413 PAYLOAD_TOO_LARGE` au-delà de `64 Kio` sur les routes de contrôle ou `2 Mio` sur `PUT /policy-revisions/{revision}`), et applique une limite de concurrence par credential (`429 QUOTA_EXCEEDED`).
+6. **Cadrage HTTP/JSON fermé** : chaque route Mode 2 refuse toute chaîne de requête inattendue (`400 INVALID_REQUEST`), impose `Content-Type: application/json` sur les mutations, rejette les clés JSON dupliquées à toute profondeur, borne la profondeur JSON (`32`), impose des DTO fermés `#[serde(deny_unknown_fields)]`, borne le délai de lecture du corps (`408 REQUEST_TIMEOUT` en cas de corps lent), borne la taille / `Content-Length` (`413 PAYLOAD_TOO_LARGE` au-delà de `64 Kio` sur les routes de contrôle ou `2 Mio` sur `PUT /policy-revisions/{revision}`), et applique une limite de concurrence par credential (`429 TOO_MANY_REQUESTS`).
 
 ## Surface HTTP Mode 2 — les 10 routes servies
 
@@ -122,6 +122,7 @@ Les **10** routes ci-dessous sont exposées exclusivement sous `/api/v1/installa
   - `revision` : révision active (`u64`, `>= 1`)
   - `content_sha256` : empreinte canonique `"sha256:<64 hex>"` de la politique active
   - `policy_generation` : génération monotone active (`u64`, `>= 1`)
+  - `durable_policy_generation` : génération enregistrée dans la base SQLite compagnon. Ce champ est présent uniquement lorsque `replica_divergent` vaut `true`.
   - `observed_at` : horodatage Unix (`i64`) de l'observation live en mémoire
   - `instance_id` : UUID unique généré par instance vivante du processus gateway
   - `freshness_window_seconds` : fenêtre de fraîcheur configurée (`1..=300`)
@@ -180,7 +181,7 @@ Les **10** routes ci-dessous sont exposées exclusivement sous `/api/v1/installa
   - `expected_generation` : entier positif (`>= 1`)
   - `job_uid` : UUID canonique optionnel (`string | null`)
   - `pod_uid` : UUID canonique optionnel (`string | null`)
-  - `reason` : texte non vide optionnel (`<= 256` caractères, sans caractère de contrôle) — **masqué par `Redactor` avant toute persistance SQLite/audit**
+  - `reason` : texte optionnel non vide, limité à 256 octets UTF-8, sans caractère de contrôle — **masqué par `Redactor` avant toute persistance SQLite/audit**
 - **Comportement et réponse** :
   - Persiste la demande d'annulation et **révoque immédiatement l'admission** (`accepted: false`, `revocation_reason`, `revoked_at`) afin que `observe_admission(mission_id)` côté C12 refuse immédiatement le worker.
   - Émet une suppression Kubernetes préconditionnée par UID dès que `job_uid` est connu.
@@ -196,7 +197,7 @@ Les **10** routes ci-dessous sont exposées exclusivement sous `/api/v1/installa
   - `expected_generation` : entier positif (`>= 1`)
   - `job_uid` : UUID canonique optionnel (`string | null`)
   - `pod_uid` : UUID canonique optionnel (`string | null`)
-  - `reason` : texte non vide optionnel (`<= 256` caractères, sans caractère de contrôle) — **masqué par `Redactor` avant toute persistance SQLite/audit**
+  - `reason` : texte optionnel non vide, limité à 256 octets UTF-8, sans caractère de contrôle — **masqué par `Redactor` avant toute persistance SQLite/audit**
 - **Garanties de suppression sûre et de réconciliation** :
   1. Si `job_uid` est encore inconnu (réponse CREATE perdue), interroge d'abord Kubernetes via `GET .../jobs/{job_name}`. **Si ce `GET` Kubernetes échoue alors que `job_uid` est inconnu, le handler propage `503 SERVICE_UNAVAILABLE` (`retryable: true`)** — il ne suppose jamais l'absence du Job.
   2. Appelle `DELETE /apis/batch/v1/namespaces/{ns}/jobs/{job_name}` avec `DeleteOptions` `{ "apiVersion": "meta.k8s.io/v1", "kind": "DeleteOptions", "preconditions": { "uid": "<job_uid>" }, "propagationPolicy": "Background" }`.
