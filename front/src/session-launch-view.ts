@@ -150,7 +150,7 @@ export class SessionLaunchView {
     this.#intent = null; this.#journey = new SessionLaunchJourney(); this.element.replaceChildren();
   }
   #now() { return this.#host.now?.() ?? Date.now(); }
-  #say(text: string | null) { if (text && this.#said !== text) { this.#said = text; this.#announce.textContent = text; } }
+  #say(text: string) { if (this.#said !== text) { this.#said = text; this.#announce.textContent = text; } }
 
   #render() {
     if (this.#closed) return;
@@ -268,7 +268,7 @@ export class SessionLaunchView {
       this.#status.replaceChildren(el("p", "sl-phase", SESSION_PHASE_TEXT[phase]));
       this.#say(SESSION_PHASE_TEXT[phase]); return;
     }
-    if (phase === "launched") { this.#status.replaceChildren(); return; }
+    if (phase === "launched") { this.#status.replaceChildren(); this.#say("Lancement accepté par le contrôle."); return; }
     // A distinct refusal: the category is always named, then the control's own message and its retry action.
     const error = this.#journey.error;
     const retry = error?.retryAction === "contact_operator" ? " Action requise\u00a0: contactez l’opérateur." :
@@ -400,6 +400,7 @@ export class SessionLaunchView {
     this.#journey.reset(); this.#intent = null; this.#problems = [];
     this.#recoveredOperation = null; this.#recoveryNotice = "";
     this.#abort = new AbortController(); clearTimeout(this.#expiryTimer);
+    this.#say("");
     this.#render();
     this.#targetInput.focus({ preventScroll: true });
     this.#targetInput.scrollIntoView?.({ block: "nearest" });

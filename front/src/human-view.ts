@@ -281,7 +281,7 @@ export class HumanDashboard {
       onReadBudgetExhausted: () => {
         this.#exportAbort.abort();
         this.#resources.stale = true; this.#events.stale = true; this.#brokers.stale = true; this.#workers.stale = true;
-        this.#streamStatus = "Lecture automatique suspendue"; this.#supervision?.budgetStopped(); this.#sessionConversation?.suspend(); this.#render();
+        this.#supervision?.budgetStopped(); this.#sessionConversation?.suspend(); this.#render();
       },
     });
     this.#delegatedChange = new DelegatedChangeRecovery(this.#api);
@@ -867,13 +867,15 @@ export class HumanDashboard {
   }
   #refreshReading() {
     return this.#identityLoading || this.#delegatedChange.phase === "sending" ||
+      this.#mode === "workers" && this.#workers.loading || this.#mode === "brokers" && this.#brokers.loading ||
       this.#mode === "supervision" && this.#supervision?.reading === true ||
       this.#mode === "journal" && this.#journal?.reading === true || this.#mode === "overview" && this.#overview?.reading === true ||
       this.#mode === "sessions" && (this.#sessionLaunch?.reading === true || this.#sessionConversation?.reading === true) ||
       isAdminMode(this.#mode) && this.#admin?.view.reading === true;
   }
   #updateRefreshState() {
-    this.#navigation?.querySelector('[data-focus-key="human-refresh"]')?.setAttribute("aria-disabled", String(this.#refreshReading()));
+    const refresh = this.#navigation?.querySelector<HTMLButtonElement>('[data-focus-key="human-refresh"]');
+    if (refresh) refresh.setAttribute("aria-disabled", String(refresh.disabled || this.#refreshReading()));
   }
   #shell() {
     const logout = action("Se déconnecter", "human-logout", () => this.logout());
@@ -882,7 +884,7 @@ export class HumanDashboard {
     this.#expiryLabel = el("span", "human-context-expiry mono");
     this.#expiryLabel.hidden = true;
     this.#streamLabel = el("span", "stream-pill", "Aucun contexte sélectionné");
-    this.#navigation = el("nav", "human-toolbar"); this.#navigation.setAttribute("aria-label", "Espace personnel");
+    this.#navigation = el("nav", "human-toolbar");
     this.#notice = el("div", "notice"); this.#notice.setAttribute("role", "alert"); this.#notice.tabIndex = -1;
     this.#page = el("main", "page human-page"); this.#page.id = "human-content";
     const skip = el("a", "skip-link", "Aller au contenu"); skip.href = "#human-content";
@@ -902,7 +904,10 @@ export class HumanDashboard {
       bdi(this.#identity?.display_name ?? "Compte personnel"),
       this.#context ? ` · ${modeName(this.#context)} · ${this.#context.tenant_id}` : "",
     );
-    this.#streamLabel!.textContent = this.#context ? this.#streamStatus : "Aucun contexte sélectionné";
+    const readStatus = this.#api.readBudgetStopped ? "Lecture automatique suspendue" : this.#streamStatus;
+    this.#streamLabel!.textContent = this.#context ? readStatus : "Aucun contexte sélectionné";
+    this.#navigation.setAttribute("aria-label", this.#context?.mode === "administration" ? "Espace d’administration" :
+      this.#context ? "Espace personnel" : "Choix du contexte");
     this.#updateExpiryLabel();
     const titleMap: Record<DashboardMode, string> = {
       contexts: "Choisir un contexte · ai-guard",
@@ -942,8 +947,8 @@ export class HumanDashboard {
       if (this.#refreshReading()) return;
       if (this.#mode === "contexts") void this.#loadIdentity();
       else this.#refreshActive(false);
-    }, this.#api.readBudgetStopped || (this.#mode === "brokers" && (this.#brokers.loading || this.#brokerForbidden) || this.#mode === "workers" && (this.#workers.loading || this.#workerForbidden)));
-    refresh.setAttribute("aria-disabled", String(this.#refreshReading()));
+    }, this.#api.readBudgetStopped || this.#mode === "brokers" && this.#brokerForbidden || this.#mode === "workers" && this.#workerForbidden);
+    refresh.setAttribute("aria-disabled", String(refresh.disabled || this.#refreshReading()));
     this.#navigation.replaceChildren(row, refresh);
     row.scrollLeft = scrolled;
     if (this.#navigation.dataset.mode !== this.#mode) row.querySelector<HTMLElement>('[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });

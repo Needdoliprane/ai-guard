@@ -14,7 +14,7 @@ import { SessionLaunchView } from "../src/session-launch-view.ts";
 import { JournalStore } from "../src/journal-store.ts";
 import { discoveryRequestAllowed, readDiscoveryConfig } from "./browser_oidc_live.mjs";
 import { requestAllowed, readRefreshConfig } from "./browser_oidc_refresh.mjs";
-import { catalogue, context, identity, own, secondUuid, tenantScope, uuid, worker, workerIdentity, workerPage } from "./human-fixtures.mjs";
+import { catalogue, context, errorResponse, identity, own, secondUuid, tenantScope, uuid, worker, workerIdentity, workerPage } from "./human-fixtures.mjs";
 import { configurationBody, membershipPage } from "./admin-fixtures.mjs";
 import { installNodes } from "./session-dom-fixture.mjs";
 import { eventOf, recentPage, sessionId } from "./supervision-fixtures.mjs";
@@ -352,6 +352,7 @@ test("08-001 / 08-002 / 08-004 / 08-006 / 08-008 : formulaire <form>, labels/a11
   assert.equal(document.activeElement, view.element.querySelector(".sl-status"), "focus sur .sl-status après refus");
   view.element.querySelector('[data-focus-key="sl-reset"]').click();
   assert.equal(document.activeElement, target, "focus rendu à #sl-target après Recommencer");
+  assert.equal(view.element.querySelector(".sr-only").textContent, "", "le refus précédent quitte la région d’annonce");
 
   // 08-006: preparation receipt renders all fields including operation_id.
   target.value = secondUuid;
@@ -441,18 +442,14 @@ test("07-005 / 08-003 / 08-004 / 08-010 / 06-002 : HumanDashboard focus post-log
   assert.equal(document.activeElement, notice, "focus déplacé sur .notice (role=alert)");
 });
 
-test("le registre Workers traduit les états et affiche les réservations dans des unités lisibles", async (t) => {
+async function openWorkerRegistry(t, readWorkers) {
   let dashboard;
   t.after(() => dashboard?.close());
   const account = workerIdentity();
   account.contexts[0].operations = catalogue({ workers_read: tenantScope });
-  const items = [
-    worker({ state: "start_issued" }),
-    worker({ worker_id: secondUuid, state: "in_doubt", cpu_millis: 1250, memory_bytes: "536870912" }),
-  ];
   const root = installNodes(t, { fetch: async (path) => {
     if (path === "/api/v1/human/identity") return Response.json(account);
-    if (path === "/api/v1/human/workers?limit=25") return Response.json(workerPage(items));
+    if (path === "/api/v1/human/workers?limit=25") return readWorkers();
     assert.fail("Lecture inattendue : " + path);
   } });
   dashboard = new HumanDashboard(root, "fixture-worker-registry", {
@@ -462,12 +459,60 @@ test("le registre Workers traduit les états et affiche les réservations dans d
   await dashboard.start();
   root.querySelector('[data-focus-key="context-0"]').click();
   await tick();
+  return root;
+}
+
+test("le registre Workers traduit les états et affiche les réservations dans des unités lisibles", async (t) => {
+  const items = [
+    worker({ state: "start_issued" }),
+    worker({ worker_id: secondUuid, state: "in_doubt", cpu_millis: 1250, memory_bytes: "536870912" }),
+  ];
+  const root = await openWorkerRegistry(t, () => Response.json(workerPage(items)));
   const rows = root.querySelector("tbody").querySelectorAll("tr");
   assert.equal(rows[0].querySelectorAll("td")[1].textContent, "Démarrage émis");
   assert.match(rows[0].textContent, /2 CPU · 1 Gio/);
   assert.match(rows[0].textContent, /Consommation réelle inconnue · non facturable/);
   assert.equal(rows[1].querySelectorAll("td")[1].textContent, "Incertain");
   assert.match(rows[1].textContent, /1,25 CPU · 512 Mio/);
+});
+
+test("la reprise du budget rend à la pastille le statut du registre courant", async (t) => {
+  let exhausted = true;
+  const root = await openWorkerRegistry(t, () => exhausted
+    ? errorResponse(429, "audit_read_budget_exhausted", "contact_operator")
+    : Response.json(workerPage()));
+  assert.equal(root.querySelector(".stream-pill").textContent, "Lecture automatique suspendue");
+  exhausted = false;
+  root.querySelector('[data-focus-key="human-operator-retry"]').click();
+  await tick();
+  assert.ok(root.querySelector("tbody"));
+  assert.equal(root.querySelector(".human-budget-stop"), null);
+  assert.equal(root.querySelector(".stream-pill").textContent, "Registre · lectures ponctuelles");
+});
+
+test("le rafraîchissement du registre garde le focus et ignore les doubles activations", async (t) => {
+  let reads = 0;
+  let finish;
+  const root = await openWorkerRegistry(t, async () => {
+    if (++reads === 2) await new Promise((resolve) => { finish = resolve; });
+    return Response.json(workerPage());
+  });
+  const refresh = () => root.querySelector('[data-focus-key="human-refresh"]');
+  refresh().focus();
+  refresh().click();
+  assert.ok(document.activeElement === refresh(), "le bouton reste focalisé pendant la lecture");
+  assert.equal(refresh().getAttribute("aria-disabled"), "true");
+  refresh().click();
+  assert.equal(reads, 2);
+  finish();
+  await tick();
+  assert.ok(document.activeElement === refresh(), "le bouton reste focalisé après la lecture");
+  assert.equal(refresh().getAttribute("aria-disabled"), "false");
+});
+
+test("la navigation d’un contexte administratif s’annonce comme telle", async (t) => {
+  const root = await openWorkerRegistry(t, () => Response.json(workerPage()));
+  assert.equal(root.querySelector("nav").getAttribute("aria-label"), "Espace d’administration");
 });
 
 test("07-014 / 08-010 : favicons valides, liens index.html, allowlists OIDC et login aria-busy/status", () => {
