@@ -1,6 +1,10 @@
 //! Real foreground broker CLI presence publication on the native V1
 //! `broker_supervision_owned_v2` profile against an owned-sources gateway.
 //! No worker, engine, provider or model is started here.
+//! By default, independent fixtures share two live broker slots. To run all
+//! four gateway installations and their five brokers together, use
+//! `AIGUARD_TEST_PRESENCE_LOAD=1 cargo test --locked --offline --test broker_presence_cli -- --test-threads=5`.
+//! This changes only fixture scheduling. The proxy checks and timeouts are identical.
 #![cfg(unix)]
 
 mod support;
@@ -193,7 +197,6 @@ async fn proxy_handler(State(state): State<ProxyState>, request: Request<Body>) 
     };
     let status = upstream_resp.status();
     let resp_headers = upstream_resp.headers().clone();
-    let resp_bytes = upstream_resp.bytes().await.unwrap_or_default();
     if status == StatusCode::SERVICE_UNAVAILABLE {
         state
             .faults
@@ -202,6 +205,7 @@ async fn proxy_handler(State(state): State<ProxyState>, request: Request<Body>) 
             .unwrap()
             .push(format!("{method} {path_and_query}"));
     }
+    let resp_bytes = upstream_resp.bytes().await.unwrap_or_default();
     let mut builder = Response::builder().status(status);
     for (name, value) in &resp_headers {
         if matches!(
@@ -219,6 +223,12 @@ fn request_path(path_and_query: &str) -> &str {
     path_and_query.split('?').next().unwrap_or(path_and_query)
 }
 
+// Limit the number of real broker and guardian pairs that unrelated test
+// installations launch on the same host. The federation test takes both
+// slots, then runs its two brokers concurrently against one gateway.
+const LIVE_BROKER_SLOTS: u32 = 2;
+static LIVE_BROKERS: Semaphore = Semaphore::const_new(LIVE_BROKER_SLOTS as usize);
+
 struct OwnedControlHarness {
     _root: TempDir,
     root_path: PathBuf,
@@ -226,14 +236,23 @@ struct OwnedControlHarness {
     admin_context: String,
     proxy_origin: String,
     gateway_child: Child,
-    proxy_task: JoinHandle<()>,
+    proxy_task: JoinHandle<io::Result<()>>,
+    stop_proxy: Option<tokio::sync::oneshot::Sender<()>>,
     faults: Arc<TemporaryHeartbeatRefusals>,
     brokers: Vec<EnrolledBroker>,
     http: reqwest::Client,
+    _live_brokers: Option<tokio::sync::SemaphorePermit<'static>>,
 }
 
 impl OwnedControlHarness {
     async fn start(broker_count: usize, temporary_refusals: usize) -> Result<Self> {
+        let slots = u32::try_from(broker_count)?;
+        ensure!((1..=LIVE_BROKER_SLOTS).contains(&slots));
+        let live_brokers = match std::env::var_os("AIGUARD_TEST_PRESENCE_LOAD") {
+            None => Some(LIVE_BROKERS.acquire_many(slots).await?),
+            Some(value) if value == "1" => None,
+            Some(_) => bail!("AIGUARD_TEST_PRESENCE_LOAD must be unset or 1"),
+        };
         let root = support::private_tempdir();
         let root_path = root.path().canonicalize()?;
         let install_dir = root_path.join("installation");
@@ -444,8 +463,13 @@ impl OwnedControlHarness {
         let app = Router::new()
             .fallback(any(proxy_handler))
             .with_state(proxy_state);
+        let (stop_proxy, stopped) = tokio::sync::oneshot::channel();
         let proxy_task = tokio::spawn(async move {
-            let _ = serve(proxy_listener, app).await;
+            serve(proxy_listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
+                .await
         });
 
         let identity: Value = http
@@ -467,6 +491,7 @@ impl OwnedControlHarness {
             .to_owned();
 
         Ok(Self {
+            _live_brokers: live_brokers,
             _root: root,
             root_path,
             operator_bearer,
@@ -474,6 +499,7 @@ impl OwnedControlHarness {
             proxy_origin,
             gateway_child,
             proxy_task,
+            stop_proxy: Some(stop_proxy),
             faults,
             brokers,
             http,
@@ -706,6 +732,27 @@ impl OwnedControlHarness {
             }
             tokio::time::sleep(sleep_for).await;
         }
+    }
+
+    /// Brokers are already stopped. Drain admitted HTTP calls while the gateway
+    /// is still live, then evaluate every actual upstream response status.
+    async fn finish(mut self) -> Result<()> {
+        let faults = Arc::clone(&self.faults);
+        if let Some(stop) = self.stop_proxy.take() {
+            let _ = stop.send(());
+        }
+        let drained = timeout(Duration::from_secs(25), &mut self.proxy_task).await;
+        self.stop().await;
+        drained
+            .context("presence proxy did not drain before shutdown")?
+            .context("presence proxy task failed")?
+            .context("presence proxy exited with an I/O error")?;
+        let unexpected = faults.unexpected_upstream_503s.lock().unwrap();
+        ensure!(
+            unexpected.is_empty(),
+            "unexpected upstream 503 during presence scenario: {unexpected:?}"
+        );
+        Ok(())
     }
 
     async fn stop(mut self) {
@@ -1170,8 +1217,7 @@ async fn exercise_real_owned_broker_presence(temporary_refusals: usize) -> Resul
         "broker credential leaked into stdout/stderr"
     );
 
-    harness.stop().await;
-    Ok(())
+    harness.finish().await
 }
 
 #[tokio::test]
@@ -1284,8 +1330,7 @@ async fn human_federation_reads_two_live_broker_presences_without_workers() -> R
     shutdown_child(&mut child_a, &root_a).await?;
     shutdown_child(&mut child_b, &root_b).await?;
     let _ = (out_a.await, err_a.await, out_b.await, err_b.await);
-    harness.stop().await;
-    Ok(())
+    harness.finish().await
 }
 
 #[tokio::test]
@@ -1373,6 +1418,5 @@ async fn recovery_serve_answers_authenticated_rpc_without_opening_missing_presen
         "recovery mode advanced heartbeat_revision: {rev_before} -> {rev_after}"
     );
 
-    harness.stop().await;
-    Ok(())
+    harness.finish().await
 }
