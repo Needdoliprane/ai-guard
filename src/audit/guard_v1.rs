@@ -7,7 +7,7 @@
 //! `Store::validate_schema`.
 
 use super::*;
-use crate::guard_v1::wire::{GuardRevocationRequestV1, WireGuardDecision};
+use crate::guard_v1::wire::{GuardRevocationRequestV1, ReasonEntryV1_1, WireGuardDecision};
 
 pub(crate) const PREFIX: &str = "control.guard_v1.";
 pub(crate) const GENESIS_KIND: &str = "control.guard_v1.genesis";
@@ -16,6 +16,7 @@ pub(crate) const REVOCATION_KIND: &str = "control.guard_v1.revocation";
 
 #[cfg(test)]
 mod tests;
+pub(crate) const SUBJECT_REVOKED_MESSAGE: &str = "Le sujet de cette action est révoqué.";
 
 pub(crate) const SCHEMA: [(&str, &str, &str); 5] = [
     (
@@ -159,6 +160,16 @@ pub(crate) fn validate_replay_event(db: &Connection, stored: &StoredEvent) -> an
                 projection["response_sha256"] =
                     json!(hex::encode(Sha256::digest(row.response_json.as_bytes())));
             }
+            if let Some(binding) = row.approval_context_hash.as_deref() {
+                anyhow::ensure!(
+                    row.decision == WireGuardDecision::RequireApproval
+                        && binding
+                            .strip_prefix("sha256:")
+                            .is_some_and(|digest| crate::control::hash(digest).is_ok()),
+                    "invalid GuardPort approval context commitment"
+                );
+                projection["approval_context_hash"] = json!(binding);
+            }
             anyhow::ensure!(
                 stored.event.data == projection,
                 "guard_v1 evaluation projection differs from its event"
@@ -213,6 +224,7 @@ pub struct StoredGuardEvaluation {
     pub audit_seq: i64,
     pub audit_hash: String,
     pub observed_at_ms: i64,
+    pub approval_context_hash: Option<String>,
 }
 
 /// Stored revocation row returned for durable enforcement, idempotency replay, and GET lookups.
@@ -245,10 +257,16 @@ pub enum GuardIdempotencyCheck<T> {
     },
 }
 
+pub(crate) struct GuardEvaluationSnapshot {
+    pub idempotency: GuardIdempotencyCheck<StoredGuardEvaluation>,
+    pub revocation: Option<StoredGuardRevocation>,
+}
+
 /// Audit reference lookup result for `GET /v1/audit/{audit_ref}`.
 #[derive(Clone, Debug)]
 pub enum GuardAuditLookup {
     NotFound,
+    Ambiguous,
     IntegrityError,
     Evaluate(StoredGuardEvaluation),
     Revocation(StoredGuardRevocation),
@@ -264,7 +282,9 @@ pub struct NewGuardEvaluation<'a> {
     pub reason_message: &'a str,
     pub policy_version: &'a str,
     pub expires_at_ms: Option<i64>,
-    pub response_json: &'a str,
+    pub reasons: Vec<ReasonEntryV1_1>,
+    pub subject_keys: &'a [String],
+    pub approval_context_hash: Option<&'a str>,
     pub intent_digest: &'a str,
     pub target_scope: &'a str,
     pub project_id: Option<&'a str>,
@@ -337,6 +357,7 @@ fn read_eval_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredGuardEvaluat
         audit_seq: row.get(12)?,
         audit_hash: row.get(13)?,
         observed_at_ms: row.get(14)?,
+        approval_context_hash: row.get(15)?,
     })
 }
 
@@ -376,8 +397,35 @@ const EVAL_SELECT: &str = "SELECT request_id,evaluation_id,action_id,request_has
     reason_code,reason_message,policy_version,expires_at_ms,
     CASE WHEN (SELECT json_type(payload,'$.data.response_sha256') FROM events
                WHERE seq=guard_v1_evaluations.audit_seq) IS NULL THEN '' ELSE response_json END,
-    intent_digest,target_scope,audit_seq,audit_hash,observed_at_ms FROM guard_v1_evaluations";
+    intent_digest,target_scope,audit_seq,audit_hash,observed_at_ms,
+    (SELECT json_extract(payload,'$.data.approval_context_hash') FROM events
+      WHERE seq=guard_v1_evaluations.audit_seq) FROM guard_v1_evaluations";
 const REV_SELECT: &str = "SELECT revocation_id,request_id,remote_ref,request_hash,subject_kind,subject_key,scope,project_id,reason,revision,actor_id,revoked_at_ms,audit_seq,audit_hash FROM guard_v1_revocations";
+
+fn request_receipts(db: &Connection, request_id: &str) -> anyhow::Result<Vec<(i64, String)>> {
+    let mut statement = db.prepare(
+        "SELECT audit_seq,request_hash FROM guard_v1_evaluations WHERE request_id=?1
+         UNION ALL SELECT audit_seq,request_hash FROM guard_v1_revocations WHERE request_id=?1",
+    )?;
+    Ok(statement
+        .query_map([request_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn request_conflict<T>(
+    db: &Connection,
+    tenant_id: &str,
+    request_id: &str,
+    request_hash: &str,
+) -> anyhow::Result<Option<GuardIdempotencyCheck<T>>> {
+    Ok(request_receipts(db, request_id)?
+        .into_iter()
+        .find(|(_, hash)| hash != request_hash)
+        .map(|(seq, hash)| GuardIdempotencyCheck::Conflict {
+            existing_request_hash: hash,
+            audit_ref: format!("audit:{tenant_id}:seq:{seq}"),
+        }))
+}
 
 fn lookup_eval_idempotency_tx(
     db: &Connection,
@@ -389,21 +437,8 @@ fn lookup_eval_idempotency_tx(
     if !enabled(db)? {
         return Ok(GuardIdempotencyCheck::New);
     }
-    if let Some(existing) = db
-        .query_row(
-            &format!("{EVAL_SELECT} WHERE request_id=?1"),
-            [request_id],
-            read_eval_row,
-        )
-        .optional()?
-    {
-        if existing.request_hash == request_hash {
-            return Ok(GuardIdempotencyCheck::Replay(existing));
-        }
-        return Ok(GuardIdempotencyCheck::Conflict {
-            existing_request_hash: existing.request_hash,
-            audit_ref: format!("audit:{tenant_id}:seq:{}", existing.audit_seq),
-        });
+    if let Some(conflict) = request_conflict(db, tenant_id, request_id, request_hash)? {
+        return Ok(conflict);
     }
     if let Some(existing) = db
         .query_row(
@@ -422,6 +457,29 @@ fn lookup_eval_idempotency_tx(
         });
     }
     Ok(GuardIdempotencyCheck::New)
+}
+
+fn active_revocation(
+    db: &Connection,
+    keys: &[String],
+    project_id: Option<&str>,
+) -> anyhow::Result<Option<StoredGuardRevocation>> {
+    if !enabled(db)? {
+        return Ok(None);
+    }
+    let query = format!(
+        "{REV_SELECT} WHERE subject_key=?1 AND (scope='global' OR (scope='project' AND project_id=?2)) ORDER BY audit_seq DESC LIMIT 1"
+    );
+    let mut statement = db.prepare(&query)?;
+    for key in keys {
+        if let Some(revocation) = statement
+            .query_row(params![key, project_id], read_revocation_row)
+            .optional()?
+        {
+            return Ok(Some(revocation));
+        }
+    }
+    Ok(None)
 }
 
 // The general event correlation field accepts 256 bytes. The exact wire ID
@@ -449,28 +507,34 @@ impl Store {
         }
     }
 
-    /// Pre-check evaluation idempotency on `(request_id)` and `(evaluation_id)`.
+    /// Read the receipt and its current revocation status from the same snapshot.
     pub(crate) fn guard_v1_check_evaluation_idempotency(
         &self,
         access: Option<&HumanSourceAccess<'_>>,
         request_id: &str,
         evaluation_id: &str,
         request_hash: &str,
-    ) -> anyhow::Result<GuardIdempotencyCheck<StoredGuardEvaluation>> {
+        subject_keys: &[String],
+        project_id: Option<&str>,
+    ) -> anyhow::Result<GuardEvaluationSnapshot> {
         let mut db = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
         let tx = self.begin_guard_tx(&mut db, access)?;
-        let res = lookup_eval_idempotency_tx(
+        let idempotency = lookup_eval_idempotency_tx(
             &tx,
             self.tenant_id(),
             request_id,
             evaluation_id,
             request_hash,
         )?;
+        let revocation = active_revocation(&tx, subject_keys, project_id)?;
         tx.rollback()?;
-        Ok(res)
+        Ok(GuardEvaluationSnapshot {
+            idempotency,
+            revocation,
+        })
     }
 
     /// Look up a prior Phase 1 `require_approval` evaluation by `evaluation_id`.
@@ -498,65 +562,21 @@ impl Store {
         Ok(res)
     }
 
-    /// Check whether ANY canonical subject key has an active durable revocation
-    /// globally or matching `project_id`.
-    pub(crate) fn guard_v1_find_active_revocation(
-        &self,
-        access: Option<&HumanSourceAccess<'_>>,
-        subject_keys: &[String],
-        project_id: Option<&str>,
-    ) -> anyhow::Result<Option<StoredGuardRevocation>> {
-        let mut db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
-        let tx = self.begin_guard_tx(&mut db, access)?;
-        if !enabled(&tx)? {
-            tx.rollback()?;
-            return Ok(None);
-        }
-        let mut found = None;
-        for key in subject_keys {
-            let row = if let Some(pid) = project_id {
-                tx.query_row(
-                    &format!(
-                        "{REV_SELECT} WHERE subject_key=?1 AND (scope='global' OR (scope='project' AND project_id=?2)) ORDER BY audit_seq DESC LIMIT 1"
-                    ),
-                    params![key, pid],
-                    read_revocation_row,
-                )
-                .optional()?
-            } else {
-                tx.query_row(
-                    &format!(
-                        "{REV_SELECT} WHERE subject_key=?1 AND scope='global' ORDER BY audit_seq DESC LIMIT 1"
-                    ),
-                    [key],
-                    read_revocation_row,
-                )
-                .optional()?
-            };
-            if row.is_some() {
-                found = row;
-                break;
-            }
-        }
-        tx.rollback()?;
-        Ok(found)
-    }
-
     /// Atomically commit a GuardPort v1 evaluation into the hash-chained `events` log
     /// and `guard_v1_evaluations` projection in one checked transaction.
     pub(crate) fn guard_v1_record_evaluation(
         &self,
         access: Option<&HumanSourceAccess<'_>>,
-        new_eval: NewGuardEvaluation<'_>,
-    ) -> anyhow::Result<GuardIdempotencyCheck<StoredGuardEvaluation>> {
+        mut new_eval: NewGuardEvaluation<'_>,
+        serialize_response: impl FnOnce(&NewGuardEvaluation<'_>) -> serde_json::Result<String>,
+        validate_allow: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<GuardEvaluationSnapshot> {
         let mut db = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
         let tx = self.begin_guard_tx(&mut db, access)?;
+        let revocation = active_revocation(&tx, new_eval.subject_keys, new_eval.project_id)?;
         match lookup_eval_idempotency_tx(
             &tx,
             self.tenant_id(),
@@ -567,10 +587,28 @@ impl Store {
             GuardIdempotencyCheck::New => {}
             other => {
                 tx.rollback()?;
-                return Ok(other);
+                return Ok(GuardEvaluationSnapshot {
+                    idempotency: other,
+                    revocation,
+                });
             }
         }
-        let response: Value = serde_json::from_str(new_eval.response_json)?;
+        // The immediate transaction orders a revocation committed during policy/Jev
+        // evaluation before this decision, including phase-two approvals.
+        if revocation.is_some() && new_eval.reason_code != "SUBJECT_REVOKED" {
+            new_eval.decision = WireGuardDecision::Deny;
+            new_eval.reason_code = "SUBJECT_REVOKED";
+            new_eval.reason_message = SUBJECT_REVOKED_MESSAGE;
+            new_eval.expires_at_ms = None;
+            new_eval.approval_context_hash = None;
+            new_eval.reasons = vec![ReasonEntryV1_1 {
+                code: new_eval.reason_code.to_owned(),
+                message: new_eval.reason_message.to_owned(),
+                source: "revocation".to_owned(),
+            }];
+        }
+        let response_json = serialize_response(&new_eval)?;
+        let response: Value = serde_json::from_str(&response_json)?;
         anyhow::ensure!(
             self.redactor.value_unclipped(&response) == response,
             "GuardPort response requires redaction"
@@ -607,8 +645,11 @@ impl Store {
             "intent_digest": new_eval.intent_digest,
             "target_scope": new_eval.target_scope,
             "observed_at_ms": new_eval.observed_at_ms,
-            "response_sha256": hex::encode(Sha256::digest(new_eval.response_json.as_bytes())),
+            "response_sha256": hex::encode(Sha256::digest(response_json.as_bytes())),
         });
+        if let Some(binding) = new_eval.approval_context_hash {
+            event.data["approval_context_hash"] = json!(binding);
+        }
         let (event, payload) = prepare_guard_event(&self.redactor, event)?;
         let stored = self.append_in_transaction(&tx, event, payload)?;
 
@@ -624,7 +665,7 @@ impl Store {
                 new_eval.reason_message,
                 new_eval.policy_version,
                 new_eval.expires_at_ms,
-                new_eval.response_json,
+                response_json,
                 new_eval.intent_digest,
                 new_eval.target_scope,
                 stored.seq,
@@ -642,15 +683,24 @@ impl Store {
             reason_message: new_eval.reason_message.to_owned(),
             policy_version: new_eval.policy_version.to_owned(),
             expires_at_ms: new_eval.expires_at_ms,
-            response_json: new_eval.response_json.to_owned(),
+            response_json,
             intent_digest: new_eval.intent_digest.to_owned(),
             target_scope: new_eval.target_scope.to_owned(),
             audit_seq: stored.seq,
             audit_hash: stored.hash,
             observed_at_ms: new_eval.observed_at_ms,
+            approval_context_hash: new_eval.approval_context_hash.map(str::to_owned),
         };
-        self.commit_checked(tx)?;
-        Ok(GuardIdempotencyCheck::Replay(row))
+        self.commit_checked_guarded(tx, |_| {
+            if new_eval.decision == WireGuardDecision::Allow {
+                validate_allow()?;
+            }
+            Ok(())
+        })?;
+        Ok(GuardEvaluationSnapshot {
+            idempotency: GuardIdempotencyCheck::Replay(row),
+            revocation,
+        })
     }
 
     /// Atomically commit a durable GuardPort v1 subject revocation before returning 200 OK.
@@ -667,27 +717,16 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
         let tx = self.begin_guard_tx(&mut db, access)?;
         if enabled(&tx)? {
+            if let Some(conflict) =
+                request_conflict(&tx, self.tenant_id(), &req.request_id, request_hash)?
+            {
+                tx.rollback()?;
+                return Ok(conflict);
+            }
             if let Some(existing) = tx
                 .query_row(
                     &format!("{REV_SELECT} WHERE revocation_id=?1"),
                     [&req.revocation_id],
-                    read_revocation_row,
-                )
-                .optional()?
-            {
-                tx.rollback()?;
-                if existing.request_hash == request_hash {
-                    return Ok(GuardIdempotencyCheck::Replay(existing));
-                }
-                return Ok(GuardIdempotencyCheck::Conflict {
-                    existing_request_hash: existing.request_hash,
-                    audit_ref: format!("audit:{}:seq:{}", self.tenant_id(), existing.audit_seq),
-                });
-            }
-            if let Some(existing) = tx
-                .query_row(
-                    &format!("{REV_SELECT} WHERE request_id=?1"),
-                    [&req.request_id],
                     read_revocation_row,
                 )
                 .optional()?
@@ -874,7 +913,10 @@ impl Store {
             .optional()?
             .map_or(GuardAuditLookup::NotFound, GuardAuditLookup::Evaluate)
         } else if let Some(req_id) = audit_ref.strip_prefix("req:") {
-            if let Some(ev) = tx
+            // Older stores may contain the same canonical ID in both tables.
+            if request_receipts(&tx, req_id)?.len() > 1 {
+                GuardAuditLookup::Ambiguous
+            } else if let Some(ev) = tx
                 .query_row(
                     &format!("{EVAL_SELECT} WHERE request_id=?1"),
                     [req_id],

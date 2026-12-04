@@ -1,0 +1,403 @@
+use super::*;
+
+fn write_request() -> Value {
+    eval_v1_body(
+        &Uuid::new_v4().to_string(),
+        &Uuid::new_v4().to_string(),
+        &Uuid::new_v4().to_string(),
+        "local_write",
+        "fs.write_file",
+        "project:proj-alpha|scope_rev:1|policy_rev:12",
+        "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+        "strict",
+        &["path:/projects/alpha/notes"],
+        &[],
+    )
+}
+
+async fn post_value(
+    app: &Router,
+    path: &str,
+    body: &Value,
+    extra_headers: &[(&str, &str)],
+) -> (StatusCode, Value) {
+    let (status, _, bytes) = send_req(
+        app,
+        Method::POST,
+        path,
+        Some(RUNNER_A),
+        body["schema_version"].as_str(),
+        body["request_id"].as_str(),
+        extra_headers,
+        Some("application/json"),
+        Some(serde_json::to_vec(body).unwrap()),
+    )
+    .await;
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn exhausted_client_budget_leaves_no_committed_allow() {
+    let (_dir, _db, _store, app) = single_tenant_app(default_test_rules(), None);
+    let body = write_request();
+    let (status, envelope) = post_value(
+        &app,
+        "/v1/evaluate",
+        &body,
+        &[("x-unleash-timeout-ms", "100")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(envelope["error"]["code"], "BUDGET_EXHAUSTED");
+    for reference in [
+        format!(
+            "eval:{}",
+            body["attributes"]["evaluation_id"].as_str().unwrap()
+        ),
+        format!("req:{}", body["request_id"].as_str().unwrap()),
+    ] {
+        let (status, _, _) = send_req(
+            &app,
+            Method::GET,
+            &format!("/v1/audit/{reference}"),
+            Some(VIEWER_A),
+            Some(CONTRACT_V1),
+            None,
+            &[],
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
+async fn concurrent_retries_commit_one_event_and_divergent_request_conflicts() {
+    let (_dir, _db, store, app) = single_tenant_app(default_test_rules(), None);
+    let original = write_request();
+    let mut retry = original.clone();
+    retry["request_id"] = json!(Uuid::new_v4().to_string());
+    let (first, second) = tokio::join!(
+        post_value(&app, "/v1/evaluate", &original, &[]),
+        post_value(&app, "/v1/evaluate", &retry, &[]),
+    );
+    assert_eq!(first.0, StatusCode::OK);
+    assert_eq!(second.0, StatusCode::OK);
+    assert_eq!(first.1["evaluation_id"], second.1["evaluation_id"]);
+    assert_eq!(first.1["expires_at_ms"], second.1["expires_at_ms"]);
+    assert_eq!(first.1["request_id"], original["request_id"]);
+    assert_eq!(second.1["request_id"], retry["request_id"]);
+
+    let next = write_request();
+    let mut changed = next.clone();
+    changed["attributes"]["evaluation_id"] = json!(Uuid::new_v4().to_string());
+    let (a, b) = tokio::join!(
+        post_value(&app, "/v1/evaluate", &next, &[]),
+        post_value(&app, "/v1/evaluate", &changed, &[]),
+    );
+    let (winner, conflict) = if a.0 == StatusCode::OK {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(winner.0, StatusCode::OK);
+    assert_eq!(conflict.0, StatusCode::CONFLICT);
+    assert_eq!(conflict.1["error"]["code"], "IDEMPOTENCY_CONFLICT");
+    let events = store.events(&EventQuery::default()).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event.kind == "control.guard_v1.evaluate")
+            .count(),
+        2
+    );
+}
+
+fn extended_request(v1: &Value) -> Value {
+    let attrs = &v1["attributes"];
+    json!({
+        "schema_version": CONTRACT_V1_1,
+        "request_id": Uuid::new_v4().to_string(),
+        "authorization_evaluation_id": attrs["evaluation_id"],
+        "action_id": v1["action_id"],
+        "action_kind": v1["action_kind"],
+        "verb": attrs["verb"],
+        "subject": {
+            "kind": attrs["subject_kind"],
+            "canonical_key": format!("agent:{}", attrs["agent_id"].as_str().unwrap()),
+            "principal_id": attrs["principal_id"],
+            "cause_ref": attrs["cause_ref"],
+            "agent_id": attrs["agent_id"],
+            "role_id": attrs["role_id"],
+            "role_version": 2
+        },
+        "target_scope": v1["target_scope"],
+        "resources": [attrs["resource_ref_0"]],
+        "resource_count": 1,
+        "policy_digest": v1["policy_digest"],
+        "intent_digest": v1["intent_digest"],
+        "action_deadline_ms": attrs["action_deadline_ms"].as_str().unwrap().parse::<i64>().unwrap(),
+        "isolation_requirements": {"mode": "strict", "require_process_confinement": true, "required_capabilities": []},
+        "attributes": {}
+    })
+}
+
+fn revocation(kind: &str, key: &str, revision: u64) -> Value {
+    json!({
+        "schema_version": CONTRACT_V1,
+        "request_id": Uuid::new_v4().to_string(),
+        "revocation_id": Uuid::new_v4().to_string(),
+        "subject_kind": kind,
+        "subject_key": key,
+        "scope": "global",
+        "reason": "Maintenance",
+        "revision": revision,
+        "actor_id": "operator"
+    })
+}
+
+#[tokio::test]
+async fn evaluation_replay_stays_with_its_negotiated_contract() {
+    let (_dir, _db, store, app) = single_tenant_app(default_test_rules(), None);
+    let ordinary = write_request();
+    let extended = extended_request(&ordinary);
+    assert_eq!(
+        post_value(&app, "/v1/evaluate", &ordinary, &[]).await.0,
+        StatusCode::OK
+    );
+    let (status, error) = post_value(&app, "/v1/evaluate", &extended, &[]).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error["schema_version"], CONTRACT_V1_1);
+    assert_eq!(error["error"]["code"], "IDEMPOTENCY_CONFLICT");
+    let events = store.events(&EventQuery::default()).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event.kind == "control.guard_v1.evaluate")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_request_id_has_one_canonical_receipt_across_operations() {
+    let (_dir, _db, _store, app) = single_tenant_app(default_test_rules(), None);
+    let eval = write_request();
+    let mut rev = revocation("principal", "principal:maintenance", 1);
+    rev["request_id"] = eval["request_id"].clone();
+    assert_eq!(
+        post_value(&app, "/v1/evaluate", &eval, &[]).await.0,
+        StatusCode::OK
+    );
+    let (status, error) = post_value(&app, "/v1/revocations", &rev, &[]).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error["error"]["code"], "IDEMPOTENCY_CONFLICT");
+
+    rev["request_id"] = json!(Uuid::new_v4().to_string());
+    let (status, committed) = post_value(&app, "/v1/revocations", &rev, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let another_request = Uuid::new_v4().to_string();
+    rev["request_id"] = json!(another_request);
+    let (status, acknowledged) = post_value(&app, "/v1/revocations", &rev, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(acknowledged["request_id"], another_request);
+    assert_eq!(acknowledged["audit_ref"], committed["audit_ref"]);
+    assert_eq!(acknowledged["remote_ref"], committed["remote_ref"]);
+    assert_ne!(
+        acknowledged["signature_sha256"],
+        committed["signature_sha256"]
+    );
+    rev["request_id"] = eval["request_id"].clone();
+    assert_eq!(
+        post_value(&app, "/v1/revocations", &rev, &[]).await.0,
+        StatusCode::CONFLICT
+    );
+    let mut distinct_eval = write_request();
+    distinct_eval["request_id"] = committed["request_id"].clone();
+    assert_eq!(
+        post_value(&app, "/v1/evaluate", &distinct_eval, &[])
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
+async fn phase_two_respects_the_original_approval_window() {
+    let rules = GuardV1PolicyRules {
+        default_approval_ttl_ms: 10_000,
+        default_allow_ttl_ms: 60_000,
+        ..default_test_rules()
+    };
+    let (_dir, _db, _store, app) = single_tenant_app(rules, None);
+    let mut request = write_request();
+    request["action_kind"] = json!("git_remote");
+    request["attributes"]["verb"] = json!("git.push");
+    request["attributes"]["resource_ref_0"] = json!("git:repo:feat/documentation");
+    let (status, first) = post_value(&app, "/v1/evaluate", &request, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["decision"], "require_approval");
+    request["request_id"] = json!(Uuid::new_v4().to_string());
+    let attrs = request["attributes"].as_object_mut().unwrap();
+    attrs.insert("evaluation_id".into(), json!(Uuid::new_v4().to_string()));
+    attrs.insert(
+        "previous_evaluation_id".into(),
+        first["evaluation_id"].clone(),
+    );
+    attrs.insert("approval_id".into(), json!("approval-1"));
+    attrs.insert("approval_decision".into(), json!("approved"));
+    attrs.insert("approval_actor_id".into(), json!("operator"));
+    attrs.insert("approval_digest".into(), json!("approved-digest"));
+    let (status, resolved) = post_value(&app, "/v1/evaluate", &request, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resolved["decision"], "allow");
+    assert_eq!(resolved["expires_at_ms"], first["expires_at_ms"]);
+
+    // The structured profile describes the same ordinary action and subject.
+    // Its separate resolution also stays inside the first approval window.
+    let mut extended = extended_request(&request);
+    extended["authorization_evaluation_id"] = json!(Uuid::new_v4().to_string());
+    extended["approval_resolution"] = json!({
+        "approval_id": "approval-2", "previous_evaluation_id": first["evaluation_id"],
+        "decision":"approved", "actor_id":"operator", "decided_at_ms":now_ms(),
+        "approval_digest":"approved-digest"
+    });
+    let (status, second) = post_value(&app, "/v1/evaluate", &extended, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second["decision"], "allow");
+    assert_eq!(second["expires_at_ms"], first["expires_at_ms"]);
+
+    for (field, value) in [
+        ("action_id", "another-action"),
+        ("target_scope", "project:another"),
+    ] {
+        let mut distinct = request.clone();
+        distinct["request_id"] = json!(Uuid::new_v4().to_string());
+        distinct["attributes"]["evaluation_id"] = json!(Uuid::new_v4().to_string());
+        distinct[field] = json!(value);
+        let (status, error) = post_value(&app, "/v1/evaluate", &distinct, &[]).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["error"]["code"], "APPROVAL_STATE_CONFLICT");
+    }
+}
+
+#[tokio::test]
+async fn a_revocation_remains_effective_across_local_revision_numbers() {
+    let (_dir, _db, _store, app) = single_tenant_app(default_test_rules(), None);
+    for (kind, key) in [
+        ("skill_version", "skill:document@2"),
+        ("control_plane", "control_plane:scheduler"),
+    ] {
+        for revision in [4, 2, 6] {
+            let (status, receipt) = post_value(
+                &app,
+                "/v1/revocations",
+                &revocation(kind, key, revision),
+                &[],
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(receipt["revision"], revision);
+        }
+        let mut affected = write_request();
+        let attributes = affected["attributes"].as_object_mut().unwrap();
+        if kind == "skill_version" {
+            attributes.insert("skill_id".into(), json!("document"));
+            attributes.insert("skill_version".into(), json!("2"));
+        } else {
+            attributes.remove("agent_id");
+            attributes.insert("subject_kind".into(), json!("control_plane"));
+            attributes.insert("cause_ref".into(), json!(key));
+        }
+        let (status, decision) = post_value(&app, "/v1/evaluate", &affected, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(decision["reason_code"], "SUBJECT_REVOKED");
+    }
+    let (status, unrelated) = post_value(&app, "/v1/evaluate", &write_request(), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unrelated["decision"], "allow");
+}
+
+#[tokio::test]
+async fn review_failure_policy_uses_the_remaining_budget_without_an_upstream_call() {
+    use agentsandbox::guard_v1::policy::JevFailurePolicy;
+    let rules = GuardV1PolicyRules {
+        jev_fail_mode: JevFailurePolicy::RequireApproval,
+        ..default_test_rules()
+    };
+    let jev = JevBackend::rust_rules(Default::default(), SelectionSource::Programmatic);
+    let (_dir, _db, _store, app) = single_tenant_app(rules, Some(jev));
+    let mut request = write_request();
+    request["action_kind"] = json!("process_exec");
+    request["attributes"]["verb"] = json!("process.exec");
+    request["attributes"]["executable"] = json!("document-build");
+    let (status, first) = post_value(
+        &app,
+        "/v1/evaluate",
+        &request,
+        &[("x-unleash-timeout-ms", "100")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["decision"], "require_approval");
+    assert_eq!(first["reason_code"], "JEV_REVIEW_REQUIRED");
+    assert!(first["expires_at_ms"].as_i64().unwrap() > now_ms());
+}
+
+#[tokio::test]
+async fn expired_receipt_remains_available_to_the_audit_reader() {
+    let rules = GuardV1PolicyRules {
+        default_allow_ttl_ms: 500,
+        ..default_test_rules()
+    };
+    let (_dir, _db, _store, app) = single_tenant_app(rules, None);
+    let request = write_request();
+    let (status, decision) = post_value(&app, "/v1/evaluate", &request, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(decision["decision"], "allow");
+    let wait = decision["expires_at_ms"]
+        .as_i64()
+        .unwrap()
+        .saturating_sub(now_ms())
+        .max(0) as u64;
+    tokio::time::sleep(Duration::from_millis(wait + 2)).await;
+    let (status, error) = post_value(&app, "/v1/evaluate", &request, &[]).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error["error"]["code"], "INVALID_DEADLINE");
+    let (status, _, bytes) = send_req(
+        &app,
+        Method::GET,
+        &format!(
+            "/v1/audit/eval:{}",
+            decision["evaluation_id"].as_str().unwrap()
+        ),
+        Some(VIEWER_A),
+        Some(CONTRACT_V1),
+        None,
+        &[],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let receipt: GuardAuditReferenceResponseV1 = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(receipt.status, "expired");
+    assert_eq!(receipt.decision, Some(WireGuardDecision::Allow));
+}
+
+#[tokio::test]
+async fn extended_policy_reasons_fit_the_response_contract() {
+    let mut rules = default_test_rules();
+    rules.denied_paths.push("/workspace/archive".to_owned());
+    let (_dir, _db, _store, app) = single_tenant_app(rules, None);
+    let mut request = extended_request(&write_request());
+    request["resources"] = json!([format!("path:/workspace/archive/{}", "notes/".repeat(90))]);
+    let (status, decision) = post_value(&app, "/v1/evaluate", &request, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(decision["decision"], "deny");
+    let reason = &decision["reasons"][0];
+    assert_eq!(reason["source"], "policy");
+    assert_eq!(reason["message"], decision["reason_message"]);
+    assert!(reason["message"].as_str().unwrap().len() <= 512);
+}

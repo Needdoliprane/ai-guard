@@ -141,10 +141,14 @@ Le contrôle compare les colonnes métier de chaque projection Guard à son év�
 ## 5. Budgets de timeout (Unleash vs Jev) et rate limiting
 
 - **Sans Jev LLM distant** : le budget par défaut `evaluate_timeout_ms = 2000` côté Unleash et `default_server_budget_ms = 1800` côté AI-Guard conviennent directement.
-- **Avec Jev LLM distant (`--jev-backend typesafe`)** : configurer **`evaluate_timeout_ms = 6000`** côté Unleash et **`jev_max_timeout_ms <= 4500`** côté AI-Guard.
-- Pour chaque requête `POST /v1/evaluate`, AI-Guard calcule un budget serveur borné par `x-unleash-timeout-ms` (marge de `200 ms`) et par `action_deadline_ms - now_ms - 100 ms`. L'appel Jev reçoit un timeout dynamique `min(jev_max_timeout_ms, remaining_ms - 150 ms)` ; en dessous de `200 ms`, aucun appel Jev n'est lancé (`503 BUDGET_EXHAUSTED` en mode `unavailable`, ou `require_approval` en mode `require_approval`). Aucun `allow` fantôme n'est commis après expiration du budget.
+- **Avec Jev LLM distant (`--jev-backend typesafe`)** : configurer **`evaluate_timeout_ms = 6000`** côté Unleash et, côté gateway, un budget serveur de `5000 ms` avec `jev_max_timeout_ms <= 4500`. L’adaptateur Unleash au gel `503d7a5c` applique son timeout local et omet l’en-tête de budget. Dans ce cas, le serveur utilise sa configuration et l’échéance de l’action.
+- Pour chaque requête `POST /v1/evaluate`, AI-Guard calcule un budget serveur borné par `x-unleash-timeout-ms` (marge de `200 ms`) et par `action_deadline_ms - now_ms - 100 ms`. L'appel Jev reçoit un timeout dynamique `min(jev_max_timeout_ms, remaining_ms - 150 ms)` ; en dessous de `200 ms`, aucun appel Jev n'est lancé (`503 BUDGET_EXHAUSTED` en mode `unavailable`, ou `require_approval` en mode `require_approval`). La dernière vérification de budget précède l’admission au COMMIT SQLite. La durée du fsync, de la sérialisation et du transit reste distincte. Un reçu favorable déjà expiré est consultable dans l’audit et ne peut plus autoriser un nouveau départ.
 - **Reprise après coupure TCP** : Unleash peut rejouer avec le même `request_id` ou le même `evaluation_id` (l'idempotence duale renvoie la décision commise sans nouvel appel Jev) ou consulter `GET /v1/audit/eval:<evaluation_id>` / `GET /v1/audit/req:<request_id>`.
 - **Backpressure `429`** : tout dépassement de `max_requests_per_second` retourne `429 RATE_LIMITED` avec en-tête obligatoire `Retry-After` entier dans `1..=60` et ne crée jamais de décision `deny`.
+
+Le rapprochement par `req:` porte sur le `request_id` enregistré lors de la première écriture. Un rejeu par `evaluation_id` sous un nouvel identifiant de transport peut recevoir la décision. Pour retrouver cette décision après redémarrage, utiliser `eval:` ou le premier `req:`. Un nouvel alias de transport reste sans reçu propre. Le même contrat vaut pour une révocation retrouvée par `rev:`.
+
+Une autorisation de deuxième phase exige un contexte d’action et de politique engagé par la première phase. Une approbation antérieure à cet engagement nécessite une nouvelle évaluation avant un accord. L’acteur indiqué dans la résolution est une déclaration du Runner authentifié. La comparaison d’identité au gateway et le dispatch local unique d’Unleash relèvent de deux contrôles distincts.
 
 ## 6. Capacités exposées et limites connues
 
@@ -160,3 +164,5 @@ Le contrôle compare les colonnes métier de chaque projection Guard à son év�
 | `supports_remote_policy_write` | `false` | Les politiques restent administrées côté opérateur AI-Guard (lecture seule distante). |
 | Stockage MySQL pour `/v1/*` | Non activé en V1 | La façade `/v1/*` requiert un `Store` SQLite par tenant ; un tenant MySQL retourne `503 SERVICE_UNAVAILABLE` (fail-closed). |
 | Arbitrage Jev sur `rust-rules` / `local-openai` | `review` conservateur | Pour les 10 classes d'effets GuardPort v1, seul le backend TypeSafe évalue l'état structuré multi-effets ; les backends locaux retournent `review` (`require_approval`) par prudence. |
+
+L’adaptateur Unleash au gel `503d7a5c` implémente la santé et l’évaluation signées. Le POST de révocation, la lecture de politique et la lecture d’audit demandent un appel HTTP dédié. Le broker résout localement ses approbations et conserve un cache d’autorisations borné par la durée de validité. Une révocation reçue par le gateway s’applique au prochain appel distant. Les identités disponibles pour la révocation dépendent des champs réellement transmis par l’adaptateur.

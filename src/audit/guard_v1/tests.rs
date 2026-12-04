@@ -2,6 +2,44 @@ use super::*;
 use crate::audit::kubernetes_session::native_gates_tests::{Native, TENANT};
 
 #[test]
+fn historical_evaluation_lookup_uses_the_committed_primary_reason() -> anyhow::Result<()> {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../schemas/guard-v1-jcs-hmac-vectors.json"
+    ))?;
+    let response = &vectors["vectors"]
+        .as_array()
+        .context("missing vectors")?
+        .iter()
+        .find(|vector| vector["id"] == "evaluate_v1_1_allow")
+        .context("missing historical v1.1 fixture")?["payload_without_signature"];
+    let body = serde_json::to_string(response)?;
+    let digest = hex::encode(Sha256::digest(body.as_bytes()));
+    let db = Connection::open_in_memory()?;
+    let lookup = format!(
+        "WITH events(seq,payload) AS (VALUES(1,?1)),
+         guard_v1_evaluations(request_id,evaluation_id,action_id,request_hash,decision,
+             reason_code,reason_message,policy_version,expires_at_ms,response_json,
+             intent_digest,target_scope,audit_seq,audit_hash,observed_at_ms) AS
+         (SELECT json_extract(?2,'$.request_id'),json_extract(?2,'$.evaluation_id'),'action',
+                 json_extract(?2,'$.request_hash'),json_extract(?2,'$.decision'),
+                 json_extract(?2,'$.reason_code'),json_extract(?2,'$.reason_message'),
+                 json_extract(?2,'$.policy_version'),json_extract(?2,'$.expires_at_ms'),
+                 ?2,'intent','scope',1,'receipt',1)
+         {EVAL_SELECT}"
+    );
+    for (event, expected_details) in [
+        (json!({"data": {}}), ""),
+        (json!({"data": {"response_sha256": digest}}), body.as_str()),
+    ] {
+        let row = db.query_row(&lookup, params![event.to_string(), &body], read_eval_row)?;
+        assert_eq!(json!(row.reason_code), response["reason_code"]);
+        assert_eq!(json!(row.reason_message), response["reason_message"]);
+        assert_eq!(row.response_json, expected_details);
+    }
+    Ok(())
+}
+
+#[test]
 fn native_store16_replay_checks_revocation_contents() -> anyhow::Result<()> {
     let native = Native::create_store16(&[TENANT])?;
     let source = native.descriptor.source_id;
