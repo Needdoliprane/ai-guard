@@ -482,7 +482,8 @@ impl OwnedControlHarness {
 
     fn create_owned_broker_registry(&self, index: usize) -> (PathBuf, PathBuf, PathBuf) {
         let broker = &self.brokers[index];
-        let zone = self.root_path.join(format!("broker-zone-{index}"));
+        // Keep the full guardian socket path within Darwin’s sockaddr_un limit.
+        let zone = self.root_path.join(format!("b{index}"));
         let broker_root = zone.join("broker-state");
         let config_dir = zone.join("config");
         let source = zone.join("source");
