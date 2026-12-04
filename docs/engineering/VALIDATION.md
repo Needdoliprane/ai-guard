@@ -1,5 +1,28 @@
 # Validation courante
 
+## 4 décembre 2026 — remédiation complète `fable-audit-1` Cible B (`feat/aifm-023-k8s-unleash`)
+
+Passe exécutée sur macOS ARM64 (Rust 1.99.1, zéro appel API fournisseur payant, zéro crate Cargo ajoutée, fusion propre de la Cible A `bf6af532` incluse sans conflit — `11-015` clos) pour clore l’ensemble des constats **Cible B (AIFM-023 / Kubernetes / Unleash + Mode 1 autonome « PC de Michel »)** de l’audit indépendant `fable-audit-1` (4 P1, 10 P2 et tous les P3 retenus) :
+
+- **P1 sécurité, découplage et disponibilité (`11-001`, `11-050`, `11-002`, `11-004`)** :
+  - `11-001` : rejeu tardif ou concurrent de `POST /policy-activations` sur une ancienne génération retourne la lecture durable sans rétrograder ni faire diverger `policy_handle` (`src/aifm/service.rs`, `src/aifm/store.rs`).
+  - `11-050` & `12B-001` : découplage complet de la politique Mode 2 AIFM (`--aifm-config`) de la politique humaine locale (`--policy` / `human_sources`), zéro fuite de politique AIFM vers le mode autonome.
+  - `11-002` : sur refus définitif K8s `4xx` (hors `408`/`409`/`429`) lors du `Job CREATE`, bascule immédiate en `failed` terminal avec libération du quota et possibilité de relance sur le même `mission_id` ; sur échec transitoire/réponse perdue, le rejeu exact de `operation_id` réconcilie ou réémet `CREATE` sans doublon.
+  - `11-004` : pools de sémaphores K8s séparés (`read_permits = 8` vs `mutation_permits = 8`, délai d’acquisition `3 s`) et cache de lecture K8s borné (TTL `2 s`), plus classification `RuntimeClassCheckFailure::{NotQualified, TransientUnavailable}` afin qu’un `503` transitoire renvoie `503 SERVICE_UNAVAILABLE` (`retryable: true`) sans faux événement d’audit `mission.refused.sandbox_not_qualified`.
+- **P2/P3 plafond de privilèges, confinement J05, audit, redaction, garde-fous HTTP et configuration (`11-003`, `11-005`..`11-017`, `12B-002`)** :
+  - `11-003` & `11-007` : plafond strict `validate_aifm_privilege_ceiling` (interdiction wrappers/interpréteurs/wildcards/règles `deny` manquantes) vérifié à l’admission **et** au redémarrage sur `active_policy_json` rechargé depuis `aifm_control.sqlite` (`src/policy.rs`, `src/aifm/store.rs`).
+  - `11-005` & `11-013` : propagation des erreurs `get_job` sur `cancel`/`remove` sans faux `202` ; sur conflit de précondition UID `409`/`412`, libération du quota uniquement après vérification que les pods d’origine sont absents sans jamais supprimer un Job étranger.
+  - `11-006` & `11-008` : rédaction (`Redactor`) de `reason` avant persistance SQLite/WAL et restitution API ; détection des troncatures de queue d’audit (comparaison avec `aifm_meta.audit_head_seq`/`audit_head_hash`) et journalisation des refus `401`/`403` et rejeux.
+  - `11-011` : le profil `j05` n’injecte aucun `projected` `ServiceAccountToken` ni `initContainer` bootstrap, injecte les identifiants non secrets `AIGUARD_{MISSION,ATTEMPT,OPERATION}_ID`, et exige une `NetworkPolicy` `networking.k8s.io/v1` `deny-all egress` couvrant `j05`.
+  - `11-014`, `11-016`, `11-017` & `12B-002` : refus `400` sur query strings inattendues, validation stricte de la portée de config et refus des jetons inline et alias de profil, détection de dérive fichier politique au démarrage (`file` refusé, `api` autorisé), plafond de taille de corps `413`, délai corps lent `408`, et limitation par credential `429`.
+  - Documentation alignée (`docs/aifm-integration.md`, `docs/aifm-integration.fr.md`, `docs/api.md`, `docs/engineering/AIFM_023_HANDOFF_RETURN.md`, `docs/engineering/ARCHITECTURE_CONTRACT.md`, `docs/engineering/TEST_STRATEGY.md`, `docs/engineering/PRODUCTION_READINESS.md`) et exemple canonique `docs/examples/aifm-config.example.json` (`0` lien cassé).
+- **Preuves** :
+  - `cargo test --locked --offline --test aifm_023_integration` : **27 passed, 0 failed, 0 ignored (`13,16 s`)** (12 cas de base + 15 régressions `reg_11_*` / `reg_12b_*`).
+  - `cargo test --locked --offline --lib -- policy:: aifm:: runtime::kubernetes::` : **251 passed, 0 failed, 1 ignored (`64,57 s`)**.
+  - `cargo fmt --all -- --check` : **PASS** ; `cargo clippy --locked --offline --all-targets --features mysql-storage -- -D warnings` et `--no-default-features` : **0 avertissement** ; scan secrets diff : **propre**.
+  - CI GitHub sur la base fusionnée Cible A (`bf6af532`) : **Lot verification** (`47253310690`) **SUCCESS** et **Build context and image builds on Docker and Podman 3.4.4** (`47253310714`) **SUCCESS**.
+- **Limites inchangées** : l’intégration AIFM-023 est validée contre un serveur HTTPS Kubernetes simulé en boucle locale ; la qualification **G11 sur cluster Kubernetes réel** (RuntimeClass gVisor `runsc`, CNI appliquant la `NetworkPolicy` deny-all egress, kubelet/apiserver réels et interconnexion réseau réelle avec AIFM/Unleash) reste explicitement requise et ouverte.
+
 ## 4 décembre 2026 — remédiation complète `fable-audit-1` Cible A (`claude/v1-integration-20261121`)
 
 Passe exécutée sur macOS ARM64 (Rust 1.99.1, Node 25, zéro appel API fournisseur payant, zéro crate Cargo ajoutée) sur la base `ecbdcd1a` pour clore l’ensemble des constats **Cible A** de l’audit indépendant `fable-audit-1` (1 P0, 2 P1, tous les P2 sécurité/fiabilité/UI-UX-A11y/docs et les P3 retenus) ainsi que le flake CI `disjoint_tenant_native_owners_cannot_take_b_refresh_capacity` :

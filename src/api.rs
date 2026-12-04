@@ -358,13 +358,11 @@ impl GatewayState {
 
     /// Opt-in Mode 2 AIFM-023 control plane attachment. Mode 1 Standalone
     /// leaves `aifm` as `None` and keeps Store15/16 untouched.
-    pub fn with_aifm(
-        mut self,
-        service: Arc<crate::aifm::AifmService>,
-        live_policy: Arc<LivePolicyHandle>,
-        redactor: Redactor,
-    ) -> Self {
-        self.policy = live_policy;
+    ///
+    /// 11-050 / 12B-001: `self.policy` stays strictly bound to the local
+    /// `--policy` file for human owned launches. `AifmService` owns and
+    /// enforces its own `LivePolicyHandle` exclusively for Mode 2 missions.
+    pub fn with_aifm(mut self, service: Arc<crate::aifm::AifmService>, redactor: Redactor) -> Self {
         self.redactor = Arc::new(self.redactor.union(&redactor));
         self.aifm = Some(service);
         self
@@ -1050,30 +1048,32 @@ fn gateway_base_router(state: GatewayState) -> Router {
         .route("/workers/{id}/transitions", post(transition_worker))
         .route("/quota", get(worker_quota))
         .route("/usage", get(worker_usage));
+    let mut v1_routes = routes
+        .clone()
+        .route("/control/events", post(ingest_control_event))
+        .route("/events/batch", post(ingest_batch))
+        .merge(supervision::routes())
+        .merge(egress_policy::router())
+        .merge(egress::routes())
+        .merge(workload::routes())
+        .merge(relay::routes())
+        .merge(relay_admission::routes())
+        .merge(brokers::routes())
+        .merge(owned_brokers::routes())
+        .merge(owned_executions::routes())
+        .merge(kubernetes::routes())
+        .merge(kubernetes_sessions::routes())
+        .merge(human::routes());
+    // 11-014: Only mount Mode 2 AIFM-023 routes when explicitly enabled so
+    // Mode 1 Standalone returns uniform opaque 404 across all HTTP methods.
+    if state.aifm.is_some() {
+        v1_routes = v1_routes.merge(aifm::routes());
+    }
     Router::new()
         .route("/healthz", get(gateway_health))
         .route("/api/v1/status", get(gateway_build_status))
         .nest("/auth/oidc", oidc::routes())
-        .nest(
-            API_PREFIX,
-            routes
-                .clone()
-                .route("/control/events", post(ingest_control_event))
-                .route("/events/batch", post(ingest_batch))
-                .merge(supervision::routes())
-                .merge(egress_policy::router())
-                .merge(egress::routes())
-                .merge(workload::routes())
-                .merge(relay::routes())
-                .merge(relay_admission::routes())
-                .merge(brokers::routes())
-                .merge(owned_brokers::routes())
-                .merge(owned_executions::routes())
-                .merge(kubernetes::routes())
-                .merge(kubernetes_sessions::routes())
-                .merge(aifm::routes())
-                .merge(human::routes()),
-        )
+        .nest(API_PREFIX, v1_routes)
         .nest("/api", routes)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1288,11 +1288,20 @@ async fn decide(
 }
 
 async fn fresh_policy(s: &GatewayState, request: &DecisionRequest) -> (Decision, Value) {
-    let active_policy = s.policy.load();
-    let mut decision = policy::evaluate(&active_policy.policy, request);
     let mut jev = s.jev.as_ref().map_or(Value::Null, |backend| {
         backend.metadata("skipped_local_policy")
     });
+    let Ok(active_policy) = s.policy.load_checked() else {
+        return (
+            Decision::new(
+                Outcome::Deny,
+                "policy_divergent",
+                "Politique locale divergente : exécution refusée.",
+            ),
+            jev,
+        );
+    };
+    let mut decision = policy::evaluate(&active_policy.policy, request);
     if decision.outcome == Outcome::Allow
         && let Some(client) = &s.jev
     {

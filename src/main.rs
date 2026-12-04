@@ -583,9 +583,13 @@ async fn serve_prepared_owned_human_gateway(
         None => None,
     };
     let mut state = GatewayState::for_owned_human_sources(prepared.bundle, policy, jev, redactor)?;
-    if let Some((aifm_service, live_policy, aifm_redactor)) = aifm_attachment {
-        state = state.with_aifm(aifm_service, live_policy, aifm_redactor);
-    }
+    let aifm_banner = if let Some((aifm_service, _live_policy, aifm_redactor)) = aifm_attachment {
+        let banner = (aifm_service.tenant_id(), aifm_service.installation_id());
+        state = state.with_aifm(aifm_service, aifm_redactor);
+        Some(banner)
+    } else {
+        None
+    };
     // Construction reserves cleanup before any later fallible builder/bind.
     let server = GatewayServer::new_owned(
         state.control_recovery_retirement(),
@@ -617,6 +621,11 @@ async fn serve_prepared_owned_human_gateway(
     let router = api::gateway_router(state);
     server.serve((args.listen,router),control,shutdown_signal()?,move |listen,_|{
         eprintln!("Gateway {} — owned human sources; identity/resources adopted; remaining modern routes closed",listen);
+        if let Some((tenant_id, installation_id)) = aifm_banner {
+            eprintln!(
+                "AIFM-023 control plane enabled (tenant={tenant_id}, installation={installation_id})"
+            );
+        }
         for tenant in &mysql_tenants {
             eprintln!("Tenant {tenant} — owned MySQL source opened; runner/viewer routes closed (no technical credential); human routes closed until MySQL human reads");
         }

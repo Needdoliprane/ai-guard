@@ -2170,15 +2170,6 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/human/summary", &["GET", "HEAD"]),
     ("/api/v1/human/workers", &["GET", "HEAD"]),
     ("/api/v1/identity", &["GET", "HEAD"]),
-    (aifm::AIFM_MISSION_OPERATIONS_PATH, &["POST"]),
-    (aifm::AIFM_MISSION_OPERATION_DETAIL_PATH, &["GET", "HEAD"]),
-    (aifm::AIFM_MISSION_CANCEL_PATH, &["POST"]),
-    (aifm::AIFM_MISSION_REMOVE_PATH, &["POST"]),
-    (aifm::AIFM_MISSION_ADMISSION_PATH, &["GET", "HEAD"]),
-    (aifm::AIFM_POLICY_ACTIVATIONS_PATH, &["POST"]),
-    (aifm::AIFM_POLICY_ACTIVATION_DETAIL_PATH, &["GET", "HEAD"]),
-    (aifm::AIFM_POLICY_OBSERVATION_PATH, &["GET", "HEAD"]),
-    (aifm::AIFM_POLICY_REVISION_PATH, &["GET", "PUT", "HEAD"]),
     ("/api/v1/integrity", &["GET", "HEAD"]),
     (
         "/api/v1/kubernetes/session-reservations/{id}/control-recovery",
@@ -2360,6 +2351,16 @@ pub(super) async fn route_gate(
     let Some(template) = template else {
         return next.run(request).await;
     };
+    // 11-014 / 11-009: Mode 2 AIFM-023 routes are only mounted when
+    // state.aifm is present. In Mode 1 fail closed with opaque 404; in Mode 2
+    // delegate directly to the AIFM extractor so invalid auth returns 401 and
+    // unexpected query strings return 400 INVALID_REQUEST (never 503).
+    if aifm::is_aifm_template(template) {
+        if state.aifm.is_none() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        return next.run(request).await;
+    }
     let Some((_, methods)) = REGISTERED_ROUTES.iter().find(|(path, _)| *path == template) else {
         return unavailable().into_response();
     };
@@ -2451,10 +2452,6 @@ pub(super) async fn route_gate(
         || super::control_transport::owned_kubernetes_session_request(&request)
         || super::control_transport::owned_execution_request(&request)
         || super::control_transport::owned_worker_relay_request(&request)
-        || state.aifm.is_some()
-            && template.is_some_and(|tpl| {
-                aifm::route_gate_allows(request.method(), tpl, request.uri().query().is_some())
-            })
         || request.method() == "POST"
             && request.uri().query().is_none()
             && matches!(

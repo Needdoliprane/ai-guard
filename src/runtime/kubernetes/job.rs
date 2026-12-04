@@ -14,7 +14,9 @@
 //!   the same name with a different UID is never deleted.
 use super::{
     KubernetesAuthorityV1, KubernetesCredentials, KubernetesError, KubernetesResult,
-    runtime_class::{RuntimeClassObservation, verify_runtime_class},
+    runtime_class::{
+        RuntimeClassObservation, verify_deny_all_egress_network_policy, verify_runtime_class,
+    },
     transport::Transport,
     valid_dns_label, valid_immutable_image, valid_uid,
 };
@@ -70,12 +72,21 @@ pub enum MissionResourceProfileV1 {
 }
 
 impl MissionResourceProfileV1 {
+    /// Only canonical profile names are accepted (no undocumented aliases).
     pub fn from_profile_name(name: &str) -> Option<Self> {
         match name {
-            "j05" | "j05-v1" | "j05-gvisor-v1" => Some(Self::J05),
-            "readiness" | "readiness-probe" | "readiness-v1" => Some(Self::ReadinessProbe),
-            "bootstrap-abc-v1" | "bootstrap-v1" => Some(Self::BootstrapAbcV1),
+            "j05" => Some(Self::J05),
+            "readiness-probe" => Some(Self::ReadinessProbe),
+            "bootstrap-abc-v1" => Some(Self::BootstrapAbcV1),
             _ => None,
+        }
+    }
+
+    pub fn canonical_name(self) -> &'static str {
+        match self {
+            Self::J05 => "j05",
+            Self::ReadinessProbe => "readiness-probe",
+            Self::BootstrapAbcV1 => "bootstrap-abc-v1",
         }
     }
 
@@ -119,6 +130,14 @@ impl MissionResourceProfileV1 {
 
     pub fn requires_gvisor_runtime_class(self) -> bool {
         matches!(self, Self::J05)
+    }
+
+    pub fn requires_deny_all_egress_network_policy(self) -> bool {
+        matches!(self, Self::J05)
+    }
+
+    pub fn requires_bootstrap_projected_token(self) -> bool {
+        matches!(self, Self::BootstrapAbcV1)
     }
 }
 
@@ -236,6 +255,12 @@ impl JobLaunchSpec {
                 "profile requires a configured gVisor RuntimeClass".into(),
             ));
         }
+        if !self.profile.requires_bootstrap_projected_token() && self.projected_token.is_some() {
+            return Err(KubernetesJobError::InvalidSpec(
+                "profile does not allow projected ServiceAccount token or bootstrap initContainer"
+                    .into(),
+            ));
+        }
         if let Some(token) = &self.projected_token {
             token.validate()?;
         }
@@ -260,40 +285,19 @@ impl JobLaunchSpec {
             }),
         ];
 
-        let mut bootstrap_mounts = vec![
-            json!({ "name": "tmp", "mountPath": "/tmp" }),
-            json!({ "name": "workspace", "mountPath": "/workspace" }),
-        ];
-
-        if let Some(token) = &self.projected_token {
-            volumes.push(json!({
-                "name": token.volume_name,
-                "projected": {
-                    "defaultMode": 256,
-                    "sources": [
-                        {
-                            "serviceAccountToken": {
-                                "audience": token.audience,
-                                "expirationSeconds": token.expiration_seconds,
-                                "path": token.path
-                            }
-                        }
-                    ]
-                }
-            }));
-            bootstrap_mounts.push(json!({
-                "name": token.volume_name,
-                "mountPath": token.mount_path,
-                "readOnly": true
-            }));
-        }
-
         // The business code container NEVER mounts the projected ServiceAccount token volume.
         let worker_mounts = vec![
             json!({ "name": "tmp", "mountPath": "/tmp" }),
             json!({ "name": "home-agent", "mountPath": "/home/agent" }),
             json!({ "name": "workspace", "mountPath": "/workspace" }),
         ];
+
+        // Non-secret mission identifiers exposed to the container.
+        let mission_env = json!([
+            { "name": "AIGUARD_MISSION_ID", "value": self.mission_id.to_string() },
+            { "name": "AIGUARD_ATTEMPT_ID", "value": self.attempt_id.to_string() },
+            { "name": "AIGUARD_OPERATION_ID", "value": self.operation_id.to_string() }
+        ]);
 
         let container_security_context = json!({
             "runAsNonRoot": true,
@@ -318,6 +322,46 @@ impl JobLaunchSpec {
             }
         });
 
+        let bootstrap_init = if let Some(token) = &self.projected_token {
+            volumes.push(json!({
+                "name": token.volume_name,
+                "projected": {
+                    "defaultMode": 256,
+                    "sources": [
+                        {
+                            "serviceAccountToken": {
+                                "audience": token.audience,
+                                "expirationSeconds": token.expiration_seconds,
+                                "path": token.path
+                            }
+                        }
+                    ]
+                }
+            }));
+            let bootstrap_mounts = vec![
+                json!({ "name": "tmp", "mountPath": "/tmp" }),
+                json!({ "name": "workspace", "mountPath": "/workspace" }),
+                json!({
+                    "name": token.volume_name,
+                    "mountPath": token.mount_path,
+                    "readOnly": true
+                }),
+            ];
+            Some(json!([
+                {
+                    "name": "bootstrap",
+                    "image": self.image,
+                    "imagePullPolicy": "IfNotPresent",
+                    "env": mission_env,
+                    "securityContext": container_security_context,
+                    "resources": resources,
+                    "volumeMounts": bootstrap_mounts
+                }
+            ]))
+        } else {
+            None
+        };
+
         let mut pod_spec = json!({
             "restartPolicy": "Never",
             "serviceAccountName": self.service_account_name,
@@ -335,27 +379,24 @@ impl JobLaunchSpec {
                 "seccompProfile": { "type": "RuntimeDefault" }
             },
             "volumes": volumes,
-            "initContainers": [
-                {
-                    "name": "bootstrap",
-                    "image": self.image,
-                    "imagePullPolicy": "IfNotPresent",
-                    "securityContext": container_security_context,
-                    "resources": resources,
-                    "volumeMounts": bootstrap_mounts
-                }
-            ],
             "containers": [
                 {
                     "name": "worker",
                     "image": self.image,
                     "imagePullPolicy": "IfNotPresent",
+                    "env": mission_env,
                     "securityContext": container_security_context,
                     "resources": resources,
                     "volumeMounts": worker_mounts
                 }
             ]
         });
+
+        if let Some(init_containers) = bootstrap_init
+            && let Some(obj) = pod_spec.as_object_mut()
+        {
+            obj.insert("initContainers".into(), init_containers);
+        }
 
         if let Some(rc) = &self.runtime_class_name
             && let Some(obj) = pod_spec.as_object_mut()
@@ -373,7 +414,8 @@ impl JobLaunchSpec {
                     "app.kubernetes.io/managed-by": "ai-guard",
                     "ai-guard.ovpt.io/installation-id": self.installation_id.to_string(),
                     "ai-guard.ovpt.io/mission-id": self.mission_id.to_string(),
-                    "ai-guard.ovpt.io/operation-id": self.operation_id.to_string()
+                    "ai-guard.ovpt.io/operation-id": self.operation_id.to_string(),
+                    "ai-guard.ovpt.io/profile": self.profile.canonical_name()
                 }
             },
             "spec": {
@@ -384,8 +426,10 @@ impl JobLaunchSpec {
                 "template": {
                     "metadata": {
                         "labels": {
+                            "app.kubernetes.io/managed-by": "ai-guard",
                             "job-name": self.job_name,
-                            "ai-guard.ovpt.io/mission-id": self.mission_id.to_string()
+                            "ai-guard.ovpt.io/mission-id": self.mission_id.to_string(),
+                            "ai-guard.ovpt.io/profile": self.profile.canonical_name()
                         }
                     },
                     "spec": pod_spec
@@ -513,7 +557,7 @@ impl MissionRuntimeBackend for KubernetesJobBackend {
         expected_handler: Option<&'a str>,
     ) -> BackendFuture<'a, Option<RuntimeClassObservation>> {
         Box::pin(async move {
-            if profile.requires_gvisor_runtime_class() {
+            let observed_rc = if profile.requires_gvisor_runtime_class() {
                 let rc_name = runtime_class_name.ok_or_else(|| {
                     KubernetesJobError::SandboxNotQualified(
                         "gVisor RuntimeClass is required for J05".into(),
@@ -524,14 +568,17 @@ impl MissionRuntimeBackend for KubernetesJobBackend {
                         "expected RuntimeClass handler is required for J05".into(),
                     )
                 })?;
-                let observed = verify_runtime_class(&self.transport, rc_name, handler).await?;
-                return Ok(Some(observed));
+                Some(verify_runtime_class(&self.transport, rc_name, handler).await?)
+            } else if let (Some(rc_name), Some(handler)) = (runtime_class_name, expected_handler) {
+                Some(verify_runtime_class(&self.transport, rc_name, handler).await?)
+            } else {
+                None
+            };
+            if profile.requires_deny_all_egress_network_policy() {
+                verify_deny_all_egress_network_policy(&self.transport, self.binding.namespace())
+                    .await?;
             }
-            if let (Some(rc_name), Some(handler)) = (runtime_class_name, expected_handler) {
-                let observed = verify_runtime_class(&self.transport, rc_name, handler).await?;
-                return Ok(Some(observed));
-            }
-            Ok(None)
+            Ok(observed_rc)
         })
     }
 
@@ -877,14 +924,42 @@ mod tests {
     }
 
     #[test]
-    fn j05_manifest_enforces_confinement_and_isolates_projected_token() {
-        let spec = JobLaunchSpec {
+    fn profile_names_accept_only_canonical_identifiers() {
+        assert_eq!(
+            MissionResourceProfileV1::from_profile_name("j05"),
+            Some(MissionResourceProfileV1::J05)
+        );
+        assert_eq!(
+            MissionResourceProfileV1::from_profile_name("readiness-probe"),
+            Some(MissionResourceProfileV1::ReadinessProbe)
+        );
+        assert_eq!(
+            MissionResourceProfileV1::from_profile_name("bootstrap-abc-v1"),
+            Some(MissionResourceProfileV1::BootstrapAbcV1)
+        );
+        for alias in [
+            "j05-v1",
+            "j05-gvisor-v1",
+            "readiness",
+            "readiness-v1",
+            "bootstrap-v1",
+        ] {
+            assert_eq!(MissionResourceProfileV1::from_profile_name(alias), None);
+        }
+    }
+
+    #[test]
+    fn j05_manifest_omits_bootstrap_and_projected_token_while_passing_mission_env() {
+        let mission_id = Uuid::new_v4();
+        let attempt_id = Uuid::new_v4();
+        let operation_id = Uuid::new_v4();
+        let base_spec = JobLaunchSpec {
             cluster_id: "cluster-recette".into(),
             namespace: "aifm-recette".into(),
             job_name: "aig-m-0123456789abcdef01234567".into(),
-            mission_id: Uuid::new_v4(),
-            attempt_id: Uuid::new_v4(),
-            operation_id: Uuid::new_v4(),
+            mission_id,
+            attempt_id,
+            operation_id,
             generation: 1,
             installation_id: Uuid::new_v4(),
             tenant_id: Uuid::new_v4(),
@@ -893,28 +968,60 @@ mod tests {
             profile: MissionResourceProfileV1::J05,
             runtime_class_name: Some("gvisor".into()),
             runtime_class_handler: Some("runsc".into()),
-            projected_token: Some(ProjectedTokenSpec {
-                volume_name: "identite-aifm".into(),
-                mount_path: "/run/aifm/identity".into(),
-                path: "token".into(),
-                audience: "aifm-c12".into(),
-                expiration_seconds: 600,
-            }),
+            projected_token: None,
             active_deadline_seconds: 300,
         };
-        let manifest = spec.render_job_manifest().unwrap();
+        let manifest = base_spec.render_job_manifest().unwrap();
         let pod_spec = &manifest["spec"]["template"]["spec"];
         assert_eq!(pod_spec["automountServiceAccountToken"], false);
         assert_eq!(pod_spec["runtimeClassName"], "gvisor");
+        assert!(pod_spec.get("initContainers").is_none());
         assert!(
-            pod_spec["initContainers"][0]["volumeMounts"]
+            !pod_spec["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.get("projected").is_some())
+        );
+        let worker_env = pod_spec["containers"][0]["env"].as_array().unwrap();
+        assert!(worker_env.iter().any(|e| {
+            e["name"] == "AIGUARD_MISSION_ID" && e["value"] == mission_id.to_string()
+        }));
+        assert!(worker_env.iter().any(|e| {
+            e["name"] == "AIGUARD_ATTEMPT_ID" && e["value"] == attempt_id.to_string()
+        }));
+        assert!(worker_env.iter().any(|e| {
+            e["name"] == "AIGUARD_OPERATION_ID" && e["value"] == operation_id.to_string()
+        }));
+
+        // J05 must reject projected_token if a caller tries to attach one.
+        let mut forbidden_token_spec = base_spec.clone();
+        forbidden_token_spec.projected_token = Some(ProjectedTokenSpec {
+            volume_name: "identite-aifm".into(),
+            mount_path: "/run/aifm/identity".into(),
+            path: "token".into(),
+            audience: "aifm-c12".into(),
+            expiration_seconds: 600,
+        });
+        assert!(matches!(
+            forbidden_token_spec.render_job_manifest(),
+            Err(KubernetesJobError::InvalidSpec(_))
+        ));
+
+        // bootstrap-abc-v1 isolates the projected token strictly to the bootstrap initContainer.
+        let mut bootstrap_spec = forbidden_token_spec;
+        bootstrap_spec.profile = MissionResourceProfileV1::BootstrapAbcV1;
+        let bs_manifest = bootstrap_spec.render_job_manifest().unwrap();
+        let bs_pod = &bs_manifest["spec"]["template"]["spec"];
+        assert!(
+            bs_pod["initContainers"][0]["volumeMounts"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|m| m["name"] == "identite-aifm" && m["readOnly"] == true)
         );
         assert!(
-            !pod_spec["containers"][0]["volumeMounts"]
+            !bs_pod["containers"][0]["volumeMounts"]
                 .as_array()
                 .unwrap()
                 .iter()

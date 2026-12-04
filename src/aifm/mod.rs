@@ -13,14 +13,14 @@ pub use auth::{
     AifmMachineRole,
 };
 pub use model::{
-    AIFM_ERROR_V1, AifmErrorCodeV1, AifmErrorEnvelopeV1, MISSION_CANCEL_REQUEST_V1,
-    MISSION_OBSERVATION_V1, MISSION_OPERATION_REQUEST_V1, MISSION_REMOVE_REQUEST_V1,
-    MissionAdmissionViewV1, MissionAssignmentV1, MissionMutationRequestV1, MissionObservationV1,
-    MissionOperationRequestV1, MissionOperationStateV1, POLICY_ACTIVATION_OBSERVATION_V1,
-    POLICY_ACTIVATION_REQUEST_V1, POLICY_OBSERVATION_V1, POLICY_REVISION_OBSERVATION_V1,
-    POLICY_REVISION_REQUEST_V1, PolicyActivationObservationV1, PolicyActivationRequestV1,
-    PolicyObservationV1, PolicyRevisionObservationV1, PutPolicyRevisionRequestV1,
-    WorkloadIdentityV1,
+    AIFM_ERROR_V1, AifmErrorCodeV1, AifmErrorEnvelopeV1, MISSION_ADMISSION_V1,
+    MISSION_CANCEL_REQUEST_V1, MISSION_OBSERVATION_V1, MISSION_OPERATION_REQUEST_V1,
+    MISSION_REMOVE_REQUEST_V1, MissionAdmissionViewV1, MissionAssignmentV1,
+    MissionMutationRequestV1, MissionObservationV1, MissionOperationRequestV1,
+    MissionOperationStateV1, POLICY_ACTIVATION_OBSERVATION_V1, POLICY_ACTIVATION_REQUEST_V1,
+    POLICY_OBSERVATION_V1, POLICY_REVISION_OBSERVATION_V1, POLICY_REVISION_REQUEST_V1,
+    PolicyActivationObservationV1, PolicyActivationRequestV1, PolicyObservationV1,
+    PolicyRevisionObservationV1, PutPolicyRevisionRequestV1, WorkloadIdentityV1,
 };
 pub use service::{
     AIFM_CONFIG_SCHEMA_V1, AifmAllowedImageV1, AifmClock, AifmConfigV1, AifmKubernetesConfigV1,

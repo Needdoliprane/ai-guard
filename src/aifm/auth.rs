@@ -61,10 +61,7 @@ pub struct AifmMachineCredentialConfig {
     pub tenant_id: Uuid,
     pub installation_id: Uuid,
     pub role: AifmMachineRole,
-    #[serde(default)]
-    pub token_file: Option<PathBuf>,
-    #[serde(default, skip_serializing)]
-    pub token: Option<String>,
+    pub token_file: PathBuf,
 }
 
 impl fmt::Debug for AifmMachineCredentialConfig {
@@ -114,6 +111,28 @@ impl fmt::Debug for AifmAuthenticator {
 
 impl AifmAuthenticator {
     pub fn from_configs(configs: &[AifmMachineCredentialConfig]) -> Result<Self> {
+        Self::from_configs_inner(configs, None)
+    }
+
+    pub fn from_configs_for_scope(
+        configs: &[AifmMachineCredentialConfig],
+        expected_tenant_id: Uuid,
+        expected_installation_id: Uuid,
+    ) -> Result<Self> {
+        ensure!(
+            !expected_tenant_id.is_nil() && !expected_installation_id.is_nil(),
+            "AIFM expected scope UUIDs must be non-nil"
+        );
+        Self::from_configs_inner(
+            configs,
+            Some((expected_tenant_id, expected_installation_id)),
+        )
+    }
+
+    fn from_configs_inner(
+        configs: &[AifmMachineCredentialConfig],
+        expected_scope: Option<(Uuid, Uuid)>,
+    ) -> Result<Self> {
         ensure!(
             !configs.is_empty() && configs.len() <= MAX_AIFM_CREDENTIALS,
             "AIFM machine credentials must contain between 1 and {MAX_AIFM_CREDENTIALS} entries"
@@ -143,6 +162,14 @@ impl AifmAuthenticator {
                     && !config.installation_id.is_nil(),
                 "AIFM credential UUIDs must be non-nil"
             );
+            if let Some((expected_tenant, expected_installation)) = expected_scope {
+                ensure!(
+                    config.tenant_id == expected_tenant
+                        && config.installation_id == expected_installation,
+                    "AIFM credential '{}' scope does not match served tenant_id/installation_id",
+                    config.credential_id
+                );
+            }
 
             let token = resolve_token(config)?;
             ensure!(
@@ -172,6 +199,12 @@ impl AifmAuthenticator {
             entries,
             tokens_for_redaction,
         })
+    }
+
+    pub fn credential_ids(&self) -> impl Iterator<Item = &str> {
+        self.entries
+            .iter()
+            .map(|entry| entry.identity.credential_id.as_str())
     }
 
     pub fn extend_redactor(&self, base: &Redactor) -> Redactor {
@@ -211,26 +244,17 @@ impl AifmAuthenticator {
 }
 
 fn resolve_token(config: &AifmMachineCredentialConfig) -> Result<String> {
-    match (&config.token_file, &config.token) {
-        (Some(path), None) => {
-            let abs = control_fs::absolute_path(path)
-                .context("AIFM credential token_file path is invalid")?;
-            let private = control_fs::PrivateFile::open(&abs, (MAX_AIFM_TOKEN_BYTES + 2) as u64)
-                .context("AIFM credential token_file must be a private 0600 regular file")?;
-            let raw = std::str::from_utf8(private.bytes())
-                .context("AIFM credential token_file must be UTF-8")?;
-            let trimmed = raw
-                .strip_suffix("\r\n")
-                .or_else(|| raw.strip_suffix('\n'))
-                .unwrap_or(raw);
-            Ok(trimmed.to_owned())
-        }
-        (None, Some(token)) => Ok(token.clone()),
-        (Some(_), Some(_)) => {
-            anyhow::bail!("AIFM credential cannot specify both token_file and token")
-        }
-        (None, None) => anyhow::bail!("AIFM credential requires token_file or token"),
-    }
+    let abs = control_fs::absolute_path(&config.token_file)
+        .context("AIFM credential token_file path is invalid")?;
+    let private = control_fs::PrivateFile::open(&abs, (MAX_AIFM_TOKEN_BYTES + 2) as u64)
+        .context("AIFM credential token_file must be a private 0600 regular file")?;
+    let raw =
+        std::str::from_utf8(private.bytes()).context("AIFM credential token_file must be UTF-8")?;
+    let trimmed = raw
+        .strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))
+        .unwrap_or(raw);
+    Ok(trimmed.to_owned())
 }
 
 fn valid_bearer_token(token: &str) -> bool {
@@ -250,19 +274,46 @@ fn constant_time_eq_32(left: &[u8; 32], right: &[u8; 32]) -> bool {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn write_private_token(dir: &std::path::Path, name: &str, token: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("{token}\n")).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    fn private_tempdir() -> tempfile::TempDir {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("aifm-auth-test-");
+        #[cfg(unix)]
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+        builder
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap()
+    }
 
     #[test]
     fn authenticator_rejects_duplicate_authorization_and_registers_redactor() {
+        let dir = private_tempdir();
         let token = "secret-aifm-machine-token-000000000001";
-        let auth = AifmAuthenticator::from_configs(&[AifmMachineCredentialConfig {
-            credential_id: "cred-1".into(),
-            principal_id: Uuid::new_v4(),
-            tenant_id: Uuid::new_v4(),
-            installation_id: Uuid::new_v4(),
-            role: AifmMachineRole::MissionOperator,
-            token_file: None,
-            token: Some(token.into()),
-        }])
+        let token_file = write_private_token(dir.path(), "op.token", token);
+        let tenant_id = Uuid::new_v4();
+        let installation_id = Uuid::new_v4();
+        let auth = AifmAuthenticator::from_configs_for_scope(
+            &[AifmMachineCredentialConfig {
+                credential_id: "cred-1".into(),
+                principal_id: Uuid::new_v4(),
+                tenant_id,
+                installation_id,
+                role: AifmMachineRole::MissionOperator,
+                token_file: token_file.clone(),
+            }],
+            tenant_id,
+            installation_id,
+        )
         .unwrap();
 
         let mut single = HeaderMap::new();
@@ -291,5 +342,33 @@ mod tests {
 
         let redactor = auth.extend_redactor(&Redactor::new(vec![]));
         assert!(!redactor.text(token).contains(token));
+
+        // 11-016: mismatched scope MUST be refused at startup.
+        assert!(
+            AifmAuthenticator::from_configs_for_scope(
+                &[AifmMachineCredentialConfig {
+                    credential_id: "cred-bad-scope".into(),
+                    principal_id: Uuid::new_v4(),
+                    tenant_id: Uuid::new_v4(),
+                    installation_id,
+                    role: AifmMachineRole::Read,
+                    token_file,
+                }],
+                tenant_id,
+                installation_id,
+            )
+            .is_err()
+        );
+
+        // 11-016: inline "token" in JSON config MUST be refused.
+        let inline_json = serde_json::json!({
+            "credential_id": "cred-inline",
+            "principal_id": Uuid::new_v4(),
+            "tenant_id": tenant_id,
+            "installation_id": installation_id,
+            "role": "read",
+            "token": token
+        });
+        assert!(serde_json::from_value::<AifmMachineCredentialConfig>(inline_json).is_err());
     }
 }

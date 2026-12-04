@@ -29,8 +29,9 @@ use crate::{
     redaction::Redactor,
     runtime::kubernetes::{
         DeleteJobOutcome, JobLaunchSpec, KubernetesAuthorityV1, KubernetesCredentials,
-        KubernetesJobBackend, KubernetesJobError, MissionResourceProfileV1, MissionRuntimeBackend,
-        ProjectedTokenSpec, deterministic_job_name, valid_immutable_image,
+        KubernetesError, KubernetesJobBackend, KubernetesJobError, MissionResourceProfileV1,
+        MissionRuntimeBackend, ObservedJob, ObservedJobPod, ProjectedTokenSpec,
+        RuntimeClassObservation, deterministic_job_name, valid_immutable_image,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -44,14 +45,16 @@ use std::{
     fmt,
     io::Read as _,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 pub const AIFM_CONFIG_SCHEMA_V1: &str = "ai-guard.aifm-config.v1";
+const K8S_READ_CACHE_TTL_SECONDS: i64 = 2;
+const K8S_READ_CACHE_MAX_ENTRIES: usize = 1024;
+const AUTH_AUDIT_MAX_PER_MINUTE: u32 = 60;
+const MAX_INFLIGHT_PER_CREDENTIAL: usize = 16;
 
 pub trait AifmClock: Send + Sync {
     fn now_unix(&self) -> i64;
@@ -185,12 +188,29 @@ impl AifmConfigV1 {
                 "allowed image entry must pin an immutable @sha256 digest matching image_digest"
             );
         }
+        ensure!(
+            !self.credentials.is_empty(),
+            "AIFM config requires at least one machine credential"
+        );
+        for cred in &self.credentials {
+            ensure!(
+                cred.tenant_id == self.tenant_id && cred.installation_id == self.installation_id,
+                "AIFM credential '{}' scope does not match served tenant_id/installation_id",
+                cred.credential_id
+            );
+        }
         self.kubernetes
             .authority
             .validate()
             .context("invalid Kubernetes authority in AIFM config")?;
         Ok(())
     }
+}
+
+struct CachedK8sObservation {
+    cached_at_unix: i64,
+    job: Option<ObservedJob>,
+    pods_for_job_uid: Option<(String, Vec<ObservedJobPod>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -245,6 +265,7 @@ pub struct AifmService {
     policy_handle: Arc<LivePolicyHandle>,
     backend: Arc<dyn MissionRuntimeBackend>,
     clock: Arc<dyn AifmClock>,
+    redactor: Redactor,
     max_active_missions: u32,
     watched_policy_file: Option<PathBuf>,
     worker_service_account: String,
@@ -254,7 +275,10 @@ pub struct AifmService {
     gvisor_runtime_class_name: Option<String>,
     gvisor_runtime_class_handler: Option<String>,
     allowed_images: HashMap<String, String>,
-    auto_refresh_policy: AtomicBool,
+    activation_lock: Mutex<()>,
+    auth_audit_rate: Mutex<(i64, u32)>,
+    credential_inflight: HashMap<String, Arc<Semaphore>>,
+    k8s_read_cache: Mutex<HashMap<String, CachedK8sObservation>>,
 }
 
 impl fmt::Debug for AifmService {
@@ -348,8 +372,21 @@ impl AifmService {
             allowed_images.insert(entry.image_digest, entry.image_ref);
         }
 
-        let authenticator = AifmAuthenticator::from_configs(credentials)?;
+        let authenticator = AifmAuthenticator::from_configs_for_scope(
+            credentials,
+            options.tenant_id,
+            options.installation_id,
+        )?;
         let redactor = authenticator.extend_redactor(base_redactor);
+        let credential_inflight = authenticator
+            .credential_ids()
+            .map(|id| {
+                (
+                    id.to_owned(),
+                    Arc::new(Semaphore::new(MAX_INFLIGHT_PER_CREDENTIAL)),
+                )
+            })
+            .collect();
 
         let parsed_initial: Policy = serde_json::from_slice(initial_policy_bytes)
             .context("initial policy bytes must deserialize into Policy")?;
@@ -378,13 +415,75 @@ impl AifmService {
             redactor.clone(),
         )?;
 
-        // Reconcile durable active policy on startup/restart so the live policy
-        // handle always starts at the persisted generation and revision.
+        // 11-007 & 11-017: Strictly verify durable active policy integrity,
+        // SHA-256 binding, source consistency, and AIFM privilege ceiling on startup.
         let active_meta = store
             .active_policy_meta()
             .context("load durable active policy on AIFM startup")?;
-        let active_policy: Policy = serde_json::from_str(&active_meta.content_json)
-            .context("parse durable active policy JSON on AIFM startup")?;
+        let recomputed_sha = canonical_policy_sha256(active_meta.content_json.as_bytes());
+        ensure!(
+            recomputed_sha == active_meta.content_sha256,
+            "durable active_policy_json SHA-256 mismatch (computed={recomputed_sha}, stored={})",
+            active_meta.content_sha256
+        );
+        match active_meta.source.as_str() {
+            "api" | "control_plane" => {
+                let (rev_sha, rev_json) = store
+                    .get_policy_revision_content(options.installation_id, active_meta.revision)
+                    .context("verify durable API policy revision on startup")?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "durable active API policy revision {} missing from policy_revisions",
+                            active_meta.revision
+                        )
+                    })?;
+                ensure!(
+                    rev_sha == active_meta.content_sha256 && rev_json == active_meta.content_json,
+                    "durable active API policy revision {} diverges from policy_revisions",
+                    active_meta.revision
+                );
+                if initial_sha != active_meta.content_sha256 {
+                    eprintln!(
+                        "AIFM-023 Mode 2 startup notice: --policy file is seed-only and superseded by durable API revision {} (generation {}, sha256={}).",
+                        active_meta.revision, active_meta.generation, active_meta.content_sha256
+                    );
+                }
+            }
+            "file" => {
+                ensure!(
+                    initial_sha == active_meta.content_sha256,
+                    "AIFM-023 startup refused: --policy file hash ({initial_sha}) differs from durable file-sourced active policy ({}); restore the matching --policy file or activate a new revision via the AIFM API",
+                    active_meta.content_sha256
+                );
+                if let Some(watched_path) = &options.watched_policy_file {
+                    let disk_bytes = read_bounded_policy_file(watched_path)
+                        .context("read watched --policy file on Mode 2 startup")?;
+                    let disk_sha = canonical_policy_sha256(&disk_bytes);
+                    ensure!(
+                        disk_sha == active_meta.content_sha256,
+                        "AIFM-023 startup refused: --policy file on disk ({disk_sha}) differs from durable file-sourced active policy ({}); restore the matching --policy file or activate a new revision via the AIFM API",
+                        active_meta.content_sha256
+                    );
+                }
+            }
+            "bootstrap" => {
+                ensure!(
+                    initial_sha == active_meta.content_sha256,
+                    "AIFM-023 startup refused: bootstrap policy hash ({initial_sha}) differs from durable active policy ({})",
+                    active_meta.content_sha256
+                );
+            }
+            other => {
+                anyhow::bail!("unsupported durable active_policy_source '{other}'");
+            }
+        }
+        let active_policy = Policy::parse_strict_aifm(active_meta.content_json.as_bytes())
+            .map_err(|reason| {
+                anyhow::anyhow!(
+                    "durable active policy violates strict AIFM parser/privilege ceiling: {reason}"
+                )
+            })?;
+
         let snapshot = ActivePolicySnapshot {
             policy: active_policy,
             revision: active_meta.revision.to_string(),
@@ -406,6 +505,7 @@ impl AifmService {
             policy_handle: Arc::clone(&policy_handle),
             backend,
             clock,
+            redactor: redactor.clone(),
             max_active_missions: options.max_active_missions,
             watched_policy_file: options.watched_policy_file,
             worker_service_account: options.worker_service_account,
@@ -415,10 +515,21 @@ impl AifmService {
             gvisor_runtime_class_name: options.gvisor_runtime_class_name,
             gvisor_runtime_class_handler: options.gvisor_runtime_class_handler,
             allowed_images,
-            auto_refresh_policy: AtomicBool::new(true),
+            activation_lock: Mutex::new(()),
+            auth_audit_rate: Mutex::new((now.saturating_sub(60), 0)),
+            credential_inflight,
+            k8s_read_cache: Mutex::new(HashMap::new()),
         });
 
         Ok((service, policy_handle, redactor))
+    }
+
+    pub fn tenant_id(&self) -> Uuid {
+        self.tenant_id
+    }
+
+    pub fn installation_id(&self) -> Uuid {
+        self.installation_id
     }
 
     pub fn authenticator(&self) -> &AifmAuthenticator {
@@ -433,8 +544,73 @@ impl AifmService {
         &self.store
     }
 
-    pub fn set_auto_refresh_policy(&self, enabled: bool) {
-        self.auto_refresh_policy.store(enabled, Ordering::Release);
+    pub fn try_acquire_credential_slot(&self, credential_id: &str) -> Option<OwnedSemaphorePermit> {
+        self.credential_inflight
+            .get(credential_id)
+            .and_then(|sem| Arc::clone(sem).try_acquire_owned().ok())
+    }
+
+    /// Emit a rate-capped (60/min) companion audit event for HTTP 401/403 refusals.
+    pub fn record_auth_refusal(
+        &self,
+        kind: &str,
+        actor_id: &str,
+        method: &str,
+        path: &str,
+        reason: &str,
+    ) {
+        let now = self.clock.now_unix();
+        let allowed = {
+            let Ok(mut state) = self.auth_audit_rate.lock() else {
+                return;
+            };
+            if now.saturating_sub(state.0) >= 60 {
+                *state = (now, 1);
+                true
+            } else if state.1 < AUTH_AUDIT_MAX_PER_MINUTE {
+                state.1 += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if !allowed {
+            return;
+        }
+        let redacted_path = self.redactor.text(path);
+        let bounded_path: String = redacted_path.chars().take(256).collect();
+        let redacted_reason = self.redactor.text(reason);
+        let bounded_reason: String = redacted_reason.chars().take(256).collect();
+        let _ = self.store.record_refusal(
+            self.installation_id,
+            self.tenant_id,
+            actor_id,
+            kind,
+            &json!({
+                "method": method,
+                "path": bounded_path,
+                "reason": bounded_reason,
+            }),
+            now,
+        );
+    }
+
+    fn redact_observation(&self, mut obs: MissionObservationV1) -> MissionObservationV1 {
+        obs.terminal_reason = obs
+            .terminal_reason
+            .as_deref()
+            .map(|r| self.redactor.text(r));
+        obs.revocation_reason = obs
+            .revocation_reason
+            .as_deref()
+            .map(|r| self.redactor.text(r));
+        obs
+    }
+
+    fn invalidate_k8s_read_cache(&self, job_name: &str) {
+        if let Ok(mut cache) = self.k8s_read_cache.lock() {
+            cache.remove(job_name);
+        }
     }
 
     pub fn verify_installation_scope(
@@ -446,6 +622,13 @@ impl AifmService {
             || path_installation_id != self.installation_id
             || identity.tenant_id != self.tenant_id
         {
+            self.record_auth_refusal(
+                "auth.refused.forbidden",
+                &identity.credential_id,
+                "SCOPE",
+                &path_installation_id.to_string(),
+                "installation_or_tenant_scope_mismatch",
+            );
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         Ok(())
@@ -454,6 +637,7 @@ impl AifmService {
     pub fn evaluate_policy_state(
         &self,
         now_unix: i64,
+        refresh_observation: bool,
     ) -> std::result::Result<PolicyObservationV1, AifmServiceError> {
         let durable = self.store.active_policy_meta()?;
         let mut live = self.policy_handle.load_full();
@@ -471,7 +655,10 @@ impl AifmService {
             false
         };
         let replica_divergent = replica_mismatch || disk_drift;
-        if !replica_divergent && self.auto_refresh_policy.load(Ordering::Acquire) {
+        self.policy_handle.set_replica_divergent(replica_divergent);
+        // 11-012: Only record observed_at when an explicit durable policy
+        // verification executes and confirms non-divergence.
+        if refresh_observation && !replica_divergent {
             live = self.policy_handle.observe(now_unix);
         }
         let fresh = live.observed_at <= now_unix
@@ -484,6 +671,7 @@ impl AifmService {
             revision,
             content_sha256: live.content_sha256.clone(),
             policy_generation: live.generation,
+            durable_policy_generation: replica_divergent.then_some(durable.generation),
             observed_at: live.observed_at,
             instance_id: live.instance_id,
             freshness_window_seconds: self.policy_handle.freshness_window_seconds(),
@@ -499,9 +687,16 @@ impl AifmService {
     ) -> std::result::Result<PolicyObservationV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
         if !identity.role.can_observe_policy() {
+            self.record_auth_refusal(
+                "auth.refused.forbidden",
+                &identity.credential_id,
+                "GET",
+                "policy-observation",
+                "role_forbidden",
+            );
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
-        self.evaluate_policy_state(self.clock.now_unix())
+        self.evaluate_policy_state(self.clock.now_unix(), true)
     }
 
     pub fn put_policy_revision(
@@ -513,11 +708,25 @@ impl AifmService {
     ) -> std::result::Result<(StatusCode, PolicyRevisionObservationV1), AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
         if !identity.role.can_write_policy() {
+            self.record_auth_refusal(
+                "auth.refused.forbidden",
+                &identity.credential_id,
+                "PUT",
+                "policy-revisions",
+                "role_forbidden",
+            );
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         req.validate(path_revision)
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
         if req.administrator_id != identity.principal_id {
+            self.record_auth_refusal(
+                "auth.refused.forbidden",
+                &identity.credential_id,
+                "PUT",
+                "policy-revisions",
+                "administrator_id_mismatch",
+            );
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         let decoded = base64::engine::general_purpose::STANDARD
@@ -574,6 +783,13 @@ impl AifmService {
     ) -> std::result::Result<PolicyRevisionObservationV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
         if !identity.role.can_read_policy_admin() {
+            self.record_auth_refusal(
+                "auth.refused.forbidden",
+                &identity.credential_id,
+                "GET",
+                "policy-revisions",
+                "role_forbidden",
+            );
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         if path_revision == 0 || path_revision > i64::MAX as u64 {
@@ -592,17 +808,38 @@ impl AifmService {
     ) -> std::result::Result<(StatusCode, PolicyActivationObservationV1), AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
         if !identity.role.can_write_policy() {
+            self.record_auth_refusal(
+                "auth.refused.forbidden",
+                &identity.credential_id,
+                "POST",
+                "policy-activations",
+                "role_forbidden",
+            );
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         req.validate()
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
         if req.administrator_id != identity.principal_id {
+            self.record_auth_refusal(
+                "auth.refused.forbidden",
+                &identity.credential_id,
+                "POST",
+                "policy-activations",
+                "administrator_id_mismatch",
+            );
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
 
+        // 11-001: Serialize durable activation commit + live handle swap so
+        // concurrent legitimate activations can never swap out of order.
+        let _activation_guard = self
+            .activation_lock
+            .lock()
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+
         let now = self.clock.now_unix();
         let instance_id = self.policy_handle.load().instance_id;
-        let (status, observation, policy_json) = match self.store.activate_policy(
+        match self.store.activate_policy(
             self.installation_id,
             self.tenant_id,
             &identity.credential_id,
@@ -613,25 +850,25 @@ impl AifmService {
             ActivatePolicyOutcome::Activated {
                 observation,
                 policy_json,
-            } => (StatusCode::OK, observation, policy_json),
-            ActivatePolicyOutcome::Replayed {
-                observation,
-                policy_json,
-            } => (StatusCode::OK, observation, policy_json),
-        };
-
-        let parsed_policy = Policy::parse_strict_aifm(policy_json.as_bytes())
-            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
-        self.policy_handle.swap_active(
-            parsed_policy,
-            observation.revision.to_string(),
-            observation.policy_generation,
-            observation.content_sha256.clone(),
-            observation.activated_at,
-            now,
-            Some(self.installation_id),
-        );
-        Ok((status, observation))
+            } => {
+                let parsed_policy = Policy::parse_strict_aifm(policy_json.as_bytes())
+                    .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+                self.policy_handle.swap_active(
+                    parsed_policy,
+                    observation.revision.to_string(),
+                    observation.policy_generation,
+                    observation.content_sha256.clone(),
+                    observation.activated_at,
+                    now,
+                    Some(self.installation_id),
+                );
+                Ok((StatusCode::OK, observation))
+            }
+            ActivatePolicyOutcome::Replayed { observation } => {
+                // 11-001: NEVER call swap_active() on Replayed!
+                Ok((StatusCode::OK, observation))
+            }
+        }
     }
 
     pub fn get_policy_activation(
@@ -642,6 +879,13 @@ impl AifmService {
     ) -> std::result::Result<PolicyActivationObservationV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
         if !identity.role.can_read_policy_admin() {
+            self.record_auth_refusal(
+                "auth.refused.forbidden",
+                &identity.credential_id,
+                "GET",
+                "policy-activations",
+                "role_forbidden",
+            );
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         if operation_id.is_nil() {
@@ -660,6 +904,13 @@ impl AifmService {
     ) -> std::result::Result<(StatusCode, MissionObservationV1), AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
         if !identity.role.can_operate_mission() {
+            self.record_auth_refusal(
+                "auth.refused.forbidden",
+                &identity.credential_id,
+                "POST",
+                "mission-operations",
+                "role_forbidden",
+            );
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         req.validate()
@@ -685,7 +936,7 @@ impl AifmService {
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
 
         // Idempotent replay check before preflight so a lost CREATE response
-        // reconciles the already-created Job without creating a second Job.
+        // reconciles an existing Job OR re-emits CREATE if K8s confirms 404.
         if let Some(existing) =
             self.store
                 .get_operation(self.installation_id, self.tenant_id, req.operation_id)?
@@ -693,10 +944,9 @@ impl AifmService {
             if existing.request_sha256 != request_sha256 {
                 return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
             }
-            let reconciled = self
-                .reconcile_operation_row(existing, &identity.credential_id)
-                .await?;
-            return Ok((StatusCode::OK, reconciled));
+            return self
+                .handle_existing_mission_replay(existing, identity)
+                .await;
         }
 
         let now = self.clock.now_unix();
@@ -746,8 +996,11 @@ impl AifmService {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         };
 
-        let policy_obs = self.evaluate_policy_state(now)?;
-        if policy_obs.replica_divergent || !policy_obs.fresh {
+        let policy_obs = self.evaluate_policy_state(now, false)?;
+        if policy_obs.replica_divergent
+            || !policy_obs.fresh
+            || self.policy_handle.load_checked().is_err()
+        {
             let _ = self.store.record_refusal(
                 self.installation_id,
                 self.tenant_id,
@@ -780,37 +1033,13 @@ impl AifmService {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
 
-        // Verify sandbox qualification (RuntimeClass gVisor for J05) BEFORE reserving/launching.
+        // Verify sandbox qualification (RuntimeClass gVisor + deny-all egress NetworkPolicy for J05)
+        // BEFORE reserving/launching.
         let verified_rc = self
-            .backend
-            .check_sandbox_qualified(
-                profile,
-                self.gvisor_runtime_class_name.as_deref(),
-                self.gvisor_runtime_class_handler.as_deref(),
-            )
-            .await
-            .map_err(|error| {
-                let code = match error {
-                    KubernetesJobError::SandboxNotQualified(_) => {
-                        let _ = self.store.record_refusal(
-                            self.installation_id,
-                            self.tenant_id,
-                            &identity.credential_id,
-                            "mission.refused.sandbox_not_qualified",
-                            &json!({
-                                "operation_id": req.operation_id,
-                                "profile": req.profile,
-                            }),
-                            self.clock.now_unix(),
-                        );
-                        AifmErrorCodeV1::SandboxNotQualified
-                    }
-                    _ => AifmErrorCodeV1::ServiceUnavailable,
-                };
-                AifmServiceError::new(code)
-            })?;
+            .verify_sandbox_for_mission(profile, req.operation_id, &req.profile, identity)
+            .await?;
 
-        // Re-check expiry after async RuntimeClass verification.
+        // Re-check expiry after async qualification verification.
         let now_after_rc = self.clock.now_unix();
         if now_after_rc >= req.mission.expires_at {
             let _ = self.store.record_refusal(
@@ -845,22 +1074,187 @@ impl AifmService {
             now_after_rc,
         )? {
             ReserveMissionOutcome::Existing(existing) => {
-                let reconciled = self
-                    .reconcile_operation_row(existing, &identity.credential_id)
-                    .await?;
-                return Ok((StatusCode::OK, reconciled));
+                return self
+                    .handle_existing_mission_replay(existing, identity)
+                    .await;
             }
             ReserveMissionOutcome::Reserved(row) => row,
         };
 
+        self.dispatch_job_creation(reserved, profile, image_ref, verified_rc, identity)
+            .await
+    }
+
+    async fn verify_sandbox_for_mission(
+        &self,
+        profile: MissionResourceProfileV1,
+        operation_id: Uuid,
+        profile_name: &str,
+        identity: &AifmMachineIdentity,
+    ) -> std::result::Result<Option<RuntimeClassObservation>, AifmServiceError> {
+        self.backend
+            .check_sandbox_qualified(
+                profile,
+                self.gvisor_runtime_class_name.as_deref(),
+                self.gvisor_runtime_class_handler.as_deref(),
+            )
+            .await
+            .map_err(|error| {
+                let code = match error {
+                    KubernetesJobError::SandboxNotQualified(_) => {
+                        let _ = self.store.record_refusal(
+                            self.installation_id,
+                            self.tenant_id,
+                            &identity.credential_id,
+                            "mission.refused.sandbox_not_qualified",
+                            &json!({
+                                "operation_id": operation_id,
+                                "profile": profile_name,
+                            }),
+                            self.clock.now_unix(),
+                        );
+                        AifmErrorCodeV1::SandboxNotQualified
+                    }
+                    _ => AifmErrorCodeV1::ServiceUnavailable,
+                };
+                AifmServiceError::new(code)
+            })
+    }
+
+    async fn handle_existing_mission_replay(
+        &self,
+        existing: MissionOperationRow,
+        identity: &AifmMachineIdentity,
+    ) -> std::result::Result<(StatusCode, MissionObservationV1), AifmServiceError> {
+        if existing.terminal && existing.job_uid.is_none() && !existing.quota_held {
+            return Ok((
+                StatusCode::OK,
+                self.redact_observation(existing.to_observation(self.clock.now_unix())),
+            ));
+        }
+
+        // 11-002: When an exact operation_id replay finds job_uid == None (prior
+        // CREATE transiently failed/timed out), probe K8s first:
+        // - Ok(Some(job)): reconcile existing Job without creating a duplicate.
+        // - Ok(None) (404): Job was never created -> re-emit create_job!
+        if existing.job_uid.is_none()
+            && !existing.terminal
+            && !existing.cancel_requested
+            && !existing.remove_requested
+        {
+            self.invalidate_k8s_read_cache(&existing.job_name);
+            let observed = self
+                .backend
+                .get_job(&existing.job_name)
+                .await
+                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+            if let Some(job) = observed {
+                let with_job = self.store.record_job_created(
+                    existing.operation_id,
+                    self.installation_id,
+                    self.tenant_id,
+                    &identity.credential_id,
+                    &job.job_uid,
+                    &job.resource_version,
+                    self.clock.now_unix(),
+                )?;
+                let reconciled = self
+                    .reconcile_operation_row(with_job, &identity.credential_id, false)
+                    .await?;
+                return Ok((StatusCode::OK, reconciled));
+            }
+
+            let now = self.clock.now_unix();
+            if now >= existing.expires_at {
+                self.fail_mission_before_create(
+                    &existing,
+                    &identity.credential_id,
+                    "mission_expired",
+                )?;
+                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+            }
+            let Some(profile) =
+                MissionResourceProfileV1::from_profile_name(&existing.request.profile)
+            else {
+                self.fail_mission_before_create(
+                    &existing,
+                    &identity.credential_id,
+                    "unknown_profile",
+                )?;
+                return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+            };
+            let Some(image_ref) = self
+                .allowed_images
+                .get(&existing.request.mission.image_digest)
+                .cloned()
+            else {
+                self.fail_mission_before_create(
+                    &existing,
+                    &identity.credential_id,
+                    "unapproved_image",
+                )?;
+                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+            };
+            let policy_obs = self.evaluate_policy_state(now, false)?;
+            if policy_obs.replica_divergent
+                || !policy_obs.fresh
+                || self.policy_handle.load_checked().is_err()
+            {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::PolicyDivergent));
+            }
+            if policy_obs.policy_generation != existing.request.expected_policy_generation
+                || policy_obs.content_sha256 != existing.request.mission.policy_digest
+            {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+            }
+            let verified_rc = self
+                .verify_sandbox_for_mission(
+                    profile,
+                    existing.operation_id,
+                    &existing.request.profile,
+                    identity,
+                )
+                .await?;
+            return self
+                .dispatch_job_creation(existing, profile, image_ref, verified_rc, identity)
+                .await;
+        }
+
+        let reconciled = self
+            .reconcile_operation_row(existing, &identity.credential_id, false)
+            .await?;
+        Ok((StatusCode::OK, reconciled))
+    }
+
+    async fn dispatch_job_creation(
+        &self,
+        reserved: MissionOperationRow,
+        profile: MissionResourceProfileV1,
+        image_ref: String,
+        verified_rc: Option<RuntimeClassObservation>,
+        identity: &AifmMachineIdentity,
+    ) -> std::result::Result<(StatusCode, MissionObservationV1), AifmServiceError> {
+        self.invalidate_k8s_read_cache(&reserved.job_name);
+        // 11-011: Only project a bootstrap SA token when the profile requires bootstrap-abc-v1.
+        let projected_token =
+            profile
+                .requires_bootstrap_projected_token()
+                .then(|| ProjectedTokenSpec {
+                    volume_name: "identite-aifm".into(),
+                    mount_path: "/run/aifm/identity".into(),
+                    path: "token".into(),
+                    audience: self.projected_token_audience.clone(),
+                    expiration_seconds: self.projected_token_expiration_seconds,
+                });
+
         let spec = JobLaunchSpec {
             cluster_id: self.backend.cluster_id().to_owned(),
             namespace: self.backend.namespace().to_owned(),
-            job_name: job_name.clone(),
-            mission_id: req.mission.mission_id,
-            attempt_id: req.mission.attempt_id,
-            operation_id: req.operation_id,
-            generation: req.mission.generation,
+            job_name: reserved.job_name.clone(),
+            mission_id: reserved.request.mission.mission_id,
+            attempt_id: reserved.request.mission.attempt_id,
+            operation_id: reserved.operation_id,
+            generation: reserved.request.mission.generation,
             installation_id: self.installation_id,
             tenant_id: self.tenant_id,
             image: image_ref,
@@ -868,13 +1262,7 @@ impl AifmService {
             profile,
             runtime_class_name: verified_rc.as_ref().map(|rc| rc.name.clone()),
             runtime_class_handler: verified_rc.as_ref().map(|rc| rc.handler.clone()),
-            projected_token: Some(ProjectedTokenSpec {
-                volume_name: "identite-aifm".into(),
-                mount_path: "/run/aifm/identity".into(),
-                path: "token".into(),
-                audience: self.projected_token_audience.clone(),
-                expiration_seconds: self.projected_token_expiration_seconds,
-            }),
+            projected_token,
             active_deadline_seconds: profile.active_deadline_seconds(),
         };
 
@@ -890,26 +1278,96 @@ impl AifmService {
                     self.clock.now_unix(),
                 )?;
                 let reconciled = self
-                    .reconcile_operation_row(with_job, &identity.credential_id)
+                    .reconcile_operation_row(with_job, &identity.credential_id, false)
                     .await?;
                 Ok((StatusCode::ACCEPTED, reconciled))
             }
             Err(KubernetesJobError::AlreadyExists) => {
                 let reconciled = self
-                    .reconcile_operation_row(reserved, &identity.credential_id)
+                    .reconcile_operation_row(reserved, &identity.credential_id, false)
                     .await?;
                 Ok((StatusCode::ACCEPTED, reconciled))
             }
             Err(KubernetesJobError::SandboxNotQualified(_)) => {
+                self.fail_mission_before_create(
+                    &reserved,
+                    &identity.credential_id,
+                    "sandbox_not_qualified",
+                )?;
                 Err(AifmServiceError::new(AifmErrorCodeV1::SandboxNotQualified))
             }
+            Err(KubernetesJobError::InvalidSpec(_)) => {
+                self.fail_mission_before_create(
+                    &reserved,
+                    &identity.credential_id,
+                    "invalid_job_spec",
+                )?;
+                Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))
+            }
+            Err(KubernetesJobError::Transport(KubernetesError::ApiRejected(status)))
+                if (400..=499).contains(&status) && !matches!(status, 408 | 409 | 429) =>
+            {
+                // 11-002: Definitive K8s 4xx refusal during CREATE -> mark terminal
+                // `failed` and release held quota immediately so mission_id can be retried.
+                self.fail_mission_before_create(
+                    &reserved,
+                    &identity.credential_id,
+                    &format!("k8s_create_rejected_{status}"),
+                )?;
+                let code = if status == 403 {
+                    AifmErrorCodeV1::Forbidden
+                } else {
+                    AifmErrorCodeV1::InvalidRequest
+                };
+                Err(AifmServiceError::new(code))
+            }
             Err(_) => {
-                // Lost CREATE response or transport timeout: intention remains
-                // durably recorded with job_uid=None so replay/GET reconciles by
-                // deterministic job_name without ever creating a duplicate Job.
+                // Transient 5xx, 408, 429, lost CREATE response, or transport timeout:
+                // intention remains durably recorded with job_uid=None so exact
+                // operation_id replay either reconciles an existing Job or re-emits CREATE.
                 Err(AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))
             }
         }
+    }
+
+    fn fail_mission_before_create(
+        &self,
+        row: &MissionOperationRow,
+        actor_id: &str,
+        reason: &str,
+    ) -> std::result::Result<(), AifmServiceError> {
+        let now = self.clock.now_unix();
+        self.store
+            .apply_reconciled_observation(ReconciledMissionUpdate {
+                operation_id: row.operation_id,
+                installation_id: self.installation_id,
+                tenant_id: self.tenant_id,
+                actor_id: actor_id.to_owned(),
+                now_unix: now,
+                state: MissionOperationStateV1::Failed,
+                accepted: false,
+                job_uid: None,
+                job_resource_version: None,
+                pod_name: None,
+                pod_uid: None,
+                pod_replacement_detected: false,
+                identity: None,
+                terminal: true,
+                terminal_reason: Some(reason.to_owned()),
+                resources_absent: true,
+                cleanup_confirmed: true,
+                revocation_reason: Some(reason.to_owned()),
+                revoked_at: Some(now),
+                quota_held: false,
+                audit_kind: Some("mission.create.failed".into()),
+                audit_payload: json!({
+                    "operation_id": row.operation_id,
+                    "mission_id": row.mission_id,
+                    "attempt_id": row.request.mission.attempt_id,
+                    "reason": reason,
+                }),
+            })?;
+        Ok(())
     }
 
     pub async fn get_mission_operation(
@@ -920,6 +1378,13 @@ impl AifmService {
     ) -> std::result::Result<MissionObservationV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
         if !identity.role.can_read_mission() {
+            self.record_auth_refusal(
+                "auth.refused.forbidden",
+                &identity.credential_id,
+                "GET",
+                "mission-operations",
+                "role_forbidden",
+            );
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         if operation_id.is_nil() {
@@ -929,7 +1394,7 @@ impl AifmService {
             .store
             .get_operation(self.installation_id, self.tenant_id, operation_id)?
             .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::NotFound))?;
-        self.reconcile_operation_row(row, &identity.credential_id)
+        self.reconcile_operation_row(row, &identity.credential_id, true)
             .await
     }
 
@@ -941,6 +1406,13 @@ impl AifmService {
     ) -> std::result::Result<MissionAdmissionViewV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
         if !identity.role.can_read_mission() {
+            self.record_auth_refusal(
+                "auth.refused.forbidden",
+                &identity.credential_id,
+                "GET",
+                "missions/admission",
+                "role_forbidden",
+            );
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         if mission_id.is_nil() {
@@ -951,7 +1423,7 @@ impl AifmService {
             .get_operation_by_mission(self.installation_id, self.tenant_id, mission_id)?
             .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::NotFound))?;
         let mut obs = self
-            .reconcile_operation_row(row, &identity.credential_id)
+            .reconcile_operation_row(row, &identity.credential_id, true)
             .await?;
         // Re-check expiry after async K8s observation so an expired mission is
         // never returned as accepted.
@@ -963,7 +1435,7 @@ impl AifmService {
                 obs.revoked_at = Some(now);
             }
         }
-        Ok(MissionAdmissionViewV1::from(obs))
+        Ok(MissionAdmissionViewV1::from(self.redact_observation(obs)))
     }
 
     pub async fn cancel_mission_operation(
@@ -1013,6 +1485,13 @@ impl AifmService {
     ) -> std::result::Result<(StatusCode, MissionObservationV1), AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
         if !identity.role.can_operate_mission() {
+            self.record_auth_refusal(
+                "auth.refused.forbidden",
+                &identity.credential_id,
+                "POST",
+                action,
+                "role_forbidden",
+            );
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         if operation_id.is_nil() {
@@ -1038,25 +1517,36 @@ impl AifmService {
             RecordMutationOutcome::Replayed(row) => (true, row),
         };
 
-        // If job_uid was still unrecorded (lost CREATE response), look it up first.
-        if row.job_uid.is_none()
-            && let Ok(Some(job)) = self.backend.get_job(&row.job_name).await
-        {
-            row = self.store.record_job_created(
-                row.operation_id,
-                self.installation_id,
-                self.tenant_id,
-                &identity.credential_id,
-                &job.job_uid,
-                &job.resource_version,
-                self.clock.now_unix(),
-            )?;
+        self.invalidate_k8s_read_cache(&row.job_name);
+
+        // 11-005: If job_uid is still unrecorded (lost CREATE response), look it up
+        // and NEVER swallow get_job errors! Propagate failures as 503 retryable.
+        if row.job_uid.is_none() {
+            match self.backend.get_job(&row.job_name).await {
+                Ok(Some(job)) => {
+                    row = self.store.record_job_created(
+                        row.operation_id,
+                        self.installation_id,
+                        self.tenant_id,
+                        &identity.credential_id,
+                        &job.job_uid,
+                        &job.resource_version,
+                        self.clock.now_unix(),
+                    )?;
+                }
+                Ok(None) => {
+                    // Explicit K8s 404 NotFound confirms no Job exists.
+                }
+                Err(_) => {
+                    return Err(AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable));
+                }
+            }
         }
 
-        if let Some(job_uid) = row.job_uid.as_deref() {
+        if let Some(job_uid) = row.job_uid.clone() {
             match self
                 .backend
-                .delete_job_with_uid(&row.job_name, job_uid)
+                .delete_job_with_uid(&row.job_name, &job_uid)
                 .await
             {
                 Ok(DeleteJobOutcome::Deleted | DeleteJobOutcome::AlreadyAbsent) => {
@@ -1069,26 +1559,95 @@ impl AifmService {
                     )?;
                 }
                 Ok(DeleteJobOutcome::PreconditionConflict) => {
-                    let _ = self.store.record_refusal(
-                        self.installation_id,
-                        self.tenant_id,
-                        &identity.credential_id,
-                        "mission.delete.uid_conflict",
-                        &json!({
-                            "operation_id": operation_id,
-                            "job_name": row.job_name,
-                            "expected_job_uid": job_uid,
-                        }),
-                        self.clock.now_unix(),
-                    );
-                    return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+                    // 11-013: Re-read Job and Pods for the original job_uid. If a
+                    // foreign Job with a different UID now holds the name AND zero
+                    // Pods belong to the original job_uid, confirm cleanup & release
+                    // quota without deleting the foreign recreated Job.
+                    let current_job =
+                        self.backend.get_job(&row.job_name).await.map_err(|_| {
+                            AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable)
+                        })?;
+                    let orig_pods = self
+                        .backend
+                        .observe_job_pods(&row.job_name, &job_uid)
+                        .await
+                        .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+                    let orig_job_gone = current_job
+                        .as_ref()
+                        .is_none_or(|observed| observed.job_uid != job_uid);
+                    if orig_job_gone && orig_pods.is_empty() {
+                        let confirm_now = self.clock.now_unix();
+                        self.store.mark_delete_accepted(
+                            operation_id,
+                            self.installation_id,
+                            self.tenant_id,
+                            &identity.credential_id,
+                            confirm_now,
+                        )?;
+                        if row.remove_requested {
+                            row = self.store.apply_reconciled_observation(
+                                ReconciledMissionUpdate {
+                                    operation_id: row.operation_id,
+                                    installation_id: self.installation_id,
+                                    tenant_id: self.tenant_id,
+                                    actor_id: identity.credential_id.clone(),
+                                    now_unix: confirm_now,
+                                    state: MissionOperationStateV1::Removed,
+                                    accepted: false,
+                                    job_uid: Some(job_uid.clone()),
+                                    job_resource_version: row.job_resource_version.clone(),
+                                    pod_name: row.pod_name.clone(),
+                                    pod_uid: row.pod_uid.clone(),
+                                    pod_replacement_detected: row.pod_replacement_detected,
+                                    identity: row.identity.clone(),
+                                    terminal: true,
+                                    terminal_reason: row
+                                        .terminal_reason
+                                        .clone()
+                                        .or_else(|| Some("removed_after_uid_recreation".into())),
+                                    resources_absent: true,
+                                    cleanup_confirmed: true,
+                                    revocation_reason: row
+                                        .revocation_reason
+                                        .clone()
+                                        .or_else(|| Some("removed_by_operator".into())),
+                                    revoked_at: row.revoked_at.or(Some(confirm_now)),
+                                    quota_held: false,
+                                    audit_kind: Some("mission.removed".into()),
+                                    audit_payload: json!({
+                                        "operation_id": row.operation_id,
+                                        "mission_id": row.mission_id,
+                                        "job_uid": job_uid,
+                                        "observed_foreign_job_uid": current_job.map(|j| j.job_uid),
+                                        "resources_absent": true,
+                                        "cleanup_confirmed": true,
+                                    }),
+                                },
+                            )?;
+                        }
+                    } else {
+                        let _ = self.store.record_refusal(
+                            self.installation_id,
+                            self.tenant_id,
+                            &identity.credential_id,
+                            "mission.delete.uid_conflict",
+                            &json!({
+                                "operation_id": operation_id,
+                                "job_name": row.job_name,
+                                "expected_job_uid": job_uid,
+                                "lingering_owned_pods": orig_pods.len(),
+                            }),
+                            self.clock.now_unix(),
+                        );
+                        return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+                    }
                 }
                 Err(_) => {
                     return Err(AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable));
                 }
             }
         } else {
-            // No Job exists in K8s at all, so delete precondition is trivially satisfied.
+            // Explicit K8s 404 NotFound confirmed no Job exists at all.
             self.store.mark_delete_accepted(
                 operation_id,
                 self.installation_id,
@@ -1101,7 +1660,7 @@ impl AifmService {
         // Return accepted mutation acknowledgement; caller reads GET
         // /mission-operations/{operation_id} to observe confirmed terminal and
         // resource absence (consistent with GuardClient._operation_result).
-        let mut obs = row.to_observation(self.clock.now_unix());
+        let mut obs = self.redact_observation(row.to_observation(self.clock.now_unix()));
         obs.state = MissionOperationStateV1::Accepted;
         obs.accepted = false;
         let status = if replayed {
@@ -1116,17 +1675,41 @@ impl AifmService {
         &self,
         mut row: MissionOperationRow,
         actor_id: &str,
+        use_read_cache: bool,
     ) -> std::result::Result<MissionObservationV1, AifmServiceError> {
-        if row.state == MissionOperationStateV1::Removed && row.cleanup_confirmed {
-            return Ok(row.to_observation(self.clock.now_unix()));
+        if row.terminal && row.cleanup_confirmed && row.resources_absent && !row.quota_held {
+            return Ok(self.redact_observation(row.to_observation(self.clock.now_unix())));
         }
 
-        // Step 1: Reconcile missing job_uid after lost CREATE response.
-        let observed_job = self
-            .backend
-            .get_job(&row.job_name)
-            .await
-            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        let now_before = self.clock.now_unix();
+        let cached_entry = if use_read_cache {
+            self.k8s_read_cache.lock().ok().and_then(|cache| {
+                cache.get(&row.job_name).and_then(|entry| {
+                    if entry.cached_at_unix <= now_before
+                        && now_before.saturating_sub(entry.cached_at_unix)
+                            < K8S_READ_CACHE_TTL_SECONDS
+                    {
+                        Some((entry.job.clone(), entry.pods_for_job_uid.clone()))
+                    } else {
+                        None
+                    }
+                })
+            })
+        } else {
+            None
+        };
+
+        // Step 1: Reconcile missing job_uid after lost CREATE response (using 2s read cache on GET).
+        let (observed_job, job_cache_hit) = match &cached_entry {
+            Some((cached_job, _)) => (cached_job.clone(), true),
+            None => (
+                self.backend
+                    .get_job(&row.job_name)
+                    .await
+                    .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?,
+                false,
+            ),
+        };
 
         if row.job_uid.is_none()
             && let Some(job) = &observed_job
@@ -1144,6 +1727,9 @@ impl AifmService {
 
         let now = self.clock.now_unix();
         let Some(job_uid) = row.job_uid.clone() else {
+            if use_read_cache && !job_cache_hit {
+                self.store_k8s_read_cache(&row.job_name, now, observed_job.clone(), None);
+            }
             // No Job exists in K8s.
             if row.remove_requested && row.delete_accepted {
                 let updated = self
@@ -1182,7 +1768,7 @@ impl AifmService {
                             "resources_absent": true,
                         }),
                     })?;
-                return Ok(updated.to_observation(now));
+                return Ok(self.redact_observation(updated.to_observation(now)));
             }
             if row.cancel_requested {
                 let updated = self
@@ -1217,19 +1803,35 @@ impl AifmService {
                             "mission_id": row.mission_id,
                         }),
                     })?;
-                return Ok(updated.to_observation(now));
+                return Ok(self.redact_observation(updated.to_observation(now)));
             }
-            return Ok(row.to_observation(now));
+            return Ok(self.redact_observation(row.to_observation(now)));
         };
 
         // Step 2: Observe Pods strictly filtered by controller ownerReferences matching job_uid.
-        let pods = self
-            .backend
-            .observe_job_pods(&row.job_name, &job_uid)
-            .await
-            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        let (pods, pods_cache_hit) = match &cached_entry {
+            Some((_, Some((cached_uid, cached_pods)))) if cached_uid == &job_uid => {
+                (cached_pods.clone(), true)
+            }
+            _ => (
+                self.backend
+                    .observe_job_pods(&row.job_name, &job_uid)
+                    .await
+                    .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?,
+                false,
+            ),
+        };
 
         let now = self.clock.now_unix();
+        if use_read_cache && (!job_cache_hit || !pods_cache_hit) {
+            self.store_k8s_read_cache(
+                &row.job_name,
+                now,
+                observed_job.clone(),
+                Some((job_uid.clone(), pods.clone())),
+            );
+        }
+
         let exact_job = observed_job.filter(|j| j.job_uid == job_uid);
         let job_uid_absent = exact_job.is_none();
         let job_rv = exact_job
@@ -1277,7 +1879,7 @@ impl AifmService {
                         "cleanup_confirmed": true,
                     }),
                 })?;
-            return Ok(updated.to_observation(now));
+            return Ok(self.redact_observation(updated.to_observation(now)));
         }
 
         // Evaluate Pod state, Pod replacement, and terminal classifications.
@@ -1492,7 +2094,36 @@ impl AifmService {
                 audit_kind,
                 audit_payload,
             })?;
-        Ok(updated.to_observation(now))
+        Ok(self.redact_observation(updated.to_observation(now)))
+    }
+
+    fn store_k8s_read_cache(
+        &self,
+        job_name: &str,
+        now_unix: i64,
+        job: Option<ObservedJob>,
+        pods_for_job_uid: Option<(String, Vec<ObservedJobPod>)>,
+    ) {
+        if let Ok(mut cache) = self.k8s_read_cache.lock() {
+            if cache.len() >= K8S_READ_CACHE_MAX_ENTRIES {
+                cache.retain(|_, entry| {
+                    entry.cached_at_unix <= now_unix
+                        && now_unix.saturating_sub(entry.cached_at_unix)
+                            < K8S_READ_CACHE_TTL_SECONDS
+                });
+                if cache.len() >= K8S_READ_CACHE_MAX_ENTRIES {
+                    cache.clear();
+                }
+            }
+            cache.insert(
+                job_name.to_owned(),
+                CachedK8sObservation {
+                    cached_at_unix: now_unix,
+                    job,
+                    pods_for_job_uid,
+                },
+            );
+        }
     }
 }
 

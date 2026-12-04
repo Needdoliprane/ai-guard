@@ -10,6 +10,7 @@ pub const POLICY_ACTIVATION_OBSERVATION_V1: &str = "ai-guard.policy-activation-o
 pub const POLICY_OBSERVATION_V1: &str = "ai-guard.policy-observation.v1";
 pub const MISSION_OPERATION_REQUEST_V1: &str = "ai-guard.mission-operation-request.v1";
 pub const MISSION_OBSERVATION_V1: &str = "ai-guard.mission-observation.v1";
+pub const MISSION_ADMISSION_V1: &str = "ai-guard.mission-admission.v1";
 pub const MISSION_CANCEL_REQUEST_V1: &str = "ai-guard.mission-cancel-request.v1";
 pub const MISSION_REMOVE_REQUEST_V1: &str = "ai-guard.mission-remove-request.v1";
 pub const AIFM_ERROR_V1: &str = "ai-guard.aifm-error.v1";
@@ -40,7 +41,7 @@ pub fn valid_name(value: &str) -> bool {
 }
 
 pub fn valid_positive_i64(value: u64) -> bool {
-    value >= 1 && value <= i64::MAX as u64
+    (1..=i64::MAX as u64).contains(&value)
 }
 
 pub fn valid_nonempty_text(value: &str, max_len: usize) -> bool {
@@ -96,6 +97,8 @@ pub struct PolicyRevisionObservationV1 {
     pub administrator_id: Uuid,
     pub profile: String,
     pub state: String,
+    #[serde(default)]
+    pub replayed: bool,
     pub observed_at: i64,
 }
 
@@ -152,6 +155,8 @@ pub struct PolicyObservationV1 {
     pub revision: u64,
     pub content_sha256: String,
     pub policy_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_policy_generation: Option<u64>,
     pub observed_at: i64,
     pub instance_id: Uuid,
     pub freshness_window_seconds: u64,
@@ -351,7 +356,7 @@ pub struct MissionAdmissionViewV1 {
 impl From<MissionObservationV1> for MissionAdmissionViewV1 {
     fn from(value: MissionObservationV1) -> Self {
         Self {
-            schema_version: MISSION_OBSERVATION_V1.into(),
+            schema_version: MISSION_ADMISSION_V1.into(),
             operation_id: value.operation_id,
             admission_id: value.admission_id,
             accepted: value.accepted,
@@ -420,8 +425,11 @@ pub enum AifmErrorCodeV1 {
     Unauthorized,
     Forbidden,
     NotFound,
+    RequestTimeout,
     Conflict,
+    PayloadTooLarge,
     QuotaExceeded,
+    TooManyRequests,
     SandboxNotQualified,
     PolicyDivergent,
     ServiceUnavailable,
@@ -434,8 +442,10 @@ impl AifmErrorCodeV1 {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
+            Self::RequestTimeout => StatusCode::REQUEST_TIMEOUT,
             Self::Conflict => StatusCode::CONFLICT,
-            Self::QuotaExceeded => StatusCode::TOO_MANY_REQUESTS,
+            Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::QuotaExceeded | Self::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
             Self::SandboxNotQualified | Self::PolicyDivergent | Self::ServiceUnavailable => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -443,7 +453,14 @@ impl AifmErrorCodeV1 {
     }
 
     pub fn retryable(self) -> bool {
-        matches!(self, Self::PolicyDivergent | Self::ServiceUnavailable)
+        matches!(
+            self,
+            Self::RequestTimeout
+                | Self::QuotaExceeded
+                | Self::TooManyRequests
+                | Self::PolicyDivergent
+                | Self::ServiceUnavailable
+        )
     }
 }
 

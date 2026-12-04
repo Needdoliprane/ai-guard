@@ -1,0 +1,61 @@
+{
+  "schema_version": "ai-guard.aifm-config.v1",
+  "tenant_id": "00000001-0000-4000-8000-000000000001",
+  "installation_id": "00000002-0000-4000-8000-000000000001",
+  "state_dir": "/var/lib/ai-guard/aifm-state",
+  "max_active_missions": 16,
+  "policy_freshness_window_seconds": 30,
+  "watched_policy_file": "/etc/ai-guard/policy.json",
+  "credentials": [
+    {
+      "credential_id": "aifm-read-01",
+      "principal_id": "00000011-0000-4000-8000-000000000001",
+      "tenant_id": "00000001-0000-4000-8000-000000000001",
+      "installation_id": "00000002-0000-4000-8000-000000000001",
+      "role": "read",
+      "token_file": "/run/ai-guard/secrets/aifm-read.token"
+    },
+    {
+      "credential_id": "aifm-policy-admin-01",
+      "principal_id": "00000012-0000-4000-8000-000000000001",
+      "tenant_id": "00000001-0000-4000-8000-000000000001",
+      "installation_id": "00000002-0000-4000-8000-000000000001",
+      "role": "policy_admin",
+      "token_file": "/run/ai-guard/secrets/aifm-policy-admin.token"
+    },
+    {
+      "credential_id": "aifm-mission-operator-01",
+      "principal_id": "00000013-0000-4000-8000-000000000001",
+      "tenant_id": "00000001-0000-4000-8000-000000000001",
+      "installation_id": "00000002-0000-4000-8000-000000000001",
+      "role": "mission_operator",
+      "token_file": "/run/ai-guard/secrets/aifm-mission-operator.token"
+    }
+  ],
+  "kubernetes": {
+    "cluster_id": "cluster-aifm-staging-01",
+    "authority": {
+      "version": 1,
+      "authority_id": "00000003-0000-4000-8000-000000000001",
+      "endpoint": "https://kubernetes.internal.example.invalid:6443",
+      "cluster_namespace_uid": "11111111-1111-4111-8111-111111111111",
+      "namespace": "aifm-missions",
+      "namespace_uid": "22222222-2222-4222-8222-222222222222",
+      "trust_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
+    "ca_file": "/etc/ai-guard/pki/kubernetes-ca.pem",
+    "bearer_token_file": "/run/ai-guard/secrets/kubernetes-api.token",
+    "worker_service_account": "unleash-worker",
+    "workload_issuer": "https://issuer.cluster.example.invalid",
+    "projected_token_audience": "aifm-c12",
+    "projected_token_expiration_seconds": 600,
+    "gvisor_runtime_class_name": "gvisor",
+    "gvisor_runtime_class_handler": "runsc",
+    "allowed_images": [
+      {
+        "image_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "image_ref": "registry.internal.example.invalid/aifm/unleash-worker@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    ]
+  }
+}

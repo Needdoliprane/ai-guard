@@ -25,12 +25,21 @@ const MAX_PREFLIGHT_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_CREATE_REQUEST_BYTES: usize = 32 * 1024;
 const MAX_DELETE_REQUEST_BYTES: usize = 4 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const AIFM_READ_PERMIT_SLOTS: usize = 8;
+const AIFM_MUTATION_PERMIT_SLOTS: usize = 8;
+const PERMIT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(crate) struct Transport {
     client: Client,
     endpoint: String,
     credentials: KubernetesCredentials,
     permits: Semaphore,
+    /// Independent permit pool for AIFM read/observation GET requests so read
+    /// polling bursts can never starve mutation or submission preflight paths.
+    read_permits: Arc<Semaphore>,
+    /// Independent permit pool for AIFM POST/DELETE mutations and submission
+    /// preflight checks (`RuntimeClass` / `NetworkPolicy`).
+    mutation_permits: Arc<Semaphore>,
     /// Slots of the V2 preamble-only attach attempts. They are separate from
     /// `permits`, so an open attach never takes a request slot. The field is
     /// read only by the V2 attach route, which has no production caller yet.
@@ -117,8 +126,19 @@ impl Transport {
             endpoint: binding.endpoint.trim_end_matches('/').into(),
             credentials,
             permits: Semaphore::new(4),
+            read_permits: Arc::new(Semaphore::new(AIFM_READ_PERMIT_SLOTS)),
+            mutation_permits: Arc::new(Semaphore::new(AIFM_MUTATION_PERMIT_SLOTS)),
             attach_permits: Arc::new(Semaphore::new(super::session_attach::MAX_CONCURRENT_ATTACH)),
         })
+    }
+
+    async fn acquire_pool_permit(
+        pool: &Arc<Semaphore>,
+    ) -> KubernetesResult<tokio::sync::OwnedSemaphorePermit> {
+        tokio::time::timeout(PERMIT_ACQUIRE_TIMEOUT, Arc::clone(pool).acquire_owned())
+            .await
+            .map_err(|_| KubernetesError::Busy)?
+            .map_err(|_| KubernetesError::Busy)
     }
     /// All callers use fixed API paths and validated DNS names, never caller URLs.
     pub(super) async fn get<T: DeserializeOwned>(&self, path: &str) -> KubernetesResult<T> {
@@ -241,16 +261,30 @@ impl Transport {
         })
     }
 
-    /// Bounded JSON GET for fixed Kubernetes control-plane paths.
+    /// Bounded JSON GET for fixed Kubernetes read/observation paths (uses `read_permits`).
     /// Returns `(200, Value)` or `(404, Value::Null)`; rejects other statuses.
     pub(crate) async fn get_json(&self, path: &str) -> KubernetesResult<(u16, serde_json::Value)> {
+        self.get_json_with_pool(path, &self.read_permits).await
+    }
+
+    /// Bounded JSON GET for submission preflight checks (`RuntimeClass` / `NetworkPolicy`),
+    /// using the independent `mutation_permits` pool so read bursts cannot starve admission.
+    pub(crate) async fn get_json_mutation(
+        &self,
+        path: &str,
+    ) -> KubernetesResult<(u16, serde_json::Value)> {
+        self.get_json_with_pool(path, &self.mutation_permits).await
+    }
+
+    async fn get_json_with_pool(
+        &self,
+        path: &str,
+        pool: &Arc<Semaphore>,
+    ) -> KubernetesResult<(u16, serde_json::Value)> {
         if !valid_fixed_api_path(path) {
             return Err(KubernetesError::InvalidAuthority);
         }
-        let _permit = self
-            .permits
-            .try_acquire()
-            .map_err(|_| KubernetesError::Busy)?;
+        let _permit = Self::acquire_pool_permit(pool).await?;
         self.credentials.revalidate()?;
         let response = self
             .client
@@ -273,7 +307,7 @@ impl Transport {
         Ok((status, value))
     }
 
-    /// Bounded JSON POST for fixed Kubernetes control-plane paths.
+    /// Bounded JSON POST for fixed Kubernetes control-plane paths (uses `mutation_permits`).
     /// Returns `(200|201|202, Value)` or `(409, Value::Null)`; rejects other statuses.
     pub(crate) async fn post_json(
         &self,
@@ -287,10 +321,7 @@ impl Transport {
         if bytes.is_empty() || bytes.len() > MAX_PREFLIGHT_REQUEST_BYTES {
             return Err(KubernetesError::InvalidResponse);
         }
-        let _permit = self
-            .permits
-            .try_acquire()
-            .map_err(|_| KubernetesError::Busy)?;
+        let _permit = Self::acquire_pool_permit(&self.mutation_permits).await?;
         self.credentials.revalidate()?;
         let response = self
             .client
@@ -318,7 +349,7 @@ impl Transport {
         Ok((status, value))
     }
 
-    /// Bounded JSON DELETE with preconditions body for fixed Kubernetes paths.
+    /// Bounded JSON DELETE with preconditions body for fixed Kubernetes paths (uses `mutation_permits`).
     /// Returns `200|202|404|409|412`; rejects other statuses.
     pub(crate) async fn delete_json_with_body(
         &self,
@@ -332,10 +363,7 @@ impl Transport {
         if bytes.is_empty() || bytes.len() > MAX_DELETE_REQUEST_BYTES {
             return Err(KubernetesError::InvalidResponse);
         }
-        let _permit = self
-            .permits
-            .try_acquire()
-            .map_err(|_| KubernetesError::Busy)?;
+        let _permit = Self::acquire_pool_permit(&self.mutation_permits).await?;
         self.credentials.revalidate()?;
         let response = self
             .client

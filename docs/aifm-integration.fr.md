@@ -1,0 +1,382 @@
+# Intégration AIFM-023 (Kubernetes, Unleash) et dualité de déploiement
+
+[English](aifm-integration.md) · [Français](aifm-integration.fr.md) · [Exemple `AifmConfigV1`](examples/aifm-config.example.json)
+
+Décision du mainteneur du 2 décembre 2026 (ticket `AIFM-023`), mise à jour avec la remédiation sécurité et contrats `fable-audit-1` / `12-B`. **Contrat produit canonique et spécification d'architecture.** Ce document définit la dualité de déploiement d'ai-guard depuis l'unique binaire Rust `agentsandbox` (Mode 1 Standalone autonome et Mode 2 Composant d'AIFM sur Kubernetes), les **10** routes de contrôle machine scopées par installation, les schémas JSON fermés et l'enveloppe d'erreur, la configuration `AifmConfigV1`, le découplage strict vis-à-vis du `--policy` humain, le périmètre exact du plafond de privilèges face au constructeur de Job Kubernetes, les trois profils canoniques (`j05`, `readiness-probe`, `bootstrap-abc-v1`), l'intégrité au démarrage et de l'audit compagnon, la séquence d'interopérabilité AIFM C12 / Unleash, ainsi que la frontière stricte entre tests logiciels mockés en loopback local et qualification sur cluster réel.
+
+Ce document décrit des contrats et invariants ; sa rédaction ne prouve ni l'exécution des tests logiciels ni la qualification sur cluster réel. Le gate **G11 reste explicitement `BLOCKED`** tant qu'une qualification sur cluster Kubernetes réel avec gVisor, CNI effectif et exécution inter-machines AIFM C12 / Unleash n'a pas été exécutée et consignée dans [VALIDATION.md](engineering/VALIDATION.md).
+
+Références liées :
+- [Consignes de développement](../AGENTS.md)
+- [Exemple public exécutable `AifmConfigV1`](examples/aifm-config.example.json)
+- [Contrat d'architecture — dualité Standalone / AIFM](engineering/ARCHITECTURE_CONTRACT.md#dualité-de-déploiement--standalone-local-et-composant-aifm-aifm-023)
+- [Décision datée du 2 décembre 2026](engineering/DECISIONS.md#2-décembre-2026--intégration-aifm-023-kubernetes-unleash-et-dualité-standalone--composant-aifm)
+- [Contrat API — routes Mode 2 AIFM](api.md#mode-2--contrôle-machine-aifm-par-installation--aifm-023)
+- [Matrice d'acceptation AIFM-023](engineering/TEST_STRATEGY.md#intégration-aifm-023-kubernetes-et-unleash--matrice-dacceptation)
+- [Gates de qualification production (G11)](engineering/PRODUCTION_READINESS.md)
+- [Fiche de retour à l'équipe AIFM](engineering/AIFM_023_HANDOFF_RETURN.md)
+
+## Dualité de déploiement depuis un binaire unique (`agentsandbox`)
+
+ai-guard fonctionne selon **deux modes explicites** portés par le **même binaire Rust** (`agentsandbox`), en conservant l'intégralité des invariants V1 de sûreté, d'isolation multi-tenant, de durabilité et d'audit obligatoire. Aucun fork produit, aucune compilation conditionnelle séparée et aucune régression du Mode 1 ne sont admis.
+
+| Dimension | Mode 1 — Standalone (poste local autonome / V1 owned) | Mode 2 — Composant d'AIFM (`AIFM-023`, Kubernetes & Unleash) |
+|---|---|---|
+| Activation | Par défaut lorsque `--aifm-config` est omis (`GatewayState.aifm == None`) | Opt-in explicite au démarrage du gateway via `--aifm-config <path>` |
+| Dépendances externes | **Zéro dépendance à AIFM ou Kubernetes** | API Kubernetes (`batch/v1`, `core/v1`, `node.k8s.io/v1`, `networking.k8s.io/v1`), interopérabilité AIFM C12 et Unleash |
+| Stockage | `owned_sources` V1 : SQLite Store15/16 ou MySQL owned 14/15 (**100 % inchangé**, aucun DDL modifié) | Store SQLite compagnon Mode 2 dédié (`<state_dir>/aifm_control.sqlite`) ; Store15/16 reste strictement intact |
+| Autorité de politique | `--policy` opérateur utilisé par les lancements humains `owned_sources` | `LivePolicyHandle` isolé appartenant exclusivement à `AifmService` ; **ne remplace ni n'altère jamais `--policy` humain** |
+| Identité | Identité humaine locale nominative hors ligne ou SSO OIDC public PKCE S256 ; binding broker owned | Credentials machine dédiés liés au couple servi `(tenant_id, installation_id)` avec rôles fermés `read`, `policy_admin`, `mission_operator` |
+| Surface HTTP | API owned V1 et dashboard 360° ; tout appel sous `/api/v1/installations/...` reçoit un **`404` uniforme opaque sur toutes les méthodes HTTP sans en-tête `Allow`** | Expose les **10** routes de contrôle machine sous `/api/v1/installations/{installation_id}/...` sans alias `/api/...` |
+| Runtime d'exécution | Broker local Docker ou Podman rootless (`docker_minimal` / `podman_minimal`) | Backend Kubernetes `batch/v1` Job + `core/v1` Pod + prévol `RuntimeClass` gVisor et `NetworkPolicy` `j05` |
+
+### Invariants communs, non-régression Mode 1 et découplage strict des politiques
+
+- **Fermeture uniforme par défaut en Mode 1** : lorsque `--aifm-config` est omis, `GatewayState.aifm` vaut `None`, aucun client Kubernetes n'est initialisé, aucune base SQLite compagnon Mode 2 n'est ouverte, et toute requête visant `/api/v1/installations/...` — quelle que soit la méthode HTTP (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`, `OPTIONS`, etc.) — reçoit un **`404 NOT_FOUND` uniforme opaque sans en-tête `Allow`** et sans effet de bord.
+- **Découplage strict des politiques (`12B-001` / `11-050`)** : les politiques machine Mode 2 publiées et activées par `policy_admin` vivent exclusivement dans le `LivePolicyHandle` propre à `AifmService`. L'activation ou la mise à jour d'une politique AIFM **ne remplace, n'écrase et n'altère jamais** le `--policy` du gateway utilisé par les lancements humains `owned_sources`. Les plans de politique humain et machine restent strictement isolés.
+- **Séparation stricte du stockage** : le Mode 2 persiste les révisions de politiques, activations CAS, décisions de mission, intentions pré-CREATE, observations Kubernetes, vues d'admission et reçus de nettoyage dans sa propre base SQLite compagnon privée (`<state_dir>/aifm_control.sqlite`, répertoire `0700`, fichier régulier à lien unique `0600`, `O_NOFOLLOW`, `WAL`, `synchronous=FULL`, `foreign_keys=ON`, `trusted_schema=OFF`). Aucune table, colonne ou migration DDL n'est ajoutée à Store15/16 ni au catalogue MySQL owned 14/15.
+- **Sélection explicite au démarrage** : le Mode 2 n'est jamais activé par un header HTTP, un paramètre de requête, un champ JSON, un `kubeconfig` ambiant ou une auto-découverte d'environnement.
+- **Préservation des invariants V1** : aucun secret dans les workers, aucun socket moteur dans les conteneurs applicatifs, aucune réintroduction des credentials legacy retirés `runner`/`viewer`, fail-closed si audit/store/politique/qualification indisponible, et séparation stricte entre demande, décision, intention, exécution observée et nettoyage confirmé.
+
+## Identité machine Mode 2 et frontières de confiance
+
+Les routes Mode 2 authentifient les appelants via des **credentials Bearer machine dédiés et bornés**, distincts des identités humaines locales ou OIDC et distincts des credentials techniques legacy `runner`/`viewer` retirés par la [décision du 29 novembre 2026](engineering/DECISIONS.md#29-novembre-2026--retrait-du-legacy-kubernetes-natif-et-copyright).
+
+### Rôles machine scopés
+
+Chaque credential déclaré dans `--aifm-config` doit correspondre exactement au couple servi `(tenant_id, installation_id)` de premier niveau (toute divergence est refusée au démarrage), lire son secret strictement depuis un fichier privé `0600` (`token_file`, jamais un `token` inline), porter un `principal_id` UUID non nul et détenir exactement un rôle fermé (`snake_case` dans le JSON de configuration) :
+
+| Rôle (`role` dans la config) | Routes autorisées sous `/api/v1/installations/{installation_id}` | Interdictions explicites |
+|---|---|---|
+| `read` (`Read`) | `GET /policy-revisions/{revision}`, `GET /policy-activations/{operation_id}`, `GET /policy-observation`, `GET /mission-operations/{operation_id}`, `GET /missions/{mission_id}/admission` | Aucune écriture/activation de politique ; aucune soumission, annulation ni suppression de mission |
+| `policy_admin` (`PolicyAdmin`) | `PUT /policy-revisions/{revision}`, `GET /policy-revisions/{revision}`, `POST /policy-activations`, `GET /policy-activations/{operation_id}`, `GET /policy-observation` | Aucune lecture/admission/soumission/annulation/suppression de mission ; **ne modifie jamais `--policy` humain** |
+| `mission_operator` (`MissionOperator`) | `GET /policy-observation`, `POST /mission-operations`, `GET /mission-operations/{operation_id}`, `GET /missions/{mission_id}/admission`, `POST /mission-operations/{operation_id}/cancel`, `POST /mission-operations/{operation_id}/remove` | Aucune lecture/écriture de révision ni d'activation de politique |
+
+### Règles de frontière de confiance
+
+1. **Authentification avant parsing** : sur les 10 routes Mode 2, l'extraction du Bearer et la comparaison SHA-256 en temps constant s'exécutent **avant** la validation des paramètres de chemin et avant la lecture/désérialisation du corps. Tout en-tête `Authorization` absent, malformé, inconnu ou dupliqué renvoie `401 UNAUTHORIZED`.
+2. **Périmètre et rôles imposés côté serveur** : `(tenant_id, installation_id, principal_id, role)` proviennent exclusivement du credential authentifié côté Rust. Tout accès inter-tenant ou sur un mauvais `{installation_id}`, tout rôle insuffisant, toute divergence `administrator_id != principal_id`, toute mission expirée, toute image non approuvée ou toute violation du plafond de privilèges renvoie **`403 FORBIDDEN`**.
+3. **Audit plafonné des refus (`11-008`)** : les refus `401 UNAUTHORIZED` et `403 FORBIDDEN` sur les routes Mode 2 sont enregistrés durablement dans `aifm_audit_events` (expurgés par `Redactor`) sous un plafond de débit borné afin qu'une rafale de sondes ne puisse pas saturer le disque ou SQLite.
+4. **Étanchéité vis-à-vis des workers** : aucun credential machine Mode 2 (`read`, `policy_admin`, `mission_operator`), aucun credential d'accès à l'API Kubernetes et aucun secret de contrôle ai-guard n'est jamais injecté dans un Pod worker (ni par variable d'environnement, ni par argument, ni par Secret/ConfigMap monté). Chaque jeton Bearer configuré est enregistré dans le `Redactor` du gateway.
+5. **Absence d'escalade** : un credential machine Mode 2 n'accorde aucun accès aux routes humaines `/api/v1/human/*`, au dashboard 360° ni aux routes broker Standalone. Réciproquement, une identité humaine locale/OIDC n'accorde aucun accès aux 10 routes machine Mode 2.
+6. **Cadrage HTTP/JSON fermé** : chaque route Mode 2 refuse toute chaîne de requête inattendue (`400 INVALID_REQUEST`), impose `Content-Type: application/json` sur les mutations, rejette les clés JSON dupliquées à toute profondeur, borne la profondeur JSON (`32`), impose des DTO fermés `#[serde(deny_unknown_fields)]`, borne le délai de lecture du corps (`408 REQUEST_TIMEOUT` en cas de corps lent), borne la taille / `Content-Length` (`413 PAYLOAD_TOO_LARGE` au-delà de `64 Kio` sur les routes de contrôle ou `2 Mio` sur `PUT /policy-revisions/{revision}`), et applique une limite de concurrence par credential (`429 QUOTA_EXCEEDED`).
+
+## Surface HTTP Mode 2 — les 10 routes servies
+
+Les **10** routes ci-dessous sont exposées exclusivement sous `/api/v1/installations/{installation_id}` lorsque le gateway démarre avec `--aifm-config <path>`. Aucun alias `/api/...` n'est exposé et aucune chaîne de requête n'est admise sur aucune des 10 routes.
+
+| # | Méthode et route sous `/api/v1/installations/{installation_id}` | Rôles admis | Schéma requête / réponse | Statuts HTTP clés |
+|---|---|---|---|---|
+| 1 | `PUT /policy-revisions/{revision}` | `policy_admin` | `ai-guard.policy-revision-request.v1` -> `ai-guard.policy-revision-observation.v1` | `201`, `200` (rejeu), `400`, `403`, `409`, `413` |
+| 2 | `GET /policy-revisions/{revision}` | `read`, `policy_admin` | (aucun) -> `ai-guard.policy-revision-observation.v1` | `200`, `400`, `403`, `404`, `503` |
+| 3 | `POST /policy-activations` | `policy_admin` | `ai-guard.policy-activation-request.v1` -> `ai-guard.policy-activation-observation.v1` | `200`, `400`, `403`, `404`, `409`, `503` |
+| 4 | `GET /policy-activations/{operation_id}` | `read`, `policy_admin` | (aucun) -> `ai-guard.policy-activation-observation.v1` | `200`, `400`, `403`, `404`, `503` |
+| 5 | `GET /policy-observation` | `read`, `policy_admin`, `mission_operator` | (aucun) -> `ai-guard.policy-observation.v1` | `200`, `400`, `403`, `503` |
+| 6 | `POST /mission-operations` | `mission_operator` | `ai-guard.mission-operation-request.v1` -> `ai-guard.mission-observation.v1` | `202`, `200` (rejeu), `400`, `403`, `409`, `429`, `503` |
+| 7 | `GET /mission-operations/{operation_id}` | `read`, `mission_operator` | (aucun) -> `ai-guard.mission-observation.v1` | `200`, `400`, `403`, `404`, `503` |
+| 8 | `GET /missions/{mission_id}/admission` | `read`, `mission_operator` | (aucun) -> `ai-guard.mission-admission.v1` | `200`, `400`, `403`, `404`, `503` |
+| 9 | `POST /mission-operations/{operation_id}/cancel` | `mission_operator` | `ai-guard.mission-cancel-request.v1` -> `ai-guard.mission-observation.v1` | `202`, `200` (rejeu), `400`, `403`, `404`, `409`, `503` |
+| 10 | `POST /mission-operations/{operation_id}/remove` | `mission_operator` | `ai-guard.mission-remove-request.v1` -> `ai-guard.mission-observation.v1` | `202`, `200` (rejeu), `400`, `403`, `404`, `409`, `503` |
+
+### 1. `PUT /api/v1/installations/{installation_id}/policy-revisions/{revision}`
+
+- **Rôle requis** : `policy_admin`. Plafond de corps : `2 Mio` (`MAX_POLICY_REVISION_BYTES`).
+- **Requête fermée (`ai-guard.policy-revision-request.v1`)** : `schema_version`, `operation_id` (UUID non nul), `revision` (entier positif `1..=i64::MAX`, égal au `{revision}` du chemin), `content_base64` (Base64 standard canonique strict, `<= 512 Kio`, politique décodée `<= 256 Kio`), `content_sha256` (`sha256:<64 hex minuscules>`), `profile` (identifiant valide), `administrator_id` (UUID non nul égal au `principal_id` du credential).
+- **Réponse fermée (`ai-guard.policy-revision-observation.v1`)** : `schema_version`, `operation_id`, `revision`, `content_sha256`, `administrator_id`, `profile`, `state` (`"stored"`), `observed_at` (horodatage Unix `i64`).
+- **Vérifications côté Rust** :
+  1. Décodage Base64 canonique strict (le ré-encodage doit correspondre octet pour octet à `content_base64`) et recalcul indépendant du SHA-256 canonique contre `content_sha256` (`400 INVALID_REQUEST` en cas de divergence).
+  2. Validation complète de la grammaire et du plafond de privilèges via `Policy::parse_strict_aifm` (`400 INVALID_REQUEST` sur erreur de syntaxe/schéma ; `403 FORBIDDEN` sur violation du plafond de privilèges, avec refus audité).
+- **Idempotence et conflits** :
+  - Première persistance durable de `{revision}` : **`201 Created`**.
+  - Rejeu idempotent pour la **même `{revision}` et le même `content_sha256` canonique** (y compris avec un autre `operation_id`) : **`200 OK`** retournant l'observation enregistrée sans écriture dupliquée.
+  - Même `{revision}` avec contenu/digest divergent (ou réutilisation d'un `operation_id` existant pour une autre révision) : **`409 CONFLICT`**, sans jamais écraser la révision stockée.
+
+### 2. `GET /api/v1/installations/{installation_id}/policy-revisions/{revision}`
+
+- **Rôles requis** : `read` ou `policy_admin` (`mission_operator` reçoit `403 FORBIDDEN`).
+- **Réponse** : `200 OK` avec `ai-guard.policy-revision-observation.v1` pour la révision stockée, ou `404 NOT_FOUND` si absente.
+
+### 3. `POST /api/v1/installations/{installation_id}/policy-activations`
+
+- **Rôle requis** : `policy_admin`.
+- **Requête fermée (`ai-guard.policy-activation-request.v1`)** : `schema_version`, `operation_id` (UUID non nul), `revision` (`>= 1`), `content_sha256` (`sha256:<64 hex>`), `expected_generation` (**démarre à `1`, JAMAIS à `0`**, car la politique initiale amorcée occupe la génération `1`), `administrator_id` (égal au `principal_id` du credential).
+- **Réponse fermée (`ai-guard.policy-activation-observation.v1`)** : `schema_version`, `operation_id`, `revision`, `content_sha256`, `administrator_id`, `expected_generation`, `state` (`"activated"`), `instance_id` (UUID d'instance du processus gateway), `policy_generation` (`expected_generation + 1` sur activation fraîche), `activated_at` (Unix `i64`), `observed_at` (Unix `i64`).
+- **Atomicité CAS et rejeu idempotent sûr** :
+  1. Une transaction durable `IMMEDIATE` dans `aifm_control.sqlite` vérifie l'existence de `{revision}`, la concordance de son digest avec `content_sha256` et l'égalité `aifm_meta.active_policy_generation == expected_generation`.
+  2. Incrémente `active_policy_generation = expected_generation + 1`, positionne `active_policy_source = "api"`, enregistre l'activation et l'événement d'audit, puis valide le commit.
+  3. Seulement après commit durable, `AifmService` bascule atomiquement son `LivePolicyHandle` **isolé** (`ArcSwap`) — sans jamais toucher le `--policy` humain du gateway.
+  4. **Rejeu idempotent sûr (`200 OK`)** : rejouer un `operation_id` d'activation déjà enregistré avec des paramètres identiques retourne le reçu historique `PolicyActivationObservationV1` (`200 OK`) **sans rétrograder** la politique active en mémoire ou dans SQLite si une génération plus récente est déjà active.
+  5. Révision inconnue -> `404 NOT_FOUND` ; `expected_generation` périmée, divergence de digest ou `operation_id` divergent -> `409 CONFLICT`.
+
+### 4. `GET /api/v1/installations/{installation_id}/policy-activations/{operation_id}`
+
+- **Rôles requis** : `read` ou `policy_admin` (`mission_operator` reçoit `403 FORBIDDEN`).
+- **Réponse** : `200 OK` avec `ai-guard.policy-activation-observation.v1`, ou `404 NOT_FOUND` si absente.
+
+### 5. `GET /api/v1/installations/{installation_id}/policy-observation`
+
+- **Rôles requis** : `read`, `policy_admin` ou `mission_operator`.
+- **Réponse fermée (`ai-guard.policy-observation.v1`)** :
+  - `schema_version` : `"ai-guard.policy-observation.v1"`
+  - `installation_id` : UUID d'installation authentifié
+  - `revision` : révision active (`u64`, `>= 1`)
+  - `content_sha256` : empreinte canonique `"sha256:<64 hex>"` de la politique active
+  - `policy_generation` : génération monotone active (`u64`, `>= 1`)
+  - `observed_at` : horodatage Unix (`i64`) de l'observation live en mémoire
+  - `instance_id` : UUID unique généré par instance vivante du processus gateway
+  - `freshness_window_seconds` : fenêtre de fraîcheur configurée (`1..=300`)
+  - `fresh` : booléen vérifiant `observed_at <= now` et `now - observed_at <= freshness_window_seconds`
+  - `replica_divergent` : booléen signalant toute divergence entre `LivePolicyHandle`, `aifm_meta` dans `aifm_control.sqlite` ou (lorsque `active_policy_source == "file"`) le fichier surveillé sur disque
+- **Garde fail-closed** : dès que `fresh == false` ou `replica_divergent == true`, tout nouveau `POST /mission-operations` est refusé avec `503 POLICY_DIVERGENT` (`retryable: true`) avant tout appel Kubernetes.
+
+### 6. `POST /api/v1/installations/{installation_id}/mission-operations`
+
+- **Rôle requis** : `mission_operator`.
+- **Requête fermée (`ai-guard.mission-operation-request.v1`)** :
+  - `schema_version` : `"ai-guard.mission-operation-request.v1"`
+  - `operation_id` : UUID canonique non nul
+  - `mission` (`MissionAssignmentV1`) : `mission_id`, `tenant_id`, `project_id`, `run_id`, `attempt_id`, `generation` (`>= 1`), `workflow` (nom valide), `revision` (`>= 1`), `installation_id`, `policy_digest` (`sha256:<64 hex>`), `image_digest` (`sha256:<64 hex>`), `expires_at` (Unix `i64` positif)
+  - `workflow_digest` : `sha256:<64 hex>`
+  - `expected_policy_generation` : entier positif (`>= 1`)
+  - `profile` : strictement l'un des 3 profils canoniques (`"j05"`, `"readiness-probe"`, `"bootstrap-abc-v1"`)
+  - `source_commit` : SHA Git 40 caractères hexadécimaux minuscules
+- **Chaîne d'admission fail-closed (avant tout CREATE Kubernetes)** :
+  1. Vérifie que `mission.tenant_id` et `mission.installation_id` concordent avec le credential authentifié (`403 FORBIDDEN` + refus audité sinon).
+  2. Contrôle le rejeu idempotent sur `operation_id` par SHA-256 JSON canonique : rejeu identique -> réconciliation et `200 OK` sans créer de second Job ; contenu divergent -> `409 CONFLICT`.
+  3. Vérifie `now < mission.expires_at` (`403 FORBIDDEN` si expirée).
+  4. Vérifie que `profile` est l'un des 3 profils canoniques (`400 INVALID_REQUEST` sinon) et que `mission.image_digest` figure dans `kubernetes.allowed_images` (`403 FORBIDDEN` sinon).
+  5. Évalue la politique AIFM active : `fresh == false` ou `replica_divergent == true` -> `503 POLICY_DIVERGENT` (`retryable: true`) ; écart sur `expected_policy_generation` ou `mission.policy_digest` -> `409 CONFLICT`.
+  6. **Prévol de qualification sandbox** : vérifie la `RuntimeClass` `node.k8s.io/v1` (obligatoire pour `j05`) et la présence d'une `NetworkPolicy` `deny-all` vérifiée dans le namespace cible (obligatoire pour `j05`). Toute `RuntimeClass` absente, divergente ou en suppression, ou toute `NetworkPolicy` `j05` manquante, renvoie **`503 SANDBOX_NOT_QUALIFIED` (`retryable: false`)** avec **0 Job créé**. Une erreur transitoire de transport/saturation Kubernetes renvoie **`503 SERVICE_UNAVAILABLE` (`retryable: true`)**.
+  7. Revérifie `now < mission.expires_at` après le prévol asynchrone.
+  8. **Réservation durable pré-CREATE et quota** : réserve atomiquement le quota `max_active_missions` (`429 QUOTA_EXCEEDED`, `retryable: true` si saturé) et persiste le nom de Job déterministe (`aig-m-<24 hex>`) dans `aifm_control.sqlite` **avant** d'émettre `POST /apis/batch/v1/namespaces/{ns}/jobs?fieldValidation=Strict`.
+- **Issues** : `202 Accepted` sur Job créé (retourne `ai-guard.mission-observation.v1`), `200 OK` sur rejeu exact, `409 CONFLICT` sur payload ou politique divergente, `429 QUOTA_EXCEEDED` (`retryable: true`), `503 SANDBOX_NOT_QUALIFIED` (`retryable: false`), ou `503 SERVICE_UNAVAILABLE` (`retryable: true`, conservant l'intention pré-CREATE durable et réconciliable sans jamais lancer de second Job).
+
+### 7. `GET /api/v1/installations/{installation_id}/mission-operations/{operation_id}`
+
+- **Rôles requis** : `read` ou `mission_operator`.
+- **Réponse fermée (`ai-guard.mission-observation.v1`)** : `schema_version`, `operation_id`, `admission_id`, `accepted`, `state` (`accepted` | `pod_observed` | `refused` | `failed` | `cancelled` | `removed`), `generation`, `policy_generation`, `cluster_id`, `namespace`, `job_name`, `job_uid` (nullable), `pod_name` (nullable), `pod_uid` (nullable), `pod_replacement_detected`, `identity` (`WorkloadIdentityV1` nullable), `observed_at` (Unix `i64`), `mission`, `tenant_id`, `installation_id`, `workflow_digest`, `profile`, `source_commit`, `last_request_id`, `last_request_action`, `terminal`, `terminal_reason` (nullable), `resources_absent`, `cleanup_confirmed`, `revocation_reason` (nullable), `revoked_at` (Unix `i64` nullable).
+- **Garanties d'observation indépendante** :
+  - `job_uid` et `pod_uid` restent `null` tant qu'ils n'ont pas été indépendamment observés via l'API Kubernetes (`GET .../jobs/{job_name}` et `GET .../pods?labelSelector=job-name={job_name}`).
+  - Les Pods ne sont retenus **que** lorsque `metadata.namespace` correspond ET que `metadata.ownerReferences` contient un propriétaire contrôleur (`controller: true`, `apiVersion: "batch/v1"`, `kind: "Job"`, `job_name` et `job_uid` exacts).
+  - **Détection de remplacement de Pod** : l'observation de plus d'un Pod possédé ou d'un `pod_uid` distinct du `pod_uid` déjà lié bascule immédiatement `pod_replacement_detected: true` et révoque l'admission (`accepted: false`, `revocation_reason: "pod_replacement_detected"`).
+
+### 8. `GET /api/v1/installations/{installation_id}/missions/{mission_id}/admission`
+
+- **Rôles requis** : `read` ou `mission_operator`.
+- **Réponse fermée (`MissionAdmissionViewV1`, `schema_version: "ai-guard.mission-admission.v1"`)** :
+  - `schema_version` : `"ai-guard.mission-admission.v1"`
+  - `operation_id`, `admission_id`, `accepted`, `state`, `generation`, `policy_generation`, `cluster_id`, `namespace`, `job_name`, `job_uid`, `pod_name`, `pod_uid`, `pod_replacement_detected`
+  - `mission` : objet complet `MissionAssignmentV1`
+  - `identity` : `WorkloadIdentityV1` vérifiée (`issuer`, `subject`, `tenant_id`, `installation_id`, `instance_id = pod_uid observé`), ou `null` avant observation du Pod
+  - `observed_at` (Unix `i64`), `revocation_reason` (nullable), `revoked_at` (Unix `i64` nullable)
+- **Consommateur** : directement consommée par `observe_admission(mission_id)` côté AIFM C12. Recontrôle `now >= mission.expires_at` après la réconciliation Kubernetes asynchrone afin qu'une mission expirée ne soit jamais retournée avec `accepted: true`.
+
+### 9. `POST /api/v1/installations/{installation_id}/mission-operations/{operation_id}/cancel`
+
+- **Rôle requis** : `mission_operator`.
+- **Requête fermée (`ai-guard.mission-cancel-request.v1` / `MissionMutationRequestV1`)** :
+  - `schema_version` : `"ai-guard.mission-cancel-request.v1"`
+  - `request_id` : UUID canonique non nul distinct de `operation_id`
+  - `expected_generation` : entier positif (`>= 1`)
+  - `job_uid` : UUID canonique optionnel (`string | null`)
+  - `pod_uid` : UUID canonique optionnel (`string | null`)
+  - `reason` : texte non vide optionnel (`<= 256` caractères, sans caractère de contrôle) — **masqué par `Redactor` avant toute persistance SQLite/audit**
+- **Comportement et réponse** :
+  - Persiste la demande d'annulation et **révoque immédiatement l'admission** (`accepted: false`, `revocation_reason`, `revoked_at`) afin que `observe_admission(mission_id)` côté C12 refuse immédiatement le worker.
+  - Émet une suppression Kubernetes préconditionnée par UID dès que `job_uid` est connu.
+  - Retourne **`202 Accepted`** sur annulation fraîche (`200 OK` sur rejeu idempotent exact du même `request_id` ; `409 CONFLICT` sur payload divergent ou conflit de précondition UID).
+  - Maintient `cancel_requested` explicitement distinct de l'état terminal observé et **ne libère pas le quota**.
+
+### 10. `POST /api/v1/installations/{installation_id}/mission-operations/{operation_id}/remove`
+
+- **Rôle requis** : `mission_operator`.
+- **Requête fermée (`ai-guard.mission-remove-request.v1` / `MissionMutationRequestV1`)** :
+  - `schema_version` : `"ai-guard.mission-remove-request.v1"`
+  - `request_id` : UUID canonique non nul distinct de `operation_id`
+  - `expected_generation` : entier positif (`>= 1`)
+  - `job_uid` : UUID canonique optionnel (`string | null`)
+  - `pod_uid` : UUID canonique optionnel (`string | null`)
+  - `reason` : texte non vide optionnel (`<= 256` caractères, sans caractère de contrôle) — **masqué par `Redactor` avant toute persistance SQLite/audit**
+- **Garanties de suppression sûre et de réconciliation** :
+  1. Si `job_uid` est encore inconnu (réponse CREATE perdue), interroge d'abord Kubernetes via `GET .../jobs/{job_name}`. **Si ce `GET` Kubernetes échoue alors que `job_uid` est inconnu, le handler propage `503 SERVICE_UNAVAILABLE` (`retryable: true`)** — il ne suppose jamais l'absence du Job.
+  2. Appelle `DELETE /apis/batch/v1/namespaces/{ns}/jobs/{job_name}` avec `DeleteOptions` `{ "apiVersion": "meta.k8s.io/v1", "kind": "DeleteOptions", "preconditions": { "uid": "<job_uid>" }, "propagationPolicy": "Background" }`.
+  3. Si un **Job d'UID étranger** a été recréé sous le même nom, Kubernetes refuse la précondition UID (`409`/`412`), ai-guard préserve intact ce Job étranger, audite le conflit, renvoie `409 CONFLICT`, et la réconciliation suivante filtre strictement par `job_uid` d'origine sans confondre le Job étranger avec la mission initiale.
+  4. Retourne **`202 Accepted`** sur demande fraîche (`200 OK` sur rejeu exact).
+  5. Le quota n'est libéré (`quota_held = false`, `cleanup_confirmed = true`, `state = "removed"`) **qu'une fois** l'observation ultérieure (`GET /mission-operations/{operation_id}`) ayant confirmé l'absence du `job_uid` exact et de tous ses Pods possédés.
+
+### Enveloppe d'erreur JSON exacte, statuts HTTP et indicateur `retryable`
+
+Toutes les réponses d'erreur applicatives Mode 2 utilisent l'enveloppe JSON fermée `ai-guard.aifm-error.v1` avec `code` en `UPPER_SNAKE_CASE`, un `message` diagnostique statique expurgé (sans secret, chemin hôte, trace interne ni corps Kubernetes brut), un booléen `retryable` explicite et un `correlation_id` UUID :
+
+```json
+{
+  "schema_version": "ai-guard.aifm-error.v1",
+  "code": "SANDBOX_NOT_QUALIFIED",
+  "message": "gVisor RuntimeClass or j05 deny-all NetworkPolicy is not qualified",
+  "retryable": false,
+  "correlation_id": "99999999-9999-4999-8999-999999999999"
+}
+```
+
+| Statut HTTP | `code` fermé | `retryable` | Signification |
+|---|---|---|---|
+| `400` | `INVALID_REQUEST` | `false` | Chaîne de requête inattendue, `Content-Type` non JSON, JSON malformé/clés dupliquées/profondeur dépassée, champ inconnu, UUID/révision/Base64/SHA-256 invalide, profil inconnu ou syntaxe politique invalide |
+| `401` | `UNAUTHORIZED` | `false` | En-tête `Authorization: Bearer` absent, malformé, inconnu ou dupliqué (contrôlé avant chemin/corps ; audit plafonné) |
+| `403` | `FORBIDDEN` | `false` | Accès inter-tenant ou mauvais `{installation_id}`, rôle machine insuffisant, `administrator_id != principal_id`, mission expirée (`expires_at <= now`), image non approuvée ou violation du plafond de privilèges (audit plafonné) |
+| `404` | `NOT_FOUND` | `false` | **Mode 1 Standalone** : `404` uniforme opaque sur toutes les méthodes HTTP **sans en-tête `Allow`**. **Mode 2** : révision, activation, opération ou mission absente dans l'installation authentifiée |
+| `408` | `REQUEST_TIMEOUT` (délai corps lent) | `true` | Lecture du corps de requête trop lente au-delà de la borne configurée |
+| `409` | `CONFLICT` | `false` | Même `revision` politique avec contenu divergent, payload divergent pour un `operation_id`/`request_id` existant, écart CAS `expected_generation`, dérive génération/digest de politique à la soumission ou conflit `preconditions.uid` Kubernetes |
+| `413` | `PAYLOAD_TOO_LARGE` (`Content-Length` / corps excessif) | `false` | Corps dépassant `64 Kio` sur les routes de contrôle ou `2 Mio` sur `PUT /policy-revisions/{revision}` |
+| `429` | `QUOTA_EXCEEDED` | `true` | Quota de missions actives (`max_active_missions`) saturé ou plafond de concurrence par credential dépassé |
+| `503` | `SANDBOX_NOT_QUALIFIED` | `false` | `RuntimeClass` gVisor (`node.k8s.io/v1`) absente, divergente ou en suppression, ou `NetworkPolicy` `deny-all` vérifiée absente pour `j05` (**0 Job créé**) |
+| `503` | `POLICY_DIVERGENT` | `true` | Politique active périmée (`fresh: false`) ou divergente entre mémoire, store SQLite compagnon et fichier surveillé (`replica_divergent: true`) |
+| `503` | `SERVICE_UNAVAILABLE` | `true` | Erreur transitoire de transport/saturation/délai API Kubernetes, store SQLite compagnon indisponible ou échec du `GET` Kubernetes avec `job_uid` inconnu lors d'un `remove` |
+
+## Périmètre du plafond de privilèges vs constructeur de Job Kubernetes
+
+Deux couches de contrôle distinctes et complémentaires protègent les exécutions Mode 2 ; aucune ne se substitue à l'autre :
+
+| Couche d'application | Ce qu'elle applique réellement | Ne peut pas être contournée par |
+|---|---|---|
+| **Plafond de privilèges des révisions politiques** (`Policy::parse_strict_aifm`, `src/policy.rs`) | Valide le schéma JSON fermé (`allowed_argv`, `denied_executables`, `deny_unknown_fields`, sans clés dupliquées, `<= 256 Kio`, `<= 256` entrées) ; impose le plancher obligatoire de `denied_executables` (`sh`, `bash`, `sudo`, `su`, `rm`, `dd`, `mkfs`, `curl`, `wget`, `docker`, `podman`, `nsenter`, `unshare`, `mount`, `umount`) ; bloque tous les shells, wrappers, interpréteurs (y compris préfixes versionnés), outils réseau/conteneur et binaires d'escalade de privilèges sur `allowed_executables` (`argv[0]`) **et sur l'ensemble d'`argv`** ; rejette les wildcards, chemins relatifs/hors répertoires système approuvés, traversées `..`, NUL et caractères de contrôle | `PUT /policy-revisions/{revision}` ou altération de `active_policy_json` dans SQLite (recontrôlé au démarrage) |
+| **Constructeur de Job Kubernetes et prévol** (`KubernetesJobBackend` / `JobLaunchSpec`, `src/runtime/kubernetes/job.rs`) | Vérifie la `RuntimeClass` gVisor `node.k8s.io/v1` (nom, handler attendu, hors suppression) et le prévol `NetworkPolicy` `deny-all` pour `j05` ; impose des images épinglées `@sha256:...` présentes dans `kubernetes.allowed_images` ; impose `automountServiceAccountToken: false`, `enableServiceLinks: false`, `hostNetwork/hostPID/hostIPC/shareProcessNamespace: false`, `runAsNonRoot: true`, UID/GID `1000`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile.type: RuntimeDefault`, volumes `emptyDir` bornés, `parallelism: 1`, `completions: 1`, `backoffLimit: 0`, `restartPolicy: Never`, `activeDeadlineSeconds` par profil et étanchéité stricte du jeton projeté | Une révision `PolicyAdmin` (le DTO politique ne dispose d'aucun champ permettant d'affaiblir gVisor, la NetworkPolicy, l'allowlist d'images, le montage ServiceAccount ou le contexte de sécurité Pod) |
+
+## Les trois profils canoniques de ressources et de sécurité
+
+Le Mode 2 accepte **exclusivement** les **3 noms de profil canoniques** suivants sur `POST /mission-operations` (toute autre chaîne est refusée par `400 INVALID_REQUEST`) :
+
+| Profil canonique | Contexte de sécurité | CPU / RAM / Disque éphémère / Deadline | Jeton ServiceAccount projeté et `initContainer` | Réseau et prévol `RuntimeClass` | Variables d'environnement conteneur |
+|---|---|---|---|---|---|
+| `j05` | Code métier isolé | `2 CPU` / `4096 MiB` / `10240 MiB` (`256 MiB` `/tmp`, `64 MiB` `/home/agent`) / `300 s` | **Zéro jeton projeté**, **zéro `initContainer` `bootstrap`** (uniquement le conteneur `worker` durci) | **`RuntimeClass` gVisor obligatoire** + **`NetworkPolicy` `deny-all` vérifiée obligatoire** dans le namespace (`503 SANDBOX_NOT_QUALIFIED`, `retryable: false`, 0 Job créé si absent/divergent) | Uniquement les variables de corrélation non secrètes : `AIGUARD_MISSION_ID`, `AIGUARD_ATTEMPT_ID`, `AIGUARD_OPERATION_ID` |
+| `readiness-probe` | Sonde de préparation bornée | `2 CPU` / `1024 MiB` (`1 GiB`) / `1024 MiB` (`256 MiB` `/tmp`, `64 MiB` `/home/agent`) / `120 s` (cible `256 PID`) | **Zéro jeton projeté**, **zéro `initContainer` `bootstrap`** | Refus réseau par défaut ; `RuntimeClass` optionnelle si configurée | Aucun secret, aucun jeton projeté |
+| `bootstrap-abc-v1` | Bootstrap AIFM C12 + Unleash | `2 CPU` / `2048 MiB` / `2048 MiB` (`256 MiB` `/tmp`, `64 MiB` `/home/agent`) / `300 s` | Projette un jeton ServiceAccount court (`identite-aifm`, monté en lecture seule sous `/run/aifm/identity/token`, mode `0400`, audience `projected_token_audience`, TTL `600..=3600 s`) **uniquement dans l'`initContainer` `bootstrap`** — JAMAIS dans `worker` | Egress restreint par NetworkPolicy cluster vers l'origine privée AIFM C12 (AC privée explicite) ; `RuntimeClass` optionnelle si configurée | Aucun credential de contrôle ai-guard ni d'API Kubernetes |
+
+## Schéma exact de configuration `AifmConfigV1` (`--aifm-config`)
+
+Le Mode 2 s'active exclusivement par `--aifm-config <path>`, désignant un **fichier régulier privé en mode `0600`** (`<= 256 Kio`, hors Git, hors workspace et hors conteneurs workers). Chaque objet applique `#[serde(deny_unknown_fields)]`, refuse les clés JSON dupliquées à toute profondeur et limite la profondeur d'imbrication à `32`. Voir l'exemple public exécutable [docs/examples/aifm-config.example.json](examples/aifm-config.example.json).
+
+### Clés de premier niveau (`AifmConfigV1`)
+
+| Clé | Type et bornes | Description |
+|---|---|---|
+| `schema_version` | chaîne (exacte) | Doit valoir `"ai-guard.aifm-config.v1"` |
+| `tenant_id` | UUID canonique non nul | Unique tenant servi par cette instance gateway Mode 2 |
+| `installation_id` | UUID canonique non nul | Unique installation servie par cette instance gateway Mode 2 |
+| `state_dir` | chemin | Répertoire privé `0700` contenant la base compagnon `aifm_control.sqlite` (`0600`) |
+| `max_active_missions` | entier `1..=1000` | Plafond de missions actives simultanées appliqué atomiquement avant CREATE Kubernetes |
+| `policy_freshness_window_seconds` | entier `1..=300` (défaut `30`) | Âge maximal d'`observed_at` avant passage de `fresh` à `false` et blocage des lancements |
+| `watched_policy_file` | chemin optionnel | Fichier de politique surveillé pour la détection de dérive disque (utilise `--policy` par défaut s'il est omis) |
+| `credentials` | tableau (`1..=256`) | Credentials machine scopés (`AifmMachineCredentialConfig`) |
+| `kubernetes` | objet | Autorité Kubernetes, confiance TLS, credentials, identité workload, gVisor et allowlist d'images (`AifmKubernetesConfigV1`) |
+
+### `credentials[]` (`AifmMachineCredentialConfig`)
+
+| Clé | Type et bornes | Description |
+|---|---|---|
+| `credential_id` | chaîne (`1..=128`, `[A-Za-z0-9._-]`, unique) | Identifiant stable d'audit du credential |
+| `principal_id` | UUID canonique non nul | Principal machine (pour `policy_admin`, doit égaler `administrator_id` dans les mutations de politique) |
+| `tenant_id` | UUID canonique non nul | **Doit égaler `tenant_id` de premier niveau** (refusé au démarrage sinon) |
+| `installation_id` | UUID canonique non nul | **Doit égaler `installation_id` de premier niveau** (refusé au démarrage sinon) |
+| `role` | `"read"` \| `"policy_admin"` \| `"mission_operator"` | Rôle RBAC machine fermé |
+| `token_file` | chemin (fichier régulier privé `0600`) | Secret Bearer lu strictement depuis un fichier (`16..=4096` octets ASCII imprimables, distincts entre entrées). **Un `token` inline n'est jamais accepté dans les fichiers de configuration.** |
+
+### `kubernetes` (`AifmKubernetesConfigV1`) et `kubernetes.authority` (`KubernetesAuthorityV1`)
+
+| Clé | Type et bornes | Description |
+|---|---|---|
+| `cluster_id` | chaîne (`1..=128`, sans contrôle) | Identifiant logique de cluster restitué dans les observations |
+| `authority.version` | entier (exact `1`) | Version de schéma de `KubernetesAuthorityV1` |
+| `authority.authority_id` | UUID canonique non nul | Identifiant immuable de l'autorité de contrôle |
+| `authority.endpoint` | URL HTTPS (`<= 2048`, chemin `"/"`, sans query/fragment/userinfo) | Origine privée explicite de l'API Kubernetes (redirections et proxys d'environnement désactivés ; zéro découverte `kubeconfig`) |
+| `authority.cluster_namespace_uid` | UUID canonique non nul | UID provisionné du namespace `kube-system` ancrant l'identité du cluster |
+| `authority.namespace` | label DNS RFC-1123 (`<= 63`) | Namespace dédié aux missions (refuse `default`, `kube-system`, `kube-public`, `kube-node-lease`) |
+| `authority.namespace_uid` | UUID canonique non nul (`!= cluster_namespace_uid`) | UID provisionné du namespace cible |
+| `authority.trust_sha256` | 64 caractères hex minuscules (sans préfixe `sha256:`) | Empreinte SHA-256 du fichier CA privé épinglé (`ca_file`) |
+| `ca_file` | chemin (privé `0600`, `<= 64 Kio`) | Chaîne PEM d'AC privée vérifiant le serveur API Kubernetes |
+| `bearer_token_file` | chemin optionnel (privé `0600`, `<= 8 Kio`) | Mutuellement exclusif avec `client_cert_file` + `client_key_file` : jeton Bearer statique pour l'API Kubernetes |
+| `client_cert_file` / `client_key_file` | chemins optionnels (privés `0600`, `<= 64 Kio` / `<= 16 Kio`) | Mutuellement exclusif avec `bearer_token_file` : certificat et clé client mTLS pour l'API Kubernetes |
+| `worker_service_account` | label DNS RFC-1123 (`1..=63`) | Nom du `ServiceAccount` Kubernetes des Pods de mission (`automountServiceAccountToken: false`) |
+| `workload_issuer` | chaîne (`1..=512`) | Émetteur OIDC/ServiceAccount attendu publié dans `WorkloadIdentityV1` |
+| `projected_token_audience` | chaîne (`1..=128`, ASCII imprimable) | Audience AIFM dédiée des jetons projetés `bootstrap-abc-v1` (jamais l'audience de l'API Kubernetes) |
+| `projected_token_expiration_seconds` | entier `600..=3600` (défaut `600`) | Durée de vie courte du jeton projeté pour `bootstrap-abc-v1` |
+| `gvisor_runtime_class_name` | label DNS RFC-1123 optionnel | Nom de la `RuntimeClass` `node.k8s.io/v1` configurée (obligatoire pour `j05`, ex. `"gvisor"`) |
+| `gvisor_runtime_class_handler` | chaîne optionnelle (`1..=128`, ASCII imprimable) | `RuntimeClass.handler` attendu (obligatoire pour `j05`, ex. `"runsc"`) |
+| `allowed_images` | tableau (`1..=64`) de `{ image_digest, image_ref }` | Liste fermée d'images immuables où `image_digest` vaut `"sha256:<64 hex>"` et `image_ref` (`<= 256` car.) se termine par `@<image_digest>` |
+
+## Intégrité au démarrage, redémarrage `--policy` et audit compagnon
+
+### Comportement de la graine `--policy` au redémarrage Mode 2 (`11-017`)
+
+À la première initialisation de `aifm_control.sqlite`, `--policy` amorce la révision `1` / génération `1` avec une source durable `active_policy_source = "file"` (lorsqu'un fichier surveillé est attaché) ou `"bootstrap"`. Lors de tout redémarrage Mode 2 ultérieur sur ce store compagnon existant :
+
+- **Source durable `"file"`** : si `--policy` (ou `watched_policy_file`) a changé sur disque par rapport à l'`active_policy_sha256` durable, **le démarrage échoue fermé (fail-closed)** avec un diagnostic explicite afin d'interdire toute dérive silencieuse entre disque et état durable.
+- **Source durable `"api"`** : dès qu'un `policy_admin` a activé une révision via `POST /policy-activations`, le démarrage conserve la révision API durable comme seule autorité et **annonce explicitement que `--policy` est une graine initiale désormais supplantée par la révision API durable** (sans jamais rétrograder la politique AIFM active vers le fichier initial, tandis que les lancements humains `owned_sources` continuent d'utiliser `--policy`).
+
+### Intégrité du store compagnon au démarrage et ancre anti-troncature (`11-007`, `11-008`)
+
+À chaque réouverture de `aifm_control.sqlite` en Mode 2 :
+1. **Liaison installation/tenant** : vérifie la concordance stricte de `aifm_meta.{installation_id, tenant_id}` avec `--aifm-config`.
+2. **Intégrité de la politique active** : recalcule le SHA-256 canonique de `aifm_meta.active_policy_json` contre `active_policy_sha256`, recoupe la ligne correspondante de `policy_revisions` et revalide la politique par `Policy::parse_strict_aifm` — avec refus fail-closed en cas d'altération ou de violation du plafond de privilèges.
+3. **Ancre d'audit anti-troncature** : rejoue l'intégralité de la chaîne de hachage append-only `aifm_audit_events` depuis `seq = 1` (`prev_hash = GENESIS_HASH`), recalcule chaque lien SHA-256 et vérifie que le couple final `(seq, hash)` concorde avec l'ancre `(audit_head_seq, audit_head_hash)` conservée dans `aifm_meta` — détectant toute troncature, suppression ou réécriture silencieuse.
+4. **Audit plafonné des refus `401`/`403`** : les refus d'authentification et d'autorisation sont journalisés durablement dans `aifm_audit_events` (expurgés par `Redactor`) sous un plafond de débit borné.
+
+## Séquence d'interopérabilité AIFM C12 et Unleash
+
+Références d'interopérabilité figées pour ce lot :
+- **AIFM C12** : révision `ab422e31` — routes internes existantes `POST /internal/v1/worker-missions/fetch`, `POST /internal/v1/worker-missions/acknowledge`, `POST /internal/v1/worker-missions/acknowledgement`, et contrat prévu `claim-start` distinguant `emit_once` et `already_consumed`.
+- **Unleash** : révision `c6ce57da` — relectures daemon `Hello`, `GetWorkflowValidation`, `PublishWorkflowVersion`, `GetWorkflowVersion`.
+
+```mermaid
+sequenceDiagram
+    participant Op as "AIFM Control (policy_admin / mission_operator)"
+    participant AG as "ai-guard Gateway Mode 2"
+    participant K8s as "Kubernetes API (batch/v1, core/v1, node.k8s.io/v1)"
+    participant Pod as "Worker Pod (bootstrap-abc-v1 / j05)"
+    participant C12 as "AIFM C12 (ab422e31)"
+    participant Unl as "Unleash Daemon (c6ce57da)"
+
+    Op->>AG: "PUT /policy-revisions/{rev} + POST /policy-activations (expected_generation>=1)"
+    Op->>AG: "GET /policy-observation (fresh=true, replica_divergent=false)"
+    Op->>AG: "POST /mission-operations (ai-guard.mission-operation-request.v1)"
+    AG->>AG: "Contrôle auth, scope, politique, image, quota, gVisor/NetworkPolicy + pré-CREATE"
+    AG->>K8s: "POST batch/v1 Jobs (backoffLimit=0, automountServiceAccountToken=false)"
+    AG->>K8s: "Observe Job UID et Pod UID vérifié par ownerReferences indépendamment"
+    Op->>AG: "GET /mission-operations/{op_id} (job_uid, pod_uid)"
+    Pod->>C12: "POST /internal/v1/worker-missions/fetch (jeton projeté bootstrap-abc-v1)"
+    C12->>AG: "GET /missions/{mission_id}/admission (observe_admission)"
+    AG-->>C12: "ai-guard.mission-admission.v1 (accepted=true, identity.instance_id=pod_uid)"
+    Pod->>C12: "claim-start (prévu) -> emit_once | already_consumed"
+    Note over Pod,Unl: "Zéro tâche métier avant confirmation emit_once"
+    Pod->>Unl: "Hello / GetWorkflowValidation / PublishWorkflowVersion / GetWorkflowVersion"
+    Pod->>C12: "POST /internal/v1/worker-missions/acknowledge & acknowledgement"
+    Op->>AG: "POST /cancel (révocation immédiate) puis POST /remove (preconditions.uid)"
+    AG->>K8s: "DELETE batch/v1 Jobs (preconditions.uid) + observation d'absence"
+    AG->>AG: "Persiste cleanup_confirmed=true et libère le quota"
+```
+
+### Invariants de coordination C12 et Unleash
+
+1. **Vérification d'admission par C12** : AIFM C12 ne fait jamais confiance à une auto-déclaration du worker ; il appelle `observe_admission(mission_id)` sur `GET /api/v1/installations/{installation_id}/missions/{mission_id}/admission` (`schema_version: "ai-guard.mission-admission.v1"`) et vérifie `accepted == true`, `identity.instance_id == pod_uid observé`, `issuer`, `subject`, `tenant_id`, `installation_id` et `mission`.
+2. **Barrière `emit_once` / `already_consumed`** : aucune tâche métier ne démarre avant réception explicite d'`emit_once` sur le contrat prévu `claim-start` ; un rejeu après perte d'ACK reçoit `already_consumed` et interdit tout double démarrage.
+3. **Séparation des versions AIFM vs Unleash (`c6ce57da`)** : une release AIFM (ex. `abc@7`) est distincte de la version locale initiale (`1`) d'un daemon Unleash neuf. La publication de `abc@8` après attribution de `abc@7` laisse intacts les octets `fetch` de `abc@7` et bloque toute resoumission régressive tardive.
+4. **Fixture synthétique `j05`** : le parcours nominal `j05` exerce `format_lot` (`LOT07 -> LOT-07`) dans un conteneur isolé gVisor, réseau `deny-all`, sans jeton projeté et sans `initContainer` `bootstrap`.
+
+## Règles d'incident, d'arrêt et de reprise
+
+1. **Dérive ou péremption de politique** : un écart sur `expected_policy_generation`/`policy_digest` renvoie `409 CONFLICT` ; une politique périmée ou divergente (`fresh: false` ou `replica_divergent: true`) renvoie `503 POLICY_DIVERGENT` (`retryable: true`) avec 0 Job créé. Relire `GET /policy-observation` avant de réessayer.
+2. **Redémarrage du gateway Mode 2** : recharge la politique active durable depuis `aifm_control.sqlite` (en appliquant SHA-256, recoupement `policy_revisions`, `parse_strict_aifm`, ancre d'audit et règles `--policy`) et publie un nouvel `instance_id`. Les missions en cours restent lisibles et réconciliables.
+3. **`POST /mission-operations` incertain (réponse CREATE perdue)** : l'appelant rejoue exactement la même requête avec le **même `operation_id`** ou interroge `GET /mission-operations/{operation_id}`. Le contrôle inspecte Kubernetes par `job_name` déterministe avant toute décision et ne crée jamais un second Job.
+4. **Pod `Pending` ou remplacé** : `pod_uid` reste `null` jusqu'à observation. Si un second `pod_uid` apparaît, l'admission bascule immédiatement à `accepted: false` (`pod_replacement_detected: true`).
+5. **Arrêt ordonné (`cancel` puis `remove`)** : appeler `POST /cancel` avec un `request_id` distinct pour révoquer immédiatement l'admission (`202 Accepted`), puis `POST /remove` (`202 Accepted`) pour la suppression préconditionnée par UID. Si le `GET` Kubernetes échoue alors que `job_uid` est inconnu, `remove` propage `503 SERVICE_UNAVAILABLE` au lieu de présumer l'absence. Le quota est libéré **uniquement** après que `GET /mission-operations/{operation_id}` confirme l'absence du `job_uid` exact et de tous ses Pods possédés.
+
+## Frontière de qualification : mocks loopback locaux vs cluster réel (G11)
+
+Conformément à [AGENTS.md](../AGENTS.md), les tests logiciels avec mocks et la qualification sur cluster réel sont strictement séparés :
+
+- **Niveau 1 — Tests d'intégration logiciels avec mocks loopback locaux (`tests/aifm_023_integration.rs`)** :
+  - Exerce le vrai routeur Axum du gateway, le vrai store SQLite compagnon Mode 2 (`aifm_control.sqlite`), le vrai `LivePolicyHandle`, le vrai `KubernetesJobBackend` et le vrai `Transport` contre des **mocks HTTPS/rustls loopback locaux** simulant l'API Kubernetes, AIFM C12 et Unleash.
+  - Prouve : `404` uniforme sans `Allow` en Mode 1 et intégrité de Store15/16, découplage strict vis-à-vis du `--policy` humain, authentification/RBAC/scope/audit plafonné des refus, DTO/enveloppes d'erreur/statuts/`retryable` fermés, intégrité au démarrage et ancre anti-troncature, CAS `ArcSwap` sans rétrogradation au rejeu, idempotence et conflits `409`, quota `429`, réconciliation pré-CREATE, révocation sur remplacement de Pod, `503 SANDBOX_NOT_QUALIFIED` (`retryable: false`, 0 Job créé), `remove` préconditionné par UID et séquence logique C12/Unleash.
+  - **Ne prouve PAS** : le confinement noyau Linux gVisor (`runsc`) réel, l'application effective des `NetworkPolicy` par un CNI réel, la projection réelle de jeton par kubelet/apiserver, la tenue physique CPU/RAM/OOM/PID/disque sur nœud Linux, ni l'interopérabilité réseau inter-machines contre un vrai service AIFM C12 et un vrai daemon Unleash.
+- **Niveau 2 — Qualification sur cluster Kubernetes réel + gVisor + inter-machines (requise pour G11)** :
+  - Exige un cluster Kubernetes réel avec `RuntimeClass` gVisor active, CNI appliquant `deny-all` sur `j05` et egress C12 restreint sur `bootstrap-abc-v1`, vrais services AIFM C12 (`ab422e31` + `claim-start`) et Unleash (`c6ce57da`), chaînes d'AC privées et images épinglées par digest.
+  - **État actuel : `NOT_RUN` — le gate G11 demeure explicitement `BLOCKED`** dans [PRODUCTION_READINESS.md](engineering/PRODUCTION_READINESS.md). Voir la matrice complète dans [TEST_STRATEGY.md](engineering/TEST_STRATEGY.md#intégration-aifm-023-kubernetes-et-unleash--matrice-dacceptation).

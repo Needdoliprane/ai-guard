@@ -25,7 +25,10 @@ use std::{
     ffi::OsStr,
     fmt,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
     time::Duration,
 };
 use uuid::Uuid;
@@ -45,7 +48,9 @@ CREATE TABLE aifm_meta (
     active_policy_sha256 TEXT NOT NULL,
     active_policy_json TEXT NOT NULL,
     active_policy_source TEXT NOT NULL,
-    activated_at INTEGER NOT NULL
+    activated_at INTEGER NOT NULL,
+    audit_head_seq INTEGER NOT NULL DEFAULT 0,
+    audit_head_hash TEXT NOT NULL DEFAULT '0000000000000000000000000000000000000000000000000000000000000000'
 );
 
 CREATE TABLE policy_revisions (
@@ -69,14 +74,16 @@ CREATE TABLE policy_activations (
     resulting_generation INTEGER NOT NULL,
     administrator_id TEXT NOT NULL,
     instance_id TEXT NOT NULL,
-    activated_at INTEGER NOT NULL
+    activated_at INTEGER NOT NULL,
+    audit_seq INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE mission_operations (
     operation_id TEXT PRIMARY KEY,
     installation_id TEXT NOT NULL,
     tenant_id TEXT NOT NULL,
-    mission_id TEXT NOT NULL UNIQUE,
+    mission_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
     admission_id TEXT NOT NULL UNIQUE,
     request_sha256 TEXT NOT NULL,
     request_json TEXT NOT NULL,
@@ -105,10 +112,15 @@ CREATE TABLE mission_operations (
     revocation_reason TEXT,
     revoked_at INTEGER,
     quota_held INTEGER NOT NULL DEFAULT 0,
+    audit_seq INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     observed_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    UNIQUE (mission_id, attempt_id)
 );
+
+CREATE INDEX idx_mission_operations_mission
+    ON mission_operations (mission_id, installation_id, tenant_id, created_at DESC);
 
 CREATE TABLE mission_admissions (
     admission_id TEXT PRIMARY KEY,
@@ -205,7 +217,6 @@ pub enum ActivatePolicyOutcome {
     },
     Replayed {
         observation: PolicyActivationObservationV1,
-        policy_json: String,
     },
 }
 
@@ -329,6 +340,7 @@ pub struct AifmStore {
     installation_id: Uuid,
     tenant_id: Uuid,
     redactor: Redactor,
+    last_audit_seq: AtomicI64,
 }
 
 impl fmt::Debug for AifmStore {
@@ -376,8 +388,15 @@ impl AifmStore {
         let user_version: i64 = tx
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .context("read AIFM SQLite user_version")?;
-        match user_version {
+        let initial_audit_head_seq: i64 = match user_version {
             0 => {
+                crate::policy::Policy::parse_strict_aifm(initial_policy_json.as_bytes()).map_err(
+                    |reason| {
+                        anyhow::anyhow!(
+                            "initial Mode 2 policy violates strict AIFM parser/privilege ceiling: {reason}"
+                        )
+                    },
+                )?;
                 tx.execute_batch(SCHEMA_SQL)
                     .context("initialize AIFM companion SQLite schema")?;
                 tx.execute(
@@ -385,8 +404,9 @@ impl AifmStore {
                         singleton, schema_version, installation_id, tenant_id,
                         active_policy_revision, active_policy_generation,
                         active_policy_sha256, active_policy_json,
-                        active_policy_source, activated_at
-                    ) VALUES (1, ?1, ?2, ?3, 1, 1, ?4, ?5, ?6, ?7)",
+                        active_policy_source, activated_at,
+                        audit_head_seq, audit_head_hash
+                    ) VALUES (1, ?1, ?2, ?3, 1, 1, ?4, ?5, ?6, ?7, 0, ?8)",
                     params![
                         AIFM_SCHEMA_VERSION,
                         installation_id.to_string(),
@@ -395,6 +415,7 @@ impl AifmStore {
                         initial_policy_json,
                         initial_policy_source,
                         now_unix,
+                        GENESIS_HASH,
                     ],
                 )
                 .context("seed AIFM metadata row")?;
@@ -413,7 +434,7 @@ impl AifmStore {
                     ],
                 )
                 .context("seed initial AIFM policy revision")?;
-                append_audit_event_tx(
+                let seq = append_audit_event_tx(
                     &tx,
                     &redactor,
                     installation_id,
@@ -430,6 +451,7 @@ impl AifmStore {
                 )?;
                 tx.pragma_update(None, "user_version", AIFM_SCHEMA_VERSION)
                     .context("set AIFM SQLite user_version")?;
+                seq
             }
             AIFM_SCHEMA_VERSION => {
                 let (stored_inst, stored_tenant): (String, String) = tx
@@ -444,12 +466,16 @@ impl AifmStore {
                         && stored_tenant == tenant_id.to_string(),
                     "AIFM companion SQLite store belongs to a different installation or tenant"
                 );
-                verify_audit_chain_tx(&tx).context("verify AIFM audit hash chain on open")?;
+                migrate_companion_columns_tx(&tx)
+                    .context("migrate AIFM companion SQLite columns")?;
+                let count =
+                    verify_audit_chain_tx(&tx).context("verify AIFM audit hash chain on open")?;
+                i64::try_from(count).unwrap_or(i64::MAX)
             }
             other => {
                 anyhow::bail!("unsupported AIFM companion SQLite schema version {other}");
             }
-        }
+        };
         tx.commit().context("commit AIFM store open transaction")?;
 
         Ok(Self {
@@ -458,6 +484,7 @@ impl AifmStore {
             installation_id,
             tenant_id,
             redactor,
+            last_audit_seq: AtomicI64::new(initial_audit_head_seq),
         })
     }
 
@@ -465,13 +492,26 @@ impl AifmStore {
         &self.db_path
     }
 
+    fn record_audit_high_water(&self, seq: i64) {
+        self.last_audit_seq.fetch_max(seq, Ordering::AcqRel);
+    }
+
     pub fn verify_audit_chain(&self) -> Result<u64, AifmStoreError> {
         let conn = self
             .db
             .lock()
             .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
-        verify_audit_chain_conn(&conn)
-            .map_err(|e| AifmStoreError::Unavailable(format!("audit chain invalid: {e}")))
+        let count = verify_audit_chain_conn(&conn)
+            .map_err(|e| AifmStoreError::Unavailable(format!("audit chain invalid: {e}")))?;
+        let count_i64 = i64::try_from(count).unwrap_or(i64::MAX);
+        let prev = self.last_audit_seq.load(Ordering::Acquire);
+        if count_i64 < prev {
+            return Err(AifmStoreError::Unavailable(format!(
+                "audit head sequence regressed (observed={count_i64}, expected>={prev})"
+            )));
+        }
+        self.record_audit_high_water(count_i64);
+        Ok(count)
     }
 
     pub fn active_policy_meta(&self) -> Result<ActivePolicyRecord, AifmStoreError> {
@@ -498,6 +538,25 @@ impl AifmStore {
         .map_err(|_| AifmStoreError::Unavailable("failed reading active policy metadata".into()))
     }
 
+    pub fn get_policy_revision_content(
+        &self,
+        installation_id: Uuid,
+        revision: u64,
+    ) -> Result<Option<(String, String)>, AifmStoreError> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        conn.query_row(
+            "SELECT content_sha256, content_json FROM policy_revisions
+             WHERE installation_id = ?1 AND revision = ?2",
+            params![installation_id.to_string(), revision as i64],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| AifmStoreError::Unavailable("read policy revision content failed".into()))
+    }
+
     pub fn put_policy_revision(
         &self,
         installation_id: Uuid,
@@ -514,6 +573,23 @@ impl AifmStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| AifmStoreError::Unavailable("begin transaction failed".into()))?;
+
+        // Check if operation_id was already used for a DIFFERENT revision.
+        let op_exists: Option<i64> = tx
+            .query_row(
+                "SELECT revision FROM policy_revisions WHERE operation_id = ?1",
+                params![req.operation_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| AifmStoreError::Unavailable("query policy operation failed".into()))?;
+        if let Some(other_rev) = op_exists
+            && other_rev != req.revision as i64
+        {
+            return Err(AifmStoreError::Conflict(
+                "policy operation_id already used for another revision".into(),
+            ));
+        }
 
         let existing_rev: Option<(String, String, String, String, i64)> = tx
             .query_row(
@@ -534,42 +610,31 @@ impl AifmStore {
             .map_err(|_| AifmStoreError::Unavailable("query policy revision failed".into()))?;
 
         if let Some((op_id, sha, profile, admin_id, _stored_at)) = existing_rev {
-            if op_id == req.operation_id.to_string()
-                && sha == req.content_sha256
-                && profile == req.profile
-                && admin_id == req.administrator_id.to_string()
-            {
+            // 11-016: Identical canonical SHA-256 on the same revision returns
+            // 200 OK idempotently (replayed: true), even with a fresh operation_id.
+            if sha == req.content_sha256 {
+                let stored_op_id = Uuid::parse_str(&op_id)
+                    .map_err(|_| AifmStoreError::Unavailable("corrupt operation_id".into()))?;
+                let stored_admin_id = Uuid::parse_str(&admin_id)
+                    .map_err(|_| AifmStoreError::Unavailable("corrupt administrator_id".into()))?;
                 tx.commit()
                     .map_err(|_| AifmStoreError::Unavailable("commit failed".into()))?;
                 return Ok(PutPolicyRevisionOutcome::Replayed(
                     PolicyRevisionObservationV1 {
                         schema_version: POLICY_REVISION_OBSERVATION_V1.into(),
-                        operation_id: req.operation_id,
+                        operation_id: stored_op_id,
                         revision: req.revision,
-                        content_sha256: req.content_sha256.clone(),
-                        administrator_id: req.administrator_id,
-                        profile: req.profile.clone(),
+                        content_sha256: sha,
+                        administrator_id: stored_admin_id,
+                        profile,
                         state: "stored".into(),
+                        replayed: true,
                         observed_at: now_unix,
                     },
                 ));
             }
             return Err(AifmStoreError::Conflict(
-                "policy revision already stored with divergent metadata or content".into(),
-            ));
-        }
-
-        let op_exists: Option<i64> = tx
-            .query_row(
-                "SELECT revision FROM policy_revisions WHERE operation_id = ?1",
-                params![req.operation_id.to_string()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|_| AifmStoreError::Unavailable("query policy operation failed".into()))?;
-        if op_exists.is_some() {
-            return Err(AifmStoreError::Conflict(
-                "policy operation_id already used for another revision".into(),
+                "policy revision already stored with divergent content".into(),
             ));
         }
 
@@ -591,7 +656,7 @@ impl AifmStore {
         )
         .map_err(|_| AifmStoreError::Unavailable("insert policy revision failed".into()))?;
 
-        append_audit_event_tx(
+        let audit_seq = append_audit_event_tx(
             &tx,
             &self.redactor,
             installation_id,
@@ -611,6 +676,7 @@ impl AifmStore {
 
         tx.commit()
             .map_err(|_| AifmStoreError::Unavailable("commit policy revision failed".into()))?;
+        self.record_audit_high_water(audit_seq);
 
         Ok(PutPolicyRevisionOutcome::Created(
             PolicyRevisionObservationV1 {
@@ -621,6 +687,7 @@ impl AifmStore {
                 administrator_id: req.administrator_id,
                 profile: req.profile.clone(),
                 state: "stored".into(),
+                replayed: false,
                 observed_at: now_unix,
             },
         ))
@@ -660,6 +727,7 @@ impl AifmStore {
             administrator_id,
             profile,
             state: "stored".into(),
+            replayed: false,
             observed_at: now_unix,
         }))
     }
@@ -732,20 +800,40 @@ impl AifmStore {
                 && exp_gen == req.expected_generation as i64
                 && admin == req.administrator_id.to_string()
             {
-                let policy_json: String = tx
+                let current_generation: i64 = tx
                     .query_row(
-                        "SELECT content_json FROM policy_revisions
-                         WHERE installation_id = ?1 AND revision = ?2",
-                        params![installation_id.to_string(), rev],
+                        "SELECT active_policy_generation FROM aifm_meta WHERE singleton = 1",
+                        [],
                         |row| row.get(0),
                     )
                     .map_err(|_| {
-                        AifmStoreError::Unavailable("read activated policy bytes failed".into())
+                        AifmStoreError::Unavailable("read active_policy_generation failed".into())
                     })?;
                 let stored_instance_id = Uuid::parse_str(&stored_inst_id)
                     .map_err(|_| AifmStoreError::Unavailable("corrupt instance_id".into()))?;
+                // 11-008: audit significant activation replays without mutating active policy.
+                let audit_seq = append_audit_event_tx(
+                    &tx,
+                    &self.redactor,
+                    installation_id,
+                    tenant_id,
+                    actor_id,
+                    "policy.activation.replayed",
+                    &json!({
+                        "operation_id": req.operation_id,
+                        "revision": req.revision,
+                        "replayed_generation": res_gen,
+                        "active_policy_generation": current_generation,
+                        "stale_replay": res_gen < current_generation,
+                    }),
+                    now_unix,
+                )
+                .map_err(|_| {
+                    AifmStoreError::Unavailable("append activation replay audit failed".into())
+                })?;
                 tx.commit()
                     .map_err(|_| AifmStoreError::Unavailable("commit failed".into()))?;
+                self.record_audit_high_water(audit_seq);
                 return Ok(ActivatePolicyOutcome::Replayed {
                     observation: PolicyActivationObservationV1 {
                         schema_version: POLICY_ACTIVATION_OBSERVATION_V1.into(),
@@ -760,7 +848,6 @@ impl AifmStore {
                         activated_at,
                         observed_at: now_unix,
                     },
-                    policy_json,
                 });
             }
             return Err(AifmStoreError::Conflict(
@@ -813,7 +900,7 @@ impl AifmStore {
                  active_policy_generation = ?2,
                  active_policy_sha256 = ?3,
                  active_policy_json = ?4,
-                 active_policy_source = 'control_plane',
+                 active_policy_source = 'api',
                  activated_at = ?5
              WHERE singleton = 1",
             params![
@@ -826,27 +913,7 @@ impl AifmStore {
         )
         .map_err(|_| AifmStoreError::Unavailable("update active policy metadata failed".into()))?;
 
-        tx.execute(
-            "INSERT INTO policy_activations (
-                operation_id, installation_id, revision, content_sha256,
-                expected_generation, resulting_generation, administrator_id,
-                instance_id, activated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                req.operation_id.to_string(),
-                installation_id.to_string(),
-                req.revision as i64,
-                req.content_sha256,
-                req.expected_generation as i64,
-                resulting_generation,
-                req.administrator_id.to_string(),
-                instance_id.to_string(),
-                now_unix,
-            ],
-        )
-        .map_err(|_| AifmStoreError::Unavailable("insert policy activation failed".into()))?;
-
-        append_audit_event_tx(
+        let audit_seq = append_audit_event_tx(
             &tx,
             &self.redactor,
             installation_id,
@@ -866,8 +933,30 @@ impl AifmStore {
         )
         .map_err(|_| AifmStoreError::Unavailable("append policy activation audit failed".into()))?;
 
+        tx.execute(
+            "INSERT INTO policy_activations (
+                operation_id, installation_id, revision, content_sha256,
+                expected_generation, resulting_generation, administrator_id,
+                instance_id, activated_at, audit_seq
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                req.operation_id.to_string(),
+                installation_id.to_string(),
+                req.revision as i64,
+                req.content_sha256,
+                req.expected_generation as i64,
+                resulting_generation,
+                req.administrator_id.to_string(),
+                instance_id.to_string(),
+                now_unix,
+                audit_seq,
+            ],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("insert policy activation failed".into()))?;
+
         tx.commit()
             .map_err(|_| AifmStoreError::Unavailable("commit policy activation failed".into()))?;
+        self.record_audit_high_water(audit_seq);
 
         Ok(ActivatePolicyOutcome::Activated {
             observation: PolicyActivationObservationV1 {
@@ -957,7 +1046,7 @@ impl AifmStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| AifmStoreError::Unavailable("begin refusal tx failed".into()))?;
-        append_audit_event_tx(
+        let audit_seq = append_audit_event_tx(
             &tx,
             &self.redactor,
             installation_id,
@@ -970,6 +1059,7 @@ impl AifmStore {
         .map_err(|_| AifmStoreError::Unavailable("append refusal audit failed".into()))?;
         tx.commit()
             .map_err(|_| AifmStoreError::Unavailable("commit refusal audit failed".into()))?;
+        self.record_audit_high_water(audit_seq);
         Ok(())
     }
 
@@ -1012,17 +1102,39 @@ impl AifmStore {
             ));
         }
 
-        let mission_exists: Option<String> = tx
+        // 11-002: Enforce uniqueness on (mission_id, attempt_id) AND ensure no
+        // other active/non-terminal (or quota-holding) attempt exists for mission_id.
+        let attempt_exists: Option<String> = tx
             .query_row(
-                "SELECT operation_id FROM mission_operations WHERE mission_id = ?1",
+                "SELECT operation_id FROM mission_operations
+                 WHERE mission_id = ?1 AND attempt_id = ?2",
+                params![
+                    req.mission.mission_id.to_string(),
+                    req.mission.attempt_id.to_string(),
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| AifmStoreError::Unavailable("query mission attempt failed".into()))?;
+        if attempt_exists.is_some() {
+            return Err(AifmStoreError::Conflict(
+                "mission_id and attempt_id already reserved under another operation_id".into(),
+            ));
+        }
+
+        let active_mission_exists: Option<String> = tx
+            .query_row(
+                "SELECT operation_id FROM mission_operations
+                 WHERE mission_id = ?1 AND (terminal = 0 OR quota_held = 1)
+                 LIMIT 1",
                 params![req.mission.mission_id.to_string()],
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|_| AifmStoreError::Unavailable("query mission_id failed".into()))?;
-        if mission_exists.is_some() {
+            .map_err(|_| AifmStoreError::Unavailable("query active mission_id failed".into()))?;
+        if active_mission_exists.is_some() {
             return Err(AifmStoreError::Conflict(
-                "mission_id already reserved under another operation_id".into(),
+                "mission_id already has an active non-terminal operation".into(),
             ));
         }
 
@@ -1036,7 +1148,7 @@ impl AifmStore {
             .map_err(|_| AifmStoreError::Unavailable("query active mission quota failed".into()))?;
 
         if active_count >= i64::from(max_active_missions) {
-            append_audit_event_tx(
+            let audit_seq = append_audit_event_tx(
                 &tx,
                 &self.redactor,
                 installation_id,
@@ -1054,49 +1166,18 @@ impl AifmStore {
             .map_err(|_| AifmStoreError::Unavailable("append quota refusal audit failed".into()))?;
             tx.commit()
                 .map_err(|_| AifmStoreError::Unavailable("commit quota refusal failed".into()))?;
+            self.record_audit_high_water(audit_seq);
             return Err(AifmStoreError::QuotaExceeded);
         }
 
         let admission_id = Uuid::new_v4();
-        let request_json = serde_json::to_string(req)
+        let mut safe_req = req.clone();
+        safe_req.mission.workflow = self.redactor.text(&safe_req.mission.workflow);
+        safe_req.profile = self.redactor.text(&safe_req.profile);
+        let request_json = serde_json::to_string(&safe_req)
             .map_err(|_| AifmStoreError::Unavailable("serialize mission request failed".into()))?;
 
-        tx.execute(
-            "INSERT INTO mission_operations (
-                operation_id, installation_id, tenant_id, mission_id, admission_id,
-                request_sha256, request_json, state, accepted, generation,
-                policy_generation, cluster_id, namespace, job_name,
-                last_request_id, last_request_action,
-                quota_held, created_at, observed_at, expires_at
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5,
-                ?6, ?7, 'accepted', 0, ?8,
-                ?9, ?10, ?11, ?12,
-                ?13, 'submit',
-                1, ?14, ?15, ?16
-            )",
-            params![
-                req.operation_id.to_string(),
-                installation_id.to_string(),
-                tenant_id.to_string(),
-                req.mission.mission_id.to_string(),
-                admission_id.to_string(),
-                request_sha256,
-                request_json,
-                req.mission.generation as i64,
-                policy_generation as i64,
-                cluster_id,
-                namespace,
-                job_name,
-                req.operation_id.to_string(),
-                now_unix,
-                now_unix,
-                req.mission.expires_at,
-            ],
-        )
-        .map_err(|_| AifmStoreError::Unavailable("insert mission operation failed".into()))?;
-
-        append_audit_event_tx(
+        let audit_seq = append_audit_event_tx(
             &tx,
             &self.redactor,
             installation_id,
@@ -1106,6 +1187,7 @@ impl AifmStore {
             &json!({
                 "operation_id": req.operation_id,
                 "mission_id": req.mission.mission_id,
+                "attempt_id": req.mission.attempt_id,
                 "admission_id": admission_id,
                 "job_name": job_name,
                 "policy_generation": policy_generation,
@@ -1115,11 +1197,49 @@ impl AifmStore {
         )
         .map_err(|_| AifmStoreError::Unavailable("append reservation audit failed".into()))?;
 
+        tx.execute(
+            "INSERT INTO mission_operations (
+                operation_id, installation_id, tenant_id, mission_id, attempt_id, admission_id,
+                request_sha256, request_json, state, accepted, generation,
+                policy_generation, cluster_id, namespace, job_name,
+                last_request_id, last_request_action,
+                quota_held, audit_seq, created_at, observed_at, expires_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, 'accepted', 0, ?9,
+                ?10, ?11, ?12, ?13,
+                ?14, 'submit',
+                1, ?15, ?16, ?17, ?18
+            )",
+            params![
+                req.operation_id.to_string(),
+                installation_id.to_string(),
+                tenant_id.to_string(),
+                req.mission.mission_id.to_string(),
+                req.mission.attempt_id.to_string(),
+                admission_id.to_string(),
+                request_sha256,
+                request_json,
+                req.mission.generation as i64,
+                policy_generation as i64,
+                cluster_id,
+                namespace,
+                job_name,
+                req.operation_id.to_string(),
+                audit_seq,
+                now_unix,
+                now_unix,
+                req.mission.expires_at,
+            ],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("insert mission operation failed".into()))?;
+
         let row = load_operation_tx(&tx, &req.operation_id.to_string())?.ok_or_else(|| {
             AifmStoreError::Unavailable("reload reserved operation failed".into())
         })?;
         tx.commit()
             .map_err(|_| AifmStoreError::Unavailable("commit mission reservation failed".into()))?;
+        self.record_audit_high_water(audit_seq);
         Ok(ReserveMissionOutcome::Reserved(row))
     }
 
@@ -1148,19 +1268,7 @@ impl AifmStore {
                 .map_err(|_| AifmStoreError::Unavailable("commit failed".into()))?;
             return Ok(existing);
         }
-        tx.execute(
-            "UPDATE mission_operations
-             SET job_uid = ?1, job_resource_version = ?2, observed_at = ?3
-             WHERE operation_id = ?4",
-            params![
-                job_uid,
-                resource_version,
-                now_unix,
-                operation_id.to_string()
-            ],
-        )
-        .map_err(|_| AifmStoreError::Unavailable("update job_uid failed".into()))?;
-        append_audit_event_tx(
+        let audit_seq = append_audit_event_tx(
             &tx,
             &self.redactor,
             installation_id,
@@ -1177,10 +1285,25 @@ impl AifmStore {
             now_unix,
         )
         .map_err(|_| AifmStoreError::Unavailable("append job observed audit failed".into()))?;
+        tx.execute(
+            "UPDATE mission_operations
+             SET job_uid = ?1, job_resource_version = ?2, observed_at = ?3,
+                 audit_seq = MAX(audit_seq, ?4)
+             WHERE operation_id = ?5",
+            params![
+                job_uid,
+                resource_version,
+                now_unix,
+                audit_seq,
+                operation_id.to_string()
+            ],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("update job_uid failed".into()))?;
         let row =
             load_operation_tx(&tx, &operation_id.to_string())?.ok_or(AifmStoreError::NotFound)?;
         tx.commit()
             .map_err(|_| AifmStoreError::Unavailable("commit job observed failed".into()))?;
+        self.record_audit_high_water(audit_seq);
         Ok(row)
     }
 
@@ -1208,6 +1331,33 @@ impl AifmStore {
                 AifmStoreError::Unavailable("serialize workload identity failed".into())
             })?;
 
+        let safe_terminal_reason = update
+            .terminal_reason
+            .as_deref()
+            .map(|r| self.redactor.text(r));
+        let safe_revocation_reason = update
+            .revocation_reason
+            .as_deref()
+            .map(|r| self.redactor.text(r));
+
+        let audit_seq = if let Some(kind) = &update.audit_kind {
+            Some(
+                append_audit_event_tx(
+                    &tx,
+                    &self.redactor,
+                    update.installation_id,
+                    update.tenant_id,
+                    &update.actor_id,
+                    kind,
+                    &update.audit_payload,
+                    update.now_unix,
+                )
+                .map_err(|_| AifmStoreError::Unavailable("append reconcile audit failed".into()))?,
+            )
+        } else {
+            None
+        };
+
         tx.execute(
             "UPDATE mission_operations
              SET state = ?1,
@@ -1225,8 +1375,9 @@ impl AifmStore {
                  revocation_reason = ?13,
                  revoked_at = ?14,
                  quota_held = ?15,
-                 observed_at = ?16
-             WHERE operation_id = ?17",
+                 observed_at = ?16,
+                 audit_seq = MAX(audit_seq, ?17)
+             WHERE operation_id = ?18",
             params![
                 update.state.as_str(),
                 i64::from(update.accepted),
@@ -1237,13 +1388,14 @@ impl AifmStore {
                 i64::from(update.pod_replacement_detected),
                 identity_json,
                 i64::from(update.terminal),
-                update.terminal_reason,
+                safe_terminal_reason,
                 i64::from(update.resources_absent),
                 i64::from(update.cleanup_confirmed),
-                update.revocation_reason,
+                safe_revocation_reason,
                 update.revoked_at,
                 i64::from(update.quota_held),
                 update.now_unix,
+                audit_seq.unwrap_or(0),
                 update.operation_id.to_string(),
             ],
         )
@@ -1276,10 +1428,9 @@ impl AifmStore {
             }
         } else if update.revoked_at.is_some() || update.pod_replacement_detected || update.terminal
         {
-            let reason = update
-                .revocation_reason
+            let reason = safe_revocation_reason
                 .as_deref()
-                .or(update.terminal_reason.as_deref())
+                .or(safe_terminal_reason.as_deref())
                 .unwrap_or("admission_closed");
             tx.execute(
                 "UPDATE mission_admissions
@@ -1296,24 +1447,13 @@ impl AifmStore {
             .map_err(|_| AifmStoreError::Unavailable("revoke mission admissions failed".into()))?;
         }
 
-        if let Some(kind) = &update.audit_kind {
-            append_audit_event_tx(
-                &tx,
-                &self.redactor,
-                update.installation_id,
-                update.tenant_id,
-                &update.actor_id,
-                kind,
-                &update.audit_payload,
-                update.now_unix,
-            )
-            .map_err(|_| AifmStoreError::Unavailable("append reconcile audit failed".into()))?;
-        }
-
         let updated = load_operation_tx(&tx, &update.operation_id.to_string())?
             .ok_or(AifmStoreError::NotFound)?;
         tx.commit()
             .map_err(|_| AifmStoreError::Unavailable("commit reconcile failed".into()))?;
+        if let Some(seq) = audit_seq {
+            self.record_audit_high_water(seq);
+        }
         Ok(updated)
     }
 
@@ -1403,51 +1543,17 @@ impl AifmStore {
         )
         .map_err(|_| AifmStoreError::Unavailable("insert mission mutation failed".into()))?;
 
-        let revocation_reason = req.reason.as_deref().unwrap_or(if action == "cancel" {
+        // 11-006: Redact free-text reason BEFORE any SQLite write (never enters .sqlite or -wal!).
+        let raw_reason = req.reason.as_deref().unwrap_or(if action == "cancel" {
             "cancelled_by_operator"
         } else {
             "removed_by_operator"
         });
+        let revocation_reason = self.redactor.text(raw_reason);
         let cancel_flag = i64::from(existing.cancel_requested || action == "cancel");
         let remove_flag = i64::from(existing.remove_requested || action == "remove");
 
-        // Immediately revoke active admission on cancel or remove so C12 stops
-        // authorizing any further fetches/acks/claims before K8s cleanup finishes.
-        tx.execute(
-            "UPDATE mission_operations
-             SET accepted = 0,
-                 last_request_id = ?1,
-                 last_request_action = ?2,
-                 cancel_requested = ?3,
-                 remove_requested = ?4,
-                 revocation_reason = COALESCE(revocation_reason, ?5),
-                 revoked_at = COALESCE(revoked_at, ?6),
-                 observed_at = ?7
-             WHERE operation_id = ?8",
-            params![
-                req.request_id.to_string(),
-                action,
-                cancel_flag,
-                remove_flag,
-                revocation_reason,
-                now_unix,
-                now_unix,
-                operation_id.to_string(),
-            ],
-        )
-        .map_err(|_| AifmStoreError::Unavailable("update mission mutation failed".into()))?;
-
-        tx.execute(
-            "UPDATE mission_admissions
-             SET active = 0,
-                 revoked_at = COALESCE(revoked_at, ?1),
-                 revocation_reason = COALESCE(revocation_reason, ?2)
-             WHERE mission_id = ?3 AND active = 1",
-            params![now_unix, revocation_reason, existing.mission_id.to_string(),],
-        )
-        .map_err(|_| AifmStoreError::Unavailable("revoke mission admissions failed".into()))?;
-
-        append_audit_event_tx(
+        let audit_seq = append_audit_event_tx(
             &tx,
             &self.redactor,
             installation_id,
@@ -1467,10 +1573,49 @@ impl AifmStore {
         )
         .map_err(|_| AifmStoreError::Unavailable("append mutation audit failed".into()))?;
 
+        // Immediately revoke active admission on cancel or remove so C12 stops
+        // authorizing any further fetches/acks/claims before K8s cleanup finishes.
+        tx.execute(
+            "UPDATE mission_operations
+             SET accepted = 0,
+                 last_request_id = ?1,
+                 last_request_action = ?2,
+                 cancel_requested = ?3,
+                 remove_requested = ?4,
+                 revocation_reason = COALESCE(revocation_reason, ?5),
+                 revoked_at = COALESCE(revoked_at, ?6),
+                 observed_at = ?7,
+                 audit_seq = MAX(audit_seq, ?8)
+             WHERE operation_id = ?9",
+            params![
+                req.request_id.to_string(),
+                action,
+                cancel_flag,
+                remove_flag,
+                revocation_reason,
+                now_unix,
+                now_unix,
+                audit_seq,
+                operation_id.to_string(),
+            ],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("update mission mutation failed".into()))?;
+
+        tx.execute(
+            "UPDATE mission_admissions
+             SET active = 0,
+                 revoked_at = COALESCE(revoked_at, ?1),
+                 revocation_reason = COALESCE(revocation_reason, ?2)
+             WHERE mission_id = ?3 AND active = 1",
+            params![now_unix, revocation_reason, existing.mission_id.to_string(),],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("revoke mission admissions failed".into()))?;
+
         let updated =
             load_operation_tx(&tx, &operation_id.to_string())?.ok_or(AifmStoreError::NotFound)?;
         tx.commit()
             .map_err(|_| AifmStoreError::Unavailable("commit mutation failed".into()))?;
+        self.record_audit_high_water(audit_seq);
         Ok(RecordMutationOutcome::Recorded(updated))
     }
 
@@ -1489,18 +1634,7 @@ impl AifmStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| AifmStoreError::Unavailable("begin delete_accepted tx failed".into()))?;
-        tx.execute(
-            "UPDATE mission_operations SET delete_accepted = 1, observed_at = ?1
-             WHERE operation_id = ?2 AND installation_id = ?3 AND tenant_id = ?4",
-            params![
-                now_unix,
-                operation_id.to_string(),
-                installation_id.to_string(),
-                tenant_id.to_string(),
-            ],
-        )
-        .map_err(|_| AifmStoreError::Unavailable("update delete_accepted failed".into()))?;
-        append_audit_event_tx(
+        let audit_seq = append_audit_event_tx(
             &tx,
             &self.redactor,
             installation_id,
@@ -1511,8 +1645,22 @@ impl AifmStore {
             now_unix,
         )
         .map_err(|_| AifmStoreError::Unavailable("append delete accepted audit failed".into()))?;
+        tx.execute(
+            "UPDATE mission_operations
+             SET delete_accepted = 1, observed_at = ?1, audit_seq = MAX(audit_seq, ?2)
+             WHERE operation_id = ?3 AND installation_id = ?4 AND tenant_id = ?5",
+            params![
+                now_unix,
+                audit_seq,
+                operation_id.to_string(),
+                installation_id.to_string(),
+                tenant_id.to_string(),
+            ],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("update delete_accepted failed".into()))?;
         tx.commit()
             .map_err(|_| AifmStoreError::Unavailable("commit delete_accepted failed".into()))?;
+        self.record_audit_high_water(audit_seq);
         Ok(())
     }
 
@@ -1543,7 +1691,9 @@ impl AifmStore {
         let op_id: Option<String> = conn
             .query_row(
                 "SELECT operation_id FROM mission_operations
-                 WHERE mission_id = ?1 AND installation_id = ?2 AND tenant_id = ?3",
+                 WHERE mission_id = ?1 AND installation_id = ?2 AND tenant_id = ?3
+                 ORDER BY CASE WHEN terminal = 0 THEN 0 ELSE 1 END ASC, created_at DESC, rowid DESC
+                 LIMIT 1",
                 params![
                     mission_id.to_string(),
                     installation_id.to_string(),
@@ -1736,6 +1886,57 @@ fn load_operation_conn(
     }))
 }
 
+fn table_has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Cleanly migrate older Mode 2 companion SQLite databases opened on version 1
+/// that predate `audit_head_seq`/`audit_head_hash`, `audit_seq`, or `attempt_id`.
+fn migrate_companion_columns_tx(tx: &Transaction<'_>) -> Result<()> {
+    if !table_has_column(tx, "aifm_meta", "audit_head_seq")? {
+        tx.execute_batch(
+            "ALTER TABLE aifm_meta ADD COLUMN audit_head_seq INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE aifm_meta ADD COLUMN audit_head_hash TEXT NOT NULL DEFAULT '0000000000000000000000000000000000000000000000000000000000000000';",
+        )?;
+        let tail: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT seq, hash FROM aifm_audit_events ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (head_seq, head_hash) = tail.unwrap_or_else(|| (0, GENESIS_HASH.to_owned()));
+        tx.execute(
+            "UPDATE aifm_meta SET audit_head_seq = ?1, audit_head_hash = ?2 WHERE singleton = 1",
+            params![head_seq, head_hash],
+        )?;
+    }
+    if !table_has_column(tx, "policy_activations", "audit_seq")? {
+        tx.execute_batch(
+            "ALTER TABLE policy_activations ADD COLUMN audit_seq INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    if !table_has_column(tx, "mission_operations", "audit_seq")? {
+        tx.execute_batch(
+            "ALTER TABLE mission_operations ADD COLUMN audit_seq INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    if !table_has_column(tx, "mission_operations", "attempt_id")? {
+        tx.execute_batch(
+            "ALTER TABLE mission_operations ADD COLUMN attempt_id TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_audit_event_tx(
     tx: &Transaction<'_>,
@@ -1746,22 +1947,29 @@ fn append_audit_event_tx(
     kind: &str,
     payload: &Value,
     occurred_at: i64,
-) -> Result<()> {
+) -> Result<i64> {
     let redacted_payload = redactor.value(payload);
     let payload_json = serde_json::to_string(&redacted_payload)?;
-    let prev_hash: String = tx
-        .query_row(
-            "SELECT hash FROM aifm_audit_events ORDER BY seq DESC LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?
-        .unwrap_or_else(|| GENESIS_HASH.to_owned());
-    let next_seq: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(seq), 0) + 1 FROM aifm_audit_events",
+    let (meta_head_seq, meta_head_hash): (i64, String) = tx.query_row(
+        "SELECT audit_head_seq, audit_head_hash FROM aifm_meta WHERE singleton = 1",
         [],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    let tail: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT seq, hash FROM aifm_audit_events ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (actual_seq, prev_hash) = tail.unwrap_or_else(|| (0, GENESIS_HASH.to_owned()));
+    ensure!(
+        actual_seq == meta_head_seq && prev_hash == meta_head_hash,
+        "audit head mismatch before append (table=({actual_seq},{prev_hash}), meta=({meta_head_seq},{meta_head_hash}))"
+    );
+    let next_seq = actual_seq
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("audit sequence overflow"))?;
     let event_id = Uuid::new_v4().to_string();
     let inst_str = installation_id.to_string();
     let tenant_str = tenant_id.to_string();
@@ -1795,7 +2003,14 @@ fn append_audit_event_tx(
             hash,
         ],
     )?;
-    Ok(())
+    let updated = tx.execute(
+        "UPDATE aifm_meta
+         SET audit_head_seq = ?1, audit_head_hash = ?2
+         WHERE singleton = 1 AND audit_head_seq = ?3",
+        params![next_seq, hash, meta_head_seq],
+    )?;
+    ensure!(updated == 1, "failed to advance aifm_meta audit head");
+    Ok(next_seq)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1834,52 +2049,92 @@ fn verify_audit_chain_tx(tx: &Transaction<'_>) -> Result<u64> {
 }
 
 fn verify_audit_chain_conn(conn: &Connection) -> Result<u64> {
-    let mut stmt = conn.prepare(
-        "SELECT seq, event_id, occurred_at, installation_id, tenant_id,
-                actor_id, kind, payload_json, prev_hash, hash
-         FROM aifm_audit_events ORDER BY seq ASC",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, String>(6)?,
-            row.get::<_, String>(7)?,
-            row.get::<_, String>(8)?,
-            row.get::<_, String>(9)?,
-        ))
-    })?;
     let mut expected_prev = GENESIS_HASH.to_owned();
     let mut count = 0u64;
-    for (expected_seq, row) in (1i64..).zip(rows) {
-        let (seq, event_id, occurred_at, inst, tenant, actor, kind, payload, prev_hash, hash) =
-            row?;
-        ensure!(
-            seq == expected_seq,
-            "audit sequence gap at seq {seq} (expected {expected_seq})"
-        );
-        ensure!(
-            prev_hash == expected_prev,
-            "audit prev_hash mismatch at seq {seq}"
-        );
-        let recomputed = compute_audit_hash(
-            seq,
-            &event_id,
-            occurred_at,
-            &inst,
-            &tenant,
-            &actor,
-            &kind,
-            &payload,
-            &prev_hash,
-        );
-        ensure!(recomputed == hash, "audit hash mismatch at seq {seq}");
-        expected_prev = hash;
-        count += 1;
+    let mut last_seq = 0i64;
+    {
+        let mut stmt = conn.prepare(
+            "SELECT seq, event_id, occurred_at, installation_id, tenant_id,
+                    actor_id, kind, payload_json, prev_hash, hash
+             FROM aifm_audit_events ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+            ))
+        })?;
+        for (expected_seq, row) in (1i64..).zip(rows) {
+            let (seq, event_id, occurred_at, inst, tenant, actor, kind, payload, prev_hash, hash) =
+                row?;
+            ensure!(
+                seq == expected_seq,
+                "audit sequence gap at seq {seq} (expected {expected_seq})"
+            );
+            ensure!(
+                prev_hash == expected_prev,
+                "audit prev_hash mismatch at seq {seq}"
+            );
+            let recomputed = compute_audit_hash(
+                seq,
+                &event_id,
+                occurred_at,
+                &inst,
+                &tenant,
+                &actor,
+                &kind,
+                &payload,
+                &prev_hash,
+            );
+            ensure!(recomputed == hash, "audit hash mismatch at seq {seq}");
+            expected_prev = hash;
+            last_seq = seq;
+            count += 1;
+        }
     }
+
+    // 11-008: Verify actual chain tail against anchored aifm_meta head (catches tail truncation).
+    let (meta_head_seq, meta_head_hash): (i64, String) = conn.query_row(
+        "SELECT audit_head_seq, audit_head_hash FROM aifm_meta WHERE singleton = 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    ensure!(
+        meta_head_seq >= 1,
+        "aifm_meta audit_head_seq must be >= 1 (found {meta_head_seq})"
+    );
+    ensure!(
+        last_seq == meta_head_seq && expected_prev == meta_head_hash,
+        "audit tail truncation or head mismatch detected (observed=({last_seq},{expected_prev}), meta=({meta_head_seq},{meta_head_hash}))"
+    );
+
+    // Cross-check referenced audit_seq in policy_activations and mission_operations.
+    let max_act_seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(audit_seq), 0) FROM policy_activations",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        meta_head_seq >= max_act_seq,
+        "audit head ({meta_head_seq}) precedes policy_activations audit_seq ({max_act_seq})"
+    );
+    let max_mission_seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(audit_seq), 0) FROM mission_operations",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        meta_head_seq >= max_mission_seq,
+        "audit head ({meta_head_seq}) precedes mission_operations audit_seq ({max_mission_seq})"
+    );
+
     Ok(count)
 }
