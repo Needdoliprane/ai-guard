@@ -14,7 +14,7 @@ import { SessionLaunchView } from "../src/session-launch-view.ts";
 import { JournalStore } from "../src/journal-store.ts";
 import { discoveryRequestAllowed, readDiscoveryConfig } from "./browser_oidc_live.mjs";
 import { requestAllowed, readRefreshConfig } from "./browser_oidc_refresh.mjs";
-import { catalogue, context, identity, own, secondUuid, uuid } from "./human-fixtures.mjs";
+import { catalogue, context, identity, own, secondUuid, tenantScope, uuid, worker, workerIdentity, workerPage } from "./human-fixtures.mjs";
 import { configurationBody, membershipPage } from "./admin-fixtures.mjs";
 import { installNodes } from "./session-dom-fixture.mjs";
 import { eventOf, recentPage, sessionId } from "./supervision-fixtures.mjs";
@@ -439,6 +439,35 @@ test("07-005 / 08-003 / 08-004 / 08-010 / 06-002 : HumanDashboard focus post-log
   assert.equal(notice.textContent, "Choisissez un contexte autorisé en cours de validité.", "motif serveur traduit en français");
   assert.ok(scrollCalls.length > 0 && scrollCalls.at(-1).top === 0, "scroll vers le haut pour révéler la notice sous les barres fixes");
   assert.equal(document.activeElement, notice, "focus déplacé sur .notice (role=alert)");
+});
+
+test("le registre Workers traduit les états et affiche les réservations dans des unités lisibles", async (t) => {
+  let dashboard;
+  t.after(() => dashboard?.close());
+  const account = workerIdentity();
+  account.contexts[0].operations = catalogue({ workers_read: tenantScope });
+  const items = [
+    worker({ state: "start_issued" }),
+    worker({ worker_id: secondUuid, state: "in_doubt", cpu_millis: 1250, memory_bytes: "536870912" }),
+  ];
+  const root = installNodes(t, { fetch: async (path) => {
+    if (path === "/api/v1/human/identity") return Response.json(account);
+    if (path === "/api/v1/human/workers?limit=25") return Response.json(workerPage(items));
+    assert.fail("Lecture inattendue : " + path);
+  } });
+  dashboard = new HumanDashboard(root, "fixture-worker-registry", {
+    brand: () => document.createElement("span"),
+    themeButton: () => document.createElement("button"),
+  }, () => assert.fail("Déconnexion inattendue"));
+  await dashboard.start();
+  root.querySelector('[data-focus-key="context-0"]').click();
+  await tick();
+  const rows = root.querySelector("tbody").querySelectorAll("tr");
+  assert.equal(rows[0].querySelectorAll("td")[1].textContent, "Démarrage émis");
+  assert.match(rows[0].textContent, /2 CPU · 1 Gio/);
+  assert.match(rows[0].textContent, /Consommation réelle inconnue · non facturable/);
+  assert.equal(rows[1].querySelectorAll("td")[1].textContent, "Incertain");
+  assert.match(rows[1].textContent, /1,25 CPU · 512 Mio/);
 });
 
 test("07-014 / 08-010 : favicons valides, liens index.html, allowlists OIDC et login aria-busy/status", () => {

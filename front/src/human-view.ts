@@ -11,7 +11,8 @@ import { RENDER_STEP, SupervisionView, defaultSupervisionPreferences } from "./s
 import { JournalView, defaultJournalPreferences } from "./journal-view.ts";
 import { OverviewView, defaultOverviewPreferences, type LedgerRow } from "./overview-view.ts";
 import type { OverviewPreferences } from "./overview-view.ts";
-import { brokerAuthorityLabel, defaultEventFilter, defaultFleetFilter, grantKey, landingDestination, ledgerDestination, principalKey, supervisionAccess } from "./supervision-model.ts";
+import { brokerAuthorityLabel, defaultEventFilter, defaultFleetFilter, grantKey, landingDestination, ledgerDestination, principalKey, supervisionAccess, workerStateLabel } from "./supervision-model.ts";
+import { grouped } from "./summary-model.ts";
 import { GrantEditor, MembershipEditor } from "./delegation-views.ts";
 import { SessionLaunchView, type PendingSessionOperation } from "./session-launch-view.ts";
 import { sessionLaunchAvailable } from "./session-launch-model.ts";
@@ -57,6 +58,13 @@ const RESUME_INTERRUPTED = "Reprise interrompue : l’onglet a été masqué ava
 const IDENTITY_REVALIDATION_FAILED = "Revalidation des accès impossible. ";
 const DELEGATED_ACCESS_CHANGED = `Vos accès actuels ne permettent plus de reprendre ce changement. ${DELEGATED_OUTCOME_UNKNOWN}`;
 function badge(label: string, tone = "neutral") { return el("span", `badge badge-${tone}`, label); }
+function workerMemoryLabel(bytes: string): string {
+  const amount = BigInt(bytes);
+  for (const [unit, size] of [["Gio", 1n << 30n], ["Mio", 1n << 20n], ["Kio", 1n << 10n]] as const) {
+    if (amount >= size && amount % size === 0n) return `${grouped((amount / size).toString())} ${unit}`;
+  }
+  return `${grouped(bytes)} o`;
+}
 function action(label: string, key: string, call: () => void, disabled = false) {
   const node = button(label, "button button-secondary", call); node.dataset.focusKey = key; node.disabled = disabled; return node;
 }
@@ -1253,14 +1261,14 @@ export class HumanDashboard {
       el("thead", "", el("tr", "", ...["Worker / session déclarée", "État du contrôle", "Dernière observation runtime", "Associations historiques", "Réservation", "Détail"].map((title) => el("th", "", title)))));
     const rows = state.value?.items.map((item) => el("tr", "",
       el("td", "", el("p", "mono control-id", item.worker_id), el("p", "muted", `Session déclarée\u00a0: ${item.session_id}`), el("p", "muted", `Révision ${item.revision} · ${item.runtime_kind}`)),
-      el("td", "", badge(item.state), item.allocation_inconsistent ? badge("Allocation incohérente", "amber") : null),
+      el("td", "", badge(workerStateLabel[item.state]), item.allocation_inconsistent ? badge("Allocation incohérente", "amber") : null),
       el("td", "", item.last_observation ? el("div", "", badge(`Observé\u00a0: ${item.last_observation.status}`),
         el("p", "muted", `Relevé\u00a0: ${workerTimeLabel(item.last_observation.observed_at, item.last_observation.observed_at_status)}`),
         el("p", "muted", `Début fourni\u00a0: ${workerTimeLabel(item.last_observation.started_at, item.last_observation.started_at_status)}`),
         el("p", "muted", `Fin fournie\u00a0: ${workerTimeLabel(item.last_observation.finished_at, item.last_observation.finished_at_status)}`),
         el("p", "mono", `Code de sortie\u00a0: ${item.last_observation.exit_code ?? "Non fourni"}`)) : el("p", "muted", "Observation inconnue")),
       el("td", "", this.#workerAssociation(item.launch_broker, "Autorité du lancement"), this.#workerAssociation(item.observation_broker, "Autorité de l’inspection")),
-      el("td", "", badge(item.quota_held ? "Quota réservé" : "Quota non réservé"), el("p", "muted", `${item.cpu_millis} milliCPU · ${item.memory_bytes} octets alloués`), el("p", "muted", "Consommation réelle inconnue · non facturable")),
+      el("td", "", badge(item.quota_held ? "Quota réservé" : "Quota non réservé"), el("p", "muted", `${(item.cpu_millis / 1000).toLocaleString("fr-FR")} CPU · ${workerMemoryLabel(item.memory_bytes)} alloués`), el("p", "muted", "Consommation réelle inconnue · non facturable")),
       el("td", "", action("Détails", `human-worker-${item.worker_id}`, () => this.#showWorker(item))))) ?? [];
     table.append(el("tbody", "", ...rows));
     const scroll = el("div", "human-broker-scroll", table); scroll.tabIndex = 0; scroll.setAttribute("role", "region"); scroll.setAttribute("aria-label", "Tableau des workers autorisés, défilement horizontal");
