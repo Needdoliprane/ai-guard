@@ -37,7 +37,7 @@ const AIFM_DB_FILENAME: &str = "aifm_control.sqlite";
 const AIFM_SCHEMA_VERSION: i64 = 1;
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
-const SCHEMA_SQL: &str = r#"
+const POLICY_SCHEMA: &str = r#"
 CREATE TABLE aifm_meta (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     schema_version INTEGER NOT NULL,
@@ -77,7 +77,9 @@ CREATE TABLE policy_activations (
     activated_at INTEGER NOT NULL,
     audit_seq INTEGER NOT NULL DEFAULT 0
 );
+"#;
 
+const MISSION_OPERATIONS_SCHEMA: &str = r#"
 CREATE TABLE mission_operations (
     operation_id TEXT PRIMARY KEY,
     installation_id TEXT NOT NULL,
@@ -121,7 +123,9 @@ CREATE TABLE mission_operations (
 
 CREATE INDEX idx_mission_operations_mission
     ON mission_operations (mission_id, installation_id, tenant_id, created_at DESC);
+"#;
 
+const HISTORY_SCHEMA: &str = r#"
 CREATE TABLE mission_admissions (
     admission_id TEXT PRIMARY KEY,
     mission_id TEXT NOT NULL,
@@ -397,8 +401,10 @@ impl AifmStore {
                         )
                     },
                 )?;
-                tx.execute_batch(SCHEMA_SQL)
-                    .context("initialize AIFM companion SQLite schema")?;
+                for schema in [POLICY_SCHEMA, MISSION_OPERATIONS_SCHEMA, HISTORY_SCHEMA] {
+                    tx.execute_batch(schema)
+                        .context("initialize AIFM companion SQLite schema")?;
+                }
                 tx.execute(
                     "INSERT INTO aifm_meta (
                         singleton, schema_version, installation_id, tenant_id,
@@ -1929,11 +1935,46 @@ fn migrate_companion_columns_tx(tx: &Transaction<'_>) -> Result<()> {
             "ALTER TABLE mission_operations ADD COLUMN audit_seq INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
-    if !table_has_column(tx, "mission_operations", "attempt_id")? {
-        tx.execute_batch(
-            "ALTER TABLE mission_operations ADD COLUMN attempt_id TEXT NOT NULL DEFAULT '';",
-        )?;
+    migrate_mission_attempts_tx(tx)
+}
+
+/// Early v1 stores made the mission itself unique. Some were already opened
+/// by a release that appended attempt_id without replacing that constraint.
+fn migrate_mission_attempts_tx(tx: &Transaction<'_>) -> Result<()> {
+    let unique_mission: bool = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM pragma_index_list('mission_operations') AS idx
+             JOIN pragma_index_info(idx.name) AS col
+             WHERE idx.origin = 'u'
+             GROUP BY idx.name
+             HAVING count(*) = 1 AND min(col.name) = 'mission_id'
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    if !unique_mission && table_has_column(tx, "mission_operations", "attempt_id")? {
+        return Ok(());
     }
+
+    tx.execute_batch("ALTER TABLE mission_operations RENAME TO previous_mission_operations;")?;
+    tx.execute_batch(MISSION_OPERATIONS_SCHEMA)?;
+    // The target table has just been created from the static schema above.
+    // Preserve rowid (mission observation tie-breaker), all existing fields and
+    // audit references. The retained request supplied the original attempt ID.
+    let columns: String = tx.query_row(
+        "SELECT group_concat(name, ',') FROM (
+             SELECT name FROM pragma_table_info('mission_operations')
+             WHERE name <> 'attempt_id' ORDER BY cid
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    tx.execute_batch(&format!(
+        "INSERT INTO mission_operations (rowid, attempt_id, {columns})
+         SELECT rowid, json_extract(request_json, '$.mission.attempt_id'), {columns}
+         FROM previous_mission_operations;
+         DROP TABLE previous_mission_operations;"
+    ))?;
     Ok(())
 }
 

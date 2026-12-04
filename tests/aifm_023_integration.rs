@@ -6171,3 +6171,143 @@ async fn reg_12b_002_body_size_413_slow_body_408_and_per_credential_429() {
     assert_eq!(body_408["code"], "REQUEST_TIMEOUT");
     assert_eq!(body_408["retryable"], true);
 }
+
+#[tokio::test]
+async fn upgraded_v1_companion_preserves_history_and_allows_distinct_mission_attempts() {
+    let h = TestHarness::new(1, true).await;
+    let policy = h.observe_policy().await;
+    let first = h.mission_request(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        &policy.content_sha256,
+        policy.policy_generation,
+        "readiness-probe",
+        BASE_NOW + 600,
+    );
+    h.k8s.state.lock().unwrap().next_create_error_status = Some(StatusCode::FORBIDDEN);
+    let (status, _) = h
+        .call(
+            Method::POST,
+            &format!(
+                "/api/v1/installations/{}/mission-operations",
+                h.installation_id
+            ),
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&first).unwrap()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let current = h.aifm_service.store();
+    let meta = current.active_policy_meta().unwrap();
+    let audit_count = current.verify_audit_chain().unwrap();
+
+    for previously_opened in [false, true] {
+        let root = canonical_private_tempdir("aifm023-v1-upgrade-");
+        let path = root.path().join("aifm_control.sqlite");
+        private_write(&path, &[]);
+        let source = rusqlite::Connection::open(current.db_path()).unwrap();
+        source
+            .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("ALTER TABLE mission_operations RENAME TO seeded_missions;")
+            .unwrap();
+        db.execute_batch(include_str!("aifm_023/mission_operations_v1.sql"))
+            .unwrap();
+        // Copy the real operation into the schema shipped before attempt_id and audit_seq.
+        let columns: String = db.query_row(
+            "SELECT group_concat(name, ',') FROM (SELECT name FROM pragma_table_info('mission_operations') ORDER BY cid)",
+            [], |row| row.get(0),
+        ).unwrap();
+        db.execute_batch(&format!(
+            "INSERT INTO mission_operations ({columns}) SELECT {columns} FROM seeded_missions;
+             DROP TABLE seeded_missions;"
+        ))
+        .unwrap();
+        if previously_opened {
+            db.execute_batch(
+                "ALTER TABLE mission_operations ADD COLUMN audit_seq INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE mission_operations ADD COLUMN attempt_id TEXT NOT NULL DEFAULT '';",
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        let open = || {
+            AifmStore::open(
+                root.path(),
+                h.installation_id,
+                h.tenant_id,
+                &meta.content_json,
+                &meta.content_sha256,
+                &meta.source,
+                BASE_NOW,
+                Redactor::new(vec![]),
+            )
+            .unwrap()
+        };
+        let reopened = open();
+        assert_eq!(reopened.verify_audit_chain().unwrap(), audit_count);
+        let historical = reopened
+            .get_operation(h.installation_id, h.tenant_id, first.operation_id)
+            .unwrap()
+            .unwrap();
+        assert!(historical.terminal && !historical.quota_held);
+        assert_eq!(historical.request, first);
+
+        let reserve = |store: &AifmStore, req: &MissionOperationRequestV1| {
+            let hash = format!(
+                "sha256:{}",
+                hex::encode(Sha256::digest(canonical_ascii_json(
+                    &serde_json::to_value(req).unwrap()
+                )))
+            );
+            store.reserve_mission_operation(
+                h.installation_id,
+                h.tenant_id,
+                "operator",
+                req,
+                &hash,
+                policy.policy_generation,
+                "cluster",
+                "mission-ns",
+                &deterministic_job_name(req.mission.mission_id, req.mission.attempt_id, 1),
+                1,
+                BASE_NOW,
+            )
+        };
+        reserve(&reopened, &first)
+            .expect("exact replay matches the historical HTTP request digest");
+        let mut next = first.clone();
+        next.operation_id = Uuid::new_v4();
+        let duplicate = reserve(&reopened, &next);
+        assert!(
+            matches!(
+                duplicate,
+                Err(agentsandbox::aifm::AifmStoreError::Conflict(_))
+            ),
+            "a different operation cannot reuse the historical attempt"
+        );
+        next.mission.attempt_id = Uuid::new_v4();
+        reserve(&reopened, &next).expect("a new attempt may retry the same completed mission");
+        assert_eq!(
+            reopened
+                .active_quota_count(h.installation_id, h.tenant_id)
+                .unwrap(),
+            1
+        );
+        drop(reopened);
+        let again = open();
+        reserve(&again, &next).expect("exact retries remain idempotent after the next restart");
+        assert_eq!(again.verify_audit_chain().unwrap(), audit_count + 1);
+        assert_eq!(
+            again
+                .get_operation_by_mission(h.installation_id, h.tenant_id, first.mission.mission_id)
+                .unwrap()
+                .unwrap()
+                .operation_id,
+            next.operation_id
+        );
+    }
+}
