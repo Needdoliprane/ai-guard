@@ -1,5 +1,6 @@
 //! Kubernetes RuntimeClass (`node.k8s.io/v1`) and J05 deny-all egress
 //! NetworkPolicy (`networking.k8s.io/v1`) qualification checks.
+use super::MissionRequestPurpose;
 use super::{KubernetesError, job::KubernetesJobError, transport::Transport, valid_dns_label};
 use serde_json::Value;
 
@@ -50,7 +51,7 @@ pub(crate) async fn verify_runtime_class(
     }
     let path = format!("/apis/node.k8s.io/v1/runtimeclasses/{name}");
     let (status, value) = transport
-        .get_json_mutation(&path)
+        .get_json(&path, MissionRequestPurpose::Mutation)
         .await
         .map_err(RuntimeClassCheckFailure::TransientUnavailable)?;
     if status == 404 {
@@ -102,7 +103,7 @@ pub(crate) async fn verify_deny_all_egress_network_policy(
     }
     let path = format!("/apis/networking.k8s.io/v1/namespaces/{namespace}/networkpolicies");
     let (status, value) = transport
-        .get_json_mutation(&path)
+        .get_json(&path, MissionRequestPurpose::Mutation)
         .await
         .map_err(RuntimeClassCheckFailure::TransientUnavailable)?;
     if status == 404 {

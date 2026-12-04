@@ -51,8 +51,8 @@ pub mod session_worker;
 mod transport;
 pub use job::{
     BackendFuture, DeleteJobOutcome, JobLaunchSpec, KubernetesJobBackend, KubernetesJobError,
-    MissionResourceProfileV1, MissionRuntimeBackend, ObservedJob, ObservedJobPod,
-    ProjectedTokenSpec, deterministic_job_name,
+    MissionRequestPurpose, MissionResourceProfileV1, MissionRuntimeBackend, ObservedJob,
+    ObservedJobPod, ProjectedTokenSpec, deterministic_job_name,
 };
 pub use observation::{
     KubernetesConfiguredLimitsV1, KubernetesPodHandle, KubernetesPodObservationV1,

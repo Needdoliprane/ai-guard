@@ -1,7 +1,7 @@
 use super::admission::{journal::AdmissionJournal, permission::FreshKubernetesCreatePermission};
 use super::{
     Authentication, BeforeKubernetesPreflightGuard, KubernetesAuthorityV1, KubernetesCredentials,
-    KubernetesError, KubernetesPreflightTargetV1, KubernetesResult,
+    KubernetesError, KubernetesPreflightTargetV1, KubernetesResult, MissionRequestPurpose,
 };
 use reqwest::{
     Client,
@@ -61,6 +61,11 @@ pub(super) enum HeldCreateResponse {
     Uncertain(KubernetesError),
 }
 impl Transport {
+    #[cfg(all(test, unix))]
+    pub(super) fn close_test_observation_pool(&self) {
+        self.read_permits.close();
+    }
+
     pub(super) fn new(
         binding: &KubernetesAuthorityV1,
         credentials: KubernetesCredentials,
@@ -261,19 +266,17 @@ impl Transport {
         })
     }
 
-    /// Bounded JSON GET for fixed Kubernetes read/observation paths (uses `read_permits`).
-    /// Returns `(200, Value)` or `(404, Value::Null)`; rejects other statuses.
-    pub(crate) async fn get_json(&self, path: &str) -> KubernetesResult<(u16, serde_json::Value)> {
-        self.get_json_with_pool(path, &self.read_permits).await
-    }
-
-    /// Bounded JSON GET for submission preflight checks (`RuntimeClass` / `NetworkPolicy`),
-    /// using the independent `mutation_permits` pool so read bursts cannot starve admission.
-    pub(crate) async fn get_json_mutation(
+    /// Select permits by caller purpose: a GET may be needed to finish a mutation.
+    pub(crate) async fn get_json(
         &self,
         path: &str,
+        purpose: MissionRequestPurpose,
     ) -> KubernetesResult<(u16, serde_json::Value)> {
-        self.get_json_with_pool(path, &self.mutation_permits).await
+        let pool = match purpose {
+            MissionRequestPurpose::Observation => &self.read_permits,
+            MissionRequestPurpose::Mutation => &self.mutation_permits,
+        };
+        self.get_json_with_pool(path, pool).await
     }
 
     async fn get_json_with_pool(

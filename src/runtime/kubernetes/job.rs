@@ -472,6 +472,13 @@ pub enum DeleteJobOutcome {
     PreconditionConflict,
 }
 
+/// The operation whose progress requires the Kubernetes observation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissionRequestPurpose {
+    Observation,
+    Mutation,
+}
+
 pub trait MissionRuntimeBackend: Send + Sync {
     fn cluster_id(&self) -> &str;
     fn namespace(&self) -> &str;
@@ -492,6 +499,24 @@ pub trait MissionRuntimeBackend: Send + Sync {
         job_name: &'a str,
         expected_job_uid: &'a str,
     ) -> BackendFuture<'a, Vec<ObservedJobPod>>;
+
+    // Backends with distinct read and mutation queues override these lookups.
+    fn get_job_for<'a>(
+        &'a self,
+        _purpose: MissionRequestPurpose,
+        job_name: &'a str,
+    ) -> BackendFuture<'a, Option<ObservedJob>> {
+        self.get_job(job_name)
+    }
+
+    fn observe_job_pods_for<'a>(
+        &'a self,
+        _purpose: MissionRequestPurpose,
+        job_name: &'a str,
+        expected_job_uid: &'a str,
+    ) -> BackendFuture<'a, Vec<ObservedJobPod>> {
+        self.observe_job_pods(job_name, expected_job_uid)
+    }
 
     fn delete_job_with_uid<'a>(
         &'a self,
@@ -609,6 +634,14 @@ impl MissionRuntimeBackend for KubernetesJobBackend {
     }
 
     fn get_job<'a>(&'a self, job_name: &'a str) -> BackendFuture<'a, Option<ObservedJob>> {
+        self.get_job_for(MissionRequestPurpose::Observation, job_name)
+    }
+
+    fn get_job_for<'a>(
+        &'a self,
+        purpose: MissionRequestPurpose,
+        job_name: &'a str,
+    ) -> BackendFuture<'a, Option<ObservedJob>> {
         Box::pin(async move {
             if !valid_dns_label(job_name) {
                 return Err(KubernetesJobError::InvalidSpec("invalid job_name".into()));
@@ -617,7 +650,7 @@ impl MissionRuntimeBackend for KubernetesJobBackend {
                 "/apis/batch/v1/namespaces/{}/jobs/{job_name}",
                 self.binding.namespace()
             );
-            let (status, value) = self.transport.get_json(&path).await?;
+            let (status, value) = self.transport.get_json(&path, purpose).await?;
             if status == 404 {
                 return Ok(None);
             }
@@ -632,6 +665,19 @@ impl MissionRuntimeBackend for KubernetesJobBackend {
         job_name: &'a str,
         expected_job_uid: &'a str,
     ) -> BackendFuture<'a, Vec<ObservedJobPod>> {
+        self.observe_job_pods_for(
+            MissionRequestPurpose::Observation,
+            job_name,
+            expected_job_uid,
+        )
+    }
+
+    fn observe_job_pods_for<'a>(
+        &'a self,
+        purpose: MissionRequestPurpose,
+        job_name: &'a str,
+        expected_job_uid: &'a str,
+    ) -> BackendFuture<'a, Vec<ObservedJobPod>> {
         Box::pin(async move {
             if !valid_dns_label(job_name) || !valid_uid(expected_job_uid) {
                 return Err(KubernetesJobError::InvalidSpec(
@@ -642,7 +688,7 @@ impl MissionRuntimeBackend for KubernetesJobBackend {
                 "/api/v1/namespaces/{}/pods?labelSelector=job-name%3D{job_name}",
                 self.binding.namespace()
             );
-            let (status, value) = self.transport.get_json(&path).await?;
+            let (status, value) = self.transport.get_json(&path, purpose).await?;
             if status == 404 {
                 return Ok(Vec::new());
             }
@@ -905,6 +951,9 @@ fn parse_owned_job_pods(
     }
     Ok(pods)
 }
+
+#[cfg(all(test, unix))]
+mod permit_tests;
 
 #[cfg(test)]
 mod tests {

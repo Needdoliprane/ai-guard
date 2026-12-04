@@ -29,9 +29,9 @@ use crate::{
     redaction::Redactor,
     runtime::kubernetes::{
         DeleteJobOutcome, JobLaunchSpec, KubernetesAuthorityV1, KubernetesCredentials,
-        KubernetesError, KubernetesJobBackend, KubernetesJobError, MissionResourceProfileV1,
-        MissionRuntimeBackend, ObservedJob, ObservedJobPod, ProjectedTokenSpec,
-        RuntimeClassObservation, deterministic_job_name, valid_immutable_image,
+        KubernetesError, KubernetesJobBackend, KubernetesJobError, MissionRequestPurpose,
+        MissionResourceProfileV1, MissionRuntimeBackend, ObservedJob, ObservedJobPod,
+        ProjectedTokenSpec, RuntimeClassObservation, deterministic_job_name, valid_immutable_image,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -1145,7 +1145,7 @@ impl AifmService {
             self.invalidate_k8s_read_cache(&existing.job_name);
             let observed = self
                 .backend
-                .get_job(&existing.job_name)
+                .get_job_for(MissionRequestPurpose::Mutation, &existing.job_name)
                 .await
                 .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
             if let Some(job) = observed {
@@ -1159,7 +1159,12 @@ impl AifmService {
                     self.clock.now_unix(),
                 )?;
                 let reconciled = self
-                    .reconcile_operation_row(with_job, &identity.credential_id, false)
+                    .reconcile(
+                        with_job,
+                        &identity.credential_id,
+                        MissionRequestPurpose::Mutation,
+                        false,
+                    )
                     .await?;
                 return Ok((StatusCode::OK, reconciled));
             }
@@ -1221,7 +1226,12 @@ impl AifmService {
         }
 
         let reconciled = self
-            .reconcile_operation_row(existing, &identity.credential_id, false)
+            .reconcile(
+                existing,
+                &identity.credential_id,
+                MissionRequestPurpose::Mutation,
+                false,
+            )
             .await?;
         Ok((StatusCode::OK, reconciled))
     }
@@ -1278,13 +1288,23 @@ impl AifmService {
                     self.clock.now_unix(),
                 )?;
                 let reconciled = self
-                    .reconcile_operation_row(with_job, &identity.credential_id, false)
+                    .reconcile(
+                        with_job,
+                        &identity.credential_id,
+                        MissionRequestPurpose::Mutation,
+                        false,
+                    )
                     .await?;
                 Ok((StatusCode::ACCEPTED, reconciled))
             }
             Err(KubernetesJobError::AlreadyExists) => {
                 let reconciled = self
-                    .reconcile_operation_row(reserved, &identity.credential_id, false)
+                    .reconcile(
+                        reserved,
+                        &identity.credential_id,
+                        MissionRequestPurpose::Mutation,
+                        false,
+                    )
                     .await?;
                 Ok((StatusCode::ACCEPTED, reconciled))
             }
@@ -1522,7 +1542,11 @@ impl AifmService {
         // 11-005: If job_uid is still unrecorded (lost CREATE response), look it up
         // and NEVER swallow get_job errors! Propagate failures as 503 retryable.
         if row.job_uid.is_none() {
-            match self.backend.get_job(&row.job_name).await {
+            match self
+                .backend
+                .get_job_for(MissionRequestPurpose::Mutation, &row.job_name)
+                .await
+            {
                 Ok(Some(job)) => {
                     row = self.store.record_job_created(
                         row.operation_id,
@@ -1563,13 +1587,18 @@ impl AifmService {
                     // foreign Job with a different UID now holds the name AND zero
                     // Pods belong to the original job_uid, confirm cleanup & release
                     // quota without deleting the foreign recreated Job.
-                    let current_job =
-                        self.backend.get_job(&row.job_name).await.map_err(|_| {
-                            AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable)
-                        })?;
+                    let current_job = self
+                        .backend
+                        .get_job_for(MissionRequestPurpose::Mutation, &row.job_name)
+                        .await
+                        .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
                     let orig_pods = self
                         .backend
-                        .observe_job_pods(&row.job_name, &job_uid)
+                        .observe_job_pods_for(
+                            MissionRequestPurpose::Mutation,
+                            &row.job_name,
+                            &job_uid,
+                        )
                         .await
                         .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
                     let orig_job_gone = current_job
@@ -1673,8 +1702,24 @@ impl AifmService {
 
     pub async fn reconcile_operation_row(
         &self,
+        row: MissionOperationRow,
+        actor_id: &str,
+        use_read_cache: bool,
+    ) -> std::result::Result<MissionObservationV1, AifmServiceError> {
+        self.reconcile(
+            row,
+            actor_id,
+            MissionRequestPurpose::Observation,
+            use_read_cache,
+        )
+        .await
+    }
+
+    async fn reconcile(
+        &self,
         mut row: MissionOperationRow,
         actor_id: &str,
+        purpose: MissionRequestPurpose,
         use_read_cache: bool,
     ) -> std::result::Result<MissionObservationV1, AifmServiceError> {
         if row.terminal && row.cleanup_confirmed && row.resources_absent && !row.quota_held {
@@ -1704,7 +1749,7 @@ impl AifmService {
             Some((cached_job, _)) => (cached_job.clone(), true),
             None => (
                 self.backend
-                    .get_job(&row.job_name)
+                    .get_job_for(purpose, &row.job_name)
                     .await
                     .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?,
                 false,
@@ -1815,7 +1860,7 @@ impl AifmService {
             }
             _ => (
                 self.backend
-                    .observe_job_pods(&row.job_name, &job_uid)
+                    .observe_job_pods_for(purpose, &row.job_name, &job_uid)
                     .await
                     .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?,
                 false,
