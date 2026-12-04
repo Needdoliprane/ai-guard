@@ -550,8 +550,14 @@ struct Inner {
     status_observation_failed: std::sync::atomic::AtomicBool,
 }
 fn note_status_read_failure<T>(core: &Inner, result: &JournalResult<T>) {
-    if matches!(result, Err(error) if !matches!(error, JournalError::InvalidInput | JournalError::Busy))
-    {
+    if matches!(
+        result,
+        Err(error)
+            if !matches!(
+                error,
+                JournalError::InvalidInput | JournalError::Busy | JournalError::Interrupted
+            )
+    ) {
         core.status_observation_failed
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }

@@ -1360,7 +1360,19 @@ impl ManagedRuntime {
                 ],
                 Duration::from_secs(10),
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                let absent = error.chain().any(|source| {
+                    source
+                        .downcast_ref::<RuntimeCommandFailure>()
+                        .is_some_and(RuntimeCommandFailure::indicates_container_absent)
+                });
+                if absent {
+                    anyhow::Error::new(ContainerAbsentError(error))
+                } else {
+                    error
+                }
+            })?;
         ensure!(!output.truncated, "runtime inspection exceeds its bound");
         Ok(output)
     }
@@ -2430,7 +2442,28 @@ impl ManagedRuntime {
         Ok(())
     }
 }
-fn stopped_process(observed: &ContainerObservation) -> bool {
+#[derive(Debug)]
+struct ContainerAbsentError(anyhow::Error);
+
+impl std::fmt::Display for ContainerAbsentError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("runtime confirmed container is absent")
+    }
+}
+impl std::error::Error for ContainerAbsentError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+pub(crate) fn is_container_absent_error(error: &anyhow::Error) -> bool {
+    error.is::<ContainerAbsentError>()
+        || error
+            .chain()
+            .any(|source| source.downcast_ref::<ContainerAbsentError>().is_some())
+}
+
+pub(crate) fn stopped_process(observed: &ContainerObservation) -> bool {
     observed.process.running == Some(false)
         && matches!(
             observed.process.status.as_deref(),
@@ -2557,7 +2590,7 @@ fn podman_target_args(endpoint: &str) -> Result<Vec<String>> {
     Ok(vec!["--remote".into(), "--url".into(), endpoint.into()])
 }
 
-fn validate_endpoint(kind: RuntimeKind, endpoint: &str) -> Result<()> {
+pub(crate) fn validate_endpoint(kind: RuntimeKind, endpoint: &str) -> Result<()> {
     if kind == RuntimeKind::Podman && endpoint == "local" {
         return Ok(());
     }

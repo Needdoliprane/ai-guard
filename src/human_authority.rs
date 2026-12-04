@@ -38,7 +38,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fmt,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
@@ -271,8 +274,18 @@ struct Owner {
     manifest_identity: PrivateEntryIdentity,
     configuration_files: Vec<RetainedConfigurationFile>,
     gate: Arc<RwLock<()>>,
+    writers_waiting: AtomicUsize,
     state: Arc<Mutex<OwnerState>>,
     drained: Notify,
+}
+
+/// Decrements `Owner::writers_waiting` on drop (including early return or panic)
+/// so new `try_read_epoch` callers cannot starve a waiting writer.
+struct WriterWaitingGuard<'a>(&'a Owner);
+impl Drop for WriterWaitingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.writers_waiting.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct RetainedSource {
@@ -452,6 +465,7 @@ impl OwnedHumanSources {
             manifest_identity,
             configuration_files,
             gate: Arc::new(RwLock::new(())),
+            writers_waiting: AtomicUsize::new(0),
             state: Arc::new(Mutex::new(OwnerState {
                 invalid: false,
                 closing: false,
@@ -544,6 +558,8 @@ impl OwnedHumanSources {
         wait: Duration,
     ) -> Result<HumanSourcesWriteEpoch, HumanAuthorityFailure> {
         self.owner.check_admission()?;
+        self.owner.writers_waiting.fetch_add(1, Ordering::AcqRel);
+        let _waiting = WriterWaitingGuard(&self.owner);
         let bounded = wait.min(MAX_TRANSITION_GATE_WAIT);
         let guard = tokio::time::timeout(bounded, self.owner.gate.clone().write_owned())
             .await
@@ -555,8 +571,43 @@ impl OwnedHumanSources {
         })
     }
 
+    /// Fair bounded blocking acquisition for an exclusive write epoch. While
+    /// waiting, `writers_waiting > 0` makes new `try_read_epoch` calls back off
+    /// immediately with `GateBusy` so overlapping SSE/read loops cannot starve
+    /// admin mutations or STOP requests. Safe on any thread (blocking, async
+    /// worker, or non-Tokio test thread).
+    pub(crate) fn write_epoch_blocking(
+        &self,
+        wait: Duration,
+        poll: Duration,
+        mut on_busy: impl FnMut(),
+    ) -> Result<HumanSourcesWriteEpoch, HumanAuthorityFailure> {
+        self.owner.check_admission()?;
+        self.owner.writers_waiting.fetch_add(1, Ordering::AcqRel);
+        let _waiting = WriterWaitingGuard(&self.owner);
+        let deadline = Instant::now() + wait;
+        loop {
+            match self.try_write_epoch() {
+                Err(HumanAuthorityFailure::GateBusy) if Instant::now() < deadline => {
+                    on_busy();
+                    std::thread::sleep(
+                        poll.min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                }
+                result => return result,
+            }
+        }
+    }
+
+    pub(crate) fn has_writer_waiting(&self) -> bool {
+        self.owner.writers_waiting.load(Ordering::Acquire) > 0
+    }
+
     pub fn try_read_epoch(&self) -> Result<HumanSourcesReadEpoch, HumanAuthorityFailure> {
         self.owner.check_admission()?;
+        if self.owner.writers_waiting.load(Ordering::Acquire) > 0 {
+            return Err(HumanAuthorityFailure::GateBusy);
+        }
         let guard = self
             .owner
             .gate
@@ -750,6 +801,10 @@ impl OwnedMysqlSourceToken {
 impl HumanSourcesReadEpoch {
     pub fn check(&self) -> Result<(), HumanAuthorityFailure> {
         self.lease.check()
+    }
+
+    pub(crate) fn has_writer_waiting(&self) -> bool {
+        self.lease.owner.writers_waiting.load(Ordering::Acquire) > 0
     }
 
     pub fn validate_source(&self, token: &OwnedSourceToken) -> Result<(), HumanAuthorityFailure> {

@@ -563,6 +563,9 @@ blocked. Never delete audit or release quota without its mandatory record.
 
 ## Maintain session reservations: schema 10 to 11
 
+> [!NOTE]
+> **Historical (removed in V1):** `agentsandbox migrate-control` and legacy SQLite schemas 1–14 were removed in native V1. New installations initialize a fresh Store15/Store16 owned source with `agentsandbox human-sources initialize-native` (see [Identity](../identity/README.md)) and enroll Kubernetes brokers through `agentsandbox human-sources broker-identity enroll --runtime-kind kubernetes` (see [Owned federation control](../federation-control/README.md)). Keep any historical format 10–13 store archived read-only.
+
 Use a matched product binary for gateway, brokers, clients, dashboard and
 offline maintenance. Older binaries cannot open 11. First follow the existing
 [sequential migrations through 10](../identity/WORKERS.md#upgrade-the-existing-storage-explicitly)
@@ -598,6 +601,9 @@ exclusive workspace/transport and real cluster confinement remain unqualified;
 this storage/configuration procedure closes no production gate.
 
 ## Maintain the audit database: schema 8 to 9
+
+> [!NOTE]
+> **Historical (removed in V1):** `agentsandbox migrate-control` (schema 8→9) was removed in native V1. Initialize a fresh native Store15/Store16 owned source via `agentsandbox human-sources initialize-native` instead of migrating legacy SQLite schemas.
 
 Schema 9 adds a durable held-create policy format marker to an existing,
 validated schema-8 tenant database. It adds no table, enables no admission

@@ -236,3 +236,44 @@ fn trusted_control_is_a_declared_actor_and_never_a_credential_holder() {
     };
     assert!(malformed.validate().is_err());
 }
+
+#[test]
+fn display_name_and_organization_reject_bidi_and_invisible_format_controls() {
+    let forbidden_chars = [
+        '\u{061C}', '\u{200B}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}',
+        '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        '\u{FEFF}',
+    ];
+    for ch in forbidden_chars {
+        let mut account = HumanAccountV1 {
+            version: 1,
+            principal: first(),
+            display_name: format!("Eve Admin{ch}"),
+            revision: 1,
+            active: true,
+        };
+        assert!(
+            account.validate().is_err(),
+            "display_name must reject U+{:04X}",
+            ch as u32
+        );
+        account.display_name = "Alice Vérifiée — 日本語".into();
+        account.validate().unwrap();
+
+        let mut member = membership(first());
+        member.organization_scope = format!("org{ch}admin");
+        assert!(
+            member.validate().is_err(),
+            "organization_scope must reject U+{:04X}",
+            ch as u32
+        );
+
+        let mut resource = grant();
+        resource.organization_scope = format!("org{ch}scope");
+        assert!(
+            resource.validate().is_err(),
+            "grant organization_scope must reject U+{:04X}",
+            ch as u32
+        );
+    }
+}

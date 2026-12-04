@@ -596,7 +596,10 @@ rejection_enum!(RejectionPhaseV1 {
 rejection_enum!(RejectionCodeV1 {
     PreparationFailed,
     CancelledBeforeAcceptance,
-    DecisionUnavailable
+    DecisionUnavailable,
+    NeedsReconciliation,
+    Unavailable,
+    SecretPolicyRefused,
 });
 
 pub struct RejectionReceiptV1 {

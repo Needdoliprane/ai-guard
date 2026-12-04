@@ -122,17 +122,51 @@ impl OwnedHumanGateway {
     ) -> OwnedChecked<T> {
         self.owned_coverage()?;
         let source = self.sources.get(index).ok_or(Code::SourceRebuildRequired)?;
-        let epoch = self.owner.try_read_epoch().map_err(|failure| {
-            if matches!(
-                failure,
-                HumanAuthorityFailure::OwnerInvalid
-                    | HumanAuthorityFailure::StorageBindingMismatch
-                    | HumanAuthorityFailure::ConfigurationMismatch
-            ) {
-                self.coverage.store(INVALID, Ordering::Release);
+        // Never hold a HumanSourcesReadEpoch while Store.db is busy or a writer
+        // is waiting on the owner gate; wait politely outside the epoch first.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1_500);
+        let epoch = loop {
+            self.owned_coverage()?;
+            if (self.owner.has_writer_waiting() || store.is_db_busy())
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(
+                    WRITER_GATE_POLL
+                        .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                );
+                continue;
             }
-            authority(failure)
-        })?;
+            match self.owner.try_read_epoch() {
+                Ok(epoch) => {
+                    if store.is_db_busy() && std::time::Instant::now() < deadline {
+                        drop(epoch);
+                        std::thread::sleep(
+                            WRITER_GATE_POLL
+                                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                        );
+                        continue;
+                    }
+                    break epoch;
+                }
+                Err(HumanAuthorityFailure::GateBusy) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(
+                        WRITER_GATE_POLL
+                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                    );
+                }
+                Err(failure) => {
+                    if matches!(
+                        failure,
+                        HumanAuthorityFailure::OwnerInvalid
+                            | HumanAuthorityFailure::StorageBindingMismatch
+                            | HumanAuthorityFailure::ConfigurationMismatch
+                    ) {
+                        self.coverage.store(INVALID, Ordering::Release);
+                    }
+                    return Err(authority(failure));
+                }
+            }
+        };
         let access = HumanSourceAccess::read(&epoch, source)
             .map_err(|error| store.owned_failure_code(&error))?;
         let expected = self

@@ -1178,3 +1178,87 @@ async fn outstanding_counts_each_caller_awaiting_the_actor_until_its_reply_or_ca
     assert_eq!(loaded.head(), job.head());
     assert_eq!(writer.outstanding(), 0, "a replied caller is released");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_status_reads_and_rejected_siblings_do_not_falsely_fail_healthy_job() {
+    let (_root, journal) = private_journal();
+    let job = accepted(&journal);
+    let operation = job.operation_id();
+
+    // Create a sibling rejected job in the same profile journal (matching a
+    // pre-start rejection before a healthy owned job runs).
+    let rejected_op = Uuid::new_v4();
+    let ReserveResult::New(ticket) = journal
+        .reserve(rejected_op, br#"{"rejected_sibling":true}"#)
+        .unwrap()
+    else {
+        panic!("fresh sibling reservation");
+    };
+    journal
+        .reject(
+            ticket,
+            RejectionPhaseV1::SubmissionPreparation,
+            RejectionCodeV1::PreparationFailed,
+        )
+        .unwrap();
+
+    let writer = WriterClient::start(journal.clone(), 16, Duration::from_secs(10)).unwrap();
+    let seeded = writer
+        .last_confirmed_status(operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(seeded.entry().failure_count(), 0);
+
+    // Background retirement-audit sweeps probe all known jobs, including
+    // rejected siblings; that must never taint the healthy running job's status.
+    let _ = writer.stops().pending_retirement_events(rejected_op).await;
+    let _ = writer.stops().recovery_status(rejected_op).await;
+    let after_sibling = writer
+        .last_confirmed_status(operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_sibling.entry().failure_count(), 0);
+
+    // Abandoning a read-only Status waiter while the writer is busy must not
+    // taint status_cache either.
+    let pause = writer.pause_for_test().await.unwrap();
+    {
+        let pending_read = writer.status(operation);
+        tokio::pin!(pending_read);
+        assert!(pending_read.as_mut().now_or_never().is_none());
+    }
+    drop(pause);
+
+    // Concurrently append lifecycle revisions while hammering status reads.
+    let mut head = job.head().clone();
+    let next = lifecycle(&journal, &job);
+    let reader_writer = writer.clone();
+    let reader = tokio::spawn(async move {
+        for _ in 0..40 {
+            let status = reader_writer
+                .last_confirmed_status(operation)
+                .await
+                .expect("healthy running job status must never return Corrupt/NeedsReconciliation")
+                .expect("accepted job must remain visible");
+            assert_eq!(status.entry().failure_count(), 0);
+            tokio::task::yield_now().await;
+        }
+    });
+    for _ in 0..8 {
+        let receipt = writer
+            .advance_lifecycle(operation, head, next.clone())
+            .await
+            .unwrap();
+        head = receipt.head().clone();
+    }
+    reader.await.unwrap();
+    let final_status = writer
+        .last_confirmed_status(operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(final_status.entry().head(), Some(&head));
+    assert_eq!(final_status.entry().failure_count(), 0);
+}

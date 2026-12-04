@@ -320,6 +320,13 @@ impl Store {
                 let payload_json = row.get_ref(1)?.as_str()?;
                 let binding: crate::workload::WorkloadBinding =
                     serde_json::from_str(payload_json)?;
+                anyhow::ensure!(
+                    crate::audit::constant_time_eq(
+                        binding.sha256_digest.as_bytes(),
+                        value.as_bytes(),
+                    ),
+                    "workload binding digest mismatch"
+                );
                 let crate::workload::WorkloadSubjectV1::Broker {
                     broker_id,
                     incarnation_id,
@@ -338,6 +345,10 @@ impl Store {
                     continue;
                 };
                 let broker: crate::broker_registry::BrokerV1 = serde_json::from_str(&broker_json)?;
+                anyhow::ensure!(
+                    broker.broker_id == *broker_id,
+                    "broker registry identity mismatch"
+                );
                 if broker.revoked
                     || broker.credential_id != binding.credential_id
                     || broker.incarnation_id != *incarnation_id

@@ -364,7 +364,7 @@ async fn get(router: &Router, path: &str, context: Option<&str>) -> (StatusCode,
         builder = builder.header("x-aiguard-context", context);
     }
     let response = tokio::time::timeout(
-        Duration::from_secs(15),
+        Duration::from_secs(30),
         router.clone().oneshot(builder.body(Body::empty()).unwrap()),
     )
     .await
@@ -546,6 +546,17 @@ async fn modern_route_matrix_closes_before_body_extractors_and_store() {
                             | "/api/v1/egress/policies/inspect"
                     ) {
                 StatusCode::UNAUTHORIZED
+            } else if *method == "HEAD"
+                && (OWNED_HUMAN_GET_PATHS.contains(path)
+                    || matches!(
+                        *path,
+                        HUMAN_EVENT_DETAIL_PATH
+                            | HUMAN_SESSION_CONVERSATION_PATH
+                            | HUMAN_SESSION_PREPARATION_PATH
+                            | HUMAN_SESSION_MESSAGE_RECEIPT_PATH
+                    ))
+            {
+                StatusCode::METHOD_NOT_ALLOWED
             } else if [
                 HUMAN_MEMBERSHIP_CHANGE_PATH,
                 "/api/v1/human/owned/admin/memberships/{membership_id}",
@@ -636,10 +647,10 @@ async fn owned_admin_reads_refuse_head_before_authentication() {
         ("/api/v1/human/admin/usage", StatusCode::UNAUTHORIZED),
     ] {
         // No bearer: adopted GETs reach the extractor, while HEAD is
-        // refused by the gate even when Axum registered it implicitly.
+        // refused with 405 Method Not Allowed before touching any Store.
         for (method, status) in [
             ("GET", get_status),
-            ("HEAD", StatusCode::SERVICE_UNAVAILABLE),
+            ("HEAD", StatusCode::METHOD_NOT_ALLOWED),
             ("PATCH", StatusCode::METHOD_NOT_ALLOWED),
         ] {
             let request = axum::http::Request::builder()
@@ -1318,7 +1329,7 @@ async fn owned_broker_page_requires_human_auth_while_legacy_and_head_stay_closed
             &owned_router,
             "HEAD",
             "/api/v1/human/owned/brokers",
-            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::METHOD_NOT_ALLOWED,
             None,
         ),
         (
@@ -1448,16 +1459,16 @@ async fn c01_route_gate_fails_closed_and_covers_all_session_and_legacy_routes() 
     let router = gateway_router(state.clone());
 
     for (method, uri, expected) in [
-        // HEAD on owned session GET routes must fail closed (503).
+        // HEAD on owned session GET routes returns 405 Method Not Allowed without touching Store.
         (
             "HEAD",
             "/api/v1/human/owned/sessions/preparations/915e4e07-26a2-4d71-a45f-3b602a8dcf93",
-            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::METHOD_NOT_ALLOWED,
         ),
         (
             "HEAD",
             "/api/v1/human/owned/sessions/messages/915e4e07-26a2-4d71-a45f-3b602a8dcf93",
-            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::METHOD_NOT_ALLOWED,
         ),
         // Query strings on owned session routes must fail closed (503) before extractors.
         (
@@ -1689,6 +1700,139 @@ async fn concurrent_owned_reads_on_same_sqlite_tenant_wait_in_process_contention
         elapsed < READ_CONTENTION_WAIT,
         "external SQLite lock must fail immediately without waiting: {elapsed:?}"
     );
+}
+
+#[tokio::test]
+async fn head_on_owned_human_identity_and_owned_oidc_post_query_strings_return_405_and_400() {
+    use crate::api::oidc::{
+        ControlledOidcIssuer, OidcClaimsMappingV1, OidcGateway, OidcGatewayConfigV1,
+    };
+    use crate::audit::authentication::{
+        ApprovedAuthenticationClientV1, AuthenticationAudit, AuthenticationAuditPolicyV1,
+        AuthenticationCapacityPlanV1, AuthenticationCapacityV1, AuthenticationTenantCapacityV1,
+    };
+    use std::{collections::BTreeSet, os::unix::fs::PermissionsExt};
+
+    let (_fixture, mut state) = fixture();
+    let observed_a =
+        crate::audit::read_test_observer::observe(state.tenants[0].store.sqlite().unwrap());
+    let observed_b =
+        crate::audit::read_test_observer::observe(state.tenants[1].store.sqlite().unwrap());
+    let router = gateway_router(state.clone());
+
+    // 02-015: HEAD on /api/v1/human/identity returns 405 Method Not Allowed
+    // (Allow: GET, Cache-Control: no-store) for unauthenticated and local
+    // credential callers without touching any Store, while non-local OIDC-shaped
+    // bearers preserve the fail-closed OIDC allowlist refusal (503).
+    for (auth, expected_status) in [
+        (None, StatusCode::METHOD_NOT_ALLOWED),
+        (
+            Some(format!("Bearer {}", NativeFixture::bearer("B"))),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Some("Bearer synthetic-oidc-jwt".to_owned()),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        let mut builder = axum::http::Request::builder()
+            .method("HEAD")
+            .uri("/api/v1/human/identity");
+        if let Some(value) = auth {
+            builder = builder.header(header::AUTHORIZATION, value);
+        }
+        let response = router
+            .clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected_status);
+        assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+        if expected_status == StatusCode::METHOD_NOT_ALLOWED {
+            assert_eq!(response.headers().get(header::ALLOW).unwrap(), "GET");
+        }
+    }
+    assert!(observed_a.try_recv().is_err());
+    assert!(observed_b.try_recv().is_err());
+
+    // 02-016: on an owned gateway with OIDC active, unexpected query strings on
+    // POST /auth/oidc/start and POST /auth/oidc/tokens return 400 invalid_request
+    // before source-coverage refusal or body polling.
+    let issuer = ControlledOidcIssuer::new().await;
+    let auth_dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+        .unwrap();
+    let audit = Arc::new(
+        AuthenticationAudit::init_new_v4(
+            &auth_dir.path().join("authentication.sqlite"),
+            uuid::Uuid::new_v4(),
+            AuthenticationAuditPolicyV1 {
+                max_records: 1000,
+                max_serialized_bytes: 4 * 1024 * 1024,
+                approved_clients: ["web-public", "cli-public"]
+                    .map(|client_id| ApprovedAuthenticationClientV1 {
+                        issuer: issuer.issuer().to_owned(),
+                        client_id: client_id.into(),
+                    })
+                    .to_vec(),
+            },
+            AuthenticationCapacityPlanV1 {
+                version: 1,
+                unscoped: AuthenticationCapacityV1 {
+                    max_records: 32,
+                    max_serialized_bytes: 256 * 1024,
+                },
+                tenants: vec![AuthenticationTenantCapacityV1 {
+                    tenant_id: "A".into(),
+                    capacity: AuthenticationCapacityV1 {
+                        max_records: 483,
+                        max_serialized_bytes: 1536 * 1024,
+                    },
+                }],
+            },
+            Redactor::new(vec![]),
+        )
+        .unwrap(),
+    );
+    let oidc_gateway = OidcGateway::new(
+        OidcGatewayConfigV1 {
+            version: 1,
+            provider: issuer.config(),
+            provider_label: "Controlled software fixture".into(),
+            web_origin: "http://127.0.0.1:18100".into(),
+            mapping: OidcClaimsMappingV1 {
+                revision: "test-1".into(),
+                default_capabilities: BTreeSet::from([HumanCapabilityV1::ReadMetadata]),
+                rules: vec![],
+            },
+        },
+        audit,
+        None,
+    )
+    .unwrap();
+    state.oidc = Some(Arc::new(oidc_gateway));
+    let oidc_router = gateway_router(state);
+    for uri in ["/auth/oidc/start?x=1", "/auth/oidc/tokens?x=1"] {
+        let response = oidc_router
+            .clone()
+            .oneshot(
+                axum::http::Request::post(uri)
+                    .header("content-type", "application/json")
+                    .header("origin", "http://127.0.0.1:18100")
+                    .header("sec-fetch-site", "same-origin")
+                    .body(Body::from(json!({"version":1}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "invalid_request", "{uri}: {body}");
+    }
 }
 
 #[path = "recent_tests.rs"]

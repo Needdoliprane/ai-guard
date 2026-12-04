@@ -528,6 +528,13 @@ pub(super) struct ReplyEnvelopeV1 {
     pub(super) reply: BrokerReplyV1,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandDeliveryStatusV1 {
+    Delivered,
+    NeedsReconciliation,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum BrokerReplyV1 {
@@ -581,6 +588,17 @@ pub enum BrokerReplyV1 {
         input_hash: String,
         revision: u64,
         checkpoint_hash: String,
+    },
+    /// Cancellation was durably committed to the broker journal, with an
+    /// explicit status reporting whether runtime stop delivery completed or
+    /// awaits reconciliation.
+    CancelAcknowledged {
+        operation_id: Uuid,
+        command_id: Uuid,
+        input_hash: String,
+        revision: u64,
+        checkpoint_hash: String,
+        delivery_status: CommandDeliveryStatusV1,
     },
     /// Only the signal is audit-ACKed. This does not assert Closing or Final.
     AbandonRequested {

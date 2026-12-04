@@ -634,6 +634,8 @@ fn copy_public_build_source(destination: &Path) {
         "front/src/main.ts",
         "front/src/style.css",
         "front/public/favicon.svg",
+        "front/public/favicon.ico",
+        "front/public/apple-touch-icon.png",
         "policies/default.json",
     ] {
         fs::copy(repository.join(file), destination.join(file)).unwrap();

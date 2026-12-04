@@ -488,11 +488,18 @@ impl ClientState {
             .map_err(|_| WriterDispatchFailure::NotQueued(WriterCallFailure::Unavailable))?;
         let (reply, receive) = oneshot::channel();
         let command = command(reply);
-        // These commands inspect durable state. The actor applies its
-        // integrity checks even when the reader abandons the response.
+        // Read-only commands inspect durable state without mutating the
+        // journal. The actor applies its integrity checks even when a reader
+        // drops or times out its response waiter during concurrent appends.
         let retain_status_on_lost_reply = matches!(
             &command,
-            Command::ReadResult { .. }
+            Command::Load { .. }
+                | Command::Status { .. }
+                | Command::ReadResult { .. }
+                | Command::List { .. }
+                | Command::CancelStopProjection { .. }
+                | Command::RecoveryStatus { .. }
+                | Command::RecoveryInventory { .. }
                 | Command::PendingRetirementEvents { .. }
                 | Command::FenceEgressReleaseHead { .. }
         );
@@ -1255,6 +1262,9 @@ impl WriterClient {
     }
     pub(crate) fn invalidate_status_projection(&self) {
         self.0.status_cache.invalidate();
+    }
+    pub(crate) fn status_cache_corrupted(&self) -> bool {
+        self.0.status_cache.has_strict_failure()
     }
     pub(crate) fn bind_status_service(&self, fenced: &Arc<AtomicBool>, stopping: &Arc<AtomicBool>) {
         self.0

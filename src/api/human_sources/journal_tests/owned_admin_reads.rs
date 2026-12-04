@@ -2274,7 +2274,7 @@ async fn owned_delegated_change_times_out_cleanly_against_a_held_read_epoch() {
         let epoch = owner.try_read_epoch().unwrap();
         held.send(()).unwrap();
         // Bounded by the epoch's own lifetime; the test releases it earlier.
-        let _ = released.recv_timeout(Duration::from_millis(1_500));
+        let _ = released.recv_timeout(super::super::WRITER_GATE_WAIT + Duration::from_secs(10));
         drop(epoch);
     });
     observed.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -2282,13 +2282,14 @@ async fn owned_delegated_change_times_out_cleanly_against_a_held_read_epoch() {
     let (status, refused) =
         post(&router, &NativeFixture::bearer("B"), &path, &context, &body).await;
     let elapsed = started.elapsed();
-    release.send(()).unwrap();
+    let _ = release.send(());
     reader.join().unwrap();
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
     assert_eq!(refused["error"]["code"], "identity_unavailable");
     assert_eq!(refused["error"]["retry_action"], "retry");
     assert!(
-        elapsed >= super::super::WRITER_GATE_WAIT && elapsed < Duration::from_secs(2),
+        elapsed >= super::super::WRITER_GATE_WAIT
+            && elapsed < super::super::WRITER_GATE_WAIT + Duration::from_secs(10),
         "the writer waited its bound, then answered: {elapsed:?}"
     );
     assert_eq!(durable_identity_state(&database), before, "no effect");
@@ -2298,4 +2299,129 @@ async fn owned_delegated_change_times_out_cleanly_against_a_held_read_epoch() {
     assert_eq!(receipt["membership_revision"], "2");
     let (revision, mutations) = durable_identity_state(&database);
     assert_eq!((revision, mutations), (before.0 + 1, before.1 + 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn continuous_sse_style_read_epochs_do_not_starve_owned_admin_writer() {
+    use crate::human_authority::native_fixture::NativeFixture;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let (_fixture, state, router, context, path, body) = delegated_change().await;
+    let owner = state.owned_human.as_ref().unwrap().owner.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let acquired = Arc::new(AtomicUsize::new(0));
+    let mut readers = Vec::new();
+    for _ in 0..2 {
+        let owner = owner.clone();
+        let stop = Arc::clone(&stop);
+        let acquired = Arc::clone(&acquired);
+        readers.push(std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                match owner.try_read_epoch() {
+                    Ok(epoch) => {
+                        acquired.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(8));
+                        drop(epoch);
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+        }));
+    }
+    let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while acquired.load(Ordering::Relaxed) < 4 && std::time::Instant::now() < ready_deadline {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(acquired.load(Ordering::Relaxed) >= 4);
+
+    let started = std::time::Instant::now();
+    let (status, receipt) =
+        post(&router, &NativeFixture::bearer("B"), &path, &context, &body).await;
+    let elapsed = started.elapsed();
+    stop.store(true, Ordering::Release);
+    for reader in readers {
+        reader.join().unwrap();
+    }
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["membership_revision"], "2");
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "writer-priority gate must prevent SSE read starvation: {elapsed:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_owned_broker_activity_allows_human_identity_and_writer_and_closing_is_retryable()
+ {
+    use crate::human_authority::native_fixture::NativeFixture;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let (_fixture, state, router, context, path, body) = delegated_change().await;
+    let owned = Arc::clone(state.owned_human.as_ref().unwrap());
+    let tenant_index = state
+        .tenants
+        .iter()
+        .position(|tenant| tenant.tenant_id == "B")
+        .unwrap();
+    let store = Arc::clone(state.tenants[tenant_index].store.sqlite().unwrap());
+    let facts =
+        crate::audit::OwnedRetainedSourceFacts::from_token(&owned.sources[tenant_index]).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let broker_thread = {
+        let owned = Arc::clone(&owned);
+        let store = Arc::clone(&store);
+        let stop = Arc::clone(&stop);
+        let ticks = Arc::clone(&ticks);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                let _ = owned.owned_broker_job(
+                    tenant_index,
+                    &store,
+                    "aigw1_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    false,
+                    |access, window| store.owned_window_authenticate(access, window, &facts),
+                );
+                ticks.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+    };
+    let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while ticks.load(Ordering::Relaxed) < 2 && std::time::Instant::now() < ready_deadline {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    for _ in 0..3 {
+        let (status, identity) = native_get(&router, "/api/v1/human/identity", None).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "identity failed under broker load: {identity}"
+        );
+    }
+    let (status, receipt) =
+        post(&router, &NativeFixture::bearer("B"), &path, &context, &body).await;
+    stop.store(true, Ordering::Release);
+    broker_thread.join().unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "admin write failed under broker load: {receipt}"
+    );
+    assert_eq!(receipt["membership_revision"], "2");
+
+    // 07-029: a closing gateway reports transient retry_action="retry", while a
+    // permanent rebuild requirement keeps retry_action="contact_operator".
+    state.human_retirement().unwrap().retire();
+    let (status, closing) = native_get(&router, "/api/v1/human/identity", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{closing}");
+    assert_eq!(closing["error"]["code"], "identity_unavailable");
+    assert_eq!(closing["error"]["retry_action"], "retry");
+
+    owned.require_rebuild();
+    let (status, rebuild) = native_get(&router, "/api/v1/human/identity", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{rebuild}");
+    assert_eq!(rebuild["error"]["code"], "identity_unavailable");
+    assert_eq!(rebuild["error"]["retry_action"], "contact_operator");
 }

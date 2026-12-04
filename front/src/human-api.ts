@@ -11,6 +11,7 @@ import { parseSessionLaunchReceipt, parseSessionPrepareReceipt, sessionLaunchBod
   type SessionLaunchReceipt, type SessionLaunchRequest, type SessionPrepareReceipt, type SessionPrepareRequest } from "./session-launch-model.ts";
 import { parseSessionConversation, parseSessionMessageReceipt, sessionMessageAvailable, sessionMessageBody, sessionMessageUrls,
   type SessionConversationViewV1, type SessionMessageReceipt, type SessionMessageRequest } from "./session-message-model.ts";
+import { parseSessionStopReceipt, sessionStopBody, sessionStopUrl, type SessionStopReceipt } from "./session-stop-model.ts";
 
 export class HumanSuperseded extends Error { constructor() { super("Lecture abandonnée après changement de contexte."); } }
 export class HumanApiError extends Error {
@@ -149,6 +150,7 @@ export class HumanApiClient {
       !/^\/api\/v1\/human\/admin\/(memberships|quota|usage|configuration|grants)(?:\?[^#]*)?$/.test(path) &&
       !(body !== undefined && /^\/api\/v1\/human\/admin\/memberships\/[0-9a-fA-F-]{36}$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/owned\/sessions\/(prepare|launch)$/.test(path)) &&
+      !(body !== undefined && /^\/api\/v1\/human\/owned\/sessions\/[0-9a-f-]{36}\/stop$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/owned\/sessions\/messages$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/owned\/sessions\/preparations\/[0-9a-f-]{36}$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/owned\/sessions\/[0-9a-f-]{36}\/conversation$/.test(path)) &&
@@ -401,6 +403,17 @@ export class HumanApiClient {
     this.#served(snapshot, "session_launch_prepare");
     const body = await this.#json(await this.#request(sessionLaunchUrls.preparation(operationId), snapshot, signal), snapshot, ADMIN_PAGE_BYTES);
     return this.#finishRead(parseSessionPrepareReceipt(body.value, { operationId }), snapshot, signal);
+  }
+  /**
+   * Durably request the single STOP of a session (`POST /api/v1/human/owned/sessions/{session_id}/stop`).
+   * The control revalidates the personal context, grant ownership or `stop_session` metadata share, and
+   * mandatory audit before returning the receipt; a later call returns the committed first STOP.
+   */
+  async sessionStop(sessionId: string, operationId: string, signal?: AbortSignal): Promise<SessionStopReceipt> {
+    const snapshot = this.#snapshot(true);
+    const text = sessionStopBody({ version: 1, operation_id: operationId });
+    const body = await this.#json(await this.#request(sessionStopUrl(sessionId), snapshot, signal, false, text), snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parseSessionStopReceipt(body.value, { operationId, sessionId }), snapshot, signal);
   }
   /** Read the current conversation channel facts from the owned source. */
   async sessionConversation(sessionId: string, signal?: AbortSignal): Promise<SessionConversationViewV1> {

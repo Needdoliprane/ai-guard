@@ -91,7 +91,7 @@ This human registry differs from private Registry2 below and the local IPC `brok
 
 `broker serve --config` loads this registry to enforce the runtime, image, policy, filesystem roots and provider references. The client flag `--broker-config` resolves the IPC target and token file for the selected profile. The commands read registry values directly from the JSON file. The server enforces those controls. `--profile` on broker client commands and `--broker-profile` on `run` select a registry `id`. The decision policy comes from `policy_profile`.
 
-The following is a **complete Registry wire version2 template** for a new Docker installation. Replace every `<...>` value and every `/absolute/...` reference with reviewed installation values before loading it. The two UUID placeholders must be non-nil UUIDs; the installation UUID is newly assigned to this installation, while the namespace UUID and tenant come from the real authenticated control. Paths and the image are illustrative references, not installed resources. No credential value belongs in this JSON.
+The following is a **complete V1 owned Registry wire version2 template** for a new Docker installation (for Podman, set `"runtime": "podman"`, `"runtime_program": "/absolute/approved/podman"`, `"runtime_endpoint"` to your Podman socket or `"local"`, and `"prearmed_start_profile": { "version": 1, "mode": "podman_minimal" }`). Replace every `<...>` value and every `/absolute/...` reference with reviewed installation values before loading it. The UUID placeholders must be non-nil UUIDs; `installation_id` is newly assigned to this installation, `tenant_id` and `control_namespace_uuid` come from the owned closure (`human-sources initialize-native`), and `presence_file` points to the enrolled owned broker presence config. No `runner_token_file` or raw credential value belongs in this JSON.
 
 ```json
 {
@@ -104,10 +104,11 @@ The following is a **complete Registry wire version2 template** for a new Docker
     {
       "id": "strict-docker",
       "gateway": "<actual-gateway-origin>",
-      "tenant_id": "<tenant-id-returned-by-control>",
-      "control_namespace_uuid": "<namespace-uuid-returned-by-control>",
+      "tenant_id": "<tenant-id-from-owned-closure>",
+      "control_namespace_uuid": "<namespace-uuid-from-owned-closure>",
       "config_dir": "/absolute/private/ai-guard/config",
-      "runner_token_file": "/absolute/private/ai-guard/credentials/runner",
+      "owned_execution": true,
+      "presence_file": "/absolute/private/ai-guard/broker/owned-presence.json",
       "runtime": "docker",
       "runtime_program": "/absolute/approved/docker",
       "runtime_endpoint": "unix:///absolute/engine/docker.sock",
@@ -122,6 +123,12 @@ The following is a **complete Registry wire version2 template** for a new Docker
       "manual_credential_file": null,
       "source_roots": ["/absolute/data/projects"],
       "export_roots": ["/absolute/data/exports"],
+      "launch_sources": [
+        {
+          "launch_target_id": "<native-launch-target-uuid>",
+          "source": "/absolute/data/projects/<project>"
+        }
+      ],
       "prearmed_start_profile": {
         "version": 1,
         "mode": "docker_minimal"
@@ -131,6 +138,9 @@ The following is a **complete Registry wire version2 template** for a new Docker
   "additional_control_secret_files": []
 }
 ```
+
+> [!NOTE]
+> **Historical (removed in V1):** Pre-V1 Registry v1/v2 templates omitted `owned_execution` and set `"runner_token_file": "/absolute/private/ai-guard/credentials/runner"` with shared technical runner keys. Shared `runner` keys are removed in V1; use `"owned_execution": true`, `presence_file`, `launch_sources`, and `prearmed_start_profile` (`docker_minimal` or `podman_minimal`) as shown above.
 
 All registry/profile/start-profile objects reject unknown fields. Registry2 requires `prearmed_start_profile` in **every** profile. Its closed form has exactly `version: 1` and `mode: "docker_minimal"`, `mode: "podman_minimal"`, or `mode: "legacy"`. Missing selection, unknown version/mode/field, `docker_minimal` with Podman, and `podman_minimal` with Docker are errors, never requests for a fallback.
 
@@ -259,17 +269,22 @@ The start-profile choice is used only for a **new acceptance**. An already Accep
 
 ## Start the foreground service
 
-Set these shell variables to the installation prepared above. They are command arguments, not settings automatically consumed from the environment. The credential variable contains a **path only**.
+Set these shell variables to the installation prepared above. They are command arguments, not settings automatically consumed from the environment. In V1, `broker serve` requires an explicit Full3 enforcer role (`--enforcer-full3-new <role>` on first start, `--enforcer-full3-existing <role>` on subsequent restarts, or `--recovery-only` for STOP-only recovery); legacy unsealed `broker serve` without an enforcer flag is refused.
 
 ```sh
 AIGUARD_BIN="/absolute/path/to/agentsandbox"
 AIGUARD_BROKER_CONFIG="/absolute/private/ai-guard/operator/registry.json"
-AIGUARD_BROKER_ROOT="/absolute/private/ai-guard/broker-state"
 AIGUARD_BROKER_PROFILE="strict-docker"
-AIGUARD_RUNNER_FILE="/absolute/private/ai-guard/credentials/runner"
-AIGUARD_PROJECT="/absolute/data/projects/your-project"
-"$AIGUARD_BIN" broker serve --config "$AIGUARD_BROKER_CONFIG"
+AIGUARD_ENFORCER_ROLE="full3-local"
+
+# First start (creates a fresh sealed Full3 enforcer role):
+"$AIGUARD_BIN" broker serve --config "$AIGUARD_BROKER_CONFIG" --enforcer-full3-new "$AIGUARD_ENFORCER_ROLE"
+
+# Subsequent restarts (connects to the existing sealed Full3 role):
+"$AIGUARD_BIN" broker serve --config "$AIGUARD_BROKER_CONFIG" --enforcer-full3-existing "$AIGUARD_ENFORCER_ROLE"
 ```
+
+*(Historical / removed in V1: `AIGUARD_RUNNER_FILE` and `broker serve --config "$AIGUARD_BROKER_CONFIG"` without `--enforcer-full3-new`, `--enforcer-full3-existing`, or `--recovery-only`.)*
 
 `serve` runs in the foreground. Keep it in a deliberately managed control context and use another trusted terminal for clients. It acquires a broker lease, discovers or explicitly starts the internal stop enforcer from the same binary, restores proved stop targets and publishes a private Unix endpoint. Client discovery never starts a missing broker. IPC records and sockets are service-owned implementation data; do not delete, replace or adopt them to repair a busy or unavailable service.
 
@@ -398,18 +413,33 @@ reconciliation procedures; no new CLI, service or credential is introduced.
 
 ## Submit and inspect a job
 
-In the client terminal, set the same path variables. Choose a fresh non-nil operation UUID **once**, record it and keep the same inputs for a retry. The value below must be replaced before execution.
+On a V1 owned execution profile, execute a committed native launch and inspect its journal through `--broker-config` and `--profile` (IPC envelope v2 carries no shared runner token file):
 
 ```sh
+AIGUARD_LAUNCH_OP="<committed-launch-operation-uuid>"
+"$AIGUARD_BIN" broker execute-launch --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --launch-operation-id "$AIGUARD_LAUNCH_OP"
+"$AIGUARD_BIN" broker status --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_LAUNCH_OP"
+"$AIGUARD_BIN" broker result --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_LAUNCH_OP"
+"$AIGUARD_BIN" broker list --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --limit 20
+```
+
+> [!NOTE]
+> **Historical (removed in V1):** The `broker submit --token-file "$AIGUARD_RUNNER_FILE"` examples below relied on shared technical `runner` credentials (`AIGUARD_RUNNER_FILE`) and non-owned profiles, which were removed in V1. Keep them as historical IPC v1 reference only; on V1 owned installations, provision a native launch target and execute it via `broker execute-launch` above.
+
+Historical pre-V1 `broker submit --token-file` reference (choose a fresh non-nil operation UUID **once**, record it and keep the same inputs for a retry):
+
+```sh
+# Historical (removed in V1 — requires legacy runner_token_file)
 AIGUARD_OPERATION="<new-operation-uuid>"
 "$AIGUARD_BIN" broker submit --root "$AIGUARD_BROKER_ROOT" --profile "$AIGUARD_BROKER_PROFILE" --token-file "$AIGUARD_RUNNER_FILE" --operation-id "$AIGUARD_OPERATION" --project "$AIGUARD_PROJECT" --timeout-seconds 30 -- /usr/bin/id
 "$AIGUARD_BIN" broker status --root "$AIGUARD_BROKER_ROOT" --profile "$AIGUARD_BROKER_PROFILE" --token-file "$AIGUARD_RUNNER_FILE" --operation-id "$AIGUARD_OPERATION"
 "$AIGUARD_BIN" broker list --root "$AIGUARD_BROKER_ROOT" --profile "$AIGUARD_BROKER_PROFILE" --token-file "$AIGUARD_RUNNER_FILE" --limit 20
 ```
 
-Submit accepts either manual argv after `--`, or managed selection with `--client codex|claude-code|auto`. Managed selection requires `--prompt`; its optional flags are `--auth-mode auto|api|subscription`, `--client-profile` and `--model`. Do not combine managed flags with manual argv. The default registry above disables managed clients. To use one, configure an authorized profile with `managed_clients: true`, an absolute `providers_file`, the appropriate prepared image and explicitly approved networking; then choose that profile with `--profile`. For example, after that separate preparation:
+Submit accepts either manual argv after `--`, or managed selection with `--client codex|claude-code|auto`. Managed selection requires `--prompt`; its optional flags are `--auth-mode auto|api|subscription`, `--client-profile` and `--model`. Do not combine managed flags with manual argv. The default owned registry above disables managed clients. Historical pre-V1 managed `broker submit --token-file` example:
 
 ```sh
+# Historical (removed in V1 — requires legacy runner_token_file)
 AIGUARD_BROKER_PROFILE="<configured-managed-broker-profile-id>"
 AIGUARD_OPERATION="<another-new-operation-uuid>"
 "$AIGUARD_BIN" broker submit --root "$AIGUARD_BROKER_ROOT" --profile "$AIGUARD_BROKER_PROFILE" --token-file "$AIGUARD_RUNNER_FILE" --operation-id "$AIGUARD_OPERATION" --project "$AIGUARD_PROJECT" --timeout-seconds 30 --client claude-code --auth-mode api --client-profile claude-api --model claude-haiku-5-5 --prompt "Report the top-level file names only. Do not modify files, run tests, or start subagents."
@@ -456,19 +486,32 @@ Once the broker has accepted an operation, an `Unavailable` reply to its result 
 
 ## Approve, cancel and resume with stable identities
 
-Every mutation targets the original operation. Assign a separate fresh non-nil `--command-id` to each deliberate approve, cancel, resume or export. Record it before sending; retry that same command with the same UUID and content after a lost response. Do not reuse an approval/cancel/resume/export UUID for a different command or destination. If omitted, the CLI generates and prints `Command: UUID`; keep that value for recovery.
+Every mutation targets the original operation. Assign a separate fresh non-nil `--command-id` to each deliberate cancel, export, approve or resume command. Record it before sending; retry that same command with the same UUID and content after a lost response. Do not reuse a command UUID for a different command or destination. If omitted, the CLI generates and prints `Command: UUID`; keep that value for recovery.
 
-For Review, inspect the exact outstanding request and decision, then use the full `review_request_hash` from status. The approval records an approval submission for that request and still requires a central approved decision; it is not a global Allow. A technical runner credential alone does not establish a named human author.
+On a V1 owned execution profile, use `--broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE"` (or `--broker-selection`) without `--token-file`. For local emergency STOP and status inspection:
 
 ```sh
+AIGUARD_CANCEL="<new-cancel-command-uuid>"
+"$AIGUARD_BIN" broker cancel --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_OPERATION" --command-id "$AIGUARD_CANCEL"
+"$AIGUARD_BIN" broker status --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_OPERATION"
+```
+
+> [!NOTE]
+> **Historical (removed in V1):** The `--root ... --token-file "$AIGUARD_RUNNER_FILE"` forms for `broker approve`, `broker recovery-status`, `broker recovery-inventory`, `broker recovery-relay-status`, `broker recovery-start-status`, and `broker resume` below used shared technical `runner` keys (`AIGUARD_RUNNER_FILE`), which were removed in V1. On V1 owned installations, pass `--broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE"` (envelope v2); owned `approve` and `resume` remain refused until their native slices land.
+
+For historical pre-V1 Review with a runner token, inspect the exact outstanding request and decision, then use the full `review_request_hash` from status:
+
+```sh
+# Historical (removed in V1 — requires legacy runner_token_file)
 AIGUARD_APPROVAL="<new-approval-command-uuid>"
 AIGUARD_REVIEW_HASH="<exact-outstanding-review-request-hash>"
 "$AIGUARD_BIN" broker approve --root "$AIGUARD_BROKER_ROOT" --profile "$AIGUARD_BROKER_PROFILE" --token-file "$AIGUARD_RUNNER_FILE" --operation-id "$AIGUARD_OPERATION" --command-id "$AIGUARD_APPROVAL" --request-hash "$AIGUARD_REVIEW_HASH"
 ```
 
-To request cancellation and inspect what is known:
+Historical pre-V1 cancellation and recovery-status with `--token-file "$AIGUARD_RUNNER_FILE"`:
 
 ```sh
+# Historical (removed in V1 — requires legacy runner_token_file)
 AIGUARD_CANCEL="<new-cancel-command-uuid>"
 "$AIGUARD_BIN" broker cancel --root "$AIGUARD_BROKER_ROOT" --profile "$AIGUARD_BROKER_PROFILE" --token-file "$AIGUARD_RUNNER_FILE" --operation-id "$AIGUARD_OPERATION" --command-id "$AIGUARD_CANCEL"
 "$AIGUARD_BIN" broker recovery-status --root "$AIGUARD_BROKER_ROOT" --profile "$AIGUARD_BROKER_PROFILE" --token-file "$AIGUARD_RUNNER_FILE" --operation-id "$AIGUARD_OPERATION"
@@ -482,6 +525,7 @@ A cancellation ACK is neither a terminal runtime observation nor proof of quota 
 If the operation UUID was lost, discover accepted jobs within the authenticated profile:
 
 ```sh
+# Historical (removed in V1 — requires legacy runner_token_file)
 "$AIGUARD_BIN" broker recovery-inventory --root "$AIGUARD_BROKER_ROOT" --profile "$AIGUARD_BROKER_PROFILE" --token-file "$AIGUARD_RUNNER_FILE" --limit 20
 ```
 
@@ -494,6 +538,7 @@ The response contains confirmed accepted-job UUIDs and journal heads, not runtim
 With a retained STOP-only journal, read the job’s retained relay assignment using the authenticated broker profile.
 
 ```sh
+# Historical (removed in V1 — requires legacy runner_token_file)
 "$AIGUARD_BIN" broker recovery-relay-status --root "$AIGUARD_BROKER_ROOT" --profile "$AIGUARD_BROKER_PROFILE" --token-file "$AIGUARD_RUNNER_FILE" --operation-id "$AIGUARD_OPERATION"
 ```
 
@@ -503,6 +548,7 @@ For a worker’s original START in a retained STOP-only journal, read the
 operation’s confirmed recovery facts.
 
 ```sh
+# Historical (removed in V1 — requires legacy runner_token_file)
 "$AIGUARD_BIN" broker recovery-start-status --root "$AIGUARD_BROKER_ROOT" --profile "$AIGUARD_BROKER_PROFILE" --token-file "$AIGUARD_RUNNER_FILE" --operation-id "$AIGUARD_OPERATION"
 ```
 
@@ -520,6 +566,7 @@ an existing journal before you request the START facts.
 For explicit reconciliation of the same accepted job, once the required control and runtime are available:
 
 ```sh
+# Historical (removed in V1 — requires legacy runner_token_file)
 AIGUARD_RESUME="<new-resume-command-uuid>"
 "$AIGUARD_BIN" broker resume --root "$AIGUARD_BROKER_ROOT" --profile "$AIGUARD_BROKER_PROFILE" --token-file "$AIGUARD_RUNNER_FILE" --operation-id "$AIGUARD_OPERATION" --command-id "$AIGUARD_RESUME"
 ```
@@ -536,11 +583,15 @@ The code covers Running and Stopping; targeted tests currently exercise Running 
 
 After reviewing decisions, observed results and changes, request an audited export from the accepted job. The parent directory must already exist under an allowed export root; the destination must be **new**, outside the source project and private control storage. The original is never rewritten automatically.
 
+On a V1 owned execution profile, authenticate via `--broker-config` and `--profile` (no `--token-file`):
+
 ```sh
 AIGUARD_EXPORT_COMMAND="<new-export-command-uuid>"
 AIGUARD_EXPORT="/absolute/data/exports/new-reviewed-result"
-"$AIGUARD_BIN" broker export --root "$AIGUARD_BROKER_ROOT" --profile "$AIGUARD_BROKER_PROFILE" --token-file "$AIGUARD_RUNNER_FILE" --operation-id "$AIGUARD_OPERATION" --command-id "$AIGUARD_EXPORT_COMMAND" --destination "$AIGUARD_EXPORT"
+"$AIGUARD_BIN" broker export --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_OPERATION" --command-id "$AIGUARD_EXPORT_COMMAND" --destination "$AIGUARD_EXPORT"
 ```
+
+*(Historical / removed in V1: `broker export --root "$AIGUARD_BROKER_ROOT" --profile ... --token-file "$AIGUARD_RUNNER_FILE" ...`.)*
 
 Keep the command UUID and exact destination together. An acknowledged export returns its request identity, manifest digest and file count. Review the exported content and diff before applying changes to the project. After an error or lost ACK, a destination may already have been published: preserve it, inspect status and retry only the same request. An unknown existing tree cannot be adopted as a completed export. Choose another new destination only as a separate deliberate export with a new command identity, after resolving the previous outcome.
 

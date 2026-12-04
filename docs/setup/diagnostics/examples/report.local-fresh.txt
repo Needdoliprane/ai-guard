@@ -3,28 +3,37 @@ mode       offline; nothing written; no file named as a credential was read; no 
 read       no file content
 inspected  config directory "<config>" (from --config-dir)
 inspected  provider profiles "<config>/providers.json" (default; in the config directory)
-result     OK - 0 error, 0 unknown, 0 warning; 8 not checked, 13 not available
+result     OK - 0 error, 0 unknown, 2 warning; 8 not checked, 13 not available
 
 LAYOUT
   config directory "<config>"  historical config dir
-  [info] layout.historical_config_dir
-          This directory has the historical layout created by agentsandbox init: private control
-          directories (secrets, mounted-secrets, sessions and pending) and optional decision-engine
-          projections.
+  [warning] layout.historical_config_dir
+          This directory has the historical layout created by agentsandbox init (secrets,
+          mounted-secrets, sessions and pending). In V1, init alone does not create an owned tenant
+          Store or a nominative operator.
           scope    input config_dir
           basis    observed
-          action   No action is needed. The commands init, up, down, run, worker-status,
-                   worker-resume, worker-stop, export-workspace and providers read this layout.
+          action   To initialize the local V1 Compose stack on a fresh volume, run agentsandbox up
+                   --config-dir "<config>" --initialize-new --initial-operator-name NAME
+                   --initial-operator-organization ORG. For a host-native SQLite installation under
+                   an existing mode 0700 private parent, run agentsandbox human-sources
+                   initialize-native --output-dir DIR --tenant-id default --initial-operator-name
+                   NAME --initial-operator-organization ORG and inspect its tenants.json with
+                   ai-guard-diagnose --tenants-file FILE. Direct legacy worker commands are removed
+                   in V1; use agentsandbox broker for worker lifecycle operations.
 
 TOPOLOGY
   tenant model  single local; 1 tenant
-  [info] topology.single_local_tenant
-          A gateway started without a tenant registry serves one tenant, named local.
+  [warning] topology.single_local_tenant
+          No tenant registry was inspected with this historical config directory. In V1,
+          agentsandbox gateway refuses to start without owned human sources
+          (--human-sources-manifest, --tenants-file and --human-control-config-revision).
           scope    input config_dir
           basis    inferred
           applies  agentsandbox gateway
-          action   No action is needed. For several tenants, start the gateway with a tenant
-                   registry.
+          action   Pass the native installation's tenants.json to ai-guard-diagnose --tenants-file
+                   FILE to inspect its declared tenants, or initialize a native V1 installation with
+                   agentsandbox human-sources initialize-native or agentsandbox up --initialize-new.
 
 PROVIDERS
   profile file  "<config>/providers.json"  absent

@@ -12,7 +12,7 @@ use crate::{
     runtime::{NetworkMode, RuntimeKind, validate_command},
     workspace::AuthorizedSource,
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -695,12 +695,8 @@ impl ControlProfileV1 {
             .as_deref()
             .map(normalized)
             .transpose()?;
-        ensure!(
-            !self.runtime_endpoint.is_empty()
-                && self.runtime_endpoint.len() <= 4096
-                && !self.runtime_endpoint.chars().any(char::is_control),
-            "invalid broker runtime endpoint"
-        );
+        crate::runtime::validate_endpoint(self.runtime, &self.runtime_endpoint)
+            .context("invalid broker runtime endpoint")?;
         ensure!(
             !self.image.is_empty()
                 && self.image.len() <= 1024
@@ -1353,5 +1349,68 @@ mod tests {
         assert!(SubmitV1::parse(&serde_json::to_vec(&payload).unwrap()).is_ok());
         payload["egress"] = json!({"version": 1, "profile": "broker_proxy_v1", "proxy_port": 3240});
         assert!(SubmitV1::parse(&serde_json::to_vec(&payload).unwrap()).is_err());
+    }
+
+    #[test]
+    fn owned_and_legacy_registries_reject_tcp_runtime_endpoint_at_load_time() {
+        let temporary = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let base = temporary.path().canonicalize().unwrap();
+        let directory = Directory::open_or_create(&base.join("registry")).unwrap();
+        let broker_root = base.join("broker-state");
+        let target = Uuid::new_v4();
+        let project = base.join("source-not-opened/project");
+
+        for (name, owned_mode, runtime, endpoint) in [
+            ("owned-tcp-docker", true, "docker", "tcp://127.0.0.1:2375"),
+            ("legacy-tcp-docker", false, "docker", "tcp://127.0.0.1:2375"),
+            ("owned-ssh-podman", true, "podman", "ssh://host/podman.sock"),
+            ("owned-local-docker", true, "docker", "local"),
+            (
+                "owned-parent-traversal",
+                true,
+                "docker",
+                "unix:///tmp/../var/run/docker.sock",
+            ),
+        ] {
+            let mut wire = registry_fixture_v1(&base);
+            if owned_mode {
+                wire["version"] = json!(2);
+                let profile = &mut wire["profiles"][0];
+                profile["runtime"] = json!(runtime);
+                profile["prearmed_start_profile"] = json!({
+                    "version": 1,
+                    "mode": if runtime == "podman" { "podman_minimal" } else { "docker_minimal" }
+                });
+                profile.as_object_mut().unwrap().remove("runner_token_file");
+                profile["owned_execution"] = json!(true);
+                profile["presence_file"] = json!(base.join("presence-not-opened.json"));
+                profile["launch_sources"] =
+                    json!([{"launch_target_id": target, "source": project}]);
+            }
+            wire["profiles"][0]["runtime_endpoint"] = json!(endpoint);
+            let file = directory
+                .persistent_create(&format!("{name}.json"), &serde_json::to_vec(&wire).unwrap())
+                .unwrap();
+            file.persistent_sync().unwrap();
+            directory.sync().unwrap();
+            let error = format!(
+                "{:#}",
+                Registry::load(file.path())
+                    .expect_err("invalid runtime_endpoint must be refused eagerly at load time")
+            );
+            assert!(
+                error.contains("invalid broker runtime endpoint")
+                    || error.contains("Unix endpoint")
+                    || error.contains("Unix socket path"),
+                "{name}: unexpected error {error}"
+            );
+            assert!(
+                !broker_root.exists(),
+                "{name}: failed registry load must never create broker root"
+            );
+        }
     }
 }

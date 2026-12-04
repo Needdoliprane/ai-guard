@@ -1051,6 +1051,21 @@ async fn serve_full_command(
     let full = state.full_owner()?.ok_or(EnforcerError::Unauthorized)?;
     let watching = matches!(&request.command, FullCommand::Watch {});
     let shutting_down = matches!(&request.command, FullCommand::ShutdownIfIdle {});
+    struct WatchGuard(Option<Arc<RecoveryState>>);
+    impl Drop for WatchGuard {
+        fn drop(&mut self) {
+            if let Some(state) = self.0.take() {
+                state.active_full_watchers.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+    let _watch_guard = if watching {
+        state.ever_had_watcher.store(true, Ordering::SeqCst);
+        state.active_full_watchers.fetch_add(1, Ordering::SeqCst);
+        WatchGuard(Some(Arc::clone(&state)))
+    } else {
+        WatchGuard(None)
+    };
     let (mut reader, mut writer) = stream.into_split();
     let mut sequence = 0_u64;
     loop {

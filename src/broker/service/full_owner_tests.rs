@@ -194,6 +194,7 @@ async fn prepare_full_run(
     let jobs = service.profile_jobs(&profile.id).unwrap();
     let job = jobs.job(seed.operation_id()).unwrap();
     let running = job.enter().unwrap();
+    let config_dir = profile.config_dir.clone();
     let context = service
         .context(verified, profile, &job, running.generation(), None)
         .await
@@ -201,6 +202,9 @@ async fn prepare_full_run(
     let run = DeferredRun {
         owner: service.reserve_full_owner().unwrap(),
         executor: service.executor(writer.clone()).unwrap(),
+        writer: writer.clone(),
+        config_dir,
+        import_secrets: None,
         operation: seed.operation_id(),
         context,
         job: Arc::clone(&job),

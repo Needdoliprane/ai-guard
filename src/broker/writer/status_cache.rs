@@ -37,6 +37,7 @@ pub(super) struct StatusCache {
 struct State {
     alive: bool,
     tainted: bool,
+    strict_failed: bool,
     jobs: BTreeMap<Uuid, LastConfirmedStatus>,
     bytes: usize,
     job_limit: usize,
@@ -68,6 +69,7 @@ impl StatusCache {
             state: Mutex::new(State {
                 alive: true,
                 tainted: false,
+                strict_failed: false,
                 jobs: BTreeMap::new(),
                 bytes: 0,
                 job_limit: (jobs as usize).min(MAX_RETAINED_JOBS),
@@ -141,6 +143,13 @@ impl StatusCache {
             None => state.service_guards = Some((fenced, stopping)),
         }
     }
+    pub(super) fn has_strict_failure(&self) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !state.alive || state.strict_failed
+    }
     pub(super) fn invalidate(&self) {
         let mut state = self
             .state
@@ -183,16 +192,18 @@ impl StatusCache {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if strict_failed
-            || !state.service_available()
+        let data_corrupted = strict_failed
             || matches!(
                 &result,
                 Err(JournalError::Io
                     | JournalError::Corrupt
                     | JournalError::UnsafeFilesystem
                     | JournalError::ControlSecret)
-            )
-        {
+            );
+        if data_corrupted || !state.service_available() {
+            if data_corrupted {
+                state.strict_failed = true;
+            }
             state.tainted = true;
             state.jobs.clear();
             state.bytes = 0;
@@ -210,6 +221,7 @@ impl StatusCache {
             }
             Err(result) => {
                 if mutation {
+                    state.strict_failed = true;
                     state.tainted = true;
                     state.jobs.clear();
                     state.bytes = 0;

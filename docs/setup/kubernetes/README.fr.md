@@ -593,6 +593,9 @@ ni libérer le quota sans son enregistrement obligatoire.
 
 ## Maintenir les réservations de session : schéma 10 vers 11
 
+> [!NOTE]
+> **Historique (supprimé en V1) :** `agentsandbox migrate-control` et les schémas SQLite legacy 1 à 14 ont été supprimés en V1 native. Les nouvelles installations initialisent une source owned neuve Store15/Store16 avec `agentsandbox human-sources initialize-native` (voir [Identité](../identity/README.fr.md)) et enrôlent les brokers Kubernetes via `agentsandbox human-sources broker-identity enroll --runtime-kind kubernetes` (voir [Contrôle de fédération owned](../federation-control/README.fr.md)). Conserver toute base historique 10–13 en archive en lecture seule.
+
 Employer une même version du produit pour gateway, brokers, clients, dashboard
 et maintenance hors ligne. Les anciens binaires ne peuvent pas ouvrir 11.
 Suivre d'abord les [migrations successives jusqu'à 10](../identity/WORKERS.fr.md#migrer-explicitement-le-stockage-existant)
@@ -631,6 +634,9 @@ restent non qualifiés ; cette procédure stockage/configuration ne ferme
 aucun gate de production.
 
 ## Maintenir l'audit : du schéma 8 au schéma 9
+
+> [!NOTE]
+> **Historique (supprimé en V1) :** `agentsandbox migrate-control` (schéma 8→9) a été supprimé en V1 native. Initialiser une source owned neuve Store15/Store16 via `agentsandbox human-sources initialize-native` plutôt que de migrer des schémas SQLite legacy.
 
 Le schéma 9 ajoute un marqueur durable de format de politique held-create à
 une base tenant existante et validée au schéma 8. Il n'ajoute aucune table,

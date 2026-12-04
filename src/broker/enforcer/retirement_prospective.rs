@@ -25,6 +25,8 @@ pub(super) struct ProspectiveActor {
     wake: Condvar,
     worker_owned: AtomicBool,
     pub(super) runtime_installed: Arc<AtomicBool>,
+    settled_stopped: AtomicBool,
+    exit: AtomicBool,
     owners: NativeOwners,
     pub(super) failures: Arc<NativeStopFailures>,
     #[cfg(test)]
@@ -32,6 +34,19 @@ pub(super) struct ProspectiveActor {
 }
 
 impl ProspectiveActor {
+    pub(super) fn is_settled_stopped(&self) -> bool {
+        self.settled_stopped.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn request_exit(&self) {
+        self.exit.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+
+    #[cfg(test)]
+    pub(super) fn stop_failures_for_test(&self) -> u64 {
+        self.state.lock().unwrap().stop_failures
+    }
     fn cause_target(&self) -> CauseTarget {
         CauseTarget::fixed(
             self.prospective.arm_id(),
@@ -169,10 +184,15 @@ impl ProspectiveActor {
     ) -> EnforcerResult<()> {
         let mut last_ns = None;
         let mut stopping = false;
+        let mut settled_stopped = false;
+        let mut consecutive_failures: u32 = 0;
         // There is no provider or start operation in this cell. Reopening the
         // exact persisted invocation is needed only when STOP is actually due.
         let mut managed = None;
         loop {
+            if self.exit.load(Ordering::SeqCst) {
+                return Ok(());
+            }
             #[cfg(test)]
             if self.test_exit.load(Ordering::SeqCst) {
                 return Ok(());
@@ -197,40 +217,89 @@ impl ProspectiveActor {
                 drop(managed);
                 return bound.run_installed(clock, runtime);
             }
-            if stopping {
+            if stopping && !settled_stopped {
                 if managed.is_none() {
                     match self.failures.execute(
                         &runtime,
                         self.cause_target(),
                         ManagedRuntime::reopen_native(self.prospective.authority.clone()),
                     ) {
-                        Some(settled) => managed = Some(settled.value),
-                        None => self.failed(),
+                        Some(settled) => {
+                            managed = Some(settled.value);
+                            consecutive_failures = 0;
+                        }
+                        None => {
+                            self.failed();
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                        }
                     }
                 }
-                if let Some(managed) = &managed {
+                if let Some(managed_runtime) = &managed {
                     match self.failures.execute(
                         &runtime,
                         self.cause_target(),
-                        managed.stop_snapshot_owned_native(&self.prospective.owned),
+                        managed_runtime.stop_snapshot_owned_native(&self.prospective.owned),
                     ) {
                         Some(settled) => {
+                            let confirmed_stopped = settled.value.kill_failure.is_none()
+                                && crate::runtime::stopped_process(&settled.value.observation);
                             self.failures
                                 .observed_stop(self.cause_target(), settled.value.observation);
                             if let Some(cause) = settled.value.kill_failure {
                                 self.failures
                                     .returned(self.cause_target(), cause, settled.proof);
                                 self.failed();
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                            } else if confirmed_stopped {
+                                settled_stopped = true;
+                                self.settled_stopped.store(true, Ordering::SeqCst);
+                                consecutive_failures = 0;
+                            } else {
+                                consecutive_failures = consecutive_failures.saturating_add(1);
                             }
                         }
-                        None => self.failed(),
+                        None => {
+                            if self.failures.last_settled_container_absent() {
+                                settled_stopped = true;
+                                self.settled_stopped.store(true, Ordering::SeqCst);
+                                consecutive_failures = 0;
+                            } else {
+                                self.failed();
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                            }
+                        }
                     }
                 }
             }
             let state = self.state.lock().map_err(|_| EnforcerError::Unhealthy)?;
+            if state.bound.is_some() {
+                continue;
+            }
+            if self.exit.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            #[cfg(test)]
+            if self.test_exit.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            if settled_stopped {
+                // Confirmed stopped or absent container: park with zero CPU
+                // until explicitly bound or asked to exit.
+                drop(managed.take());
+                let _waiting = self
+                    .wake
+                    .wait(state)
+                    .map_err(|_| EnforcerError::Unhealthy)?;
+                continue;
+            }
+            let wait = if stopping {
+                crate::broker::enforcer::stop_backoff(consecutive_failures.saturating_sub(1))
+            } else {
+                Duration::from_millis(250)
+            };
             let _waiting = self
                 .wake
-                .wait_timeout(state, Duration::from_millis(250))
+                .wait_timeout(state, wait)
                 .map_err(|_| EnforcerError::Unhealthy)?;
         }
     }
@@ -425,6 +494,8 @@ impl FullState {
                     wake: Condvar::new(),
                     worker_owned: AtomicBool::new(false),
                     runtime_installed: Arc::new(AtomicBool::new(false)),
+                    settled_stopped: AtomicBool::new(false),
+                    exit: AtomicBool::new(false),
                     failures: NativeStopFailures::new(),
                     owners: self.owners.clone(),
                     #[cfg(test)]

@@ -17,8 +17,11 @@ remain separate in engineering evidence.
 
 ## Configure each trusted broker
 
-With every control writer and broker stopped, the explicit next step from an
-existing schema 11 store is:
+> [!NOTE]
+> **Historical (removed in V1):** `agentsandbox migrate-control` and legacy SQLite schemas 1–14 were removed in native V1. For a V1 native owned installation (Store15/Store16), skip the historical 11→12 migration below, enroll the broker offline with `agentsandbox human-sources broker-identity enroll` (see [Owned federation control](../federation-control/README.md)), and follow the [owned publisher guide](../federation-broker/README.md).
+
+In pre-V1 installations, with every control writer and broker stopped, the explicit next step from an
+existing schema 11 store was:
 
 ```sh
 "/absolute/path/to/agentsandbox" migrate-control \
@@ -53,8 +56,11 @@ schemas require their own explicit consecutive migrations and new backups.
    requirement. The three `checkpoint_*` fields are mandatory and rejected in
    Presence V1, including fields whose value is null.
 5. Point the Registry2 profile's existing `presence_file` at that file and
-   start the existing `broker serve --config /absolute/private/registry.json`
-   command. Its service adapter supplies confirmed local heads directly;
+   start the broker with an explicit Full3 enforcer role:
+   `broker serve --config /absolute/private/registry.json --enforcer-full3-new <role>`
+   on first start, or `--enforcer-full3-existing <role>` on restart (unsealed
+   `broker serve` without an explicit enforcer role or `--recovery-only` is
+   removed in V1). Its service adapter supplies confirmed local heads directly;
    there is no operator-authored snapshot file, shell command or worker feed.
    A V2 configuration without that adapter is refused rather than silently
    downgraded to heartbeat-only publication.

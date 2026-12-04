@@ -77,7 +77,7 @@ export function requestAllowed(raw, method, config) {
   if (method !== "GET") return false;
   if ([callback, resources, events, eventsRecent, stream].includes(url.pathname)) return true;
   if (url.pathname === "/favicon.svg") return ["", "?v=ovpt-20261030"].includes(url.search);
-  return !url.search && (["/", complete, oidcStatus, identity, "/api/v1/status", "/api/v1/gateway/status"].includes(url.pathname) ||
+  return !url.search && (["/", complete, oidcStatus, identity, "/favicon.ico", "/apple-touch-icon.png", "/api/v1/status", "/api/v1/gateway/status"].includes(url.pathname) ||
     /^\/assets\/[\w.-]+$/.test(url.pathname));
 }
 

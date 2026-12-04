@@ -553,6 +553,7 @@ pub fn contradictory_create_flags_are_refused_before_fixture_mutation() -> Resul
         "--network",
         "--pids-limit",
         "--memory",
+        "--memory-swap",
         "--cpus",
         "--workdir",
         "--entrypoint",
@@ -634,6 +635,7 @@ fn validate_create(args: &[String]) -> Result<ValidatedCreate> {
                     | "--network"
                     | "--pids-limit"
                     | "--memory"
+                    | "--memory-swap"
                     | "--cpus"
                     | "--workdir"
                     | "--mount"
@@ -694,6 +696,7 @@ fn validate_create(args: &[String]) -> Result<ValidatedCreate> {
         ("--network", "none"),
         ("--pids-limit", "256"),
         ("--memory", "1g"),
+        ("--memory-swap", "1g"),
         ("--cpus", "2"),
         ("--workdir", "/workspace"),
     ] {
@@ -704,7 +707,7 @@ fn validate_create(args: &[String]) -> Result<ValidatedCreate> {
         "fixture requires an explicit no-pull create"
     );
     ensure!(
-        singles.len() == 12 && flags.contains("--read-only"),
+        singles.len() == 13 && flags.contains("--read-only"),
         "create option inventory"
     );
     ensure!(labels.len() == 3, "create label inventory");

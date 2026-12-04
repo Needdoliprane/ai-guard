@@ -54,8 +54,10 @@ empty list never proves zero activity.
    tenant Store is format **14 or 15** and its retained descriptor requires
    exactly that format; Auth5 if OIDC is selected. A format 6–13 Store keeps
    the legacy presence lanes and is refused here (`migration_required`).
-2. The private activation (`activation.json`) or the explicit owned-source
-   options used by the gateway are available.
+2. The explicit owned-source options used by the gateway are available:
+   `--human-sources-manifest`, `--tenants-file`, and
+   `--human-control-config-revision` (plus `--oidc-config` and
+   `--human-oidc-mapping-revision` when OIDC is enabled).
 3. **Every** consumer is stopped: gateway, dashboard, ingress and brokers.
    `--confirm-control-stopped` is the operator's attestation. The command also
    takes the real owner locks: a running gateway makes it refuse with
@@ -145,7 +147,9 @@ live chain.
 
 ```sh
 agentsandbox human-sources broker-identity enroll \
-  --human-sources-activation /absolute/control/human-preparation/activation.json \
+  --human-sources-manifest /absolute/private/ai-guard/closure/manifest.json \
+  --tenants-file /absolute/private/ai-guard/tenants.json \
+  --human-control-config-revision <revision> \
   --confirm-control-stopped \
   --backup-file /absolute/private/backups/<tenant>-before-enroll.sqlite \
   --backup-sha256 <64-lowercase-hex> \
@@ -159,10 +163,11 @@ agentsandbox human-sources broker-identity enroll \
   --plan-dir /absolute/private/broker-identity/<new-plan-name>
 ```
 
-- Instead of the activation, the explicit owned-source options of the gateway
-  are accepted: `--human-sources-manifest`,
-  `--tenants-file`, `--human-control-config-revision`, and optionally
-  `--oidc-config` with `--human-oidc-mapping-revision` and `--max-events`.
+- Pass the exact explicit owned-source options used by the gateway:
+  `--human-sources-manifest`, `--tenants-file`, and
+  `--human-control-config-revision`, plus optionally `--oidc-config` with
+  `--human-oidc-mapping-revision` when OIDC is selected, and `--max-events`
+  when a custom event bound is configured.
 - Use `--broker-id <broker-uuid>` instead of `--new-broker` for an existing
   broker or an operator-chosen ID. If that broker still has an active grant,
   add `--replace-active-grant`: a new grant always uses a new incarnation.
@@ -196,7 +201,9 @@ committed binding change advances the owned discovery generation.
 
 ```sh
 agentsandbox human-sources broker-identity rotate \
-  --human-sources-activation /absolute/control/human-preparation/activation.json \
+  --human-sources-manifest /absolute/private/ai-guard/closure/manifest.json \
+  --tenants-file /absolute/private/ai-guard/tenants.json \
+  --human-control-config-revision <revision> \
   --confirm-control-stopped \
   --backup-file /absolute/private/backups/<tenant>-before-rotate.sqlite \
   --backup-sha256 <64-lowercase-hex> \
@@ -241,7 +248,9 @@ operation after the offline barrier. Conflict/unknown stays blocked.
 
 ```sh
 agentsandbox human-sources broker-identity revoke \
-  --human-sources-activation /absolute/control/human-preparation/activation.json \
+  --human-sources-manifest /absolute/private/ai-guard/closure/manifest.json \
+  --tenants-file /absolute/private/ai-guard/tenants.json \
+  --human-control-config-revision <revision> \
   --confirm-control-stopped \
   --backup-file /absolute/private/backups/<tenant>-before-revoke.sqlite \
   --backup-sha256 <64-lowercase-hex> \
@@ -274,7 +283,9 @@ settles them again. Workers that may hold a runtime object stay held.
 
 ```sh
 agentsandbox human-sources broker-identity resume \
-  --human-sources-activation /absolute/control/human-preparation/activation.json \
+  --human-sources-manifest /absolute/private/ai-guard/closure/manifest.json \
+  --tenants-file /absolute/private/ai-guard/tenants.json \
+  --human-control-config-revision <revision> \
   --confirm-control-stopped \
   --plan-dir /absolute/private/broker-identity/<existing-plan-name>
 ```
@@ -302,7 +313,9 @@ and start a new plan.
 
 ```sh
 agentsandbox human-sources broker-identity status \
-  --human-sources-activation /absolute/control/human-preparation/activation.json \
+  --human-sources-manifest /absolute/private/ai-guard/closure/manifest.json \
+  --tenants-file /absolute/private/ai-guard/tenants.json \
+  --human-control-config-revision <revision> \
   --confirm-control-stopped \
   --tenant-id <tenant-id> \
   --broker-id <broker-uuid> \

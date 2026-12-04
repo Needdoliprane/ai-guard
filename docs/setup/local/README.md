@@ -340,37 +340,42 @@ A 401/403 refusal on an active read closes the viewer session and removes its da
 
 ## Execute a first command
 
-The commands below use the technical runner credential retained in `AIGUARD_CONFIG`, independently of a human dashboard login. They do not create authenticated human initiation or delegation; the [human-to-broker execution contract](../../engineering/HUMAN_EXECUTION.md) remains proposed. Start with a small offline command using the strict policy and disabled worker networking:
+Direct unbrokered `agentsandbox run` (without `--broker-root`, `--broker-config`, or `--broker-selection`), `worker-status`, `worker-resume`, `worker-stop`, `export-workspace`, and shared `runner` keys created by `init` are **Historical (removed in V1)**.
+
+In V1, execution runs through an owned broker configured with an explicit Full3 enforcer role and an enrolled broker identity:
+
+1. Enroll the broker identity on the stopped owned sources (`agentsandbox human-sources broker-identity enroll`, see [federation control](../federation-control/README.md)) and write a private Registry v2 owned execution profile (see [the broker guide](../broker/README.md#write-the-private-operator-registry)).
+2. Start the broker with a fresh Full3 enforcer role on first start (or `--enforcer-full3-existing <role>` on restart):
 
 ```sh
-"$AIGUARD_BIN" run --project "$AIGUARD_PROJECT" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY" --runtime docker --profile strict --network none --timeout 30 -- /usr/bin/id
+"$AIGUARD_BIN" broker serve --config "$AIGUARD_BROKER_CONFIG" --enforcer-full3-new full3-local
 ```
 
-For Podman, replace `--runtime docker` with `--runtime podman` in every `run`. Record the returned session UUID. Inspect its decision and observed completion in the dashboard, then read the registry and verify the local audit chain:
+3. Provision a native session target, prepare and confirm the session launch through the control plane (see [session control](../session-control/README.md#provision-a-native-session-target)), then execute the committed launch on the owned broker and inspect its status:
 
 ```sh
-AIGUARD_SESSION="replace-with-the-returned-session-uuid"
-"$AIGUARD_BIN" worker-status --session "$AIGUARD_SESSION" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
-"$AIGUARD_BIN" verify-audit --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
+"$AIGUARD_BIN" broker execute-launch --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --launch-operation-id "$AIGUARD_LAUNCH_OP"
+"$AIGUARD_BIN" broker status --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_LAUNCH_OP"
 ```
 
-`verify-audit` checks the gateway's local hash chain. Keep that result distinct from independent signed checkpoints and external anchoring. A successful admission is also distinct from a runtime start or a completed command.
-
-To make a deliberate change only in the copied workspace:
+4. Verify the tenant audit chain with the nominative operator credential created by `up --initialize-new` (or `human-sources initialize-native`):
 
 ```sh
-"$AIGUARD_BIN" run --project "$AIGUARD_PROJECT" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY" --runtime docker --profile observe --network none --timeout 30 -- /usr/bin/touch /workspace/ai-guard-example.txt
+"$AIGUARD_BIN" verify-audit --gateway "$AIGUARD_GATEWAY" --credential-file "$AIGUARD_CONFIG/native-local/credential"
 ```
 
-This is a separate session with a fresh project copy. `observe` does not mean that every transitive effect is mediated or understood. Select `review` when a request requires human approval: inspect the exact request and use its full approval hash with `--approve-hash` when resubmitting that request. Changed inputs need a new decision; never approve an unrelated hash to get past a refusal.
+`verify-audit` checks the gateway's local hash chain. Keep that result distinct from independent signed checkpoints and external anchoring. A successful admission is also distinct from a runtime start or a completed command. For Podman, configure `"runtime": "podman"` in the broker profile rather than passing a direct `--runtime` flag to a removed legacy command.
+
+> [!NOTE]
+> **Historical (removed in V1):** Earlier pre-V1 workflows ran `"$AIGUARD_BIN" run --project ... --config-dir ...` directly with a shared technical `runner` credential, polled with `worker-status`, and called `verify-audit --config-dir` without `--credential-file`. Those direct-legacy commands are removed in V1; follow [session control](../session-control/README.md) and [the broker guide](../broker/README.md).
 
 ### Batch stop and completion
 
-For a non-interactive batch, stop requests and the work deadline continue to be handled while an engine inspection or the start acknowledgement is pending. Completion requires native terminal facts for the created instance. The direct runtime path validates that instance's runtime state; managed execution also checks the retained runtime authority, sandbox configuration and allocation. An engine CLI exit or a closed output pipe alone does not establish worker completion.
+For a non-interactive batch, stop requests and the work deadline continue to be handled while an engine inspection or the start acknowledgement is pending. Completion requires native terminal facts for the created instance. Managed broker execution validates the retained runtime authority, sandbox configuration and allocation. An engine CLI exit or a closed output pipe alone does not establish worker completion.
 
-Once those terminal facts are validated, the work deadline closes before waiting for any outstanding start acknowledgement. A previously selected timeout or stop keeps its original cause. Mandatory audit, the same in-flight acknowledgement and input/output collection still have to finish; this execution does not retry an acknowledgement already attempted, including one that failed. A slow acknowledgement after proven completion does not create a new work timeout. Missing terminal facts, incomplete collection and failures remain explicit, with retained session data and partial output for reconciliation. Preserve the session, configuration and worker volume; use the recorded worker's status and recovery path before attempting another start.
+Once those terminal facts are validated, the work deadline closes before waiting for any outstanding start acknowledgement. A previously selected timeout or stop keeps its original cause. Mandatory audit, the same in-flight acknowledgement and input/output collection still have to finish; this execution does not retry an acknowledgement already attempted, including one that failed. A slow acknowledgement after proven completion does not create a new work timeout. Missing terminal facts, incomplete collection and failures remain explicit, with retained session data and partial output for reconciliation. Preserve the session, configuration and worker volume; use the broker's status and recovery commands before attempting another start.
 
-The configured timeout is not a total wall-clock budget or a real-time stop guarantee, even when set to one second. Inspection, authority checks, audit and drainage can take longer, particularly when the host or engine is blocked. This batch behavior does not cover interactive terminal sessions or the broker transport armed by an independent enforcer, and does not make external task cancellation or abrupt CLI termination safe.
+The configured timeout is not a total wall-clock budget or a real-time stop guarantee, even when set to one second. Inspection, authority checks, audit and drainage can take longer, particularly when the host or engine is blocked. This batch behavior does not cover interactive terminal sessions and does not make external task cancellation or abrupt CLI termination safe.
 
 ## Verify the audit with a nominative operator credential
 
@@ -385,13 +390,15 @@ Pass `--context <CONTEXT_ID>` if the operator holds more than one matching Admin
 
 ## Inspect and export changes
 
-Select the session that created the file, then use its UUID. The export parent must exist and the destination must be **new**, outside the original project. Do not use an existing working tree as the export destination.
+Select the completed broker operation UUID (`AIGUARD_OPERATION`). The export parent must exist, stay inside an allowed export root configured in the broker profile, and the destination must be **new**, outside the original project. Do not use an existing working tree as the export destination.
 
 ```sh
-AIGUARD_SESSION="replace-with-the-file-session-uuid"
+AIGUARD_OPERATION="replace-with-the-operation-uuid"
 AIGUARD_EXPORT="$HOME/ai-guard-export-new"
-"$AIGUARD_BIN" export-workspace --session "$AIGUARD_SESSION" --output "$AIGUARD_EXPORT" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
+"$AIGUARD_BIN" broker export --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_OPERATION" --destination "$AIGUARD_EXPORT"
 ```
+
+(`agentsandbox export-workspace` is **Historical (removed in V1)**; use `agentsandbox broker export` as shown above and in [the broker guide](../broker/README.md#export-into-a-new-destination).)
 
 Review the exported files and diff before applying selected changes to your project. ai-guard does not rewrite the original automatically. A failed export is not an empty diff; if a destination was published before a later error, inspect and preserve it before choosing a different new destination.
 
@@ -610,7 +617,7 @@ When backing-file validation retains a typed OS error `EMFILE` or `ENFILE`, the 
 
 SQLite may already have committed before the final file check fails. Preserve the event or operation identity and its exact content. Use that operation's existing idempotent replay path where available: the durable result is reused without another event or quota debit. A new identity or session is a new operation, and a consumed start claim stays consumed. Do not infer that an error response means nothing was committed.
 
-`EIO`, substituted file identity, corruption and a poisoned supervision lock keep the origin permanently invalidated. Apparent file repair, refreshes and `worker-resume` cannot reactivate it; there is no operator override. Preserve data and session references for diagnosis. Descriptor recovery, HTTP status, health checks and a valid audit chain do not prove engine availability or a worker's stop. Continue to use the recorded runtime observations; consult the [dated validation evidence](../../engineering/VALIDATION.md) for the scope actually qualified.
+`EIO`, substituted file identity, corruption and a poisoned supervision lock keep the origin permanently invalidated. Apparent file repair, refreshes and broker recovery cannot reactivate it; there is no operator override. Preserve data and session references for diagnosis. Descriptor recovery, HTTP status, health checks and a valid audit chain do not prove engine availability or a worker's stop. Continue to use the recorded runtime observations; consult the [dated validation evidence](../../engineering/VALIDATION.md) for the scope actually qualified.
 
 ### Store size, opening time and the owned epoch
 
@@ -637,31 +644,29 @@ The first four rows are CPU times measured with `cargo test` on macOS ARM64, und
 
 ### Reconcile the recorded worker
 
-The normal recovery commands use the session's recorded engine authority:
+In V1, inspect and reconcile broker-managed operations through the owned broker CLI (see [the broker guide](../broker/README.md)):
 
 ```sh
-"$AIGUARD_BIN" worker-status --session "$AIGUARD_SESSION" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
-"$AIGUARD_BIN" worker-resume --session "$AIGUARD_SESSION" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY" --wait-seconds 30
+"$AIGUARD_BIN" broker status --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_OPERATION"
+"$AIGUARD_BIN" broker recovery-status --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_OPERATION"
+"$AIGUARD_BIN" broker resume --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_OPERATION"
 ```
 
-Resume reconciles an interrupted session; it does not grant a second use of a consumed start claim. Interactive admission and terminal attachment have their own continuity requirements. When a retained authority needs an explicit executable, use the approved `--runtime-program` path; `--adopt-runtime-program` is a deliberate legacy-authority binding, not a generic retry switch.
+When cold STOP-only recovery is needed after a broker crash, start the broker explicitly with `broker serve --config "$AIGUARD_BROKER_CONFIG" --recovery-only --enforcer-role <role>` and list confirmed journal operations with `broker recovery-inventory`. `broker resume` reconciles an interrupted operation; it does not grant a second use of a consumed start claim or extend its work deadline. Preserve the broker journal root, enforcer state and worker volume on any audit or storage failure; do not edit or remove files to force success.
 
-For direct `run`/`worker-resume`, trusted file scanning precedes worker-declared telemetry. Inspect `workspace.diff.completed` and `observer.coverage`: the file prefix is bounded by 200 events and the 3 MiB private journal, so omitted changes remain explicit. Equal masked display paths keep distinct opaque change IDs and are marked ambiguous within that prefix. Coverage distinguishes prepared file events from durable acknowledgements; it does not promise exhaustive provider activity.
-
-Keep `sessions/<session>.postprocessing-v1.json` inside the original private `<config-dir>`, together with its plan and worker volume. Resume replays retained events with their original IDs and content. If no batch was prepared, a terminal session with unknown `changed_files` can be scanned again through its recorded runtime authority; that is a new recovery observation, not reconstructed historical output. Missing declared capture stays unknown, even if file recovery succeeds. The CLI remains unsuccessful for unresolved postprocessing or an external execution diagnostic; repeated resume does not turn missing capture into empty activity. Preserve the journal on an audit or storage failure; do not edit or remove it to force success.
-
-The new CLI requires the runner-only `POST /control/api/v1/control/events` route on the published origin before launching a session. Update CLI and gateway together if this route is unavailable. Event ingestion and control each have a separate one-second, 200-write window per tenant; this does not reserve durable audit capacity. Replayable event writes retry only a typed write-rate refusal, while the mandatory start-audit callback remains one attempt per POST. See the [API contract](../../api.md#ingestion-et-faits-du-contrôle--ingestion-and-control-facts) for the exact limits. These direct-CLI journals do not migrate the permanent broker's V4 outbox or change strict plan formats 1/2/3. Their presence is not a runtime, crash-recovery or production qualification result.
+> [!NOTE]
+> **Historical (removed in V1):** Direct-CLI `worker-status`, `worker-resume`, and per-session `sessions/<session>.postprocessing-v1.json` replay journals are removed in V1. See [the broker guide](../broker/README.md) and [session control](../session-control/README.md) for the V1 owned broker lifecycle.
 
 ## Stop, preserve data and restart
 
-Request a stop for each active worker before stopping its control stack:
+Request a stop for each active session through the control plane (`POST /api/v1/human/owned/sessions/{session_id}/stop` or the dashboard) or send a local emergency stop through the owned broker (`broker cancel`) and inspect its status before stopping the control stack:
 
 ```sh
-"$AIGUARD_BIN" worker-stop --session "$AIGUARD_SESSION" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
-"$AIGUARD_BIN" worker-status --session "$AIGUARD_SESSION" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY"
-docker compose --env-file "$AIGUARD_CONFIG/local.env" -f deploy/docker/compose.yaml stop
+"$AIGUARD_BIN" broker cancel --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_OPERATION"
+"$AIGUARD_BIN" broker status --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_OPERATION"
+"$AIGUARD_BIN" down --runtime docker --source . --config-dir "$AIGUARD_CONFIG"
 ```
 
-A durable stop request is not proof of terminal runtime state. Confirm the observation or retain the unknown state for reconciliation. For Podman, use its matching Compose command and file. Restart the preserved stack with the same `up -d` command, then run health and session checks again.
+(`worker-stop` and `worker-status` are **Historical (removed in V1)**.) A durable stop request is not proof of terminal runtime state. Confirm the observation or retain the unknown state for reconciliation. For Podman, replace `--runtime docker` with `--runtime podman` (or use the matching `podman compose ... stop` command). Restart the preserved stack with `agentsandbox up --runtime docker --source . --config-dir "$AIGUARD_CONFIG"` (without `--initialize-new`), then run health and audit checks again.
 
 `stop` preserves containers and named volumes. `down` without `-v` removes stack containers/networks while retaining named audit data; neither operation substitutes for stopping workers. Do not use `down -v`, `prune`, a new project name or database deletion to repair an error. Preserve `<config-dir>` (credentials, plans, bindings and session state), the stack's audit volume and retained worker volumes together. Back up SQLite coherently while stopped, including relevant WAL state; do not copy a live database as an ordinary file. Review [enterprise operations](../enterprise/README.md#operate-and-recover) before migration or restoration.

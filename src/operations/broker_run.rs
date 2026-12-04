@@ -170,6 +170,21 @@ impl RunCommand {
                         {
                             cancellation_sent = true;
                         }
+                        BrokerReplyV1::CancelAcknowledged {
+                            operation_id: acknowledged_op,
+                            command_id: acknowledged_command,
+                            delivery_status,
+                            ..
+                        } if acknowledged_op == operation_id && acknowledged_command == command_id => {
+                            if delivery_status
+                                == crate::broker::service::protocol::CommandDeliveryStatusV1::NeedsReconciliation
+                            {
+                                eprintln!(
+                                    "Broker cancellation was recorded durably; delivery awaits reconciliation."
+                                );
+                            }
+                            cancellation_sent = true;
+                        }
                         BrokerReplyV1::Error { code } => bail!("broker cancellation failed: {code}"),
                         _ => bail!("unexpected cancellation acknowledgement; inspect the original operation"),
                     }

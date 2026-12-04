@@ -2010,6 +2010,9 @@ pub(super) async fn start(
 ) -> ApiResult<Response> {
     let oidc = configured(&state)?;
     web(&oidc, request.headers())?;
+    if request.uri().query().is_some() {
+        return Err(invalid_request());
+    }
     correlation_cookie(request.headers(), oidc.secure_cookie())?;
     let caller_bucket = anonymous_caller_bucket(&request);
     let body: Version = json_body(request).await?;
@@ -2349,6 +2352,9 @@ pub(super) async fn tokens(
 ) -> ApiResult<Response> {
     let oidc = configured(&state)?;
     web(&oidc, request.headers())?;
+    if request.uri().query().is_some() {
+        return Err(invalid_request());
+    }
     let correlation =
         correlation_cookie(request.headers(), oidc.secure_cookie())?.ok_or_else(invalid_request)?;
     let key = raw_digest(&correlation);

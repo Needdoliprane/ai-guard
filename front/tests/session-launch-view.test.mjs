@@ -19,6 +19,15 @@ class Element extends EventTarget {
   replaceChildren(...children) { for (const child of [...this.children]) child.remove(); this.append(...children); }
   remove() { if (!this.parent) return; this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; }
   setAttribute(name, value) { this.attributes.set(name, value); }
+  getAttribute(name) { return this.attributes.get(name) ?? null; }
+  removeAttribute(name) { this.attributes.delete(name); }
+  querySelector(selector) {
+    const attr = /^\[data-focus-key="([^"]+)"\]$/.exec(selector);
+    if (attr) return this.descendants().find((node) => node.dataset.focusKey === attr[1]) ?? null;
+    if (selector.startsWith("#")) return this.descendants().find((node) => node.id === selector.slice(1)) ?? null;
+    if (selector.startsWith(".")) return this.descendants().find((node) => node.className.split(" ").includes(selector.slice(1))) ?? null;
+    return this.descendants().find((node) => node.tag === selector) ?? null;
+  }
   focus() { if (this.isConnected && !this.disabled) document.activeElement = this; }
   click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
 }
@@ -207,12 +216,16 @@ test("la frappe caractère par caractère conserve les champs connectés et le f
     assert.equal(targetInput.value, secondUuid);
     assert.equal(revisionInput.value, "123");
     const prepareBtn = byKey(view, "sl-prepare");
+    prepareBtn.focus();
     prepareBtn.click();
-    assert.equal(prepareBtn.disabled, true, "le bouton est désactivé pendant l’envoi de préparation");
+    assert.equal(prepareBtn.disabled, false, "le bouton reste focalisable pendant l’envoi de préparation");
+    assert.equal(prepareBtn.getAttribute("aria-disabled"), "true", "le bouton annonce aria-disabled pendant l’envoi");
+    assert.equal(document.activeElement, prepareBtn, "le focus ne tombe pas sur body pendant la requête en cours");
     assert.ok(hasText(view, "En attente de la réponse du contrôle…"), "le statut d’attente est affiché sans anticiper l’acceptation");
     assert.equal(hasText(view, "Préparation retenue"), false, "aucune acceptation n’est annoncée avant la réponse du contrôle");
     resolvePrepare(prepareReceipt(uuid));
     await tick();
     assert.ok(hasText(view, "Préparation retenue"));
+    assert.equal(document.activeElement, byKey(view, "sl-launch"), "le focus passe sur Lancer la session après préparation");
   } finally { view.close(); view.element.remove(); }
 });

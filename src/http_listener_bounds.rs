@@ -16,11 +16,12 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use std::{
+    collections::VecDeque,
     future::Future,
     io,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
@@ -37,6 +38,10 @@ use tokio::{
 const DEFAULT_KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_MAX_KEEP_ALIVE_LIFETIME: Duration = Duration::from_secs(60);
 const DEFAULT_MAX_REQUESTS_PER_CONNECTION: usize = 64;
+/// Strict header deadline applied to excess pre-header connections and used as
+/// the stall threshold for evicting older incomplete-header sockets once
+/// `max_pending_headers` is saturated.
+const PRESSURE_HEADER_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Trusted listener policy, validated without installing a listener or task.
 /// Callers choose each listener separately; there is no unbounded/disabled mode.
@@ -44,6 +49,7 @@ const DEFAULT_MAX_REQUESTS_PER_CONNECTION: usize = 64;
 pub struct ListenerBounds {
     max_connections: usize,
     first_header_timeout: Duration,
+    max_pending_headers: Option<usize>,
     keep_alive_idle_timeout: Duration,
     max_keep_alive_lifetime: Duration,
     max_requests_per_connection: usize,
@@ -67,10 +73,27 @@ impl ListenerBounds {
         Ok(Self {
             max_connections,
             first_header_timeout,
+            max_pending_headers: None,
             keep_alive_idle_timeout: DEFAULT_KEEP_ALIVE_IDLE_TIMEOUT,
             max_keep_alive_lifetime: DEFAULT_MAX_KEEP_ALIVE_LIFETIME,
             max_requests_per_connection: DEFAULT_MAX_REQUESTS_PER_CONNECTION,
         })
+    }
+
+    /// Bound how many concurrent accepted sockets may hold the full
+    /// `first_header_timeout` while waiting for initial request headers. Once
+    /// saturated, additional sockets receive a short pressure deadline and
+    /// older stalled pre-header sockets are evicted so slow-header floods
+    /// cannot starve fast probes.
+    pub fn with_max_pending_headers(mut self, max_pending_headers: usize) -> io::Result<Self> {
+        if max_pending_headers == 0 || max_pending_headers > self.max_connections {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid HTTP listener pending-header bound",
+            ));
+        }
+        self.max_pending_headers = Some(max_pending_headers);
+        Ok(self)
     }
 
     /// Override HTTP/1 keep-alive idle, lifetime, and request-count bounds.
@@ -190,16 +213,22 @@ struct FirstHead {
     max_requests: usize,
     close_requested: AtomicBool,
     close_now: Notify,
+    pending_permit: Mutex<Option<OwnedSemaphorePermit>>,
+    evicted: AtomicBool,
+    evict_now: Notify,
 }
 impl FirstHead {
     fn observe(&self) -> bool {
         if self.complete.load(Ordering::Acquire) {
             return true;
         }
-        if Instant::now() >= self.deadline {
+        if self.evicted.load(Ordering::Acquire) || Instant::now() >= self.deadline {
             return false;
         }
         self.complete.store(true, Ordering::Release);
+        if let Ok(mut permit) = self.pending_permit.lock() {
+            permit.take();
+        }
         // There is only one connection waiter. notify_one retains a notification
         // if marking happens before the waiter is polled.
         self.changed.notify_one();
@@ -220,6 +249,81 @@ impl FirstHead {
             self.close_now.notified().await;
         }
     }
+    fn evict(&self) {
+        if !self.complete.load(Ordering::Acquire) && !self.evicted.swap(true, Ordering::AcqRel) {
+            if let Ok(mut permit) = self.pending_permit.lock() {
+                permit.take();
+            }
+            self.evict_now.notify_one();
+        }
+    }
+    async fn evict_notified(&self) {
+        while !self.evicted.load(Ordering::Acquire) {
+            self.evict_now.notified().await;
+        }
+    }
+}
+
+struct PendingHeaders {
+    permits: Arc<Semaphore>,
+    cap: usize,
+    queue: Mutex<VecDeque<(Instant, Weak<FirstHead>)>>,
+}
+impl PendingHeaders {
+    fn new(cap: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(cap)),
+            cap,
+            queue: Mutex::new(VecDeque::new()),
+        }
+    }
+    fn acquire(&self, now: Instant, pressure_age: Duration) -> Option<OwnedSemaphorePermit> {
+        if let Ok(permit) = self.permits.clone().try_acquire_owned() {
+            return Some(permit);
+        }
+        if let Ok(mut queue) = self.queue.lock() {
+            while let Some((accepted, weak)) = queue.front() {
+                let Some(head) = weak.upgrade() else {
+                    queue.pop_front();
+                    continue;
+                };
+                if head.complete.load(Ordering::Acquire) || head.evicted.load(Ordering::Acquire) {
+                    queue.pop_front();
+                    continue;
+                }
+                if now.saturating_duration_since(*accepted) >= pressure_age {
+                    queue.pop_front();
+                    head.evict();
+                    break;
+                }
+                break;
+            }
+        }
+        self.permits.clone().try_acquire_owned().ok()
+    }
+    fn track(&self, accepted: Instant, head: &Arc<FirstHead>) {
+        if let Ok(mut queue) = self.queue.lock() {
+            while let Some((_, weak)) = queue.front() {
+                let live = weak.upgrade().is_some_and(|entry| {
+                    !entry.complete.load(Ordering::Acquire)
+                        && !entry.evicted.load(Ordering::Acquire)
+                });
+                if live {
+                    break;
+                }
+                queue.pop_front();
+            }
+            if queue.len() >= self.cap.saturating_mul(2) {
+                queue.retain(|(_, weak)| {
+                    weak.upgrade().is_some_and(|entry| {
+                        !entry.complete.load(Ordering::Acquire)
+                            && !entry.evicted.load(Ordering::Acquire)
+                    })
+                });
+            }
+            queue.push_back((accepted, Arc::downgrade(head)));
+        }
+    }
 }
 
 /// Internal socket ownership only. This is not an authentication/admission proof.
@@ -227,18 +331,25 @@ pub(crate) struct AcceptedConnection {
     io: LeasedIo,
     peer_addr: std::net::SocketAddr,
     accepted: Instant,
+    first_header_timeout: Duration,
+    pending_permit: Option<OwnedSemaphorePermit>,
+    pending_headers: Option<Arc<PendingHeaders>>,
     bounds: ListenerBounds,
 }
 
 /// One admission owner per listener, shared by all of its accept attempts.
 pub(crate) struct ConnectionAdmission {
     slots: Arc<Semaphore>,
+    pending_headers: Option<Arc<PendingHeaders>>,
     bounds: ListenerBounds,
 }
 impl ConnectionAdmission {
     pub(crate) fn new(bounds: ListenerBounds) -> Self {
         Self {
             slots: Arc::new(Semaphore::new(bounds.max_connections)),
+            pending_headers: bounds
+                .max_pending_headers
+                .map(|cap| Arc::new(PendingHeaders::new(cap))),
             bounds,
         }
     }
@@ -257,6 +368,19 @@ impl ConnectionAdmission {
         let (stream, peer_addr) = axum::serve::Listener::accept(listener).await;
         let accepted = Instant::now();
         let activity = Arc::new(IoActivity::new(accepted));
+        let (pending_permit, first_header_timeout) = match &self.pending_headers {
+            Some(pending) => {
+                let pressure_timeout = self
+                    .bounds
+                    .first_header_timeout
+                    .min(PRESSURE_HEADER_TIMEOUT);
+                match pending.acquire(accepted, pressure_timeout) {
+                    Some(permit) => (Some(permit), self.bounds.first_header_timeout),
+                    None => (None, pressure_timeout),
+                }
+            }
+            None => (None, self.bounds.first_header_timeout),
+        };
         Ok(AcceptedConnection {
             io: LeasedIo {
                 stream,
@@ -265,6 +389,9 @@ impl ConnectionAdmission {
             },
             peer_addr,
             accepted,
+            first_header_timeout,
+            pending_permit,
+            pending_headers: self.pending_headers.clone(),
             bounds: self.bounds,
         })
     }
@@ -279,9 +406,12 @@ pub(crate) async fn serve_connection(
         io,
         peer_addr,
         accepted,
+        first_header_timeout,
+        pending_permit,
+        pending_headers,
         bounds,
     } = connection;
-    let Some(deadline) = accepted.checked_add(bounds.first_header_timeout) else {
+    let Some(deadline) = accepted.checked_add(first_header_timeout) else {
         return;
     };
     let Some(lifetime_deadline) = accepted.checked_add(bounds.max_keep_alive_lifetime) else {
@@ -299,7 +429,13 @@ pub(crate) async fn serve_connection(
         max_requests: bounds.max_requests_per_connection,
         close_requested: AtomicBool::new(false),
         close_now: Notify::new(),
+        pending_permit: Mutex::new(pending_permit),
+        evicted: AtomicBool::new(false),
+        evict_now: Notify::new(),
     });
+    if let Some(pending) = &pending_headers {
+        pending.track(accepted, &first);
+    }
     let signal = first.clone();
     let router = router.layer(middleware::from_fn(
         move |mut request: Request, next: Next| {
@@ -330,7 +466,7 @@ pub(crate) async fn serve_connection(
     builder
         .http1()
         .timer(TokioTimer::new())
-        .header_read_timeout(Some(bounds.first_header_timeout));
+        .header_read_timeout(Some(first_header_timeout));
     // Same auto-protocol/upgrades entry point used by the locked Axum serve.
     let service = TowerToHyperService::new(router);
     let serving = builder.serve_connection_with_upgrades(TokioIo::new(io), service);
@@ -349,6 +485,10 @@ pub(crate) async fn serve_connection(
             _ = stopping.wait_for(|stopped| *stopped), if !graceful => {
                 graceful = true;
                 serving.as_mut().graceful_shutdown();
+            }
+            _ = first.evict_notified(), if !head_complete => {
+                if first.complete.load(Ordering::Acquire) { head_complete = true; }
+                else { return; }
             }
             _ = &mut first_deadline, if !head_complete => {
                 // An already observed, timely head wins even if this timer was
@@ -613,6 +753,68 @@ mod lease_tests {
             "max keep-alive lifetime must close pinned idle socket"
         );
         drop(pinned);
+        let _ = stop_tx.send(());
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_header_flood_does_not_starve_fast_healthz_probes() {
+        use axum::routing::get;
+
+        assert!(
+            ListenerBounds::new(8, Duration::from_secs(5))
+                .unwrap()
+                .with_max_pending_headers(0)
+                .is_err()
+        );
+        assert!(
+            ListenerBounds::new(8, Duration::from_secs(5))
+                .unwrap()
+                .with_max_pending_headers(9)
+                .is_err()
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        // 8 total slots, only 4 full-timeout pre-header permits; 12 slow clients
+        // try to pin the listener with incomplete headers.
+        let bounds = ListenerBounds::new(8, Duration::from_secs(5))
+            .unwrap()
+            .with_max_pending_headers(4)
+            .unwrap();
+        let task = tokio::spawn(serve(
+            listener,
+            Router::new().route("/healthz", get(|| async { "ok" })),
+            async move {
+                let _ = stop_rx.await;
+            },
+            bounds,
+        ));
+
+        let mut slow = Vec::new();
+        for _ in 0..8 {
+            let mut socket = TcpStream::connect(addr).await.unwrap();
+            socket
+                .write_all(b"GET /healthz HTTP/1.1\r\nX-Slow: ")
+                .await
+                .unwrap();
+            slow.push(socket);
+        }
+
+        // Wait past PRESSURE_HEADER_TIMEOUT (250ms) so excess pre-header sockets
+        // are reaped long before the 5s first_header_timeout expires.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+
+        let mut fast = TcpStream::connect(addr).await.unwrap();
+        fast.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), read_ok_response(&mut fast))
+            .await
+            .expect("fast /healthz must not be starved by slow incomplete headers");
+
+        drop((fast, slow));
         let _ = stop_tx.send(());
         task.await.unwrap().unwrap();
     }

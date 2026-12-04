@@ -13,8 +13,9 @@ LAYOUT
           basis    observed
           action   If an installation exists elsewhere, pass it with --config-dir DIR or
                    --installation-dir DIR. For a native V1 local installation, pass --tenants-file
-                   FILE, or create one here with agentsandbox human-sources initialize-native
-                   --output-dir "<config>" --tenant-id default --initial-operator-name NAME
+                   FILE, or first create a mode 0700 private parent directory (install -d -m 0700
+                   PRIVATE_PARENT) and run agentsandbox human-sources initialize-native --output-dir
+                   "<config>" --tenant-id default --initial-operator-name NAME
                    --initial-operator-organization ORG (omit the operator options only if no initial
                    administrator is needed); for an SSO installation run agentsandbox setup prepare
                    --input MANIFEST --output-dir NEW_DIR. If a preparation was interrupted, pass the

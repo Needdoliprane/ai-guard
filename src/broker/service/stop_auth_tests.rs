@@ -548,9 +548,16 @@ async fn inactive_real_gateway_allows_fresh_stop_and_recovery_metadata_only() {
         operation_id: operation,
         command_id: command,
     };
+    let first_cancel = dispatch(&service, &gateway, A_RUNNER, cancel())
+        .await
+        .expect("durable cancel returns ack with delivery status");
     assert!(matches!(
-        dispatch(&service, &gateway, A_RUNNER, cancel()).await,
-        Err(BrokerErrorCodeV1::NeedsReconciliation)
+        first_cancel.reply,
+        BrokerReplyV1::CancelAcknowledged {
+            command_id,
+            delivery_status: CommandDeliveryStatusV1::NeedsReconciliation,
+            ..
+        } if command_id == command
     ));
     let response = dispatch(&service, &gateway, A_RUNNER, cancel())
         .await

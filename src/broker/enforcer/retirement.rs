@@ -474,6 +474,35 @@ pub(super) struct FullState {
 }
 
 impl FullState {
+    pub(super) fn has_active_cells(&self) -> bool {
+        let has_actors = self
+            .actors
+            .lock()
+            .map(|actors| !actors.is_empty())
+            .unwrap_or(true);
+        let has_prospective = self
+            .prospective
+            .lock()
+            .map(|pending| pending.values().any(|actor| !actor.is_settled_stopped()))
+            .unwrap_or(true);
+        let has_retiring = self
+            .retiring
+            .lock()
+            .map(|retiring| !retiring.is_empty())
+            .unwrap_or(true);
+        has_actors || has_prospective || has_retiring
+    }
+
+    pub(super) fn release_settled_prospective_for_exit(&self) {
+        if let Ok(pending) = self.prospective.lock() {
+            for actor in pending.values() {
+                if actor.is_settled_stopped() {
+                    actor.request_exit();
+                }
+            }
+        }
+    }
+
     pub(super) fn failure_facts(&self) -> FailureFacts {
         let mut facts = FailureFacts::default();
         let mut seen = BTreeSet::new();
@@ -1574,6 +1603,7 @@ impl FullActor {
         clock: Option<Arc<NativeHostClock>>,
         runtime: tokio::runtime::Runtime,
     ) -> EnforcerResult<()> {
+        let mut reopen_failures: u32 = 0;
         let managed = loop {
             // Reopen performs info/inspect only. It is owned by this native
             // thread, so its real return is drained by the retained join.
@@ -1588,15 +1618,20 @@ impl FullActor {
                 Some(settled) => break settled.value,
                 None => {
                     self.failed();
+                    reopen_failures = reopen_failures.saturating_add(1);
+                    let wait =
+                        crate::broker::enforcer::stop_backoff(reopen_failures.saturating_sub(1));
                     let state = self.state.lock().map_err(|_| EnforcerError::Unhealthy)?;
                     let _waiting = self
                         .wake
-                        .wait_timeout(state, Duration::from_secs(1))
+                        .wait_timeout(state, wait)
                         .map_err(|_| EnforcerError::Unhealthy)?;
                 }
             }
         };
         let mut last = None;
+        let mut settled_stopped = false;
+        let mut stop_failures: u32 = 0;
         loop {
             if self.exit.load(Ordering::SeqCst) {
                 return Ok(());
@@ -1638,8 +1673,14 @@ impl FullActor {
                 .as_ref()
                 .filter(|(generation, _)| *generation == state.status.generation)
                 .cloned();
+            let needs_terminal_observation = durable_stop.is_some()
+                && matches!(
+                    state.retained_terminal,
+                    RetainedTerminalObservation::Pending
+                )
+                && state.status.observation.is_some();
             drop(state);
-            if stopping {
+            if stopping && (!settled_stopped || needs_terminal_observation) {
                 // The irreversible reservation happened under exactly the
                 // same mutex as Closing; all runtime IO happens after it.
                 let result = self.failures.execute(
@@ -1650,6 +1691,8 @@ impl FullActor {
                 let mut state = self.state.lock().map_err(|_| EnforcerError::Unhealthy)?;
                 match result {
                     Some(settled) => {
+                        let confirmed_stopped = settled.value.kill_failure.is_none()
+                            && crate::runtime::stopped_process(&settled.value.observation);
                         // A result can update diagnostics even if a new STOP
                         // arrived during IO. Only a matching capture may
                         // contribute to the retained terminal candidate.
@@ -1666,21 +1709,46 @@ impl FullActor {
                                 .returned(self.cause_target(), cause, settled.proof);
                             state.status.stop_failures =
                                 state.status.stop_failures.saturating_add(1);
+                            stop_failures = stop_failures.saturating_add(1);
+                        } else if confirmed_stopped {
+                            settled_stopped = true;
+                            stop_failures = 0;
+                        } else {
+                            stop_failures = stop_failures.saturating_add(1);
                         }
                     }
                     None => {
-                        state.status.stop_failures = state.status.stop_failures.saturating_add(1)
+                        if self.failures.last_settled_container_absent() {
+                            settled_stopped = true;
+                            stop_failures = 0;
+                        } else {
+                            state.status.stop_failures =
+                                state.status.stop_failures.saturating_add(1);
+                            stop_failures = stop_failures.saturating_add(1);
+                        }
                     }
                 }
                 state.status.phase = SlotPhaseV1::Quarantined;
             }
             let state = self.state.lock().map_err(|_| EnforcerError::Unhealthy)?;
+            if self.exit.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            if settled_stopped {
+                // Confirmed stopped or absent: park on wake with zero polling
+                // until Closing/exit or a new durable stop arrives.
+                let _waiting = self
+                    .wake
+                    .wait(state)
+                    .map_err(|_| EnforcerError::Unhealthy)?;
+                continue;
+            }
             let _waiting = self
                 .wake
                 .wait_timeout(
                     state,
                     if stopping {
-                        Duration::from_millis(250)
+                        crate::broker::enforcer::stop_backoff(stop_failures.saturating_sub(1))
                     } else {
                         Duration::from_millis(25)
                     },

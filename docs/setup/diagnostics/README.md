@@ -74,8 +74,9 @@ LAYOUT
           basis    observed
           action   If an installation exists elsewhere, pass it with --config-dir DIR or
                    --installation-dir DIR. For a native V1 local installation, pass --tenants-file
-                   FILE, or create one here with agentsandbox human-sources initialize-native
-                   --output-dir "<config>" --tenant-id default --initial-operator-name NAME
+                   FILE, or first create a mode 0700 private parent directory (install -d -m 0700
+                   PRIVATE_PARENT) and run agentsandbox human-sources initialize-native --output-dir
+                   "<config>" --tenant-id default --initial-operator-name NAME
                    --initial-operator-organization ORG (omit the operator options only if no initial
                    administrator is needed); for an SSO installation run agentsandbox setup prepare
                    --input MANIFEST --output-dir NEW_DIR. If a preparation was interrupted, pass the
@@ -93,7 +94,7 @@ This is the directory created by `agentsandbox init`, `$AIGUARD_CONFIG` in the [
 "$AIGUARD_DIAGNOSE" --config-dir "$AIGUARD_CONFIG" --json
 ```
 
-On a directory that `init` has just created, the report has no error and the process exits with code 0:
+On a directory that `init` has just created, the report has no error and exits with code 0, while emitting two warnings because `init` alone does not create a V1 owned tenant Store or tenant registry:
 
 ```text
 ai-guard-diagnose PACKAGE_VERSION - report version 1
@@ -101,7 +102,7 @@ mode       offline; nothing written; no file named as a credential was read; no 
 read       no file content
 inspected  config directory "<config>" (from --config-dir)
 inspected  provider profiles "<config>/providers.json" (default; in the config directory)
-result     OK - 0 error, 0 unknown, 0 warning; 8 not checked, 13 not available
+result     OK - 0 error, 0 unknown, 2 warning; 8 not checked, 13 not available
 ```
 
 `agentsandbox init` creates the private control directories (`secrets`, `mounted-secrets`, `sessions` and `pending`) without legacy shared runner/viewer keys. When an optional decision-engine key (`secrets/jev`) or a provider credential is declared, it is described by its metadata only and never opened:
@@ -109,14 +110,20 @@ result     OK - 0 error, 0 unknown, 0 warning; 8 not checked, 13 not available
 ```text
 LAYOUT
   config directory "<config>"  historical config dir
-  [info] layout.historical_config_dir
-          This directory has the historical layout created by agentsandbox init: private control
-          directories (secrets, mounted-secrets, sessions and pending) and optional decision-engine
-          projections.
+  [warning] layout.historical_config_dir
+          This directory has the historical layout created by agentsandbox init (secrets,
+          mounted-secrets, sessions and pending). In V1, init alone does not create an owned tenant
+          Store or a nominative operator.
           scope    input config_dir
           basis    observed
-          action   No action is needed. The commands init, up, down, run, worker-status,
-                   worker-resume, worker-stop, export-workspace and providers read this layout.
+          action   To initialize the local V1 Compose stack on a fresh volume, run agentsandbox up
+                   --config-dir "<config>" --initialize-new --initial-operator-name NAME
+                   --initial-operator-organization ORG. For a host-native SQLite installation under
+                   an existing mode 0700 private parent, run agentsandbox human-sources
+                   initialize-native --output-dir DIR --tenant-id default --initial-operator-name
+                   NAME --initial-operator-organization ORG and inspect its tenants.json with
+                   ai-guard-diagnose --tenants-file FILE. Direct legacy worker commands are removed
+                   in V1; use agentsandbox broker for worker lifecycle operations.
 ```
 
 `OK` means that nothing was refused among what was checked: here the layout and the posture of the control directory. The eight items not checked include the running services, the gateway arguments, the engine state and the OIDC configuration. The complete outputs are [report.local-fresh.txt](examples/report.local-fresh.txt) and [report.local-fresh.json](examples/report.local-fresh.json).
@@ -553,7 +560,7 @@ A value that was not observed is never reported as a success, and never as zero.
 | `oidc.loader_acceptance_not_checked` | Acceptance of the OIDC file by the gateway, which also compares it with the durable authentication state. | `the gateway checks the stores and the durable authentication state when it starts` |
 | `registry.loader_acceptance_not_checked` | Acceptance of the registry by the gateway, which also reads every key and opens every store. | `the gateway checks token content, token uniqueness and the stores when it starts` |
 | `registry.event_bound_not_used` | Anything with the event bound given by `--max-events`, when no decoded registry declares a policy that depends on it. | `a registry whose tenants declare an audit-capacity or a workload-audit policy` |
-| `tenants.correspondence_not_checked` | The comparison of tenants and plan, when one of the two files is missing or undecoded. For a historical config directory and an OIDC file without a registry, the action states the rule of a gateway started without a registry: it serves the single tenant `local`. | `both --tenants-file FILE and --oidc-config FILE, or --installation-dir DIR` |
+| `tenants.correspondence_not_checked` | The comparison of tenants and plan, when one of the two files is missing or undecoded. For a historical config directory and an OIDC file without a registry, the action states that V1 owned human sources require an explicit tenant registry rather than an implicit local tenant. | `both --tenants-file FILE and --oidc-config FILE, or --installation-dir DIR` |
 | `reference.content_not_checked` | The content of every key, token and credential file. | `the consuming command checks the content when it starts` |
 | `reference.private_rule_not_evaluated` | The file system and the extended access entries of a conforming private file whose directory is not a private 0700 directory. | `the consuming command checks the file system and the access entries of the file when it opens it` |
 | `provider.not_inspected` | The provider profiles, when no location was given or the config directory could not be inspected. | `--config-dir DIR or --providers-file FILE` |
@@ -596,11 +603,11 @@ The legacy commands read the historical layout. The gateway reads a prepared ins
 
 | Layout | Created by | Recognised by | Read by |
 |---|---|---|---|
-| Historical config directory | `agentsandbox init` | `secrets` or `mounted-secrets` | `init`, `up`, `down`, `run`, `worker-status`, `worker-resume`, `worker-stop`, `export-workspace` and `providers` |
+| Historical config directory | `agentsandbox init` | `secrets` or `mounted-secrets` | `init`, `up`, `down` and `providers` |
 | Prepared installation | `agentsandbox setup prepare` | `preparation.json` or `completion.json` | The gateway, through `--tenants-file` and `--oidc-config` |
 | Native HTTPS OIDC installation | `agentsandbox setup prepare` with manifest V2 and an explicit CA bundle | The private `native-oidc-setup` marker | The owned-sources gateway, with the closure manifest, technical credentials envelope, registry and OIDC configuration |
 
-A gateway started without a registry serves one tenant, named `local`. Keep a separate historical config directory for the legacy commands. For an online tenant audit check, use the [local guide](../local/README.md) and `agentsandbox verify-audit --credential-file FILE --gateway URL`; this online path authenticates with a nominative operator credential holding `ReadTenantMetadata`, not the prepared registry. A registry given alone with `--tenants-file` is reported as `hand_written_registry`.
+In V1, `agentsandbox gateway` requires owned human sources (`--human-sources-manifest`, `--tenants-file` and `--human-control-config-revision`) and does not start without a tenant registry. Keep a separate config directory for local Compose `init`, `up`, `down` and `providers`. For an online tenant audit check, use the [local guide](../local/README.md) and `agentsandbox verify-audit --credential-file FILE --gateway URL`; this online path authenticates with a nominative operator credential holding `ReadTenantMetadata`, not the prepared registry. A registry given alone with `--tenants-file` is reported as `hand_written_registry`.
 
 `ai-guard-diagnose` never opens a SQLite connection. To verify signed tenant evidence offline, deliberately run `ai-guard-audit-checkpoint verify` with an independently held anchor, following the [signed-checkpoint guide](../audit-signatures/README.md). Optional database comparison opens a consistent read-only snapshot and may create SQLite sidecars and the reserved open-lock file. Those effects belong to that explicit operation, not to this diagnostic. A local hash chain, a signed checkpoint and independent anti-rollback continuity are distinct checks.
 
@@ -610,7 +617,7 @@ Native setup writes its marker before the intent and publishes the closure as it
 
 | Situation | Finding | Action |
 |---|---|---|
-| The directory does not exist | `layout.target_absent` | Check the path first, or pass the directory or `--tenants-file` of an installation that exists elsewhere. Otherwise create a native V1 local installation with `agentsandbox human-sources initialize-native --output-dir DIR --tenant-id default --initial-operator-name NAME --initial-operator-organization ORG` (recommended for initial nominative administration) or an SSO installation with `setup prepare` (`init` applies only to historical layouts). |
+| The directory does not exist | `layout.target_absent` | Check the path first, or pass the directory or `--tenants-file` of an installation that exists elsewhere. Otherwise create an existing mode `0700` private parent (`install -d -m 0700 PRIVATE_PARENT`) and run `agentsandbox human-sources initialize-native --output-dir DIR --tenant-id default --initial-operator-name NAME --initial-operator-organization ORG` (recommended for initial nominative administration), or create an SSO installation with `setup prepare` (`init` applies only to historical layouts). |
 | The directory holds no recognised layout | `layout.unrecognized` | Pass `--tenants-file` for a native V1 local registry (`tenants.json`), `--oidc-config` for `oidc.json`, the directory created by `setup prepare`, or (for historical layouts only) the directory passed to `init`. The two file-mode options work separately or together. When its name has the form of a staging name, its registry was read to tell what the directory is, and the message says so. |
 | A prepared installation given as `--config-dir` | `layout.prepared_passed_as_config_dir` | Pass it as `--installation-dir`. |
 | A historical directory given as `--installation-dir` | `layout.historical_passed_as_installation_dir` | Pass it as `--config-dir`. |
@@ -900,7 +907,7 @@ One code has one status, one axis and one basis. Some codes have a second messag
 
 | Code | Status | Axis | Basis | Meaning |
 |---|---|---|---|---|
-| `layout.historical_config_dir` | `info` | `layout` | `observed` | The directory has the historical layout created by `init`. |
+| `layout.historical_config_dir` | `warning` | `layout` | `observed` | The directory has the historical layout created by `init`; in V1, `init` alone does not create an owned Store or nominative operator. |
 | `layout.prepared_installation` | `info` | `layout` | `observed` | The directory has the layout published by `setup prepare`. |
 | `layout.native_oidc_preparation_incomplete` | `error` | `layout` | `observed` | The native closure manifest is absent at the final location. |
 | `layout.native_oidc_publication_visible` | `info` | `layout` | `observed` | The native closure manifest is visible. Its contents and publication durability are unverified. |
@@ -913,7 +920,7 @@ One code has one status, one axis and one basis. Some codes have a second messag
 | `layout.mixed` | `error` | `layout` | `observed` | The directory holds both layouts. |
 | `layout.prepared_passed_as_config_dir` | `error` | `layout` | `observed` | A prepared installation or a staging directory was given as `--config-dir`. |
 | `layout.historical_passed_as_installation_dir` | `error` | `layout` | `observed` | A historical config directory was given as `--installation-dir`. |
-| `layout.legacy_commands_do_not_read_this_layout` | `info` | `layout` | `inferred` | The legacy commands read a historical directory, never a prepared installation. |
+| `layout.legacy_commands_do_not_read_this_layout` | `info` | `layout` | `inferred` | Local Compose commands (`init`, `up`, `down`, `providers`) read a historical config directory, never a prepared installation. |
 | `layout.references_outside_inspected_root` | `warning` | `layout` | `observed` | The files of the installation record paths outside the inspected directory. |
 | `layout.setup_staging_directory` | `error` | `layout` | `observed` | A retained staging directory: the preparation was not published. |
 | `layout.staging_and_final_both_exist` | `error` | `layout` | `observed` | The staging directory and a path recorded by its registry both exist. |
@@ -926,7 +933,7 @@ One code has one status, one axis and one basis. Some codes have a second messag
 
 | Code | Status | Axis | Basis | Meaning |
 |---|---|---|---|---|
-| `topology.single_local_tenant` | `info` | `topology` | `inferred` | A gateway started without a registry serves one tenant, named `local`. |
+| `topology.single_local_tenant` | `warning` | `topology` | `inferred` | No tenant registry was inspected with this historical config directory; V1 owned human sources require an explicit manifest and tenant registry. |
 | `topology.registry_tenants` | `info` | `topology` | `declared` | The registry declares the tenants counted in the report. |
 | `topology.running_services_not_checked` | `not_checked` | `topology` | `observed` | No service is started or asked for its state: running services are not checked. |
 | `topology.gateway_arguments_not_persisted` | `not_checked` | `topology` | `observed` | The arguments of the gateway and of the dashboard are not stored in the installation. |
@@ -983,7 +990,7 @@ One code has one status, one axis and one basis. Some codes have a second messag
 | `tenants.plan_set_mismatch` | `error` | `tenants` | `inferred` | The plan and the registry name different tenants; the details list each side. The action is to restore the registry to the tenant set of the plan: the plan that an authentication audit of format 4 stores cannot be changed, and the gateway refuses a file whose plan differs from it. The plan of a file can be changed only while no such audit exists: before the audit of a hand-written file is first initialised, or for the 3 to 4 migration of the SSO guide. |
 | `tenants.plan_required_for_multi_tenant` | `error` | `tenants` | `inferred` | Several tenants with a version 1 OIDC file, which has no plan. |
 | `tenants.single_tenant_without_plan` | `ok` | `tenants` | `inferred` | One tenant and a version 1 file: the two files are compatible. |
-| `tenants.correspondence_not_checked` | `not_checked` | `tenants` | `observed` | The tenants and the plan were not compared. Without a registry beside a historical config directory, the action says what a version 1 and a version 2 file need for the single tenant `local`. |
+| `tenants.correspondence_not_checked` | `not_checked` | `tenants` | `observed` | The tenants and the plan were not compared. Without a registry beside a historical config directory, the action states that V1 owned human sources require an explicit tenant registry via `--tenants-file` or `--installation-dir`. |
 | `tenants.durable_plan_comparison_not_available` | `not_available` | `tenants` | `observed` | The plan stored in the authentication audit cannot be read offline. |
 
 #### Credential references

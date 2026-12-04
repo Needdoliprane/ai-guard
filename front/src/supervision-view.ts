@@ -8,6 +8,9 @@ import { formatDate } from "./format.ts";
 import { CADENCES, SupervisionStore, sessionAnnouncement, summarize } from "./supervision-store.ts";
 import { checkpointFacts, checkpointLabel, formatBrokerDate } from "./human-owned-brokers.ts";
 import { accessStateLabel } from "./access-model.ts";
+import { sessionStopAvailable } from "./delegation-model.ts";
+import { isNonNilCanonicalUuid } from "./session-message-model.ts";
+import { SessionStopWidget } from "./session-stop-view.ts";
 import { accessLines, activityLabel, associationLabel, brokerAuthorityLabel, brokerStateLabel, defaultFleetFilter, FILTER_ANNOUNCE_MS, filterBrokers, filterResources, filterWorkers, fleetCoverage, freshness,
   heartbeatOfPreviousIncarnation, isDefaultFleetFilter, joinFleet, resourceKindLabel, SEARCH_MAX_LENGTH, sessionResource, shownOfLoaded, sortWorkers, sourceAnnouncement, windowSummary,
   workerActivity, workerFlagLabel, workerFlags, workersOfSession, workerStateLabel } from "./supervision-model.ts";
@@ -180,6 +183,7 @@ export class SupervisionView {
   #openResources = action("Ouvrir la vue Ressources (contenu, export)", "sv-open-resources", () => this.#host.openRegistry("resources"));
   #brokerSelect: HTMLSelectElement | null = null;
   #dialog: HTMLDialogElement | null = null; #detail: Detail | null = null; #dialogBody: HTMLElement | null = null;
+  #dialogStop: SessionStopWidget | null = null;
   /** The only live region of an open detail: one short sentence when a read it asked for ends. */
   #dialogAnnounce: HTMLElement | null = null; #dialogSaid = "";
   /** Where the focus goes when the open detail closes because of an action taken inside it. */
@@ -634,14 +638,32 @@ export class SupervisionView {
     const dialog = el("dialog", "detail-dialog sv-dialog"); dialog.setAttribute("aria-labelledby", heading.id);
     const close = button("", "icon-button", () => dialog.close(), "x"); close.setAttribute("aria-label", "Fermer les détails");
     const body = el("div", "detail-body"); body.tabIndex = -1;
+    const stopHost = el("div", "detail-body sv-stop-host");
+    const sendStop = this.#host.reads.sessionStop;
+    let stopWidget: SessionStopWidget | null = null;
+    if (detail.kind === "resource" && detail.resourceKind === "session" && isNonNilCanonicalUuid(detail.id) &&
+        sessionStopAvailable(this.#host.context) && sendStop) {
+      stopWidget = new SessionStopWidget({
+        sessionId: detail.id,
+        sendStop: (id, opId, signal) => sendStop.call(this.#host.reads, id, opId, signal),
+        onAccessDoubt: () => this.#host.onAccessDoubt(),
+        onReadStateChange: () => this.#host.onReadStateChange(),
+      });
+      stopHost.append(stopWidget.element);
+    }
     const announce = el("p", "sr-only sv-announce"); announce.setAttribute("role", "status"); announce.setAttribute("aria-live", "polite");
-    dialog.append(el("div", "detail-header", el("div", "", heading, el("p", "mono sv-id", detail.id)), close), body, announce);
-    this.#dialog = dialog; this.#detail = detail; this.#dialogBody = body; this.#dialogAnnounce = announce; this.#dialogSaid = "";
+    dialog.append(el("div", "detail-header", el("div", "", heading, el("p", "mono sv-id", detail.id)), close), body);
+    if (stopWidget) dialog.append(stopHost);
+    dialog.append(announce);
+    this.#dialog = dialog; this.#detail = detail; this.#dialogBody = body; this.#dialogStop = stopWidget; this.#dialogAnnounce = announce; this.#dialogSaid = "";
     document.body.append(dialog); this.#renderDialog();
     if (this.#dialog !== dialog) return;
     dialog.showModal();
     dialog.addEventListener("close", () => {
-      if (this.#dialog === dialog) { this.#dialog = null; this.#detail = null; this.#dialogBody = null; this.#dialogAnnounce = null; this.#store.clearSessionEvents(false); }
+      if (this.#dialog === dialog) {
+        this.#dialogStop?.close(); this.#dialogStop = null;
+        this.#dialog = null; this.#detail = null; this.#dialogBody = null; this.#dialogAnnounce = null; this.#store.clearSessionEvents(false);
+      }
       dialog.remove();
       const requested = this.#afterDialog; this.#afterDialog = null;
       if (this.#closed || document.querySelector("dialog[open]")) return;
@@ -655,6 +677,7 @@ export class SupervisionView {
     const dialog = this.#dialog; if (!dialog) return;
     if (dialog.open) { dialog.close(); return; }
     // Never shown: there is no close event to wait for.
+    this.#dialogStop?.close(); this.#dialogStop = null;
     dialog.remove(); this.#dialog = null; this.#detail = null; this.#dialogBody = null; this.#dialogAnnounce = null;
   }
   #events(sessionId: string) {

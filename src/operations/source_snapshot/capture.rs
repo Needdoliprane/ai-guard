@@ -268,7 +268,9 @@ impl Scope {
                         || length == 3
                             && named(0, "front")
                             && named(1, "public")
-                            && named(2, "favicon.svg")
+                            && (named(2, "favicon.svg")
+                                || named(2, "favicon.ico")
+                                || named(2, "apple-touch-icon.png"))
                         || length == 2
                             && named(0, "images")
                             && (ends(".Dockerfile") || ends(DOCKERFILE_IGNORE_SUFFIX))

@@ -151,6 +151,14 @@ impl NativeStopFailures {
                 || causes.custody_unknown,
         }
     }
+    pub(super) fn last_settled_container_absent(&self) -> bool {
+        let causes = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        causes
+            .last_settled
+            .as_ref()
+            .or(causes.first.as_ref())
+            .is_some_and(|cause| crate::runtime::is_container_absent_error(&cause._cause))
+    }
     #[cfg(test)]
     pub(super) fn inspect_first_for_test<R>(
         &self,

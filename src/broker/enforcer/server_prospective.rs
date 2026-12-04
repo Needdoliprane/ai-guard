@@ -211,6 +211,8 @@ impl ProspectiveActor {
     ) -> EnforcerResult<()> {
         let mut last_ns = None;
         let mut stopping = false;
+        let mut settled_stopped = false;
+        let mut consecutive_failures: u32 = 0;
         let mut managed = None;
         loop {
             #[cfg(test)]
@@ -241,40 +243,82 @@ impl ProspectiveActor {
                 run_bound_actor(&bound, clock, runtime);
                 return Ok(());
             }
-            if stopping {
+            if stopping && !settled_stopped {
                 if managed.is_none() {
                     match self.failures.execute(
                         &runtime,
                         self.cause_target(),
                         ManagedRuntime::reopen_native(self.prospective.authority.clone()),
                     ) {
-                        Some(settled) => managed = Some(settled.value),
-                        None => self.failed(),
+                        Some(settled) => {
+                            managed = Some(settled.value);
+                            consecutive_failures = 0;
+                        }
+                        None => {
+                            self.failed();
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                        }
                     }
                 }
-                if let Some(managed) = &managed {
+                if let Some(managed_runtime) = &managed {
                     match self.failures.execute(
                         &runtime,
                         self.cause_target(),
-                        managed.stop_snapshot_owned_native(&self.prospective.owned),
+                        managed_runtime.stop_snapshot_owned_native(&self.prospective.owned),
                     ) {
                         Some(settled) => {
+                            let confirmed_stopped = settled.value.kill_failure.is_none()
+                                && crate::runtime::stopped_process(&settled.value.observation);
                             self.failures
                                 .observed_stop(self.cause_target(), settled.value.observation);
                             if let Some(cause) = settled.value.kill_failure {
                                 self.failures
                                     .returned(self.cause_target(), cause, settled.proof);
                                 self.failed();
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                            } else if confirmed_stopped {
+                                settled_stopped = true;
+                                consecutive_failures = 0;
+                            } else {
+                                consecutive_failures = consecutive_failures.saturating_add(1);
                             }
                         }
-                        None => self.failed(),
+                        None => {
+                            if self.failures.last_settled_container_absent() {
+                                settled_stopped = true;
+                                consecutive_failures = 0;
+                            } else {
+                                self.failed();
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                            }
+                        }
                     }
                 }
             }
             let value = self.state.lock().map_err(|_| EnforcerError::Unhealthy)?;
+            if value.bound.is_some() {
+                continue;
+            }
+            #[cfg(test)]
+            if self.test_exit.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            if settled_stopped {
+                drop(managed.take());
+                let _waiting = self
+                    .wake
+                    .wait(value)
+                    .map_err(|_| EnforcerError::Unhealthy)?;
+                continue;
+            }
+            let wait = if stopping {
+                crate::broker::enforcer::stop_backoff(consecutive_failures.saturating_sub(1))
+            } else {
+                Duration::from_millis(250)
+            };
             let _waiting = self
                 .wake
-                .wait_timeout(value, Duration::from_millis(250))
+                .wait_timeout(value, wait)
                 .map_err(|_| EnforcerError::Unhealthy)?;
         }
     }

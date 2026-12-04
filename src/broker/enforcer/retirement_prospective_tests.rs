@@ -319,3 +319,152 @@ async fn lost_begin_exchange_ack_cannot_recover_an_original_from_replay() {
     ));
     fixture.finish().await;
 }
+
+#[tokio::test]
+async fn prospective_actor_backs_off_on_reopen_failure_instead_of_spinning_at_250ms() {
+    assert_eq!(
+        crate::broker::enforcer::stop_backoff(0),
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        crate::broker::enforcer::stop_backoff(1),
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        crate::broker::enforcer::stop_backoff(2),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        crate::broker::enforcer::stop_backoff(6),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        crate::broker::enforcer::stop_backoff(99),
+        Duration::from_secs(30)
+    );
+
+    let fixture = OriginalIpcFixture::start_with_capacity(Uuid::new_v4(), 1).await;
+    let reg = registration(fixture.root.path());
+    let arm_id = Uuid::parse_str(reg.arm_id()).unwrap();
+    let _reservation = fixture
+        .full
+        .reserve_prospective(prospective_registration(&reg), 0, false)
+        .await
+        .unwrap();
+    let pending = fixture
+        .full
+        .prospective
+        .lock()
+        .unwrap()
+        .get(&arm_id)
+        .cloned()
+        .unwrap();
+    pending.reserve_stop().unwrap();
+    pending.wake();
+    // Under 250ms busy-looping, 1.15s would accumulate >= 5 failures; bounded
+    // exponential backoff (250ms -> 500ms -> 1s) limits attempts to at most 3.
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    let failures = pending.stop_failures_for_test();
+    assert!(
+        (1..=3).contains(&failures),
+        "prospective stop actor must apply exponential backoff instead of 250ms spin (failures={failures})"
+    );
+    fixture.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn prospective_actor_parks_cleanly_when_container_is_absent_after_verified_authority() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = OriginalIpcFixture::start_with_capacity(Uuid::new_v4(), 1).await;
+    let root = fixture.root.path().canonicalize().unwrap();
+    let script_path = root.join("fake-docker-absent");
+    let log_path = root.join("invocations.log");
+    let script = format!(
+        "#!/bin/sh\nprintf 'call\\n' >> '{}'\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"info\" ]; then\n    printf '{{\"ID\":\"explicit-absent-test-engine\"}}\\n'\n    exit 0\n  fi\ndone\nprintf 'Error: No such container: missing\\n' >&2\nexit 1\n",
+        log_path.display()
+    );
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let runtime =
+        crate::runtime::Runtime::with_program(crate::runtime::RuntimeKind::Docker, &script_path)
+            .unwrap();
+    let base_reg = registration(&root);
+    let authority: crate::runtime::RuntimeAuthority = serde_json::from_value(serde_json::json!({
+        "authority_id": base_reg.authority.authority_id,
+        "kind": "docker",
+        "endpoint": format!("unix://{}", root.join("absent.sock").display()),
+        "engine_id": "explicit-absent-test-engine",
+        "podman": null,
+        "invocation": runtime.invocation(),
+    }))
+    .unwrap();
+    let fp = authority.fingerprint();
+    let mut arm_json = serde_json::to_value(&base_reg.arm).unwrap();
+    arm_json["authority_binding_hash"] = serde_json::json!(fp);
+    let arm: crate::control::ArmV1 = serde_json::from_value(arm_json).unwrap();
+    let mut owned_json = serde_json::to_value(&base_reg.owned).unwrap();
+    owned_json["handle"]["authority_fingerprint"] = serde_json::json!(fp);
+    let owned: crate::runtime::OwnedContainerSnapshot = serde_json::from_value(owned_json).unwrap();
+    let arm_id = Uuid::parse_str(&arm.operation_id).unwrap();
+    let prospective = ProspectiveRegistrationV1::new(
+        base_reg.control_origin_hash.clone(),
+        base_reg.tenant_id.clone(),
+        arm,
+        authority,
+        owned,
+    )
+    .unwrap();
+
+    let _reservation = fixture
+        .full
+        .reserve_prospective(prospective, 0, false)
+        .await
+        .unwrap();
+    let pending = fixture
+        .full
+        .prospective
+        .lock()
+        .unwrap()
+        .get(&arm_id)
+        .cloned()
+        .unwrap();
+    assert!(fixture.full.has_active_cells());
+    pending.reserve_stop().unwrap();
+    pending.wake();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pending.is_settled_stopped() {
+        if Instant::now() >= deadline {
+            let cause = pending
+                .failures
+                .inspect_first_for_test(|err| format!("{err:?}"));
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            panic!(
+                "prospective actor did not confirm container absence promptly; first_cause={cause}; log={log:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !fixture.full.has_active_cells(),
+        "confirmed-absent prospective cell must no longer keep guardian active"
+    );
+    let calls_at_settle = std::fs::read_to_string(&log_path)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert!(calls_at_settle >= 2, "expected info + inspect calls");
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let calls_after_park = std::fs::read_to_string(&log_path)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        calls_after_park, calls_at_settle,
+        "confirmed-absent prospective actor must park with zero polling instead of spinning every 250ms"
+    );
+    fixture.finish().await;
+}

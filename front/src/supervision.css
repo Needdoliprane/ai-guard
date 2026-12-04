@@ -43,30 +43,33 @@
 .sv-table { width: 100%; border-collapse: collapse; text-align: left; table-layout: fixed; }
 .sv-table caption { padding: 12px 24px; text-align: left; color: var(--muted); font: 12px/1.5 "Courier New", Courier, monospace; border-top: 1px solid var(--line); }
 .sv-table th { padding: 11px 14px; font-size: 11px; font-weight: 500; color: var(--muted); background: var(--surface-alt); border-block: 1px solid var(--line); }
-.sv-table td { padding: 12px 14px; vertical-align: top; border-bottom: 1px solid var(--line); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.sv-table td { padding: 12px 14px; vertical-align: top; border-bottom: 1px solid var(--line); font-size: 13px; line-height: 1.5; overflow-wrap: break-word; }
 .sv-table th:first-child, .sv-table td:first-child { padding-left: 24px; }
-.sv-table th:last-child { width: 132px; }
+.sv-table th:last-child { width: 132px; min-width: 120px; }
 .sv-table tbody tr:hover td { background: var(--surface-hover); }
 .sv-table p + p, .sv-table p + .badge, .sv-table .badge + p { margin-top: 6px; }
+.sv-table td .badge, .sv-table td .button { white-space: nowrap; }
 .sv-id { font-size: 12px; overflow-wrap: anywhere; }
 .sv-state { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .sv-state .mono { font-size: 12px; }
-.sv-table-workers th:nth-child(1) { width: 29%; }
-.sv-table-workers th:nth-child(2) { width: 16%; }
+.sv-table-workers th:nth-child(1) { width: 25%; }
+.sv-table-workers th:nth-child(2) { width: 18%; min-width: 150px; }
 .sv-table-workers th:nth-child(3) { width: 15%; }
-.sv-table-workers th:nth-child(4) { width: 22%; }
-.sv-table-workers th:last-child { width: 104px; }
+.sv-table-workers th:nth-child(4) { width: 17%; }
+.sv-table-workers th:nth-child(5) { width: 13%; }
+.sv-table-workers th:last-child { width: 12%; min-width: 120px; }
 .sv-flags, .sv-links { display: grid; gap: 6px; justify-items: start; }
-.sv-links .button, .sv-table .button { min-height: 36px; padding: 6px 12px; font-size: 12px; }
+.sv-links .button, .sv-table .button { min-height: 36px; padding: 6px 12px; font-size: 12px; white-space: nowrap; }
 .sv-footer { justify-content: flex-start; }
 .sv-end:focus-visible { outline-offset: 6px; }
 .sv-limit { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 0 24px 16px; font-size: 13px; line-height: 1.5; }
 .sv-row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-.sv-table-journal th:nth-child(1) { width: 17%; }
-.sv-table-journal th:nth-child(2) { width: 19%; }
-.sv-table-journal th:nth-child(3) { width: 27%; }
-.sv-table-journal th:nth-child(5) { width: 10%; }
-.sv-table-journal th:last-child { width: 176px; }
+.sv-table-journal th:nth-child(1) { width: 15%; }
+.sv-table-journal th:nth-child(2) { width: 18%; }
+.sv-table-journal th:nth-child(3) { width: 22%; }
+.sv-table-journal th:nth-child(4) { width: 19%; }
+.sv-table-journal th:nth-child(5) { width: 11%; }
+.sv-table-journal th:last-child { width: 15%; min-width: 136px; }
 .sv-toolbar-journal { grid-template-columns: minmax(200px, 2fr) repeat(3, minmax(120px, 1fr)) auto; }
 .sv-empty { min-height: 180px; }
 .sv-groups { border-top: 1px solid var(--line); }
@@ -92,6 +95,18 @@
 @media (max-width: 1300px) {
   .sv-toolbar { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .sv-toolbar > :first-child, .sv-tool-actions { grid-column: 1 / -1; }
+}
+@media (max-width: 1100px) {
+  /* Switch dense journal and worker tables to labelled cards on tablet portrait so no column is crushed. */
+  .sv-table-journal, .sv-table-journal tbody, .sv-table-journal tr, .sv-table-journal td, .sv-table-journal caption,
+  .sv-table-workers, .sv-table-workers tbody, .sv-table-workers tr, .sv-table-workers td, .sv-table-workers caption { display: block; width: 100%; }
+  .sv-table-journal thead, .sv-table-workers thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+  .sv-table-journal tr, .sv-table-workers tr { display: grid; gap: 12px; padding: 16px 24px; border-bottom: 1px solid var(--line); }
+  .sv-table-journal td, .sv-table-journal td:first-child,
+  .sv-table-workers td, .sv-table-workers td:first-child { display: grid; grid-template-columns: 128px minmax(0, 1fr); gap: 12px; padding: 0; border: 0; }
+  .sv-table-journal td::before, .sv-table-workers td::before { content: attr(data-label); font: 11px/1.5 "Courier New", Courier, monospace; color: var(--muted); }
+  .sv-table-journal td > *, .sv-table-workers td > * { grid-column: 2; }
+  .sv-table-journal tbody tr:hover td, .sv-table-workers tbody tr:hover td { background: transparent; }
 }
 @media (max-width: 740px) {
   .sv { gap: 22px; }

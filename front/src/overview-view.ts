@@ -1,11 +1,12 @@
 // Vue 360° / Mon espace: one summary of the selected context, read from the Rust control.
 // Every value comes from one transaction of the control; the view adds no count, never shows an unread or
 // refused section as zero, and keeps the last summary dated and marked stale when a later read fails.
-import { el } from "./dom.ts";
+import { el, type Child } from "./dom.ts";
 import "./overview.css";
 import { formatDate } from "./format.ts";
 import type { HumanContext } from "./human-model.ts";
 import { HumanApiError, HumanSuperseded } from "./human-api.ts";
+import { translateControlMessage } from "./human-messages.ts";
 import {
   BROKER_STATES, DECISION_OUTCOMES, MEMBERSHIP_STATES, RESOURCE_KINDS, SUMMARY_WINDOWS, WORKER_STATES, countOf, gibibytes, grouped, perSecond,
   type AttentionKind, type Counts, type HumanSummary, type LedgerRow, type SummarySection, type SummaryWindow, type SummaryUnavailable,
@@ -60,6 +61,18 @@ const coverageText = { complete_registry: "Registre complet du contrôle", autho
   verified_journal: "Journal d’audit vérifié" } as const;
 
 function badge(label: string, tone = "neutral") { return el("span", `badge badge-${tone}`, label); }
+function scrollRegion(table: HTMLElement, ariaLabel: string) {
+  const region = el("div", "ov-scroll", table);
+  region.tabIndex = 0;
+  region.setAttribute("role", "region");
+  region.setAttribute("aria-label", ariaLabel);
+  return region;
+}
+function labeledCell(label: string, className: string, ...children: Child[]) {
+  const cell = el("td", className, ...children);
+  cell.dataset.label = label;
+  return cell;
+}
 function statText(shown: string, label: string, title?: string) {
   const node = el("span", "ov-stat", el("strong", "ov-num", shown), el("span", "ov-stat-label", label));
   if (title) node.title = title;
@@ -137,11 +150,13 @@ export class OverviewView {
       if (this.#closed || controller.signal.aborted || this.#controller !== controller || error instanceof HumanSuperseded) return;
       if (error instanceof HumanApiError && error.status === 403) {
         // A refused read withdraws what this view showed before the identity is read again.
-        this.#summary = null; this.#phase = "refused"; this.#error = error.message;
+        this.#summary = null; this.#phase = "refused"; this.#error = translateControlMessage(error.message, error.code);
         this.#say("Synthèse refusée par le contrôle : vos accès sont relus.");
         this.#host.onAccessDoubt();
       } else {
-        this.#phase = "error"; this.#error = error instanceof Error ? error.message : "Lecture impossible.";
+        this.#phase = "error";
+        this.#error = error instanceof HumanApiError ? translateControlMessage(error.message, error.code) :
+          error instanceof Error ? translateControlMessage(error.message) : "Lecture impossible.";
         this.#say(this.#summary ? "Nouvelle lecture en échec : la dernière synthèse reste affichée, périmée." : "Synthèse indisponible.");
       }
     } finally {
@@ -210,8 +225,9 @@ export class OverviewView {
   }
   #sections(summary: HumanSummary): HTMLElement[] {
     const administration = summary.mode === "administration";
+    const title = administration ? "Situation du tenant" : "Situation de mon espace";
     const table = el("table", "ov-ledger");
-    table.append(el("caption", "", administration ? "Situation du tenant" : "Situation de mon espace"),
+    table.append(el("caption", "sr-only", title),
       el("thead", "", el("tr", "", ...["Domaine", "Situation", "Source", "Détail"].map((label) => { const th = el("th", "", label); th.scope = "col"; return th; }))));
     const body = el("tbody");
     const row = <T>(key: LedgerRow, label: string, section: SummarySection<T>, render: (data: T) => (HTMLElement | string)[], note?: (data: T) => string | null) => {
@@ -255,7 +271,10 @@ export class OverviewView {
       stat(perSecond(data.cpu_millicore_nanoseconds), "milliCPU·s"),
     ], () => "Méthode 1 · billable=false : ni prix, ni facture.");
     table.append(body);
-    const sections: HTMLElement[] = [el("div", "ov-scroll", table)];
+    const sections: HTMLElement[] = [
+      el("h2", "ov-table-heading", title),
+      scrollRegion(table, `Tableau « ${title} », défilement horizontal`),
+    ];
     const workers = summary.sections.workers;
     if (workers.status === "ready" && workers.data.groups.length) sections.push(this.#groups(workers.data));
     const attention = summary.sections.attention;
@@ -273,8 +292,9 @@ export class OverviewView {
     return button;
   }
   #groups(data: Extract<HumanSummary["sections"]["workers"], { status: "ready" }>["data"]) {
+    const subtitle = "Workers par broker, joints par identifiant exact d’autorité";
     const table = el("table", "ov-groups");
-    table.append(el("caption", "", "Workers par broker, joints par identifiant exact d’autorité"),
+    table.append(el("caption", "sr-only", subtitle),
       el("thead", "", el("tr", "", ...["Broker", "État du bail", "Dernière réception observée", "Workers", "Quota retenu"].map((label) => { const th = el("th", "", label); th.scope = "col"; return th; }))));
     const body = el("tbody");
     for (const group of data.groups) {
@@ -282,17 +302,19 @@ export class OverviewView {
       tr.dataset.brokerId = group.broker?.broker_id ?? "";
       const stale = group.broker && group.broker.state !== "current";
       tr.append(
-        el("td", "", group.broker ? el("span", "mono", group.broker.broker_id) : el("span", "", group.association === "unregistered" ? "Autorité non enregistrée" : "Autorité inconnue"),
-          el("span", "muted", ` · ${group.runtime_kind}`)),
-        el("td", "", group.broker ? badge(brokerStateLabel[group.broker.state], stale ? "amber" : "teal") : badge("Sans broker enregistré", "amber")),
-        el("td", "", group.broker?.last_received_at ? el("time", "mono", formatDate(group.broker.last_received_at, true)) : el("span", "muted", "Aucune réception de l’incarnation courante")),
-        el("td", "", ...Object.entries(group.by_state).map(([state, value]) => el("span", "ov-inline", `${workerStateLabel[state as typeof WORKER_STATES[number]]} ${grouped(value)}`)),
+        labeledCell("Broker", "", el("span", "", group.broker ? el("span", "mono mono-wrap", group.broker.broker_id) : el("span", "", group.association === "unregistered" ? "Autorité non enregistrée" : "Autorité inconnue"),
+          el("span", "muted", ` · ${group.runtime_kind}`))),
+        labeledCell("État du bail", "", group.broker ? badge(brokerStateLabel[group.broker.state], stale ? "amber" : "teal") : badge("Sans broker enregistré", "amber")),
+        labeledCell("Dernière réception observée", "", group.broker?.last_received_at ? el("time", "mono", formatDate(group.broker.last_received_at, true)) : el("span", "muted", "Aucune réception de l’incarnation courante")),
+        labeledCell("Workers", "", el("div", "ov-caps", ...Object.entries(group.by_state).map(([state, value]) => el("span", "ov-inline", `${workerStateLabel[state as typeof WORKER_STATES[number]]} ${grouped(value)}`))),
           stale ? el("p", "muted ov-note", "Dernier état connu enregistré : le broker ne rapporte plus de bail courant.") : ""),
-        el("td", "mono", grouped(group.quota_held)));
+        labeledCell("Quota retenu", "mono", el("span", "", grouped(group.quota_held))));
       body.append(tr);
     }
     table.append(body);
-    return el("section", "panel ov-panel", el("h2", "", "Flotte par broker"), el("div", "ov-scroll", table),
+    return el("section", "panel ov-panel", el("h2", "", "Flotte par broker"),
+      el("p", "ov-table-subtitle", subtitle),
+      scrollRegion(table, "Tableau de la flotte par broker, défilement horizontal"),
       data.groups_complete ? "" : el("p", "muted", `Les ${data.groups.length} premiers groupes sont affichés ; ouvrez la flotte pour le registre complet.`));
   }
   #attention(data: Extract<HumanSummary["sections"]["attention"], { status: "ready" }>["data"]) {

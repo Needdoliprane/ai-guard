@@ -61,6 +61,13 @@ impl<'e> HumanSourceAccess<'e> {
         }
     }
 
+    pub(crate) fn has_writer_waiting(&self) -> bool {
+        match self {
+            Self::Read { epoch, .. } => epoch.has_writer_waiting(),
+            Self::Write { .. } => false,
+        }
+    }
+
     pub(super) fn check(&self, class: StoreOperationClass) -> anyhow::Result<()> {
         match self {
             Self::Read { epoch, source } => {
@@ -193,6 +200,12 @@ impl CheckedTransaction<'_> {
 }
 
 impl Store {
+    /// Non-blocking check for whether this Store's SQLite connection mutex is
+    /// currently held by another in-process thread.
+    pub(crate) fn is_db_busy(&self) -> bool {
+        matches!(self.db.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+    }
+
     /// One retained connection guard covers zero-wait entry, rollback/commit
     /// and exact timeout restoration. The callback owns its checked commit;
     /// this helper never substitutes a Business commit for an E1 clock commit.

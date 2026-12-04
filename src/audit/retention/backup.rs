@@ -139,10 +139,9 @@ fn prove_copy(db: &Connection, tenant_id: &str) -> anyhow::Result<Proven> {
             "chain: the copied chain does not verify to its head"
         );
         control::validate(db).context("control projections and retention ledger")?;
-        let quick: String = db
-            .query_row("PRAGMA quick_check", [], |row| row.get(0))
-            .context("quick_check")?;
-        anyhow::ensure!(quick == "ok", "quick_check: SQLite integrity check failed");
+        if let Some(detail) = crate::audit::sqlite_integrity_check(db).context("integrity_check")? {
+            anyhow::bail!("integrity_check: SQLite integrity check failed: {detail}");
+        }
         // The durable source anchor names the installation and the source.
         let anchor = review_authority::replay(db)
             .context("source anchor")?
@@ -926,6 +925,218 @@ mod c06_tests {
         assert_eq!(
             tampered.failure.as_ref().map(|f| f.code),
             Some(code::BACKUP_DIGEST_MISMATCH)
+        );
+    }
+
+    #[test]
+    fn audit_backup_verify_rejects_index_page_tampering_that_quick_check_misses() {
+        let tmp = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let live_path = tmp.path().join("live16-index.sqlite");
+        let installation_id = uuid::Uuid::new_v4();
+        let egress_limits = crate::control::egress_flow::Source16EgressLimitsV1 {
+            max_open_flows: 1,
+            max_retained_flows: 2,
+        };
+        let desc = Store::create_fresh_owned_tenant_with_profile(
+            &live_path,
+            "tenant-a",
+            installation_id,
+            Redactor::new(vec![]),
+            10_000,
+            AuditCapacityPolicyV1::resolved(10_000),
+            crate::audit::fresh_tenant::FreshTenantProfile::Store16(egress_limits),
+        )
+        .unwrap();
+        let root_dir = Directory::open_existing(tmp.path()).unwrap();
+        let control_file = root_dir
+            .persistent_create("control.json", b"synthetic control")
+            .unwrap();
+        let config_files = vec![crate::human_authority::HumanConfigurationFileV1 {
+            kind: crate::human_authority::HumanConfigurationFileKindV1::ControlConfiguration,
+            storage_binding: crate::human_authority::startup::observe_human_storage_binding(
+                control_file.path(),
+            )
+            .unwrap(),
+        }];
+        let mut closure = crate::human_authority::HumanAuthorityClosureV1 {
+            version: 1,
+            installation_id,
+            closure_id: uuid::Uuid::new_v4(),
+            closure_revision: 1,
+            closure_digest: String::new(),
+            sources: vec![desc.clone()],
+            mysql_sources: Vec::new(),
+            configuration: crate::human_authority::HumanAuthorityConfigurationV1 {
+                control_config_revision: 1,
+                public_config_digest: "ef".repeat(32),
+                oidc: None,
+                files: config_files,
+            },
+            supported_storage_profile:
+                crate::human_authority::HumanStorageProfileV1::LocalPosixFlockV1,
+        };
+        closure.closure_digest = closure.compute_digest().unwrap();
+        let manifest_file = root_dir
+            .persistent_create("manifest.json", &serde_json::to_vec(&closure).unwrap())
+            .unwrap();
+        let cap = AuditCapacityPolicyV1::resolved(10_000);
+        let opts = crate::human_authority::startup::HumanOwnedSourceOptions::TenantStore {
+            redactor: Redactor::new(vec![]),
+            max_events: 10_000,
+            workload: crate::audit::WorkloadAuditPolicyV1::resolved(10_000, &cap),
+            capacity: cap,
+            retention: Default::default(),
+        };
+        let limits = std::collections::BTreeMap::from([(desc.source_id, egress_limits)]);
+        let bundle = crate::human_authority::startup::HumanOwnedStartupBundle::open_native_sqlite_for_maintenance_with_limits(
+            crate::human_authority::startup::HumanOwnedStartupRequest {
+                manifest: manifest_file,
+                configuration: crate::human_authority::HumanSourcesConfigurationV1::new(
+                    closure.sources,
+                    closure.configuration,
+                    vec![(
+                        crate::human_authority::HumanConfigurationFileKindV1::ControlConfiguration,
+                        control_file,
+                    )],
+                )
+                .unwrap(),
+                sources: std::collections::BTreeMap::from([(desc.source_id, opts)]),
+            },
+            desc.source_id,
+            &limits,
+        )
+        .unwrap();
+        let store = bundle.store().unwrap();
+        let token = bundle.owner().source_token(desc.source_id).unwrap();
+
+        let original_hex = hex::encode(Sha256::digest(
+            b"aigh1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ));
+        let attacker_hex = hex::encode(Sha256::digest(
+            b"aigh1_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ));
+        let principal = crate::identity::PrincipalRefV1::HumanLocal {
+            installation_id: installation_id.to_string(),
+            account_id: uuid::Uuid::new_v4().to_string(),
+        };
+        let actor = crate::identity::PrincipalRefV1::trusted_control(
+            installation_id,
+            crate::identity::TrustedControlComponentV1::Installer,
+        );
+        {
+            let epoch = bundle.owner().try_write_epoch().unwrap();
+            store
+                .mutate_identity_scoped(
+                    &epoch,
+                    &token,
+                    &crate::identity::IdentityMutationV1 {
+                        version: 1,
+                        operation_id: uuid::Uuid::new_v4().to_string(),
+                        actor: actor.clone(),
+                        change: crate::identity::IdentityChangeV1::Account {
+                            expected_revision: 0,
+                            account: crate::identity::HumanAccountV1 {
+                                version: 1,
+                                principal: principal.clone(),
+                                display_name: "Backup Operator".into(),
+                                revision: 1,
+                                active: true,
+                            },
+                        },
+                    },
+                )
+                .unwrap();
+            store
+                .mutate_identity_scoped(
+                    &epoch,
+                    &token,
+                    &crate::identity::IdentityMutationV1 {
+                        version: 1,
+                        operation_id: uuid::Uuid::new_v4().to_string(),
+                        actor,
+                        change: crate::identity::IdentityChangeV1::Credential {
+                            expected_revision: 0,
+                            binding: crate::identity::LocalCredentialV1 {
+                                version: 1,
+                                credential_id: uuid::Uuid::new_v4().to_string(),
+                                principal,
+                                sha256_digest: original_hex.clone(),
+                                revision: 1,
+                                active: true,
+                                expires_at: None,
+                            },
+                        },
+                    },
+                )
+                .unwrap();
+        }
+
+        let backup_dir = tmp.path().join("backup-16-index");
+        let epochs = OwnedEpochs {
+            owner: bundle.owner(),
+            source: &token,
+        };
+        let mut manifest = store
+            .create_audit_backup_scoped(&epochs, &backup_dir)
+            .unwrap();
+        assert_eq!(
+            verify_audit_backup(&backup_dir, "tenant-a")
+                .unwrap()
+                .verdict,
+            "verified"
+        );
+
+        // Tamper ONLY the B-tree index occurrence of the credential digest in
+        // tenant.sqlite, and recompute the manifest SHA-256 so prove_copy runs.
+        let copy_db = backup_dir.join(DATABASE_FILE);
+        let mut bytes = std::fs::read(&copy_db).unwrap();
+        let raw_page_size = u16::from_be_bytes([bytes[16], bytes[17]]);
+        let page_size = if raw_page_size == 1 {
+            65_536
+        } else {
+            usize::from(raw_page_size)
+        };
+        let needle = original_hex.as_bytes();
+        let mut patched = 0usize;
+        for offset in 0..=bytes.len().saturating_sub(needle.len()) {
+            if &bytes[offset..offset + needle.len()] == needle {
+                let page_start = (offset / page_size) * page_size;
+                let header_offset = if page_start == 0 { 100 } else { page_start };
+                if matches!(bytes[header_offset], 0x0a | 0x02) {
+                    bytes[offset..offset + needle.len()].copy_from_slice(attacker_hex.as_bytes());
+                    patched += 1;
+                }
+            }
+        }
+        assert!(
+            patched > 0,
+            "expected index page occurrence of credential digest"
+        );
+        std::fs::write(&copy_db, &bytes).unwrap();
+        manifest.database_sha256 = hex::encode(Sha256::digest(&bytes));
+        std::fs::write(
+            backup_dir.join(MANIFEST_FILE),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let quick: String = Connection::open_with_flags(
+            &copy_db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap()
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .unwrap();
+        assert_eq!(quick, "ok");
+
+        let report = verify_audit_backup(&backup_dir, "tenant-a").unwrap();
+        assert_eq!(report.verdict, "refused", "{report:?}");
+        assert_eq!(
+            report.failure.as_ref().map(|f| f.code),
+            Some(code::BACKUP_INVALID)
         );
     }
 }

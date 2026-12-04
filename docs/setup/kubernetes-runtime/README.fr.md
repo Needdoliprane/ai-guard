@@ -965,11 +965,14 @@ routes de session :
 - `POST .../terminals` enregistre une fin de Pod observée.
 - `POST .../settlements` libère le quota.
 
+> [!NOTE]
+> **Historique (supprimé en V1) :** `agentsandbox enable-kubernetes-session-effects` et les formats SQLite legacy 11 à 13 ont été supprimés en V1 native. Les installations owned natives Store15/Store16 utilisent les routes de session Kubernetes owned (`/api/v1/owned/brokers/kubernetes/session-reservations/...`, voir [Contrôle de fédération owned](../federation-control/README.fr.md#routes-de-supervision-owned-côté-contrôle)) sans commande séparée de migration legacy.
+
 `SessionProtocolV2.effects_available` vaut `true` lorsque le tenant dispose d’une
-politique d’effets et que son Store SQLite (format 11 à 13) contient le marqueur
+politique d’effets et que son Store SQLite (format 11 à 13, historique) contient le marqueur
 durable d’activation du registre. Un échec de lecture du Store renvoie une erreur.
-Activez le registre une fois par Store, hors ligne, avec un nouveau chemin de
-sauvegarde privé.
+Dans les installations pré-V1, le registre était activé une fois par Store, hors ligne, avec un nouveau chemin de
+sauvegarde privé :
 
 ```sh
 agentsandbox enable-kubernetes-session-effects \

@@ -166,9 +166,10 @@ pub enum OperatorCommand {
         #[arg(long, default_value = DEFAULT_STACK_NAME, value_parser = parse_stack_name)]
         stack_name: String,
     },
-    /// Ask policy permission, import a filtered copy, and execute inside a worker.
+    /// Submit a batch execution through an owned broker (--broker-root, --broker-config, or --broker-selection required in V1).
     Run(Box<RunCommand>),
-    /// Read this session's worker from its authenticated tenant registry.
+    /// Removed in V1; use `agentsandbox broker status` or the control plane.
+    #[command(hide = true)]
     WorkerStatus {
         #[arg(long)]
         session: uuid::Uuid,
@@ -177,7 +178,8 @@ pub enum OperatorCommand {
         #[arg(long, default_value = "http://127.0.0.1:8787")]
         gateway: String,
     },
-    /// Reconcile an interrupted worker without replaying a consumed start.
+    /// Removed in V1; manage executions through an owned broker.
+    #[command(hide = true)]
     WorkerResume {
         /// First-start an admitted interactive session; consumed claims cannot reattach yet.
         #[arg(long)]
@@ -196,7 +198,8 @@ pub enum OperatorCommand {
         #[arg(long, default_value_t = 30)]
         wait_seconds: u64,
     },
-    /// Persist a stop intent, then stop only the owned runtime instance.
+    /// Removed in V1; use `agentsandbox broker cancel`.
+    #[command(hide = true)]
     WorkerStop {
         #[arg(long)]
         runtime_program: Option<PathBuf>,
@@ -209,7 +212,8 @@ pub enum OperatorCommand {
         #[arg(long, default_value = "http://127.0.0.1:8787")]
         gateway: String,
     },
-    /// Safely export a retained session volume into a new directory.
+    /// Removed in V1; use `agentsandbox broker export`.
+    #[command(hide = true)]
     ExportWorkspace {
         #[arg(long)]
         runtime_program: Option<PathBuf>,
@@ -1565,6 +1569,8 @@ fn preflight_build_inputs(source: &Path) -> Result<()> {
         "front/src/main.ts",
         "front/src/style.css",
         "front/public/favicon.svg",
+        "front/public/favicon.ico",
+        "front/public/apple-touch-icon.png",
         "policies/default.json",
     ];
     // Structural precheck, run on the selected source and again on its prepared

@@ -17,8 +17,11 @@ dans les preuves d'ingénierie.
 
 ## Configurer chaque broker de confiance
 
-Après arrêt de tous les writers du contrôle et brokers, l'étape suivante
-explicite depuis une base existante en schéma 11 est :
+> [!NOTE]
+> **Historique (supprimé en V1) :** `agentsandbox migrate-control` et les schémas SQLite legacy 1 à 14 ont été supprimés en V1 native. Sur une installation native owned V1 (Store15/Store16), ignorer la migration historique 11→12 ci-dessous, enrôler le broker hors ligne via `agentsandbox human-sources broker-identity enroll` (voir [Contrôle de fédération owned](../federation-control/README.fr.md)) et suivre le [guide du publisher owned](../federation-broker/README.fr.md).
+
+Dans les installations pré-V1, après arrêt de tous les writers du contrôle et brokers, l'étape suivante
+explicite depuis une base existante en schéma 11 était :
 
 ```sh
 "/absolute/path/to/agentsandbox" migrate-control \
@@ -53,11 +56,14 @@ schémas antérieurs exigent leurs migrations consécutives et sauvegardes neuve
    active explicitement l'exigence de source des checkpoints. Les trois champs
    `checkpoint_*` sont obligatoires et refusés en présence V1, même avec null.
 5. Utiliser ce fichier dans le `presence_file` existant du profil Registry2,
-   puis la commande existante `broker serve --config /chemin/absolu/registry.json`.
-   L'adaptateur du service fournit directement ses heads locaux confirmés ;
-   aucun fichier de snapshot opérateur, shell ou flux worker ne fait autorité.
-   Une config V2 sans cet adaptateur est refusée, sans retour silencieux aux
-   seuls heartbeats.
+   puis démarrer le broker avec un rôle explicite de gardien Full3 :
+   `broker serve --config /chemin/absolu/registry.json --enforcer-full3-new <role>`
+   au premier démarrage, ou `--enforcer-full3-existing <role>` au redémarrage
+   (le mode `broker serve` sans rôle Full3 explicite ni `--recovery-only` a été
+   supprimé en V1). L'adaptateur du service fournit directement ses heads locaux
+   confirmés ; aucun fichier de snapshot opérateur, shell ou flux worker ne fait
+   autorité. Une config V2 sans cet adaptateur est refusée, sans retour
+   silencieux aux seuls heartbeats.
 
 La source lit seulement un writer Full déjà admis par ce profil pour son vrai
 journal. Activer V2 n'ouvre aucun writer, n'accepte ni ne lance de job. Sans cette

@@ -33,8 +33,10 @@ fn modern_connection(backing: &StoreStorage, readonly: bool, busy: Duration) -> 
 }
 
 fn quick(db: &Connection) -> Result<()> {
-    let checked: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-    ensure!(checked == "ok", AuthenticationAuditFailureV1::Integrity);
+    ensure!(
+        crate::audit::sqlite_integrity_check(db)?.is_none(),
+        AuthenticationAuditFailureV1::Integrity
+    );
     Ok(())
 }
 

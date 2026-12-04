@@ -27,12 +27,13 @@ cargo build --release --locked --bins
 (cd front && npm ci && npm run build)
 AIGUARD_BIN="$PWD/target/release/agentsandbox"
 AIGUARD_DIAG="$PWD/target/release/ai-guard-diagnose"
-AIGUARD_CONTROL="$HOME/.ai-guard-native"
+AIGUARD_PRIVATE="$HOME/.ai-guard-private"
+AIGUARD_CONTROL="$AIGUARD_PRIVATE/native"
 AIGUARD_PROJECT="/chemin/absolu/vers/votre-projet"
 "$AIGUARD_BIN" version --json
 ```
 
-Choisir un répertoire de contrôle privé (`0700`) **extérieur au projet et au checkout Git**.
+Choisir un répertoire parent privé existant (`0700`, appartenant au compte courant) **extérieur au projet et au checkout Git** : `$HOME` lui-même a généralement le mode `0755` et est refusé comme parent direct par l'initialiseur natif.
 
 ## 2. Diagnostiquer les prérequis et initialiser l'installation native
 
@@ -45,9 +46,10 @@ PODMAN_SOCKET="$HOME/.local/share/containers/podman/machine/podman.sock"
 
 Sur Docker Desktop rootful, l'option `--allow-rootful-runtime` de `doctor` indique l'acceptation explicite de ce profil.
 
-Initialiser l'installation native (base SQLite Store15 dédiée au tenant, espace de noms durable, compte opérateur local nominatif initial et credentials broker owned) :
+Créer d'abord le répertoire parent privé en mode `0700`, puis initialiser l'installation native dans un sous-répertoire neuf (base SQLite Store15 dédiée au tenant, espace de noms durable, compte opérateur local nominatif initial et credentials broker owned) :
 
 ```sh
+install -d -m 0700 "$AIGUARD_PRIVATE"
 "$AIGUARD_BIN" human-sources initialize-native \
   --output-dir "$AIGUARD_CONTROL" \
   --tenant-id default \

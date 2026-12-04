@@ -70,6 +70,8 @@ export class JournalView {
   // Like every control of this view that starts a read, it stays focusable while a read is in flight:
   // announced as unavailable, it ignores activation and keeps the focus.
   #reload = action("Relire depuis les plus récents", "jr-reload", () => { void this.#readAgain(); });
+  #reconnect = action("Reconnecter maintenant", "jr-reconnect", () => { this.#store.reconnectLive(); });
+  #controls = el("div", "sv-controls");
   /** « Réessayer » was activated and its read is in flight: its error line stays, so that it keeps the focus. */
   #retrying = false;
   #tools = el("div", "sv-toolbar sv-toolbar-journal"); #limit = el("div", "sv-limit"); #summary = el("p", "sv-summary"); #body = el("div", "sv-body");
@@ -85,7 +87,8 @@ export class JournalView {
     this.#announce.setAttribute("role", "status"); this.#announce.setAttribute("aria-live", "polite");
     this.#summary.tabIndex = -1; this.#end.tabIndex = -1;
     this.#buildTools(); this.#buildTable();
-    this.#status.append(this.#announce, this.#sourcesBox, this.#errorsBox, el("div", "sv-controls", this.#reload, this.#directHelp));
+    this.#controls.append(this.#reload, this.#directHelp);
+    this.#status.append(this.#announce, this.#sourcesBox, this.#errorsBox, this.#controls);
     this.#panel.append(el("div", "panel-heading", el("div", "", el("h2", "", "Événements autorisés, les plus récents d’abord"),
       el("p", "", "Métadonnées des événements rattachés aux ressources que ce contexte peut lire. Les reçus de lecture et les événements de ressources non accordées n’y figurent pas ; cette liste n’est ni l’audit complet ni un inventaire runtime."),
       this.#coverageHelp)),
@@ -226,8 +229,11 @@ export class JournalView {
       state.olderError ? "Page plus ancienne indisponible" : "Lecture réussie";
     const detail = state.live === "live" ? `${state.received} événement(s) reçu(s) depuis la dernière lecture` :
       state.live === "refused" || state.live === "off" ? state.liveMessage :
-      state.live === "retrying" ? `${state.liveMessage ? `${state.liveMessage} ` : ""}Les événements manquants seront repris à la reconnexion, sans doublon.` :
+      state.live === "retrying" ? `${state.liveMessage || "Connexion au contrôle interrompue — nouvelle tentative automatique…"} Les événements manquants seront repris à la reconnexion, sans doublon.` :
       state.live === "suspended" ? "Le retour sur l’onglet relit depuis les plus récents." : "";
+    const showReconnect = state.phase === "ready" && (state.live === "retrying" || state.live === "off") && !this.#host.reads.readBudgetStopped;
+    place(this.#controls, this.#reload, showReconnect ? this.#reconnect : null, this.#directHelp);
+    this.#reconnect.setAttribute("aria-disabled", String(state.busy));
     const readError = this.#readError(state);
     replaceIfChanged(this.#sourcesBox,
       el("span", "sv-source", el("strong", "", "Journal"), badge(read, readError || state.stale || state.phase === "forbidden" ? "amber" : "neutral"),
@@ -284,7 +290,7 @@ export class JournalView {
       : el("p", "muted", policyLabel ? "Aucune décision de connexion" : egress?.unknown ?? "Non fournie");
     // Compact controls with their full purpose as accessible name: a dense journal stays two lines per event.
     const compact = (label: string, purpose: string, key: string, call: () => void) => { const node = action(label, key, call); node.setAttribute("aria-label", purpose); node.title = purpose; return node; };
-    const tr = el("tr", "", cell("Reçu le", el("p", "mono", received), stamped === received ? null : el("p", "muted", `Source : ${stamped}`)),
+    const tr = el("tr", "", cell("Reçu le", el("p", "mono", received), stamped === received ? null : el("p", "muted", `Source\u00a0: ${stamped}`)),
       cell("Type", el("p", "", el("strong", "", policyLabel ?? egress?.label ?? meta.kind)), typeSource),
       cell("Ressource", el("p", "", resourceKindLabel[meta.resource.kind]), el("p", "mono sv-id", meta.resource.resource_id)),
       cell("Provenance", el("p", "muted", `${meta.provenance} · couverture ${egress ? "partielle" : meta.coverage}${policyLabel ? " du registre" : ""}`)),

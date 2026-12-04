@@ -106,8 +106,10 @@ impl GatewayServer {
         // Proposed compatibility values, not a measured resource guarantee.
         // Maintainers can select public/control policies independently through
         // serve_with_listener_bounds without changing any authentication owner.
-        let public_bounds = ListenerBounds::new(128, Duration::from_secs(15))?;
-        let control_bounds = ListenerBounds::new(128, Duration::from_secs(15))?;
+        let public_bounds =
+            ListenerBounds::new(256, Duration::from_secs(5))?.with_max_pending_headers(64)?;
+        let control_bounds =
+            ListenerBounds::new(128, Duration::from_secs(5))?.with_max_pending_headers(64)?;
         self.serve_with_listener_bounds(
             (public.0, public.1, public_bounds),
             control.map(|(address, router)| (address, router, control_bounds)),

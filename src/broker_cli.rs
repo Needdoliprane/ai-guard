@@ -347,6 +347,15 @@ async fn send(connection: ConnectionArgs, command: BrokerCommandV1) -> Result<()
             resolution.auth_mode
         );
     }
+    if let BrokerReplyV1::CancelAcknowledged {
+        delivery_status: service::protocol::CommandDeliveryStatusV1::NeedsReconciliation,
+        ..
+    } = &reply
+    {
+        eprintln!(
+            "Cancellation was durably recorded in the broker journal; runtime stop delivery awaits reconciliation."
+        );
+    }
     let denied = matches!(
         &reply,
         BrokerReplyV1::Error { .. } | BrokerReplyV1::Rejected { .. }

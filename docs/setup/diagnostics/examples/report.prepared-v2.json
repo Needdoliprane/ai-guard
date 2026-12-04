@@ -244,7 +244,7 @@
         "consumer": "agentsandbox gateway",
         "assumes": []
       },
-      "message": "The tenant registry declares the tenants counted in this report. Each tenant has its own store and its own technical keys.",
+      "message": "The tenant registry declares the tenants counted in this report. Each tenant has its own isolated store.",
       "action": "No action is needed.",
       "requires": null,
       "subjects": null,

@@ -10,14 +10,17 @@
 .ov-status:empty { display: none; }
 .ov-provenance { margin: 0; font-size: 13px; line-height: 1.6; color: var(--muted); }
 .ov-scroll { overflow-x: auto; max-width: 100%; min-width: 0; }
+.ov-scroll:focus-visible { outline: 2px solid var(--focus, #5555ff); outline-offset: -2px; }
+.ov-table-heading { margin: 0 0 14px; font: 500 25px/1.15 Arial, Helvetica, sans-serif; letter-spacing: -.01em; }
+.ov-table-subtitle { margin: 0 0 10px; font-size: 13px; line-height: 1.5; color: var(--muted); }
 .ov-ledger { width: 100%; border-collapse: collapse; }
 .ov-ledger caption, .ov-groups caption { text-align: left; padding-bottom: 14px; font: 500 25px/1.15 Arial, Helvetica, sans-serif; letter-spacing: -.01em; }
 .ov-ledger th, .ov-ledger td { padding: 18px 16px 18px 0; border-top: 1px solid var(--line); vertical-align: top; text-align: left; }
-.ov-ledger thead th { padding-top: 0; border-top: 0; font: 11px/1.3 "Courier New", Courier, monospace; color: var(--muted); font-weight: 400; }
+.ov-ledger thead th { padding-top: 0; border-top: 0; font: 11px/1.3 "Courier New", Courier, monospace; color: var(--muted); font-weight: 400; white-space: nowrap; }
 .ov-ledger tbody th { width: 200px; font-size: 15px; font-weight: 500; }
 .ov-ledger td:nth-child(3) { width: 220px; font-size: 13px; }
 .ov-ledger td:nth-child(4) { white-space: nowrap; font-size: 13px; text-align: right; }
-.ov-ledger td:nth-child(4) .button { white-space: nowrap; }
+.ov-ledger td:nth-child(4) .button, .ov-ledger td .badge { white-space: nowrap; }
 .ov-ledger tr[data-source-state="not_granted"] th, .ov-ledger tr[data-source-state="unavailable"] th { color: var(--muted); }
 .ov-stats { display: flex; flex-wrap: wrap; gap: 14px 32px; }
 .ov-stat { display: grid; gap: 2px; min-width: 96px; }
@@ -26,10 +29,19 @@
 .ov-note { margin: 10px 0 0; font-size: 12px; line-height: 1.5; }
 .ov-panel { padding: 24px; display: grid; gap: 14px; min-width: 0; }
 .ov-panel h2 { margin: 0; font-size: 25px; font-weight: 500; letter-spacing: -.01em; }
-.ov-groups { width: 100%; min-width: 620px; border-collapse: collapse; font-size: 14px; }
+.ov-groups { width: 100%; min-width: 680px; border-collapse: collapse; font-size: 14px; }
 .ov-groups th, .ov-groups td { padding: 12px 14px 12px 0; border-top: 1px solid var(--line); text-align: left; vertical-align: top; }
-.ov-groups thead th { font: 11px/1.3 "Courier New", Courier, monospace; color: var(--muted); font-weight: 400; border-top: 0; }
+.ov-groups thead th { font: 11px/1.3 "Courier New", Courier, monospace; color: var(--muted); font-weight: 400; border-top: 0; white-space: nowrap; }
+.ov-groups td .badge, .ov-groups td .button { white-space: nowrap; }
+.ov-groups-memberships th:nth-child(1), .ov-groups-memberships td:nth-child(1) { min-width: 140px; }
+.ov-groups-memberships th:nth-child(2), .ov-groups-memberships td:nth-child(2) { min-width: 170px; }
+.ov-groups-memberships th:nth-child(3), .ov-groups-memberships td:nth-child(3) { min-width: 180px; }
+.ov-groups-memberships th:nth-child(4), .ov-groups-memberships td:nth-child(4) { min-width: 100px; white-space: nowrap; }
+.ov-groups-memberships th:nth-child(5), .ov-groups-memberships td:nth-child(5) { min-width: 88px; white-space: nowrap; }
+.ov-groups-memberships th:nth-child(6), .ov-groups-memberships td:nth-child(6) { min-width: 110px; }
+.ov-caps { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .ov-inline { display: inline-block; margin-right: 14px; white-space: nowrap; }
+.ov-caps .ov-inline { margin-right: 0; }
 .ov-kinds { margin: 0; font-size: 13px; }
 .ov-attention { list-style: none; margin: 0; padding: 0; display: grid; }
 .ov-attention li { display: grid; grid-template-columns: minmax(180px, 1.2fr) minmax(0, 2fr) minmax(150px, 1fr) auto; gap: 8px 16px; align-items: center; padding: 12px 0; border-top: 1px solid var(--line); font-size: 14px; }
@@ -41,10 +53,18 @@
 @media (max-width: 740px) {
   .ov-ledger thead { display: none; }
   .ov-ledger, .ov-ledger tbody, .ov-ledger tr, .ov-ledger th, .ov-ledger td { display: block; width: auto; }
+  .ov-ledger caption { display: block; width: 100%; }
   .ov-ledger tr { border-top: 1px solid var(--line); padding: 14px 0; }
   .ov-ledger th, .ov-ledger td { border-top: 0; padding: 4px 0; }
   .ov-ledger tbody th, .ov-ledger td:nth-child(3), .ov-ledger td:nth-child(4) { width: auto; white-space: normal; text-align: left; }
   .ov-ledger td:nth-child(4) .button { white-space: normal; }
+  .ov-groups { min-width: 0; }
+  .ov-groups, .ov-groups tbody, .ov-groups tr, .ov-groups td, .ov-groups caption { display: block; width: 100%; }
+  .ov-groups thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+  .ov-groups tr { display: grid; gap: 10px; padding: 14px 0; border-top: 1px solid var(--line); }
+  .ov-groups td { display: grid; grid-template-columns: 112px minmax(0, 1fr); gap: 12px; padding: 0; border: 0; align-items: start; min-width: 0 !important; white-space: normal !important; }
+  .ov-groups td::before { content: attr(data-label); font: 11px/1.5 "Courier New", Courier, monospace; color: var(--muted); }
+  .ov-groups td > * { grid-column: 2; min-width: 0; }
   .ov-attention li { grid-template-columns: 1fr; }
   .ov-stats { gap: 12px 22px; }
 }

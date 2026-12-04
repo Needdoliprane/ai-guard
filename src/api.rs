@@ -947,6 +947,19 @@ async fn write_rate_retry_header(response: Response) -> Response {
     }
     response
 }
+fn apply_security_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert("content-security-policy",HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"));
+    response
+}
+
 async fn security_headers_inner(
     request: Request,
     next: Next,
@@ -954,7 +967,9 @@ async fn security_headers_inner(
     oidc_navigation: bool,
 ) -> Response {
     if request.uri().to_string().len() > 4096 {
-        return error(StatusCode::URI_TOO_LONG, "URI trop longue.").into_response();
+        return apply_security_headers(
+            error(StatusCode::URI_TOO_LONG, "URI trop longue.").into_response(),
+        );
     }
     if let Some(origin) = request.headers().get(header::ORIGIN) {
         let safe = origin
@@ -969,7 +984,9 @@ async fn security_headers_inner(
                     })
             });
         if !safe && !trusted_origin && !oidc_navigation {
-            return error(StatusCode::FORBIDDEN, "Origine non autorisée.").into_response();
+            return apply_security_headers(
+                error(StatusCode::FORBIDDEN, "Origine non autorisée.").into_response(),
+            );
         }
     }
     if !oidc_navigation
@@ -978,19 +995,11 @@ async fn security_headers_inner(
             .get("sec-fetch-site")
             .is_some_and(|h| h == "cross-site")
     {
-        return error(StatusCode::FORBIDDEN, "Requête cross-site refusée.").into_response();
+        return apply_security_headers(
+            error(StatusCode::FORBIDDEN, "Requête cross-site refusée.").into_response(),
+        );
     }
-    let mut response = next.run(request).await;
-    let headers = response.headers_mut();
-    headers.insert(
-        "x-content-type-options",
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
-    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert("content-security-policy",HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"));
-    response
+    apply_security_headers(next.run(request).await)
 }
 
 /// Public API with the shared control routes under `/control`. This nest and
@@ -3501,5 +3510,63 @@ mod dashboard_proxy_bounds_tests {
         assert!(matches!(timed_out, Some(Err(_)) | None));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn early_403_and_414_refusals_include_all_security_headers() {
+        let router = Router::new()
+            .route("/healthz", get(|| async { "ok" }))
+            .layer(middleware::from_fn(security_headers));
+
+        let long_uri = format!("/healthz?{}", "a".repeat(4100));
+        let cases = [
+            (
+                axum::http::Request::builder()
+                    .uri(&long_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+                StatusCode::URI_TOO_LONG,
+            ),
+            (
+                axum::http::Request::builder()
+                    .uri("/healthz")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                axum::http::Request::builder()
+                    .uri("/healthz")
+                    .header(header::ORIGIN, "null")
+                    .body(Body::empty())
+                    .unwrap(),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                axum::http::Request::builder()
+                    .uri("/healthz")
+                    .header("sec-fetch-site", "cross-site")
+                    .body(Body::empty())
+                    .unwrap(),
+                StatusCode::FORBIDDEN,
+            ),
+        ];
+
+        for (request, expected_status) in cases {
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected_status);
+            let headers = response.headers();
+            assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+            assert_eq!(headers.get("referrer-policy").unwrap(), "no-referrer");
+            assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
+            assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+            assert!(
+                headers
+                    .get("content-security-policy")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.contains("default-src 'self'"))
+            );
+        }
     }
 }

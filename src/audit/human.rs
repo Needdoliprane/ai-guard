@@ -187,15 +187,25 @@ impl Store {
             }
             None => self.begin_checked(&mut db)?,
         };
-        let binding = if identity::identity_read_format(&tx)? {
+        let expected_digest = hex::encode(digest);
+        let binding: Option<LocalCredentialV1> = if identity::identity_read_format(&tx)? {
             identity::json_row(
                 &tx,
                 "SELECT payload_json FROM identity_credentials WHERE digest=?1",
-                &hex::encode(digest),
+                &expected_digest,
             )?
         } else {
             None
         };
+        if let Some(binding) = &binding {
+            anyhow::ensure!(
+                crate::audit::constant_time_eq(
+                    binding.sha256_digest.as_bytes(),
+                    expected_digest.as_bytes(),
+                ),
+                "identity credential digest mismatch"
+            );
+        }
         self.commit_checked(tx)?;
         Ok(binding)
     }
@@ -241,16 +251,24 @@ impl Store {
         if !identity::identity_read_format(tx)? {
             return Ok(None);
         }
+        let expected_digest = hex::encode(digest);
         let binding: Option<LocalCredentialV1> = identity::json_row(
             tx,
             "SELECT payload_json FROM identity_credentials WHERE digest=?1",
-            &hex::encode(digest),
+            &expected_digest,
         )?;
         let Some(binding) = binding else {
             return Ok(None);
         };
         identity::require_human_read(tx)?;
         binding.validate()?;
+        anyhow::ensure!(
+            crate::audit::constant_time_eq(
+                binding.sha256_digest.as_bytes(),
+                expected_digest.as_bytes(),
+            ),
+            "identity credential digest mismatch"
+        );
         if !binding.active {
             return Err(IdentityFailureV1::IdentityRevoked.into());
         }
@@ -260,12 +278,19 @@ impl Store {
         {
             return Err(IdentityFailureV1::CredentialExpired.into());
         }
+        let expected_principal_key = binding.principal.key()?;
         let account: HumanAccountV1 = identity::json_row(
             tx,
             "SELECT payload_json FROM identity_accounts WHERE principal_key=?1",
-            &binding.principal.key()?,
+            &expected_principal_key,
         )?
         .ok_or(IdentityFailureV1::IdentityRevoked)?;
+        account.validate()?;
+        anyhow::ensure!(
+            account.principal == binding.principal
+                && account.principal.key()? == expected_principal_key,
+            "identity account principal mismatch"
+        );
         if !account.active {
             return Err(IdentityFailureV1::IdentityRevoked.into());
         }
@@ -336,6 +361,12 @@ impl Store {
             "SELECT payload_json FROM identity_accounts WHERE principal_key=?1",
             &key,
         )?;
+        if let Some(account) = &account {
+            anyhow::ensure!(
+                account.principal == *principal && account.principal.key()? == key,
+                "identity account principal mismatch"
+            );
+        }
         let Some(account) = account.filter(|account| account.active) else {
             return Ok(HumanProfileSnapshotV1 {
                 account: None,
@@ -352,6 +383,12 @@ impl Store {
                 .collect::<anyhow::Result<Vec<MembershipV1>>>()?
         };
         anyhow::ensure!(members.len() <= 256, "human membership capacity exceeded");
+        for member in &members {
+            anyhow::ensure!(
+                member.principal == *principal && member.principal.key()? == key,
+                "identity membership principal mismatch"
+            );
+        }
         self.record_human_read_checked(tx, principal, None, "identity", 1, transient)?;
         Ok(HumanProfileSnapshotV1 {
             account: Some(account),
@@ -573,15 +610,23 @@ impl Store {
         let current = identity::revalidate_scope_checked(tx, scope, &self.tenant_id)?;
         require_view(&current, filter)?;
         if let Some(resource) = &filter.resource {
-            let grant: ResourceGrantV1 = identity::json_row(
+            let expected_key = resource.key()?;
+            let grant: Option<ResourceGrantV1> = identity::json_row(
                 tx,
                 "SELECT payload_json FROM identity_resources WHERE resource_key=?1",
-                &resource.key()?,
-            )?
-            .filter(|grant: &ResourceGrantV1| {
-                current.permits_resource(grant, ResourcePermissionV1::Metadata)
-            })
-            .ok_or(IdentityFailureV1::NotFound)?;
+                &expected_key,
+            )?;
+            if let Some(grant) = &grant {
+                anyhow::ensure!(
+                    grant.resource == *resource && grant.resource.key()? == expected_key,
+                    "identity resource key mismatch"
+                );
+            }
+            let grant = grant
+                .filter(|grant: &ResourceGrantV1| {
+                    current.permits_resource(grant, ResourcePermissionV1::Metadata)
+                })
+                .ok_or(IdentityFailureV1::NotFound)?;
             if (filter.view == HumanReadViewV1::Content
                 && !current.permits_resource(&grant, ResourcePermissionV1::Content))
                 || (filter.export
@@ -801,11 +846,22 @@ fn local_credential_binding(
 ) -> anyhow::Result<Option<LocalCredentialV1>> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if [4, 5, 6, 7, 8, 9, 10, 11, 12, 13].contains(&version) {
-        identity::json_row(
+        let expected_digest = hex::encode(digest);
+        let binding: Option<LocalCredentialV1> = identity::json_row(
             db,
             "SELECT payload_json FROM identity_credentials WHERE digest=?1",
-            &hex::encode(digest),
-        )
+            &expected_digest,
+        )?;
+        if let Some(binding) = &binding {
+            anyhow::ensure!(
+                crate::audit::constant_time_eq(
+                    binding.sha256_digest.as_bytes(),
+                    expected_digest.as_bytes(),
+                ),
+                "identity credential digest mismatch"
+            );
+        }
+        Ok(binding)
     } else {
         Ok(None)
     }

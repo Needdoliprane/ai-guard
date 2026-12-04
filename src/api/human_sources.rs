@@ -145,18 +145,15 @@ impl Drop for HumanOwnedUsage {
     }
 }
 
-/// How long one gateway writer polls for the owner write epoch while the gate
-/// is busy: an open stream's poll or a page read holds a read epoch for an
-/// instant. The writer runs on a blocking thread, so it repeats the
-/// nonblocking acquisition (the same pattern as the broker conversation
-/// writer) instead of the async queued wait of `write_epoch`. The poll does
-/// not queue: steady overlapping reads can still keep it busy for the whole
-/// bound, which then answers a transient refusal. Admission, owner validity
-/// and the epoch's own checks are unchanged, and no Store work starts before
-/// the epoch is held.
-pub(super) const WRITER_GATE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+/// How long one gateway writer waits for the owner write epoch while the gate
+/// is busy. While a writer waits, `OwnedHumanSources::write_epoch_blocking`
+/// signals writer priority so new `try_read_epoch` callers (such as SSE stream
+/// polls) back off immediately with `GateBusy` instead of starving admin
+/// mutations or STOP requests. Admission, owner validity and the epoch's own
+/// checks are unchanged, and no Store work starts before the epoch is held.
+pub(super) const WRITER_GATE_WAIT: std::time::Duration = std::time::Duration::from_millis(5_000);
 pub(super) const READ_CONTENTION_WAIT: std::time::Duration =
-    std::time::Duration::from_millis(3_500);
+    std::time::Duration::from_millis(5_000);
 pub(super) const WRITER_GATE_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// Whether a Store error is the zero-wait contention refusal (`Store.db`,
@@ -180,28 +177,16 @@ fn is_in_process_store_busy(error: &anyhow::Error) -> bool {
 pub(super) static WRITER_GATE_BUSY_POLLS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// The owner write epoch of one gateway writer, on its blocking thread. A busy
-/// gate is retried until the bounded wait ends; every other failure returns at
-/// once, unchanged.
+/// The owner write epoch of one gateway writer, on its blocking thread. Uses
+/// writer-priority blocking acquisition so overlapping read epochs cannot starve
+/// the writer; every non-busy failure returns at once, unchanged.
 pub(super) fn writer_epoch(
     owner: &OwnedHumanSources,
 ) -> Result<HumanSourcesWriteEpoch, crate::human_authority::HumanAuthorityFailure> {
-    let deadline = std::time::Instant::now() + WRITER_GATE_WAIT;
-    loop {
-        match owner.try_write_epoch() {
-            Err(crate::human_authority::HumanAuthorityFailure::GateBusy)
-                if std::time::Instant::now() < deadline =>
-            {
-                #[cfg(test)]
-                WRITER_GATE_BUSY_POLLS.fetch_add(1, Ordering::Relaxed);
-                std::thread::sleep(
-                    WRITER_GATE_POLL
-                        .min(deadline.saturating_duration_since(std::time::Instant::now())),
-                );
-            }
-            result => return result,
-        }
-    }
+    owner.write_epoch_blocking(WRITER_GATE_WAIT, WRITER_GATE_POLL, || {
+        #[cfg(test)]
+        WRITER_GATE_BUSY_POLLS.fetch_add(1, Ordering::Relaxed);
+    })
 }
 
 /// The owner lock stayed busy: a transient refusal. A writer retries the same
@@ -215,12 +200,16 @@ pub(super) fn busy() -> (StatusCode, Json<Value>) {
     )
 }
 
-/// A busy gate is transient; any other owner failure keeps the fail-closed
-/// coverage refusal.
+/// A busy gate or closing gateway is transient; any other owner failure keeps
+/// the fail-closed coverage refusal.
 fn epoch_failure(
     error: crate::human_authority::HumanAuthorityFailure,
 ) -> (StatusCode, Json<Value>) {
-    if error == crate::human_authority::HumanAuthorityFailure::GateBusy {
+    if matches!(
+        error,
+        crate::human_authority::HumanAuthorityFailure::GateBusy
+            | crate::human_authority::HumanAuthorityFailure::Closing
+    ) {
         busy()
     } else {
         unavailable()
@@ -346,16 +335,23 @@ impl OwnedHumanGateway {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current < CLOSED - 1).then(|| current + 1)
             })
-            .map_err(|_| unavailable())?;
+            .map_err(|_| {
+                if self.coverage.load(Ordering::Acquire) == CLOSING {
+                    busy()
+                } else {
+                    unavailable()
+                }
+            })?;
         Ok(Arc::new(HumanOwnedUsage {
             bundle: self.clone(),
         }))
     }
     pub(super) fn check(&self) -> ApiResult<()> {
-        if self.coverage.load(Ordering::Acquire) != COMPLETE {
-            return Err(unavailable());
+        match self.coverage.load(Ordering::Acquire) {
+            COMPLETE => Ok(()),
+            CLOSING => Err(busy()),
+            _ => Err(unavailable()),
         }
-        Ok(())
     }
     pub(super) fn require_rebuild(&self) {
         self.coverage.store(REBUILD_REQUIRED, Ordering::Release);
@@ -797,7 +793,7 @@ impl OwnedHumanGateway {
             )
         };
         let map_store_error = |error: anyhow::Error| {
-            if wait_gate && is_store_busy(&error) {
+            if is_in_process_store_busy(&error) || (wait_gate && is_store_busy(&error)) {
                 busy()
             } else {
                 human::store_failure(error)
@@ -2393,6 +2389,52 @@ pub(super) async fn route_gate(
         return next.run(request).await;
     }
     let path = request.uri().path();
+    // 02-016: unexpected query strings on OIDC POST endpoints return 400
+    // invalid_request before any source-coverage refusal or body polling.
+    if state.oidc.is_some()
+        && request.method() == "POST"
+        && request.uri().query().is_some()
+        && matches!(
+            path,
+            "/auth/oidc/start"
+                | "/auth/oidc/tokens"
+                | "/auth/oidc/refresh"
+                | "/auth/oidc/logout"
+                | "/auth/oidc/native-intent"
+                | "/auth/oidc/admit"
+                | "/auth/oidc/rotate"
+        )
+    {
+        return super::oidc::invalid_request().into_response();
+    }
+    // 02-015: HEAD on owned human GET routes never runs an audited Store read
+    // and returns 405 Method Not Allowed (Allow: GET) rather than a misleading
+    // 503 identity_unavailable, except for OIDC bearers outside OWNED_OIDC_ROUTES
+    // which keep the fail-closed allowlist refusal.
+    if request.method() == axum::http::Method::HEAD
+        && (OWNED_HUMAN_GET_PATHS.contains(&path)
+            || matches!(
+                template,
+                Some(
+                    HUMAN_EVENT_DETAIL_PATH
+                        | HUMAN_SESSION_CONVERSATION_PATH
+                        | HUMAN_SESSION_PREPARATION_PATH
+                        | HUMAN_SESSION_MESSAGE_RECEIPT_PATH
+                )
+            ))
+    {
+        let oidc_bearer = owned.owner.closure().configuration.oidc.is_some()
+            && super::oidc::human_bearer(request.headers())
+                .is_some_and(|token| !crate::identity::local_credential_format(token));
+        if oidc_bearer {
+            return unavailable().into_response();
+        }
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(axum::http::header::ALLOW, "GET")],
+        )
+            .into_response();
+    }
     let allowed = (["/healthz", "/api/v1/status"].contains(&path)
         && (request.method() == "GET" || request.method() == "HEAD"))
         || super::control_transport::owned_broker_request(&request)

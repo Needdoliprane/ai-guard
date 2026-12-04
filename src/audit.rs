@@ -515,6 +515,34 @@ impl SupervisionLease {
             && workers == 0)
     }
 }
+/// Run SQLite's full `PRAGMA integrity_check` (including B-tree index
+/// cross-checks that `PRAGMA quick_check` skips), collecting every row and
+/// returning `Ok(None)` only when the sole result row is `"ok"`.
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+pub(crate) fn sqlite_integrity_check(db: &Connection) -> anyhow::Result<Option<String>> {
+    let mut stmt = db.prepare("PRAGMA integrity_check")?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.len() == 1 && rows[0] == "ok" {
+        Ok(None)
+    } else if rows.is_empty() {
+        Ok(Some("PRAGMA integrity_check returned no rows".into()))
+    } else {
+        Ok(Some(rows.join("; ")))
+    }
+}
+
 fn audit_head(db: &Connection) -> anyhow::Result<(i64, String)> {
     Ok(db
         .query_row(
@@ -2476,13 +2504,23 @@ impl Store {
                 integrity
             } else {
                 // Checked commits preserve the contiguous chain. Read its live
-                // head rather than caching a count that misses our own appends.
+                // head rather than caching a count that misses our own appends,
+                // and still verify SQLite B-tree/index integrity explicitly.
                 let (seq, hash) = audit_head(&tx)?;
-                Integrity {
-                    valid: true,
-                    event_count: seq as u64,
-                    head_hash: hash,
-                    error: None,
+                if let Some(detail) = sqlite_integrity_check(&tx)? {
+                    Integrity {
+                        valid: false,
+                        event_count: seq as u64,
+                        head_hash: hash,
+                        error: Some(format!("sqlite integrity_check failed: {detail}")),
+                    }
+                } else {
+                    Integrity {
+                        valid: true,
+                        event_count: seq as u64,
+                        head_hash: hash,
+                        error: None,
+                    }
                 }
             };
             if integrity.valid
@@ -2714,6 +2752,14 @@ impl Store {
                 u64::try_from(floors).ok() == Some(chain.stored()),
                 "control time floor projection has unexpected rows"
             );
+        }
+        if let Some(detail) = sqlite_integrity_check(db)? {
+            return Ok(Integrity {
+                valid: false,
+                event_count: head as u64,
+                head_hash,
+                error: Some(format!("sqlite integrity_check failed: {detail}")),
+            });
         }
         Ok(Integrity {
             valid: true,

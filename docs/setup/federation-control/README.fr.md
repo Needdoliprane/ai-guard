@@ -56,8 +56,10 @@ checkpoint est une liste `DeclaredPartial` d'au plus 100 têtes déclarées
    exige exactement ce format ; Auth5 si l'OIDC est sélectionné. Un Store au
    format 6–13 conserve les voies de présence legacy et est refusé ici
    (`migration_required`).
-2. L'activation privée (`activation.json`) ou les options explicites de
-   sources owned utilisées par le gateway sont disponibles.
+2. Les options explicites de sources owned utilisées par le gateway sont
+   disponibles : `--human-sources-manifest`, `--tenants-file` et
+   `--human-control-config-revision` (plus `--oidc-config` et
+   `--human-oidc-mapping-revision` lorsque l'OIDC est activé).
 3. **Tous** les consommateurs sont arrêtés : gateway, dashboard, ingress et
    brokers. `--confirm-control-stopped` est l'attestation de l'opérateur. La
    commande prend aussi les vrais verrous propriétaires : un gateway en marche
@@ -151,7 +153,9 @@ et la même empreinte, et sa tête doit rester un préfixe de la chaîne vivante
 
 ```sh
 agentsandbox human-sources broker-identity enroll \
-  --human-sources-activation /chemin/absolu/controle/human-preparation/activation.json \
+  --human-sources-manifest /chemin/absolu/prive/ai-guard/closure/manifest.json \
+  --tenants-file /chemin/absolu/prive/ai-guard/tenants.json \
+  --human-control-config-revision <revision> \
   --confirm-control-stopped \
   --backup-file /chemin/absolu/prive/sauvegardes/<tenant>-avant-enrolement.sqlite \
   --backup-sha256 <64-hex-minuscules> \
@@ -165,10 +169,11 @@ agentsandbox human-sources broker-identity enroll \
   --plan-dir /chemin/absolu/prive/identite-broker/<nouveau-plan>
 ```
 
-- Au lieu de l'activation, les options explicites de sources owned du gateway
-  sont acceptées : `--human-sources-manifest`,
-  `--tenants-file`, `--human-control-config-revision`, et éventuellement
-  `--oidc-config` avec `--human-oidc-mapping-revision` et `--max-events`.
+- Passer les options explicites exactes de sources owned utilisées par le
+  gateway : `--human-sources-manifest`, `--tenants-file` et
+  `--human-control-config-revision`, plus éventuellement `--oidc-config` avec
+  `--human-oidc-mapping-revision` lorsque l'OIDC est sélectionné, et
+  `--max-events` lorsqu'une borne d'événements personnalisée est configurée.
 - Utiliser `--broker-id <uuid-broker>` au lieu de `--new-broker` pour un
   broker existant ou un ID choisi par l'opérateur. Si ce broker a encore un
   grant actif, ajouter `--replace-active-grant` : un nouveau grant utilise
@@ -206,7 +211,9 @@ génération de découverte owned.
 
 ```sh
 agentsandbox human-sources broker-identity rotate \
-  --human-sources-activation /chemin/absolu/controle/human-preparation/activation.json \
+  --human-sources-manifest /chemin/absolu/prive/ai-guard/closure/manifest.json \
+  --tenants-file /chemin/absolu/prive/ai-guard/tenants.json \
+  --human-control-config-revision <revision> \
   --confirm-control-stopped \
   --backup-file /chemin/absolu/prive/sauvegardes/<tenant>-avant-rotation.sqlite \
   --backup-sha256 <64-hex-minuscules> \
@@ -254,7 +261,9 @@ absente après barrière hors ligne. Conflit/unknown restent bloqués.
 
 ```sh
 agentsandbox human-sources broker-identity revoke \
-  --human-sources-activation /chemin/absolu/controle/human-preparation/activation.json \
+  --human-sources-manifest /chemin/absolu/prive/ai-guard/closure/manifest.json \
+  --tenants-file /chemin/absolu/prive/ai-guard/tenants.json \
+  --human-control-config-revision <revision> \
   --confirm-control-stopped \
   --backup-file /chemin/absolu/prive/sauvegardes/<tenant>-avant-revocation.sqlite \
   --backup-sha256 <64-hex-minuscules> \
@@ -288,7 +297,9 @@ nouveau. Les workers qui peuvent détenir un objet runtime restent retenus.
 
 ```sh
 agentsandbox human-sources broker-identity resume \
-  --human-sources-activation /chemin/absolu/controle/human-preparation/activation.json \
+  --human-sources-manifest /chemin/absolu/prive/ai-guard/closure/manifest.json \
+  --tenants-file /chemin/absolu/prive/ai-guard/tenants.json \
+  --human-control-config-revision <revision> \
   --confirm-control-stopped \
   --plan-dir /chemin/absolu/prive/identite-broker/<plan-existant>
 ```
@@ -319,7 +330,9 @@ expiré avant son binding), révoquer puis créer un nouveau plan.
 
 ```sh
 agentsandbox human-sources broker-identity status \
-  --human-sources-activation /chemin/absolu/controle/human-preparation/activation.json \
+  --human-sources-manifest /chemin/absolu/prive/ai-guard/closure/manifest.json \
+  --tenants-file /chemin/absolu/prive/ai-guard/tenants.json \
+  --human-control-config-revision <revision> \
   --confirm-control-stopped \
   --tenant-id <tenant-id> \
   --broker-id <uuid-broker> \

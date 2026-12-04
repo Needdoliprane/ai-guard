@@ -186,6 +186,12 @@ pub(super) fn store_failure(error: anyhow::Error) -> (StatusCode, Json<Value>) {
                 "retry",
             )
         }
+        _ if crate::audit::is_in_process_busy(&error) => failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "identity_unavailable",
+            "The retained source is busy. Retry the same request.",
+            "retry",
+        ),
         _ => failure(
             StatusCode::SERVICE_UNAVAILABLE,
             "audit_unavailable",

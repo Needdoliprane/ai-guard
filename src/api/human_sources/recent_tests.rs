@@ -413,7 +413,7 @@ mod extended {
             assert!(refused.get("stream_mode").is_none());
         }
         for (method, path, expected_status) in [
-            ("HEAD", RECENT, StatusCode::SERVICE_UNAVAILABLE),
+            ("HEAD", RECENT, StatusCode::METHOD_NOT_ALLOWED),
             ("POST", RECENT, StatusCode::METHOD_NOT_ALLOWED),
             ("GET", "/api/v1/human/does-not-exist", StatusCode::NOT_FOUND),
         ] {

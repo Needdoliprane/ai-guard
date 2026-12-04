@@ -642,8 +642,7 @@ impl Store {
             uuid::Uuid::parse_str(&namespace).is_ok_and(|id| id == facts.namespace_id()),
         )?;
         workload_valid(Store::check_integrity(&db)?.valid)?;
-        let quick: String = db.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
-        workload_valid(quick == "ok")?;
+        workload_valid(sqlite_integrity_check(&db)?.is_none())?;
         let (head_seq, head_hash) = audit_head(&db)?;
         db.close().map_err(|(_, error)| error)?;
         anyhow::ensure!(

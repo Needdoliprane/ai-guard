@@ -349,9 +349,10 @@ fn first_run_states() {
     assert!(text_of(absent, "message").contains("default directory .agentsandbox"));
     let action = text_of(absent, "action");
     assert!(
-        action.contains("agentsandbox human-sources initialize-native --output-dir \"<config>\" --tenant-id default")
+        action.contains("install -d -m 0700 PRIVATE_PARENT")
+            && action.contains("agentsandbox human-sources initialize-native --output-dir \"<config>\" --tenant-id default")
             && action.contains("agentsandbox setup prepare --input MANIFEST --output-dir NEW_DIR"),
-        "the action names both ways to create an installation: {action}"
+        "the action names both ways to create an installation and private parent prerequisite: {action}"
     );
     assert_eq!(report["summary"]["status"], "error");
     assert_eq!(report["summary"]["exit_code"], 3);
@@ -428,12 +429,18 @@ fn fresh_historical_directory_is_explained() {
         "a directory created by init is recognised; layouts: {}",
         report["layouts"]
     );
-    finding(&report, "layout.historical_config_dir");
+    assert_eq!(
+        finding(&report, "layout.historical_config_dir")["status"],
+        "warning"
+    );
     assert_eq!(
         report["topology"],
         json!({"tenant_model": "single_local", "tenant_count": 1})
     );
-    finding(&report, "topology.single_local_tenant");
+    assert_eq!(
+        finding(&report, "topology.single_local_tenant")["status"],
+        "warning"
+    );
     let absent = finding(&report, "provider.file_absent");
     assert_eq!(
         absent["scope"],
@@ -8559,8 +8566,9 @@ fn a_historical_directory_with_an_oidc_file_states_the_single_tenant_rule() {
     assert_eq!(not_compared["status"], "not_checked");
     let action = text_of(not_compared, "action");
     assert!(
-        action.contains("serves the single tenant local") && action.contains("--tenants-file FILE"),
-        "the action states the rule of a gateway started without a registry: {action}"
+        action.contains("requires an explicit tenant registry")
+            && action.contains("--tenants-file FILE"),
+        "the action states the V1 owned-sources rule without a registry: {action}"
     );
     // An OIDC file alone says nothing of the directory the gateway uses.
     let (_, _, report) =
@@ -8570,7 +8578,7 @@ fn a_historical_directory_with_an_oidc_file_states_the_single_tenant_rule() {
             finding(&report, "tenants.correspondence_not_checked"),
             "action"
         )
-        .contains("single tenant local")
+        .contains("requires an explicit tenant registry")
     );
 }
 // ---- review: the cause of a refused directory and of a refused bundle ---------

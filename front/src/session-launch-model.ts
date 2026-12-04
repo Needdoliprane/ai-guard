@@ -141,11 +141,16 @@ export function sessionLaunchOffers(context: HumanContext | null) {
 export function sessionLaunchAvailable(context: HumanContext | null): boolean {
   return can(context, "session_launch_prepare");
 }
+/** Every local validation problem on the opaque target reference (both fields checked together). */
+export function targetReferenceProblems(launchTargetId: string, expectedRevision: string): ("target" | "revision")[] {
+  const problems: ("target" | "revision")[] = [];
+  if (!canonicalUuid(launchTargetId.trim())) problems.push("target");
+  if (!/^[1-9][0-9]{0,18}$/.test(expectedRevision.trim()) || BigInt(expectedRevision.trim()) > 9223372036854775807n) problems.push("revision");
+  return problems;
+}
 /** An opaque target reference is a canonical UUID plus a positive revision; the control resolves everything else. */
 export function targetReferenceProblem(launchTargetId: string, expectedRevision: string): "target" | "revision" | null {
-  if (!canonicalUuid(launchTargetId.trim())) return "target";
-  if (!/^[1-9][0-9]{0,18}$/.test(expectedRevision.trim()) || BigInt(expectedRevision.trim()) > 9223372036854775807n) return "revision";
-  return null;
+  return targetReferenceProblems(launchTargetId, expectedRevision)[0] ?? null;
 }
 export const TARGET_PROBLEM_TEXT: Readonly<Record<"target" | "revision", string>> = {
   target: "La cible doit être l’identifiant opaque (UUID) publié par le contrôle pour ce projet.",

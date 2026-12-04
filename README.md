@@ -12,7 +12,7 @@ Production qualification remains open. Consult the dated results, tested revisio
 
 ## Start locally
 
-You need Git, the Rust toolchain selected by [rust-toolchain.toml](rust-toolchain.toml), a running Docker engine with Compose, and a project directory to copy. Rootless operation is required by default. To use Docker Desktop or another engine that does not report rootless operation, pass `--allow-rootful-runtime` to `doctor`, `build`, `up` and each `run`. When the engine diagnostic reports `rootless=false`, `up` writes a warning to standard error. For a rootless Podman installation with a compatible Compose provider, see the [local guide](docs/setup/local/README.md).
+You need Git, the Rust toolchain selected by [rust-toolchain.toml](rust-toolchain.toml), a running Docker engine with Compose, and a project directory to copy. Rootless operation is required by default. To use Docker Desktop or another engine that does not report rootless operation, pass `--allow-rootful-runtime` to `doctor`, `build` and `up` (and set `"allow_rootful_runtime": true` in the broker profile when running an owned broker). When the engine diagnostic reports `rootless=false`, `up` writes a warning to standard error. For a rootless Podman installation with a compatible Compose provider, see the [local guide](docs/setup/local/README.md).
 
 Run from the source distribution's root. Replace `AIGUARD_PROJECT` with an existing absolute path. Keep the private configuration outside that project and this checkout. Prepare build dependencies and images before disconnecting an offline installation.
 
@@ -40,24 +40,31 @@ Before starting services, inspect the configuration:
 
 The [diagnostic](docs/setup/diagnostics/README.md) is read-only and offline by default. It launches nothing and reports what was not checked or is unavailable. It describes files that the inspected files name as a credential by their metadata and flags any that it opened before identifying their role. It does not validate credential contents, account access, SQLite integrity or signed checkpoints. Resolve errors and unknowns and read the limits even when the report says `OK`. Add `--json` for the structured report.
 
+First-run initialization on an empty project volume requires `--initialize-new` together with the initial nominative local operator identity:
+
 ```sh
+# First start (initializes the local V1 Store and nominative operator):
+"$AIGUARD_BIN" up --runtime docker --source . --config-dir "$AIGUARD_CONFIG" \
+  --initialize-new --initial-operator-name "Alice" --initial-operator-organization "local-org"
+
+# Subsequent restarts of the already-initialized stack:
 "$AIGUARD_BIN" up --runtime docker --source . --config-dir "$AIGUARD_CONFIG"
 "$AIGUARD_BIN" healthcheck --url "$AIGUARD_GATEWAY/healthz" --url http://127.0.0.1:4000/healthz
 ```
 
-Open `http://127.0.0.1:4000` and sign in with your nominative operator credential (local personal credential provisioned by `initialize-native` or OIDC/SSO login). Select your authorized personal or administration context; all role and tenant restrictions are enforced server-side in Rust.
+Open `http://127.0.0.1:4000` and sign in with the private nominative operator credential written by `--initialize-new` at `$AIGUARD_CONFIG/native-local/credential` (or with a local credential from `initialize-native` / OIDC SSO login). Select your authorized personal or administration context; all role and tenant restrictions are enforced server-side in Rust.
 
 The default stack name is `agentsandbox`, with the loopback ports above. Use `--stack-name`, `--gateway-port` and `--dashboard-port` with a separate private configuration for a second stack. Pass its name to `down` with the same `--config-dir`, engine and source. [Run a second stack](docs/setup/local/README.md#named-stack) · [Inspect a CLI stack](docs/setup/local/README.md#cli-up-stack)
 
 ## Run, follow and inspect a session
 
-For named operator access, follow the [owned dashboard session guide](docs/setup/session-control/README.md) to prepare a session target, launch an authorized execution, inspect durable receipts, recover a lost launch response and verify instruction delivery.
+For named operator access, follow the [owned dashboard session guide](docs/setup/session-control/README.md) and the [trusted broker guide](docs/setup/broker/README.md#configure-an-owned-execution-profile) to enroll an owned broker (`broker serve --enforcer-full3-new <role>`), provision and launch a session target, inspect durable receipts, recover a lost launch response and verify instruction delivery. Direct legacy `run` (without `--broker-*`), `worker-status`, `worker-resume`, `worker-stop` and `export-workspace` were removed in V1.
 
 Each worker runs in an isolated container from a filtered workspace copy (`.env` and control files excluded), with `--pull=never`, read-only root filesystem, dropped capabilities and `network=none` by default. Admission, observed start, completion and export are distinct audited facts:
 
-- **Verify the local hash chain** with a nominative operator credential carrying `read_tenant_metadata` ([verify audit procedure](docs/setup/local/README.md#verify-the-audit-with-a-nominative-operator-credential)). [Signed checkpoints and independently anchored rollback checks](docs/setup/audit-signatures/README.md) are separate offline operations.
-- **Inspect and export changes** only into a **new** destination outside the original project, with executable bits stripped and the original project never modified automatically ([inspect and export](docs/setup/local/README.md#inspect-and-export-changes)).
-- **Reconcile or stop** an interrupted session without reusing a consumed start claim or deleting volumes to hide unknown states ([reconcile](docs/setup/local/README.md#reconcile-the-recorded-worker) · [stop and restart](docs/setup/local/README.md#stop-preserve-data-and-restart)).
+- **Verify the local hash chain** with a nominative operator credential carrying `read_tenant_metadata` (`--credential-file "$AIGUARD_CONFIG/native-local/credential"`, [verify audit procedure](docs/setup/local/README.md#verify-the-audit-with-a-nominative-operator-credential)). [Signed checkpoints and independently anchored rollback checks](docs/setup/audit-signatures/README.md) are separate offline operations.
+- **Inspect and export changes** via `agentsandbox broker export` only into a **new** destination outside the original project, with executable bits stripped and the original project never modified automatically ([inspect and export](docs/setup/local/README.md#inspect-and-export-changes)).
+- **Inspect, reconcile or stop** an active or interrupted session via the owned control plane and `agentsandbox broker status` / `broker cancel` without reusing a consumed start claim or deleting volumes to hide unknown states ([reconcile](docs/setup/local/README.md#reconcile-the-recorded-worker) · [stop and restart](docs/setup/local/README.md#stop-preserve-data-and-restart)).
 
 ## Choose identity, AI and deployment
 
