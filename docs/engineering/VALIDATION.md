@@ -1,5 +1,22 @@
 # Validation courante
 
+## 4 décembre 2026 — intégration `run-13` Cible B + fusion Cible A `7772bdb2` (`feat/aifm-023-k8s-unleash`)
+
+Passe exécutée sur macOS ARM64 (Rust 1.99.1, zéro appel API fournisseur payant, zéro crate Cargo ajoutée) sur la base `ffdc5759` pour intégrer les **6 patches `run-13` Cible B (arbre exact vérifié `9f853cc7afd840bc4fa082328cd82b17a4ed9cdf`)** puis fusionner proprement **Cible A `7772bdb2`** (`0` conflit de code) :
+
+- **`11-002` — Migration du store SQLite compagnon v1** : reconstruction propre des contraintes de tentatives distinctes (`mission_id`, `attempt_id`) sur un compagnon v1 existant en préservant l’historique et le quota ; régression `upgraded_v1_companion_preserves_history_and_allows_distinct_mission_attempts` **PASS**.
+- **`11-004` — Réservation de la capacité de mutation Kubernetes pour la réconciliation** : les lectures de réconciliation `GET` exigées par une soumission/rejeu consomment le pool dédié de mutation afin que huit lectures concurrentes ne bloquent jamais une soumission ou son rejeu.
+- **`11-009` — Enveloppe d’erreur publique à 5 champs (`message`) et alignement guides** : ajout du champ stable `message` sur `AifmErrorEnvelopeV1` (constantes par `AifmErrorCodeV1`, aucune donnée de requête reflétée), séparation `429 QUOTA_EXCEEDED` vs `TOO_MANY_REQUESTS`, bornes UTF-8 et champ durable conditionnel alignés dans `docs/aifm-integration{.md,.fr.md}` et `docs/engineering/AIFM_023_HANDOFF_RETURN.md` (`documented_error_envelopes_match_wire_format` **PASS**).
+- **`11-010` & `R13-B-01`** : attribution précise des preuves simulées/Mode 1 dans la documentation + assertion zéro lecture du corps sur routes Mode 2 fermées en Mode 1 ; respect du `TMPDIR` canonique privé dans les tests d’admission Kubernetes.
+- **Fusion Cible A `7772bdb2`** : hérite intégralement des 15 patches `run-13` Cible A, de la clôture `09-013`/P2/P3 et du workflow manuel `.github/workflows/release.yaml` multi-plateforme.
+- **Preuves exécutées localement (macOS ARM64)** :
+  - `cargo fmt --all -- --check` **PASS**, `cargo clippy --locked --offline --all-targets --features mysql-storage -- -D warnings` **0 avertissement**, `cargo clippy --locked --offline --all-targets --no-default-features -- -D warnings` **0 avertissement**.
+  - `cargo test --locked --offline --test aifm_023_integration` : **28 passed, 0 failed, 0 ignored (`13,54 s`)**.
+  - `cargo test --locked --offline --test release_workflow_guard` : **14 passed, 0 failed, 0 ignored (`3,31 s`)**.
+  - `cargo test --locked --offline --lib -- policy:: aifm:: runtime::kubernetes::` : **255 passed, 0 failed, 1 ignored (`64,99 s`)**.
+  - `doc_links.py` : **`missing: []`**.
+- **Limites inchangées** : l’intégration AIFM-023 reste vérifiée contre un serveur HTTPS Kubernetes simulé en boucle locale ; la qualification **G11 sur cluster Kubernetes réel** (RuntimeClass gVisor `runsc`, CNI appliquant la `NetworkPolicy` deny-all egress, interconnexion réelle AIFM/Unleash) reste ouverte. Note pour le propriétaire AIFM : le 5e champ public `message` est désormais émis sur `AifmErrorEnvelopeV1` conformément au contrat documenté.
+
 ## 4 décembre 2026 — intégration `run-13` Cible A, clôture reprise à froid `09-013` et workflow release multi-plateforme (`claude/v1-integration-20261121`)
 
 Passe exécutée sur macOS ARM64 (Rust 1.99.1, Node 25, zéro appel API fournisseur payant, zéro crate Cargo ajoutée) sur la base `bf6af532` pour intégrer les **15 patches `run-13` Cible A**, clore les défauts résiduels (`09-013`, `R13-B-02`, `R13-A-02`, `03-015`, `03-016`, `01-003`, `10-010`, `10-017`) et enrichir le workflow manuel `.github/workflows/release.yaml` :
