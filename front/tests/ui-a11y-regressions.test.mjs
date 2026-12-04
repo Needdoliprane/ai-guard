@@ -83,7 +83,7 @@ test("07-001 / 07-002 / 07-003 / 07-004 / 07-006 / 07-012 / 07-017 : règles CSS
   assert.match(overview, /\.ov-groups td::before\s*\{\s*content:\s*attr\(data-label\)/);
 
   // 07-002 + 07-012: block caption on mobile + focus-visible on .ov-scroll.
-  assert.match(overview, /\.ov-ledger caption\s*\{\s*display:\s*block;\s*width:\s*100%;\s*\}/);
+  assert.match(overview, /\.ov-ledger caption:not\(\.sr-only\)\s*\{\s*display:\s*block;\s*width:\s*100%;\s*\}/);
   assert.match(overview, /\.ov-scroll:focus-visible\s*\{[^}]*outline:/);
 
   // 07-003: journal table defines explicit widths for all 6 columns including col 4, and cards up to 1100px.
