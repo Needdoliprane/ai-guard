@@ -933,6 +933,20 @@ async fn gateway_security_headers(
     request: Request,
     next: Next,
 ) -> Response {
+    if state.owned_human.is_some() && control_transport::matched_template(&request).is_none() {
+        let path = request.uri().path();
+        let within = |namespace: &str| {
+            path.strip_prefix(namespace)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+        };
+        // A disabled machine API has an opaque fallback, including browser requests.
+        // A mounted GuardPort prefix inside the installations namespace is an active route.
+        if (!state.guard_v1.explicit_enabled() && within("/v1"))
+            || (state.aifm.is_none() && within("/api/v1/installations"))
+        {
+            return apply_security_headers(StatusCode::NOT_FOUND.into_response());
+        }
+    }
     let configured = state.oidc.as_ref();
     let callback = configured.is_some()
         && request.method() == "GET"

@@ -1860,9 +1860,7 @@ async fn case_01_mode1_standalone_non_interference() {
     let decide_resp = router.clone().oneshot(decide_req).await.unwrap();
     assert_eq!(decide_resp.status(), StatusCode::OK);
 
-    // 3. All AIFM Mode 2 routes fail closed with uniform opaque 404 Not Found
-    //    across ALL HTTP methods (no Allow header, no 503) on BOTH legacy and
-    //    realistic `owned_sources` Mode 1 routers (11-010 / 11-014).
+    // Both routers close AIFM by default. The owned router also closes GuardPort.
     let (owned_state, owned_db_path) =
         build_owned_sources_gateway_state(dir.path(), Policy::default());
     let owned_router = gateway_router(owned_state);
@@ -1879,6 +1877,15 @@ async fn case_01_mode1_standalone_non_interference() {
         format!("/api/v1/installations/{inst}/mission-operations/{op}/cancel"),
         format!("/api/v1/installations/{inst}/mission-operations/{op}/remove"),
     ];
+    let guard_uris = [
+        "/v1/health",
+        "/v1/capabilities",
+        "/v1/evaluate",
+        "/v1/revocations",
+        "/v1/revocations/synthetic",
+        "/v1/policy/summary",
+        "/v1/audit/eval:synthetic",
+    ];
     let all_methods = [
         Method::GET,
         Method::POST,
@@ -1888,9 +1895,15 @@ async fn case_01_mode1_standalone_non_interference() {
         Method::OPTIONS,
         Method::HEAD,
     ];
-    for (router_label, candidate_router) in [("legacy", &router), ("owned_sources", &owned_router)]
-    {
-        for uri in &aifm_uris {
+    for (router_label, candidate_router, extra_routes) in [
+        ("legacy", &router, &[][..]),
+        ("owned_sources", &owned_router, guard_uris.as_slice()),
+    ] {
+        for uri in aifm_uris
+            .iter()
+            .map(String::as_str)
+            .chain(extra_routes.iter().copied())
+        {
             for method in &all_methods {
                 let body_polls = Arc::new(AtomicUsize::new(0));
                 let observed = Arc::clone(&body_polls);
@@ -1950,6 +1963,74 @@ async fn case_01_mode1_standalone_non_interference() {
             )
             .unwrap();
         assert_eq!(aifm_tables, 0, "Store15/16 must remain untouched in Mode 1");
+    }
+}
+
+#[tokio::test]
+async fn owned_disabled_machine_namespaces_keep_browser_responses_opaque() {
+    let dir = canonical_private_tempdir("mode1-browser-");
+    let (state, _) = build_owned_sources_gateway_state(dir.path(), Policy::default());
+    let disabled = gateway_router(state.clone());
+    let active_guard = gateway_router(
+        state
+            .with_guard_v1(agentsandbox::guard_v1::policy::GuardV1Config {
+                path_prefix: Some("/api/v1/installations/interop".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+    );
+    for (router, path, expected) in [
+        (&disabled, "/v1", StatusCode::NOT_FOUND),
+        (&disabled, "/v1/health", StatusCode::NOT_FOUND),
+        (&disabled, "/api/v1/installations", StatusCode::NOT_FOUND),
+        (
+            &disabled,
+            "/api/v1/installations/sample/policy-observation",
+            StatusCode::NOT_FOUND,
+        ),
+        (&disabled, "/v10/health", StatusCode::FORBIDDEN),
+        (
+            &disabled,
+            "/api/v1/installations-extra",
+            StatusCode::FORBIDDEN,
+        ),
+        (&disabled, "/healthz", StatusCode::FORBIDDEN),
+        (&active_guard, "/v1/health", StatusCode::FORBIDDEN),
+        (
+            &active_guard,
+            "/api/v1/installations/interop/v1/health",
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        for (header, value) in [
+            ("origin", "https://dashboard.example.test"),
+            ("sec-fetch-site", "cross-site"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header(header, value)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{header} on {path}");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            if expected == StatusCode::NOT_FOUND {
+                assert!(response.headers().get(header::ALLOW).is_none());
+                assert!(
+                    response
+                        .into_body()
+                        .collect()
+                        .await
+                        .unwrap()
+                        .to_bytes()
+                        .is_empty()
+                );
+            }
+        }
     }
 }
 
@@ -5806,6 +5887,17 @@ async fn reg_11_014_mode2_owned_sources_query_string_400_and_error_schema() {
         "/api/v1/installations/{}/policy-observation?unexpected=1",
         h.installation_id
     );
+    let browser_response = mode2_owned_router
+        .clone()
+        .oneshot(
+            Request::get(&qs_uri)
+                .header(header::ORIGIN, "https://dashboard.example.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(browser_response.status(), StatusCode::FORBIDDEN);
     // Unauthenticated request with query string -> 401 UNAUTHORIZED (NOT 503 identity_unavailable).
     let resp_unauth = mode2_owned_router
         .clone()

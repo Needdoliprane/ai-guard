@@ -8,9 +8,11 @@ La façade dédiée `/v1/*` coexiste sans régression avec l'ensemble des surfac
 
 - `/healthz` (sonde orchestrateur non authentifiée)
 - `/api/v1/decide` et `/api/decide` (décision commande `argv/cwd` historique)
-- `/api/v1/supervision/*`, `/api/v1/human/*`, `/api/v1/aifm/*` (supervision, sources humaines possédées et mode 2 AIFM-023)
+- `/api/v1/supervision/*`, `/api/v1/human/*`, `/api/v1/installations/{installation_id}/*` (supervision, sources humaines possédées et mode 2 AIFM-023)
 
 En mode `owned_sources` (mode nominal V1 de `agentsandbox gateway`), la façade `/v1/*` est **fermée par défaut (`404 Not Found`)** tant que `--guard-v1-config <fichier>` n'est pas fourni explicitement. Un préfixe optionnel (`--guard-v1-prefix /tenant-a` ou `path_prefix` dans le fichier de configuration) peut être monté en complément de `/v1/*`.
+
+En mode autonome, le gateway renvoie un 404 vide, sans en-tête `Allow`, pour les deux familles désactivées. Cette fermeture intervient avant les vérifications d’origine du navigateur. Les routes actives gardent leur contrôle d’origine.
 
 ## 2. Endpoints `/v1/*` et matrice d'autorisation
 
