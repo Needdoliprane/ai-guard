@@ -197,6 +197,9 @@ fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
             return None;
         }
         let len_bytes = input.get(2..2 + count)?;
+        if len_bytes[0] == 0 || (count == 1 && len_bytes[0] < 128) {
+            return None;
+        }
         let mut len = 0usize;
         for &b in len_bytes {
             len = (len << 8) | (b as usize);
@@ -211,8 +214,8 @@ fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 
 fn parse_x509_identities(der: &[u8]) -> Option<(Vec<String>, Vec<String>, Vec<String>)> {
     // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
-    let (tag, cert_body, _) = read_der_tlv(der)?;
-    if tag != 0x30 {
+    let (tag, cert_body, trailing) = read_der_tlv(der)?;
+    if tag != 0x30 || !trailing.is_empty() {
         return None;
     }
     let (tbs_tag, mut tbs, _) = read_der_tlv(cert_body)?;
@@ -232,9 +235,10 @@ fn parse_x509_identities(der: &[u8]) -> Option<(Vec<String>, Vec<String>, Vec<St
     // subject (SEQUENCE)
     let (subj_tag, subject_der, mut rest) = read_der_tlv(tbs)?;
     let mut common_names = Vec::new();
-    if subj_tag == 0x30 {
-        extract_cns_from_name(subject_der, &mut common_names);
+    if subj_tag != 0x30 {
+        return None;
     }
+    extract_cns_from_name(subject_der, &mut common_names)?;
     // subjectPublicKeyInfo
     if let Some((_, _, after_spki)) = read_der_tlv(rest) {
         rest = after_spki;
@@ -272,7 +276,9 @@ fn parse_x509_identities(der: &[u8]) -> Option<(Vec<String>, Vec<String>, Vec<St
                     while !names.is_empty() {
                         let (gn_tag, gn_val, next_gn) = read_der_tlv(names)?;
                         names = next_gn;
-                        if let Ok(text) = std::str::from_utf8(gn_val) {
+                        if gn_val.is_ascii()
+                            && let Ok(text) = std::str::from_utf8(gn_val)
+                        {
                             match gn_tag {
                                 0x82 => san_dns.push(text.to_owned()),
                                 0x86 => san_uris.push(text.to_owned()),
@@ -287,29 +293,59 @@ fn parse_x509_identities(der: &[u8]) -> Option<(Vec<String>, Vec<String>, Vec<St
     Some((common_names, san_dns, san_uris))
 }
 
-fn extract_cns_from_name(mut name_der: &[u8], out: &mut Vec<String>) {
+fn extract_cns_from_name(mut name_der: &[u8], out: &mut Vec<String>) -> Option<()> {
     while !name_der.is_empty() {
-        let Some((0x31, mut rdn, next_rdn)) = read_der_tlv(name_der) else {
-            break;
+        let (0x31, mut rdn, next_rdn) = read_der_tlv(name_der)? else {
+            return None;
         };
         name_der = next_rdn;
         while !rdn.is_empty() {
-            let Some((0x30, atv, next_atv)) = read_der_tlv(rdn) else {
-                break;
+            let (0x30, atv, next_atv) = read_der_tlv(rdn)? else {
+                return None;
             };
             rdn = next_atv;
-            let Some((0x06, oid, after_oid)) = read_der_tlv(atv) else {
-                continue;
+            let (0x06, oid, after_oid) = read_der_tlv(atv)? else {
+                return None;
             };
             // OID 2.5.4.3 (commonName) = 55 04 03
             if oid == [0x55, 0x04, 0x03]
-                && let Some((_, val, _)) = read_der_tlv(after_oid)
-                && let Ok(text) = std::str::from_utf8(val)
+                && let (tag, val, []) = read_der_tlv(after_oid)?
+                && let Some(text) = common_name_text(tag, val)
             {
-                out.push(text.to_owned());
+                out.push(text);
             }
         }
     }
+    Some(())
+}
+
+fn common_name_text(tag: u8, value: &[u8]) -> Option<String> {
+    // X.520 DirectoryString. IA5 is also accepted for existing ASCII CNs.
+    // Teletex is unambiguous here only for the ASCII subset.
+    let text = match tag {
+        0x0c => std::str::from_utf8(value).ok()?.to_owned(),
+        0x13 | 0x14 | 0x16 if value.is_ascii() => std::str::from_utf8(value).ok()?.to_owned(),
+        0x1e => {
+            let (units, []) = value.as_chunks::<2>() else {
+                return None;
+            };
+            units
+                .iter()
+                .map(|&unit| char::from_u32(u16::from_be_bytes(unit).into()))
+                .collect::<Option<String>>()?
+        }
+        0x1c => {
+            let (units, []) = value.as_chunks::<4>() else {
+                return None;
+            };
+            units
+                .iter()
+                .map(|&unit| char::from_u32(u32::from_be_bytes(unit)))
+                .collect::<Option<String>>()?
+        }
+        _ => return None,
+    };
+    (!text.is_empty() && !text.chars().any(char::is_control)).then_some(text)
 }
 
 #[derive(Clone)]

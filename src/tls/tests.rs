@@ -5,6 +5,76 @@ use std::{
 };
 
 #[test]
+fn peer_certificate_decodes_multivalued_rdns_and_preserves_san_types() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    // Public, self-signed OpenSSL fixture. The subject contains a multi-valued
+    // RDN and two BMPString CNs. Only name decoding is under test here.
+    let der = STANDARD
+        .decode(concat!(
+            "MIIB8zCCAZigAwIBAgIUGUQl3GEHViE/C1epff1iili9hsEwCgYIKoZIzj0EAwIw",
+            "RzEuMBMGA1UEAx4MAEMAbwBtAGkAdADpMBcGA1UECx4QAFAAbABhAHQAZgBvAHIA",
+            "bTEVMBMGA1UEAx4MAHcAbwByAGsAZQByMB4XDTI2MTIwNDE4MjUwM1oXDTI3MDEw",
+            "MzE4MjUwM1owRzEuMBMGA1UEAx4MAEMAbwBtAGkAdADpMBcGA1UECx4QAFAAbABh",
+            "AHQAZgBvAHIAbTEVMBMGA1UEAx4MAHcAbwByAGsAZQByMFkwEwYHKoZIzj0CAQYI",
+            "KoZIzj0DAQcDQgAEk6MrA41h6VOQs1DQDAuTF09whnjACb5NZSnT6ldpOJBLP94q",
+            "PDW3mO+4OlNEtxunT2WAxltPdqus3kde0J5H8KNiMGAwPwYDVR0RBDgwNoITYXBp",
+            "LmV4YW1wbGUuaW52YWxpZIYfc3BpZmZlOi8vZXhhbXBsZS5pbnZhbGlkL2NsaWVu",
+            "dDAdBgNVHQ4EFgQUBTPSRs06Ii5pbWhPsAAgKQ5CXCswCgYIKoZIzj0EAwIDSQAw",
+            "RgIhAPj1Hm9h/GqHpCm2IUBUjHGifOfT88ybVMqb2fOBDEwFAiEArdHYf+nSStZj",
+            "ZdPYD+fEXSPpkW8qBGeuN0M4pImXwnc="
+        ))
+        .unwrap();
+    let peer = PeerClientCert::from_der(&der);
+    assert_eq!(peer.common_names, ["Comité", "worker"]);
+    assert_eq!(peer.san_dns, ["api.example.invalid"]);
+    assert_eq!(peer.san_uris, ["spiffe://example.invalid/client"]);
+    assert_eq!(
+        peer.sha256_prefixed,
+        "sha256:64d6a4dd452d1f4530015119623889ac5d6c733b113f0b7aff673739d3200bd4"
+    );
+    assert!(peer.matches_allowed("Comité"));
+    assert!(peer.matches_allowed("API.EXAMPLE.INVALID"));
+    assert!(!peer.matches_allowed("SPIFFE://example.invalid/client"));
+}
+
+#[test]
+fn common_name_text_follows_directory_string_tags() {
+    let cn = |tag: u8, value: &[u8]| {
+        let length = u8::try_from(value.len()).unwrap();
+        let mut rdn = vec![
+            0x31,
+            9 + length,
+            0x30,
+            7 + length,
+            6,
+            3,
+            0x55,
+            4,
+            3,
+            tag,
+            length,
+        ];
+        rdn.extend(value);
+        let mut names = Vec::new();
+        let _ = extract_cns_from_name(&rdn, &mut names);
+        names.pop()
+    };
+    let ascii = "platform-1";
+    for tag in [0x0c, 0x13, 0x14, 0x16] {
+        assert_eq!(cn(tag, ascii.as_bytes()).as_deref(), Some(ascii));
+    }
+    assert_eq!(cn(0x0c, "Équipe".as_bytes()).as_deref(), Some("Équipe"));
+    let universal: Vec<_> = "build-🚀"
+        .chars()
+        .flat_map(|ch| u32::from(ch).to_be_bytes())
+        .collect();
+    assert_eq!(cn(0x1c, &universal).as_deref(), Some("build-🚀"));
+    assert_eq!(cn(0x16, "Équipe".as_bytes()), None);
+    assert_eq!(cn(0x1e, &[0x00]), None);
+}
+
+#[test]
 fn projected_material_accepts_private_and_readonly_and_rejects_mutable_aliases() {
     let temp = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))

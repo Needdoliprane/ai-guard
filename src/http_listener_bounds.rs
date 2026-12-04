@@ -498,8 +498,13 @@ async fn serve_io_connection(
 
     let (stream, peer_cert): (BoundStream, Option<crate::tls::PeerClientCert>) =
         if let Some(acceptor) = tls_acceptor {
-            let Ok(Ok(tls_stream)) = tokio::time::timeout_at(deadline, acceptor.accept(io)).await
-            else {
+            let handshake = tokio::select! {
+                biased;
+                _ = stopping.wait_for(|stopped| *stopped) => return,
+                _ = first.evict_notified() => return,
+                result = tokio::time::timeout_at(deadline, acceptor.accept(io)) => result,
+            };
+            let Ok(Ok(tls_stream)) = handshake else {
                 return;
             };
             let cert = tls_stream
@@ -713,6 +718,40 @@ pub async fn serve_tls(
 mod lease_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn tls_listener_stops_during_pending_handshake() {
+        use tokio_rustls::rustls;
+
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
+        let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let admission =
+            ConnectionAdmission::new(ListenerBounds::new(1, Duration::from_secs(30)).unwrap());
+        let connection = admission.accept(&mut listener).await.unwrap();
+        let (stop, waiter) = watch::channel(false);
+        let serving = tokio::spawn(serve_tls_connection(
+            connection,
+            tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+            Router::new(),
+            waiter,
+        ));
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(1), serving)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admission.slots.available_permits(), 1);
+        drop(peer);
+    }
 
     #[tokio::test]
     async fn cancelled_join_waiter_keeps_capacity_until_real_io_drop_and_task_join() {

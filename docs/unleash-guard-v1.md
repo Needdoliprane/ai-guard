@@ -73,6 +73,8 @@ agentsandbox gateway \
 - `--mtls-ca-cert` active `WebPkiClientVerifier` obligatoire dès la poignée de main TLS : tout client sans certificat valide signé par cette CA est rejeté au niveau transport.
 - Si `mtls_allowed_identities` est défini pour un tenant dans `--guard-v1-config`, la passerelle vérifie que le certificat client présenté correspond par SAN DNS, SAN URI, CN ou empreinte `sha256:<64hex>` ; tout écart renvoie `403 MTLS_IDENTITY_MISMATCH`.
 
+Le listener applique la même échéance à la négociation TLS et à la réception des en-têtes. Un arrêt demandé interrompt aussi une négociation en cours. Les identités DNS et URI restent distinctes lors de la lecture du certificat. Un CN issu d’un RDN multivalué ou encodé en BMPString est décodé avant comparaison avec la configuration du tenant.
+
 ### Format de `--guard-v1-config`
 
 ```json
