@@ -241,7 +241,7 @@ impl ReplyCut {
         let audit_order = loop {
             let sequences = {
                 let db = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-                let terminal: (usize, Option<i64>) = db.query_row(
+                let terminal: (i64, Option<i64>) = db.query_row(
                     "SELECT count(*),min(seq) FROM events WHERE kind='control.worker.transition'
                      AND json_extract(payload,'$.data.operation_id')=?1
                      AND json_extract(payload,'$.data.worker.worker_id')=?2
@@ -249,21 +249,23 @@ impl ReplyCut {
                     [terminal_id, worker, attempt],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                let result: (usize, Option<i64>) = db.query_row(
+                let result: (i64, Option<i64>) = db.query_row(
                     "SELECT count(*),min(seq) FROM events WHERE kind='broker.batch.result'
                      AND json_extract(payload,'$.data.worker_id')=?1
                      AND json_extract(payload,'$.data.attempt_id')=?2",
                     [worker, attempt],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                let retirement: (usize, Option<i64>, Option<i64>) = db.query_row(
+                let retirement: (i64, Option<i64>, Option<i64>) = db.query_row(
                     "SELECT count(*),min(p.seq),min(f.seq) FROM events p JOIN events f ON
                      json_extract(p.payload,'$.data.identity_hash')=json_extract(f.payload,'$.data.identity_hash')
                      WHERE p.kind='broker.retirement.pending' AND f.kind='broker.retirement.final'
                      AND json_extract(p.payload,'$.session_id')=?1 AND json_extract(f.payload,'$.session_id')=?1
                      AND p.seq>?2", rusqlite::params![launch.session_id,result.1], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
                 ensure!(
-                    terminal.0 == 1 && result.0 <= 1 && retirement.0 <= 1,
+                    terminal.0 == 1
+                        && (0..=1).contains(&result.0)
+                        && (0..=1).contains(&retirement.0),
                     "ambiguous terminal, publication or retirement"
                 );
                 match (terminal.1, result.1, retirement.1, retirement.2) {
