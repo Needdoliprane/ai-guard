@@ -1,4 +1,4 @@
-//! Owned broker-execution proof for the `broker_execution_owned_v1` profile.
+//! Owned broker proof shared by the batch and conversation execution profiles.
 //!
 //! It is the presence proof of the parent module, unchanged: the bearer digest
 //! resolves one candidate in the complete startup index, then the same bearer
@@ -190,10 +190,9 @@ impl OwnedBrokerExecutionWork {
         let owned = Arc::clone(&self.identity.owned);
         let shared = Arc::clone(&self.identity.state.io);
         let tenant = Arc::clone(&self.identity.tenant.io);
-        // Owned broker execution already holds a dedicated per-tenant
-        // broker_executions permit from control_transport. Running on
-        // Lane::Control keeps broker inbox polling and execution writes
-        // isolated from the 4-slot human Lane::Read budget.
+        // The transport already holds this member's per-tenant permit.
+        // Batch and conversation Store work both use the control lane, so
+        // polling and execution writes preserve the human read budget.
         let outcome = store_io::run(
             shared,
             Some(tenant),
