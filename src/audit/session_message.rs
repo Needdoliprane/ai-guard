@@ -29,6 +29,27 @@ pub(in crate::audit) mod pending;
 mod rights;
 mod timeline;
 
+#[cfg(test)]
+pub(in crate::audit) fn legacy_deadline_witness(
+    db: &Connection,
+    session: Uuid,
+    session_deadline: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<(
+    Option<crate::control::session_control::SessionConversationClosureV2>,
+    String,
+)> {
+    let (json, seq): (String, i64) = db.query_row(
+        "SELECT binding_json,event_seq FROM session_conversations WHERE session_id=?1",
+        [session.to_string()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut previous: SessionConversationBindingV1 = serde_json::from_str(&json)?;
+    previous.expires_at = session_deadline.to_owned();
+    let fence = timeline::observed_fence(db, &previous, &stored_event(db, seq)?, now)?;
+    Ok((fence.closed.map(|(reason, _)| reason), fence.expires_at))
+}
+
 pub(crate) const ENQUEUED_KIND: &str = "control.session_message.enqueued";
 pub(crate) const EMISSION_ISSUED_KIND: &str = "control.session_message.emission_issued";
 pub(crate) const TRANSMITTED_KIND: &str = "control.session_message.transmitted";
@@ -1040,17 +1061,17 @@ impl Store {
                 "session conversation projection payload mismatch"
             );
             let conversation = timeline::selection(tx, session_id)?;
-            let (closed, messages, messages_truncated) = if conversation.is_some() {
+            let (fence, messages, messages_truncated) = if conversation.is_some() {
                 let clock = workload::control_time_at(tx, self.control_now())?;
-                let closed = timeline::admitted_closure(tx, &binding, &event, clock.at())?;
-                let (messages, truncated) = timeline::messages(tx, &binding, closed)?;
-                (closed, messages, truncated)
+                let fence = timeline::admitted_fence(tx, &binding, &event, clock.at())?;
+                let (messages, truncated) = timeline::messages(tx, &binding, fence.closed)?;
+                (fence, messages, truncated)
             } else {
-                (None, Vec::new(), false)
+                (timeline::EpochFence { closed: None, expires_at: binding.expires_at.clone() }, Vec::new(), false)
             };
             Ok(SessionConversationViewV1 {
                 conversation,
-                closed_reason: closed.map(|(reason, _)| reason),
+                closed_reason: fence.closed.map(|(reason, _)| reason),
                 messages,
                 messages_truncated,
                 version: binding.version,
@@ -1060,8 +1081,8 @@ impl Store {
                 input_epoch: binding.input_epoch,
                 provider: binding.provider,
                 protocol: binding.protocol,
-                expires_at: binding.expires_at,
-                status: if closed.is_some() {SessionConversationStatusV1::Closed} else {binding.status},
+                expires_at: fence.expires_at,
+                status: if fence.closed.is_some() {SessionConversationStatusV1::Closed} else {binding.status},
             })
         })
     }

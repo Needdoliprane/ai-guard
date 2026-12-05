@@ -24,7 +24,9 @@ pub(super) fn opened(
         IdentityFailureV1::Conflict
     );
     anyhow::ensure!(
-        timeline::admitted_closure(db, binding, &projection, now)?.is_none(),
+        timeline::admitted_fence(db, binding, &projection, now)?
+            .closed
+            .is_none(),
         SessionMessageFailureV1::SessionClosed
     );
     Ok(id)
@@ -72,7 +74,11 @@ fn centrally_closed(
             && changed.operation_id == binding_id.to_string(),
         IdentityFailureV1::Conflict
     );
-    Ok(timeline::current_closure(db, &changed.binding, &opened, now)?.is_some())
+    Ok(
+        timeline::observed_fence(db, &changed.binding, &opened, now)?
+            .closed
+            .is_some(),
+    )
 }
 
 fn has_room(db: &Connection, session: &str, principal: &str) -> anyhow::Result<bool> {

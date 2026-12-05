@@ -102,6 +102,7 @@ impl Store {
                 worker: &worker,
                 attribution: &attribution,
                 oidc,
+                grant_not_after: &current.broker.not_after,
             };
             let result = self
                 .apply_conversation_in(tx, clock, &actor, request)

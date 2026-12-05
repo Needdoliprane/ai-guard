@@ -23,6 +23,7 @@ pub(in crate::audit) struct ConversationActor<'a> {
     pub(in crate::audit) worker: &'a WorkerV1,
     pub(in crate::audit) attribution: &'a OwnedReservationAttributionV1,
     pub(in crate::audit) oidc: Option<OidcInitiatorAdmits<'a>>,
+    pub(in crate::audit) grant_not_after: &'a str,
 }
 
 pub(super) const OPERATION_KIND: &str = "control.session_message.owned_operation";
@@ -331,10 +332,21 @@ pub(super) fn validate_record(db: &Connection, stored: &StoredEvent) -> anyhow::
             && opened.link == record.link
             && opened.worker_id == record.worker_id
             && opened.broker_id == record.broker_id
-            && opened.incarnation_id == record.incarnation_id
-            && opened.expires_at == record.expires_at,
+            && opened.incarnation_id == record.incarnation_id,
         Refusal::StateConflict
     );
+    if opened.expires_at != record.expires_at {
+        // An older opening kept the session deadline. Subsequent operations
+        // may narrow it only to the same incarnation's audited grant.
+        let broker = crate::audit::broker_registry::broker_at(db, &record.broker_id, stored.seq)?
+            .ok_or(Refusal::StateConflict)?;
+        anyhow::ensure!(
+            broker.incarnation_id == record.incarnation_id
+                && super::timeline::earlier_deadline(&opened.expires_at, &broker.not_after)?
+                    == record.expires_at,
+            Refusal::StateConflict
+        );
+    }
     match request {
         OwnedConversationRequestV2::Open(_) => unreachable!(),
         OwnedConversationRequestV2::Reserve(_) => {
@@ -794,6 +806,9 @@ impl Channel<'_, '_> {
             Refusal::StateConflict
         );
         let mut binding = self.retained_binding(input.session_id)?;
+        binding.expires_at =
+            super::timeline::earlier_deadline(&binding.expires_at, self.actor.grant_not_after)?
+                .to_owned();
         anyhow::ensure!(
             stop(self.tx, input.session_id)?.is_none()
                 && chrono::DateTime::parse_from_rfc3339(&binding.expires_at)? > self.clock.at(),
@@ -850,19 +865,27 @@ impl Channel<'_, '_> {
         })
     }
 
-    fn next_record(&self, opened: &Record, request: OwnedConversationRequestV2) -> Record {
-        Record {
+    fn next_record(
+        &self,
+        opened: &Record,
+        request: OwnedConversationRequestV2,
+    ) -> anyhow::Result<Record> {
+        Ok(Record {
             request,
             worker_id: opened.worker_id.clone(),
             broker_id: opened.broker_id.clone(),
             incarnation_id: opened.incarnation_id.clone(),
             link: opened.link.clone(),
-            expires_at: opened.expires_at.clone(),
+            expires_at: super::timeline::earlier_deadline(
+                &opened.expires_at,
+                self.actor.grant_not_after,
+            )?
+            .to_owned(),
             closed: None,
             message_operation_id: None,
             intent_id: None,
             predecessor: Some(opened.link.binding_id),
-        }
+        })
     }
 
     fn pending(&self, opened: &Record) -> anyhow::Result<(Option<Uuid>, Option<Uuid>)> {
@@ -894,7 +917,7 @@ impl Channel<'_, '_> {
     ) -> anyhow::Result<OwnedConversationReplyV2> {
         let (message, in_flight) = self.pending(opened)?;
         anyhow::ensure!(in_flight.is_none(), Refusal::StateConflict);
-        let mut record = self.next_record(opened, request.clone());
+        let mut record = self.next_record(opened, request.clone())?;
         record.message_operation_id = message;
         record.intent_id = message.map(|_| request.operation_id());
         let receipt = self.commit_fact(&record)?;
@@ -1046,7 +1069,7 @@ impl Channel<'_, '_> {
             Refusal::StateConflict
         );
         let mut record =
-            self.next_record(opened, OwnedConversationRequestV2::Observe(input.clone()));
+            self.next_record(opened, OwnedConversationRequestV2::Observe(input.clone()))?;
         record.message_operation_id = Some(message);
         record.intent_id = Some(input.intent_id);
         record.closed = closed;
@@ -1123,7 +1146,7 @@ impl Channel<'_, '_> {
                 Refusal::StateConflict
             );
             let mut record =
-                self.next_record(opened, OwnedConversationRequestV2::State(input.clone()));
+                self.next_record(opened, OwnedConversationRequestV2::State(input.clone()))?;
             record.closed = Some(close);
             let receipt = self.commit_fact(&record)?;
             if closure(self.tx, opened.link.binding_id)?.is_some() {
@@ -1154,6 +1177,9 @@ impl Channel<'_, '_> {
             [&binding],row_event)?;
         let last: Record = serde_json::from_value(latest.event.data.clone())?;
         let mut receipt = last.receipt(&latest);
+        receipt.expires_at =
+            super::timeline::earlier_deadline(&opened.expires_at, self.actor.grant_not_after)?
+                .to_owned();
         receipt.message_operation_id = None;
         receipt.intent_id = None;
         receipt.closed = reason;

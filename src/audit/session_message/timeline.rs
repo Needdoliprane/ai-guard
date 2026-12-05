@@ -45,11 +45,57 @@ fn human_reason(reason: Reason) -> Closure {
     }
 }
 
-pub(super) fn current_closure(
+pub(super) struct EpochFence {
+    pub(super) closed: Option<(Closure, Option<i64>)>,
+    pub(super) expires_at: String,
+}
+
+pub(super) fn earlier_deadline<'a>(session: &'a str, grant: &'a str) -> anyhow::Result<&'a str> {
+    Ok(
+        if crate::broker_registry::parse_time(grant)? < crate::broker_registry::parse_time(session)?
+        {
+            grant
+        } else {
+            session
+        },
+    )
+}
+
+pub(super) fn observed_fence(
     db: &Connection,
     binding: &SessionConversationBindingV1,
     source_event: &StoredEvent,
     now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<EpochFence> {
+    let broker = if binding.status == SessionConversationStatusV1::Active
+        && let Some(id) = &binding.broker_id
+    {
+        crate::audit::broker_registry::broker_at(db, id, i64::MAX)?
+    } else {
+        None
+    };
+    // A previous opening can carry the longer session deadline. Read the
+    // grant of the same incarnation without changing the historical receipt.
+    let expires_at = match &broker {
+        Some(grant) if Some(&grant.incarnation_id) == binding.broker_incarnation.as_ref() => {
+            earlier_deadline(&binding.expires_at, &grant.not_after)?
+        }
+        _ => &binding.expires_at,
+    };
+    let closed = closure_reason(db, binding, source_event, now, expires_at, broker.as_ref())?;
+    Ok(EpochFence {
+        closed,
+        expires_at: expires_at.to_owned(),
+    })
+}
+
+fn closure_reason(
+    db: &Connection,
+    binding: &SessionConversationBindingV1,
+    source_event: &StoredEvent,
+    now: chrono::DateTime<chrono::Utc>,
+    expires_at: &str,
+    broker: Option<&crate::broker_registry::BrokerV1>,
 ) -> anyhow::Result<Option<(Closure, Option<i64>)>> {
     let session = Uuid::parse_str(&binding.session_id)?;
     if binding.status == SessionConversationStatusV1::Closed {
@@ -78,12 +124,10 @@ pub(super) fn current_closure(
     {
         return Ok(Some((Closure::RightsRevoked, Some(seq))));
     }
-    if chrono::DateTime::parse_from_rfc3339(&binding.expires_at)? <= now {
+    if chrono::DateTime::parse_from_rfc3339(expires_at)? <= now {
         return Ok(Some((Closure::Expired, None)));
     }
-    if binding.status == SessionConversationStatusV1::Active
-        && let Some(broker_id) = &binding.broker_id
-        && let Some(broker) = crate::audit::broker_registry::broker_at(db, broker_id, i64::MAX)?
+    if let Some(broker) = broker
         && (broker.revoked || Some(&broker.incarnation_id) != binding.broker_incarnation.as_ref())
     {
         return Ok(Some((Closure::BrokerRotated, None)));
@@ -104,17 +148,20 @@ pub(super) fn current_closure(
     Ok(None)
 }
 
-pub(super) fn admitted_closure(
+pub(super) fn admitted_fence(
     tx: &CheckedTransaction<'_>,
     binding: &SessionConversationBindingV1,
     source: &StoredEvent,
     now: chrono::DateTime<chrono::Utc>,
-) -> anyhow::Result<Option<(Closure, Option<i64>)>> {
-    let closed = current_closure(tx, binding, source, now)?;
-    Ok(closed.or_else(|| {
-        (binding.status == SessionConversationStatusV1::Active && !tx.lease.active)
-            .then_some((Closure::ChannelLost, None))
-    }))
+) -> anyhow::Result<EpochFence> {
+    let mut fence = observed_fence(tx, binding, source, now)?;
+    if fence.closed.is_none()
+        && binding.status == SessionConversationStatusV1::Active
+        && !tx.lease.active
+    {
+        fence.closed = Some((Closure::ChannelLost, None));
+    }
+    Ok(fence)
 }
 
 pub(super) fn messages(
