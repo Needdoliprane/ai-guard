@@ -694,13 +694,31 @@ fn owned_conversation_unavailable_audit_suspends_fresh_intent_and_preserves_the_
     let link = f.bind();
     let message = f.send(1, "hold until the audit is available").unwrap();
     let claim = reserve_request(&link);
-    f.native.store("A").suspend_for_test(true);
-    assert!(f.call(&claim).is_err());
-    assert_eq!(
-        f.count(crate::audit::session_message::EMISSION_ISSUED_KIND),
-        0
-    );
-    f.native.store("A").suspend_for_test(false);
+    {
+        let n = &f.native;
+        let s = n.source("A");
+        let facts = OwnedRetainedSourceFacts::from_token(&s).unwrap();
+        let (generation, identity) = authenticated(n, "A", BEARER).unwrap();
+        let epoch = n.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &s).unwrap();
+        let store = n.store("A");
+        store.suspend_for_test(true);
+        let refused = store.owned_conversation(
+            &access,
+            &OwnedBrokerWindow::new(generation, BEARER),
+            &facts,
+            &identity,
+            &f.worker.worker_id,
+            &claim,
+            None,
+        );
+        assert!(refused.is_err());
+        assert_eq!(
+            f.count(crate::audit::session_message::EMISSION_ISSUED_KIND),
+            0
+        );
+        store.suspend_for_test(false);
+    }
     let next = f.call(&claim).unwrap();
     assert_eq!(next.receipt.message_operation_id, Some(message));
     assert!(next.content.is_some());
