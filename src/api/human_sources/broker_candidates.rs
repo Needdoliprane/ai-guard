@@ -122,42 +122,64 @@ impl OwnedHumanGateway {
     ) -> OwnedChecked<T> {
         self.owned_coverage()?;
         let source = self.sources.get(index).ok_or(Code::SourceRebuildRequired)?;
-        // Never hold a HumanSourcesReadEpoch while Store.db is busy or a writer
-        // is waiting on the owner gate; wait politely outside the epoch first,
-        // and if Store.db becomes contended before BEGIN IMMEDIATE, drop the
-        // epoch and retry within the bounded window without ever re-running a
-        // started transaction.
-        let deadline = std::time::Instant::now() + WRITER_GATE_WAIT;
+        // Never hold a HumanSourcesReadEpoch while waiting for a turn, while
+        // Store.db is busy, or while a writer is waiting on the owner gate.
+        // Serialize concurrent owned broker jobs on this Store in strict FIFO
+        // order outside the epoch so federated brokers never starve each other
+        // or hammer filesystem revalidations in a thundering herd. Writer gate
+        // waits stay bounded by WRITER_GATE_WAIT, while transient in-process
+        // Store.db contention uses READ_CONTENTION_WAIT (matching read_scoped),
+        // without ever re-running a started transaction.
+        let now = std::time::Instant::now();
+        let gate_deadline = now + WRITER_GATE_WAIT;
+        let contention_deadline = now + READ_CONTENTION_WAIT;
+        let _turn = match store
+            .acquire_owned_broker_turn(contention_deadline, || self.owned_coverage().is_err())
+        {
+            Some(turn) => turn,
+            None => {
+                self.owned_coverage()?;
+                return Err(Code::SupervisionUnavailable);
+            }
+        };
         let (epoch, value) = loop {
             let epoch = loop {
                 self.owned_coverage()?;
-                if (self.owner.has_writer_waiting() || store.is_db_busy())
-                    && std::time::Instant::now() < deadline
-                {
-                    std::thread::sleep(
-                        WRITER_GATE_POLL
-                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
-                    );
+                if self.owner.has_writer_waiting() {
+                    if std::time::Instant::now() < gate_deadline {
+                        std::thread::sleep(WRITER_GATE_POLL.min(
+                            gate_deadline.saturating_duration_since(std::time::Instant::now()),
+                        ));
+                        continue;
+                    }
+                    return Err(Code::SupervisionUnavailable);
+                }
+                if store.is_db_busy() && std::time::Instant::now() < contention_deadline {
+                    std::thread::sleep(WRITER_GATE_POLL.min(
+                        contention_deadline.saturating_duration_since(std::time::Instant::now()),
+                    ));
                     continue;
                 }
                 match self.owner.try_read_epoch() {
                     Ok(epoch) => {
-                        if store.is_db_busy() && std::time::Instant::now() < deadline {
+                        if store.is_db_busy() && std::time::Instant::now() < contention_deadline {
                             drop(epoch);
-                            std::thread::sleep(WRITER_GATE_POLL.min(
-                                deadline.saturating_duration_since(std::time::Instant::now()),
-                            ));
+                            std::thread::sleep(
+                                WRITER_GATE_POLL.min(
+                                    contention_deadline
+                                        .saturating_duration_since(std::time::Instant::now()),
+                                ),
+                            );
                             continue;
                         }
                         break epoch;
                     }
                     Err(HumanAuthorityFailure::GateBusy)
-                        if std::time::Instant::now() < deadline =>
+                        if std::time::Instant::now() < gate_deadline =>
                     {
-                        std::thread::sleep(
-                            WRITER_GATE_POLL
-                                .min(deadline.saturating_duration_since(std::time::Instant::now())),
-                        );
+                        std::thread::sleep(WRITER_GATE_POLL.min(
+                            gate_deadline.saturating_duration_since(std::time::Instant::now()),
+                        ));
                     }
                     Err(failure) => {
                         if matches!(
@@ -184,16 +206,20 @@ impl OwnedHumanGateway {
             }
             match outcome {
                 Ok(value) => break (epoch, value),
-                Err(_)
-                    if window.db_contended()
-                        && !window.stale()
-                        && std::time::Instant::now() < deadline =>
-                {
-                    drop(epoch);
-                    std::thread::sleep(
-                        WRITER_GATE_POLL
-                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
-                    );
+                Err(_) if window.db_contended() && !window.stale() => {
+                    let retry_deadline = if self.owner.has_writer_waiting() {
+                        gate_deadline
+                    } else {
+                        contention_deadline
+                    };
+                    if std::time::Instant::now() < retry_deadline {
+                        drop(epoch);
+                        std::thread::sleep(WRITER_GATE_POLL.min(
+                            retry_deadline.saturating_duration_since(std::time::Instant::now()),
+                        ));
+                        continue;
+                    }
+                    return Err(Code::SupervisionUnavailable);
                 }
                 Err(code) => return Err(code),
             }

@@ -368,6 +368,7 @@ pub struct Integrity {
 pub struct Store {
     tenant_id: String,
     db: Mutex<Connection>,
+    broker_turnstile: review_access::FairTurnstile,
     backing: StoreStorage,
     redactor: Redactor,
     max_events: u64,
@@ -1342,6 +1343,7 @@ impl Store {
         Self {
             tenant_id: tenant_id.into(),
             db: Mutex::new(db),
+            broker_turnstile: review_access::FairTurnstile::default(),
             backing,
             redactor,
             max_events,

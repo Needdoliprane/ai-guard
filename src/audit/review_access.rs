@@ -206,6 +206,17 @@ impl Store {
         matches!(self.db.try_lock(), Err(std::sync::TryLockError::WouldBlock))
     }
 
+    /// Acquire the per-Store FIFO turnstile for `owned_broker_job` outside any
+    /// `HumanSourcesReadEpoch`, preventing concurrent brokers from racing in a
+    /// thundering herd on `Owner::revalidate_filesystem` and `Store.db`.
+    pub(crate) fn acquire_owned_broker_turn(
+        &self,
+        deadline: std::time::Instant,
+        abort: impl Fn() -> bool,
+    ) -> Option<FairTurnGuard<'_>> {
+        self.broker_turnstile.acquire_until(deadline, abort)
+    }
+
     /// One retained connection guard covers zero-wait entry, rollback/commit
     /// and exact timeout restoration. The callback owns its checked commit;
     /// this helper never substitutes a Business commit for an E1 clock commit.
@@ -279,6 +290,89 @@ impl Store {
                     anyhow::anyhow!("audit capacity cache lock poisoned")
                 }
             })
+    }
+}
+
+/// Memory-only FIFO turnstile for contending `owned_broker_job` callers on one
+/// `Store`. Acquired and released strictly outside any `HumanSourcesReadEpoch`
+/// or `Store.db` guard so queued callers hold zero read epochs and perform zero
+/// filesystem revalidations while waiting their turn.
+pub(crate) struct FairTurnstile {
+    state: Mutex<FairTurnstileState>,
+    wake: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct FairTurnstileState {
+    next_ticket: u64,
+    held: bool,
+    queue: std::collections::VecDeque<u64>,
+}
+
+pub(crate) struct FairTurnGuard<'a> {
+    turnstile: &'a FairTurnstile,
+}
+
+impl Default for FairTurnstile {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(FairTurnstileState::default()),
+            wake: std::sync::Condvar::new(),
+        }
+    }
+}
+
+impl Drop for FairTurnGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.turnstile.state.lock() {
+            state.held = false;
+            self.turnstile.wake.notify_all();
+        }
+    }
+}
+
+impl FairTurnstile {
+    pub(crate) fn acquire_until(
+        &self,
+        deadline: std::time::Instant,
+        abort: impl Fn() -> bool,
+    ) -> Option<FairTurnGuard<'_>> {
+        let mut state = self.state.lock().ok()?;
+        if abort() {
+            return None;
+        }
+        if !state.held && state.queue.is_empty() {
+            state.held = true;
+            return Some(FairTurnGuard { turnstile: self });
+        }
+        let ticket = state.next_ticket;
+        state.next_ticket = state.next_ticket.wrapping_add(1);
+        state.queue.push_back(ticket);
+        loop {
+            if !state.held && state.queue.front() == Some(&ticket) {
+                state.queue.pop_front();
+                if abort() {
+                    self.wake.notify_all();
+                    return None;
+                }
+                state.held = true;
+                return Some(FairTurnGuard { turnstile: self });
+            }
+            if abort() {
+                state.queue.retain(|&id| id != ticket);
+                self.wake.notify_all();
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                state.queue.retain(|&id| id != ticket);
+                self.wake.notify_all();
+                return None;
+            }
+            let wait = remaining.min(std::time::Duration::from_millis(25));
+            let (next_state, _) = self.wake.wait_timeout(state, wait).ok()?;
+            state = next_state;
+        }
     }
 }
 
