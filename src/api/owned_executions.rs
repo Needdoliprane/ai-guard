@@ -76,6 +76,7 @@ fn reservation_refusal(refusal: Refusal) -> Code {
         Refusal::Forbidden => Code::Forbidden,
         Refusal::SupervisionInactive => Code::SupervisionInactive,
         Refusal::FormatNotAdmitted => Code::FormatNotAdmitted,
+        Refusal::CapabilityUnavailable => Code::OperationNotAvailable,
         Refusal::InvalidRequest => Code::InvalidRequest,
     }
 }

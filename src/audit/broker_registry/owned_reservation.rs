@@ -194,6 +194,7 @@ fn launch_material_refusal(code: ExecutionCode) -> Refusal {
         ExecutionCode::OperationConflict => Refusal::OperationConflict,
         ExecutionCode::StateConflict => Refusal::StateConflict,
         ExecutionCode::SupervisionInactive => Refusal::SupervisionInactive,
+        ExecutionCode::OperationNotAvailable => Refusal::CapabilityUnavailable,
         _ => Refusal::InvalidRequest,
     }
 }
@@ -2129,6 +2130,9 @@ fn relay_step_failure(store: &Store, error: &anyhow::Error) -> RelayStep {
         Ok(Refusal::StateConflict) => RelayStep::Refused(ExecutionCode::StateConflict),
         Ok(Refusal::FormatNotAdmitted) => RelayStep::Refused(ExecutionCode::FormatNotAdmitted),
         Ok(Refusal::SupervisionInactive) => RelayStep::Refused(ExecutionCode::SupervisionInactive),
+        Ok(Refusal::CapabilityUnavailable) => {
+            RelayStep::Refused(ExecutionCode::OperationNotAvailable)
+        }
         Ok(Refusal::InvalidRequest) => RelayStep::Refused(ExecutionCode::InvalidRequest),
         Ok(Refusal::IdentityMismatch) => RelayStep::Refused(ExecutionCode::IdentityMismatch),
         Ok(Refusal::OperationConflict) => RelayStep::Refused(ExecutionCode::OperationConflict),

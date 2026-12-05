@@ -70,6 +70,8 @@ pub enum OwnedReservationRefusalV1 {
     SupervisionInactive,
     /// The source format is not admitted by the profile.
     FormatNotAdmitted,
+    /// An explicitly selected execution capability is no longer offered.
+    CapabilityUnavailable,
     /// The request or its durable decision receipt does not match.
     InvalidRequest,
 }

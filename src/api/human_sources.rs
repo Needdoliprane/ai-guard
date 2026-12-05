@@ -1452,7 +1452,7 @@ impl OwnedHumanGateway {
                     "refresh",
                 )
             }
-            Refusal::FormatNotAdmitted | Refusal::SupervisionInactive => unavailable(),
+            Refusal::FormatNotAdmitted | Refusal::SupervisionInactive | Refusal::CapabilityUnavailable => unavailable(),
         })?;
         if store
             .modern_discovery_generation(&access)
