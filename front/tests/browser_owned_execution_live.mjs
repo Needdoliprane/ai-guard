@@ -21,6 +21,10 @@ let dir;
 async function json(name) {
   return JSON.parse(await readFile(join(dir, name + ".json"), "utf8"));
 }
+async function retainedJson(name) {
+  try { return await json(name); }
+  catch (error) { if (error.code !== "ENOENT") throw error; return null; }
+}
 async function publish(name, value) {
   const temp = join(dir, name + ".tmp");
   await writeFile(temp, JSON.stringify(value, null, 2) + "\n", { mode: 0o600, flag: "wx" });
@@ -269,6 +273,12 @@ async function converse(page, sessionId, mode) {
 
 }
 async function stop(page, sessionId, index) {
+  const retained = await retainedJson("stop" + index);
+  if (retained) {
+    check(retained.session_id === sessionId && uuid(retained.operation_id), "DIFFERENT_STOP_RECEIPT");
+    return retained;
+  }
+  check(!await retainedJson("stop-intent-" + index), "STOP_REQUIRES_RECEIPT_LOOKUP");
   const button = key(page, "ss-open-" + sessionId);
   if (!await button.isVisible()) {
     const listed = await wire(page, "resources", () => nav(page, "resources"));
@@ -277,11 +287,14 @@ async function stop(page, sessionId, index) {
     await wire(page, "events", () => row.getByRole("button", { name: "Métadonnées", exact: true }).click());
   }
   await button.click();
+  await publish("stop-intent-" + index, { session_id: sessionId });
   const receipt = await wire(page, "owned/sessions/" + sessionId + "/stop",
     () => page.getByRole("button", { name: "Confirmer l’arrêt", exact: true }).click());
   check(receipt.session_id === sessionId && uuid(receipt.operation_id), "WRONG_STOP");
+  const facts = { session_id: sessionId, operation_id: receipt.operation_id, audit_seq: receipt.audit_seq };
+  await publish("stop" + index, facts);
   await snap(page, "stop-" + index, key(page, "ss-receipt-title"));
-  return { session_id: sessionId, operation_id: receipt.operation_id, audit_seq: receipt.audit_seq };
+  return facts;
 }
 
 async function main() {
@@ -310,8 +323,12 @@ async function main() {
     if (!report.steps["launch_" + index]) await waitForLaunchWindow();
     let page = await signIn(ready, "personal");
     const launchFacts = report.steps["launch_" + index] || await record("launch_" + index, async () => {
-      try { await json("preparation" + index); throw new Error("LAUNCH_REQUIRES_RECEIPT_LOOKUP"); }
-      catch (err) { if (err.code !== "ENOENT") throw err; }
+      const receipt = await retainedJson("launch" + index);
+      if (receipt) {
+        check(uuid(receipt.operation_id) && uuid(receipt.session_id) && receipt.target === ready.launch_target_id, "DIFFERENT_LAUNCH_RECEIPT");
+        return receipt;
+      }
+      check(!await retainedJson("preparation" + index), "LAUNCH_REQUIRES_RECEIPT_LOOKUP");
       return launch(ready, page, index);
     });
     const { session_id: session } = launchFacts;
