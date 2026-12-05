@@ -784,7 +784,7 @@ async fn owned_dashboard_relays_the_session_journey_changes_and_keeps_neighbors_
         (
             "/api/v1/human/owned/sessions/messages",
             message,
-            16_384usize,
+            crate::api::human::SESSION_MESSAGE_BODY_MAX_BYTES,
             "application/vnd.aiguard+json",
         ),
     ];

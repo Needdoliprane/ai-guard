@@ -281,3 +281,111 @@ fn owned_conversation_private_state_withholds_a_closure_if_sqlite_cannot_commit(
         0
     );
 }
+
+#[test]
+fn owned_conversation_committed_expiry_fences_successor_open_and_launch_material_after_clock_step_back()
+ {
+    let f = Fixture::with_profile(
+        MAX_EVENTS,
+        None,
+        crate::audit::fresh_tenant::FreshTenantProfile::Store15,
+        Some(chrono::Duration::minutes(5)),
+    );
+    let link = f.bind();
+    let store = f.native.store("A");
+    // Advance past the conversation deadline so read commits CONVERSATION_CLOSED_KIND (expiry).
+    store.advance_test_clock(305);
+    assert_eq!(
+        f.read().closed_reason,
+        Some(SessionConversationClosureV2::Expired)
+    );
+    assert_eq!(
+        f.count(crate::audit::session_message::CONVERSATION_CLOSED_KIND),
+        1
+    );
+
+    // Step the host wall clock back below expires_at (still >= audit_time_floors).
+    store.advance_test_clock(-305);
+
+    // 1. A fresh Open request after committed expiry + wall-clock step-back must
+    //    hit the durable expiry fence in Channel::open and return LaunchClosed
+    //    (never reopening the expired conversation or returning StateConflict).
+    let mut reopen = f.open.clone();
+    reopen.operation_id = Uuid::new_v4();
+    reopen.expected_input_epoch = 0;
+    assert_eq!(
+        f.call(&OwnedConversationRequestV2::Open(reopen))
+            .err()
+            .expect("open at epoch 0 after committed expiry must be refused as LaunchClosed"),
+        E::LaunchClosed
+    );
+
+    let mut reopen_epoch = f.open.clone();
+    reopen_epoch.operation_id = Uuid::new_v4();
+    reopen_epoch.expected_input_epoch = link.input_epoch;
+    assert_eq!(
+        f.call(&OwnedConversationRequestV2::Open(reopen_epoch))
+            .err()
+            .expect("open at closed epoch after committed expiry must be refused as LaunchClosed"),
+        E::LaunchClosed
+    );
+
+    // 2. owned_launch_material & owned_launch_inbox must also reject/exclude the
+    //    expired launch so no new supervised reservation can start after wall-clock step-back.
+    let source = f.native.source("A");
+    let facts = OwnedRetainedSourceFacts::from_token(&source).unwrap();
+    let (generation, identity) = authenticated(&f.native, "A", f.broker.token).unwrap();
+    let window = OwnedBrokerWindow::new(generation, f.broker.token);
+    let epoch = f.native.bundle().owner.try_read_epoch().unwrap();
+    let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+    let material_outcome = store
+        .owned_launch_material(
+            &access,
+            &window,
+            &facts,
+            &identity,
+            f.open.launch_operation_id,
+            None,
+        )
+        .unwrap();
+    assert_eq!(material_outcome.err(), Some(E::LaunchClosed));
+    let inbox = store
+        .owned_launch_inbox(
+            &access,
+            &window,
+            &facts,
+            &identity,
+            &crate::control::session_execution::OwnedLaunchInboxRequestV1 {
+                version: 1,
+                after_seq: None,
+                limit: 32,
+            },
+            None,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        !inbox
+            .entries
+            .iter()
+            .any(|entry| entry.session_id == link.session_id),
+        "expired conversation session must not reappear in launch inbox after clock step-back"
+    );
+
+    // 3. Projection remains Closed(Expired) and epoch did not advance.
+    let after = f.read();
+    assert_eq!(
+        after.status,
+        crate::control::session_control::SessionConversationStatusV1::Closed
+    );
+    assert_eq!(after.input_epoch, link.input_epoch);
+    assert_eq!(
+        after.closed_reason,
+        Some(SessionConversationClosureV2::Expired)
+    );
+    assert_eq!(
+        f.count(crate::audit::session_message::CONVERSATION_BOUND_KIND),
+        1
+    );
+}

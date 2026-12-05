@@ -42,6 +42,7 @@ services:
   keycloak-demo-ingress:
     profiles: [keycloak-demo-http]
     image: ${AI_GUARD_DEMO_CONTROL_IMAGE:-agentsandbox-control:local}
+    pull_policy: never
     command:
       - http-relay
       - --listen
