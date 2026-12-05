@@ -291,6 +291,13 @@ async fn four_cut_boundaries_reopen_only_the_original_facts_never_a_second_emiss
         Cut::WrittenReplyLost,
         Cut::AckReplyLost,
         Cut::Complete,
+        // A recovery-only gateway can prove the intent without restoring
+        // write authority for its previously active worker.
+        Cut::Fence(
+            Boundary::BeforeWrite,
+            ConversationCloseReasonV2::ChannelLost,
+        ),
+        Cut::Fence(Boundary::Partial, ConversationCloseReasonV2::ChannelLost),
     ];
     for reason in [
         ConversationCloseReasonV2::Stop,
