@@ -464,6 +464,12 @@ pub(super) fn validate_committed_projection(
             );
         }
         R::State(_) => {
+            if record.closed == Some(ConversationCloseReasonV2::Expired)
+                && expiry::committed(db, record.link.binding_id)?
+                    .is_some_and(|seq| seq < stored.seq)
+            {
+                return Ok(());
+            }
             let (_, closed) = closure(db, record.link.binding_id)?.ok_or(Refusal::StateConflict)?;
             anyhow::ensure!(
                 closed.link == record.link && closed.closed == record.closed,
@@ -671,6 +677,9 @@ impl Channel<'_, '_> {
 
     fn close_reason(&self, opened: &Record) -> anyhow::Result<Option<ConversationCloseReasonV2>> {
         use ConversationCloseReasonV2 as Reason;
+        if expiry::committed(self.tx, opened.link.binding_id)?.is_some() {
+            return Ok(Some(Reason::Expired));
+        }
         if let Some((_, closed)) = closure(self.tx, opened.link.binding_id)? {
             return Ok(closed.closed);
         }
@@ -764,6 +773,7 @@ impl Channel<'_, '_> {
                     &record.request,
                 )?,
                 binding: binding.clone(),
+                expiry: None,
             },
         )?;
         let count=self.tx.execute("UPDATE session_conversations SET binding_json=?1,event_seq=?2,event_hash=?3 WHERE session_id=?4",
@@ -1159,7 +1169,9 @@ impl Channel<'_, '_> {
                 self.next_record(opened, OwnedConversationRequestV2::State(input.clone()))?;
             record.closed = Some(close);
             let receipt = self.commit_fact(&record)?;
-            if closure(self.tx, opened.link.binding_id)?.is_some() {
+            if closure(self.tx, opened.link.binding_id)?.is_some()
+                || expiry::committed(self.tx, opened.link.binding_id)?.is_some()
+            {
                 return Ok(OwnedConversationReplyV2 {
                     receipt,
                     content: None,
@@ -1203,6 +1215,14 @@ impl Channel<'_, '_> {
                 operation_id:observation.operation_id, message_operation_id:observation.message_operation_id, intent_id:observation.intent_id,
                 observation:observation.observation, audit_seq:obs.seq, audit_hash:obs.hash,
             });
+        }
+        if reason == Some(ConversationCloseReasonV2::Expired)
+            && let Some(seq) = expiry::committed(self.tx, opened.link.binding_id)?
+            && seq > receipt.audit_seq
+        {
+            let fence = stored_event(self.tx, seq)?;
+            receipt.audit_seq = fence.seq;
+            receipt.audit_hash = fence.hash;
         }
         if reason == Some(ConversationCloseReasonV2::Stop)
             && let Some(stop) = stop(self.tx, opened.link.session_id)?

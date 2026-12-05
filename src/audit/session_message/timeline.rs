@@ -67,6 +67,28 @@ pub(super) fn observed_fence(
     source_event: &StoredEvent,
     now: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<EpochFence> {
+    if source_event.event.kind == CONVERSATION_CLOSED_KIND
+        && source_event.event.data.get("expiry").is_some()
+    {
+        let changed: ConversationChanged = serde_json::from_value(source_event.event.data.clone())?;
+        let fact = changed.expiry.as_ref().ok_or(IdentityFailureV1::Conflict)?;
+        expiry::validate(db, source_event, &changed, fact)?;
+        return Ok(EpochFence {
+            closed: Some((Closure::Expired, Some(source_event.seq))),
+            expires_at: changed.binding.expires_at,
+        });
+    }
+    if source_event.event.kind == CONVERSATION_BOUND_KIND {
+        let id = serde_json::from_value(source_event.event.data["operation_id"].clone())?;
+        if let Some(seq) = expiry::committed(db, id)? {
+            let committed = stored_event(db, seq)?;
+            let changed: ConversationChanged = serde_json::from_value(committed.event.data)?;
+            return Ok(EpochFence {
+                closed: Some((Closure::Expired, Some(seq))),
+                expires_at: changed.binding.expires_at,
+            });
+        }
+    }
     if binding.status == SessionConversationStatusV1::Closed {
         let operation = serde_json::from_value(source_event.event.data["operation_id"].clone())?;
         if let Some((stored, record)) = owned::stored_record(db, operation)?
@@ -206,6 +228,12 @@ pub(super) fn messages(
         let mut add = |state, audit_seq| steps.push(Step { state, audit_seq });
         let enqueue: Enqueued =
             serde_json::from_value(stored_event(db, row.event_seq)?.event.data)?;
+        if closed.is_none()
+            && let Some(binding_id) = enqueue.owned_binding_id
+            && let Some(seq) = expiry::committed(db, binding_id)?
+        {
+            closed = Some((Closure::Expired, Some(seq)));
+        }
         if let Some(binding_id) = enqueue.owned_binding_id
             && let Some((stored, record)) = owned::closure(db, binding_id)?
             && let Some(reason) = record.closed
@@ -253,8 +281,8 @@ pub(super) fn messages(
                     .is_none_or(|ack| fence.is_some_and(|seq| ack.seq > seq))
                 && uncertainty.is_none()
             {
-                // A clock deadline has no event of its own. Its outstanding
-                // delivery uses the last observed emission coordinate.
+                // A durable fence owns its audit sequence. A derived
+                // rotation or worker exit uses the last observed emission.
                 let origin = sent.as_ref().map_or(issue.seq, |sent| sent.seq);
                 add(Fact::DeliveryUncertain, fence.unwrap_or(origin));
             }

@@ -303,11 +303,27 @@ impl Fixture {
     ) -> anyhow::Result<crate::control::session_control::SessionConversationViewV1> {
         let n = &self.native;
         let scope = self.scope(ContextModeV1::Personal);
-        let s = n.source("A");
-        let e = n.bundle().owner.try_read_epoch().unwrap();
-        let a = HumanSourceAccess::read(&e, &s).unwrap();
-        n.store("A")
-            .modern_session_conversation(&a, &scope, &self.open.session_id.to_string())
+        let source = n.source("A");
+        let store = n.store("A");
+        let sid = self.open.session_id.to_string();
+        let found = {
+            let epoch = n.bundle().owner.try_read_epoch()?;
+            let access = HumanSourceAccess::read(&epoch, &source)?;
+            store.inspect_session_conversation(&access, &scope, &sid)?
+        };
+        found.resolve(
+            |observed| {
+                let epoch = n.bundle().owner.try_write_epoch()?;
+                let access = HumanSourceAccess::write(&epoch, &source)?;
+                let expected = store.modern_discovery_generation(&access)?;
+                store.record_observed_conversation_expiry(&epoch, &source, expected, observed)
+            },
+            || {
+                let epoch = n.bundle().owner.try_read_epoch()?;
+                let access = HumanSourceAccess::read(&epoch, &source)?;
+                store.modern_session_conversation(&access, &scope, &sid)
+            },
+        )
     }
 
     fn count(&self, kind: &str) -> i64 {
@@ -818,9 +834,10 @@ fn owned_conversation_expired_in_flight_is_uncertain_at_the_last_observed_coordi
     );
     let facts = &view.messages[0].steps;
     assert_eq!(facts.last().unwrap().state, Fact::DeliveryUncertain);
+    assert!(facts.last().unwrap().audit_seq > facts[facts.len() - 2].audit_seq);
     assert_eq!(
-        facts[facts.len() - 2].audit_seq,
-        facts.last().unwrap().audit_seq
+        f.count(crate::audit::session_message::CONVERSATION_CLOSED_KIND),
+        1
     );
     assert_eq!(f.count(crate::audit::session_message::ACKNOWLEDGED_KIND), 0);
     // A clock earlier than the durable control floor cannot reopen this view.

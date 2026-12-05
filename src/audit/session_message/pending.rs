@@ -148,6 +148,7 @@ pub(super) fn validate(db: &Connection, row: &MessageRow, record: &Enqueued) -> 
         let id = Uuid::parse_str(&record.operation_id)?;
         let should_hold = row.status != "acknowledged"
             && owned::closure(db, binding)?.is_none()
+            && expiry::committed(db, binding)?.is_none()
             && owned::uncertain(db, id)?.is_none()
             && owned::stop(db, Uuid::parse_str(&row.session_id)?)?.is_none();
         let held = json["owned_pending"].as_i64();

@@ -1242,9 +1242,30 @@ impl OwnedHumanGateway {
         scope: &AuthorizedScopeV1,
         session_id: &str,
     ) -> ApiResult<crate::control::session_control::SessionConversationViewV1> {
-        self.read(index, store, |access| {
-            store.modern_session_conversation(access, scope, session_id)
-        })
+        let found = self.read(index, store, |access| {
+            store.inspect_session_conversation(access, scope, session_id)
+        })?;
+        // A read releases its epoch before the retained source writer makes a
+        // clock observation durable. The second read rechecks the caller.
+        found.resolve(
+            |observed| {
+                self.change_delegated_identity(
+                    index,
+                    human::store_failure,
+                    |epoch, source, expected| {
+                        store.record_observed_conversation_expiry(
+                            epoch, source, expected, observed,
+                        )?;
+                        Ok(((), None))
+                    },
+                )
+            },
+            || {
+                self.read(index, store, |access| {
+                    store.modern_session_conversation(access, scope, session_id)
+                })
+            },
+        )
     }
 
     /// Pre-body readiness check for an owned SQLite writer: verifies gateway

@@ -23,6 +23,7 @@ use crate::identity::{
 };
 use uuid::Uuid;
 
+pub(crate) mod expiry;
 pub(in crate::audit) mod indexes;
 pub(in crate::audit) mod owned;
 pub(in crate::audit) mod pending;
@@ -203,6 +204,8 @@ struct ConversationChanged {
     session_id: String,
     input_hash: String,
     binding: SessionConversationBindingV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expiry: Option<expiry::Fact>,
 }
 
 /// Replay validation of one `control.session_message.*` event inside the
@@ -315,7 +318,16 @@ pub(crate) fn validate_replay_event(db: &Connection, stored: &StoredEvent) -> an
                     && chrono::DateTime::parse_from_rfc3339(&record.binding.expires_at).is_ok(),
                 "invalid session conversation record"
             );
-            let _ = db;
+            if let Some(fact) = &record.expiry {
+                expiry::validate(db, stored, &record, fact)?;
+            } else {
+                // A central clock observation has its own operation/event
+                // identity. Its evidence cannot disappear into a v1 close.
+                anyhow::ensure!(
+                    stored.event.id != record.operation_id,
+                    IdentityFailureV1::Conflict
+                );
+            }
         }
         indexes::KIND => indexes::validate(db, stored)?,
         owned::OPERATION_KIND => owned::validate_record(db, stored)?,
@@ -880,6 +892,12 @@ impl Store {
             failure(IdentityFailureV1::PermissionDenied)
         );
         require_unstopped(&tx, &session_id)?;
+        if owned_channel
+            && binding.status == SessionConversationStatusV1::Closed
+            && expiry::latest_projection_is_expired(&tx, &session_id)?
+        {
+            return Err(SessionMessageFailureV1::BindingExpired.into());
+        }
         require_emittable_binding(&binding, clock.at())?;
         anyhow::ensure!(
             binding.input_epoch == request.expected_input_epoch,
@@ -1008,6 +1026,20 @@ impl Store {
         scope: &AuthorizedScopeV1,
         session_id: &str,
     ) -> anyhow::Result<SessionConversationViewV1> {
+        match self.inspect_session_conversation(access, scope, session_id)? {
+            expiry::Inspection::Ready(view) => Ok(view),
+            expiry::Inspection::Elapsed(_) => {
+                Err(crate::human_authority::HumanAuthorityFailure::StorageUnavailable.into())
+            }
+        }
+    }
+
+    pub(crate) fn inspect_session_conversation(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        scope: &AuthorizedScopeV1,
+        session_id: &str,
+    ) -> anyhow::Result<expiry::Inspection> {
         crate::control::session_control::canonical_uuid(session_id)
             .map_err(|_| failure(IdentityFailureV1::InvalidRequest))?;
         self.with_modern_read(access, |tx| {
@@ -1064,12 +1096,15 @@ impl Store {
             let (fence, messages, messages_truncated) = if conversation.is_some() {
                 let clock = workload::control_time_at(tx, self.control_now())?;
                 let fence = timeline::admitted_fence(tx, &binding, &event, clock.at())?;
+                if matches!(fence.closed, Some((crate::control::session_control::SessionConversationClosureV2::Expired,None))) {
+                    return Ok(expiry::Inspection::Elapsed(expiry::observe(tx,&binding,&event,fence.expires_at,clock.at())?));
+                }
                 let (messages, truncated) = timeline::messages(tx, &binding, fence.closed)?;
                 (fence, messages, truncated)
             } else {
                 (timeline::EpochFence { closed: None, expires_at: binding.expires_at.clone() }, Vec::new(), false)
             };
-            Ok(SessionConversationViewV1 {
+            Ok(expiry::Inspection::Ready(SessionConversationViewV1 {
                 conversation,
                 closed_reason: fence.closed.map(|(reason, _)| reason),
                 messages,
@@ -1083,7 +1118,7 @@ impl Store {
                 protocol: binding.protocol,
                 expires_at: fence.expires_at,
                 status: if fence.closed.is_some() {SessionConversationStatusV1::Closed} else {binding.status},
-            })
+            }))
         })
     }
 
@@ -1536,6 +1571,7 @@ impl Store {
             session_id: command.session_id.clone(),
             input_hash,
             binding: binding.clone(),
+            expiry: None,
         })?;
         let original = serde_json::to_value(&event)?;
         let (event, payload) = self.prepare_event(event)?;
@@ -1612,6 +1648,7 @@ impl Store {
             session_id: command.session_id.clone(),
             input_hash,
             binding: binding.clone(),
+            expiry: None,
         })?;
         let original = serde_json::to_value(&event)?;
         let (event, payload) = self.prepare_event(event)?;
