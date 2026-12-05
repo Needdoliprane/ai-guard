@@ -225,6 +225,11 @@ impl ReplyCut {
                         acknowledgements.len() == 2 && acknowledgements[0] == acknowledgements[1],
                         "replayed terminal request or receipt diverged"
                     );
+                    eprintln!(
+                        "owned_post_stop terminal_replay exchanges=2 request_sha256={} response_sha256={}",
+                        hex::encode(acknowledgements[0].0),
+                        hex::encode(acknowledgements[0].1)
+                    );
                     break;
                 }
             }
