@@ -112,7 +112,14 @@ async fn crash_owner_subprocess() -> Result<()> {
     };
     // A natural return, even after an error, fails the parent's signal oracle.
     owner
-        .drive_turn(&mut journal, &mut pipes, &fence, queued, RPC)
+        .drive_turn(
+            &mut journal,
+            &mut pipes,
+            &fence,
+            queued,
+            RPC,
+            Instant::now() + WAIT,
+        )
         .await?;
     anyhow::bail!("parent did not interrupt the retained owner")
 }

@@ -61,14 +61,23 @@ impl ConversationPipes {
         &mut self,
         frame: &str,
         fence: &WriteFence,
-        deadline: Instant,
+        lease_expires: Instant,
+        io_expires: Instant,
         reauthorize: F,
-    ) -> Result<()>
+    ) -> Result<Instant>
     where
         F: FnMut() -> Fut,
-        Fut: Future<Output = Result<()>>,
+        Fut: Future<Output = Result<Instant>>,
     {
-        write_guarded(&mut self.input, frame, fence, deadline, reauthorize).await
+        write_guarded(
+            &mut self.input,
+            frame,
+            fence,
+            lease_expires,
+            io_expires,
+            reauthorize,
+        )
+        .await
     }
 }
 
@@ -93,12 +102,13 @@ async fn write_guarded<W: AsyncWrite + Unpin, F, Fut>(
     input: &mut W,
     frame: &str,
     fence: &WriteFence,
-    deadline: Instant,
+    mut lease_expires: Instant,
+    io_expires: Instant,
     mut reauthorize: F,
-) -> Result<()>
+) -> Result<Instant>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<()>>,
+    Fut: Future<Output = Result<Instant>>,
 {
     ensure!(
         frame.len() <= MAX_FRAME_BYTES
@@ -107,6 +117,7 @@ where
         "invalid conversation frame"
     );
     let mut stop = fence.stop.clone();
+    let initial_limit = lease_expires.min(io_expires);
     let write = async {
         let mut bytes = frame.as_bytes();
         while !bytes.is_empty() {
@@ -117,7 +128,10 @@ where
                 use std::task::Poll;
                 match fence.cancel.with_current_generation(fence.generation, || {
                     let stopped = fence.stop.borrow();
-                    if *stopped || fence.stop.has_changed().is_err() || Instant::now() >= deadline {
+                    if *stopped
+                        || fence.stop.has_changed().is_err()
+                        || Instant::now() >= lease_expires.min(io_expires)
+                    {
                         return Poll::Ready(Err(anyhow::anyhow!("conversation write fenced")));
                     }
                     Pin::new(&mut *input)
@@ -132,20 +146,24 @@ where
             let Some(n) = ready else {
                 // A previously blocked syscall cannot resume on an old central
                 // grant. Poll the pipe only after revalidating the same intent.
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                reauthorize().await?;
+                let next_deadline = timeout_at(lease_expires.min(io_expires), async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    reauthorize().await
+                })
+                .await??;
+                lease_expires = lease_expires.min(next_deadline);
                 continue;
             };
             let n = n?;
             ensure!(n > 0, "conversation input closed");
             bytes = &bytes[n..];
         }
-        Ok(())
+        Ok(lease_expires)
     };
     tokio::select! {
         biased;
         _ = stop.wait_for(|requested| *requested) => anyhow::bail!("conversation stop notified"),
-        result = timeout_at(deadline, write) => result.context("conversation write timed out")?,
+        result = timeout_at(initial_limit, write) => result.context("conversation write timed out")?,
     }
 }
 
@@ -223,7 +241,8 @@ mod tests {
                 "test\n",
                 &gate,
                 Instant::now() + Duration::from_secs(2),
-                || async { Ok(()) }
+                Instant::now() + Duration::from_secs(2),
+                || async { Ok(Instant::now() + Duration::from_secs(2)) }
             )
             .await
             .is_err()
@@ -241,7 +260,8 @@ mod tests {
                 "12345678\n",
                 &fence,
                 Instant::now() + Duration::from_secs(3),
-                || async { Ok(()) },
+                Instant::now() + Duration::from_secs(3),
+                || async { Ok(Instant::now() + Duration::from_secs(3)) },
             )
             .await
         });
@@ -264,6 +284,7 @@ mod tests {
                 &mut writer,
                 "abcdef\n",
                 &fence,
+                Instant::now() + Duration::from_secs(2),
                 Instant::now() + Duration::from_secs(2),
                 || async { anyhow::bail!("authority withdrawn") }
             )

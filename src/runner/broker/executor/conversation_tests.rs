@@ -374,7 +374,14 @@ async fn four_cut_boundaries_reopen_only_the_original_facts_never_a_second_emiss
         let queued = f.central.0.lock().unwrap().receipt(Uuid::new_v4());
         let driven = f
             .owner
-            .drive_turn(&mut journal, &mut pipes, &fence, queued, 11)
+            .drive_turn(
+                &mut journal,
+                &mut pipes,
+                &fence,
+                queued,
+                11,
+                Instant::now() + Duration::from_secs(30),
+            )
             .await;
         assert_eq!(
             driven.is_ok(),

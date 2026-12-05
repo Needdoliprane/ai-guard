@@ -308,7 +308,10 @@ impl Owner {
         fence: &WriteFence,
         state: ConversationReceiptV2,
         rpc_id: u64,
+        open_deadline: Instant,
     ) -> Result<()> {
+        let state_deadline = open_deadline.min(expiry(&state)?);
+        before_expiry(state_deadline)?;
         let link = journal.link()?.clone();
         let intent = Uuid::new_v4();
         let expected = state
@@ -322,12 +325,15 @@ impl Owner {
         });
         journal.persist().await?;
         fence.check()?;
-        let reply = self
-            .exchange(OwnedConversationRequestV2::Reserve(ConversationReserveV2 {
+        before_expiry(state_deadline)?;
+        let reply = timeout_at(
+            state_deadline,
+            self.exchange(OwnedConversationRequestV2::Reserve(ConversationReserveV2 {
                 operation_id: intent,
                 link: link.clone(),
-            }))
-            .await?;
+            })),
+        )
+        .await??;
         let Some(message) = reply.receipt.message_operation_id else {
             return Ok(());
         };
@@ -351,25 +357,30 @@ impl Owner {
         journal.persist().await?;
         // A central STOP, revocation or loss of the authority since Reserve
         // prevents a write that can still be avoided.
+        // UTC may move backwards after Open. No later receipt may extend
+        // a monotonic horizon that this owner has already established.
+        let grant_deadline = state_deadline.min(expiry(&reply.receipt)?);
         let reauthorize = || async {
-            let current = self.state(&link, None).await?;
+            before_expiry(grant_deadline)?;
+            let current = timeout_at(grant_deadline, self.state(&link, None)).await??;
             ensure!(
                 current.closed.is_none()
                     && current.intent_id == Some(intent)
                     && current.message_operation_id == Some(message),
                 "conversation intention closed before write"
             );
-            expiry(&current)?;
-            Ok(())
+            let deadline = grant_deadline.min(expiry(&current)?);
+            before_expiry(deadline)?;
+            Ok(deadline)
         };
-        reauthorize().await?;
-        let deadline = expiry(&reply.receipt)?;
+        let checked_deadline = reauthorize().await?;
         fence.check()?;
-        pipes
+        let deadline = pipes
             .write(
                 &frame,
                 fence,
-                deadline.min(Instant::now() + CALL_BOUND),
+                checked_deadline,
+                Instant::now() + CALL_BOUND,
                 reauthorize,
             )
             .await?;
@@ -434,9 +445,13 @@ impl Owner {
         };
         let deadline = Instant::now() + CALL_BOUND;
         pipes
-            .write(&peer::hello(challenge), &fence, deadline, || async {
-                Ok(())
-            })
+            .write(
+                &peer::hello(challenge),
+                &fence,
+                deadline,
+                deadline,
+                || async { Ok(deadline) },
+            )
             .await?;
         let handshake = peer::handshake_digest(challenge, &pipes.read(deadline).await?)?;
         let initial = self.record(container_id, handshake);
@@ -460,6 +475,7 @@ impl Owner {
         let result: Result<()> = async {
             loop {
                 fence.check()?;
+                before_expiry(expires)?;
                 let state = match timeout_at(expires, self.state(&opened.link, None)).await? {
                     Ok(state) => state,
                     Err(error) if retry_idle_read(&error) => {
@@ -482,7 +498,7 @@ impl Owner {
                     rpc_id = rpc_id
                         .checked_add(1)
                         .context("conversation RPC sequence exhausted")?;
-                    self.drive_turn(&mut journal, pipes, &fence, state, rpc_id)
+                    self.drive_turn(&mut journal, pipes, &fence, state, rpc_id, expires)
                         .await?;
                 } else {
                     let mut stop = fence.stop.clone();
@@ -519,6 +535,14 @@ fn retry_idle_read(error: &anyhow::Error) -> bool {
                         | Retry::WaitForOperator
                 )
             })
+}
+
+fn before_expiry(deadline: Instant) -> Result<()> {
+    ensure!(
+        Instant::now() < deadline,
+        "conversation monotonic deadline elapsed"
+    );
+    Ok(())
 }
 
 fn expiry(receipt: &ConversationReceiptV2) -> Result<Instant> {
