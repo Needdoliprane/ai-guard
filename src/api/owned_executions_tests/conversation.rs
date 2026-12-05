@@ -165,8 +165,40 @@ async fn negotiated_conversation_receipts_are_idempotent_private_and_return_conf
         body["error"]["code"]
     );
     let session: SessionLaunchReceiptV1 = serde_json::from_value(body)?;
-    let (reserved, intent_hash) = reserve_launch_via_http(&control, broker, launch).await?;
-    let worker = advance_to_running_via_http(&control, broker, &reserved, &intent_hash).await?;
+    // The production broker keeps both heartbeat and capability fresh while it
+    // collects an authorization. Change the offer between the decision and the
+    // reservation to exercise the exact last pre-start check without sleeping.
+    advertise(&control, broker).await?;
+    let request = prepare_reservation_via_http(&control, broker, launch).await?;
+    let (status, _) = exchange(
+        &control,
+        "POST",
+        &inbox_path(),
+        broker,
+        Some(json!({"version":1,"after_seq":null,"limit":1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let path = Target::broker(Operation::SupervisedReservation)
+        .unwrap()
+        .path();
+    let heads = fixture.audit_heads()?;
+    let (status, refusal) = exchange(
+        &control,
+        "POST",
+        &path,
+        broker,
+        Some(serde_json::to_value(&request)?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refusal["error"]["code"], Code::OperationNotAvailable.code());
+    assert_eq!(fixture.audit_heads()?, heads);
+    assert_eq!(advertise(&control, broker).await?, incarnation);
+    let reserved = submit_reservation_via_http(&control, broker, &request).await?;
+    let worker =
+        advance_to_running_via_http(&control, broker, &reserved, &request.admission.intent_hash)
+            .await?;
     let worker_id = Uuid::parse_str(&worker.worker_id)?;
     let path = |member| {
         ExecutionTarget::Conversation {

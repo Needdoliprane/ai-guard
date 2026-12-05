@@ -1092,17 +1092,15 @@ async fn broker_authority(router: &Router, bearer: &str) -> anyhow::Result<Strin
         .clone())
 }
 
-pub(in crate::api) async fn reserve_launch_via_http(
+async fn prepare_reservation_via_http(
     router: &Router,
     bearer: &str,
     launch_op: uuid::Uuid,
-) -> anyhow::Result<(
-    crate::broker_registry::owned_reservation::OwnedSupervisedReservationResultV1,
-    String,
-)> {
+) -> anyhow::Result<crate::broker_registry::owned_reservation::OwnedSupervisedReservationRequestV1>
+{
     use crate::broker_registry::owned_reservation::{
         OWNED_RESERVATION_PROFILE_V1, OWNED_RESERVATION_VERSION_V1,
-        OwnedSupervisedReservationRequestV1, OwnedSupervisedReservationResultV1,
+        OwnedSupervisedReservationRequestV1,
     };
     use crate::control::{
         AdmissionV1, SupervisedAdmissionV1, SupervisionProtocolV1,
@@ -1141,14 +1139,14 @@ pub(in crate::api) async fn reserve_launch_via_http(
     )?;
     let compact = uuid::Uuid::new_v4().simple().to_string();
     let intent_hash = format!("{compact}{compact}");
-    let req = OwnedSupervisedReservationRequestV1 {
+    Ok(OwnedSupervisedReservationRequestV1 {
         version: OWNED_RESERVATION_VERSION_V1,
         profile: OWNED_RESERVATION_PROFILE_V1.into(),
         subject,
         admission: SupervisedAdmissionV1 {
             version: 1,
             protocol: SupervisionProtocolV1::BrokerSupervisionV1,
-            intent_hash: intent_hash.clone(),
+            intent_hash,
             admission: AdmissionV1 {
                 version: 1,
                 operation_id: uuid::Uuid::new_v4().to_string(),
@@ -1159,22 +1157,48 @@ pub(in crate::api) async fn reserve_launch_via_http(
         },
         launch_operation_id: Some(launch_op),
         launch_material_hash: Some(material_hash),
-    };
-    let res_path = Target::broker(Operation::SupervisedReservation)
+    })
+}
+
+async fn submit_reservation_via_http(
+    router: &Router,
+    bearer: &str,
+    req: &crate::broker_registry::owned_reservation::OwnedSupervisedReservationRequestV1,
+) -> anyhow::Result<crate::broker_registry::owned_reservation::OwnedSupervisedReservationResultV1> {
+    let path = Target::broker(Operation::SupervisedReservation)
         .unwrap()
         .path();
     let (status, body) = exchange(
         router,
         "POST",
-        &res_path,
+        &path,
         bearer,
-        Some(serde_json::to_value(&req)?),
+        Some(serde_json::to_value(req)?),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "supervised reservation: {body}");
-    let reserved: OwnedSupervisedReservationResultV1 = serde_json::from_value(body)?;
-    reserved.verify_for(&req).unwrap();
-    Ok((reserved, intent_hash))
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "supervised reservation: {}",
+        body["error"]["code"]
+    );
+    let reserved: crate::broker_registry::owned_reservation::OwnedSupervisedReservationResultV1 =
+        serde_json::from_value(body)?;
+    reserved.verify_for(req).unwrap();
+    Ok(reserved)
+}
+
+pub(in crate::api) async fn reserve_launch_via_http(
+    router: &Router,
+    bearer: &str,
+    launch_op: uuid::Uuid,
+) -> anyhow::Result<(
+    crate::broker_registry::owned_reservation::OwnedSupervisedReservationResultV1,
+    String,
+)> {
+    let req = prepare_reservation_via_http(router, bearer, launch_op).await?;
+    let reserved = submit_reservation_via_http(router, bearer, &req).await?;
+    Ok((reserved, req.admission.intent_hash))
 }
 
 pub(in crate::api) async fn advance_to_running_via_http(
