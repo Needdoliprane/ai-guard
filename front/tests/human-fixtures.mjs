@@ -2,12 +2,12 @@ export const uuid = "00000000-0000-4000-8000-000000000001";
 export const secondUuid = "00000000-0000-4000-8000-000000000002";
 export const principal = { kind: "human_local", installation_id: uuid, account_id: uuid };
 /** Closed native wire order of the operation catalogue served with every human context. */
-export const OPERATION_ORDER = ["resources_read", "events_read_metadata", "events_read_content", "events_export", "events_stream",
+export const OPERATION_ORDER = ["resources_read", "events_read_metadata", "events_read_content", "events_export", "events_stream", "journal_trends_read",
   "summary_read", "brokers_read", "workers_read", "quota_read", "usage_read", "memberships_read",
   "configuration_read", "memberships_manage", "grants_manage", "launch_approve", "session_launch_prepare", "session_launch",
   "session_message_send", "session_messages_read", "session_attribution_read", "egress_policies_read", "egress_attempts_read", "egress_grants_read", "egress_coverage_read", "egress_summary_read", "egress_grant_approve", "egress_grant_revoke"];
 /** Operations served by the native build these fixtures describe; every other one is not_in_this_build unless a fixture says otherwise. */
-const SERVED = ["resources_read", "events_read_metadata", "events_read_content", "events_export", "events_stream",
+const SERVED = ["resources_read", "events_read_metadata", "events_read_content", "events_export", "events_stream", "journal_trends_read",
   "summary_read", "brokers_read", "workers_read", "quota_read", "usage_read", "memberships_read", "configuration_read"];
 const defaultAvailability = (operation) => SERVED.includes(operation) ? "available" : "not_in_this_build";
 /**

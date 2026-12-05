@@ -6,21 +6,17 @@ use crate::audit::HumanWorkerFrameV1;
 #[path = "workers/federation_tests.rs"]
 mod federation_tests;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct WorkerPageQuery {
-    limit: Option<usize>,
-    cursor: Option<String>,
-}
 #[derive(Serialize)]
 struct WorkerQueryKey {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    q: Option<RegistrySearch>,
     limit: usize,
 }
 pub(super) async fn workers(
     proof: VerifiedHuman,
     State(state): State<GatewayState>,
     headers: HeaderMap,
-    query: Result<Query<WorkerPageQuery>, QueryRejection>,
+    query: Result<Query<RegistryQuery>, QueryRejection>,
 ) -> ApiResult<Json<HumanWorkerRegistryPageV1>> {
     let Query(query) = query.map_err(|_| invalid_request())?;
     let limit = query.limit.unwrap_or(25);
@@ -30,7 +26,7 @@ pub(super) async fn workers(
     let selected = headers.clone();
     run_human(&state, &proof, Some(&selected), move |state, proof| {
         let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
-        let key = WorkerQueryKey { limit };
+        let key = WorkerQueryKey { limit, q: query.q };
         let mut cursor = context
             .start_workers(&key, query.cursor.as_deref())
             .map_err(state_failure)?;
@@ -40,8 +36,22 @@ pub(super) async fn workers(
         let after = cursor.after_worker_id.as_deref();
         let page = if let Some(owned) = &state.owned_human {
             let source = owned_context_source(&state, &proof, &tenant)?;
-            owned.human_workers(source, store, &scope, &frame, after, limit, &proof.redactor)?
+            owned.human_workers(
+                source,
+                store,
+                &scope,
+                &frame,
+                after,
+                RegistryWindow {
+                    limit,
+                    search: key.q.as_ref(),
+                },
+                &proof.redactor,
+            )?
         } else {
+            if key.q.is_some() {
+                return Err(invalid_request());
+            }
             store
                 .human_workers(&scope, &frame, after, limit, &proof.redactor)
                 .map_err(store_failure)?
@@ -98,7 +108,7 @@ const MAX_HUMAN_FEDERATION_PAGE_BYTES: usize = 2 * HUMAN_MAX_PAGE_BYTES + 4096;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct FederationWorkerPageQuery {
+pub(super) struct FederationRegistryQuery {
     worker_limit: Option<usize>,
     worker_cursor: Option<String>,
     broker_limit: Option<usize>,
@@ -153,7 +163,7 @@ pub(super) async fn federation_workers(
     proof: VerifiedHuman,
     State(state): State<GatewayState>,
     headers: HeaderMap,
-    query: Result<Query<FederationWorkerPageQuery>, QueryRejection>,
+    query: Result<Query<FederationRegistryQuery>, QueryRejection>,
 ) -> ApiResult<Json<HumanFederationWorkerPageV1>> {
     let Query(query) = query.map_err(|_| invalid_request())?;
     let worker_limit = query.worker_limit.unwrap_or(25);

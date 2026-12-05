@@ -575,6 +575,9 @@ async fn owned_native_identity_resources_and_logout_withdraw_only_the_exact_sess
                 ("resources_read", "available"),
                 ("events_read_metadata", "available"),
                 ("events_stream", "available"),
+                ("journal_trends_read", "available"),
+                ("events_read_content", "available"),
+                ("events_export", "available"),
             ] {
                 assert_eq!(
                     operations
@@ -613,15 +616,26 @@ async fn owned_native_identity_resources_and_logout_withdraw_only_the_exact_sess
         )
         .await?;
         assert_eq!(events.0, StatusCode::OK);
-        let content_events = call_with_context(
+        let (status, trends) = call_with_context(
             &public,
-            "/api/v1/human/events?limit=1&view=content",
+            "/api/v1/human/journal/trends?window=6h",
             Some(&primary),
             None,
             Some(&contexts[0]),
         )
         .await?;
-        assert_eq!(content_events.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(status, StatusCode::OK, "{trends}");
+        assert_eq!(trends["buckets"].as_array().unwrap().len(), 12);
+        assert!(trends["read_receipt"]["audit_event_id"].is_string());
+        let content_events = call_with_context(
+            &public,
+            "/api/v1/human/events?limit=1&view=content&resource_kind=session&resource_id=example",
+            Some(&primary),
+            None,
+            Some(&contexts[0]),
+        )
+        .await?;
+        assert_eq!(content_events.0, StatusCode::FORBIDDEN);
         assert!(content_events.1.get("items").is_none());
         let close = Some(
             json!({"version":1,"authentication_id":sessions[0]["authentication_id"],"generation":sessions[0]["generation"]}),
@@ -964,6 +978,44 @@ impl LaunchFixture {
 
     /// Offline catalog provisioning on A only, for the given launchers.
     fn provision_target(&self, launchers: &[&str]) -> anyhow::Result<()> {
+        self.provision_target_record(self.target, 1, launchers, None, true, None)
+    }
+
+    fn provision_discovery_target(
+        &self,
+        id: Uuid,
+        revision: u64,
+        launchers: &[&str],
+        display_name: Option<&str>,
+        active: bool,
+    ) -> anyhow::Result<()> {
+        self.provision_target_record(
+            id,
+            revision,
+            launchers,
+            display_name,
+            active,
+            Some(
+                crate::control::session_execution::SessionExecutionTargetV1 {
+                    version: 1,
+                    broker_id: Uuid::new_v4(),
+                    broker_profile_id: "local".into(),
+                    source_identity_hash: "c".repeat(64),
+                    template: crate::api::owned_executions::fixture::fixture_template(),
+                },
+            ),
+        )
+    }
+
+    fn provision_target_record(
+        &self,
+        id: Uuid,
+        revision: u64,
+        launchers: &[&str],
+        display_name: Option<&str>,
+        active: bool,
+        execution: Option<crate::control::session_execution::SessionExecutionTargetV1>,
+    ) -> anyhow::Result<()> {
         let owned = self.state.owned_human.as_ref().unwrap();
         let (index, tenant) = self
             .state
@@ -980,11 +1032,12 @@ impl LaunchFixture {
         let command = crate::control::session_control::ProvisionSessionLaunchTargetV1 {
             version: 1,
             operation_id: Uuid::new_v4(),
-            expected_revision: 0,
+            expected_revision: revision - 1,
             target: crate::control::session_control::SessionLaunchTargetRecordV1 {
-                version: 1,
-                launch_target_id: self.target,
-                revision: 1,
+                display_name: display_name.map(str::to_owned),
+                version: if execution.is_some() { 2 } else { 1 },
+                launch_target_id: id,
+                revision,
                 tenant_id: "tenant-a".into(),
                 organization_scope: self
                     .organization_scope
@@ -992,9 +1045,9 @@ impl LaunchFixture {
                     .unwrap()
                     .clone()
                     .expect("admit a tenant A session before provisioning"),
-                active: true,
+                active,
                 launchers,
-                execution: None,
+                execution,
             },
         };
         let epoch = owned.owner.try_write_epoch()?;
@@ -1111,6 +1164,135 @@ impl LaunchFixture {
             .collect::<rusqlite::Result<Vec<String>>>()?;
         Ok(keys)
     }
+}
+
+#[tokio::test]
+async fn target_discovery_pages_only_current_nominative_metadata() -> anyhow::Result<()> {
+    const PATH: &str = "/api/v1/human/owned/sessions/targets";
+    let fixture = LaunchFixture::new().await?;
+    let (bearer, context) = fixture
+        .admit("launcher", &["launcher"], "list-owner")
+        .await?;
+    let (other, other_context) = fixture
+        .admit("second-launcher", &["launcher"], "list-other")
+        .await?;
+    let (member, member_context) = fixture
+        .admit("member", &["launcher"], "list-member")
+        .await?;
+    let named = fixture.target;
+    let unnamed = Uuid::new_v4();
+    fixture.provision_discovery_target(
+        Uuid::new_v4(),
+        1,
+        &["member"],
+        Some("Autre compte"),
+        true,
+    )?;
+    fixture.provision_discovery_target(named, 1, &["launcher"], Some("Atelier local"), true)?;
+    fixture.provision_discovery_target(Uuid::new_v4(), 1, &["launcher"], Some("Retirée"), false)?;
+    fixture.provision_discovery_target(unnamed, 1, &["launcher"], None, true)?;
+    let first = format!("{PATH}?limit=1");
+    let (status, page) =
+        call_with_context(&fixture.public, &first, Some(&bearer), None, Some(&context)).await?;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["count_scope"], "page");
+    assert_eq!(page["context_id"], context);
+    assert_eq!(
+        page["items"],
+        json!([{"launch_target_id":named,"display_name":"Atelier local","revision":"1"}])
+    );
+    let receipt = &page["read_receipt"]["audit_event_id"];
+    assert!(Uuid::parse_str(receipt.as_str().unwrap()).is_ok());
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let next = format!("{first}&cursor={cursor}");
+    let (status, last) =
+        call_with_context(&fixture.public, &next, Some(&bearer), None, Some(&context)).await?;
+    assert_eq!(status, StatusCode::OK, "{last}");
+    assert_eq!(
+        last["items"],
+        json!([{"launch_target_id":unnamed,"display_name":null,"revision":"1"}])
+    );
+    assert_eq!(last["has_more"], false);
+    assert!(last["next_cursor"].is_null());
+    assert_ne!(&last["read_receipt"]["audit_event_id"], receipt);
+    let (status, _) = call_with_context(
+        &fixture.public,
+        &next,
+        Some(&other),
+        None,
+        Some(&other_context),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, empty) = call_with_context(
+        &fixture.public,
+        PATH,
+        Some(&other),
+        None,
+        Some(&other_context),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(empty["items"], json!([]));
+    assert!(empty["read_receipt"]["audit_event_id"].is_string());
+    let (status, _) = call_with_context(
+        &fixture.public,
+        PATH,
+        Some(&member),
+        None,
+        Some(&member_context),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // A public choice is never a grant. Prepare resolves the current revision
+    // and checks the current launcher independently of the earlier read.
+    fixture.provision_discovery_target(named, 2, &["launcher"], Some("Atelier révisé"), true)?;
+    let (status, changed) = fixture.prepare(&bearer, &context, Uuid::new_v4()).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{changed}");
+    assert_eq!(changed["error"]["retry_action"], "reread");
+    fixture.provision_discovery_target(named, 3, &["other"], Some("Atelier révisé"), true)?;
+    let (status, removed) = fixture.prepare(&bearer, &context, Uuid::new_v4()).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{removed}");
+    Ok(())
+}
+
+/// A user may reach an authorized target beyond a full window of other
+/// principals' targets without receiving any metadata about those targets.
+#[tokio::test]
+async fn target_discovery_continues_across_an_empty_authorized_page() -> anyhow::Result<()> {
+    const PATH: &str = "/api/v1/human/owned/sessions/targets";
+    let fixture = LaunchFixture::new().await?;
+    // Resolve the actual tenant A organization before offline provisioning.
+    // The launcher receives its own fresh admission after the catalog is ready.
+    fixture
+        .admit("member", &["launcher"], "sparse-catalog-scope")
+        .await?;
+    for _ in 0..crate::audit::session_prepare::targets::MAX_CATALOG_ROWS_PER_READ {
+        fixture.provision_discovery_target(Uuid::new_v4(), 1, &["member"], None, true)?;
+    }
+    let named = Uuid::new_v4();
+    fixture.provision_discovery_target(named, 1, &["launcher"], Some("Atelier"), true)?;
+    // Populate the offline catalog before starting the bounded OIDC admission.
+    let (bearer, context) = fixture
+        .admit("launcher", &["launcher"], "sparse-owner")
+        .await?;
+    let (status, page) =
+        call_with_context(&fixture.public, PATH, Some(&bearer), None, Some(&context)).await?;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["items"], json!([]));
+    assert_eq!(page["has_more"], true);
+    let next = format!("{PATH}?cursor={}", page["next_cursor"].as_str().unwrap());
+    let (status, last) =
+        call_with_context(&fixture.public, &next, Some(&bearer), None, Some(&context)).await?;
+    assert_eq!(status, StatusCode::OK, "{last}");
+    assert_eq!(
+        last["items"],
+        json!([{"launch_target_id":named,"display_name":"Atelier","revision":"1"}])
+    );
+    assert_eq!(last["has_more"], false);
+    assert!(last["next_cursor"].is_null());
+    Ok(())
 }
 
 #[tokio::test]
@@ -1315,10 +1497,12 @@ async fn owned_logout_landing_inside_a_prepare_rolls_it_back() -> anyhow::Result
 // Check the public contract independently from the selection of HTTP test cases below.
 #[test]
 fn owned_oidc_allowlist_excludes_methods_and_reads_closed_by_contract() {
-    const CLOSED_GET_ROUTES: &[&str] = &["/human/export"];
-
     let routes = &crate::api::human::OWNED_OIDC_ROUTES;
-    for documented_read in ["/human/identity", "/human/admin/configuration"] {
+    for documented_read in [
+        "/human/identity",
+        "/human/admin/configuration",
+        "/human/export",
+    ] {
         assert!(
             routes.contains(&(axum::http::Method::GET, documented_read)),
             "missing documented OIDC read: GET {documented_read}"
@@ -1337,12 +1521,6 @@ fn owned_oidc_allowlist_excludes_methods_and_reads_closed_by_contract() {
                 method.as_str(),
                 "GET",
                 "unexpected OIDC administration method on {path}"
-            );
-        }
-        if method.as_str() == "GET" {
-            assert!(
-                !CLOSED_GET_ROUTES.contains(path),
-                "unexpected OIDC admission: GET {path}"
             );
         }
     }

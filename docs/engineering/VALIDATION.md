@@ -1,5 +1,49 @@
 # Validation courante
 
+## 5 décembre 2026 — intégration `run-17` Cible C (`feat/unleash-guard-v1`)
+
+Fusion propre de Cible B (`edba5d2b`, incluant Cible A `56f1dffd` avec les **10 patches `run-17`** : cibles nominatives de lancement, recherche serveur 4 registres, tendances UTC du Journal, contenu/export natif Store15/Store16, revalidation post-lecture, streaming SHA-256 release, UI/UX V2 et recettes Docker/Keycloak/Compose) dans `feat/unleash-guard-v1` (`0` conflit de code) :
+
+- **Preuves exécutées localement sur Cible C (macOS ARM64, `TMPDIR=/private/tmp`, zéro appel payant)** :
+  - `cargo fmt --all -- --check` **PASS**, double `cargo clippy --locked --offline --all-targets -- -D warnings` (`--features mysql-storage` et `--no-default-features`) **0 avertissement**.
+  - `cargo test --locked --offline --test guard_v1_integration` : **36/36 PASS** (`1,42 s`).
+  - `cargo test --locked --offline --test aifm_023_integration` : **29/29 PASS** (`13,80 s`).
+  - `cargo test --locked --offline --test human_admin_api` : **12/12 PASS** (`26,98 s`).
+  - `cargo test --locked --offline --test release_workflow_guard` : **19/19 PASS** (`4,07 s`).
+  - `AIGUARD_TEST_PRESENCE_LOAD=1 cargo test --locked --offline --test broker_presence_cli -- --test-threads=5` : **5/5 PASS** (`34,12 s`, zéro `503` amont).
+  - `third_party_notices -- check --for-release` : **339 linked crates accepted** ; arbre `front/` identique à Cible A (`449 passed, 0 failed, 7 skipped`, bundle Vite 6 fichiers vérifié sur Cible A).
+- **Limites inchangées** : écarts inter-dépôts côté OVPT AIFM (`e05b40f7`) et Unleash (`503d7a5c`), livraison conversationnelle `broker_execution_owned_v2`, réconciliation post-STOP native, **G11** sur cluster Kubernetes réel et **G12** sur GitHub Actions restent ouverts.
+
+## 5 décembre 2026 — intégration `run-17` Cible B (`feat/aifm-023-k8s-unleash`)
+
+Fusion propre de Cible A (`56f1dffd`, incluant les **10 patches `run-17`** : cibles nominatives de lancement, recherche serveur 4 registres, tendances UTC du Journal, contenu/export natif Store15/Store16, revalidation post-lecture, streaming SHA-256 release, UI/UX V2 et recettes Docker/Keycloak/Compose) dans `feat/aifm-023-k8s-unleash` (`0` conflit de code) :
+
+- **Preuves exécutées localement sur Cible B (macOS ARM64, `TMPDIR=/private/tmp`, zéro appel payant)** :
+  - `cargo fmt --all -- --check` **PASS**, double `cargo clippy --locked --offline --all-targets -- -D warnings` (`--features mysql-storage` et `--no-default-features`) **0 avertissement**.
+  - `cargo test --locked --offline --test aifm_023_integration` : **28/28 PASS** (`13,52 s`).
+  - `cargo test --locked --offline --test human_admin_api` : **12/12 PASS** (`24,43 s`).
+  - `cargo test --locked --offline --test release_workflow_guard` : **19/19 PASS** (`3,86 s`).
+  - `AIGUARD_TEST_PRESENCE_LOAD=1 cargo test --locked --offline --test broker_presence_cli -- --test-threads=5` : **5/5 PASS** (`31,49 s`, zéro `503` amont).
+  - `third_party_notices -- check --for-release` : **337 crates acceptées** ; arbre `front/` identique à Cible A (`449 passed, 0 failed, 7 skipped`, bundle Vite 6 fichiers vérifié sur Cible A).
+- **Limites inchangées** : qualification **G11 sur cluster Kubernetes réel** (gVisor, CNI/NetworkPolicy, interconnexion réelle OVPT AIFM C12 / Unleash), livraison conversationnelle `broker_execution_owned_v2`, réconciliation post-STOP native et **G12 sur GitHub Actions** restent ouverts.
+
+## 5 décembre 2026 — intégration `run-17` (10 patches : cibles nominatives, recherche serveur, tendances Journal, export contenu, UI/UX V2 et recettes Docker/Keycloak/Compose) (`claude/v1-integration-20261121`)
+
+Passe exécutée sur macOS ARM64 (Rust 1.99.1, Node 25, zéro appel API fournisseur payant, zéro crate Cargo ni dépendance npm ajoutée) sur la base `8446c1d2` pour intégrer les **10 patches `run-17`** (arbre exact vérifié `d0cbcf3fe8a673e680098a7486884fe0a1a56e92`) :
+
+- **Trois évolutions structurelles Rust + Frontend + `docs/ui.md`** :
+  - **Découverte nominative des cibles de lancement** (`GET /api/v1/human/owned/sessions/targets`, provisionnement `display_name` rétrocompatible Store15/Store16, sélecteur + mode manuel en secours).
+  - **Recherche serveur bornée hors page** sur quatre registres (`owned/brokers`, `workers`, `resources`, `admin/memberships`) avec curseurs scellés liés à la requête et aux droits courants, distinguée du filtre local sur la page chargée.
+  - **Tendances bornées multi-fenêtres du Journal** (`GET /api/v1/human/journal/trends` sur quatre fenêtres UTC avec couverture explicite par tranche, visualisation SVG + tableau synchronisé et hachures pour tranches indéterminées).
+- **Contenu, export, revalidation, hachage & ergonomie UI/UX V2** :
+  - Rétablissement du contenu autorisé et des exports sur les formats natifs SQLite 15 et 16 avec contrôle du partage et reçus durables ; revalidation des autorisations après engagement d’une lecture sans dupliquer son reçu ; streaming SHA-256 accéléré des artefacts de release (`release_metadata_verify` réduit de `100,73 s` à `35,12 s`) ; correction SSO OIDC mobile (`0 px` de débordement à `320`/`375`/`1 024 px`, contraste bouton OIDC `18,07:1` clair / `16,67:1` sombre), confirmations en rôle `status` vert sobre, pagination Usage (`1`/`10`/`25`/`50`), libellé de tri et code de sortie conditionné à une observation terminale cohérente ; alignement des recettes Docker/Compose/fédération 120 workers et de la documentation opérateur.
+- **Preuves exécutées localement après `git am` (macOS ARM64, `TMPDIR=/private/tmp`)** :
+  - Frontend : `cd front && npm test && npm run build` **449 passed, 0 failed, 7 skipped** (`5,99 s`), bundle Vite 6 fichiers (`index-k1JffwGj.js`, `index-BXst62rh.css`, `817 ms`).
+  - `cargo fmt --all -- --check` **PASS**, `cargo clippy --locked --offline --all-targets --features mysql-storage -- -D warnings` **0 avertissement**, `cargo clippy --locked --offline --all-targets --no-default-features -- -D warnings` **0 avertissement**.
+  - Tests unitaires ciblés (`registry_search`, `audit::human::trends`, `journal_tests::trends`, `journal_tests::export`) : **5/5 PASS** (`27,02 s`).
+  - `human_admin_api` : **12/12 PASS** (`25,37 s`) ; `release_metadata_verify` : **9/9 PASS** (`35,12 s`) ; `release_workflow_guard` : **19/19 PASS** (`0,67 s`) ; `broker_presence_cli` sous charge 4-installations (`AIGUARD_TEST_PRESENCE_LOAD=1 --test-threads=5`) : **5/5 PASS** (`32,24 s`, zéro `503` amont) ; `third_party_notices -- check --for-release` : **337 crates acceptées**.
+- **Limites conservées explicitement** (issues de `run-17`) : la livraison d’une consigne à un worker actif attend la validation du nouveau protocole conversationnel (`broker_execution_owned_v2`) ; la réconciliation post-STOP d’un worker `running` annulé sur le profil natif reste à raccorder ; le dialogue navigateur de conflit `409` et la preuve directe de la séquence orphelin pré-watcher restent partiels ; MySQL distant, cluster Kubernetes réel (`G11`), fournisseurs IA payants (`G05`/`G07`/`G09`) et `G12` sur GitHub Actions restent hors qualification.
+
 ## 5 décembre 2026 — intégration `run-16` + clôture `R14-04` Cible C (`feat/unleash-guard-v1`)
 
 Fusion propre de Cible B (`b1a16367`, incluant Cible A `8446c1d2` avec les **4 patches `run-16`** — modernisation UI/UX des 13 surfaces + harnais `broker_presence_cli` — et la clôture `R14-04` par tourniquet FIFO `FairTurnstile` hors époque) dans `feat/unleash-guard-v1` (`0` conflit de code) :

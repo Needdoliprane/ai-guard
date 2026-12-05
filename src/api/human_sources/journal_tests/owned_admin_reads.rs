@@ -33,7 +33,7 @@ fn grant(fixture: &NativeFixture, capabilities: &[HumanCapabilityV1]) {
 /// and `TrustedControl` (`Installer`) scoped mutations. Taking `&NativeOpened`
 /// lets a test seed everything under one startup incarnation instead of
 /// reopening the entire union on every helper call.
-fn native_grant(
+pub(super) fn native_grant(
     opened: &crate::human_authority::native_fixture::NativeOpened,
     principal: &PrincipalRefV1,
     capabilities: &[HumanCapabilityV1],
@@ -60,7 +60,7 @@ fn native_grant(
 /// One more account of tenant B with a membership in `organization`, committed
 /// through the scoped `TrustedControl` installer writer. Each state is reached
 /// by a real revision after an active creation.
-fn native_seed_member(
+pub(super) fn native_seed_member(
     opened: &crate::human_authority::native_fixture::NativeOpened,
     owner_principal: &PrincipalRefV1,
     organization: &str,
@@ -333,6 +333,23 @@ async fn owned_sources_serve_the_summary_memberships_and_configuration() {
     // The 360° users section counts the same organization registry as the
     // detailed view, in its own snapshot: no page total and no name.
     assert_eq!(memberships["has_more"], false);
+    let search = "/api/v1/human/admin/memberships?limit=1&q=SUMMARY%20member";
+    let (status, page) = native_get(&router, search, Some(id)).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["count_scope"], "page");
+    assert_eq!(page["items"][0]["display_name"], "Synthetic summary member");
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let (status, next) = native_get(&router, &format!("{search}&cursor={cursor}"), Some(id)).await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    assert_eq!(next["items"][0]["display_name"], "Synthetic summary member");
+    assert_ne!(
+        page["items"][0]["membership_id"],
+        next["items"][0]["membership_id"]
+    );
+    assert_eq!(
+        next["has_more"], false,
+        "member in the other organization must be excluded"
+    );
     let tally = |predicate: &dyn Fn(&Value) -> bool| {
         items
             .iter()
@@ -1067,7 +1084,7 @@ async fn owned_usage_format15_keeps_terminal_facts_and_audits_the_read() {
     owned_usage_on(15, &[0, 1]).await;
 }
 
-async fn post(
+pub(super) async fn post(
     router: &Router,
     bearer: &str,
     path: &str,

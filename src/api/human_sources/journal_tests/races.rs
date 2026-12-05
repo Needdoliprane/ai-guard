@@ -42,6 +42,126 @@ pub(super) async fn context(router: &Router) -> String {
         .to_owned()
 }
 
+fn read_across_expiry(
+    fixture: &NativeFixture,
+    state: &GatewayState,
+    after_expiry: impl FnOnce(),
+) -> ApiResult<bool> {
+    let gateway = state.owned_human.as_ref().unwrap();
+    let store = state.tenants[1].store.sqlite().unwrap();
+    let db = connection(state);
+    let start = snapshot(&db).0;
+    let mut calls = 0;
+    let mut after_expiry = Some(after_expiry);
+    let result = gateway.read(1, store, |access| {
+        calls += 1;
+        let profile =
+            store.modern_human_profile(access, fixture.principal(), &Redactor::new(vec![]))?;
+        let HumanSourceAccess::Read { epoch, .. } = access else {
+            unreachable!()
+        };
+        // The real receipt has committed. Expire this lease before the
+        // gateway constructs the purely observational post-check access.
+        std::thread::sleep(crate::human_authority::MAX_EPOCH_TIME);
+        assert_eq!(epoch.check(), Err(HumanAuthorityFailure::EpochExpired));
+        after_expiry.take().expect("only one audited read")();
+        Ok(profile.account.is_some())
+    });
+
+    assert_eq!(calls, 1);
+    let receipts: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE seq>?1 AND kind='control.identity.access'
+         AND json_extract(payload,'$.data.action')='identity'",
+            [start],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(receipts, 1);
+    result
+}
+
+#[test]
+fn postcommit_expiry_revalidates_the_read_without_repeating_its_receipt() {
+    let fixture = NativeFixture::new_owned_local();
+    let state = state(&fixture);
+    let result = read_across_expiry(&fixture, &state, || {});
+    assert!(
+        matches!(result, Ok(true)),
+        "a fresh post-check must confirm the committed read: {result:?}"
+    );
+}
+
+#[test]
+fn postcommit_expiry_refuses_a_generation_changed_during_reacquisition() {
+    let fixture = NativeFixture::new_owned_local();
+    let state = state(&fixture);
+    let gateway = state.owned_human.as_ref().unwrap();
+    let (release_writer, wait_for_expiry) = std::sync::mpsc::sync_channel(0);
+    let (writer_waiting, wait_for_writer) = std::sync::mpsc::sync_channel(0);
+    let writer_state = &state;
+    let result = std::thread::scope(|threads| {
+        threads.spawn(move || {
+            // The writer registers its priority before the expired read epoch
+            // is dropped. It therefore changes the generation before the
+            // second epoch can be acquired.
+            wait_for_expiry
+                .recv_timeout(Duration::from_secs(60))
+                .unwrap();
+            let mut writer_waiting = Some(writer_waiting);
+            let epoch = gateway
+                .owner
+                .write_epoch_blocking(WRITER_GATE_WAIT, WRITER_GATE_POLL, || {
+                    if let Some(waiting) = writer_waiting.take() {
+                        waiting.send(()).unwrap();
+                    }
+                })
+                .unwrap();
+            revoke_local_credential(writer_state, &epoch);
+        });
+        read_across_expiry(&fixture, &state, move || {
+            release_writer.send(()).unwrap();
+            wait_for_writer.recv_timeout(WRITER_GATE_WAIT).unwrap();
+        })
+    });
+    let (status, error) = result.unwrap_err();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error["error"]["code"], "identity_unavailable");
+    assert_eq!(gateway.coverage.load(Ordering::Acquire), REBUILD_REQUIRED);
+    assert!(gateway.owner.admission_available());
+}
+
+fn revoke_local_credential(state: &GatewayState, epoch: &HumanSourcesWriteEpoch) {
+    let owned = state.owned_human.as_ref().unwrap();
+    let access = HumanSourceAccess::write(epoch, &owned.sources[1]).unwrap();
+    let digest: [u8; 32] = Sha256::digest(NativeFixture::bearer("B").as_bytes()).into();
+    let mut binding = state.tenants[1]
+        .store
+        .sqlite()
+        .unwrap()
+        .local_credential_binding_scoped(&access, &digest)
+        .unwrap()
+        .unwrap();
+    binding.revision += 1;
+    binding.active = false;
+    state.tenants[1]
+        .store
+        .sqlite()
+        .unwrap()
+        .mutate_identity_scoped(
+            epoch,
+            &owned.sources[1],
+            &installer_change(
+                owned.owner.closure().installation_id,
+                IdentityChangeV1::Credential {
+                    expected_revision: 1,
+                    binding,
+                },
+            ),
+        )
+        .unwrap();
+}
+
 async fn committed_read_race(revoke_credential: bool) {
     let fixture = NativeFixture::new_owned();
     seed_event(&fixture, "B", "owned-race-b", fixture.principal());
@@ -92,33 +212,7 @@ async fn committed_read_race(revoke_credential: bool) {
         // It does not adopt a public identity mutation route.
         let owned = state.owned_human.as_ref().unwrap();
         let epoch = owned.owner.try_write_epoch().unwrap();
-        let access = HumanSourceAccess::write(&epoch, &owned.sources[1]).unwrap();
-        let digest: [u8; 32] = Sha256::digest(NativeFixture::bearer("B").as_bytes()).into();
-        let mut binding = state.tenants[1]
-            .store
-            .sqlite()
-            .unwrap()
-            .local_credential_binding_scoped(&access, &digest)
-            .unwrap()
-            .unwrap();
-        binding.revision += 1;
-        binding.active = false;
-        state.tenants[1]
-            .store
-            .sqlite()
-            .unwrap()
-            .mutate_identity_scoped(
-                &epoch,
-                &owned.sources[1],
-                &installer_change(
-                    owned.owner.closure().installation_id,
-                    IdentityChangeV1::Credential {
-                        expected_revision: 1,
-                        binding,
-                    },
-                ),
-            )
-            .unwrap();
+        revoke_local_credential(&state, &epoch);
         drop(epoch);
     } else {
         state.human.close_contexts();

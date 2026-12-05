@@ -84,11 +84,12 @@ test("chaque refus du contrôle reste distinct : conflit, permission, indisponib
   }
 });
 
-test("un reçu qui ne répond pas l’opération demandée est une rupture de contrat, pas un succès", async () => {
+test("un reçu de préparation 2xx divergent conserve un résultat incertain et permet le rejeu", async () => {
   const client = make(async (path) => isIdentity(path) ? Response.json(launchIdentity()) : Response.json(prepareReceipt({ operation_id: secondUuid })));
   try {
     await ready(client);
-    await assert.rejects(client.sessionPrepare(prepareRequest), HumanContractError);
+    await assert.rejects(client.sessionPrepare(prepareRequest), error =>
+      error instanceof HumanApiError && error.status === 502 && error.code === "prepare_receipt_unavailable");
   } finally { client.close(); }
 });
 
@@ -109,5 +110,50 @@ test("un reçu de lancement 2xx illisible laisse le résultat inconnu", async ()
     await ready(client);
     await assert.rejects(client.sessionLaunch(launchRequest), (error) =>
       error instanceof HumanApiError && error.status === 502 && error.code === "launch_receipt_unavailable");
+  } finally { client.close(); }
+});
+
+test("la découverte lit une seule page dans le contexte sélectionné et exige un reçu sans champs privés", async () => {
+  const page = { version: 1, context_id: "context-launch", authorization_version: "a".repeat(64), evaluated_at: future,
+    count_scope: "page", items: [{ launch_target_id: secondUuid, revision: "7", display_name: "Atelier שְׁלוֹם" }], has_more: true,
+    next_cursor: "1".repeat(1082), read_receipt: { request_id: uuid, audit_event_id: secondUuid, received_at: future } };
+  const requests = [];
+  let body = page;
+  const client = make(async (path, options) => {
+    if (isIdentity(path)) return Response.json(launchIdentity());
+    requests.push({ path, context: options.headers["X-AiGuard-Context"], method: options.method });
+    return Response.json(body);
+  });
+  try {
+    await ready(client);
+    const first = await client.sessionTargets();
+    assert.deepEqual(first, page);
+    assert.deepEqual(requests[0], { path: "/api/v1/human/owned/sessions/targets?limit=25", context: "context-launch", method: "GET" });
+    body = { ...page, items: [{ ...page.items[0], display_name: null }] };
+    assert.equal((await client.sessionTargets(first.next_cursor)).items[0].display_name, null);
+    assert.ok(requests[1].path.endsWith("cursor=" + first.next_cursor));
+    for (const delta of [{ read_receipt: {} }, { items: [{ ...page.items[0], argv: [] }] },
+      { items: [{ ...page.items[0], display_name: "/private/path" }] }]) {
+      body = { ...page, ...delta };
+      await assert.rejects(client.sessionTargets(), HumanContractError);
+    }
+    body = { ...page, context_id: "other-context" };
+    await assert.rejects(client.sessionTargets(), error => error instanceof HumanApiError && error.status === 403);
+    assert.equal(client.context, null);
+  } finally { client.close(); }
+});
+
+test("la préparation conserve une révision au-delà de la précision des nombres JavaScript", async () => {
+  const exact = 9223372036854775807n;
+  const client = make(async (path, options) => {
+    if (isIdentity(path)) return Response.json(launchIdentity());
+    assert.match(options.body, /"expected_target_revision":9223372036854775807/);
+    const raw = JSON.stringify(prepareReceipt()).replace('"target_revision":7', '"target_revision":9223372036854775807');
+    return new Response(raw, { headers: { "Content-Type": "application/json" } });
+  });
+  try {
+    await ready(client);
+    const result = await client.sessionPrepare({ ...prepareRequest, expected_target_revision: exact });
+    assert.equal(result.target_revision, exact);
   } finally { client.close(); }
 });

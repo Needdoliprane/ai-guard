@@ -27,7 +27,6 @@ use super::super::capture::shown;
 use super::stopped;
 use crate::{control_fs, runtime::retained_cli::Interruption};
 use anyhow::{Context, Result, bail, ensure};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     ffi::{CString, OsStr},
@@ -323,7 +322,7 @@ fn admit(facts: &Metadata, file: &File) -> Result<()> {
 /// Streams the whole file through SHA-256; a stop request is looked at every
 /// 8 MiB. The length read must be the length observed before.
 fn hash(file: &mut File, length: u64, stop: Option<&Interruption>) -> Result<String> {
-    let mut digest = Sha256::new();
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = vec![0_u8; BUFFER_BYTES];
     let mut total = 0_u64;
     let mut next_check = STOP_INTERVAL;
@@ -345,7 +344,7 @@ fn hash(file: &mut File, length: u64, stop: Option<&Interruption>) -> Result<Str
         }
     }
     ensure!(total == length, "the artefact shrank while it was hashed");
-    Ok(hex::encode(digest.finalize()))
+    Ok(hex::encode(digest.finish().as_ref()))
 }
 
 /// Name, length and SHA-256 of one artefact, read under the policy above.

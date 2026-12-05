@@ -14,8 +14,8 @@ import { SessionLaunchView } from "../src/session-launch-view.ts";
 import { JournalStore } from "../src/journal-store.ts";
 import { discoveryRequestAllowed, readDiscoveryConfig } from "./browser_oidc_live.mjs";
 import { requestAllowed, readRefreshConfig } from "./browser_oidc_refresh.mjs";
-import { catalogue, context, errorResponse, identity, own, secondUuid, tenantScope, uuid, worker, workerIdentity, workerPage } from "./human-fixtures.mjs";
-import { configurationBody, membershipPage, quotaBody, usagePage } from "./admin-fixtures.mjs";
+import { catalogue, context, errorResponse, identity, own, secondUuid, tenantScope, uuid, worker, workerIdentity, workerObservation, workerPage } from "./human-fixtures.mjs";
+import { configurationBody, membership, membershipPage, membershipReceipt, quotaBody, usagePage } from "./admin-fixtures.mjs";
 import { installNodes } from "./session-dom-fixture.mjs";
 import { eventOf, recentPage, sessionId } from "./supervision-fixtures.mjs";
 
@@ -76,6 +76,11 @@ test("07-001 / 07-002 / 07-003 / 07-004 / 07-006 / 07-012 / 07-017 : règles CSS
   const overview = readText("src/overview.css");
   const supervision = readText("src/supervision.css");
 
+  // An operator-supplied OIDC provider label can contain 128 unbroken characters.
+  const ssoButton = style.match(/\.login-sso-connect\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(ssoButton, /white-space:\s*normal/);
+  assert.match(ssoButton, /overflow-wrap:\s*anywhere/);
+
   // 07-001: no blanket overflow-wrap: anywhere on .human-page; nowrap on thead th; mobile cards for .ov-groups.
   assert.doesNotMatch(human, /\.human-page\s*\{[^}]*overflow-wrap\s*:\s*anywhere/);
   assert.match(overview, /\.ov-groups thead th\s*\{[^}]*white-space:\s*nowrap/);
@@ -90,6 +95,8 @@ test("07-001 / 07-002 / 07-003 / 07-004 / 07-006 / 07-012 / 07-017 : règles CSS
   assert.match(supervision, /\.sv-table-journal th:nth-child\(4\)\s*\{\s*width:\s*19%;\s*\}/);
   assert.match(supervision, /@media\s*\(max-width:\s*1100px\)[\s\S]*\.sv-table-journal/);
   assert.match(supervision, /\.sv-table td \.badge,\s*\.sv-table td \.button\s*\{\s*white-space:\s*nowrap;\s*\}/);
+  assert.match(supervision, /#sv-worker-order\s*\{[^}]*padding-inline-end:/);
+  assert.match(supervision, /\.sv-field:has\(#sv-worker-order\)\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
 
   // 07-004: nowrap on table buttons/badges, min-widths for État & Détail, flex: none on info-strip button at all widths.
   assert.match(human, /\.human-page td \.button,\s*\.human-page td \.badge\s*\{\s*white-space:\s*nowrap;\s*\}/);
@@ -473,17 +480,19 @@ test("07-005 / 08-003 / 08-004 / 08-010 / 06-002 : HumanDashboard focus post-log
   assert.ok(notice && !notice.hidden);
   assert.equal(notice.textContent, "Choisissez un contexte autorisé en cours de validité.", "motif serveur traduit en français");
   assert.ok(scrollCalls.length > 0 && scrollCalls.at(-1).top === 0, "scroll vers le haut pour révéler la notice sous les barres fixes");
+  assert.equal(notice.getAttribute("role"), "alert");
   assert.equal(document.activeElement, notice, "focus déplacé sur .notice (role=alert)");
 });
 
-async function openWorkerRegistry(t, readWorkers) {
+async function openWorkerRegistry(t, readWorkers, readRecent = null) {
   let dashboard;
   t.after(() => dashboard?.close());
   const account = workerIdentity();
-  account.contexts[0].operations = catalogue({ workers_read: tenantScope });
+  account.contexts[0].operations = catalogue({ workers_read: tenantScope, ...(readRecent ? { events_read_metadata: own } : {}) });
   const root = installNodes(t, { fetch: async (path) => {
     if (path === "/api/v1/human/identity") return Response.json(account);
     if (path === "/api/v1/human/workers?limit=25") return readWorkers();
+    if (readRecent && path.startsWith("/api/v1/human/events/recent?")) return readRecent(path);
     assert.fail("Lecture inattendue : " + path);
   } });
   dashboard = new HumanDashboard(root, "fixture-worker-registry", {
@@ -495,6 +504,45 @@ async function openWorkerRegistry(t, readWorkers) {
   await tick();
   return root;
 }
+
+test("du détail worker au Journal limité, le retour ne rouvre qu’une ligne relue dans ce contexte", async (t) => {
+  let items = [worker()], workerReads = 0, journalReads = 0;
+  const root = await openWorkerRegistry(t, () => {
+    workerReads++; return Response.json(workerPage(items));
+  }, (path) => {
+    journalReads++;
+    const query = new URL(path, "http://localhost").searchParams;
+    assert.equal(query.get("resource_id"), secondUuid);
+    assert.equal(query.get("resource_kind"), "session");
+    return Response.json(recentPage([], { context_id: "context-workers" }));
+  });
+  const control = (key) => root.querySelector(`[data-focus-key="${key}"]`);
+  const open = control(`human-worker-${uuid}`); open.focus(); open.click();
+  control("worker-session-journal").click(); await tick();
+  assert.equal(journalReads, 1);
+  assert.ok(control("journal-return"));
+  control("journal-return").click(); await tick();
+  assert.equal(workerReads, 2);
+  assert.ok(root.querySelector("dialog"));
+  assert.equal(document.activeElement, control("worker-session-journal"));
+  control("worker-session-journal").click(); await tick();
+  items = [];
+  control("journal-return").click(); await tick();
+  assert.equal(root.querySelector("dialog"), null);
+  assert.equal(control(`human-worker-${uuid}`), null);
+});
+
+test("Workers réserve le code de sortie lisible à une observation de fin cohérente", async (t) => {
+  const active = worker({ state: "running", last_observation: workerObservation({ status: "running", running: true,
+    finished_at: null, finished_at_status: "absent", exit_code: "0" }) });
+  const ended = worker({ worker_id: secondUuid, state: "terminal", last_observation: workerObservation({ exit_code: "9007199254740993" }) });
+  const root = await openWorkerRegistry(t, () => Response.json(workerPage([active, ended])));
+  const rows = root.querySelector("tbody").querySelectorAll("tr");
+  assert.match(rows[0].textContent, /Code de sortie\s*: Fin non confirmée/);
+  assert.match(rows[1].textContent, /Code de sortie\s*: 9007199254740993/);
+  root.querySelector(`[data-focus-key="human-worker-${uuid}"]`).click();
+  assert.match(root.querySelector("dialog").textContent, /Code de sortie\s*: Fin non confirmée/);
+});
 
 test("le registre Workers traduit les états et affiche les réservations dans des unités lisibles", async (t) => {
   const items = [
@@ -636,5 +684,50 @@ test("la pagination des allocations rejoint l’unique commande Actualiser du da
   // A command temporarily unavailable in the shell cannot receive keyboard focus.
   root.querySelector('[data-focus-key="human-refresh"]').disabled = true;
   previous.focus(); previous.click(); await tick();
+  assert.equal(document.activeElement, root.querySelector("h1"));
+});
+
+for (const replay of [false, true]) test(`le reçu d’appartenance est annoncé comme succès après ${replay ? "rejeu explicite" : "confirmation"}`, async (t) => {
+  let dashboard; t.after(() => dashboard?.close());
+  const admin = { ...context("c".repeat(64), "administration"),
+    capabilities: ["read_metadata", "read_memberships", "manage_memberships"],
+    operations: catalogue({ memberships_read: tenantScope, memberships_manage: ["granted", "tenant", "available"] }) };
+  const member = membership();
+  let attempts = 0;
+  const root = installNodes(t, { fetch: async (path, options) => {
+    if (path.endsWith("/identity")) return Response.json({ ...identity(), contexts: [admin] });
+    if (path.startsWith("/api/v1/human/admin/memberships?")) return Response.json(membershipPage(admin.id));
+    if (options.method === "POST") {
+      attempts++;
+      if (replay && attempts === 1) throw new TypeError("fixture response lost");
+      return Response.json(membershipReceipt(JSON.parse(options.body).operation_id, member.membership_id));
+    }
+    assert.fail("Lecture inattendue " + path);
+  } });
+  dashboard = new HumanDashboard(root, "fixture-owner", {
+    brand: () => document.createElement("span"), themeButton: () => document.createElement("button"),
+  }, () => assert.fail("Déconnexion inattendue"));
+  const control = key => root.querySelector(`[data-focus-key="${key}"]`);
+  await dashboard.start();
+  control("context-0").click(); await tick();
+  control("human-nav-memberships").click(); await tick();
+  control(`ov-member-${member.membership_id}`).click();
+  const active = control("dg-active");
+  active.checked = false; active.dispatchEvent(new Event("change"));
+  control("dg-review").click();
+  control("dg-confirm").click(); await tick();
+  if (replay) {
+    const warning = root.querySelector(".notice");
+    assert.equal(warning.getAttribute("role"), "alert");
+    assert.ok(!warning.hidden && !warning.className.includes("notice-success"));
+    const retry = root.descendants().find(node => node.tag === "button" && node.textContent.startsWith("Réessayer la même opération"));
+    assert.ok(retry);
+    retry.click(); await tick();
+  }
+  assert.equal(attempts, replay ? 2 : 1);
+  const notice = root.querySelector(".notice");
+  assert.match(notice.textContent, /position d’audit 250/);
+  assert.equal(notice.getAttribute("role"), "status");
+  assert.ok(notice.className.split(" ").includes("notice-success"));
   assert.equal(document.activeElement, root.querySelector("h1"));
 });

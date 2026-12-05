@@ -14,7 +14,7 @@ test("le catalogue statique couvre exactement les opérations du contrat, dans l
   const classes = Object.fromEntries(Object.entries(OPERATION_FACTS).map(([operation, facts]) => [operation, facts.class]));
   assert.deepEqual(classes, {
     resources_read: "read_metadata", events_read_metadata: "read_metadata", events_read_content: "read_content", events_export: "export",
-    events_stream: "read_metadata", summary_read: "read_metadata", brokers_read: "admin_read", workers_read: "admin_read",
+    events_stream: "read_metadata", journal_trends_read: "read_metadata", summary_read: "read_metadata", brokers_read: "admin_read", workers_read: "admin_read",
     quota_read: "admin_read", usage_read: "admin_read", memberships_read: "admin_read",
     configuration_read: "admin_read", memberships_manage: "mutation", grants_manage: "mutation", launch_approve: "mutation",
     session_launch_prepare: "mutation", session_launch: "mutation", session_message_send: "mutation", session_messages_read: "read_content",
@@ -22,7 +22,7 @@ test("le catalogue statique couvre exactement les opérations du contrat, dans l
     egress_grants_read: "read_metadata", egress_coverage_read: "read_metadata", egress_summary_read: "read_metadata",
     egress_grant_approve: "mutation", egress_grant_revoke: "mutation" });
   assert.deepEqual(OPERATION_ORDER.filter((operation) => OPERATION_FACTS[operation].resourceAcl), ["resources_read", "events_read_metadata",
-    "events_read_content", "events_export", "events_stream", "grants_manage", "launch_approve", "session_launch_prepare", "session_launch", "session_message_send",
+    "events_read_content", "events_export", "events_stream", "journal_trends_read", "grants_manage", "launch_approve", "session_launch_prepare", "session_launch", "session_message_send",
     "session_messages_read", "session_attribution_read", "egress_policies_read", "egress_attempts_read", "egress_grants_read",
     "egress_coverage_read", "egress_summary_read"]);
   for (const facts of Object.values(OPERATION_FACTS)) assert.ok(facts.label && facts.description && !facts.description.endsWith("."));

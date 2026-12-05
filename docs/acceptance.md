@@ -53,7 +53,7 @@ Certains tests HTTP ouvrent un port loopback éphémère. Le navigateur exige Ch
 | 17 | Docker / Podman | Smoke réel explicite, puis scénarios négatifs, pour chaque moteur et plateforme | UID, réseau, mounts, capacités, limites, copie/export et non-effet vérifiés ; quatre rapports Docker/Podman × Linux x86_64/macOS ARM64. |
 | 18 | Front/API | Faux credentials, viewer en écriture, identité A/B, XSS, requête cross-site, export et clavier | Refus côté serveur, rendu texte, isolation des données, états d'erreur utilisables et accessibilité vérifiée ; exposition distante qualifiée séparément. |
 
-Le smoke existant `runtime_smoke` est ignoré par défaut. Le lancer explicitement après préparation du moteur, des images et du gateway selon [operations.md](operations.md) et [engineering/TEST_STRATEGY.md](engineering/TEST_STRATEGY.md). Il ne couvre pas à lui seul l'ensemble de la matrice.
+Le smoke `runtime_smoke::real_owned_broker_execution_denial_and_export` est ignoré par défaut et passe par le broker V1 owned. Le lancer uniquement avec un banc privé préprovisionné, une image locale et un moteur explicitement sélectionné, selon [engineering/LOCAL_CLOUD_TESTS.md](engineering/LOCAL_CLOUD_TESTS.md). Il vérifie une exécution, un refus, l’inventaire sans effet et l’export ; il ne couvre pas à lui seul l'ensemble de la matrice.
 
 ## Acceptation transversale du produit
 

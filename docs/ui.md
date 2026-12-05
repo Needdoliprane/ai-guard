@@ -44,6 +44,35 @@ unknown/unavailable and mismatches stay explicit. Initial/manual refresh adds
 no release discovery, readiness claim, updater or replacement of active
 sessions. Candidate validation and visual evidence remain NOT_RUN here.
 
+## Cibles de lancement, recherche et tendances
+
+### Choisir une cible dans Sessions
+
+Dans le contexte personnel, **Choisir une cible autorisée** propose les cibles actives de l’organisation pour lesquelles le compte possède `LaunchSession` et figure parmi les initiateurs. Le nom court est facultatif. L’opérateur peut renseigner `target.display_name` dans le document privé de provisionnement. Une cible sans nom est identifiable par sa référence opaque. Sélectionner une option renseigne l’identifiant et la révision. **Préparer le lancement** demande ensuite au contrôle de vérifier à nouveau cette paire et les droits du compte. La confirmation reste une action distincte.
+
+La lecture paginée `GET /api/v1/human/owned/sessions/targets` rend l’identifiant, la révision et le nom publiable avec un reçu. Le navigateur efface les options au changement de contexte. Chaque page examine jusqu’à 256 cibles. Une page vide peut proposer de poursuivre. Une traversée terminée sans aucune option indique qu’aucune cible active n’a été trouvée pour ce compte. La saisie manuelle permet de présenter une référence connue si la découverte échoue. Après un changement de révision, relire les cibles avant de préparer à nouveau.
+
+Pour retrouver un reçu, ouvrir **Reprendre une préparation existante**, saisir l’UUID de l’**Opération de préparation** et choisir **Relire la préparation**. Cette action consulte le reçu conservé par le contrôle via `GET /api/v1/human/owned/sessions/preparations/{operation_id}`. Le contrôle revalide le droit `LaunchSession` dans le contexte personnel actuel et vérifie que l’identité, l’appartenance et l’organisation correspondent à celles de la préparation. Pour une préparation OIDC, il vérifie aussi que la session d’authentification et sa génération sont celles d’origine. Le reçu affiche la cible, la révision retenue et l’échéance. Si l’échéance est passée, la carte indique **Expirée** et désactive la confirmation. Il faut une nouvelle préparation pour lancer la cible.
+
+### Parcourir les registres
+
+Dans **Brokers**, **Workers**, **Ressources** et **Utilisateurs**, le filtre instantané et le tri portent sur les lignes déjà chargées. **Rechercher sur le contrôle** recommence la lecture à la première page et transmet `q` au registre. Le texte comporte de 1 à 64 caractères. Les lettres, chiffres, espaces intérieurs et signes `- _ . @` sont acceptés. La recherche compare sans distinction de casse les métadonnées publiables dans le contexte courant. Le curseur est lié au texte recherché et aux droits. **Effacer la recherche** reprend le registre à sa première page.
+
+Chaque requête de recherche examine au plus 256 positions candidates. Une page peut donc contenir zéro correspondance et proposer une page suivante. Le nombre affiché et le reçu portent sur la page retournée. Le contrôle réévalue les droits et applique son budget durable à chaque lecture.
+
+### Lire les tendances du Journal
+
+La répartition locale compte jusqu’aux 25 événements les plus récents parmi les lignes chargées qui passent les filtres. **Lire les tendances** interroge séparément `GET /api/v1/human/journal/trends?window=…` lorsque le contexte offre `journal_trends_read`. Le serveur groupe les événements lisibles selon leur date de réception UTC. La première borne de chaque tranche est incluse et la dernière exclue.
+
+| Fenêtre | Tranches |
+|---|---|
+| 1 heure | 12 de 5 minutes |
+| 6 heures | 12 de 30 minutes |
+| 24 heures | 24 de 1 heure |
+| 7 jours | 7 de 24 heures |
+
+Le contrôle examine jusqu’à 4 096 positions du journal. Lorsqu’une archive ou cette limite peut masquer une réception de la tranche, ou qu’une couverture partielle est signalée, la tranche porte la mention **Couverture indéterminée**. Les hachures et le tableau rendent cet état explicite. Pour les tranches couvertes, le graphique et le tableau utilisent les mêmes effectifs de décisions autorisées, refusées, à revoir ou sans décision précisée. Les flèches parcourent les tranches. Chaque lecture a un reçu et une date d’évaluation. Un changement de contexte retire la série.
+
 ## Créer et intervenir sur une session — cible autorisée le 15 novembre 2026
 
 Le [contrat FR](engineering/SESSION_CONTROL.fr.md) et le [contrat EN](engineering/SESSION_CONTROL.md) rendent obligatoires deux actions nominatives : Nouvelle session et Envoyer une consigne. Le plan de contrôle durable et les vues owned sont implémentés (préparation/lancement retenus, consigne enregistrée/transmise/acquittée/inconnue, idempotence par opération stable, permissions distinctes côté serveur) ; la qualification de bout en bout sur runtimes et fournisseurs réels reste à conduire et n’est pas acquise par les seuls tests fixture. Cette section n’étend pas rétroactivement le périmètre qualifié.
@@ -136,7 +165,9 @@ Différences avec les registres exacts **Brokers**, **Workers** et **Fédératio
 
 La destination **Journal** liste les événements autorisés du contexte, les plus récents d'abord (`GET /api/v1/human/events/recent`, 100 par page, fenêtre de 1 000). Lorsque le profil sert le direct, le flux démarre à la position renvoyée avec la page lue. Il insère les nouveaux événements en tête sans rejouer l'historique ni créer de doublon, et affiche son état (connexion, connecté, reconnexion, suspendu onglet masqué, refusé, arrêté). Une indisponibilité temporaire annoncée par le contrôle (`retry`) est une déconnexion : le flux est rouvert depuis la dernière position livrée, avec un délai croissant et six tentatives au plus, puis s'arrête en le disant. La limite à une ressource est son seul filtre serveur. Les vues **Ressources** et **Événements** gardent leur lecture depuis le plus ancien. Leur flux part du début de l'historique autorisé sur les profils qui le servent.
 
-Dans le profil SQLite owned sur Store 14 ou 15, le **Journal** affiche l’historique des métadonnées autorisées, les plus récentes d’abord, puis le direct en métadonnées depuis la position scellée par cette page (29 novembre 2026). Le contenu et l’export restent indisponibles pour ce profil, comme l’annonce le catalogue servi par Rust ; le marqueur `snapshot_only` n’est plus émis. Avec le gateway et le dashboard de la même version, ouvrir **Métadonnées** dans **Ressources**, puis **Détails** sur une ligne d’**Événements** pour consulter le détail audité de cette entrée autorisée. [Guide du profil owned](setup/identity/OWNED_SOURCES.fr.md)
+Sur une source SQLite native en format 15 ou 16, le **Journal** et son flux en direct affichent les métadonnées autorisées. Depuis **Workers** ou le **Canal de conversation**, le lien de session ouvre le Journal limité à cette référence. Le retour au détail relit l’identifiant dans le même contexte. Les détails proposent la copie explicite des identifiants publiés de session, worker, broker et reçu. Dans **Quotas et usage**, un produit mémoire-durée s’exprime en Gio·s et le tri s’applique à la page affichée.
+
+Dans **Ressources**, choisir la ressource puis ouvrir ses événements. Le serveur vérifie les capacités du compte et les permissions propres à la ressource pour chaque lecture, y compris au passage à la page suivante. Le détail de contenu nécessite la référence de la ressource ou l’identifiant exact d’un événement. L’export de contenu demande les droits de métadonnées, de contenu et d’export sur la ressource choisie. Le téléchargement est proposé après réception de toutes les pages et de leurs reçus. Une révocation retire la sélection. L’épuisement du budget ou un préfixe d’historique archivé interrompt l’export avant téléchargement. Le catalogue du contexte indique les opérations offertes par le profil de stockage. [Guide du profil owned](setup/identity/OWNED_SOURCES.fr.md)
 
 Après l'expiration d'un contexte (300 secondes au plus, jamais renouvelé), les données sont retirées et l'identité relue. Si le contrôle propose exactement un contexte de même attribution, la liste des contextes offre **Reprendre la supervision · …** ou **Reprendre le journal · …**, bouton qui reçoit le focus ; aucune donnée n'est lue avant ce clic, qui rétablit la vue et les filtres saisis. L'offre a la durée du contexte proposé : passé ce délai elle le dit, et le clic relit alors les accès avant de rouvrir la vue sur le contexte équivalent proposé à ce moment, en répétant cette lecture sans autre clic tant que le contrôle propose encore le contexte expiré (trois lectures automatiques au plus pour chaque clic) ; un onglet masqué avant la réouverture de la vue met fin à cette confirmation, même si le contrôle propose entre-temps un contexte valide : rien ne se rouvre et aucune de ces relectures ne démarre onglet masqué, la page le dit, et au retour sur l'onglet les accès sont relus : la reprise est proposée de nouveau, avec le focus et pour un nouveau clic, si le contrôle propose alors un contexte de même attribution ; onglet masqué, il ne reste que la fin d'une lecture déjà en vol et, à la perte du contexte, le retrait immédiat de ses données suivi d'une lecture d'identité ; un renouvellement de session OIDC est nommé comme tel, pas comme une expiration. Révocation, changement de droits, refus, déconnexion et navigation volontaire n'offrent aucune reprise.
 
@@ -194,6 +225,8 @@ Fonctionnement de l’authentification nominative locale/OIDC dans le dashboard 
 La CSP du serveur de développement est adaptée uniquement aux styles injectés par Vite : un nonce aléatoire par lancement est fourni à Vite et à la directive `style-src`. Les WebSockets sont limités aux adresses locales de développement. Le bundle de production conserve une politique sans scripts ni styles inline.
 
 ## Contrat HTTP (historique `viewer` retiré en D-6)
+
+Dans **Quotas et usage**, l’opérateur peut afficher 1, 10, 25 ou 50 allocations terminales par page. La valeur initiale est 50. Un changement de taille relit la première page et efface les anciens curseurs. Les commandes de page suivante et précédente conservent la taille sélectionnée. Après un épuisement du budget, la reprise passe par l’action explicite d’actualisation.
 
 Les contrats frontend nominatifs actifs sont dans `front/src/human-model.ts`, `front/src/human-owned-brokers.ts`, `front/src/summary-model.ts`, `front/src/admin-model.ts`, `front/src/session-launch-model.ts` et `front/src/session-message-model.ts`. Le client ne consomme plus aucune route historique `viewer` (`/api/overview`, `/api/agents`, `/api/sandboxes`, `/api/events`, `/api/stream`, `/api/export`, `/api/integrity`, `/api/v1/workers`, `/api/v1/quota`, `/api/v1/usage`) ; il utilise exclusivement `/api/v1/human/*` et `/api/v1/public/build-status` (ainsi que `/auth/oidc/*` lorsque le SSO est configuré).
 

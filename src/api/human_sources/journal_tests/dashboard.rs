@@ -148,14 +148,12 @@ async fn owned_dashboard_events_metadata_forwards_exact_get_without_identity_pro
     for (method, path) in [
         ("HEAD", "/api/v1/human/events".to_owned()),
         ("HEAD", detail_path.clone()),
-        ("GET", format!("{detail_path}?view=content")),
         (
             "GET",
             format!("{detail_path}?view=metadata&cursor=synthetic"),
         ),
         ("GET", noncanonical),
         ("GET", format!("/api/human/events/{event}")),
-        ("GET", "/api/v1/human/export".to_owned()),
         ("GET", "/api/v1/human/stream?view=content".to_owned()),
         ("HEAD", "/api/v1/human/stream".to_owned()),
     ] {

@@ -66,7 +66,7 @@ async function mount(t, replies, { usageAccess = () => served, offeredId = () =>
   sharedRefresh.dataset.focusKey = "human-refresh";
   const openView = (id) => {
     view = new UsageView({ context: api.selectContext(id),
-      quota: (signal) => api.quota(signal), usage: (cursor, signal) => api.usage(cursor, signal),
+      quota: (signal) => api.quota(signal), usage: (cursor, signal, limit) => api.usage(cursor, signal, limit),
       focusRefresh: () => sharedRefresh.focus(), budgetStopped: () => api.readBudgetStopped, onReadStateChange: () => {}, onAccessDoubt: () => { doubts++; } });
     return view;
   };
@@ -279,6 +279,7 @@ test("owned : quota seul conserve un reçu unique et explique l’absence d’us
     { usageAccess: () => ["granted", "tenant", "profile_unavailable"] });
   await view.refresh();
   assert.deepEqual(paths(calls), [quotaPath]);
+  assert.doesNotMatch(view.element.textContent, /Allocations par page/);
   assert.equal(view.element.dataset.state, "ready");
   assertStamp(view.element.children.find((child) => child.className === "ov-status"), initialQuota);
   assert.match(panels(view)[1].textContent, /profil de sources/);
@@ -303,8 +304,24 @@ test("Les allocations positives sous l’unité restent distinctes d’un zéro 
   assert.equal(short[2].children[0].textContent, "< 1 s");
   assert.equal(short[2].children[0].getAttribute("aria-hidden"), "true");
   assert.equal(short[2].children.find((child) => child.className === "sr-only").textContent, "Moins d’une seconde, 500\u202f000\u202f000 ns.");
-  assert.deepEqual(short.slice(3, 5).map((cell) => cell.textContent), ["< 1", "< 0,1 Gio"]);
-  assert.deepEqual(zero.slice(2, 5).map((cell) => cell.textContent), ["0 s", "0", "0,0 Gio"]);
+  assert.deepEqual(short.slice(3, 5).map((cell) => cell.textContent), ["< 1", "< 0,1 Gio·s"]);
+  assert.deepEqual(zero.slice(2, 5).map((cell) => cell.textContent), ["0 s", "0", "0,0 Gio·s"]);
+
+  // Both values round to the same Number and whole seconds. Sort the original decimal nanoseconds.
+  items[0] = { ...items[0], duration_ns: "9007199254740993", memory_byte_nanoseconds: "107374182400000000" };
+  items[1] = { ...items[1], duration_ns: "9007199254740992" };
+  await view.refresh();
+  const usagePanel = panels(view)[1];
+  const sortedTable = usagePanel.children.find((child) => child.className === "ov-scroll").children[0];
+  assert.equal(sortedTable.children.find((child) => child.tag === "tbody").children[0].children[4].textContent, "0,1 Gio·s");
+  const headers = sortedTable.children.find((child) => child.tag === "thead").children[0].children;
+  const controls = usagePanel.children.find((child) => child.className === "allocation-page-tools");
+  const sort = controls.children[1].children.find((child) => child.tag === "select");
+  const order = () => sortedTable.children.find((child) => child.tag === "tbody").children.map((row) => row.dataset.attemptId);
+  sort.value = "short"; sort.dispatchEvent(new Event("change"));
+  assert.deepEqual(order(), [secondUuid, uuid]); assert.equal(headers[2].getAttribute("aria-sort"), "ascending");
+  sort.value = "long"; sort.dispatchEvent(new Event("change"));
+  assert.deepEqual(order(), [uuid, secondUuid]); assert.equal(headers[2].getAttribute("aria-sort"), "descending");
 
   replies[usagePath] = () => Response.json(initialUsage);
   await view.refresh();
@@ -376,4 +393,48 @@ test("la pagination des allocations conserve la position de la dernière page lu
   await navigate("Allocations suivantes"); await navigate("Allocations suivantes"); await navigate("Première page");
   assert.deepEqual(paths(calls).filter((path) => path !== quotaPath),
     [usagePath, secondPath, thirdPath, usagePath, secondPath, thirdPath, usagePath]);
+});
+
+test("changer la taille des allocations retire les anciens curseurs et conserve le budget de lecture", async (t) => {
+  const afterFifty = "ab".repeat(16), afterOne = "cd".repeat(16);
+  const page = (number, cursor = null) => Response.json({
+    ...usagePage(adminId, stamp(number)), has_more: cursor !== null, next_cursor: cursor,
+  });
+  const replies = {
+    [quotaPath]: () => Response.json(initialQuota),
+    [usagePath]: () => page(1, afterFifty),
+    [adminUrls.usage(afterFifty)]: () => page(2),
+    [adminUrls.usage(null, 1)]: () => page(3, afterOne),
+    [adminUrls.usage(afterOne, 1)]: () => page(4),
+    [adminUrls.usage(null, 10)]: () => errorResponse(429, "audit_read_budget_exhausted", "contact_operator"),
+  };
+  const { view, api, calls } = await mount(t, replies);
+  const usagePanel = () => panels(view)[1];
+  const select = () => usagePanel().children.find((child) => child.className === "allocation-page-tools").children
+    .flatMap((child) => child.children).find((child) => child.id === "allocation-page-size");
+  const paging = (label) => usagePanel().children.find((child) => child.tag === "button" && child.textContent === label);
+  async function clickPage(label) {
+    const button = paging(label); assert.ok(button); button.dispatchEvent(new Event("click")); await new Promise(setImmediate);
+  }
+  async function resize(limit) {
+    const control = select(); control.focus(); control.value = String(limit); control.dispatchEvent(new Event("change"));
+    await new Promise(setImmediate);
+  }
+  await view.refresh();
+  assert.equal(select().value, "50");
+  assert.deepEqual(select().children.map((option) => option.value), ["1", "10", "25", "50"]);
+  await clickPage("Allocations suivantes"); assert.ok(paging("Allocations précédentes"));
+  await resize(1);
+  assert.equal(document.activeElement.dataset.focusKey, "human-refresh");
+  assert.equal(paging("Allocations précédentes"), undefined);
+  assert.match(usagePanel().textContent, /Page 1 ·/);
+  await clickPage("Allocations suivantes"); assert.match(usagePanel().textContent, /Page 2 ·/);
+  await clickPage("Allocations précédentes"); assert.match(usagePanel().textContent, /Page 1 ·/);
+  await resize(10);
+  assert.equal(select().value, "10"); assert.equal(select().disabled, true);
+  assert.equal(api.readBudgetStopped, true);
+  assert.equal(usagePanel().dataset.state, "error"); assert.equal(paging("Allocations suivantes"), undefined);
+  await resize(25);
+  assert.deepEqual(paths(calls).filter((path) => path !== quotaPath),
+    [usagePath, adminUrls.usage(afterFifty), adminUrls.usage(null, 1), adminUrls.usage(afterOne, 1), adminUrls.usage(null, 1), adminUrls.usage(null, 10)]);
 });

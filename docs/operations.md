@@ -357,7 +357,7 @@ Aucun moteur Jev ne peut lever un refus impératif, une erreur d'audit ou une re
 cargo test --locked
 ```
 
-Les tests réels moteur (`tests/v1_native_e2e.rs`, `tests/runtime_smoke.rs`, `tests/runtime_confinement.rs`) exigent des images construites, un moteur rootless (ou exception `--allow-rootful-runtime` / `AGENTSANDBOX_TEST_ALLOW_ROOTFUL=1` explicitement retenue pour Docker Desktop) et sont consignés avec leurs preuves datées dans [VALIDATION.md](engineering/VALIDATION.md) et [TEST_STRATEGY.md](engineering/TEST_STRATEGY.md). Les tests unitaires Rust ne remplacent pas les essais de confinement réel sur chaque OS et moteur ciblé.
+Les tests réels moteur (`tests/v1_native_e2e.rs`, `tests/runtime_smoke.rs`, `tests/runtime_confinement.rs`) exigent des images construites, un moteur explicitement sélectionné (rootless recommandé) et sont consignés avec leurs preuves datées dans [VALIDATION.md](engineering/VALIDATION.md) et [TEST_STRATEGY.md](engineering/TEST_STRATEGY.md). Le smoke runtime consomme un banc V1 owned privé ; sa procédure est dans [LOCAL_CLOUD_TESTS.md](engineering/LOCAL_CLOUD_TESTS.md). Les tests unitaires Rust ne remplacent pas les essais de confinement réel sur chaque OS et moteur ciblé.
 
 ---
 

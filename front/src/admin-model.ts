@@ -45,10 +45,10 @@ export interface MembershipPage {
   version: 1; context_id: string; authorization_version: string; source: "tenant_identity_memberships"; consistency: "snapshot_per_page";
   evaluated_at: string; items: Membership[]; has_more: boolean; next_cursor: string | null; read_receipt: ReadReceipt;
 }
-export function parseMembershipPage(value: unknown, expected: { contextId: string; authorizationVersion: string }): MembershipPage {
-  closed(value, ["version", "context_id", "authorization_version", "source", "consistency", "evaluated_at", "items", "has_more", "next_cursor", "read_receipt"]);
+export function parseMembershipPage(value: unknown, expected: { contextId: string; authorizationVersion: string }, searching = false): MembershipPage {
+  closed(value, ["version", "context_id", "authorization_version", "source", "consistency", "evaluated_at", "items", "has_more", "next_cursor", "read_receipt", ...(searching ? ["count_scope"] : [])]);
   frame(value, expected);
-  require(value.source === "tenant_identity_memberships" && value.consistency === "snapshot_per_page" && Array.isArray(value.items) &&
+  require((!searching || value.count_scope === "page") && value.source === "tenant_identity_memberships" && value.consistency === "snapshot_per_page" && Array.isArray(value.items) &&
     value.items.length <= 100 && typeof value.has_more === "boolean" && cursor(value.next_cursor) && (value.next_cursor !== null) === value.has_more);
   const seen = new Set<string>();
   const items = value.items.map((item): Membership => {
@@ -91,11 +91,13 @@ export interface Allocation {
   source: { authority_id: string; runtime_kind: "docker" | "podman"; container_id: string; spec_hash: string; provenance: "observed" };
 }
 export interface UsagePage { evaluated_at: string; items: Allocation[]; has_more: boolean; next_cursor: string | null; read_receipt: ReadReceipt }
-export function parseUsagePage(value: unknown, expected: { contextId: string; authorizationVersion: string }): UsagePage {
+export const USAGE_PAGE_SIZES = [1, 10, 25, 50] as const;
+export type UsagePageSize = typeof USAGE_PAGE_SIZES[number];
+export function parseUsagePage(value: unknown, expected: { contextId: string; authorizationVersion: string }, limit = 100): UsagePage {
   closed(value, ["version", "context_id", "authorization_version", "evaluated_at", "source", "method_version", "billable", "items", "has_more", "next_cursor", "read_receipt"]);
   frame(value, expected);
   require(value.source === "tenant_terminal_allocations" && value.method_version === 1 && value.billable === false && Array.isArray(value.items) &&
-    value.items.length <= 100 && typeof value.has_more === "boolean" && cursor(value.next_cursor) && (value.next_cursor !== null) === value.has_more);
+    value.items.length <= limit && typeof value.has_more === "boolean" && cursor(value.next_cursor) && (value.next_cursor !== null) === value.has_more);
   const items = value.items.map((item): Allocation => {
     closed(item, ["attempt_id", "worker_id", "terminal_observation_id", "started_at", "finished_at", "duration_ns", "cpu_millicore_nanoseconds",
       "memory_byte_nanoseconds", "method_version", "billable", "source"]);
@@ -240,7 +242,10 @@ export function grantChangeBody(change: GrantChange, owner?: Principal): string 
 export const adminUrls = {
   memberships: (cursor: string | null) => `/api/v1/human/admin/memberships?${new URLSearchParams({ limit: "50", ...(cursor ? { cursor } : {}) })}`,
   quota: () => "/api/v1/human/admin/quota",
-  usage: (cursor: string | null) => `/api/v1/human/admin/usage?${new URLSearchParams({ limit: "50", ...(cursor ? { cursor } : {}) })}`,
+  usage: (cursor: string | null, limit: UsagePageSize = 50) => {
+    require(USAGE_PAGE_SIZES.includes(limit));
+    return `/api/v1/human/admin/usage?${new URLSearchParams({ limit: String(limit), ...(cursor ? { cursor } : {}) })}`;
+  },
   configuration: () => "/api/v1/human/admin/configuration",
   membershipChange: (membershipId: string) => { require(uuid(membershipId)); return `/api/v1/human/admin/memberships/${membershipId}`; },
   grant: (resource: ResourceRef) => { const ref = resourceRef(resource); return `/api/v1/human/admin/grants?${new URLSearchParams({ resource_kind: ref.kind, resource_id: ref.resource_id })}`; },

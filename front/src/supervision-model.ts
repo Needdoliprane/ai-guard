@@ -92,6 +92,14 @@ export function workerActivity(state: HumanWorker["state"]): WorkerActivity {
 }
 export const workerStateLabel: Record<HumanWorker["state"], string> = { reserved: "Réservé", preparing: "Préparation", created: "Créé",
   start_issued: "Démarrage émis", running: "Exécution relevée", stopping: "Arrêt demandé", terminal: "Terminé", in_doubt: "Incertain", cancelled: "Annulé" };
+/** Docker can report a raw zero while the process runs. Compare the DTO's canonical UTC timestamps at their original precision. */
+export function workerExitCodeLabel(observation: NonNullable<HumanWorker["last_observation"]>): string {
+  if ((observation.status !== "exited" && observation.status !== "dead") || observation.running !== false ||
+      observation.restart_count !== 0 || !observation.started_at || !observation.finished_at || observation.finished_at < observation.started_at) {
+    return "Fin non confirmée";
+  }
+  return observation.exit_code ?? "Non fourni";
+}
 export const activityLabel: Record<WorkerActivity, string> = { open: "Cycle ouvert", uncertain: "Incertain", ended: "Cycle clos" };
 export const associationLabel: Record<HumanWorkerAssociation["status"], string> = { registered: "Association historique", unregistered: "Autorité non enregistrée",
   authority_unknown: "Autorité inconnue", registry_unavailable: "Registre indisponible" };

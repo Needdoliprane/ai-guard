@@ -405,6 +405,9 @@ impl Operator {
             organization: "fixture",
             capabilities: [
                 HumanCapabilityV1::ReadMetadata,
+                HumanCapabilityV1::ReadContent,
+                HumanCapabilityV1::Export,
+                HumanCapabilityV1::LaunchSession,
                 HumanCapabilityV1::ReadBrokerRegistry,
                 HumanCapabilityV1::ReadWorkerRegistry,
             ]
@@ -479,7 +482,163 @@ fn a_native_store16_authenticates_and_profiles_its_local_operator() -> anyhow::R
             let profile =
                 store.modern_human_profile(access, &operator.principal, &Redactor::new(vec![]))?;
             assert!(profile.account.is_some());
+            assert!(profile.native_event_content);
             assert_eq!(profile.memberships.len(), 1);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn target_discovery_reopens_named_and_unnamed_targets_on_store15_and_store16() -> anyhow::Result<()>
+{
+    use crate::control::session_control::{
+        ProvisionSessionLaunchTargetV1, SessionLaunchTargetRecordV1,
+    };
+    use crate::identity::ContextModeV1;
+    for create in PROFILES {
+        let operator = Operator::provision(create)?;
+        let ids = [Uuid::new_v4(), Uuid::new_v4()];
+        {
+            let bundle = operator.native.open()?;
+            let token = bundle.owner.source_token(operator.source)?;
+            let epoch = bundle.owner.try_write_epoch()?;
+            for (id, name) in ids.into_iter().zip([None, Some("Atelier")]) {
+                let execution = crate::control::session_execution::test_material(
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    "local",
+                    "worker:local",
+                )
+                .execution;
+                let target = SessionLaunchTargetRecordV1 {
+                    version: 2,
+                    launch_target_id: id,
+                    revision: 1,
+                    tenant_id: TENANT.into(),
+                    organization_scope: "fixture".into(),
+                    display_name: name.map(str::to_owned),
+                    active: true,
+                    launchers: vec![operator.principal.clone()],
+                    execution: Some(execution),
+                };
+                if name.is_none() {
+                    assert!(serde_json::to_value(&target)?.get("display_name").is_none());
+                }
+                let cmd = ProvisionSessionLaunchTargetV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4(),
+                    expected_revision: 0,
+                    target,
+                };
+                bundle.stores[&operator.source]
+                    .provision_session_launch_target_scoped(&epoch, &token, &cmd)?;
+            }
+        }
+        operator.read_twice(|store, access, _| {
+            let scope = store.modern_authorize_human_context(
+                access,
+                &operator.principal,
+                &operator.membership_id,
+                1,
+                ContextModeV1::Personal,
+            )?;
+            let page =
+                store.session_launch_targets(access, &scope, 0, 25, &Redactor::new(vec![]))?;
+            assert!(!page.has_more);
+            assert_eq!(
+                serde_json::to_value(page.items)?,
+                serde_json::json!([
+                    {"launch_target_id":ids[0],"revision":"1","display_name":null},
+                    {"launch_target_id":ids[1],"revision":"1","display_name":"Atelier"}
+                ])
+            );
+            assert!(Uuid::parse_str(&page.receipt.audit_event_id).is_ok());
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn resource_content_export_reopens_on_store15_and_store16() -> anyhow::Result<()> {
+    use crate::identity::{
+        HumanReadViewV1, IdentityChangeV1, IdentityMutationV1, PrincipalRefV1, ResourceGrantV1,
+        ResourceKindV1, ResourceRefV1, TrustedControlComponentV1,
+    };
+    for create in PROFILES {
+        let operator = Operator::provision(create)?;
+        let resource = ResourceRefV1 {
+            kind: ResourceKindV1::Session,
+            resource_id: "native-export".into(),
+        };
+        let event_id = {
+            let bundle = operator.native.open()?;
+            let token = bundle.owner.source_token(operator.source)?;
+            let epoch = bundle.owner.try_write_epoch()?;
+            let store = &bundle.stores[&operator.source];
+            let actor = PrincipalRefV1::trusted_control(
+                bundle.owner.closure().installation_id,
+                TrustedControlComponentV1::Installer,
+            );
+            let mut event = crate::model::Event::new("fixture.content");
+            event.session_id = Some(resource.resource_id.clone());
+            event.data = serde_json::json!({"note": "temporary-test-marker"});
+            let id = event.id.clone();
+            store.seed_fixture_events_scoped(&epoch, &token, vec![event])?;
+            store.mutate_identity_scoped(
+                &epoch,
+                &token,
+                &IdentityMutationV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    actor,
+                    change: IdentityChangeV1::ResourceGrant {
+                        expected_revision: 0,
+                        grant: ResourceGrantV1 {
+                            version: 1,
+                            tenant_id: TENANT.into(),
+                            organization_scope: "fixture".into(),
+                            resource: resource.clone(),
+                            owner: operator.principal.clone(),
+                            revision: 1,
+                            active: true,
+                            shares: vec![],
+                        },
+                    },
+                },
+            )?;
+            id
+        };
+        let filter = crate::audit::HumanEventFilterV1 {
+            view: HumanReadViewV1::Content,
+            resource: Some(resource),
+            event_id: None,
+            export: true,
+            stream: false,
+        };
+        operator.read_twice(|store, access, scope| {
+            let page = store
+                .modern_human_events(
+                    access,
+                    scope,
+                    &filter,
+                    0,
+                    None,
+                    1,
+                    &Redactor::new(vec!["temporary-test-marker".to_owned()]),
+                )?
+                .page
+                .context("expected an audited export")?;
+            assert!(!page.has_more);
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items[0].metadata.id, event_id);
+            assert_eq!(
+                page.items[0].content.as_ref().unwrap().data["note"],
+                "[REDACTED]"
+            );
+            Uuid::parse_str(&page.receipt.audit_event_id)?;
             Ok(())
         })?;
     }
@@ -497,7 +656,14 @@ fn a_native_store16_serves_the_owned_human_broker_registry() -> anyhow::Result<(
     for create in PROFILES {
         Operator::provision(create)?.read_twice(|store, access, scope| {
             let frame = crate::audit::human_brokers::HumanBrokerFrameV1::new(&context, &version)?;
-            store.owned_human_brokers(access, scope, &frame, None, 10, &Redactor::new(vec![]))?;
+            store.owned_human_brokers(
+                access,
+                scope,
+                &frame,
+                None,
+                10.into(),
+                &Redactor::new(vec![]),
+            )?;
             Ok(())
         })?;
     }
@@ -511,7 +677,14 @@ fn a_native_store16_serves_the_human_worker_registry() -> anyhow::Result<()> {
     for create in PROFILES {
         Operator::provision(create)?.read_twice(|store, access, scope| {
             let frame = crate::audit::human_workers::HumanWorkerFrameV1::new(&context, &version)?;
-            store.modern_human_workers(access, scope, &frame, None, 10, &Redactor::new(vec![]))?;
+            store.modern_human_workers(
+                access,
+                scope,
+                &frame,
+                None,
+                10.into(),
+                &Redactor::new(vec![]),
+            )?;
             Ok(())
         })?;
     }

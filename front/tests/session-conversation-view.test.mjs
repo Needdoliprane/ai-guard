@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { register } from "node:module";
 import { test } from "node:test";
 import { catalogue, context, identity, own, page, resource, errorResponse, secondUuid, uuid } from "./human-fixtures.mjs";
+import { recentPage } from "./supervision-fixtures.mjs";
 import { installNodes } from "./session-dom-fixture.mjs";
 
 // Node loads the real dashboard modules; only the CSS side-effect imports are skipped.
@@ -28,7 +29,8 @@ const exactFacts = {
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 async function mount(t, read, write = () => assert.fail("aucun envoi attendu"),
-  receipt = () => assert.fail("aucune relecture de reçu attendue"), offered = contexts) {
+  receipt = () => assert.fail("aucune relecture de reçu attendue"), offered = contexts,
+  resources = () => [resource(secondUuid), shared]) {
   const calls = [];
   const accessReads = [];
   let dashboard;
@@ -41,8 +43,9 @@ async function mount(t, read, write = () => assert.fail("aucun envoi attendu"),
     }
     if (path.startsWith("/api/v1/human/resources")) {
       accessReads.push(path);
-      return Response.json(page(contextId, [resource(secondUuid), shared]));
+      return Response.json(page(contextId, resources()));
     }
+    if (path.startsWith("/api/v1/human/events/recent?")) return Response.json(recentPage([], { context_id: contextId }));
     calls.push({ path, method: options.method, contextId, signal: options.signal });
     if (path.startsWith(owned) && path.endsWith("/conversation")) return read(path);
     if (path === owned + "messages") return write(JSON.parse(options.body));
@@ -68,7 +71,7 @@ test("le délai de lecture du canal propose une relecture explicite", async (t) 
   const { root, click, calls } = await mount(t, () => { throw new DOMException("timeout", "TimeoutError"); });
   click("human-nav-resources");
   await tick();
-  click("resource-conversation-0");
+  click(`resource-conversation-${secondUuid}`);
   await tick();
   assert.match(root.textContent, /délai de lecture du canal est dépassé/);
   assert.equal(calls.length, 1);
@@ -88,8 +91,8 @@ test("la ligne propriétaire ouvre Sessions et seul le canal actif sélectionné
       input_epoch: request.expected_input_epoch, status: "queued", ack: null, audit_seq: 21, audit_hash: "d".repeat(64), replayed: false,
     });
   });
-  assert.equal(byKey("resource-conversation-1"), undefined, "la session partagée n’offre pas cette lecture");
-  click("resource-conversation-0");
+  assert.equal(byKey(`resource-conversation-${uuid}`), undefined, "la session partagée n’offre pas cette lecture");
+  click(`resource-conversation-${secondUuid}`);
   await tick();
   assert.deepEqual(calls.map(({ path, method, contextId }) => [path, method, contextId]), [[route, "GET", "context-a"]]);
   assert.match(root.textContent, /Canal de conversation.*Préparé/);
@@ -131,7 +134,7 @@ test("une lecture temporairement indisponible suspend l’envoi et préserve le 
   const { byKey, click } = await mount(t,
     () => unavailable ? errorResponse(503, "identity_unavailable") : Response.json(exactFacts),
     (request) => { sent.push(request); return errorResponse(503, "identity_unavailable"); });
-  click("resource-conversation-0");
+  click(`resource-conversation-${secondUuid}`);
   await tick();
   click("sc-select");
   byKey("sm-content").value = "Une opération seulement.";
@@ -155,7 +158,7 @@ test("une nouvelle époque attend la fin de l’envoi épinglé sur l’ancienne
   let facts = exactFacts;
   const deferred = Promise.withResolvers();
   const { byKey, click } = await mount(t, () => Response.json(facts), () => deferred.promise);
-  click("resource-conversation-0");
+  click(`resource-conversation-${secondUuid}`);
   await tick();
   click("sc-select");
   byKey("sm-content").value = "Pour l’ancienne époque.";
@@ -179,7 +182,7 @@ test("une nouvelle époque attend la fin de l’envoi épinglé sur l’ancienne
 test("la vue annule la lecture sortante et ne rend rien dans le contexte suivant", async (t) => {
   const deferred = Promise.withResolvers();
   const { root, byKey, click, calls } = await mount(t, () => deferred.promise);
-  click("resource-conversation-0");
+  click(`resource-conversation-${secondUuid}`);
   assert.equal(calls.length, 1);
   click("human-nav-contexts");
   assert.equal(calls[0].signal.aborted, true);
@@ -190,7 +193,7 @@ test("la vue annule la lecture sortante et ne rend rien dans le contexte suivant
   await tick();
   assert.match(root.textContent, /tenant-b/);
   assert.doesNotMatch(root.textContent, /Canal de conversation/);
-  assert.equal(byKey("resource-conversation-0"), undefined, "le propriétaire sans droit distinct ne peut pas consulter");
+  assert.equal(byKey(`resource-conversation-${secondUuid}`), undefined, "le propriétaire sans droit distinct ne peut pas consulter");
   assert.equal(byKey("sm-send"), undefined);
 });
 
@@ -199,7 +202,7 @@ test("l’échéance retire l’envoi pendant que Sessions reste ouverte, sans n
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
   const facts = { ...exactFacts, expires_at: new Date(now + 1_000).toISOString() };
   const { root, byKey, click, calls } = await mount(t, () => Response.json(facts));
-  click("resource-conversation-0");
+  click(`resource-conversation-${secondUuid}`);
   await tick();
   click("sc-select");
   assert.ok(byKey("sm-send"));
@@ -223,7 +226,7 @@ for (const [code, latest, expectedStatus] of [
     const { root, byKey, click, calls } = await mount(t,
       () => ++reads === 1 ? Response.json(exactFacts) : held.promise,
       (request) => { sent.push(request); return errorResponse(409, code, "reread"); });
-    click("resource-conversation-0");
+    click(`resource-conversation-${secondUuid}`);
     await tick();
     click("sc-select");
     byKey("sm-content").value = "Pour cette époque.";
@@ -264,7 +267,7 @@ test("un refus au rejeu garde l’opération inconnue et permet la relecture exa
         input_epoch: 1, status: "queued", ack: null, audit_seq: 21, audit_hash: "d".repeat(64), replayed: true,
       });
     });
-  click("resource-conversation-0");
+  click(`resource-conversation-${secondUuid}`);
   await tick();
   click("sc-select");
   byKey("sm-content").value = "Opération épinglée.";
@@ -292,7 +295,7 @@ test("une lecture qui répète l’époque refusée ne rouvre pas le canal", asy
     posts++;
     return errorResponse(409, "binding_changed", "reread");
   });
-  click("resource-conversation-0");
+  click(`resource-conversation-${secondUuid}`);
   await tick();
   click("sc-select");
   byKey("sm-content").value = "Époque déjà périmée.";
@@ -318,7 +321,7 @@ test("l’expiration conserve un envoi incertain consultable par son identifiant
   const { root, byKey, click, calls } = await mount(t, () => Response.json(facts),
     (request) => { sent.push(request); return errorResponse(503, "identity_unavailable"); },
     (id) => { checked.push(id); return errorResponse(404, "not_found"); });
-  click("resource-conversation-0");
+  click(`resource-conversation-${secondUuid}`);
   await tick();
   click("sc-select");
   byKey("sm-content").value = "Une seule consigne.";
@@ -446,4 +449,40 @@ test("un contexte révoqué retire la saisie et relit les accès", async (t) => 
   assert.match(root.textContent, /Choisir un contexte/);
   assert.deepEqual(calls.map(({ path, method }) => [path, method]), [[route, "GET"]]);
   assert.deepEqual(accessReads, ["/api/v1/human/identity", "/api/v1/human/identity"]);
+});
+
+test("le retour du canal retrouve la session après réordonnancement ou propose la recherche si elle a disparu", async (t) => {
+  let items = [resource(secondUuid), shared];
+  const { root, click, byKey } = await mount(t, () => Response.json(exactFacts), undefined, undefined, contexts, () => items);
+  click("human-nav-resources"); await tick();
+  const open = () => root.descendants().find((node) => node.textContent === "Consulter le canal" && node.tag === "button");
+  open().focus(); open().click(); await tick();
+  assert.ok(byKey("conversation-return"), "le canal indique son origine");
+  items = [shared, resource(secondUuid)];
+  click("conversation-return"); await tick();
+  assert.equal(document.activeElement, open());
+  open().click(); await tick();
+  items = [shared];
+  click("conversation-return"); await tick();
+  assert.equal(open(), undefined);
+  assert.equal(document.activeElement, byKey("registry-server-input"));
+});
+
+test("le Journal du canal retrouve les deux origines et un changement de contexte retire le retour", async (t) => {
+  const personal = { ...contexts[0], operations: catalogue({ resources_read: own, session_message_send: send, events_read_metadata: own }) };
+  const { click, byKey } = await mount(t, () => Response.json(exactFacts), undefined, undefined, [personal, contexts[1]]);
+  click("human-nav-resources"); await tick();
+  const key = `resource-conversation-${secondUuid}`;
+  click(key); await tick();
+  click("sc-open-journal"); await tick();
+  assert.equal(byKey("conversation-return"), undefined);
+  click("journal-return"); await tick();
+  assert.equal(document.activeElement, byKey("sc-open-journal"));
+  click("conversation-return"); await tick();
+  assert.equal(document.activeElement, byKey(key));
+  click(key); await tick();
+  click("human-nav-contexts"); await tick();
+  click("context-1"); await tick();
+  assert.equal(byKey("conversation-return"), undefined);
+  assert.equal(byKey("journal-return"), undefined);
 });

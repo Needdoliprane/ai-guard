@@ -62,7 +62,7 @@ function errorMessage(error: unknown): string {
     : "Connexion au contrôle impossible. Vérifiez le service puis réessayez.";
 }
 
-function login(message = "", tone: "error" | "info" = "error") {
+function login(message = "", tone: "error" | "info" = "error", returnToSso = false) {
   const currentAuthenticationView = ++authenticationView;
   document.title = "Connexion · ai-guard";
   const token = el("input", "text-input");
@@ -74,6 +74,7 @@ function login(message = "", tone: "error" | "info" = "error") {
   token.setAttribute("aria-describedby", "token-help");
   const error = el("div", tone === "info" ? "login-status" : "login-error", message);
   error.setAttribute("role", tone === "info" ? "status" : "alert");
+  error.tabIndex = -1;
   error.hidden = !message;
   const authStatus = el("p", "login-status");
   authStatus.setAttribute("role", "status");
@@ -96,7 +97,9 @@ function login(message = "", tone: "error" | "info" = "error") {
   help.id = "token-help";
   const form = el("form", "login-form", label, token, help, error, authStatus, submit);
 
+  const methods = el("div", "login-methods", form);
   const sso = el("div", "login-note");
+  methods.append(sso);
   sso.setAttribute("aria-live", "polite");
   const ssoStatus = el("p", "muted");
   const inspectSso = async (retry?: HTMLButtonElement) => {
@@ -108,7 +111,7 @@ function login(message = "", tone: "error" | "info" = "error") {
     try {
       const status = await candidate.status();
       if (currentAuthenticationView !== authenticationView) { candidate.close(); return; }
-      const restoreFocus = retry === document.activeElement;
+      const restoreFocus = retry === document.activeElement || (returnToSso && document.activeElement === error);
       if (!status.enabled) {
         ssoStatus.textContent = "SSO non activé sur ce contrôle.";
         sso.replaceChildren(ssoStatus);
@@ -116,7 +119,9 @@ function login(message = "", tone: "error" | "info" = "error") {
         if (restoreFocus) token.focus();
         return;
       }
-      const connect = button(`Se connecter avec ${status.provider_label}`, "button button-secondary", async () => {
+      const connect = button(`Se connecter avec ${status.provider_label}`, "button button-primary login-sso-connect", async () => {
+        if (submit.disabled) return;
+        submit.disabled = true;
         connect.disabled = true;
         connect.setAttribute("aria-busy", "true");
         sso.setAttribute("aria-busy", "true");
@@ -132,6 +137,7 @@ function login(message = "", tone: "error" | "info" = "error") {
             error.setAttribute("role", "alert");
             error.textContent = errorMessage(cause);
             error.hidden = false;
+            submit.disabled = false;
             connect.disabled = false;
             connect.removeAttribute("aria-busy");
             sso.removeAttribute("aria-busy");
@@ -139,7 +145,11 @@ function login(message = "", tone: "error" | "info" = "error") {
           }
         }
       });
-      sso.replaceChildren(connect, el("p", "field-help", `Fournisseur d’identité · ${status.issuer}`));
+      sso.className = "login-sso";
+      methods.insertBefore(sso, form);
+      submit.classList.replace("button-primary", "button-secondary");
+      sso.replaceChildren(el("h3", "", "Compte d’organisation"), connect,
+        el("p", "field-help", `Fournisseur d’identité · ${status.issuer}`));
       if (restoreFocus) connect.focus();
     } catch {
       if (currentAuthenticationView !== authenticationView) return;
@@ -198,8 +208,7 @@ function login(message = "", tone: "error" | "info" = "error") {
           "section",
           "login-card",
           el("h2", "sr-only", "Choisir un mode de connexion"),
-          form,
-          sso,
+          methods,
           el(
             "div",
             "login-note",
@@ -222,7 +231,7 @@ function login(message = "", tone: "error" | "info" = "error") {
       ),
     ),
   );
-  if (message) token.focus();
+  if (message) (returnToSso ? error : token).focus();
   void inspectSso();
 }
 
@@ -232,7 +241,10 @@ function browserOidcSession(): OidcSession {
     onChange: () => { if (oidcSession === session) void mountOidc(session); },
     onClose: (message) => {
       if (oidcSession !== session) return;
-      oidcSession = null; humanSession?.close(); humanSession = null; login(message);
+      const callback = window.location.pathname === "/auth/oidc/complete";
+      if (callback) window.history.replaceState(null, "", "/");
+      oidcSession = null; humanSession?.close(); humanSession = null;
+      login(message, "error", callback);
     },
   });
   return session;
@@ -273,9 +285,17 @@ root.after(buildFooter.node);
 window.addEventListener("beforeunload", () => { buildFooter.close(); humanSession?.close(); oidcSession?.close(); });
 if (window.location.pathname === "/auth/oidc/complete") {
   window.history.replaceState(null, "", "/auth/oidc/complete");
-  login("Vérification de la connexion SSO…", "info");
+  document.title = "Connexion SSO · ai-guard";
+  const status = el("p", "login-status", "Vérification de la connexion SSO…");
+  status.setAttribute("role", "status");
+  root.replaceChildren(el("div", "login-page", el("header", "login-header", brand(), themeButton()),
+    el("main", "login-content", el("section", "login-story", el("h1", "", "Connexion SSO")), status)));
   const session = browserOidcSession(); oidcSession = session;
   void session.redeem().then(() => window.history.replaceState(null, "", "/")).catch((error) => {
-    if (oidcSession === session) { oidcSession = null; login(errorMessage(error)); }
+    if (oidcSession === session) {
+      oidcSession = null;
+      window.history.replaceState(null, "", "/");
+      login(errorMessage(error), "error", true);
+    }
   });
 } else login();

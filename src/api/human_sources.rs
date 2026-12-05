@@ -660,16 +660,16 @@ impl OwnedHumanGateway {
         store: &TenantStore,
         scope: &AuthorizedScopeV1,
         after: &str,
-        limit: usize,
+        window: crate::identity::RegistryWindow<'_>,
         redactor: &Redactor,
     ) -> ApiResult<crate::audit::HumanStorePageV1<HumanResourceItemV1>> {
         match store {
             TenantStore::Sqlite(store) => {
-                self.resources(index, store, scope, after, limit, redactor)
+                self.resources(index, store, scope, after, window, redactor)
             }
             #[cfg(feature = "mysql-storage")]
             TenantStore::Mysql(mysql) => self.mysql_read(index, |expected| {
-                mysql.owned_human_resources(expected, scope, after, limit, redactor)
+                mysql.owned_human_resources(expected, scope, after, window, redactor)
             }),
         }
     }
@@ -765,8 +765,8 @@ impl OwnedHumanGateway {
     ///   `GateBusy` and external `SQLITE_BUSY` retry within `WRITER_GATE_WAIT`,
     ///   while transient in-process `Store.db` contention retries within
     ///   `READ_CONTENTION_WAIT`.
-    /// - Once `work` succeeds, it is never re-executed: only the read-only
-    ///   post-check of `modern_discovery_generation` retries if contended.
+    /// - Once `work` succeeds, only its post-commit generation and authority
+    ///   checks may retry on contention or epoch expiry. They share one deadline.
     fn read_scoped<T>(
         &self,
         index: usize,
@@ -853,49 +853,59 @@ impl OwnedHumanGateway {
         // Use a fresh bounded contention window so a slow fsync inside `work`
         // never exhausts the post-check retry budget before it starts.
         let post_deadline = std::time::Instant::now() + READ_CONTENTION_WAIT;
+        // A permanent owner refusal keeps its identity error. Only expiration
+        // can be resolved by proving the source under a fresh read epoch.
+        let post_authority_error = |error: anyhow::Error| {
+            if is_epoch_expired(&error) {
+                Ok(error)
+            } else {
+                Err(unavailable())
+            }
+        };
         loop {
-            let access = HumanSourceAccess::read(&epoch, source).map_err(|_| unavailable())?;
-            match store.modern_discovery_generation(&access) {
+            let observed = match HumanSourceAccess::read(&epoch, source) {
+                Ok(access) => store.modern_discovery_generation(&access),
+                Err(error) => Err(post_authority_error(error)?),
+            };
+            let error = match observed {
                 Ok(current) if current != expected => {
                     self.require_rebuild();
                     return Err(unavailable());
                 }
-                Ok(_) => {
-                    epoch.check().map_err(|_| unavailable())?;
-                    self.check()?;
-                    return Ok(result);
-                }
-                Err(error) => {
-                    let deadline = if is_in_process_store_busy(&error)
-                        || (wait_gate && is_store_busy(&error))
-                        || is_epoch_expired(&error)
-                    {
-                        Some(post_deadline)
-                    } else {
-                        None
-                    };
-                    if let Some(deadline) = deadline
-                        && std::time::Instant::now() < deadline
-                    {
-                        drop(epoch);
-                        std::thread::sleep(
-                            WRITER_GATE_POLL
-                                .min(deadline.saturating_duration_since(std::time::Instant::now())),
-                        );
-                        while store.is_db_busy() && std::time::Instant::now() < deadline {
-                            self.check()?;
-                            std::thread::sleep(WRITER_GATE_POLL.min(
-                                deadline.saturating_duration_since(std::time::Instant::now()),
-                            ));
-                        }
-                        let next = self.acquire_read_epoch(index, true, deadline)?;
-                        epoch = next.0;
-                        source = next.1;
-                        continue;
+                Ok(_) => match epoch.check() {
+                    Ok(()) => {
+                        self.check()?;
+                        return Ok(result);
                     }
-                    return Err(map_store_error(error));
-                }
+                    Err(error) => post_authority_error(error.into())?,
+                },
+                Err(error) => error,
+            };
+
+            let retry = is_in_process_store_busy(&error)
+                || (wait_gate && is_store_busy(&error))
+                || is_epoch_expired(&error);
+            if !retry || std::time::Instant::now() >= post_deadline {
+                return Err(map_store_error(error));
             }
+            drop(epoch);
+            std::thread::sleep(
+                WRITER_GATE_POLL
+                    .min(post_deadline.saturating_duration_since(std::time::Instant::now())),
+            );
+            while store.is_db_busy() && std::time::Instant::now() < post_deadline {
+                self.check()?;
+                std::thread::sleep(
+                    WRITER_GATE_POLL
+                        .min(post_deadline.saturating_duration_since(std::time::Instant::now())),
+                );
+            }
+            if std::time::Instant::now() >= post_deadline {
+                return Err(map_store_error(error));
+            }
+            let next = self.acquire_read_epoch(index, true, post_deadline)?;
+            epoch = next.0;
+            source = next.1;
         }
     }
     pub(super) fn authenticate(
@@ -984,11 +994,11 @@ impl OwnedHumanGateway {
         store: &Store,
         scope: &AuthorizedScopeV1,
         after: &str,
-        limit: usize,
+        window: crate::identity::RegistryWindow<'_>,
         redactor: &Redactor,
     ) -> ApiResult<crate::audit::HumanStorePageV1<HumanResourceItemV1>> {
         self.read(index, store, |access| {
-            store.modern_human_resources(access, scope, after, limit, redactor)
+            store.modern_human_resources(access, scope, after, window, redactor)
         })
     }
 
@@ -1000,11 +1010,11 @@ impl OwnedHumanGateway {
         scope: &AuthorizedScopeV1,
         frame: &HumanWorkerFrameV1,
         after: Option<&str>,
-        limit: usize,
+        window: crate::identity::RegistryWindow<'_>,
         redactor: &Redactor,
     ) -> ApiResult<HumanWorkerStorePageV1> {
         self.read(index, store, |access| {
-            store.modern_human_workers(access, scope, frame, after, limit, redactor)
+            store.modern_human_workers(access, scope, frame, after, window, redactor)
         })
     }
 
@@ -1118,6 +1128,20 @@ impl OwnedHumanGateway {
                 )
             },
         )
+    }
+
+    pub(super) fn session_targets(
+        &self,
+        index: usize,
+        store: &Store,
+        scope: &AuthorizedScopeV1,
+        after: i64,
+        limit: usize,
+        transient: &Redactor,
+    ) -> ApiResult<crate::audit::session_prepare::targets::LaunchChoicePage> {
+        self.read(index, store, |access| {
+            store.session_launch_targets(access, scope, after, limit, transient)
+        })
     }
 
     /// Read one retained preparation receipt for a still-authorized caller.
@@ -1553,11 +1577,11 @@ impl OwnedHumanGateway {
         scope: &AuthorizedScopeV1,
         frame: &crate::audit::HumanMembershipFrameV1,
         after: Option<&str>,
-        limit: usize,
+        window: crate::identity::RegistryWindow<'_>,
         redactor: &Redactor,
     ) -> ApiResult<crate::audit::HumanMembershipStorePageV1> {
         self.read(index, store, |access| {
-            store.modern_human_memberships(access, scope, frame, after, limit, redactor)
+            store.modern_human_memberships(access, scope, frame, after, window, redactor)
         })
     }
     pub(super) fn configuration_facts(
@@ -2067,6 +2091,7 @@ mod owned_policy_tests;
 pub(super) mod tests;
 
 const HUMAN_EVENT_DETAIL_PATH: &str = "/api/v1/human/events/{id}";
+pub(super) const HUMAN_SESSION_TARGETS_PATH: &str = "/api/v1/human/owned/sessions/targets";
 const HUMAN_SESSION_PREPARE_PATH: &str = "/api/v1/human/owned/sessions/prepare";
 const HUMAN_SESSION_LAUNCH_PATH: &str = "/api/v1/human/owned/sessions/launch";
 const HUMAN_SESSION_PREPARATION_PATH: &str =
@@ -2108,8 +2133,11 @@ const OWNED_HUMAN_GET_PATHS: &[&str] = &[
     "/api/v1/human/admin/usage",
     "/api/v1/human/events",
     "/api/v1/human/events/recent",
+    "/api/v1/human/export",
+    "/api/v1/human/journal/trends",
     "/api/v1/human/identity",
     "/api/v1/human/owned/brokers",
+    HUMAN_SESSION_TARGETS_PATH,
     "/api/v1/human/resources",
     // Metadata only: the route gate below refuses a content stream before
     // authentication; the handler requires a sealed start position.
@@ -2229,6 +2257,7 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/human/brokers", &["GET", "HEAD"]),
     ("/api/v1/human/events", &["GET", "HEAD"]),
     ("/api/v1/human/events/recent", &["GET", "HEAD"]),
+    ("/api/v1/human/journal/trends", &["GET", "HEAD"]),
     (HUMAN_EVENT_DETAIL_PATH, &["GET", "HEAD"]),
     ("/api/v1/human/export", &["GET", "HEAD"]),
     ("/api/v1/human/federation/workers", &["GET", "HEAD"]),
@@ -2237,6 +2266,7 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     (HUMAN_OWNED_MEMBERSHIP_CHANGE_PATH, &["POST"]),
     (HUMAN_OWNED_WORKER_SETTLE_PATH, &["POST"]),
     ("/api/v1/human/owned/brokers", &["GET", "HEAD"]),
+    (HUMAN_SESSION_TARGETS_PATH, &["GET", "HEAD"]),
     (HUMAN_SESSION_PREPARE_PATH, &["POST"]),
     (HUMAN_SESSION_LAUNCH_PATH, &["POST"]),
     (HUMAN_SESSION_PREPARATION_PATH, &["GET", "HEAD"]),

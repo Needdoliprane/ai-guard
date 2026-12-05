@@ -3,7 +3,7 @@
 // Rust resolves the target, authorizes every step and commits the mandatory audit before any effect. Every value shown
 // comes from a control receipt; an unknown broker-side fact stays unknown, and an accepted launch is never a running worker.
 import { button, el } from "./dom.ts";
-import { formatDate } from "./format.ts";
+import { controlTime, copyReference } from "./control-reference.ts";
 import { HumanSuperseded, type HumanApiClient } from "./human-api.ts";
 import { translateControlMessage } from "./human-messages.ts";
 import type { HumanContext } from "./human-model.ts";
@@ -12,6 +12,7 @@ import { SESSION_PREPARE_TTL_MS, TARGET_PROBLEM_TEXT, preparationExpired, sessio
   type SessionConversationBinding, type SessionLaunchReceipt, type SessionPrepareReceipt } from "./session-launch-model.ts";
 import { LAUNCH_OUTCOME_UNKNOWN, SESSION_PHASE_TEXT, SessionLaunchJourney, launchContextLost } from "./session-launch-flow.ts";
 import { SessionStopWidget } from "./session-stop-view.ts";
+import { SessionTargetPicker } from "./session-target-picker.ts";
 
 export interface PendingSessionOperation {
   kind: "prepare" | "launch";
@@ -19,7 +20,7 @@ export interface PendingSessionOperation {
 }
 export interface SessionLaunchHost {
   context: HumanContext;
-  api: Pick<HumanApiClient, "sessionPrepare" | "sessionLaunch"> & Partial<Pick<HumanApiClient, "sessionPreparation" | "sessionStop">>;
+  api: Pick<HumanApiClient, "sessionPrepare" | "sessionLaunch"> & Partial<Pick<HumanApiClient, "sessionTargets" | "sessionPreparation" | "sessionStop">>;
   /** A refusal whose reason could not be read: the host reads the identity again and withdraws what became forbidden. */
   onAccessDoubt: () => void;
   onReadStateChange: () => void;
@@ -45,16 +46,25 @@ export class SessionLaunchView {
   #abort = new AbortController();
   #expiryTimer: ReturnType<typeof setTimeout> | undefined;
   /** The exact prepare intent last sent, kept so a retry replays the identical body (same operation, same deadline). */
-  #intent: { target: string; revision: number; expiresAt: string; key: string } | null = null;
+  #intent: { target: string; revision: number | bigint; expiresAt: string; key: string } | null = null;
   #problems: ("target" | "revision")[] = [];
   #recoveredOperation: PendingSessionOperation | null = null;
   #reconcilingRecovery = false;
   #recoveryNotice = "";
+  #lookup = el("details", "sl-lookup");
+  #lookupInput = el("input", "text-input sl-input");
+  #lookupStatus = el("p", "field-help");
+  #lookupSubmit = el("button", "button button-secondary", "Relire la préparation");
+
   #stopWidget: SessionStopWidget | null = null;
   #stopSessionId: string | null = null;
   #announce = el("p", "sr-only"); #said = "";
   #targetInput = el("input", "text-input sl-input");
   #revisionInput = el("input", "text-input sl-input");
+  #targetPicker: SessionTargetPicker | null = null;
+  #manual = true;
+  #referenceFields = el("div", "sl-field");
+  #modeButton = button("Saisir une référence manuellement", "button button-quiet", () => this.#toggleMode());
   #problemSlot = el("div", "sl-notice-slot");
   #offerSlot = el("div", "sl-notice-slot");
   #recoverySlot = el("div", "sl-notice-slot");
@@ -119,11 +129,25 @@ export class SessionLaunchView {
     const revisionHelp = el("p", "field-help", "Numéro communiqué avec l’identifiant de la cible.");
     revisionHelp.id = "sl-revision-help";
 
+    this.#referenceFields.append(el("div", "sl-field", targetLabel, this.#targetInput, targetHelp),
+      el("div", "sl-field", revisionLabel, this.#revisionInput, revisionHelp));
+    const readTargets = host.api.sessionTargets?.bind(host.api);
+    if (sessionLaunchOffers(host.context).prepare && host.context.mode === "personal" && readTargets) {
+      this.#manual = false;
+      this.#targetPicker = new SessionTargetPicker(readTargets,
+        target => {
+          this.#targetInput.value = target?.launch_target_id ?? "";
+          this.#revisionInput.value = target?.revision ?? "";
+          this.#problems = [];
+          this.#paintForm();
+        }, host.onReadStateChange, host.onAccessDoubt);
+      this.#modeButton.dataset.focusKey = "sl-target-mode";
+      this.#formEl.append(this.#targetPicker.element, el("div", "sl-actions", this.#modeButton));
+    }
     // Keep the form inputs permanently attached so typing never detaches or blurs the active field.
     // Status and validation alerts appear ABOVE the actions so they remain visible above the fold.
     this.#formEl.append(
-      el("div", "sl-field", targetLabel, this.#targetInput, targetHelp),
-      el("div", "sl-field", revisionLabel, this.#revisionInput, revisionHelp),
+      this.#referenceFields,
       this.#recoverySlot,
       this.#problemSlot,
       this.#offerSlot,
@@ -133,24 +157,60 @@ export class SessionLaunchView {
       el("h2", "", "Nouvelle session IA"),
       el("p", "muted", "Préparez la cible, puis confirmez son lancement. Le contrôle détermine le fournisseur, le mode d’accès et les ressources."),
       this.#formEl);
+    if (sessionLaunchOffers(host.context).prepare && host.api.sessionPreparation) {
+      this.#lookupInput.id = "sl-lookup-operation";
+      this.#lookupInput.autocomplete = "off"; this.#lookupInput.spellcheck = false;
+      this.#lookupInput.dataset.focusKey = "sl-lookup-operation";
+      this.#lookupSubmit.type = "submit"; this.#lookupSubmit.dataset.focusKey = "sl-lookup-submit";
+      const label = el("label", "field-label", "UUID de l’opération de préparation");
+      label.htmlFor = this.#lookupInput.id;
+      const form = el("form", "sl-fields", el("div", "sl-field", label, this.#lookupInput), this.#lookupSubmit, this.#lookupStatus);
+      this.#lookupStatus.setAttribute("role", "status");
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        if (this.#closed || this.#journey.phase !== "editing" || this.#reconcilingRecovery || this.#recoveredOperation) return;
+        const id = this.#lookupInput.value.trim();
+        if (!isNonNilCanonicalUuid(id)) {
+          this.#lookupStatus.textContent = "Saisissez un UUID de préparation valide.";
+          this.#lookupInput.focus(); return;
+        }
+        void this.#reconcilePreparation(id, true);
+      });
+      this.#lookup.append(el("summary", "", "Reprendre une préparation existante"), form);
+      this.#form.append(this.#lookup);
+    }
     this.element.append(this.#form, this.#announce, this.#result);
     this.#render();
   }
-  get reading() { return this.#journey.sending || this.#reconcilingRecovery || this.#stopWidget?.reading === true; }
+  get reading() { return this.#journey.sending || this.#reconcilingRecovery || this.#stopWidget?.reading === true || this.#targetPicker?.reading === true; }
   /** Active or unresolved prepare/launch operation identifier to preserve across context expiration. */
   pendingOperation(): PendingSessionOperation | null {
     return this.#journey.pendingOperation() ?? this.#recoveredOperation;
   }
-  start() { this.#render(); }
-  /** The journey holds no periodic read; an explicit refresh re-renders its current state and expiry. */
-  refresh() { this.#render(); return Promise.resolve(); }
+  start() { void this.refresh(); }
+  async refresh() {
+    this.#render();
+    if (!this.#manual) await this.#targetPicker?.refresh();
+  }
   close() {
     this.#closed = true; this.#abort.abort(); clearTimeout(this.#expiryTimer);
     this.#stopWidget?.close(); this.#stopWidget = null; this.#stopSessionId = null;
+    this.#targetPicker?.close(); this.#targetPicker = null;
+    this.#targetInput.value = ""; this.#revisionInput.value = "";
     this.#intent = null; this.#journey = new SessionLaunchJourney(); this.element.replaceChildren();
   }
   #now() { return this.#host.now?.() ?? Date.now(); }
   #say(text: string) { if (this.#said !== text) { this.#said = text; this.#announce.textContent = text; } }
+
+  #toggleMode() {
+    const picker = this.#targetPicker;
+    if (!picker || this.#modeButton.disabled) return;
+    this.#manual = !this.#manual;
+    picker.clear(); this.#targetInput.value = ""; this.#revisionInput.value = ""; this.#problems = [];
+    this.#render();
+    if (this.#manual) this.#targetInput.focus();
+    else void picker.refresh();
+  }
 
   #render() {
     if (this.#closed) return;
@@ -164,12 +224,20 @@ export class SessionLaunchView {
     const launchUnknown = this.#journey.launchUnknown;
     const retryPrepare = !launchUnknown && this.#journey.phase === "unknown" && this.#intent !== null;
     const fixedIntent = sending || prepared || launchUnknown || retryPrepare;
-    this.#targetInput.readOnly = fixedIntent;
-    this.#revisionInput.readOnly = fixedIntent;
+    this.#lookup.hidden = this.#journey.phase !== "editing" || this.#recoveredOperation !== null;
+    this.#lookupSubmit.setAttribute("aria-disabled", String(sending));
+    this.#lookupInput.readOnly = sending;
+    this.#targetPicker?.lock(fixedIntent);
+    if (this.#targetPicker) this.#targetPicker.element.hidden = this.#manual;
+    this.#referenceFields.hidden = !this.#manual && !this.#targetInput.value;
+    this.#modeButton.disabled = fixedIntent;
+    this.#modeButton.textContent = this.#manual ? "Choisir dans la liste des cibles" : "Saisir une référence manuellement";
+    this.#targetInput.readOnly = fixedIntent || !this.#manual;
+    this.#revisionInput.readOnly = fixedIntent || !this.#manual;
     this.#prepareButton.textContent = retryPrepare ? "Réessayer la même préparation" : "Préparer le lancement";
     this.#prepareButton.dataset.focusKey = retryPrepare ? "sl-prepare-retry" : "sl-prepare";
     // Keep the button focusable with aria-disabled while in-flight so focus never drops to <body> (docs/ui.md).
-    this.#prepareButton.disabled = !offers.prepare || prepared || launchUnknown;
+    this.#prepareButton.disabled = !offers.prepare || prepared || launchUnknown || !this.#manual && !this.#targetInput.value;
     this.#prepareButton.setAttribute("aria-disabled", String(sending || this.#prepareButton.disabled));
     this.#prepareButton.setAttribute("aria-busy", String(sending));
 
@@ -244,10 +312,11 @@ export class SessionLaunchView {
       this.#offerSlot.replaceChildren();
     }
   }
-  async #reconcilePreparation(operationId: string) {
+  async #reconcilePreparation(operationId: string, fromLookup = false) {
     if (this.#closed || this.#journey.sending || this.#reconcilingRecovery || !this.#host.api.sessionPreparation) return;
     this.#reconcilingRecovery = true;
     this.#recoveryNotice = "Vérification de la préparation retenue auprès du contrôle…";
+    if (fromLookup) this.#lookupStatus.textContent = this.#recoveryNotice;
     this.#render();
     try {
       const receipt = await this.#host.api.sessionPreparation(operationId, this.#abort.signal);
@@ -256,6 +325,7 @@ export class SessionLaunchView {
       this.#recoveryNotice = "";
       this.#journey.preparation = receipt;
       this.#journey.phase = "prepared";
+      this.#lookupInput.value = ""; this.#lookupStatus.textContent = "";
       this.#targetInput.value = receipt.launch_target_id;
       this.#revisionInput.value = String(receipt.target_revision);
       this.#say("Préparation retenue retrouvée auprès du contrôle.");
@@ -263,9 +333,16 @@ export class SessionLaunchView {
       if (this.#closed || error instanceof HumanSuperseded) return;
       if (launchContextLost(error)) { this.#host.onAccessDoubt(); return; }
       this.#recoveryNotice = error instanceof Error ? translateControlMessage(error.message) : "Impossible de vérifier cette préparation.";
+      if (fromLookup) this.#lookupStatus.textContent = this.#recoveryNotice;
     } finally {
       this.#reconcilingRecovery = false;
-      if (!this.#closed) this.#render();
+      if (!this.#closed) {
+        this.#render();
+        if (fromLookup && this.#journey.phase === "prepared") {
+          const launch = this.#result.querySelector<HTMLButtonElement>('[data-focus-key="sl-launch"]');
+          (launch && !launch.disabled ? launch : this.#status).focus({ preventScroll: true });
+        }
+      }
     }
   }
   #paintStatus() {
@@ -321,7 +398,7 @@ export class SessionLaunchView {
       el("div", "sl-rows",
         row("Cible", mono(receipt.launch_target_id)),
         row("Révision retenue", String(receipt.target_revision)),
-        row("Expire le", formatDate(receipt.expires_at, true))),
+        row("Expire le", controlTime(receipt.expires_at))),
       el("details", "", el("summary", "", "Références de préparation et d’audit"), el("div", "sl-rows",
         row("Identifiant de préparation", mono(receipt.preparation_id)),
         row("Opération de préparation", mono(receipt.operation_id)),
@@ -346,7 +423,7 @@ export class SessionLaunchView {
       el("div", "sl-card-head", title, receipt.replayed ? badge("Rejeu exact", "blue") : badge("Durable", "teal")),
       el("p", "control-warning sl-warning", "Le contrôle a autorisé ce lancement. L’admission du broker et le démarrage du worker restent à observer."),
       el("div", "sl-rows",
-        row("Session", mono(receipt.session_id)),
+        row("Session", copyReference("session", receipt.session_id)),
         row("Cible", mono(receipt.launch_target_id)),
         row("Révision", String(receipt.target_revision))),
       el("details", "", el("summary", "", "Références de lancement et d’audit"), el("div", "sl-rows",
@@ -384,7 +461,7 @@ export class SessionLaunchView {
     return el("div", "sl-conversation",
       el("h4", "", "Canal de conversation retenu"),
       el("p", "muted", "Les informations d’exécution restent inconnues jusqu’à l’admission du broker."),
-      el("div", "sl-rows",
+      el("details", "", el("summary", "", "Liaison préparée et échéance"), el("div", "sl-rows",
         row("Statut", badge("Préparé", "neutral")),
         row("Tenant", binding.tenant_id),
         row("Source", mono(binding.source_id)),
@@ -396,7 +473,7 @@ export class SessionLaunchView {
         row("Instance runtime", unknown(binding.runtime_instance)),
         row("Fournisseur", unknown(binding.provider)),
         row("Protocole", unknown(binding.protocol)),
-        row("Expire le", formatDate(binding.expires_at, true))));
+        row("Expire le", controlTime(binding.expires_at)))));
   }
   #scheduleExpiry(receipt: SessionPrepareReceipt) {
     clearTimeout(this.#expiryTimer);
@@ -411,8 +488,17 @@ export class SessionLaunchView {
     this.#abort = new AbortController(); clearTimeout(this.#expiryTimer);
     this.#say("");
     this.#render();
-    this.#targetInput.focus({ preventScroll: true });
-    this.#targetInput.scrollIntoView?.({ block: "nearest" });
+    const input = this.#manual ? this.#targetInput : this.#targetPicker?.select;
+    input?.focus({ preventScroll: true });
+    input?.scrollIntoView?.({ block: "nearest" });
+  }
+  #withdrawStaleTargets() {
+    const phase = this.#journey.phase;
+    if (!this.#targetPicker || phase !== "conflict" && phase !== "refused" && phase !== "not_found") return;
+    this.#targetPicker.clear(phase === "conflict" ? "La référence a pu changer. Relisez les cibles pour choisir la révision actuelle." :
+      "Cette cible n’est plus disponible. Relisez les cibles autorisées.");
+    if (!this.#manual) { this.#targetInput.value = ""; this.#revisionInput.value = ""; }
+    this.#intent = null; this.#journey.forgetPreparation();
   }
   async #prepare() {
     const offers = sessionLaunchOffers(this.#host.context);
@@ -429,9 +515,10 @@ export class SessionLaunchView {
         firstInvalid.scrollIntoView?.({ block: "nearest" });
         return;
       }
-      const revision = Number(revisionText);
+      const numeric = Number(revisionText);
+      const revision = Number.isSafeInteger(numeric) ? numeric : BigInt(revisionText);
       const expiresAt = new Date(this.#now() + SESSION_PREPARE_TTL_MS).toISOString();
-      this.#intent = { target, revision, expiresAt, key: JSON.stringify([target, revision, expiresAt]) };
+      this.#intent = { target, revision, expiresAt, key: JSON.stringify([target, revisionText, expiresAt]) };
     }
     const intent = this.#intent;
     try {
@@ -446,6 +533,7 @@ export class SessionLaunchView {
       if (launchContextLost(error)) { this.#host.onAccessDoubt(); return; }
     }
     if (this.#closed) return;
+    this.#withdrawStaleTargets();
     this.#render();
     if (this.#journey.phase === "prepared") {
       const launchBtn = this.#result.querySelector?.<HTMLElement>('[data-focus-key="sl-launch"]');
@@ -475,6 +563,7 @@ export class SessionLaunchView {
       if (launchContextLost(error)) { this.#host.onAccessDoubt(); return; }
     }
     if (this.#closed) return;
+    this.#withdrawStaleTargets();
     if (this.#journey.phase === "launched" && this.#journey.receipt) this.#host.onLaunched?.(this.#journey.receipt);
     this.#render();
     if (this.#journey.phase === "launched") {

@@ -62,6 +62,18 @@ test("la jointure garde un broker sans worker et un worker sans broker, sans rel
   assert.equal(new Set(alone.flatMap((group) => group.workers.map((item) => item.worker_id))).size, workers.length);
 });
 
+test("le code brut de l’inspection n’est présenté comme sortie qu’après une fin cohérente", () => {
+  const label = (extra) => model.workerExitCodeLabel(observation(2, extra));
+  assert.equal(label({ exit_code: "0" }), "0");
+  assert.equal(label({ status: "dead", exit_code: "137" }), "137");
+  assert.equal(label({ exit_code: null }), "Non fourni");
+  for (const extra of [{ status: "created" }, { status: "running" }, { status: "unknown" }, { running: true }, { running: null },
+    { restart_count: 1 }, { restart_count: null }, { finished_at: null }, { started_at: null },
+    { finished_at: "2026-10-29T09:59:59.999999999Z" }]) {
+    assert.equal(label(extra), "Fin non confirmée");
+  }
+});
+
 test("la recherche et les filtres portent sur les lignes chargées et annoncent n sur N sans total", () => {
   present("filterWorkers"); present("windowSummary"); present("searchTerms");
   const workers = [

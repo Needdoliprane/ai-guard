@@ -954,9 +954,10 @@ enum Mutation<'a> {
         expected_revision: u64,
         scope: &'a AuthorizedScopeV1,
         after: &'a str,
-        limit: usize,
+        window: crate::identity::RegistryWindow<'a>,
         transient: &'a Redactor,
         request_id: &'a mut String,
+        evaluated_at: &'a mut Option<String>,
         out: &'a mut Option<(Vec<HumanResourceItemV1>, String, bool)>,
     },
     OwnedHumanEvents {
@@ -2642,24 +2643,26 @@ impl MysqlAuditStore {
         expected_revision: u64,
         scope: &AuthorizedScopeV1,
         after: &str,
-        limit: usize,
+        window: crate::identity::RegistryWindow<'_>,
         transient: &Redactor,
     ) -> Result<HumanStorePageV1<HumanResourceItemV1>> {
         ensure!(
             self.owned_source.is_some(),
             "owned human resources require an owned MySQL source"
         );
-        crate::audit::human::validate_resource_page(after, limit)?;
+        crate::audit::human::validate_resource_page(after, window.limit)?;
         let mut request_id = String::new();
+        let mut evaluated_at = None;
         let mut out = None;
         let (stored, _) = self
             .write(Mutation::OwnedHumanResources {
                 expected_revision,
                 scope,
                 after,
-                limit,
+                window,
                 transient,
                 request_id: &mut request_id,
+                evaluated_at: &mut evaluated_at,
                 out: &mut out,
             })
             .await?;
@@ -2667,6 +2670,7 @@ impl MysqlAuditStore {
         let (items, after_resource, has_more) =
             out.context("owned MySQL human resources page missing")?;
         Ok(HumanStorePageV1 {
+            evaluated_at,
             items,
             after_resource,
             after_event: 0,
@@ -2728,6 +2732,7 @@ impl MysqlAuditStore {
             after_event,
             archived_through_seq: None,
             page: Some(HumanStorePageV1 {
+                evaluated_at: None,
                 items,
                 after_resource: String::new(),
                 after_event,
@@ -3228,6 +3233,7 @@ impl MysqlAuditStore {
                         memberships: vec![],
                         authorization_revision: None,
                         human_rights_marker: false,
+                        native_event_content: false,
                     });
                     return Ok(PreparedWrite {
                         stored: None,
@@ -3259,9 +3265,10 @@ impl MysqlAuditStore {
                 expected_revision,
                 scope,
                 after,
-                limit,
+                window,
                 transient,
                 request_id,
+                evaluated_at,
                 out,
             } => {
                 let identity = prefix
@@ -3273,11 +3280,12 @@ impl MysqlAuditStore {
                     projection.revision() == expected_revision,
                     HumanDiscoveryStale
                 );
+                *evaluated_at = window.evaluation_time();
                 let (current, items, position, has_more) = projection.human_resources_page(
                     scope,
                     &self.tenant,
                     after,
-                    limit,
+                    window,
                     transient,
                 )?;
                 let (req_id, event) = build_human_read_event(

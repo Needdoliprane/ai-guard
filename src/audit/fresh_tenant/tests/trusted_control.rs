@@ -687,6 +687,7 @@ fn a_native_launch_grant_is_attributed_to_its_installation_launch_component() ->
             operation_id: Uuid::new_v4(),
             expected_revision: 0,
             target: SessionLaunchTargetRecordV1 {
+                display_name: None,
                 version: 1,
                 launch_target_id: target,
                 revision: 1,

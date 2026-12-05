@@ -391,8 +391,7 @@ mod extended {
     }
 
     #[tokio::test]
-    async fn owned_recent_keeps_content_detail_export_stream_content_head_and_unknown_contracts_closed()
-     {
+    async fn owned_recent_keeps_content_stream_content_head_and_unknown_contracts_closed() {
         let (fixture, expected, _) = seeded(false);
         let state = state(&fixture);
         let router = gateway_router(state.clone());
@@ -403,8 +402,6 @@ mod extended {
         let before = events_receipts(&database);
         for path in [
             format!("{RECENT}?view=content"),
-            format!("/api/v1/human/events/{}?view=content", expected[0]),
-            "/api/v1/human/export?view=metadata".into(),
             "/api/v1/human/stream?view=content".into(),
         ] {
             let (status, refused) = get(&router, &path, Some(&context)).await;

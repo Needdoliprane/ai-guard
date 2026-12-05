@@ -738,12 +738,31 @@ rapprochement G01 pour rendre ces reçus reproductibles depuis l'intégration.
 - `tests/control_stack_e2e.rs` (`cli_restarts_a_dedicated_control_stack_without_losing_audit`,
   `#[ignore]`) rejoue `docker-control-stack-replay.json` : pile Compose neuve,
   `up`/`down` CLI, volume et tête d'audit conservés. Il exige un moteur Docker
-  réel, une image de contrôle locale et un répertoire de preuve neuf
+  réel, une image de contrôle locale et un fichier de preuve assaini neuf
   (`AGENTSANDBOX_TEST_RUNTIME_ENDPOINT`, `AGENTSANDBOX_TEST_CONTROL_IMAGE`,
-  `AGENTSANDBOX_TEST_EVIDENCE_DIR`). Seule adaptation au port : la ligne d'image
-  Compose paramétrée `${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}`
-  remplace la déclaration littérale du snapshot ; les trois services et le
-  volume d'audit sont inchangés.
+  `AGENTSANDBOX_TEST_PROOF_FILE`). La configuration native, la source Compose,
+  les projections de credentials et l'état d'exécution résident dans un
+  `TempDir` privé séparé et sont supprimés à la fin ; seul un JSON borné aux
+  champs de statut, étape, consentement éventuel au mode rootful, image immuable,
+  résumés d'audit et état du nettoyage est exporté. Après tout résultat du
+  parcours, le finaliseur ferme uniquement le projet dont l'inventaire vide a
+  été vérifié ; il contrôle les labels Compose et les attaches avant de retirer
+  le volume d'audit réservé, puis vérifie l'absence de ses ressources. Si ces
+  contrôles échouent, il conserve les ressources et signale l'échec. Le
+  premier `up` initialise un opérateur synthétique ; le redémarrage réutilise
+  l'installation durable. Après le second arrêt, un conteneur temporaire sans
+  réseau monte le volume d'audit en lecture seule ; la copie SQLite privée est
+  vérifiée, puis le hash de la dernière séquence précédant l'arrêt initial est
+  comparé au head initial et au head vérifié après redémarrage. Seuls séquence,
+  hashes et taille de base entrent dans le rapport assaini. Le préfixe de ressources facultatif
+  `AGENTSANDBOX_TEST_RESOURCE_PREFIX` accepte 1 à 24 caractères minuscules,
+  chiffres et traits d'union internes ; sans variable, les noms historiques
+  sont conservés (projets `aigqa-*` pour C5). Le Compose contient quatre
+  déclarations d'image (dont l'initialiseur au profil inactif), et la pile
+  active trois services. La ligne d'image Compose paramétrée
+  `${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}`
+  remplace ces déclarations par l'image locale sélectionnée ; les trois
+  services actifs et le volume d'audit sont conservés.
 - `tests/e2e/run_crash_recovery.py` rejoue `docker-crash-recovery.json`,
   `docker-crash-autonomous-deadline.json` et `docker-crash-replay.json` : perte
   SIGKILL de la CLI `run` héritée, reprise `worker-resume`, échéance autonome
