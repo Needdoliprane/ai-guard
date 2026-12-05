@@ -119,7 +119,7 @@ impl Store {
         // Same selection as `human_events`, read downwards. The differential
         // test in tests/human_recent_events.rs keeps both in agreement.
         let sql = format!(
-            "SELECT e.seq,e.payload,e.received_at,r.resource_kind,r.resource_id FROM events e JOIN identity_resources r ON r.resource_kind=CASE WHEN json_extract(e.payload,'$.session_id') IS NOT NULL THEN 'session' WHEN e.sandbox_id IS NOT NULL THEN 'sandbox' WHEN e.agent_id IS NOT NULL THEN 'agent' ELSE 'project' END AND r.resource_id=COALESCE(json_extract(e.payload,'$.session_id'),e.sandbox_id,e.agent_id,e.project_id) WHERE e.seq<=:upper AND e.kind NOT GLOB 'control.identity.*' AND r.active=1 AND json_extract(r.payload_json,'$.organization_scope')=:organization AND (:resource_kind IS NULL OR r.resource_kind=:resource_kind) AND (:resource_id IS NULL OR r.resource_id=:resource_id) AND {} ORDER BY e.seq DESC LIMIT :limit",
+            "SELECT e.seq,e.payload,e.received_at,r.resource_kind,r.resource_id FROM events e JOIN identity_resources r ON {EVENT_RESOURCE_MATCH} WHERE e.seq<=:upper AND e.kind NOT GLOB 'control.identity.*' AND r.active=1 AND json_extract(r.payload_json,'$.organization_scope')=:organization AND (:resource_kind IS NULL OR r.resource_kind=:resource_kind) AND (:resource_id IS NULL OR r.resource_id=:resource_id) AND {} ORDER BY e.seq DESC LIMIT :limit",
             predicates.join(" AND ")
         );
         let key = current.principal().key()?;
@@ -221,6 +221,7 @@ impl Store {
             transient,
         )?;
         Ok(HumanStorePageV1 {
+            evaluated_at: None,
             items,
             after_resource: String::new(),
             after_event: oldest,

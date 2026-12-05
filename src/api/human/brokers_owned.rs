@@ -25,16 +25,10 @@ use crate::audit::{HumanBrokerFrameV1, OwnedHumanBrokerPageV1};
 /// page names the same profile.
 const PROFILE: &str = "human_broker_registry_owned_v1";
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct OwnedBrokerPageQuery {
-    limit: Option<usize>,
-    cursor: Option<String>,
-}
-
-/// Authenticated cursor selection: profile and page size.
 #[derive(Serialize)]
 struct OwnedBrokerQueryKey {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    q: Option<RegistrySearch>,
     profile: &'static str,
     limit: usize,
 }
@@ -52,7 +46,7 @@ pub(super) async fn brokers(State(state): State<GatewayState>, request: Request)
         Ok(proof) => proof,
         Err(rejection) => return rejection.into_response(),
     };
-    let query = Query::<OwnedBrokerPageQuery>::try_from_uri(&parts.uri);
+    let query = Query::<RegistryQuery>::try_from_uri(&parts.uri);
     page(proof, state, parts.headers, query)
         .await
         .into_response()
@@ -62,7 +56,7 @@ async fn page(
     proof: VerifiedHuman,
     state: GatewayState,
     headers: HeaderMap,
-    query: Result<Query<OwnedBrokerPageQuery>, QueryRejection>,
+    query: Result<Query<RegistryQuery>, QueryRejection>,
 ) -> ApiResult<Json<OwnedHumanBrokerPageV1>> {
     let Query(query) = query.map_err(|_| invalid_request())?;
     let limit = query.limit.unwrap_or(25);
@@ -79,6 +73,7 @@ async fn page(
         let source = owned_context_source(&state, &proof, &tenant)?;
         let key = OwnedBrokerQueryKey {
             profile: PROFILE,
+            q: query.q,
             limit,
         };
         let mut cursor = context
@@ -92,7 +87,10 @@ async fn page(
             &scope,
             &frame,
             cursor.after_broker_id.as_deref(),
-            limit,
+            RegistryWindow {
+                limit,
+                search: key.q.as_ref(),
+            },
             &proof.redactor,
         )?;
         // Re-read the credential, membership and authorization revision after

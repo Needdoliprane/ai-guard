@@ -180,6 +180,7 @@ fn launched_session(
                 operation_id: Uuid::new_v4(),
                 expected_revision: 0,
                 target: SessionLaunchTargetRecordV1 {
+                    display_name: None,
                     version: 1,
                     launch_target_id: target_id,
                     revision: 1,

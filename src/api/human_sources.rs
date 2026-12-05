@@ -660,16 +660,16 @@ impl OwnedHumanGateway {
         store: &TenantStore,
         scope: &AuthorizedScopeV1,
         after: &str,
-        limit: usize,
+        window: crate::identity::RegistryWindow<'_>,
         redactor: &Redactor,
     ) -> ApiResult<crate::audit::HumanStorePageV1<HumanResourceItemV1>> {
         match store {
             TenantStore::Sqlite(store) => {
-                self.resources(index, store, scope, after, limit, redactor)
+                self.resources(index, store, scope, after, window, redactor)
             }
             #[cfg(feature = "mysql-storage")]
             TenantStore::Mysql(mysql) => self.mysql_read(index, |expected| {
-                mysql.owned_human_resources(expected, scope, after, limit, redactor)
+                mysql.owned_human_resources(expected, scope, after, window, redactor)
             }),
         }
     }
@@ -984,11 +984,11 @@ impl OwnedHumanGateway {
         store: &Store,
         scope: &AuthorizedScopeV1,
         after: &str,
-        limit: usize,
+        window: crate::identity::RegistryWindow<'_>,
         redactor: &Redactor,
     ) -> ApiResult<crate::audit::HumanStorePageV1<HumanResourceItemV1>> {
         self.read(index, store, |access| {
-            store.modern_human_resources(access, scope, after, limit, redactor)
+            store.modern_human_resources(access, scope, after, window, redactor)
         })
     }
 
@@ -1000,11 +1000,11 @@ impl OwnedHumanGateway {
         scope: &AuthorizedScopeV1,
         frame: &HumanWorkerFrameV1,
         after: Option<&str>,
-        limit: usize,
+        window: crate::identity::RegistryWindow<'_>,
         redactor: &Redactor,
     ) -> ApiResult<HumanWorkerStorePageV1> {
         self.read(index, store, |access| {
-            store.modern_human_workers(access, scope, frame, after, limit, redactor)
+            store.modern_human_workers(access, scope, frame, after, window, redactor)
         })
     }
 
@@ -1118,6 +1118,20 @@ impl OwnedHumanGateway {
                 )
             },
         )
+    }
+
+    pub(super) fn session_targets(
+        &self,
+        index: usize,
+        store: &Store,
+        scope: &AuthorizedScopeV1,
+        after: i64,
+        limit: usize,
+        transient: &Redactor,
+    ) -> ApiResult<crate::audit::session_prepare::targets::LaunchChoicePage> {
+        self.read(index, store, |access| {
+            store.session_launch_targets(access, scope, after, limit, transient)
+        })
     }
 
     /// Read one retained preparation receipt for a still-authorized caller.
@@ -1553,11 +1567,11 @@ impl OwnedHumanGateway {
         scope: &AuthorizedScopeV1,
         frame: &crate::audit::HumanMembershipFrameV1,
         after: Option<&str>,
-        limit: usize,
+        window: crate::identity::RegistryWindow<'_>,
         redactor: &Redactor,
     ) -> ApiResult<crate::audit::HumanMembershipStorePageV1> {
         self.read(index, store, |access| {
-            store.modern_human_memberships(access, scope, frame, after, limit, redactor)
+            store.modern_human_memberships(access, scope, frame, after, window, redactor)
         })
     }
     pub(super) fn configuration_facts(
@@ -2012,6 +2026,7 @@ mod owned_policy_tests;
 pub(super) mod tests;
 
 const HUMAN_EVENT_DETAIL_PATH: &str = "/api/v1/human/events/{id}";
+pub(super) const HUMAN_SESSION_TARGETS_PATH: &str = "/api/v1/human/owned/sessions/targets";
 const HUMAN_SESSION_PREPARE_PATH: &str = "/api/v1/human/owned/sessions/prepare";
 const HUMAN_SESSION_LAUNCH_PATH: &str = "/api/v1/human/owned/sessions/launch";
 const HUMAN_SESSION_PREPARATION_PATH: &str =
@@ -2053,8 +2068,10 @@ const OWNED_HUMAN_GET_PATHS: &[&str] = &[
     "/api/v1/human/admin/usage",
     "/api/v1/human/events",
     "/api/v1/human/events/recent",
+    "/api/v1/human/journal/trends",
     "/api/v1/human/identity",
     "/api/v1/human/owned/brokers",
+    HUMAN_SESSION_TARGETS_PATH,
     "/api/v1/human/resources",
     // Metadata only: the route gate below refuses a content stream before
     // authentication; the handler requires a sealed start position.
@@ -2174,6 +2191,7 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/human/brokers", &["GET", "HEAD"]),
     ("/api/v1/human/events", &["GET", "HEAD"]),
     ("/api/v1/human/events/recent", &["GET", "HEAD"]),
+    ("/api/v1/human/journal/trends", &["GET", "HEAD"]),
     (HUMAN_EVENT_DETAIL_PATH, &["GET", "HEAD"]),
     ("/api/v1/human/export", &["GET", "HEAD"]),
     ("/api/v1/human/federation/workers", &["GET", "HEAD"]),
@@ -2182,6 +2200,7 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     (HUMAN_OWNED_MEMBERSHIP_CHANGE_PATH, &["POST"]),
     (HUMAN_OWNED_WORKER_SETTLE_PATH, &["POST"]),
     ("/api/v1/human/owned/brokers", &["GET", "HEAD"]),
+    (HUMAN_SESSION_TARGETS_PATH, &["GET", "HEAD"]),
     (HUMAN_SESSION_PREPARE_PATH, &["POST"]),
     (HUMAN_SESSION_LAUNCH_PATH, &["POST"]),
     (HUMAN_SESSION_PREPARATION_PATH, &["GET", "HEAD"]),

@@ -333,6 +333,23 @@ async fn owned_sources_serve_the_summary_memberships_and_configuration() {
     // The 360° users section counts the same organization registry as the
     // detailed view, in its own snapshot: no page total and no name.
     assert_eq!(memberships["has_more"], false);
+    let search = "/api/v1/human/admin/memberships?limit=1&q=SUMMARY%20member";
+    let (status, page) = native_get(&router, search, Some(id)).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["count_scope"], "page");
+    assert_eq!(page["items"][0]["display_name"], "Synthetic summary member");
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let (status, next) = native_get(&router, &format!("{search}&cursor={cursor}"), Some(id)).await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    assert_eq!(next["items"][0]["display_name"], "Synthetic summary member");
+    assert_ne!(
+        page["items"][0]["membership_id"],
+        next["items"][0]["membership_id"]
+    );
+    assert_eq!(
+        next["has_more"], false,
+        "member in the other organization must be excluded"
+    );
     let tally = |predicate: &dyn Fn(&Value) -> bool| {
         items
             .iter()

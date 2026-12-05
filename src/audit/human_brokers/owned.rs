@@ -348,18 +348,18 @@ impl Store {
         scope: &AuthorizedScopeV1,
         frame: &HumanBrokerFrameV1,
         after: Option<&str>,
-        limit: usize,
+        window: crate::identity::RegistryWindow<'_>,
         transient: &Redactor,
     ) -> anyhow::Result<OwnedHumanBrokerStorePageV1> {
         anyhow::ensure!(
-            (1..=HUMAN_MAX_PAGE_ITEMS).contains(&limit),
+            (1..=HUMAN_MAX_PAGE_ITEMS).contains(&window.limit),
             "invalid owned human broker page"
         );
         if let Some(after) = after {
             registry_uuid(after)?;
         }
         self.with_modern_read(access, |tx| {
-            self.owned_human_brokers_checked(tx, scope, frame, after, limit, transient)
+            self.owned_human_brokers_checked(tx, scope, frame, after, window, transient)
         })
     }
 
@@ -369,7 +369,7 @@ impl Store {
         scope: &AuthorizedScopeV1,
         frame: &HumanBrokerFrameV1,
         after: Option<&str>,
-        limit: usize,
+        window: crate::identity::RegistryWindow<'_>,
         transient: &Redactor,
     ) -> anyhow::Result<OwnedHumanBrokerStorePageV1> {
         // A native Store16 serves this projection through its Store15 catalog.
@@ -397,16 +397,24 @@ impl Store {
         {
             let mut statement = tx.prepare("SELECT payload_json FROM broker_registry_brokers WHERE broker_id>?1 ORDER BY broker_id LIMIT ?2")?;
             let rows = statement.query_map(
-                params![after.unwrap_or(""), i64::try_from(limit + 1)?],
+                params![after.unwrap_or(""), i64::try_from(window.scan_limit() + 1)?],
                 |row| row.get::<_, String>(0),
             )?;
-            for row in rows {
-                if items.len() == limit {
+            for (inspected, row) in rows.enumerate() {
+                if inspected == window.scan_limit() {
                     has_more = true;
                     break;
                 }
                 let broker: BrokerV1 = serde_json::from_str(&row?)?;
                 let item = project_owned(tx, broker, &evaluated_at, &redactor, &mut checkpoints)?;
+                if !window.matches(&[&item.broker_id, &item.incarnation_id]) {
+                    position = Some(item.broker_id);
+                    continue;
+                }
+                if items.len() == window.limit {
+                    has_more = true;
+                    break;
+                }
                 let size = serde_json::to_vec(&item)?
                     .len()
                     .checked_add(1)

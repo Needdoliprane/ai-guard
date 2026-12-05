@@ -497,7 +497,14 @@ fn a_native_store16_serves_the_owned_human_broker_registry() -> anyhow::Result<(
     for create in PROFILES {
         Operator::provision(create)?.read_twice(|store, access, scope| {
             let frame = crate::audit::human_brokers::HumanBrokerFrameV1::new(&context, &version)?;
-            store.owned_human_brokers(access, scope, &frame, None, 10, &Redactor::new(vec![]))?;
+            store.owned_human_brokers(
+                access,
+                scope,
+                &frame,
+                None,
+                10.into(),
+                &Redactor::new(vec![]),
+            )?;
             Ok(())
         })?;
     }
@@ -511,7 +518,14 @@ fn a_native_store16_serves_the_human_worker_registry() -> anyhow::Result<()> {
     for create in PROFILES {
         Operator::provision(create)?.read_twice(|store, access, scope| {
             let frame = crate::audit::human_workers::HumanWorkerFrameV1::new(&context, &version)?;
-            store.modern_human_workers(access, scope, &frame, None, 10, &Redactor::new(vec![]))?;
+            store.modern_human_workers(
+                access,
+                scope,
+                &frame,
+                None,
+                10.into(),
+                &Redactor::new(vec![]),
+            )?;
             Ok(())
         })?;
     }

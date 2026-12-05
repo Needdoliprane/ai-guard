@@ -211,12 +211,12 @@ impl Store {
         access: &HumanSourceAccess<'_>,
         scope: &AuthorizedScopeV1,
         after: &str,
-        limit: usize,
+        window: crate::identity::RegistryWindow<'_>,
         transient: &Redactor,
     ) -> anyhow::Result<HumanStorePageV1<HumanResourceItemV1>> {
-        human::validate_resource_page(after, limit)?;
+        human::validate_resource_page(after, window.limit)?;
         self.with_modern_read(access, |tx| {
-            self.human_resources_checked(tx, scope, after, limit, transient)
+            self.human_resources_checked(tx, scope, after, window, transient)
         })
     }
 

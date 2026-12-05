@@ -87,6 +87,7 @@ pub(super) fn read_action_permitted(action: &str, scope: &AuthorizedScopeV1) -> 
                 && scope.has_capability(C::ManageGrants)
                 && scope.has_capability(C::ReadMemberships)
         }
+        "session_launch_options" => !administration && scope.has_capability(C::LaunchSession),
         "quota" | "usage" => administration && scope.has_capability(C::ReadWorkerRegistry),
         "configuration" => administration && scope.has_capability(C::ReadConfiguration),
         "integrity" => administration && scope.has_capability(C::ReadTenantMetadata),

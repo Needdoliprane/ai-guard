@@ -647,7 +647,7 @@ impl Projection {
         scope: &crate::identity::AuthorizedScopeV1,
         tenant_id: &str,
         after: &str,
-        limit: usize,
+        window: crate::identity::RegistryWindow<'_>,
         transient: &crate::redaction::Redactor,
     ) -> anyhow::Result<(
         crate::identity::AuthorizedScopeV1,
@@ -655,7 +655,7 @@ impl Projection {
         String,
         bool,
     )> {
-        crate::audit::human::validate_resource_page(after, limit)?;
+        crate::audit::human::validate_resource_page(after, window.limit)?;
         let current = self.revalidate_scope(scope, tenant_id)?;
         let metadata_ok = current.has_capability(HumanCapabilityV1::ReadMetadata)
             || (current.mode() == crate::identity::ContextModeV1::Administration
@@ -667,18 +667,22 @@ impl Projection {
         let mut position = after.to_owned();
         let mut has_more = false;
         let mut bytes = 2usize;
-        for (resource_key, (grant, _)) in &self.resources {
+        let mut inspected = 0usize;
+        for (resource_key, (grant, _)) in self
+            .resources
+            .range::<str, _>((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
+        {
             if !grant.active
                 || grant.organization_scope != current.organization_scope()
-                || resource_key.as_str() <= after
                 || !current.permits_resource(grant, ResourcePermissionV1::Metadata)
             {
                 continue;
             }
-            if items.len() == limit {
+            if inspected == window.scan_limit() {
                 has_more = true;
                 break;
             }
+            inspected += 1;
             let item = crate::identity::HumanResourceItemV1 {
                 resource: grant.resource.clone(),
                 owner: grant.owner.clone(),
@@ -691,6 +695,14 @@ impl Projection {
             };
             let item: crate::identity::HumanResourceItemV1 =
                 serde_json::from_value(transient.value(&serde_json::to_value(&item)?))?;
+            if !window.matches(&[&item.resource.resource_id]) {
+                position = resource_key.clone();
+                continue;
+            }
+            if items.len() == window.limit {
+                has_more = true;
+                break;
+            }
             let size = serde_json::to_vec(&item)?
                 .len()
                 .checked_add(1)
@@ -1123,12 +1135,12 @@ mod tests {
         // Resource ACL & keyset pagination: Alice sees owned + shared, never Bob's unshared.
         let redactor = Redactor::new(vec![]);
         let (_, page1, cursor1, has_more1) = proj
-            .human_resources_page(&scope, "tenant-a", "", 1, &redactor)
+            .human_resources_page(&scope, "tenant-a", "", 1.into(), &redactor)
             .unwrap();
         assert_eq!(page1.len(), 1);
         assert!(has_more1);
         let (_, page2, _, has_more2) = proj
-            .human_resources_page(&scope, "tenant-a", &cursor1, 5, &redactor)
+            .human_resources_page(&scope, "tenant-a", &cursor1, 5.into(), &redactor)
             .unwrap();
         assert_eq!(page2.len(), 1);
         assert!(!has_more2);

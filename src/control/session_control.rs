@@ -497,10 +497,24 @@ pub struct SessionLaunchTargetRecordV1 {
     pub revision: u64,
     pub tenant_id: String,
     pub organization_scope: String,
+    /// Short public operator label. Omission preserves unnamed target records and digests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub active: bool,
     pub launchers: Vec<PrincipalRefV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<super::session_execution::SessionExecutionTargetV1>,
+}
+
+pub(crate) fn validate_target_display_name(name: &str) -> anyhow::Result<()> {
+    invalid(
+        !name.is_empty()
+            && name.trim() == name
+            && name.chars().count() <= 64
+            && name.chars().all(|c| {
+                c.is_alphanumeric() || matches!(c, ' ' | '-' | '\'' | '’' | '(' | ')' | '.')
+            }),
+    )
 }
 
 impl SessionLaunchTargetRecordV1 {
@@ -510,6 +524,9 @@ impl SessionLaunchTargetRecordV1 {
                 && !self.launch_target_id.is_nil()
                 && (1..=i64::MAX as u64).contains(&self.revision),
         )?;
+        if let Some(name) = &self.display_name {
+            validate_target_display_name(name)?;
+        }
         if let Some(execution) = &self.execution {
             execution.validate()?;
         }

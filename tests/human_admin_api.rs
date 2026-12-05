@@ -110,12 +110,13 @@ impl Stack {
     }
 }
 
-const OPERATIONS: [&str; 27] = [
+const OPERATIONS: [&str; 28] = [
     "resources_read",
     "events_read_metadata",
     "events_read_content",
     "events_export",
     "events_stream",
+    "journal_trends_read",
     "summary_read",
     "brokers_read",
     "workers_read",

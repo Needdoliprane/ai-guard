@@ -27,3 +27,18 @@ impl OwnedHumanGateway {
         })
     }
 }
+
+impl OwnedHumanGateway {
+    pub(in crate::api) fn journal_trends(
+        &self,
+        index: usize,
+        store: &Store,
+        scope: &AuthorizedScopeV1,
+        window: crate::audit::human::trends::TrendWindow,
+        redactor: &Redactor,
+    ) -> ApiResult<crate::audit::human::trends::JournalTrends> {
+        self.read(index, store, |access| {
+            store.modern_journal_trends(access, scope, window, redactor)
+        })
+    }
+}

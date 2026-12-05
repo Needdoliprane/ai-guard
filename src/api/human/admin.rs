@@ -16,6 +16,8 @@ pub(super) struct KeysetQuery {
 /// name keeps a cursor of one traversal from opening another.
 #[derive(Serialize)]
 struct KeysetKey {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    q: Option<RegistrySearch>,
     route: &'static str,
     limit: usize,
 }
@@ -131,6 +133,7 @@ pub(super) async fn usage(
         let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
         let key = KeysetKey {
             route: "human_usage_v1",
+            q: None,
             limit,
         };
         let mut cursor = context
@@ -178,7 +181,7 @@ pub(super) async fn memberships(
     proof: VerifiedHuman,
     State(state): State<GatewayState>,
     headers: HeaderMap,
-    query: Result<Query<KeysetQuery>, QueryRejection>,
+    query: Result<Query<RegistryQuery>, QueryRejection>,
 ) -> ApiResult<Json<HumanMembershipPageV1>> {
     let Query(query) = query.map_err(|_| invalid_request())?;
     let limit = page_limit(query.limit)?;
@@ -187,6 +190,7 @@ pub(super) async fn memberships(
         let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
         let key = KeysetKey {
             route: "human_memberships_v1",
+            q: query.q,
             limit,
         };
         let mut cursor = context
@@ -204,10 +208,16 @@ pub(super) async fn memberships(
                 &scope,
                 &frame,
                 after.as_deref(),
-                limit,
+                RegistryWindow {
+                    limit,
+                    search: key.q.as_ref(),
+                },
                 &proof.redactor,
             )?
         } else {
+            if key.q.is_some() {
+                return Err(invalid_request());
+            }
             store
                 .human_memberships(&scope, &frame, after.as_deref(), limit, &proof.redactor)
                 .map_err(store_failure)?

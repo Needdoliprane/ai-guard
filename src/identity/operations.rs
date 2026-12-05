@@ -20,6 +20,7 @@ pub enum HumanOperationV1 {
     EventsReadContent,
     EventsExport,
     EventsStream,
+    JournalTrendsRead,
     SummaryRead,
     BrokersRead,
     WorkersRead,
@@ -44,12 +45,13 @@ pub enum HumanOperationV1 {
     EgressGrantRevoke,
 }
 impl HumanOperationV1 {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::ResourcesRead,
         Self::EventsReadMetadata,
         Self::EventsReadContent,
         Self::EventsExport,
         Self::EventsStream,
+        Self::JournalTrendsRead,
         Self::SummaryRead,
         Self::BrokersRead,
         Self::WorkersRead,
@@ -195,6 +197,7 @@ fn permission(
         O::ResourcesRead
         | O::EventsReadMetadata
         | O::EventsStream
+        | O::JournalTrendsRead
         | O::SessionAttributionRead
         | O::EgressPoliciesRead
         | O::EgressAttemptsRead
@@ -314,7 +317,8 @@ const fn served(operation: HumanOperationV1, owned_profile: bool) -> bool {
     ) || (owned_profile
         && matches!(
             operation,
-            O::MembershipsManage
+            O::JournalTrendsRead
+                | O::MembershipsManage
                 | O::GrantsManage
                 | O::SessionLaunchPrepare
                 | O::SessionLaunch
@@ -507,7 +511,7 @@ mod tests {
         };
         let owned = catalogue(true);
         let legacy = catalogue(false);
-        for operation in [O::EventsReadMetadata, O::EventsStream] {
+        for operation in [O::EventsReadMetadata, O::EventsStream, O::JournalTrendsRead] {
             assert_eq!(
                 entry(&owned, operation).availability,
                 OperationAvailabilityV1::Available,

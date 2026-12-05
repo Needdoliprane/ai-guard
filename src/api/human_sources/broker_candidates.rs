@@ -319,11 +319,11 @@ impl OwnedHumanGateway {
         scope: &AuthorizedScopeV1,
         frame: &HumanBrokerFrameV1,
         after: Option<&str>,
-        limit: usize,
+        window: crate::identity::RegistryWindow<'_>,
         redactor: &Redactor,
     ) -> ApiResult<OwnedHumanBrokerStorePageV1> {
         self.read(index, store, |access| {
-            store.owned_human_brokers(access, scope, frame, after, limit, redactor)
+            store.owned_human_brokers(access, scope, frame, after, window, redactor)
         })
     }
 }

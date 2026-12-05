@@ -268,6 +268,13 @@ async fn owned_workers_on(format: u32, worker_count: usize) {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .unwrap();
+    let last_worker = workers.last().unwrap();
+    let query = format!("{WORKERS}&q={}", last_worker.worker_id.to_ascii_uppercase());
+    let (status, found) = read(&router, &reader, &query, Some(admin)).await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["items"][0]["worker_id"], last_worker.worker_id);
+    assert_eq!(found["items"].as_array().unwrap().len(), 1);
+    assert_eq!(found["count_scope"], "page");
     let mut path = WORKERS.to_owned();
     let mut previous_receipt_seq = 0;
     for (index, worker) in workers.iter().enumerate() {
@@ -338,7 +345,7 @@ async fn owned_workers_on(format: u32, worker_count: usize) {
         .unwrap();
     assert_eq!(
         count,
-        i64::try_from(worker_count).unwrap(),
+        i64::try_from(worker_count + 1).unwrap(),
         "refused reads must not append a receipt"
     );
     worker_credential_revoked_after_read_refuses_publication(

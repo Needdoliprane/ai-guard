@@ -36,6 +36,8 @@ pub struct HumanMembershipItemV1 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HumanMembershipPageV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_scope: Option<String>,
     pub version: u32,
     pub context_id: String,
     pub authorization_version: String,
@@ -149,6 +151,7 @@ mod tests {
             own: true,
         };
         let page = HumanMembershipPageV1 {
+            count_scope: None,
             version: 1,
             context_id: "a".repeat(64),
             authorization_version: "b".repeat(64),

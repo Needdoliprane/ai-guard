@@ -9,6 +9,7 @@ mod owned_brokers_live;
 pub(super) mod owned_workers;
 mod races;
 mod selection;
+mod trends;
 
 fn installer_change(installation: uuid::Uuid, change: IdentityChangeV1) -> IdentityMutationV1 {
     IdentityMutationV1 {
@@ -241,6 +242,16 @@ async fn owned_event_page_reports_the_archived_prefix() {
     .await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(page["archived_through_seq"], receipt.archive.last_seq);
+    let (status, trends) = get(
+        &router,
+        "/api/v1/human/journal/trends?window=1h",
+        context["id"].as_str(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{trends}");
+    let last = trends["buckets"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["coverage"], "indeterminate");
+    assert!(last.get("counts").unwrap().is_null());
     let ids = page["items"]
         .as_array()
         .unwrap()

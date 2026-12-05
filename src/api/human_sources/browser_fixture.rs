@@ -444,6 +444,7 @@ async fn seed_native_workers(fixture: &NativeFixture, mode: FixtureMode) -> Resu
                     operation_id: uuid::Uuid::new_v4(),
                     expected_revision: 0,
                     target: SessionLaunchTargetRecordV1 {
+                        display_name: None,
                         version: 2,
                         launch_target_id: target_id,
                         revision: 1,

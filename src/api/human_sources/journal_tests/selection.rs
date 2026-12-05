@@ -287,3 +287,115 @@ async fn owned_events_metadata_budget_exhaustion_is_429_without_publication() {
         usage
     );
 }
+
+#[tokio::test]
+async fn registry_search_resources_after_acl_binds_query_to_cursor_and_commits_result_count() {
+    let fixture = NativeFixture::new_owned();
+    {
+        let opened = fixture.open();
+        for resource in ["alpha", "omega-first", "omega-second"] {
+            opened.mutate_identity("B", resource_grant("B", resource, fixture.principal()));
+        }
+        opened.mutate_identity(
+            "A",
+            resource_grant("A", "omega-other-tenant", fixture.principal()),
+        );
+    }
+    let state = state(&fixture);
+    let database = connection(&state);
+    let router = gateway_router(state);
+    let context = context(&router).await;
+    let query = "/api/v1/human/resources?limit=1&q=OMEGA";
+    let (status, page) = get(&router, query, Some(&context)).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let first = page["items"][0]["resource"]["resource_id"]
+        .as_str()
+        .unwrap();
+    assert_eq!(page["count_scope"], "page");
+    assert!(page["evaluated_at"].is_string());
+    let receipt_id = page["read_receipt"]["audit_event_id"].as_str().unwrap();
+    let payload: String = database
+        .query_row(
+            "SELECT payload FROM events WHERE id=?1",
+            [receipt_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let audit: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(audit["data"]["result_count"], 1);
+    assert!(!payload.contains("OMEGA"));
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let (status, next) = get(&router, &format!("{query}&cursor={cursor}"), Some(&context)).await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    let second = next["items"][0]["resource"]["resource_id"]
+        .as_str()
+        .unwrap();
+    let mut ids = [first, second];
+    ids.sort_unstable();
+    assert_eq!(ids, ["omega-first", "omega-second"]);
+    assert_eq!(next["has_more"], false);
+    for different in ["limit=1&q=alpha", "limit=1", "limit=2&q=OMEGA"] {
+        let (status, body) = get(
+            &router,
+            &format!("/api/v1/human/resources?{different}&cursor={cursor}"),
+            Some(&context),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_cursor");
+    }
+    for path in [
+        "/api/v1/human/resources",
+        "/api/v1/human/owned/brokers",
+        "/api/v1/human/workers",
+        "/api/v1/human/admin/memberships",
+    ] {
+        for invalid in ["q=", "q=a%2Fb", "q=abc&q=xyz"] {
+            assert_eq!(
+                get(&router, &format!("{path}?{invalid}"), Some(&context))
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST,
+                "{path}?{invalid}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn registry_search_continues_after_a_bounded_page_without_matches() {
+    let fixture = NativeFixture::new_owned_local();
+    let mut keys = Vec::new();
+    {
+        let opened = fixture.open();
+        for index in 0..257 {
+            let resource = ResourceRefV1 {
+                kind: ResourceKindV1::Session,
+                resource_id: format!("item-{index:03}"),
+            };
+            keys.push((resource.key().unwrap(), resource.resource_id.clone()));
+            opened.mutate_identity(
+                "B",
+                resource_grant("B", &resource.resource_id, fixture.principal()),
+            );
+        }
+    }
+    keys.sort_unstable();
+    let last = &keys.last().unwrap().1;
+    let router = gateway_router(state(&fixture));
+    let context = context(&router).await;
+    let query = format!("/api/v1/human/resources?q={last}&limit=1");
+    let (status, page) = get(&router, &query, Some(&context)).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["items"], json!([]));
+    assert_eq!(page["has_more"], true);
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let (status, final_page) =
+        get(&router, &format!("{query}&cursor={cursor}"), Some(&context)).await;
+    assert_eq!(status, StatusCode::OK, "{final_page}");
+    assert_eq!(
+        final_page["items"][0]["resource"]["resource_id"],
+        last.as_str()
+    );
+    assert_eq!(final_page["has_more"], false);
+}
