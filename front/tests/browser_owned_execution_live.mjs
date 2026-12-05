@@ -34,6 +34,19 @@ async function waitMarker(name, limitMs) {
   }
   throw new Error("ENGINE_MARKER_TIMEOUT");
 }
+// Other hardware qualifications may briefly reserve the same engine for a
+// measured load window. Existing workers continue under their own deadlines.
+async function waitForLaunchWindow() {
+  const marker = process.env.C4_START_GATE;
+  if (!marker) return;
+  const end = Date.now() + 300000;
+  do {
+    try { await stat(marker); } catch (error) { if (error.code === "ENOENT") return; throw error; }
+    await sleep(500);
+  } while (Date.now() < end);
+  throw new Error("START_WINDOW_UNAVAILABLE");
+}
+
 async function record(name, act) {
   step = name;
   const facts = await act();
@@ -284,6 +297,7 @@ async function main() {
   for (const index of ready.mode === "uncertain" ? [1] : [1, 2]) {
     step = "login_" + index;
     if (resume && report.steps["allocation_" + index]) continue;
+    if (!report.steps["launch_" + index]) await waitForLaunchWindow();
     let page = await signIn(ready, "personal");
     const launchFacts = report.steps["launch_" + index] || await record("launch_" + index, async () => {
       try { await json("preparation" + index); throw new Error("LAUNCH_REQUIRES_RECEIPT_LOOKUP"); }
