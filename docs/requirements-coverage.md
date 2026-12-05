@@ -65,7 +65,7 @@ Les procédures et résultats attendus complets sont dans `docs/acceptance.md`. 
 | **3** | Tâche simple avec chacun | Session, audit, comparaison avant/après et export neuf ; original intact constaté pour chaque fournisseur. |
 | **4** | Création de sous-agents | Contrat générique et hooks effectivement supportés ; déclarations explicites et essai versionné du fournisseur. |
 | **5** | Arborescence | `tests/declared_agents.rs` et tests navigateur ; parents, cycles, orphelins et collisions de contexte. |
-| **6** | Commande autorisée | `tests/runtime_smoke.rs` explicitement lancé et inspection de démarrage/UID sur moteur. |
+| **6** | Commande autorisée | `runtime_smoke::real_owned_broker_execution_denial_and_export` : broker V1 owned, terminal réel et témoin UID exporté. |
 | **7** | Commande interdite | `tests/runtime_authorization.rs` et politique ; inspection de l'absence de worker sur moteur. |
 | **8** | Décision Jev | `tests/jev_contract.rs` pour le contrat local ; essai distant compte/modèle autorisés pour le fournisseur. |
 | **9** | Aucun effet après refus | Régression d'autorisation et marqueur absent après inspection ; inclure panne d'audit avant effet. |
@@ -76,7 +76,7 @@ Les procédures et résultats attendus complets sont dans `docs/acceptance.md`. 
 | **14** | Persistance | Réouverture SQLite, redémarrage gateway et restauration ; identités, événements et intégrité conservés. |
 | **15** | Secrets | `src/redaction.rs`, régressions et tests navigateur ; absence des secrets reconnus dans DB/flux/export, portée du masquage explicite. |
 | **16** | Charge | `tests/audit_load.rs` pour le synthétique ; vrais workers, lecteurs lents et charge 100 distincts, mesures de capacité et bornes. |
-| **17** | Docker / Podman | `runtime_smoke` explicite selon opérations ; quatre rapports moteur × plateforme et scénarios négatifs. |
+| **17** | Docker / Podman | `runtime_smoke` V1 owned explicite selon [LOCAL_CLOUD_TESTS.md](engineering/LOCAL_CLOUD_TESTS.md) ; quatre rapports moteur × plateforme et scénarios négatifs restent requis. |
 | **18** | Front/API | `tests/api_security.rs`, tests d'identité/base A/B, `front/tests/` ; permissions, XSS, isolation, états et accessibilité. |
 
 La recette trois workers et le cloud ajoutent les contrats récents aux scénarios d'origine : grants A1→A2, refus A1→B1, révocation, rôle worker, quotas, audit/usage idempotents, redémarrage, arrêt brutal, secrets/privilèges du contrôle et affichage cohérent. Voir `docs/engineering/LOCAL_CLOUD_TESTS.md` et `docs/engineering/TEST_STRATEGY.md`.
