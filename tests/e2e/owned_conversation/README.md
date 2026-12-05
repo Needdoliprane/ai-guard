@@ -54,6 +54,8 @@ test -f "$C4_STATE_DIR/ready.json" && node front/tests/browser_owned_execution_l
 | `uncertain` | Le pair valide la consigne puis sort avant l’accusé. Chromium vérifie la livraison incertaine après relecture et compte les nouvelles soumissions. |
 | `batch` | Le worker exécute `/usr/bin/sleep 450`. Le parcours vérifie deux lancements, les STOP personnels, les sorties moteur et les allocations. |
 
+Pour vérifier l’enveloppe JSON du parcours `conversation`, exporter `C4_MESSAGE_CASE=escaped_8192` avant le navigateur. Chromium insère une consigne de 8 192 octets UTF-8 contenant du texte et des tabulations. Le test vérifie le compteur visible, l’unique POST de plus de 16 Kio, le rattachement à la session et à l’époque, l’empreinte du contenu retournée par le contrôle et les cinq reçus dans la chronologie. Le rapport retient les tailles et les empreintes. Le champ est photographié avant cette saisie. `C4_MESSAGE_CASE=short` est la valeur par défaut. Une reprise conserve la variante choisie.
+
 Choisir le mode avant `prepare`. Utiliser une nouvelle installation privée et la cible Docker correspondante pour chaque mode. Le contrôle résout la capacité annoncée par le broker. Le navigateur doit également sélectionner explicitement le mode conversationnel. La cible générique n’utilise aucun fournisseur.
 
 Le conducteur vérifie le focus, la sélection et la borne de 8 192 octets de l’éditeur pour cinq largeurs en clair et en sombre. `browser-report.json` contient les identifiants observés, l’empreinte du bundle, les reçus de l’API humaine et le dernier stade atteint. `engine-liveN.json`, `engine-exitN.json` et `engine-eventsN.jsonl` identifient les démarrages et sorties indépendamment du navigateur. Les images se trouvent sous `captures/`.

@@ -1,6 +1,7 @@
 // Exercises the installed dashboard through its personal and administration views.
 // The private Full3 bench owns its Docker namespace and writes independently inspected engine facts.
 import { exerciseConversationComposer } from "./owned_conversation_composer.mjs";
+import { escapedInstruction, measureEscapedPost, messageScopeDigest } from "./owned_message_envelope.mjs";
 import { assertUncertainDelivery } from "./owned_delivery_uncertain.mjs";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
@@ -59,8 +60,9 @@ async function record(name, act) {
   process.stdout.write("Observed " + name + "\n");
   return facts;
 }
-async function observedResponse(page, path) {
+async function observedResponse(page, path, inspectRequest) {
   const req = await page.waitForRequest(r => new URL(r.url()).pathname === "/api/v1/human/" + path);
+  if (inspectRequest) await inspectRequest(req);
   const response = await req.response();
   check(response, req.failure()?.errorText === "net::ERR_ABORTED" ? "PRODUCT_REQUEST_ABORTED" : "PRODUCT_REQUEST_FAILED");
   let body;
@@ -74,9 +76,9 @@ async function observedResponse(page, path) {
   }
   return body;
 }
-async function wire(page, path, act) {
+async function wire(page, path, act, inspectRequest) {
   try {
-    const [body] = await Promise.all([observedResponse(page, path), act()]);
+    const [body] = await Promise.all([observedResponse(page, path, inspectRequest), act()]);
     return body;
   } catch (error) {
     // A background channel refresh can be superseded after its HTTP headers.
@@ -137,6 +139,12 @@ async function signIn(ready, mode) {
   await ctx.route("**/*", route => new URL(route.request().url()).origin === origin.origin ? route.continue() : route.abort());
   const page = await ctx.newPage();
   page.setDefaultTimeout(45000);
+  if (report.message_case === "escaped_8192") {
+    page.on("request", request => {
+      if (request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/human/owned/sessions/messages")
+        report.message_post_attempts++;
+    });
+  }
   page.on("response", r => {
     const p = new URL(r.url()).pathname;
     if (p.startsWith("/api/v1/human/") && report.requests.length < 400) report.requests.push({ path: p, status: r.status() });
@@ -241,6 +249,8 @@ async function readChannel(page, sessionId) {
 async function converse(page, sessionId, mode) {
   const path = "owned/sessions/" + sessionId + "/conversation";
   let channel = await readChannel(page, sessionId);
+  const escaped = report.message_case === "escaped_8192";
+  const envelopeFile = "message-envelope-" + sessionId;
   const intentFile = join(dir, "message-intent-" + sessionId);
   let retained = false;
   try { await stat(intentFile); retained = true; } catch (error) { if (error.code !== "ENOENT") throw error; }
@@ -261,10 +271,18 @@ async function converse(page, sessionId, mode) {
     await key(page, "sc-select").click();
     const input = key(page, "sm-content");
     if (mode === "conversation") report.composer = await exerciseConversationComposer({ page, input, snap });
-    await input.pressSequentially("Confirme la réception.", { delay: 8 });
-    check(await input.evaluate(el => el === document.activeElement && el.selectionStart === el.value.length &&
-      el.selectionEnd === el.value.length && new TextEncoder().encode(el.value).length === 23), "INPUT_FOCUS_OR_BYTES");
-    await snap(page, "canal-actif", input);
+    const instruction = escaped ? escapedInstruction : "Confirme la réception.";
+    if (escaped) {
+      await snap(page, "canal-actif", input);
+      await input.focus();
+      await page.keyboard.insertText(instruction);
+    } else await input.pressSequentially(instruction, { delay: 8 });
+    const expectedBytes = Buffer.byteLength(instruction);
+    check(await input.evaluate((el, bytes) => el === document.activeElement && el.selectionStart === el.value.length &&
+      el.selectionEnd === el.value.length && new TextEncoder().encode(el.value).length === bytes, expectedBytes), "INPUT_FOCUS_OR_BYTES");
+    check(await input.inputValue() === instruction &&
+      await page.locator("#sm-content-count").textContent() === `${expectedBytes} / 8192 octets`, "INPUT_OR_VISIBLE_COUNT_CHANGED");
+    if (!escaped) await snap(page, "canal-actif", input);
     await writeFile(intentFile, String(channel.input_epoch), { mode: 0o600, flag: "wx" });
     const sendButton = key(page, "sm-send");
     if (mode === "conversation") {
@@ -272,7 +290,18 @@ async function converse(page, sessionId, mode) {
         await page.keyboard.press("Tab");
       check(await sendButton.evaluate(el => el === document.activeElement), "SEND_UNREACHABLE_FROM_COMPOSER");
     }
-    send = await wire(page, "owned/sessions/messages", () => mode === "conversation" ? page.keyboard.press("Enter") : sendButton.click());
+    const inspect = escaped ? async request => {
+      check(request.method() === "POST", "MESSAGE_POST_REQUIRED");
+      const measurements = measureEscapedPost(request.postDataBuffer(), sessionId, channel.input_epoch);
+      await publish(envelopeFile, measurements);
+    } : undefined;
+    send = await wire(page, "owned/sessions/messages", () => mode === "conversation" ? page.keyboard.press("Enter") : sendButton.click(), inspect);
+    if (escaped) {
+      const measurements = await json(envelopeFile);
+      check(send.input_epoch === channel.input_epoch && send.content_hash === measurements.expected_receipt_content_hash,
+        "QUEUE_RECEIPT_CONTENT_OR_EPOCH_CHANGED");
+      await publish(envelopeFile, { ...measurements, receipt_content_hash: send.content_hash });
+    }
     check(uuid(send.operation_id) && send.session_id === sessionId, "WRONG_QUEUE_RECEIPT");
     if (mode === "conversation") {
       await key(page, "sm-receipt-title").waitFor({ state: "visible" });
@@ -283,6 +312,13 @@ async function converse(page, sessionId, mode) {
       });
       check(report.focus_after_queue.tag === "h3" && report.focus_after_queue.control === "sm-receipt-title", "KEYBOARD_FOCUS_LOST_AFTER_QUEUE");
     }
+  }
+  if (escaped) {
+    const measurements = await retainedJson(envelopeFile);
+    check(measurements?.content_utf8_bytes === 8192 && measurements.json_bytes > 16 * 1024 &&
+      measurements.scope_sha256 === messageScopeDigest(sessionId, channel.input_epoch, send.operation_id) &&
+      measurements.receipt_content_hash === measurements.expected_receipt_content_hash, "ORIGINAL_ENVELOPE_RECEIPT_REQUIRED");
+    report.message_envelope = measurements;
   }
   if (mode === "uncertain") {
     const result = await assertUncertainDelivery({ page, operationId: send.operation_id,
@@ -298,6 +334,8 @@ async function converse(page, sessionId, mode) {
   const finalChannel = await wire(page, path, () => key(page, "sc-refresh").click());
   const message = finalChannel.messages?.find(m => m.operation_id === send.operation_id);
   check(finalChannel.session_id === sessionId && message?.input_epoch === channel.input_epoch, "MESSAGE_SCOPE_CHANGED");
+  if (escaped) check(!finalChannel.messages_truncated && finalChannel.messages.length === 1 &&
+    report.message_post_attempts === 1, "EXPECTED_ONE_MESSAGE_POST");
   const required = ["queued", "emission_authorized", "transmitted", "acknowledged", "turn_result"];
   const steps = message.steps.map(s => ({ state: s.state, audit_seq: s.audit_seq }));
   check(steps.length === required.length && steps.every((s, i) => s.state === required[i] &&
@@ -342,15 +380,20 @@ async function main() {
   check(((await stat(dir)).mode & 0o077) === 0 && process.env.TMPDIR, "PRIVATE_TMP_REQUIRED");
   const ready = await json("ready");
   check(["conversation", "batch", "uncertain"].includes(ready.mode), "UNKNOWN_MODE");
+  const messageCase = process.env.C4_MESSAGE_CASE ?? "short";
+  check(messageCase === "short" || (messageCase === "escaped_8192" && ready.mode === "conversation"), "UNKNOWN_MESSAGE_CASE");
   const resume = process.env.C4_RESUME === "1";
   if (resume) {
     const retained = await json("browser-report");
-    check(retained.mode === ready.mode && retained.verdict !== "PASS", "WRONG_RESUME_SITE");
+    check(retained.mode === ready.mode && (retained.message_case ?? "short") === messageCase &&
+      retained.verdict !== "PASS", "WRONG_RESUME_SITE");
     Object.assign(report, retained);
     delete report.failure;
     delete report.verdict;
   }
   report.mode = ready.mode;
+  report.message_case = messageCase;
+  if (messageCase === "escaped_8192") report.message_post_attempts ??= 0;
   await mkdir(join(dir, "captures"), { mode: 0o700, recursive: true });
   const { chromium } = await import(pathToFileURL(await realpath(process.env.C4_PLAYWRIGHT_MODULE)));
   browser = await chromium.launch({ executablePath: process.env.C4_CHROMIUM, chromiumSandbox: true, headless: true,
@@ -457,6 +500,7 @@ async function main() {
     await page.context().close();
     await admin.context().close();
   }
+  if (messageCase === "escaped_8192") check(report.message_post_attempts === 1, "EXPECTED_ONE_MESSAGE_POST");
   report.verdict = "PASS";
   if (process.env.C4_KEEP_SERVICES !== "1")
     await writeFile(join(dir, "browser-done"), "", { mode: 0o600, flag: "wx" });
