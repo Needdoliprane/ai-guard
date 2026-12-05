@@ -1,6 +1,7 @@
 import { button, el } from "./dom.ts";
 import { HumanApiError, HumanSuperseded, type HumanApiClient } from "./human-api.ts";
 import { HumanContractError } from "./human-model.ts";
+import { translateControlMessage } from "./human-messages.ts";
 import { formatDate } from "./format.ts";
 import { isNonNilCanonicalUuid, messageDestination, type SessionConversationViewV1, type SessionMessageDestination } from "./session-message-model.ts";
 import type { MessageDestinationRefusal } from "./session-message-flow.ts";
@@ -27,6 +28,7 @@ export class SessionConversationView {
   #host: SessionConversationHost;
   #message: SessionMessageView;
   #panel = el("section", "panel sl-form");
+  #heading = el("h2", "", "Canal de conversation");
   #body = el("div", "sl-rows");
   #refreshButton: HTMLButtonElement;
   #selectButton: HTMLButtonElement | null = null;
@@ -54,7 +56,8 @@ export class SessionConversationView {
     });
     this.#refreshButton.dataset.focusKey = "sc-refresh";
     this.#body.setAttribute("aria-live", "polite");
-    this.#panel.append(el("h2", "", "Canal de conversation"));
+    this.#heading.tabIndex = -1;
+    this.#panel.append(this.#heading);
     if (host.allowKnownSession) this.#panel.append(this.#knownSessionForm());
     this.#panel.append(this.#body, el("div", "sl-actions", this.#refreshButton));
     this.element.append(this.#panel);
@@ -63,7 +66,8 @@ export class SessionConversationView {
 
   get reading() { return this.#read !== null || this.#message.reading; }
 
-  selectSession(sessionId: string) {
+  selectSession(sessionId: string, focus = false) {
+    if (focus) this.#heading.focus();
     if (this.#sessionId !== sessionId) {
       this.#sessionId = sessionId; this.#refused = null;
       this.#withdraw();
@@ -97,8 +101,10 @@ export class SessionConversationView {
         }
         if (error.status === 403) this.#host.onAccessDoubt();
       }
-      this.#error = error instanceof HumanApiError || error instanceof HumanContractError ?
-        error.message : "Lecture du canal impossible. Réessayez.";
+      if (error instanceof HumanApiError) this.#error = translateControlMessage(error.message, error.code);
+      else if (error instanceof HumanContractError) this.#error = error.message;
+      else if (error instanceof DOMException && error.name === "TimeoutError") this.#error = "Le délai de lecture du canal est dépassé. Relisez le canal.";
+      else this.#error = "Lecture du canal impossible. Réessayez.";
     } finally {
       if (this.#read === read) { this.#read = null; this.#render(); }
     }

@@ -260,3 +260,32 @@ test("bounded decision summary states sequence-cap partial coverage without clai
   assert.match(row.textContent, /budget|partiel|limite/i);
   assert.doesNotMatch(row.textContent, /comptées depuis/i);
 });
+
+
+test("la synthèse garde les petites allocations positives et trace uniquement le quota offert", async (t) => {
+  const initial = summary();
+  initial.sections.usage = ready({ allocations: "1", duration_ns: "500000000", cpu_millicore_nanoseconds: "300000000" });
+  const { view } = overview(t, new Set(), async () => initial);
+  await view.refresh();
+  const row = (key) => view.element.querySelectorAll("tr").find((item) => item.dataset.ledgerRow === key);
+  assert.match(row("usage").textContent, /< 1secondes allouées/);
+  assert.match(row("usage").textContent, /< 1milliCPU·s/);
+  assert.equal(row("quota").querySelectorAll("svg").length, 0);
+  initial.sections.quota = ready({ max_active_workers: "4", held_workers: "1", max_cpu_millis: "5000", held_cpu_millis: "500",
+    max_memory_bytes: "1073741824", held_memory_bytes: "0" });
+  await view.refresh();
+  assert.equal(row("quota").querySelectorAll("svg").length, 3);
+  assert.equal(row("quota").querySelector("rect").getAttribute("width"), "250");
+});
+
+
+test("la synthèse regroupe seulement les états explicitement nuls et laisse les états absents inconnus", async (t) => {
+  const snapshot = summary();
+  snapshot.sections.workers.data.by_state = { reserved: "1", terminal: "0", cancelled: "0" };
+  const { view } = overview(t, new Set(), async () => snapshot);
+  await view.refresh();
+  const row = view.element.querySelectorAll("tr").find((item) => item.dataset.ledgerRow === "workers");
+  assert.match(row.textContent, /1Réservés/);
+  assert.equal(row.querySelector(".ov-zero-states").textContent, "À zéro · Terminés · Annulés");
+  assert.doesNotMatch(row.textContent, /En cours selon le contrôle/);
+});

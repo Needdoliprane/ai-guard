@@ -36,7 +36,7 @@ const initialQuota = quotaBody(adminId, stamp(1));
 const initialUsage = usagePage(adminId, stamp(2));
 
 async function mount(t, replies, { usageAccess = () => served, offeredId = () => adminId } = {}) {
-  const globals = { Node: Element, document: { createElement: (tag) => new Element(tag), createTextNode: (text) => new Element("#text", text) } };
+  const globals = { Node: Element, document: { createElement: (tag) => new Element(tag), createElementNS: (_namespace, tag) => new Element(tag), createTextNode: (text) => new Element("#text", text) } };
   for (const [name, value] of Object.entries(globals)) {
     const original = Object.getOwnPropertyDescriptor(globalThis, name);
     Object.defineProperty(globalThis, name, { value, configurable: true });
@@ -62,10 +62,12 @@ async function mount(t, replies, { usageAccess = () => served, offeredId = () =>
     return replies[path]();
   });
   t.after(() => { view?.close(); api.close(); });
+  const sharedRefresh = document.createElement("button");
+  sharedRefresh.dataset.focusKey = "human-refresh";
   const openView = (id) => {
     view = new UsageView({ context: api.selectContext(id),
       quota: (signal) => api.quota(signal), usage: (cursor, signal) => api.usage(cursor, signal),
-      budgetStopped: () => api.readBudgetStopped, onReadStateChange: () => {}, onAccessDoubt: () => { doubts++; } });
+      focusRefresh: () => sharedRefresh.focus(), budgetStopped: () => api.readBudgetStopped, onReadStateChange: () => {}, onAccessDoubt: () => { doubts++; } });
     return view;
   };
   await api.identity();
@@ -344,5 +346,34 @@ test("Allocations suivantes attend l’actualisation et rend le focus au repère
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(paths(calls).slice(-2), [quotaPath, nextPath]);
   assertStamp(panels(view)[1], nextUsage);
-  assert.equal(document.activeElement?.dataset.focusKey, "ov-usage-refresh");
+  assert.equal(document.activeElement?.dataset.focusKey, "human-refresh");
+});
+
+
+test("la pagination des allocations conserve la position de la dernière page lue après un échec", async (t) => {
+  const firstCursor = "ab".repeat(16), secondCursor = "cd".repeat(16);
+  const secondPath = adminUrls.usage(firstCursor), thirdPath = adminUrls.usage(secondCursor);
+  const replies = {
+    [quotaPath]: () => Response.json(initialQuota),
+    [usagePath]: () => Response.json({ ...usagePage(adminId, stamp(1)), next_cursor: firstCursor, has_more: true }),
+    [secondPath]: () => Response.json({ ...usagePage(adminId, stamp(2)), next_cursor: secondCursor, has_more: true }),
+    [thirdPath]: () => errorResponse(503, "audit_unavailable"),
+  };
+  const { view, calls } = await mount(t, replies);
+  const navigate = async (label) => {
+    const button = panels(view)[1].children.find((node) => node.tag === "button" && node.textContent === label);
+    assert.ok(button, label);
+    button.focus(); button.dispatchEvent(new Event("click")); await new Promise(setImmediate);
+    assert.equal(document.activeElement.dataset.focusKey, "human-refresh");
+  };
+  await view.refresh();
+  await navigate("Allocations suivantes"); await navigate("Allocations suivantes");
+  assert.equal(panels(view)[1].dataset.state, "stale");
+  assertStamp(panels(view)[1], usagePage(adminId, stamp(2)));
+  await navigate("Allocations précédentes");
+  assert.equal(paths(calls).at(-1), usagePath);
+  replies[thirdPath] = () => Response.json(usagePage(adminId, stamp(3)));
+  await navigate("Allocations suivantes"); await navigate("Allocations suivantes"); await navigate("Première page");
+  assert.deepEqual(paths(calls).filter((path) => path !== quotaPath),
+    [usagePath, secondPath, thirdPath, usagePath, secondPath, thirdPath, usagePath]);
 });

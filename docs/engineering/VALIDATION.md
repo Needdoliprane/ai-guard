@@ -1,5 +1,37 @@
 # Validation courante
 
+## 5 décembre 2026 — intégration `run-16` + clôture `R14-04` Cible B (`feat/aifm-023-k8s-unleash`)
+
+Fusion propre de Cible A (`8446c1d2`, incluant les **4 patches `run-16`** — modernisation UI/UX des 13 surfaces + harnais `broker_presence_cli` — et la clôture `R14-04` par tourniquet FIFO `FairTurnstile` hors époque) dans `feat/aifm-023-k8s-unleash` (`0` conflit de code) :
+
+- **Preuves exécutées localement sur Cible B (macOS ARM64, `TMPDIR=/private/tmp`, zéro appel payant)** :
+  - `cargo fmt --all -- --check` **PASS**, double `cargo clippy --locked --offline --all-targets -- -D warnings` (`--features mysql-storage` et `--no-default-features`) **0 avertissement**.
+  - `cargo test --locked --offline --test aifm_023_integration` : **28/28 PASS** (`13,33 s`).
+  - `cargo test --locked --offline --test broker_presence_cli` : **5/5 PASS** borné (`46,22 s`) et **5/5 PASS** sous charge 4-installations (`AIGUARD_TEST_PRESENCE_LOAD=1 --test-threads=5`, `27,86 s`, zéro `503` amont).
+  - `cargo test --locked --offline --test release_workflow_guard` : **19/19 PASS** (`3,57 s`) ; `third_party_notices -- check --for-release` : **337 crates acceptées**.
+  - Arbre `front/` identique à Cible A (`410 passed, 0 failed, 7 skipped`, bundle Vite 6 fichiers vérifié sur Cible A).
+- **Limites inchangées** : qualification **G11 sur cluster Kubernetes réel** (gVisor, CNI/NetworkPolicy, interconnexion réelle OVPT AIFM C12 / Unleash), moteurs Docker/Podman/Keycloak et **G12 sur GitHub Actions** restent ouverts.
+
+## 5 décembre 2026 — intégration `run-16` (4 patches UI/UX 13 surfaces + harnais présence) et clôture `R14-04` sous charge simultanée (`claude/v1-integration-20261121`)
+
+Passe exécutée sur macOS ARM64 (Rust 1.99.1, Node 25, zéro appel API fournisseur payant, zéro crate Cargo ni dépendance npm ajoutée) sur la base `7b2611d2` pour intégrer les **4 patches `run-16`** et clore la cause racine résiduelle de `R14-04` sous charge simultanée multi-installations :
+
+- **Intégration des 4 patches `run-16` (arbre exact vérifié `12ec417e832162cc926a152f86cd3f9bf6b674c3`)** :
+  - Raccourcissement du chemin temporaire du socket gardien dans `tests/broker_presence_cli.rs` sous la limite Darwin `sockaddr_un` (`96` octets) et durcissement du proxy de présence (drainage jusqu’à arrêt, assertion stricte zéro `503` amont, mode charge explicite `AIGUARD_TEST_PRESENCE_LOAD=1`).
+  - Conservation du dernier reçu et de la date de lecture lors de la pagination du Journal (`front/src/journal-store.ts`).
+  - Modernisation UI/UX des 13 surfaces du dashboard (`docs/ui.md`, 20 modules `front/src/*`, 12 suites `front/tests/*`, zéro dépendance npm ajoutée) : navigation compacte, remontée des premières données au-dessus de la ligne de flottaison desktop (`Journal` `1 201 → 692 px`, `Supervision` `1 256 → 744 px`), cartes responsives `320 px` (`Brokers` `1 152 → 278 px`, `Workers` `1 050 → 278 px`), filtres locaux par page, libellés allégés et trois visualisations SVG natives à équivalent textuel (répartition des décisions filtrées du Journal, jauges de quota Synthèse/Usage, barre de bail Broker).
+- **Clôture `R14-04` sous charge simultanée (`owned_broker_job` + `read_scoped`)** :
+  - Diagnostic instrumenté sous double charge simultanée (`8` gateways / `10` brokers concurrents reproduisant les `503` amont observés en `run-16`) : tous les `503` provenaient de `owned_broker_job` expirant à `5 000 ms` (`WRITER_GATE_WAIT`) sur `db_contended=true` après seulement `1` à `4` tentatives, faute de file FIFO sur `Store.db` et à cause d’un thundering herd de `Owner::revalidate_filesystem()` côté `owned_broker_job` et `read_scoped`.
+  - Ajout d’un tourniquet FIFO mémoire hors époque `FairTurnstile` par `Store` (`src/audit/review_access.rs`, `src/audit.rs`) acquis dans `owned_broker_job` (`src/api/human_sources/broker_candidates.rs`) avant `try_read_epoch()` : zéro époque de lecture détenue ni revalidation filesystem pendant l’attente, ordre strict FIFO sans famine, alignement de la contention in-process `Store.db` sur `READ_CONTENTION_WAIT = 10 s` (identique à `read_scoped`), priorité écrivain strictement bornée à `WRITER_GATE_WAIT = 5 s` et zéro assouplissement des contrôles d’autorité/génération/revalidation.
+  - Évitement des cycles inutiles d’acquisition d’époque et de `revalidate_filesystem()` dans `read_scoped` (`src/api/human_sources.rs`) lorsque `Store.db` est déjà verrouillé en mémoire (en préservant le refus immédiat hors écrivain et les verrous SQLite externes).
+- **Preuves exécutées localement (macOS ARM64, `TMPDIR=/private/tmp`)** :
+  - Frontend : `cd front && npm test && npm run build` **410 passed, 0 failed, 7 skipped**, bundle Vite 6 fichiers (`index-B45HTw1d.js`, `index-AESXGhrY.css`) **PASS** (`564 ms`).
+  - `cargo fmt --all -- --check` **PASS**, `cargo clippy --locked --offline --all-targets --features mysql-storage -- -D warnings` **0 avertissement**, `cargo clippy --locked --offline --all-targets --no-default-features -- -D warnings` **0 avertissement**.
+  - Tests unitaires ciblés (dont `fair_turnstile_serves_waiters_fifo_and_unblocks_after_middle_timeout_or_abort` et `six_concurrent_owned_broker_jobs_serialize_fifo_under_store_contention`) : **12/12 PASS** (`24,39 s`), puis re-vérification `fair_turnstile_serves_waiters_fifo_and_unblocks_after_middle_timeout_or_abort` **1/1 PASS** (`0,10 s`).
+  - `broker_presence_cli` borné (`2` places) : **5/5 PASS** (`45,97 s`) ; charge 4-installations (`AIGUARD_TEST_PRESENCE_LOAD=1 --test-threads=5`) : **5/5 PASS** (`26,54 s`, zéro `503` amont) ; double stress parallèle (`2 × AIGUARD_TEST_PRESENCE_LOAD=1 --test-threads=5`, soit `8` gateways / `10` brokers simultanés) : **5/5 PASS (`54,60 s`) + 5/5 PASS (`55,66 s`)**, zéro `503` amont et zéro timeout (contre `1/5` + `2/5` avant correctif).
+  - `release_metadata_verify` : **9/9 PASS** (`100,73 s`), `release_workflow_guard` : **19/19 PASS** (`0,48 s`), `third_party_notices -- check --for-release` : **337 crates acceptées**.
+- **Limites conservées explicitement** : exécution d’un worker en conteneur bloquée localement (Docker absent, erreur EIO stockage Podman), SSO OIDC réel et appels fournisseurs payants non exercés ; `G05`, `G07`, `G09`, `G11` (cluster réel) et `G12` (run GitHub Actions réel) restent hors qualification.
+
 ## 4 décembre 2026 — intégration `run-14` Cible B + clôture `R14-04` / `04-007` (`feat/aifm-023-k8s-unleash`)
 
 Fusion propre de Cible A (`7b2611d2`, incluant les **7 patches `run-14`** à identifiants de patch identiques A/B et les correctifs `R14-04` / `04-007`) dans `feat/aifm-023-k8s-unleash` (`0` conflit de code) :

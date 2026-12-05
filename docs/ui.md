@@ -244,6 +244,10 @@ Les badges de provenance et couverture sont distincts. Les valeurs techniques de
 
 ## Accessibilité et adaptation
 
+Sur le dashboard nominatif, les destinations apparaissent dans la barre sombre. Jusqu’à 1 100 px de large, choisissez la vue dans **Changer de page**, puis activez **Ouvrir la page sélectionnée**. Au clavier, les flèches permettent d’explorer les choix avant de valider. Le titre de la destination reçoit le focus à l’ouverture. Les deux présentations reprennent les mêmes opérations autorisées par le contrôle.
+
+Les filtres des registres parcourent la page chargée. Le Journal répartit les événements effectivement chargés après filtrage et conserve une catégorie pour les décisions non fournies. Les jauges de quota utilisent les réservations et les plafonds de la même lecture. Le registre Brokers date le bail au moment de l’évaluation du contrôle. Les valeurs et les états restent lisibles en texte avec chaque graphique.
+
 L’interface propose une navigation sémantique, un lien d’évitement, des labels de formulaires, des états de flux annoncés, des erreurs annoncées, un focus clavier visible et des badges textuels indépendants de la couleur. Les détails utilisent un dialogue natif modal, refermable avec Échap. Le détail worker retrouve son bouton de déclenchement après une relecture du tableau pendant l’ouverture ; si la ligne disparaît, le focus rejoint le résumé de page, ou le titre de la vue lorsque le résumé n’existe plus. Les onglets de détail supportent les flèches, Début et Fin. Le tableau horizontal reste défilable dans son panneau sur petit écran, sans déborder la page. Le menu mobile fermé est retiré du parcours clavier. Les animations respectent `prefers-reduced-motion`.
 
 Ces contrôles constituent une vérification fonctionnelle de base ; ils ne remplacent pas un audit complet WCAG avec lecteur d’écran.
