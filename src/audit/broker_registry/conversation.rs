@@ -104,19 +104,24 @@ impl Store {
                 oidc,
                 grant_not_after: &current.broker.not_after,
             };
-            let result = self
+            let Some(result) = self
                 .apply_conversation_in(tx, clock, &actor, request)
-                .map_err(|error| self.conversation_failure(error))?;
+                .map_err(|error| self.conversation_failure(error))?
+            else {
+                // Commit only the retained input expiry. An expired Reserve
+                // has no operation, intent, application body or delivery receipt.
+                return Ok(Err(Execution::LaunchClosed));
+            };
             self.owned_public(&result.receipt)?;
             if let Some(content) = &result.content
                 && !self.redactor.preserves_session_message(content)
             {
                 return Err(Abort::Proof(Proof::ResponseUnpublishable));
             }
-            Ok(result)
+            Ok(Ok(result))
         });
         match result {
-            Ok(reply) => Ok(Ok(reply)),
+            Ok(reply) => Ok(reply),
             Err(Abort::Operation(code)) => Ok(Err(code)),
             Err(Abort::Proof(code)) => Err(code),
         }

@@ -160,9 +160,48 @@ fn owned_conversation_first_private_read_or_reservation_or_personal_send_seals_o
                 > store.control_now() + elapsed
         );
         store.advance_test_clock(elapsed.num_seconds());
+        let query = state_request(&link, None);
+        let reserve = reserve_request(&link);
+        let mut stale = link.clone();
+        stale.input_epoch += 1;
+        assert_eq!(
+            f.call(&state_request(&stale, None)).unwrap_err(),
+            E::StateConflict
+        );
+        assert!(f.send(stale.input_epoch, "a stale form").is_err());
+        assert_eq!(f.count(CONVERSATION_CLOSED_KIND), 0);
+        store.db.lock().unwrap().execute_batch(
+            "CREATE TEMP TRIGGER deny_first_expiry BEFORE INSERT ON main.events WHEN NEW.kind='control.session_message.conversation_closed'
+             BEGIN SELECT RAISE(ABORT,'expiry audit unavailable'); END;"
+        ).unwrap();
+        match first {
+            "private_read" => {
+                assert!(f.call(&query).is_err());
+            }
+            "reserve" => {
+                assert_ne!(f.call(&reserve).unwrap_err(), E::LaunchClosed);
+            }
+            _ => {
+                let error = f
+                    .send(link.input_epoch, "while audit is unavailable")
+                    .unwrap_err();
+                assert_ne!(
+                    error.downcast_ref::<SessionMessageFailureV1>(),
+                    Some(&SessionMessageFailureV1::BindingExpired)
+                );
+            }
+        }
+        assert_eq!(f.count(CONVERSATION_CLOSED_KIND), 0);
+        assert_eq!(f.count(EMISSION_ISSUED_KIND), 0);
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER temp.deny_first_expiry")
+            .unwrap();
         let seq = match first {
             "private_read" => {
-                let read = f.call(&state_request(&link, None)).unwrap();
+                let read = f.call(&query).unwrap();
                 assert_eq!(
                     read.receipt.closed,
                     Some(ConversationCloseReasonV2::Expired)
@@ -171,10 +210,7 @@ fn owned_conversation_first_private_read_or_reservation_or_personal_send_seals_o
                 Some(read.receipt.audit_seq)
             }
             "reserve" => {
-                assert_eq!(
-                    f.call(&reserve_request(&link)).unwrap_err(),
-                    E::LaunchClosed
-                );
+                assert_eq!(f.call(&reserve).unwrap_err(), E::LaunchClosed);
                 None
             }
             _ => {
@@ -191,13 +227,14 @@ fn owned_conversation_first_private_read_or_reservation_or_personal_send_seals_o
         // Drop the reply. The original owner never sends an explicit close.
         store.advance_test_clock(-elapsed.num_seconds());
         assert_eq!(f.count(CONVERSATION_CLOSED_KIND), 1, "{first}");
-        assert_eq!(
-            f.call(&reserve_request(&link)).unwrap_err(),
-            E::LaunchClosed
-        );
+        assert_eq!(f.call(&reserve).unwrap_err(), E::LaunchClosed);
         assert!(f.send(link.input_epoch, "new work after rollback").is_err());
-        let durable = f.call(&state_request(&link, None)).unwrap().receipt;
+        let durable = f.call(&query).unwrap().receipt;
         assert_eq!(durable.closed, Some(ConversationCloseReasonV2::Expired));
+        let replayed = f.call(&query).unwrap();
+        assert_eq!(replayed.receipt, durable);
+        assert!(replayed.content.is_none());
+        assert_eq!(f.count(crate::audit::session_message::ENQUEUED_KIND), 1);
         assert!(seq.is_none_or(|s| durable.audit_seq == s));
         assert_eq!(f.count(EMISSION_ISSUED_KIND), 0);
         f.native.reopen();

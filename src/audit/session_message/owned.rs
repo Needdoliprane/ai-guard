@@ -536,13 +536,16 @@ struct Channel<'a, 'db> {
 }
 
 impl Store {
+    /// Only a Reserve refused by an already durable or newly sealed expiry
+    /// returns None. That fence commits, while ordinary protocol refusals
+    /// roll back the entire transaction.
     pub(in crate::audit) fn apply_conversation_in(
         &self,
         tx: &CheckedTransaction<'_>,
         clock: &Clock,
         actor: &ConversationActor<'_>,
         request: &OwnedConversationRequestV2,
-    ) -> anyhow::Result<OwnedConversationReplyV2> {
+    ) -> anyhow::Result<Option<OwnedConversationReplyV2>> {
         let channel = Channel {
             store: self,
             tx,
@@ -555,16 +558,16 @@ impl Store {
             anyhow::ensure!(prior.same_actor(actor), Refusal::Forbidden);
             anyhow::ensure!(prior.request == *request, Refusal::OperationConflict);
             validate_record(tx, &stored)?;
-            return Ok(OwnedConversationReplyV2 {
+            return Ok(Some(OwnedConversationReplyV2 {
                 receipt: prior.receipt(&stored),
                 content: None,
-            });
+            }));
         }
         let Some(link) = request_link(request) else {
             let OwnedConversationRequestV2::Open(open) = request else {
                 unreachable!()
             };
-            return channel.open(open);
+            return channel.open(open).map(Some);
         };
         let (open_event, opened) = recorded(tx, link.binding_id)?;
         anyhow::ensure!(
@@ -579,7 +582,12 @@ impl Store {
         );
         validate_record(tx, &open_event)?;
         let reason = channel.close_reason(&opened)?;
-        match request {
+        let reply = match request {
+            OwnedConversationRequestV2::Reserve(_)
+                if reason == Some(ConversationCloseReasonV2::Expired) =>
+            {
+                return Ok(None);
+            }
             OwnedConversationRequestV2::Reserve(_) => {
                 anyhow::ensure!(reason.is_none(), Refusal::LaunchClosed);
                 channel.reserve(request, &opened)
@@ -587,7 +595,8 @@ impl Store {
             OwnedConversationRequestV2::Observe(obs) => channel.observe(obs, &opened, reason),
             OwnedConversationRequestV2::State(state) => channel.state(state, &opened, reason),
             OwnedConversationRequestV2::Open(_) => unreachable!(),
-        }
+        }?;
+        Ok(Some(reply))
     }
 }
 
@@ -686,21 +695,32 @@ impl Channel<'_, '_> {
         if stop(self.tx, opened.link.session_id)?.is_some() {
             return Ok(Some(Reason::Stop));
         }
-        if chrono::DateTime::parse_from_rfc3339(&opened.expires_at)?
-            <= self.clock.at().max(self.store.control_now())
-        {
-            return Ok(Some(Reason::Expired));
-        }
         let worker = self.actor.worker;
         let OwnedConversationRequestV2::Open(open) = &opened.request else {
             return Err(Refusal::StateConflict.into());
         };
-        let active = conversation_row(self.tx, &opened.link.session_id.to_string())?
-            .ok_or(Refusal::StateConflict)?;
+        let active = self.retained_binding(opened.link.session_id)?;
         if active.input_epoch != opened.link.input_epoch
             || active.status != SessionConversationStatusV1::Active
         {
             return Ok(Some(Reason::ChannelLost));
+        }
+        let now = self.clock.at().max(self.store.control_now());
+        let deadline = timeline::earlier_deadline(&opened.expires_at, self.actor.grant_not_after)?;
+        if crate::broker_registry::parse_time(deadline)? <= now {
+            let bound = event_by_id(
+                self.tx,
+                &message_event_id(CONVERSATION_BIND_ID_DOMAIN, opened.link.binding_id),
+            )?
+            .ok_or(Refusal::StateConflict)?;
+            let fence = timeline::observed_fence(self.tx, &active, &bound, now)?;
+            if let Some(observed) = expiry::elapsed(self.tx, &active, &bound, &fence, now)?
+                && self
+                    .store
+                    .record_input_expiry_in(self.tx, self.clock, &observed)?
+            {
+                return Ok(Some(Reason::Expired));
+            }
         }
         if let Some(reason) = worker_fence(
             worker,

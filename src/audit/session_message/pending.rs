@@ -3,11 +3,16 @@
 //! any historical receipt or fabricating an acknowledgement.
 use super::*;
 
+pub(super) enum Availability {
+    Open(Uuid),
+    Elapsed(expiry::Observed),
+}
+
 pub(super) fn opened(
     db: &CheckedTransaction<'_>,
     binding: &SessionConversationBindingV1,
     now: chrono::DateTime<chrono::Utc>,
-) -> anyhow::Result<Uuid> {
+) -> anyhow::Result<Availability> {
     let seq: i64 = db.query_row(
         "SELECT event_seq FROM session_conversations WHERE session_id=?1",
         [&binding.session_id],
@@ -23,13 +28,15 @@ pub(super) fn opened(
             && record.link.session_id.to_string() == binding.session_id,
         IdentityFailureV1::Conflict
     );
+    let fence = timeline::admitted_fence(db, binding, &projection, now)?;
+    if let Some(observed) = expiry::elapsed(db, binding, &projection, &fence, now)? {
+        return Ok(Availability::Elapsed(observed));
+    }
     anyhow::ensure!(
-        timeline::admitted_fence(db, binding, &projection, now)?
-            .closed
-            .is_none(),
+        fence.closed.is_none(),
         SessionMessageFailureV1::SessionClosed
     );
-    Ok(id)
+    Ok(Availability::Open(id))
 }
 
 pub(in crate::audit) fn stop(db: &Connection, session: &str) -> anyhow::Result<()> {
@@ -74,11 +81,11 @@ fn centrally_closed(
             && changed.operation_id == binding_id.to_string(),
         IdentityFailureV1::Conflict
     );
-    Ok(
-        timeline::observed_fence(db, &changed.binding, &opened, now)?
-            .closed
-            .is_some(),
-    )
+    use crate::control::session_control::SessionConversationClosureV2::Expired;
+    Ok(!matches!(
+        timeline::observed_fence(db, &changed.binding, &opened, now)?.closed,
+        None | Some((Expired, None))
+    ))
 }
 
 fn has_room(db: &Connection, session: &str, principal: &str) -> anyhow::Result<bool> {
@@ -96,7 +103,8 @@ fn has_room(db: &Connection, session: &str, principal: &str) -> anyhow::Result<b
 
 /// An offline broker cannot release its own tickets after rotation or expiry.
 /// On saturation, inspect at most this sender's 128 outstanding tickets.
-/// Only independently closed epochs release capacity in the same enqueue.
+/// Only independently closed epochs release capacity in the same enqueue. A
+/// clock reading alone cannot retire tickets belonging to another epoch.
 pub(super) fn require_room(
     db: &Connection,
     session: &str,

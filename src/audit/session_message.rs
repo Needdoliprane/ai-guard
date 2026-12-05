@@ -898,7 +898,9 @@ impl Store {
         {
             return Err(SessionMessageFailureV1::BindingExpired.into());
         }
-        require_emittable_binding(&binding, clock.at().max(self.control_now()))?;
+        if !owned_channel || binding.status != SessionConversationStatusV1::Active {
+            require_emittable_binding(&binding, clock.at())?;
+        }
         anyhow::ensure!(
             binding.input_epoch == request.expected_input_epoch,
             SessionMessageFailureV1::BindingChanged
@@ -907,7 +909,21 @@ impl Store {
             return Err(SessionMessageFailureV1::ChannelNotAdmitted.into());
         }
         let owned_binding_id = if owned_channel {
-            Some(pending::opened(&tx, &binding, clock.at())?)
+            let observed_at = clock.at().max(self.control_now());
+            match pending::opened(&tx, &binding, observed_at)? {
+                pending::Availability::Open(id) => Some(id),
+                pending::Availability::Elapsed(observed) => {
+                    let expired = self.record_input_expiry_in(&tx, &clock, &observed)?;
+                    workload::validate_fresh_control_time(&tx, &clock)?;
+                    self.commit_checked_guarded(tx, |tx| still_authorized(tx))?;
+                    return Err(if expired {
+                        SessionMessageFailureV1::BindingExpired
+                    } else {
+                        SessionMessageFailureV1::SessionClosed
+                    }
+                    .into());
+                }
+            }
         } else {
             None
         };
@@ -1096,12 +1112,13 @@ impl Store {
             let (fence, messages, messages_truncated) = if conversation.is_some() {
                 let clock = workload::control_time_at(tx, self.control_now())?;
                 let mut fence = timeline::admitted_fence(tx, &binding, &event, clock.at())?;
-                if matches!(fence.closed, Some((crate::control::session_control::SessionConversationClosureV2::Expired,None))) {
-                    if binding.status == SessionConversationStatusV1::Active {
-                        return Ok(expiry::Inspection::Elapsed(expiry::observe(tx,&binding,&event,fence.expires_at,clock.at())?));
-                    }
-                    // A preparation has no admitted input epoch to close.
-                    // Keep its status and recorded deadline visible.
+                if let Some(observed) = expiry::elapsed(tx, &binding, &event, &fence, clock.at())? {
+                    return Ok(expiry::Inspection::Elapsed(observed));
+                }
+                // A preparation has no admitted input epoch to close.
+                if binding.status == SessionConversationStatusV1::Prepared
+                    && fence.closed == Some((crate::control::session_control::SessionConversationClosureV2::Expired, None))
+                {
                     fence.closed = None;
                 }
                 let (messages, truncated) = timeline::messages(tx, &binding, fence.closed)?;

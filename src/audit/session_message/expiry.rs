@@ -121,35 +121,40 @@ pub(super) fn validate(
     Ok(())
 }
 
-pub(super) fn observe(
+pub(super) fn elapsed(
     db: &Connection,
     binding: &SessionConversationBindingV1,
     projection: &StoredEvent,
-    deadline: String,
+    fence: &timeline::EpochFence,
     now: chrono::DateTime<chrono::Utc>,
-) -> anyhow::Result<Observed> {
+) -> anyhow::Result<Option<Observed>> {
+    if binding.status != SessionConversationStatusV1::Active
+        || fence.closed != Some((SessionConversationClosureV2::Expired, None))
+    {
+        return Ok(None);
+    }
     anyhow::ensure!(
-        binding.status == SessionConversationStatusV1::Active
-            && projection.event.kind == CONVERSATION_BOUND_KIND,
-        SessionMessageFailureV1::ChannelNotAdmitted
+        projection.event.kind == CONVERSATION_BOUND_KIND,
+        IdentityFailureV1::Conflict
     );
+    let deadline = &fence.expires_at;
     let id = serde_json::from_value(projection.event.data["operation_id"].clone())?;
     let (opened, record) = owned::stored_record(db, id)?.ok_or(IdentityFailureV1::Conflict)?;
     anyhow::ensure!(
         record.link.session_id.to_string() == binding.session_id
             && record.link.input_epoch == binding.input_epoch
-            && record.granted_deadline_at(db, opened.seq)? == deadline
-            && now >= crate::broker_registry::parse_time(&deadline)?,
+            && &record.granted_deadline_at(db, opened.seq)? == deadline
+            && now >= crate::broker_registry::parse_time(deadline)?,
         IdentityFailureV1::Conflict
     );
-    Ok(Observed {
+    Ok(Some(Observed {
         fact: Fact {
             link: record.link,
             opening_hash: opened.hash,
-            deadline,
+            deadline: deadline.clone(),
             observed_at: crate::broker_registry::format_time(now),
         },
-    })
+    }))
 }
 
 impl Store {
@@ -171,39 +176,50 @@ impl Store {
             human_modern::discovery_generation(&tx)? == expected,
             HumanDiscoveryStale
         );
+        let clock = workload::capture_control_time(&tx)?;
+        self.record_input_expiry_in(&tx, &clock, observed)?;
+        self.commit_authorized(tx, &clock)
+    }
+
+    /// The caller must already hold the checked Store writer transaction for
+    /// the authenticated source. HTTP receives a closure only after COMMIT.
+    pub(super) fn record_input_expiry_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        clock: &workload::AuthorizedControlTimeV1,
+        observed: &Observed,
+    ) -> anyhow::Result<bool> {
         let fact = &observed.fact;
         let id = fact.link.binding_id;
-        let (opening, record) =
-            owned::stored_record(&tx, id)?.ok_or(IdentityFailureV1::Conflict)?;
+        let (opening, record) = owned::stored_record(tx, id)?.ok_or(IdentityFailureV1::Conflict)?;
         anyhow::ensure!(
             record.link == fact.link
                 && opening.hash == fact.opening_hash
-                && record.granted_deadline_at(&tx, opening.seq)? == fact.deadline,
+                && record.granted_deadline_at(tx, opening.seq)? == fact.deadline,
             IdentityFailureV1::Conflict
         );
-        if committed(&tx, id)?.is_some() {
-            return self.commit_checked(tx);
+        if committed(tx, id)?.is_some() {
+            return Ok(true);
         }
         let sid = fact.link.session_id.to_string();
-        let mut binding = conversation_row(&tx, &sid)?.ok_or(IdentityFailureV1::Conflict)?;
+        let mut binding = conversation_row(tx, &sid)?.ok_or(IdentityFailureV1::Conflict)?;
         // An intervening close/STOP or different epoch keeps its first reason.
         if binding.status != SessionConversationStatusV1::Active
             || binding.input_epoch != fact.link.input_epoch
-            || owned::stop(&tx, fact.link.session_id)?.is_some()
-            || owned::closure(&tx, id)?.is_some()
+            || owned::stop(tx, fact.link.session_id)?.is_some()
+            || owned::closure(tx, id)?.is_some()
         {
-            return self.commit_checked(tx);
+            return Ok(false);
         }
         // Even when the wall clock has recovered since the read, preserve
         // its original observation as epoch-local evidence. The audit uses
         // the actual authorized commit clock for this transaction.
-        let clock = workload::capture_control_time(&tx)?;
-        let bound = event_by_id(&tx, &message_event_id(CONVERSATION_BIND_ID_DOMAIN, id))?
+        let bound = event_by_id(tx, &message_event_id(CONVERSATION_BIND_ID_DOMAIN, id))?
             .ok_or(IdentityFailureV1::Conflict)?;
         let seen = crate::broker_registry::parse_time(&fact.observed_at)?;
-        let fence = timeline::observed_fence(&tx, &binding, &bound, seen)?;
+        let fence = timeline::observed_fence(tx, &binding, &bound, seen)?;
         if fence.closed != Some((SessionConversationClosureV2::Expired, None)) {
-            return self.commit_checked(tx);
+            return Ok(false);
         }
         anyhow::ensure!(
             fence.expires_at == fact.deadline,
@@ -238,11 +254,11 @@ impl Store {
             serde_json::to_value(&event)? == original,
             IdentityFailureV1::Conflict
         );
-        let stored = self.append_authorized_ordinary_in_transaction(&tx, event, payload, &clock)?;
+        let stored = self.append_authorized_ordinary_in_transaction(tx, event, payload, clock)?;
         let updated=tx.execute("UPDATE session_conversations SET binding_json=?1,event_seq=?2,event_hash=?3 WHERE session_id=?4 AND event_seq=?5",
             params![serde_json::to_string(&binding)?,stored.seq,stored.hash,sid,bound.seq])?;
         anyhow::ensure!(updated == 1, IdentityFailureV1::Conflict);
-        pending::close(&tx, &fact.link)?;
-        self.commit_authorized(tx, &clock)
+        pending::close(tx, &fact.link)?;
+        Ok(true)
     }
 }
