@@ -214,11 +214,21 @@ async function converse(page, sessionId, mode) {
     await sleep(1200);
     await wire(page, path, () => key(page, "sc-refresh").click());
   }
-  const stages = await row.locator("[data-delivery-state]").evaluateAll(nodes => nodes.map(n => n.dataset.deliveryState));
+  const finalChannel = await wire(page, path, () => key(page, "sc-refresh").click());
+  const message = finalChannel.messages?.find(m => m.operation_id === send.operation_id);
+  check(finalChannel.session_id === sessionId && message?.input_epoch === channel.input_epoch, "MESSAGE_SCOPE_CHANGED");
   const required = ["queued", "emission_authorized", "transmitted", "acknowledged", "turn_result"];
-  check(required.every((s, i) => stages.indexOf(s) >= 0 && (!i || stages.indexOf(required[i-1]) < stages.indexOf(s))), "INCOMPLETE_TIMELINE");
+  const steps = message.steps.map(s => ({ state: s.state, audit_seq: s.audit_seq }));
+  check(steps.length === required.length && steps.every((s, i) => s.state === required[i] &&
+    Number.isSafeInteger(s.audit_seq) && s.audit_seq > (i ? steps[i-1].audit_seq : 0)) &&
+    steps[0].audit_seq === send.audit_seq, "INCOMPLETE_TIMELINE");
+  for (const point of steps) {
+    await row.locator('[data-delivery-state="' + point.state + '"]').getByText("Reçu " + point.audit_seq, { exact: true }).waitFor();
+  }
   await matrix(page, "conversation", row.locator('[data-delivery-state="turn_result"]'));
-  return { session_id: sessionId, epoch: channel.input_epoch, operation_id: send.operation_id, queue_audit_seq: send.audit_seq, stages };
+  return { session_id: sessionId, epoch: channel.input_epoch, protocol: channel.protocol, operation_id: send.operation_id,
+    queue_audit_seq: send.audit_seq, steps };
+
 }
 async function stop(page, sessionId, index) {
   const button = key(page, "ss-open-" + sessionId);
