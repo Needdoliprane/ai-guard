@@ -11,6 +11,7 @@ macro_rules! continue_step {
 
 mod activity;
 mod cancelled;
+mod conversation;
 mod diagnostics;
 #[cfg(unix)]
 mod egress;
@@ -656,7 +657,10 @@ impl<'a> Execution<'a> {
         let managed = boxed_execution_phase(|| {
             managed::broker_prepare(managed::BrokerPreparation {
                 plan: &current.run.plan,
-                conversation: current_job.intent().native_launch().and_then(|launch| launch.conversation.as_ref()),
+                conversation: current_job
+                    .intent()
+                    .native_launch()
+                    .and_then(|launch| launch.conversation.as_ref()),
                 egress: current_job.intent().egress(),
                 scope: self.context.scope(),
                 binding: current_job.binding_manifest(),
@@ -1111,6 +1115,7 @@ impl<'a> Execution<'a> {
             // observation; no timer or new claim is manufactured here.
             self.restore_claimed_worker_slot(&draft, runtime, owned)
                 .await?;
+            Box::pin(self.recover_conversation(&job, &worker)).await?;
             if !held_egress && let Some(relays) = &self.executor.relays {
                 let (current, _) = self.load().await?;
                 relays
@@ -1156,6 +1161,7 @@ impl<'a> Execution<'a> {
             .as_ref()
             .map(|(live, client)| live.hook_attacher(*client));
         *activity = opened.map(|(session, _)| session);
+        let conversation = self.conversation_owner(&job, &worker)?;
         let callback = |owned: OwnedContainerSnapshot| {
             boxed_execution_phase(|| async move {
                 self.commit_worker_ownership(&owned).await?;
@@ -1181,13 +1187,17 @@ impl<'a> Execution<'a> {
                     .context("worker ownership was not persisted")?;
                 let directive =
                     boxed_execution_phase(|| self.arm_and_claim(runtime, durable, None)).await?;
-                Ok(match (directive, tap) {
-                    (crate::runtime::PrearmedStartDirective::EmitOnce(control), Some(tap)) => {
-                        crate::runtime::PrearmedStartDirective::EmitOnce(
-                            control.with_stdout_tap(tap),
-                        )
+                Ok(match directive {
+                    crate::runtime::PrearmedStartDirective::EmitOnce(mut control) => {
+                        if let Some(tap) = tap {
+                            control = control.with_stdout_tap(tap);
+                        }
+                        if let Some(owner) = conversation {
+                            control = control.with_conversation(Box::new(owner));
+                        }
+                        crate::runtime::PrearmedStartDirective::EmitOnce(control)
                     }
-                    (directive, _) => directive,
+                    directive => directive,
                 })
             })
         };

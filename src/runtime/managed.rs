@@ -2282,6 +2282,10 @@ impl ManagedRuntime {
                 let mut callback = on_started.lock().await;
                 callback(observation).await
             };
+            ensure!(
+                spec.conversation == control.as_ref().is_some_and(|c| c.conversation.is_some()),
+                "conversation profile differs from the retained transport"
+            );
             let result = if let Some(control) = control {
                 self.runtime
                     .execute_created_prearmed(
@@ -2880,6 +2884,13 @@ fn validate_stream_configuration_for(
     if let Some(binding) = held_bootstrap {
         validate_bootstrap_stdin_flags(bytes, kind)?;
         return validate_bootstrap_environment(bytes, binding);
+    }
+    if spec.conversation {
+        ensure!(
+            kind == RuntimeKind::Docker && !spec.security_preset.is_interactive(),
+            "conversation requires the approved Docker pipe profile"
+        );
+        return validate_bootstrap_stdin_flags(bytes, kind);
     }
     let import = matches!(spec.purpose, ContainerPurpose::Import);
     if spec.security_preset.is_interactive() {

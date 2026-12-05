@@ -23,6 +23,7 @@ pub(crate) mod bootstrap_stdin;
 #[cfg(all(test, unix))]
 mod bootstrap_stdin_tests;
 mod control_outcome;
+pub(crate) mod conversation;
 pub(crate) use control_outcome::{
     NativeCollected, NativeCollectionOutcome, NativeIoPhase, NativeNoChild, NativeRuntimeOutcome,
     NativeStopFailure, NativeStopResult, NativeUncollectedCall,
@@ -79,6 +80,7 @@ pub struct PrearmedStartControl {
     stop: tokio::sync::watch::Receiver<bool>,
     launch_profile: Option<Box<launch_profile::DockerLaunchProfileBindingV1>>,
     stdout_tap: Option<crate::provider_activity::StdoutTap>,
+    conversation: Option<Box<dyn conversation::ConversationOwner>>,
     #[cfg(unix)]
     native_release: Option<Box<dyn bootstrap_stdin::NativeBootstrapRelease>>,
 }
@@ -164,6 +166,14 @@ impl PrearmedStartControl {
             #[cfg(unix)]
             native_release,
         }
+    }
+
+    pub(crate) fn with_conversation(
+        mut self,
+        owner: Box<dyn conversation::ConversationOwner>,
+    ) -> Self {
+        self.conversation = Some(owner);
+        self
     }
 
     /// Preserve the enforcer's typed refusal and the precedence of published STOP.
@@ -309,6 +319,7 @@ pub struct ContainerSpec {
     terminal_secrets: TerminalSecrets,
     egress_proxy_port: Option<u16>,
     held_bootstrap: Option<HeldBootstrapBinding>,
+    conversation: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -373,6 +384,7 @@ impl ContainerSpec {
             terminal_secrets: TerminalSecrets::default(),
             egress_proxy_port: None,
             held_bootstrap: None,
+            conversation: false,
         })
     }
     /// Build only from the authorized worker retained by the broker. The
@@ -489,6 +501,28 @@ impl ContainerSpec {
         self.read_only_workspace = true;
         Ok(self)
     }
+    /// Enable private stdin only for the admitted non-TTY worker.
+    pub(crate) fn with_owned_conversation(
+        mut self,
+        launch: &crate::control::LaunchSpecV1,
+    ) -> Result<Self> {
+        launch.validate()?;
+        ensure!(
+            launch.conversation.is_some()
+                && self.session.to_string() == launch.session_id
+                && self.argv == launch.command.argv
+                && self.image == launch.image_id
+                && matches!(self.purpose, ContainerPurpose::Run)
+                && self.network == NetworkMode::None
+                && self.secret_env_file.is_none()
+                && self.security_preset == launch.security_preset
+                && self.managed_names.is_some(),
+            "conversation specification differs from the authorized worker"
+        );
+        self.conversation = true;
+        Ok(self)
+    }
+
     /// Select an already admitted preset when reconstructing a historical
     /// instance. Legacy presets may be inspected, but cannot create or start.
     pub fn with_security_preset(mut self, preset: crate::control::SecurityPresetV1) -> Self {
@@ -709,7 +743,8 @@ impl ContainerSpec {
             "--entrypoint".into(),
             self.argv[0].clone(),
         ];
-        if matches!(self.purpose, ContainerPurpose::Import) || bootstrap_stdin {
+        if matches!(self.purpose, ContainerPurpose::Import) || bootstrap_stdin || self.conversation
+        {
             args.push("--interactive".into());
         }
         if self.security_preset.is_interactive() {
@@ -1067,6 +1102,7 @@ impl Drop for TransportTasks {
 }
 
 enum OwnedStartInput<'execution> {
+    Conversation,
     Historical(Option<std::fs::File>),
     #[cfg(unix)]
     Bootstrap {
@@ -1078,7 +1114,7 @@ enum OwnedStartInput<'execution> {
 impl OwnedStartInput<'_> {
     fn is_bootstrap(&self) -> bool {
         match self {
-            Self::Historical(_) => false,
+            Self::Historical(_) | Self::Conversation => false,
             #[cfg(unix)]
             Self::Bootstrap { .. } => true,
         }
@@ -1155,6 +1191,7 @@ fn spawn_prearmed_cli<'execution, 'target>(
     };
     let input = match input {
         OwnedStartInput::Historical(archive) => SpawnedPrearmedInput::Historical(archive),
+        OwnedStartInput::Conversation => SpawnedPrearmedInput::Historical(None),
         #[cfg(unix)]
         OwnedStartInput::Bootstrap { ready, binding } => SpawnedPrearmedInput::Bootstrap {
             ready,
@@ -2483,9 +2520,17 @@ impl Runtime {
             mut stop,
             launch_profile,
             stdout_tap,
+            conversation,
             #[cfg(unix)]
             native_release,
         } = control;
+        let input = match (conversation.is_some(), input) {
+            (true, OwnedStartInput::Historical(None)) if stdout_tap.is_none() => {
+                OwnedStartInput::Conversation
+            }
+            (false, input) => input,
+            _ => bail!("conversation requires sole ownership of worker stdin and stdout"),
+        };
         #[cfg(unix)]
         ensure!(
             !input.is_bootstrap() || native_release.is_some(),
@@ -2534,11 +2579,26 @@ impl Runtime {
             .as_ref()
             .map(crate::provider_activity::StdoutTap::stall_release);
         let mut tasks = TransportTasks::default();
-        let stdout = tokio::spawn(capture_stream_tapped(
-            attach.child.stdout.take().context("missing stdout")?,
-            stdout_limit,
-            stdout_tap,
-        ));
+        let output = attach.child.stdout.take().context("missing stdout")?;
+        let (ready, running) = tokio::sync::oneshot::channel();
+        let mut ready = Some(ready);
+        let owns_conversation = conversation.is_some();
+        let mut stdout = if let Some(owner) = conversation {
+            tokio::spawn(conversation::supervise(
+                owner,
+                attach
+                    .child
+                    .stdin
+                    .take()
+                    .context("missing conversation stdin")?,
+                output,
+                instance.target.clone(),
+                stop.clone(),
+                running,
+            ))
+        } else {
+            tokio::spawn(capture_stream_tapped(output, stdout_limit, stdout_tap))
+        };
         tasks.0.push(stdout.abort_handle());
         let stderr = tokio::spawn(capture_stream(
             attach.child.stderr.take().context("missing stderr")?,
@@ -2595,6 +2655,11 @@ impl Runtime {
                     biased;
                     stopped = wait_prearmed_stop(&mut stop, stdout_release.as_ref()) => {
                         let joined = attach.drain().await?;
+                        if owns_conversation {
+                            // Termination already took precedence. Give the
+                            // reader a bounded chance to sync a final proof.
+                            let _ = timeout(Duration::from_secs(2), &mut stdout).await;
+                        }
                         stopped?;
                         return Err(joined.stopped(
                             &callback,
@@ -2611,6 +2676,9 @@ impl Runtime {
                     result = &mut started, if !callback.acknowledged => {
                         result?;
                         callback.acknowledged = true;
+                        if let Some(sender) = ready.take() {
+                            let _ = sender.send(());
+                        }
                     }
                 }
             };
@@ -2661,6 +2729,7 @@ impl Runtime {
                     }
                 }
             }
+            drop(ready);
             (joined, state)
         };
         let transport_succeeded = joined.status.success();

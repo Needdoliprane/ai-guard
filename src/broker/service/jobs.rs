@@ -80,7 +80,7 @@ pub(super) struct BackgroundYield {
 impl BackgroundYield {
     pub(super) const MAX_DEFERRED_TICKS: u32 = 6;
 
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             deferred: AtomicU32::new(0),
         }

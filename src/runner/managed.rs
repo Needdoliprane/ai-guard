@@ -937,6 +937,9 @@ pub(super) fn worker_spec(
     if let Some(credentials) = credentials {
         spec = spec.with_secret_env_handle(credentials.file.private_file())?;
     }
+    if worker.launch.conversation.is_some() {
+        spec = spec.with_owned_conversation(&worker.launch)?;
+    }
     if worker.launch.security_preset.is_interactive() {
         anyhow::ensure!(
             credentials
