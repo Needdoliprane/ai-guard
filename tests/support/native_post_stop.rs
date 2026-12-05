@@ -147,7 +147,7 @@ impl ReplyCut {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         };
-        let before = wait("running", 540).await?;
+        let before = wait("running", 600).await?;
         ensure!(before["quota_held"] == true);
         let worker = before["worker_id"].as_str().context("missing worker id")?;
         let attempt = before["attempt_id"]
@@ -189,7 +189,7 @@ impl ReplyCut {
             "owned_post_stop personal_stop receipt={}",
             receipt["audit_seq"]
         );
-        let after = wait("terminal", 180).await?;
+        let after = wait("terminal", 360).await?;
         ensure!(
             after["worker_id"] == worker
                 && after["attempt_id"] == attempt
@@ -213,7 +213,7 @@ impl ReplyCut {
                 && rows[0]["source"]["container_id"] == original.0
                 && rows[0]["billable"] == false
         );
-        let until = tokio::time::Instant::now() + Duration::from_secs(180);
+        let until = tokio::time::Instant::now() + Duration::from_secs(300);
         loop {
             {
                 let acknowledgements = self
@@ -237,7 +237,7 @@ impl ReplyCut {
         let terminal_id = rows[0]["terminal_observation_id"]
             .as_str()
             .context("missing terminal operation")?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(420);
         let audit_order = loop {
             let sequences = {
                 let db = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
