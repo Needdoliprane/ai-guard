@@ -63,7 +63,11 @@ async function observedResponse(page, path) {
   const req = await page.waitForRequest(r => new URL(r.url()).pathname === "/api/v1/human/" + path);
   const response = await req.response();
   check(response, req.failure()?.errorText === "net::ERR_ABORTED" ? "PRODUCT_REQUEST_ABORTED" : "PRODUCT_REQUEST_FAILED");
-  const body = await response.json();
+  let body;
+  try { body = await response.json(); }
+  catch (error) {
+    throw new Error(error instanceof SyntaxError ? "PRODUCT_INVALID_JSON" : "PRODUCT_RESPONSE_BODY_UNAVAILABLE");
+  }
   if (response.status() !== 200) {
     const code = body.error?.code;
     throw new Error("HTTP_" + response.status() + (typeof code === "string" && /^[a-z_]+$/.test(code) ? "_" + code.toUpperCase() : ""));
@@ -71,8 +75,21 @@ async function observedResponse(page, path) {
   return body;
 }
 async function wire(page, path, act) {
-  const [body] = await Promise.all([observedResponse(page, path), act()]);
-  return body;
+  try {
+    const [body] = await Promise.all([observedResponse(page, path), act()]);
+    return body;
+  } catch (error) {
+    // A background channel refresh can be superseded after its HTTP headers.
+    // Only the read button can be retried, and its next result is authoritative.
+    if (!/^owned\/sessions\/[0-9a-f-]{36}\/conversation$/.test(path) ||
+      !["PRODUCT_REQUEST_ABORTED", "PRODUCT_RESPONSE_BODY_UNAVAILABLE"].includes(error.message)) throw error;
+    report.channel_read_retries ??= [];
+    report.channel_read_retries.push({ path, reason: error.message });
+    const refresh = key(page, "sc-refresh");
+    await refresh.waitFor({ state: "visible" });
+    const [body] = await Promise.all([observedResponse(page, path), refresh.click()]);
+    return body;
+  }
 }
 async function nav(page, view) {
   const picker = page.getByRole("combobox", { name: "Changer de page" });
