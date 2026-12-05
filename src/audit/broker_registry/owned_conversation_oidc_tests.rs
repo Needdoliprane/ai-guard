@@ -4,7 +4,7 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
-fn sender_login_is_revalidated_independently_of_the_live_launch_login() {
+fn owned_conversation_revalidates_the_sending_login_independently_of_the_launch_login() {
     for withdraw_after_intent in [false, true] {
         let principal = PrincipalRefV1::HumanOidc {
             issuer: "https://issuer.example.test".into(),
