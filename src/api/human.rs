@@ -1805,7 +1805,10 @@ pub(super) async fn session_preparation(
 /// Upper bound of one short-instruction body. It names the session, the pinned
 /// input epoch, the operation id and the instruction; it carries no argv, host
 /// path, credential or provider choice. The body is tenant business data.
-pub(super) const SESSION_MESSAGE_BODY_MAX_BYTES: usize = 16_384;
+// One decoded byte can occupy six JSON bytes as a Unicode escape. Reserve
+// bounded room for the named envelope while enforcing the text limit after decoding.
+pub(super) const SESSION_MESSAGE_BODY_MAX_BYTES: usize =
+    6 * crate::control::session_control::SESSION_MESSAGE_MAX_CONTENT_BYTES + 1024;
 
 async fn session_message_body(
     request: Request,
@@ -2869,6 +2872,31 @@ mod admission_tests {
     use crate::api::read_execution_tests::{human_get, local_identity_state};
     use crate::audit::read_test_observer::{Call, observe};
     use axum::http::Request;
+
+    #[tokio::test]
+    async fn message_transport_accepts_a_full_instruction_with_json_escaping() {
+        let limit = crate::control::session_control::SESSION_MESSAGE_MAX_CONTENT_BYTES;
+        for size in [limit, limit + 1] {
+            let content = "\t".repeat(size);
+            let body = serde_json::to_string(&json!({
+                "version":1,"operation_id":uuid::Uuid::new_v4(),"session_id":uuid::Uuid::new_v4(),
+                "expected_input_epoch":1,"content":content
+            }))
+            .unwrap()
+            .replace("\\t", "\\u0009");
+            assert!(body.len() <= crate::api::DashboardSessionChange::Message.max_body_bytes());
+            let request = Request::post(crate::api::HUMAN_SESSION_MESSAGE_PATH)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let result = session_message_body(request).await;
+            if size == limit {
+                assert_eq!(result.unwrap().content, content);
+            } else {
+                assert!(matches!(result, Err((StatusCode::BAD_REQUEST, _))));
+            }
+        }
+    }
 
     async fn resources_from_verified_proof(
         state: &GatewayState,
