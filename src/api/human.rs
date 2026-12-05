@@ -248,11 +248,33 @@ pub(super) fn grant_change_failure(error: anyhow::Error) -> (StatusCode, Json<Va
     )
 }
 
+fn conversation_negotiation_failure(
+    error: &crate::audit::conversation_capability::ConversationNegotiationError,
+) -> (StatusCode, Json<Value>) {
+    use crate::audit::conversation_capability::ConversationNegotiationError::*;
+    let (code, message) = match error {
+        BrokerUnavailable => (
+            "conversation_unavailable",
+            "The designated broker has no current compatible conversation adapter. Read the launch targets again.",
+        ),
+        SelectionMismatch => (
+            "conversation_incompatible",
+            "The selected conversation protocol or client revision differs from this target. Read the launch targets again.",
+        ),
+    };
+    failure(StatusCode::CONFLICT, code, message, "reread")
+}
+
 /// Failures of a nominative launch preparation. A conflict (a divergent intent
 /// reused under one operation, or a stale target revision) asks for a re-read;
 /// a missing capability asks for the explicit migration. Everything else maps
 /// like a read. Prepare confers no grant, reservation or start claim.
 pub(super) fn session_prepare_failure(error: anyhow::Error) -> (StatusCode, Json<Value>) {
+    if let Some(reason) =
+        error.downcast_ref::<crate::audit::conversation_capability::ConversationNegotiationError>()
+    {
+        return conversation_negotiation_failure(reason);
+    }
     match error.downcast_ref::<IdentityFailureV1>() {
         Some(IdentityFailureV1::Conflict) => failure(
             StatusCode::CONFLICT,
@@ -285,6 +307,11 @@ pub(super) fn invalid_session_prepare_request() -> (StatusCode, Json<Value>) {
 /// asks for a re-read; a missing capability asks for the explicit migration.
 /// Launch creates the real grant; it never elevates from a read or admin context.
 pub(super) fn session_launch_failure(error: anyhow::Error) -> (StatusCode, Json<Value>) {
+    if let Some(reason) =
+        error.downcast_ref::<crate::audit::conversation_capability::ConversationNegotiationError>()
+    {
+        return conversation_negotiation_failure(reason);
+    }
     match error.downcast_ref::<IdentityFailureV1>() {
         Some(IdentityFailureV1::Conflict) => failure(
             StatusCode::CONFLICT,
@@ -666,12 +693,34 @@ impl VerifiedHuman {
         parts: &mut Parts,
         state: &GatewayState,
     ) -> ApiResult<Self> {
+        Self::verify_request(parts, state, HumanWork::Write).await
+    }
+
+    async fn verify_request(
+        parts: &mut Parts,
+        state: &GatewayState,
+        work: HumanWork,
+    ) -> ApiResult<Self> {
         let bearer = Self::owned_bearer(parts);
         Self::preflight_owned_local_bearer(state, &parts.headers, bearer)?;
         let headers = parts.headers.clone();
-        state
-            .blocking_identity(move |state| authenticate_request(&state, &headers, bearer, true))
-            .await
+        let authenticate = move |state: GatewayState| {
+            authenticate_request(&state, &headers, bearer, work.wait_for_busy())
+        };
+        if matches!(work, HumanWork::Stop) {
+            let owned = state
+                .owned_human
+                .as_ref()
+                .ok_or_else(human_sources::unavailable)?;
+            let shared = Arc::clone(&state.io);
+            let usage = owned.admit()?;
+            let state = state.scoped(Arc::default());
+            return store_io::run_retaining(shared, None, work.lane(), false, usage, move || {
+                authenticate(state)
+            })
+            .await;
+        }
+        state.blocking_identity(authenticate).await
     }
 }
 struct VerifiedWriterHuman(VerifiedHuman);
@@ -686,12 +735,7 @@ impl FromRequestParts<GatewayState> for VerifiedWriterHuman {
 impl FromRequestParts<GatewayState> for VerifiedHuman {
     type Rejection = (StatusCode, Json<Value>);
     async fn from_request_parts(parts: &mut Parts, state: &GatewayState) -> ApiResult<Self> {
-        let bearer = Self::owned_bearer(parts);
-        Self::preflight_owned_local_bearer(state, &parts.headers, bearer)?;
-        let headers = parts.headers.clone();
-        state
-            .blocking_identity(move |state| authenticate_request(&state, &headers, bearer, false))
-            .await
+        Self::verify_request(parts, state, HumanWork::Read).await
     }
 }
 /// Which bearer kinds an owned route admits.
@@ -1340,6 +1384,26 @@ fn selected_context_with_wait(
     Ok((context, tenant, scope))
 }
 
+#[derive(Clone, Copy)]
+enum HumanWork {
+    Read,
+    Write,
+    Stop,
+}
+
+impl HumanWork {
+    fn wait_for_busy(self) -> bool {
+        !matches!(self, Self::Read)
+    }
+
+    fn lane(self) -> store_io::Lane {
+        match self {
+            Self::Read | Self::Write => store_io::Lane::Read,
+            Self::Stop => store_io::Lane::SessionStop,
+        }
+    }
+}
+
 async fn run_human<T, F>(
     state: &GatewayState,
     proof: &VerifiedHuman,
@@ -1350,7 +1414,7 @@ where
     T: Send + 'static,
     F: FnOnce(GatewayState, VerifiedHuman) -> ApiResult<T> + Send + 'static,
 {
-    run_human_with_wait(state, proof, headers, false, operation).await
+    run_human_work(state, proof, headers, HumanWork::Read, operation).await
 }
 
 async fn run_human_writer<T, F>(
@@ -1363,14 +1427,14 @@ where
     T: Send + 'static,
     F: FnOnce(GatewayState, VerifiedHuman) -> ApiResult<T> + Send + 'static,
 {
-    run_human_with_wait(state, proof, headers, true, operation).await
+    run_human_work(state, proof, headers, HumanWork::Write, operation).await
 }
 
-async fn run_human_with_wait<T, F>(
+async fn run_human_work<T, F>(
     state: &GatewayState,
     proof: &VerifiedHuman,
     headers: Option<&HeaderMap>,
-    wait_for_busy: bool,
+    work: HumanWork,
     operation: F,
 ) -> ApiResult<T>
 where
@@ -1386,28 +1450,22 @@ where
     // tenant: the registry binds this selection to the authenticated proof.
     let mut scope = store_io::Scope::default();
     if let HumanProofSource::Local(source) = proof.source {
-        scope.hold(&state.tenants[source], store_io::Lane::Read, true)?;
+        scope.hold(&state.tenants[source], work.lane(), true)?;
     }
     if let Some(headers) = headers {
         scope.hold(
             &registered_context(state, proof, headers)?.1,
-            store_io::Lane::Read,
+            work.lane(),
             true,
         )?;
     }
     let state = state.scoped(Arc::new(scope));
     let proof = proof.clone();
-    store_io::run(
-        Arc::clone(&state.io),
-        None,
-        store_io::Lane::Read,
-        true,
-        move || {
-            let _usage = usage;
-            reauthenticate_with_wait(&state, &proof, wait_for_busy)?;
-            operation(state, proof)
-        },
-    )
+    store_io::run(Arc::clone(&state.io), None, work.lane(), true, move || {
+        let _usage = usage;
+        reauthenticate_with_wait(&state, &proof, work.wait_for_busy())?;
+        operation(state, proof)
+    })
     .await
 }
 
@@ -1566,9 +1624,15 @@ async fn session_prepare_body(
             invalid_session_prepare_request,
         )
         .await?;
-    request
-        .validate()
-        .map_err(|_| invalid_session_prepare_request())?;
+    request.validate().map_err(|_| {
+        if request.conversation.as_ref().is_some_and(|choice| choice.validate().is_err()) {
+            conversation_negotiation_failure(
+                &crate::audit::conversation_capability::ConversationNegotiationError::SelectionMismatch,
+            )
+        } else {
+            invalid_session_prepare_request()
+        }
+    })?;
     Ok(request)
 }
 
@@ -1741,7 +1805,10 @@ pub(super) async fn session_preparation(
 /// Upper bound of one short-instruction body. It names the session, the pinned
 /// input epoch, the operation id and the instruction; it carries no argv, host
 /// path, credential or provider choice. The body is tenant business data.
-pub(super) const SESSION_MESSAGE_BODY_MAX_BYTES: usize = 16_384;
+// One decoded byte can occupy six JSON bytes as a Unicode escape. Reserve
+// bounded room for the named envelope while enforcing the text limit after decoding.
+pub(super) const SESSION_MESSAGE_BODY_MAX_BYTES: usize =
+    6 * crate::control::session_control::SESSION_MESSAGE_MAX_CONTENT_BYTES + 1024;
 
 async fn session_message_body(
     request: Request,
@@ -1788,9 +1855,21 @@ pub(super) async fn session_message_send(
             .as_ref()
             .ok_or_else(super::human_sources::unavailable)?;
         let source = owned_context_source(&state, &proof, &tenant)?;
-        let receipt = owned.session_message_send(source, store, &scope, &message, &|| {
-            session_still_authorized(&state, &proof, &context)
-        })?;
+        let sender = launch_initiator(&proof, None)?.oidc_session;
+        // The caller already proved this possibly opaque bearer. The Store
+        // checks its remaining dictionary only after authorizing the session.
+        if super::oidc::human_bearer(&selected)
+            .is_some_and(|presented| message.content.contains(presented))
+        {
+            return Err(session_message_failure(
+                crate::audit::session_message::SessionMessageFailureV1::ContentRequiresRedaction
+                    .into(),
+            ));
+        }
+        let receipt =
+            owned.session_message_send(source, store, &scope, &message, sender, &|| {
+                session_still_authorized(&state, &proof, &context)
+            })?;
         Ok(Json(receipt))
     })
     .await
@@ -2793,6 +2872,31 @@ mod admission_tests {
     use crate::api::read_execution_tests::{human_get, local_identity_state};
     use crate::audit::read_test_observer::{Call, observe};
     use axum::http::Request;
+
+    #[tokio::test]
+    async fn message_transport_accepts_a_full_instruction_with_json_escaping() {
+        let limit = crate::control::session_control::SESSION_MESSAGE_MAX_CONTENT_BYTES;
+        for size in [limit, limit + 1] {
+            let content = "\t".repeat(size);
+            let body = serde_json::to_string(&json!({
+                "version":1,"operation_id":uuid::Uuid::new_v4(),"session_id":uuid::Uuid::new_v4(),
+                "expected_input_epoch":1,"content":content
+            }))
+            .unwrap()
+            .replace("\\t", "\\u0009");
+            assert!(body.len() <= crate::api::DashboardSessionChange::Message.max_body_bytes());
+            let request = Request::post(crate::api::HUMAN_SESSION_MESSAGE_PATH)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let result = session_message_body(request).await;
+            if size == limit {
+                assert_eq!(result.unwrap().content, content);
+            } else {
+                assert!(matches!(result, Err((StatusCode::BAD_REQUEST, _))));
+            }
+        }
+    }
 
     async fn resources_from_verified_proof(
         state: &GatewayState,

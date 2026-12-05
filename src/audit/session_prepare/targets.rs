@@ -11,6 +11,10 @@ pub(crate) struct LaunchChoice {
     launch_target_id: Uuid,
     revision: String,
     display_name: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    conversation_unavailable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conversation: Option<crate::control::owned_conversation::ConversationSelectionV2>,
 }
 
 pub(crate) struct LaunchChoicePage {
@@ -36,7 +40,8 @@ impl Store {
         );
         self.with_modern_read(access, |tx| {
             let current = authorize_prepare(tx, scope, &self.tenant_id)?;
-            let evaluated_at = crate::broker_registry::format_time(self.control_now());
+            let now = self.control_now();
+            let evaluated_at = crate::broker_registry::format_time(now);
             // Compare the exact components of the human identity. JSON object
             // key order is immaterial. Apply the nominative policy before LIMIT
             // and before reading any execution material into this projection.
@@ -54,7 +59,7 @@ impl Store {
             ).optional()?;
             let end = next_window.map_or(i64::MAX, |id| id - 1);
             let mut query = tx.prepare(
-                "SELECT t.rowid,t.launch_target_id,t.revision,json_extract(t.payload_json,'$.display_name')
+                "SELECT t.rowid,t.launch_target_id,t.revision,json_extract(t.payload_json,'$.display_name'),json_extract(t.payload_json,'$.execution.template.conversation'),json_extract(t.payload_json,'$.execution.broker_id')
                  FROM session_launch_targets t
                  WHERE t.rowid>?1 AND t.rowid<=?10 AND t.tenant_id=?2 AND t.organization_scope=?3 AND t.active=1
                    AND json_extract(t.payload_json,'$.version')=2
@@ -86,7 +91,18 @@ impl Store {
                 if let Some(name) = &name {
                     crate::control::session_control::validate_target_display_name(name)?;
                 }
+                let conversation = row.get::<_,Option<String>>(4)?
+                    .map(|json| serde_json::from_str::<crate::control::owned_conversation::ConversationSelectionV2>(&json))
+                    .transpose()?;
+                let conversation_unavailable = if let Some(selection) = &conversation {
+                    selection.validate()?;
+                    !self.conversation_capable(tx, &row.get::<_, String>(5)?, now)?
+                } else {
+                    false
+                };
                 items.push(LaunchChoice {
+                    conversation_unavailable,
+                    conversation: conversation.filter(|_| !conversation_unavailable),
                     launch_target_id: selected.launch_target_id(),
                     revision: revision.to_string(),
                     display_name: name.filter(|name| redactor.text(name) == *name),

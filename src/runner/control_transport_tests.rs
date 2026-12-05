@@ -137,6 +137,7 @@ fn supervised(request: DecisionRequest, receipt: DecisionReceiptV1) -> Supervise
             version: 1,
             operation_id: Uuid::new_v4().to_string(),
             launch: LaunchSpecV1 {
+                conversation: None,
                 version: 1,
                 session_id: request.session_id.clone().unwrap(),
                 command: request.command.clone(),

@@ -308,6 +308,7 @@ mod tests {
             broker_profile_id: "local".into(),
             source_identity_hash: "c".repeat(64),
             template: SessionLaunchTemplateV1 {
+                conversation: None,
                 version: 1,
                 command: CommandSpec {
                     argv: vec!["/bin/true".into()],

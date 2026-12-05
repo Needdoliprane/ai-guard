@@ -42,6 +42,31 @@ test("l’envoi est un POST owned avec le bearer humain et le contexte sélectio
   } finally { client.close(); }
 });
 
+test("l’API humaine transmet 8192 octets nécessitant des échappements JSON et refuse 8193 avant le POST", async () => {
+  const posted = [];
+  const client = make(async (path, options) => {
+    if (isIdentity(path)) return Response.json(sendIdentity());
+    assert.equal(path, "/api/v1/human/owned/sessions/messages");
+    assert.equal(options.method, "POST");
+    const request = JSON.parse(options.body);
+    posted.push({ content: request.content, bytes: new TextEncoder().encode(options.body).byteLength });
+    return Response.json(messageReceipt({ operation_id: request.operation_id }));
+  });
+  try {
+    await ready(client);
+    const contents = ["\t".repeat(8192), '\n\t"\\'.repeat(2048)];
+    for (const content of contents) {
+      assert.equal(new TextEncoder().encode(content).byteLength, 8192);
+      const result = await client.sessionMessageSend({ ...sendRequest, operation_id: crypto.randomUUID(), content });
+      assert.equal(result.status, "queued");
+      assert.equal(posted.at(-1).content, content);
+      assert.ok(posted.at(-1).bytes > 16 * 1024);
+    }
+    await assert.rejects(client.sessionMessageSend({ ...sendRequest, content: contents[0] + "x" }), HumanContractError);
+    assert.equal(posted.length, contents.length);
+  } finally { client.close(); }
+});
+
 test("la relecture d’un reçu retenu est un GET owned par identifiant d’opération", async () => {
   const requests = [];
   const client = make(async (path, options) => {

@@ -21,3 +21,15 @@ fn launch_target_selection_requires_a_canonical_id_and_revision() {
         assert!(SessionLaunchTargetSelectionV1::parse(id, invalid_revision).is_err());
     }
 }
+
+#[test]
+fn old_conversation_view_round_trips_without_v2_fields() {
+    let v1 = serde_json::json!({
+        "version":1,"tenant_id":"tenant","source_id":"source","session_id":"session",
+        "input_epoch":0,"provider":null,"protocol":null,"expires_at":"2030-01-01T00:00:00Z",
+        "status":"prepared"
+    });
+    let decoded: SessionConversationViewV1 = serde_json::from_value(v1.clone()).unwrap();
+    assert!(decoded.messages.is_empty());
+    assert_eq!(serde_json::to_value(decoded).unwrap(), v1);
+}

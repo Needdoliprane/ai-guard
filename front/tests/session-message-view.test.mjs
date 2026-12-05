@@ -43,6 +43,26 @@ test("la consigne reste attachée pendant la correction et compte les octets UTF
   }
 });
 
+test("la réponse rend le focus au reçu après validation et respecte une navigation entre-temps", async t => {
+  const body = installNodes(t);
+  const elsewhere = document.createElement("button");
+  body.append(elsewhere);
+  for (const move of [false, true]) {
+    const response = Promise.withResolvers();
+    const api = { sessionMessageSend: async request => { await response.promise; return receipt(request.operation_id); } };
+    const view = new SessionMessageView({ context: sendContext(), api, onAccessDoubt() {}, onReadStateChange() {} }, destination());
+    body.append(view.element);
+    byKey(view, "sm-content").value = "Consigne de test";
+    const send = byKey(view, "sm-send"); send.focus(); send.click();
+    if (move) elsewhere.focus();
+    response.resolve(); await tick();
+    const result = byKey(view, "sm-receipt-title");
+    assert.ok(result);
+    assert.equal(document.activeElement, move ? elsewhere : result);
+    view.close();
+  }
+});
+
 test("l’envoi porte la destination exacte et n’est jamais présenté comme exécuté", async (t) => {
   installNodes(t);
   const calls = [];

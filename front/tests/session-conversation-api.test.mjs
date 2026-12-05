@@ -77,3 +77,26 @@ test("changer de contexte annule la lecture et ignore une réponse arrivée apr�
   held.resolve(Response.json(current));
   await assert.rejects(pending, HumanSuperseded);
 });
+
+test("la chronologie nominative accepte uniquement des étapes bornées et leurs reçus du contrôle", async (t) => {
+  const item = { operation_id: uuid, input_epoch: 2, steps: [
+    { state: "queued", audit_seq: 10 }, { state: "emission_authorized", audit_seq: 11 },
+    { state: "transmitted", audit_seq: 12 }, { state: "delivery_uncertain", audit_seq: 13 },
+    { state: "late_acknowledgement", audit_seq: 14 },
+  ], closed_reason: "stop" };
+  const page = { ...current, status: "closed", closed_reason: "stop", messages: [item], messages_truncated: false };
+  let reply = page;
+  const client = await clientFor(t, async () => Response.json(reply));
+  assert.deepEqual(await client.sessionConversation(secondUuid), page);
+  for (const change of [
+    { messages: [{ ...item, content: "hors projection" }] },
+    { messages: [{ ...item, steps: [{ state: "queued", audit_seq: 1, body: "hors projection" }] }] },
+    { messages: [{ ...item, steps: [{ state: "executed", audit_seq: 1 }] }] },
+    { messages: [{ ...item, steps: [{ state: "queued", audit_seq: 2 }, { state: "transmitted", audit_seq: 1 }] }] },
+    { messages: [{ ...item, input_epoch: 3 }] }, { messages: [item, item] },
+    { messages: Array(33).fill(item) }, { closed_reason: "other" },
+  ]) {
+    reply = { ...page, ...change };
+    await assert.rejects(client.sessionConversation(secondUuid), HumanContractError);
+  }
+});

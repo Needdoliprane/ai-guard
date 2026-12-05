@@ -63,6 +63,7 @@ fn arm() -> ArmV1 {
 
 fn parent_worker() -> WorkerV1 {
     let launch = LaunchSpecV1 {
+        conversation: None,
         version: 1,
         session_id: Uuid::new_v4().to_string(),
         command: CommandSpec {

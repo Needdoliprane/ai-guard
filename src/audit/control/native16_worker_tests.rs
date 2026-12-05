@@ -54,6 +54,7 @@ pub(super) fn append_admission(
                 audit_hash: decision_hash,
             },
             launch: LaunchSpecV1 {
+                conversation: None,
                 version: 1,
                 session_id: session.clone(),
                 command: request.command.clone(),

@@ -487,6 +487,13 @@ impl Store {
         if launch.expired(clock.at()).map_err(fail)? {
             return Ok(Err(ExecutionCode::LaunchClosed));
         }
+        if execution.template.conversation.is_some()
+            && !self
+                .conversation_capable(tx, identity.broker_id(), clock.at())
+                .map_err(fail)?
+        {
+            return Ok(Err(ExecutionCode::OperationNotAvailable));
+        }
         let receipt = launch.receipt;
         let material = OwnedLaunchMaterialV1 {
             version: 1,
@@ -508,6 +515,7 @@ impl Store {
     /// Bounded page of the unexpired launches designated to the authenticated
     /// broker, after a launch audit sequence. Rows designating another broker
     /// are scanned and skipped, so a short page may still have a successor.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn owned_launch_inbox(
         &self,
         access: &HumanSourceAccess<'_>,
@@ -516,6 +524,7 @@ impl Store {
         identity: &BrokerIdentityV1,
         request: &OwnedLaunchInboxRequestV1,
         oidc: Option<OidcInitiatorAdmits<'_>>,
+        conversation_offered: bool,
     ) -> OwnedExecutionOutcome<OwnedLaunchInboxPageV1> {
         if request.validate().is_err() {
             return Ok(Err(ExecutionCode::InvalidRequest));
@@ -537,7 +546,9 @@ impl Store {
                 launch.verify(tx, &operation).map_err(fail)?;
                 let designated = designated(tx, &self.tenant_id, &launch, &current.broker, oidc)
                     .map_err(fail)?
-                    .is_ok();
+                    .is_ok_and(|execution| {
+                        execution.template.conversation.is_none() || conversation_offered
+                    });
                 if !designated || launch.expired(clock.at()).map_err(fail)? {
                     continue;
                 }
@@ -557,6 +568,8 @@ impl Store {
                 next_after_seq: if full { last } else { None },
             };
             self.owned_public(&page)?;
+            self.note_conversation_offer(&current.broker, identity, conversation_offered)
+                .map_err(fail)?;
             Ok(Ok(page))
         })
     }

@@ -56,6 +56,7 @@ pub(in crate::api::human_sources) fn reserve_workload_fixture_worker(
                 audit_hash: stored.hash.clone(),
             },
             launch: LaunchSpecV1 {
+                conversation: None,
                 version: 1,
                 session_id,
                 command: request.command.clone(),

@@ -413,7 +413,7 @@ pub(in crate::audit) fn worker_attribution(
 /// takes the worker over), and the current nominative Session grant with its
 /// initiator holding every capability in `required`. Any revocation closes the
 /// operation as `PermissionDenied`; every other error keeps its class.
-fn require_current_with_capabilities(
+pub(in crate::audit) fn require_current_with_capabilities(
     db: &Connection,
     tenant: &str,
     attribution: &OwnedReservationAttributionV1,

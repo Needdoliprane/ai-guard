@@ -198,6 +198,7 @@ fn supervised_admission(
             decision_request: request.clone(),
             receipt,
             launch: LaunchSpecV1 {
+                conversation: None,
                 version: 1,
                 session_id: request.session_id.clone().unwrap(),
                 command: request.command.clone(),
@@ -1474,6 +1475,7 @@ fn sqlite_decision_and_admission_ack_follow_pending_journal_revisions() {
         decision_request: request.clone(),
         receipt: decision_receipt,
         launch: LaunchSpecV1 {
+            conversation: None,
             version: 1,
             session_id: request.session_id.clone().unwrap(),
             command: request.command.clone(),

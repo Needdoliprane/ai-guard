@@ -4,6 +4,8 @@
 //! come from the real offline enrollment (backup proof, durable plan, grant
 //! and digest-only binding), with the control stopped, before the gateway
 //! opens the same union and rebuilds its candidate index.
+#[cfg(unix)]
+pub(crate) use super::stop_tests::with_stopped_owned_worker_for_test;
 use super::*;
 use crate::{
     audit::HumanSourceAccess,
@@ -177,6 +179,7 @@ fn operator(issuer: &str, subject: &str) -> anyhow::Result<PrincipalRefV1> {
 
 pub(crate) fn fixture_template() -> SessionLaunchTemplateV1 {
     SessionLaunchTemplateV1 {
+        conversation: None,
         version: 1,
         command: CommandSpec {
             argv: vec!["/bin/echo".into(), "sandbox-ok".into()],
@@ -563,6 +566,7 @@ impl Catalogue<'_> {
             &token,
             &scope,
             &SessionLaunchPrepareRequestV1 {
+                conversation: None,
                 version: 1,
                 operation_id: Uuid::new_v4(),
                 launch_target_id: target_id,
@@ -1168,7 +1172,7 @@ impl NativeBrokerFixture {
         })
     }
 
-    fn tenant_database(&self, tenant: &str) -> PathBuf {
+    pub(super) fn tenant_database(&self, tenant: &str) -> PathBuf {
         self.root.join("tenants").join(tenant).join("audit.sqlite")
     }
 

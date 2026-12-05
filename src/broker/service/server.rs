@@ -529,6 +529,11 @@ fn scan_source_import_secrets(
     Ok(())
 }
 
+enum ReconciliationAuthority {
+    Runner(String),
+    Owned(Arc<super::OwnedProfileExecution>),
+}
+
 struct DeferredRun {
     owner: FullOwnerSlot,
     executor: BatchExecutor,
@@ -4535,9 +4540,21 @@ impl Service {
                 if !jobs.admit_reconcile(writer.outstanding()) {
                     continue;
                 }
-                let credential = match self.material.reconciler(profile) {
-                    Ok(value) => value,
-                    Err(_) => continue,
+                let authority = if profile.owned_execution {
+                    let Some(owned) = self
+                        .registry
+                        .owned_executions
+                        .get()
+                        .and_then(|channels| channels.get(&profile.id))
+                    else {
+                        continue;
+                    };
+                    ReconciliationAuthority::Owned(Arc::clone(owned))
+                } else {
+                    let Ok(credential) = self.material.reconciler(profile) else {
+                        continue;
+                    };
+                    ReconciliationAuthority::Runner(credential)
                 };
                 let mut after = None;
                 loop {
@@ -4559,7 +4576,10 @@ impl Service {
                             Ok(Some(job)) => job,
                             _ => continue,
                         };
-                        if !needs_autonomous_reconciliation(&durable) {
+                        if !needs_autonomous_reconciliation(&durable)
+                            || (profile.owned_execution
+                                && !BatchExecutor::needs_owned_cancel_observation(&durable))
+                        {
                             continue;
                         }
                         let Ok(job) = jobs.job(operation) else {
@@ -4581,22 +4601,35 @@ impl Service {
                             job.result(Some(BrokerErrorCodeV1::Conflict));
                             continue;
                         }
-                        let verified = match VerifiedProfile::authenticate(
-                            &self.registry,
-                            &profile.id,
-                            &credential,
-                            true,
-                        )
-                        .await
-                        {
-                            Ok(verified) => verified,
-                            Err(code) => {
-                                job.result(Some(code));
-                                continue;
+                        let context_authority = match &authority {
+                            ReconciliationAuthority::Owned(owned) => {
+                                ContextAuthority::Owned(Arc::clone(owned))
+                            }
+                            ReconciliationAuthority::Runner(credential) => {
+                                match VerifiedProfile::authenticate(
+                                    &self.registry,
+                                    &profile.id,
+                                    credential,
+                                    true,
+                                )
+                                .await
+                                {
+                                    Ok(verified) => ContextAuthority::Runner(Box::new(verified)),
+                                    Err(code) => {
+                                        job.result(Some(code));
+                                        continue;
+                                    }
+                                }
                             }
                         };
                         let context = match self
-                            .context(verified, profile.clone(), &job, running.generation(), None)
+                            .context_from(
+                                context_authority,
+                                profile.clone(),
+                                &job,
+                                running.generation(),
+                                None,
+                            )
                             .await
                         {
                             Ok(context) => context,
@@ -4612,6 +4645,30 @@ impl Service {
                                 continue;
                             }
                         };
+                        if profile.owned_execution {
+                            let service = Arc::clone(&self);
+                            let observed = Arc::clone(&job);
+                            if owner
+                                .start(async move {
+                                    let _gate = running;
+                                    let _capacity = capacity;
+                                    let result = async {
+                                        service.require_starts().await?;
+                                        service.validate_control().await?;
+                                        executor
+                                            .observe_owned_cancellation(operation, &context)
+                                            .await
+                                            .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)
+                                    }
+                                    .await;
+                                    observed.finish_owned_observation(result)
+                                })
+                                .is_err()
+                            {
+                                job.result(Some(BrokerErrorCodeV1::Unavailable));
+                            }
+                            continue;
+                        }
                         let _ = DeferredRun {
                             owner,
                             executor,

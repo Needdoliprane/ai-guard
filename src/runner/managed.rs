@@ -526,6 +526,7 @@ fn credential_digest(credentials: Option<&CredentialFile>) -> Result<Option<Stri
 /// Inputs supplied by the authenticated broker after its durable decision.
 /// This builder performs no admission and creates no runtime resource.
 pub(super) struct BrokerPreparation<'a> {
+    pub conversation: Option<&'a crate::control::owned_conversation::ConversationSelectionV2>,
     pub plan: &'a RunPlan,
     pub egress: Option<&'a EgressLaunchV1>,
     pub scope: &'a crate::broker::journal::JournalScopeV1,
@@ -605,6 +606,7 @@ pub(super) async fn broker_prepare(input: BrokerPreparation<'_>) -> Result<Manag
     })
     .await??;
     let launch = LaunchSpecV1 {
+        conversation: input.conversation.cloned(),
         version: 1,
         session_id: plan.session.to_string(),
         command: plan.request.command.clone(),
@@ -934,6 +936,9 @@ pub(super) fn worker_spec(
     .with_managed_names(&worker.attempt.stable_name, &worker.attempt.volume_name)?;
     if let Some(credentials) = credentials {
         spec = spec.with_secret_env_handle(credentials.file.private_file())?;
+    }
+    if worker.launch.conversation.is_some() {
+        spec = spec.with_owned_conversation(&worker.launch)?;
     }
     if worker.launch.security_preset.is_interactive() {
         anyhow::ensure!(

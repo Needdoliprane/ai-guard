@@ -397,6 +397,7 @@ pub(crate) fn prepare_native_launch_submission(
         None,
         None,
         Some(crate::broker::intent::OwnedLaunchCommitmentV1 {
+            conversation: material.execution.template.conversation.clone(),
             launch_operation_id: material.launch_operation_id,
             material_hash,
         }),

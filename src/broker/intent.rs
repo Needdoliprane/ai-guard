@@ -333,6 +333,12 @@ impl ProviderCredentialRefV1 {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnedLaunchCommitmentV1 {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::control::owned_conversation::optional_object"
+    )]
+    pub conversation: Option<crate::control::owned_conversation::ConversationSelectionV2>,
     pub launch_operation_id: Uuid,
     pub material_hash: String,
 }
@@ -344,6 +350,11 @@ impl fmt::Debug for OwnedLaunchCommitmentV1 {
 impl OwnedLaunchCommitmentV1 {
     fn validate(&self) -> IntentResult<()> {
         require(!self.launch_operation_id.is_nil())?;
+        if let Some(selection) = &self.conversation {
+            selection
+                .validate()
+                .map_err(|_| IntentError::InvalidIntent)?;
+        }
         crate::control::hash(&self.material_hash).map_err(|_| IntentError::InvalidIntent)
     }
 }

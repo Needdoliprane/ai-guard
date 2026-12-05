@@ -210,6 +210,7 @@ impl RecoveryFixture {
             decision_request: request.clone(),
             receipt: answer.receipt().clone(),
             launch: LaunchSpecV1 {
+                conversation: None,
                 version: 1,
                 session_id: request.session_id.clone().unwrap(),
                 command: request.command.clone(),

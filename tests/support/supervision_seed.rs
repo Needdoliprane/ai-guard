@@ -184,6 +184,7 @@ fn admit(store: &Store, authority: &str, session: &str, legacy: bool) -> anyhow:
             audit_hash: stored.hash,
         },
         launch: LaunchSpecV1 {
+            conversation: None,
             version: 1,
             session_id: session.into(),
             command: request.command.clone(),

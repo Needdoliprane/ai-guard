@@ -19,6 +19,8 @@
 //! A member without a wired Store operation answers the closed
 //! [`OwnedExecutionErrorCodeV1::OperationNotAvailable`] refusal; it never
 //! falls back to another profile or to a legacy route.
+pub(crate) mod conversation;
+
 use super::owned_supervision::{OwnedRemoteFailureV2, OwnedRetryClassV2};
 use super::owned_supervision::{OwnedSupervisionErrorCodeV2, classify_remote_failure};
 use serde_json::Value;
@@ -689,11 +691,15 @@ impl OwnedExecutionErrorCodeV1 {
 
     /// Closed error envelope emitted by the control plane.
     pub fn body(self) -> Value {
+        self.body_for(OWNED_EXECUTION_PROFILE_V1)
+    }
+
+    pub(crate) fn body_for(self, profile: &'static str) -> Value {
         serde_json::json!({"error": {
             "code": self.code(),
             "message": self.message(),
             "retry_action": self.retry().retry_action(),
-            "profile": OWNED_EXECUTION_PROFILE_V1,
+            "profile": profile,
         }})
     }
 }
@@ -736,13 +742,21 @@ impl OwnedExecutionRemoteFailureV1 {
 /// Classify a bounded, already parsed error body. The caller must not
 /// persist, log or display the remote prose; only the closed value is kept.
 pub fn classify_execution_failure(status: u16, body: &Value) -> OwnedExecutionRemoteFailureV1 {
+    classify_execution_failure_for(status, body, OWNED_EXECUTION_PROFILE_V1)
+}
+
+pub(crate) fn classify_execution_failure_for(
+    status: u16,
+    body: &Value,
+    expected_profile: &str,
+) -> OwnedExecutionRemoteFailureV1 {
     let code = body
         .get("error")
         .and_then(|error| error.get("code"))
         .and_then(Value::as_str);
     if let Some(execution) = code.and_then(OwnedExecutionErrorCodeV1::from_code) {
         let profile = body["error"].get("profile").and_then(Value::as_str);
-        return if execution.status() == status && profile == Some(OWNED_EXECUTION_PROFILE_V1) {
+        return if execution.status() == status && profile == Some(expected_profile) {
             OwnedExecutionRemoteFailureV1::Execution(execution)
         } else {
             OwnedExecutionRemoteFailureV1::Unrecognized

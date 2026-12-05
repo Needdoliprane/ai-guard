@@ -664,8 +664,9 @@ export class HumanDashboard {
     this.#purgeContext(keepDelegatedChange);
     this.#identityOffersWithdrawn = true;
     this.#mode = "contexts"; this.#message = notice; this.#identityError = ""; this.#render();
-    if (!readingIdentity && !this.#api.readBudgetStopped && !this.#delegatedChange.unavailable) void this.#loadIdentity();
+    const reloaded = !readingIdentity && !this.#api.readBudgetStopped && !this.#delegatedChange.unavailable ? this.#loadIdentity() : undefined;
     if (document.visibilityState === "visible") this.#focusHeading();
+    return reloaded;
   }
   async #retryDelegatedChange() {
     if (this.#closed || this.#mode !== "contexts" || this.#identityLoading || this.#api.readBudgetStopped) return;
@@ -687,9 +688,50 @@ export class HumanDashboard {
       if (this.#closed) return;
       if (this.#delegatedChange.operationId === operationId && this.#delegatedChange.phase === "unknown")
         this.#withdrawDelegatedContext(DELEGATED_OUTCOME_UNKNOWN, true);
-      else if (generation === this.#generation)
-        this.#withdrawDelegatedContext(delegatedReplayRefusal(offer.kind, error));
+      else if (generation === this.#generation) {
+        const refused = delegatedReplayRefusal(offer.kind, error);
+        const actor = this.#identity?.principal;
+        const submitted = this.#api.context;
+        const reloaded = this.#withdrawDelegatedContext(refused);
+        const nextGeneration = this.#generation;
+        const grantConflict = offer.kind === "grant" && error instanceof HumanApiError &&
+          error.status === 409 && error.code === "conflict" && error.retryAction === "reread";
+        if (!grantConflict || !actor || submitted?.id !== offer.contextId || !await reloaded) return;
+        if (this.#closed || this.#dialog || nextGeneration !== this.#generation ||
+            this.#mode !== "contexts" || document.visibilityState !== "visible") return;
+        const identity = this.#identity;
+        if (!identity || principalKey(identity.principal) !== principalKey(actor)) return;
+        const matches = identity.contexts.filter(context => grantKey(context) === grantKey(submitted) &&
+          Date.parse(context.expires_at) > Date.now() && delegationOffers(context).grants && can(context, "resources_read"));
+        const selected = matches.find(context => context.id === offer.contextId) ??
+          (identity.contexts_complete && matches.length === 1 ? matches[0] : undefined);
+        if (selected) this.#showGrantConflict(selected.id);
+      }
     }
+  }
+  #showGrantConflict(contextId: string) {
+    // Reopen only an authorized resource listing. The previous request and its proposed shares were withdrawn.
+    const dialog = el("dialog", "detail-dialog");
+    const title = el("h2", "", "Conflit sur les partages");
+    title.id = "human-grant-conflict-title"; dialog.setAttribute("aria-labelledby", title.id);
+    const reread = action("Relire les ressources", "grant-conflict-reread", () => {
+      if (this.#dialog !== dialog || this.#closed) return;
+      try {
+        if (this.#selectOfferedContext(contextId)) this.#openView("resources");
+      } catch (error) {
+        dialog.close(); this.#identityError = failure(error); this.#render();
+      }
+    });
+    dialog.append(el("div", "detail-header", title), el("div", "detail-body",
+      el("p", "ov-provenance", "HTTP 409 · conflict"),
+      el("p", "", "La révision a changé ou cet identifiant a servi pour une autre modification. Relisez la ressource et ses membres avant de décider à nouveau."),
+      el("p", "muted", DELEGATED_OUTCOME_UNKNOWN),
+      el("div", "dg-actions", reread, action("Fermer", "grant-conflict-close", () => dialog.close()))));
+    document.body.append(dialog); this.#dialog = dialog; dialog.showModal(); reread.focus();
+    dialog.addEventListener("close", () => {
+      if (this.#dialog === dialog) { this.#dialog = null; this.#focusHeading(); }
+      dialog.remove();
+    }, { once: true });
   }
   #editGrant(resource: ResourceRef) {
     const context = this.#context; const self = this.#identity?.principal;

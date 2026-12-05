@@ -15,6 +15,9 @@ use std::{
 };
 use tower::ServiceExt;
 
+#[path = "owned_executions_tests/conversation.rs"]
+mod conversation;
+
 const WORKER: &str = "4d5e6f70-8192-4a3b-9c4d-5e6f708192a3";
 
 fn native_state() -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf, GatewayState)> {
@@ -1089,17 +1092,15 @@ async fn broker_authority(router: &Router, bearer: &str) -> anyhow::Result<Strin
         .clone())
 }
 
-pub(in crate::api) async fn reserve_launch_via_http(
+async fn prepare_reservation_via_http(
     router: &Router,
     bearer: &str,
     launch_op: uuid::Uuid,
-) -> anyhow::Result<(
-    crate::broker_registry::owned_reservation::OwnedSupervisedReservationResultV1,
-    String,
-)> {
+) -> anyhow::Result<crate::broker_registry::owned_reservation::OwnedSupervisedReservationRequestV1>
+{
     use crate::broker_registry::owned_reservation::{
         OWNED_RESERVATION_PROFILE_V1, OWNED_RESERVATION_VERSION_V1,
-        OwnedSupervisedReservationRequestV1, OwnedSupervisedReservationResultV1,
+        OwnedSupervisedReservationRequestV1,
     };
     use crate::control::{
         AdmissionV1, SupervisedAdmissionV1, SupervisionProtocolV1,
@@ -1138,14 +1139,14 @@ pub(in crate::api) async fn reserve_launch_via_http(
     )?;
     let compact = uuid::Uuid::new_v4().simple().to_string();
     let intent_hash = format!("{compact}{compact}");
-    let req = OwnedSupervisedReservationRequestV1 {
+    Ok(OwnedSupervisedReservationRequestV1 {
         version: OWNED_RESERVATION_VERSION_V1,
         profile: OWNED_RESERVATION_PROFILE_V1.into(),
         subject,
         admission: SupervisedAdmissionV1 {
             version: 1,
             protocol: SupervisionProtocolV1::BrokerSupervisionV1,
-            intent_hash: intent_hash.clone(),
+            intent_hash,
             admission: AdmissionV1 {
                 version: 1,
                 operation_id: uuid::Uuid::new_v4().to_string(),
@@ -1156,22 +1157,48 @@ pub(in crate::api) async fn reserve_launch_via_http(
         },
         launch_operation_id: Some(launch_op),
         launch_material_hash: Some(material_hash),
-    };
-    let res_path = Target::broker(Operation::SupervisedReservation)
+    })
+}
+
+async fn submit_reservation_via_http(
+    router: &Router,
+    bearer: &str,
+    req: &crate::broker_registry::owned_reservation::OwnedSupervisedReservationRequestV1,
+) -> anyhow::Result<crate::broker_registry::owned_reservation::OwnedSupervisedReservationResultV1> {
+    let path = Target::broker(Operation::SupervisedReservation)
         .unwrap()
         .path();
     let (status, body) = exchange(
         router,
         "POST",
-        &res_path,
+        &path,
         bearer,
-        Some(serde_json::to_value(&req)?),
+        Some(serde_json::to_value(req)?),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "supervised reservation: {body}");
-    let reserved: OwnedSupervisedReservationResultV1 = serde_json::from_value(body)?;
-    reserved.verify_for(&req).unwrap();
-    Ok((reserved, intent_hash))
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "supervised reservation: {}",
+        body["error"]["code"]
+    );
+    let reserved: crate::broker_registry::owned_reservation::OwnedSupervisedReservationResultV1 =
+        serde_json::from_value(body)?;
+    reserved.verify_for(req).unwrap();
+    Ok(reserved)
+}
+
+pub(in crate::api) async fn reserve_launch_via_http(
+    router: &Router,
+    bearer: &str,
+    launch_op: uuid::Uuid,
+) -> anyhow::Result<(
+    crate::broker_registry::owned_reservation::OwnedSupervisedReservationResultV1,
+    String,
+)> {
+    let req = prepare_reservation_via_http(router, bearer, launch_op).await?;
+    let reserved = submit_reservation_via_http(router, bearer, &req).await?;
+    Ok((reserved, req.admission.intent_hash))
 }
 
 pub(in crate::api) async fn advance_to_running_via_http(
@@ -2831,6 +2858,7 @@ async fn owned_execution_client_completes_decision_reservation_mutation_and_even
 
     let control =
         ExecutionControlV1::Owned(base_client).with_native_launch(Some(OwnedLaunchCommitmentV1 {
+            conversation: None,
             launch_operation_id: launch_op,
             material_hash,
         }));
@@ -3280,6 +3308,7 @@ async fn owned_egress_control_drives_e2_e3_pipeline_over_http_and_revokes_on_sto
     let material_hash = material.material_hash()?;
     let control = ExecutionControlV1::Owned(Arc::clone(&client_a)).with_native_launch(Some(
         OwnedLaunchCommitmentV1 {
+            conversation: None,
             launch_operation_id: launch_op,
             material_hash,
         },
@@ -3974,6 +4003,7 @@ async fn g10_hundred_durable_owned_reservations_survive_cold_restart_with_tenant
                         &token,
                         &scope,
                         &SessionLaunchPrepareRequestV1 {
+                            conversation: None,
                             version: 1,
                             operation_id: prepare_op,
                             launch_target_id: target_id,
@@ -4228,5 +4258,148 @@ async fn g10_hundred_durable_owned_reservations_survive_cold_restart_with_tenant
         inspect_tenant(&public_after, &b_bearer, super::fixture::TENANT_B).await?;
     assert_eq!(quota_b_after.quota.held_workers, "0");
     assert!(workers_b_after.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn conversation_members_require_the_owned_broker_and_keep_stop_capacity() -> anyhow::Result<()>
+{
+    use crate::broker_registry::owned_execution::conversation::{
+        ConversationMember as Member, ExecutionTarget,
+    };
+    use crate::control::owned_conversation::PROFILE;
+    let fixture =
+        super::fixture::NativeBrokerFixture::with(super::fixture::FollowUp::LocalSessions)?;
+    let private = super::super::control_transport::router(fixture.state.clone());
+    let public = gateway_router(fixture.state.clone());
+    let local = fixture.local.as_ref().unwrap();
+    let context = human_context_for(&public, &local.a_launcher.bearer, "personal").await?;
+    let polls = Arc::new(AtomicUsize::new(0));
+    let before = fixture.audit_heads()?;
+    let worker = uuid::Uuid::new_v4();
+    for member in Member::ALL {
+        let target = ExecutionTarget::Conversation { member, worker };
+        let path = target.path();
+        for bearer in [None, Some(non_broker_credential().as_str())] {
+            let (status, body) = send(&private, "POST", &path, bearer, &polls).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(body["error"]["profile"], PROFILE);
+        }
+        let (status, _) = send(
+            &public,
+            "POST",
+            &path,
+            Some(&fixture.broker_a.bearer),
+            &polls,
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK);
+        let (status, body) = exchange(
+            &private,
+            "POST",
+            &path,
+            &fixture.broker_a.bearer,
+            Some(json!({"tenant_id":"caller_cannot_select"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], Code::InvalidRequest.code());
+        assert_eq!(body["error"]["profile"], PROFILE);
+    }
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.audit_heads()?, before);
+
+    // Slow authenticated bodies retain both conversation slots. The ordinary
+    // broker STOP inbox must still complete before their upload deadline.
+    let path = ExecutionTarget::Conversation {
+        member: Member::Reserve,
+        worker,
+    }
+    .path();
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let request = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(&path)
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", fixture.broker_a.bearer),
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(counted_body(Arc::clone(&polls)))?;
+        held.push(tokio::spawn(private.clone().oneshot(request)));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while polls.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+    }
+    let (status, _) = exchange(
+        &private,
+        "POST",
+        &path,
+        &fixture.broker_a.bearer,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    // Exhaust broker conversation authentication and the ordinary human
+    // discovery/read stages used for enqueuing a message, at both scopes.
+    let mut auth_permits = Vec::new();
+    for gate in [&fixture.state.io, &fixture.state.tenants[0].io] {
+        for lane in [
+            store_io::Lane::ConversationAuth,
+            store_io::Lane::Discovery,
+            store_io::Lane::Read,
+        ] {
+            while let Ok(permit) = gate.admit(lane, false) {
+                auth_permits.push(permit);
+            }
+        }
+    }
+    let (status, _) = super::stop_tests::call(
+        &public,
+        "POST",
+        "/api/v1/human/owned/sessions/messages",
+        &local.a_launcher.bearer,
+        Some(&context),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let stop_id = uuid::Uuid::new_v4();
+    let (status, stop) = super::stop_tests::call(
+        &public,
+        "POST",
+        &format!(
+            "/api/v1/human/owned/sessions/{}/stop",
+            local.a_launch.session_id
+        ),
+        &local.a_launcher.bearer,
+        Some(&context),
+        Some(json!({"version":1,"operation_id":stop_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, inbox) = exchange(
+        &private,
+        "POST",
+        &Target::broker(Operation::StopInbox)?.path(),
+        &fixture.broker_a.bearer,
+        Some(json!({"version":1,"after_seq":null,"limit":1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        inbox["entries"][0]["stop_operation_id"],
+        serde_json::to_value(stop_id)?
+    );
+    assert_eq!(inbox["entries"][0]["stop_audit_seq"], stop["audit_seq"]);
+    for task in held {
+        task.abort();
+        let _ = task.await;
+    }
     Ok(())
 }

@@ -1,9 +1,10 @@
+import { signatureOf, syncRows } from "./dom-sync.ts";
 import { button, el } from "./dom.ts";
 import { HumanApiError, HumanSuperseded, type HumanApiClient } from "./human-api.ts";
 import { HumanContractError } from "./human-model.ts";
 import { translateControlMessage } from "./human-messages.ts";
 import { controlTime, copyReference } from "./control-reference.ts";
-import { isNonNilCanonicalUuid, messageDestination, type SessionConversationViewV1, type SessionMessageDestination } from "./session-message-model.ts";
+import { CHANNEL_CLOSE_TEXT, DELIVERY_STEP_TEXT, isNonNilCanonicalUuid, messageDestination, type MessageDelivery, type SessionConversationViewV1, type SessionMessageDestination } from "./session-message-model.ts";
 import type { MessageDestinationRefusal } from "./session-message-flow.ts";
 import { SessionMessageView, type SessionMessageHost } from "./session-message-view.ts";
 
@@ -21,7 +22,30 @@ function sameChannel(previous: SessionConversationViewV1, current: SessionConver
   return previous.session_id === current.session_id && previous.input_epoch === current.input_epoch &&
     previous.source_id === current.source_id && previous.tenant_id === current.tenant_id &&
     previous.provider === current.provider && previous.protocol === current.protocol &&
+    previous.conversation?.profile === current.conversation?.profile &&
+    previous.conversation?.protocol === current.conversation?.protocol &&
+    previous.conversation?.client_revision === current.conversation?.client_revision &&
     previous.expires_at === current.expires_at;
+}
+
+function deliveryRow(message: MessageDelivery) {
+  const timeline = el("ol", "sc-timeline");
+  for (const [index, step] of message.steps.entries()) {
+    const shared = step.state === "delivery_uncertain" && step.audit_seq === message.steps[index - 1]?.audit_seq;
+    const point = el("li", "", el("strong", "", DELIVERY_STEP_TEXT[step.state]),
+      el("span", "mono", `${shared ? "Dernier reçu" : "Reçu"} ${step.audit_seq}`));
+    point.dataset.deliveryState = step.state;
+    timeline.append(point);
+  }
+  const node = el("li", "sc-message",
+    el("h4", "", `Consigne · reçu ${message.steps[0]!.audit_seq}`),
+    el("p", "muted", message.closed_reason ? `Époque ${message.input_epoch} fermée · ${CHANNEL_CLOSE_TEXT[message.closed_reason]}` :
+      `Époque ${message.input_epoch}`), timeline,
+    message.steps.at(-1)?.state === "delivery_uncertain" ? el("p", "control-warning sl-warning",
+      "Le worker a pu recevoir cette consigne. Relisez le canal pour vérifier si un accusé tardif a été enregistré. Une nouvelle consigne demande un canal actif.") : null,
+    el("details", "", el("summary", "", "Référence de l’opération"), copyReference("opération", message.operation_id)));
+  node.dataset.conversationMessage = message.operation_id;
+  return node;
 }
 
 export class SessionConversationView {
@@ -31,6 +55,16 @@ export class SessionConversationView {
   #panel = el("section", "panel sl-form");
   #heading = el("h2", "", "Canal de conversation");
   #body = el("div", "sl-rows");
+  #messages = el("ol", "sc-messages");
+  #truncated = el("p", "muted", "Des consignes plus anciennes existent. Cette lecture présente les plus récentes.");
+  #empty = el("p", "muted", "Aucune consigne enregistrée à cette lecture.");
+  #history = el("section", "sc-history", el("h3", "", "Suivi des consignes"), this.#truncated, this.#empty, this.#messages);
+  #compose = button("Rédiger une nouvelle consigne", "button button-secondary", () => {
+    const facts = this.#facts;
+    if (!facts || this.#status(facts) !== "active" || this.#cannotSelect() || this.#read) return;
+    if (!this.#selected) this.#select(facts);
+    this.#message.compose();
+  });
   #refreshButton: HTMLButtonElement;
   #selectButton: HTMLButtonElement | null = null;
   #sessionId: string | null = null;
@@ -39,6 +73,7 @@ export class SessionConversationView {
   #refused: { destination: SessionMessageDestination; code: MessageDestinationRefusal } | null = null;
   #read: AbortController | null = null;
   #expiryTimer: ReturnType<typeof setTimeout> | undefined;
+  #followTimer: ReturnType<typeof setTimeout> | undefined;
   #error = "";
   #closed = false;
   #suspended = false;
@@ -50,17 +85,24 @@ export class SessionConversationView {
         if (this.#message) this.#syncMessage();
         this.#host.onReadStateChange();
       },
+      onQueued: receipt => {
+        if (receipt.session_id === this.#sessionId && this.#facts?.conversation && !this.#suspended && !this.#read)
+          void this.refresh(true);
+      },
       onDestinationRefused: (destination, code) => this.#destinationRefused(destination, code),
     });
     this.#refreshButton = button("Relire le canal", "button button-secondary", () => {
       if (!this.#read) void this.refresh();
     });
     this.#refreshButton.dataset.focusKey = "sc-refresh";
+    this.#compose.dataset.focusKey = "sc-compose-new";
+    this.#messages.setAttribute("aria-live", "polite");
+    this.#messages.setAttribute("aria-relevant", "additions text");
     this.#body.setAttribute("aria-live", "polite");
     this.#heading.tabIndex = -1;
     this.#panel.append(this.#heading);
     if (host.allowKnownSession) this.#panel.append(this.#knownSessionForm());
-    this.#panel.append(this.#body, el("div", "sl-actions", this.#refreshButton));
+    this.#panel.append(this.#body, el("div", "sl-actions", this.#refreshButton), this.#history);
     this.element.append(this.#panel);
     this.#render();
   }
@@ -76,23 +118,32 @@ export class SessionConversationView {
     return this.refresh();
   }
 
-  async refresh() {
+  async refresh(background = false) {
     const sessionId = this.#sessionId;
     if (!sessionId || this.#closed) return;
     this.#suspended = false;
     this.#read?.abort();
-    clearTimeout(this.#expiryTimer);
+    clearTimeout(this.#followTimer);
+    const previous = background ? this.#facts : null;
+    const focused = document.activeElement;
+    if (!background) clearTimeout(this.#expiryTimer);
     const read = new AbortController();
-    this.#read = read; this.#facts = null; this.#error = "";
-    this.#render();
+    this.#read = read; this.#facts = previous; this.#error = "";
+    if (!background) this.#render();
+    else {
+      this.#refreshButton.setAttribute("aria-disabled", "true");
+      this.#host.onReadStateChange();
+    }
     try {
       const facts = await this.#host.api.sessionConversation(sessionId, read.signal);
       if (this.#read !== read) return;
-      this.#facts = facts;
-      if (this.#status(facts) === "active") this.#scheduleExpiry(facts);
+      this.#facts = previous && signatureOf(previous) === signatureOf(facts) ? previous : facts;
+      clearTimeout(this.#expiryTimer);
+      this.#scheduleExpiry(this.#facts);
       if (this.#selected && (this.#status(facts) !== "active" || !sameChannel(this.#selected, facts))) this.#withdraw();
     } catch (error) {
       if (this.#read !== read || error instanceof HumanSuperseded) return;
+      this.#facts = null;
       if (error instanceof HumanApiError && (error.status === 403 || error.status === 404)) {
         this.#withdraw(true);
         if (this.#host.allowKnownSession) {
@@ -107,12 +158,22 @@ export class SessionConversationView {
       else if (error instanceof DOMException && error.name === "TimeoutError") this.#error = "Le délai de lecture du canal est dépassé. Relisez le canal.";
       else this.#error = "Lecture du canal impossible. Réessayez.";
     } finally {
-      if (this.#read === read) { this.#read = null; this.#render(); }
+      if (this.#read === read) {
+        this.#read = null;
+        if (previous && previous === this.#facts && this.#status(previous) === previous.status) {
+          this.#refreshButton.setAttribute("aria-disabled", "false");
+          this.#host.onReadStateChange();
+        } else this.#render();
+        if (this.#facts) this.#scheduleFollow(this.#facts);
+        if (background && focused && !focused.isConnected && document.activeElement === document.body)
+          this.#refreshButton.focus({ preventScroll: true });
+      }
     }
   }
 
   suspend() {
     this.#suspended = true;
+    clearTimeout(this.#followTimer);
     this.#read?.abort(); this.#read = null;
     clearTimeout(this.#expiryTimer);
     this.#facts = null;
@@ -121,6 +182,7 @@ export class SessionConversationView {
 
   close() {
     this.#closed = true;
+    clearTimeout(this.#followTimer);
     this.#read?.abort(); this.#read = null;
     clearTimeout(this.#expiryTimer);
     this.#sessionId = null; this.#facts = null; this.#selected = null; this.#refused = null; this.#error = "";
@@ -175,19 +237,33 @@ export class SessionConversationView {
   }
 
   #status(facts: SessionConversationViewV1): keyof typeof statusLabel {
-    if (facts.status !== "active") return facts.status;
+    if (facts.status === "closed") return "closed";
     const refused = this.#refused;
     if (refused && refused.destination.sourceId === facts.source_id) {
       if (refused.code === "session_closed") return "closed";
       if (refused.code === "binding_expired") return "binding_expired";
       if (facts.input_epoch <= refused.destination.inputEpoch) return "binding_changed";
     }
-    return Date.parse(facts.expires_at) <= Date.now() ? "binding_expired" : "active";
+    return Date.parse(facts.expires_at) <= Date.now() ? "binding_expired" : facts.status;
+  }
+
+  #scheduleFollow(facts: SessionConversationViewV1) {
+    const status = this.#status(facts);
+    if (!facts.conversation || (status !== "active" && status !== "prepared")) return;
+    const pending = facts.status === "prepared" || facts.messages?.some(message => {
+      const last = message.steps.at(-1)?.state;
+      return !message.closed_reason && (last === "queued" || last === "emission_authorized" || last === "transmitted" || last === "acknowledged");
+    });
+    this.#followTimer = setTimeout(() => {
+      if (this.#facts !== facts || this.#suspended || this.#closed || document.visibilityState !== "visible") return;
+      if (this.reading) this.#scheduleFollow(facts);
+      else void this.refresh(true);
+    }, pending ? 5000 : 30000);
   }
 
   #scheduleExpiry(facts: SessionConversationViewV1) {
     const remaining = Date.parse(facts.expires_at) - Date.now();
-    if (facts.status !== "active" || remaining <= 0) return;
+    if (facts.status === "closed" || remaining <= 0) return;
     this.#expiryTimer = setTimeout(() => {
       if (this.#facts !== facts) return;
       // A deadline beyond the browser's timer range needs a fresh read at that range's end.
@@ -210,6 +286,22 @@ export class SessionConversationView {
     this.#message.element.querySelector<HTMLElement>('[data-focus-key="sm-content"]')?.focus();
   }
 
+  #showHistory(facts: SessionConversationViewV1 | null) {
+    const messages = facts?.messages ?? [];
+    this.#history.hidden = !facts || (!facts.conversation && !messages.length);
+    this.#truncated.hidden = !facts?.messages_truncated;
+    this.#empty.hidden = messages.length !== 0;
+    syncRows(this.#messages, messages.map(message => ({
+      key: message.operation_id, signature: signatureOf(message), build: () => deliveryRow(message),
+    })));
+    const offer = facts && this.#status(facts) === "active" &&
+      messages.some(message => message.steps.at(-1)?.state === "delivery_uncertain");
+    if (offer) {
+      if (!this.#compose.parentElement) this.#history.append(this.#compose);
+      this.#compose.disabled = this.#cannotSelect();
+    } else this.#compose.remove();
+  }
+
   #cannotSelect() { return this.#message.reading || this.#message.outcomeUnknown; }
 
   #syncMessage() {
@@ -221,12 +313,14 @@ export class SessionConversationView {
       if (this.#message.element.parentElement !== this.element) this.element.append(this.#message.element);
     } else this.#message.element.remove();
     if (this.#selectButton) this.#selectButton.disabled = this.#cannotSelect();
+    this.#compose.disabled = this.#cannotSelect();
   }
 
   #render() {
     const facts = this.#facts;
     const status = facts ? this.#status(facts) : null;
     this.#syncMessage();
+    this.#showHistory(facts);
     this.#refreshButton.hidden = !this.#sessionId;
     this.#refreshButton.setAttribute("aria-disabled", String(this.#read !== null));
 
@@ -241,11 +335,14 @@ export class SessionConversationView {
       const journal = this.#host.openJournal ? button("Événements de cette session", "button button-secondary", () => this.#host.openJournal?.(facts.session_id)) : null;
       if (journal) journal.dataset.focusKey = "sc-open-journal";
       this.#body.replaceChildren(el("p", "", statusLabel[status]),
-        status === "prepared" ? el("p", "muted", "Le contrôle a retenu la session. Relisez le canal pour vérifier son activation.") : "",
+        status === "prepared" ? el("p", "muted", facts.conversation ? "En attente de liaison avec le client du worker." :
+          facts.messages ? "Le lancement a été préparé en mode non conversationnel." : "Le contrôle a retenu la session. Relisez le canal pour vérifier son activation.") : "",
+        status === "closed" && facts.closed_reason ? el("p", "muted", `Époque ${facts.input_epoch} fermée · ${CHANNEL_CLOSE_TEXT[facts.closed_reason]}`) : "",
         copyReference("session", facts.session_id),
         el("p", "", "Échéance ", controlTime(facts.expires_at)),
         el("details", "", el("summary", "", "Liaison du canal"),
           el("p", "", "Époque d’entrée ", facts.input_epoch),
+          facts.conversation ? el("p", "", `${facts.conversation.profile} · ${facts.conversation.protocol} · révision ${facts.conversation.client_revision}`) : null,
           facts.provider && facts.protocol ? el("p", "", facts.provider, " · ", facts.protocol) : null),
         el("div", "sl-actions", this.#selectButton, journal));
     } else {

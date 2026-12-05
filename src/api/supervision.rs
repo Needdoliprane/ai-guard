@@ -115,6 +115,7 @@ async fn protocol(identity: ProtocolIdentity) -> ApiResult<Json<ControlProtocolV
 }
 
 fn validate_before_policy(s: &GatewayState, request: &SupervisedAdmissionV1) -> ApiResult<()> {
+    require_batch_runner(&request.admission.launch)?;
     request.validate().map_err(control_error)?;
     // Match the Store's bounded typed admission envelope before a paid policy call.
     // This is a preflight only; the Store rechecks the actual transaction input.

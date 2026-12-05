@@ -1,5 +1,40 @@
 # Validation courante
 
+## 5 décembre 2026 — intégration `run-18` Cible B (`feat/aifm-023-k8s-unleash`)
+
+Fusion propre de Cible A (`434ed459`, intégrant `run-18` : protocole conversationnel `broker_execution_owned_v2`, réconciliation observationnelle Full3 post-STOP, preuve directe orphelin C2 `04-007`, dialogue conflit `409`/reconnexion SSE C7 et clôture d’horloge `expiry_fence`) dans `feat/aifm-023-k8s-unleash`, en conservant le montage conditionnel Mode 2 `aifm::routes()` (`11-014`) dans `src/api.rs` et en adaptant `src/api/owned_executions_tests/conversation.rs` à `LivePolicyHandle` :
+
+- **Preuves exécutées localement sur Cible B (macOS ARM64, `TMPDIR=/private/tmp`, zéro appel payant)** :
+  - `cargo fmt --all -- --check` **PASS**, double `cargo clippy --locked --offline --all-targets -- -D warnings` (`--features mysql-storage` `2m 34s` et `--no-default-features` `2m 27s`) **0 avertissement**.
+  - `cargo test --locked --offline --test aifm_023_integration` : **28/28 PASS** (`14,23 s`).
+  - `cargo test --locked --offline --test full3_prewatcher_orphan` : **1/1 PASS** (`13,51 s`).
+  - `cargo test --locked --offline --test human_admin_api` : **12/12 PASS**.
+  - `cargo test --locked --offline --test release_workflow_guard` : **19/19 PASS** (`3,87 s`).
+  - `AIGUARD_TEST_PRESENCE_LOAD=1 cargo test --locked --offline --test broker_presence_cli -- --test-threads=5` : **5/5 PASS** (`32,81 s`, zéro `503` amont).
+  - Unitaires `run-18` : `expiry_fence` **5/5 PASS** (`39,58 s`), `api::owned_executions::tests::conversation` **2/2 PASS** (`98,91 s`).
+  - `third_party_notices -- check --for-release` : **337 crates acceptées** ; arbre `front/` identique à Cible A (`459 passed, 0 failed, 7 skipped`, bundle Vite 6 fichiers vérifié sur Cible A).
+- **Limites inchangées** : qualification **G11 sur cluster Kubernetes réel** (gVisor, CNI/NetworkPolicy, interconnexion réelle OVPT AIFM C12 / Unleash), fournisseurs IA payants (`G05`/`G07`/`G09`), MySQL distant, rejeu Docker/Chromium sur les 10 derniers commits d’horloge `expiry_fence` et **G12 sur GitHub Actions** restent hors qualification.
+
+## 5 décembre 2026 — intégration `run-18` (protocole conversationnel v2, réconciliation Full3 post-STOP, preuve orphelin C2, conflit 409/SSE C7 et clôture d'horloge `expiry_fence`) (`claude/v1-integration-20261121`)
+
+Passe exécutée sur macOS ARM64 (Rust 1.99.1, Node 25, zéro appel API fournisseur payant, zéro crate Cargo ni dépendance npm ajoutée) sur la base `56f1dffd` (`run-17`) pour reprendre et intégrer la série `run-18` (118 commits propres jusqu’à `52c741df`) et corriger les deux défauts de test résiduels d’`expiry_fence` :
+
+- **Protocole conversationnel `broker_execution_owned_v2` (Store15/16, contrôle, API HTTP, broker, pair/gardien, frontend)** :
+  - Négociation explicite, époque d’entrée scellée, reçus ordonnés et distincts (`queued` → intention → `written` → `ack` → `turn_result`), idempotence, privacité par propriétaire et traitement déterministe des coupures avant/après écriture et `ack`.
+  - Scellement atomique de l’expiration sur observation d’horloge UTC, horizon monotone résistant à un recul d’horloge et rétention de réponse (`ResponseWithheld`) si l’écriture SQLite d’audit ne peut pas être validée.
+- **Réconciliation observationnelle Full3 post-STOP & clôture C2 / C7** :
+  - Raccord observationnel natif Full3 soldant un worker `running` annulé (STOP) vers son état terminal avec allocation non facturable et retour du quota à zéro (`cancelled_recovery_tests` **17/17 PASS** avec `RUST_MIN_STACK=8388608`).
+  - Preuve directe d’intégration du gardien orphelin sans watcher initial adopté par PID 1 (`tests/full3_prewatcher_orphan.rs` **1/1 PASS**, clôture de l’écart C2 `04-007`), conservation de zéro `503` amont sous charge présence 4-installations (`R14-04`), dialogue frontend de conflit de partage `409` avec relecture de révision et réception d’événement métier après reconnexion SSE établie (C7).
+- **Correctif d’intégration des tests `expiry_fence`** :
+  - Dans `src/audit/broker_registry/owned_conversation_expiry_fence_tests.rs`, remplacement des `.unwrap_err()` incompatibles avec l’invariant volontaire d’absence de `Debug` sur `OwnedConversationReplyV2`, et remplacement des objets SQLite `TEMP` (refusés par `verify_connection_main`) par un hook `#[cfg(test)]` `fail_next_write_commit_for_test` dans `Store::commit_checked_guarded` (`src/audit.rs`), déclenché uniquement sur une transaction d’écriture (`next_head > floor`).
+- **Preuves exécutées localement sur Cible A (macOS ARM64, `TMPDIR=/private/tmp`)** :
+  - Frontend : `cd front && npm test && npm run build` **459 passed, 0 failed, 7 skipped** (`6,03 s`), bundle Vite 6 fichiers (`index-BzChnRQv.js`, `index-64kPIk-E.css`, `781 ms`).
+  - `cargo fmt --all -- --check` **PASS**, `cargo clippy --locked --offline --all-targets --features mysql-storage -- -D warnings` **0 avertissement**, `cargo clippy --locked --offline --all-targets --no-default-features -- -D warnings` **0 avertissement**.
+  - Tests unitaires `run-18` : `runner::broker::executor::conversation::tests` **6/6 PASS** (1 helper sous-processus ignoré), `api::owned_executions::tests::conversation` **1/1 PASS**, `cancelled_recovery_tests` (`RUST_MIN_STACK=8388608`) **17/17 PASS**, `expiry_fence` **5/5 PASS**.
+  - Suites d’intégration : `full3_prewatcher_orphan` **1/1 PASS** (`13,57 s`), `broker_presence_cli` sous charge 4-installations (`AIGUARD_TEST_PRESENCE_LOAD=1 --test-threads=5`) **5/5 PASS** (`31,51 s`, zéro `503` amont), `human_admin_api` **12/12 PASS**, `release_metadata_verify` **9/9 PASS** (`35,48 s`), `release_workflow_guard` **19/19 PASS** (`0,59 s`), `workspace_export` **8/8 PASS** (`0,14 s`), `third_party_notices -- check --for-release` **337 crates acceptées**.
+  - Preuves navigateur/Docker archivées dans le dossier autonome `run-18` (sur la série avant les 10 derniers commits d’horloge `expiry_fence`) : C4 Docker/Chromium nominal (17 étapes, reçus complets, STOP #99, sortie Docker 137, réconciliation Full3 autonome avec quota 0 et allocation non facturable #111 en `32,6 s`, seconde session soldée) + paire coupure avant `ack` (7 étapes), C7 Chromium (`409` révision 2 et événement métier #37 après reconnexion SSE).
+- **Limites conservées explicitement** : les parcours complets Docker Compose / Keycloak (C5/C6) et fumée worker C3 ont été validés en `run-17` sur `56f1dffd` et n’ont pas été rejoués dans Docker/Chromium après les 10 derniers commits d’horloge `expiry_fence` (aucune modification Compose/OIDC dans `run-18`, couverts par `expiry_fence` 5/5 et `cancelled_recovery_tests` 17/17) ; les fournisseurs IA payants (`G05`/`G07`/`G09`), MySQL distant, un cluster Kubernetes réel (`G11`) et `G12` sur GitHub Actions restent hors qualification.
+
 ## 5 décembre 2026 — intégration `run-17` Cible B (`feat/aifm-023-k8s-unleash`)
 
 Fusion propre de Cible A (`56f1dffd`, incluant les **10 patches `run-17`** : cibles nominatives de lancement, recherche serveur 4 registres, tendances UTC du Journal, contenu/export natif Store15/Store16, revalidation post-lecture, streaming SHA-256 release, UI/UX V2 et recettes Docker/Keycloak/Compose) dans `feat/aifm-023-k8s-unleash` (`0` conflit de code) :

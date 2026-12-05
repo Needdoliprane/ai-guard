@@ -1,4 +1,4 @@
-//! Owned broker-execution proof for the `broker_execution_owned_v1` profile.
+//! Owned broker proof shared by the batch and conversation execution profiles.
 //!
 //! It is the presence proof of the parent module, unchanged: the bearer digest
 //! resolves one candidate in the complete startup index, then the same bearer
@@ -15,7 +15,8 @@
 //! subject inside its own checked target transaction when it is wired.
 use super::*;
 use crate::broker_registry::owned_execution::{
-    OwnedExecutionChecked, OwnedExecutionErrorCodeV1 as ExecutionCode, OwnedExecutionTargetV1,
+    OwnedExecutionChecked, OwnedExecutionErrorCodeV1 as ExecutionCode,
+    conversation::ExecutionTarget,
 };
 
 /// Called only by the control transport gate for an exact execution target,
@@ -23,6 +24,7 @@ use crate::broker_registry::owned_execution::{
 pub(in crate::api) async fn authenticate(
     state: &GatewayState,
     headers: &HeaderMap,
+    target: ExecutionTarget,
 ) -> Result<OwnedBrokerExecutionIdentity, ExecutionCode> {
     let presented = present(state, headers).map_err(ExecutionCode::from_supervision)?;
     let shared = Arc::clone(&presented.state.io);
@@ -30,7 +32,10 @@ pub(in crate::api) async fn authenticate(
     let outcome = store_io::run(
         shared,
         Some(tenant),
-        store_io::Lane::ControlAuth,
+        match target {
+            ExecutionTarget::V1(_) => store_io::Lane::ControlAuth,
+            ExecutionTarget::Conversation { .. } => store_io::Lane::ConversationAuth,
+        },
         true,
         move || Ok(presented.verify()),
     )
@@ -57,7 +62,7 @@ impl OwnedBrokerExecutionIdentity {
 
     pub(in crate::api) fn accept(
         self,
-        target: OwnedExecutionTargetV1,
+        target: ExecutionTarget,
         permit: OwnedSemaphorePermit,
     ) -> OwnedBrokerExecutionWork {
         OwnedBrokerExecutionWork {
@@ -74,7 +79,7 @@ pub(in crate::api) struct OwnedBrokerExecutionWork {
     /// Retained for the response lifetime with its accepted usage; a wired
     /// member uses it in its checked Store job.
     identity: OwnedBrokerSupervisionIdentity,
-    target: OwnedExecutionTargetV1,
+    target: ExecutionTarget,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -103,7 +108,7 @@ impl OwnedBrokerExecutionWork {
     }
 
     /// Target chosen by the transport gate's exact route classification.
-    pub(in crate::api) fn target(&self) -> OwnedExecutionTargetV1 {
+    pub(in crate::api) fn target(&self) -> ExecutionTarget {
         self.target
     }
 
@@ -143,7 +148,7 @@ impl OwnedBrokerExecutionWork {
             + Send
             + 'static,
     {
-        let mutating = self.target.operation().mutating();
+        let mutating = self.target.mutating();
         self.run_mode(mutating, target).await
     }
 
@@ -185,10 +190,9 @@ impl OwnedBrokerExecutionWork {
         let owned = Arc::clone(&self.identity.owned);
         let shared = Arc::clone(&self.identity.state.io);
         let tenant = Arc::clone(&self.identity.tenant.io);
-        // Owned broker execution already holds a dedicated per-tenant
-        // broker_executions permit from control_transport. Running on
-        // Lane::Control keeps broker inbox polling and execution writes
-        // isolated from the 4-slot human Lane::Read budget.
+        // The transport already holds this member's per-tenant permit.
+        // Batch and conversation Store work both use the control lane, so
+        // polling and execution writes preserve the human read budget.
         let outcome = store_io::run(
             shared,
             Some(tenant),

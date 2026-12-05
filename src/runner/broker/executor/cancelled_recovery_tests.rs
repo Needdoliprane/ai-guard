@@ -8,6 +8,99 @@ pub(crate) use fixture::{
     ColdRecoverySeed, terminal_cleanup_jobs_for_test, terminal_pending_seed_for_cold_audit_test,
 };
 
+/// The candidate that can replay a lost reply must come from the original
+/// Running allocation. Unexpected pending work retains the same native quota.
+#[tokio::test]
+async fn owned_cancelled_pending_replays_only_one_corroborated_terminal() -> anyhow::Result<()> {
+    use super::super::super::cancelled::pending_terminal_observation;
+    use crate::{broker::checkpoint::SupervisionOperationV1 as Op, control::WorkerMutationV1};
+    use uuid::Uuid;
+
+    crate::api::with_stopped_owned_worker_for_test(|worker| {
+        let start = worker.last_observation.as_ref().unwrap();
+        let mut terminal = start.clone();
+        terminal.status = RuntimeStatusV1::Exited;
+        terminal.running = Some(false);
+        terminal.finished_at = Some("2026-10-30T12:00:10Z".into());
+        terminal.observed_at = "2026-10-30T12:00:11Z".into();
+        terminal.exit_code = Some(137);
+        let request = WorkerMutationV1 {
+            version: 1,
+            operation_id: Uuid::new_v4().to_string(),
+            worker_id: worker.worker_id.clone(),
+            attempt_id: worker.attempt.attempt_id.clone(),
+            expected_revision: worker.revision,
+            transition: WorkerTransitionV1::Observe {
+                observation: terminal.clone(),
+            },
+        };
+        let pending = |request| Op::WorkerMutation {
+            request,
+            response: None,
+        };
+        let original = pending(request.clone());
+        let Some((_, frozen)) =
+            pending_terminal_observation(std::slice::from_ref(&original), worker)?
+        else {
+            anyhow::bail!("the exact terminal was not selected")
+        };
+        assert_eq!(frozen, &terminal);
+        assert!(pending_terminal_observation(&[], worker)?.is_none());
+        let managed: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/broker_intent-managed-checkpoint.json"
+        ))?;
+        let decision = Op::Decision {
+            request: serde_json::from_value(managed["admission"]["decision_request"].clone())?,
+            response: None,
+        };
+        assert!(pending_terminal_observation(&[decision], worker).is_err());
+        assert!(pending_terminal_observation(&[original.clone(), original], worker).is_err());
+        for mutation in [
+            WorkerMutationV1 {
+                attempt_id: Uuid::new_v4().to_string(),
+                ..request.clone()
+            },
+            WorkerMutationV1 {
+                worker_id: Uuid::new_v4().to_string(),
+                ..request.clone()
+            },
+            WorkerMutationV1 {
+                expected_revision: worker.revision + 1,
+                ..request.clone()
+            },
+            WorkerMutationV1 {
+                transition: WorkerTransitionV1::CreateIssued,
+                ..request.clone()
+            },
+            WorkerMutationV1 {
+                transition: WorkerTransitionV1::Observe {
+                    observation: start.clone(),
+                },
+                ..request.clone()
+            },
+        ] {
+            assert!(pending_terminal_observation(&[pending(mutation)], worker).is_err());
+        }
+        let mut displaced = terminal.clone();
+        displaced.started_at = Some("2026-10-30T12:00:05Z".into());
+        let mutation = WorkerMutationV1 {
+            transition: WorkerTransitionV1::Observe {
+                observation: displaced,
+            },
+            ..request
+        };
+        assert!(pending_terminal_observation(&[pending(mutation)], worker).is_err());
+        let mut other_exit = terminal.clone();
+        other_exit.exit_code = Some(0);
+        assert!(!crate::broker::cold_terminal::corroborates_terminal_sample(
+            Some(&terminal),
+            &other_exit
+        ));
+        Ok(())
+    })
+    .await
+}
+
 #[test]
 fn full3_running_observation_replay_publishes_only_after_the_exact_terminal_ack() {
     for core_committed in [false, true] {

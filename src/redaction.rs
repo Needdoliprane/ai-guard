@@ -19,6 +19,8 @@ static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
 });
 static URL_AUTH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s:]+:[^/@\s]+@").unwrap());
+static WORKLOAD_BEARER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"aigw1_[A-Fa-f0-9]{64}").unwrap());
 
 fn normalize_key(key: &str) -> String {
     let trimmed = key.trim_start_matches('-');
@@ -131,6 +133,12 @@ impl Redactor {
         s = URL_AUTH.replace_all(&s, "$1[REDACTED]@").into_owned();
         s = KEY_VALUE.replace_all(&s, "$1=[REDACTED]").into_owned();
         FLAG_SECRET.replace_all(&s, "$1 [REDACTED]").into_owned()
+    }
+
+    /// Application content may not carry a credential provisioned for a
+    /// broker or worker, even when only its digest is held by this Store.
+    pub(crate) fn preserves_session_message(&self, input: &str) -> bool {
+        !WORKLOAD_BEARER.is_match(input) && self.text(input) == input
     }
     /// Mask a bounded plain-text capture before lossy UTF-8 decoding.
     ///

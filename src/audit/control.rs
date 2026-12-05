@@ -452,7 +452,7 @@ fn validate_projections(
                 super::session_prepare::format_admits(version),
                 "session message requires schema14 or schema15"
             );
-            super::session_message::validate_replay_event(db, &stored)?;
+            super::session_message::validate_committed_event(db, &stored)?;
             continue;
         }
         if stored.event.kind == crate::control::session_stop::STOP_EVENT_KIND {
