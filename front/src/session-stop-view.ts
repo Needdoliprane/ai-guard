@@ -162,7 +162,7 @@ export class SessionStopWidget {
       this.#body.replaceChildren(
         el("div", "panel sl-card",
           el("div", "sl-card-head", heading, r.replayed ? badge("Rejeu exact", "blue") : badge("Durable", "teal")),
-          el("p", "muted", "La demande d’arrêt est enregistrée dans l’audit durable et mise à disposition du broker. L’arrêt effectif du worker reste une observation runtime distincte."),
+          el("p", "muted", "Le contrôle a enregistré la demande pour le broker. L’arrêt effectif du worker reste à observer."),
           el("div", "sl-rows",
             row("Session", mono(r.session_id)),
             row("Identifiant d’arrêt", mono(r.stop_id)),
@@ -209,9 +209,9 @@ export class SessionStopWidget {
 
     const confirmBox = el("div", "ss-confirm",
       heading,
-      el("p", "", "Cette action enregistre un arrêt durable dans l’audit du contrôle pour la session\u00a0: ", mono(id), "."),
+      el("p", "", "Session ", mono(id)),
       this.#operationId ? el("p", "muted", "Identifiant d’opération stable\u00a0: ", mono(this.#operationId)) : null,
-      el("p", "muted", "Le broker lit cet arrêt depuis sa file d’arrêts ; une session arrêtée ne peut plus recevoir de nouvelle réservation."),
+      el("p", "muted", "Le contrôle enregistrera la demande pour le broker. La session ne pourra plus recevoir de nouvelle réservation."),
       sending ? el("p", "sl-phase", "Enregistrement de la demande d’arrêt auprès du contrôle…") : null,
       errorNode,
       el("div", "ss-actions", this.#phase === "error" && !this.#retryable ? null : confirmBtn, cancelBtn),

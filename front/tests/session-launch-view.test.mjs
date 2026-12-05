@@ -82,7 +82,7 @@ test("le parcours prépare puis lance l’intention exacte et distingue accepté
     assert.equal(calls.launch[0].preparation_input_hash, hash);
     assert.equal(calls.launch[0].expected_target_revision, 7);
     assert.ok(hasText(view, "Lancement accepté"));
-    assert.ok(hasText(view, "worker en cours d’exécution"), "accepté n’est pas présenté comme en cours d’exécution");
+    assert.ok(hasText(view, "démarrage du worker restent à observer"), "l’acceptation ne prouve pas le démarrage");
     assert.ok(hasText(view, "Inconnu"), "les faits broker non admis restent inconnus");
   } finally { view.close(); }
 });
@@ -98,6 +98,60 @@ test("une référence invalide est refusée localement avant toute requête", as
     assert.equal(calls, 0, "aucune requête pour une référence invalide");
     assert.ok(hasText(view, "identifiant opaque"), "le motif de la cible est affiché");
   } finally { view.close(); }
+});
+
+test("la relecture d’une préparation interrompue garde une seule opération et restaure les champs retenus", async (t) => {
+  installNodes(t);
+  const pending = Promise.withResolvers();
+  let prepares = 0;
+  const view = new SessionLaunchView({ context: launchContext(), onAccessDoubt() {}, onReadStateChange() {},
+    recoveredOperation: { kind: "prepare", operationId: uuid },
+    api: {
+      sessionPreparation: () => pending.promise,
+      sessionPrepare: async () => { prepares++; return prepareReceipt(uuid); },
+      sessionLaunch: async () => assert.fail("pas de lancement attendu"),
+    },
+  });
+  t.after(() => view.close());
+  view.start();
+  fill(view, secondUuid, "1");
+  byKey(view, "sl-recover-prepare").click();
+  byKey(view, "sl-recover-dismiss").click();
+  view.element.querySelector("form").dispatchEvent(new Event("submit"));
+  assert.equal(prepares, 0);
+  assert.equal(view.pendingOperation().operationId, uuid);
+  pending.resolve(prepareReceipt(uuid));
+  await tick();
+  assert.equal(byKey(view, "sl-target").value, secondUuid);
+  assert.equal(byKey(view, "sl-revision").value, "7");
+  assert.equal(byKey(view, "sl-target").readOnly, true);
+  view.element.querySelector("form").dispatchEvent(new Event("submit"));
+  assert.equal(prepares, 0);
+});
+
+test("le reçu ouvre le canal de la session sur demande explicite", async (t) => {
+  installNodes(t);
+  const inspected = [];
+  const api = {
+    sessionPrepare: async (request) => prepareReceipt(request.operation_id),
+    sessionLaunch: async (request) => {
+      const result = launchReceipt(request.operation_id);
+      return { ...result, session_id: secondUuid, conversation: { ...result.conversation, session_id: secondUuid } };
+    },
+  };
+  const view = new SessionLaunchView({ context: launchContext(), api, onAccessDoubt() {}, onReadStateChange() {},
+    onInspectConversation: (sessionId) => inspected.push(sessionId) });
+  t.after(() => view.close());
+  view.start();
+  fill(view, secondUuid, "7");
+  byKey(view, "sl-prepare").click();
+  await tick();
+  byKey(view, "sl-launch").click();
+  await tick();
+  assert.deepEqual(inspected, []);
+  const inspect = view.element.descendants().find((node) => node.tag === "button" && node.textContent === "Consulter le canal");
+  inspect.click();
+  assert.deepEqual(inspected, [secondUuid]);
 });
 
 test("une réponse de lancement perdue se réconcilie en rejouant exactement le même lancement", async (t) => {
@@ -226,6 +280,8 @@ test("la frappe caractère par caractère conserve les champs connectés et le f
     resolvePrepare(prepareReceipt(uuid));
     await tick();
     assert.ok(hasText(view, "Préparation retenue"));
+    assert.equal(targetInput.readOnly, true, "la cible affichée reste celle de la préparation");
+    assert.equal(revisionInput.readOnly, true);
     assert.equal(document.activeElement, byKey(view, "sl-launch"), "le focus passe sur Lancer la session après préparation");
   } finally { view.close(); view.element.remove(); }
 });

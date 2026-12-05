@@ -25,6 +25,7 @@ export interface SessionLaunchHost {
   onReadStateChange: () => void;
   /** A committed launch receipt: the host may derive the real conversation destination of the send-instruction journey. */
   onLaunched?: (receipt: SessionLaunchReceipt) => void;
+  onInspectConversation?: (sessionId: string) => void;
   /** Operation preserved across a context expiration so the operator can check or reconcile its status. */
   recoveredOperation?: PendingSessionOperation | null;
   now?: () => number;
@@ -77,12 +78,12 @@ export class SessionLaunchView {
 
     this.#targetInput.id = "sl-target";
     this.#targetInput.type = "text"; this.#targetInput.autocomplete = "off"; this.#targetInput.spellcheck = false;
-    this.#targetInput.placeholder = "00000000-0000-0000-0000-000000000000"; this.#targetInput.dataset.focusKey = "sl-target";
+    this.#targetInput.required = true; this.#targetInput.dataset.focusKey = "sl-target";
     this.#targetInput.setAttribute("aria-describedby", "sl-target-help");
 
     this.#revisionInput.id = "sl-revision";
     this.#revisionInput.type = "text"; this.#revisionInput.inputMode = "numeric"; this.#revisionInput.autocomplete = "off";
-    this.#revisionInput.placeholder = "1"; this.#revisionInput.dataset.focusKey = "sl-revision";
+    this.#revisionInput.required = true; this.#revisionInput.dataset.focusKey = "sl-revision";
     this.#revisionInput.setAttribute("aria-describedby", "sl-revision-help");
 
     this.#targetInput.addEventListener("input", () => {
@@ -108,14 +109,14 @@ export class SessionLaunchView {
     });
     this.#resetButton.dataset.focusKey = "sl-reset";
 
-    const targetLabel = el("label", "field-label", "Cible de lancement (identifiant opaque)");
+    const targetLabel = el("label", "field-label", "Identifiant de la cible");
     targetLabel.htmlFor = this.#targetInput.id;
-    const targetHelp = el("p", "field-help", "UUID de la cible de lancement fourni par l’opérateur pour le projet/source autorisé. Une cible inconnue ou inactive est refusée par le contrôle.");
+    const targetHelp = el("p", "field-help", "UUID fourni par l’opérateur pour cette cible autorisée.");
     targetHelp.id = "sl-target-help";
 
-    const revisionLabel = el("label", "field-label", "Révision attendue de la cible");
+    const revisionLabel = el("label", "field-label", "Révision de la cible");
     revisionLabel.htmlFor = this.#revisionInput.id;
-    const revisionHelp = el("p", "field-help", "Numéro de révision fourni par l’opérateur avec l’identifiant de la cible. En cas de conflit de révision, demandez la révision à jour à l’opérateur avant de préparer à nouveau.");
+    const revisionHelp = el("p", "field-help", "Numéro communiqué avec l’identifiant de la cible.");
     revisionHelp.id = "sl-revision-help";
 
     // Keep the form inputs permanently attached so typing never detaches or blurs the active field.
@@ -130,7 +131,7 @@ export class SessionLaunchView {
       el("div", "sl-actions", this.#prepareButton, this.#resetButton));
     this.#form.append(
       el("h2", "", "Nouvelle session IA"),
-      el("p", "muted", "Le contrôle résout la cible, le fournisseur, le mode d’authentification et les ressources. Le navigateur ne fournit qu’une référence opaque communiquée par l’opérateur : ni chemin hôte, ni argv, ni image, ni credential."),
+      el("p", "muted", "Préparez la cible, puis confirmez son lancement. Le contrôle détermine le fournisseur, le mode d’accès et les ressources."),
       this.#formEl);
     this.element.append(this.#form, this.#announce, this.#result);
     this.#render();
@@ -158,10 +159,13 @@ export class SessionLaunchView {
   }
   #paintForm() {
     const offers = sessionLaunchOffers(this.#host.context);
-    const sending = this.#journey.sending;
+    const sending = this.#journey.sending || this.#reconcilingRecovery;
     const prepared = this.#journey.phase === "prepared" || this.#journey.phase === "launched";
     const launchUnknown = this.#journey.launchUnknown;
     const retryPrepare = !launchUnknown && this.#journey.phase === "unknown" && this.#intent !== null;
+    const fixedIntent = sending || prepared || launchUnknown || retryPrepare;
+    this.#targetInput.readOnly = fixedIntent;
+    this.#revisionInput.readOnly = fixedIntent;
     this.#prepareButton.textContent = retryPrepare ? "Réessayer la même préparation" : "Préparer le lancement";
     this.#prepareButton.dataset.focusKey = retryPrepare ? "sl-prepare-retry" : "sl-prepare";
     // Keep the button focusable with aria-disabled while in-flight so focus never drops to <body> (docs/ui.md).
@@ -213,14 +217,16 @@ export class SessionLaunchView {
       }) : null;
       if (verifyBtn) {
         verifyBtn.dataset.focusKey = "sl-recover-prepare";
-        verifyBtn.setAttribute("aria-disabled", String(this.#reconcilingRecovery));
+        verifyBtn.setAttribute("aria-disabled", String(sending));
       }
       const dismissBtn = button("Effacer ce rappel", "button button-quiet", () => {
+        if (sending) return;
         this.#recoveredOperation = null;
         this.#recoveryNotice = "";
         this.#paintForm();
       });
       dismissBtn.dataset.focusKey = "sl-recover-dismiss";
+      dismissBtn.setAttribute("aria-disabled", String(sending));
       const box = el("div", "notice notice-info retention-notice",
         el("div", "",
           el("p", "", `Opération ${op.kind === "launch" ? "de lancement" : "de préparation"} interrompue lors de l’expiration du contexte précédent\u00a0: `, mono(op.operationId), "."),
@@ -239,7 +245,7 @@ export class SessionLaunchView {
     }
   }
   async #reconcilePreparation(operationId: string) {
-    if (this.#closed || this.#reconcilingRecovery || !this.#host.api.sessionPreparation) return;
+    if (this.#closed || this.#journey.sending || this.#reconcilingRecovery || !this.#host.api.sessionPreparation) return;
     this.#reconcilingRecovery = true;
     this.#recoveryNotice = "Vérification de la préparation retenue auprès du contrôle…";
     this.#render();
@@ -250,6 +256,8 @@ export class SessionLaunchView {
       this.#recoveryNotice = "";
       this.#journey.preparation = receipt;
       this.#journey.phase = "prepared";
+      this.#targetInput.value = receipt.launch_target_id;
+      this.#revisionInput.value = String(receipt.target_revision);
       this.#say("Préparation retenue retrouvée auprès du contrôle.");
     } catch (error) {
       if (this.#closed || error instanceof HumanSuperseded) return;
@@ -277,10 +285,6 @@ export class SessionLaunchView {
     const children: (HTMLElement | string)[] = [el("p", "control-error", category)];
     if (error) children.push(el("p", "muted", `${translateControlMessage(error.message, error.code)}${retry}`));
     if (phase === "unknown" && category !== LAUNCH_OUTCOME_UNKNOWN) children.push(el("p", "muted", LAUNCH_OUTCOME_UNKNOWN));
-    if (phase === "conflict" || phase === "not_found" || phase === "invalid" || phase === "refused") {
-      const again = button("Recommencer", "button button-secondary", () => this.#reset());
-      again.dataset.focusKey = "sl-refusal-reset"; children.push(el("div", "sl-actions", again));
-    }
     this.#status.replaceChildren(...children);
     this.#say(category);
   }
@@ -314,15 +318,15 @@ export class SessionLaunchView {
     const card = el("div", "panel sl-card",
       el("div", "sl-card-head", el("h3", "", "Préparation retenue"), receipt.replayed ? badge("Rejeu exact", "blue") : badge("Durable", "teal"),
         expired ? badge("Expirée", "amber") : null),
-      el("p", "muted", "Cette préparation ne lance rien et ne consomme aucune réservation. Le lancement commit l’intention exacte après autorisation, quota, politique et audit durables."),
       el("div", "sl-rows",
         row("Cible", mono(receipt.launch_target_id)),
         row("Révision retenue", String(receipt.target_revision)),
+        row("Expire le", formatDate(receipt.expires_at, true))),
+      el("details", "", el("summary", "", "Références de préparation et d’audit"), el("div", "sl-rows",
         row("Identifiant de préparation", mono(receipt.preparation_id)),
         row("Opération de préparation", mono(receipt.operation_id)),
         row("Empreinte de l’intention", hashEl),
-        row("Expire le", formatDate(receipt.expires_at, true)),
-        row("Audit durable", auditEl)),
+        row("Audit durable", auditEl))),
       !offers.launch ? el("p", "control-error", "Ce contexte n’offre pas le lancement de session : la préparation est retenue mais aucun lancement n’est émis. Faites vérifier vos droits.") : null,
       expired ? el("p", "control-error", retryLaunch
         ? "La préparation a expiré. Réessayez le même lancement pour retrouver son résultat auprès du contrôle."
@@ -340,19 +344,22 @@ export class SessionLaunchView {
     inputHashEl.title = receipt.input_hash;
     return el("div", "panel sl-card",
       el("div", "sl-card-head", title, receipt.replayed ? badge("Rejeu exact", "blue") : badge("Durable", "teal")),
-      el("p", "control-warning sl-warning", "Lancement accepté ≠ worker en cours d’exécution. Ce reçu prouve l’autorité de lancement durable et le grant nominatif ; l’admission supervisée du broker et le démarrage observé par le runtime restent des faits distincts, non observés ici."),
+      el("p", "control-warning sl-warning", "Le contrôle a autorisé ce lancement. L’admission du broker et le démarrage du worker restent à observer."),
       el("div", "sl-rows",
         row("Session", mono(receipt.session_id)),
+        row("Cible", mono(receipt.launch_target_id)),
+        row("Révision", String(receipt.target_revision))),
+      el("details", "", el("summary", "", "Références de lancement et d’audit"), el("div", "sl-rows",
         row("Identifiant de lancement", mono(receipt.launch_id)),
         row("Opération de lancement", mono(receipt.operation_id)),
-        row("Cible", mono(receipt.launch_target_id)),
-        row("Révision", String(receipt.target_revision)),
         row("Empreinte de l’intention", inputHashEl),
         row("Grant nominatif", `révision ${receipt.grant_revision} · audit ${receipt.grant_audit_seq}`),
         row("Audit de lancement", `séquence ${receipt.audit_seq} · ${shortHash(receipt.audit_hash)}`),
-        row("Préparation consommée", mono(receipt.preparation_operation_id))),
-      this.#conversationCard(binding),
-      stopNode);
+        row("Préparation consommée", mono(receipt.preparation_operation_id)))),
+      this.#host.onInspectConversation && isNonNilCanonicalUuid(receipt.session_id)
+        ? el("div", "sl-actions", button("Consulter le canal", "button button-secondary", () => this.#host.onInspectConversation?.(receipt.session_id))) : null,
+      stopNode,
+      this.#conversationCard(binding));
   }
   #sessionStopNode(receipt: SessionLaunchReceipt): HTMLElement | null {
     const sessionId = receipt.session_id;
@@ -373,12 +380,12 @@ export class SessionLaunchView {
     return this.#stopWidget.element;
   }
   #conversationCard(binding: SessionConversationBinding) {
-    const unknown = (value: string | null) => value === null ? el("span", "muted", "Inconnu · en attente de l’admission du broker") : mono(value);
+    const unknown = (value: string | null) => value === null ? el("span", "muted", "Inconnu") : mono(value);
     return el("div", "sl-conversation",
       el("h4", "", "Canal de conversation retenu"),
-      el("p", "muted", "Lié au tenant/source, à la session et à la révision de la cible. Les faits broker/runtime restent inconnus jusqu’à l’admission supervisée ; ils ne sont jamais inventés."),
+      el("p", "muted", "Les informations d’exécution restent inconnues jusqu’à l’admission du broker."),
       el("div", "sl-rows",
-        row("Statut", badge("prepared", "neutral")),
+        row("Statut", badge("Préparé", "neutral")),
         row("Tenant", binding.tenant_id),
         row("Source", mono(binding.source_id)),
         row("Époque d’entrée", String(binding.input_epoch)),
@@ -398,7 +405,7 @@ export class SessionLaunchView {
     this.#expiryTimer = setTimeout(() => { if (!this.#closed) this.#render(); }, Math.min(remaining, 2147483647) + 25);
   }
   #reset() {
-    if (this.#journey.sending || this.#journey.launchUnknown) return;
+    if (this.#journey.sending || this.#reconcilingRecovery || this.#journey.launchUnknown) return;
     this.#journey.reset(); this.#intent = null; this.#problems = [];
     this.#recoveredOperation = null; this.#recoveryNotice = "";
     this.#abort = new AbortController(); clearTimeout(this.#expiryTimer);
@@ -409,7 +416,7 @@ export class SessionLaunchView {
   }
   async #prepare() {
     const offers = sessionLaunchOffers(this.#host.context);
-    if (this.#closed || this.#journey.sending || this.#journey.launchUnknown || !offers.prepare) return;
+    if (this.#closed || this.#journey.sending || this.#reconcilingRecovery || this.#prepareButton.disabled || !offers.prepare) return;
     // A retry after an unknown outcome replays the identical intent; a fresh prepare builds a new deadline.
     if (this.#journey.phase !== "unknown" || !this.#intent) {
       const target = this.#targetInput.value.trim();

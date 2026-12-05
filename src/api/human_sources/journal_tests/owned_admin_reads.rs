@@ -2499,3 +2499,70 @@ async fn owned_broker_job_survives_db_contention_and_saturated_human_read_lane()
         "transient Store.db contention must retry outside the epoch instead of failing with SupervisionUnavailable"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn six_concurrent_owned_broker_jobs_serialize_fifo_under_store_contention() {
+    let (_fixture, state, _router, _context, _path, _body) = delegated_change().await;
+    let owned = Arc::clone(state.owned_human.as_ref().unwrap());
+    let tenant_index = state
+        .tenants
+        .iter()
+        .position(|tenant| tenant.tenant_id == "B")
+        .unwrap();
+    let store = Arc::clone(state.tenants[tenant_index].store.sqlite().unwrap());
+    let facts = Arc::new(
+        crate::audit::OwnedRetainedSourceFacts::from_token(&owned.sources[tenant_index]).unwrap(),
+    );
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder_store = Arc::clone(&store);
+    let holder = std::thread::spawn(move || {
+        holder_store.modern_test_hold_mutex(ready_tx, release_rx);
+    });
+    ready_rx.recv().unwrap();
+
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = release_tx.send(());
+    });
+
+    let mut tasks = Vec::new();
+    for _ in 0..6 {
+        let shared = Arc::clone(&state.io);
+        let tenant_io = Arc::clone(&state.tenants[tenant_index].io);
+        let owned = Arc::clone(&owned);
+        let store = Arc::clone(&store);
+        let facts = Arc::clone(&facts);
+        tasks.push(tokio::spawn(async move {
+            store_io::run(
+                shared,
+                Some(tenant_io),
+                store_io::Lane::Control,
+                false,
+                move || {
+                    Ok(owned.owned_broker_job(
+                        tenant_index,
+                        &store,
+                        "aigw1_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                        false,
+                        |access, window| store.owned_window_authenticate(access, window, &facts),
+                    ))
+                },
+            )
+            .await
+            .expect("Lane::Control must remain admitted")
+        }));
+    }
+
+    for task in tasks {
+        let outcome = task.await.unwrap();
+        assert_eq!(
+            outcome.unwrap_err(),
+            crate::broker_registry::owned_supervision::OwnedSupervisionErrorCodeV2::AuthenticationRequired,
+            "6 contending owned broker jobs must serialize cleanly without SupervisionUnavailable"
+        );
+    }
+    releaser.join().unwrap();
+    holder.join().unwrap();
+}

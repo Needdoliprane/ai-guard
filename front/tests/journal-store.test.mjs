@@ -555,3 +555,17 @@ test("le changement de filtre ressource retire immédiatement l’ancien reçu g
   assert.equal(store.state.loadedAt, null);
   store.close();
 });
+
+test("la pagination du journal affiche le reçu et l’heure de la dernière page réussie", async () => {
+  const page = recentPage(newestFirst(2, 1), { has_more: true, next_cursor: "older" });
+  const older = recentPage(newestFirst(1, 1), { read_receipt: { ...page.read_receipt, audit_event_id: sessionId(9) } });
+  const { store, time } = open((selection) => selection.cursor ? older : page);
+  try {
+    await store.open();
+    time.now = () => 6_000_000;
+    await store.loadOlder();
+    assert.deepEqual(numbers(store), [2, 1]);
+    assert.deepEqual(store.state.receipt, older.read_receipt);
+    assert.equal(store.state.loadedAt, 6_000_000);
+  } finally { store.close(); }
+});

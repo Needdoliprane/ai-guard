@@ -3,12 +3,13 @@
 // refused section as zero, and keeps the last summary dated and marked stale when a later read fails.
 import { el, type Child } from "./dom.ts";
 import "./overview.css";
+import { quotaMeters } from "./overview-chart.ts";
 import { formatDate } from "./format.ts";
 import type { HumanContext } from "./human-model.ts";
 import { HumanApiError, HumanSuperseded } from "./human-api.ts";
 import { translateControlError, translateControlMessage } from "./human-messages.ts";
 import {
-  BROKER_STATES, DECISION_OUTCOMES, MEMBERSHIP_STATES, RESOURCE_KINDS, SUMMARY_WINDOWS, WORKER_STATES, countOf, gibibytes, grouped, perSecond,
+  BROKER_STATES, DECISION_OUTCOMES, MEMBERSHIP_STATES, RESOURCE_KINDS, SUMMARY_WINDOWS, WORKER_STATES, countOf, grouped, perSecond,
   type AttentionKind, type Counts, type HumanSummary, type LedgerRow, type SummarySection, type SummaryWindow, type SummaryUnavailable,
 } from "./summary-model.ts";
 
@@ -204,7 +205,7 @@ export class OverviewView {
     this.#status.replaceChildren(
       this.#phase === "loading" && !summary ? el("p", "muted", "Lecture de la synthèse…") : "",
       summary ? el("p", "ov-provenance",
-        el("span", "", "Instantané transactionnel du contrôle · évalué le "), el("time", "mono", formatDate(summary.evaluated_at, true)),
+        el("span", "", "Instantané du contrôle · "), el("time", "mono", formatDate(summary.evaluated_at, true)),
         el("span", "", " · reçu de lecture "), el("span", "mono", summary.read_receipt.request_id.slice(0, 8)),
         el("span", "", ` · période ${windowLabel[summary.period.window]}`)) : "",
       stale ? el("div", "control-warning", el("p", "", "Données périmées · dernière synthèse conservée. "), el("p", "", this.#error)) : "",
@@ -243,32 +244,39 @@ export class OverviewView {
       tr.append(el("td", "", this.#ledgerLink(key, label)));
       body.append(tr);
     };
-    const states = (counts: Counts, labels: Record<string, string>, order: readonly string[]) =>
-      order.filter((key) => countOf(counts, key) !== null).map((key) => stat(countOf(counts, key)!, labels[key]!));
+    const states = (counts: Counts, labels: Record<string, string>, order: readonly string[]) => {
+      const known = order.filter((key) => countOf(counts, key) !== null);
+      const zeros = known.filter((key) => counts[key] === "0");
+      if (zeros.length < 2) return known.map((key) => stat(counts[key]!, labels[key]!));
+      const values = known.filter((key) => counts[key] !== "0").map((key) => stat(counts[key]!, labels[key]!));
+      values.push(el("span", "ov-zero-states", `À zéro · ${zeros.map((key) => labels[key]!).join(" · ")}`));
+      return values;
+    };
     row("memberships", "Utilisateurs", summary.sections.memberships, (data) => [
       ...states(data.by_state, membershipLabel, MEMBERSHIP_STATES),
       stat(data.inactive_accounts, "comptes désactivés encore membres"),
-    ], () => "Appartenances de l’organisation de ce contexte ; la création des comptes et des identifiants reste à l’opérateur.");
+    ], () => "Appartenances de l’organisation sélectionnée.");
     row("workers", "Workers", summary.sections.workers, (data) => [
       ...(Object.keys(data.by_state).length ? states(data.by_state, workerStateLabel, WORKER_STATES) : [el("span", "muted", "Aucun worker enregistré à cette lecture.")]),
       stat(data.quota_held, "Quota retenu"),
-    ], () => "État enregistré par le contrôle ; l’inventaire runtime reste inconnu.");
+    ], () => "États du contrôle. Inventaire runtime inconnu.");
     row("brokers", "Brokers", summary.sections.brokers, (data) => states(data.by_state, brokerStateLabel, BROKER_STATES),
       () => "Un bail courant ne prouve pas qu’un worker fonctionne.");
     row("resources", "Ressources", summary.sections.resources, (data) => states(data.by_kind, resourceLabel, RESOURCE_KINDS));
     row("decisions", `Décisions · ${windowLabel[summary.period.window]}`, summary.sections.decisions,
       (data) => states(data.by_outcome, decisionLabel, DECISION_OUTCOMES),
       (data) => data.complete ? null : `Résultat partiel : 20\u202f000 dernières entrées par séquence (plus ancienne observée : ${formatDate(data.oldest_counted_at, true)}) — budget de lecture du journal atteint.`);
-    row("quota", "Quota du tenant", summary.sections.quota, (data) => [
-      stat(data.held_workers, `workers réservés sur ${grouped(data.max_active_workers)}`),
-      stat(data.held_cpu_millis, `milliCPU réservés sur ${grouped(data.max_cpu_millis)}`),
-      statText(gibibytes(data.held_memory_bytes), `mémoire réservée sur ${gibibytes(data.max_memory_bytes)}`, `${grouped(data.held_memory_bytes)} octets réservés`),
-    ], () => "Réservations durables, pas une consommation mesurée.");
+    row("quota", "Quota du tenant", summary.sections.quota, quotaMeters,
+      () => "Réservations durables au niveau du tenant.");
+    const allocationStat = (nanos: string, label: string) => {
+      const shown = perSecond(nanos);
+      return statText(shown === "0" && nanos !== "0" ? "< 1" : shown, label);
+    };
     row("usage", `Usage observé · ${windowLabel[summary.period.window]}`, summary.sections.usage, (data) => [
       stat(data.allocations, "allocations terminales"),
-      stat(perSecond(data.duration_ns), "secondes allouées"),
-      stat(perSecond(data.cpu_millicore_nanoseconds), "milliCPU·s"),
-    ], () => "Méthode 1 · billable=false : ni prix, ni facture.");
+      allocationStat(data.duration_ns, "secondes allouées"),
+      allocationStat(data.cpu_millicore_nanoseconds, "milliCPU·s"),
+    ], () => "Allocations non facturables · méthode 1 · billable=false.");
     table.append(body);
     const sections: HTMLElement[] = [
       el("h2", "ov-table-heading", title),

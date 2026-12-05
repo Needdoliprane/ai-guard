@@ -1,3 +1,7 @@
+export function svgNode<K extends keyof SVGElementTagNameMap>(tag: K): SVGElementTagNameMap[K] {
+  return document.createElementNS("http://www.w3.org/2000/svg", tag);
+}
+
 export type Child = Node | string | number | null | undefined | false;
 export function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -73,7 +77,7 @@ const paths: Record<string, string[]> = {
   ],
 };
 export function icon(name: string): SVGSVGElement {
-  const node = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const node = svgNode("svg");
   node.setAttribute("viewBox", "0 0 24 24");
   node.setAttribute("fill", "none");
   node.setAttribute("stroke", "currentColor");
@@ -83,7 +87,7 @@ export function icon(name: string): SVGSVGElement {
   node.setAttribute("aria-hidden", "true");
   node.classList.add("icon");
   for (const value of paths[name] ?? paths.cube!) {
-    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    const path = svgNode("path");
     path.setAttribute("d", value);
     node.append(path);
   }

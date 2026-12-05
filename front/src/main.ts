@@ -55,15 +55,6 @@ function footerBrand(): HTMLElement {
   return mark;
 }
 
-function labelValue(label: string, value: string): HTMLElement {
-  return el(
-    "div",
-    "key-value",
-    el("dt", "", label),
-    el("dd", "", value),
-  );
-}
-
 function errorMessage(error: unknown): string {
   if (error instanceof HumanApiError) return translateControlMessage(error.message, error.code);
   return error instanceof HumanContractError || error instanceof OidcSessionError
@@ -95,12 +86,12 @@ function login(message = "", tone: "error" | "info" = "error") {
     icon("arrow"),
   );
   submit.type = "submit";
-  const label = el("label", "field-label", "Credential personnel local");
+  const label = el("label", "field-label", "Jeton d’accès personnel");
   label.htmlFor = token.id;
   const help = el(
     "p",
     "field-help",
-    "Utilisez le credential nominatif préparé par l’opérateur. Le contrôle établit votre identité et vos accès.",
+    "Saisissez le jeton local remis par votre opérateur.",
   );
   help.id = "token-help";
   const form = el("form", "login-form", label, token, help, error, authStatus, submit);
@@ -148,7 +139,7 @@ function login(message = "", tone: "error" | "info" = "error") {
           }
         }
       });
-      sso.replaceChildren(connect, el("p", "field-help", `Source\u00a0: ${status.issuer}. Les permissions restent établies par le contrôle.`));
+      sso.replaceChildren(connect, el("p", "field-help", `Fournisseur d’identité · ${status.issuer}`));
       if (restoreFocus) connect.focus();
     } catch {
       if (currentAuthenticationView !== authenticationView) return;
@@ -165,7 +156,7 @@ function login(message = "", tone: "error" | "info" = "error") {
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const value = token.value.trim();
-    if (!value) return;
+    if (!value || submit.disabled) return;
     form.setAttribute("aria-busy", "true");
     submit.setAttribute("aria-busy", "true");
     submit.setAttribute("aria-disabled", "true");
@@ -201,21 +192,14 @@ function login(message = "", tone: "error" | "info" = "error") {
         el(
           "section",
           "login-story",
-          el("p", "eyebrow", "01 / ACCÈS AU CONTRÔLE"),
-          el("h1", "", "Comprendre chaque action.", el("span", "title-secondary", " Garder la trace.")),
+          el("h1", "", "Connexion"),
         ),
         el(
           "section",
           "login-card",
-          el("p", "eyebrow", "ACCÈS NOMINATIF"),
-          el("h2", "sr-only", "Accéder au contrôle"),
+          el("h2", "sr-only", "Choisir un mode de connexion"),
           form,
           sso,
-          el(
-            "p",
-            "muted",
-            "Authentifiez-vous auprès du contrôle pour ouvrir votre espace personnel ou d’administration.",
-          ),
           el(
             "div",
             "login-note",
@@ -223,23 +207,18 @@ function login(message = "", tone: "error" | "info" = "error") {
             el(
               "p",
               "",
-              "Le credential reste en mémoire le temps de cette session. Une actualisation de la page vous déconnecte.",
+              "Votre jeton local reste en mémoire. Recharger la page ferme la session locale.",
             ),
           ),
         ),
         el("p", "login-lead",
-          "Supervisez les sessions, brokers, workers, décisions et journaux d’audit de votre périmètre autorisé."),
-        el("dl", "login-facts",
-          labelValue("Identité", "Le credential nominatif ou la connexion SSO établit vos contextes autorisés."),
-          labelValue("Périmètre", "Droits vérifiés côté serveur pour chaque lecture, préparation, lancement et consigne."),
-          labelValue("Preuves", "Les données observées, déclarées et inconnues restent distinctes.")),
+          "Le contrôle vérifie vos droits et vous propose les espaces auxquels vous avez accès."),
       ),
       el(
         "footer",
         "login-footer",
         footerBrand(),
         el("span", "footer-motto", "Omnia Vincit Progressus Technologicus"),
-        el("span", "", "Source : contrôle · Accès nominatif authentifié"),
       ),
     ),
   );
@@ -294,7 +273,7 @@ root.after(buildFooter.node);
 window.addEventListener("beforeunload", () => { buildFooter.close(); humanSession?.close(); oidcSession?.close(); });
 if (window.location.pathname === "/auth/oidc/complete") {
   window.history.replaceState(null, "", "/auth/oidc/complete");
-  login("Vérification de la connexion SSO…");
+  login("Vérification de la connexion SSO…", "info");
   const session = browserOidcSession(); oidcSession = session;
   void session.redeem().then(() => window.history.replaceState(null, "", "/")).catch((error) => {
     if (oidcSession === session) { oidcSession = null; login(errorMessage(error)); }

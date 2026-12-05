@@ -4,7 +4,8 @@
 import { button, el, icon } from "./dom.ts";
 import { announce, place, replaceIfChanged, setText, signatureOf, syncRows } from "./dom-sync.ts";
 import { formatDate } from "./format.ts";
-import { journalEgressEventPresentation, journalPolicyEventLabel } from "./journal-policy-event.ts";
+import { journalDecisions } from "./journal-decisions.ts";
+import { decisionLabel, journalEgressEventPresentation, journalPolicyEventLabel } from "./journal-policy-event.ts";
 import { JOURNAL_MAX_EVENTS, JournalStore, journalAnnouncement } from "./journal-store.ts";
 import { FILTER_ANNOUNCE_MS, SEARCH_MAX_LENGTH, defaultEventFilter, filterEvents, resourceKindLabel, shownOfLoaded } from "./supervision-model.ts";
 import "./supervision.css";
@@ -44,7 +45,6 @@ function select<T extends string>(options: [T, string][], value: T, change: (val
 }
 const liveLabel: Record<JournalState["live"], [string, string]> = { off: ["Direct arrêté", "amber"], connecting: ["Connexion au direct…", "neutral"], live: ["Direct connecté", "teal"],
   retrying: ["Direct déconnecté · reconnexion", "amber"], suspended: ["Direct suspendu · onglet masqué", "neutral"], refused: ["Direct refusé", "amber"] };
-const decisionLabel = { allow: "Autorisé", deny: "Refusé", review: "À examiner" } as const;
 
 export class JournalView {
   readonly element = el("div", "sv sv-journal");
@@ -63,15 +63,16 @@ export class JournalView {
    * changed and announced the failure as an alert.
    */
   #asked = 0; #resultDue = false; #stateSpoken = false; #alerted = false;
-  #sourcesBox = el("div", "sv-sources"); #errorsBox = el("div", "sv-errors");
-  #directHelp = el("p", "muted sv-auto");
-  #coverageHelp = el("p", "");
-  #caption = el("caption", "");
+  #historyStatus = el("span", "sv-source"); #liveStatus = el("span", "sv-source jr-live");
+  #sourcesBox = el("div", "sv-sources", this.#historyStatus, this.#liveStatus); #errorsBox = el("div", "sv-errors");
+  #distribution = el("div", "jr-chart-slot");
+  #caption = el("caption", "sr-only", "Événements autorisés, du plus récent au plus ancien");
   // Like every control of this view that starts a read, it stays focusable while a read is in flight:
   // announced as unavailable, it ignores activation and keeps the focus.
   #reload = action("Relire depuis les plus récents", "jr-reload", () => { void this.#readAgain(); });
   #reconnect = action("Reconnecter maintenant", "jr-reconnect", () => { this.#store.reconnectLive(); });
   #controls = el("div", "sv-controls");
+  #scope = el("details", "jr-scope");
   /** « Réessayer » was activated and its read is in flight: its error line stays, so that it keeps the focus. */
   #retrying = false;
   #tools = el("div", "sv-toolbar sv-toolbar-journal"); #limit = el("div", "sv-limit"); #summary = el("p", "sv-summary"); #body = el("div", "sv-body");
@@ -87,12 +88,13 @@ export class JournalView {
     this.#announce.setAttribute("role", "status"); this.#announce.setAttribute("aria-live", "polite");
     this.#summary.tabIndex = -1; this.#end.tabIndex = -1;
     this.#buildTools(); this.#buildTable();
-    this.#controls.append(this.#reload, this.#directHelp);
+    this.#controls.append(this.#reload);
     this.#status.append(this.#announce, this.#sourcesBox, this.#errorsBox, this.#controls);
-    this.#panel.append(el("div", "panel-heading", el("div", "", el("h2", "", "Événements autorisés, les plus récents d’abord"),
-      el("p", "", "Métadonnées des événements rattachés aux ressources que ce contexte peut lire. Les reçus de lecture et les événements de ressources non accordées n’y figurent pas ; cette liste n’est ni l’audit complet ni un inventaire runtime."),
-      this.#coverageHelp)),
-      this.#tools, this.#limit, this.#summary, this.#body);
+    this.#scope.append(el("summary", "", "Portée du journal"),
+      el("p", "", "Seules les métadonnées des ressources autorisées sont listées. Les reçus de lecture et les autres ressources sont exclus. L’inventaire runtime reste inconnu."),
+      el("p", "", "Le direct poursuit la page lue, sans rejouer l’historique. Chaque page et chaque lot reçu laissent un reçu durable. Ouvrez une ressource pour consulter ses événements en détail."));
+    this.#panel.setAttribute("aria-label", "Événements autorisés");
+    this.#panel.append(this.#tools, this.#limit, this.#summary, this.#distribution, this.#body);
     this.element.append(this.#status, this.#panel);
     this.#render();
   }
@@ -111,7 +113,14 @@ export class JournalView {
   }
 
   #buildTools() {
-    const filter = this.#preferences.filter; const changed = () => { this.#preferences.rendered = JOURNAL_RENDER_STEP; this.#renderList(); this.#announceResult(); };
+    const filter = this.#preferences.filter;
+    const caption = el("summary");
+    const updateCaption = () => {
+      const active = [filter.period ?? "all", filter.provenance, filter.kind].filter((value) => value !== "all").length;
+      setText(caption, active ? `Autres filtres (${active} ${active > 1 ? "actifs" : "actif"})` : "Autres filtres");
+    };
+    updateCaption();
+    const changed = () => { updateCaption(); this.#preferences.rendered = JOURNAL_RENDER_STEP; this.#renderList(); this.#announceResult(); };
     const search = el("input", "search-input sv-search"); search.type = "search"; search.maxLength = SEARCH_MAX_LENGTH; search.value = filter.text;
     search.autocomplete = "off"; search.spellcheck = false; search.placeholder = "Type, ressource, source, identifiant";
     search.addEventListener("input", () => { filter.text = search.value; changed(); });
@@ -122,8 +131,11 @@ export class JournalView {
     const reset = action("Réinitialiser", "jr-reset", () => {
       Object.assign(filter, defaultEventFilter()); search.value = ""; decision.value = "all"; provenance.value = "all"; kind.value = "all"; period.value = "all"; changed(); search.focus();
     });
-    this.#tools.append(field("Rechercher dans les événements chargés", search, "jr-search"), field("Période", period, "jr-period"), field("Décision", decision, "jr-decision"),
-      field("Provenance", provenance, "jr-provenance"), field("Type de ressource", kind, "jr-kind"), el("div", "sv-tool-actions", reset));
+    const more = el("details", "jr-more-filters", caption, el("div", "jr-filter-fields",
+      field("Période", period, "jr-period"), field("Provenance", provenance, "jr-provenance"),
+      field("Type de ressource", kind, "jr-kind")));
+    this.#tools.append(field("Rechercher dans les événements chargés", search, "jr-search"),
+      field("Décision", decision, "jr-decision"), reset, more);
   }
   /** One table for the life of the view: only its rows change. */
   #buildTable() {
@@ -212,35 +224,24 @@ export class JournalView {
   }
   #renderStatus() {
     const state = this.#store.state; const [live, tone] = liveLabel[state.live];
-    const positive = state.phase === "ready" && state.receipt !== null;
-    setText(this.#reload, "Relire depuis les plus récents");
-    setText(this.#directHelp, positive ?
-      "Le direct part exactement après la page lue : il ne rejoue pas l’historique. Chaque page et chaque lot en direct laissent un reçu durable de lecture." :
-      "Le mode de suivi est indiqué après une lecture réussie. Une lecture en échec ne signifie pas une absence d’activité.");
-    setText(this.#coverageHelp, positive ?
-      "Pour le détail d’une ressource précise, utilisez l’onglet Événements depuis Ressources." :
-      "Les permissions restent vérifiées par le contrôle.");
-    setText(this.#caption, positive ?
-      "Les plus récents en tête · les nouveaux événements s’ajoutent en haut de la liste" :
-      "Les plus récents en tête · historique à l’heure de lecture");
     const read = state.phase === "loading" ? "Lecture en cours…" : state.phase === "forbidden" ? "Lecture refusée" :
       state.phase === "refused" ? "Ressource non accordée" : state.phase === "error" ? state.error?.kind === "unreachable" ? "Contrôle injoignable" : "Données indisponibles" :
       state.phase === "idle" ? "Lecture requise" : state.stale ? "Données périmées · dernière lecture conservée" : state.busy ? "Lecture en cours…" :
       state.olderError ? "Page plus ancienne indisponible" : "Lecture réussie";
-    const detail = state.live === "live" ? `${state.received} événement(s) reçu(s) depuis la dernière lecture` :
+    const detail = state.live === "live" ? `${state.received} ${state.received > 1 ? "événements reçus" : "événement reçu"} depuis la relecture des plus récents` :
       state.live === "refused" || state.live === "off" ? state.liveMessage :
-      state.live === "retrying" ? `${state.liveMessage || "Connexion au contrôle interrompue — nouvelle tentative automatique…"} Les événements manquants seront repris à la reconnexion, sans doublon.` :
+      state.live === "retrying" ? `${state.liveMessage || "Connexion au contrôle interrompue — nouvelle tentative automatique…"} Reprise depuis la dernière position reçue.` :
       state.live === "suspended" ? "Le retour sur l’onglet relit depuis les plus récents." : "";
     const showReconnect = state.phase === "ready" && (state.live === "retrying" || state.live === "off") && !this.#host.reads.readBudgetStopped;
-    place(this.#controls, this.#reload, showReconnect ? this.#reconnect : null, this.#directHelp);
+    place(this.#controls, this.#reload, showReconnect ? this.#reconnect : null, this.#scope);
     this.#reconnect.setAttribute("aria-disabled", String(state.busy));
     const readError = this.#readError(state);
-    replaceIfChanged(this.#sourcesBox,
-      el("span", "sv-source", el("strong", "", "Journal"), badge(read, readError || state.stale || state.phase === "forbidden" ? "amber" : "neutral"),
-        el("span", "muted", state.loadedAt === null ? "Aucune lecture réussie" :
-          `Dernière page lue le ${formatDate(new Date(state.loadedAt).toISOString(), true)}`),
-        state.receipt ? el("span", "muted", `Lecture auditée le ${formatDate(state.receipt.received_at, true)} · reçu ${state.receipt.audit_event_id}`) : null),
-      el("span", "sv-source", el("strong", "", "Direct"), badge(live, tone), el("span", "muted", detail)));
+    replaceIfChanged(this.#historyStatus, el("strong", "", "Journal"), badge(read, readError || state.stale || state.phase === "forbidden" ? "amber" : "neutral"),
+      el("span", "muted", state.loadedAt === null ? "Aucune lecture réussie" :
+        `Dernière page lue le ${formatDate(new Date(state.loadedAt).toISOString(), true)}`),
+      state.receipt ? el("span", "muted", `Lecture auditée le ${formatDate(state.receipt.received_at, true)} · reçu ${state.receipt.audit_event_id}`) : null);
+    this.#liveStatus.dataset.state = state.live;
+    replaceIfChanged(this.#liveStatus, badge(live, tone), el("span", "muted", detail));
     // An error line is created when its message appears or changes, never again while it lasts: it is an alert.
     const error = state.phase === "forbidden" ?
       el("div", "control-error sv-error", el("p", "", "Consultation refusée par le contrôle. Les événements affichés ont été retirés. Relisez vos accès puis sélectionnez un contexte actuellement autorisé."),
@@ -305,7 +306,7 @@ export class JournalView {
     const olderNeedsReload = state.olderError?.retry === "from_newest";
     const canLoadOlder = state.hasOlder && !olderNeedsReload;
     replaceIfChanged(this.#limit, resource ? el("p", "", "Limité côté serveur à ", el("strong", "", `${resourceKindLabel[resource.kind]} `), el("span", "mono sv-id", resource.resource_id), ".") :
-      el("p", "muted", "Toutes les ressources autorisées. « Limiter » relit le journal d’une seule ressource côté serveur."),
+      null,
       resource ? action("Retirer la limite", "jr-unlimit", () => this.#limitTo(null)) : null);
     const filtered = filterEvents(state.items, this.#preferences.filter); const shown = filtered.slice(0, this.#preferences.rendered);
     setText(this.#summary, state.phase === "ready" ? `${shownOfLoaded("events", filtered.length, state.items.length)} · ${
@@ -313,6 +314,7 @@ export class JournalView {
         olderNeedsReload ? "relisez depuis les plus récents pour poursuivre la lecture de l’historique" :
           state.hasOlder ? "des événements plus anciens existent au contrôle" : "début de la sélection autorisée atteint"}${shown.length < filtered.length ? ` · ${shown.length} lignes rendues` : ""}` :
       "Aucun événement chargé : contenu de la sélection inconnu.");
+    replaceIfChanged(this.#distribution, state.phase === "ready" ? journalDecisions(filtered, state.stale) : null);
     // An event never changes: a row keeps its node, and a live batch only inserts the rows it brings.
     syncRows(this.#rows, state.phase === "ready" ? shown.map((item) => ({ key: item.metadata.id, signature: `${signatureOf(item)}\n${limited}`, build: () => this.#row(item, limited) })) : []);
     const empty = (title: string, description: string) => el("div", "empty-state sv-empty", el("h3", "", title), el("p", "", description));

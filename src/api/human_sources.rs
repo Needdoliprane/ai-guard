@@ -801,6 +801,16 @@ impl OwnedHumanGateway {
         };
         let (result, expected, mut epoch, mut source) =
             loop {
+                self.check()?;
+                if store.is_db_busy()
+                    && (wait_gate || !self.owner.has_writer_waiting())
+                    && std::time::Instant::now() < contention_deadline
+                {
+                    std::thread::sleep(WRITER_GATE_POLL.min(
+                        contention_deadline.saturating_duration_since(std::time::Instant::now()),
+                    ));
+                    continue;
+                }
                 let (epoch, source) = self.acquire_read_epoch(index, wait_gate, gate_deadline)?;
                 let access = HumanSourceAccess::read(&epoch, source).map_err(|_| unavailable())?;
                 let expected = self.discovery_generation(index).ok_or_else(unavailable)?;
@@ -872,6 +882,12 @@ impl OwnedHumanGateway {
                             WRITER_GATE_POLL
                                 .min(deadline.saturating_duration_since(std::time::Instant::now())),
                         );
+                        while store.is_db_busy() && std::time::Instant::now() < deadline {
+                            self.check()?;
+                            std::thread::sleep(WRITER_GATE_POLL.min(
+                                deadline.saturating_duration_since(std::time::Instant::now()),
+                            ));
+                        }
                         let next = self.acquire_read_epoch(index, true, deadline)?;
                         epoch = next.0;
                         source = next.1;

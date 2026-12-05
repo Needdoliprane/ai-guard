@@ -15,7 +15,7 @@ import { JournalStore } from "../src/journal-store.ts";
 import { discoveryRequestAllowed, readDiscoveryConfig } from "./browser_oidc_live.mjs";
 import { requestAllowed, readRefreshConfig } from "./browser_oidc_refresh.mjs";
 import { catalogue, context, errorResponse, identity, own, secondUuid, tenantScope, uuid, worker, workerIdentity, workerPage } from "./human-fixtures.mjs";
-import { configurationBody, membershipPage } from "./admin-fixtures.mjs";
+import { configurationBody, membershipPage, quotaBody, usagePage } from "./admin-fixtures.mjs";
 import { installNodes } from "./session-dom-fixture.mjs";
 import { eventOf, recentPage, sessionId } from "./supervision-fixtures.mjs";
 
@@ -97,12 +97,13 @@ test("07-001 / 07-002 / 07-003 / 07-004 / 07-006 / 07-012 / 07-017 : règles CSS
   assert.match(human, /\.human-broker-table th:last-child,\s*\.human-broker-table td:last-child\s*\{\s*min-width:\s*120px;\s*\}/);
   assert.match(style, /\.info-strip \.button\s*\{\s*flex:\s*none;\s*\}/);
 
-  // 07-006 + 07-017: max-height: 600px applies without min-width: 741px restriction, static topbar, real dock-height 86px.
+  // 07-006 + 07-017: max-height: 600px applies without min-width: 741px restriction, static topbar, compact dock height shared by both layers.
   assert.doesNotMatch(style, /@media\s*\(max-height:\s*600px\)\s*and\s*\(min-width:\s*741px\)/);
   assert.match(style, /@media\s*\(max-height:\s*600px\)\s*\{[\s\S]*\.topbar\s*\{\s*position:\s*static;/);
   assert.match(style, /@media\s*\(max-width:\s*740px\)\s*\{[\s\S]*\.topbar\s*\{\s*position:\s*static;/);
   assert.match(human, /@media\s*\(max-height:\s*600px\)\s*\{[\s\S]*\.human-toolbar\s*\{\s*position:\s*static;/);
-  assert.match(style, /--dock-height:\s*86px;/);
+  assert.match(style, /--dock-height:\s*64px;/);
+  assert.match(human, /\.human-shell \{ --dock-height: 64px;/);
   assert.doesNotMatch(style, /\.control-dock/);
   assert.match(style, /bdi\s*\{\s*unicode-bidi:\s*isolate;\s*\}/);
 });
@@ -133,7 +134,7 @@ test("07-001 / 07-002 / 07-012 / 06-002 : régions .ov-scroll focalisables, titr
   assert.ok(mHeading && !mScroll.contains(mHeading), "le titre visible est hors du conteneur .ov-scroll");
   assert.equal(mScroll.querySelector("caption").className, "sr-only");
   const cells = mScroll.querySelectorAll("td");
-  assert.ok(cells.length >= 6 && cells.every((td) => Boolean(td.dataset.label)), "chaque cellule porte son data-label mobile");
+  assert.deepEqual(cells.map((td) => td.dataset.label), ["Compte", "Appartenance", "Capacités", "Action"], "chaque cellule porte son libellé mobile");
   const bdiNode = mScroll.querySelector("bdi");
   assert.ok(bdiNode && bdiNode.textContent === "Alice \u202eAdmin", "display_name isolé dans <bdi>");
   mView.close();
@@ -543,6 +544,26 @@ test("le rafraîchissement du registre garde le focus et ignore les doubles acti
   assert.equal(refresh().getAttribute("aria-disabled"), "false");
 });
 
+test("le sélecteur compact propose les mêmes destinations et garde le périmètre du contexte", async (t) => {
+  const root = await openWorkerRegistry(t, () => Response.json(workerPage()));
+  const picker = root.querySelector('[data-focus-key="human-page-select"]');
+  const nav = root.querySelector("nav");
+  assert.equal(picker.getAttribute("aria-label"), "Changer de page");
+  assert.equal(picker.value, "workers");
+  const tabs = nav.querySelectorAll(".human-tab");
+  assert.deepEqual(picker.children.map((opt) => [opt.value, opt.textContent, opt.disabled]),
+    tabs.map((tab) => [tab.dataset.focusKey.slice("human-nav-".length), tab.textContent, tab.disabled]));
+  picker.value = "events";
+  picker.dispatchEvent(new Event("change"));
+  assert.equal(nav.dataset.mode, "workers");
+  picker.value = "contexts";
+  picker.dispatchEvent(new Event("change"));
+  assert.equal(nav.dataset.mode, "workers", "les flèches du sélecteur n’ouvrent pas une page");
+  root.querySelector('[data-focus-key="human-page-open"]').click();
+  assert.equal(nav.dataset.mode, "contexts");
+  assert.equal(picker, root.querySelector('[data-focus-key="human-page-select"]'));
+});
+
 test("la navigation d’un contexte administratif s’annonce comme telle", async (t) => {
   const root = await openWorkerRegistry(t, () => Response.json(workerPage()));
   assert.equal(root.querySelector("nav").getAttribute("aria-label"), "Espace d’administration");
@@ -583,4 +604,37 @@ test("07-014 / 08-010 : favicons valides, liens index.html, allowlists OIDC et l
   assert.match(mainTs, /authStatus\.setAttribute\("role", "status"\)/);
   assert.match(mainTs, /form\.setAttribute\("aria-busy", "true"\)/);
   assert.match(mainTs, /authStatus\.textContent = "Connexion…"/);
+});
+
+
+test("la pagination des allocations rejoint l’unique commande Actualiser du dashboard", async (t) => {
+  const id = "c".repeat(64), cursor = "ab".repeat(16);
+  let dashboard; t.after(() => dashboard?.close());
+  const account = identity();
+  account.contexts = [{ ...context(id, "administration"),
+    operations: catalogue({ quota_read: ["granted", "tenant", "available"], usage_read: ["granted", "tenant", "available"] }) }];
+  const root = installNodes(t, { fetch: async (path) => {
+    if (path === "/api/v1/human/identity") return Response.json(account);
+    if (path === "/api/v1/human/admin/quota") return Response.json(quotaBody(id));
+    if (path === "/api/v1/human/admin/usage?limit=50") return Response.json(usagePage(id, { next_cursor: cursor, has_more: true }));
+    if (path === `/api/v1/human/admin/usage?limit=50&cursor=${cursor}`) return Response.json(usagePage(id));
+    assert.fail("Lecture inattendue " + path);
+  } });
+  dashboard = new HumanDashboard(root, "fixture-admin-refresh", {
+    brand: () => document.createElement("span"), themeButton: () => document.createElement("button"),
+  }, () => assert.fail("Déconnexion inattendue"));
+  await dashboard.start();
+  root.querySelector('[data-focus-key="context-0"]').click(); await tick();
+  root.querySelector('[data-focus-key="human-nav-usage"]').click(); await tick();
+  assert.equal(root.querySelectorAll("button").filter((node) => node.textContent === "Actualiser").length, 1);
+  const next = root.querySelectorAll("button").find((node) => node.textContent === "Allocations suivantes");
+  assert.ok(next, root.textContent.slice(-500));
+  next.focus(); next.click(); await tick();
+  assert.equal(document.activeElement, root.querySelector('[data-focus-key="human-refresh"]'));
+  const previous = root.querySelectorAll("button").find((node) => node.textContent === "Allocations précédentes");
+  assert.ok(previous);
+  // A command temporarily unavailable in the shell cannot receive keyboard focus.
+  root.querySelector('[data-focus-key="human-refresh"]').disabled = true;
+  previous.focus(); previous.click(); await tick();
+  assert.equal(document.activeElement, root.querySelector("h1"));
 });

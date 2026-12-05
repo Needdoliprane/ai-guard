@@ -165,3 +165,92 @@ fn legacy_authority_helper_rechecks_current_header_before_identity_replay() {
     drop(tx);
     assert!(store.healthy());
 }
+
+#[test]
+fn fair_turnstile_serves_waiters_fifo_and_unblocks_after_middle_timeout_or_abort() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    let turnstile = Arc::new(FairTurnstile::default());
+    let first = turnstile
+        .acquire_until(Instant::now() + Duration::from_secs(5), || false)
+        .expect("uncontended acquisition must succeed immediately");
+    let order = Arc::new(Mutex::new(Vec::new()));
+
+    // Enqueue three waiters in strict order:
+    // - waiter 1: normal long deadline, must run first after `first` drops
+    // - waiter 2: short deadline, times out while queued without blocking waiter 3
+    // - waiter 3: aborted via predicate while queued without blocking waiter 4
+    // - waiter 4: normal long deadline, must run right after waiter 1
+    let w1 = {
+        let turnstile = Arc::clone(&turnstile);
+        let order = Arc::clone(&order);
+        std::thread::spawn(move || {
+            let guard = turnstile
+                .acquire_until(Instant::now() + Duration::from_secs(5), || false)
+                .expect("waiter 1 must acquire turn");
+            order.lock().unwrap().push(1u8);
+            std::thread::sleep(Duration::from_millis(20));
+            drop(guard);
+        })
+    };
+    while turnstile.state.lock().unwrap().queue.is_empty() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let w2 = {
+        let turnstile = Arc::clone(&turnstile);
+        std::thread::spawn(move || {
+            turnstile
+                .acquire_until(Instant::now() + Duration::from_millis(40), || false)
+                .is_some()
+        })
+    };
+    while turnstile.state.lock().unwrap().queue.len() < 2 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let abort_w3 = Arc::new(AtomicBool::new(false));
+    let w3 = {
+        let turnstile = Arc::clone(&turnstile);
+        let abort_w3 = Arc::clone(&abort_w3);
+        std::thread::spawn(move || {
+            turnstile
+                .acquire_until(Instant::now() + Duration::from_secs(5), || {
+                    abort_w3.load(Ordering::Acquire)
+                })
+                .is_some()
+        })
+    };
+    while turnstile.state.lock().unwrap().queue.len() < 3 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let w4 = {
+        let turnstile = Arc::clone(&turnstile);
+        let order = Arc::clone(&order);
+        std::thread::spawn(move || {
+            let guard = turnstile
+                .acquire_until(Instant::now() + Duration::from_secs(5), || false)
+                .expect("waiter 4 must acquire turn");
+            order.lock().unwrap().push(4u8);
+            drop(guard);
+        })
+    };
+    while turnstile.state.lock().unwrap().queue.len() < 4 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    assert!(!w2.join().unwrap(), "waiter 2 must time out cleanly");
+    abort_w3.store(true, Ordering::Release);
+    assert!(!w3.join().unwrap(), "waiter 3 must abort promptly");
+
+    drop(first);
+    w1.join().unwrap();
+    w4.join().unwrap();
+    assert_eq!(*order.lock().unwrap(), vec![1u8, 4u8]);
+    assert!(turnstile.state.lock().unwrap().queue.is_empty());
+}
