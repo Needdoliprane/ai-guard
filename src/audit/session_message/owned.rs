@@ -686,7 +686,9 @@ impl Channel<'_, '_> {
         if stop(self.tx, opened.link.session_id)?.is_some() {
             return Ok(Some(Reason::Stop));
         }
-        if chrono::DateTime::parse_from_rfc3339(&opened.expires_at)? <= self.clock.at() {
+        if chrono::DateTime::parse_from_rfc3339(&opened.expires_at)?
+            <= self.clock.at().max(self.store.control_now())
+        {
             return Ok(Some(Reason::Expired));
         }
         let worker = self.actor.worker;

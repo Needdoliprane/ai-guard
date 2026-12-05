@@ -898,7 +898,7 @@ impl Store {
         {
             return Err(SessionMessageFailureV1::BindingExpired.into());
         }
-        require_emittable_binding(&binding, clock.at())?;
+        require_emittable_binding(&binding, clock.at().max(self.control_now()))?;
         anyhow::ensure!(
             binding.input_epoch == request.expected_input_epoch,
             SessionMessageFailureV1::BindingChanged
