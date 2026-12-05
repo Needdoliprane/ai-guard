@@ -1,5 +1,8 @@
 //! Real runtime checks, deliberately separate from gateway/audit qualification.
 //! Images, session volume, and the source/export evidence directory are retained.
+#[path = "support/resource_names.rs"]
+mod resource_names;
+
 use agentsandbox::{
     runtime::{
         Capture, ContainerPurpose, ContainerSpec, ExecutionResult, NetworkMode, Runtime,
@@ -345,7 +348,7 @@ async fn confinement_case(
     let prepared = prepare_workspace(&source, Limits::default())?;
     let session = Uuid::new_v4();
     observed_session.set(Some(session));
-    let volume = agentsandbox::runtime::volume_name(session);
+    let volume = resource_names::prefix_name(&agentsandbox::runtime::volume_name(session))?;
     eprintln!(
         "retained evidence={} session={} volume={}",
         evidence.display(),
@@ -442,7 +445,7 @@ async fn confinement_case(
         vec!["/bin/sleep".into(), "60".into()],
         NetworkMode::None,
     )?;
-    let rejected_name = rejected_probe.name();
+    let rejected_name = resource_names::prefix_name(&rejected_probe.name())?;
     let rejected = runtime
         .execute(
             &rejected_probe,
