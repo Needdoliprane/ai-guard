@@ -3230,24 +3230,28 @@ async fn owned_cli_cases(cases: &[CliCase]) -> Result<()> {
                 let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) };
             }
             let waited = timeout(Duration::from_secs(15), broker_child.wait()).await;
-            if case == CliCase::PersonalStop && waited.is_err() {
+            let broker_closed = if case == CliCase::PersonalStop && waited.is_err() {
                 // A failed owner can retain the broker for recovery. This test holds
                 // the direct Child and the captured kernel identity of its guardian.
-                broker_child.kill().await?;
-            }
+                broker_child.kill().await
+            } else {
+                Ok(())
+            };
             let _ = gw.stop().await;
             if case == CliCase::PersonalStop {
-                owned_post_stop::remove_fixture_worker(
+                let worker_removed = owned_post_stop::remove_fixture_worker(
                     &docker_bin,
                     &endpoint,
                     ns_parsed,
                     &install_dir.join("events.sqlite"),
                 )
-                .await?;
+                .await;
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if let Some(guardian) = guardian {
                     guardian.close().await?;
                 }
+                broker_closed?;
+                worker_removed?;
             }
             test_result
         }
