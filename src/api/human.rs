@@ -1566,9 +1566,15 @@ async fn session_prepare_body(
             invalid_session_prepare_request,
         )
         .await?;
-    request
-        .validate()
-        .map_err(|_| invalid_session_prepare_request())?;
+    request.validate().map_err(|_| {
+        if request.conversation.as_ref().is_some_and(|choice| choice.validate().is_err()) {
+            conversation_negotiation_failure(
+                &crate::audit::conversation_capability::ConversationNegotiationError::SelectionMismatch,
+            )
+        } else {
+            invalid_session_prepare_request()
+        }
+    })?;
     Ok(request)
 }
 
