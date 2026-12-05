@@ -236,9 +236,9 @@ pub struct SessionConversationViewV1 {
     pub status: SessionConversationStatusV1,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_reason: Option<SessionConversationClosureV2>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<SessionMessageTimelineV2>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub messages_truncated: bool,
 }
 
