@@ -3,7 +3,7 @@
 // Compile/register the ignored fixture first in Root's admitted QA. This file
 // has not itself been executed merely by being committed.
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { closeSync, createReadStream, constants, fsyncSync, ftruncateSync, openSync, writeSync } from "node:fs";
 import { access, chmod, lstat, open, readdir, realpath, rename, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -11,6 +11,8 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { saveBrowserFailure } from "./browser_failure.mjs";
 import { checkAdminViewport } from "./admin-table-geometry.mjs";
+
+import { openStreamRelay, observeReconnect } from "./owned-stream-cut.mjs";
 
 process.umask(0o077);
 const fixtureMode = process.env.AI_GUARD_OWNED_BROWSER_FIXTURE;
@@ -20,6 +22,12 @@ const usageMode = fixtureMode === "run-usage-v1";
 const membershipMode = fixtureMode === "run-membership-v1";
 const grantMode = fixtureMode === "run-grants-v1";
 const readBudget429Mode = fixtureMode === "run-read-budget-429-v1";
+// These subcases exercise two distinct real conflict/transport boundaries of the existing fixtures.
+const scenario = process.env.AI_GUARD_OWNED_BROWSER_CASE;
+const revisionConflict = scenario === "grant-revision-conflict";
+const reconnectStream = scenario === "established-sse-reconnect";
+const conflictTheme = process.env.AI_GUARD_OWNED_BROWSER_THEME ?? "light";
+let streamRelay, competingGrant;
 const FQN = egressMode
   ? "api::human_sources::tests::owned_browser_fixture::egress::serve_owned_egress_browser_fixture"
   : "api::human_sources::tests::owned_browser_fixture::serve_owned_browser_fixture";
@@ -119,6 +127,8 @@ async function save(name, value) {
 function publishTerminalResult() {
   terminalResult.status = interrupted ? "FAIL_NOT_QUALIFIED" : !fixtureStarted ? "BLOCKED_NOT_RUN"
     : failure || cleanupFailure ? "FAIL_NOT_QUALIFIED"
+    : revisionConflict ? "PASS_OWNED_GRANT_REVISION_CONFLICT"
+    : reconnectStream ? "PASS_OWNED_RECONNECTED_BUSINESS_EVENT"
     : grantMode ? "PASS_OWNED_GRANT_RECOVERY"
     : membershipMode ? "PASS_OWNED_MEMBERSHIP_RECOVERY"
     : usageMode ? "PASS_OWNED_TENANT_USAGE"
@@ -433,7 +443,8 @@ async function egressDomRow({ receipt, kind, label }) {
     await row.locator('[data-label="Décision"]').getByText("Aucune décision de connexion", { exact: true }).waitFor({ timeout: remaining() });
     await row.locator('[data-label="Provenance"]').getByText("observed · couverture native du registre", { exact: true }).waitFor({ timeout: remaining() });
     await row.locator('[data-label="Ressource"]').getByText(ready.resource.resource_id, { exact: true }).waitFor({ timeout: remaining() });
-    must((await row.locator('[data-label="Reçu le"] p').first().innerText()).trim().length > 0, "EGRESS_DOM_RECEIVED_TIME");
+    const timestamp = await row.locator('[data-label="Reçu le"] time').getAttribute("datetime");
+    must(Date.parse(timestamp) === Date.parse(receipt.received_at), "EGRESS_DOM_RECEIVED_TIME");
   }
 }
 
@@ -466,13 +477,20 @@ async function runEgressJournal() {
   stage = "egress_owner_snapshot";
   await openEgressAccount(ready.owner, true);
   const journalStart = requests.length;
-  let body = await readByAction("/api/v1/human/events/recent", 200, () => openDestination("journal", "Journal"));
+  const openJournal = () => readByAction("/api/v1/human/events/recent", 200, () => openDestination("journal", "Journal"));
+  let body;
+  if (reconnectStream) {
+    const restored = await observeReconnect(context, page, streamRelay, openJournal);
+    body = restored.body;
+    observed.reconnect = restored.proof;
+  } else { body = await openJournal(); }
   await egressSnapshot(body, [replacement]);
-  must(countRecent(journalStart) === 1 && streamRequests(journalStart).length === 1 && metadataStreamsOnly(journalStart), "EGRESS_INITIAL_JOURNAL_READ_AND_LIVE");
+  must(countRecent(journalStart) === 1 && streamRequests(journalStart).length === (reconnectStream ? 2 : 1) && metadataStreamsOnly(journalStart), "EGRESS_INITIAL_JOURNAL_READ_AND_LIVE");
 
   stage = "egress_revoke_live";
   const revocation = { kind: "control.egress_policy.revoke_requested", label: "Révocation de politique réseau demandée" };
   const liveStart = requests.length;
+  const revokeRequestedAt = Date.now();
   const { receipt } = await command("revoke_session_policy");
   must(receipt.event_id !== replacement.receipt.event_id && receipt.event_seq > replacement.receipt.event_seq
     && receipt.revision === replacement.receipt.revision && receipt.before_epoch === replacement.receipt.after_epoch, "EGRESS_REVOKE_SAME_POLICY");
@@ -483,6 +501,17 @@ async function runEgressJournal() {
   must((await journalRows().first().getAttribute("data-event-id")) === receipt.event_id, "EGRESS_LIVE_NEWEST_FIRST");
   await egressDomRow({ receipt, ...revocation });
   observed.live_arrival = { event_id: receipt.event_id, recent_reads: countRecent(liveStart), stream_requests: streamRequests(liveStart).length };
+
+  if (reconnectStream) {
+    const [closedStream, liveStream] = streamRelay.streams;
+    const matches = liveStream.events.filter(item => item.id === receipt.event_id && item.kind === revocation.kind);
+    must(streamRelay.streams.length === 2 && !liveStream.invalid && closedStream.events.length === 0 &&
+      matches.length === 1 && uuid(matches[0].read_receipt) && liveStream.opened_ms <= revokeRequestedAt &&
+      !body.items.some(({ metadata }) => metadata.id === receipt.event_id), "POST_RECONNECT_EVENT_PROVENANCE");
+    observed.reconnect.event = { ...matches[0], requested_ms: revokeRequestedAt, received_at: receipt.received_at,
+      committed_sequence: receipt.event_seq, initial_page_reads: countRecent(journalStart), stream_gets: streamRequests(journalStart).length };
+    await screenshot(1440, "light", [page.getByLabel("Jeton d’accès personnel")], arrived, "evenement-reconnecte");
+  }
 
   stage = "egress_refresh_after_live";
   body = await refresh(200);
@@ -571,7 +600,7 @@ async function currentNavigationContrast(width, theme) {
     must(Number.isFinite(ratio) && ratio >= 4.5, "CURRENT_NAVIGATION_TEXT_CONTRAST_BELOW_4_5");
   }
 }
-async function screenshot(width, theme, mask = [], focus) {
+async function screenshot(width, theme, mask = [], focus, label = "owned-snapshot") {
   await page.setViewportSize({ width, height: 1000 });
   if (await page.locator("html").getAttribute("data-theme") !== theme) await button(theme === "dark" ? "Activer le thème sombre" : "Activer le thème clair").click();
   await page.evaluate(() => window.scrollTo(0, 0)); await settle(); await noSecret();
@@ -589,7 +618,7 @@ async function screenshot(width, theme, mask = [], focus) {
       tablesFit: [...document.querySelectorAll(".sv-table")].every((table) => table.scrollWidth <= table.parentElement.clientWidth + 1) };
   });
   must(geometry.document <= width + 1 && geometry.body <= width + 1 && geometry.headingTop >= geometry.dockBottom - 1 && geometry.currentVisible && geometry.tablesFit, "OWNED_VIEW_GEOMETRY");
-  const name = `owned-snapshot-${width}-${theme}.png`;
+  const name = `${label}-${width}-${theme}.png`;
   if (focus) await focus.scrollIntoViewIfNeeded({ timeout: remaining() });
   await page.screenshot({ path: join(artifacts, name), timeout: remaining(), mask }); await chmod(join(artifacts, name), 0o600);
   captures.push({ name, width, theme, geometry, sha256: await shaFile(join(artifacts, name)) });
@@ -939,6 +968,7 @@ async function readGrantReceipt(response, operationId) {
 async function loseFirstGrantResponse(route) {
   try {
     const sent = await grantPost(route.request());
+    if (revisionConflict) return { sent }; // Interrupt before delivery. Only the independent contender will commit.
     const actual = await route.fetch({ maxRedirects: 0, maxRetries: 0, timeout: remaining(12000) });
     try { return { sent, receipt: await readGrantReceipt(actual, sent.operationId) }; }
     finally { await actual.dispose(); }
@@ -1093,6 +1123,21 @@ async function runOwnedMembership() {
   observed.scenario1 = "owned_membership_response_loss_recovery";
 }
 
+async function captureConflictState(state, visible) {
+  for (const [width, height] of [[1440, 900], [375, 812]]) {
+    await page.setViewportSize({ width, height });
+    await settle(); await noSecret();
+    await visible.scrollIntoViewIfNeeded({ timeout: remaining() });
+    const fits = await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1);
+    must(fits && await page.locator("html").getAttribute("data-theme") === conflictTheme, "GRANT_CAPTURE_GEOMETRY");
+    const name = "partage-" + state + "-" + width + "-" + conflictTheme + ".png";
+    const path = join(artifacts, name);
+    await page.screenshot({ path, timeout: remaining(), mask: [page.getByLabel("Jeton d’accès personnel")] });
+    await chmod(path, 0o600);
+    captures.push({ name, width, height, theme: conflictTheme, sha256: await shaFile(path) });
+  }
+}
+
 async function runOwnedGrantRecovery() {
   const identityPath = "/api/v1/human/identity";
   await page.getByLabel("Jeton d’accès personnel").fill(bearer);
@@ -1102,6 +1147,8 @@ async function runOwnedGrantRecovery() {
   await readByAction(summaryPath, 200, () => button("Ouvrir administration · B").click());
   await page.locator('.ov[data-state="ready"]').waitFor({ timeout: remaining() });
 
+  if (revisionConflict && await page.locator("html").getAttribute("data-theme") !== conflictTheme)
+    await button(conflictTheme === "dark" ? "Activer le thème sombre" : "Activer le thème clair").click();
   stage = "owned_grant_prepare";
   const resourcePage = await readByAction("/api/v1/human/resources", 200, () => openDestination("resources", "Ressources"));
   must(resourcePage.context_id === admin.id && resourcePage.authorization_version === admin.authorization_version &&
@@ -1142,6 +1189,17 @@ async function runOwnedGrantRecovery() {
   stage = "owned_grant_review_post_gate";
   must(postedGrantRequests().length === 0, "GRANT_POST_BEFORE_CONFIRMATION");
 
+  if (revisionConflict) {
+    stage = "owned_competing_grant_change";
+    const operationId = randomUUID();
+    const response = await context.request.post(grantEndpoint(), { maxRedirects: 0, maxRetries: 0,
+      headers: { Authorization: "Bearer " + bearer, "X-AiGuard-Context": admin.id },
+      data: { operation_id: operationId, resource: grantRead.resource, expected_revision: grantRead.revision,
+        shares: [{ principal: grantRead.shares[0].principal, permissions: ["metadata", "content"] }] }, timeout: remaining() });
+    try { competingGrant = await readGrantReceipt(response, operationId); }
+    finally { await response.dispose(); }
+  }
+
   stage = "owned_grant_lose_response";
   const endpoint = grantEndpoint();
   const failed = page.waitForEvent("requestfailed", {
@@ -1155,7 +1213,8 @@ async function runOwnedGrantRecovery() {
   const first = await firstGrantPost;
   must(first.sent.request === failedRequest && failedRequest.failure()?.errorText === "net::ERR_FAILED" &&
     first.sent.contextId === admin.id, "GRANT_RESPONSE_LOST_AFTER_INITIAL_CONTEXT_POST");
-  observed.grant_responses_lost = 1;
+  if (revisionConflict) observed.first_request_interrupted_before_delivery = true;
+  else observed.grant_responses_lost = 1;
 
   stage = "owned_grant_revalidate_and_purge";
   const freshIdentity = await revalidated;
@@ -1181,6 +1240,44 @@ async function runOwnedGrantRecovery() {
   const resent = await grantPost(response.request());
   must(resent.contextId === fresh.id && resent.operationId === first.sent.operationId && resent.bytes.equals(first.sent.bytes),
     "GRANT_EXACT_REPLAY_ON_REVALIDATED_CONTEXT");
+  if (revisionConflict) {
+    stage = "owned_grant_conflict";
+    must(competingGrant.operation_id !== resent.operationId && response.status() === 409, "REAL_STALE_RESOURCE_409_REQUIRED");
+    const refused = JSON.parse((await readResponseBody(response)).toString("utf8"));
+    must(refused.error?.code === "conflict" && refused.error.retry_action === "reread" &&
+      refused.error.message.startsWith("The shares changed"), "GRANT_REVISION_CONFLICT_CONTRACT");
+    const stillCurrent = grantAdministrator(await confirmedIdentity);
+    must(stillCurrent.authorization_version === fresh.authorization_version &&
+      same(postedGrantRequests(), [post, post]), "CONFLICT_ON_CURRENT_CONTEXT");
+    const conflict = page.getByRole("dialog", { name: "Conflit sur les partages", exact: true });
+    const readFresh = conflict.getByRole("button", { name: "Relire les ressources", exact: true });
+    await readFresh.waitFor({ timeout: remaining(5000) });
+    await conflict.getByText(/HTTP 409/u).waitFor({ timeout: remaining() });
+    must(await page.locator(".dg-shares, .dg-diff-list").count() === 0 && await retry.count() === 0,
+      "CONFLICT_WITHDRAWS_DRAFT_AND_RETRY");
+    await captureConflictState("conflit", conflict);
+    stage = "owned_grant_conflict_reread";
+    const freshResources = await readByAction("/api/v1/human/resources", 200, () => readFresh.press("Enter"));
+    const index = freshResources.items.findIndex(item => same(item.resource, ready.grant.resource));
+    must(index >= 0 && freshResources.context_id === stillCurrent.id && freshResources.authorization_version === stillCurrent.authorization_version &&
+      freshResources.items[index].revision === competingGrant.grant_revision, "FRESH_RESOURCE_REVISION_REQUIRED");
+    const reread = await readByAction(grantResourcePath(ready.grant.resource), 200,
+      () => page.locator(`[data-focus-key="resource-grants-${index}"]`).press("Enter"));
+    const freshDialog = page.getByRole("dialog", { name: "Partages de la ressource", exact: true });
+    const checked = freshDialog.locator(".dg-share").filter({ hasText: ready.grant.member_display_name })
+      .getByRole("checkbox", { name: "Contenu", exact: true });
+    must(await checked.isChecked({ timeout: remaining() }) && reread.context_id === stillCurrent.id &&
+      reread.revision === competingGrant.grant_revision && reread.authorization_version === stillCurrent.authorization_version,
+      "FRESH_GRANT_CONVERGED");
+    await captureConflictState("relu", freshDialog);
+    observed.grant_conflict = { submitted_revision: grantRead.revision, competing_revision: competingGrant.grant_revision,
+      submitted_operation: resent.operationId, competing_operation: competingGrant.operation_id,
+      conflict_status: response.status(), error_code: refused.error.code, retry_action: refused.error.retry_action,
+      current_admin_context_verified: true, converged_revision: reread.revision,
+      reread_receipt: reread.read_receipt.audit_event_id, content_checkbox_checked: true };
+    observed.scenario1 = "owned_grant_revision_conflict";
+    return;
+  }
   const confirmed = await readGrantReceipt(response, resent.operationId);
   must(sameGrantReceipt(first.receipt, confirmed), "GRANT_REPLAY_RETURNS_ORIGINAL_RECEIPT");
   const confirmation = page.getByText(/^Changement confirmé par le contrôle\./u);
@@ -1198,6 +1295,8 @@ async function runOwnedGrantRecovery() {
 
 try {
   must(fixtureMode === "run-v1" || readBudget429Mode || egressMode || workersMode || usageMode || membershipMode || grantMode, "EXPLICIT_FIXTURE_GUARD_REQUIRED");
+  must(scenario === undefined || revisionConflict && grantMode || reconnectStream && egressMode, "CASE_REQUIRES_MATCHING_FIXTURE");
+  must(["light", "dark"].includes(conflictTheme), "SUPPORTED_THEME_REQUIRED");
   const admittedLinuxArch = process.arch === "arm64" || (!egressMode && process.arch === "x64");
   const admittedLinux = process.platform === "linux" && admittedLinuxArch && process.getuid?.() === 1000 && process.getgid?.() === 1000;
   const admittedMac = process.platform === "darwin" && process.arch === "arm64" && process.geteuid?.() > 0;
@@ -1266,7 +1365,8 @@ try {
   observed.browser_version = browser.version();
   context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, locale: "fr-FR", timezoneId: "UTC", colorScheme: "light",
     ...(restrictedBrowser ? { serviceWorkers: "block" } : {}) });
-  const dashboardOrigin = new URL(ready.dashboard_url).origin;
+  if (reconnectStream) streamRelay = await openStreamRelay(ready.dashboard_url);
+  const dashboardOrigin = streamRelay?.origin ?? new URL(ready.dashboard_url).origin;
   await context.route("**/*", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -1292,7 +1392,7 @@ try {
   page.on("request", (request) => { const url = new URL(request.url()); if (url.pathname.startsWith("/api/v1/human/")) requests.push({ method: request.method(), path: url.pathname + url.search }); });
   page.on("response", (response) => { recordGrantReadStatus(response); const capture = captureResponse(response); capture.catch(() => {}); pendingWires.push(capture); });
   stage = readBudget429Mode ? "login_and_read_budget_429" : grantMode ? "login_and_grants" : membershipMode ? "login_and_membership" : usageMode ? "login_and_usage" : workersMode ? "login_and_workers" : "login_and_snapshot";
-  await page.goto(ready.dashboard_url);
+  await page.goto(dashboardOrigin);
   if (egressMode) await runEgressJournal();
   else if (readBudget429Mode) await runOwnedReadBudget429();
   else if (workersMode) await runOwnedWorkers();
@@ -1310,6 +1410,10 @@ finally {
   }
   try { if (browser) await bounded(browser.close({ reason: "owned snapshot test finished" }), 15000, "BROWSER_CLOSE_DEADLINE"); }
   catch { cleanupFailure = "BROWSER_CLOSE_NOT_ESTABLISHED"; }
+  if (streamRelay) {
+    try { await bounded(streamRelay.close(), 5000, "RELAY_CLOSE_DEADLINE"); }
+    catch { cleanupFailure ??= "RELAY_CLOSE_NOT_ESTABLISHED"; }
+  }
   if (fixtureStarted && fixtureExit === null) {
     try { await command("stop", true); } catch { cleanupFailure ??= "STOP_ACK_NOT_ESTABLISHED"; }
   }
@@ -1376,7 +1480,23 @@ finally {
         observed.membership_browser_receipts = 1;
         observed.membership_sqlite_mutations = 1;
       }
-      if (grantMode && !failure) {
+      if (reconnectStream && !failure) {
+        const batch = byId.get(observed.reconnect.event.read_receipt);
+        must(batch?.action === "stream", "RECONNECTED_BATCH_RECEIPT_IN_SQLITE");
+        observed.reconnect.event.sqlite_receipt_verified = true;
+      }
+      if (revisionConflict && !failure) {
+        const mutation = closedFixture.grant_change;
+        const success = observed.grant_conflict;
+        const posts = wires.filter(wire => wire.method === "POST");
+        must(mutation?.mutation_count === 1 && sameGrantReceipt(grantReceipt(mutation.receipt, competingGrant.operation_id), competingGrant) &&
+          posts.length === 1 && posts[0].status === 409 &&
+          !wires.some(wire => wire.status === 401 || wire.status === 403) &&
+          byId.get(success.reread_receipt)?.action === "grants", "ONLY_COMPETING_CHANGE_COMMITTED_AND_REREAD");
+        success.sqlite_mutations = mutation.mutation_count;
+        success.http_401_or_403 = 0;
+      }
+      if (grantMode && !revisionConflict && !failure) {
         const mutation = closedFixture.grant_change;
         closed(mutation, ["mutation_count", "receipt"], "CLOSED_GRANT_MUTATION");
         must(mutation.mutation_count === 1 && replayedGrantReceipt, "EXACTLY_ONE_DURABLE_GRANT_MUTATION");
@@ -1438,6 +1558,8 @@ finally {
 // No source path, bearer, response body or child diagnostic is printed.
 console.log(interrupted ? "browser_owned_snapshot FAIL INTERRUPTED" : !fixtureStarted ? "browser_owned_snapshot BLOCKED NOT_RUN"
   : failure || cleanupFailure ? "browser_owned_snapshot FAIL; private result retained"
+  : revisionConflict ? "browser_owned_snapshot PASS scenario=grant_revision_conflict"
+  : reconnectStream ? "browser_owned_snapshot PASS scenario=reconnected_business_event"
   : grantMode ? "browser_owned_snapshot PASS scenario=grant_recovery"
   : membershipMode ? "browser_owned_snapshot PASS scenario=membership_recovery"
   : readBudget429Mode ? "browser_owned_snapshot PASS scenario=durable_read_budget_429"
