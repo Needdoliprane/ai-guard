@@ -98,6 +98,7 @@ pub struct ConversationObserveV2 {
     pub link: ConversationLinkV2,
     pub message_operation_id: Uuid,
     pub intent_id: Uuid,
+    #[serde(deserialize_with = "super::egress_decision::deserialize_object")]
     pub observation: ConversationObservationV2,
 }
 
@@ -116,7 +117,19 @@ pub enum ConversationObservationV2 {
         turn_id: String,
         result: ConversationTurnResultV2,
     },
+    #[serde(deserialize_with = "empty_observation")]
     DeliveryUncertain,
+}
+
+// Serde's internally tagged unit variants normally ignore remaining fields.
+// The uncertain observation admits only its tag, just like the closed records
+// for frame completion, acknowledgement and result.
+fn empty_observation<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+
+    Empty::deserialize(deserializer).map(|_| ())
 }
 
 impl ConversationObservationV2 {
@@ -232,6 +245,7 @@ pub struct ConversationObservedV2 {
     pub operation_id: Uuid,
     pub message_operation_id: Uuid,
     pub intent_id: Uuid,
+    #[serde(deserialize_with = "super::egress_decision::deserialize_object")]
     pub observation: ConversationObservationV2,
     pub audit_seq: i64,
     pub audit_hash: String,
@@ -462,6 +476,14 @@ mod tests {
         assert!(parse(extra).is_err());
         let mut positional = base.clone();
         positional["link"] = json!([link.session_id, link.binding_id, link.input_epoch]);
+        assert!(parse(positional).is_err());
+        let mut uncertain = base.clone();
+        uncertain["observation"] = json!({"kind":"delivery_uncertain"});
+        assert!(parse(uncertain.clone()).is_ok());
+        uncertain["observation"]["text"] = json!("body");
+        assert!(parse(uncertain).is_err());
+        let mut positional = base.clone();
+        positional["observation"] = json!(["delivery_uncertain"]);
         assert!(parse(positional).is_err());
         let mut divergent = base;
         divergent["observation"]["turn_id"] = json!("x".repeat(129));

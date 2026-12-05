@@ -383,11 +383,12 @@ fn explicit_conversation_is_pinned_before_execution_and_unknown_clients_are_refu
         });
         assert!(incompatible.validate().is_err());
     }
-    for change in [
-        |template: &mut SessionLaunchTemplateV1| template.command.argv.push("--unexpected".into()),
+    let incompatible_settings: [fn(&mut SessionLaunchTemplateV1); 3] = [
+        |template| template.command.argv.push("--unexpected".into()),
         |template| template.capture_output = true,
         |template| template.runtime_kind = RuntimeKindV1::Podman,
-    ] {
+    ];
+    for change in incompatible_settings {
         let mut incompatible = conversation.clone();
         change(&mut incompatible);
         assert!(incompatible.validate().is_err());
