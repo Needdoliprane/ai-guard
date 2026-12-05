@@ -204,8 +204,10 @@ export class SessionMessageView {
     const status = receipt.status;
     const refresh = button("Relire le statut", "button button-secondary", () => { void this.#refreshStatus(); });
     refresh.dataset.focusKey = "sm-status-refresh"; refresh.disabled = this.reading;
+    const title = el("h3", "", "Consigne enregistrée");
+    title.tabIndex = -1; title.dataset.focusKey = "sm-receipt-title";
     const card = el("div", "panel sl-card",
-      el("div", "sl-card-head", el("h3", "", "Consigne enregistrée"), badge(deliveryLabel[status], MESSAGE_STATUS_BADGE[status]),
+      el("div", "sl-card-head", title, badge(deliveryLabel[status], MESSAGE_STATUS_BADGE[status]),
         receipt.replayed ? badge("Rejeu exact", "blue") : badge("Durable", "teal")),
       el("ol", "sl-delivery",
         el("li", "", el("strong", "", "Consigne humaine"), el("p", "", "Demande enregistrée par le contrôle · audit ", receipt.audit_seq)),
@@ -250,6 +252,8 @@ export class SessionMessageView {
       this.#intent = { content, key: JSON.stringify([destination.sessionId, destination.inputEpoch, content]) };
     }
     const intent = this.#intent;
+    const trigger = document.activeElement as HTMLElement | null;
+    const focusOutcome = this.#form.contains(trigger) && (trigger?.dataset.focusKey === "sm-send" || trigger?.dataset.focusKey === "sm-send-retry");
     const outcome = this.#journey.send(intent.key, (operationId) => this.#host.api.sessionMessageSend(
       { version: 1, operation_id: operationId, session_id: destination.sessionId,
         expected_input_epoch: destination.inputEpoch, content: intent.content }, this.#abort.signal));
@@ -266,7 +270,13 @@ export class SessionMessageView {
     this.#applyPendingDestination();
     if (refusal) this.#host.onDestinationRefused?.(destination, refusal);
     if (!this.#closed) {
+      const active = document.activeElement;
+      const restore = focusOutcome && (active === document.body || !active?.isConnected);
       this.#render();
+      if (restore) {
+        const key = this.hasReceipt ? "sm-receipt-title" : this.outcomeUnknown ? "sm-unknown-refresh" : "sm-content";
+        this.element.querySelector<HTMLElement>(`[data-focus-key="${key}"]`)?.focus();
+      }
       if (this.#journey.receipt) this.#host.onQueued?.(this.#journey.receipt);
     }
   }
