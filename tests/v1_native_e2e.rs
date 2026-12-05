@@ -2581,20 +2581,24 @@ async fn owned_cli_cases(cases: &[CliCase]) -> Result<()> {
             write_private_file(&source_proj.join("app.txt"), b"original-app-content\n")?;
             const ENV_FIXTURE_BYTES: &[u8] = b"SECRET_CANARY=never-export-me-778899\n";
             let env_path = source_proj.join(".env");
-            write_private_file(&env_path, ENV_FIXTURE_BYTES)?;
-            let env_created = fs::symlink_metadata(&env_path)?;
-            ensure!(
-                env_created.file_type().is_file(),
-                "synthetic .env must be a regular file"
-            );
-            let env_identity = (
-                env_created.dev(),
-                env_created.ino(),
-                env_created.len(),
-                env_created.mtime(),
-                env_created.mtime_nsec(),
-                env_created.permissions().mode() & 0o7777,
-            );
+            let env_identity = if case == CliCase::PersonalStop {
+                None
+            } else {
+                write_private_file(&env_path, ENV_FIXTURE_BYTES)?;
+                let env_created = fs::symlink_metadata(&env_path)?;
+                ensure!(
+                    env_created.file_type().is_file(),
+                    "synthetic .env must be a regular file"
+                );
+                Some((
+                    env_created.dev(),
+                    env_created.ino(),
+                    env_created.len(),
+                    env_created.mtime(),
+                    env_created.mtime_nsec(),
+                    env_created.permissions().mode() & 0o7777,
+                ))
+            };
             let env_known_sha256 = hex::encode(Sha256::digest(ENV_FIXTURE_BYTES));
             let snapshot_tree = |dir: &Path| -> Result<Vec<(String, u32, String)>> {
                 let mut entries = Vec::new();
@@ -3190,14 +3194,14 @@ async fn owned_cli_cases(cases: &[CliCase]) -> Result<()> {
                 let env_final = fs::symlink_metadata(&env_path)?;
                 ensure!(
                     env_final.file_type().is_file()
-                        && (
+                        && Some((
                             env_final.dev(),
                             env_final.ino(),
                             env_final.len(),
                             env_final.mtime(),
                             env_final.mtime_nsec(),
                             env_final.permissions().mode() & 0o7777,
-                        ) == env_identity
+                        )) == env_identity
                         && env_known_sha256
                             == hex::encode(Sha256::digest(ENV_FIXTURE_BYTES)),
                     "synthetic .env identity or metadata changed; content remains known from its creation bytes"
