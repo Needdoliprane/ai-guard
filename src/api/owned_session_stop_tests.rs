@@ -103,7 +103,7 @@ async fn stop(
 }
 
 /// Supply a broker test with the actual worker and personal STOP of a native
-/// Store. Verify through the human API that a refused observation held quota.
+/// Store. Read the original reservation and accounting independently after refusal.
 pub(crate) async fn with_stopped_owned_worker_for_test(
     check: impl FnOnce(&crate::control::WorkerV1) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
@@ -127,15 +127,17 @@ pub(crate) async fn with_stopped_owned_worker_for_test(
     assert_eq!(status, StatusCode::OK);
     let transitions = fixture.events_of_kind(TENANT_A, "control.worker.transition")?;
     check(&worker)?;
-    let admin = &local.a_administrator;
-    let context = offered_context(&public, admin, TENANT_A, "administration").await;
-    let read = |path| call(&public, "GET", path, &admin.bearer, Some(&context), None);
-    let (status, quota) = read("/api/v1/human/admin/quota").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(quota["quota"]["held_workers"], "1");
-    let (status, usage) = read("/api/v1/human/admin/usage?limit=10").await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(usage["items"].as_array().unwrap().is_empty());
+    let db = rusqlite::Connection::open_with_flags(
+        fixture.tenant_database(TENANT_A),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let accounting = db.query_row(
+        "SELECT w.state,w.quota_held,(SELECT COUNT(*) FROM worker_allocations WHERE attempt_id=a.attempt_id)
+         FROM workers w JOIN worker_attempts a ON w.worker_id=a.worker_id
+         WHERE w.worker_id=?1 AND a.attempt_id=?2", [&worker.worker_id,&worker.attempt.attempt_id],
+        |r| Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,u32>(2)?)))?;
+    assert_eq!(accounting, ("running".into(), true, 0));
+    assert!(transitions > 0);
     assert_eq!(
         fixture.events_of_kind(TENANT_A, "control.worker.transition")?,
         transitions

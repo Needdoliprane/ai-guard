@@ -1172,7 +1172,7 @@ impl NativeBrokerFixture {
         })
     }
 
-    fn tenant_database(&self, tenant: &str) -> PathBuf {
+    pub(super) fn tenant_database(&self, tenant: &str) -> PathBuf {
         self.root.join("tenants").join(tenant).join("audit.sqlite")
     }
 
