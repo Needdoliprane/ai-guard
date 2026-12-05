@@ -3596,15 +3596,40 @@ async fn admitted_oidc_bearer_serves_summary_and_session_stop_and_closes_on_logo
     assert_eq!(conv["error"]["code"], "permission_denied");
 
     let stop_path = format!("/api/v1/human/owned/sessions/{session_id}/stop");
+    let stop = json!({"version":1,"operation_id":Uuid::new_v4()});
     let (status, stopped) = call_with_context(
         &fixture.public,
         &stop_path,
         Some(&launcher),
-        Some(json!({"version": 1, "operation_id": Uuid::new_v4()})),
+        Some(stop.clone()),
         Some(&context),
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "{stopped}");
     assert_eq!(stopped["session_id"], session_id);
+    let (status, logout) = call(
+        &fixture.public,
+        "/auth/oidc/logout",
+        Some(&launcher),
+        Some(json!({"version":1,"authentication_id":fixture.session_id(&launcher),"generation":1})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(logout["local_session"], "closed");
+    let audited = tenant_a_audit(&fixture.root)?;
+    let replay = call_with_context(
+        &fixture.public,
+        &stop_path,
+        Some(&launcher),
+        Some(stop),
+        Some(&context),
+    )
+    .await?;
+    assert_eq!(
+        error_code(&replay),
+        (StatusCode::UNAUTHORIZED, json!("credential_invalid"))
+    );
+    assert!(replay.1.get("audit_seq").is_none());
+    assert_eq!(tenant_a_audit(&fixture.root)?, audited);
     Ok(())
 }
