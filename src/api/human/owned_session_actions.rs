@@ -48,7 +48,7 @@ pub(super) async fn session_stop(
         return Err(crate::api::human_sources::unavailable());
     }
     let (mut parts, body) = request.into_parts();
-    let proof = VerifiedHuman::from_request_parts_for_writer(&mut parts, &state).await?;
+    let proof = VerifiedHuman::verify_request(&mut parts, &state, HumanWork::Stop).await?;
     let Path(session) = path.map_err(|_| invalid_session_stop_request())?;
     let session_id = crate::control::session_control::canonical_uuid(&session)
         .ok()
@@ -64,18 +64,24 @@ pub(super) async fn session_stop(
     stop.validate()
         .map_err(|_| invalid_session_stop_request())?;
     let selected = headers.clone();
-    run_human_writer(&state, &proof, Some(&headers), move |state, proof| {
-        let (context, tenant, scope) = selected_context_for_writer(&state, &proof, &selected)?;
-        let store = tenant.store.sqlite_api()?;
-        let owned = state
-            .owned_human
-            .as_ref()
-            .ok_or_else(crate::api::human_sources::unavailable)?;
-        let source = owned_context_source(&state, &proof, &tenant)?;
-        let receipt = owned.session_stop(source, store, &scope, session_id, &stop, &|| {
-            session_still_authorized(&state, &proof, &context)
-        })?;
-        Ok(Json(receipt))
-    })
+    run_human_work(
+        &state,
+        &proof,
+        Some(&headers),
+        HumanWork::Stop,
+        move |state, proof| {
+            let (context, tenant, scope) = selected_context_for_writer(&state, &proof, &selected)?;
+            let store = tenant.store.sqlite_api()?;
+            let owned = state
+                .owned_human
+                .as_ref()
+                .ok_or_else(crate::api::human_sources::unavailable)?;
+            let source = owned_context_source(&state, &proof, &tenant)?;
+            let receipt = owned.session_stop(source, store, &scope, session_id, &stop, &|| {
+                session_still_authorized(&state, &proof, &context)
+            })?;
+            Ok(Json(receipt))
+        },
+    )
     .await
 }

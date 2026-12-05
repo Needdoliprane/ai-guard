@@ -31,6 +31,7 @@ interface Handlers {
 const codes = new Set(["authentication_required", "credential_invalid", "credential_expired", "identity_revoked", "context_required",
   "context_invalid", "context_expired", "context_revoked", "permission_denied", "not_found", "invalid_request", "invalid_cursor",
   "capacity_exhausted", "stream_admission_unavailable", "audit_read_budget_exhausted", "identity_unavailable", "audit_unavailable", "conflict", "archived_selection",
+  "conversation_unavailable", "conversation_incompatible",
   // Distinct SendSessionMessage control-plane refusals: unsupported channel, STOP, changed/expired binding, retained
   // delivery uncertainty, and a masking refusal before enqueue. Each stays named, never collapsed into a generic refusal.
   "channel_not_admitted", "session_closed", "binding_changed", "binding_expired", "delivery_unknown", "content_requires_redaction"]);
@@ -389,7 +390,7 @@ export class HumanApiClient {
     try {
       const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES, true);
       return this.#finishRead(parseSessionPrepareReceipt(body.value, { operationId: request.operation_id,
-        launchTargetId: request.launch_target_id, targetRevision: request.expected_target_revision }), snapshot, signal);
+        launchTargetId: request.launch_target_id, targetRevision: request.expected_target_revision, conversation: request.conversation ?? null }), snapshot, signal);
     } catch (error) {
       if (!(error instanceof HumanContractError)) throw error;
       throw new HumanApiError(502, "prepare_receipt_unavailable", "Le reçu de préparation ne peut pas être vérifié.", "retry");

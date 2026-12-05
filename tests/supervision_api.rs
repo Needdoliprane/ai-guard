@@ -312,6 +312,7 @@ fn admission(store: &Store) -> AdmissionV1 {
             audit_hash: decision.hash,
         },
         launch: agentsandbox::control::LaunchSpecV1 {
+            conversation: None,
             version: 1,
             session_id,
             command: request.command.clone(),

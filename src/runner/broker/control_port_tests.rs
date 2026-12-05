@@ -242,6 +242,7 @@ async fn unattached_decision_reservation_and_general_events_are_refused_before_a
     );
     // Even with a committed native launch, human_approved is refused before any exchange.
     let launch = OwnedLaunchCommitmentV1 {
+        conversation: None,
         launch_operation_id: Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap(),
         material_hash: "a".repeat(64),
     };
@@ -508,6 +509,7 @@ async fn owned_decision_and_worker_events_verify_commitments_and_survive_secret_
     let (fake, base) = control(200, decision_result.clone());
     let bound = base
         .with_native_launch(Some(OwnedLaunchCommitmentV1 {
+            conversation: None,
             launch_operation_id: launch_op,
             material_hash: material_hash.clone(),
         }))
@@ -537,6 +539,7 @@ async fn owned_decision_and_worker_events_verify_commitments_and_survive_secret_
     tampered["material_hash"] = json!("e".repeat(64));
     let (_fake, bad_control) = control(200, tampered);
     let bad_bound = bad_control.with_native_launch(Some(OwnedLaunchCommitmentV1 {
+        conversation: None,
         launch_operation_id: launch_op,
         material_hash,
     }));

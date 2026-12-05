@@ -618,12 +618,9 @@ impl<'a> SessionConversationComposerV1<'a> {
                     // the last durably observed status.
                     Err(_) => break,
                 };
-                let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                let Ok(value) = crate::control::session_message::decode_line(&line) else {
                     continue;
                 };
-                if !value.is_object() {
-                    continue;
-                }
                 if !acknowledged {
                     match bound.adapter.reconcile_response(&value) {
                         Some(AckObservationV1::Acknowledged { turn_id }) => {
@@ -696,7 +693,14 @@ impl<'a> SessionConversationComposerV1<'a> {
         session_id: &str,
     ) -> anyhow::Result<SessionConversationBindingV1> {
         canonical_uuid(session_id)?;
-        let epoch = self.write_epoch()?;
+        // Register the waiting writer before the next dispatch reads the
+        // queue. The bounded transition wait covers an already-admitted
+        // ordinary epoch; it grants no permission until the close commits.
+        let epoch = self.owner.write_epoch_blocking(
+            crate::human_authority::MAX_TRANSITION_GATE_WAIT,
+            EPOCH_RETRY_INTERVAL,
+            || {},
+        )?;
         let binding = self.store.close_session_conversation_scoped(
             &epoch,
             self.source,

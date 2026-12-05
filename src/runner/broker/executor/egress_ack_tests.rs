@@ -777,6 +777,7 @@ async fn seed_start_issued(
         decision_request: request.clone(),
         receipt: answer.receipt().clone(),
         launch: LaunchSpecV1 {
+            conversation: None,
             version: 1,
             session_id: intent.session().to_string(),
             command: request.command,

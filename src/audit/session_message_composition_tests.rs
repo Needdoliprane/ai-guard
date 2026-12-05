@@ -203,6 +203,7 @@ fn launched_session(
             &retained.source,
             scope,
             &SessionLaunchPrepareRequestV1 {
+                conversation: None,
                 version: 1,
                 operation_id: Uuid::new_v4(),
                 launch_target_id: target_id,
@@ -930,6 +931,82 @@ fn composition_stop_races_dispatch_without_emitting_after_close() {
         late_emissions, 0,
         "no emission may follow the durable close"
     );
+}
+
+/// A STOP waiting behind an in-flight reader must exclude the next queue
+/// read. Observe the actual gate while its ordinary read epoch is held,
+/// then release that epoch and check the durable close and zero emissions.
+#[test]
+fn composition_waiting_stop_excludes_the_next_queue_reader() {
+    use crate::human_authority::HumanAuthorityFailure;
+    use std::{sync::mpsc, time::Instant};
+
+    let harness = Harness::new();
+    let retained = harness.retained();
+    let (principal, membership) = provision_membership(&retained).unwrap();
+    let scope = personal_scope(&retained, &principal, &membership);
+    let session = launched_session(&retained, &scope, &principal);
+    let session_id = &session.session_id;
+    let composer = SessionConversationComposerV1::new(
+        &retained.store,
+        &retained.owner,
+        &retained.source,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    composer
+        .admit_channel(
+            Uuid::new_v4(),
+            session_id,
+            0,
+            channel_facts("attempt-1"),
+            spawn_fixture("normal"),
+        )
+        .unwrap();
+    let operation = Uuid::new_v4();
+    send_message(
+        &retained,
+        &scope,
+        operation,
+        Uuid::parse_str(session_id).unwrap(),
+        1,
+        "queued for the original channel",
+    )
+    .unwrap();
+
+    let in_flight = retained.owner.try_read_epoch().unwrap();
+    let (started, ready) = mpsc::sync_channel(0);
+    let closed = std::thread::scope(|threads| {
+        let stop = threads.spawn(|| {
+            started.send(()).unwrap();
+            composer.stop(Uuid::new_v4(), session_id)
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !retained.owner.has_writer_waiting() && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let announced = retained.owner.has_writer_waiting();
+        let read_was_refused = matches!(
+            retained.owner.try_read_epoch(),
+            Err(HumanAuthorityFailure::GateBusy)
+        );
+        drop(in_flight);
+        let closed = stop.join().unwrap().unwrap();
+        assert!(
+            announced && read_was_refused,
+            "an ordinary queue read bypassed the waiting STOP"
+        );
+        closed
+    });
+    assert_eq!(closed.status, SessionConversationStatusV1::Closed);
+    assert_eq!(
+        message_failure(&composer.dispatch(session_id).unwrap_err()),
+        Some(SessionMessageFailureV1::SessionClosed)
+    );
+    assert_eq!(kind_count(&retained.store, CONVERSATION_CLOSED_KIND), 1);
+    assert_eq!(kind_count(&retained.store, EMISSION_ISSUED_KIND), 0);
+    assert_eq!(message_status(&retained.store, operation), "queued");
 }
 
 /// An unavailable audit blocks both the emission and the close: no effect,

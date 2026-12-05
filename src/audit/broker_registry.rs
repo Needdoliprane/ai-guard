@@ -10,6 +10,7 @@ mod checkpoint;
 pub(super) mod checkpoint_genesis;
 #[cfg(test)]
 mod checkpoint_tests;
+mod conversation;
 pub(super) mod federation;
 /// Proposed owned broker-supervision Store entries: scoped formats 14/15 only.
 /// These local declarations shadow the glob-imported shared contract module.

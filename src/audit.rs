@@ -169,6 +169,7 @@ pub(crate) fn control_delivery_kind(kind: &str) -> bool {
         .contains(&kind)
 }
 mod broker_registry;
+pub(crate) mod conversation_capability;
 #[cfg(feature = "mysql-storage")]
 pub(crate) use broker_registry::prepared_admin as prepared_broker_admin;
 #[cfg(test)]
@@ -390,9 +391,12 @@ pub struct Store {
     read_test_observer: read_test_observer::ReadTestObserver,
     #[cfg(test)]
     test_clock_offset_seconds: std::sync::atomic::AtomicI64,
+    #[cfg(test)]
+    fail_next_write_commit_for_test: AtomicBool,
 }
 
 struct SupervisionOrigin {
+    conversation_offers: conversation_capability::ConversationOffers,
     state: Mutex<SupervisionLease>,
     capacity: Mutex<capacity::Cache>,
     positive_bindings: arc_swap::ArcSwap<metadata::PositiveBindings>,
@@ -948,10 +952,17 @@ fn validate_schema_for(db: &Connection, admission: CatalogAdmission) -> anyhow::
             (1..=*count).map(move |ordinal| (format!("sqlite_autoindex_{table}_{ordinal}"), *table))
         })
         .collect::<Vec<_>>();
+    let conversation_indexes = if prepare && version == 15 && session_message::indexes::present(db)?
+    {
+        session_message::indexes::INDEXES
+    } else {
+        &[]
+    };
     let inherited_objects = || {
         schema_objects(version, retention, prepare)
             .chain(effect_capability.iter())
             .chain(guard_v1_capability.iter())
+            .chain(conversation_indexes.iter())
     };
     let normalize_inherited: fn(&str) -> String = if native16 {
         normalized_native16_inherited_schema
@@ -977,6 +988,27 @@ fn validate_schema_for(db: &Connection, admission: CatalogAdmission) -> anyhow::
             anyhow::ensure!(
                 sql.as_deref() == Some(*ddl) && table == owner,
                 "unexpected Source16 schema object"
+            );
+            continue;
+        }
+        if let Some((_, _, ddl)) =
+            conversation_indexes
+                .iter()
+                .find(|(kind_expected, name_expected, _)| {
+                    kind == kind_expected && name == name_expected
+                })
+        {
+            let owner = match name.as_str() {
+                "owned_conversation_queue"
+                | "owned_conversation_timeline"
+                | "owned_conversation_principal_pending"
+                | "owned_conversation_session_pending" => "session_messages",
+                "owned_conversation_launch" => "session_launches",
+                _ => "events",
+            };
+            anyhow::ensure!(
+                sql.as_deref() == Some(*ddl) && table == owner,
+                "unexpected conversation catalog object"
             );
             continue;
         }
@@ -1343,6 +1375,7 @@ impl Store {
         let validated =
             validated::ValidatedSnapshot::new(validated_data_version, db.total_changes());
         let supervision_lease = Arc::new(SupervisionOrigin {
+            conversation_offers: Default::default(),
             capacity: Mutex::new(capacity),
             positive_bindings: arc_swap::ArcSwap::from_pointee(positive_bindings),
             state: Mutex::new(SupervisionLease {
@@ -1383,6 +1416,8 @@ impl Store {
             read_test_observer: read_test_observer::ReadTestObserver::default(),
             #[cfg(test)]
             test_clock_offset_seconds: std::sync::atomic::AtomicI64::new(0),
+            #[cfg(test)]
+            fail_next_write_commit_for_test: AtomicBool::new(false),
         }
     }
     pub(super) fn control_now(&self) -> chrono::DateTime<chrono::Utc> {
@@ -2010,6 +2045,14 @@ impl Store {
         // A refusal here rolls back the transaction and discards the prepared
         // capacity snapshot. It says nothing about the Store's integrity.
         check_before_commit(&tx)?;
+        #[cfg(test)]
+        if next_head.0 > tx.lease.floor.0
+            && self
+                .fail_next_write_commit_for_test
+                .swap(false, Ordering::AcqRel)
+        {
+            return Err(anyhow::anyhow!("test injected sqlite commit failure"));
+        }
         let mut committed = false;
         let result = (|| {
             tx.connection.execute_batch("COMMIT")?;

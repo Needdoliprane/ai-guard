@@ -81,6 +81,10 @@ Nouvelle session choisit une cible projet/source opaque autorisée, tâche initi
 
 Le détail d’une session propose une courte consigne seulement selon droits et canal effectifs. Afficher destination session/worker/tentative, limite et état réel : enregistré, transmis, acquitté au protocole ou livraison inconnue ; jamais « exécuté » sur simple écriture. Les anciens batch/TTY incompatibles sont nommés. Préserver le brouillon tant que l’admission durable reste inconnue, empêcher les doubles envois et ne pas relancer après une émission incertaine.
 
+Le catalogue personnel nomme le profil conversationnel proposé par la cible et la révision du client. Une offre périmée donne un motif de refus avant lancement. Dans **Sessions → Canal de conversation**, les reçus successifs identifient la mise en file, l’intention d’émission, le cadre transmis, l’accusé du client et le résultat corrélé. Une consigne en vol au STOP peut encore recevoir une observation sur son époque d’origine. La mention « Livraison incertaine » laisse à l’utilisateur le choix de rédiger une nouvelle consigne dès qu’un canal autorisé est disponible. La zone de saisie mesure les octets UTF-8 et conserve le brouillon et le focus pendant les relectures du canal.
+
+Quand un partage relu avec une identité nominative valide a changé de révision, le dialogue « Conflit sur les partages » affiche le statut HTTP 409. « Relire les ressources » revient à la liste du périmètre autorisé. L’utilisateur peut rouvrir le partage à sa révision courante et vérifier ses permissions avant une nouvelle modification.
+
 LaunchSession, SendSessionMessage, lecture/contenu et ApproveLaunch sont distincts côté serveur. Changement d’identité/périmètre ou révocation purge brouillons, corps, reçus et callbacks périmés. Les contrôles restent accessibles au clavier et dans les thèmes clair/sombre et petits écrans ; conserver OVPT et la retenue visuelle de la supervision.
 
 ## Direction de conception

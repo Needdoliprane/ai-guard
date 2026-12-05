@@ -54,6 +54,12 @@ impl SessionLaunchTargetSelectionV1 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionLaunchPrepareRequestV1 {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::control::owned_conversation::optional_object"
+    )]
+    pub conversation: Option<crate::control::owned_conversation::ConversationSelectionV2>,
     pub version: u32,
     pub operation_id: Uuid,
     pub launch_target_id: Uuid,
@@ -70,6 +76,9 @@ impl SessionLaunchPrepareRequestV1 {
                 && !self.launch_target_id.is_nil()
                 && (1..=i64::MAX as u64).contains(&self.expected_target_revision),
         )?;
+        if let Some(selection) = &self.conversation {
+            selection.validate()?;
+        }
         bounded(&self.expires_at, 40)?;
         chrono::DateTime::parse_from_rfc3339(&self.expires_at)
             .map_err(|_| ControlFailure::InvalidRequest)?;
@@ -109,6 +118,12 @@ impl OidcInitiatorSessionV1 {
 /// event. It confers no grant, reservation or start claim by itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionPrepareReceiptV1 {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::control::owned_conversation::optional_object"
+    )]
+    pub conversation: Option<crate::control::owned_conversation::ConversationSelectionV2>,
     pub version: u32,
     pub operation_id: Uuid,
     /// The preparation's own audit event identifier (never a session id).
@@ -216,6 +231,12 @@ pub enum SessionConversationStatusV1 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionConversationViewV1 {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::control::owned_conversation::optional_object"
+    )]
+    pub conversation: Option<super::owned_conversation::ConversationSelectionV2>,
     pub version: u32,
     pub tenant_id: String,
     pub source_id: String,
@@ -225,6 +246,53 @@ pub struct SessionConversationViewV1 {
     pub protocol: Option<String>,
     pub expires_at: String,
     pub status: SessionConversationStatusV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_reason: Option<SessionConversationClosureV2>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<SessionMessageTimelineV2>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub messages_truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionConversationClosureV2 {
+    Stop,
+    Expired,
+    RightsRevoked,
+    BrokerRotated,
+    AttemptEnded,
+    ChannelLost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMessageFactV2 {
+    Queued,
+    EmissionAuthorized,
+    Transmitted,
+    Acknowledged,
+    TurnResult,
+    DeliveryUncertain,
+    InterruptedByStop,
+    LateAcknowledgement,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionMessageStepV2 {
+    pub state: SessionMessageFactV2,
+    pub audit_seq: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionMessageTimelineV2 {
+    pub operation_id: Uuid,
+    pub input_epoch: u64,
+    pub steps: Vec<SessionMessageStepV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_reason: Option<SessionConversationClosureV2>,
 }
 
 impl SessionConversationBindingV1 {
@@ -338,22 +406,22 @@ pub struct SessionMessageRequestV1 {
     pub content: String,
 }
 
+/// Shared by the enqueue and the authenticated handoff so every accepted
+/// instruction has exactly the same byte and framing limits at delivery.
+pub(crate) fn validate_message_content(content: &str) -> anyhow::Result<()> {
+    invalid(
+        !content.is_empty()
+            && content.len() <= SESSION_MESSAGE_MAX_CONTENT_BYTES
+            && content
+                .chars()
+                .all(|c| !c.is_control() || matches!(c, '\n' | '\t')),
+    )
+}
+
 impl SessionMessageRequestV1 {
     pub fn validate(&self) -> anyhow::Result<()> {
         invalid(self.version == 1 && !self.operation_id.is_nil() && !self.session_id.is_nil())?;
-        // A short plain-text instruction: no NUL or C0 control bytes that a
-        // terminal or a framed protocol could reinterpret. Newline and tab
-        // are the only admitted control characters, so the generic `bounded`
-        // helper (which rejects every control character) does not apply.
-        invalid(
-            !self.content.is_empty()
-                && self.content.len() <= SESSION_MESSAGE_MAX_CONTENT_BYTES
-                && self
-                    .content
-                    .chars()
-                    .all(|c| !c.is_control() || c == '\n' || c == '\t'),
-        )?;
-        Ok(())
+        validate_message_content(&self.content)
     }
 
     /// Canonical fingerprint of the exact intent (including the content),

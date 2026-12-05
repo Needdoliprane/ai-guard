@@ -188,6 +188,7 @@ fn reserve_with_session(
             audit_hash: stored.hash,
         },
         launch: LaunchSpecV1 {
+            conversation: None,
             version: 1,
             session_id: session,
             command: request.command.clone(),

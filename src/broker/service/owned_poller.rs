@@ -11,6 +11,9 @@
 //! the broker leaves recovery, and the local emergency STOP covers recovery.
 use super::*;
 
+#[path = "owned_conversation_recovery.rs"]
+mod conversation_recovery;
+
 /// Pause between two polls of the owned inboxes.
 const OWNED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 /// Pages read from one inbox in one poll, so one profile never starves another.
@@ -111,8 +114,15 @@ impl Service {
     /// profile until shutdown.
     pub(in crate::broker::service) async fn owned_poll_loop(
         self: Arc<Self>,
-        mut shutdown: watch::Receiver<bool>,
+        shutdown: watch::Receiver<bool>,
     ) {
+        tokio::join!(
+            Arc::clone(&self).poll_owned_inboxes(shutdown.clone()),
+            self.conversation_recovery_loop(shutdown),
+        );
+    }
+
+    async fn poll_owned_inboxes(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let Some(channels) = self.registry.owned_executions.get() else {
             return;
         };

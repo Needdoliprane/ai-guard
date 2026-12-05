@@ -14,7 +14,7 @@ use crate::{
 use axum::http::Method;
 use tower::ServiceExt;
 
-async fn call(
+pub(super) async fn call(
     router: &Router,
     method: &str,
     path: &str,
@@ -100,6 +100,49 @@ async fn stop(
         Some(json!({"version": 1, "operation_id": uuid::Uuid::new_v4()})),
     )
     .await
+}
+
+/// Supply a broker test with the actual worker and personal STOP of a native
+/// Store. Read the original reservation and accounting independently after refusal.
+pub(crate) async fn with_stopped_owned_worker_for_test(
+    check: impl FnOnce(&crate::control::WorkerV1) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let fixture = NativeBrokerFixture::with_activated(FollowUp::ExecutionLifecycle)?;
+    let local = fixture.local.as_ref().unwrap();
+    let control = super::super::control_transport::router(fixture.state.clone());
+    let public = crate::api::gateway_router(fixture.state.clone());
+    let broker = &fixture.broker_a.bearer;
+    let (reserved, intent) =
+        super::tests::reserve_launch_via_http(&control, broker, local.a_launch.operation_id)
+            .await?;
+    let worker =
+        super::tests::advance_to_running_via_http(&control, broker, &reserved, &intent).await?;
+    let (status, _) = stop(
+        &public,
+        &local.a_launcher,
+        TENANT_A,
+        &local.a_launch.session_id,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let transitions = fixture.events_of_kind(TENANT_A, "control.worker.transition")?;
+    check(&worker)?;
+    let db = rusqlite::Connection::open_with_flags(
+        fixture.tenant_database(TENANT_A),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let accounting = db.query_row(
+        "SELECT w.state,w.quota_held,(SELECT COUNT(*) FROM worker_allocations WHERE attempt_id=a.attempt_id)
+         FROM workers w JOIN worker_attempts a ON w.worker_id=a.worker_id
+         WHERE w.worker_id=?1 AND a.attempt_id=?2", [&worker.worker_id,&worker.attempt.attempt_id],
+        |r| Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,u32>(2)?)))?;
+    assert_eq!(accounting, ("running".into(), true, 0));
+    assert!(transitions > 0);
+    assert_eq!(
+        fixture.events_of_kind(TENANT_A, "control.worker.transition")?,
+        transitions
+    );
+    Ok(())
 }
 
 fn material_path(launch: uuid::Uuid) -> String {

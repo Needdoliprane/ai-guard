@@ -338,6 +338,7 @@ fn prepare_request(
     expires_at: &str,
 ) -> SessionLaunchPrepareRequestV1 {
     SessionLaunchPrepareRequestV1 {
+        conversation: None,
         version: 1,
         operation_id,
         launch_target_id,

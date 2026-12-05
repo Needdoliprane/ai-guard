@@ -64,6 +64,7 @@ pub(crate) struct NativeOwnedForTest {
     pub(crate) initiator: PrincipalRefV1,
     membership_id: String,
     max_events: u64,
+    profile: crate::audit::fresh_tenant::FreshTenantProfile,
 }
 
 impl NativeOwnedForTest {
@@ -72,6 +73,22 @@ impl NativeOwnedForTest {
     }
 
     pub(crate) fn with_max_events(max_events: u64) -> Self {
+        Self::with_principal(max_events, None)
+    }
+
+    fn with_principal(max_events: u64, principal: Option<PrincipalRefV1>) -> Self {
+        Self::with_profile(
+            max_events,
+            principal,
+            crate::audit::fresh_tenant::FreshTenantProfile::Store15,
+        )
+    }
+
+    fn with_profile(
+        max_events: u64,
+        principal: Option<PrincipalRefV1>,
+        profile: crate::audit::fresh_tenant::FreshTenantProfile,
+    ) -> Self {
         let directory = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
@@ -81,7 +98,7 @@ impl NativeOwnedForTest {
         let sources: Vec<HumanSourceDescriptorV1> = ["A", "B"]
             .into_iter()
             .map(|tenant| {
-                Store::create_fresh_owned_tenant(
+                Store::create_fresh_owned_tenant_with_profile(
                     &root
                         .path()
                         .join(format!("tenant-{}.sqlite", tenant.to_ascii_lowercase())),
@@ -90,6 +107,7 @@ impl NativeOwnedForTest {
                     Redactor::new(vec![]),
                     max_events,
                     AuditCapacityPolicyV1::resolved(max_events),
+                    profile,
                 )
                 .unwrap()
             })
@@ -136,12 +154,13 @@ impl NativeOwnedForTest {
             files,
             bundle: None,
             installation,
-            initiator: PrincipalRefV1::HumanLocal {
+            initiator: principal.unwrap_or_else(|| PrincipalRefV1::HumanLocal {
                 installation_id: installation.to_string(),
                 account_id: Uuid::new_v4().to_string(),
-            },
+            }),
             membership_id: Uuid::new_v4().to_string(),
             max_events,
+            profile,
         };
         native.open();
         native.enroll_initiator();
@@ -172,18 +191,29 @@ impl NativeOwnedForTest {
                 )
             })
             .collect::<BTreeMap<_, _>>();
-        self.bundle = Some(HumanOwnedStartupBundle::open_native_sqlite(
-            HumanOwnedStartupRequest {
-                manifest: self.manifest.clone(),
-                configuration: HumanSourcesConfigurationV1::new(
-                    self.closure.sources.clone(),
-                    self.closure.configuration.clone(),
-                    self.files.clone(),
-                )
-                .unwrap(),
-                sources,
-            },
-        )?);
+        let request = HumanOwnedStartupRequest {
+            manifest: self.manifest.clone(),
+            configuration: HumanSourcesConfigurationV1::new(
+                self.closure.sources.clone(),
+                self.closure.configuration.clone(),
+                self.files.clone(),
+            )?,
+            sources,
+        };
+        self.bundle = Some(match self.profile {
+            crate::audit::fresh_tenant::FreshTenantProfile::Store15 => {
+                HumanOwnedStartupBundle::open_native_sqlite(request)?
+            }
+            crate::audit::fresh_tenant::FreshTenantProfile::Store16(limits) => {
+                let by_source = self
+                    .closure
+                    .sources
+                    .iter()
+                    .map(|source| (source.source_id, limits))
+                    .collect();
+                HumanOwnedStartupBundle::open_native_sqlite_with_limits(request, &by_source)?
+            }
+        });
         Ok(())
     }
 
@@ -1433,6 +1463,33 @@ fn commit_owned_launch(
     crate::control::session_control::SessionLaunchReceiptV1,
     crate::control::session_execution::SessionLaunchTemplateV1,
 ) {
+    commit_launch_with_channel(
+        native,
+        principal,
+        membership_id,
+        membership_revision,
+        broker_id,
+        (egress, None),
+        initiator,
+    )
+}
+
+fn commit_launch_with_channel(
+    native: &NativeOwnedForTest,
+    principal: &PrincipalRefV1,
+    membership_id: &str,
+    membership_revision: u64,
+    broker_id: Uuid,
+    channel: (
+        Option<crate::control::EgressLaunchV1>,
+        Option<crate::control::owned_conversation::ConversationSelectionV2>,
+    ),
+    initiator: &crate::audit::session_prepare::LaunchInitiator,
+) -> (
+    crate::control::session_control::SessionLaunchReceiptV1,
+    crate::control::session_execution::SessionLaunchTemplateV1,
+) {
+    let (egress, conversation) = channel;
     use crate::control::{
         NetworkV1, RestartPolicyV1, RuntimeKindV1,
         session_control::{
@@ -1446,9 +1503,14 @@ fn commit_owned_launch(
     let store = native.store("A");
     let target_id = Uuid::new_v4();
     let template = SessionLaunchTemplateV1 {
+        conversation: conversation.clone(),
         version: 1,
         command: crate::model::CommandSpec {
-            argv: vec!["/bin/echo".into(), "sandbox-ok".into()],
+            argv: if conversation.is_some() {
+                vec![crate::control::owned_conversation::PEER_PROGRAM.into()]
+            } else {
+                vec!["/bin/echo".into(), "sandbox-ok".into()]
+            },
             cwd: "/workspace".into(),
         },
         profile: if egress.is_some() {
@@ -1503,6 +1565,11 @@ fn commit_owned_launch(
             )
             .unwrap();
     }
+    let mut launch_capabilities =
+        std::collections::BTreeSet::from([HumanCapabilityV1::LaunchSession]);
+    if conversation.is_some() {
+        launch_capabilities.insert(HumanCapabilityV1::SendSessionMessage);
+    }
     let scope_and_gen = || {
         let epoch = native.bundle().owner.try_read_epoch().unwrap();
         let access = HumanSourceAccess::read(&epoch, &source).unwrap();
@@ -1517,7 +1584,7 @@ fn commit_owned_launch(
             .unwrap();
         if matches!(principal, PrincipalRefV1::HumanOidc { .. }) {
             scope = scope
-                .restrict_capabilities([HumanCapabilityV1::LaunchSession].into_iter().collect())
+                .restrict_capabilities(launch_capabilities.clone())
                 .unwrap();
         }
         let generation = store.modern_discovery_generation(&access).unwrap();
@@ -1537,6 +1604,7 @@ fn commit_owned_launch(
                 },
                 &scope,
                 &SessionLaunchPrepareRequestV1 {
+                    conversation,
                     version: 1,
                     operation_id: Uuid::new_v4(),
                     launch_target_id: target_id,
@@ -1681,6 +1749,24 @@ fn produce_owned_decision(
     material_hash: &str,
     oidc: Option<OidcInitiatorAdmits<'_>>,
 ) -> crate::control::session_execution::OwnedInitialDecisionResultV1 {
+    produce_owned_decision_with_policy(
+        native,
+        token,
+        launch_op,
+        material_hash,
+        oidc,
+        &policy::Policy::default(),
+    )
+}
+
+fn produce_owned_decision_with_policy(
+    native: &NativeOwnedForTest,
+    token: &str,
+    launch_op: Uuid,
+    material_hash: &str,
+    oidc: Option<OidcInitiatorAdmits<'_>>,
+    policy: &policy::Policy,
+) -> crate::control::session_execution::OwnedInitialDecisionResultV1 {
     let source = native.source("A");
     let store = native.store("A");
     let facts = OwnedRetainedSourceFacts::from_token(&source).unwrap();
@@ -1706,7 +1792,7 @@ fn produce_owned_decision(
             request,
             request_hash,
         } => {
-            let decision = policy::evaluate(&policy::Policy::default(), &request);
+            let decision = policy::evaluate(policy, &request);
             let epoch = native.bundle().owner.try_read_epoch().unwrap();
             let access = HumanSourceAccess::read(&epoch, &source).unwrap();
             store
@@ -2103,6 +2189,7 @@ fn native_store16_admits_reservation_claim_and_owned_egress_channel_open_preserv
         },
         membership_id: Uuid::new_v4().to_string(),
         max_events: MAX_EVENTS,
+        profile: FreshTenantProfile::Store16(limits_value),
     };
     native.enroll_initiator();
     native.set_capabilities(
@@ -5814,6 +5901,16 @@ fn drive_owned_worker_to_running_for_test(
     reserved: &OwnedSupervisedReservationResultV1,
     intent_hash: &str,
 ) -> (WorkerV1, crate::control::RuntimeInspectionV1) {
+    drive_owned_worker_to_running_with_login(native, bearer, reserved, intent_hash, None)
+}
+
+fn drive_owned_worker_to_running_with_login(
+    native: &NativeOwnedForTest,
+    bearer: &str,
+    reserved: &OwnedSupervisedReservationResultV1,
+    intent_hash: &str,
+    oidc: Option<OidcInitiatorAdmits<'_>>,
+) -> (WorkerV1, crate::control::RuntimeInspectionV1) {
     use crate::control::{
         ArmSubjectV1, HelperPermissionV1, HelperPurposeV1, ImportVerificationReportV1,
         RuntimeInspectionV1, RuntimeObservationV1, RuntimeStatusV1, WorkerTransitionV1,
@@ -5847,7 +5944,7 @@ fn drive_owned_worker_to_running_for_test(
                     expected_revision: worker.revision,
                     transition,
                 },
-                None,
+                oidc,
             )
             .unwrap()
             .unwrap()
@@ -5864,7 +5961,7 @@ fn drive_owned_worker_to_running_for_test(
                 &facts,
                 &id,
                 arm,
-                None,
+                oidc,
             )
             .unwrap()
             .unwrap()
@@ -5932,7 +6029,7 @@ fn drive_owned_worker_to_running_for_test(
                     arm_receipt: import_armed.receipt.clone(),
                     clock_check: clock_at(100_000_000_001),
                 },
-                None,
+                oidc,
             )
             .unwrap()
             .unwrap();
@@ -6032,7 +6129,7 @@ fn drive_owned_worker_to_running_for_test(
                     arm_receipt: verify_armed.receipt.clone(),
                     clock_check: clock_at(100_000_000_003),
                 },
-                None,
+                oidc,
             )
             .unwrap()
             .unwrap();
@@ -6133,7 +6230,7 @@ fn drive_owned_worker_to_running_for_test(
                     arm_receipt: worker_armed.receipt,
                     clock_check: clock_at(100_000_000_011),
                 },
-                None,
+                oidc,
             )
             .unwrap()
             .unwrap()
@@ -6665,3 +6762,9 @@ fn v15_post_startclaim_indoubt_operator_settlement_releases_quota_and_legacy_ind
         Some(&ControlFailure::Conflict)
     );
 }
+
+#[path = "owned_conversation_capability_tests.rs"]
+mod conversation_capability_tests;
+
+#[path = "owned_conversation_tests.rs"]
+mod conversation_tests;

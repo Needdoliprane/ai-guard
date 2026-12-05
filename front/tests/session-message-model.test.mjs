@@ -29,7 +29,7 @@ test("le corps est fermé et porte l’intention exacte : session, époque épin
 });
 
 test("les bornes du corps et du contenu sont celles du contrôle", () => {
-  assert.equal(SESSION_MESSAGE_CONTENT_BYTES, 8192); assert.equal(SESSION_MESSAGE_BODY_BYTES, 16384);
+  assert.equal(SESSION_MESSAGE_CONTENT_BYTES, 8192); assert.equal(SESSION_MESSAGE_BODY_BYTES, 50176);
   assert.throws(() => sessionMessageBody(request({ operation_id: "00000000-0000-0000-0000-000000000000" })), HumanContractError);
   assert.throws(() => sessionMessageBody(request({ session_id: "session-1" })), HumanContractError);
   assert.throws(() => sessionMessageBody(request({ expected_input_epoch: -1 })), HumanContractError);

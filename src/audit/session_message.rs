@@ -23,6 +23,34 @@ use crate::identity::{
 };
 use uuid::Uuid;
 
+pub(crate) mod expiry;
+pub(in crate::audit) mod indexes;
+pub(in crate::audit) mod owned;
+pub(in crate::audit) mod pending;
+mod rights;
+mod timeline;
+
+#[cfg(test)]
+pub(in crate::audit) fn legacy_deadline_witness(
+    db: &Connection,
+    session: Uuid,
+    session_deadline: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<(
+    Option<crate::control::session_control::SessionConversationClosureV2>,
+    String,
+)> {
+    let (json, seq): (String, i64) = db.query_row(
+        "SELECT binding_json,event_seq FROM session_conversations WHERE session_id=?1",
+        [session.to_string()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut previous: SessionConversationBindingV1 = serde_json::from_str(&json)?;
+    previous.expires_at = session_deadline.to_owned();
+    let fence = timeline::observed_fence(db, &previous, &stored_event(db, seq)?, now)?;
+    Ok((fence.closed.map(|(reason, _)| reason), fence.expires_at))
+}
+
 pub(crate) const ENQUEUED_KIND: &str = "control.session_message.enqueued";
 pub(crate) const EMISSION_ISSUED_KIND: &str = "control.session_message.emission_issued";
 pub(crate) const TRANSMITTED_KIND: &str = "control.session_message.transmitted";
@@ -117,6 +145,10 @@ pub(crate) fn tables_present(db: &Connection) -> anyhow::Result<bool> {
 #[serde(deny_unknown_fields)]
 struct Enqueued {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owned_binding_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_session: Option<crate::control::session_control::OidcInitiatorSessionV1>,
     operation_id: String,
     principal_key: String,
     membership_id: String,
@@ -133,6 +165,8 @@ struct Enqueued {
 #[serde(deny_unknown_fields)]
 struct EmissionIssued {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owned_operation_id: Option<Uuid>,
     operation_id: String,
     session_id: String,
     principal_key: String,
@@ -145,6 +179,8 @@ struct EmissionIssued {
 #[serde(deny_unknown_fields)]
 struct Transmitted {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owned_operation_id: Option<Uuid>,
     operation_id: String,
     session_id: String,
 }
@@ -153,6 +189,8 @@ struct Transmitted {
 #[serde(deny_unknown_fields)]
 struct Acknowledged {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owned_operation_id: Option<Uuid>,
     operation_id: String,
     session_id: String,
     ack: SessionMessageAckV1,
@@ -166,6 +204,8 @@ struct ConversationChanged {
     session_id: String,
     input_hash: String,
     binding: SessionConversationBindingV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expiry: Option<expiry::Fact>,
 }
 
 /// Replay validation of one `control.session_message.*` event inside the
@@ -189,6 +229,26 @@ pub(crate) fn validate_replay_event(db: &Connection, stored: &StoredEvent) -> an
         ENQUEUED_KIND => {
             let record: Enqueued = serde_json::from_value(stored.event.data.clone())?;
             session_bound(&record.session_id)?;
+            if let Some(binding) = record.owned_binding_id {
+                let (opening, opened) =
+                    owned::stored_record(db, binding)?.ok_or(IdentityFailureV1::Conflict)?;
+                anyhow::ensure!(
+                    opening.seq < stored.seq
+                        && opened.link.binding_id == binding
+                        && opened.link.input_epoch == record.input_epoch
+                        && opened.link.session_id.to_string() == record.session_id
+                        && matches!(
+                            opened.request,
+                            crate::control::owned_conversation::OwnedConversationRequestV2::Open(_)
+                        )
+                        && stored.event.id
+                            == message_event_id(
+                                ENQUEUED_ID_DOMAIN,
+                                canonical(&record.operation_id)?
+                            ),
+                    IdentityFailureV1::Conflict
+                );
+            }
             anyhow::ensure!(
                 record.version == 1
                     && canonical(&record.operation_id).is_ok()
@@ -198,6 +258,10 @@ pub(crate) fn validate_replay_event(db: &Connection, stored: &StoredEvent) -> an
                     && crate::control::hash(&record.input_hash).is_ok()
                     && crate::control::hash(&record.content_hash).is_ok()
                     && crate::control::hash(&record.binding_fingerprint).is_ok()
+                    && record
+                        .sender_session
+                        .as_ref()
+                        .is_none_or(|session| session.validate().is_ok())
                     && record.content_bytes > 0
                     && record.content_bytes
                         <= crate::control::session_control::SESSION_MESSAGE_MAX_CONTENT_BYTES
@@ -254,9 +318,56 @@ pub(crate) fn validate_replay_event(db: &Connection, stored: &StoredEvent) -> an
                     && chrono::DateTime::parse_from_rfc3339(&record.binding.expires_at).is_ok(),
                 "invalid session conversation record"
             );
-            let _ = db;
+            if let Some(fact) = &record.expiry {
+                expiry::validate(db, stored, &record, fact)?;
+            } else {
+                // A central clock observation has its own operation/event
+                // identity. Its evidence cannot disappear into a v1 close.
+                anyhow::ensure!(
+                    stored.event.id != record.operation_id,
+                    IdentityFailureV1::Conflict
+                );
+            }
         }
+        indexes::KIND => indexes::validate(db, stored)?,
+        owned::OPERATION_KIND => owned::validate_record(db, stored)?,
+        owned::REFERENCE_KIND => owned::validate_reference(db, stored)?,
         _ => anyhow::bail!("unknown session message event kind"),
+    }
+    if matches!(
+        stored.event.kind.as_str(),
+        EMISSION_ISSUED_KIND | TRANSMITTED_KIND | ACKNOWLEDGED_KIND
+    ) {
+        owned::validate_projection(db, stored)?;
+    }
+    Ok(())
+}
+
+/// Cold integrity verification also checks the retained business projection.
+/// During a live transaction the immutable facts are validated individually
+/// before their companion projection has been inserted.
+pub(in crate::audit) fn validate_committed_event(
+    db: &Connection,
+    stored: &StoredEvent,
+) -> anyhow::Result<()> {
+    validate_replay_event(db, stored)?;
+    if stored.event.kind == ENQUEUED_KIND && stored.event.data.get("owned_binding_id").is_some() {
+        let id: Uuid = serde_json::from_value(stored.event.data["operation_id"].clone())?;
+        let row = message_row(db, &id.to_string())?.ok_or(IdentityFailureV1::Conflict)?;
+        let checked = read_message_receipt(db, id, &row)?;
+        anyhow::ensure!(
+            checked.audit_seq == stored.seq
+                && checked.audit_hash == stored.hash
+                && stored.event.data["content_bytes"].as_u64()
+                    == Some(u64::try_from(row.content.len())?)
+                && crate::control::content_hash(
+                    "ai-guard:session-message-content:v1",
+                    &row.content
+                )? == checked.content_hash,
+            IdentityFailureV1::Conflict
+        );
+    } else if stored.event.kind == owned::OPERATION_KIND {
+        owned::validate_committed_projection(db, stored)?;
     }
     Ok(())
 }
@@ -394,6 +505,7 @@ fn read_message_receipt(
         ENQUEUED_KIND,
     )?;
     let record: Enqueued = serde_json::from_value(enqueue.event.data)?;
+    pending::validate(tx, row, &record)?;
     anyhow::ensure!(
         enqueue.hash == row.event_hash
             && record.principal_key == row.principal_key
@@ -488,11 +600,21 @@ fn update_status(
     ack: Option<SessionMessageAckV1>,
 ) -> anyhow::Result<SessionMessageReceiptV1> {
     let receipt = receipt_with(row, status, ack, false)?;
+    let original: serde_json::Value = serde_json::from_str(&row.receipt_json)?;
+    let mut projection = serde_json::to_value(&receipt)?;
+    if let Some(id) = original.get("owned_binding_id") {
+        projection["owned_binding_id"] = id.clone();
+        projection["owned_pending"] = if status == SessionMessageStatusV1::Acknowledged {
+            serde_json::json!(0)
+        } else {
+            original["owned_pending"].clone()
+        };
+    }
     tx.execute(
         "UPDATE session_messages SET status=?1,receipt_json=?2 WHERE operation_id=?3",
         params![
             status_str(status),
-            serde_json::to_string(&receipt)?,
+            serde_json::to_string(&projection)?,
             operation_id
         ],
     )?;
@@ -688,6 +810,7 @@ impl Store {
             source,
             scope,
             request,
+            None,
             expected,
             |_| Ok(()),
         )
@@ -704,6 +827,7 @@ impl Store {
         source: &crate::human_authority::OwnedSourceToken,
         scope: &AuthorizedScopeV1,
         request: &SessionMessageRequestV1,
+        sender: Option<crate::control::session_control::OidcInitiatorSessionV1>,
         expected: HumanDiscoveryGeneration,
         mut still_authorized: impl FnMut(&CheckedTransaction<'_>) -> anyhow::Result<()>,
     ) -> anyhow::Result<(SessionMessageReceiptV1, Option<HumanDiscoveryGeneration>)> {
@@ -731,6 +855,17 @@ impl Store {
         let content_hash = request.content_hash()?;
         let operation_id = request.operation_id.to_string();
         let principal_key = current.principal().key()?;
+        let owned_channel = timeline::selection(&tx, &session_id)?.is_some();
+        if owned_channel {
+            anyhow::ensure!(
+                sender.is_some() == matches!(current.principal(), PrincipalRefV1::HumanOidc { .. })
+                    && sender
+                        .as_ref()
+                        .is_none_or(|session| session.validate().is_ok()),
+                IdentityFailureV1::PermissionDenied
+            );
+        }
+
         // An exact replay reconciles a lost response: it serves the retained
         // result to its still-authorized nominative initiator in the same
         // organization and session even if the channel has since closed or
@@ -744,11 +879,8 @@ impl Store {
                 failure(IdentityFailureV1::PermissionDenied)
             );
             anyhow::ensure!(row.input_hash == input_hash, IdentityFailureV1::Conflict);
-            let event = stored_event(&tx, row.event_seq)?;
-            anyhow::ensure!(event.hash == row.event_hash, IdentityFailureV1::Conflict);
+            let receipt = read_message_receipt(&tx, request.operation_id, &row)?;
             still_authorized(&tx)?;
-            let mut receipt: SessionMessageReceiptV1 = serde_json::from_str(&row.receipt_json)?;
-            receipt.replayed = true;
             return Ok((receipt, None));
         }
         // A new enqueue revalidates the retained binding (STOP, deadline, epoch
@@ -760,33 +892,54 @@ impl Store {
             failure(IdentityFailureV1::PermissionDenied)
         );
         require_unstopped(&tx, &session_id)?;
-        require_emittable_binding(&binding, clock.at())?;
+        if owned_channel
+            && binding.status == SessionConversationStatusV1::Closed
+            && expiry::latest_projection_is_expired(&tx, &session_id)?
+        {
+            return Err(SessionMessageFailureV1::BindingExpired.into());
+        }
+        if !owned_channel || binding.status != SessionConversationStatusV1::Active {
+            require_emittable_binding(&binding, clock.at())?;
+        }
         anyhow::ensure!(
             binding.input_epoch == request.expected_input_epoch,
             SessionMessageFailureV1::BindingChanged
         );
+        if owned_channel && binding.status != SessionConversationStatusV1::Active {
+            return Err(SessionMessageFailureV1::ChannelNotAdmitted.into());
+        }
+        let owned_binding_id = if owned_channel {
+            let observed_at = clock.at().max(self.control_now());
+            match pending::opened(&tx, &binding, observed_at)? {
+                pending::Availability::Open(id) => Some(id),
+                pending::Availability::Elapsed(observed) => {
+                    let expired = self.record_input_expiry_in(&tx, &clock, &observed)?;
+                    workload::validate_fresh_control_time(&tx, &clock)?;
+                    self.commit_checked_guarded(tx, |tx| still_authorized(tx))?;
+                    return Err(if expired {
+                        SessionMessageFailureV1::BindingExpired
+                    } else {
+                        SessionMessageFailureV1::SessionClosed
+                    }
+                    .into());
+                }
+            }
+        } else {
+            None
+        };
         // The approved masking policy must preserve the instruction exactly;
         // otherwise it is refused with a fixed reason before enqueue.
+        let content_preserved = if owned_channel {
+            self.redactor.preserves_session_message(&request.content)
+        } else {
+            self.redactor.text(&request.content) == request.content
+        };
         anyhow::ensure!(
-            self.redactor.text(&request.content) == request.content,
+            content_preserved,
             SessionMessageFailureV1::ContentRequiresRedaction
         );
         // Bounded unresolved work per session and per principal.
-        let unresolved_session: i64 = tx.query_row(
-            "SELECT count(*) FROM session_messages WHERE session_id=?1 AND status!='acknowledged'",
-            [&session_id],
-            |r| r.get(0),
-        )?;
-        let unresolved_principal: i64 = tx.query_row(
-            "SELECT count(*) FROM session_messages WHERE principal_key=?1 AND status!='acknowledged'",
-            [&principal_key],
-            |r| r.get(0),
-        )?;
-        anyhow::ensure!(
-            unresolved_session < MAX_UNRESOLVED_PER_SESSION
-                && unresolved_principal < MAX_UNRESOLVED_PER_PRINCIPAL,
-            SessionMessageFailureV1::CapacityExhausted
-        );
+        pending::require_room(&tx, &session_id, &principal_key, clock.at())?;
         let binding_fingerprint = binding.fingerprint()?;
         let mut event = Event::new(ENQUEUED_KIND);
         event.id = message_event_id(ENQUEUED_ID_DOMAIN, request.operation_id);
@@ -795,6 +948,8 @@ impl Store {
         event.session_id = Some(session_id.clone());
         event.data = serde_json::to_value(Enqueued {
             version: 1,
+            owned_binding_id,
+            sender_session: if owned_channel { sender } else { None },
             operation_id: operation_id.clone(),
             principal_key: principal_key.clone(),
             membership_id: current.membership_id().to_string(),
@@ -828,6 +983,11 @@ impl Store {
             audit_hash: stored.hash.clone(),
             replayed: false,
         };
+        let mut projection = serde_json::to_value(&receipt)?;
+        if let Some(id) = owned_binding_id {
+            projection["owned_binding_id"] = serde_json::to_value(id)?;
+            projection["owned_pending"] = serde_json::json!(1);
+        }
         tx.execute(
             "INSERT INTO session_messages(operation_id,session_id,input_hash,content_hash,principal_key,membership_id,organization_scope,binding_fingerprint,input_epoch,content,status,event_seq,event_hash,receipt_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![
@@ -844,7 +1004,7 @@ impl Store {
                 status_str(SessionMessageStatusV1::Queued),
                 stored.seq,
                 stored.hash,
-                serde_json::to_string(&receipt)?,
+                serde_json::to_string(&projection)?,
             ],
         )?;
         // The enqueue changes no identity authorization revision.
@@ -882,6 +1042,20 @@ impl Store {
         scope: &AuthorizedScopeV1,
         session_id: &str,
     ) -> anyhow::Result<SessionConversationViewV1> {
+        match self.inspect_session_conversation(access, scope, session_id)? {
+            expiry::Inspection::Ready(view) => Ok(view),
+            expiry::Inspection::Elapsed(_) => {
+                Err(crate::human_authority::HumanAuthorityFailure::StorageUnavailable.into())
+            }
+        }
+    }
+
+    pub(crate) fn inspect_session_conversation(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        scope: &AuthorizedScopeV1,
+        session_id: &str,
+    ) -> anyhow::Result<expiry::Inspection> {
         crate::control::session_control::canonical_uuid(session_id)
             .map_err(|_| failure(IdentityFailureV1::InvalidRequest))?;
         self.with_modern_read(access, |tx| {
@@ -934,7 +1108,29 @@ impl Store {
                     && binding.source_id == namespace,
                 "session conversation projection payload mismatch"
             );
-            Ok(SessionConversationViewV1 {
+            let conversation = timeline::selection(tx, session_id)?;
+            let (fence, messages, messages_truncated) = if conversation.is_some() {
+                let clock = workload::control_time_at(tx, self.control_now())?;
+                let mut fence = timeline::admitted_fence(tx, &binding, &event, clock.at())?;
+                if let Some(observed) = expiry::elapsed(tx, &binding, &event, &fence, clock.at())? {
+                    return Ok(expiry::Inspection::Elapsed(observed));
+                }
+                // A preparation has no admitted input epoch to close.
+                if binding.status == SessionConversationStatusV1::Prepared
+                    && fence.closed == Some((crate::control::session_control::SessionConversationClosureV2::Expired, None))
+                {
+                    fence.closed = None;
+                }
+                let (messages, truncated) = timeline::messages(tx, &binding, fence.closed)?;
+                (fence, messages, truncated)
+            } else {
+                (timeline::EpochFence { closed: None, expires_at: binding.expires_at.clone() }, Vec::new(), false)
+            };
+            Ok(expiry::Inspection::Ready(SessionConversationViewV1 {
+                conversation,
+                closed_reason: fence.closed.map(|(reason, _)| reason),
+                messages,
+                messages_truncated,
                 version: binding.version,
                 tenant_id: binding.tenant_id,
                 source_id: binding.source_id,
@@ -942,9 +1138,9 @@ impl Store {
                 input_epoch: binding.input_epoch,
                 provider: binding.provider,
                 protocol: binding.protocol,
-                expires_at: binding.expires_at,
-                status: binding.status,
-            })
+                expires_at: fence.expires_at,
+                status: if fence.closed.is_some() {SessionConversationStatusV1::Closed} else {binding.status},
+            }))
         })
     }
 
@@ -961,6 +1157,10 @@ impl Store {
             if !super::session_prepare::installed(tx)? {
                 return Err(failure(IdentityFailureV1::MigrationRequired));
             }
+            anyhow::ensure!(
+                timeline::selection(tx, session_id)?.is_none(),
+                SessionMessageFailureV1::ChannelNotAdmitted
+            );
             let binding =
                 conversation_row(tx, session_id)?.ok_or(failure(IdentityFailureV1::NotFound))?;
             anyhow::ensure!(
@@ -986,6 +1186,7 @@ impl Store {
             if !super::session_prepare::installed(tx)? {
                 return Err(failure(IdentityFailureV1::MigrationRequired));
             }
+            anyhow::ensure!(timeline::selection(tx, session_id)?.is_none(),SessionMessageFailureV1::ChannelNotAdmitted);
             let binding =
                 conversation_row(tx, session_id)?.ok_or(failure(IdentityFailureV1::NotFound))?;
             anyhow::ensure!(
@@ -1036,6 +1237,10 @@ impl Store {
         }
         let operation_id = command.operation_id.to_string();
         let row = message_row(&tx, &operation_id)?.ok_or(failure(IdentityFailureV1::NotFound))?;
+        anyhow::ensure!(
+            timeline::selection(&tx, &row.session_id)?.is_none(),
+            SessionMessageFailureV1::ChannelNotAdmitted
+        );
         // A retained issue is never re-emitted, whatever the current status.
         let issue_id = message_event_id(EMISSION_ID_DOMAIN, command.operation_id);
         anyhow::ensure!(
@@ -1058,6 +1263,7 @@ impl Store {
         event.session_id = Some(row.session_id.clone());
         event.data = serde_json::to_value(EmissionIssued {
             version: 1,
+            owned_operation_id: None,
             operation_id: operation_id.clone(),
             session_id: row.session_id.clone(),
             principal_key: row.principal_key.clone(),
@@ -1108,6 +1314,10 @@ impl Store {
             }
             let row = message_row(tx, &emission.operation_id.to_string())?
                 .ok_or(failure(IdentityFailureV1::NotFound))?;
+            anyhow::ensure!(
+                timeline::selection(tx, &row.session_id)?.is_none(),
+                SessionMessageFailureV1::ChannelNotAdmitted
+            );
             let clock = workload::capture_control_time(tx)?;
             let expires_at = revalidate_emission_binding(
                 tx,
@@ -1153,6 +1363,10 @@ impl Store {
         }
         let row = message_row(&tx, &operation_id.to_string())?
             .ok_or(failure(IdentityFailureV1::NotFound))?;
+        anyhow::ensure!(
+            timeline::selection(&tx, &row.session_id)?.is_none(),
+            SessionMessageFailureV1::ChannelNotAdmitted
+        );
         let event_id = message_event_id(TRANSMITTED_ID_DOMAIN, operation_id);
         if event_by_id(&tx, &event_id)?.is_some() {
             let mut receipt: SessionMessageReceiptV1 = serde_json::from_str(&row.receipt_json)?;
@@ -1175,6 +1389,7 @@ impl Store {
         event.session_id = Some(row.session_id.clone());
         event.data = serde_json::to_value(Transmitted {
             version: 1,
+            owned_operation_id: None,
             operation_id: operation_id.to_string(),
             session_id: row.session_id.clone(),
         })?;
@@ -1224,6 +1439,10 @@ impl Store {
         }
         let row = message_row(&tx, &operation_id.to_string())?
             .ok_or(failure(IdentityFailureV1::NotFound))?;
+        anyhow::ensure!(
+            timeline::selection(&tx, &row.session_id)?.is_none(),
+            SessionMessageFailureV1::ChannelNotAdmitted
+        );
         let event_id = message_event_id(ACKNOWLEDGED_ID_DOMAIN, operation_id);
         if let Some(stored) = event_by_id(&tx, &event_id)? {
             let record: Acknowledged = serde_json::from_value(stored.event.data.clone())?;
@@ -1259,6 +1478,7 @@ impl Store {
         event.session_id = Some(row.session_id.clone());
         event.data = serde_json::to_value(Acknowledged {
             version: 1,
+            owned_operation_id: None,
             operation_id: operation_id.to_string(),
             session_id: row.session_id.clone(),
             ack: ack.clone(),
@@ -1296,6 +1516,10 @@ impl Store {
         let input_hash = command.input_hash()?;
         let event_id = message_event_id(CONVERSATION_BIND_ID_DOMAIN, command.operation_id);
         self.with_modern_read(&access, |tx| {
+            anyhow::ensure!(
+                timeline::selection(tx, &command.session_id)?.is_none(),
+                SessionMessageFailureV1::ChannelNotAdmitted
+            );
             retained_conversation_bind(tx, &event_id, &input_hash)
         })
     }
@@ -1323,6 +1547,10 @@ impl Store {
         if !super::session_prepare::installed(&tx)? {
             return Err(failure(IdentityFailureV1::MigrationRequired));
         }
+        anyhow::ensure!(
+            timeline::selection(&tx, &command.session_id)?.is_none(),
+            SessionMessageFailureV1::ChannelNotAdmitted
+        );
         let input_hash = command.input_hash()?;
         let event_id = message_event_id(CONVERSATION_BIND_ID_DOMAIN, command.operation_id);
         if let Some(binding) = retained_conversation_bind(&tx, &event_id, &input_hash)? {
@@ -1365,6 +1593,7 @@ impl Store {
             session_id: command.session_id.clone(),
             input_hash,
             binding: binding.clone(),
+            expiry: None,
         })?;
         let original = serde_json::to_value(&event)?;
         let (event, payload) = self.prepare_event(event)?;
@@ -1408,6 +1637,10 @@ impl Store {
         if !super::session_prepare::installed(&tx)? {
             return Err(failure(IdentityFailureV1::MigrationRequired));
         }
+        anyhow::ensure!(
+            timeline::selection(&tx, &command.session_id)?.is_none(),
+            SessionMessageFailureV1::ChannelNotAdmitted
+        );
         let input_hash = command.input_hash()?;
         let event_id = message_event_id(
             b"ai-guard:session-conversation-close:v1",
@@ -1437,6 +1670,7 @@ impl Store {
             session_id: command.session_id.clone(),
             input_hash,
             binding: binding.clone(),
+            expiry: None,
         })?;
         let original = serde_json::to_value(&event)?;
         let (event, payload) = self.prepare_event(event)?;

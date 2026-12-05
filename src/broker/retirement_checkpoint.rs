@@ -448,6 +448,7 @@ mod tests {
                 audit_hash: "b".repeat(64),
             },
             launch: LaunchSpecV1 {
+                conversation: None,
                 version: 1,
                 session_id: Uuid::from_u128(72).to_string(),
                 command: CommandSpec {

@@ -1,6 +1,9 @@
 // French presentation helpers for control-plane error messages, context expiry countdowns, and plain-text bidi isolation.
 // Pure: no DOM, no CSS, no network, no clock.
 
+export const CONVERSATION_INCOMPATIBLE = "Le profil, le protocole ou la révision du client diffère du choix retenu pour cette cible.";
+export const CONVERSATION_UNAVAILABLE = "Le broker n’a pas annoncé un adaptateur conversationnel compatible.";
+
 const EXACT_MESSAGES: Readonly<Record<string, string>> = {
   "Select a current authorized context.": "Choisissez un contexte autorisé en cours de validité.",
   "The selected human source coverage is unavailable.": "La couverture de la source humaine sélectionnée est indisponible.",
@@ -65,6 +68,8 @@ export function translateControlError(error: unknown): string {
 }
 
 export function translateControlMessage(message: string, code?: string): string {
+  if (code === "conversation_unavailable") return CONVERSATION_UNAVAILABLE;
+  if (code === "conversation_incompatible") return CONVERSATION_INCOMPATIBLE;
   const trimmed = message.trim();
   if (!trimmed) return (code && CODE_FALLBACKS[code]) || "Une erreur est survenue côté contrôle.";
   const exact = EXACT_MESSAGES[trimmed];

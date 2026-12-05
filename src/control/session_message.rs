@@ -50,6 +50,7 @@ fn deserialize_optional_jsonrpc<'de, D: serde::Deserializer<'de>>(
 }
 
 pub mod claude;
+pub mod peer;
 
 /// Upper bound of one framed conversation line (request or response). A frame
 /// beyond this bound is refused, never partially written or read.
@@ -62,6 +63,21 @@ const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 const CHILD_REAP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const CODEX_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CODEX_HANDSHAKE_MAX_NOTIFICATIONS: usize = 32;
+
+/// Decode one complete JSONL frame. Both provider codecs require unique keys,
+/// including inside nested correlation objects.
+pub(crate) fn decode_line(line: &str) -> anyhow::Result<Value> {
+    invalid(line.len() <= MAX_FRAME_BYTES)?;
+    let payload = line
+        .strip_suffix('\n')
+        .ok_or(super::ControlFailure::InvalidRequest)?;
+    let payload = payload.strip_suffix('\r').unwrap_or(payload);
+    invalid(!payload.contains(['\r', '\n']))?;
+    let frame = crate::json::decode_unique(payload.as_bytes(), 64)
+        .map_err(|_| super::ControlFailure::InvalidRequest)?;
+    invalid(frame.is_object())?;
+    Ok(frame)
+}
 
 /// The exact `turn/start` request the control writes for one instruction. The
 /// control correlates it locally by `rpc_id`; the operation identity and the
@@ -76,11 +92,7 @@ pub struct TurnRequestV1 {
 impl TurnRequestV1 {
     pub fn validate(&self) -> anyhow::Result<()> {
         bounded(&self.thread_id, 128)?;
-        invalid(
-            !self.text.is_empty()
-                && self.text.len() <= super::session_control::SESSION_MESSAGE_MAX_CONTENT_BYTES,
-        )?;
-        Ok(())
+        super::session_control::validate_message_content(&self.text)
     }
 
     /// The complete JSON-RPC frame, newline-terminated by the transport.
@@ -144,22 +156,37 @@ pub fn observe_response(frame: &Value, issued_rpc_id: u64) -> AckObservationV1 {
     if id != issued_rpc_id {
         return AckObservationV1::DiscordantId;
     }
-    if frame.get("error").is_some() {
-        return AckObservationV1::Rejected;
+    if frame.get("method").is_some() || frame.get("params").is_some() {
+        return AckObservationV1::Malformed;
     }
-    let turn_id = frame
-        .get("result")
-        .and_then(|result| result.get("turn"))
-        .and_then(|turn| turn.get("id"))
-        .and_then(Value::as_str);
-    match turn_id {
-        Some(turn_id) if !turn_id.is_empty() && turn_id.len() <= 128 => {
-            AckObservationV1::Acknowledged {
-                turn_id: turn_id.to_string(),
-            }
-        }
-        _ => AckObservationV1::Malformed,
+    if let Some(error) = frame.get("error") {
+        return if frame.get("result").is_none()
+            && error["code"].is_i64()
+            && error["message"].is_string()
+        {
+            AckObservationV1::Rejected
+        } else {
+            AckObservationV1::Malformed
+        };
     }
+    match codex_turn(&frame["result"]["turn"]) {
+        Some((turn_id, _)) => AckObservationV1::Acknowledged {
+            turn_id: turn_id.to_owned(),
+        },
+        None => AckObservationV1::Malformed,
+    }
+}
+
+fn codex_turn(value: &Value) -> Option<(&str, &str)> {
+    let id = value["id"].as_str()?;
+    let status = value["status"].as_str()?;
+    (bounded(id, 128).is_ok()
+        && value["items"].is_array()
+        && matches!(
+            status,
+            "completed" | "interrupted" | "failed" | "inProgress"
+        ))
+    .then_some((id, status))
 }
 
 /// Parse one observed notification against the exact acknowledged turn id.
@@ -173,17 +200,23 @@ pub fn observe_outcome(frame: &Value, acknowledged_turn_id: &str) -> OutcomeObse
     if frame.get("method").and_then(Value::as_str) != Some("turn/completed") {
         return OutcomeObservationV1::NotAnOutcome;
     }
-    let turn = frame.get("params").and_then(|params| params.get("turn"));
-    let turn_id = turn.and_then(|turn| turn.get("id")).and_then(Value::as_str);
-    match turn_id {
-        Some(turn_id) if turn_id == acknowledged_turn_id => OutcomeObservationV1::Completed {
-            turn_id: turn_id.to_string(),
-            status: turn
-                .and_then(|turn| turn.get("status"))
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string(),
-        },
+    if frame.get("id").is_some() || frame.get("result").is_some() || frame.get("error").is_some() {
+        return OutcomeObservationV1::NotAnOutcome;
+    }
+    let params = &frame["params"];
+    if !params["threadId"]
+        .as_str()
+        .is_some_and(|id| bounded(id, 128).is_ok())
+    {
+        return OutcomeObservationV1::DivergentProvenance;
+    }
+    match codex_turn(&params["turn"]) {
+        Some((turn_id, status)) if turn_id == acknowledged_turn_id && status != "inProgress" => {
+            OutcomeObservationV1::Completed {
+                turn_id: turn_id.to_owned(),
+                status: status.to_owned(),
+            }
+        }
         _ => OutcomeObservationV1::DivergentProvenance,
     }
 }
@@ -289,6 +322,9 @@ impl ConversationAdapterV1 {
         let turn_id = pending.acknowledged_turn_id.as_deref()?;
         let observation = observe_outcome(frame, turn_id);
         if let OutcomeObservationV1::Completed { .. } = &observation {
+            if frame["params"]["threadId"].as_str() != Some(pending.thread_id.as_str()) {
+                return Some(OutcomeObservationV1::DivergentProvenance);
+            }
             if pending.completed {
                 return None;
             }
@@ -538,19 +574,14 @@ impl StdioConversation {
             let line = self.read_line(remaining)?;
             // Only unit-test re-execs may emit harness text on stdout. It is
             // never accepted as identity evidence; production rejects it.
-            if serde_json::from_str::<Value>(&line).is_err() {
-                #[cfg(test)]
+            #[cfg(test)]
+            if !line.trim_start().starts_with('{') {
                 continue;
-                #[cfg(not(test))]
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "non-JSON Codex stdout frame",
-                ));
             }
-            // Once a line is JSON, enforce the closed envelope (including
-            // duplicate known fields). `result` remains open for Codex's
-            // useful response fields.
-            let frame = serde_json::from_str::<CodexJsonRpcFrameV1>(&line).map_err(|_| {
+            let value = decode_line(&line).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid Codex JSON frame")
+            })?;
+            let frame = serde_json::from_value::<CodexJsonRpcFrameV1>(value).map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid Codex JSON-RPC envelope",

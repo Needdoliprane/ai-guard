@@ -13,6 +13,7 @@ fn id(text: &str) -> Uuid {
 
 fn template() -> SessionLaunchTemplateV1 {
     SessionLaunchTemplateV1 {
+        conversation: None,
         version: 1,
         command: CommandSpec {
             argv: vec!["/bin/true".into()],
@@ -334,4 +335,62 @@ fn launch_template_with_broker_proxy_egress_validates_observe_and_enforces_admit
     let mut bad_net = t.clone();
     bad_net.network = NetworkV1::Bridge;
     assert!(bad_net.validate().is_err());
+}
+
+#[test]
+fn explicit_conversation_is_pinned_before_execution_and_unknown_clients_are_refused() {
+    use crate::control::owned_conversation::{
+        ConversationProtocolV2, ConversationSelectionV2, PEER_PROGRAM, PROFILE,
+    };
+    let mut batch = template();
+    batch.command.argv = vec![PEER_PROGRAM.into()];
+    let batch_json = serde_json::to_value(&batch).unwrap();
+    assert!(batch_json.get("conversation").is_none());
+    let old: SessionLaunchTemplateV1 = serde_json::from_value(batch_json).unwrap();
+    assert_eq!(batch.template_hash().unwrap(), old.template_hash().unwrap());
+    let mut conversation = batch.clone();
+    conversation.conversation = Some(ConversationSelectionV2 {
+        profile: PROFILE.into(),
+        protocol: ConversationProtocolV2::DeterministicPeerV1,
+        client_revision: "1".into(),
+    });
+    let spec = conversation
+        .launch_spec(id(SESSION), id(AUTHORITY), &"c".repeat(64))
+        .unwrap();
+    assert_eq!(spec.conversation, conversation.conversation);
+    assert!(!batch.admits(&spec).unwrap());
+    assert!(conversation.admits(&spec).unwrap());
+    assert_ne!(
+        conversation.template_hash().unwrap(),
+        batch.template_hash().unwrap()
+    );
+
+    for change in [
+        (
+            crate::broker_registry::owned_execution::OWNED_EXECUTION_PROFILE_V1,
+            ConversationProtocolV2::DeterministicPeerV1,
+            "1",
+        ),
+        (PROFILE, ConversationProtocolV2::DeterministicPeerV1, "2"),
+        (PROFILE, ConversationProtocolV2::CodexAppServerV2, "1"),
+        (PROFILE, ConversationProtocolV2::ClaudeStreamJson, "1"),
+    ] {
+        let mut incompatible = conversation.clone();
+        incompatible.conversation = Some(ConversationSelectionV2 {
+            profile: change.0.into(),
+            protocol: change.1,
+            client_revision: change.2.into(),
+        });
+        assert!(incompatible.validate().is_err());
+    }
+    let incompatible_settings: [fn(&mut SessionLaunchTemplateV1); 3] = [
+        |template| template.command.argv.push("--unexpected".into()),
+        |template| template.capture_output = true,
+        |template| template.runtime_kind = RuntimeKindV1::Podman,
+    ];
+    for change in incompatible_settings {
+        let mut incompatible = conversation.clone();
+        change(&mut incompatible);
+        assert!(incompatible.validate().is_err());
+    }
 }

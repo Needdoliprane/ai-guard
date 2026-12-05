@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     broker_registry::{
-        owned_execution::OwnedExecutionTargetV1, owned_supervision::OwnedBrokerOperationV2,
+        owned_execution::conversation::ExecutionTarget, owned_supervision::OwnedBrokerOperationV2,
     },
     control::kubernetes_session::owned::{
         OwnedKubernetesSessionOperationV2, OwnedKubernetesSessionTargetV2,
@@ -115,9 +115,9 @@ pub(super) fn owned_broker_request(request: &Request) -> bool {
 /// Produced only here after owned execution authentication and admission to
 /// the tenant's execution capacity, for the exactly classified target.
 #[derive(Clone, Copy)]
-pub(super) struct OwnedExecutionRoute(OwnedExecutionTargetV1);
+pub(super) struct OwnedExecutionRoute(ExecutionTarget);
 impl OwnedExecutionRoute {
-    pub(super) fn target(self) -> OwnedExecutionTargetV1 {
+    pub(super) fn target(self) -> ExecutionTarget {
         self.0
     }
 }
@@ -129,10 +129,9 @@ pub(super) fn owned_execution_request(request: &Request) -> bool {
         return false;
     };
     let target = route.target();
-    let operation = target.operation();
-    request.method().as_str() == operation.method()
+    request.method().as_str() == target.method()
         && request.uri().query().is_none()
-        && matched_template(request).is_some_and(|path| path == operation.gateway_template())
+        && matched_template(request).is_some_and(|path| path == target.gateway_template())
         && request
             .extensions()
             .get::<Arc<auth::owned_broker_supervision::execution::OwnedBrokerExecutionWork>>()
@@ -160,6 +159,7 @@ pub(super) struct ControlCapacity {
     presence: Arc<Semaphore>,
     broker_sessions: Arc<Semaphore>,
     broker_executions: Arc<Semaphore>,
+    conversations: Arc<Semaphore>,
     worker_relay: Arc<Semaphore>,
 }
 impl ControlCapacity {
@@ -169,6 +169,8 @@ impl ControlCapacity {
             presence: Arc::new(Semaphore::new(BROKER_PRESENCE)),
             broker_sessions: Arc::new(Semaphore::new(BROKER_SESSION_OPERATIONS)),
             broker_executions: Arc::new(Semaphore::new(BROKER_EXECUTION_OPERATIONS)),
+            // Conversation polls never occupy the broker STOP inbox budget.
+            conversations: Arc::new(Semaphore::new(2)),
             worker_relay: Arc::new(Semaphore::new(WORKER_RELAY_OPERATIONS)),
         }
     }
@@ -256,7 +258,7 @@ async fn gate(State(state): State<GatewayState>, request: Request, next: Next) -
     );
     let owned_session = owned_session_target.as_ref().map(|target| target.operation);
     let owned_execution =
-        OwnedExecutionTargetV1::classify(request.method().as_str(), request.uri().path());
+        ExecutionTarget::classify(request.method().as_str(), request.uri().path());
     if state.owned_human.is_none()
         && (owned_broker.is_some() || owned_session.is_some() || owned_execution.is_some())
     {
@@ -329,7 +331,7 @@ async fn gate(State(state): State<GatewayState>, request: Request, next: Next) -
     } else if let Some(operation) = owned_session {
         operation.request_limit()
     } else if let Some(target) = owned_execution {
-        target.operation().request_limit()
+        target.request_limit()
     } else {
         MAX_BODY
     };
@@ -371,23 +373,31 @@ async fn gate(State(state): State<GatewayState>, request: Request, next: Next) -
         ControlRouteIdentity::BrokerExecution => {
             // The classification is the same exact target; any divergence is
             // refused before authentication, capacity or body polling.
-            if owned_execution.is_none() {
+            let Some(target) = owned_execution else {
                 return refused(
                     StatusCode::NOT_FOUND,
                     "unknown_control_route",
                     "Unknown control transport route.",
                 );
-            }
+            };
             let identity = match auth::owned_broker_supervision::execution::authenticate(
                 &state,
                 &parts.headers,
+                target,
             )
             .await
             {
                 Ok(identity) => identity,
-                Err(code) => return super::owned_executions::refusal(code).into_response(),
+                Err(code) => {
+                    return super::owned_executions::refusal_for(code, target.profile())
+                        .into_response();
+                }
             };
-            let capacity = identity.tenant().control_capacity.broker_executions.clone();
+            let limits = &identity.tenant().control_capacity;
+            let capacity = match target {
+                ExecutionTarget::Conversation { .. } => limits.conversations.clone(),
+                ExecutionTarget::V1(_) => limits.broker_executions.clone(),
+            };
             owned_execution_identity = Some(identity);
             capacity
         }

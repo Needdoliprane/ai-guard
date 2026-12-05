@@ -20,6 +20,7 @@ export interface SessionMessageHost {
   /** A refusal whose reason could not be read: the host reads the identity again and withdraws what became forbidden. */
   onAccessDoubt: () => void;
   onReadStateChange: () => void;
+  onQueued?: (receipt: SessionMessageReceipt) => void;
   onDestinationRefused?: (destination: SessionMessageDestination, code: MessageDestinationRefusal) => void;
   now?: () => number;
 }
@@ -30,7 +31,7 @@ function row(label: string, value: HTMLElement | string) {
 }
 function badge(label: string, tone = "neutral") { return el("span", `badge badge-${tone}`, label); }
 const deliveryLabel: Record<SessionMessageStatus, string> = {
-  queued: "En file", transmitted: "Transmise", acknowledged: "Acquittée", unknown: "Livraison inconnue",
+  queued: "En file", transmitted: "Transmise", acknowledged: "Acquittée", unknown: "Livraison incertaine",
 };
 
 export class SessionMessageView {
@@ -75,6 +76,11 @@ export class SessionMessageView {
   get outcomeUnknown() { return this.#journey.phase === "unknown" && this.#journey.operationId !== null; }
   get hasReceipt() { return this.#journey.receipt !== null; }
   start() { this.#render(); }
+  compose() {
+    if (this.#closed || !this.#channelCurrent || this.reading || this.outcomeUnknown) return;
+    if (this.hasReceipt) this.#reset();
+    else this.#contentInput.focus();
+  }
   setChannelCurrent(current: boolean) {
     if (this.#channelCurrent === current) return;
     this.#channelCurrent = current;
@@ -103,7 +109,7 @@ export class SessionMessageView {
   }
   close() {
     this.#closed = true; this.#abort.abort();
-    this.#intent = null; this.#journey.reset(); this.element.replaceChildren();
+    this.#contentInput.value = ""; this.#intent = null; this.#journey.reset(); this.element.replaceChildren();
   }
   #now() { return this.#host.now?.() ?? Date.now(); }
   #say(text: string | null) { if (text && this.#said !== text) { this.#said = text; this.#announce.textContent = text; } }
@@ -132,7 +138,7 @@ export class SessionMessageView {
       this.#destinationCard(),
       this.#field,
       el("details", "", el("summary", "", "Enregistrement de la consigne"),
-        el("p", "field-help", "Le contrôle revérifie vos droits et le canal, puis masque les secrets avant l’enregistrement. Le texte reste dans les données du tenant. L’audit conserve le reçu.")),
+        el("p", "field-help", "Le contrôle vérifie vos droits et refuse les textes sensibles qui ne peuvent pas être conservés fidèlement. Le reçu d’audit contient seulement des métadonnées.")),
       !offers.send ? el("p", "control-error", "Ce contexte n’offre pas l’envoi de consigne : aucune requête n’est émise. La lecture, l’administration et l’approbation de lancement ne l’impliquent pas. Faites vérifier vos droits.") : null,
       expired ? el("p", "control-error", "L’échéance d’origine de la session est dépassée : elle garde priorité sur toute nouvelle consigne. Relisez la session.") : null,
       el("div", "sl-actions", send, this.outcomeUnknown ? null : reset)];
@@ -198,8 +204,10 @@ export class SessionMessageView {
     const status = receipt.status;
     const refresh = button("Relire le statut", "button button-secondary", () => { void this.#refreshStatus(); });
     refresh.dataset.focusKey = "sm-status-refresh"; refresh.disabled = this.reading;
+    const title = el("h3", "", "Consigne enregistrée");
+    title.tabIndex = -1; title.dataset.focusKey = "sm-receipt-title";
     const card = el("div", "panel sl-card",
-      el("div", "sl-card-head", el("h3", "", "Consigne enregistrée"), badge(deliveryLabel[status], MESSAGE_STATUS_BADGE[status]),
+      el("div", "sl-card-head", title, badge(deliveryLabel[status], MESSAGE_STATUS_BADGE[status]),
         receipt.replayed ? badge("Rejeu exact", "blue") : badge("Durable", "teal")),
       el("ol", "sl-delivery",
         el("li", "", el("strong", "", "Consigne humaine"), el("p", "", "Demande enregistrée par le contrôle · audit ", receipt.audit_seq)),
@@ -244,6 +252,8 @@ export class SessionMessageView {
       this.#intent = { content, key: JSON.stringify([destination.sessionId, destination.inputEpoch, content]) };
     }
     const intent = this.#intent;
+    const trigger = document.activeElement as HTMLElement | null;
+    const focusOutcome = this.#form.contains(trigger) && (trigger?.dataset.focusKey === "sm-send" || trigger?.dataset.focusKey === "sm-send-retry");
     const outcome = this.#journey.send(intent.key, (operationId) => this.#host.api.sessionMessageSend(
       { version: 1, operation_id: operationId, session_id: destination.sessionId,
         expected_input_epoch: destination.inputEpoch, content: intent.content }, this.#abort.signal));
@@ -259,7 +269,16 @@ export class SessionMessageView {
     const refusal = messageDestinationRefusal(this.#journey.error);
     this.#applyPendingDestination();
     if (refusal) this.#host.onDestinationRefused?.(destination, refusal);
-    if (!this.#closed) this.#render();
+    if (!this.#closed) {
+      const active = document.activeElement;
+      const restore = focusOutcome && (active === document.body || !active?.isConnected);
+      this.#render();
+      if (restore) {
+        const key = this.hasReceipt ? "sm-receipt-title" : this.outcomeUnknown ? "sm-unknown-refresh" : "sm-content";
+        this.element.querySelector<HTMLElement>(`[data-focus-key="${key}"]`)?.focus();
+      }
+      if (this.#journey.receipt) this.#host.onQueued?.(this.#journey.receipt);
+    }
   }
   async #refreshStatus() {
     const destination = this.#destination;

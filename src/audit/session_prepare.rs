@@ -30,7 +30,8 @@ pub(crate) mod targets;
 pub(crate) const GENESIS_KIND: &str = "control.session_prepare.genesis";
 pub(crate) const PREPARED_KIND: &str = "control.session_prepare.prepared";
 pub(crate) const LAUNCHED_KIND: &str = "control.session_prepare.launched";
-const TARGET_PROVISION_KIND: &str = "control.session_prepare.target_provisioned";
+pub(in crate::audit) const TARGET_PROVISION_KIND: &str =
+    "control.session_prepare.target_provisioned";
 const PROTOCOL: &str = "session_prepare_v1";
 const MARKER_VERSION: u32 = 1;
 const LAUNCH_EVENT_DOMAIN: &[u8] = b"ai-guard:session-launch:v1";
@@ -181,6 +182,8 @@ struct Prepared {
     expires_at: String,
     #[serde(default)]
     initiator_session: Option<OidcInitiatorSessionV1>,
+    #[serde(default)]
+    conversation: Option<crate::control::owned_conversation::ConversationSelectionV2>,
 }
 
 /// Who prepares, re-reads or launches, beyond the authorized scope: the
@@ -343,6 +346,10 @@ pub(crate) fn validate_replay_event(db: &Connection, stored: &StoredEvent) -> an
                     && !record.organization_scope.is_empty()
                     && !record.input_hash.is_empty()
                     && chrono::DateTime::parse_from_rfc3339(&record.expires_at).is_ok()
+                    && record
+                        .conversation
+                        .as_ref()
+                        .is_none_or(|selected| selected.validate().is_ok())
                     && record
                         .initiator_session
                         .as_ref()
@@ -551,6 +558,15 @@ impl Store {
             "session launch target requires redaction"
         );
         let stored = self.append_authorized_in_transaction(&tx, event, payload, &clock)?;
+        if command
+            .target
+            .execution
+            .as_ref()
+            .and_then(|execution| execution.template.conversation.as_ref())
+            .is_some()
+        {
+            self.install_conversation_indexes(&tx, &clock, &stored)?;
+        }
         tx.execute(
             "INSERT INTO session_launch_targets(launch_target_id,revision,tenant_id,organization_scope,active,payload_json,event_seq) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(launch_target_id) DO UPDATE SET revision=excluded.revision,tenant_id=excluded.tenant_id,organization_scope=excluded.organization_scope,active=excluded.active,payload_json=excluded.payload_json,event_seq=excluded.event_seq",
             params![
@@ -683,6 +699,28 @@ impl Store {
             request.launch_target_id,
             request.selection()?,
         )?;
+        let conversation = target
+            .execution
+            .as_ref()
+            .and_then(|execution| execution.template.conversation.as_ref());
+        anyhow::ensure!(
+            conversation == request.conversation.as_ref(),
+            super::conversation_capability::ConversationNegotiationError::SelectionMismatch
+        );
+        if conversation.is_some() {
+            anyhow::ensure!(
+                current.has_capability(HumanCapabilityV1::SendSessionMessage),
+                IdentityFailureV1::PermissionDenied
+            );
+            let execution = target
+                .execution
+                .as_ref()
+                .ok_or(IdentityFailureV1::Conflict)?;
+            anyhow::ensure!(
+                self.conversation_capable(&tx, &execution.broker_id.to_string(), clock.at())?,
+                super::conversation_capability::ConversationNegotiationError::BrokerUnavailable
+            );
+        }
         let principal_key = current.principal().key()?;
         let mut event = Event::new(PREPARED_KIND);
         event.id = preparation_event_id(request.operation_id);
@@ -701,6 +739,9 @@ impl Store {
             "input_hash": input_hash,
             "expires_at": retained_expiry,
         });
+        if let Some(conversation) = conversation {
+            event.data["conversation"] = serde_json::to_value(conversation)?;
+        }
         if let Some(session) = &initiator.oidc_session {
             event.data["initiator_session"] = serde_json::to_value(session)?;
         }
@@ -890,6 +931,29 @@ impl Store {
             target.revision == request.expected_target_revision,
             IdentityFailureV1::Conflict
         );
+        let prepared: Prepared = serde_json::from_value(preparation_event.event.data)?;
+        anyhow::ensure!(
+            target
+                .execution
+                .as_ref()
+                .and_then(|execution| execution.template.conversation.as_ref())
+                == prepared.conversation.as_ref(),
+            IdentityFailureV1::Conflict
+        );
+        if prepared.conversation.is_some() {
+            anyhow::ensure!(
+                current.has_capability(HumanCapabilityV1::SendSessionMessage),
+                IdentityFailureV1::PermissionDenied
+            );
+            let execution = target
+                .execution
+                .as_ref()
+                .ok_or(IdentityFailureV1::Conflict)?;
+            anyhow::ensure!(
+                self.conversation_capable(&tx, &execution.broker_id.to_string(), clock.at())?,
+                super::conversation_capability::ConversationNegotiationError::BrokerUnavailable
+            );
+        }
         // The session identity is deterministic from the launch operation, so a
         // replay reconciles to the same session without a second allocation.
         let session_id = bound_event_id(LAUNCH_SESSION_DOMAIN, request.operation_id);
@@ -1075,6 +1139,13 @@ impl Store {
                 initiator.oidc_session.as_ref(),
             )?;
             Ok(SessionPrepareReceiptV1 {
+                conversation: event
+                    .event
+                    .data
+                    .get("conversation")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?,
                 version: 1,
                 operation_id: crate::control::session_control::canonical_uuid(operation_id)?,
                 preparation_id: event.event.id.clone(),
@@ -1206,6 +1277,7 @@ fn preparation_receipt(
     replayed: bool,
 ) -> SessionPrepareReceiptV1 {
     SessionPrepareReceiptV1 {
+        conversation: request.conversation.clone(),
         version: 1,
         operation_id: request.operation_id,
         preparation_id: event.event.id.clone(),
@@ -1228,6 +1300,7 @@ fn target_receipt(
     replayed: bool,
 ) -> SessionPrepareReceiptV1 {
     SessionPrepareReceiptV1 {
+        conversation: None,
         version: 1,
         operation_id: command.operation_id,
         preparation_id: event.event.id.clone(),

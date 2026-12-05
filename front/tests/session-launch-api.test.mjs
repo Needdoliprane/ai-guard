@@ -75,7 +75,7 @@ test("la lecture d’une préparation retenue est un GET owned par identifiant d
 });
 
 test("chaque refus du contrôle reste distinct : conflit, permission, indisponibilité", async () => {
-  for (const [status, code] of [[409, "conflict"], [403, "permission_denied"], [503, "identity_unavailable"], [400, "invalid_request"]]) {
+  for (const [status, code] of [[409, "conflict"], [409, "conversation_incompatible"], [409, "conversation_unavailable"], [403, "permission_denied"], [503, "identity_unavailable"], [400, "invalid_request"]]) {
     const client = make(async (path) => isIdentity(path) ? Response.json(launchIdentity()) : errorResponse(status, code, status === 409 ? "reread" : "retry"));
     try {
       await ready(client);
@@ -155,5 +155,49 @@ test("la préparation conserve une révision au-delà de la précision des nombr
     await ready(client);
     const result = await client.sessionPrepare({ ...prepareRequest, expected_target_revision: exact });
     assert.equal(result.target_revision, exact);
+  } finally { client.close(); }
+});
+
+test("la préparation vérifie le protocole et la révision du client dans le reçu puis les relit", async () => {
+  const conversation = { profile: "broker_execution_owned_v2", protocol: "deterministic_peer_v1", client_revision: "1" };
+  let reply = prepareReceipt({ conversation });
+  let sent;
+  const client = make(async (path, options) => {
+    if (isIdentity(path)) return Response.json(launchIdentity());
+    if (options.method === "POST") sent = JSON.parse(options.body);
+    return Response.json(reply);
+  });
+  try {
+    await ready(client);
+    const requested = { ...prepareRequest, conversation };
+    assert.deepEqual((await client.sessionPrepare(requested)).conversation, conversation);
+    assert.deepEqual(sent, requested);
+    assert.deepEqual((await client.sessionPreparation(uuid)).conversation, conversation);
+    for (const mismatch of [prepareReceipt(), prepareReceipt({ conversation: { ...conversation, client_revision: "2" } })]) {
+      reply = mismatch;
+      await assert.rejects(client.sessionPrepare(requested), error => error.code === "prepare_receipt_unavailable");
+    }
+    reply = prepareReceipt({ conversation });
+    await assert.rejects(client.sessionPrepare(prepareRequest), error => error.code === "prepare_receipt_unavailable");
+  } finally { client.close(); }
+});
+
+test("la liste conserve l’offre conversationnelle et refuse une annonce contradictoire", async () => {
+  const conversation = { profile: "broker_execution_owned_v2", protocol: "deterministic_peer_v1", client_revision: "1" };
+  const page = { version: 1, context_id: "context-launch", authorization_version: "a".repeat(64), evaluated_at: future,
+    count_scope: "page", items: [], has_more: false, next_cursor: null,
+    read_receipt: { request_id: uuid, audit_event_id: secondUuid, received_at: future } };
+  const target = { launch_target_id: secondUuid, revision: "7", display_name: "Atelier qualité" };
+  let offer = { conversation };
+  const client = make(async path => Response.json(isIdentity(path) ? launchIdentity() : { ...page, items: [{ ...target, ...offer }] }));
+  try {
+    await ready(client);
+    assert.deepEqual((await client.sessionTargets()).items[0], { ...target, conversation });
+    offer = { conversation_unavailable: true };
+    assert.deepEqual((await client.sessionTargets()).items[0], { ...target, conversation_unavailable: true });
+    for (const invalid of [{ conversation, conversation_unavailable: true }, { conversation: { ...conversation, extra: true } }]) {
+      offer = invalid;
+      await assert.rejects(client.sessionTargets(), HumanContractError);
+    }
   } finally { client.close(); }
 });

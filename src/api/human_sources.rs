@@ -1169,6 +1169,7 @@ impl OwnedHumanGateway {
         store: &Store,
         scope: &AuthorizedScopeV1,
         request: &crate::control::session_control::SessionMessageRequestV1,
+        sender: Option<crate::control::session_control::OidcInitiatorSessionV1>,
         still_authorized: &dyn Fn() -> anyhow::Result<()>,
     ) -> ApiResult<crate::control::session_control::SessionMessageReceiptV1> {
         self.change_delegated_identity(
@@ -1182,6 +1183,7 @@ impl OwnedHumanGateway {
                     source,
                     scope,
                     request,
+                    sender,
                     expected,
                     |_| still_authorized(),
                 )
@@ -1240,9 +1242,30 @@ impl OwnedHumanGateway {
         scope: &AuthorizedScopeV1,
         session_id: &str,
     ) -> ApiResult<crate::control::session_control::SessionConversationViewV1> {
-        self.read(index, store, |access| {
-            store.modern_session_conversation(access, scope, session_id)
-        })
+        let found = self.read(index, store, |access| {
+            store.inspect_session_conversation(access, scope, session_id)
+        })?;
+        // A read releases its epoch before the retained source writer makes a
+        // clock observation durable. The second read rechecks the caller.
+        found.resolve(
+            |observed| {
+                self.change_delegated_identity(
+                    index,
+                    human::store_failure,
+                    |epoch, source, expected| {
+                        store.record_observed_conversation_expiry(
+                            epoch, source, expected, observed,
+                        )?;
+                        Ok(((), None))
+                    },
+                )
+            },
+            || {
+                self.read(index, store, |access| {
+                    store.modern_session_conversation(access, scope, session_id)
+                })
+            },
+        )
     }
 
     /// Pre-body readiness check for an owned SQLite writer: verifies gateway
@@ -1450,7 +1473,7 @@ impl OwnedHumanGateway {
                     "refresh",
                 )
             }
-            Refusal::FormatNotAdmitted | Refusal::SupervisionInactive => unavailable(),
+            Refusal::FormatNotAdmitted | Refusal::SupervisionInactive | Refusal::CapabilityUnavailable => unavailable(),
         })?;
         if store
             .modern_discovery_generation(&access)
@@ -2355,6 +2378,22 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     (
         "/api/v1/owned/brokers/workers/{id}/arms/{arm_id}",
         &["GET", "HEAD"],
+    ),
+    (
+        "/api/v1/owned/brokers/workers/{id}/conversation-observe",
+        &["POST"],
+    ),
+    (
+        "/api/v1/owned/brokers/workers/{id}/conversation-open",
+        &["POST"],
+    ),
+    (
+        "/api/v1/owned/brokers/workers/{id}/conversation-reserve",
+        &["POST"],
+    ),
+    (
+        "/api/v1/owned/brokers/workers/{id}/conversation-state",
+        &["POST"],
     ),
     (
         "/api/v1/owned/brokers/workers/{id}/egress-channel-openings",

@@ -253,6 +253,7 @@ impl NativeStore15 {
             },
             scope,
             &SessionLaunchPrepareRequestV1 {
+                conversation: None,
                 version: 1,
                 operation_id: Uuid::new_v4(),
                 launch_target_id: target_id,
@@ -553,6 +554,7 @@ fn oidc_prepare_requires_not_after_deadline() -> anyhow::Result<()> {
             },
             &scope,
             &SessionLaunchPrepareRequestV1 {
+                conversation: None,
                 version: 1,
                 operation_id: Uuid::new_v4(),
                 launch_target_id: target_id,
@@ -588,6 +590,7 @@ fn oidc_prepare_requires_not_after_deadline() -> anyhow::Result<()> {
             },
             &scope,
             &SessionLaunchPrepareRequestV1 {
+                conversation: None,
                 version: 1,
                 operation_id: Uuid::new_v4(),
                 launch_target_id: target_id,
@@ -1048,6 +1051,7 @@ fn c16_session_message_send_guarded_aborts_before_commit_when_context_revoked() 
                     expected_input_epoch: 0,
                     content: "must abort before commit".into(),
                 },
+                None,
                 generation,
                 |_| Err(IdentityFailureV1::ContextRevoked.into()),
             )
