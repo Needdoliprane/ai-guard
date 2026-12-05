@@ -1390,10 +1390,13 @@ impl WorkerPageQuery {
 /// A runner reservation has no owned broker proof or negotiated worker pipe.
 fn require_batch_runner(launch: &crate::control::LaunchSpecV1) -> ApiResult<()> {
     if launch.conversation.is_some() {
-        return Err((StatusCode::CONFLICT, Json(json!({"error":{
-            "code":"owned_conversation_profile_required",
-            "message":"This session requires the negotiated owned broker conversation profile."
-        }}))));
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({"error":{
+                "code":"owned_conversation_profile_required",
+                "message":"This session requires the negotiated owned broker conversation profile."
+            }})),
+        ));
     }
     Ok(())
 }

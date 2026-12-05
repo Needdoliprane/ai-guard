@@ -2314,7 +2314,11 @@ async fn owned_cli_cases(cases: &[CliCase]) -> Result<()> {
                     "printf 'CLI-EXPORT-OK\\n' > /workspace/exported-by-worker.txt".into(),
                 ],
             };
-            let worker_timeout = if case == CliCase::PersonalStop { 600 } else { 120 };
+            let worker_timeout = if case == CliCase::PersonalStop {
+                600
+            } else {
+                120
+            };
             let policy = Policy {
                 allowed_argv: vec![worker_argv.clone()],
                 ..Policy::default()
