@@ -438,7 +438,8 @@ async function main() {
     await admin.context().close();
   }
   report.verdict = "PASS";
-  await writeFile(join(dir, "browser-done"), "", { mode: 0o600, flag: "wx" });
+  if (process.env.C4_KEEP_SERVICES !== "1")
+    await writeFile(join(dir, "browser-done"), "", { mode: 0o600, flag: "wx" });
 }
 
 try {

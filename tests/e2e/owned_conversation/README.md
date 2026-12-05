@@ -62,7 +62,7 @@ En cas de fermeture du navigateur, `C4_RESUME=1` relit les reçus retenus sur la
 
 ## Retirer les ressources
 
-À la fin du navigateur, ou après avoir conservé les observations d’un échec, terminer la surveillance et attendre les services. Le gardien peut rester chargé d’un worker en réconciliation. Sa fin s’observe séparément après le retrait des ressources identifiées.
+Pour suivre la publication du terminal et la retraite du gardien au-delà du dernier affichage Chromium, exporter `C4_KEEP_SERVICES=1` avant le navigateur. À la fin des observations, terminer la surveillance et attendre les services. Le gardien peut rester chargé d’un worker en réconciliation. Sa fin s’observe séparément après le retrait des ressources identifiées.
 
 ```sh
 touch "$C4_STATE_DIR/browser-done"
