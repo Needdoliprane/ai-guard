@@ -237,6 +237,26 @@ async fn negotiated_conversation_receipts_are_idempotent_private_and_return_conf
 
     let opened: OwnedConversationReplyV2 = serde_json::from_value(reply)?;
     let link = opened.receipt.link;
+    for protected in [&launcher.bearer, &fixture.broker_a.bearer] {
+        let operation = Uuid::new_v4();
+        let before = fixture.audit_heads()?;
+        let (status, refusal) = call(
+            &public,
+            "POST",
+            "/api/v1/human/owned/sessions/messages",
+            &launcher.bearer,
+            Some(&context),
+            Some(json!({
+                "version":1,"operation_id":operation,"session_id":session.session_id,
+                "expected_input_epoch":link.input_epoch,"content":format!("Keep {}", protected)
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(refusal["error"]["code"], "content_requires_redaction");
+        assert!(!refusal.to_string().contains(protected));
+        assert_eq!(fixture.audit_heads()?, before);
+    }
     let message = Uuid::new_v4();
     let body = "Une instruction privée.";
     let (status, queued)=call(&public,"POST","/api/v1/human/owned/sessions/messages",&launcher.bearer,Some(&context),Some(json!({

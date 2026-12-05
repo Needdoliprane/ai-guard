@@ -1853,6 +1853,16 @@ pub(super) async fn session_message_send(
             .ok_or_else(super::human_sources::unavailable)?;
         let source = owned_context_source(&state, &proof, &tenant)?;
         let sender = launch_initiator(&proof, None)?.oidc_session;
+        // The caller already proved this possibly opaque bearer. The Store
+        // checks its remaining dictionary only after authorizing the session.
+        if super::oidc::human_bearer(&selected)
+            .is_some_and(|presented| message.content.contains(presented))
+        {
+            return Err(session_message_failure(
+                crate::audit::session_message::SessionMessageFailureV1::ContentRequiresRedaction
+                    .into(),
+            ));
+        }
         let receipt =
             owned.session_message_send(source, store, &scope, &message, sender, &|| {
                 session_still_authorized(&state, &proof, &context)
