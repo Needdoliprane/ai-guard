@@ -1565,6 +1565,11 @@ fn commit_launch_with_channel(
             )
             .unwrap();
     }
+    let mut launch_capabilities =
+        std::collections::BTreeSet::from([HumanCapabilityV1::LaunchSession]);
+    if conversation.is_some() {
+        launch_capabilities.insert(HumanCapabilityV1::SendSessionMessage);
+    }
     let scope_and_gen = || {
         let epoch = native.bundle().owner.try_read_epoch().unwrap();
         let access = HumanSourceAccess::read(&epoch, &source).unwrap();
@@ -1579,7 +1584,7 @@ fn commit_launch_with_channel(
             .unwrap();
         if matches!(principal, PrincipalRefV1::HumanOidc { .. }) {
             scope = scope
-                .restrict_capabilities([HumanCapabilityV1::LaunchSession].into_iter().collect())
+                .restrict_capabilities(launch_capabilities.clone())
                 .unwrap();
         }
         let generation = store.modern_discovery_generation(&access).unwrap();
