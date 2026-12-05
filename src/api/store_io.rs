@@ -8,6 +8,7 @@ pub(super) enum Lane {
     Control,
     ControlAuth,
     ConversationAuth,
+    SessionStop,
     Discovery,
 }
 
@@ -16,10 +17,12 @@ pub(super) struct Gate {
     control: Arc<Semaphore>,
     control_auth: Arc<Semaphore>,
     conversation_auth: Arc<Semaphore>,
+    session_stop: Arc<Semaphore>,
     discovery: Arc<Semaphore>,
     frequency: Mutex<(Instant, u32)>,
     control_auth_frequency: Mutex<(Instant, u32)>,
     conversation_auth_frequency: Mutex<(Instant, u32)>,
+    session_stop_frequency: Mutex<(Instant, u32)>,
 }
 impl Gate {
     pub(super) fn new(shared: bool) -> Self {
@@ -35,10 +38,14 @@ impl Gate {
             // Even before body admission, polling for messages must leave
             // authentication capacity for the broker STOP inbox.
             conversation_auth: Arc::new(Semaphore::new(if shared { 8 } else { 2 })),
+            // A nominative STOP must still authenticate and commit when a
+            // tenant's ordinary human proofs, reads or enqueues saturate.
+            session_stop: Arc::new(Semaphore::new(if shared { 8 } else { 2 })),
             discovery: Arc::new(Semaphore::new(if shared { 16 } else { 4 })),
             frequency: Mutex::new((Instant::now(), 0)),
             control_auth_frequency: Mutex::new((Instant::now(), 0)),
             conversation_auth_frequency: Mutex::new((Instant::now(), 0)),
+            session_stop_frequency: Mutex::new((Instant::now(), 0)),
         }
     }
     pub(super) fn admit(&self, lane: Lane, expensive: bool) -> ApiResult<OwnedSemaphorePermit> {
@@ -55,6 +62,7 @@ impl Gate {
             Lane::Control => &self.control,
             Lane::ControlAuth => &self.control_auth,
             Lane::ConversationAuth => &self.conversation_auth,
+            Lane::SessionStop => &self.session_stop,
             Lane::Discovery => &self.discovery,
         };
         let permit = slots.clone().try_acquire_owned().map_err(|_| capacity())?;
@@ -63,6 +71,7 @@ impl Gate {
                 Lane::Read => Some(&self.frequency),
                 Lane::ControlAuth => Some(&self.control_auth_frequency),
                 Lane::ConversationAuth => Some(&self.conversation_auth_frequency),
+                Lane::SessionStop => Some(&self.session_stop_frequency),
                 Lane::Control | Lane::Discovery => None,
             }
         } else {

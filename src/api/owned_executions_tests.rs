@@ -4321,14 +4321,30 @@ async fn conversation_members_require_the_owned_broker_and_keep_stop_capacity() 
     )
     .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    // Exhaust the earlier shared and tenant conversation-authentication
-    // stages as well. The STOP and its inbox have independent entry budgets.
+    // Exhaust broker conversation authentication and the ordinary human
+    // discovery/read stages used for enqueuing a message, at both scopes.
     let mut auth_permits = Vec::new();
     for gate in [&fixture.state.io, &fixture.state.tenants[0].io] {
-        while let Ok(permit) = gate.admit(store_io::Lane::ConversationAuth, false) {
-            auth_permits.push(permit);
+        for lane in [
+            store_io::Lane::ConversationAuth,
+            store_io::Lane::Discovery,
+            store_io::Lane::Read,
+        ] {
+            while let Ok(permit) = gate.admit(lane, false) {
+                auth_permits.push(permit);
+            }
         }
     }
+    let (status, _) = super::stop_tests::call(
+        &public,
+        "POST",
+        "/api/v1/human/owned/sessions/messages",
+        &local.a_launcher.bearer,
+        Some(&context),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     let stop_id = uuid::Uuid::new_v4();
     let (status, stop) = super::stop_tests::call(
         &public,

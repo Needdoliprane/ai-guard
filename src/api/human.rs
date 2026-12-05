@@ -693,12 +693,34 @@ impl VerifiedHuman {
         parts: &mut Parts,
         state: &GatewayState,
     ) -> ApiResult<Self> {
+        Self::verify_request(parts, state, HumanWork::Write).await
+    }
+
+    async fn verify_request(
+        parts: &mut Parts,
+        state: &GatewayState,
+        work: HumanWork,
+    ) -> ApiResult<Self> {
         let bearer = Self::owned_bearer(parts);
         Self::preflight_owned_local_bearer(state, &parts.headers, bearer)?;
         let headers = parts.headers.clone();
-        state
-            .blocking_identity(move |state| authenticate_request(&state, &headers, bearer, true))
-            .await
+        let authenticate = move |state: GatewayState| {
+            authenticate_request(&state, &headers, bearer, work.wait_for_busy())
+        };
+        if matches!(work, HumanWork::Stop) {
+            let owned = state
+                .owned_human
+                .as_ref()
+                .ok_or_else(human_sources::unavailable)?;
+            let shared = Arc::clone(&state.io);
+            let usage = owned.admit()?;
+            let state = state.scoped(Arc::default());
+            return store_io::run_retaining(shared, None, work.lane(), false, usage, move || {
+                authenticate(state)
+            })
+            .await;
+        }
+        state.blocking_identity(authenticate).await
     }
 }
 struct VerifiedWriterHuman(VerifiedHuman);
@@ -713,12 +735,7 @@ impl FromRequestParts<GatewayState> for VerifiedWriterHuman {
 impl FromRequestParts<GatewayState> for VerifiedHuman {
     type Rejection = (StatusCode, Json<Value>);
     async fn from_request_parts(parts: &mut Parts, state: &GatewayState) -> ApiResult<Self> {
-        let bearer = Self::owned_bearer(parts);
-        Self::preflight_owned_local_bearer(state, &parts.headers, bearer)?;
-        let headers = parts.headers.clone();
-        state
-            .blocking_identity(move |state| authenticate_request(&state, &headers, bearer, false))
-            .await
+        Self::verify_request(parts, state, HumanWork::Read).await
     }
 }
 /// Which bearer kinds an owned route admits.
@@ -1367,6 +1384,26 @@ fn selected_context_with_wait(
     Ok((context, tenant, scope))
 }
 
+#[derive(Clone, Copy)]
+enum HumanWork {
+    Read,
+    Write,
+    Stop,
+}
+
+impl HumanWork {
+    fn wait_for_busy(self) -> bool {
+        !matches!(self, Self::Read)
+    }
+
+    fn lane(self) -> store_io::Lane {
+        match self {
+            Self::Read | Self::Write => store_io::Lane::Read,
+            Self::Stop => store_io::Lane::SessionStop,
+        }
+    }
+}
+
 async fn run_human<T, F>(
     state: &GatewayState,
     proof: &VerifiedHuman,
@@ -1377,7 +1414,7 @@ where
     T: Send + 'static,
     F: FnOnce(GatewayState, VerifiedHuman) -> ApiResult<T> + Send + 'static,
 {
-    run_human_with_wait(state, proof, headers, false, operation).await
+    run_human_work(state, proof, headers, HumanWork::Read, operation).await
 }
 
 async fn run_human_writer<T, F>(
@@ -1390,14 +1427,14 @@ where
     T: Send + 'static,
     F: FnOnce(GatewayState, VerifiedHuman) -> ApiResult<T> + Send + 'static,
 {
-    run_human_with_wait(state, proof, headers, true, operation).await
+    run_human_work(state, proof, headers, HumanWork::Write, operation).await
 }
 
-async fn run_human_with_wait<T, F>(
+async fn run_human_work<T, F>(
     state: &GatewayState,
     proof: &VerifiedHuman,
     headers: Option<&HeaderMap>,
-    wait_for_busy: bool,
+    work: HumanWork,
     operation: F,
 ) -> ApiResult<T>
 where
@@ -1413,28 +1450,22 @@ where
     // tenant: the registry binds this selection to the authenticated proof.
     let mut scope = store_io::Scope::default();
     if let HumanProofSource::Local(source) = proof.source {
-        scope.hold(&state.tenants[source], store_io::Lane::Read, true)?;
+        scope.hold(&state.tenants[source], work.lane(), true)?;
     }
     if let Some(headers) = headers {
         scope.hold(
             &registered_context(state, proof, headers)?.1,
-            store_io::Lane::Read,
+            work.lane(),
             true,
         )?;
     }
     let state = state.scoped(Arc::new(scope));
     let proof = proof.clone();
-    store_io::run(
-        Arc::clone(&state.io),
-        None,
-        store_io::Lane::Read,
-        true,
-        move || {
-            let _usage = usage;
-            reauthenticate_with_wait(&state, &proof, wait_for_busy)?;
-            operation(state, proof)
-        },
-    )
+    store_io::run(Arc::clone(&state.io), None, work.lane(), true, move || {
+        let _usage = usage;
+        reauthenticate_with_wait(&state, &proof, work.wait_for_busy())?;
+        operation(state, proof)
+    })
     .await
 }
 
