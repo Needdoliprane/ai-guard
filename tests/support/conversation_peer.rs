@@ -57,7 +57,7 @@ fn decode_instruction(hex: &str) -> Option<String> {
         .then_some(text)
 }
 
-fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+fn serve(mut input: impl BufRead, mut output: impl Write, exit_before_ack: bool) -> io::Result<()> {
     let mut line = String::new();
     if !read_frame(&mut input, &mut line)? {
         return Err(invalid());
@@ -92,6 +92,11 @@ fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
         {
             return Err(invalid());
         }
+        // A separate fault-test image exits only after validating the complete
+        // instruction. Nothing on stdout can then prove its receipt to the broker.
+        if exit_before_ack {
+            return Ok(());
+        }
         // A turn identifier issued by this peer is unique on its stdio channel.
         let turn = format!(
             "7065{:04x}-0001-8000-8000-{:012x}",
@@ -109,7 +114,11 @@ fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
 
 fn main() -> ExitCode {
     // Never echo an input frame or its text, including on an invalid stream.
-    match serve(io::stdin().lock(), io::stdout().lock()) {
+    match serve(
+        io::stdin().lock(),
+        io::stdout().lock(),
+        cfg!(peer_exit_before_ack),
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
@@ -126,13 +135,24 @@ mod tests {
     fn exact_exchange_returns_distinct_correlated_frames() {
         let input = format!("HELLO 1 {CHALLENGE}\nTURN {MESSAGE} {INTENT} 7 c3a90a09\n");
         let mut out = Vec::new();
-        serve(input.as_bytes(), &mut out).unwrap();
+        serve(input.as_bytes(), &mut out, false).unwrap();
         let turn = "70650000-0001-8000-8000-000000000007";
         assert_eq!(
             String::from_utf8(out).unwrap(),
             format!(
                 "READY 1 {CHALLENGE}\nACK {MESSAGE} {INTENT} 7 {turn}\nRESULT {MESSAGE} {INTENT} {turn} OK\n"
             )
+        );
+    }
+
+    #[test]
+    fn cut_image_exits_after_reading_the_turn_without_an_ack_or_result() {
+        let input = format!("HELLO 1 {CHALLENGE}\nTURN {MESSAGE} {INTENT} 7 c3a90a09\n");
+        let mut out = Vec::new();
+        serve(input.as_bytes(), &mut out, true).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("READY 1 {CHALLENGE}\n")
         );
     }
 
@@ -150,7 +170,7 @@ mod tests {
         ] {
             let input = format!("HELLO 1 {CHALLENGE}\nTURN {MESSAGE} {INTENT} 7 {body}\n");
             let mut out = Vec::new();
-            assert!(serve(input.as_bytes(), &mut out).is_err());
+            assert!(serve(input.as_bytes(), &mut out, false).is_err());
             assert_eq!(
                 String::from_utf8(out).unwrap(),
                 format!("READY 1 {CHALLENGE}\n")
@@ -158,7 +178,7 @@ mod tests {
         }
         let input = format!("HELLO 1 {CHALLENGE}\nTURN {MESSAGE} {INTENT} 7 61");
         let mut out = Vec::new();
-        assert!(serve(input.as_bytes(), &mut out).is_err());
+        assert!(serve(input.as_bytes(), &mut out, false).is_err());
         assert_eq!(
             String::from_utf8(out).unwrap(),
             format!("READY 1 {CHALLENGE}\n")
@@ -168,11 +188,11 @@ mod tests {
     #[test]
     fn wrong_version_and_repeated_rpc_are_rejected() {
         let mut out = Vec::new();
-        assert!(serve(format!("HELLO 2 {CHALLENGE}\n").as_bytes(), &mut out).is_err());
+        assert!(serve(format!("HELLO 2 {CHALLENGE}\n").as_bytes(), &mut out, false).is_err());
         assert!(out.is_empty());
         let turn = format!("TURN {MESSAGE} {INTENT} 1 61\n");
         let input = format!("HELLO 1 {CHALLENGE}\n{turn}{turn}");
-        assert!(serve(input.as_bytes(), &mut out).is_err());
+        assert!(serve(input.as_bytes(), &mut out, false).is_err());
         assert_eq!(String::from_utf8(out).unwrap().lines().count(), 3);
     }
 }
