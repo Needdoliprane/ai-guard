@@ -125,8 +125,17 @@ impl Fixture {
                 .unwrap()
         };
         let material_hash = material.material_hash().unwrap();
-        let decision =
-            produce_owned_decision(native, BEARER, launch.operation_id, &material_hash, oidc);
+        let mut policy = policy::Policy::default();
+        policy.allowed_argv.push(vec![PEER_PROGRAM.into()]);
+        let decision = produce_owned_decision_with_policy(
+            native,
+            BEARER,
+            launch.operation_id,
+            &material_hash,
+            oidc,
+            &policy,
+        );
+        assert!(decision.decision.outcome == crate::model::Outcome::Allow);
         let admission = AdmissionV1 {
             version: 1,
             operation_id: Uuid::new_v4().to_string(),
@@ -149,7 +158,7 @@ impl Fixture {
                 &identity,
                 &req,
                 &Redactor::new(vec![BEARER.to_owned()]),
-                &policy::Policy::default(),
+                &policy,
                 &QuotaPolicyV1 {
                     max_active_workers: 5,
                     max_cpu_millis: 10_000,
@@ -519,7 +528,12 @@ fn owned_conversation_links_intent_frame_ack_and_result_and_reopens_audit() {
         0
     );
     f.native.reopen();
-    assert_eq!(f.read(), checkpoint);
+    let after = f.read();
+    assert_eq!(after.messages[0].steps, checkpoint.messages[0].steps);
+    assert_eq!(
+        after.closed_reason,
+        Some(crate::control::session_control::SessionConversationClosureV2::ChannelLost)
+    );
     assert_eq!(
         f.count(crate::audit::session_message::EMISSION_ISSUED_KIND),
         1
@@ -780,7 +794,11 @@ fn owned_conversation_old_form_cannot_queue_after_broker_revocation_or_worker_ex
     use crate::audit::session_message::SessionMessageFailureV1;
     use crate::control::session_control::SessionConversationClosureV2 as Closure;
     use crate::control::{RuntimeStatusV1, WorkerTransitionV1};
-    for reason in [Closure::AttemptEnded, Closure::BrokerRotated] {
+    for reason in [
+        Closure::AttemptEnded,
+        Closure::ChannelLost,
+        Closure::BrokerRotated,
+    ] {
         let f = Fixture::new();
         let link = f.bind();
         f.send(1, "before the fence").unwrap();
@@ -805,12 +823,21 @@ fn owned_conversation_old_form_cannot_queue_after_broker_revocation_or_worker_ex
             let (generation, identity) = authenticated(n, "A", BEARER).unwrap();
             let epoch = n.bundle().owner.try_read_epoch().unwrap();
             let access = HumanSourceAccess::read(&epoch, &s).unwrap();
-            let mut observed = f.worker.last_observation.clone().unwrap();
-            observed.status = RuntimeStatusV1::Exited;
-            observed.running = Some(false);
-            observed.finished_at = Some("2026-10-30T12:00:06Z".into());
-            observed.observed_at = "2026-10-30T12:00:07Z".into();
-            observed.exit_code = Some(0);
+            let transition = if reason == Closure::ChannelLost {
+                WorkerTransitionV1::Unknown {
+                    reason: "runtime observation unavailable".into(),
+                }
+            } else {
+                let mut observed = f.worker.last_observation.clone().unwrap();
+                observed.status = RuntimeStatusV1::Exited;
+                observed.running = Some(false);
+                observed.finished_at = Some("2026-10-30T12:00:06Z".into());
+                observed.observed_at = "2026-10-30T12:00:07Z".into();
+                observed.exit_code = Some(0);
+                WorkerTransitionV1::Observe {
+                    observation: observed,
+                }
+            };
             n.store("A")
                 .owned_mutate_worker(
                     &access,
@@ -823,9 +850,7 @@ fn owned_conversation_old_form_cannot_queue_after_broker_revocation_or_worker_ex
                         worker_id: f.worker.worker_id.clone(),
                         attempt_id: f.worker.attempt.attempt_id.clone(),
                         expected_revision: f.worker.revision,
-                        transition: WorkerTransitionV1::Observe {
-                            observation: observed,
-                        },
+                        transition,
                     },
                     None,
                 )
@@ -856,7 +881,7 @@ fn owned_conversation_cold_validation_rejects_an_unaudited_capacity_release() {
     let mut f = Fixture::new();
     let link = f.bind();
     let message = f.send(link.input_epoch, "unresolved queue entry").unwrap();
-    // Alter only a projection. The original signed event chain stays intact.
+    // Alter only a projection. The original hash-chained events stay intact.
     f.native.store("A").db.lock().unwrap().execute(
         "UPDATE session_messages SET receipt_json=json_set(receipt_json,'$.owned_pending',0) WHERE operation_id=?1",
         [message.to_string()],
@@ -1072,7 +1097,15 @@ fn owned_conversation_store16_reopens_with_its_native_limits_and_verified_delive
     .unwrap();
     let before = f.read();
     f.native.reopen();
-    assert_eq!(f.read(), before);
+    let reopened = f.read();
+    assert_eq!(
+        reopened.messages[0].steps[..before.messages[0].steps.len()],
+        before.messages[0].steps
+    );
+    assert_eq!(
+        reopened.messages[0].steps.last().unwrap().state,
+        Fact::DeliveryUncertain
+    );
     assert!(f.call(&claim).unwrap().content.is_none());
     let db = f.native.store("A").db.lock().unwrap();
     assert_eq!(

@@ -1749,6 +1749,24 @@ fn produce_owned_decision(
     material_hash: &str,
     oidc: Option<OidcInitiatorAdmits<'_>>,
 ) -> crate::control::session_execution::OwnedInitialDecisionResultV1 {
+    produce_owned_decision_with_policy(
+        native,
+        token,
+        launch_op,
+        material_hash,
+        oidc,
+        &policy::Policy::default(),
+    )
+}
+
+fn produce_owned_decision_with_policy(
+    native: &NativeOwnedForTest,
+    token: &str,
+    launch_op: Uuid,
+    material_hash: &str,
+    oidc: Option<OidcInitiatorAdmits<'_>>,
+    policy: &policy::Policy,
+) -> crate::control::session_execution::OwnedInitialDecisionResultV1 {
     let source = native.source("A");
     let store = native.store("A");
     let facts = OwnedRetainedSourceFacts::from_token(&source).unwrap();
@@ -1774,7 +1792,7 @@ fn produce_owned_decision(
             request,
             request_hash,
         } => {
-            let decision = policy::evaluate(&policy::Policy::default(), &request);
+            let decision = policy::evaluate(policy, &request);
             let epoch = native.bundle().owner.try_read_epoch().unwrap();
             let access = HumanSourceAccess::read(&epoch, &source).unwrap();
             store
