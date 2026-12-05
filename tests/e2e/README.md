@@ -2,6 +2,10 @@
 
 Le dossier de preuve conserve la révision, les modifications locales, les empreintes du binaire et des images ainsi que le moteur et la plateforme réellement utilisés. Chaque scénario garde son propre statut. Les essais qui démarrent des ressources utilisent une pile dédiée et des identifiants de recette. [Plan de validation](../../docs/engineering/TEST_STRATEGY.md)
 
+## Conversation native sur Docker et Chromium
+
+Le banc Full3 exerce la remise d’une consigne, son accusé, le résultat du tour et le STOP personnel avec règlement du quota. Une seconde image du pair éprouve la coupure avant accusé. [Recette de conversation native](owned_conversation/README.md)
+
 ## Parcours natif V1 (sources owned, 3 moteurs Jev, moteur réel et fournisseurs)
 
 La suite native V1 [`tests/v1_native_e2e.rs`](../v1_native_e2e.rs) exerce le chemin natif complet sans aucun chemin Legacy (`initialize-native` → `gateway --human-source-mode owned_sources` → identité nominative → décision → réservation supervisée → exécution confinée → export neuf → redémarrage à froid) :
