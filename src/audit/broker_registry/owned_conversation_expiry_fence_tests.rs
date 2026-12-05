@@ -138,3 +138,73 @@ fn owned_conversation_recovery_only_reader_cannot_create_an_expiry_receipt() {
         0
     );
 }
+
+#[test]
+fn owned_conversation_first_private_read_or_reservation_or_personal_send_seals_one_epoch() {
+    use crate::audit::session_message::{
+        CONVERSATION_CLOSED_KIND, EMISSION_ISSUED_KIND, SessionMessageFailureV1,
+    };
+    for first in ["private_read", "reserve", "personal_send"] {
+        let mut f = Fixture::with_profile(
+            MAX_EVENTS,
+            None,
+            crate::audit::fresh_tenant::FreshTenantProfile::Store15,
+            Some(chrono::Duration::days(1)),
+        );
+        let link = f.bind();
+        f.send(link.input_epoch, "a queued instruction").unwrap();
+        let store = f.native.store("A");
+        let elapsed = chrono::Duration::minutes(11);
+        assert!(
+            crate::broker_registry::parse_time(&f.broker.grant.not_after).unwrap()
+                > store.control_now() + elapsed
+        );
+        store.advance_test_clock(elapsed.num_seconds());
+        let seq = match first {
+            "private_read" => {
+                let read = f.call(&state_request(&link, None)).unwrap();
+                assert_eq!(
+                    read.receipt.closed,
+                    Some(ConversationCloseReasonV2::Expired)
+                );
+                assert!(read.content.is_none());
+                Some(read.receipt.audit_seq)
+            }
+            "reserve" => {
+                assert_eq!(
+                    f.call(&reserve_request(&link)).unwrap_err(),
+                    E::LaunchClosed
+                );
+                None
+            }
+            _ => {
+                let error = f
+                    .send(link.input_epoch, "new work during expiry")
+                    .unwrap_err();
+                assert_eq!(
+                    error.downcast_ref::<SessionMessageFailureV1>(),
+                    Some(&SessionMessageFailureV1::BindingExpired)
+                );
+                None
+            }
+        };
+        // Drop the reply. The original owner never sends an explicit close.
+        store.advance_test_clock(-elapsed.num_seconds());
+        assert_eq!(f.count(CONVERSATION_CLOSED_KIND), 1, "{first}");
+        assert_eq!(
+            f.call(&reserve_request(&link)).unwrap_err(),
+            E::LaunchClosed
+        );
+        assert!(f.send(link.input_epoch, "new work after rollback").is_err());
+        let durable = f.call(&state_request(&link, None)).unwrap().receipt;
+        assert_eq!(durable.closed, Some(ConversationCloseReasonV2::Expired));
+        assert!(seq.is_none_or(|s| durable.audit_seq == s));
+        assert_eq!(f.count(EMISSION_ISSUED_KIND), 0);
+        f.native.reopen();
+        assert_eq!(
+            f.read().closed_reason,
+            Some(SessionConversationClosureV2::Expired)
+        );
+        assert_eq!(f.count(CONVERSATION_CLOSED_KIND), 1);
+    }
+}
