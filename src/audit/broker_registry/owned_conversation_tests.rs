@@ -852,6 +852,62 @@ fn owned_conversation_old_form_cannot_queue_after_broker_revocation_or_worker_ex
 }
 
 #[test]
+fn owned_conversation_cold_validation_rejects_an_unaudited_capacity_release() {
+    let mut f = Fixture::new();
+    let link = f.bind();
+    let message = f.send(link.input_epoch, "unresolved queue entry").unwrap();
+    // Alter only a projection. The original signed event chain stays intact.
+    f.native.store("A").db.lock().unwrap().execute(
+        "UPDATE session_messages SET receipt_json=json_set(receipt_json,'$.owned_pending',0) WHERE operation_id=?1",
+        [message.to_string()],
+    ).unwrap();
+    assert!(f.native.try_reopen().is_err());
+}
+
+#[test]
+fn owned_conversation_gateway_reopen_with_active_worker_only_settles_prior_evidence() {
+    let mut f = Fixture::new();
+    let link = f.bind();
+    let message = f.send(1, "recover evidence only").unwrap();
+    let claim = reserve_request(&link);
+    let intent = f.call(&claim).unwrap().receipt.intent_id.unwrap();
+    f.native.reopen();
+    let diag = f.native.bundle().activate_native_execution().unwrap();
+    assert!(!diag.is_empty());
+    assert!(f.call(&reserve_request(&link)).is_err());
+    let state = f.call(&state_request(&link, None)).unwrap();
+    assert_eq!(
+        state.receipt.closed,
+        Some(ConversationCloseReasonV2::ChannelLost)
+    );
+    assert_eq!(state.receipt.intent_id, Some(intent));
+    assert!(state.content.is_none());
+    f.call(&observed(
+        &link,
+        message,
+        intent,
+        ConversationObservationV2::DeliveryUncertain,
+    ))
+    .unwrap();
+    f.call(&state_request(
+        &link,
+        Some(ConversationCloseReasonV2::ChannelLost),
+    ))
+    .unwrap();
+    assert_eq!(
+        f.count(crate::audit::session_message::EMISSION_ISSUED_KIND),
+        1
+    );
+    assert_eq!(f.count(crate::audit::session_message::ACKNOWLEDGED_KIND), 0);
+    assert!(
+        f.read().messages[0]
+            .steps
+            .iter()
+            .any(|s| s.state == Fact::DeliveryUncertain)
+    );
+}
+
+#[test]
 fn owned_conversation_second_worker_cannot_adopt_an_older_worker_attempt() {
     let mut f = Fixture::new();
     let first = f.bind();
@@ -878,6 +934,18 @@ fn owned_conversation_second_worker_cannot_adopt_an_older_worker_attempt() {
         Some(ConversationCloseReasonV2::ChannelLost),
     ))
     .unwrap();
+    f.stop();
+    let closed = f.read();
+    assert_eq!(
+        closed.closed_reason,
+        Some(crate::control::session_control::SessionConversationClosureV2::ChannelLost)
+    );
+    assert!(
+        closed.messages[0]
+            .steps
+            .iter()
+            .all(|step| step.state != Fact::InterruptedByStop)
+    );
     let old_open = f.open.clone();
     f.next_session();
     let second = f.bind();
