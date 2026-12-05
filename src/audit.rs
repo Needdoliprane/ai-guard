@@ -390,6 +390,8 @@ pub struct Store {
     read_test_observer: read_test_observer::ReadTestObserver,
     #[cfg(test)]
     test_clock_offset_seconds: std::sync::atomic::AtomicI64,
+    #[cfg(test)]
+    fail_next_write_commit_for_test: AtomicBool,
 }
 
 struct SupervisionOrigin {
@@ -1397,6 +1399,8 @@ impl Store {
             read_test_observer: read_test_observer::ReadTestObserver::default(),
             #[cfg(test)]
             test_clock_offset_seconds: std::sync::atomic::AtomicI64::new(0),
+            #[cfg(test)]
+            fail_next_write_commit_for_test: AtomicBool::new(false),
         }
     }
     pub(super) fn control_now(&self) -> chrono::DateTime<chrono::Utc> {
@@ -2024,6 +2028,14 @@ impl Store {
         // A refusal here rolls back the transaction and discards the prepared
         // capacity snapshot. It says nothing about the Store's integrity.
         check_before_commit(&tx)?;
+        #[cfg(test)]
+        if next_head.0 > tx.lease.floor.0
+            && self
+                .fail_next_write_commit_for_test
+                .swap(false, Ordering::AcqRel)
+        {
+            return Err(anyhow::anyhow!("test injected sqlite commit failure"));
+        }
         let mut committed = false;
         let result = (|| {
             tx.connection.execute_batch("COMMIT")?;

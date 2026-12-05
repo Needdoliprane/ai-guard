@@ -82,18 +82,14 @@ fn owned_conversation_deadline_read_never_publishes_an_uncommitted_expiry() {
         );
     }
     assert_eq!(f.count(session_message::CONVERSATION_CLOSED_KIND), 0);
-    store.db.lock().unwrap().execute_batch(
-        "CREATE TEMP TRIGGER refuse_epoch_expiry BEFORE INSERT ON main.events WHEN NEW.kind='control.session_message.conversation_closed'
-         BEGIN SELECT RAISE(ABORT,'fixture closure unavailable'); END;"
-    ).unwrap();
+    store
+        .fail_next_write_commit_for_test
+        .store(true, std::sync::atomic::Ordering::Release);
     assert!(f.read_checked().is_err());
     assert_eq!(f.count(session_message::CONVERSATION_CLOSED_KIND), 0);
     store
-        .db
-        .lock()
-        .unwrap()
-        .execute_batch("DROP TRIGGER temp.refuse_epoch_expiry")
-        .unwrap();
+        .fail_next_write_commit_for_test
+        .store(false, std::sync::atomic::Ordering::Release);
     // STOP enters before the maintenance writer: the clock witness cannot
     // replace its reason, take its protected capacity or publish a second fact.
     let source = f.native.source("A");
@@ -165,21 +161,27 @@ fn owned_conversation_first_private_read_or_reservation_or_personal_send_seals_o
         let mut stale = link.clone();
         stale.input_epoch += 1;
         assert_eq!(
-            f.call(&state_request(&stale, None)).unwrap_err(),
+            f.call(&state_request(&stale, None))
+                .err()
+                .expect("stale state read must fail"),
             E::StateConflict
         );
         assert!(f.send(stale.input_epoch, "a stale form").is_err());
         assert_eq!(f.count(CONVERSATION_CLOSED_KIND), 0);
-        store.db.lock().unwrap().execute_batch(
-            "CREATE TEMP TRIGGER deny_first_expiry BEFORE INSERT ON main.events WHEN NEW.kind='control.session_message.conversation_closed'
-             BEGIN SELECT RAISE(ABORT,'expiry audit unavailable'); END;"
-        ).unwrap();
+        store
+            .fail_next_write_commit_for_test
+            .store(true, std::sync::atomic::Ordering::Release);
         match first {
             "private_read" => {
                 assert!(f.call(&query).is_err());
             }
             "reserve" => {
-                assert_ne!(f.call(&reserve).unwrap_err(), E::LaunchClosed);
+                assert_ne!(
+                    f.call(&reserve)
+                        .err()
+                        .expect("reserve while expiry audit unavailable must fail"),
+                    E::LaunchClosed
+                );
             }
             _ => {
                 let error = f
@@ -194,11 +196,8 @@ fn owned_conversation_first_private_read_or_reservation_or_personal_send_seals_o
         assert_eq!(f.count(CONVERSATION_CLOSED_KIND), 0);
         assert_eq!(f.count(EMISSION_ISSUED_KIND), 0);
         store
-            .db
-            .lock()
-            .unwrap()
-            .execute_batch("DROP TRIGGER temp.deny_first_expiry")
-            .unwrap();
+            .fail_next_write_commit_for_test
+            .store(false, std::sync::atomic::Ordering::Release);
         let seq = match first {
             "private_read" => {
                 let read = f.call(&query).unwrap();
@@ -210,7 +209,12 @@ fn owned_conversation_first_private_read_or_reservation_or_personal_send_seals_o
                 Some(read.receipt.audit_seq)
             }
             "reserve" => {
-                assert_eq!(f.call(&reserve).unwrap_err(), E::LaunchClosed);
+                assert_eq!(
+                    f.call(&reserve)
+                        .err()
+                        .expect("expired reserve must close launch"),
+                    E::LaunchClosed
+                );
                 None
             }
             _ => {
@@ -227,7 +231,12 @@ fn owned_conversation_first_private_read_or_reservation_or_personal_send_seals_o
         // Drop the reply. The original owner never sends an explicit close.
         store.advance_test_clock(-elapsed.num_seconds());
         assert_eq!(f.count(CONVERSATION_CLOSED_KIND), 1, "{first}");
-        assert_eq!(f.call(&reserve).unwrap_err(), E::LaunchClosed);
+        assert_eq!(
+            f.call(&reserve)
+                .err()
+                .expect("reserve after clock rollback must remain closed"),
+            E::LaunchClosed
+        );
         assert!(f.send(link.input_epoch, "new work after rollback").is_err());
         let durable = f.call(&query).unwrap().receipt;
         assert_eq!(durable.closed, Some(ConversationCloseReasonV2::Expired));
@@ -252,17 +261,15 @@ fn owned_conversation_private_state_withholds_a_closure_if_sqlite_cannot_commit(
     let link = f.bind();
     let store = f.native.store("A");
     store.advance_test_clock(660);
-    // The audit INSERT succeeds. The deferred foreign key fails only when
-    // SQLite attempts to commit the transaction that includes its closure.
-    store.db.lock().unwrap().execute_batch(
-        "CREATE TEMP TABLE expiry_parent(id INTEGER PRIMARY KEY);
-         CREATE TEMP TABLE expiry_deferred(id INTEGER REFERENCES expiry_parent(id) DEFERRABLE INITIALLY DEFERRED);
-         CREATE TEMP TRIGGER fail_expiry_commit AFTER INSERT ON main.events
-         WHEN NEW.kind='control.session_message.conversation_closed'
-         BEGIN INSERT INTO expiry_deferred VALUES(1); END;"
-    ).unwrap();
+    // The audit INSERT succeeds; the next write transaction fails at COMMIT
+    // without violating verify_connection_main (no TEMP objects).
+    store
+        .fail_next_write_commit_for_test
+        .store(true, std::sync::atomic::Ordering::Release);
     assert_eq!(
-        f.call(&state_request(&link, None)).unwrap_err(),
+        f.call(&state_request(&link, None))
+            .err()
+            .expect("uncommitted expiry state must withhold response"),
         E::ResponseWithheld
     );
     assert_eq!(
