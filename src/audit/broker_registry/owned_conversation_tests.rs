@@ -64,6 +64,7 @@ impl Fixture {
                 HumanCapabilityV1::LaunchSession,
                 HumanCapabilityV1::SendSessionMessage,
                 HumanCapabilityV1::ReadMetadata,
+                HumanCapabilityV1::ReadTenantMetadata,
             ],
         );
         let authority = Uuid::new_v4();
@@ -455,6 +456,35 @@ fn owned_conversation_links_intent_frame_ack_and_result_and_reopens_audit() {
     );
     let last = f.call(&done).unwrap().receipt;
     assert_eq!(f.call(&done).unwrap().receipt, last);
+    let last_seen = f.call(&state_request(&link, None)).unwrap();
+    let observation = last_seen.receipt.last_observation.unwrap();
+    assert_eq!(observation.operation_id, done.operation_id());
+    assert_eq!(observation.message_operation_id, message);
+    assert_eq!(observation.intent_id, intent);
+    assert_eq!(observation.audit_seq, last.audit_seq);
+    assert!(matches!(observation.observation, TurnResult { .. }));
+    // Both contexts are enrolled for this tenant. Only the personal
+    // session owner reads this view; neither receipt contains the body.
+    {
+        let n = &f.native;
+        let admin = f.scope(ContextModeV1::Administration);
+        let source = n.source("A");
+        let epoch = n.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        let denied = n
+            .store("A")
+            .modern_session_conversation(&access, &admin, &link.session_id.to_string())
+            .unwrap_err();
+        assert_eq!(
+            denied.downcast_ref::<crate::identity::IdentityFailureV1>(),
+            Some(&crate::identity::IdentityFailureV1::PermissionDenied)
+        );
+        assert!(
+            n.store("A")
+                .modern_session_message_receipt(&access, &admin, &message.to_string())
+                .is_err()
+        );
+    }
     let checkpoint = f.read();
     let steps = &checkpoint.messages[0].steps;
     assert_eq!(
