@@ -57,6 +57,16 @@ fn owned_conversation_observed_expiry_rejects_new_delivery_after_a_clock_recover
 fn owned_conversation_deadline_read_never_publishes_an_uncommitted_expiry() {
     use crate::audit::session_message::{self, expiry::Inspection};
     let f = Fixture::new();
+    f.native.store("A").advance_test_clock(3600);
+    let expired_preparation = f.read();
+    assert_eq!(
+        expired_preparation.status,
+        crate::control::session_control::SessionConversationStatusV1::Prepared
+    );
+    assert_eq!(expired_preparation.input_epoch, 0);
+    assert!(expired_preparation.closed_reason.is_none());
+    assert_eq!(f.count(session_message::CONVERSATION_CLOSED_KIND), 0);
+    f.native.store("A").advance_test_clock(-3600);
     let link = f.bind();
     let store = f.native.store("A");
     store.advance_test_clock(3600);

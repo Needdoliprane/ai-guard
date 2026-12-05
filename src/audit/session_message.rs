@@ -1095,9 +1095,14 @@ impl Store {
             let conversation = timeline::selection(tx, session_id)?;
             let (fence, messages, messages_truncated) = if conversation.is_some() {
                 let clock = workload::control_time_at(tx, self.control_now())?;
-                let fence = timeline::admitted_fence(tx, &binding, &event, clock.at())?;
+                let mut fence = timeline::admitted_fence(tx, &binding, &event, clock.at())?;
                 if matches!(fence.closed, Some((crate::control::session_control::SessionConversationClosureV2::Expired,None))) {
-                    return Ok(expiry::Inspection::Elapsed(expiry::observe(tx,&binding,&event,fence.expires_at,clock.at())?));
+                    if binding.status == SessionConversationStatusV1::Active {
+                        return Ok(expiry::Inspection::Elapsed(expiry::observe(tx,&binding,&event,fence.expires_at,clock.at())?));
+                    }
+                    // A preparation has no admitted input epoch to close.
+                    // Keep its status and recorded deadline visible.
+                    fence.closed = None;
                 }
                 let (messages, truncated) = timeline::messages(tx, &binding, fence.closed)?;
                 (fence, messages, truncated)
