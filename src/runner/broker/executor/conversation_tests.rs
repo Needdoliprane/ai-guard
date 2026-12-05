@@ -203,6 +203,32 @@ impl OwnedExecutionTransport for Transport {
     }
 }
 
+fn owner_with_transport(
+    destination: Destination,
+    root: Directory,
+    transport: Arc<dyn OwnedExecutionTransport>,
+) -> Owner {
+    let client = ExecutionControlV1::Owned(Arc::new(OwnedExecutionClient::new(
+        transport,
+        Redactor::new(vec![]),
+        Uuid::new_v4(),
+    )))
+    .with_native_launch(Some(OwnedLaunchCommitmentV1 {
+        conversation: Some(destination.selection.clone()),
+        launch_operation_id: destination.launch,
+        material_hash: "c".repeat(64),
+    }))
+    .owned_client()
+    .unwrap();
+    Owner {
+        destination,
+        root,
+        client,
+        cancel: CancelGeneration::new(),
+        generation: 0,
+    }
+}
+
 struct Fixture {
     _dir: tempfile::TempDir,
     owner: Owner,
@@ -227,7 +253,7 @@ impl Fixture {
             session: Uuid::new_v4(),
             worker: Uuid::new_v4(),
             attempt: Uuid::new_v4(),
-            selection: selection.clone(),
+            selection,
         };
         let link = ConversationLinkV2 {
             session_id: destination.session,
@@ -245,25 +271,7 @@ impl Fixture {
             reserves: 0,
             observations: Vec::new(),
         })));
-        let client = ExecutionControlV1::Owned(Arc::new(OwnedExecutionClient::new(
-            central.clone(),
-            Redactor::new(vec![]),
-            Uuid::new_v4(),
-        )))
-        .with_native_launch(Some(OwnedLaunchCommitmentV1 {
-            conversation: Some(selection),
-            launch_operation_id: destination.launch,
-            material_hash: "c".repeat(64),
-        }))
-        .owned_client()
-        .unwrap();
-        let owner = Owner {
-            destination,
-            root,
-            client,
-            cancel: CancelGeneration::new(),
-            generation: 0,
-        };
+        let owner = owner_with_transport(destination, root, central.clone());
         let mut record = owner.record("a".repeat(64), "b".repeat(64));
         record.open.operation_id = link.binding_id;
         record.link = Some(link);
@@ -611,3 +619,7 @@ async fn complete_handshake_on_the_owned_pipes_precedes_every_operation() {
         assert!(f.journal(false).await.is_none());
     }
 }
+
+#[cfg(unix)]
+#[path = "conversation_process_crash_tests.rs"]
+mod process_crash;
