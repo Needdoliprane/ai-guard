@@ -878,7 +878,7 @@ pub(super) fn revalidate_broker_identity_checked(
     revalidate_broker_identity_state(tx, identity, now).map(|_| ())
 }
 
-fn revalidate_broker_identity_state(
+pub(super) fn revalidate_broker_identity_state(
     db: &Connection,
     identity: &BrokerIdentityV1,
     now: DateTime<Utc>,

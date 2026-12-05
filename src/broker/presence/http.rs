@@ -142,11 +142,17 @@ impl Client {
             .origin
             .join(&format!("control{path}"))
             .map_err(|_| PresenceError::InvalidConfig)?;
+        let accept =
+            if method == reqwest::Method::POST && path == "/api/v1/owned/brokers/launch-inbox" {
+                crate::control::owned_conversation::INBOX_ACCEPT
+            } else {
+                "application/json"
+            };
         let mut builder = self
             .http
             .request(method, url)
             .header(header::AUTHORIZATION, self.authorization.clone())
-            .header(header::ACCEPT, "application/json")
+            .header(header::ACCEPT, accept)
             .header(header::CACHE_CONTROL, "no-store");
         if let Some(request) = request {
             if request.len() as u64 > limits.request {
