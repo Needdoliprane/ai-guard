@@ -4652,12 +4652,15 @@ impl Service {
                                 .start(async move {
                                     let _gate = running;
                                     let _capacity = capacity;
-                                    service.require_starts().await?;
-                                    service.validate_control().await?;
-                                    let result = executor
-                                        .observe_owned_cancellation(operation, &context)
-                                        .await
-                                        .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation);
+                                    let result = async {
+                                        service.require_starts().await?;
+                                        service.validate_control().await?;
+                                        executor
+                                            .observe_owned_cancellation(operation, &context)
+                                            .await
+                                            .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)
+                                    }
+                                    .await;
                                     observed.result(result.as_ref().err().copied());
                                     result
                                 })

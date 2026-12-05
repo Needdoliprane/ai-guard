@@ -115,6 +115,10 @@ impl Execution<'_> {
             BatchExecutor::needs_owned_cancel_observation(&job) && draft.cancelled(),
             "worker has no local cancellation to settle"
         );
+        ensure!(
+            !job.checkpoint().broker_context().legacy_pending,
+            "legacy execution has unconfirmed operations"
+        );
         let worker = draft.worker()?;
         let checkpoint = job
             .broker_checkpoint_v5()
