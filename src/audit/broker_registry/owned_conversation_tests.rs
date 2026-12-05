@@ -746,6 +746,82 @@ fn owned_conversation_expired_in_flight_is_uncertain_at_the_last_observed_coordi
 }
 
 #[test]
+fn owned_conversation_old_form_cannot_queue_after_broker_revocation_or_worker_exit() {
+    use crate::audit::session_message::SessionMessageFailureV1;
+    use crate::control::session_control::SessionConversationClosureV2 as Closure;
+    use crate::control::{RuntimeStatusV1, WorkerTransitionV1};
+    for reason in [Closure::AttemptEnded, Closure::BrokerRotated] {
+        let f = Fixture::new();
+        let link = f.bind();
+        f.send(1, "before the fence").unwrap();
+        f.call(&reserve_request(&link)).unwrap();
+        let n = &f.native;
+        let s = n.source("A");
+        if reason == Closure::BrokerRotated {
+            let epoch = n.bundle().owner.try_write_epoch().unwrap();
+            n.store("A")
+                .owned_broker_revoke(
+                    &epoch,
+                    &s,
+                    &BrokerRevocationV1 {
+                        version: 1,
+                        operation_id: Uuid::new_v4().to_string(),
+                        broker_id: f.broker.grant.broker_id.clone(),
+                        expected_revision: 1,
+                    },
+                )
+                .unwrap();
+        } else {
+            let (generation, identity) = authenticated(n, "A", BEARER).unwrap();
+            let epoch = n.bundle().owner.try_read_epoch().unwrap();
+            let access = HumanSourceAccess::read(&epoch, &s).unwrap();
+            let mut observed = f.worker.last_observation.clone().unwrap();
+            observed.status = RuntimeStatusV1::Exited;
+            observed.running = Some(false);
+            observed.finished_at = Some("2026-10-30T12:00:06Z".into());
+            observed.observed_at = "2026-10-30T12:00:07Z".into();
+            observed.exit_code = Some(0);
+            n.store("A")
+                .owned_mutate_worker(
+                    &access,
+                    &OwnedBrokerWindow::new(generation, BEARER),
+                    &OwnedRetainedSourceFacts::from_token(&s).unwrap(),
+                    &identity,
+                    &WorkerMutationV1 {
+                        version: 1,
+                        operation_id: Uuid::new_v4().to_string(),
+                        worker_id: f.worker.worker_id.clone(),
+                        attempt_id: f.worker.attempt.attempt_id.clone(),
+                        expected_revision: f.worker.revision,
+                        transition: WorkerTransitionV1::Observe {
+                            observation: observed,
+                        },
+                    },
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+        }
+        let view = f.read();
+        assert_eq!(view.closed_reason, Some(reason));
+        assert!(
+            view.messages[0]
+                .steps
+                .iter()
+                .any(|s| s.state == Fact::DeliveryUncertain)
+        );
+        let denied = f
+            .send(link.input_epoch, "from an earlier form")
+            .unwrap_err();
+        assert_eq!(
+            denied.downcast_ref::<SessionMessageFailureV1>(),
+            Some(&SessionMessageFailureV1::SessionClosed)
+        );
+        assert_eq!(f.count(crate::audit::session_message::ENQUEUED_KIND), 1);
+    }
+}
+
+#[test]
 fn owned_conversation_second_worker_cannot_adopt_an_older_worker_attempt() {
     let mut f = Fixture::new();
     let first = f.bind();
