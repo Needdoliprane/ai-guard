@@ -48,6 +48,7 @@ fn write_previous_deadline(
                 Ok(store
                     .apply_conversation_in(tx, clock, &actor, request)
                     .unwrap()
+                    .expect("historical open or state has a receipt")
                     .receipt)
             },
         )
