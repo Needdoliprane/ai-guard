@@ -20,10 +20,10 @@ const auditSeq = (value: unknown): value is number => typeof value === "number" 
 // A canonical hyphenated UUID, never nil: the control refuses a nil operation or session.
 export const isNonNilCanonicalUuid = (value: unknown): value is string => uuid(value) && value === value.toLowerCase() && value !== "00000000-0000-0000-0000-000000000000";
 
-/** Upper bound of one send body, exactly as the route enforces it. */
-export const SESSION_MESSAGE_BODY_BYTES = 16384;
-/** Upper bound of one short instruction body, in bytes, exactly as the control validates it. */
+/** The control bounds the decoded instruction in UTF-8 bytes. */
 export const SESSION_MESSAGE_CONTENT_BYTES = 8192;
+/** Rust reserves up to six wire bytes per source byte for JSON escaping, plus the request envelope. */
+export const SESSION_MESSAGE_BODY_BYTES = 6 * SESSION_MESSAGE_CONTENT_BYTES + 1024;
 
 /** The exact intent of one SendSessionMessage operation: the session, the pinned input epoch and the instruction. */
 export interface SessionMessageRequest {
