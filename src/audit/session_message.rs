@@ -845,8 +845,13 @@ impl Store {
         };
         // The approved masking policy must preserve the instruction exactly;
         // otherwise it is refused with a fixed reason before enqueue.
+        let content_preserved = if owned_channel {
+            self.redactor.preserves_session_message(&request.content)
+        } else {
+            self.redactor.text(&request.content) == request.content
+        };
         anyhow::ensure!(
-            self.redactor.text(&request.content) == request.content,
+            content_preserved,
             SessionMessageFailureV1::ContentRequiresRedaction
         );
         // Bounded unresolved work per session and per principal.

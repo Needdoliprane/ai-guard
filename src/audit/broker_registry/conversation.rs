@@ -108,7 +108,7 @@ impl Store {
                 .map_err(|error| self.conversation_failure(error))?;
             self.owned_public(&result.receipt)?;
             if let Some(content) = &result.content
-                && self.redactor.text(content) != *content
+                && !self.redactor.preserves_session_message(content)
             {
                 return Err(Abort::Proof(Proof::ResponseUnpublishable));
             }
