@@ -2340,7 +2340,8 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
     let owned_session_read = versioned_human
         && (human_dashboard_session_preparation(&canonical_path)
             || human_dashboard_session_conversation(&canonical_path));
-    if (owned_session_read || path == human_sources::HUMAN_SESSION_TARGETS_PATH) && !s.owned_sources {
+    if (owned_session_read || path == human_sources::HUMAN_SESSION_TARGETS_PATH) && !s.owned_sources
+    {
         return Err(human_sources::unavailable());
     }
     // These are the only POSTs admitted here. Check the target before
@@ -2374,6 +2375,7 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
             "/api/v1/human/resources",
             "/api/v1/human/events",
             "/api/v1/human/events/recent",
+            "/api/v1/human/export",
             "/api/v1/human/journal/trends",
             "/api/v1/human/owned/brokers",
             human_sources::HUMAN_SESSION_TARGETS_PATH,

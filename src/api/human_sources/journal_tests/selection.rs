@@ -76,25 +76,35 @@ async fn owned_events_metadata_cursor_is_query_bound() {
 }
 
 #[tokio::test]
-async fn owned_events_metadata_refuses_unadopted_views_and_routes() {
-    // Keep content, content live, export and HEAD outside the owned metadata routes.
+async fn owned_events_serve_content_with_permission_and_refuse_export_without_it() {
     let fixture = NativeFixture::new_owned();
-    let event_id = seed_event(&fixture, "B", "owned-closed-b", fixture.principal());
+    let event_id = seed_event(&fixture, "B", "owned-visible-content", fixture.principal());
     let state = state(&fixture);
     let router = gateway_router(state.clone());
     let context = context(&router).await;
     let database = connection(&state);
-    let before = snapshot(&database);
     for path in [
-        "/api/v1/human/events?view=content".to_owned(),
+        "/api/v1/human/events?view=content&resource_kind=session&resource_id=owned-visible-content"
+            .to_owned(),
         format!("/api/v1/human/events/{event_id}?view=content"),
     ] {
-        let (status, body) = get(&router, &path, Some(&context)).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-        assert_eq!(body["error"]["code"], "identity_unavailable");
-        assert!(body.get("items").is_none());
-        assert_eq!(snapshot(&database), before);
+        let (status, page) = get(&router, &path, Some(&context)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(
+            page["items"][0]["content"]["data"]["private_note"],
+            "synthetic-private-journal-content"
+        );
     }
+    let before = snapshot(&database);
+    let (status, denied) = get(
+        &router,
+        "/api/v1/human/export?view=content&resource_kind=session&resource_id=owned-visible-content",
+        Some(&context),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["error"]["code"], "permission_denied");
+    assert_eq!(snapshot(&database), before);
     let observed =
         crate::audit::read_test_observer::observe(state.tenants[1].store.sqlite().unwrap());
     for (method, path, expected_status) in [
@@ -107,11 +117,6 @@ async fn owned_events_metadata_refuses_unadopted_views_and_routes() {
             "HEAD",
             format!("/api/v1/human/events/{event_id}"),
             StatusCode::METHOD_NOT_ALLOWED,
-        ),
-        (
-            "GET",
-            "/api/v1/human/export".to_owned(),
-            StatusCode::SERVICE_UNAVAILABLE,
         ),
         // The owned stream serves metadata only; content closes before the Store.
         (
@@ -291,11 +296,19 @@ async fn owned_events_metadata_budget_exhaustion_is_429_without_publication() {
 #[tokio::test]
 async fn registry_search_resources_after_acl_binds_query_to_cursor_and_commits_result_count() {
     let fixture = NativeFixture::new_owned();
+    let other = other_resource_owner(&fixture);
     {
         let opened = fixture.open();
-        for resource in ["alpha", "omega-first", "omega-second"] {
-            opened.mutate_identity("B", resource_grant("B", resource, fixture.principal()));
+        for (resource, owner) in [
+            ("alpha", fixture.principal()),
+            ("omega-first", fixture.principal()),
+            ("omega-second", fixture.principal()),
+            ("omega-unshared", &other),
+        ] {
+            opened.seed_events("B", vec![journal_event(resource)]);
+            opened.mutate_identity("B", resource_grant("B", resource, owner));
         }
+        opened.seed_events("A", vec![journal_event("omega-other-tenant")]);
         opened.mutate_identity(
             "A",
             resource_grant("A", "omega-other-tenant", fixture.principal()),
@@ -365,19 +378,23 @@ async fn registry_search_resources_after_acl_binds_query_to_cursor_and_commits_r
 #[tokio::test]
 async fn registry_search_continues_after_a_bounded_page_without_matches() {
     let fixture = NativeFixture::new_owned_local();
-    let mut keys = Vec::new();
-    {
-        let opened = fixture.open();
-        for index in 0..257 {
+    let mut keys: Vec<_> = (0..257)
+        .map(|index| {
             let resource = ResourceRefV1 {
                 kind: ResourceKindV1::Session,
                 resource_id: format!("item-{index:03}"),
             };
-            keys.push((resource.key().unwrap(), resource.resource_id.clone()));
-            opened.mutate_identity(
-                "B",
-                resource_grant("B", &resource.resource_id, fixture.principal()),
-            );
+            (resource.key().unwrap(), resource.resource_id)
+        })
+        .collect();
+    {
+        let opened = fixture.open();
+        for batch in keys.chunks(crate::audit::MAX_EVENT_BATCH) {
+            let events = batch.iter().map(|(_, id)| journal_event(id)).collect();
+            opened.seed_events("B", events);
+        }
+        for (_, id) in &keys {
+            opened.mutate_identity("B", resource_grant("B", id, fixture.principal()));
         }
     }
     keys.sort_unstable();

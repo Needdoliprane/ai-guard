@@ -135,6 +135,14 @@ pub(super) fn store_failure(error: anyhow::Error) -> (StatusCode, Json<Value>) {
     if let Some(response) = super::audit_capacity_failure(&error) {
         return response;
     }
+    if error.is::<crate::audit::human::ArchivedExport>() {
+        return failure(
+            StatusCode::CONFLICT,
+            "archived_selection",
+            "The live Store cannot provide a complete export after offline retention. Contact the operator for the archives.",
+            "contact_operator",
+        );
+    }
     if error.downcast_ref::<OidcSessionClosed>().is_some() {
         return failure(
             StatusCode::UNAUTHORIZED,
@@ -722,10 +730,11 @@ const ADMIN_INTEGRITY_ROUTE: &str = "/human/admin/integrity";
 /// tenant source, then still require the current membership, the mapped claim
 /// ceiling and, for session effects, the target/session ACL and pre-commit
 /// session revalidation. HEAD and local-only admin mutations stay refused.
-pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 24] = [
+pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 25] = [
     (axum::http::Method::GET, IDENTITY_ROUTE),
     (axum::http::Method::GET, RESOURCES_ROUTE),
     (axum::http::Method::GET, EVENTS_ROUTE),
+    (axum::http::Method::GET, "/human/export"),
     (axum::http::Method::GET, EVENTS_RECENT_ROUTE),
     (axum::http::Method::GET, JOURNAL_TRENDS_ROUTE),
     (axum::http::Method::GET, EVENT_DETAIL_ROUTE),
@@ -2063,6 +2072,7 @@ fn identity_sync(
             .authorization_revision
             .ok_or_else(|| context_failure("context_revoked"))?;
         let facts = OperationFactsV1 {
+            native_event_content: snapshot.native_event_content,
             owned_profile: state.owned_human.is_some(),
             human_rights_marker: snapshot.human_rights_marker,
         };
@@ -2156,6 +2166,8 @@ fn identity_sync(
                             entry.operation,
                             HumanOperationV1::ResourcesRead
                                 | HumanOperationV1::EventsReadMetadata
+                                | HumanOperationV1::EventsReadContent
+                                | HumanOperationV1::EventsExport
                                 | HumanOperationV1::EventsStream
                                 | HumanOperationV1::JournalTrendsRead
                                 | HumanOperationV1::SummaryRead
@@ -2401,10 +2413,8 @@ pub(super) fn owned_stream_query(uri: &axum::http::Uri) -> bool {
         .is_ok_and(|Query(query)| matches!(query.view, None | Some(HumanReadViewV1::Metadata)))
 }
 pub(super) fn owned_event_detail_query(uri: &axum::http::Uri) -> bool {
-    Query::<PageQuery>::try_from_uri(uri).is_ok_and(|Query(query)| {
-        !query.has_event_detail_filters()
-            && matches!(query.view, None | Some(HumanReadViewV1::Metadata))
-    })
+    Query::<PageQuery>::try_from_uri(uri)
+        .is_ok_and(|Query(query)| !query.has_event_detail_filters())
 }
 
 async fn event(
@@ -2465,7 +2475,10 @@ fn event_page_sync(
     } else {
         Traversal::Events
     })?;
-    if state.owned_human.is_some() && (is_export || key.view != HumanReadViewV1::Metadata) {
+    if state.owned_human.is_some()
+        && tenant.store.sqlite().is_err()
+        && (is_export || key.view != HumanReadViewV1::Metadata)
+    {
         return Err(super::human_sources::unavailable());
     }
     let mut cursor = context

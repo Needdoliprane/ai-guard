@@ -534,6 +534,7 @@ impl Projection {
                 memberships: vec![],
                 authorization_revision: Some(self.revision),
                 human_rights_marker: false,
+                native_event_content: false,
             });
         };
         let memberships: Vec<MembershipV1> = self
@@ -551,6 +552,7 @@ impl Projection {
             memberships,
             authorization_revision: Some(self.revision),
             human_rights_marker: false,
+            native_event_content: false,
         })
     }
 

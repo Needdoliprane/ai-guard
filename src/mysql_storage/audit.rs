@@ -3233,6 +3233,7 @@ impl MysqlAuditStore {
                         memberships: vec![],
                         authorization_revision: None,
                         human_rights_marker: false,
+                        native_event_content: false,
                     });
                     return Ok(PreparedWrite {
                         stored: None,

@@ -33,7 +33,7 @@ fn grant(fixture: &NativeFixture, capabilities: &[HumanCapabilityV1]) {
 /// and `TrustedControl` (`Installer`) scoped mutations. Taking `&NativeOpened`
 /// lets a test seed everything under one startup incarnation instead of
 /// reopening the entire union on every helper call.
-fn native_grant(
+pub(super) fn native_grant(
     opened: &crate::human_authority::native_fixture::NativeOpened,
     principal: &PrincipalRefV1,
     capabilities: &[HumanCapabilityV1],
@@ -60,7 +60,7 @@ fn native_grant(
 /// One more account of tenant B with a membership in `organization`, committed
 /// through the scoped `TrustedControl` installer writer. Each state is reached
 /// by a real revision after an active creation.
-fn native_seed_member(
+pub(super) fn native_seed_member(
     opened: &crate::human_authority::native_fixture::NativeOpened,
     owner_principal: &PrincipalRefV1,
     organization: &str,
@@ -1084,7 +1084,7 @@ async fn owned_usage_format15_keeps_terminal_facts_and_audits_the_read() {
     owned_usage_on(15, &[0, 1]).await;
 }
 
-async fn post(
+pub(super) async fn post(
     router: &Router,
     bearer: &str,
     path: &str,

@@ -2068,6 +2068,7 @@ const OWNED_HUMAN_GET_PATHS: &[&str] = &[
     "/api/v1/human/admin/usage",
     "/api/v1/human/events",
     "/api/v1/human/events/recent",
+    "/api/v1/human/export",
     "/api/v1/human/journal/trends",
     "/api/v1/human/identity",
     "/api/v1/human/owned/brokers",

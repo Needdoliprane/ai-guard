@@ -28,12 +28,31 @@ pub(crate) struct HumanStorePageV1<T> {
     pub has_more: bool,
     pub receipt: HumanReadReceiptV1,
 }
+#[derive(Debug)]
+pub(crate) struct ArchivedExport;
+impl std::fmt::Display for ArchivedExport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the requested export spans a retained offline prefix")
+    }
+}
+impl std::error::Error for ArchivedExport {}
+
+/// Both catalogue and transaction use the origin of the selected source.
+pub(super) fn native_event_content(tx: &CheckedTransaction<'_>) -> anyhow::Result<bool> {
+    if tx.source_access.is_none() {
+        return Ok(false);
+    }
+    let format: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    Ok(matches!(format, 15 | 16) && super::fresh_tenant::native_origin(tx)?)
+}
+
 pub(crate) struct HumanEventPollV1 {
     pub page: Option<HumanStorePageV1<HumanEventItemV1>>,
     pub after_event: i64,
     pub archived_through_seq: Option<i64>,
 }
 pub(crate) struct HumanProfileSnapshotV1 {
+    pub native_event_content: bool,
     pub account: Option<HumanAccountV1>,
     pub memberships: Vec<MembershipV1>,
     pub authorization_revision: Option<u64>,
@@ -356,6 +375,7 @@ impl Store {
     ) -> anyhow::Result<HumanProfileSnapshotV1> {
         if !identity::identity_read_format(tx)? {
             return Ok(HumanProfileSnapshotV1 {
+                native_event_content: false,
                 account: None,
                 memberships: vec![],
                 authorization_revision: None,
@@ -378,6 +398,7 @@ impl Store {
         }
         let Some(account) = account.filter(|account| account.active) else {
             return Ok(HumanProfileSnapshotV1 {
+                native_event_content: false,
                 account: None,
                 memberships: vec![],
                 authorization_revision: Some(revision),
@@ -400,6 +421,7 @@ impl Store {
         }
         self.record_human_read_checked(tx, principal, None, "identity", 1, transient)?;
         Ok(HumanProfileSnapshotV1 {
+            native_event_content: native_event_content(tx)?,
             account: Some(account),
             memberships: members,
             authorization_revision: Some(revision),
@@ -654,6 +676,16 @@ impl Store {
                 return Err(IdentityFailureV1::PermissionDenied.into());
             }
         }
+        let archived_through_seq = if filter.stream {
+            None
+        } else {
+            let (last_seq, _) = super::retention::ledger::base(tx)?;
+            (last_seq > 0).then_some(last_seq)
+        };
+        if filter.export && tx.source_access.is_some() && archived_through_seq.is_some() {
+            return Err(ArchivedExport.into());
+        }
+        let redactor = self.redactor.union(transient);
         let upper = upper.unwrap_or(audit_head(tx)?.0);
         anyhow::ensure!(upper >= after, "invalid human snapshot bound");
         let mut predicates = vec![allowed(&current, ResourcePermissionV1::Metadata)];
@@ -721,7 +753,7 @@ impl Store {
                         data: event.data,
                     });
                 }
-                let item = mask(transient, &item)?;
+                let item = mask(&redactor, &item)?;
                 let size = serde_json::to_vec(&item)?.len();
                 if bytes
                     .checked_add(size)
@@ -746,12 +778,6 @@ impl Store {
                 archived_through_seq: None,
             });
         }
-        let archived_through_seq = if filter.stream {
-            None
-        } else {
-            let (last_seq, _) = super::retention::ledger::base(tx)?;
-            (last_seq > 0).then_some(last_seq)
-        };
         let action = if filter.stream {
             "stream"
         } else if filter.export {

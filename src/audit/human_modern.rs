@@ -220,8 +220,8 @@ impl Store {
         })
     }
 
-    /// Metadata list, a single event or one stream poll, using the same
-    /// authorized selection.
+    /// Read one authorized selection. Native SQLite supports resource content
+    /// and export. Live polls remain metadata-only.
     // Each argument is a distinct authorized selection input; keep the explicit signature.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn modern_human_events(
@@ -235,8 +235,7 @@ impl Store {
         transient: &Redactor,
     ) -> anyhow::Result<HumanEventPollV1> {
         anyhow::ensure!(
-            filter.view == HumanReadViewV1::Metadata
-                && filter.event_id.as_deref().is_none_or(|event_id| {
+            filter.event_id.as_deref().is_none_or(|event_id| {
                     limit == 1
                         && filter.resource.is_none()
                         && after == 0
@@ -244,15 +243,21 @@ impl Store {
                         && uuid::Uuid::parse_str(event_id)
                             .is_ok_and(|uuid| uuid.to_string() == event_id)
                 })
-                && !filter.export
+                && (!filter.export || (filter.resource.is_some() && filter.event_id.is_none() && !filter.stream))
+                && (filter.view == HumanReadViewV1::Metadata || filter.resource.is_some() || filter.event_id.is_some())
                 // A metadata stream poll: never a single-event lookup. The
                 // checked read records a `stream` receipt only for a batch.
-                && (!filter.stream || filter.event_id.is_none())
+                && (!filter.stream || (filter.event_id.is_none() && filter.view == HumanReadViewV1::Metadata))
                 && (1..=HUMAN_MAX_PAGE_ITEMS).contains(&limit)
                 && after >= 0,
             IdentityFailureV1::InvalidRequest
         );
         self.with_modern_read(access, |tx| {
+            if (filter.export || filter.view == HumanReadViewV1::Content)
+                && !human::native_event_content(tx)?
+            {
+                return Err(IdentityFailureV1::MigrationRequired.into());
+            }
             self.human_events_checked(tx, scope, filter, after, upper, limit, transient)
         })
     }

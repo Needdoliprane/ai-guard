@@ -129,6 +129,8 @@ pub struct HumanOperationAccessV1 {
 pub struct OperationFactsV1 {
     /// The gateway serves the owned source profile (Store14/15 sources).
     pub owned_profile: bool,
+    /// The selected Store proves native SQLite content and export support.
+    pub native_event_content: bool,
     /// The tenant store carries the validated human rights marker.
     pub human_rights_marker: bool,
 }
@@ -354,9 +356,10 @@ fn availability(operation: HumanOperationV1, facts: OperationFactsV1) -> Operati
     use OperationAvailabilityV1 as A;
     if !served(operation, facts.owned_profile) {
         A::NotInThisBuild
-    } else if facts.owned_profile && matches!(operation, O::EventsReadContent | O::EventsExport) {
-        // Owned sources serve event metadata (pages and stream) and the two
-        // registries' metadata as separate reads; content and export stay closed.
+    } else if facts.owned_profile
+        && !facts.native_event_content
+        && matches!(operation, O::EventsReadContent | O::EventsExport)
+    {
         A::ProfileUnavailable
     } else if requires_marker(operation) && !facts.human_rights_marker {
         A::MigrationRequired
@@ -395,6 +398,7 @@ mod tests {
             &capabilities,
             OperationFactsV1 {
                 owned_profile: true,
+                native_event_content: false,
                 human_rights_marker: true,
             },
         );
@@ -418,6 +422,7 @@ mod tests {
             &capabilities,
             OperationFactsV1 {
                 owned_profile: false,
+                native_event_content: false,
                 human_rights_marker: false,
             },
         );
@@ -449,6 +454,7 @@ mod tests {
                 &capabilities,
                 OperationFactsV1 {
                     owned_profile,
+                    native_event_content: false,
                     human_rights_marker,
                 },
             );
@@ -466,6 +472,7 @@ mod tests {
         let membership = BTreeSet::from([C::ManageMemberships, C::ReadMemberships]);
         let facts = OperationFactsV1 {
             owned_profile: true,
+            native_event_content: false,
             human_rights_marker: true,
         };
         for remaining in [C::ManageMemberships, C::ReadMemberships] {
@@ -505,6 +512,7 @@ mod tests {
                 &capabilities,
                 OperationFactsV1 {
                     owned_profile,
+                    native_event_content: false,
                     human_rights_marker: true,
                 },
             )
@@ -549,6 +557,7 @@ mod tests {
                 &capabilities,
                 OperationFactsV1 {
                     owned_profile,
+                    native_event_content: false,
                     human_rights_marker,
                 },
             );
@@ -563,6 +572,7 @@ mod tests {
                 &capabilities,
                 OperationFactsV1 {
                     owned_profile,
+                    native_event_content: false,
                     human_rights_marker,
                 },
             );
@@ -582,6 +592,7 @@ mod tests {
         let personal: BTreeSet<_> = [C::ReadMetadata, C::LaunchSession].into_iter().collect();
         let facts = OperationFactsV1 {
             owned_profile: false,
+            native_event_content: false,
             human_rights_marker: true,
         };
         let operations = context_operations(ContextModeV1::Personal, &personal, &membership, facts);
