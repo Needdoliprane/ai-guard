@@ -143,6 +143,7 @@ async function launch(ready, page, index) {
   }
   await key(page, "sl-target-choice").selectOption({ value: target.launch_target_id });
   if (ready.mode !== "batch") await key(page, "sl-conversation-mode").check();
+  await writeFile(join(dir, "prepare-intent-" + index), target.launch_target_id, { mode: 0o600, flag: "wx" });
   const prep = await wire(page, "owned/sessions/prepare", () => key(page, "sl-prepare").click());
   check(uuid(prep.operation_id) && prep.launch_target_id === target.launch_target_id, "WRONG_PREPARATION");
   await publish("preparation" + index, { operation_id: prep.operation_id, audit_seq: prep.audit_seq });
@@ -189,20 +190,34 @@ async function readChannel(page, sessionId) {
 async function converse(page, sessionId, mode) {
   const path = "owned/sessions/" + sessionId + "/conversation";
   let channel = await readChannel(page, sessionId);
-  for (let n = 0; channel.status !== "active" && n < 18; n++) {
-    await sleep(1600);
-    channel = await wire(page, path, () => key(page, "sc-refresh").click());
+  const intentFile = join(dir, "message-intent-" + sessionId);
+  let retained = false;
+  try { await stat(intentFile); retained = true; } catch (error) { if (error.code !== "ENOENT") throw error; }
+  let send;
+  if (retained) {
+    // A previous Chromium process may have lost the response after posting.
+    // The following branch only reads; a missing receipt must stay unknown.
+    const all = channel.messages ?? [];
+    check(!channel.messages_truncated && all.length === 1 && all[0].steps[0]?.state === "queued" &&
+      uuid(all[0].operation_id), "MESSAGE_QUEUE_RECEIPT_REQUIRED");
+    send = { session_id: sessionId, operation_id: all[0].operation_id, audit_seq: all[0].steps[0].audit_seq };
+  } else {
+    for (let n = 0; channel.status !== "active" && n < 18; n++) {
+      await sleep(1600);
+      channel = await wire(page, path, () => key(page, "sc-refresh").click());
+    }
+    check(channel.status === "active" && channel.session_id === sessionId && channel.protocol === "deterministic_peer_v1", "NO_AUTHENTICATED_CHANNEL");
+    await key(page, "sc-select").click();
+    const input = key(page, "sm-content");
+    if (mode === "conversation") report.composer = await exerciseConversationComposer({ page, input, snap });
+    await input.pressSequentially("Confirme la réception.", { delay: 8 });
+    check(await input.evaluate(el => el === document.activeElement && el.selectionStart === el.value.length &&
+      el.selectionEnd === el.value.length && new TextEncoder().encode(el.value).length === 23), "INPUT_FOCUS_OR_BYTES");
+    await snap(page, "canal-actif", input);
+    await writeFile(intentFile, String(channel.input_epoch), { mode: 0o600, flag: "wx" });
+    send = await wire(page, "owned/sessions/messages", () => key(page, "sm-send").click());
+    check(uuid(send.operation_id) && send.session_id === sessionId, "WRONG_QUEUE_RECEIPT");
   }
-  check(channel.status === "active" && channel.session_id === sessionId && channel.protocol === "deterministic_peer_v1", "NO_AUTHENTICATED_CHANNEL");
-  await key(page, "sc-select").click();
-  const input = key(page, "sm-content");
-  if (mode === "conversation") report.composer = await exerciseConversationComposer({ page, input, snap });
-  await input.pressSequentially("Confirme la réception.", { delay: 8 });
-  check(await input.evaluate(el => el === document.activeElement && el.selectionStart === el.value.length &&
-    el.selectionEnd === el.value.length && new TextEncoder().encode(el.value).length === 23), "INPUT_FOCUS_OR_BYTES");
-  await snap(page, "canal-actif", input);
-  const send = await wire(page, "owned/sessions/messages", () => key(page, "sm-send").click());
-  check(uuid(send.operation_id) && send.session_id === sessionId, "WRONG_QUEUE_RECEIPT");
   if (mode === "uncertain") {
     const result = await assertUncertainDelivery({ page, operationId: send.operation_id,
       refresh: () => wire(page, path, () => key(page, "sc-refresh").click()), capture: matrix });
