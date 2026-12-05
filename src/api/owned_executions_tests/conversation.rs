@@ -283,14 +283,17 @@ async fn negotiated_conversation_receipts_are_idempotent_private_and_return_conf
     assert!(replay.get("content").is_none());
     assert_eq!(replay["receipt"], serde_json::to_value(&issued.receipt)?);
 
+    use sha2::{Digest, Sha256};
+    let intent = issued.receipt.intent_id.unwrap();
+    let frame = crate::control::session_message::peer::turn(message, intent, 1, body)?;
     let mut observed = ConversationObserveV2 {
         operation_id: Uuid::new_v4(),
         link,
         message_operation_id: message,
-        intent_id: issued.receipt.intent_id.unwrap(),
+        intent_id: intent,
         observation: ConversationObservationV2::FrameWritten {
             rpc_id: 1,
-            frame_hash: "d".repeat(64),
+            frame_hash: hex::encode(Sha256::digest(frame.as_bytes())),
         },
     };
     let (status, frame) = exchange(
