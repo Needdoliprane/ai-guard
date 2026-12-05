@@ -618,12 +618,9 @@ impl<'a> SessionConversationComposerV1<'a> {
                     // the last durably observed status.
                     Err(_) => break,
                 };
-                let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                let Ok(value) = crate::control::session_message::decode_line(&line) else {
                     continue;
                 };
-                if !value.is_object() {
-                    continue;
-                }
                 if !acknowledged {
                     match bound.adapter.reconcile_response(&value) {
                         Some(AckObservationV1::Acknowledged { turn_id }) => {

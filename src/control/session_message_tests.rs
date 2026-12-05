@@ -6,10 +6,10 @@ use super::*;
 use serde_json::json;
 
 fn response(rpc_id: u64, turn_id: &str) -> Value {
-    json!({"id":rpc_id,"result":{"turn":{"id":turn_id}}})
+    json!({"id":rpc_id,"result":{"turn":{"id":turn_id,"status":"inProgress","items":[]}}})
 }
-fn completed(turn_id: &str) -> Value {
-    json!({"method":"turn/completed","params":{"turn":{"id":turn_id,"status":"completed"}}})
+fn completed(thread: &str, turn_id: &str) -> Value {
+    json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn_id,"status":"completed","items":[]}}})
 }
 
 #[test]
@@ -34,7 +34,9 @@ fn valid_receipt_acknowledges_only_the_exact_issued_rpc() {
         Some("turn-a")
     );
     // The correlated outcome closes the turn.
-    let outcome = adapter.reconcile_outcome(&completed("turn-a")).unwrap();
+    let outcome = adapter
+        .reconcile_outcome(&completed("thread-1", "turn-a"))
+        .unwrap();
     assert!(matches!(outcome, OutcomeObservationV1::Completed { .. }));
     assert!(adapter.pending().unwrap().completed);
 }
@@ -80,7 +82,7 @@ fn divergent_provenance_never_completes_the_turn() {
         .unwrap();
     adapter.reconcile_response(&response(request.rpc_id, "turn-a"));
     let outcome = adapter
-        .reconcile_outcome(&completed("turn-someone-else"))
+        .reconcile_outcome(&completed("thread-1", "turn-someone-else"))
         .unwrap();
     assert_eq!(outcome, OutcomeObservationV1::DivergentProvenance);
     assert!(!adapter.pending().unwrap().completed);
@@ -103,8 +105,16 @@ fn duplicate_receipt_and_outcome_are_ignored() {
             .reconcile_response(&response(request.rpc_id, "turn-a"))
             .is_none()
     );
-    assert!(adapter.reconcile_outcome(&completed("turn-a")).is_some());
-    assert!(adapter.reconcile_outcome(&completed("turn-a")).is_none());
+    assert!(
+        adapter
+            .reconcile_outcome(&completed("thread-1", "turn-a"))
+            .is_some()
+    );
+    assert!(
+        adapter
+            .reconcile_outcome(&completed("thread-1", "turn-a"))
+            .is_none()
+    );
 }
 
 #[test]
@@ -257,6 +267,7 @@ fn conversation_fixture_child() {
             );
             continue;
         }
+        let thread_id = value["params"]["threadId"].as_str().unwrap();
         match mode.as_str() {
             "cut" => {
                 // Read the request (possible emission) then drop the channel
@@ -283,7 +294,7 @@ fn conversation_fixture_child() {
                 );
                 println!(
                     "{}",
-                    serde_json::to_string(&completed("turn-someone-else")).unwrap()
+                    serde_json::to_string(&completed(thread_id, "turn-someone-else")).unwrap()
                 );
             }
             "duplicate" => {
@@ -291,7 +302,8 @@ fn conversation_fixture_child() {
                     serde_json::to_string(&response(rpc_id, &format!("turn-{rpc_id}"))).unwrap();
                 println!("{ack}");
                 println!("{ack}");
-                let done = serde_json::to_string(&completed(&format!("turn-{rpc_id}"))).unwrap();
+                let done = serde_json::to_string(&completed(thread_id, &format!("turn-{rpc_id}")))
+                    .unwrap();
                 println!("{done}");
                 println!("{done}");
             }
@@ -302,7 +314,8 @@ fn conversation_fixture_child() {
                 );
                 println!(
                     "{}",
-                    serde_json::to_string(&completed(&format!("turn-{rpc_id}"))).unwrap()
+                    serde_json::to_string(&completed(thread_id, &format!("turn-{rpc_id}")))
+                        .unwrap()
                 );
             }
         }
@@ -541,4 +554,43 @@ fn stdio_duplicate_frames_do_not_double_acknowledge() {
     let done_again = next_json(&mut child);
     assert!(adapter.reconcile_outcome(&done_again).is_none());
     child.close();
+}
+
+#[test]
+fn codex_requires_an_unambiguous_response_and_a_terminal_result_on_the_same_thread() {
+    let mut adapter = ConversationAdapterV1::new();
+    let request = adapter
+        .issue_turn(uuid::Uuid::new_v4(), "thread-1", "instruction")
+        .unwrap();
+    let turn = json!({"id":"turn-1","items":[],"status":"inProgress"});
+    let mixed = json!({"method":"item/started","id":request.rpc_id,"result":{"turn":turn}});
+    assert!(!matches!(
+        adapter.reconcile_response(&mixed),
+        Some(AckObservationV1::Acknowledged { .. })
+    ));
+    let ack = json!({"id":request.rpc_id,"result":{"turn":turn}});
+    assert!(matches!(
+        adapter.reconcile_response(&ack),
+        Some(AckObservationV1::Acknowledged { .. })
+    ));
+    for (thread, status) in [
+        ("thread-2", "completed"),
+        ("thread-1", "inProgress"),
+        ("thread-1", "unknown"),
+    ] {
+        let notification = json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":"turn-1","items":[],"status":status}}});
+        assert!(!matches!(
+            adapter.reconcile_outcome(&notification),
+            Some(OutcomeObservationV1::Completed { .. })
+        ));
+        assert!(!adapter.pending().unwrap().completed);
+    }
+    let notification = json!({"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","items":[],"status":"failed"}}});
+    assert_eq!(
+        adapter.reconcile_outcome(&notification),
+        Some(OutcomeObservationV1::Completed {
+            turn_id: "turn-1".into(),
+            status: "failed".into()
+        })
+    );
 }

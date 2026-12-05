@@ -9,15 +9,13 @@
 //! [Claude CLI reference]: https://code.claude.com/docs/en/cli-reference#cli-flags
 //! [SDK wire types]: https://code.claude.com/docs/en/agent-sdk/typescript#message-types
 
-use super::{MAX_FRAME_BYTES, TurnRefusalV1};
+use super::{MAX_FRAME_BYTES, TurnRefusalV1, decode_line};
 use crate::control::{
     ControlFailure, invalid,
-    session_control::{SESSION_MESSAGE_MAX_CONTENT_BYTES, canonical_uuid},
+    session_control::{canonical_uuid, validate_message_content},
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
-
-const MAX_JSON_DEPTH: usize = 64;
 
 /// Initialization, replay and result are separate client declarations on the
 /// exact channel. The caller owns any independent evidence of effect.
@@ -90,14 +88,8 @@ impl ClaudeStreamJsonAdapterV1 {
             ChannelState::InFlight(_) => return Err(TurnRefusalV1::TurnInFlight.into()),
             ChannelState::Fenced => return Err(ControlFailure::InvalidRequest.into()),
         }
-        invalid(
-            !message_uuid.is_nil()
-                && !text.is_empty()
-                && text.len() <= SESSION_MESSAGE_MAX_CONTENT_BYTES
-                && text
-                    .chars()
-                    .all(|c| !c.is_control() || c == '\n' || c == '\t'),
-        )?;
+        invalid(!message_uuid.is_nil())?;
+        validate_message_content(text)?;
         let frame = json!({
             "type": "user",
             "message": {"role": "user", "content": text},
@@ -177,19 +169,6 @@ impl ClaudeStreamJsonAdapterV1 {
             outcome,
         }))
     }
-}
-
-fn decode_line(line: &str) -> anyhow::Result<Value> {
-    invalid(line.len() <= MAX_FRAME_BYTES)?;
-    let payload = line
-        .strip_suffix('\n')
-        .ok_or(ControlFailure::InvalidRequest)?;
-    let payload = payload.strip_suffix('\r').unwrap_or(payload);
-    invalid(!payload.contains(['\r', '\n']))?;
-    let frame = crate::json::decode_unique(payload.as_bytes(), MAX_JSON_DEPTH)
-        .map_err(|_| ControlFailure::InvalidRequest)?;
-    invalid(frame.is_object())?;
-    Ok(frame)
 }
 
 fn wire_uuid(value: &Value) -> Option<Uuid> {

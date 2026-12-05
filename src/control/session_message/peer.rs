@@ -4,7 +4,7 @@
 
 use crate::control::{
     ControlFailure, invalid,
-    session_control::{SESSION_MESSAGE_MAX_CONTENT_BYTES, canonical_uuid},
+    session_control::{canonical_uuid, validate_message_content},
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -24,16 +24,8 @@ pub fn handshake_digest(challenge: Uuid, response: &str) -> anyhow::Result<Strin
 }
 
 pub fn turn(message: Uuid, intent: Uuid, rpc_id: u64, text: &str) -> anyhow::Result<String> {
-    invalid(
-        !message.is_nil()
-            && !intent.is_nil()
-            && rpc_id > 0
-            && !text.is_empty()
-            && text.len() <= SESSION_MESSAGE_MAX_CONTENT_BYTES
-            && text
-                .chars()
-                .all(|c| !c.is_control() || matches!(c, '\t' | '\n')),
-    )?;
+    invalid(!message.is_nil() && !intent.is_nil() && rpc_id > 0)?;
+    validate_message_content(text)?;
     // The test wire permits any allowed UTF-8 bytes, including line breaks.
     let encoded = hex::encode(text.as_bytes());
     Ok(format!("TURN {message} {intent} {rpc_id} {encoded}\n"))
