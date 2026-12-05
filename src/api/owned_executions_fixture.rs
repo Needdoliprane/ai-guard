@@ -275,6 +275,7 @@ impl Catalogue<'_> {
                 operation_id: Uuid::new_v4(),
                 expected_revision: revision - 1,
                 target: SessionLaunchTargetRecordV1 {
+                    display_name: None,
                     version: if execution.is_some() { 2 } else { 1 },
                     launch_target_id: target_id,
                     revision,

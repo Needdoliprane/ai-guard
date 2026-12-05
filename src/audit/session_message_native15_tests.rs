@@ -222,6 +222,7 @@ impl NativeStore15 {
                 operation_id: Uuid::new_v4(),
                 expected_revision: 0,
                 target: SessionLaunchTargetRecordV1 {
+                    display_name: None,
                     version: 1,
                     launch_target_id: target_id,
                     revision: 1,
@@ -844,6 +845,7 @@ fn c10_c15_session_message_ownership_precedes_hash_epoch_and_revoked_replay() ->
                 operation_id: Uuid::new_v4(),
                 expected_revision: 0,
                 target: SessionLaunchTargetRecordV1 {
+                    display_name: None,
                     version: 1,
                     launch_target_id: target_id,
                     revision: 1,

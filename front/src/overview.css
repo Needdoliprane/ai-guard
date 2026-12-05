@@ -47,6 +47,13 @@
 .ov-quota-meter { flex: 1 1 138px; align-content: start; min-width: 0; max-width: 22em; overflow-wrap: anywhere; }
 .ov-quota-track { display: block; width: 100%; max-width: 22em; height: 6px; margin-block: 5px; background: var(--surface-alt); border: 1px solid var(--muted); box-sizing: border-box; }
 .ov-quota-track rect { fill: currentColor; }
+.allocation-page-tools { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .5rem 1rem; }
+.allocation-page-tools > div { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.allocation-page-tools label { font: 12px/1.5 "Courier New", monospace; color: var(--muted); }
+.allocation-page-tools .ov-table-subtitle { margin: 0; }
+.ov-allocations { table-layout: fixed; }
+.ov-allocations td { overflow-wrap: anywhere; }
+.ov-allocations th { white-space: normal; }
 .ov-byte-count, .ov-quota-status { font: 11px/1.5 "Courier New", Courier, monospace; color: var(--muted); }
 .ov-config-table { min-width: 0; }
 .ov-body > .ov-toolbar:empty { display: none; }

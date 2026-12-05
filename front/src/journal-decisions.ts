@@ -10,11 +10,12 @@ const categories = [
 ] as const;
 
 /** Only filtered metadata currently in memory. An omitted verdict remains a separate category. */
-export function journalDecisions(events: HumanEvent[], stale: boolean) {
+export function journalDecisions(filtered: HumanEvent[], stale: boolean) {
+  const events = filtered.slice(0, 25);
   if (!events.length) return null;
   const counts = { allow: 0, deny: 0, review: 0, none: 0 };
   for (const { metadata } of events) counts[metadata.decision ?? "none"]++;
-  const scope = "Décisions des événements chargés après filtrage" + (stale ? " · données périmées" : "");
+  const scope = `Répartition locale · ${events.length === 1 ? "1 événement chargé" : events.length + " événements chargés"} après filtrage` + (stale ? " · données périmées" : "");
   const values = categories.map(([key, label]) => `${label} : ${counts[key]}`);
   const graphic = chartSvg(`${scope}. ${values.join(", ")}.`, events.length, 8);
   const legend = el("ul", "jr-legend");
@@ -35,5 +36,5 @@ export function journalDecisions(events: HumanEvent[], stale: boolean) {
     swatch.setAttribute("aria-hidden", "true");
     legend.append(el("li", "", swatch, values[index]));
   });
-  return el("figure", "jr-distribution", el("figcaption", "", scope), graphic, legend);
+  return el("figure", "jr-distribution", el("figcaption", "", scope + " · 25 plus récents au maximum"), graphic, legend);
 }

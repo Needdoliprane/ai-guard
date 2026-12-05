@@ -205,6 +205,7 @@ fn owned_launch_right_matches_the_operation_registry_without_serving_routes() {
                 &membership.into_iter().collect(),
                 OperationFactsV1 {
                     owned_profile: true,
+                    native_event_content: false,
                     human_rights_marker,
                 },
             );

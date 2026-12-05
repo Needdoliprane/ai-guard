@@ -78,19 +78,24 @@ async fn run_cli_json(args: &[String], phase: &str) -> Result<Value> {
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .args(args);
-    let out = timeout(Duration::from_secs(45), cmd.output())
-        .await
-        .with_context(|| format!("{phase} timed out"))?
-        .with_context(|| format!("spawn {phase}"))?;
+    let out = match timeout(Duration::from_secs(45), cmd.output()).await {
+        Err(_) => bail!(
+            "presence_diag phase=setup_cli command={phase} outcome=timeout timeout_seconds=45"
+        ),
+        Ok(Err(_)) => bail!("presence_diag phase=setup_cli command={phase} outcome=spawn_error"),
+        Ok(Ok(out)) => out,
+    };
     if !out.status.success() {
         bail!(
-            "{phase} failed with status {}: stderr={} stdout={}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr),
-            String::from_utf8_lossy(&out.stdout),
+            "presence_diag phase=setup_cli command={phase} outcome=exit_nonzero exit_code={} stdout_bytes={} stderr_bytes={}",
+            out.status.code().unwrap_or(-1),
+            out.stdout.len(),
+            out.stderr.len()
         );
     }
-    serde_json::from_slice(&out.stdout).with_context(|| format!("{phase} invalid JSON"))
+    serde_json::from_slice(&out.stdout).map_err(|_| {
+        anyhow::anyhow!("presence_diag phase=setup_cli command={phase} outcome=invalid_json stdout_bytes={} stderr_bytes={}", out.stdout.len(), out.stderr.len())
+    })
 }
 
 struct EnrolledBroker {
@@ -105,20 +110,64 @@ struct EnrolledBroker {
 
 struct TemporaryHeartbeatRefusals {
     remaining: Mutex<usize>,
+    injected_refusals: Mutex<usize>,
     observed: Semaphore,
     heartbeat_posts: Mutex<Vec<Vec<u8>>>,
-    unexpected_upstream_503s: Mutex<Vec<String>>,
+    unexpected_upstream_503s: Mutex<usize>,
 }
 
 impl TemporaryHeartbeatRefusals {
     fn new(count: usize) -> Self {
         Self {
             remaining: Mutex::new(count),
+            injected_refusals: Mutex::new(0),
             observed: Semaphore::new(0),
             heartbeat_posts: Mutex::new(Vec::new()),
-            unexpected_upstream_503s: Mutex::new(Vec::new()),
+            unexpected_upstream_503s: Mutex::new(0),
         }
     }
+
+    fn diagnostic_fields(&self) -> String {
+        format!(
+            "unexpected_upstream_503s={} injected_refusals={}",
+            *self.unexpected_upstream_503s.lock().unwrap(),
+            *self.injected_refusals.lock().unwrap(),
+        )
+    }
+}
+
+fn transport_class(error: &reqwest::Error) -> &'static str {
+    if let Some(status) = error.status() {
+        return match status.as_u16() {
+            502 => "http_502",
+            503 => "http_503",
+            _ => "http_status",
+        };
+    }
+    if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect"
+    } else {
+        "other"
+    }
+}
+
+fn safe_transport_class(error: &anyhow::Error) -> &'static str {
+    error
+        .downcast_ref::<reqwest::Error>()
+        .map(transport_class)
+        .unwrap_or("other")
+}
+
+fn safe_wait_transport(error: &anyhow::Error) -> &'static str {
+    let message = error.to_string();
+    for class in ["timeout", "connect", "http_502", "http_503", "none"] {
+        if message.contains(&format!("last_error={class}")) {
+            return class;
+        }
+    }
+    "other"
 }
 
 #[derive(Clone)]
@@ -165,6 +214,7 @@ async fn proxy_handler(State(state): State<ProxyState>, request: Request<Body>) 
             }
         };
         if refuse {
+            *state.faults.injected_refusals.lock().unwrap() += 1;
             state.faults.observed.add_permits(1);
             let code = OwnedSupervisionErrorCodeV2::SupervisionUnavailable;
             let body = Json(code.body());
@@ -198,12 +248,7 @@ async fn proxy_handler(State(state): State<ProxyState>, request: Request<Body>) 
     let status = upstream_resp.status();
     let resp_headers = upstream_resp.headers().clone();
     if status == StatusCode::SERVICE_UNAVAILABLE {
-        state
-            .faults
-            .unexpected_upstream_503s
-            .lock()
-            .unwrap()
-            .push(format!("{method} {path_and_query}"));
+        *state.faults.unexpected_upstream_503s.lock().unwrap() += 1;
     }
     let resp_bytes = upstream_resp.bytes().await.unwrap_or_default();
     let mut builder = Response::builder().status(status);
@@ -424,23 +469,25 @@ impl OwnedControlHarness {
                 .context("gateway stderr missing")?,
         );
         let gateway_addr: std::net::SocketAddr = timeout(Duration::from_secs(20), async {
-            let mut seen = Vec::new();
+            let mut stderr_bytes = 0usize;
             loop {
                 let mut line = String::new();
                 let n = stderr.read_line(&mut line).await?;
-                ensure!(n > 0, "gateway exited early: {seen:?}");
+                stderr_bytes = stderr_bytes.saturating_add(n);
+                ensure!(n > 0, "presence_diag phase=gateway_start outcome=early_exit stderr_bytes={stderr_bytes}");
                 if let Some(rest) = line.strip_prefix("Gateway ") {
                     let addr: std::net::SocketAddr = rest
                         .split_whitespace()
                         .next()
-                        .context("missing listen addr")?
-                        .parse()?;
+                        .ok_or_else(|| anyhow::anyhow!("presence_diag phase=gateway_start outcome=missing_address stderr_bytes={stderr_bytes}"))?
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("presence_diag phase=gateway_start outcome=invalid_address stderr_bytes={stderr_bytes}"))?;
                     return Ok::<_, anyhow::Error>(addr);
                 }
-                seen.push(line.trim().to_owned());
             }
         })
-        .await??;
+        .await
+        .map_err(|_| anyhow::anyhow!("presence_diag phase=gateway_start outcome=timeout timeout_seconds=20 stderr_bytes=unknown"))??;
         // Drain stderr in background so gateway never blocks on pipe writes.
         tokio::spawn(async move {
             let mut sink = String::new();
@@ -476,10 +523,28 @@ impl OwnedControlHarness {
             .get(format!("{proxy_origin}/api/v1/human/identity"))
             .bearer_auth(&operator_bearer)
             .send()
-            .await?
-            .error_for_status()?
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "presence_diag phase=setup_identity transport={}",
+                    transport_class(&error)
+                )
+            })?
+            .error_for_status()
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "presence_diag phase=setup_identity transport={}",
+                    transport_class(&error)
+                )
+            })?
             .json()
-            .await?;
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "presence_diag phase=setup_identity transport={}",
+                    transport_class(&error)
+                )
+            })?;
         let admin_context = identity["contexts"]
             .as_array()
             .and_then(|ctxs| {
@@ -644,21 +709,23 @@ impl OwnedControlHarness {
         limit: Duration,
     ) -> Result<u64> {
         let deadline = Instant::now() + limit;
-        let mut last_error: Option<String> = None;
+        let mut last_error: Option<&'static str> = None;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 bail!(
-                    "timed out waiting for owned heartbeat for broker {broker_id} (last_error={last_error:?})"
+                    "presence_diag phase=heartbeat_wait outcome=timeout last_error={}",
+                    last_error.unwrap_or("none")
                 );
             }
             match timeout(remaining, self.broker_heartbeat_revision(broker_id)).await {
                 Ok(Ok(Some(rev))) if rev >= 1 => return Ok(rev),
                 Ok(Ok(_)) => last_error = None,
-                Ok(Err(err)) => last_error = Some(err.to_string()),
+                Ok(Err(err)) => last_error = Some(safe_transport_class(&err)),
                 Err(_) => {
                     bail!(
-                        "timed out waiting for owned heartbeat for broker {broker_id} (last_error={last_error:?})"
+                        "presence_diag phase=heartbeat_wait outcome=timeout last_error={}",
+                        last_error.unwrap_or("none")
                     );
                 }
             }
@@ -669,7 +736,8 @@ impl OwnedControlHarness {
                 Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now()));
             if sleep_for.is_zero() {
                 bail!(
-                    "timed out waiting for owned heartbeat for broker {broker_id} (last_error={last_error:?})"
+                    "presence_diag phase=heartbeat_wait outcome=timeout last_error={}",
+                    last_error.unwrap_or("none")
                 );
             }
             tokio::time::sleep(sleep_for).await;
@@ -685,13 +753,14 @@ impl OwnedControlHarness {
         limit: Duration,
     ) -> Result<(u64, u64)> {
         let deadline = Instant::now() + limit;
-        let mut last_error: Option<String> = None;
+        let mut last_error: Option<&'static str> = None;
         let mut last_revs = (0u64, 0u64);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 bail!(
-                    "timed out waiting for owned heartbeats ({id_a}={}, {id_b}={}, last_error={last_error:?})",
+                    "presence_diag phase=federation_heartbeat_wait outcome=timeout last_error={} broker_a_revision={} broker_b_revision={}",
+                    last_error.unwrap_or("none"),
                     last_revs.0,
                     last_revs.1
                 );
@@ -706,10 +775,11 @@ impl OwnedControlHarness {
                         return Ok((rev_a, rev_b));
                     }
                 }
-                Ok(Err(err)) => last_error = Some(err.to_string()),
+                Ok(Err(err)) => last_error = Some(safe_transport_class(&err)),
                 Err(_) => {
                     bail!(
-                        "timed out waiting for owned heartbeats ({id_a}={}, {id_b}={}, last_error={last_error:?})",
+                        "presence_diag phase=federation_heartbeat_wait outcome=timeout last_error={} broker_a_revision={} broker_b_revision={}",
+                        last_error.unwrap_or("none"),
                         last_revs.0,
                         last_revs.1
                     );
@@ -725,7 +795,8 @@ impl OwnedControlHarness {
                 Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now()));
             if sleep_for.is_zero() {
                 bail!(
-                    "timed out waiting for owned heartbeats ({id_a}={}, {id_b}={}, last_error={last_error:?})",
+                    "presence_diag phase=federation_heartbeat_wait outcome=timeout last_error={} broker_a_revision={} broker_b_revision={}",
+                    last_error.unwrap_or("none"),
                     last_revs.0,
                     last_revs.1
                 );
@@ -747,10 +818,16 @@ impl OwnedControlHarness {
             .context("presence proxy did not drain before shutdown")?
             .context("presence proxy task failed")?
             .context("presence proxy exited with an I/O error")?;
-        let unexpected = faults.unexpected_upstream_503s.lock().unwrap();
+        let unexpected = *faults.unexpected_upstream_503s.lock().unwrap();
+        eprintln!(
+            "presence_diag phase=presence_finish unexpected_upstream_503s={} {}",
+            unexpected,
+            faults.diagnostic_fields()
+        );
         ensure!(
-            unexpected.is_empty(),
-            "unexpected upstream 503 during presence scenario: {unexpected:?}"
+            unexpected == 0,
+            "presence_diag phase=presence_finish outcome=unexpected_upstream_503 {}",
+            faults.diagnostic_fields()
         );
         Ok(())
     }
@@ -822,15 +899,18 @@ fn recovery_helper_command(helper_root: &Path) -> Command {
 
 struct DrainedOutput {
     retained: Vec<u8>,
+    total_bytes: usize,
 }
 
 async fn drain_bounded<R: tokio::io::AsyncRead + Unpin>(mut stream: R) -> DrainedOutput {
     let mut retained = Vec::new();
+    let mut total_bytes = 0usize;
     let mut buf = [0u8; 4096];
     loop {
         match stream.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                total_bytes = total_bytes.saturating_add(n);
                 let remaining = 32_768usize.saturating_sub(retained.len());
                 if remaining > 0 {
                     retained.extend_from_slice(&buf[..n.min(remaining)]);
@@ -838,7 +918,10 @@ async fn drain_bounded<R: tokio::io::AsyncRead + Unpin>(mut stream: R) -> Draine
             }
         }
     }
-    DrainedOutput { retained }
+    DrainedOutput {
+        retained,
+        total_bytes,
+    }
 }
 
 fn effective_uid() -> u32 {
@@ -1149,20 +1232,22 @@ async fn exercise_real_owned_broker_presence(temporary_refusals: usize) -> Resul
     {
         Ok(rev) => rev,
         Err(error) => {
+            let exit = match child.try_wait() {
+                Ok(None) => "running",
+                Ok(Some(status)) if status.success() => "success",
+                Ok(Some(_)) => "nonzero",
+                Err(_) => "unknown",
+            };
             let _ = child.start_kill();
             let _ = child.wait().await;
-            let out = stdout
-                .await
-                .ok()
-                .map(|d| String::from_utf8_lossy(&d.retained).into_owned())
-                .unwrap_or_default();
-            let err = stderr
-                .await
-                .ok()
-                .map(|d| String::from_utf8_lossy(&d.retained).into_owned())
-                .unwrap_or_default();
+            let out = stdout.await.ok().map_or(0, |d| d.total_bytes);
+            let err = stderr.await.ok().map_or(0, |d| d.total_bytes);
             let posts = harness.faults.heartbeat_posts.lock().unwrap().len();
-            bail!("{error}; heartbeat_posts={posts}; stdout={out:?}; stderr={err:?}");
+            bail!(
+                "presence_diag phase=heartbeat_wait outcome=failed last_transport={} broker_exit={exit} stdout_bytes={out} stderr_bytes={err} heartbeat_posts={posts} {}",
+                safe_wait_transport(&error),
+                harness.faults.diagnostic_fields()
+            );
         }
     };
     ensure!(rev >= 1, "expected heartbeat_revision >= 1, got {rev}");
@@ -1249,6 +1334,18 @@ async fn human_federation_reads_two_live_broker_presences_without_workers() -> R
     {
         Ok(revs) => revs,
         Err(error) => {
+            let exit_a = match child_a.try_wait() {
+                Ok(None) => "running",
+                Ok(Some(status)) if status.success() => "success",
+                Ok(Some(_)) => "nonzero",
+                Err(_) => "unknown",
+            };
+            let exit_b = match child_b.try_wait() {
+                Ok(None) => "running",
+                Ok(Some(status)) if status.success() => "success",
+                Ok(Some(_)) => "nonzero",
+                Err(_) => "unknown",
+            };
             if shutdown_child(&mut child_a, &root_a).await.is_err() {
                 let _ = child_a.start_kill();
                 let _ = child_a.wait().await;
@@ -1257,48 +1354,26 @@ async fn human_federation_reads_two_live_broker_presences_without_workers() -> R
                 let _ = child_b.start_kill();
                 let _ = child_b.wait().await;
             }
-            let oa = out_a
-                .await
-                .ok()
-                .map(|d| String::from_utf8_lossy(&d.retained).into_owned())
-                .unwrap_or_default();
-            let ea = err_a
-                .await
-                .ok()
-                .map(|d| String::from_utf8_lossy(&d.retained).into_owned())
-                .unwrap_or_default();
-            let ob = out_b
-                .await
-                .ok()
-                .map(|d| String::from_utf8_lossy(&d.retained).into_owned())
-                .unwrap_or_default();
-            let eb = err_b
-                .await
-                .ok()
-                .map(|d| String::from_utf8_lossy(&d.retained).into_owned())
-                .unwrap_or_default();
-            let unexpected = harness
-                .faults
-                .unexpected_upstream_503s
-                .lock()
-                .unwrap()
-                .clone();
+            let stdout_bytes = out_a.await.ok().map_or(0, |d| d.total_bytes)
+                + out_b.await.ok().map_or(0, |d| d.total_bytes);
+            let stderr_bytes = err_a.await.ok().map_or(0, |d| d.total_bytes)
+                + err_b.await.ok().map_or(0, |d| d.total_bytes);
+            let upstream_503s = *harness.faults.unexpected_upstream_503s.lock().unwrap();
+            let diagnostic_fields = harness.faults.diagnostic_fields();
             harness.stop().await;
             bail!(
-                "federated heartbeats failed: {error}; unexpected_503s={unexpected:?}; out_a={oa:?}; err_a={ea:?}; out_b={ob:?}; err_b={eb:?}"
+                "presence_diag phase=federation_heartbeat_wait outcome=failed last_transport={} broker_a_exit={exit_a} broker_b_exit={exit_b} stdout_bytes={stdout_bytes} stderr_bytes={stderr_bytes} unexpected_upstream_503s={upstream_503s} {}",
+                safe_wait_transport(&error),
+                diagnostic_fields
             );
         }
     };
     ensure!(rev_a >= 1 && rev_b >= 1);
-    let unexpected_503s = harness
-        .faults
-        .unexpected_upstream_503s
-        .lock()
-        .unwrap()
-        .clone();
+    let unexpected_503s = *harness.faults.unexpected_upstream_503s.lock().unwrap();
     ensure!(
-        unexpected_503s.is_empty(),
-        "unexpected upstream 503 during federated broker presence: {unexpected_503s:?}"
+        unexpected_503s == 0,
+        "presence_diag phase=federation_ready outcome=unexpected_upstream_503 {}",
+        harness.faults.diagnostic_fields()
     );
 
     let items = harness.owned_brokers_items().await?;

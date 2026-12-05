@@ -492,6 +492,19 @@ async fn owned_brokers_returns_nonempty_whitelisted_pages_with_real_scoped_audit
         page["read_receipt"]["request_id"],
         last["read_receipt"]["request_id"]
     );
+    for (selected_id, matches) in [(&second.incarnation_id, true), (&foreign.broker_id, false)] {
+        let path = format!("/api/v1/human/owned/brokers?limit=1&q={selected_id}");
+        let (status, found) = get(&router, &path, context["id"].as_str()).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(
+            found["items"].as_array().unwrap().len(),
+            usize::from(matches)
+        );
+        if matches {
+            assert_eq!(found["items"][0]["broker_id"], second.broker_id);
+        }
+        assert_eq!(found["count_scope"], "page");
+    }
     let output = format!("{page}{last}");
     assert!(!output.contains(&foreign.broker_id));
     for private in first

@@ -25,6 +25,7 @@ use crate::identity::{
 use uuid::Uuid;
 
 pub(super) mod catalog;
+pub(crate) mod targets;
 
 pub(crate) const GENESIS_KIND: &str = "control.session_prepare.genesis";
 pub(crate) const PREPARED_KIND: &str = "control.session_prepare.prepared";

@@ -1,5 +1,6 @@
 // Real Keycloak discovery Web path. Use a freshly prepared, workstation-local DEMO only.
 import { once } from "node:events";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { join } from "node:path";
@@ -224,6 +225,8 @@ async function runAccount(browser, config, account) {
   let violations = [];
   let tokenDeliveries = 0;
   let dashboardReturnRequested = false;
+  let identityRead;
+  let subjectFingerprint;
   const responses = new Map();
   const initialHttp = {};
   try {
@@ -244,6 +247,14 @@ async function runAccount(browser, config, account) {
       if (origin === config.dashboard.origin) {
         responses.set(response.request().method() + " " + pathname, response.status());
         if (pathname === "/auth/oidc/tokens" && response.ok()) tokenDeliveries++;
+        if (pathname === identity && response.request().method() === "GET" && response.ok()) {
+          identityRead = response.json().then((value) => {
+            const subject = value?.principal?.subject;
+            return typeof subject === "string" && subject.length > 0 && subject.length <= 2048
+              ? createHash("sha256").update(subject, "utf8").digest("hex")
+              : null;
+          }).catch(() => null);
+        }
       }
     });
     stage = "chargement du dashboard et observation du SSO";
@@ -307,10 +318,13 @@ async function runAccount(browser, config, account) {
     await page.getByRole("heading", { name: "Choisir un contexte.", exact: true }).waitFor();
     await page.waitForURL(config.dashboard.href);
     await page.getByText("Compte OIDC", { exact: true }).waitFor();
-    await page.getByText(account + " — DEMO", { exact: true }).and(page.locator(".authenticated-scope")).waitFor();
+    await page.locator(".authenticated-scope").getByText(account + " — DEMO", { exact: true }).waitFor();
     requireEvidence(responses.get("GET " + callback) === 303 &&
       responses.get("GET " + complete) === 200 && tokenDeliveries === 1 &&
       responses.get("GET " + identity) === 200, "Callback, remise unique du résultat et identité authentifiée doivent être observés.");
+    subjectFingerprint = await identityRead;
+    requireEvidence(typeof subjectFingerprint === "string" && /^[a-f0-9]{64}$/.test(subjectFingerprint),
+      "Le principal authentifié doit fournir un sujet OIDC distinct vérifiable en mémoire.");
     await checkClearedStorage(page);
     stage = "contextes et capacités serveur";
     const administrator = account === "admin-ai-guard";
@@ -377,6 +391,7 @@ async function runAccount(browser, config, account) {
     requireEvidence(!violations.length, "Le navigateur a tenté une requête hors du parcours autorisé.");
     return { account, status: "PASS", evidence: "oidc_identity_and_authorized_read", context: selectedMode,
       ...(overviewHttp !== null ? { overview_http: overviewHttp } : {}),
+      subject_fingerprint: subjectFingerprint,
       local_logout: "closed", logout_audit: "recorded", provider_logout: logoutStatus.provider_logout };
   } catch (error) {
     // Callback and IdP pages can embed ephemeral codes and state in their DOM. Capture only the cleaned dashboard.
@@ -431,8 +446,17 @@ async function main() {
       try { checks.push(await runAccount(browser, config, account)); }
       finally { await browser.close(); }
     }
-    const passed = checks.every((check) => check.status === "PASS");
-    console.log(JSON.stringify({ ...result, status: passed ? "PASS" : "FAIL", checks }));
+    const compareUsers = config.selected.includes("user-1") && config.selected.includes("user-2");
+    const subjects = new Map(checks.map((check) => [check.account, check.subject_fingerprint]));
+    const userIsolation = compareUsers
+      ? typeof subjects.get("user-1") === "string" && typeof subjects.get("user-2") === "string" &&
+        subjects.get("user-1") !== subjects.get("user-2")
+      : null;
+    const passed = checks.every((check) => check.status === "PASS") && userIsolation !== false;
+    const publicChecks = checks.map(({ subject_fingerprint: _subjectFingerprint, ...check }) => check);
+    console.log(JSON.stringify({ ...result, status: passed ? "PASS" : "FAIL",
+      user_identity_isolation: userIsolation === null ? "NOT_CHECKED" : userIsolation ? "PASS" : "FAIL",
+      checks: publicChecks }));
     process.exitCode = passed ? 0 : 1;
   } catch (error) {
     console.error(JSON.stringify({ ...result, status: "FAIL", stage,

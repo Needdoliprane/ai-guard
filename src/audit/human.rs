@@ -3,6 +3,7 @@ use super::*;
 use crate::identity::*;
 use rusqlite::named_params;
 mod recent;
+pub(crate) mod trends;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +20,7 @@ pub(crate) struct HumanReadAuditV1 {
 }
 
 pub(crate) struct HumanStorePageV1<T> {
+    pub evaluated_at: Option<String>,
     pub items: Vec<T>,
     pub after_resource: String,
     pub after_event: i64,
@@ -26,12 +28,31 @@ pub(crate) struct HumanStorePageV1<T> {
     pub has_more: bool,
     pub receipt: HumanReadReceiptV1,
 }
+#[derive(Debug)]
+pub(crate) struct ArchivedExport;
+impl std::fmt::Display for ArchivedExport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the requested export spans a retained offline prefix")
+    }
+}
+impl std::error::Error for ArchivedExport {}
+
+/// Both catalogue and transaction use the origin of the selected source.
+pub(super) fn native_event_content(tx: &CheckedTransaction<'_>) -> anyhow::Result<bool> {
+    if tx.source_access.is_none() {
+        return Ok(false);
+    }
+    let format: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    Ok(matches!(format, 15 | 16) && super::fresh_tenant::native_origin(tx)?)
+}
+
 pub(crate) struct HumanEventPollV1 {
     pub page: Option<HumanStorePageV1<HumanEventItemV1>>,
     pub after_event: i64,
     pub archived_through_seq: Option<i64>,
 }
 pub(crate) struct HumanProfileSnapshotV1 {
+    pub native_event_content: bool,
     pub account: Option<HumanAccountV1>,
     pub memberships: Vec<MembershipV1>,
     pub authorization_revision: Option<u64>,
@@ -74,13 +95,20 @@ pub(super) fn allowed_sql(scope: &AuthorizedScopeV1, permission: ResourcePermiss
     allowed(scope, permission)
 }
 
-fn require_view(scope: &AuthorizedScopeV1, filter: &HumanEventFilterV1) -> anyhow::Result<()> {
+const EVENT_RESOURCE_MATCH: &str = "r.resource_kind=CASE WHEN json_extract(e.payload,'$.session_id') IS NOT NULL THEN 'session' WHEN e.sandbox_id IS NOT NULL THEN 'sandbox' WHEN e.agent_id IS NOT NULL THEN 'agent' ELSE 'project' END AND r.resource_id=COALESCE(json_extract(e.payload,'$.session_id'),e.sandbox_id,e.agent_id,e.project_id)";
+
+fn require_metadata(scope: &AuthorizedScopeV1) -> anyhow::Result<()> {
     let metadata = scope.has_capability(HumanCapabilityV1::ReadMetadata)
         || (scope.mode() == ContextModeV1::Administration
             && scope.has_capability(HumanCapabilityV1::ReadTenantMetadata));
-    if !metadata
-        || (filter.view == HumanReadViewV1::Content
-            && !scope.has_capability(HumanCapabilityV1::ReadContent))
+    anyhow::ensure!(metadata, IdentityFailureV1::PermissionDenied);
+    Ok(())
+}
+
+fn require_view(scope: &AuthorizedScopeV1, filter: &HumanEventFilterV1) -> anyhow::Result<()> {
+    require_metadata(scope)?;
+    if (filter.view == HumanReadViewV1::Content
+        && !scope.has_capability(HumanCapabilityV1::ReadContent))
         || (filter.export && !scope.has_capability(HumanCapabilityV1::Export))
     {
         return Err(IdentityFailureV1::PermissionDenied.into());
@@ -347,6 +375,7 @@ impl Store {
     ) -> anyhow::Result<HumanProfileSnapshotV1> {
         if !identity::identity_read_format(tx)? {
             return Ok(HumanProfileSnapshotV1 {
+                native_event_content: false,
                 account: None,
                 memberships: vec![],
                 authorization_revision: None,
@@ -369,6 +398,7 @@ impl Store {
         }
         let Some(account) = account.filter(|account| account.active) else {
             return Ok(HumanProfileSnapshotV1 {
+                native_event_content: false,
                 account: None,
                 memberships: vec![],
                 authorization_revision: Some(revision),
@@ -391,6 +421,7 @@ impl Store {
         }
         self.record_human_read_checked(tx, principal, None, "identity", 1, transient)?;
         Ok(HumanProfileSnapshotV1 {
+            native_event_content: native_event_content(tx)?,
             account: Some(account),
             memberships: members,
             authorization_revision: Some(revision),
@@ -437,7 +468,7 @@ impl Store {
             }
             None => self.begin_checked(&mut db)?,
         };
-        let result = self.human_resources_checked(&tx, scope, after, limit, transient)?;
+        let result = self.human_resources_checked(&tx, scope, after, limit.into(), transient)?;
         self.commit_checked(tx)?;
         Ok(result)
     }
@@ -446,10 +477,10 @@ impl Store {
         tx: &CheckedTransaction<'_>,
         scope: &AuthorizedScopeV1,
         after: &str,
-        limit: usize,
+        window: crate::identity::RegistryWindow<'_>,
         transient: &Redactor,
     ) -> anyhow::Result<HumanStorePageV1<HumanResourceItemV1>> {
-        validate_resource_page(after, limit)?;
+        validate_resource_page(after, window.limit)?;
         identity::require_human_read(tx)?;
         let current = identity::revalidate_scope_checked(tx, scope, &self.tenant_id)?;
         require_view(
@@ -471,12 +502,13 @@ impl Store {
         let mut position = after.to_owned();
         let mut has_more = false;
         let mut bytes = 2usize;
+        let evaluated_at = window.evaluation_time();
         {
             let mut statement = tx.prepare(&sql)?;
-            let rows = statement.query_map(named_params!{":organization":current.organization_scope(),":principal":key,":after":after,":limit":i64::try_from(limit+1)?},|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
-            for row in rows {
+            let rows = statement.query_map(named_params!{":organization":current.organization_scope(),":principal":key,":after":after,":limit":i64::try_from(window.scan_limit() + 1)?},|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+            for (inspected, row) in rows.enumerate() {
                 let (next, payload) = row?;
-                if items.len() == limit {
+                if inspected == window.scan_limit() {
                     has_more = true;
                     break;
                 }
@@ -496,6 +528,14 @@ impl Store {
                         },
                     },
                 )?;
+                if !window.matches(&[&item.resource.resource_id]) {
+                    position = next;
+                    continue;
+                }
+                if items.len() == window.limit {
+                    has_more = true;
+                    break;
+                }
                 let size = serde_json::to_vec(&item)?
                     .len()
                     .checked_add(1)
@@ -525,6 +565,7 @@ impl Store {
             transient,
         )?;
         Ok(HumanStorePageV1 {
+            evaluated_at,
             items,
             after_resource: position,
             after_event: 0,
@@ -635,6 +676,16 @@ impl Store {
                 return Err(IdentityFailureV1::PermissionDenied.into());
             }
         }
+        let archived_through_seq = if filter.stream {
+            None
+        } else {
+            let (last_seq, _) = super::retention::ledger::base(tx)?;
+            (last_seq > 0).then_some(last_seq)
+        };
+        if filter.export && tx.source_access.is_some() && archived_through_seq.is_some() {
+            return Err(ArchivedExport.into());
+        }
+        let redactor = self.redactor.union(transient);
         let upper = upper.unwrap_or(audit_head(tx)?.0);
         anyhow::ensure!(upper >= after, "invalid human snapshot bound");
         let mut predicates = vec![allowed(&current, ResourcePermissionV1::Metadata)];
@@ -651,7 +702,7 @@ impl Store {
             ":event_id IS NULL"
         };
         let sql = format!(
-            "SELECT e.seq,e.payload,e.received_at,r.resource_kind,r.resource_id FROM events e JOIN identity_resources r ON r.resource_kind=CASE WHEN json_extract(e.payload,'$.session_id') IS NOT NULL THEN 'session' WHEN e.sandbox_id IS NOT NULL THEN 'sandbox' WHEN e.agent_id IS NOT NULL THEN 'agent' ELSE 'project' END AND r.resource_id=COALESCE(json_extract(e.payload,'$.session_id'),e.sandbox_id,e.agent_id,e.project_id) WHERE e.seq>:after AND e.seq<=:upper AND e.kind NOT GLOB 'control.identity.*' AND r.active=1 AND json_extract(r.payload_json,'$.organization_scope')=:organization AND (:resource_kind IS NULL OR r.resource_kind=:resource_kind) AND (:resource_id IS NULL OR r.resource_id=:resource_id) AND {event_id_predicate} AND {} ORDER BY e.seq LIMIT :limit",
+            "SELECT e.seq,e.payload,e.received_at,r.resource_kind,r.resource_id FROM events e JOIN identity_resources r ON {EVENT_RESOURCE_MATCH} WHERE e.seq>:after AND e.seq<=:upper AND e.kind NOT GLOB 'control.identity.*' AND r.active=1 AND json_extract(r.payload_json,'$.organization_scope')=:organization AND (:resource_kind IS NULL OR r.resource_kind=:resource_kind) AND (:resource_id IS NULL OR r.resource_id=:resource_id) AND {event_id_predicate} AND {} ORDER BY e.seq LIMIT :limit",
             predicates.join(" AND ")
         );
         let key = current.principal().key()?;
@@ -702,7 +753,7 @@ impl Store {
                         data: event.data,
                     });
                 }
-                let item = mask(transient, &item)?;
+                let item = mask(&redactor, &item)?;
                 let size = serde_json::to_vec(&item)?.len();
                 if bytes
                     .checked_add(size)
@@ -727,12 +778,6 @@ impl Store {
                 archived_through_seq: None,
             });
         }
-        let archived_through_seq = if filter.stream {
-            None
-        } else {
-            let (last_seq, _) = super::retention::ledger::base(tx)?;
-            (last_seq > 0).then_some(last_seq)
-        };
         let action = if filter.stream {
             "stream"
         } else if filter.export {
@@ -755,6 +800,7 @@ impl Store {
             after_event,
             archived_through_seq,
             page: Some(HumanStorePageV1 {
+                evaluated_at: None,
                 items,
                 after_resource: String::new(),
                 after_event,

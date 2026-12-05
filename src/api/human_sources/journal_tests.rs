@@ -4,11 +4,13 @@ use crate::{human_authority::native_fixture::NativeFixture, model::Event};
 use tower::ServiceExt;
 
 mod dashboard;
+mod export;
 mod owned_admin_reads;
 mod owned_brokers_live;
 pub(super) mod owned_workers;
 mod races;
 mod selection;
+mod trends;
 
 fn installer_change(installation: uuid::Uuid, change: IdentityChangeV1) -> IdentityMutationV1 {
     IdentityMutationV1 {
@@ -158,6 +160,7 @@ async fn owned_event_page_reports_the_archived_prefix() {
             event.session_id = Some(resource.into());
             event
         };
+        owned_admin_reads::native_grant(&opened, fixture.principal(), &[HumanCapabilityV1::Export]);
         let first_id = opened.seed_events("B", vec![journal_event(resource)])[0]
             .event
             .id
@@ -241,6 +244,16 @@ async fn owned_event_page_reports_the_archived_prefix() {
     .await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(page["archived_through_seq"], receipt.archive.last_seq);
+    let (status, trends) = get(
+        &router,
+        "/api/v1/human/journal/trends?window=1h",
+        context["id"].as_str(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{trends}");
+    let last = trends["buckets"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["coverage"], "indeterminate");
+    assert!(last.get("counts").unwrap().is_null());
     let ids = page["items"]
         .as_array()
         .unwrap()
@@ -256,13 +269,18 @@ async fn owned_event_page_reports_the_archived_prefix() {
         ]
     );
     assert!(!ids.contains(&reclaimed.event.id.as_str()));
+    let (status, response) = get(
+        &router,
+        "/api/v1/human/export?view=content&resource_kind=session&resource_id=owned-archived-prefix",
+        context["id"].as_str(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert_eq!(response["error"]["code"], "archived_selection");
+    assert!(response.get("selection_complete").is_none());
 }
 
-#[tokio::test]
-async fn owned_events_metadata_returns_authorized_items_and_committed_scope_receipt() {
-    // All history/grants are prepared by existing real Store APIs before the
-    // existing owned migration/startup protocol. No modern helper is needed.
-    let fixture = NativeFixture::new_owned();
+fn other_resource_owner(fixture: &NativeFixture) -> PrincipalRefV1 {
     let PrincipalRefV1::HumanLocal {
         installation_id, ..
     } = fixture.principal()
@@ -304,6 +322,15 @@ async fn owned_events_metadata_returns_authorized_items_and_committed_scope_rece
             },
         },
     );
+    other
+}
+
+#[tokio::test]
+async fn owned_events_metadata_returns_authorized_items_and_committed_scope_receipt() {
+    // All history/grants are prepared by existing real Store APIs before the
+    // existing owned migration/startup protocol. No modern helper is needed.
+    let fixture = NativeFixture::new_owned();
+    let other = other_resource_owner(&fixture);
     let visible = seed_event(&fixture, "B", "owned-visible-b", fixture.principal());
     let hidden = seed_event(&fixture, "B", "owned-hidden-b", &other);
     let foreign = seed_event(&fixture, "A", "owned-foreign-a", fixture.principal());

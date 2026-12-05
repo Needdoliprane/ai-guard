@@ -5,6 +5,9 @@
 //! `runner`/`viewer` shared credentials.
 #![cfg(unix)]
 
+#[path = "support/resource_names.rs"]
+mod resource_names;
+
 use agentsandbox::{
     broker_registry::{
         owned_execution::{OwnedBrokerExecutionOperationV1, OwnedExecutionTargetV1},
@@ -34,7 +37,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Output, Stdio},
     time::Duration,
@@ -463,6 +466,7 @@ impl NativeInstallation {
             operation_id: Uuid::new_v4(),
             expected_revision: 0,
             target: SessionLaunchTargetRecordV1 {
+                display_name: None,
                 version: 2,
                 launch_target_id: target_id,
                 revision: 1,
@@ -1217,7 +1221,7 @@ async fn owned_native_real_engine_execution_and_audit_e2e() -> Result<()> {
         }
     };
     let session = material.session_id;
-    let volume = agentsandbox::runtime::volume_name(session);
+    let volume = resource_names::prefix_name(&agentsandbox::runtime::volume_name(session))?;
     managed
         .create_named_volume(
             &volume,
@@ -1240,7 +1244,10 @@ async fn owned_native_real_engine_execution_and_audit_e2e() -> Result<()> {
             ],
             NetworkMode::None,
         )?
-        .with_managed_names(&format!("aig-imp-{}", session.simple()), &volume)?;
+        .with_managed_names(
+            &resource_names::prefix_name(&format!("aig-imp-{}", session.simple()))?,
+            &volume,
+        )?;
         let import_file = fs::File::open(prepared.archive.path())?;
         let imported = managed
             .execute_retained(
@@ -1267,7 +1274,10 @@ async fn owned_native_real_engine_execution_and_audit_e2e() -> Result<()> {
             argv.clone(),
             NetworkMode::None,
         )?
-        .with_managed_names(&format!("aig-run-{}", session.simple()), &volume)?;
+        .with_managed_names(
+            &resource_names::prefix_name(&format!("aig-run-{}", session.simple()))?,
+            &volume,
+        )?;
         let ran = managed
             .execute_retained(
                 &run_spec,
@@ -1302,7 +1312,10 @@ async fn owned_native_real_engine_execution_and_audit_e2e() -> Result<()> {
             ],
             NetworkMode::None,
         )?
-        .with_managed_names(&format!("aig-exp-{}", session.simple()), &volume)?;
+        .with_managed_names(
+            &resource_names::prefix_name(&format!("aig-exp-{}", session.simple()))?,
+            &volume,
+        )?;
         let exported = managed
             .execute_retained(
                 &export_spec,
@@ -2048,7 +2061,7 @@ async fn owned_native_activity_channel_records_and_gates_offline_e2e() -> Result
         }
     };
     let session = Uuid::new_v4();
-    let volume = agentsandbox::runtime::volume_name(session);
+    let volume = resource_names::prefix_name(&agentsandbox::runtime::volume_name(session))?;
     managed
         .create_named_volume(
             &volume,
@@ -2070,7 +2083,10 @@ async fn owned_native_activity_channel_records_and_gates_offline_e2e() -> Result
             ],
             NetworkMode::None,
         )?
-        .with_managed_names(&format!("aig-actb-{}", session.simple()), &volume)?;
+        .with_managed_names(
+            &resource_names::prefix_name(&format!("aig-actb-{}", session.simple()))?,
+            &volume,
+        )?;
         let blocked = run_prearmed_with_activity(
             &managed,
             root.path(),
@@ -2107,7 +2123,10 @@ async fn owned_native_activity_channel_records_and_gates_offline_e2e() -> Result
             ],
             NetworkMode::None,
         )?
-        .with_managed_names(&format!("aig-acta-{}", session.simple()), &volume)?;
+        .with_managed_names(
+            &resource_names::prefix_name(&format!("aig-acta-{}", session.simple()))?,
+            &volume,
+        )?;
         let allowed = run_prearmed_with_activity(
             &managed,
             root.path(),
@@ -2168,10 +2187,12 @@ async fn owned_native_activity_channel_records_and_gates_offline_e2e() -> Result
 ///    idempotently with identical `manifest_digest` and `files`;
 /// 4. Conflicting replay with the same `--command-id` and a different
 ///    `--destination` -> MUST BE REFUSED with zero files published;
-/// 5. Original project tree files, modes, and SHA-256 digests stay byte-for-byte
-///    identical throughout, and every Docker container/volume created by the
-///    test is removed on exit (live post-launch revocation at request/arm/claim
-///    for local and OIDC principals is proven in
+/// 5. Original non-secret project files, modes, and SHA-256 digests stay
+///    byte-for-byte identical; the synthetic `.env` fixture is excluded from
+///    rereads and checked by its creation-time bytes plus inode/size/mtime/mode.
+///    Every Docker container/volume created by the test is removed on exit
+///    (live post-launch revocation at request/arm/claim for local and OIDC
+///    principals is proven in
 ///    `owned_export_requires_current_export_capability_for_local_and_oidc_and_refuses_revocation`).
 #[tokio::test]
 #[ignore = "requires local Docker daemon and agentsandbox-worker:local image"]
@@ -2512,18 +2533,35 @@ async fn owned_native_cli_export_authority_and_replay_e2e() -> Result<()> {
             }
             write_private_file(&source_proj.join("README.md"), b"original-readme\n")?;
             write_private_file(&source_proj.join("app.txt"), b"original-app-content\n")?;
-            write_private_file(
-                &source_proj.join(".env"),
-                b"SECRET_CANARY=never-export-me-778899\n",
-            )?;
+            const ENV_FIXTURE_BYTES: &[u8] = b"SECRET_CANARY=never-export-me-778899\n";
+            let env_path = source_proj.join(".env");
+            write_private_file(&env_path, ENV_FIXTURE_BYTES)?;
+            let env_created = fs::symlink_metadata(&env_path)?;
+            ensure!(
+                env_created.file_type().is_file(),
+                "synthetic .env must be a regular file"
+            );
+            let env_identity = (
+                env_created.dev(),
+                env_created.ino(),
+                env_created.len(),
+                env_created.mtime(),
+                env_created.mtime_nsec(),
+                env_created.permissions().mode() & 0o7777,
+            );
+            let env_known_sha256 = hex::encode(Sha256::digest(ENV_FIXTURE_BYTES));
             let snapshot_tree = |dir: &Path| -> Result<Vec<(String, u32, String)>> {
                 let mut entries = Vec::new();
                 for entry in fs::read_dir(dir)? {
                     let entry = entry?;
+                    let name = entry.file_name();
+                    if name.as_os_str() == std::ffi::OsStr::new(".env") {
+                        continue;
+                    }
                     let meta = fs::symlink_metadata(entry.path())?;
                     let bytes = fs::read(entry.path())?;
                     entries.push((
-                        entry.file_name().to_string_lossy().into_owned(),
+                        name.to_string_lossy().into_owned(),
                         meta.permissions().mode() & 0o7777,
                         hex::encode(Sha256::digest(&bytes)),
                     ));
@@ -2617,6 +2655,7 @@ async fn owned_native_cli_export_authority_and_replay_e2e() -> Result<()> {
                 operation_id: Uuid::new_v4(),
                 expected_revision: 0,
                 target: SessionLaunchTargetRecordV1 {
+                    display_name: None,
                     version: 2,
                     launch_target_id: target_id,
                     revision: 1,
@@ -3079,6 +3118,21 @@ async fn owned_native_cli_export_authority_and_replay_e2e() -> Result<()> {
                 ensure!(
                     snapshot_tree(&source_proj)? == original_snapshot,
                     "original source tree was modified during export lifecycle"
+                );
+                let env_final = fs::symlink_metadata(&env_path)?;
+                ensure!(
+                    env_final.file_type().is_file()
+                        && (
+                            env_final.dev(),
+                            env_final.ino(),
+                            env_final.len(),
+                            env_final.mtime(),
+                            env_final.mtime_nsec(),
+                            env_final.permissions().mode() & 0o7777,
+                        ) == env_identity
+                        && env_known_sha256
+                            == hex::encode(Sha256::digest(ENV_FIXTURE_BYTES)),
+                    "synthetic .env identity or metadata changed; content remains known from its creation bytes"
                 );
                 Ok(())
             }

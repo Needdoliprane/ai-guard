@@ -76,25 +76,35 @@ async fn owned_events_metadata_cursor_is_query_bound() {
 }
 
 #[tokio::test]
-async fn owned_events_metadata_refuses_unadopted_views_and_routes() {
-    // Keep content, content live, export and HEAD outside the owned metadata routes.
+async fn owned_events_serve_content_with_permission_and_refuse_export_without_it() {
     let fixture = NativeFixture::new_owned();
-    let event_id = seed_event(&fixture, "B", "owned-closed-b", fixture.principal());
+    let event_id = seed_event(&fixture, "B", "owned-visible-content", fixture.principal());
     let state = state(&fixture);
     let router = gateway_router(state.clone());
     let context = context(&router).await;
     let database = connection(&state);
-    let before = snapshot(&database);
     for path in [
-        "/api/v1/human/events?view=content".to_owned(),
+        "/api/v1/human/events?view=content&resource_kind=session&resource_id=owned-visible-content"
+            .to_owned(),
         format!("/api/v1/human/events/{event_id}?view=content"),
     ] {
-        let (status, body) = get(&router, &path, Some(&context)).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-        assert_eq!(body["error"]["code"], "identity_unavailable");
-        assert!(body.get("items").is_none());
-        assert_eq!(snapshot(&database), before);
+        let (status, page) = get(&router, &path, Some(&context)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(
+            page["items"][0]["content"]["data"]["private_note"],
+            "synthetic-private-journal-content"
+        );
     }
+    let before = snapshot(&database);
+    let (status, denied) = get(
+        &router,
+        "/api/v1/human/export?view=content&resource_kind=session&resource_id=owned-visible-content",
+        Some(&context),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["error"]["code"], "permission_denied");
+    assert_eq!(snapshot(&database), before);
     let observed =
         crate::audit::read_test_observer::observe(state.tenants[1].store.sqlite().unwrap());
     for (method, path, expected_status) in [
@@ -107,11 +117,6 @@ async fn owned_events_metadata_refuses_unadopted_views_and_routes() {
             "HEAD",
             format!("/api/v1/human/events/{event_id}"),
             StatusCode::METHOD_NOT_ALLOWED,
-        ),
-        (
-            "GET",
-            "/api/v1/human/export".to_owned(),
-            StatusCode::SERVICE_UNAVAILABLE,
         ),
         // The owned stream serves metadata only; content closes before the Store.
         (
@@ -286,4 +291,128 @@ async fn owned_events_metadata_budget_exhaustion_is_429_without_publication() {
             .modern_test_human_usage(),
         usage
     );
+}
+
+#[tokio::test]
+async fn registry_search_resources_after_acl_binds_query_to_cursor_and_commits_result_count() {
+    let fixture = NativeFixture::new_owned();
+    let other = other_resource_owner(&fixture);
+    {
+        let opened = fixture.open();
+        for (resource, owner) in [
+            ("alpha", fixture.principal()),
+            ("omega-first", fixture.principal()),
+            ("omega-second", fixture.principal()),
+            ("omega-unshared", &other),
+        ] {
+            opened.seed_events("B", vec![journal_event(resource)]);
+            opened.mutate_identity("B", resource_grant("B", resource, owner));
+        }
+        opened.seed_events("A", vec![journal_event("omega-other-tenant")]);
+        opened.mutate_identity(
+            "A",
+            resource_grant("A", "omega-other-tenant", fixture.principal()),
+        );
+    }
+    let state = state(&fixture);
+    let database = connection(&state);
+    let router = gateway_router(state);
+    let context = context(&router).await;
+    let query = "/api/v1/human/resources?limit=1&q=OMEGA";
+    let (status, page) = get(&router, query, Some(&context)).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let first = page["items"][0]["resource"]["resource_id"]
+        .as_str()
+        .unwrap();
+    assert_eq!(page["count_scope"], "page");
+    assert!(page["evaluated_at"].is_string());
+    let receipt_id = page["read_receipt"]["audit_event_id"].as_str().unwrap();
+    let payload: String = database
+        .query_row(
+            "SELECT payload FROM events WHERE id=?1",
+            [receipt_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let audit: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(audit["data"]["result_count"], 1);
+    assert!(!payload.contains("OMEGA"));
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let (status, next) = get(&router, &format!("{query}&cursor={cursor}"), Some(&context)).await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    let second = next["items"][0]["resource"]["resource_id"]
+        .as_str()
+        .unwrap();
+    let mut ids = [first, second];
+    ids.sort_unstable();
+    assert_eq!(ids, ["omega-first", "omega-second"]);
+    assert_eq!(next["has_more"], false);
+    for different in ["limit=1&q=alpha", "limit=1", "limit=2&q=OMEGA"] {
+        let (status, body) = get(
+            &router,
+            &format!("/api/v1/human/resources?{different}&cursor={cursor}"),
+            Some(&context),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_cursor");
+    }
+    for path in [
+        "/api/v1/human/resources",
+        "/api/v1/human/owned/brokers",
+        "/api/v1/human/workers",
+        "/api/v1/human/admin/memberships",
+    ] {
+        for invalid in ["q=", "q=a%2Fb", "q=abc&q=xyz"] {
+            assert_eq!(
+                get(&router, &format!("{path}?{invalid}"), Some(&context))
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST,
+                "{path}?{invalid}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn registry_search_continues_after_a_bounded_page_without_matches() {
+    let fixture = NativeFixture::new_owned_local();
+    let mut keys: Vec<_> = (0..257)
+        .map(|index| {
+            let resource = ResourceRefV1 {
+                kind: ResourceKindV1::Session,
+                resource_id: format!("item-{index:03}"),
+            };
+            (resource.key().unwrap(), resource.resource_id)
+        })
+        .collect();
+    {
+        let opened = fixture.open();
+        for batch in keys.chunks(crate::audit::MAX_EVENT_BATCH) {
+            let events = batch.iter().map(|(_, id)| journal_event(id)).collect();
+            opened.seed_events("B", events);
+        }
+        for (_, id) in &keys {
+            opened.mutate_identity("B", resource_grant("B", id, fixture.principal()));
+        }
+    }
+    keys.sort_unstable();
+    let last = &keys.last().unwrap().1;
+    let router = gateway_router(state(&fixture));
+    let context = context(&router).await;
+    let query = format!("/api/v1/human/resources?q={last}&limit=1");
+    let (status, page) = get(&router, &query, Some(&context)).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["items"], json!([]));
+    assert_eq!(page["has_more"], true);
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let (status, final_page) =
+        get(&router, &format!("{query}&cursor={cursor}"), Some(&context)).await;
+    assert_eq!(status, StatusCode::OK, "{final_page}");
+    assert_eq!(
+        final_page["items"][0]["resource"]["resource_id"],
+        last.as_str()
+    );
+    assert_eq!(final_page["has_more"], false);
 }

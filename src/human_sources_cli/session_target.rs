@@ -18,7 +18,8 @@ pub(crate) struct ProvisionSessionTargetArgs {
     #[command(flatten)]
     sources: ExplicitOwnedSourcesArgs,
     /// Private JSON file holding one exact target command: operation ID,
-    /// expected previous revision and the version 2 target record.
+    /// expected previous revision and the version 2 target record. Its optional
+    /// display_name is a public label of up to 64 characters for named launchers.
     #[arg(long)]
     target_file: PathBuf,
     /// Operator attestation: gateway, dashboard, ingress and brokers are stopped.
@@ -335,6 +336,7 @@ mod tests {
             operation_id: Uuid::new_v4(),
             expected_revision: revision - 1,
             target: SessionLaunchTargetRecordV1 {
+                display_name: None,
                 version,
                 launch_target_id: target_id,
                 revision,
@@ -390,7 +392,8 @@ mod tests {
         let broker = Uuid::new_v4();
         native.enroll(broker, BrokerRuntimeKindV1::Docker, "docker")?;
         let target_id = Uuid::new_v4();
-        let value = command(target_id, 2, 1, broker)?;
+        let mut value = command(target_id, 2, 1, broker)?;
+        value["target"]["display_name"] = json!("Atelier de révision");
         let file = native.file("target.json", &value)?;
 
         assert!(
@@ -481,6 +484,20 @@ mod tests {
         let error = native.refused("kubernetes.json", &kubernetes)?;
         assert_eq!(identity_failure(&error), None);
         assert!(format!("{error}").contains("invalid native session target file"));
+
+        // A public title is a bounded label, never a path or a multiline value.
+        for (index, label) in ["work/private", "broken\nlabel", &"é".repeat(65)]
+            .iter()
+            .enumerate()
+        {
+            let mut invalid_name = command(Uuid::new_v4(), 2, 1, docker)?;
+            invalid_name["target"]["display_name"] = json!(label);
+            let error = native.refused(&format!("invalid-name-{index}.json"), &invalid_name)?;
+            assert_eq!(
+                identity_failure(&error),
+                Some(IdentityFailureV1::InvalidRequest)
+            );
+        }
 
         // Another tenant is refused by the owned registry selection.
         let mut other = command(Uuid::new_v4(), 2, 1, docker)?;

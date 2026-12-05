@@ -2,7 +2,7 @@ import { button, el } from "./dom.ts";
 import { HumanApiError, HumanSuperseded, type HumanApiClient } from "./human-api.ts";
 import { HumanContractError } from "./human-model.ts";
 import { translateControlMessage } from "./human-messages.ts";
-import { formatDate } from "./format.ts";
+import { controlTime, copyReference } from "./control-reference.ts";
 import { isNonNilCanonicalUuid, messageDestination, type SessionConversationViewV1, type SessionMessageDestination } from "./session-message-model.ts";
 import type { MessageDestinationRefusal } from "./session-message-flow.ts";
 import { SessionMessageView, type SessionMessageHost } from "./session-message-view.ts";
@@ -10,9 +10,10 @@ import { SessionMessageView, type SessionMessageHost } from "./session-message-v
 interface SessionConversationHost extends SessionMessageHost {
   api: SessionMessageHost["api"] & Pick<HumanApiClient, "sessionConversation">;
   allowKnownSession: boolean;
+  openJournal?: (sessionId: string) => void;
 }
 const statusLabel = {
-  prepared: "Préparé · en attente d’admission", active: "Actif", closed: "Fermé",
+  prepared: "Préparé · envoi indisponible", active: "Actif", closed: "Fermé",
   binding_changed: "Canal modifié · relisez le canal", binding_expired: "Expiré",
 };
 
@@ -237,11 +238,16 @@ export class SessionConversationView {
         select.disabled = this.#cannotSelect();
         this.#selectButton = select;
       }
+      const journal = this.#host.openJournal ? button("Événements de cette session", "button button-secondary", () => this.#host.openJournal?.(facts.session_id)) : null;
+      if (journal) journal.dataset.focusKey = "sc-open-journal";
       this.#body.replaceChildren(el("p", "", statusLabel[status]),
-        el("p", "mono control-id", facts.session_id),
-        el("p", "", "Époque d’entrée ", facts.input_epoch, " · Échéance ", formatDate(facts.expires_at, true)),
-        facts.provider && facts.protocol ? el("p", "", facts.provider, " · ", facts.protocol) : "",
-        this.#selectButton ?? "");
+        status === "prepared" ? el("p", "muted", "Le contrôle a retenu la session. Relisez le canal pour vérifier son activation.") : "",
+        copyReference("session", facts.session_id),
+        el("p", "", "Échéance ", controlTime(facts.expires_at)),
+        el("details", "", el("summary", "", "Liaison du canal"),
+          el("p", "", "Époque d’entrée ", facts.input_epoch),
+          facts.provider && facts.protocol ? el("p", "", facts.provider, " · ", facts.protocol) : null),
+        el("div", "sl-actions", this.#selectButton, journal));
     } else {
       const refusal = this.#refused?.code;
       const status = refusal === "session_closed" ? statusLabel.closed : refusal ? statusLabel[refusal] : "";

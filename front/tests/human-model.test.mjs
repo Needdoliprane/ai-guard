@@ -42,10 +42,10 @@ test("le catalogue d’opérations d’un contexte est conservé entrée par ent
   assert.deepEqual(parsed, context.operations);
   assert.deepEqual(parsed.map((entry) => entry.operation), OPERATION_ORDER);
   assert.deepEqual(parsed[0], { operation: "resources_read", permission: "granted", scope: "own_and_shared", availability: "available" });
-  assert.equal(Object.hasOwn(parsed[6], "scope"), false, "une opération non accordée ne porte aucune portée");
+  assert.equal(Object.hasOwn(parsed.find((entry) => entry.operation === "brokers_read"), "scope"), false, "une opération non accordée ne porte aucune portée");
   // A right held elsewhere names the opposite mode: both directions are kept as served.
   const personal = catalogue({ resources_read: own, brokers_read: ["requires_administration"], workers_read: ["requires_administration"] });
-  assert.equal(parseHumanIdentity({ ...identity, contexts: [{ ...context, operations: personal }] }).contexts[0].operations[6].permission, "requires_administration");
+  assert.equal(parseHumanIdentity({ ...identity, contexts: [{ ...context, operations: personal }] }).contexts[0].operations.find((entry) => entry.operation === "brokers_read").permission, "requires_administration");
   const administration = catalogue({ brokers_read: tenantScope, session_launch: ["requires_personal"] });
   const admin = parseHumanIdentity({ ...identity, contexts: [{ ...context, mode: "administration", operations: administration }] }).contexts[0].operations;
   assert.deepEqual(admin.find((entry) => entry.operation === "session_launch"), { operation: "session_launch", permission: "requires_personal", availability: "not_in_this_build" });
@@ -79,8 +79,8 @@ test("un catalogue d’opérations absent, incomplet, réordonné ou ouvert est 
     ["disponibilité inconnue", edited((list) => { list[0] = { ...list[0], availability: "partial" }; })],
     ["portée inconnue", edited((list) => { list[0] = { ...list[0], scope: "global" }; })],
     ["accord sans portée", edited((list) => { delete list[0].scope; })],
-    ["portée sans accord", edited((list) => { list[6] = { ...list[6], scope: "tenant" }; })],
-    ["portée nulle sans accord", edited((list) => { list[6] = { ...list[6], scope: null }; })],
+    ["portée sans accord", edited((list) => { list.find((entry) => entry.operation === "brokers_read").scope = "tenant"; })],
+    ["portée nulle sans accord", edited((list) => { list.find((entry) => entry.operation === "brokers_read").scope = null; })],
     ["champ supplémentaire", edited((list) => { list[0] = { ...list[0], capability: "read_metadata" }; })],
     ["disponibilité absente", edited((list) => { delete list[3].availability; })],
     ["entrée nulle", edited((list) => { list[2] = null; })],

@@ -29,7 +29,7 @@ const modeTargets = new Map([
   ["supervision", "supervision_stack_api"],
   ["recent", "human_recent_events"],
 ]);
-const testPattern = "^(the real newest-first|the real worker and owned broker pages|a real empty registry|real resources and session events)";
+const testPattern = "^(the real newest-first|the real federation pages|a real empty registry|real resources and session events)";
 const usage = `Usage: node front/tests/run_rust_wire.mjs [all|supervision|recent]
 
   all          Run all Rust wire suites and Node checks (default).

@@ -1,4 +1,5 @@
 //! Test custody only. No gateway audit, provider or production qualification.
+use crate::resource_names;
 use agentsandbox::runtime::{
     self, Capture, ContainerObservation, ContainerSpec, ExecutionResult, ManagedRetainedExecution,
     ManagedRuntime, OwnedContainerSnapshot, Runtime, RuntimeKind, StartDirective,
@@ -39,7 +40,7 @@ impl Qualification {
     pub async fn create_volume(&self, session: Uuid) -> Result<()> {
         self.managed
             .create_named_volume(
-                &runtime::volume_name(session),
+                &resource_names::prefix_name(&runtime::volume_name(session))?,
                 &[("agentsandbox.qualification".into(), session.to_string())],
             )
             .await
@@ -88,8 +89,8 @@ impl Qualification {
             .await?;
         let mut spec = spec.clone();
         spec.image = image;
-        let name = spec.name();
-        let volume = runtime::volume_name(spec.session);
+        let name = resource_names::prefix_name(&spec.name())?;
+        let volume = resource_names::prefix_name(&runtime::volume_name(spec.session))?;
         let spec = spec.with_managed_names(&name, &volume)?;
         let owned = RefCell::new(None::<OwnedContainerSnapshot>);
         let result = self

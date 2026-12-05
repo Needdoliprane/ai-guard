@@ -66,3 +66,12 @@ test("le graphique suit les filtres locaux et disparaît au refus de lecture", a
     assert.equal(view.element.querySelectorAll("tr").length, 0);
   } finally { view.close(); }
 });
+
+test("la répartition locale s’arrête aux 25 lignes filtrées les plus récentes", (t) => {
+  installNodes(t);
+  const ref = { kind: "session", resource_id: sessionId(1) };
+  const rows = Array.from({ length: 60 }, (_, i) => eventOf(60 - i, ref, { decision: i < 25 ? "allow" : "deny" }));
+  const figure = journalDecisions(rows, false);
+  assert.match(figure.textContent, /25 plus récents au maximum/);
+  assert.deepEqual(figure.querySelectorAll("li").slice(0, 2).map((li) => li.textContent), ["Autorisés : 25", "Refusés : 0"]);
+});

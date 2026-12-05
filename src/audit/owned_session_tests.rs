@@ -318,6 +318,7 @@ fn target_command(
         operation_id,
         expected_revision,
         target: SessionLaunchTargetRecordV1 {
+            display_name: None,
             version: 1,
             launch_target_id,
             revision,

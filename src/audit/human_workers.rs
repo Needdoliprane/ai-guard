@@ -197,7 +197,7 @@ impl Store {
             .lock()
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
         let tx = self.begin_checked(&mut db)?;
-        let page = self.human_workers_checked(&tx, scope, frame, after, limit, transient)?;
+        let page = self.human_workers_checked(&tx, scope, frame, after, limit.into(), transient)?;
         self.commit_checked(tx)?;
         Ok(page)
     }
@@ -208,12 +208,12 @@ impl Store {
         scope: &AuthorizedScopeV1,
         frame: &HumanWorkerFrameV1,
         after: Option<&str>,
-        limit: usize,
+        window: crate::identity::RegistryWindow<'_>,
         transient: &Redactor,
     ) -> anyhow::Result<HumanWorkerStorePageV1> {
-        validate_page(after, limit)?;
+        validate_page(after, window.limit)?;
         self.with_modern_read(access, |tx| {
-            self.human_workers_checked(tx, scope, frame, after, limit, transient)
+            self.human_workers_checked(tx, scope, frame, after, window, transient)
         })
     }
 
@@ -223,7 +223,7 @@ impl Store {
         scope: &AuthorizedScopeV1,
         frame: &HumanWorkerFrameV1,
         after: Option<&str>,
-        limit: usize,
+        window: crate::identity::RegistryWindow<'_>,
         transient: &Redactor,
     ) -> anyhow::Result<HumanWorkerStorePageV1> {
         let owned = tx.source_access.is_some();
@@ -257,16 +257,29 @@ impl Store {
                 "SELECT snapshot_json FROM workers WHERE worker_id>?1 ORDER BY worker_id LIMIT ?2",
             )?;
             let rows = statement.query_map(
-                params![after.unwrap_or(""), i64::try_from(limit + 1)?],
+                params![after.unwrap_or(""), i64::try_from(window.scan_limit() + 1)?],
                 |r| r.get::<_, String>(0),
             )?;
-            for row in rows {
-                if items.len() == limit {
+            for (inspected, row) in rows.enumerate() {
+                if inspected == window.scan_limit() {
                     has_more = true;
                     break;
                 }
                 let worker: WorkerV1 = serde_json::from_str(&row?)?;
                 let item = project(tx, worker, &evaluated_at, &redactor)?;
+                if !window.matches(&[
+                    &item.worker_id,
+                    &item.session_id,
+                    &item.request_id,
+                    &item.attempt_id,
+                ]) {
+                    position = Some(item.worker_id);
+                    continue;
+                }
+                if items.len() == window.limit {
+                    has_more = true;
+                    break;
+                }
                 let size = serde_json::to_vec(&item)?
                     .len()
                     .checked_add(1)
@@ -315,6 +328,7 @@ impl Store {
             received_at: stored.received_at,
         };
         let page = HumanWorkerRegistryPageV1 {
+            count_scope: window.search.map(|_| "page".into()),
             version: 1,
             context_id: frame.context_id.clone(),
             authorization_version: frame.authorization_version.clone(),
@@ -793,6 +807,7 @@ mod tests {
             observation_broker: association(),
         };
         let page = HumanWorkerRegistryPageV1 {
+            count_scope: None,
             version: 1,
             context_id: "a".repeat(64),
             authorization_version: "b".repeat(64),

@@ -5,6 +5,7 @@
 import { button, el, icon } from "./dom.ts";
 import { announce, place, replaceIfChanged, setText, signatureOf, syncRows, syncSections } from "./dom-sync.ts";
 import { formatDate } from "./format.ts";
+import { controlTime, copyReference } from "./control-reference.ts";
 import { CADENCES, SupervisionStore, sessionAnnouncement, summarize } from "./supervision-store.ts";
 import { checkpointFacts, checkpointLabel, formatBrokerDate } from "./human-owned-brokers.ts";
 import { accessStateLabel } from "./access-model.ts";
@@ -12,7 +13,7 @@ import { sessionStopAvailable } from "./delegation-model.ts";
 import { SessionStopWidget } from "./session-stop-view.ts";
 import { accessLines, activityLabel, associationLabel, brokerAuthorityLabel, brokerStateLabel, defaultFleetFilter, FILTER_ANNOUNCE_MS, filterBrokers, filterResources, filterWorkers, fleetCoverage, freshness,
   heartbeatOfPreviousIncarnation, isDefaultFleetFilter, joinFleet, resourceKindLabel, SEARCH_MAX_LENGTH, sessionResource, shownOfLoaded, sortWorkers, sourceAnnouncement, windowSummary,
-  workerActivity, workerFlagLabel, workerFlags, workersOfSession, workerStateLabel } from "./supervision-model.ts";
+  workerActivity, workerExitCodeLabel, workerFlagLabel, workerFlags, workersOfSession, workerStateLabel } from "./supervision-model.ts";
 import "./supervision.css";
 import type { HumanBroker, HumanContext, HumanEvent, HumanResource, HumanWorker, HumanWorkerAssociation, HumanWorkerTimeStatus, Principal, ResourceKind, ResourceRef } from "./human-model.ts";
 import type { FleetFilter, FleetGroup, ResourceFilter, WorkerOrder } from "./supervision-model.ts";
@@ -38,9 +39,11 @@ export interface SupervisionHost {
   openRegistry: (view: "workers" | "brokers" | "resources") => void;
   hasRegistry: (view: "workers" | "brokers" | "resources") => boolean;
   /** Opens the Journal limited to one resource, when this context can read events. */
-  openJournal: ((resource: ResourceRef) => void) | null;
+  openJournal: ((resource: ResourceRef, workerId?: string) => void) | null;
+  canReadConversation?: (resource: HumanResource) => boolean;
+  openConversation?: (sessionId: string, workerId: string) => void;
   /** A worker asked from another view: its detail opens once, after the first read of the fleet, if that read loaded it. */
-  initialDetail?: { kind: "worker"; id: string } | null;
+  initialDetail?: { kind: "worker"; id: string; returnTo?: "journal" | "conversation" } | null;
 }
 type Detail = { kind: "worker"; id: string } | { kind: "broker"; id: string } | { kind: "resource"; resourceKind: ResourceKind; id: string };
 /** The three lists of the view, in the order their counts are said. */
@@ -196,7 +199,7 @@ export class SupervisionView {
   #afterDialog: HTMLElement | null = null;
   #ticker: ReturnType<typeof setInterval> | undefined;
   #closed = false;
-  #pendingDetail: { kind: "worker"; id: string } | null = null;
+  #pendingDetail: SupervisionHost["initialDetail"] = null;
 
   constructor(host: SupervisionHost) {
     this.#host = host; this.#preferences = host.preferences; this.#pendingDetail = host.initialDetail ?? null;
@@ -411,10 +414,16 @@ export class SupervisionView {
    */
   #openPendingDetail() {
     const pending = this.#pendingDetail; if (!pending || this.#closed) return;
-    const workers = this.#store.state.workers;
+    const { workers, resources } = this.#store.state;
+    if (pending.returnTo === "conversation" && (resources.busy || resources.phase === "idle" || resources.phase === "loading")) return;
     if (workers.busy || workers.phase === "idle" || workers.phase === "loading") return;
     this.#pendingDetail = null;
-    if (workers.phase === "ready" && workers.value?.items.some((item) => item.worker_id === pending.id) && !document.querySelector("dialog[open]")) this.#open(pending);
+    if (pending.returnTo && document.activeElement && document.activeElement !== document.body && !document.activeElement.matches("h1")) return;
+    if (workers.phase === "ready" && workers.value?.items.some((item) => item.worker_id === pending.id) && !document.querySelector("dialog[open]")) {
+      if (pending.returnTo) this.element.querySelector<HTMLElement>(`[data-focus-key="sv-worker-${pending.id}"]`)?.focus();
+      this.#open(pending);
+      if (pending.returnTo) this.#dialog?.querySelector<HTMLElement>(`[data-focus-key="sv-session-${pending.returnTo}"]`)?.focus();
+    }
   }
   /** The first place of the view that can always take the focus. */
   #anchor(): HTMLElement { return [this.#workerSummary, this.#brokerSummary, this.#resourceSummary].find((node) => node.isConnected) ?? this.#statusFacts; }
@@ -592,6 +601,10 @@ export class SupervisionView {
     const state = this.#store.state; const source = state.workers; const window = source.value;
     if (source.phase === "not_granted" || source.phase === "unavailable") return;
     const resources = state.resources.value?.items ?? [];
+    const [identifier, activity, observation] = this.#workerTable.node.querySelectorAll("th");
+    identifier?.setAttribute("aria-sort", this.#preferences.order === "identifier" ? "ascending" : "none");
+    activity?.setAttribute("aria-sort", this.#preferences.order === "activity" ? "other" : "none");
+    observation?.setAttribute("aria-sort", this.#preferences.order === "observation" ? "descending" : "none");
     const filtered = window ? sortWorkers(filterWorkers(window.items, this.#preferences.fleet), this.#preferences.order) : [];
     const shown = filtered.slice(0, this.#preferences.rendered);
     syncRows(this.#workerTable.body, shown.map((item) => {
@@ -669,7 +682,9 @@ export class SupervisionView {
     const stopHost = el("div", "detail-body sv-stop-host");
     stopHost.hidden = true;
     const announce = el("p", "sr-only sv-announce"); announce.setAttribute("role", "status"); announce.setAttribute("aria-live", "polite");
-    dialog.append(el("div", "detail-header", el("div", "", heading, el("p", "mono sv-id", detail.id)), close), body);
+    const refKind = detail.kind === "resource" ? detail.resourceKind : detail.kind;
+    const ref = refKind === "worker" || refKind === "broker" || refKind === "session" ? copyReference(refKind, detail.id) : detail.id;
+    dialog.append(el("div", "detail-header", el("div", "", heading, el("p", "mono sv-id", ref)), close), body);
     if (detail.kind === "resource" && detail.resourceKind === "session") dialog.append(stopHost);
     dialog.append(announce);
     this.#dialog = dialog; this.#detail = detail; this.#dialogBody = body; this.#dialogAnnounce = announce; this.#dialogSaid = "";
@@ -719,7 +734,7 @@ export class SupervisionView {
     });
     box.append(this.#dialogStop.element); box.hidden = false;
   }
-  #events(sessionId: string) {
+  #events(sessionId: string, workerId?: string) {
     const state = this.#store.state; const read = state.session?.sessionId === sessionId ? state.session : null;
     // The session is part of the markup: a kept section always acts on the session it names.
     const region = el("section", "sv-session"); region.dataset.session = sessionId;
@@ -727,6 +742,8 @@ export class SupervisionView {
       el("p", "muted", "Lecture autorisée par le serveur pour cette session exacte : ses 25 événements les plus récents. Rien n’est lu avant votre demande ; chaque lecture laisse un reçu durable."),
       waiting(reader(read?.phase === "ready" ? "Relire les événements de cette session" : "Lire les événements de cette session", "sv-session-read",
         () => { void this.#store.readSessionEvents(sessionId); }), read?.phase === "loading", this.#host.reads.readBudgetStopped));
+    if (this.#host.openJournal) region.append(action("Ouvrir cette session dans le Journal", "sv-session-journal",
+      () => this.#host.openJournal?.({ kind: "session", resource_id: sessionId }, workerId)));
     if (!read) return region;
     // Not a live region: the detail announces the outcome in one sentence (see #renderDialog), never the list.
     const status = el("div", "sv-session-result"); status.tabIndex = -1;
@@ -736,7 +753,6 @@ export class SupervisionView {
     else status.append(
       el("p", "muted", `${read.page.items.length} événement(s) reçus, du plus récent au plus ancien${
         read.page.has_more ? " · d’autres, plus anciens, existent" : " · toute la sélection à cette lecture"} · reçu ${read.page.read_receipt.audit_event_id}`),
-      ...(this.#host.openJournal ? [action("Ouvrir cette session dans le Journal", "sv-session-journal", () => this.#host.openJournal?.({ kind: "session", resource_id: sessionId }))] : []),
       el("ol", "sv-events", ...read.page.items.map((item: HumanEvent) => el("li", "", el("p", "", el("strong", "", item.metadata.kind), ` · ${formatDate(item.metadata.timestamp, true)}`),
         el("p", "muted", `Source ${item.metadata.source} · provenance ${item.metadata.provenance} · couverture ${item.metadata.coverage} · ${item.metadata.decision ? `décision ${item.metadata.decision}` : "décision non fournie"}`)))));
     region.append(status);
@@ -759,17 +775,19 @@ export class SupervisionView {
       el("h3", "", "Dernière observation runtime"),
       observation ? definition([["Statut relevé", observation.status], ["Relevé", time(observation.observed_at, observation.observed_at_status)],
         ["Début fourni", time(observation.started_at, observation.started_at_status)], ["Fin fournie", time(observation.finished_at, observation.finished_at_status)],
-        ["Code de sortie", observation.exit_code ?? "Non fourni"], ["Arrêt mémoire", observation.oom_killed === null ? "Inconnu" : observation.oom_killed ? "Oui" : "Non"],
+        ["Code de sortie", workerExitCodeLabel(observation)], ["Arrêt mémoire", observation.oom_killed === null ? "Inconnu" : observation.oom_killed ? "Oui" : "Non"],
         ["Redémarrages", observation.restart_count === null ? "Inconnu" : String(observation.restart_count)], ["Provenance", "observed"]]) :
         el("p", "muted", "Observation inconnue : aucune inspection runtime n’est enregistrée pour ce worker."),
       link("Autorité du lancement", item.launch_broker), link("Autorité de l’inspection", item.observation_broker),
       el("p", "muted", "Une association d’autorité est historique et peut être postérieure au fait worker : elle ne prouve pas le broker qui a exécuté ou inspecté cette session."),
-      el("h3", "", "Session déclarée"), el("p", "mono sv-id", item.session_id),
+      el("h3", "", "Session déclarée"), el("p", "mono sv-id", copyReference("session", item.session_id)),
       el("p", "muted", state.resources.phase === "not_granted" ? "Les ressources ne sont pas lues dans ce contexte : aucune correspondance n’est recherchée." :
         !resources ? "Ressources non chargées : correspondance inconnue." :
         linked ? `Ressource autorisée de même identifiant exact : métadonnées ${linked.permissions.metadata ? "oui" : "non"} · contenu ${linked.permissions.content ? "oui" : "non"} · export ${linked.permissions.export ? "oui" : "non"}.` :
           `Aucune ressource de session de même identifiant parmi les ${resources.items.length} ressources chargées${resources.hasMore ? " ; d’autres pages existent" : ""}. Une référence déclarée n’attribue aucun propriétaire.`),
-      this.#events(item.session_id),
+      linked && this.#host.canReadConversation?.(linked) && this.#host.openConversation ?
+        action("Consulter le canal de cette session", "sv-session-conversation", () => this.#host.openConversation?.(item.session_id, item.worker_id)) : null,
+      this.#events(item.session_id, item.worker_id),
       state.workers.value ? el("p", "muted", `Ligne lue le ${formatDate(state.workers.value.evaluatedAt, true)} · ${state.workers.value.receipts.length} reçu(s) durable(s) pour cette fenêtre. Un reçu atteste l’enregistrement de la lecture, pas une exécution.`) : null,
     ];
   }
@@ -791,7 +809,7 @@ export class SupervisionView {
       el("p", "muted", `${provenance}À cette lecture, l’inventaire runtime reste inconnu.`),
       group && count ? this.#workerGroupAction(group, "sv-detail-broker-workers") : null,
       // The receipt changes with every read: on its own line, it is the only part of this detail a refresh replaces.
-      window ? el("p", "muted", `Reçu durable de cette lecture : ${window.receipt.audit_event_id} · ${formatBrokerDate(window.receipt.received_at, true)}. Un reçu atteste l’enregistrement de la lecture, pas une exécution.`) : null,
+      window ? el("p", "muted", "Reçu durable de cette lecture · ", copyReference("reçu", window.receipt.audit_event_id), " · ", controlTime(window.receipt.received_at)) : null,
     ];
   }
   #resourceDetail(item: HumanResource): (HTMLElement | null)[] {

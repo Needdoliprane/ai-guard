@@ -1,17 +1,36 @@
-//! Requires a real, deliberately selected engine and the running control plane.
-//! Kept ignored in normal CI: argument/unit tests are not runtime isolation proof.
-//! Set AGENTSANDBOX_TEST_RUNTIME_ENDPOINT to the QA Unix socket to use the
-//! same explicit target for the run and its probes. Native Podman also accepts
-//! `local`. The Docker default uses the control account's current context.
-use agentsandbox::{
-    runner::{self, AuditClient, RunOptions},
-    runtime::{NetworkMode, RuntimeKind},
-};
+//! Requires a pre-provisioned V1 owned broker bench and a deliberately selected
+//! real engine. Kept ignored in normal CI: unit tests are not runtime proof.
+//! The smoke reads the engine endpoint from the private broker profile and
+//! observes the same target before and after the documented policy refusal.
+use agentsandbox::runtime::{Runtime, RuntimeKind};
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Component, Path, PathBuf},
+    process::{Command, Output},
+    sync::OnceLock,
     time::Duration,
 };
+
+const COMPILED_CLI: &str = env!("CARGO_BIN_EXE_agentsandbox");
+static SELECTED_CLI: OnceLock<PathBuf> = OnceLock::new();
+
+fn selected_cli() -> &'static PathBuf {
+    SELECTED_CLI.get_or_init(|| {
+        use sha2::{Digest, Sha256};
+        let Some(path) = std::env::var_os("AGENTSANDBOX_TEST_CLI") else {
+            return PathBuf::from(COMPILED_CLI);
+        };
+        let path = PathBuf::from(path);
+        assert!(path.is_absolute(), "release CLI override must be absolute");
+        let expected = std::env::var("AGENTSANDBOX_TEST_CLI_SHA256")
+            .expect("release CLI override requires AGENTSANDBOX_TEST_CLI_SHA256");
+        let bytes = fs::read(&path).expect("read release CLI override");
+        let actual = hex::encode(Sha256::digest(&bytes));
+        assert_eq!(actual, expected, "release CLI override sha256 mismatch");
+        path
+    })
+}
 
 fn local_gateway(value: &str) -> bool {
     reqwest::Url::parse(value).is_ok_and(|url| {
@@ -83,6 +102,128 @@ fn runtime_probe_target(
     })
 }
 
+async fn session_containers(
+    engine: &Runtime,
+    target: &[String],
+    session_id: uuid::Uuid,
+) -> BTreeSet<String> {
+    let mut args = target.to_vec();
+    args.extend([
+        "ps".into(),
+        "--all".into(),
+        "--filter".into(),
+        format!("label=agentsandbox.session={session_id}"),
+        "--format".into(),
+        "{{.ID}}".into(),
+    ]);
+    let out = engine
+        .cli(&args, Duration::from_secs(15))
+        .await
+        .unwrap_or_else(|_| panic!("session-scoped container query failed"));
+    assert!(!out.truncated);
+    String::from_utf8(out.bytes)
+        .unwrap_or_else(|_| panic!("session-scoped container response was not UTF-8"))
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn authority_volumes(
+    engine: &Runtime,
+    target: &[String],
+    namespace: uuid::Uuid,
+    authority: uuid::Uuid,
+) -> BTreeSet<String> {
+    let mut args = target.to_vec();
+    args.extend([
+        "volume".into(),
+        "ls".into(),
+        "--filter".into(),
+        format!("label=agentsandbox.namespace={}", namespace.simple()),
+        "--filter".into(),
+        format!("label=agentsandbox.authority={authority}"),
+        "--format".into(),
+        "{{.Name}}".into(),
+    ]);
+    let out = engine
+        .cli(&args, Duration::from_secs(15))
+        .await
+        .unwrap_or_else(|_| panic!("session-scoped volume query failed"));
+    assert!(!out.truncated);
+    String::from_utf8(out.bytes)
+        .unwrap_or_else(|_| panic!("authority-scoped volume response was not UTF-8"))
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn launch_session_id(
+    client: &reqwest::Client,
+    gateway: &str,
+    broker_bearer: &str,
+    launch_operation_id: &str,
+) -> uuid::Uuid {
+    let url = format!("{gateway}/control/api/v1/owned/brokers/launches/{launch_operation_id}");
+    let response = client
+        .get(url)
+        .bearer_auth(broker_bearer)
+        .send()
+        .await
+        .unwrap_or_else(|_| panic!("owned launch material request failed"));
+    assert!(
+        response.status().is_success(),
+        "owned launch material unavailable"
+    );
+    let material: serde_json::Value = response
+        .json()
+        .await
+        .unwrap_or_else(|_| panic!("owned launch material invalid"));
+    assert!(
+        material["launch_operation_id"] == launch_operation_id,
+        "owned launch material did not match requested operation"
+    );
+    uuid::Uuid::parse_str(
+        material["session_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("owned launch material omitted session id")),
+    )
+    .unwrap_or_else(|_| panic!("owned launch material had invalid session id"))
+}
+
+async fn broker_authority_id(
+    client: &reqwest::Client,
+    gateway: &str,
+    broker_bearer: &str,
+) -> uuid::Uuid {
+    let response = client
+        .get(format!("{gateway}/control/api/v1/owned/brokers/self"))
+        .bearer_auth(broker_bearer)
+        .send()
+        .await
+        .unwrap_or_else(|_| panic!("owned broker identity request failed"));
+    assert!(
+        response.status().is_success(),
+        "owned broker identity unavailable"
+    );
+    let identity: serde_json::Value = response
+        .json()
+        .await
+        .unwrap_or_else(|_| panic!("owned broker identity invalid"));
+    let value = identity["view"]["broker"]["authorities"][0]["authority_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("owned broker authority missing"));
+    uuid::Uuid::parse_str(value).unwrap_or_else(|_| panic!("owned broker authority invalid"))
+}
+
+fn env_metadata(path: &Path) -> (bool, u64, Option<std::time::SystemTime>) {
+    let metadata = fs::symlink_metadata(path).expect("inspect private .env fixture metadata");
+    (
+        metadata.file_type().is_file(),
+        metadata.len(),
+        metadata.modified().ok(),
+    )
+}
+
 #[test]
 fn smoke_runtime_probes_use_the_selected_local_target() {
     let endpoint = "unix:///private/qa/engine.sock";
@@ -118,293 +259,304 @@ fn smoke_runtime_probes_use_the_selected_local_target() {
 }
 
 #[tokio::test]
-#[ignore = "requires built images, an explicitly selected real Docker/Podman engine, and a running gateway; not executed in the authoring environment"]
-async fn real_worker_copy_uid_and_export_preserve_the_original_project() {
-    let runtime = match std::env::var("AGENTSANDBOX_TEST_RUNTIME").as_deref() {
-        Ok("docker") => RuntimeKind::Docker,
-        Ok("podman") => RuntimeKind::Podman,
-        _ => panic!("set AGENTSANDBOX_TEST_RUNTIME=docker or podman explicitly"),
-    };
-    let config = PathBuf::from(
-        std::env::var("AGENTSANDBOX_TEST_CONFIG")
-            .expect("set AGENTSANDBOX_TEST_CONFIG to initialized configuration"),
-    );
-    let allow_rootful = std::env::var("AGENTSANDBOX_TEST_ALLOW_ROOTFUL").as_deref() == Ok("1");
-    let gateway = std::env::var("AGENTSANDBOX_TEST_GATEWAY")
-        .unwrap_or_else(|_| "http://127.0.0.1:8787".into());
-    assert!(
-        local_gateway(&gateway),
-        "the local smoke gateway must be a loopback origin without URL credentials, path, query or fragment"
-    );
-    let image = std::env::var("AGENTSANDBOX_TEST_IMAGE")
-        .unwrap_or_else(|_| "agentsandbox-worker:local".into());
-    let runtime_endpoint = match std::env::var("AGENTSANDBOX_TEST_RUNTIME_ENDPOINT") {
-        Ok(value) => Some(value),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => panic!("runtime smoke endpoint must be UTF-8"),
-    };
-    let engine_target = runtime_probe_target(runtime, runtime_endpoint.as_deref()).unwrap();
-    let source = tempfile::tempdir().unwrap().keep();
-    eprintln!("Retained runtime QA source: {}", source.display());
-    fs::write(source.join("original.txt"), "original unchanged").unwrap();
-    fs::write(source.join(".env"), "PRIVATE_TEST_VALUE=never-export").unwrap();
-    let options = RunOptions {
-        project: source.clone(),
-        config_dir: config.clone(),
-        gateway: gateway.clone(),
-        runtime,
-        runtime_program: std::env::var_os("AGENTSANDBOX_TEST_RUNTIME_PROGRAM").map(PathBuf::from),
-        runtime_endpoint,
-        image,
-        profile: "strict".into(),
-        network: NetworkMode::None,
-        allow_rootful_runtime: allow_rootful,
-        timeout: 30,
-        provider: "generic".into(),
-        approve_hash: None,
-        capture_output: true,
-        interactive: false,
-        secret_env_file: None,
-        client: None,
-        auth_mode: None,
-        client_profile: None,
-        providers_file: None,
-        prompt: None,
-        model: None,
-        argv: vec!["/usr/bin/id".into()],
-    };
-    let id = runner::run(options.clone()).await.unwrap();
-    assert_eq!(id.exit_code, 0);
-    let token = runner::read_token(&config.join("secrets/viewer")).unwrap();
-    let client = AuditClient::new(&gateway, &token).unwrap();
-    let events = client
-        .get_json(&format!(
-            "api/events?sandbox_id={}&limit=100",
-            id.session_id
-        ))
-        .await
-        .unwrap();
-    let completed = events["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|event| event["kind"] == "command.completed")
-        .expect("durably audited completion");
-    assert_eq!(completed["session_id"], id.session_id.to_string());
-    assert_eq!(completed["sandbox_id"], id.session_id.to_string());
-    assert!(
-        completed["result"]["stdout"]
-            .as_str()
-            .unwrap()
-            .contains("uid=1000")
-    );
-    let status = runner::worker_status(id.session_id, &config, &gateway)
-        .await
-        .unwrap();
-    assert_eq!(status["worker"]["state"], "terminal");
-    assert_eq!(status["worker"]["quota_held"], false);
-    let worker_id = status["worker"]["worker_id"].as_str().unwrap();
-    let usage = client.get_json("api/v1/usage").await.unwrap();
-    let allocation = usage["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["worker_id"] == worker_id)
-        .expect("real terminal allocation")
-        .clone();
-    assert_eq!(allocation["billable"], false);
-    assert_eq!(allocation["source"]["provenance"], "observed");
-    assert_eq!(
-        allocation["source"]["container_id"],
-        status["worker"]["attempt"]["container_id"]
-    );
-    assert_eq!(
-        allocation["source"]["spec_hash"],
-        status["worker"]["spec_hash"]
-    );
-    assert!(
-        allocation["duration_ns"]
-            .as_str()
-            .unwrap()
-            .parse::<u128>()
-            .unwrap()
-            > 0
-    );
-    for _ in 0..2 {
-        let resumed = runner::resume_worker(id.session_id, &config, &gateway, 5)
-            .await
-            .unwrap();
-        assert_eq!(resumed["worker"]["worker_id"], worker_id);
-        assert_eq!(resumed["worker"]["state"], "terminal");
+#[ignore = "requires a private pre-provisioned V1 owned broker bench and a deliberately selected local engine"]
+async fn real_owned_broker_execution_denial_and_export() {
+    use serde_json::Value;
+
+    fn required_path(name: &str) -> PathBuf {
+        PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("set {name}")))
     }
-    let usage_after = client.get_json("api/v1/usage").await.unwrap();
-    let rows: Vec<_> = usage_after["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|item| item["worker_id"] == worker_id)
-        .collect();
-    assert_eq!(rows.len(), 1, "two resumes must not double the allocation");
-    assert_eq!(
-        rows[0], &allocation,
-        "reconciliation must preserve exact amounts and provenance"
-    );
-    let engine = match &options.runtime_program {
-        Some(program) => agentsandbox::runtime::Runtime::with_program(runtime, program),
-        None => agentsandbox::runtime::Runtime::new(runtime),
+    fn required_uuid(name: &str) -> String {
+        let value = std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+        uuid::Uuid::parse_str(&value)
+            .unwrap_or_else(|_| panic!("{name} must be a UUID"))
+            .to_string()
     }
-    .unwrap();
-    let probe = |args: &[&str]| {
-        let mut command = engine_target.clone();
-        command.extend(args.iter().map(|argument| (*argument).to_owned()));
-        let engine = &engine;
-        async move { engine.cli(&command, Duration::from_secs(15)).await }
+    fn cli(args: &[String], config: &Path) -> Output {
+        let private_home = config.parent().expect("broker config directory");
+        let path = std::env::var_os("PATH").expect("test runner supplies a non-personal PATH");
+        Command::new(selected_cli())
+            .env_clear()
+            .env("PATH", path)
+            .env("HOME", private_home)
+            .env("TMPDIR", private_home)
+            .args(args)
+            .output()
+            .unwrap_or_else(|_| panic!("could not spawn agentsandbox CLI"))
+    }
+    fn success(args: &[String], phase: &str, config: &Path) -> Value {
+        let output = cli(args, config);
+        assert!(
+            output.status.success(),
+            "{phase} failed with process exit code {:?}",
+            output.status.code()
+        );
+        serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{phase} returned invalid JSON"))
+    }
+    fn broker_args(config: &Path, profile: &str, operation: &str, command: &str) -> Vec<String> {
+        vec![
+            "broker".into(),
+            command.into(),
+            "--broker-config".into(),
+            config.display().to_string(),
+            "--profile".into(),
+            profile.into(),
+            "--operation-id".into(),
+            operation.into(),
+        ]
+    }
+    async fn settled_status(
+        config: &Path,
+        profile: &str,
+        operation: &str,
+        deadline: tokio::time::Instant,
+    ) -> Value {
+        let args = broker_args(config, profile, operation, "status");
+        loop {
+            let response = success(&args, "broker status", config);
+            let status = &response["status"]["status"];
+            match status["executor_task_running"].as_bool() {
+                Some(false) => return response,
+                Some(true) => assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "broker executor did not finish after publication of its result"
+                ),
+                None => panic!("broker status omitted its executor state"),
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    fn broker_list_args(config: &Path, profile: &str) -> Vec<String> {
+        vec![
+            "broker".into(),
+            "list".into(),
+            "--broker-config".into(),
+            config.display().to_string(),
+            "--profile".into(),
+            profile.into(),
+        ]
+    }
+
+    let config = required_path("AGENTSANDBOX_TEST_BROKER_CONFIG");
+    let profile =
+        std::env::var("AGENTSANDBOX_TEST_BROKER_PROFILE").unwrap_or_else(|_| "local".into());
+    let allowed_launch = required_uuid("AGENTSANDBOX_TEST_ALLOWED_LAUNCH_OPERATION_ID");
+    let denied_launch = required_uuid("AGENTSANDBOX_TEST_DENIED_LAUNCH_OPERATION_ID");
+    let source = required_path("AGENTSANDBOX_TEST_SOURCE");
+    let exports_root = required_path("AGENTSANDBOX_TEST_EXPORT_ROOT");
+    let destination = exports_root.join(format!("runtime-smoke-{}", uuid::Uuid::new_v4()));
+    assert!(config.is_file() && source.is_dir() && exports_root.is_dir());
+    let original = fs::read(source.join("original.txt")).expect("read source sentinel");
+    let env_identity = env_metadata(&source.join(".env"));
+    assert!(env_identity.0 && env_identity.1 > 0);
+    assert!(!destination.exists());
+
+    // Exercise a prepared policy denial first and observe only this session's
+    // engine objects; unrelated broker and worker activity is outside the oracle.
+    let cfg: Value = serde_json::from_slice(&fs::read(&config).expect("read broker config"))
+        .expect("parse broker config");
+    let selected = cfg["profiles"]
+        .as_array()
+        .and_then(|profiles| profiles.iter().find(|item| item["id"] == profile))
+        .expect("selected broker profile");
+    assert!(
+        local_gateway(selected["gateway"].as_str().expect("gateway origin")),
+        "owned runtime smoke requires a loopback gateway origin"
+    );
+    let runtime = match selected["runtime"].as_str().expect("runtime") {
+        "docker" => RuntimeKind::Docker,
+        "podman" => RuntimeKind::Podman,
+        other => panic!("unsupported runtime {other}"),
     };
-    let volume_list = ["volume", "ls", "--format", "{{.Name}}"];
-    let before_denial = probe(&volume_list).await.unwrap();
-    assert!(!before_denial.truncated);
-    let before_names: std::collections::BTreeSet<_> = std::str::from_utf8(&before_denial.bytes)
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    let marker = format!("denied-{}", uuid::Uuid::new_v4());
-    let mut denied = options.clone();
-    // If a regression executes the denied command on the host, this path is
-    // writable by the test and makes that fallback observable and harmless.
-    denied.argv = vec![
-        "/usr/bin/touch".into(),
-        source.join(&marker).to_str().unwrap().into(),
-    ];
-    assert!(runner::run(denied).await.is_err());
-    let denial = client
-        .get_json(&format!(
-            "api/events?kind=security.decision&q={marker}&limit=10"
-        ))
-        .await
-        .unwrap();
-    let denied_events = denial["items"].as_array().unwrap();
-    assert_eq!(denied_events.len(), 1);
-    assert_eq!(denied_events[0]["decision"]["outcome"], "deny");
-    let denied_session =
-        uuid::Uuid::parse_str(denied_events[0]["sandbox_id"].as_str().unwrap()).unwrap();
-    let containers = probe(&[
-        "ps",
-        "--all",
-        "--filter",
-        &format!("label=agentsandbox.session={denied_session}"),
-        "--format",
-        "{{.Names}}",
-    ])
-    .await
-    .unwrap();
-    assert!(!containers.truncated);
-    assert!(
-        containers.bytes.is_empty(),
-        "a policy denial must create no container"
+    let endpoint = selected["runtime_endpoint"]
+        .as_str()
+        .expect("runtime endpoint");
+    let program = PathBuf::from(
+        selected["runtime_program"]
+            .as_str()
+            .expect("runtime program"),
     );
-    // Also require a positive control in the same successful engine response,
-    // so an unsupported filter or engine outage cannot look like absence.
-    let volumes = probe(&volume_list).await.unwrap();
-    assert!(!volumes.truncated);
-    let volume_names = std::str::from_utf8(&volumes.bytes).unwrap();
-    assert!(volume_names.lines().any(|name| name == id.volume));
-    let after_names: std::collections::BTreeSet<_> =
-        volume_names.lines().map(str::to_owned).collect();
+    let target = runtime_probe_target(runtime, Some(endpoint)).expect("local engine target");
+    let engine = agentsandbox::runtime::Runtime::with_program(runtime, &program)
+        .unwrap_or_else(|_| panic!("selected runtime program was not usable"));
+    let presence_path = PathBuf::from(
+        selected["presence_file"]
+            .as_str()
+            .unwrap_or_else(|| panic!("broker presence file path missing")),
+    );
+    let presence: Value = serde_json::from_slice(
+        &fs::read(presence_path).unwrap_or_else(|_| panic!("private presence config unavailable")),
+    )
+    .unwrap_or_else(|_| panic!("private presence config invalid"));
+    let bearer_path = PathBuf::from(
+        presence["bearer_file"]
+            .as_str()
+            .unwrap_or_else(|| panic!("broker bearer file path missing")),
+    );
+    let broker_bearer = fs::read_to_string(bearer_path)
+        .unwrap_or_else(|_| panic!("private broker bearer unavailable"))
+        .trim()
+        .to_owned();
+    let gateway = selected["gateway"]
+        .as_str()
+        .unwrap_or_else(|| panic!("gateway origin missing"));
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|_| panic!("HTTP client initialization failed"));
+    let denied_session = launch_session_id(&http, gateway, &broker_bearer, &denied_launch).await;
+    let allowed_session = launch_session_id(&http, gateway, &broker_bearer, &allowed_launch).await;
+    assert_ne!(denied_session, allowed_session);
+    let namespace = uuid::Uuid::parse_str(
+        selected["control_namespace_uuid"]
+            .as_str()
+            .unwrap_or_else(|| panic!("broker control namespace missing")),
+    )
+    .unwrap_or_else(|_| panic!("broker control namespace invalid"));
+    let authority = broker_authority_id(&http, gateway, &broker_bearer).await;
+    let containers_before = session_containers(&engine, &target, denied_session).await;
+    let volumes_before = authority_volumes(&engine, &target, namespace, authority).await;
+    assert!(
+        containers_before.is_empty(),
+        "denied session already has a container"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+    let (denied_operation, denied_result, allowed_operation, allowed_result) = loop {
+        let listing = success(&broker_list_args(&config, &profile), "broker list", &config);
+        let entries = listing["page"]["entries"]
+            .as_array()
+            .unwrap_or_else(|| panic!("broker list omitted its entries page"));
+        assert!(
+            entries.len() <= 2,
+            "private smoke broker has unexpected extra jobs"
+        );
+        let mut denied = None;
+        let mut allowed = None;
+        for entry in entries {
+            let operation = entry["operation_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("broker list entry omitted operation id"))
+                .to_owned();
+            let result = success(
+                &broker_args(&config, &profile, &operation, "result"),
+                "broker result",
+                &config,
+            );
+            let outcome = &result["result"]["result"]["outcome"];
+            match outcome["state"].as_str().unwrap_or_default() {
+                "pending" => {}
+                "refused"
+                    if outcome["reason"]["kind"] == "decision"
+                        && outcome["reason"]["decision"]["outcome"] == "deny" =>
+                {
+                    denied = Some((operation, result));
+                }
+                "terminal" if outcome["result"]["exit_code"] == 0 => {
+                    allowed = Some((operation, result));
+                }
+                _ => panic!("owned poller produced an unexpected launch outcome"),
+            }
+        }
+        if let (Some((denied_op, denied_res)), Some((allowed_op, allowed_res))) = (denied, allowed)
+        {
+            break (denied_op, denied_res, allowed_op, allowed_res);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "owned poller did not settle both launches before the deadline"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    let denied_outcome = &denied_result["result"]["result"]["outcome"];
+    assert_eq!(denied_outcome["state"], "refused");
+    assert_eq!(denied_outcome["reason"]["kind"], "decision");
+    assert_eq!(denied_outcome["reason"]["decision"]["outcome"], "deny");
+    let denied_status = settled_status(&config, &profile, &denied_operation, deadline).await;
     assert_eq!(
-        before_names, after_names,
-        "denial must leave the actual engine volume inventory unchanged; run this QA smoke without concurrent volume operations"
+        denied_status["status"]["status"]["last_decision"]["outcome"],
+        "deny"
     );
-    assert!(!source.join(&marker).exists());
-    let mut options = options;
-    options.profile = "observe".into();
-    options.argv = vec!["/usr/bin/touch".into(), "/workspace/generated.txt".into()];
-    let mutation = runner::run(options.clone()).await.unwrap();
-    assert_eq!(mutation.exit_code, 0);
-    assert!(!source.join("generated.txt").exists());
-    let parent = tempfile::tempdir().unwrap().keep();
-    let destination = parent.join("export");
-    eprintln!("Retained runtime QA export: {}", parent.display());
-    runner::export_workspace(mutation.session_id, destination.clone(), &config, &gateway)
-        .await
-        .unwrap();
-    assert!(destination.join("generated.txt").is_file());
-    assert!(!destination.join(".env").exists());
+    assert!(denied_status["status"]["status"]["worker_state"].is_null());
+    assert!(
+        denied_status["status"]["status"]["quota_held"].is_null()
+            || denied_status["status"]["status"]["quota_held"] == false
+    );
+    assert!(
+        containers_before == session_containers(&engine, &target, denied_session).await,
+        "denial changed the refused session's container set"
+    );
+    let terminal = &allowed_result["result"]["result"]["outcome"]["result"];
     assert_eq!(
-        fs::read_to_string(source.join("original.txt")).unwrap(),
-        "original unchanged"
+        terminal["session_id"],
+        allowed_session.to_string(),
+        "the terminal receipt must identify the authorized session"
     );
-    // A synthetic provider value is supplied by the explicit credential path,
-    // never by argv or a control credential. No provider request is performed.
-    let credentials = tempfile::tempdir().unwrap().keep();
-    let credential_path = credentials.join("capture.env");
-    let secret = format!("capture-value-{}", "Q".repeat(4097 - 14));
-    assert_eq!(secret.len(), 4097);
-    fs::write(&credential_path, format!("PRIVATE_TOKEN={secret}\n")).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&credential_path, fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    let mut capture = options;
-    capture.network = NetworkMode::Bridge; // Existing explicit credential profile.
-    capture.secret_env_file = Some(credential_path);
-    capture.argv = vec!["/bin/sh".into(), "-c".into(),
-        "printf 'capture-safe\\n'; i=0; while [ \"$i\" -lt 64 ]; do printf '%s' \"$PRIVATE_TOKEN\"; printf '%s' \"$PRIVATE_TOKEN\" >&2; i=$((i+1)); done".into()];
-    let captured = runner::run(capture).await.unwrap();
-    assert_eq!(captured.exit_code, 0);
-    let history = client
-        .get_json(&format!(
-            "api/events?sandbox_id={}&limit=100",
-            captured.session_id
-        ))
-        .await
-        .unwrap();
-    let terminal = history["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| {
-            item["kind"] == "command.completed"
-                && item["session_id"] == captured.session_id.to_string()
-        })
-        .unwrap();
-    let encoded = serde_json::to_string(terminal).unwrap();
+    let authorized_volume = terminal["volume"]
+        .as_str()
+        .expect("the terminal receipt must identify the authorized worker volume");
+    let volumes_after = authority_volumes(&engine, &target, namespace, authority).await;
+    // The poller may have created the allowed volume before the first observation.
+    // The private authority must retain exactly the volume named by its terminal receipt.
+    let expected_volumes = BTreeSet::from([authorized_volume.to_owned()]);
     assert!(
-        !encoded.contains(&secret[..32]),
-        "neither value nor boundary fragment may persist"
+        volumes_before.is_subset(&expected_volumes),
+        "the initial authority inventory contained an unrelated volume"
     );
-    assert_eq!(terminal["result"]["stdout_truncated"], true);
-    assert_eq!(terminal["result"]["stderr_truncated"], true);
+    assert_eq!(volumes_after, expected_volumes);
+    let allowed_status = settled_status(&config, &profile, &allowed_operation, deadline).await;
+    assert_eq!(
+        allowed_status["status"]["status"]["worker_state"],
+        "terminal"
+    );
+    assert_eq!(allowed_status["status"]["status"]["quota_held"], false);
+    assert_eq!(terminal["exit_code"], 0);
+    assert_eq!(
+        fs::read(source.join("original.txt")).unwrap(),
+        original,
+        "source changed"
+    );
+
+    let command_id = uuid::Uuid::new_v4().to_string();
+    let mut export = broker_args(&config, &profile, &allowed_operation, "export");
+    export.extend([
+        "--command-id".into(),
+        command_id,
+        "--destination".into(),
+        destination.display().to_string(),
+    ]);
+    let receipt = success(&export, "broker export", &config);
+    assert!(receipt["export_acknowledged"]["manifest_digest"].is_string());
+    assert_eq!(receipt["export_acknowledged"]["files"], 4);
     assert!(
-        terminal["result"]["stdout"]
-            .as_str()
+        destination.join("worker-uid.txt").is_file(),
+        "worker UID witness missing from export"
+    );
+    assert_eq!(
+        fs::read_to_string(destination.join("worker-uid.txt"))
             .unwrap()
-            .contains("capture-safe")
+            .trim(),
+        "1000"
     );
+    assert_eq!(
+        fs::read(source.join("original.txt")).unwrap(),
+        original,
+        "source changed after export"
+    );
+    assert_eq!(env_metadata(&source.join(".env")), env_identity);
+    assert!(!destination.join(".env").exists(), ".env was exported");
     assert!(
-        terminal["result"]["stdout"]
-            .as_str()
-            .unwrap()
-            .contains("[REDACTED]")
+        destination.join("exported-by-worker.txt").is_file(),
+        "worker effect missing"
     );
-    assert!(
-        terminal["result"]["stderr"]
-            .as_str()
-            .unwrap()
-            .contains("[REDACTED]")
+    assert_eq!(
+        fs::read_to_string(destination.join("exported-by-worker.txt")).unwrap(),
+        "CLI-EXPORT-OK\n"
     );
-    eprintln!(
-        "Validated real bounded secret capture session {}; synthetic credentials retained privately at {}. No provider request was performed.",
-        captured.session_id,
-        credentials.display()
-    );
-    eprintln!(
-        "Validated real sessions {} and {}, policy denial {} without container/volume. Named volumes retained; source proof {}; export proof {}.",
-        id.session_id,
-        mutation.session_id,
-        denied_session,
-        source.display(),
-        parent.display()
+    assert_eq!(
+        fs::read_to_string(destination.join("filtered-copy.txt")).unwrap(),
+        "source .env was not copied\n"
     );
 }

@@ -147,6 +147,10 @@ pub struct HumanReadReceiptV1 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HumanPageV1<T> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluated_at: Option<String>,
     pub version: u32,
     pub context_id: String,
     pub authorization_version: String,
@@ -298,6 +302,8 @@ pub struct HumanWorkerItemV1 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HumanWorkerRegistryPageV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_scope: Option<String>,
     pub version: u32,
     pub context_id: String,
     pub authorization_version: String,

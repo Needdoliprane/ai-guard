@@ -4,6 +4,9 @@
 import { button, el, icon } from "./dom.ts";
 import { announce, place, replaceIfChanged, setText, signatureOf, syncRows } from "./dom-sync.ts";
 import { formatDate } from "./format.ts";
+import { can } from "./access-model.ts";
+import { JournalTrendsView } from "./journal-trends-view.ts";
+import type { JournalTrends, TrendWindow } from "./journal-trends-model.ts";
 import { journalDecisions } from "./journal-decisions.ts";
 import { decisionLabel, journalEgressEventPresentation, journalPolicyEventLabel } from "./journal-policy-event.ts";
 import { JOURNAL_MAX_EVENTS, JournalStore, journalAnnouncement } from "./journal-store.ts";
@@ -21,7 +24,7 @@ export const JOURNAL_RENDER_STEP = 200;
 export const LIVE_COUNT_ANNOUNCE_MS = 15000;
 export const defaultJournalPreferences = (): JournalPreferences => ({ filter: defaultEventFilter(), resource: null, rendered: JOURNAL_RENDER_STEP });
 export interface JournalHost {
-  reads: JournalReads; context: HumanContext; preferences: JournalPreferences;
+  reads: JournalReads & { journalTrends(window: TrendWindow, signal?: AbortSignal): Promise<JournalTrends> }; context: HumanContext; preferences: JournalPreferences;
   onReviewAccess: () => void;
   /** Updates the host's existing read command while this view owns a page read. */
   onReadStateChange: () => void;
@@ -65,6 +68,7 @@ export class JournalView {
   #asked = 0; #resultDue = false; #stateSpoken = false; #alerted = false;
   #historyStatus = el("span", "sv-source"); #liveStatus = el("span", "sv-source jr-live");
   #sourcesBox = el("div", "sv-sources", this.#historyStatus, this.#liveStatus); #errorsBox = el("div", "sv-errors");
+  #trends: JournalTrendsView | null;
   #distribution = el("div", "jr-chart-slot");
   #caption = el("caption", "sr-only", "Événements autorisés, du plus récent au plus ancien");
   // Like every control of this view that starts a read, it stays focusable while a read is in flight:
@@ -87,6 +91,7 @@ export class JournalView {
     this.#store = new JournalStore(host.reads, browserClock, () => this.#changed(), this.#preferences.resource);
     this.#announce.setAttribute("role", "status"); this.#announce.setAttribute("aria-live", "polite");
     this.#summary.tabIndex = -1; this.#end.tabIndex = -1;
+    this.#trends = can(host.context, "journal_trends_read") ? new JournalTrendsView(host.reads, (text) => this.#say(text)) : null;
     this.#buildTools(); this.#buildTable();
     this.#controls.append(this.#reload);
     this.#status.append(this.#announce, this.#sourcesBox, this.#errorsBox, this.#controls);
@@ -95,7 +100,9 @@ export class JournalView {
       el("p", "", "Le direct poursuit la page lue, sans rejouer l’historique. Chaque page et chaque lot reçu laissent un reçu durable. Ouvrez une ressource pour consulter ses événements en détail."));
     this.#panel.setAttribute("aria-label", "Événements autorisés");
     this.#panel.append(this.#tools, this.#limit, this.#summary, this.#distribution, this.#body);
-    this.element.append(this.#status, this.#panel);
+    this.element.append(this.#status);
+    if (this.#trends) this.element.append(this.#trends.element);
+    this.element.append(this.#panel);
     this.#render();
   }
   start() { void this.#store.open(); }
@@ -104,7 +111,7 @@ export class JournalView {
   get reading() { return this.#store.state.busy; }
   suspend() { this.#store.suspend(); }
   resume() { this.#store.resume(); }
-  close() { this.#closed = true; clearTimeout(this.#countTimer); clearTimeout(this.#resultTimer); this.#store.close(); this.element.replaceChildren(); }
+  close() { this.#closed = true; clearTimeout(this.#countTimer); clearTimeout(this.#resultTimer); this.#store.close(); this.#trends?.close(); this.element.replaceChildren(); }
 
   #changed() {
     if (this.#closed) return;
@@ -166,6 +173,7 @@ export class JournalView {
     if (this.#closed) return;
     const active = this.element.contains(document.activeElement) ? document.activeElement as HTMLElement : null; const key = active?.dataset.focusKey;
     const footer = active?.closest<HTMLElement>(".sv-footer") ?? null;
+    this.#trends?.update(this.#store.state.phase === "forbidden" || this.#store.state.closed);
     this.#renderStatus(); this.#renderList();
     if (active && !active.isConnected && !this.element.contains(document.activeElement)) {
       const replacement = key ? [...this.element.querySelectorAll<HTMLElement>("[data-focus-key]")].find((node) => node.dataset.focusKey === key && !node.matches(":disabled")) : null;
@@ -291,7 +299,8 @@ export class JournalView {
       : el("p", "muted", policyLabel ? "Aucune décision de connexion" : egress?.unknown ?? "Non fournie");
     // Compact controls with their full purpose as accessible name: a dense journal stays two lines per event.
     const compact = (label: string, purpose: string, key: string, call: () => void) => { const node = action(label, key, call); node.setAttribute("aria-label", purpose); node.title = purpose; return node; };
-    const tr = el("tr", "", cell("Reçu le", el("p", "mono", received), stamped === received ? null : el("p", "muted", `Source\u00a0: ${stamped}`)),
+    const time = el("time", "mono", received); time.dateTime = meta.received_at; time.title = meta.received_at;
+    const tr = el("tr", "", cell("Reçu le", time, stamped === received ? null : el("p", "muted", `Source\u00a0: ${stamped}`)),
       cell("Type", el("p", "", el("strong", "", policyLabel ?? egress?.label ?? meta.kind)), typeSource),
       cell("Ressource", el("p", "", resourceKindLabel[meta.resource.kind]), el("p", "mono sv-id", meta.resource.resource_id)),
       cell("Provenance", el("p", "muted", `${meta.provenance} · couverture ${egress ? "partielle" : meta.coverage}${policyLabel ? " du registre" : ""}`)),

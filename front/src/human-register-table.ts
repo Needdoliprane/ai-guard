@@ -13,6 +13,38 @@ export function registerDisclosure(owner: object, key: string, label: string, cl
   return details;
 }
 
+const sortOrders = new WeakMap<object, string>();
+const collator = new Intl.Collator("fr", { numeric: true, sensitivity: "base" });
+
+/** The selector stays reachable when narrow layouts turn headers into card labels. */
+export function pageSort(owner: object, headers: HTMLTableCellElement[], body: HTMLTableSectionElement,
+  rows: HTMLTableRowElement[], columns: number[]) {
+  if (rows.length < 2) return null;
+  const select = el("select");
+  select.dataset.focusKey = "registry-page-sort";
+  const natural = el("option", "", "Ordre du contrôle"); natural.value = ""; select.append(natural);
+  for (const index of columns) {
+    for (const [direction, label] of [["ascending", "A à Z"], ["descending", "Z à A"]] as const) {
+      const option = el("option", "", `${headers[index]!.textContent} · ${label}`);
+      option.value = `${index}-${direction}`; select.append(option);
+    }
+  }
+  select.value = sortOrders.get(owner) ?? "";
+  function apply() {
+    const [field, direction] = select.value.split("-");
+    const index = field ? Number(field) : -1;
+    const ordered = rows.slice();
+    if (columns.includes(index)) ordered.sort((left, right) =>
+      collator.compare(left.children[index]?.textContent ?? "", right.children[index]?.textContent ?? "") *
+      (direction === "descending" ? -1 : 1));
+    headers.forEach((header, i) => { if (columns.includes(i)) header.setAttribute("aria-sort", i === index ? direction! : "none"); });
+    body.replaceChildren(...ordered);
+  }
+  apply();
+  select.addEventListener("change", () => { sortOrders.set(owner, select.value); apply(); });
+  return el("label", "", "Trier cette page", select);
+}
+
 /** One row model for wide tables, narrow labelled cards and local page search. */
 export function registerTable(caption: string, columns: readonly string[], rows: HTMLTableRowElement[],
   filter: { query: string }, tableClass = "") {
@@ -33,14 +65,16 @@ export function registerTable(caption: string, columns: readonly string[], rows:
     });
     return clean(values.join(" "));
   });
+  const body = el("tbody", "", ...rows);
   const table = el("table", `human-register-table ${tableClass}`.trim(),
-    el("caption", "", caption), el("thead", "", el("tr", "", ...headers)), el("tbody", "", ...rows));
+    el("caption", "", caption), el("thead", "", el("tr", "", ...headers)), body);
   table.setAttribute("role", "table");
   const region = el("div", "human-broker-scroll", table);
   region.tabIndex = 0;
   region.setAttribute("role", "region");
   region.setAttribute("aria-label", caption);
   if (rows.length < 2 && !filter.query) return region;
+  const sort = pageSort(filter, headers, body, rows, columns.length > 2 ? [0, 1] : [0]);
   const input = el("input", "text-input human-register-search");
   input.type = "search";
   input.maxLength = 256;
@@ -62,5 +96,5 @@ export function registerTable(caption: string, columns: readonly string[], rows:
   input.addEventListener("input", apply);
   apply();
   return el("div", "human-register", el("div", "human-register-tools",
-    el("label", "", "Rechercher sur cette page", input), result), region);
+    el("label", "", "Filtrer sur cette page", input), sort, result), region);
 }

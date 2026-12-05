@@ -6,7 +6,7 @@ export const CAPABILITIES = ["read_metadata", "read_content", "export", "read_te
   "send_session_message", "approve_egress", "stop_session", "settle_execution"] as const;
 export type Capability = typeof CAPABILITIES[number];
 /** Closed native operation catalogue of a context, in the exact order the Rust control serves it (src/identity/operations.rs). */
-export const OPERATIONS = ["resources_read", "events_read_metadata", "events_read_content", "events_export", "events_stream",
+export const OPERATIONS = ["resources_read", "events_read_metadata", "events_read_content", "events_export", "events_stream", "journal_trends_read",
   "summary_read", "brokers_read", "workers_read", "quota_read", "usage_read", "memberships_read",
   "configuration_read", "memberships_manage", "grants_manage", "launch_approve", "session_launch_prepare", "session_launch",
   "session_message_send", "session_messages_read", "session_attribution_read", "egress_policies_read", "egress_attempts_read",
@@ -210,13 +210,17 @@ function page<T>(value: unknown, parse: (item: unknown) => T, streaming = false)
     has_more: value.has_more, read_receipt: { request_id: value.read_receipt.request_id,
       audit_event_id: value.read_receipt.audit_event_id, received_at: value.read_receipt.received_at } };
 }
-export function parseResourcePage(value: unknown): HumanPage<HumanResource> {
-  return page(value, (item) => {
+export type ResourcePage = HumanPage<HumanResource> & { evaluated_at?: string; count_scope?: "page" };
+export function parseResourcePage(value: unknown, searching = false): ResourcePage {
+  const result = page(value, (item) => {
     requireContract(object(item) && revision(item.revision) && object(item.permissions) &&
       [item.permissions.metadata, item.permissions.content, item.permissions.export].every((permission) => typeof permission === "boolean"));
     return { resource: resource(item.resource), owner: principal(item.owner), revision: item.revision,
       permissions: { metadata: item.permissions.metadata as boolean, content: item.permissions.content as boolean, export: item.permissions.export as boolean } };
   });
+  if (!searching) return result;
+  requireContract(object(value) && value.count_scope === "page" && timestamp(value.evaluated_at));
+  return { ...result, count_scope: "page", evaluated_at: value.evaluated_at };
 }
 function boundedJson(value: unknown) {
   const pending: { value: unknown; depth: number }[] = [{ value, depth: 0 }]; let nodes = 0;
@@ -393,9 +397,9 @@ function workerAssociation(value: unknown): HumanWorkerAssociation {
   }
   return structuredClone(value) as unknown as HumanWorkerAssociation;
 }
-export function parseHumanWorkerPage(value: unknown): HumanWorkerPage {
-  closed(value, ["version", "context_id", "authorization_version", "source", "consistency", "evaluated_at", "runtime_inventory", "registry_status", "items", "has_more", "next_cursor", "read_receipt"]);
-  requireContract(value.version === 1 && opaque(value.context_id) && authorizationVersion(value.authorization_version) &&
+export function parseHumanWorkerPage(value: unknown, searching = false): HumanWorkerPage {
+  closed(value, ["version", "context_id", "authorization_version", "source", "consistency", "evaluated_at", "runtime_inventory", "registry_status", "items", "has_more", "next_cursor", "read_receipt", ...(searching ? ["count_scope"] : [])]);
+  requireContract((!searching || value.count_scope === "page") && value.version === 1 && opaque(value.context_id) && authorizationVersion(value.authorization_version) &&
     value.source === "tenant_worker_broker_registry" && value.consistency === "snapshot_per_page" && timestamp(value.evaluated_at) &&
     value.runtime_inventory === "unknown" && value.registry_status === "available" &&
     Array.isArray(value.items) && value.items.length <= 100 && typeof value.has_more === "boolean" &&
@@ -429,6 +433,16 @@ export function parseHumanWorkerPage(value: unknown): HumanWorkerPage {
   requireContract(new Set(items.map((item) => item.worker_id)).size === items.length);
   return { ...structuredClone(value), items } as unknown as HumanWorkerPage;
 }
+export const validRegistryQuery = (text: string) => text.length > 0 && [...text].length <= 64 && text.trim() === text &&
+  /^[\p{Alphabetic}\p{Number} ._@-]+$/u.test(text);
+
+/** Only the explicit registry reads call this helper; audit, event and export selections keep their own contracts. */
+export function registrySearchUrl(pageUrl: string, query: string) {
+  if (!query) return pageUrl;
+  if (!validRegistryQuery(query)) throw new HumanContractError();
+  return `${pageUrl}&${new URLSearchParams({ q: query })}`;
+}
+
 export function humanWorkersUrl(cursor: string | null = null, limit?: number): string {
   const query = new URLSearchParams({ limit: pageLimit(limit) });
   if (cursor !== null) { requireContract(opaque(cursor)); query.set("cursor", cursor); }

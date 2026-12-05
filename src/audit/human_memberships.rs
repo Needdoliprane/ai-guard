@@ -59,7 +59,8 @@ impl Store {
             .lock()
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
         let tx = self.begin_checked(&mut db)?;
-        let page = self.human_memberships_checked(&tx, scope, frame, after, limit, transient)?;
+        let page =
+            self.human_memberships_checked(&tx, scope, frame, after, limit.into(), transient)?;
         self.commit_checked(tx)?;
         Ok(page)
     }
@@ -70,11 +71,11 @@ impl Store {
         scope: &AuthorizedScopeV1,
         frame: &HumanMembershipFrameV1,
         after: Option<&str>,
-        limit: usize,
+        window: crate::identity::RegistryWindow<'_>,
         transient: &Redactor,
     ) -> anyhow::Result<HumanMembershipStorePageV1> {
         self.with_modern_read(access, |tx| {
-            self.human_memberships_checked(tx, scope, frame, after, limit, transient)
+            self.human_memberships_checked(tx, scope, frame, after, window, transient)
         })
     }
     fn human_memberships_checked(
@@ -83,11 +84,11 @@ impl Store {
         scope: &AuthorizedScopeV1,
         frame: &HumanMembershipFrameV1,
         after: Option<&str>,
-        limit: usize,
+        window: crate::identity::RegistryWindow<'_>,
         transient: &Redactor,
     ) -> anyhow::Result<HumanMembershipStorePageV1> {
         anyhow::ensure!(
-            (1..=HUMAN_MAX_PAGE_ITEMS).contains(&limit),
+            (1..=HUMAN_MAX_PAGE_ITEMS).contains(&window.limit),
             "invalid human membership page"
         );
         if let Some(after) = after {
@@ -119,7 +120,7 @@ impl Store {
                     params![
                         current.organization_scope(),
                         after.unwrap_or(""),
-                        i64::try_from(limit + 1)?
+                        i64::try_from(window.scan_limit() + 1)?
                     ],
                     |r| {
                         Ok((
@@ -131,8 +132,10 @@ impl Store {
                     },
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            for (membership_id, principal_key, membership, account) in rows {
-                if items.len() == limit {
+            for (inspected, (membership_id, principal_key, membership, account)) in
+                rows.into_iter().enumerate()
+            {
+                if inspected == window.scan_limit() {
                     has_more = true;
                     break;
                 }
@@ -159,6 +162,14 @@ impl Store {
                     own: principal_key == reader,
                 };
                 item.require_unredacted_metadata(&redactor)?;
+                if !window.matches(&[&item.membership_id, &item.display_name]) {
+                    position = Some(item.membership_id);
+                    continue;
+                }
+                if items.len() == window.limit {
+                    has_more = true;
+                    break;
+                }
                 let size = serde_json::to_vec(&item)?
                     .len()
                     .checked_add(1)
@@ -185,6 +196,7 @@ impl Store {
             transient,
         )?;
         let page = HumanMembershipPageV1 {
+            count_scope: window.search.map(|_| "page".into()),
             version: 1,
             context_id: frame.context_id.clone(),
             authorization_version: frame.authorization_version.clone(),

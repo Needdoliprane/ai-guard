@@ -595,14 +595,14 @@ mod mysql {
             expected_revision: u64,
             scope: &crate::identity::AuthorizedScopeV1,
             after: &str,
-            limit: usize,
+            window: crate::identity::RegistryWindow<'_>,
             transient: &Redactor,
         ) -> Result<crate::audit::HumanStorePageV1<crate::identity::HumanResourceItemV1>> {
             self.block_verifying_audit(self.store.owned_human_resources(
                 expected_revision,
                 scope,
                 after,
-                limit,
+                window,
                 transient,
             ))
         }

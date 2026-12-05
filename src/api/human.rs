@@ -20,7 +20,9 @@ mod brokers_owned;
 pub(super) mod event_read_test_hook;
 pub(super) mod owned_session_actions;
 mod recent;
+mod session_targets;
 mod summary;
+mod trends;
 mod workers;
 
 const CONTEXT_HEADER: &str = "x-aiguard-context";
@@ -132,6 +134,14 @@ impl std::error::Error for OidcSessionClosed {}
 pub(super) fn store_failure(error: anyhow::Error) -> (StatusCode, Json<Value>) {
     if let Some(response) = super::audit_capacity_failure(&error) {
         return response;
+    }
+    if error.is::<crate::audit::human::ArchivedExport>() {
+        return failure(
+            StatusCode::CONFLICT,
+            "archived_selection",
+            "The live Store cannot provide a complete export after offline retention. Contact the operator for the archives.",
+            "contact_operator",
+        );
     }
     if error.downcast_ref::<OidcSessionClosed>().is_some() {
         return failure(
@@ -694,8 +704,10 @@ const IDENTITY_ROUTE: &str = "/human/identity";
 const RESOURCES_ROUTE: &str = "/human/resources";
 const EVENTS_ROUTE: &str = "/human/events";
 const EVENTS_RECENT_ROUTE: &str = "/human/events/recent";
+const JOURNAL_TRENDS_ROUTE: &str = "/human/journal/trends";
 const EVENT_DETAIL_ROUTE: &str = "/human/events/{id}";
 const STREAM_ROUTE: &str = "/human/stream";
+const SESSION_TARGETS_ROUTE: &str = "/human/owned/sessions/targets";
 const SESSION_PREPARE_ROUTE: &str = "/human/owned/sessions/prepare";
 const SESSION_LAUNCH_ROUTE: &str = "/human/owned/sessions/launch";
 const SESSION_PREPARATION_ROUTE: &str = "/human/owned/sessions/preparations/{operation_id}";
@@ -718,11 +730,13 @@ const ADMIN_INTEGRITY_ROUTE: &str = "/human/admin/integrity";
 /// tenant source, then still require the current membership, the mapped claim
 /// ceiling and, for session effects, the target/session ACL and pre-commit
 /// session revalidation. HEAD and local-only admin mutations stay refused.
-pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 22] = [
+pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 25] = [
     (axum::http::Method::GET, IDENTITY_ROUTE),
     (axum::http::Method::GET, RESOURCES_ROUTE),
     (axum::http::Method::GET, EVENTS_ROUTE),
+    (axum::http::Method::GET, "/human/export"),
     (axum::http::Method::GET, EVENTS_RECENT_ROUTE),
+    (axum::http::Method::GET, JOURNAL_TRENDS_ROUTE),
     (axum::http::Method::GET, EVENT_DETAIL_ROUTE),
     (axum::http::Method::GET, STREAM_ROUTE),
     (axum::http::Method::GET, SUMMARY_ROUTE),
@@ -734,6 +748,7 @@ pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 22] = [
     (axum::http::Method::GET, ADMIN_GRANTS_ROUTE),
     (axum::http::Method::GET, ADMIN_CONFIGURATION_ROUTE),
     (axum::http::Method::GET, ADMIN_INTEGRITY_ROUTE),
+    (axum::http::Method::GET, SESSION_TARGETS_ROUTE),
     (axum::http::Method::GET, SESSION_PREPARATION_ROUTE),
     (axum::http::Method::POST, SESSION_PREPARE_ROUTE),
     (axum::http::Method::POST, SESSION_LAUNCH_ROUTE),
@@ -1396,6 +1411,14 @@ where
     .await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RegistryQuery {
+    limit: Option<usize>,
+    cursor: Option<String>,
+    q: Option<RegistrySearch>,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PageQuery {
@@ -1415,6 +1438,8 @@ enum Traversal {
 }
 #[derive(Clone, PartialEq, Eq, Serialize)]
 struct QueryKey {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    q: Option<RegistrySearch>,
     traversal: Traversal,
     limit: usize,
     view: HumanReadViewV1,
@@ -1446,6 +1471,7 @@ impl PageQuery {
             return Err(invalid_request());
         }
         Ok(QueryKey {
+            q: None,
             traversal,
             limit,
             view: self.view.unwrap_or(HumanReadViewV1::Metadata),
@@ -1489,6 +1515,8 @@ fn envelope<T>(
         view,
         selection_complete: export.then_some(!page.has_more),
         archived_through_seq: None,
+        count_scope: None,
+        evaluated_at: page.evaluated_at,
     }
 }
 fn finish_page<T: Serialize>(
@@ -1852,6 +1880,7 @@ pub(super) fn routes() -> Router<GatewayState> {
             )),
         )
         .route(SESSION_PREPARATION_ROUTE, get(session_preparation))
+        .route(SESSION_TARGETS_ROUTE, get(session_targets::list))
         .route(
             "/human/owned/sessions/messages",
             post(session_message_send).layer(axum::extract::DefaultBodyLimit::max(
@@ -1909,6 +1938,7 @@ pub(super) fn routes() -> Router<GatewayState> {
         .route(RESOURCES_ROUTE, get(resources))
         .route("/human/events", get(events))
         .route("/human/events/recent", get(recent::recent))
+        .route(JOURNAL_TRENDS_ROUTE, get(trends::trends))
         .route("/human/events/{id}", get(event))
         .route("/human/export", get(export))
         .route("/human/stream", get(stream))
@@ -2042,6 +2072,7 @@ fn identity_sync(
             .authorization_revision
             .ok_or_else(|| context_failure("context_revoked"))?;
         let facts = OperationFactsV1 {
+            native_event_content: snapshot.native_event_content,
             owned_profile: state.owned_human.is_some(),
             human_rights_marker: snapshot.human_rights_marker,
         };
@@ -2135,7 +2166,10 @@ fn identity_sync(
                             entry.operation,
                             HumanOperationV1::ResourcesRead
                                 | HumanOperationV1::EventsReadMetadata
+                                | HumanOperationV1::EventsReadContent
+                                | HumanOperationV1::EventsExport
                                 | HumanOperationV1::EventsStream
+                                | HumanOperationV1::JournalTrendsRead
                                 | HumanOperationV1::SummaryRead
                                 | HumanOperationV1::WorkersRead
                                 | HumanOperationV1::BrokersRead
@@ -2284,7 +2318,7 @@ async fn resources(
     proof: VerifiedHuman,
     State(state): State<GatewayState>,
     headers: HeaderMap,
-    query: Result<Query<PageQuery>, QueryRejection>,
+    query: Result<Query<RegistryQuery>, QueryRejection>,
 ) -> ApiResult<Json<HumanPageV1<HumanResourceItemV1>>> {
     let Query(query) = query.map_err(|_| invalid_request())?;
     let selected = headers.clone();
@@ -2297,11 +2331,23 @@ fn resources_sync(
     proof: VerifiedHuman,
     State(state): State<GatewayState>,
     headers: HeaderMap,
-    query: Result<Query<PageQuery>, QueryRejection>,
+    query: Result<Query<RegistryQuery>, QueryRejection>,
 ) -> ApiResult<Json<HumanPageV1<HumanResourceItemV1>>> {
     let Query(query) = query.map_err(|_| invalid_request())?;
     let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
-    let key = query.key(Traversal::Resources)?;
+    let limit = query.limit.unwrap_or(25);
+    if !(1..=HUMAN_MAX_PAGE_ITEMS).contains(&limit)
+        || (query.q.is_some() && state.owned_human.is_none())
+    {
+        return Err(invalid_request());
+    }
+    let key = QueryKey {
+        traversal: Traversal::Resources,
+        limit,
+        view: HumanReadViewV1::Metadata,
+        resource: None,
+        q: query.q,
+    };
     let mut cursor = context
         .start(&key, query.cursor.as_deref())
         .map_err(state_failure)?;
@@ -2312,7 +2358,10 @@ fn resources_sync(
             &tenant.store,
             &scope,
             &cursor.after_resource,
-            key.limit,
+            RegistryWindow {
+                limit,
+                search: key.q.as_ref(),
+            },
             &proof.redactor,
         )?
     } else {
@@ -2331,7 +2380,10 @@ fn resources_sync(
     if state.owned_human.is_some() {
         selected_context(&state, &proof, &headers)?;
     }
-    let page = envelope(&context, page, None, false);
+    let mut page = envelope(&context, page, None, false);
+    if key.q.is_some() {
+        page.count_scope = Some("page".into());
+    }
     let response = finish_page(&context, &key, cursor, page)?;
     if owned_oidc {
         reauthenticate(&state, &proof)?;
@@ -2361,10 +2413,8 @@ pub(super) fn owned_stream_query(uri: &axum::http::Uri) -> bool {
         .is_ok_and(|Query(query)| matches!(query.view, None | Some(HumanReadViewV1::Metadata)))
 }
 pub(super) fn owned_event_detail_query(uri: &axum::http::Uri) -> bool {
-    Query::<PageQuery>::try_from_uri(uri).is_ok_and(|Query(query)| {
-        !query.has_event_detail_filters()
-            && matches!(query.view, None | Some(HumanReadViewV1::Metadata))
-    })
+    Query::<PageQuery>::try_from_uri(uri)
+        .is_ok_and(|Query(query)| !query.has_event_detail_filters())
 }
 
 async fn event(
@@ -2425,7 +2475,10 @@ fn event_page_sync(
     } else {
         Traversal::Events
     })?;
-    if state.owned_human.is_some() && (is_export || key.view != HumanReadViewV1::Metadata) {
+    if state.owned_human.is_some()
+        && tenant.store.sqlite().is_err()
+        && (is_export || key.view != HumanReadViewV1::Metadata)
+    {
         return Err(super::human_sources::unavailable());
     }
     let mut cursor = context
@@ -2754,12 +2807,10 @@ mod admission_tests {
                 proof,
                 State(state),
                 headers,
-                Ok(Query(PageQuery {
+                Ok(Query(RegistryQuery {
                     cursor: None,
                     limit: Some(1),
-                    view: None,
-                    resource_kind: None,
-                    resource_id: None,
+                    q: None,
                 })),
             )
         })

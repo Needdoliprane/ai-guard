@@ -42,6 +42,7 @@ const CODE_FALLBACKS: Readonly<Record<string, string>> = {
   not_found: "Ressource ou session introuvable dans ce contexte autorisé.",
   invalid_request: "La demande ne respecte pas le contrat attendu par le contrôle.",
   invalid_cursor: "Le curseur de pagination n’est plus valide.",
+  archived_selection: "Export arrêté. Une partie du journal est archivée hors ligne. Demandez les archives à l’opérateur.",
   capacity_exhausted: "Capacité temporairement atteinte côté contrôle. Réessayez dans un instant.",
   stream_admission_unavailable: "Admission du flux temporairement indisponible. Réessayez dans un instant.",
   audit_read_budget_exhausted: "Budget durable de lecture atteint.",

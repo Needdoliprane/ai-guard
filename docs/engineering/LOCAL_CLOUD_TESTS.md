@@ -189,38 +189,28 @@ python3 -B tests/e2e/run_one_podman_cli.py \
 
 Ajouter `--allow-rootful` pour le seul moteur rootful approuvé. Le conducteur rattache le départ audité, le terminal, l’allocation, l’export et le retrait du conteneur à la même session. Il conserve les codes du CLI et les rapports privés dans `QA_OUTPUT`. Un export qui réussit après reprise conserve le verdict de la soumission initiale.
 
-### Suite Podman avec refus et capture
+### Runtime smoke via le broker V1 owned
 
-Utiliser un dossier de contrôle neuf, un gateway Rust sur loopback, un programme Podman approuvé et une image QA déjà présente sur le moteur choisi. L’image doit fournir `/usr/bin/id` et `/bin/tar`, avec `/workspace` inscriptible en `1000:1000`. Préférer un socket Unix explicite. Pour un moteur Podman natif Linux ou FreeBSD, `QA_PODMAN_ENDPOINT=local` sélectionne le mode local.
+Le test `runtime_smoke::real_owned_broker_execution_denial_and_export` utilise le CLI public V1 `broker execute-launch/status/result/export`. Il consomme un banc privé déjà provisionné avec une opération autorisée et une opération refusée ; le broker config, les cibles, le gateway owned et leurs credentials restent dans ce banc. L’opération autorisée doit écrire `worker-uid.txt` contenant `1000`, `exported-by-worker.txt` et `filtered-copy.txt` contenant `source .env was not copied` dans `/workspace`. La cible refusée doit correspondre à une décision de politique `deny` préparée. Préparer une source neuve avec `original.txt` et `.env`, ainsi qu’un répertoire d’export neuf. Le moteur sélectionné peut servir à d’autres tests simultanés : les assertions runtime sont limitées à l’UUID de session refusée.
 
-```sh
-qa_config=$(mktemp -d)
-cargo build --locked --offline -j1 --bin agentsandbox
-target/debug/agentsandbox init --config-dir "$qa_config"
-target/debug/agentsandbox gateway --listen 127.0.0.1:0 \
-  --data "$qa_config/audit.sqlite" \
-  --runner-token-file "$qa_config/secrets/runner" \
-  --viewer-token-file "$qa_config/secrets/viewer" \
-  --policy policies/default.json
-```
-
-Dans un autre terminal, reprendre le chemin du dossier de contrôle et l’origine annoncée par le gateway. Le test lit son propre credential de recette. Ajouter `AGENTSANDBOX_TEST_ALLOW_ROOTFUL=1` uniquement si l’exception rootful a été approuvée. Pendant la comparaison des volumes avant/après le refus, garder le moteur de recette libre d’autres créations de volumes.
+Avec les chemins privés du banc déjà compilé et le moteur explicitement sélectionné :
 
 ```sh
-AGENTSANDBOX_TEST_CONFIG="$QA_CONFIG_DIR" \
-AGENTSANDBOX_TEST_GATEWAY="$QA_GATEWAY_ORIGIN" \
-AGENTSANDBOX_TEST_RUNTIME=podman \
-AGENTSANDBOX_TEST_RUNTIME_PROGRAM="$QA_PODMAN_BIN" \
-AGENTSANDBOX_TEST_RUNTIME_ENDPOINT="$QA_PODMAN_ENDPOINT" \
-AGENTSANDBOX_TEST_IMAGE="$QA_WORKER_IMAGE_ID" \
+AGENTSANDBOX_TEST_BROKER_CONFIG="$QA_BROKER_CONFIG" \
+AGENTSANDBOX_TEST_BROKER_PROFILE=local \
+AGENTSANDBOX_TEST_ALLOWED_LAUNCH_OPERATION_ID="$QA_ALLOWED_LAUNCH_OPERATION_ID" \
+AGENTSANDBOX_TEST_DENIED_LAUNCH_OPERATION_ID="$QA_DENIED_LAUNCH_OPERATION_ID" \
+AGENTSANDBOX_TEST_SOURCE="$QA_SOURCE" \
+AGENTSANDBOX_TEST_EXPORT_ROOT="$QA_EXPORT_ROOT" \
   cargo test --locked --offline -j1 --test runtime_smoke \
-  real_worker_copy_uid_and_export_preserve_the_original_project \
-  -- --ignored --exact --nocapture
+  real_owned_broker_execution_denial_and_export -- --ignored --exact --nocapture
 ```
 
-Cette suite vérifie l’identité non root, la fin et la reprise de la session, le relevé non facturable, le refus avant effet et l’export en préservant la source. Elle peut démarrer jusqu’à trois workers sans fournisseur, successivement, dont le cas de capture en réseau `bridge`. La recette distincte `runtime_terminal_persistence` injecte un refus d’audit terminal et demande une image contenant également `/usr/bin/python3`.
+Par défaut, le test utilise le `agentsandbox` associé par Cargo à l’intégration. Pour qualifier un exécutable release déjà compilé, ajouter `AGENTSANDBOX_TEST_CLI="$QA_AGENTSANDBOX_BIN"` et `AGENTSANDBOX_TEST_CLI_SHA256="$QA_AGENTSANDBOX_SHA256"`; son SHA-256 est vérifié une fois avant le premier appel. Le processus enfant reçoit le `PATH` déjà fourni au test runner, ainsi que `HOME` et `TMPDIR` privés sous le banc.
 
-L'historique des recettes multi-workers antérieures citait des commandes et fonctions absentes du checkout courant ; les seules recettes exécutables sont celles référencées ici et dans [tests/e2e/README.md](../../tests/e2e/README.md). Les tests `tenant_api`, `tenant_storage` et `gateway_tenancy` couvrent l'identité/base d'audit A/B ; ils ne lancent pas de worker. Le seul smoke moteur livré initialement est `runtime_smoke`, complété en V1 native par `tests/v1_native_e2e.rs`.
+Le test ne lit que les métadonnées du `.env` privé, récupère les identifiants de session par le contrôle owned, filtre les conteneurs par `agentsandbox.session` et les volumes par les labels `agentsandbox.namespace` + `agentsandbox.authority` du banc. Les changements d’autres autorités sur le daemon ne sont pas inclus dans cet oracle. Il vérifie le refus de décision durable, l’absence de worker/quota et de ressources runtime pour la session refusée et l’autorité du test, l’exécution terminale, l’UID exporté, le nombre exact de quatre fichiers, l’exclusion de `.env` et l’intégrité de la source. Il ne couvre pas l’ancien endpoint `runner`, les API historiques `worker_status/resume_worker`, la réconciliation d’usage, ni la capture/redaction de credential ; ces capacités nécessitent leurs tests V1 dédiés et ne sont pas inférées de ce smoke. Aucun fournisseur n’est appelé. Pour Podman natif Linux/FreeBSD, la configuration peut employer `runtime_endpoint=local`; ailleurs, sélectionner un socket Unix explicite.
+
+L'historique des recettes multi-workers antérieures citait des commandes et fonctions absentes du checkout courant ; les seules recettes exécutables sont celles référencées ici et dans [tests/e2e/README.md](../../tests/e2e/README.md). Les tests `tenant_api`, `tenant_storage` et `gateway_tenancy` couvrent l'identité/base d'audit A/B ; ils ne lancent pas de worker. Le smoke runtime passe désormais par le broker V1 owned ; les scénarios réels plus complets restent dans `tests/v1_native_e2e.rs`.
 
 Le registre, les quotas, le ledger d'allocation non facturable et le dashboard partagé existent désormais ; leurs preuves logicielles et parcours moteur ciblés sont dans [CURRENT_STATE.md](CURRENT_STATE.md). Les contrats HTTP/SQLite d'identité worker et de relais dirigé, grants, ACK et révocation ont aussi leurs preuves logicielles, détaillées dans les guides workloads [EN](../setup/workloads/README.md)/[FR](../setup/workloads/README.fr.md). Ils ne constituent pas la recette complète à trois workers : le handoff, le canal depuis les conteneurs sans réseau, le déploiement de cette recette et ses douze critères réels, dont la visibilité dashboard, restent ouverts. Les observations de workers construites par les fixtures sont déclarées, pas des inspections moteur. Chaque scénario réel conserve son moteur, version, OS/architecture, mode rootless/rootful, image/digest, commandes, observations, erreurs et volumes de preuve. Aucun volume existant n'est supprimé pour faire passer la recette.
 
