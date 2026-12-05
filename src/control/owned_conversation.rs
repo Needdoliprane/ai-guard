@@ -30,6 +30,10 @@ pub enum ConversationProtocolV2 {
     DeterministicPeerV1,
     CodexAppServerV2,
     ClaudeStreamJson,
+    /// Permit a fixed pre-launch incompatibility response for another
+    /// revision's protocol identifier. Selection validation always refuses it.
+    #[serde(other)]
+    Unrecognized,
 }
 
 impl ConversationProtocolV2 {
@@ -38,6 +42,7 @@ impl ConversationProtocolV2 {
             Self::DeterministicPeerV1 => "deterministic_peer_v1",
             Self::CodexAppServerV2 => "codex_app_server_v2",
             Self::ClaudeStreamJson => "claude_stream_json",
+            Self::Unrecognized => "unrecognized",
         }
     }
 }

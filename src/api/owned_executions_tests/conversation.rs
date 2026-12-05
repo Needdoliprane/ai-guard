@@ -106,19 +106,25 @@ async fn negotiated_conversation_receipts_are_idempotent_private_and_return_conf
     let context = human_context_for(&public, &launcher.bearer, "personal").await?;
     let prepare = json!({"version":1, "conversation":selection, "operation_id":Uuid::new_v4(), "launch_target_id":target,
         "expected_target_revision":1,"expires_at":(chrono::Utc::now()+chrono::Duration::minutes(10)).to_rfc3339()});
-    let mut incompatible = prepare.clone();
-    incompatible["conversation"]["client_revision"] = json!("2");
-    let (status, refused) = call(
-        &public,
-        "POST",
-        "/api/v1/human/owned/sessions/prepare",
-        &launcher.bearer,
-        Some(&context),
-        Some(incompatible),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(refused["error"]["code"], "conversation_incompatible");
+    for (field, value) in [
+        ("client_revision", "2"),
+        ("protocol", "future_peer_protocol"),
+        ("profile", "broker_execution_owned_v3"),
+    ] {
+        let mut incompatible = prepare.clone();
+        incompatible["conversation"][field] = json!(value);
+        let (status, refused) = call(
+            &public,
+            "POST",
+            "/api/v1/human/owned/sessions/prepare",
+            &launcher.bearer,
+            Some(&context),
+            Some(incompatible),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(refused["error"]["code"], "conversation_incompatible");
+    }
     let (status, absence) = call(
         &public,
         "POST",
