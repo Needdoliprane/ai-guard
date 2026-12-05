@@ -24,6 +24,7 @@ use crate::broker_registry::owned_execution::{
 pub(in crate::api) async fn authenticate(
     state: &GatewayState,
     headers: &HeaderMap,
+    target: ExecutionTarget,
 ) -> Result<OwnedBrokerExecutionIdentity, ExecutionCode> {
     let presented = present(state, headers).map_err(ExecutionCode::from_supervision)?;
     let shared = Arc::clone(&presented.state.io);
@@ -31,7 +32,10 @@ pub(in crate::api) async fn authenticate(
     let outcome = store_io::run(
         shared,
         Some(tenant),
-        store_io::Lane::ControlAuth,
+        match target {
+            ExecutionTarget::V1(_) => store_io::Lane::ControlAuth,
+            ExecutionTarget::Conversation { .. } => store_io::Lane::ConversationAuth,
+        },
         true,
         move || Ok(presented.verify()),
     )

@@ -383,6 +383,7 @@ async fn gate(State(state): State<GatewayState>, request: Request, next: Next) -
             let identity = match auth::owned_broker_supervision::execution::authenticate(
                 &state,
                 &parts.headers,
+                target,
             )
             .await
             {

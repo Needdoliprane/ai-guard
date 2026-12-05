@@ -4244,9 +4244,12 @@ async fn conversation_members_require_the_owned_broker_and_keep_stop_capacity() 
         ConversationMember as Member, ExecutionTarget,
     };
     use crate::control::owned_conversation::PROFILE;
-    let fixture = super::fixture::NativeBrokerFixture::new()?;
+    let fixture =
+        super::fixture::NativeBrokerFixture::with(super::fixture::FollowUp::LocalSessions)?;
     let private = super::super::control_transport::router(fixture.state.clone());
     let public = gateway_router(fixture.state.clone());
+    let local = fixture.local.as_ref().unwrap();
+    let context = human_context_for(&public, &local.a_launcher.bearer, "personal").await?;
     let polls = Arc::new(AtomicUsize::new(0));
     let before = fixture.audit_heads()?;
     let worker = uuid::Uuid::new_v4();
@@ -4318,7 +4321,29 @@ async fn conversation_members_require_the_owned_broker_and_keep_stop_capacity() 
     )
     .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    let (status, _) = exchange(
+    // Exhaust the earlier shared and tenant conversation-authentication
+    // stages as well. The STOP and its inbox have independent entry budgets.
+    let mut auth_permits = Vec::new();
+    for gate in [&fixture.state.io, &fixture.state.tenants[0].io] {
+        while let Ok(permit) = gate.admit(store_io::Lane::ConversationAuth, false) {
+            auth_permits.push(permit);
+        }
+    }
+    let stop_id = uuid::Uuid::new_v4();
+    let (status, stop) = super::stop_tests::call(
+        &public,
+        "POST",
+        &format!(
+            "/api/v1/human/owned/sessions/{}/stop",
+            local.a_launch.session_id
+        ),
+        &local.a_launcher.bearer,
+        Some(&context),
+        Some(json!({"version":1,"operation_id":stop_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, inbox) = exchange(
         &private,
         "POST",
         &Target::broker(Operation::StopInbox)?.path(),
@@ -4327,6 +4352,11 @@ async fn conversation_members_require_the_owned_broker_and_keep_stop_capacity() 
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        inbox["entries"][0]["stop_operation_id"],
+        serde_json::to_value(stop_id)?
+    );
+    assert_eq!(inbox["entries"][0]["stop_audit_seq"], stop["audit_seq"]);
     for task in held {
         task.abort();
         let _ = task.await;

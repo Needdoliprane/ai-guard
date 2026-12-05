@@ -7,6 +7,7 @@ pub(super) enum Lane {
     Read,
     Control,
     ControlAuth,
+    ConversationAuth,
     Discovery,
 }
 
@@ -14,9 +15,11 @@ pub(super) struct Gate {
     reads: Arc<Semaphore>,
     control: Arc<Semaphore>,
     control_auth: Arc<Semaphore>,
+    conversation_auth: Arc<Semaphore>,
     discovery: Arc<Semaphore>,
     frequency: Mutex<(Instant, u32)>,
     control_auth_frequency: Mutex<(Instant, u32)>,
+    conversation_auth_frequency: Mutex<(Instant, u32)>,
 }
 impl Gate {
     pub(super) fn new(shared: bool) -> Self {
@@ -29,9 +32,13 @@ impl Gate {
             // isolated from human reads so revoked/bursting workload auth
             // cannot starve human Lane::Read permits or rate budgets.
             control_auth: Arc::new(Semaphore::new(if shared { 16 } else { 4 })),
+            // Even before body admission, polling for messages must leave
+            // authentication capacity for the broker STOP inbox.
+            conversation_auth: Arc::new(Semaphore::new(if shared { 8 } else { 2 })),
             discovery: Arc::new(Semaphore::new(if shared { 16 } else { 4 })),
             frequency: Mutex::new((Instant::now(), 0)),
             control_auth_frequency: Mutex::new((Instant::now(), 0)),
+            conversation_auth_frequency: Mutex::new((Instant::now(), 0)),
         }
     }
     pub(super) fn admit(&self, lane: Lane, expensive: bool) -> ApiResult<OwnedSemaphorePermit> {
@@ -47,6 +54,7 @@ impl Gate {
             Lane::Read => &self.reads,
             Lane::Control => &self.control,
             Lane::ControlAuth => &self.control_auth,
+            Lane::ConversationAuth => &self.conversation_auth,
             Lane::Discovery => &self.discovery,
         };
         let permit = slots.clone().try_acquire_owned().map_err(|_| capacity())?;
@@ -54,6 +62,7 @@ impl Gate {
             match lane {
                 Lane::Read => Some(&self.frequency),
                 Lane::ControlAuth => Some(&self.control_auth_frequency),
+                Lane::ConversationAuth => Some(&self.conversation_auth_frequency),
                 Lane::Control | Lane::Discovery => None,
             }
         } else {
