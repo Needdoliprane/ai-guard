@@ -65,11 +65,20 @@ impl NativeGuardian {
     }
 
     pub(super) async fn close(self) -> Result<()> {
-        if !self.identity.exited()? {
-            let stream = self.endpoint.connect_checked(&self.endpoints).await?;
-            self.identity.signal_retained_peer(&stream)?;
-            self.identity.wait_exit().await?;
+        if self.identity.exited()? {
+            return Ok(());
         }
-        Ok(())
+        let signalled = async {
+            let stream = self.endpoint.connect_checked(&self.endpoints).await?;
+            self.identity.signal_retained_peer(&stream)
+        }
+        .await;
+        // The guardian may have exited normally between the first observation
+        // and reconnecting. Only its original kernel identity can confirm this.
+        if self.identity.exited()? {
+            return Ok(());
+        }
+        signalled?;
+        self.identity.wait_exit().await
     }
 }
