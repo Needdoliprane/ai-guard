@@ -4,7 +4,7 @@
 use super::*;
 
 pub(super) fn opened(
-    db: &Connection,
+    db: &CheckedTransaction<'_>,
     binding: &SessionConversationBindingV1,
     now: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<Uuid> {
@@ -24,7 +24,7 @@ pub(super) fn opened(
         IdentityFailureV1::Conflict
     );
     anyhow::ensure!(
-        timeline::current_closure(db, binding, &projection, now)?.is_none(),
+        timeline::admitted_closure(db, binding, &projection, now)?.is_none(),
         SessionMessageFailureV1::SessionClosed
     );
     Ok(id)

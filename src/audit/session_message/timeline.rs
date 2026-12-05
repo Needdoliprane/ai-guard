@@ -90,14 +90,31 @@ pub(super) fn current_closure(
     }
     if binding.status == SessionConversationStatusV1::Active
         && let Some(worker_id) = &binding.worker_id
-        && let Some(worker) = crate::audit::control::load_worker(db, worker_id)?
-        && (worker.state != crate::control::WorkerStateV1::Running
-            || Some(&worker.attempt.attempt_id) != binding.attempt_id.as_ref()
-            || worker.attempt.container_id.as_ref() != binding.runtime_instance.as_ref())
     {
-        return Ok(Some((Closure::AttemptEnded, None)));
+        let worker = crate::audit::control::load_worker(db, worker_id)?
+            .ok_or(IdentityFailureV1::Conflict)?;
+        if let Some(reason) = owned::worker_fence(
+            &worker,
+            binding.attempt_id.as_deref(),
+            binding.runtime_instance.as_deref(),
+        ) {
+            return Ok(Some((human_reason(reason), None)));
+        }
     }
     Ok(None)
+}
+
+pub(super) fn admitted_closure(
+    tx: &CheckedTransaction<'_>,
+    binding: &SessionConversationBindingV1,
+    source: &StoredEvent,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<Option<(Closure, Option<i64>)>> {
+    let closed = current_closure(tx, binding, source, now)?;
+    Ok(closed.or_else(|| {
+        (binding.status == SessionConversationStatusV1::Active && !tx.lease.active)
+            .then_some((Closure::ChannelLost, None))
+    }))
 }
 
 pub(super) fn messages(

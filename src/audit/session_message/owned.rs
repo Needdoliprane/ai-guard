@@ -182,6 +182,23 @@ pub(super) fn stop(db: &Connection, session_id: Uuid) -> anyhow::Result<Option<S
     Ok(stop)
 }
 
+pub(super) fn worker_fence(
+    worker: &WorkerV1,
+    attempt: Option<&str>,
+    instance: Option<&str>,
+) -> Option<ConversationCloseReasonV2> {
+    if matches!(
+        worker.state,
+        WorkerStateV1::Terminal | WorkerStateV1::Cancelled
+    ) {
+        return Some(ConversationCloseReasonV2::AttemptEnded);
+    }
+    (worker.state != WorkerStateV1::Running
+        || Some(worker.attempt.attempt_id.as_str()) != attempt
+        || worker.attempt.container_id.as_deref() != instance)
+        .then_some(ConversationCloseReasonV2::ChannelLost)
+}
+
 fn predecessor_matches(
     request: &ConversationObservationV2,
     previous: &OwnedConversationRequestV2,
@@ -387,6 +404,74 @@ pub(super) fn validate_record(db: &Connection, stored: &StoredEvent) -> anyhow::
     Ok(())
 }
 
+pub(super) fn validate_committed_projection(
+    db: &Connection,
+    stored: &StoredEvent,
+) -> anyhow::Result<()> {
+    use ConversationObservationV2 as O;
+    use OwnedConversationRequestV2 as R;
+    let record: Record = serde_json::from_value(stored.event.data.clone())?;
+    let id = record.request.operation_id();
+    match &record.request {
+        R::Open(open) => {
+            let bound = event_by_id(db, &message_event_id(CONVERSATION_BIND_ID_DOMAIN, id))?
+                .ok_or(Refusal::StateConflict)?;
+            let changed: ConversationChanged = serde_json::from_value(bound.event.data)?;
+            let binding = changed.binding;
+            anyhow::ensure!(
+                bound.seq > stored.seq
+                    && bound.event.kind == CONVERSATION_BOUND_KIND
+                    && changed.operation_id == id.to_string()
+                    && changed.session_id == binding.session_id
+                    && changed.input_hash
+                        == crate::control::content_hash(
+                            "ai-guard:owned-conversation:v2",
+                            &record.request
+                        )?
+                    && binding.input_epoch == record.link.input_epoch
+                    && binding.session_id == record.link.session_id.to_string()
+                    && binding.status == SessionConversationStatusV1::Active
+                    && binding.broker_id.as_ref() == Some(&record.broker_id)
+                    && binding.broker_incarnation.as_ref() == Some(&record.incarnation_id)
+                    && binding.worker_id.as_ref() == Some(&record.worker_id)
+                    && binding.attempt_id.as_deref() == Some(&open.attempt_id.to_string())
+                    && binding.runtime_instance.as_ref() == Some(&open.runtime_instance)
+                    && binding.protocol.as_deref() == Some(open.selection.protocol.as_str())
+                    && binding.expires_at == record.expires_at,
+                Refusal::StateConflict
+            );
+        }
+        R::State(_) => {
+            let (_, closed) = closure(db, record.link.binding_id)?.ok_or(Refusal::StateConflict)?;
+            anyhow::ensure!(
+                closed.link == record.link && closed.closed == record.closed,
+                Refusal::StateConflict
+            );
+        }
+        R::Reserve(_) | R::Observe(_) => {
+            let Some(message) = record.message_operation_id else {
+                return Ok(());
+            };
+            let domain = match &record.request {
+                R::Reserve(_) => EMISSION_ID_DOMAIN,
+                R::Observe(obs) => match obs.observation {
+                    O::FrameWritten { .. } => TRANSMITTED_ID_DOMAIN,
+                    O::Acknowledged { .. } => ACKNOWLEDGED_ID_DOMAIN,
+                    O::TurnResult { .. } => RESULT_DOMAIN,
+                    O::DeliveryUncertain => UNCERTAIN_DOMAIN,
+                },
+                _ => unreachable!(),
+            };
+            let (origin, _) = stage(db, message, domain)?.ok_or(Refusal::StateConflict)?;
+            anyhow::ensure!(
+                origin.seq == stored.seq && origin.hash == stored.hash,
+                Refusal::StateConflict
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn validate_reference(db: &Connection, stored: &StoredEvent) -> anyhow::Result<()> {
     let reference: Reference = serde_json::from_value(stored.event.data.clone())?;
     let (prior, record) = recorded(db, reference.owned_operation_id)?;
@@ -581,11 +666,15 @@ impl Channel<'_, '_> {
             .ok_or(Refusal::StateConflict)?;
         if active.input_epoch != opened.link.input_epoch
             || active.status != SessionConversationStatusV1::Active
-            || worker.attempt.attempt_id != open.attempt_id.to_string()
-            || worker.state != WorkerStateV1::Running
-            || worker.attempt.container_id.as_deref() != Some(&open.runtime_instance)
         {
-            return Ok(Some(Reason::AttemptEnded));
+            return Ok(Some(Reason::ChannelLost));
+        }
+        if let Some(reason) = worker_fence(
+            worker,
+            Some(&open.attempt_id.to_string()),
+            Some(&open.runtime_instance),
+        ) {
+            return Ok(Some(reason));
         }
         if rights::withdrawal(
             self.tx,
@@ -609,8 +698,10 @@ impl Channel<'_, '_> {
         {
             return Ok(Some(Reason::RightsWithdrawn));
         }
-        anyhow::ensure!(self.tx.lease.active, Refusal::SupervisionInactive);
-        Ok(None)
+        // A non-quiescent gateway restart cannot authorize further input.
+        // Previously authenticated observations on this exact link can still
+        // be settled. The closed read also fences a broker's pending write.
+        Ok((!self.tx.lease.active).then_some(Reason::ChannelLost))
     }
 
     fn retained_binding(&self, session: Uuid) -> anyhow::Result<SessionConversationBindingV1> {

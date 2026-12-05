@@ -310,6 +310,35 @@ pub(crate) fn validate_replay_event(db: &Connection, stored: &StoredEvent) -> an
     Ok(())
 }
 
+/// Cold integrity verification also checks the retained business projection.
+/// During a live transaction the immutable facts are validated individually
+/// before their companion projection has been inserted.
+pub(in crate::audit) fn validate_committed_event(
+    db: &Connection,
+    stored: &StoredEvent,
+) -> anyhow::Result<()> {
+    validate_replay_event(db, stored)?;
+    if stored.event.kind == ENQUEUED_KIND && stored.event.data.get("owned_binding_id").is_some() {
+        let id: Uuid = serde_json::from_value(stored.event.data["operation_id"].clone())?;
+        let row = message_row(db, &id.to_string())?.ok_or(IdentityFailureV1::Conflict)?;
+        let checked = read_message_receipt(db, id, &row)?;
+        anyhow::ensure!(
+            checked.audit_seq == stored.seq
+                && checked.audit_hash == stored.hash
+                && stored.event.data["content_bytes"].as_u64()
+                    == Some(u64::try_from(row.content.len())?)
+                && crate::control::content_hash(
+                    "ai-guard:session-message-content:v1",
+                    &row.content
+                )? == checked.content_hash,
+            IdentityFailureV1::Conflict
+        );
+    } else if stored.event.kind == owned::OPERATION_KIND {
+        owned::validate_committed_projection(db, stored)?;
+    }
+    Ok(())
+}
+
 // --- rows ---
 
 struct MessageRow {
@@ -1012,7 +1041,7 @@ impl Store {
             );
             let conversation = timeline::selection(tx, session_id)?;
             let (closed, messages, messages_truncated) = if conversation.is_some() {
-                let closed = timeline::current_closure(tx, &binding, &event, self.control_now())?;
+                let closed = timeline::admitted_closure(tx, &binding, &event, self.control_now())?;
                 let (messages,truncated) = timeline::messages(tx,&binding,closed)?;
                 (closed,messages,truncated)
             } else {
