@@ -92,13 +92,24 @@ pub(super) fn observed_fence(
     } else {
         None
     };
-    // A previous opening can carry the longer session deadline. Read the
-    // grant of the same incarnation without changing the historical receipt.
-    let expires_at = match &broker {
-        Some(grant) if Some(&grant.incarnation_id) == binding.broker_incarnation.as_ref() => {
-            earlier_deadline(&binding.expires_at, &grant.not_after)?
+    // A previous opening can carry the longer session deadline. A replacement
+    // broker proves rotation, while the original grant fixes the epoch's date.
+    let historical;
+    let applicable = match &broker {
+        Some(latest) if Some(&latest.incarnation_id) != binding.broker_incarnation.as_ref() => {
+            historical =
+                crate::audit::broker_registry::broker_at(db, &latest.broker_id, source_event.seq)?
+                    .filter(|grant| {
+                        Some(&grant.incarnation_id) == binding.broker_incarnation.as_ref()
+                    })
+                    .ok_or(IdentityFailureV1::Conflict)?;
+            Some(&historical)
         }
-        _ => &binding.expires_at,
+        current => current.as_ref(),
+    };
+    let expires_at = match applicable {
+        Some(grant) => earlier_deadline(&binding.expires_at, &grant.not_after)?,
+        None => &binding.expires_at,
     };
     let closed = closure_reason(db, binding, source_event, now, expires_at, broker.as_ref())?;
     Ok(EpochFence {
@@ -127,13 +138,13 @@ fn closure_reason(
     {
         return Ok(Some((Closure::RightsRevoked, Some(seq))));
     }
-    if chrono::DateTime::parse_from_rfc3339(expires_at)? <= now {
-        return Ok(Some((Closure::Expired, None)));
-    }
     if let Some(broker) = broker
         && (broker.revoked || Some(&broker.incarnation_id) != binding.broker_incarnation.as_ref())
     {
         return Ok(Some((Closure::BrokerRotated, None)));
+    }
+    if chrono::DateTime::parse_from_rfc3339(expires_at)? <= now {
+        return Ok(Some((Closure::Expired, None)));
     }
     if binding.status == SessionConversationStatusV1::Active
         && let Some(worker_id) = &binding.worker_id

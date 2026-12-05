@@ -68,6 +68,61 @@ fn projected_deadline(f: &Fixture) -> String {
         .unwrap()
 }
 
+fn rotate(f: &Fixture, replacement_deadline: &str) {
+    let replacement = enroll(
+        &f.native,
+        "A",
+        BrokerGrantMutationV1 {
+            operation_id: Uuid::new_v4().to_string(),
+            expected_revision: Some(1),
+            incarnation_id: Uuid::new_v4().to_string(),
+            credential_id: Uuid::new_v4().to_string(),
+            not_after: replacement_deadline.to_owned(),
+            ..f.broker.grant.clone()
+        },
+        ROTATED_BEARER,
+    );
+    assert_ne!(
+        replacement.grant.incarnation_id,
+        f.broker.grant.incarnation_id
+    );
+}
+
+#[test]
+fn owned_conversation_rotation_keeps_the_older_openings_grant_and_reason() {
+    let f = Fixture::with_profile(
+        MAX_EVENTS,
+        None,
+        crate::audit::fresh_tenant::FreshTenantProfile::Store15,
+        Some(chrono::Duration::minutes(5)),
+    );
+    let session_deadline = f.read().expires_at;
+    let grant = &f.broker.grant.not_after;
+    let open = OwnedConversationRequestV2::Open(f.open.clone());
+    let original = write_previous_deadline(&f, &open, &session_deadline);
+    assert_eq!(original.expires_at, session_deadline);
+    assert_ne!(&session_deadline, grant);
+    rotate(&f, &session_deadline);
+    for advance in [0, 305] {
+        f.native.store("A").advance_test_clock(advance);
+        let view = f.read();
+        assert_eq!(
+            view.closed_reason,
+            Some(SessionConversationClosureV2::BrokerRotated)
+        );
+        assert_eq!(&view.expires_at, grant);
+        assert_eq!(projected_deadline(&f), session_deadline);
+    }
+    assert_eq!(
+        f.count(crate::audit::session_message::CONVERSATION_CLOSED_KIND),
+        0
+    );
+    assert_eq!(
+        f.count(crate::audit::session_message::EMISSION_ISSUED_KIND),
+        0
+    );
+}
+
 #[test]
 fn owned_conversation_archived_and_new_closures_keep_the_original_grant_across_rotation() {
     const OPERATION_KIND: &str = "control.session_message.owned_operation";
@@ -104,23 +159,7 @@ fn owned_conversation_archived_and_new_closures_keep_the_original_grant_across_r
         assert_eq!(f.call(&close).unwrap().receipt, closed);
         assert_eq!(&f.read().expires_at, grant);
 
-        let replacement = enroll(
-            &f.native,
-            "A",
-            BrokerGrantMutationV1 {
-                operation_id: Uuid::new_v4().to_string(),
-                expected_revision: Some(1),
-                incarnation_id: Uuid::new_v4().to_string(),
-                credential_id: Uuid::new_v4().to_string(),
-                not_after: session_deadline.clone(),
-                ..f.broker.grant.clone()
-            },
-            ROTATED_BEARER,
-        );
-        assert_ne!(
-            replacement.grant.incarnation_id,
-            f.broker.grant.incarnation_id
-        );
+        rotate(&f, &session_deadline);
         let operations = f.count(OPERATION_KIND);
         let view = f.read();
         assert_eq!(view.status, SessionConversationStatusV1::Closed);
