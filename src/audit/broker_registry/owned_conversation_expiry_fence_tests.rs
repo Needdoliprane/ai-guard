@@ -245,3 +245,32 @@ fn owned_conversation_first_private_read_or_reservation_or_personal_send_seals_o
         assert_eq!(f.count(CONVERSATION_CLOSED_KIND), 1);
     }
 }
+
+#[test]
+fn owned_conversation_private_state_withholds_a_closure_if_sqlite_cannot_commit() {
+    let f = Fixture::new();
+    let link = f.bind();
+    let store = f.native.store("A");
+    store.advance_test_clock(660);
+    // The audit INSERT succeeds. The deferred foreign key fails only when
+    // SQLite attempts to commit the transaction that includes its closure.
+    store.db.lock().unwrap().execute_batch(
+        "CREATE TEMP TABLE expiry_parent(id INTEGER PRIMARY KEY);
+         CREATE TEMP TABLE expiry_deferred(id INTEGER REFERENCES expiry_parent(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TEMP TRIGGER fail_expiry_commit AFTER INSERT ON main.events
+         WHEN NEW.kind='control.session_message.conversation_closed'
+         BEGIN INSERT INTO expiry_deferred VALUES(1); END;"
+    ).unwrap();
+    assert_eq!(
+        f.call(&state_request(&link, None)).unwrap_err(),
+        E::ResponseWithheld
+    );
+    assert_eq!(
+        f.count(crate::audit::session_message::CONVERSATION_CLOSED_KIND),
+        0
+    );
+    assert_eq!(
+        f.count(crate::audit::session_message::EMISSION_ISSUED_KIND),
+        0
+    );
+}

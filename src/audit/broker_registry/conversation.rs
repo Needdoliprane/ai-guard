@@ -84,9 +84,10 @@ impl Store {
             return Ok(Err(Execution::InvalidRequest));
         }
         let proof = OwnedProof::Windowed(window, identity);
-        let mutating =
-            !matches!(request, OwnedConversationRequestV2::State(state) if state.close.is_none());
-        let result = self.owned_business_with::<_, Abort>(access, &proof, mutating, |tx, clock| {
+        // State can be the first authorized observer of an elapsed input
+        // epoch. Its reply is withheld on an indeterminate COMMIT, just as
+        // for the other three operations, and a fresh State can reconcile it.
+        let result = self.owned_business_with::<_, Abort>(access, &proof, true, |tx, clock| {
             let current = self.owned_current(tx, clock, facts, identity)?;
             let subject = &current.identity.subject;
             if !matches!(subject.source_format, 15 | 16) {
