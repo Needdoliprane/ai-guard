@@ -53,6 +53,8 @@ Relevé initial le 21 novembre 2026 à 13 h 08 CET. Sources du relevé `git work
 
 Le même jour, les tests de métadonnées et de workflow de release passent respectivement 9/9 et 19/19 dans le clone de campagne. Chromium a reçu un conflit de révision HTTP 409, relu la révision 2 et observé une révocation émise après reconnexion SSE. Ces premières preuves C7 utilisent le backend de départ et le bundle candidat. La revue indépendante du chemin post-STOP a conduit à libérer les descripteurs de la source uniquement après convergence. La qualification du binaire intégré et les limites des parcours fournisseur sont suivies séparément.
 
+Le prévol batch du candidat a rapproché la sortie moteur 137 et l’allocation non facturable de la tentative d’origine. Le quota est revenu à zéro. L’ordre observé est terminal 123, publication 127, retraite préparée 136 puis retraite finale 142. Le STOP venait de l’API personnelle. Pour le protocole v2, le libtest intégré a réussi les 15 tests filtrés du canal avec ses 17 scénarios de coupure et les vérifications HTTP de l’offre authentifiée, du refus inter-tenant, du conflit 409 et de la capacité réservée au STOP.
+
 
 | Date | Décision ou transition | Preuve |
 |---|---|---|
