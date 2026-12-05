@@ -67,6 +67,24 @@ pub(super) fn observed_fence(
     source_event: &StoredEvent,
     now: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<EpochFence> {
+    if binding.status == SessionConversationStatusV1::Closed {
+        let operation = serde_json::from_value(source_event.event.data["operation_id"].clone())?;
+        if let Some((stored, record)) = owned::stored_record(db, operation)?
+            && let Some(reason) = record.closed
+        {
+            // The first broker closure fixes both the reason and the maximum
+            // deadline of this epoch, including when a later incarnation exists.
+            let seq = if reason == Reason::Stop {
+                owned::stop(db, record.link.session_id)?.map_or(stored.seq, |stop| stop.seq)
+            } else {
+                stored.seq
+            };
+            return Ok(EpochFence {
+                closed: Some((human_reason(reason), Some(seq))),
+                expires_at: record.granted_deadline_at(db, stored.seq)?,
+            });
+        }
+    }
     let broker = if binding.status == SessionConversationStatusV1::Active
         && let Some(id) = &binding.broker_id
     {
@@ -98,21 +116,6 @@ fn closure_reason(
     broker: Option<&crate::broker_registry::BrokerV1>,
 ) -> anyhow::Result<Option<(Closure, Option<i64>)>> {
     let session = Uuid::parse_str(&binding.session_id)?;
-    if binding.status == SessionConversationStatusV1::Closed {
-        let operation = serde_json::from_value(source_event.event.data["operation_id"].clone())?;
-        if let Some((stored, record)) = owned::stored_record(db, operation)?
-            && let Some(reason) = record.closed
-        {
-            // The first acknowledged closure fixes the epoch's reason. A
-            // subsequent session STOP cannot interrupt an already closed queue.
-            let seq = if reason == Reason::Stop {
-                owned::stop(db, session)?.map_or(stored.seq, |stop| stop.seq)
-            } else {
-                stored.seq
-            };
-            return Ok(Some((human_reason(reason), Some(seq))));
-        }
-    }
     if let Some(stop) = owned::stop(db, session)? {
         return Ok(Some((Closure::Stop, Some(stop.seq))));
     }

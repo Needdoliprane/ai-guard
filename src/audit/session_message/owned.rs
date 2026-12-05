@@ -63,6 +63,20 @@ impl Record {
         }
     }
 
+    pub(super) fn granted_deadline_at(
+        &self,
+        db: &Connection,
+        before_seq: i64,
+    ) -> anyhow::Result<String> {
+        let broker = crate::audit::broker_registry::broker_at(db, &self.broker_id, before_seq)?
+            .ok_or(Refusal::StateConflict)?;
+        anyhow::ensure!(
+            broker.incarnation_id == self.incarnation_id,
+            Refusal::StateConflict
+        );
+        Ok(super::timeline::earlier_deadline(&self.expires_at, &broker.not_after)?.to_owned())
+    }
+
     fn same_actor(&self, actor: &ConversationActor<'_>) -> bool {
         self.worker_id == actor.worker.worker_id
             && self.broker_id == actor.attribution.broker_id
@@ -338,12 +352,8 @@ pub(super) fn validate_record(db: &Connection, stored: &StoredEvent) -> anyhow::
     if opened.expires_at != record.expires_at {
         // An older opening kept the session deadline. Subsequent operations
         // may narrow it only to the same incarnation's audited grant.
-        let broker = crate::audit::broker_registry::broker_at(db, &record.broker_id, stored.seq)?
-            .ok_or(Refusal::StateConflict)?;
         anyhow::ensure!(
-            broker.incarnation_id == record.incarnation_id
-                && super::timeline::earlier_deadline(&opened.expires_at, &broker.not_after)?
-                    == record.expires_at,
+            opened.granted_deadline_at(db, stored.seq)? == record.expires_at,
             Refusal::StateConflict
         );
     }
@@ -1162,6 +1172,7 @@ impl Channel<'_, '_> {
                 && current.status != SessionConversationStatusV1::Closed
             {
                 current.status = SessionConversationStatusV1::Closed;
+                current.expires_at.clone_from(&record.expires_at);
                 self.project_binding(&record, &current)?;
             }
             return Ok(OwnedConversationReplyV2 {

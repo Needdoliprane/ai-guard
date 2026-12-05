@@ -1263,5 +1263,8 @@ fn owned_conversation_store16_reopens_with_its_native_limits_and_verified_delive
     assert_eq!(verified.manifest.unwrap().head_hash, manifest.head_hash);
 }
 
+#[path = "owned_conversation_deadline_tests.rs"]
+mod historical_deadline;
+
 #[path = "owned_conversation_oidc_tests.rs"]
 mod oidc;
