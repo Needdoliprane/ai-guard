@@ -199,6 +199,11 @@ async function workerState(page, session, state, firstRead, deadline) {
   throw new Error("WORKER_STATE_TIMEOUT");
 }
 
+function launchChannelButton(page) {
+  return page.locator(".sl-card").filter({ has: key(page, "sl-launch-receipt") })
+    .getByRole("button", { name: "Consulter le canal", exact: true });
+}
+
 async function readChannel(page, sessionId) {
   if (!await key(page, "ss-open-" + sessionId).isVisible()) {
     const link = key(page, "resource-conversation-" + sessionId);
@@ -211,8 +216,7 @@ async function readChannel(page, sessionId) {
     return wire(page, "owned/sessions/" + sessionId + "/conversation", () => link.click());
   }
   const path = "owned/sessions/" + sessionId + "/conversation";
-  const open = page.getByRole("button", { name: "Consulter le canal", exact: true }).first();
-  return wire(page, path, () => open.click());
+  return wire(page, path, () => launchChannelButton(page).click());
 }
 async function converse(page, sessionId, mode) {
   const path = "owned/sessions/" + sessionId + "/conversation";
@@ -336,7 +340,7 @@ async function main() {
     if (ready.mode === "conversation" && index === 1 && !resume) {
       await record("initial_channel", async () => {
         const c = await wire(page, "owned/sessions/" + session + "/conversation",
-          () => page.getByRole("button", { name: "Consulter le canal", exact: true }).click());
+          () => launchChannelButton(page).click());
         check(c.session_id === session && ["prepared", "active"].includes(c.status) && (c.messages ?? []).length === 0, "INITIAL_CHANNEL_SCOPE");
         if (c.status === "prepared") {
           const label = page.getByText("Préparé · envoi indisponible", { exact: true }).first();
