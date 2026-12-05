@@ -160,6 +160,7 @@ impl PrearmedStartControl {
             stop,
             launch_profile: launch_profile.map(Box::new),
             stdout_tap: None,
+            conversation: None,
             #[cfg(unix)]
             native_release,
         }

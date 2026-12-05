@@ -15,7 +15,8 @@
 //! subject inside its own checked target transaction when it is wired.
 use super::*;
 use crate::broker_registry::owned_execution::{
-    OwnedExecutionChecked, OwnedExecutionErrorCodeV1 as ExecutionCode, OwnedExecutionTargetV1,
+    OwnedExecutionChecked, OwnedExecutionErrorCodeV1 as ExecutionCode,
+    conversation::ExecutionTarget,
 };
 
 /// Called only by the control transport gate for an exact execution target,
@@ -57,7 +58,7 @@ impl OwnedBrokerExecutionIdentity {
 
     pub(in crate::api) fn accept(
         self,
-        target: OwnedExecutionTargetV1,
+        target: ExecutionTarget,
         permit: OwnedSemaphorePermit,
     ) -> OwnedBrokerExecutionWork {
         OwnedBrokerExecutionWork {
@@ -74,7 +75,7 @@ pub(in crate::api) struct OwnedBrokerExecutionWork {
     /// Retained for the response lifetime with its accepted usage; a wired
     /// member uses it in its checked Store job.
     identity: OwnedBrokerSupervisionIdentity,
-    target: OwnedExecutionTargetV1,
+    target: ExecutionTarget,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -103,7 +104,7 @@ impl OwnedBrokerExecutionWork {
     }
 
     /// Target chosen by the transport gate's exact route classification.
-    pub(in crate::api) fn target(&self) -> OwnedExecutionTargetV1 {
+    pub(in crate::api) fn target(&self) -> ExecutionTarget {
         self.target
     }
 
@@ -143,7 +144,7 @@ impl OwnedBrokerExecutionWork {
             + Send
             + 'static,
     {
-        let mutating = self.target.operation().mutating();
+        let mutating = self.target.mutating();
         self.run_mode(mutating, target).await
     }
 

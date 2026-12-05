@@ -153,7 +153,7 @@ pub fn control_route(method: &Method, path: &str) -> Option<ControlRouteIdentity
     }
     // Exact owned execution targets are classified before the generic table:
     // their canonical identifiers and methods are fixed by the shared contract.
-    if crate::broker_registry::owned_execution::OwnedExecutionTargetV1::classify(
+    if crate::broker_registry::owned_execution::conversation::ExecutionTarget::classify(
         method.as_str(),
         path,
     )

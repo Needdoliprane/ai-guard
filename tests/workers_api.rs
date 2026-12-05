@@ -147,6 +147,7 @@ async fn admission_for(server: &Server, tenant: &str) -> AdmissionV1 {
             audit_hash: decision.hash,
         },
         launch: LaunchSpecV1 {
+            conversation: None,
             version: 1,
             session_id: session,
             command,

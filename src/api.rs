@@ -67,6 +67,7 @@ mod oidc;
 /// Proposed owned broker-supervision routes (`broker_supervision_owned_v2`).
 mod owned_brokers;
 /// Owned broker-execution routes (`broker_execution_owned_v1`).
+mod owned_conversations;
 mod owned_executions;
 #[cfg(test)]
 mod read_execution_tests;
@@ -1050,6 +1051,7 @@ fn gateway_base_router(state: GatewayState) -> Router {
                 .merge(brokers::routes())
                 .merge(owned_brokers::routes())
                 .merge(owned_executions::routes())
+                .merge(owned_conversations::routes())
                 .merge(kubernetes::routes())
                 .merge(kubernetes_sessions::routes())
                 .merge(human::routes()),
@@ -1383,6 +1385,17 @@ impl WorkerPageQuery {
     }
 }
 
+/// A runner reservation has no owned broker proof or negotiated worker pipe.
+fn require_batch_runner(launch: &crate::control::LaunchSpecV1) -> ApiResult<()> {
+    if launch.conversation.is_some() {
+        return Err((StatusCode::CONFLICT, Json(json!({"error":{
+            "code":"owned_conversation_profile_required",
+            "message":"This session requires the negotiated owned broker conversation profile."
+        }}))));
+    }
+    Ok(())
+}
+
 async fn reserve_worker(
     RunnerIdentity(tenant): RunnerIdentity,
     State(s): State<GatewayState>,
@@ -1390,6 +1403,7 @@ async fn reserve_worker(
 ) -> ApiResult<(StatusCode, Json<crate::control::AdmissionResultV1>)> {
     tenant.write_quota()?;
     let Json(admission) = body.map_err(|_| control_error(ControlFailure::InvalidRequest.into()))?;
+    require_batch_runner(&admission.launch)?;
     admission.validate().map_err(control_error)?;
     // Replays are checked inside the same durable operation. They do not make
     // another external policy call or grant a new start permission.

@@ -14,7 +14,7 @@ use crate::{
 use axum::http::Method;
 use tower::ServiceExt;
 
-async fn call(
+pub(super) async fn call(
     router: &Router,
     method: &str,
     path: &str,

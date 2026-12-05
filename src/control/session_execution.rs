@@ -40,6 +40,8 @@ const TEMPLATE_PROBE_SESSION: Uuid = Uuid::from_u128(1);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionLaunchTemplateV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<crate::control::owned_conversation::ConversationSelectionV2>,
     pub version: u32,
     pub command: CommandSpec,
     pub profile: String,
@@ -87,6 +89,7 @@ impl SessionLaunchTemplateV1 {
             None => (None, Vec::new()),
         };
         let spec = LaunchSpecV1 {
+            conversation: self.conversation.clone(),
             version: 1,
             session_id: session_id.to_string(),
             command: self.command.clone(),
@@ -424,6 +427,7 @@ pub(crate) fn test_material(
             broker_profile_id: broker_profile_id.into(),
             source_identity_hash: "b".repeat(64),
             template: SessionLaunchTemplateV1 {
+                conversation: None,
                 version: 1,
                 command: CommandSpec {
                     argv: vec!["/bin/true".into()],

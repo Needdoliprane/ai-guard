@@ -20,7 +20,8 @@ use crate::{
     broker_registry::{
         owned_execution::{
             MAX_OWNED_EXECUTION_ERROR_BYTES, OwnedBrokerExecutionOperationV1 as Member,
-            OwnedExecutionRemoteFailureV1, OwnedExecutionTargetV1, classify_execution_failure,
+            OwnedExecutionRemoteFailureV1, OwnedExecutionTargetV1, classify_execution_failure_for,
+            conversation::{ConversationMember, ExecutionTarget},
         },
         owned_reservation::{
             OWNED_RESERVATION_PROFILE_V1, OWNED_RESERVATION_VERSION_V1, OwnedReservationSubjectV1,
@@ -28,6 +29,7 @@ use crate::{
         },
         owned_supervision::OwnedRemoteFailureV2,
     },
+    control::owned_conversation::{OwnedConversationReplyV2, OwnedConversationRequestV2},
     control::session_execution::{
         OwnedExecutionEventRequestV1, OwnedExecutionEventResultV1, OwnedInitialDecisionRequestV1,
         OwnedInitialDecisionResultV1,
@@ -187,14 +189,22 @@ impl OwnedExecutionClient {
         target: OwnedExecutionTargetV1,
         body: Option<Vec<u8>>,
     ) -> Result<T> {
-        let member = target.operation();
+        self.exchange_target(ExecutionTarget::V1(target), body)
+            .await
+    }
+
+    async fn exchange_target<T: DeserializeOwned>(
+        &self,
+        target: ExecutionTarget,
+        body: Option<Vec<u8>>,
+    ) -> Result<T> {
         let path = target.path();
         ensure!(
-            OwnedExecutionTargetV1::classify(member.method(), &path) == Some(target)
-                && (member.method() == "POST") == body.is_some(),
+            ExecutionTarget::classify(target.method(), &path) == Some(target)
+                && (target.method() == "POST") == body.is_some(),
             "owned execution exchange differs from its closed member"
         );
-        let method = match member.method() {
+        let method = match target.method() {
             "GET" => reqwest::Method::GET,
             "POST" => reqwest::Method::POST,
             _ => return Err(anyhow!("owned execution member method is closed")),
@@ -203,7 +213,7 @@ impl OwnedExecutionClient {
         // fault, not a transport outcome to retry.
         ensure!(
             body.as_ref()
-                .is_none_or(|body| body.len() as u64 <= member.request_limit() as u64),
+                .is_none_or(|body| body.len() as u64 <= target.request_limit() as u64),
             "owned execution request exceeds its member bound"
         );
         // Without an answer the transport can use (connection lost, timeout, or
@@ -217,8 +227,8 @@ impl OwnedExecutionClient {
                 &path,
                 body,
                 (
-                    member.request_limit() as u64,
-                    member.response_limit() as u64,
+                    target.request_limit() as u64,
+                    target.response_limit() as u64,
                     MAX_OWNED_EXECUTION_ERROR_BYTES as u64,
                 ),
             )
@@ -237,7 +247,7 @@ impl OwnedExecutionClient {
         };
         if status != 200 {
             return Err(OwnedExecutionRefusal::new(
-                classify_execution_failure(status, &value),
+                classify_execution_failure_for(status, &value, target.profile()),
                 Some(status),
             )
             .into());
@@ -248,6 +258,46 @@ impl OwnedExecutionClient {
         );
         // Decode from the original bytes so duplicate fields are refused too.
         serde_json::from_slice(&bytes).map_err(|_| anyhow!("owned execution response is invalid"))
+    }
+
+    /// One v2 exchange for the selected, committed native launch. The worker
+    /// stays in the exact route, and each variant serializes only its fields.
+    pub(crate) async fn conversation(
+        &self,
+        worker_id: &str,
+        request: &OwnedConversationRequestV2,
+    ) -> Result<OwnedConversationReplyV2> {
+        use OwnedConversationRequestV2 as Request;
+        let launch = self
+            .native_launch
+            .as_ref()
+            .context("missing native launch commitment")?;
+        let selection = launch
+            .conversation
+            .as_ref()
+            .context("conversation was not selected for this launch")?;
+        selection.validate()?;
+        request.validate()?;
+        if let Request::Open(open) = request {
+            ensure!(
+                open.launch_operation_id == launch.launch_operation_id
+                    && &open.selection == selection,
+                "conversation opening differs from the committed launch"
+            );
+        }
+        let target = ExecutionTarget::Conversation {
+            member: ConversationMember::for_request(request),
+            worker: Self::worker(worker_id)?,
+        };
+        let body = match request {
+            Request::Open(input) => serde_json::to_vec(input)?,
+            Request::Reserve(input) => serde_json::to_vec(input)?,
+            Request::Observe(input) => serde_json::to_vec(input)?,
+            Request::State(input) => serde_json::to_vec(input)?,
+        };
+        let response: OwnedConversationReplyV2 = self.exchange_target(target, Some(body)).await?;
+        response.validate_for(request)?;
+        Ok(response)
     }
 
     fn worker(worker_id: &str) -> Result<Uuid> {

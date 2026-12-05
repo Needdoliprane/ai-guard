@@ -707,6 +707,7 @@ fn a_native_launch_grant_is_attributed_to_its_installation_launch_component() ->
         &token,
         &launcher.scope,
         &SessionLaunchPrepareRequestV1 {
+            conversation: None,
             version: 1,
             operation_id: Uuid::new_v4(),
             launch_target_id: target,

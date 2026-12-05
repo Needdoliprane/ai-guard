@@ -22,7 +22,7 @@ use crate::{
     broker_registry::{
         owned_execution::{
             OwnedBrokerExecutionOperationV1 as Operation, OwnedExecutionChecked,
-            OwnedExecutionErrorCodeV1 as Code,
+            OwnedExecutionErrorCodeV1 as Code, OWNED_EXECUTION_PROFILE_V1, conversation::ExecutionTarget,
         },
         owned_reservation::{
             OwnedReservationRefusalV1 as Refusal, OwnedSettlementRequestV1,
@@ -47,7 +47,7 @@ use crate::{
 /// Invoke `call` with the gateway's pure in-memory OIDC initiator admission
 /// check when OIDC is configured, or `None` (fail-closed for OIDC initiators)
 /// otherwise.
-fn with_oidc_admits<R>(
+pub(super) fn with_oidc_admits<R>(
     oidc: Option<&super::oidc::OidcGateway>,
     call: impl FnOnce(Option<crate::audit::OidcInitiatorAdmits<'_>>) -> R,
 ) -> R {
@@ -108,11 +108,15 @@ pub(super) fn routes() -> Router<GatewayState> {
 /// Closed execution refusal: the code fixes its HTTP status, stable wire code,
 /// fixed prose and retry class together. No request value or secret is used.
 pub(super) fn refusal(code: Code) -> (StatusCode, Json<Value>) {
+    refusal_for(code, OWNED_EXECUTION_PROFILE_V1)
+}
+
+pub(super) fn refusal_for(code: Code, profile: &'static str) -> (StatusCode, Json<Value>) {
     match StatusCode::from_u16(code.status()) {
-        Ok(status) => (status, Json(code.body())),
+        Ok(status) => (status, Json(code.body_for(profile))),
         Err(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(Code::ExecutionUnavailable.body()),
+            Json(Code::ExecutionUnavailable.body_for(profile)),
         ),
     }
 }
@@ -141,7 +145,7 @@ async fn serve(route: Operation, request: Request) -> Response {
 
 /// Exactly one `Content-Type: application/json`, as the broker transport
 /// sends; a wired member that reads a body refuses anything else.
-fn json_content(headers: &axum::http::HeaderMap) -> bool {
+pub(super) fn json_content(headers: &axum::http::HeaderMap) -> bool {
     let mut values = headers.get_all(header::CONTENT_TYPE).iter();
     matches!(
         (values.next(), values.next()),
@@ -156,7 +160,7 @@ async fn operate(
     body: Body,
     json_body: bool,
 ) -> OwnedExecutionChecked<Response> {
-    let target = work.target();
+    let ExecutionTarget::V1(target) = work.target() else { return Err(Code::ProtocolMismatch) };
     // The gate already buffered the bounded body; a GET admits zero bytes.
     let bytes = axum::body::to_bytes(body, route.request_limit())
         .await
@@ -759,9 +763,13 @@ async fn operate(
 /// Bounded JSON publication of a committed, screened positive DTO, exactly as
 /// produced; an unpublishable value is refused, never truncated or masked.
 fn published<T: serde::Serialize>(route: Operation, value: &T) -> OwnedExecutionChecked<Response> {
+    published_bounded(route.response_limit(), value)
+}
+
+pub(super) fn published_bounded<T: serde::Serialize>(limit: usize, value: &T) -> OwnedExecutionChecked<Response> {
     let unpublishable = Code::ResponseUnpublishable;
     let bytes = serde_json::to_vec(value).map_err(|_| unpublishable)?;
-    if bytes.len() > route.response_limit() {
+    if bytes.len() > limit {
         return Err(unpublishable);
     }
     let mut response = Response::new(Body::from(bytes));
@@ -785,7 +793,7 @@ fn admitted(
         .extensions
         .get::<Arc<OwnedBrokerExecutionWork>>()
         .cloned()?;
-    (marker.target().operation() == route
+    (matches!(marker.target(), ExecutionTarget::V1(target) if target.operation() == route)
         && work.target() == marker.target()
         && parts.method.as_str() == route.method()
         && parts.uri.query().is_none())

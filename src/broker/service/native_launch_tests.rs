@@ -1009,6 +1009,7 @@ async fn an_open_start_gate_accepts_a_verified_owned_launch_and_replays_it() {
     assert_eq!(
         stored.intent().native_launch(),
         Some(&crate::broker::intent::OwnedLaunchCommitmentV1 {
+            conversation: None,
             launch_operation_id: launch_id,
             material_hash: good_hash,
         })

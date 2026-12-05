@@ -214,6 +214,7 @@ fn versioned_managed_plan() -> (ExecutionIntentV1, Value) {
             audit_hash: stored.hash,
         },
         launch: LaunchSpecV1 {
+            conversation: None,
             version: 1,
             session_id: session.into(),
             command: request.command.clone(),

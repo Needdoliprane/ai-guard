@@ -1228,6 +1228,7 @@ fn target_receipt(
     replayed: bool,
 ) -> SessionPrepareReceiptV1 {
     SessionPrepareReceiptV1 {
+        conversation: None,
         version: 1,
         operation_id: command.operation_id,
         preparation_id: event.event.id.clone(),

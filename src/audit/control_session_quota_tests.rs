@@ -169,6 +169,7 @@ fn admit_worker(f: &Fixture, quota: &QuotaPolicyV1) -> (WorkerV1, i64, ControlRe
                 audit_hash: decision.hash,
             },
             launch: LaunchSpecV1 {
+                conversation: None,
                 version: 1,
                 session_id,
                 command: request.command.clone(),

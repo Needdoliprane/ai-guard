@@ -1788,7 +1788,8 @@ pub(super) async fn session_message_send(
             .as_ref()
             .ok_or_else(super::human_sources::unavailable)?;
         let source = owned_context_source(&state, &proof, &tenant)?;
-        let receipt = owned.session_message_send(source, store, &scope, &message, &|| {
+        let sender = launch_initiator(&proof, None)?.oidc_session;
+        let receipt = owned.session_message_send(source, store, &scope, &message, sender, &|| {
             session_still_authorized(&state, &proof, &context)
         })?;
         Ok(Json(receipt))

@@ -656,6 +656,7 @@ impl<'a> Execution<'a> {
         let managed = boxed_execution_phase(|| {
             managed::broker_prepare(managed::BrokerPreparation {
                 plan: &current.run.plan,
+                conversation: current_job.intent().native_launch().and_then(|launch| launch.conversation.as_ref()),
                 egress: current_job.intent().egress(),
                 scope: self.context.scope(),
                 binding: current_job.binding_manifest(),

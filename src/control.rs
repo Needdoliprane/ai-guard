@@ -20,6 +20,7 @@ pub mod kubernetes_admission;
 #[path = "control/kubernetes_admission_tests.rs"]
 mod kubernetes_admission_tests;
 pub mod kubernetes_session;
+pub mod owned_conversation;
 pub(crate) mod review_binding;
 pub mod session_control;
 pub mod session_execution;
@@ -139,6 +140,8 @@ pub struct DecisionReceiptV1 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchSpecV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<crate::control::owned_conversation::ConversationSelectionV2>,
     pub version: u32,
     pub session_id: String,
     pub command: CommandSpec,
@@ -506,6 +509,22 @@ impl LaunchSpecV1 {
                 && self.workspace_import_policy_version == 1,
         )?;
         invalid(!self.security_preset.is_interactive() || !self.capture_output)?;
+        if let Some(selection) = &self.conversation {
+            selection.validate()?;
+            invalid(
+                self.runtime_kind == RuntimeKindV1::Docker
+                    && self.network == NetworkV1::None
+                    && self.egress.is_none()
+                    && self.provider_resolution.is_none()
+                    && self.provider == "generic"
+                    && self.security_preset.requires_no_engine_logs()
+                    && !self.security_preset.is_interactive()
+                    && !self.capture_output
+                    && self.credential_binding_id.is_none()
+                    && self.credential_names.is_empty()
+                    && self.command.argv == [owned_conversation::PEER_PROGRAM],
+            )?;
+        }
         uuid(&self.session_id)?;
         bounded(&self.authority_id, 256)?;
         bounded(&self.image_ref, 512)?;
@@ -579,6 +598,7 @@ mod manual_credential_validation_tests {
 
     fn manual_launch(argv: Vec<&str>, credential_names: Vec<&str>) -> LaunchSpecV1 {
         LaunchSpecV1 {
+            conversation: None,
             version: 1,
             session_id: "00000000-0000-4000-8000-000000000001".into(),
             command: CommandSpec {

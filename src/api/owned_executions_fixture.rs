@@ -177,6 +177,7 @@ fn operator(issuer: &str, subject: &str) -> anyhow::Result<PrincipalRefV1> {
 
 pub(crate) fn fixture_template() -> SessionLaunchTemplateV1 {
     SessionLaunchTemplateV1 {
+        conversation: None,
         version: 1,
         command: CommandSpec {
             argv: vec!["/bin/echo".into(), "sandbox-ok".into()],
@@ -563,6 +564,7 @@ impl Catalogue<'_> {
             &token,
             &scope,
             &SessionLaunchPrepareRequestV1 {
+                conversation: None,
                 version: 1,
                 operation_id: Uuid::new_v4(),
                 launch_target_id: target_id,

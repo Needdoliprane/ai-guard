@@ -348,6 +348,7 @@ fn validate_worker_terminal_observation_rejects_mismatched_and_non_terminal_obse
             audit_hash: "f".repeat(64),
         },
         launch: LaunchSpecV1 {
+            conversation: None,
             version: 1,
             session_id: Uuid::new_v4().to_string(),
             command: CommandSpec {

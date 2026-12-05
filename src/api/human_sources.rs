@@ -1169,6 +1169,7 @@ impl OwnedHumanGateway {
         store: &Store,
         scope: &AuthorizedScopeV1,
         request: &crate::control::session_control::SessionMessageRequestV1,
+        sender: Option<crate::control::session_control::OidcInitiatorSessionV1>,
         still_authorized: &dyn Fn() -> anyhow::Result<()>,
     ) -> ApiResult<crate::control::session_control::SessionMessageReceiptV1> {
         self.change_delegated_identity(
@@ -1182,6 +1183,7 @@ impl OwnedHumanGateway {
                     source,
                     scope,
                     request,
+                    sender,
                     expected,
                     |_| still_authorized(),
                 )
@@ -2301,6 +2303,10 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
         "/api/v1/owned/brokers/workers/{id}/arms/{arm_id}",
         &["GET", "HEAD"],
     ),
+    ("/api/v1/owned/brokers/workers/{id}/conversation-observe", &["POST"]),
+    ("/api/v1/owned/brokers/workers/{id}/conversation-open", &["POST"]),
+    ("/api/v1/owned/brokers/workers/{id}/conversation-reserve", &["POST"]),
+    ("/api/v1/owned/brokers/workers/{id}/conversation-state", &["POST"]),
     (
         "/api/v1/owned/brokers/workers/{id}/egress-channel-openings",
         &["POST"],

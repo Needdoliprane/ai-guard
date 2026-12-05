@@ -15,6 +15,9 @@ use std::{
 };
 use tower::ServiceExt;
 
+#[path = "owned_executions_tests/conversation.rs"]
+mod conversation;
+
 const WORKER: &str = "4d5e6f70-8192-4a3b-9c4d-5e6f708192a3";
 
 fn native_state() -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf, GatewayState)> {
@@ -2831,6 +2834,7 @@ async fn owned_execution_client_completes_decision_reservation_mutation_and_even
 
     let control =
         ExecutionControlV1::Owned(base_client).with_native_launch(Some(OwnedLaunchCommitmentV1 {
+            conversation: None,
             launch_operation_id: launch_op,
             material_hash,
         }));
@@ -3280,6 +3284,7 @@ async fn owned_egress_control_drives_e2_e3_pipeline_over_http_and_revokes_on_sto
     let material_hash = material.material_hash()?;
     let control = ExecutionControlV1::Owned(Arc::clone(&client_a)).with_native_launch(Some(
         OwnedLaunchCommitmentV1 {
+            conversation: None,
             launch_operation_id: launch_op,
             material_hash,
         },
@@ -3974,6 +3979,7 @@ async fn g10_hundred_durable_owned_reservations_survive_cold_restart_with_tenant
                         &token,
                         &scope,
                         &SessionLaunchPrepareRequestV1 {
+                            conversation: None,
                             version: 1,
                             operation_id: prepare_op,
                             launch_target_id: target_id,
@@ -4228,5 +4234,102 @@ async fn g10_hundred_durable_owned_reservations_survive_cold_restart_with_tenant
         inspect_tenant(&public_after, &b_bearer, super::fixture::TENANT_B).await?;
     assert_eq!(quota_b_after.quota.held_workers, "0");
     assert!(workers_b_after.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn conversation_members_require_the_owned_broker_and_keep_stop_capacity() -> anyhow::Result<()>
+{
+    use crate::broker_registry::owned_execution::conversation::{
+        ConversationMember as Member, ExecutionTarget,
+    };
+    use crate::control::owned_conversation::PROFILE;
+    let fixture = super::fixture::NativeBrokerFixture::new()?;
+    let private = super::super::control_transport::router(fixture.state.clone());
+    let public = gateway_router(fixture.state.clone());
+    let polls = Arc::new(AtomicUsize::new(0));
+    let before = fixture.audit_heads()?;
+    let worker = uuid::Uuid::new_v4();
+    for member in Member::ALL {
+        let target = ExecutionTarget::Conversation { member, worker };
+        let path = target.path();
+        for bearer in [None, Some(non_broker_credential().as_str())] {
+            let (status, body) = send(&private, "POST", &path, bearer, &polls).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(body["error"]["profile"], PROFILE);
+        }
+        let (status, _) = send(
+            &public,
+            "POST",
+            &path,
+            Some(&fixture.broker_a.bearer),
+            &polls,
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK);
+        let (status, body) = exchange(
+            &private,
+            "POST",
+            &path,
+            &fixture.broker_a.bearer,
+            Some(json!({"tenant_id":"caller_cannot_select"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], Code::InvalidRequest.code());
+        assert_eq!(body["error"]["profile"], PROFILE);
+    }
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.audit_heads()?, before);
+
+    // Slow authenticated bodies retain both conversation slots. The ordinary
+    // broker STOP inbox must still complete before their upload deadline.
+    let path = ExecutionTarget::Conversation {
+        member: Member::Reserve,
+        worker,
+    }
+    .path();
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let request = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(&path)
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", fixture.broker_a.bearer),
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(counted_body(Arc::clone(&polls)))?;
+        held.push(tokio::spawn(private.clone().oneshot(request)));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while polls.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+    }
+    let (status, _) = exchange(
+        &private,
+        "POST",
+        &path,
+        &fixture.broker_a.bearer,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let (status, _) = exchange(
+        &private,
+        "POST",
+        &Target::broker(Operation::StopInbox)?.path(),
+        &fixture.broker_a.bearer,
+        Some(json!({"version":1,"after_seq":null,"limit":1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for task in held {
+        task.abort();
+        let _ = task.await;
+    }
     Ok(())
 }

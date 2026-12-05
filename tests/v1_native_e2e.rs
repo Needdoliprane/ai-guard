@@ -480,6 +480,7 @@ impl NativeInstallation {
                     broker_profile_id: "local".into(),
                     source_identity_hash: "c".repeat(64),
                     template: SessionLaunchTemplateV1 {
+                        conversation: None,
                         version: 1,
                         command: CommandSpec {
                             argv,
@@ -2669,6 +2670,7 @@ async fn owned_native_cli_export_authority_and_replay_e2e() -> Result<()> {
                         broker_profile_id: "local".into(),
                         source_identity_hash,
                         template: SessionLaunchTemplateV1 {
+                            conversation: None,
                             version: 1,
                             command: CommandSpec {
                                 argv: worker_argv,

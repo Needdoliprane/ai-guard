@@ -170,6 +170,7 @@ fn seed_worker(store: &Store) -> crate::control::WorkerV1 {
             audit_hash: stored.hash,
         },
         launch: LaunchSpecV1 {
+            conversation: None,
             version: 1,
             session_id: session,
             command: request.command.clone(),

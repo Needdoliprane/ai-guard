@@ -490,6 +490,7 @@ async fn seed_native_workers(fixture: &NativeFixture, mode: FixtureMode) -> Resu
                     token,
                     &scope,
                     &SessionLaunchPrepareRequestV1 {
+                        conversation: None,
                         version: 1,
                         operation_id: prepare_op,
                         launch_target_id: target_id,
