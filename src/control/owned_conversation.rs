@@ -119,6 +119,23 @@ pub enum ConversationObservationV2 {
     DeliveryUncertain,
 }
 
+impl ConversationObservationV2 {
+    fn validate(&self) -> anyhow::Result<()> {
+        match self {
+            Self::FrameWritten { rpc_id, frame_hash } => {
+                invalid(*rpc_id > 0)?;
+                hash(frame_hash)
+            }
+            Self::Acknowledged { rpc_id, turn_id } => {
+                invalid(*rpc_id > 0)?;
+                validate_turn(turn_id)
+            }
+            Self::TurnResult { turn_id, .. } => validate_turn(turn_id),
+            Self::DeliveryUncertain => Ok(()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConversationTurnResultV2 {
@@ -195,18 +212,7 @@ impl OwnedConversationRequestV2 {
             Self::Observe(x) => {
                 x.link.validate()?;
                 invalid(!x.message_operation_id.is_nil() && !x.intent_id.is_nil())?;
-                match &x.observation {
-                    ConversationObservationV2::FrameWritten { rpc_id, frame_hash } => {
-                        invalid(*rpc_id > 0)?;
-                        hash(frame_hash)
-                    }
-                    ConversationObservationV2::Acknowledged { rpc_id, turn_id } => {
-                        invalid(*rpc_id > 0)?;
-                        validate_turn(turn_id)
-                    }
-                    ConversationObservationV2::TurnResult { turn_id, .. } => validate_turn(turn_id),
-                    ConversationObservationV2::DeliveryUncertain => Ok(()),
-                }
+                x.observation.validate()
             }
         }
     }
@@ -216,6 +222,19 @@ fn validate_turn(id: &str) -> anyhow::Result<()> {
     // The enabled peer emits a canonical UUID. Free protocol output and
     // prose must never enter a durable correlation identifier.
     invalid(Uuid::parse_str(id).is_ok_and(|value| !value.is_nil() && value.to_string() == id))
+}
+
+/// Last durable observation on this epoch. Its subject is independent of
+/// the next message waiting for a reservation on this same link.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationObservedV2 {
+    pub operation_id: Uuid,
+    pub message_operation_id: Uuid,
+    pub intent_id: Uuid,
+    pub observation: ConversationObservationV2,
+    pub audit_seq: i64,
+    pub audit_hash: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -228,6 +247,8 @@ pub struct ConversationReceiptV2 {
     pub closed: Option<ConversationCloseReasonV2>,
     pub message_operation_id: Option<Uuid>,
     pub intent_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_observation: Option<ConversationObservedV2>,
     pub audit_seq: i64,
     pub audit_hash: String,
 }
@@ -266,6 +287,17 @@ impl OwnedConversationReplyV2 {
         )?;
         if !reading {
             invalid(receipt.operation_id == request.operation_id())?;
+        }
+        if let Some(last) = &receipt.last_observation {
+            invalid(
+                reading
+                    && !last.operation_id.is_nil()
+                    && !last.message_operation_id.is_nil()
+                    && !last.intent_id.is_nil()
+                    && (1..=receipt.audit_seq).contains(&last.audit_seq),
+            )?;
+            hash(&last.audit_hash)?;
+            last.observation.validate()?;
         }
         if let Some(content) = &self.content {
             invalid(
@@ -323,6 +355,7 @@ mod tests {
                 link,
                 expires_at: "2030-01-01T00:00:00Z".into(),
                 closed: None,
+                last_observation: None,
                 message_operation_id: None,
                 intent_id: None,
                 audit_seq: 42,
