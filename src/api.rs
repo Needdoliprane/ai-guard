@@ -69,6 +69,8 @@ mod owned_brokers;
 /// Owned broker-execution routes (`broker_execution_owned_v1`).
 mod owned_conversations;
 mod owned_executions;
+#[cfg(all(test, unix))]
+pub(crate) use owned_executions::fixture::with_stopped_owned_worker_for_test;
 #[cfg(test)]
 mod read_execution_tests;
 mod relay;

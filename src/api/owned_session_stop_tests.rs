@@ -102,6 +102,47 @@ async fn stop(
     .await
 }
 
+/// Supply a broker test with the actual worker and personal STOP of a native
+/// Store. Verify through the human API that a refused observation held quota.
+pub(crate) async fn with_stopped_owned_worker_for_test(
+    check: impl FnOnce(&crate::control::WorkerV1) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let fixture = NativeBrokerFixture::with_activated(FollowUp::ExecutionLifecycle)?;
+    let local = fixture.local.as_ref().unwrap();
+    let control = super::super::control_transport::router(fixture.state.clone());
+    let public = crate::api::gateway_router(fixture.state.clone());
+    let broker = &fixture.broker_a.bearer;
+    let (reserved, intent) =
+        super::tests::reserve_launch_via_http(&control, broker, local.a_launch.operation_id)
+            .await?;
+    let worker =
+        super::tests::advance_to_running_via_http(&control, broker, &reserved, &intent).await?;
+    let (status, _) = stop(
+        &public,
+        &local.a_launcher,
+        TENANT_A,
+        &local.a_launch.session_id,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let transitions = fixture.events_of_kind(TENANT_A, "control.worker.transition")?;
+    check(&worker)?;
+    let admin = &local.a_administrator;
+    let context = offered_context(&public, admin, TENANT_A, "administration").await;
+    let read = |path| call(&public, "GET", path, &admin.bearer, Some(&context), None);
+    let (status, quota) = read("/api/v1/human/admin/quota").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(quota["quota"]["held_workers"], "1");
+    let (status, usage) = read("/api/v1/human/admin/usage?limit=10").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(usage["items"].as_array().unwrap().is_empty());
+    assert_eq!(
+        fixture.events_of_kind(TENANT_A, "control.worker.transition")?,
+        transitions
+    );
+    Ok(())
+}
+
 fn material_path(launch: uuid::Uuid) -> String {
     OwnedExecutionTargetV1::launch(Operation::LaunchMaterial, launch)
         .unwrap()

@@ -97,7 +97,7 @@ async fn run_cli(args: &[String], phase: &str) -> Result<Output> {
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .args(args);
-    for key in ["HOME", "XDG_RUNTIME_DIR"] {
+    for key in ["HOME", "XDG_RUNTIME_DIR", "TMPDIR"] {
         if let Some(value) = std::env::var_os(key) {
             cmd.env(key, value);
         }
@@ -565,6 +565,20 @@ async fn prepare_and_launch(
     personal_ctx: &str,
     target_id: Uuid,
 ) -> Result<Uuid> {
+    Ok(
+        prepare_and_launch_receipt(client, origin, bearer, personal_ctx, target_id)
+            .await?
+            .operation_id,
+    )
+}
+
+async fn prepare_and_launch_receipt(
+    client: &reqwest::Client,
+    origin: &str,
+    bearer: &str,
+    personal_ctx: &str,
+    target_id: Uuid,
+) -> Result<agentsandbox::control::session_control::SessionLaunchReceiptV1> {
     let post_retry = |url: String, body: Value, label: &'static str| async move {
         for attempt in 0..8 {
             let res = client
@@ -607,7 +621,7 @@ async fn prepare_and_launch(
     .await?;
 
     let launch_op = Uuid::new_v4();
-    let _launch = post_retry(
+    let launch = post_retry(
         format!("{origin}/api/v1/human/owned/sessions/launch"),
         json!({
             "version": 1,
@@ -620,7 +634,7 @@ async fn prepare_and_launch(
         "launch",
     )
     .await?;
-    Ok(launch_op)
+    Ok(serde_json::from_value(launch)?)
 }
 
 async fn broker_decide(
@@ -2198,6 +2212,23 @@ async fn owned_native_activity_channel_records_and_gates_offline_e2e() -> Result
 #[tokio::test]
 #[ignore = "requires local Docker daemon and agentsandbox-worker:local image"]
 async fn owned_native_cli_export_authority_and_replay_e2e() -> Result<()> {
+    owned_cli_cases(&[CliCase::ExportGranted, CliCase::ExportDenied]).await
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker daemon and a pinned local worker image"]
+async fn owned_native_full3_personal_stop_settles_original_attempt_e2e() -> Result<()> {
+    owned_cli_cases(&[CliCase::PersonalStop]).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CliCase {
+    ExportGranted,
+    ExportDenied,
+    PersonalStop,
+}
+
+async fn owned_cli_cases(cases: &[CliCase]) -> Result<()> {
     use sha2::{Digest, Sha256};
     use std::collections::BTreeSet;
 
@@ -2259,7 +2290,8 @@ async fn owned_native_cli_export_authority_and_replay_e2e() -> Result<()> {
     let pre_volumes = list_volumes().await?;
     let owned_namespace_prefixes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
 
-    let run_case = |grant_export: bool| {
+    let run_case = |case: CliCase| {
+        let grant_export = case != CliCase::ExportDenied;
         let cli_bin = cli_bin.clone();
         let docker_bin = docker_bin.clone();
         let endpoint = endpoint.clone();
@@ -2267,14 +2299,22 @@ async fn owned_native_cli_export_authority_and_replay_e2e() -> Result<()> {
         let image_id = image_id.clone();
         let owned_namespace_prefixes = owned_namespace_prefixes.clone();
         async move {
-            let root = private_tempdir()?;
+            // Keep the native Full3 role socket below Darwin's sockaddr_un limit.
+            let root = tempfile::Builder::new()
+                .prefix("v1-")
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()?;
             let root_path = root.path().canonicalize()?;
             let install_dir = root_path.join("installation");
-            let worker_argv = vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                "printf 'CLI-EXPORT-OK\\n' > /workspace/exported-by-worker.txt".into(),
-            ];
+            let worker_argv = match case {
+                CliCase::PersonalStop => vec!["/bin/sleep".into(), "450".into()],
+                CliCase::ExportGranted | CliCase::ExportDenied => vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf 'CLI-EXPORT-OK\\n' > /workspace/exported-by-worker.txt".into(),
+                ],
+            };
+            let worker_timeout = if case == CliCase::PersonalStop { 600 } else { 120 };
             let policy = Policy {
                 allowed_argv: vec![worker_argv.clone()],
                 ..Policy::default()
@@ -2442,6 +2482,7 @@ async fn owned_native_cli_export_authority_and_replay_e2e() -> Result<()> {
                 cmd.env_clear()
                     .env("PATH", "/usr/local/bin:/usr/bin:/bin")
                     .env("HOME", &root_path)
+                    .env("TMPDIR", std::env::temp_dir())
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped())
@@ -2616,7 +2657,7 @@ async fn owned_native_cli_export_authority_and_replay_e2e() -> Result<()> {
                         "policy_profile": "strict",
                         "network": "none",
                         "allow_rootful_runtime": true,
-                        "max_timeout_seconds": 120,
+                        "max_timeout_seconds": worker_timeout,
                         "allow_capture_output": false,
                         "managed_clients": false,
                         "providers_file": null,
@@ -2685,7 +2726,7 @@ async fn owned_native_cli_export_authority_and_replay_e2e() -> Result<()> {
                             cpu_millis: 2000,
                             memory_bytes: 1_073_741_824,
                             pids_limit: 256,
-                            timeout_seconds: 120,
+                            timeout_seconds: worker_timeout,
                             restart_policy: RestartPolicyV1::No,
                             workspace_import_policy_version: 1,
                             capture_output: false,
@@ -2717,7 +2758,19 @@ async fn owned_native_cli_export_authority_and_replay_e2e() -> Result<()> {
             .await?;
 
             // 5. Start real owned gateway AND real owned `broker serve`.
-            let gw = start_gateway(gw_addr.to_string()).await?;
+            let mut gw = start_gateway(if case == CliCase::PersonalStop {
+                "127.0.0.1:0".to_owned()
+            } else {
+                gw_addr.to_string()
+            })
+            .await?;
+            let reply_cut = if case == CliCase::PersonalStop {
+                let cut = owned_post_stop::ReplyCut::start(gw_addr, gw.origin.clone()).await?;
+                gw.origin = gw_origin.clone();
+                Some(cut)
+            } else {
+                None
+            };
             let mut broker_child = Command::new(&cli_bin)
                 .args(["broker", "serve", "--config"])
                 .arg(&registry_file)
@@ -2792,7 +2845,7 @@ async fn owned_native_cli_export_authority_and_replay_e2e() -> Result<()> {
                 };
 
                 // Launch session via real HTTP API, execute via real `broker execute-launch`!
-                let launch_op = prepare_and_launch(
+                let launch = prepare_and_launch_receipt(
                     &client,
                     &gw.origin,
                     &operator_bearer,
@@ -2808,7 +2861,7 @@ async fn owned_native_cli_export_authority_and_replay_e2e() -> Result<()> {
                     "--profile".into(),
                     "local".into(),
                     "--launch-operation-id".into(),
-                    launch_op.to_string(),
+                    launch.operation_id.to_string(),
                 ])
                 .await?;
                 ensure!(
@@ -2822,6 +2875,15 @@ async fn owned_native_cli_export_authority_and_replay_e2e() -> Result<()> {
                     .as_str()
                     .with_context(|| format!("execute-launch operation_id missing: {accepted}"))?
                     .to_owned();
+                if let Some(cut) = &reply_cut {
+                    return cut.verify(
+                        &client,
+                        &gw.origin,
+                        &operator_bearer,
+                        &launch,
+                        &install_dir.join("events.sqlite"),
+                    ).await;
+                }
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
                 let mut last_seen_rev: Option<(u64, String)> = None;
                 loop {
@@ -3146,16 +3208,26 @@ async fn owned_native_cli_export_authority_and_replay_e2e() -> Result<()> {
             }
             let _ = timeout(Duration::from_secs(15), broker_child.wait()).await;
             let _ = gw.stop().await;
+            if case == CliCase::PersonalStop {
+                owned_post_stop::remove_fixture_worker(
+                    &docker_bin,
+                    &endpoint,
+                    ns_parsed,
+                    &install_dir.join("events.sqlite"),
+                )
+                .await?;
+            }
             test_result
         }
     };
 
-    let allowed_res = run_case(true).await;
-    let denied_res = if allowed_res.is_ok() {
-        run_case(false).await
-    } else {
-        Ok(())
-    };
+    let mut result = Ok(());
+    for case in cases {
+        result = run_case(*case).await;
+        if result.is_err() {
+            break;
+        }
+    }
 
     // Unconditionally clean up ONLY Docker volumes owned by this test's fresh control namespaces.
     let owned_prefixes = owned_namespace_prefixes
@@ -3171,10 +3243,11 @@ async fn owned_native_cli_export_authority_and_replay_e2e() -> Result<()> {
         }
     }
 
-    denied_res?;
-    allowed_res?;
-    Ok(())
+    result
 }
+
+#[path = "support/native_post_stop.rs"]
+mod owned_post_stop;
 
 fn volume_cleanup_candidates<'a>(
     owned_namespace_prefixes: &[String],

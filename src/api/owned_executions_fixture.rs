@@ -4,6 +4,8 @@
 //! come from the real offline enrollment (backup proof, durable plan, grant
 //! and digest-only binding), with the control stopped, before the gateway
 //! opens the same union and rebuilds its candidate index.
+#[cfg(unix)]
+pub(crate) use super::stop_tests::with_stopped_owned_worker_for_test;
 use super::*;
 use crate::{
     audit::HumanSourceAccess,
