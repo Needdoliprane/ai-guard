@@ -326,7 +326,8 @@ async function main() {
     }
     await record("exit_" + index, async () => {
       const observed = await waitMarker("engine-exit" + index, 120000);
-      check(observed.id === engine.id && observed.session === session && observed.exit === (ready.mode === "uncertain" ? 0 : 137) && observed.restart_count === 0, "WRONG_ENGINE_EXIT");
+      const oneStart = observed.restart_count === 0 || (observed.source === "docker_start_and_die_events" && observed.starts_observed === 1);
+      check(observed.id === engine.id && observed.session === session && observed.exit === (ready.mode === "uncertain" ? 0 : 137) && oneStart, "WRONG_ENGINE_EXIT");
       return observed;
     });
     await admin?.context().close();
