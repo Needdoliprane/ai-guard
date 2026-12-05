@@ -1266,5 +1266,8 @@ fn owned_conversation_store16_reopens_with_its_native_limits_and_verified_delive
 #[path = "owned_conversation_deadline_tests.rs"]
 mod historical_deadline;
 
+#[path = "owned_conversation_expiry_fence_tests.rs"]
+mod expiry_fence;
+
 #[path = "owned_conversation_oidc_tests.rs"]
 mod oidc;
