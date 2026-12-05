@@ -30,8 +30,10 @@ function sameChannel(previous: SessionConversationViewV1, current: SessionConver
 
 function deliveryRow(message: MessageDelivery) {
   const timeline = el("ol", "sc-timeline");
-  for (const step of message.steps) {
-    const point = el("li", "", el("strong", "", DELIVERY_STEP_TEXT[step.state]), el("span", "mono", `Reçu ${step.audit_seq}`));
+  for (const [index, step] of message.steps.entries()) {
+    const shared = step.state === "delivery_uncertain" && step.audit_seq === message.steps[index - 1]?.audit_seq;
+    const point = el("li", "", el("strong", "", DELIVERY_STEP_TEXT[step.state]),
+      el("span", "mono", `${shared ? "Dernier reçu" : "Reçu"} ${step.audit_seq}`));
     point.dataset.deliveryState = step.state;
     timeline.append(point);
   }

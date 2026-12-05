@@ -522,6 +522,13 @@ test("le canal relit la chronologie de chaque consigne et conserve l’époque d
   assert.match(root.textContent, /consignes plus anciennes/i);
   assert.equal(byKey("sm-send"), undefined);
   assert.equal(byKey("sc-compose-new"), undefined);
+
+  facts = { ...facts, closed_reason: "attempt_ended", messages: [{ ...second, closed_reason: "attempt_ended", steps: [
+    ...second.steps.slice(0, 2), { state: "transmitted", audit_seq: 43 }, { state: "delivery_uncertain", audit_seq: 43 },
+  ] }] };
+  click("sc-refresh"); await tick();
+  const uncertain = root.descendants().find(node => node.dataset.deliveryState === "delivery_uncertain");
+  assert.match(uncertain.textContent, /Dernier reçu 43/);
 });
 
 test("une relecture automatique laisse le brouillon et le focus intacts puis suspend l’envoi après STOP", async t => {
