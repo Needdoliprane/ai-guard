@@ -186,3 +186,13 @@ form.human-register-tools > .muted:not(:empty) { flex-basis: 100%; }
 
 .human-registry-scope { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; padding: 14px 18px 8px; font-size: 13px; }
 .human-register-help > .button { margin-top: 8px; }
+
+.sl-mode-choice { display: flex; align-items: center; gap: 8px; min-height: 36px; cursor: pointer; }
+.sl-mode-choice input { width: 18px; height: 18px; }
+.sc-history { min-width: 0; border-top: 1px solid var(--line); padding-top: 16px; }
+.sc-history h3, .sc-message h4 { margin: 0; }
+.sc-messages { padding: 0; list-style: none; }
+.sc-message { border-top: 1px solid var(--line); padding: 12px 0; overflow-wrap: anywhere; }
+.sc-timeline { display: grid; gap: 4px; padding-inline-start: 1.5rem; }
+.sc-timeline li { padding: 3px 0; }
+.sc-timeline .mono { display: inline-block; margin-inline-start: .7rem; color: var(--muted); font-size: 12px; }

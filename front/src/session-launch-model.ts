@@ -41,10 +41,26 @@ export const SESSION_LAUNCH_BODY_BYTES = 4096;
 /** The preparation deadline must lie in the future; the control revalidates it against its own clock. */
 export const SESSION_PREPARE_TTL_MS = 10 * 60 * 1000;
 
+export interface ConversationLaunchMode {
+  profile: "broker_execution_owned_v2";
+  protocol: "deterministic_peer_v1" | "codex_app_server_v2" | "claude_stream_json";
+  client_revision: string;
+}
+
+export function parseConversationLaunchMode(value: unknown): ConversationLaunchMode {
+  closed(value, ["profile", "protocol", "client_revision"]);
+  require(value.profile === "broker_execution_owned_v2" &&
+    (value.protocol === "deterministic_peer_v1" || value.protocol === "codex_app_server_v2" || value.protocol === "claude_stream_json") &&
+    boundedText(value.client_revision, 128));
+  return { profile: value.profile, protocol: value.protocol, client_revision: value.client_revision };
+}
+
 export interface SessionLaunchTarget {
   launch_target_id: string;
   revision: string;
   display_name: string | null;
+  conversation?: ConversationLaunchMode;
+  conversation_unavailable?: boolean;
 }
 export interface SessionLaunchTargetPage {
   version: 1;
@@ -67,12 +83,20 @@ export function parseSessionTargets(value: unknown): SessionLaunchTargetPage {
   closed(value.read_receipt, ["request_id", "audit_event_id", "received_at"]);
   require(canonicalUuid(value.read_receipt.request_id) && canonicalUuid(value.read_receipt.audit_event_id) && instant(value.read_receipt.received_at));
   const items = value.items.map((item): SessionLaunchTarget => {
-    closed(item, ["launch_target_id", "revision", "display_name"]);
+    const fields = ["launch_target_id", "revision", "display_name"];
+    require(object(item));
+    if (Object.hasOwn(item, "conversation")) fields.push("conversation");
+    if (Object.hasOwn(item, "conversation_unavailable")) fields.push("conversation_unavailable");
+    closed(item, fields);
     require(canonicalUuid(item.launch_target_id) && typeof item.revision === "string" && /^[1-9][0-9]{0,18}$/.test(item.revision) &&
       BigInt(item.revision) <= 9223372036854775807n && (item.display_name === null || typeof item.display_name === "string" &&
         Array.from(item.display_name).length <= 64 && item.display_name === item.display_name.trim() &&
         /^[\p{Alphabetic}\p{Number} .'’()-]+$/u.test(item.display_name)));
-    return { launch_target_id: item.launch_target_id, revision: item.revision, display_name: item.display_name };
+    require(!Object.hasOwn(item, "conversation_unavailable") || typeof item.conversation_unavailable === "boolean" &&
+      (!item.conversation_unavailable || !Object.hasOwn(item, "conversation")));
+    return { launch_target_id: item.launch_target_id, revision: item.revision, display_name: item.display_name,
+      ...(typeof item.conversation_unavailable === "boolean" && { conversation_unavailable: item.conversation_unavailable }),
+      ...(Object.hasOwn(item, "conversation") && { conversation: parseConversationLaunchMode(item.conversation) }) };
   });
   require(new Set(items.map(item => item.launch_target_id)).size === items.length);
   return { version: 1, context_id: value.context_id, authorization_version: value.authorization_version, count_scope: "page",
@@ -83,11 +107,13 @@ export function parseSessionTargets(value: unknown): SessionLaunchTargetPage {
 /** The exact retained intent of one preparation. `expected_target_revision` is the revision the caller read. */
 export interface SessionPrepareRequest {
   version: 1; operation_id: string; launch_target_id: string; expected_target_revision: TargetRevision; expires_at: string;
+  conversation?: ConversationLaunchMode;
 }
 /** The durable receipt of one retained preparation. It confers no grant, reservation or start claim by itself. */
 export interface SessionPrepareReceipt {
   version: 1; operation_id: string; preparation_id: string; launch_target_id: string; target_revision: TargetRevision;
   input_hash: string; expires_at: string; audit_seq: number; audit_hash: string; replayed: boolean;
+  conversation?: ConversationLaunchMode;
 }
 /** The exact launch commit of one retained preparation, consumed by reference and exact fingerprint. */
 export interface SessionLaunchRequest {
@@ -117,7 +143,8 @@ export function sessionPrepareBody(request: SessionPrepareRequest): string {
   require(request.version === 1 && canonicalUuid(request.operation_id) && canonicalUuid(request.launch_target_id) &&
     targetRevision(request.expected_target_revision) && instant(request.expires_at, 40));
   const body = bodyWithRevision({ version: 1, operation_id: request.operation_id, launch_target_id: request.launch_target_id,
-    expires_at: request.expires_at }, request.expected_target_revision);
+    expires_at: request.expires_at,
+    ...(request.conversation !== undefined && { conversation: parseConversationLaunchMode(request.conversation) }) }, request.expected_target_revision);
   require(new TextEncoder().encode(body).length <= SESSION_LAUNCH_BODY_BYTES);
   return body;
 }
@@ -133,8 +160,14 @@ export function sessionLaunchBody(request: SessionLaunchRequest): string {
 }
 
 /** The receipt answers exactly the operation and target the request named; a divergent receipt is a contract break. */
-export function parseSessionPrepareReceipt(value: unknown, expected: { operationId: string; launchTargetId?: string; targetRevision?: TargetRevision }): SessionPrepareReceipt {
-  closed(value, ["version", "operation_id", "preparation_id", "launch_target_id", "target_revision", "input_hash", "expires_at", "audit_seq", "audit_hash", "replayed"]);
+export function parseSessionPrepareReceipt(value: unknown, expected: { operationId: string; launchTargetId?: string;
+  targetRevision?: TargetRevision; conversation?: ConversationLaunchMode | null }): SessionPrepareReceipt {
+  const fields = ["version", "operation_id", "preparation_id", "launch_target_id", "target_revision", "input_hash", "expires_at", "audit_seq", "audit_hash", "replayed"];
+  if (object(value) && Object.hasOwn(value, "conversation")) fields.push("conversation");
+  closed(value, fields);
+  const selected = Object.hasOwn(value, "conversation") ? parseConversationLaunchMode(value.conversation) : undefined;
+  if (expected.conversation !== undefined) require(selected?.profile === expected.conversation?.profile &&
+    selected?.protocol === expected.conversation?.protocol && selected?.client_revision === expected.conversation?.client_revision);
   require(value.version === 1 && canonicalUuid(value.operation_id) && value.operation_id === expected.operationId &&
     boundedText(value.preparation_id, 256) && canonicalUuid(value.launch_target_id) &&
     (expected.launchTargetId === undefined || value.launch_target_id === expected.launchTargetId) &&
@@ -142,7 +175,7 @@ export function parseSessionPrepareReceipt(value: unknown, expected: { operation
     auditSeq(value.audit_seq) && hex64(value.audit_hash) && typeof value.replayed === "boolean");
   return { version: 1, operation_id: value.operation_id, preparation_id: value.preparation_id, launch_target_id: value.launch_target_id,
     target_revision: value.target_revision, input_hash: value.input_hash, expires_at: value.expires_at,
-    audit_seq: value.audit_seq, audit_hash: value.audit_hash, replayed: value.replayed };
+    audit_seq: value.audit_seq, audit_hash: value.audit_hash, replayed: value.replayed, ...(selected && { conversation: selected }) };
 }
 function conversation(value: unknown, expected: { sessionId: string; launchTargetId: string; targetRevision: TargetRevision }): SessionConversationBinding {
   closed(value, ["version", "tenant_id", "source_id", "session_id", "launch_target_id", "target_revision", "broker_id", "broker_incarnation",

@@ -7,6 +7,7 @@
 // acknowledged (an exact correlated official protocol response) != unknown (possible emission, no reconcilable ack).
 // None of these states means the instruction was executed.
 import { HumanContractError, boundedText, object, uuid, type HumanContext } from "./human-model.ts";
+import { parseConversationLaunchMode, type ConversationLaunchMode } from "./session-launch-model.ts";
 import { can } from "./access-model.ts";
 
 function require(condition: unknown): asserts condition { if (!condition) throw new HumanContractError(); }
@@ -115,15 +116,73 @@ export function parseSessionMessageReceipt(value: unknown, expected: { operation
     audit_seq: value.audit_seq, audit_hash: value.audit_hash, replayed: value.replayed };
 }
 
+export const DELIVERY_STEP_TEXT = {
+  queued: "En file",
+  emission_authorized: "Émission autorisée",
+  transmitted: "Transmis au worker",
+  acknowledged: "Accusé par le client",
+  turn_result: "Résultat du tour",
+  delivery_uncertain: "Livraison incertaine",
+  interrupted_by_stop: "Interrompu par STOP",
+  late_acknowledgement: "Accusé tardif",
+} as const;
+export type DeliveryStep = keyof typeof DELIVERY_STEP_TEXT;
+export const CHANNEL_CLOSE_TEXT = {
+  stop: "STOP", expired: "échéance atteinte", rights_revoked: "droits retirés",
+  broker_rotated: "rotation du broker", attempt_ended: "fin de tentative", channel_lost: "canal perdu",
+} as const;
+type CloseReason = keyof typeof CHANNEL_CLOSE_TEXT;
+export interface MessageDelivery {
+  operation_id: string; input_epoch: number; steps: { state: DeliveryStep; audit_seq: number }[];
+  closed_reason?: CloseReason | null;
+}
+
+function closeReason(value: unknown): CloseReason | null {
+  require(value === null || typeof value === "string" && Object.hasOwn(CHANNEL_CLOSE_TEXT, value));
+  return value as CloseReason | null;
+}
+
+function messageDeliveries(value: unknown, channelEpoch: number): MessageDelivery[] {
+  require(Array.isArray(value) && value.length <= 32);
+  const seen = new Set<string>();
+  return value.map(message => {
+    require(object(message));
+    const fields = ["operation_id", "input_epoch", "steps"];
+    if (Object.hasOwn(message, "closed_reason")) fields.push("closed_reason");
+    closed(message, fields);
+    require(isNonNilCanonicalUuid(message.operation_id) && !seen.has(message.operation_id) &&
+      epochNumber(message.input_epoch) && message.input_epoch <= channelEpoch &&
+      Array.isArray(message.steps) && message.steps.length > 0 && message.steps.length <= Object.keys(DELIVERY_STEP_TEXT).length);
+    seen.add(message.operation_id);
+    let previous = -1;
+    const steps = message.steps.map((step, index) => {
+      closed(step, ["state", "audit_seq"]);
+      require(typeof step.state === "string" && Object.hasOwn(DELIVERY_STEP_TEXT, step.state) &&
+        (index !== 0 || step.state === "queued") && auditSeq(step.audit_seq) && step.audit_seq >= previous);
+      previous = step.audit_seq;
+      return { state: step.state as DeliveryStep, audit_seq: step.audit_seq };
+    });
+    return { operation_id: message.operation_id, input_epoch: message.input_epoch, steps,
+      ...(Object.hasOwn(message, "closed_reason") && { closed_reason: closeReason(message.closed_reason) }) };
+  });
+}
+
 /** Current channel facts returned to the authorized owner by the control. */
 export interface SessionConversationViewV1 {
   version: 1; tenant_id: string; source_id: string; session_id: string; input_epoch: number;
   provider: string | null; protocol: string | null; expires_at: string;
   status: "prepared" | "active" | "closed";
+  conversation?: ConversationLaunchMode;
+  messages?: MessageDelivery[];
+  messages_truncated?: boolean;
+  closed_reason?: CloseReason | null;
 }
 
 export function parseSessionConversation(value: unknown, sessionId: string, tenantId: string): SessionConversationViewV1 {
-  closed(value, ["version", "tenant_id", "source_id", "session_id", "input_epoch", "provider", "protocol", "expires_at", "status"]);
+  require(object(value));
+  const fields = ["version", "tenant_id", "source_id", "session_id", "input_epoch", "provider", "protocol", "expires_at", "status"];
+  for (const key of ["conversation", "messages", "messages_truncated", "closed_reason"]) if (Object.hasOwn(value, key)) fields.push(key);
+  closed(value, fields);
   const { version, tenant_id, source_id, session_id, input_epoch, provider, protocol, expires_at, status } = value;
   require(version === 1 && tenant_id === tenantId && boundedText(tenant_id, 128) && boundedText(source_id, 256) &&
     isNonNilCanonicalUuid(session_id) && session_id === sessionId && epochNumber(input_epoch) &&
@@ -131,7 +190,14 @@ export function parseSessionConversation(value: unknown, sessionId: string, tena
     boundedText(expires_at, 40) && /^\d{4}-\d\d-\d\dT.+(?:Z|[+-]\d\d:\d\d)$/.test(expires_at) && Number.isFinite(Date.parse(expires_at)) &&
     (status === "prepared" || status === "active" || status === "closed") &&
     (status !== "active" || provider !== null && protocol !== null));
-  return { version, tenant_id, source_id, session_id, input_epoch, provider, protocol, expires_at, status };
+  require(!Object.hasOwn(value, "messages_truncated") || typeof value.messages_truncated === "boolean");
+  const conversation = Object.hasOwn(value, "conversation") ? parseConversationLaunchMode(value.conversation) : undefined;
+  require(!conversation || status !== "active" || protocol === conversation.protocol);
+  return { version, tenant_id, source_id, session_id, input_epoch, provider, protocol, expires_at, status,
+    ...(conversation && { conversation }),
+    ...(Object.hasOwn(value, "messages") && { messages: messageDeliveries(value.messages, input_epoch) }),
+    ...(typeof value.messages_truncated === "boolean" && { messages_truncated: value.messages_truncated }),
+    ...(Object.hasOwn(value, "closed_reason") && { closed_reason: closeReason(value.closed_reason) }) };
 }
 
 export const sessionMessageUrls = {
@@ -155,13 +221,13 @@ export function sessionMessageAvailable(context: HumanContext | null): boolean {
 
 /** Truthful, distinct delivery labels. None of these states means the instruction was executed. */
 export const MESSAGE_STATUS_TEXT: Readonly<Record<SessionMessageStatus, string>> = {
-  queued: "Enregistrée durablement (queued). Aucune trame n’a encore été écrite au canal.",
+  queued: "Enregistrée durablement (queued). Ce reçu confirme la mise en file.",
   transmitted: "Trame complète écrite au canal exact (transmitted). Aucune réponse officielle corrélée n’est encore reçue.",
-  acknowledged: "Réponse officielle corrélée reçue (acknowledged). Le fournisseur a accepté l’entrée.",
+  acknowledged: "Réponse officielle corrélée reçue (acknowledged). Le client a accusé réception de l’entrée.",
   unknown: "Émission possible sans réponse réconciliable (unknown). La livraison reste incertaine ; aucun renvoi automatique.",
 };
 export const MESSAGE_STATUS_BADGE: Readonly<Record<SessionMessageStatus, string>> = {
   queued: "neutral", transmitted: "blue", acknowledged: "teal", unknown: "amber",
 };
 export const MESSAGE_NOT_EXECUTED = "Aucun de ces états ne signifie que la consigne a été exécutée. L’exécution observée reste un fait distinct, non prouvé ici.";
-export const MESSAGE_UNKNOWN_WARNING = "Une émission a pu avoir lieu sans réponse réconciliable : l’incertitude est conservée et la consigne n’est jamais renvoyée automatiquement. Réessayer reprend la même opération.";
+export const MESSAGE_UNKNOWN_WARNING = "Une émission a pu avoir lieu sans réponse réconciliable : l’incertitude est conservée et la consigne n’est jamais renvoyée automatiquement. Vous pouvez choisir de rédiger une nouvelle consigne pour un canal actif.";

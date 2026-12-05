@@ -1,6 +1,7 @@
 import { button, el } from "./dom.ts";
 import { controlTime, copyReference } from "./control-reference.ts";
 import { HumanApiError, HumanSuperseded, type HumanApiClient } from "./human-api.ts";
+import { HumanContractError } from "./human-model.ts";
 import { launchContextLost } from "./session-launch-flow.ts";
 import type { SessionLaunchTarget, SessionLaunchTargetPage } from "./session-launch-model.ts";
 
@@ -90,6 +91,7 @@ export class SessionTargetPicker {
       this.#status.textContent = error instanceof HumanApiError && error.status === 403 ?
         "La consultation des cibles est refusée dans ce contexte." :
         error instanceof HumanApiError && error.status === 429 ? "Budget de lecture atteint. Contactez l’opérateur." :
+        error instanceof HumanContractError ? error.message :
         "Liste des cibles indisponible. Relisez-la ou saisissez une référence manuellement.";
     } finally {
       if (this.#request === request) {

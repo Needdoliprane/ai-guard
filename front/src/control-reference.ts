@@ -1,8 +1,8 @@
 import { bdi, el } from "./dom.ts";
 import { formatDate } from "./format.ts";
 
-type ReferenceKind = "session" | "worker" | "broker" | "reçu";
-const nouns = { session: "de session", worker: "du worker", broker: "du broker", reçu: "du reçu" };
+type ReferenceKind = "session" | "worker" | "broker" | "reçu" | "opération";
+const nouns = { session: "de session", worker: "du worker", broker: "du broker", reçu: "du reçu", opération: "de l’opération" };
 
 /** Callers supply a published identifier from the current authorized projection. */
 export function copyReference(kind: ReferenceKind, value: string) {

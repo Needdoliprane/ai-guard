@@ -486,3 +486,81 @@ test("le Journal du canal retrouve les deux origines et un changement de context
   assert.equal(byKey("conversation-return"), undefined);
   assert.equal(byKey("journal-return"), undefined);
 });
+
+test("le canal relit la chronologie de chaque consigne et conserve l’époque d’un accusé tardif", async (t) => {
+  let facts = { ...exactFacts, messages_truncated: false, messages: [{
+    operation_id: uuid, input_epoch: 1, steps: [{ state: "queued", audit_seq: 27 }],
+  }] };
+  const { root, click, byKey } = await mount(t, () => Response.json(facts));
+  click(`resource-conversation-${secondUuid}`);
+  await tick();
+  const states = () => root.descendants().map(node => node.dataset.deliveryState).filter(Boolean);
+  assert.deepEqual(states(), ["queued"]);
+  assert.match(root.textContent, /En file.*27/);
+  facts = { ...facts, messages: [{ ...facts.messages[0], steps: [
+    ...facts.messages[0].steps, { state: "emission_authorized", audit_seq: 29 },
+    { state: "transmitted", audit_seq: 32 }, { state: "acknowledged", audit_seq: 35 }, { state: "turn_result", audit_seq: 37 },
+  ] }] };
+  click("sc-refresh"); await tick();
+  assert.deepEqual(states(), ["queued", "emission_authorized", "transmitted", "acknowledged", "turn_result"]);
+  const second = { operation_id: secondUuid, input_epoch: 1, steps: [
+    { state: "queued", audit_seq: 40 }, { state: "emission_authorized", audit_seq: 41 },
+    { state: "delivery_uncertain", audit_seq: 42 },
+  ] };
+  facts = { ...facts, messages: [...facts.messages, second] };
+  click("sc-refresh"); await tick();
+  assert.match(root.textContent, /Livraison incertaine/);
+  click("sc-compose-new");
+  assert.equal(document.activeElement, byKey("sm-content"));
+  assert.equal(byKey("sm-content").value, "");
+  facts = { ...facts, status: "closed", closed_reason: "stop", messages_truncated: true, messages: [
+    { ...second, closed_reason: "stop", steps: [...second.steps, { state: "late_acknowledgement", audit_seq: 45 }] },
+  ] };
+  click("sc-refresh"); await tick();
+  assert.match(root.textContent, /Époque 1 fermée.*STOP/);
+  assert.match(root.textContent, /Accusé tardif/);
+  assert.match(root.textContent, /consignes plus anciennes/i);
+  assert.equal(byKey("sm-send"), undefined);
+  assert.equal(byKey("sc-compose-new"), undefined);
+});
+
+test("une relecture automatique laisse le brouillon et le focus intacts puis suspend l’envoi après STOP", async t => {
+  const now = Date.parse("2026-11-26T20:00:00Z");
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  const held = Promise.withResolvers();
+  let reads = 0;
+  const initial = { ...exactFacts, protocol: "deterministic_peer_v1",
+    conversation: { profile: "broker_execution_owned_v2", protocol: "deterministic_peer_v1", client_revision: "1" }, messages_truncated: false, messages: [{
+    operation_id: uuid, input_epoch: 1, steps: [{ state: "queued", audit_seq: 27 }],
+  }] };
+  const closed = { ...initial, status: "closed", closed_reason: "stop", messages: [
+    { ...initial.messages[0], closed_reason: "stop", steps: [...initial.messages[0].steps, { state: "interrupted_by_stop", audit_seq: 30 }] },
+  ] };
+  const { root, click, byKey, calls } = await mount(t, () => {
+    reads++;
+    if (reads === 2) return held.promise;
+    return Response.json(reads === 1 ? initial : closed);
+  });
+  click(`resource-conversation-${secondUuid}`); await tick();
+  click("sc-select");
+  const field = byKey("sm-content");
+  field.focus(); field.value = "é🐙"; field.dispatchEvent(new Event("input"));
+  t.mock.timers.tick(5000); await tick();
+  assert.equal(reads, 2);
+  assert.equal(byKey("sm-content"), field);
+  assert.equal(document.activeElement, field);
+  held.resolve(Response.json({ ...initial, messages: [{ ...initial.messages[0], steps: [
+    ...initial.messages[0].steps, { state: "emission_authorized", audit_seq: 28 },
+  ] }] }));
+  await tick();
+  assert.equal(byKey("sm-content"), field);
+  assert.equal(field.value, "é🐙");
+  assert.equal(document.activeElement, field);
+  assert.match(root.textContent, /6 \/ 8192 octets/);
+  t.mock.timers.tick(5000); await tick();
+  assert.equal(byKey("sm-content"), undefined);
+  assert.match(root.textContent, /Interrompu par STOP/);
+  t.mock.timers.tick(60000); await tick();
+  assert.equal(reads, 3);
+  assert.deepEqual(calls.map(call => call.method), ["GET", "GET", "GET"]);
+});

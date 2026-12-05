@@ -389,7 +389,7 @@ export class HumanApiClient {
     try {
       const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES, true);
       return this.#finishRead(parseSessionPrepareReceipt(body.value, { operationId: request.operation_id,
-        launchTargetId: request.launch_target_id, targetRevision: request.expected_target_revision }), snapshot, signal);
+        launchTargetId: request.launch_target_id, targetRevision: request.expected_target_revision, conversation: request.conversation ?? null }), snapshot, signal);
     } catch (error) {
       if (!(error instanceof HumanContractError)) throw error;
       throw new HumanApiError(502, "prepare_receipt_unavailable", "Le reçu de préparation ne peut pas être vérifié.", "retry");

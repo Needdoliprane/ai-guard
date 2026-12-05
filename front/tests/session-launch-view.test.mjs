@@ -387,3 +387,48 @@ test("une relecture manuelle achevée après retrait du contexte ne restaure auc
   resolveRead(prepareReceipt(uuid)); await tick();
   assert.equal(byKey(view, "sl-launch"), undefined);
 });
+
+test("la sélection de la cible et l’activation explicite du mode épinglent protocole et révision", async (t) => {
+  installNodes(t);
+  const conversation = { profile: "broker_execution_owned_v2", protocol: "deterministic_peer_v1", client_revision: "1" };
+  const requests = [];
+  const view = new SessionLaunchView({ context: launchContext(), onReadStateChange() {}, onAccessDoubt() {},
+    api: {
+      sessionTargets: async () => targetPage([{ ...target, conversation }]),
+      sessionPrepare: async request => { requests.push(request); return prepareReceipt(request.operation_id); },
+      sessionLaunch: async () => assert.fail("pas de lancement implicite"),
+    } });
+  t.after(() => view.close());
+  view.start(); await tick();
+  const choose = byKey(view, "sl-target-choice");
+  choose.value = secondUuid; choose.dispatchEvent(new Event("change"));
+  assert.equal(byKey(view, "sl-prepare").disabled, true);
+  view.element.querySelector("form").dispatchEvent(new Event("submit"));
+  assert.equal(requests.length, 0);
+  assert.match(view.element.textContent, /deterministic_peer_v1/);
+  const mode = byKey(view, "sl-conversation-mode");
+  mode.checked = true; mode.dispatchEvent(new Event("change"));
+  byKey(view, "sl-prepare").click(); await tick();
+  assert.deepEqual(requests[0].conversation, conversation);
+  assert.equal(mode.disabled, true);
+});
+
+test("une conversation sans annonce compatible bloque la préparation, y compris au clavier", async t => {
+  installNodes(t);
+  let submits = 0;
+  const view = new SessionLaunchView({ context: launchContext(), onReadStateChange() {}, onAccessDoubt() {},
+    api: {
+      sessionTargets: async () => targetPage([{ ...target, conversation_unavailable: true }]),
+      sessionPrepare: async () => { submits++; return prepareReceipt(uuid); },
+      sessionLaunch: async () => assert.fail("pas de lancement implicite"),
+    } });
+  t.after(() => view.close());
+  view.start(); await tick();
+  const select = byKey(view, "sl-target-choice");
+  select.value = secondUuid; select.dispatchEvent(new Event("change"));
+  assert.match(view.element.textContent, /broker n’a pas annoncé un adaptateur conversationnel compatible/);
+  assert.equal(byKey(view, "sl-conversation-mode").disabled, true);
+  assert.equal(byKey(view, "sl-prepare").disabled, true);
+  view.element.querySelector("form").dispatchEvent(new Event("submit"));
+  assert.equal(submits, 0);
+});
