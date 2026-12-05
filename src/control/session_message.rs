@@ -50,6 +50,7 @@ fn deserialize_optional_jsonrpc<'de, D: serde::Deserializer<'de>>(
 }
 
 pub mod claude;
+pub mod peer;
 
 /// Upper bound of one framed conversation line (request or response). A frame
 /// beyond this bound is refused, never partially written or read.
