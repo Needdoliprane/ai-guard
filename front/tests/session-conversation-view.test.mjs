@@ -564,3 +564,20 @@ test("une relecture automatique laisse le brouillon et le focus intacts puis sus
   assert.equal(reads, 3);
   assert.deepEqual(calls.map(call => call.method), ["GET", "GET", "GET"]);
 });
+
+test("une liaison v2 préparée sans messages publiés se relit jusqu’à son activation", async t => {
+  t.mock.timers.enable({ apis: ["Date","setTimeout"], now: Date.parse("2026-11-26T20:00:00Z") });
+  const conversation = { profile: "broker_execution_owned_v2", protocol: "deterministic_peer_v1", client_revision: "1" };
+  let reads = 0;
+  const { root, click, byKey } = await mount(t, () => {
+    reads++;
+    return Response.json({ ...exactFacts, conversation,
+      ...(reads === 1 ? { status: "prepared", input_epoch: 0, provider: null, protocol: null } : { protocol: conversation.protocol }) });
+  });
+  click(`resource-conversation-${secondUuid}`); await tick();
+  assert.match(root.textContent, /En attente de liaison/);
+  assert.equal(byKey("sm-send"), undefined);
+  t.mock.timers.tick(5000); await tick();
+  assert.equal(reads, 2);
+  assert.ok(byKey("sc-select"));
+});

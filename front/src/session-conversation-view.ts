@@ -247,8 +247,8 @@ export class SessionConversationView {
 
   #scheduleFollow(facts: SessionConversationViewV1) {
     const status = this.#status(facts);
-    if (!facts.conversation || !facts.messages || (status !== "active" && status !== "prepared")) return;
-    const pending = facts.status === "prepared" || facts.messages.some(message => {
+    if (!facts.conversation || (status !== "active" && status !== "prepared")) return;
+    const pending = facts.status === "prepared" || facts.messages?.some(message => {
       const last = message.steps.at(-1)?.state;
       return !message.closed_reason && (last === "queued" || last === "emission_authorized" || last === "transmitted" || last === "acknowledged");
     });
