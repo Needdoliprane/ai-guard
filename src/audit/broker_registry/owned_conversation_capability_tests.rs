@@ -176,7 +176,12 @@ fn conversation_prepare_and_launch_require_the_designated_brokers_current_offer(
     };
     poll(&native, &other, true);
     poll(&native, &broker, false);
-    assert!(prepare().unwrap_err().is::<ConversationNegotiationError>());
+    assert!(
+        prepare()
+            .err()
+            .expect("unavailable target at preparation")
+            .is::<ConversationNegotiationError>()
+    );
     poll(&native, &broker, true);
     let receipt = prepare().unwrap().0;
     let launch_request = SessionLaunchRequestV1 {
@@ -193,7 +198,12 @@ fn conversation_prepare_and_launch_require_the_designated_brokers_current_offer(
         store.modern_session_launch(&epoch, &source, &scope, &launch_request, generation)
     };
     poll(&native, &broker, false);
-    assert!(launch().unwrap_err().is::<ConversationNegotiationError>());
+    assert!(
+        launch()
+            .err()
+            .expect("withdrawn offer at launch")
+            .is::<ConversationNegotiationError>()
+    );
     poll(&native, &broker, true);
     assert_eq!(
         launch().unwrap().0.operation_id,
