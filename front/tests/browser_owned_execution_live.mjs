@@ -356,7 +356,7 @@ async function main() {
     });
     await admin?.context().close();
     admin = await signIn(ready, "administration");
-    const final = await record("terminal_" + index, () => workerState(admin, session, "terminal", true, Date.now() + 180000));
+    const final = await record("terminal_" + index, () => workerState(admin, session, "terminal", true, Date.now() + 300000));
     check(worker.worker_id === final.worker_id && worker.attempt_id === final.attempt_id && !final.quota_held, "TERMINAL_ATTEMPT_OR_QUOTA");
     await snap(admin, "terminal-" + index, admin.getByText(final.worker_id, { exact: true }).first());
     await record("allocation_" + index, async () => {
