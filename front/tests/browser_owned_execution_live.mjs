@@ -199,7 +199,10 @@ async function workerState(page, session, state, firstRead, deadline) {
     } catch (error) {
       // Only a named GET is retried. The browser may abort its 15 s read
       // while a debug gateway is verifying the next durable transition.
-      if (error.message !== "PRODUCT_REQUEST_ABORTED" && !error.message.startsWith("HTTP_503_")) throw error;
+      if (!["PRODUCT_REQUEST_ABORTED", "PRODUCT_RESPONSE_BODY_UNAVAILABLE"].includes(error.message) &&
+        !error.message.startsWith("HTTP_503_")) throw error;
+      report.worker_read_retries ??= [];
+      report.worker_read_retries.push({ session, state, reason: error.message });
       await sleep(1000);
       continue;
     }
