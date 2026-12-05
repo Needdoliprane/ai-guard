@@ -34,6 +34,7 @@ impl Fixture {
             capacity,
             login,
             crate::audit::fresh_tenant::FreshTenantProfile::Store15,
+            None,
         )
     }
 
@@ -41,6 +42,7 @@ impl Fixture {
         capacity: u64,
         login: Option<(PrincipalRefV1, OidcInitiatorSessionV1)>,
         profile: crate::audit::fresh_tenant::FreshTenantProfile,
+        grant_ttl: Option<chrono::Duration>,
     ) -> Self {
         let launch_login = login.as_ref().map(|(_, session)| *session);
         let native = NativeOwnedForTest::with_profile(
@@ -68,12 +70,12 @@ impl Fixture {
             ],
         );
         let authority = Uuid::new_v4();
-        let broker = enroll(
-            &native,
-            "A",
-            grant(&authority.to_string(), BrokerRuntimeKindV1::Docker),
-            BEARER,
-        );
+        let mut selected_grant = grant(&authority.to_string(), BrokerRuntimeKindV1::Docker);
+        if let Some(ttl) = grant_ttl {
+            selected_grant.not_after =
+                crate::broker_registry::format_time(chrono::Utc::now() + ttl);
+        }
+        let broker = enroll(&native, "A", selected_grant, BEARER);
         conversation_capability_tests::poll(&native, &broker, true);
         let (worker, open) = Self::worker(&native, &broker, authority, &initiator, oidc);
         Self {
@@ -751,7 +753,19 @@ fn owned_conversation_unavailable_audit_suspends_fresh_intent_and_preserves_the_
         let epoch = n.bundle().owner.try_read_epoch().unwrap();
         let access = HumanSourceAccess::read(&epoch, &s).unwrap();
         let store = n.store("A");
-        store.suspend_for_test(true);
+        let prior = f.count("control.session_message.owned_operation");
+        // Refuse the mandatory emission insert after the private intent has
+        // been written in the transaction. Neither fact can then commit.
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse_owned_emission BEFORE INSERT ON main.events
+             WHEN NEW.kind='control.session_message.emission_issued'
+             BEGIN SELECT RAISE(ABORT,'fixture audit unavailable'); END;",
+            )
+            .unwrap();
         let refused = store.owned_conversation(
             &access,
             &OwnedBrokerWindow::new(generation, BEARER),
@@ -761,13 +775,30 @@ fn owned_conversation_unavailable_audit_suspends_fresh_intent_and_preserves_the_
             &claim,
             None,
         );
-        assert!(refused.is_err());
+        assert!(matches!(refused, Err(
+            crate::broker_registry::owned_supervision::OwnedSupervisionErrorCodeV2::AuditUnavailable
+            | crate::broker_registry::owned_supervision::OwnedSupervisionErrorCodeV2::SupervisionUnavailable
+        )));
+        assert_eq!(f.count("control.session_message.owned_operation"), prior);
         assert_eq!(
             f.count(crate::audit::session_message::EMISSION_ISSUED_KIND),
             0
         );
-        store.suspend_for_test(false);
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER temp.refuse_owned_emission;")
+            .unwrap();
     }
+    assert_eq!(
+        f.read().messages[0]
+            .steps
+            .iter()
+            .map(|s| s.state)
+            .collect::<Vec<_>>(),
+        [Fact::Queued]
+    );
     let next = f.call(&claim).unwrap();
     assert_eq!(next.receipt.message_operation_id, Some(message));
     assert!(next.content.is_some());
@@ -800,6 +831,77 @@ fn owned_conversation_expired_in_flight_is_uncertain_at_the_last_observed_coordi
             .downcast_ref::<crate::workload::WorkloadFailureV1>(),
         Some(&crate::workload::WorkloadFailureV1::ClockRegression)
     );
+}
+
+#[test]
+fn owned_conversation_uses_the_shorter_broker_grant_for_read_enqueue_and_pending_delivery() {
+    use crate::audit::session_message::SessionMessageFailureV1;
+    use crate::control::session_control::SessionConversationClosureV2;
+    let f = Fixture::with_profile(
+        MAX_EVENTS,
+        None,
+        crate::audit::fresh_tenant::FreshTenantProfile::Store15,
+        Some(chrono::Duration::minutes(5)),
+    );
+    let prepared = f.read();
+    let grant = &f.broker.grant.not_after;
+    assert!(
+        crate::broker_registry::parse_time(&prepared.expires_at).unwrap()
+            > crate::broker_registry::parse_time(grant).unwrap()
+    );
+    let link = f.bind();
+    let opened = f
+        .call(&OwnedConversationRequestV2::Open(f.open.clone()))
+        .unwrap()
+        .receipt;
+    assert_eq!(&opened.expires_at, grant);
+    assert_eq!(&f.read().expires_at, grant);
+    f.send(link.input_epoch, "in flight before grant expiry")
+        .unwrap();
+    let reservation = f.call(&reserve_request(&link)).unwrap().receipt;
+    assert_eq!(&reservation.expires_at, grant);
+    assert_eq!(
+        &f.call(&state_request(&link, None))
+            .unwrap()
+            .receipt
+            .expires_at,
+        grant
+    );
+    f.native.store("A").advance_test_clock(305);
+    let expired = f.read();
+    assert_eq!(
+        expired.closed_reason,
+        Some(SessionConversationClosureV2::Expired)
+    );
+    assert_eq!(
+        expired.messages[0].steps.last().unwrap().state,
+        Fact::DeliveryUncertain
+    );
+    let refused = f
+        .send(link.input_epoch, "after the broker grant")
+        .unwrap_err();
+    assert_eq!(
+        refused.downcast_ref::<SessionMessageFailureV1>(),
+        Some(&SessionMessageFailureV1::BindingExpired)
+    );
+    assert_eq!(f.count(crate::audit::session_message::ENQUEUED_KIND), 1);
+    assert_eq!(
+        f.count(crate::audit::session_message::EMISSION_ISSUED_KIND),
+        1
+    );
+    assert_eq!(f.count(crate::audit::session_message::ACKNOWLEDGED_KIND), 0);
+    // The audited grant also fences the projection of an older binding that
+    // retained the longer session deadline, without rewriting that binding.
+    let store = f.native.store("A");
+    let (closing, deadline) = crate::audit::session_message::legacy_deadline_witness(
+        &store.db.lock().unwrap(),
+        link.session_id,
+        &prepared.expires_at,
+        store.control_now(),
+    )
+    .unwrap();
+    assert_eq!(closing, Some(SessionConversationClosureV2::Expired));
+    assert_eq!(&deadline, grant);
 }
 
 #[test]
@@ -1093,7 +1195,7 @@ fn owned_conversation_store16_reopens_with_its_native_limits_and_verified_delive
             max_retained_flows: 32,
         },
     );
-    let mut f = Fixture::with_profile(MAX_EVENTS, None, profile);
+    let mut f = Fixture::with_profile(MAX_EVENTS, None, profile, None);
     let link = f.bind();
     let message = f.send(1, "native sixteen").unwrap();
     let claim = reserve_request(&link);
