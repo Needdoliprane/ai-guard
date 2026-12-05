@@ -75,7 +75,7 @@ test("la lecture d’une préparation retenue est un GET owned par identifiant d
 });
 
 test("chaque refus du contrôle reste distinct : conflit, permission, indisponibilité", async () => {
-  for (const [status, code] of [[409, "conflict"], [403, "permission_denied"], [503, "identity_unavailable"], [400, "invalid_request"]]) {
+  for (const [status, code] of [[409, "conflict"], [409, "conversation_incompatible"], [409, "conversation_unavailable"], [403, "permission_denied"], [503, "identity_unavailable"], [400, "invalid_request"]]) {
     const client = make(async (path) => isIdentity(path) ? Response.json(launchIdentity()) : errorResponse(status, code, status === 409 ? "reread" : "retry"));
     try {
       await ready(client);
