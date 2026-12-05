@@ -248,11 +248,33 @@ pub(super) fn grant_change_failure(error: anyhow::Error) -> (StatusCode, Json<Va
     )
 }
 
+fn conversation_negotiation_failure(
+    error: &crate::audit::conversation_capability::ConversationNegotiationError,
+) -> (StatusCode, Json<Value>) {
+    use crate::audit::conversation_capability::ConversationNegotiationError::*;
+    let (code, message) = match error {
+        BrokerUnavailable => (
+            "conversation_unavailable",
+            "The designated broker has no current compatible conversation adapter. Read the launch targets again.",
+        ),
+        SelectionMismatch => (
+            "conversation_incompatible",
+            "The selected conversation protocol or client revision differs from this target. Read the launch targets again.",
+        ),
+    };
+    failure(StatusCode::CONFLICT, code, message, "reread")
+}
+
 /// Failures of a nominative launch preparation. A conflict (a divergent intent
 /// reused under one operation, or a stale target revision) asks for a re-read;
 /// a missing capability asks for the explicit migration. Everything else maps
 /// like a read. Prepare confers no grant, reservation or start claim.
 pub(super) fn session_prepare_failure(error: anyhow::Error) -> (StatusCode, Json<Value>) {
+    if let Some(reason) =
+        error.downcast_ref::<crate::audit::conversation_capability::ConversationNegotiationError>()
+    {
+        return conversation_negotiation_failure(reason);
+    }
     match error.downcast_ref::<IdentityFailureV1>() {
         Some(IdentityFailureV1::Conflict) => failure(
             StatusCode::CONFLICT,
@@ -285,6 +307,11 @@ pub(super) fn invalid_session_prepare_request() -> (StatusCode, Json<Value>) {
 /// asks for a re-read; a missing capability asks for the explicit migration.
 /// Launch creates the real grant; it never elevates from a read or admin context.
 pub(super) fn session_launch_failure(error: anyhow::Error) -> (StatusCode, Json<Value>) {
+    if let Some(reason) =
+        error.downcast_ref::<crate::audit::conversation_capability::ConversationNegotiationError>()
+    {
+        return conversation_negotiation_failure(reason);
+    }
     match error.downcast_ref::<IdentityFailureV1>() {
         Some(IdentityFailureV1::Conflict) => failure(
             StatusCode::CONFLICT,
@@ -1795,9 +1822,10 @@ pub(super) async fn session_message_send(
             .ok_or_else(super::human_sources::unavailable)?;
         let source = owned_context_source(&state, &proof, &tenant)?;
         let sender = launch_initiator(&proof, None)?.oidc_session;
-        let receipt = owned.session_message_send(source, store, &scope, &message, sender, &|| {
-            session_still_authorized(&state, &proof, &context)
-        })?;
+        let receipt =
+            owned.session_message_send(source, store, &scope, &message, sender, &|| {
+                session_still_authorized(&state, &proof, &context)
+            })?;
         Ok(Json(receipt))
     })
     .await

@@ -21,8 +21,9 @@ use crate::{
     audit::OwnedInitialDecisionPlan,
     broker_registry::{
         owned_execution::{
-            OwnedBrokerExecutionOperationV1 as Operation, OwnedExecutionChecked,
-            OwnedExecutionErrorCodeV1 as Code, OWNED_EXECUTION_PROFILE_V1, conversation::ExecutionTarget,
+            OWNED_EXECUTION_PROFILE_V1, OwnedBrokerExecutionOperationV1 as Operation,
+            OwnedExecutionChecked, OwnedExecutionErrorCodeV1 as Code,
+            conversation::ExecutionTarget,
         },
         owned_reservation::{
             OwnedReservationRefusalV1 as Refusal, OwnedSettlementRequestV1,
@@ -137,7 +138,10 @@ async fn serve(route: Operation, request: Request) -> Response {
         return refusal(Code::Forbidden).into_response();
     }
     let json_body = json_content(&parts.headers);
-    match operate(route, work, body, json_body).await {
+    let mut accept = parts.headers.get_all(header::ACCEPT).iter();
+    let conversation_offered = matches!((accept.next(), accept.next()), (Some(value), None)
+        if value.as_bytes() == crate::control::owned_conversation::INBOX_ACCEPT.as_bytes());
+    match operate(route, work, body, json_body, conversation_offered).await {
         Ok(response) => response,
         Err(code) => refusal(code).into_response(),
     }
@@ -159,8 +163,11 @@ async fn operate(
     work: Arc<OwnedBrokerExecutionWork>,
     body: Body,
     json_body: bool,
+    conversation_offered: bool,
 ) -> OwnedExecutionChecked<Response> {
-    let ExecutionTarget::V1(target) = work.target() else { return Err(Code::ProtocolMismatch) };
+    let ExecutionTarget::V1(target) = work.target() else {
+        return Err(Code::ProtocolMismatch);
+    };
     // The gate already buffered the bounded body; a GET admits zero bytes.
     let bytes = axum::body::to_bytes(body, route.request_limit())
         .await
@@ -176,7 +183,15 @@ async fn operate(
             let page = work
                 .run(move |store, access, window, facts, broker| {
                     with_oidc_admits(oidc.as_deref(), |check| {
-                        store.owned_launch_inbox(access, window, facts, broker, &request, check)
+                        store.owned_launch_inbox(
+                            access,
+                            window,
+                            facts,
+                            broker,
+                            &request,
+                            check,
+                            conversation_offered,
+                        )
                     })
                 })
                 .await?;
@@ -766,7 +781,10 @@ fn published<T: serde::Serialize>(route: Operation, value: &T) -> OwnedExecution
     published_bounded(route.response_limit(), value)
 }
 
-pub(super) fn published_bounded<T: serde::Serialize>(limit: usize, value: &T) -> OwnedExecutionChecked<Response> {
+pub(super) fn published_bounded<T: serde::Serialize>(
+    limit: usize,
+    value: &T,
+) -> OwnedExecutionChecked<Response> {
     let unpublishable = Code::ResponseUnpublishable;
     let bytes = serde_json::to_vec(value).map_err(|_| unpublishable)?;
     if bytes.len() > limit {
