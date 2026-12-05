@@ -333,7 +333,11 @@ impl ProviderCredentialRefV1 {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnedLaunchCommitmentV1 {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::control::owned_conversation::optional_object"
+    )]
     pub conversation: Option<crate::control::owned_conversation::ConversationSelectionV2>,
     pub launch_operation_id: Uuid,
     pub material_hash: String,

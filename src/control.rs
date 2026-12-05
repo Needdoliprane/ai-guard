@@ -140,7 +140,11 @@ pub struct DecisionReceiptV1 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchSpecV1 {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::control::owned_conversation::optional_object"
+    )]
     pub conversation: Option<crate::control::owned_conversation::ConversationSelectionV2>,
     pub version: u32,
     pub session_id: String,

@@ -40,7 +40,11 @@ const TEMPLATE_PROBE_SESSION: Uuid = Uuid::from_u128(1);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionLaunchTemplateV1 {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::control::owned_conversation::optional_object"
+    )]
     pub conversation: Option<crate::control::owned_conversation::ConversationSelectionV2>,
     pub version: u32,
     pub command: CommandSpec,

@@ -11,6 +11,19 @@ pub const INBOX_ACCEPT: &str = "application/json; profile=broker_execution_owned
 pub const PROFILE: &str = "broker_execution_owned_v2";
 pub const PEER_PROGRAM: &str = "/usr/local/bin/ai-guard-conversation-peer";
 
+/// Keep named records on optional v2 fields without changing v1 omission.
+pub(crate) fn optional_object<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(transparent, bound(deserialize = "T: Deserialize<'de>"))]
+    struct Named<T>(#[serde(deserialize_with = "super::egress_decision::deserialize_object")] T);
+
+    Ok(Option::<Named<T>>::deserialize(deserializer)?.map(|named| named.0))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConversationProtocolV2 {
@@ -261,7 +274,11 @@ pub struct ConversationReceiptV2 {
     pub closed: Option<ConversationCloseReasonV2>,
     pub message_operation_id: Option<Uuid>,
     pub intent_id: Option<Uuid>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_object"
+    )]
     pub last_observation: Option<ConversationObservedV2>,
     pub audit_seq: i64,
     pub audit_hash: String,
@@ -492,5 +509,21 @@ mod tests {
                 .validate()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn preparation_requires_a_named_conversation_selection() {
+        use crate::control::session_control::SessionLaunchPrepareRequestV1;
+        let mut input = json!({
+            "version":1,"operation_id":Uuid::new_v4(),"launch_target_id":Uuid::new_v4(),
+            "expected_target_revision":1,"expires_at":"2030-01-01T00:00:00Z",
+            "conversation":{"profile":PROFILE,"protocol":"deterministic_peer_v1","client_revision":"1"}
+        });
+        serde_json::from_value::<SessionLaunchPrepareRequestV1>(input.clone())
+            .unwrap()
+            .validate()
+            .unwrap();
+        input["conversation"] = json!([PROFILE, "deterministic_peer_v1", "1"]);
+        assert!(serde_json::from_value::<SessionLaunchPrepareRequestV1>(input).is_err());
     }
 }

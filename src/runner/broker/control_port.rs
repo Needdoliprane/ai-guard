@@ -5,7 +5,7 @@
 //! divergent acknowledgement is refused.
 //!
 //! The owned variant authenticates with the broker's own binding on the
-//! closed `broker_execution_owned_v1` members only. It carries no runner,
+//! closed batch members and, when selected, the four conversation members. It carries no runner,
 //! viewer, human or worker credential, never chooses another route and never
 //! falls back to the runner transport. A non-200 answer is reduced to its
 //! closed classification; its remote prose is never kept.
@@ -252,6 +252,10 @@ impl OwnedExecutionClient {
             )
             .into());
         }
+        ensure!(
+            !matches!(target, ExecutionTarget::Conversation { .. }) || value.is_object(),
+            "owned conversation response must be an object"
+        );
         ensure!(
             self.redactor.value_unclipped(&value) == value,
             "owned execution response contains protected material"
