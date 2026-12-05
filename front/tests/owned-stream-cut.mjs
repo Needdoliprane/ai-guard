@@ -53,8 +53,9 @@ export async function openStreamRelay(dashboard) {
       headers: { ...request.headers, host: origin.host }, agent: false }, body => {
       body.on("error", () => response.destroy());
       response.writeHead(body.statusCode, body.headers);
-      response.flushHeaders();
       if (url.pathname === streamPath) {
+        // A live stream may wait for its first heartbeat. Ordinary responses send headers with their first bytes.
+        response.flushHeaders();
         const stream = { status: body.statusCode, mime: body.headers["content-type"]?.split(";")[0],
           opened_ms: Date.now(), heartbeatBytes: null, events: [], invalid: false };
         streams.push(stream);
