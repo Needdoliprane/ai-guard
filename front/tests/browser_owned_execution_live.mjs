@@ -333,6 +333,23 @@ async function main() {
     });
     const { session_id: session } = launchFacts;
     if (index === 2) check(report.steps.launch_1.session_id !== session, "SECOND_SESSION_REUSED");
+    if (ready.mode === "conversation" && index === 1 && !resume) {
+      await record("initial_channel", async () => {
+        const c = await wire(page, "owned/sessions/" + session + "/conversation",
+          () => page.getByRole("button", { name: "Consulter le canal", exact: true }).click());
+        check(c.session_id === session && ["prepared", "active"].includes(c.status) && c.messages.length === 0, "INITIAL_CHANNEL_SCOPE");
+        if (c.status === "prepared") {
+          const label = page.getByText("Préparé · envoi indisponible", { exact: true }).first();
+          await label.waitFor({ state: "visible" });
+          check(!await key(page, "sc-select").isVisible() && !await key(page, "sm-send").isVisible(), "PREPARED_CHANNEL_ALLOWS_INPUT");
+          await snap(page, "attente-liaison", label);
+        }
+        return { session, input_epoch: c.input_epoch, status: c.status };
+      });
+      // Keep the idle dashboard from polling throughout native preparation.
+      await page.context().close();
+      page = null;
+    }
     const engine = report.steps["engine_" + index] || await record("engine_" + index, async () => {
       const observed = await waitMarker("engine-live" + index, 600000);
       check(observed.state === "running" && observed.session === session && observed.network === "none" && observed.rootfs_read_only &&
@@ -346,7 +363,7 @@ async function main() {
     if (!resume || !report.steps["stop_" + index]) {
       if (admin) {
         await snap(admin, "running-" + index, admin.getByText(worker.worker_id, { exact: true }).first());
-        await page.context().close();
+        await page?.context().close();
         page = await signIn(ready, "personal");
       }
       if (ready.mode !== "batch" && index === 1 && !report.steps.conversation) {
@@ -361,8 +378,17 @@ async function main() {
         else c = await readChannel(page, session);
         check(c.session_id === session && c.status === "closed" && c.closed_reason === "stop" &&
           c.input_epoch === report.steps.conversation.epoch, "EPOCH_OPEN_AFTER_STOP");
-        await snap(page, "epoque-fermee", key(page, "sc-refresh"));
-        return { session, epoch: c.input_epoch, status: c.status, closed_reason: c.closed_reason };
+        const previous = report.steps.conversation;
+        const message = c.messages.find(m => m.operation_id === previous.operation_id);
+        check(message?.closed_reason === "stop" && message.input_epoch === previous.epoch &&
+          message.steps.length === previous.steps.length &&
+          message.steps.every((entry, i) => entry.state === previous.steps[i].state && entry.audit_seq === previous.steps[i].audit_seq),
+          "STOP_CHANGED_PRIOR_MESSAGE");
+        const label = page.getByText("Fermé", { exact: true }).first();
+        await label.waitFor({ state: "visible" });
+        check(!await key(page, "sc-select").isVisible() && !await key(page, "sm-send").isVisible(), "CLOSED_CHANNEL_ALLOWS_INPUT");
+        await snap(page, "epoque-fermee", label);
+        return { session, epoch: c.input_epoch, status: c.status, closed_reason: c.closed_reason, operation_id: message.operation_id, send_available: false };
       });
     }
     await record("exit_" + index, async () => {
