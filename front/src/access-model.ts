@@ -23,6 +23,8 @@ export const OPERATION_FACTS: Readonly<Record<HumanOperation, OperationFacts>> =
     description: "export d’une sélection ; chaque ressource garde sa propre permission d’export" },
   events_stream: { class: "read_metadata", resourceAcl: true, label: "Suite en direct des événements",
     description: "événements autorisés enregistrés après la position lue" },
+  journal_trends_read: { class: "read_metadata", resourceAcl: true, label: "Tendances du journal",
+    description: "événements autorisés regroupés par heure de réception, avec couverture de chaque tranche" },
   summary_read: { class: "read_metadata", resourceAcl: false, label: "Synthèse du périmètre",
     description: "synthèse du périmètre de ce contexte" },
   brokers_read: { class: "admin_read", resourceAcl: false, label: "Registre des brokers du tenant",

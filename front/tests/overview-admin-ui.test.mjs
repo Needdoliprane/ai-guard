@@ -81,14 +81,36 @@ test("rechercher un compte filtre seulement la page et sa nouvelle lecture garde
   let reads = 0;
   const view = new MembershipsView({ ...host, change: null, read: async () => { reads++; return membershipPage("a", { items }); } });
   await view.refresh();
-  const search = view.element.querySelector("input");
+  const search = view.element.querySelector(".ov-member-search");
   search.value = "SUBJECT-B"; search.dispatchEvent(new Event("input"));
   const rows = () => view.element.querySelector("tbody").children;
   assert.deepEqual(rows().map((row) => row.hidden), [true, false]);
   assert.match(view.element.textContent, /1 sur 2 dans cette page/);
   assert.equal(reads, 1);
   await view.refresh();
-  assert.equal(view.element.querySelector("input").value, "SUBJECT-B");
+  assert.equal(view.element.querySelector(".ov-member-search").value, "SUBJECT-B");
   assert.deepEqual(rows().map((row) => row.hidden), [true, false]);
   view.close();
+});
+
+test("la recherche des appartenances conserve une tranche vide traversable", async (t) => {
+  installNodes(t);
+  const calls = [];
+  const view = new MembershipsView({ ...host, change: null, read: async (cursor, _signal, query) => {
+    calls.push([cursor, query]);
+    return membershipPage("a", { items: query && !cursor ? [] : [membership()], has_more: !cursor, next_cursor: cursor ? null : "suite" });
+  } });
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  t.after(() => view.close());
+  await view.refresh();
+  const search = view.element.querySelector('[data-focus-key="registry-server-input"]');
+  search.value = "Compte"; search.dispatchEvent(new Event("input"));
+  assert.equal(calls.length, 1);
+  view.element.querySelector("form").dispatchEvent(new Event("submit")); await tick();
+  assert.match(view.element.textContent, /Poursuivez avec la page suivante/);
+  const next = view.element.querySelectorAll("button").find((button) => button.dataset.membershipPage === "next");
+  next.click(); await tick();
+  assert.deepEqual(calls, [[null, ""], [null, "Compte"], ["suite", "Compte"]]);
+  view.element.querySelector('[data-focus-key="registry-server-clear"]').click(); await tick();
+  assert.deepEqual(calls.at(-1), [null, ""]);
 });

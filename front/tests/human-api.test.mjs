@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { HumanApiClient, HumanApiError, HumanSuperseded, HUMAN_EXPORT_LIMITS } from "../src/human-api.ts";
 import { HumanContractError } from "../src/human-model.ts";
+import { translateControlError } from "../src/human-messages.ts";
 import { identity, page, resource, event, errorResponse, uuid } from "./human-fixtures.mjs";
 import { brokerIdentity, catalogue } from "./human-fixtures.mjs";
 import { ownedBrokerPage } from "./owned-brokers-fixture.mjs";
@@ -216,6 +217,67 @@ test("l’export borné ne restitue pas de snapshot partiel ni d’écho du bear
     endless = true; reads = 0;
     await assert.rejects(client.exportSelection(selection, new AbortController().signal, () => {}), /25 pages/);
     assert.equal(reads, HUMAN_EXPORT_LIMITS.pages);
+  } finally { client.close(); }
+});
+
+test("un 403 après la première page d’export retire le contexte dès les en-têtes", async () => {
+  const cancel = Promise.withResolvers(); let cancelled = false, pulled = false, reads = 0;
+  const { client, notifications } = make(async (path) => {
+    if (identityRoute(path)) return Response.json(identity());
+    if (++reads === 1) return Response.json(page("context-a", [event("content")], {
+      view: "content", next_cursor: "suivant", has_more: true, selection_complete: false,
+    }));
+    return new Response(new ReadableStream({
+      pull() { pulled = true; }, cancel() { cancelled = true; return cancel.promise; },
+    }, { highWaterMark: 0 }), { status: 403 });
+  });
+  try {
+    await client.identity(); client.selectContext("context-a");
+    const received = [];
+    const pending = client.exportSelection({ view: "content", resource: resource().resource },
+      new AbortController().signal, (count) => received.push(count));
+    const rejected = assert.rejects(pending, { status: 403, code: "permission_denied" });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(client.context, null); assert.equal(pulled, false); assert.equal(cancelled, true);
+    assert.deepEqual(notifications, [["context", "permission_denied"]]); assert.deepEqual(received, [1]);
+    await rejected;
+  } finally { cancel.resolve(); client.close(); }
+});
+
+test("le conflit 409 d’archive du contrôle indique la reprise par l’opérateur", async () => {
+  const { client } = make(async (path) => identityRoute(path) ? Response.json(identity()) : Response.json({ error: {
+    code: "archived_selection", message: "The live Store cannot provide a complete export after offline retention. Contact the operator for the archives.",
+    retry_action: "contact_operator",
+  } }, { status: 409 }));
+  try {
+    await client.identity(); client.selectContext("context-a");
+    const progress = [];
+    await assert.rejects(client.exportSelection({ view: "content", resource: resource().resource },
+      new AbortController().signal, (count) => progress.push(count)), (error) => {
+      assert.equal(error.code, "archived_selection"); assert.equal(error.retryAction, "contact_operator");
+      assert.match(translateControlError(error), /Demandez les archives à l’opérateur/);
+      return true;
+    });
+    assert.deepEqual(progress, []); assert.equal(client.context.id, "context-a");
+  } finally { client.close(); }
+});
+
+test("une archive annoncée en cours d’export retire la sélection avant téléchargement", async () => {
+  let reads = 0;
+  const { client } = make(async (path) => {
+    if (identityRoute(path)) return Response.json(identity());
+    const first = ++reads === 1;
+    return Response.json(page("context-a", [], {
+      view: "content", next_cursor: first ? "suivant" : null, has_more: first, selection_complete: !first,
+      ...(first ? {} : { archived_through_seq: 42 }),
+    }));
+  });
+  try {
+    await client.identity(); client.selectContext("context-a");
+    const received = [];
+    await assert.rejects(client.exportSelection({ view: "content", resource: resource().resource },
+      new AbortController().signal, (count) => received.push(count)), /Export arrêté.*archivé n° 42/);
+    assert.deepEqual(received, [1]);
   } finally { client.close(); }
 });
 

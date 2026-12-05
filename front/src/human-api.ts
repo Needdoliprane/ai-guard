@@ -1,13 +1,14 @@
+import { parseJournalTrends, trendsUrl, type TrendWindow } from "./journal-trends-model.ts";
 import { createSseParser } from "./sse.ts";
-import { OWNED_WORKER_PROFILE, HumanContractError, boundedText, humanWorkersUrl, humanRecentEventsUrl, humanUrl, object, opaque, parseHumanWorkerPage, parseHumanEventPage, parseHumanIdentity, parseHumanRecentEventPage, parseResourcePage, uuid } from "./human-model.ts";
+import { registrySearchUrl, OWNED_WORKER_PROFILE, HumanContractError, boundedText, humanWorkersUrl, humanRecentEventsUrl, humanUrl, object, opaque, parseHumanWorkerPage, parseHumanEventPage, parseHumanIdentity, parseHumanRecentEventPage, parseResourcePage, uuid } from "./human-model.ts";
 import type { HumanContext, HumanEventPage, HumanIdentity, HumanOperation, HumanRecentEventPage, HumanSelection, Principal, ResourceRef } from "./human-model.ts";
 import { humanOwnedBrokersUrl, parseHumanOwnedBrokerPage } from "./human-owned-brokers.ts";
 import { SUMMARY_PAGE_BYTES, humanSummaryUrl, parseHumanSummary, type HumanSummary, type SummaryWindow } from "./summary-model.ts";
 import { ADMIN_PAGE_BYTES, adminUrls, grantChangeBody, membershipChangeBody, parseGrantChangeReceipt, parseHumanConfiguration, parseHumanGrant, parseHumanQuota,
   parseMembershipChangeReceipt, parseMembershipPage, parseUsagePage, type GrantChange, type GrantChangeReceipt, type HumanConfiguration, type HumanGrant,
-  type HumanQuota, type MembershipChange, type MembershipChangeReceipt, type MembershipPage, type UsagePage } from "./admin-model.ts";
+  type HumanQuota, type MembershipChange, type MembershipChangeReceipt, type MembershipPage, type UsagePage, type UsagePageSize } from "./admin-model.ts";
 import { OPERATION_FACTS, access, availabilityText } from "./access-model.ts";
-import { parseSessionLaunchReceipt, parseSessionPrepareReceipt, sessionLaunchBody, sessionLaunchUrls, sessionPrepareBody,
+import { exactTargetRevision, parseSessionLaunchReceipt, parseSessionPrepareReceipt, parseSessionTargets, sessionLaunchBody, sessionLaunchUrls, sessionPrepareBody,
   type SessionLaunchReceipt, type SessionLaunchRequest, type SessionPrepareReceipt, type SessionPrepareRequest } from "./session-launch-model.ts";
 import { parseSessionConversation, parseSessionMessageReceipt, sessionMessageAvailable, sessionMessageBody, sessionMessageUrls,
   type SessionConversationViewV1, type SessionMessageReceipt, type SessionMessageRequest } from "./session-message-model.ts";
@@ -29,7 +30,7 @@ interface Handlers {
 }
 const codes = new Set(["authentication_required", "credential_invalid", "credential_expired", "identity_revoked", "context_required",
   "context_invalid", "context_expired", "context_revoked", "permission_denied", "not_found", "invalid_request", "invalid_cursor",
-  "capacity_exhausted", "stream_admission_unavailable", "audit_read_budget_exhausted", "identity_unavailable", "audit_unavailable", "conflict",
+  "capacity_exhausted", "stream_admission_unavailable", "audit_read_budget_exhausted", "identity_unavailable", "audit_unavailable", "conflict", "archived_selection",
   // Distinct SendSessionMessage control-plane refusals: unsupported channel, STOP, changed/expired binding, retained
   // delivery uncertainty, and a masking refusal before enqueue. Each stays named, never collapsed into a generic refusal.
   "channel_not_admitted", "session_closed", "binding_changed", "binding_expired", "delivery_unknown", "content_requires_redaction"]);
@@ -118,14 +119,14 @@ export class HumanApiClient {
         status === 403 ? "Consultation refusée pour cette ressource. Faites vérifier vos permissions." : `Lecture humaine indisponible (HTTP ${status}). Réessayez ou contactez l’opérateur.`,
       status === 401 ? "authenticate" : status === 403 ? "review_permissions" : "retry");
   }
-  #parseText(text: string): unknown {
+  #parseText(text: string, preserveTargetRevision = false): unknown {
     // Defense in depth against an echo of this request's bearer, before any UI/export persistence.
     for (const secret of [this.#token, encodeURIComponent(this.#token)]) {
       if (secret) text = text.split(JSON.stringify(secret).slice(1, -1)).join("[REDACTED]");
     }
-    try { return JSON.parse(text); } catch { throw new HumanContractError(); }
+    try { return JSON.parse(text, preserveTargetRevision ? exactTargetRevision : undefined); } catch { throw new HumanContractError(); }
   }
-  async #json(response: Response, snapshot: Snapshot, maxBytes = 256 * 1024): Promise<{ value: unknown; bytes: number }> {
+  async #json(response: Response, snapshot: Snapshot, maxBytes = 256 * 1024, preserveTargetRevision = false): Promise<{ value: unknown; bytes: number }> {
     if (!response.body) throw new HumanContractError();
     const reader = response.body.getReader(); const decoder = new TextDecoder();
     let bytes = 0; let text = "";
@@ -138,18 +139,20 @@ export class HumanApiClient {
         text += decoder.decode(chunk.value, { stream: true });
       }
       text += decoder.decode();
-      return { value: this.#parseText(text), bytes };
+      return { value: this.#parseText(text, preserveTargetRevision), bytes };
     } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
   }
   /** `body` makes the request a POST of that JSON text: a delegated change, never a read. */
   async #request(path: string, snapshot: Snapshot, signal?: AbortSignal, stream = false, body?: string): Promise<Response> {
     this.#assert(snapshot);
     if (!/^\/api\/v1\/human\/(identity|resources|events|export|stream|workers|summary)(?:\/[0-9a-f-]{36})?(?:\?[^#]*)?$/.test(path) &&
+      !(body === undefined && /^\/api\/v1\/human\/journal\/trends\?window=(?:1h|6h|24h|7d)$/.test(path)) &&
       !/^\/api\/v1\/human\/events\/recent(?:\?[^#]*)?$/.test(path) &&
       !/^\/api\/v1\/human\/owned\/brokers(?:\?[^#]*)?$/.test(path) &&
       !/^\/api\/v1\/human\/admin\/(memberships|quota|usage|configuration|grants)(?:\?[^#]*)?$/.test(path) &&
       !(body !== undefined && /^\/api\/v1\/human\/admin\/memberships\/[0-9a-fA-F-]{36}$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/owned\/sessions\/(prepare|launch)$/.test(path)) &&
+      !(body === undefined && /^\/api\/v1\/human\/owned\/sessions\/targets(?:\?[^#]*)?$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/owned\/sessions\/[0-9a-f-]{36}\/stop$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/owned\/sessions\/messages$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/owned\/sessions\/preparations\/[0-9a-f-]{36}$/.test(path)) &&
@@ -182,15 +185,21 @@ export class HumanApiClient {
     if (!this.#current(snapshot)) { void response.body?.cancel().catch(() => {}); throw new HumanSuperseded(); }
     const profiles = this.#identity?.read_profiles;
     const ownedWorkers = profiles?.worker_registry === OWNED_WORKER_PROFILE && path.startsWith("/api/v1/human/workers?");
+    const journalTrends = path.startsWith("/api/v1/human/journal/trends?");
+    const exportOrContent = path.startsWith("/api/v1/human/export?") ||
+      (path.startsWith("/api/v1/human/events") && new URLSearchParams(path.split("?")[1]).get("view") === "content");
     const ownedQuotaUsage = body === undefined && /^\/api\/v1\/human\/admin\/(?:quota|usage)(?:\?|$)/.test(path);
-    if (response.status === 403 && (ownedWorkers || ownedQuotaUsage || path === "/api/v1/human/identity" ||
+    const messageReceipt = body === undefined && /^\/api\/v1\/human\/owned\/sessions\/messages\/[0-9a-f-]{36}$/.test(path);
+    const registrySearch = body === undefined && /[?&]q=/.test(path) &&
+      /^\/api\/v1\/human\/(?:resources|workers|owned\/brokers|admin\/memberships)\?/.test(path);
+    if (response.status === 403 && (messageReceipt || journalTrends || exportOrContent || registrySearch || ownedWorkers || ownedQuotaUsage || path === "/api/v1/human/identity" ||
         /^\/api\/v1\/human\/owned\/brokers(?:\?|$)/.test(path))) {
       // These reads must retire displayed data as soon as refusal headers arrive.
       // No error body or cancellation acknowledgement may delay that refusal.
       // Other routes keep their existing structured context and stream errors.
       const error = new HumanApiError(403, "permission_denied",
         "Consultation refusée par le contrôle (HTTP 403). Le motif détaillé n’a pas été lu. Relisez vos accès ou faites vérifier vos permissions.", "review_permissions");
-      void response.body?.cancel().catch(() => {}); this.#reject(error, ownedQuotaUsage);
+      void response.body?.cancel().catch(() => {}); this.#reject(error, messageReceipt || journalTrends || exportOrContent || ownedQuotaUsage || registrySearch);
     }
     if (!response.ok) {
       let value: unknown = null;
@@ -272,15 +281,15 @@ export class HumanApiClient {
     checkExpiry();
     return structuredClone(selected);
   }
-  async resources(cursor: string | null = null, signal?: AbortSignal, limit?: number) {
+  async resources(cursor: string | null = null, signal?: AbortSignal, limit?: number, query = "") {
     const snapshot = this.#snapshot(true);
-    const body = await this.#json(await this.#request(humanUrl("resources", { view: "metadata", cursor, limit }), snapshot, signal), snapshot);
-    return this.#finishRead(this.#validatePage(parseResourcePage(body.value), snapshot), snapshot, signal);
+    const body = await this.#json(await this.#request(registrySearchUrl(humanUrl("resources", { view: "metadata", cursor, limit }), query), snapshot, signal), snapshot);
+    return this.#finishRead(this.#validatePage(parseResourcePage(body.value, !!query), snapshot), snapshot, signal);
   }
-  async brokers(cursor: string | null = null, signal?: AbortSignal, limit?: number) {
+  async brokers(cursor: string | null = null, signal?: AbortSignal, limit?: number, query = "") {
     const snapshot = this.#snapshot(true);
     this.#served(snapshot, "brokers_read");
-    const body = await this.#json(await this.#request(humanOwnedBrokersUrl(cursor, limit), snapshot, signal), snapshot);
+    const body = await this.#json(await this.#request(registrySearchUrl(humanOwnedBrokersUrl(cursor, limit), query), snapshot, signal), snapshot);
     return this.#finishRead(this.#validatePage(parseHumanOwnedBrokerPage(body.value), snapshot), snapshot, signal);
   }
   /**
@@ -299,11 +308,11 @@ export class HumanApiClient {
     if (!context) throw new HumanSuperseded();
     return { contextId: context.id, authorizationVersion: context.authorization_version };
   }
-  async workers(cursor: string | null = null, signal?: AbortSignal, limit?: number) {
+  async workers(cursor: string | null = null, signal?: AbortSignal, limit?: number, query = "") {
     const snapshot = this.#snapshot(true);
     this.#served(snapshot, "workers_read");
-    const body = await this.#json(await this.#request(humanWorkersUrl(cursor, limit), snapshot, signal), snapshot);
-    return this.#finishRead(this.#validatePage(parseHumanWorkerPage(body.value), snapshot), snapshot, signal);
+    const body = await this.#json(await this.#request(registrySearchUrl(humanWorkersUrl(cursor, limit), query), snapshot, signal), snapshot);
+    return this.#finishRead(this.#validatePage(parseHumanWorkerPage(body.value, !!query), snapshot), snapshot, signal);
   }
   /** One summary of the selected context; its sections follow the control's decision for this context. */
   async summary(window: SummaryWindow, signal?: AbortSignal): Promise<HumanSummary> {
@@ -313,11 +322,11 @@ export class HumanApiClient {
     return this.#finishRead(parseHumanSummary(body.value, this.#anchors(snapshot)), snapshot, signal);
   }
   /** Memberships of the administered organization, one page; the control decides what each entry discloses. */
-  async memberships(cursor: string | null = null, signal?: AbortSignal): Promise<MembershipPage> {
+  async memberships(cursor: string | null = null, signal?: AbortSignal, query = ""): Promise<MembershipPage> {
     const snapshot = this.#snapshot(true);
     this.#served(snapshot, "memberships_read");
-    const body = await this.#json(await this.#request(adminUrls.memberships(cursor), snapshot, signal), snapshot, ADMIN_PAGE_BYTES);
-    return this.#finishRead(parseMembershipPage(body.value, this.#anchors(snapshot)), snapshot, signal);
+    const body = await this.#json(await this.#request(registrySearchUrl(adminUrls.memberships(cursor), query), snapshot, signal), snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parseMembershipPage(body.value, this.#anchors(snapshot), !!query), snapshot, signal);
   }
   /** The tenant quota policy and its durable reservations. */
   async quota(signal?: AbortSignal): Promise<HumanQuota> {
@@ -327,11 +336,11 @@ export class HumanApiClient {
     return this.#finishRead(parseHumanQuota(body.value, this.#anchors(snapshot)), snapshot, signal);
   }
   /** Terminal allocations observed, method 1, never billable. */
-  async usage(cursor: string | null = null, signal?: AbortSignal): Promise<UsagePage> {
+  async usage(cursor: string | null = null, signal?: AbortSignal, limit: UsagePageSize = 50): Promise<UsagePage> {
     const snapshot = this.#snapshot(true);
     this.#served(snapshot, "usage_read");
-    const body = await this.#json(await this.#request(adminUrls.usage(cursor), snapshot, signal), snapshot, ADMIN_PAGE_BYTES);
-    return this.#finishRead(parseUsagePage(body.value, this.#anchors(snapshot)), snapshot, signal);
+    const body = await this.#json(await this.#request(adminUrls.usage(cursor, limit), snapshot, signal), snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parseUsagePage(body.value, this.#anchors(snapshot), limit), snapshot, signal);
   }
   /** One resource of the organization with its shares, for the administrator who may change them. */
   async grant(resource: ResourceRef, signal?: AbortSignal): Promise<HumanGrant> {
@@ -376,8 +385,15 @@ export class HumanApiClient {
     const snapshot = this.#snapshot(true);
     this.#served(snapshot, "session_launch_prepare");
     const text = sessionPrepareBody(request);
-    const body = await this.#json(await this.#request(sessionLaunchUrls.prepare(), snapshot, signal, false, text), snapshot, ADMIN_PAGE_BYTES);
-    return this.#finishRead(parseSessionPrepareReceipt(body.value, { operationId: request.operation_id, launchTargetId: request.launch_target_id }), snapshot, signal);
+    const response = await this.#request(sessionLaunchUrls.prepare(), snapshot, signal, false, text);
+    try {
+      const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES, true);
+      return this.#finishRead(parseSessionPrepareReceipt(body.value, { operationId: request.operation_id,
+        launchTargetId: request.launch_target_id, targetRevision: request.expected_target_revision }), snapshot, signal);
+    } catch (error) {
+      if (!(error instanceof HumanContractError)) throw error;
+      throw new HumanApiError(502, "prepare_receipt_unavailable", "Le reçu de préparation ne peut pas être vérifié.", "retry");
+    }
   }
   /**
    * Commit one retained preparation as a real nominative session launch. The control commits the launch audit, the
@@ -390,18 +406,24 @@ export class HumanApiClient {
     const text = sessionLaunchBody(request);
     const response = await this.#request(sessionLaunchUrls.launch(), snapshot, signal, false, text);
     try {
-      const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
-      return this.#finishRead(parseSessionLaunchReceipt(body.value, { operationId: request.operation_id, launchTargetId: request.launch_target_id }), snapshot, signal);
+      const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES, true);
+      return this.#finishRead(parseSessionLaunchReceipt(body.value, { operationId: request.operation_id, launchTargetId: request.launch_target_id, targetRevision: request.expected_target_revision }), snapshot, signal);
     } catch (error) {
       if (!(error instanceof HumanContractError)) throw error;
       throw new HumanApiError(502, "launch_receipt_unavailable", "Le reçu de lancement ne peut pas être vérifié.", "retry");
     }
   }
+  async sessionTargets(cursor: string | null = null, signal?: AbortSignal, limit?: number) {
+    const snapshot = this.#snapshot(true);
+    this.#served(snapshot, "session_launch_prepare");
+    const body = await this.#json(await this.#request(sessionLaunchUrls.targets(cursor, limit), snapshot, signal), snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(this.#validatePage(parseSessionTargets(body.value), snapshot), snapshot, signal);
+  }
   /** Read one retained preparation receipt for a still-authorized caller; revocation closes the read. */
   async sessionPreparation(operationId: string, signal?: AbortSignal): Promise<SessionPrepareReceipt> {
     const snapshot = this.#snapshot(true);
     this.#served(snapshot, "session_launch_prepare");
-    const body = await this.#json(await this.#request(sessionLaunchUrls.preparation(operationId), snapshot, signal), snapshot, ADMIN_PAGE_BYTES);
+    const body = await this.#json(await this.#request(sessionLaunchUrls.preparation(operationId), snapshot, signal), snapshot, ADMIN_PAGE_BYTES, true);
     return this.#finishRead(parseSessionPrepareReceipt(body.value, { operationId }), snapshot, signal);
   }
   /**
@@ -452,6 +474,13 @@ export class HumanApiClient {
     const page = this.#validateEventPage(parseHumanEventPage(body.value), snapshot, selection);
     return this.#finishRead(page, snapshot, signal);
   }
+  async journalTrends(window: TrendWindow, signal?: AbortSignal) {
+    const snapshot = this.#snapshot(true);
+    this.#served(snapshot, "journal_trends_read");
+    const response = await this.#request(trendsUrl(window), snapshot, signal);
+    const body = await this.#json(response, snapshot, 32 * 1024);
+    return this.#finishRead(this.#validatePage(parseJournalTrends(body.value, window), snapshot), snapshot, signal);
+  }
   /** Newest authorized events first. The first page carries the sealed `live_cursor` from which `listen` continues without replay. */
   async recentEvents(selection: HumanSelection, signal?: AbortSignal): Promise<HumanRecentEventPage> {
     const snapshot = this.#snapshot(true);
@@ -479,6 +508,9 @@ export class HumanApiClient {
       cancel.throwIfAborted(); this.#assert(snapshot);
       const body = await this.#json(await this.#request(humanUrl("export", { ...selection, cursor }), snapshot, cancel), snapshot);
       const page = this.#validatePage(parseHumanEventPage(body.value, true), snapshot);
+      if (page.archived_through_seq !== undefined) {
+        throw new Error(`Export arrêté. Le journal vivant commence après l’événement archivé n° ${page.archived_through_seq}. Demandez les archives à l’opérateur.`);
+      }
       if (page.view !== selection.view || page.items.some((item) => item.metadata.resource.kind !== selection.resource.kind ||
         item.metadata.resource.resource_id !== selection.resource.resource_id)) throw new HumanContractError();
       bytes += body.bytes;

@@ -1,16 +1,19 @@
 // Administration views of the 360° dashboard: memberships, quota and usage, configuration.
 // Each view reads the offered Rust routes with the selected context, shows their provenance and read time, keeps the last
 // successful page dated and marked stale after a failure, and withdraws everything on a refusal or on close.
+import { newRegistrySearch, registrySearchControl, searchPageEmpty } from "./registry-search.ts";
+import { pageSort } from "./human-register-table.ts";
 import { bdi, el, type Child } from "./dom.ts";
 import { formatDate } from "./format.ts";
 import { HumanApiError, HumanSuperseded } from "./human-api.ts";
 import { translateControlError, translateControlMessage } from "./human-messages.ts";
 import { accessExplanation, can } from "./access-model.ts";
 import type { HumanContext, Principal, ReadReceipt } from "./human-model.ts";
-import type { HumanConfiguration, HumanQuota, Membership, MembershipPage, UsagePage } from "./admin-model.ts";
+import { USAGE_PAGE_SIZES, type HumanConfiguration, type HumanQuota, type Membership, type MembershipPage, type UsagePage, type UsagePageSize } from "./admin-model.ts";
 import { quotaMeters } from "./overview-chart.ts";
+import { controlTime, copyReference } from "./control-reference.ts";
 import { CAPABILITY_LABELS } from "./delegation-model.ts";
-import { gibibytes, grouped, perSecond } from "./summary-model.ts";
+import { grouped, perSecond } from "./summary-model.ts";
 
 export interface AdminHost {
   context: HumanContext;
@@ -22,7 +25,7 @@ export interface AdminHost {
 type Phase = "loading" | "ready" | "partial" | "error" | "refused";
 type ReadStamp = { evaluated_at: string; read_receipt: ReadReceipt };
 function provenance(value: ReadStamp) {
-  return el("p", "ov-provenance", el("span", "", "Lecture du contrôle · évaluée le "), el("time", "mono", formatDate(value.evaluated_at, true)),
+  return el("p", "ov-provenance", el("span", "", "Lecture du contrôle · évaluée le "), controlTime(value.evaluated_at),
     el("span", "", " · reçu de lecture "), el("span", "mono", value.read_receipt.request_id.slice(0, 8)));
 }
 
@@ -114,7 +117,7 @@ function memberCapabilities(item: Membership) {
     el("ul", "ov-cap-list", ...labels.map((label) => el("li", "", label))));
 }
 export interface MembershipsHost extends AdminHost {
-  read: (cursor: string | null, signal: AbortSignal) => Promise<MembershipPage>;
+  read: (cursor: string | null, signal: AbortSignal, query: string) => Promise<MembershipPage>;
   /** A delegated change is offered only when the context's catalogue grants and serves it. */
   change: ((membership: Membership) => void) | null;
 }
@@ -124,19 +127,49 @@ export class MembershipsView extends AdminView<MembershipRead> {
   #requestedPosition: PagePosition | null = null;
   #membershipHost: MembershipsHost;
   #search = "";
-  constructor(host: MembershipsHost) { super(host, "ov-memberships"); this.#membershipHost = host; }
+  #server = newRegistrySearch();
+  #control: ReturnType<typeof registrySearchControl>;
+  constructor(host: MembershipsHost) {
+    super(host, "ov-memberships"); this.#membershipHost = host;
+    this.#control = registrySearchControl(this.#server, "Nom du compte ou identifiant d’appartenance",
+      () => this.reading || this.host.budgetStopped(), (query) => {
+        if (this.#server.applied !== query) { this.value = null; this.#search = ""; }
+        this.#server.applied = query;
+        this.#requestedPosition = { cursor: null, history: [] };
+        void this.read();
+      });
+    this.element.firstElementChild?.before(this.#control.element);
+  }
+  close() {
+    this.#server.draft = ""; this.#server.applied = ""; this.#search = ""; this.#requestedPosition = null;
+    this.#control.element.replaceChildren(); super.close();
+  }
   protected async fetch(signal: AbortSignal) {
     const position = this.#requestedPosition ?? this.value?.position ?? { cursor: null, history: [] };
     this.#requestedPosition = null;
     // AdminView publishes the page and its position only after a successful, current read.
-    return { page: await this.#membershipHost.read(position.cursor, signal), position };
+    return { page: await this.#membershipHost.read(position.cursor, signal, this.#server.applied), position };
   }
   protected readStamp({ page }: MembershipRead) { return page; }
   protected paint() {
     const active = document.activeElement;
-    const direction = active instanceof HTMLElement && this.element.contains(active) ? active.dataset.membershipPage : undefined;
+    const focused = active instanceof HTMLElement && this.element.contains(active) ? active : null;
+    const direction = focused?.dataset.membershipPage;
+    const key = focused?.dataset.focusKey;
+    const caret = key === "membership-local-filter" ? (focused as HTMLInputElement).selectionStart : null;
     super.paint();
-    if (direction !== "previous" && direction !== "next") return;
+    if (this.element.dataset.state === "refused") {
+      this.#search = ""; this.#server.draft = ""; this.#server.applied = ""; this.#control.element.remove();
+    }
+    this.#control.refresh();
+    if (direction !== "previous" && direction !== "next") {
+      if (key && focused && !focused.isConnected) {
+        const replacement = [...this.element.querySelectorAll<HTMLElement>("[data-focus-key]")].find((item) => item.dataset.focusKey === key);
+        replacement?.focus({ preventScroll: true });
+        if (typeof caret === "number" && replacement) (replacement as HTMLInputElement).setSelectionRange(caret, caret);
+      }
+      return;
+    }
     const replacement = this.element.querySelector<HTMLElement>(`[data-membership-page="${direction}"]`) ??
       this.element.querySelector<HTMLElement>("[data-membership-page]");
     if (replacement) replacement.focus({ preventScroll: this.reading });
@@ -145,8 +178,8 @@ export class MembershipsView extends AdminView<MembershipRead> {
   protected render({ page, position: { cursor, history } }: MembershipRead) {
     const title = "Appartenances de l’organisation";
     const table = el("table", "ov-groups ov-groups-memberships");
-    table.append(el("caption", "sr-only", title),
-      el("thead", "", el("tr", "", th("Compte"), th("Appartenance"), th("Capacités"), th("Action"))));
+    const headers = ["Compte", "Appartenance", "Capacités", "Action"].map(th);
+    table.append(el("caption", "sr-only", title), el("thead", "", el("tr", "", ...headers)));
     const body = el("tbody");
     for (const item of page.items) {
       const tr = el("tr"); tr.dataset.membershipId = item.membership_id;
@@ -168,9 +201,10 @@ export class MembershipsView extends AdminView<MembershipRead> {
     }
     table.append(body);
     const query = el("input", "ov-member-search");
-    query.type = "search"; query.maxLength = 100; query.value = this.#search;
+    query.type = "search"; query.dataset.focusKey = "membership-local-filter"; query.maxLength = 100; query.value = this.#search;
     const matches = el("span", "ov-filter-count muted"); matches.setAttribute("role", "status");
     const rows = [...body.children] as HTMLTableRowElement[];
+    const sort = pageSort(this, headers, body, rows, [0, 1]);
     const filter = () => {
       this.#search = query.value;
       const term = query.value.trim().toLocaleLowerCase("fr");
@@ -189,8 +223,8 @@ export class MembershipsView extends AdminView<MembershipRead> {
     if (page.has_more && page.next_cursor) pager.append(this.#pageButton("Page suivante", "next", { cursor: page.next_cursor, history: [...history, cursor] }));
     return [
       el("h2", "ov-table-heading", title),
-      ...(page.items.length > 1 || this.#search ? [el("div", "ov-toolbar", el("label", "field", "Rechercher un compte sur cette page", query), matches)] : []),
-      page.items.length ? scrollRegion(table, "Tableau des appartenances de l’organisation, défilement horizontal") : el("p", "", "Aucune appartenance dans cette page de l’organisation."),
+      ...(page.items.length > 1 || this.#search ? [el("div", "ov-toolbar", el("label", "field", "Filtrer les comptes sur cette page", query), sort, matches)] : []),
+      page.items.length ? scrollRegion(table, "Tableau des appartenances de l’organisation, défilement horizontal") : el("p", "", this.#server.applied ? searchPageEmpty(page.has_more) : "Aucune appartenance dans cette page de l’organisation."),
       pager,
       el("details", "ov-disclosure", el("summary", "", "Gestion des comptes et des droits"),
         el("p", "muted", "L’opérateur crée les comptes et les identifiants hors ligne. Les droits réservés au contrôle restent gérés hors de cette vue."))];
@@ -211,23 +245,25 @@ export class MembershipsView extends AdminView<MembershipRead> {
 
 export interface UsageHost extends AdminHost {
   quota: (signal: AbortSignal) => Promise<HumanQuota>;
-  usage: (cursor: string | null, signal: AbortSignal) => Promise<UsagePage>;
+  usage: (cursor: string | null, signal: AbortSignal, limit: UsagePageSize) => Promise<UsagePage>;
 }
 type ReadPart<T> = { value: T | null; error: Error | null };
-type QuotaUsageRead = { quota: ReadPart<HumanQuota>; usage: ReadPart<UsagePage>; position: PagePosition };
+type UsagePosition = PagePosition & { limit: UsagePageSize };
+type QuotaUsageRead = { quota: ReadPart<HumanQuota>; usage: ReadPart<UsagePage>; position: UsagePosition };
 export class UsageView extends AdminView<QuotaUsageRead> {
-  #usageHost: UsageHost; #requestedPosition: PagePosition | null = null; #canUsage: boolean;
+  #usageHost: UsageHost; #requestedPosition: UsagePosition | null = null; #canUsage: boolean;
+  #sort = "control";
   constructor(host: UsageHost) {
     super(host, "ov-usage");
     this.#usageHost = host;
     this.#canUsage = can(host.context, "usage_read");
   }
   protected async fetch(signal: AbortSignal): Promise<QuotaUsageRead> {
-    const previousPosition = this.value?.position ?? { cursor: null, history: [] };
+    const previousPosition: UsagePosition = this.value?.position ?? { cursor: null, history: [], limit: 50 };
     const position = this.#requestedPosition ?? previousPosition;
     this.#requestedPosition = null;
     const readQuota = () => this.#usageHost.quota(signal);
-    const readUsage = () => this.#usageHost.usage(position.cursor, signal);
+    const readUsage = () => this.#usageHost.usage(position.cursor, signal, position.limit);
     // Owned reads share a Store that refuses concurrent access. Keep each successful reading and its receipt.
     const quota = await this.#readPart(readQuota, this.value?.quota.value ?? null, signal);
     if (!this.#canUsage) {
@@ -284,20 +320,47 @@ export class UsageView extends AdminView<QuotaUsageRead> {
       el("p", "muted", `Réservations durables. Durée maximale d’un worker : ${grouped(quota.max_timeout_seconds)} s.`));
     return reservations;
   }
-  #renderUsage(read: ReadPart<UsagePage>, position: PagePosition) {
+  #pageSizeControl(position: UsagePosition) {
+    const select = el("select", "select-input");
+    select.id = "allocation-page-size";
+    select.dataset.focusKey = select.id;
+    for (const limit of USAGE_PAGE_SIZES) {
+      const option = el("option", "", String(limit)); option.value = String(limit); select.append(option);
+    }
+    select.value = String(position.limit);
+    select.disabled = this.reading || this.host.budgetStopped();
+    select.addEventListener("change", () => {
+      const limit = USAGE_PAGE_SIZES.find((size) => String(size) === select.value);
+      if (!limit || limit === position.limit || !this.value || this.reading || this.host.budgetStopped()) return;
+      const returnFocus = document.activeElement === select;
+      // The control seals cursors to their page size. Old pages and history do not describe the new selection.
+      this.value = { ...this.value, position: { cursor: null, history: [], limit }, usage: { value: null, error: null } };
+      void this.read();
+      if (returnFocus) this.host.focusRefresh();
+    });
+    const label = el("label", "", "Allocations par page"); label.htmlFor = select.id;
+    return el("div", "", label, select);
+  }
+  #renderUsage(read: ReadPart<UsagePage>, position: UsagePosition) {
     const allocations = this.#panel("Usage observé", read);
     const usage = read.value;
     if (!usage) {
-      if (!read.error) allocations.append(el("p", "muted", accessExplanation(this.host.context, "usage_read")));
+      if (this.#canUsage) {
+        allocations.append(el("div", "allocation-page-tools", this.#pageSizeControl(position)));
+        if (this.reading && !read.error) {
+          allocations.dataset.state = "loading";
+          allocations.append(el("p", "muted", "Lecture des allocations en cours…"));
+        }
+      } else if (!read.error) allocations.append(el("p", "muted", accessExplanation(this.host.context, "usage_read")));
       return allocations;
     }
     const subtitle = "Allocations terminales observées · méthode 1 · billable=false";
-    const table = el("table", "ov-groups");
+    const table = el("table", "ov-groups ov-allocations");
+    const workerHeading = th("Worker"), durationHeading = th("Durée allouée");
     table.append(el("caption", "sr-only", subtitle),
-      el("thead", "", el("tr", "", th("Worker"), th("Fin observée"), th("Durée allouée"), th("milliCPU·s"), th("Mémoire (Gio·s)"), th("Autorité · runtime"))));
+      el("thead", "", el("tr", "", workerHeading, th("Fin observée"), durationHeading, th("milliCPU·s"), th("Mémoire (Gio·s)"), th("Autorité · runtime"))));
     const body = el("tbody");
-    const zeroMemory = gibibytes("0");
-    for (const item of usage.items) {
+    const entries = usage.items.map((item) => {
       const tr = el("tr"); tr.dataset.attemptId = item.attempt_id;
       const seconds = perSecond(item.duration_ns);
       const duration = labeledCell("Durée allouée", "mono", el("span", "", `${seconds} s`));
@@ -309,21 +372,47 @@ export class UsageView extends AdminView<QuotaUsageRead> {
         duration.replaceChildren(short, el("span", "sr-only", `Moins d’une seconde, ${exact}.`));
       }
       const cpu = perSecond(item.cpu_millicore_nanoseconds);
-      const memory = gibibytes(perSecond(item.memory_byte_nanoseconds).replace(/\D/g, "") || "0");
       const cpuAllocation = cpu === "0" && item.cpu_millicore_nanoseconds !== "0" ? "< 1" : cpu;
-      const memoryAllocation = memory === zeroMemory && item.memory_byte_nanoseconds !== "0" ? "< 0,1 Gio" : memory;
+      const tenthsGiBSeconds = BigInt(item.memory_byte_nanoseconds) * 10n / ((1n << 30n) * 1_000_000_000n);
+      const memoryAllocation = tenthsGiBSeconds === 0n && item.memory_byte_nanoseconds !== "0" ? "< 0,1" :
+        `${grouped((tenthsGiBSeconds / 10n).toString())},${tenthsGiBSeconds % 10n}`;
       tr.append(
-        labeledCell("Worker", "mono", el("span", "mono-wrap", item.worker_id)),
-        labeledCell("Fin observée", "", el("time", "mono", formatDate(item.finished_at, true))),
+        labeledCell("Worker", "mono", copyReference("worker", item.worker_id)),
+        labeledCell("Fin observée", "", controlTime(item.finished_at)),
         duration,
         labeledCell("milliCPU·s", "mono", el("span", "", cpuAllocation)),
-        labeledCell("Mémoire (Gio·s)", "mono", el("span", "", memoryAllocation)),
+        labeledCell("Mémoire (Gio·s)", "mono", el("span", "", `${memoryAllocation} Gio·s`)),
         labeledCell("Autorité · runtime", "", el("span", "", el("span", "mono mono-wrap", item.source.authority_id), el("span", "muted", ` · ${item.source.runtime_kind}`))));
-      body.append(tr);
+      return { item, tr };
+    });
+    const sort = el("select", "select-input");
+    sort.id = "allocation-page-order";
+    for (const [value, label] of [["control", "Ordre du contrôle"], ["short", "Durée croissante"],
+      ["long", "Durée décroissante"], ["worker", "Identifiant du worker"]] as const) {
+      const option = el("option", "", label); option.value = value; sort.append(option);
     }
+    sort.value = this.#sort;
+    const orderRows = () => {
+      this.#sort = sort.value;
+      const ordered = [...entries];
+      if (this.#sort === "worker") ordered.sort((a, b) => a.item.worker_id.localeCompare(b.item.worker_id));
+      if (this.#sort === "short" || this.#sort === "long") ordered.sort((a, b) => {
+        const left = BigInt(a.item.duration_ns), right = BigInt(b.item.duration_ns);
+        const comparison = left < right ? -1 : left > right ? 1 : 0;
+        return this.#sort === "short" ? comparison : -comparison;
+      });
+      workerHeading.setAttribute("aria-sort", this.#sort === "worker" ? "ascending" : "none");
+      durationHeading.setAttribute("aria-sort", this.#sort === "short" ? "ascending" : this.#sort === "long" ? "descending" : "none");
+      body.replaceChildren(...ordered.map(({ tr }) => tr));
+    };
+    sort.addEventListener("change", orderRows);
+    orderRows();
+    const sortLabel = el("label", "", "Trier cette page"); sortLabel.htmlFor = sort.id;
     table.append(body);
     allocations.append(
-      el("p", "ov-table-subtitle", "Allocations terminales observées, sans facturation"),
+      el("div", "allocation-page-tools",
+        el("p", "ov-table-subtitle", `Page ${position.history.length + 1} · ${usage.items.length} allocation${usage.items.length > 1 ? "s" : ""} sur cette page · sans facturation`),
+        entries.length > 1 ? el("div", "", sortLabel, sort) : null, this.#pageSizeControl(position)),
       usage.items.length ? scrollRegion(table, "Tableau des allocations terminales observées, défilement horizontal") :
         el("p", "", "Aucune allocation terminale dans cette page. La durée reste inconnue en l’absence d’une observation terminale complète."),
       el("details", "ov-disclosure", el("summary", "", "Méthode de mesure"),
@@ -334,7 +423,7 @@ export class UsageView extends AdminView<QuotaUsageRead> {
       button.addEventListener("click", () => {
         if (this.reading || this.host.budgetStopped()) return;
         const returnFocus = document.activeElement === button;
-        this.#requestedPosition = destination;
+        this.#requestedPosition = { ...destination, limit: position.limit };
         void this.read();
         if (returnFocus) this.host.focusRefresh();
       });

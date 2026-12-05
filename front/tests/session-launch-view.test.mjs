@@ -285,3 +285,105 @@ test("la frappe caractère par caractère conserve les champs connectés et le f
     assert.equal(document.activeElement, byKey(view, "sl-launch"), "le focus passe sur Lancer la session après préparation");
   } finally { view.close(); view.element.remove(); }
 });
+
+const targetPage = (items) => ({ items, has_more: false, next_cursor: null, evaluated_at: future, read_receipt: { audit_event_id: uuid } });
+const target = { launch_target_id: secondUuid, display_name: "Atelier qualité", revision: "7" };
+test("sélection puis conflit de révision ou révocation : relecture explicite sans lancement automatique", async (t) => {
+  installNodes(t);
+  for (const status of [409, 403, 404]) {
+    const requests = [];
+    let reads = 0;
+    const api = {
+      sessionTargets: async () => ++reads === 1 ? targetPage([target]) : targetPage([]),
+      sessionPrepare: async (request) => { requests.push(request); throw new HumanApiError(status, status === 409 ? "conflict" : "not_found", "Cible modifiée"); },
+      sessionLaunch: async () => assert.fail("pas de lancement attendu"),
+    };
+    const view = new SessionLaunchView({ context: launchContext(), api, onReadStateChange() {}, onAccessDoubt() {} });
+    view.start(); await tick();
+    const select = byKey(view, "sl-target-choice");
+    assert.ok(hasText(view, "Atelier qualité"));
+    select.value = secondUuid; select.dispatchEvent(new Event("change"));
+    assert.deepEqual(requests, []);
+    assert.equal(byKey(view, "sl-target").value, secondUuid);
+    assert.equal(byKey(view, "sl-revision").value, "7");
+    assert.equal(byKey(view, "sl-target").readOnly, true);
+    byKey(view, "sl-prepare").click(); await tick();
+    assert.equal(requests.length, 1); assert.equal(requests[0].expected_target_revision, 7);
+    assert.equal(byKey(view, "sl-target").value, ""); assert.equal(select.children.length, 0);
+    assert.equal(reads, 1);
+    byKey(view, "sl-target-reread").click(); await tick();
+    assert.ok(hasText(view, "Aucune cible autorisée sur cette page"));
+    view.close();
+  }
+});
+
+test("la saisie manuelle reste disponible après une panne et une lecture tardive du contexte fermé ne republie aucune option", async (t) => {
+  installNodes(t);
+  const pending = Promise.withResolvers(); let reads = 0;
+  let signal;
+  const api = {
+    sessionTargets: async (_cursor, abort) => { signal = abort; if (++reads === 1) throw new HumanApiError(503, "identity_unavailable", "Indisponible"); return pending.promise; },
+    sessionPrepare: () => assert.fail("pas de préparation implicite"), sessionLaunch: () => assert.fail("pas de lancement implicite"),
+  };
+  const view = new SessionLaunchView({ context: launchContext(), api, onReadStateChange() {}, onAccessDoubt() {} });
+  view.start(); await tick();
+  assert.ok(hasText(view, "Liste des cibles indisponible"));
+  byKey(view, "sl-target-mode").click(); assert.equal(byKey(view, "sl-target").readOnly, false);
+  byKey(view, "sl-target-mode").click();
+  assert.ok(view.reading);
+  view.close(); assert.ok(signal.aborted);
+  pending.resolve(targetPage([target])); await tick();
+  assert.equal(view.element.children.length, 0);
+});
+
+test("une tranche sans cible visible conserve la suite et les cibles non nommées montrent leur référence", async (t) => {
+  installNodes(t);
+  const seen = [];
+  const cursor = "c".repeat(1082);
+  const api = { sessionTargets: async (after) => {
+    seen.push(after);
+    return after ? targetPage([{ ...target, display_name: null }]) : { ...targetPage([]), has_more: true, next_cursor: cursor };
+  }};
+  const view = new SessionLaunchView({ context: launchContext(), api, onReadStateChange() {}, onAccessDoubt() {} });
+  t.after(() => view.close());
+  view.start(); await tick();
+  const next = view.element.descendants().find(node => node.tag === "button" && node.textContent === "Page suivante");
+  assert.ok(hasText(view, "Aucune cible autorisée sur cette page"));
+  assert.equal(next.hidden, false);
+  next.click(); await tick();
+  assert.ok(hasText(view, "Sans nom · " + secondUuid));
+  const previous = view.element.descendants().find(node => node.tag === "button" && node.textContent === "Page précédente");
+  previous.click(); await tick();
+  assert.deepEqual(seen, [null, cursor, null]);
+});
+
+test("la reprise manuelle relit uniquement l’UUID soumis et interdit de confirmer un reçu expiré", async (t) => {
+  installNodes(t);
+  const lookups = [];
+  const view = new SessionLaunchView({ context: launchContext(), api: {
+    sessionPreparation: async (id) => { lookups.push(id); return { ...prepareReceipt(id), expires_at: "2020-01-01T00:00:00Z" }; },
+    sessionPrepare: () => assert.fail("nouvelle préparation"), sessionLaunch: () => assert.fail("lancement automatique"),
+  }, onAccessDoubt: () => {}, onReadStateChange: () => {} });
+  t.after(() => view.close());
+  const field = byKey(view, "sl-lookup-operation"), form = byKey(view, "sl-lookup-submit").parent;
+  field.value = "invalide"; form.dispatchEvent(new Event("submit")); await tick();
+  assert.deepEqual(lookups, []);
+  field.value = uuid; form.dispatchEvent(new Event("submit")); await tick();
+  assert.deepEqual(lookups, [uuid]);
+  assert.equal(byKey(view, "sl-launch").disabled, true);
+  assert.equal(field.value, "");
+});
+
+test("une relecture manuelle achevée après retrait du contexte ne restaure aucune préparation", async (t) => {
+  installNodes(t);
+  let resolveRead, signal;
+  const view = new SessionLaunchView({ context: launchContext(), api: {
+    sessionPreparation: (_id, abort) => { signal = abort; return new Promise((resolve) => { resolveRead = resolve; }); },
+    sessionPrepare: () => assert.fail("nouvelle préparation"), sessionLaunch: () => assert.fail("lancement automatique"),
+  }, onAccessDoubt: () => {}, onReadStateChange: () => {} });
+  const field = byKey(view, "sl-lookup-operation");
+  field.value = uuid; byKey(view, "sl-lookup-submit").parent.dispatchEvent(new Event("submit"));
+  view.close(); assert.equal(signal.aborted, true);
+  resolveRead(prepareReceipt(uuid)); await tick();
+  assert.equal(byKey(view, "sl-launch"), undefined);
+});

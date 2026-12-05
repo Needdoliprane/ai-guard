@@ -9,6 +9,17 @@
 * { box-sizing: border-box; }
 bdi { unicode-bidi: isolate; }
 .mono-wrap { overflow-wrap: anywhere; }
+.mono, time, table { font-variant-numeric: tabular-nums; }
+.control-reference { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: .25rem .55rem; max-width: 100%; }
+.control-reference-value { overflow-wrap: anywhere; user-select: all; }
+.reference-copy { appearance: none; font: 12px/1.35 Arial, Helvetica, sans-serif; color: var(--muted); background: transparent; padding: 4px; min-height: 28px; border: 0; text-decoration: underline; text-underline-offset: .2em; cursor: pointer; }
+.reference-copy:hover { color: var(--text); }
+.reference-feedback { font: 12px/1.4 Arial, Helvetica, sans-serif; color: var(--text); }
+.reference-feedback:empty { display: inline; }
+th[aria-sort="ascending"]::after { content: " ↑" / ""; }
+th[aria-sort="descending"]::after { content: " ↓" / ""; }
+th[aria-sort="other"]::after { content: " ↕" / ""; }
+.page-heading > .button { margin-top: 12px; }
 body {
   margin: 0;
   background: var(--bg);
@@ -182,6 +193,7 @@ svg.icon { width: 19px; height: 19px; flex-shrink: 0; vertical-align: middle; }
 }
 .page-footer .icon { width: 14px; height: 14px; }
 .notice { display: flex; align-items: flex-start; gap: 12px; max-width: calc(1800px - var(--gutter) * 2); padding: 16px 20px; margin: 24px var(--gutter) 0; border: 1px solid var(--red-border); border-radius: 4px; background: var(--red-bg); color: var(--red-text); font-size: 14px; }
+.notice-success { color: var(--teal-text); background: var(--teal-bg); border-color: var(--teal-border); }
 .notice-info { background: var(--surface-alt); color: var(--text); border-color: var(--line); }
 .retention-notice { max-width: none; margin: 0 0 12px; }
 .notice .icon { margin-top: 2px; }
@@ -254,6 +266,11 @@ svg.icon { width: 19px; height: 19px; flex-shrink: 0; vertical-align: middle; }
 .login-card { grid-column: 2; grid-row: 1/4; padding-top: 4px; max-width: 460px; }
 .login-card > p.muted { font-size: 15px; line-height: 1.65; margin-top: 18px; }
 .login-form { margin-top: 28px; }
+.login-sso { display: grid; gap: 10px; min-width: 0; padding-bottom: 20px; border-bottom: 1px solid var(--line); }
+.login-sso h3 { font: 500 18px/1.3 Arial, Helvetica, sans-serif; }
+.login-sso .field-help { margin: 0; overflow-wrap: anywhere; }
+.login-sso-connect { width: 100%; min-width: 0; min-height: 48px; justify-content: flex-start; text-align: start; white-space: normal; overflow-wrap: anywhere; }
+.login-sso + .login-form { margin-top: 20px; }
 .field-label { display: block; font-size: 14px; margin-bottom: 9px; }
 .text-input { display: block; width: 100%; height: 50px; background: var(--surface); border: 1px solid var(--line-strong); border-radius: 4px; padding: 11px 14px; }
 .field-help { color: var(--muted); font-size: 13px; line-height: 1.6; margin-top: 10px; }

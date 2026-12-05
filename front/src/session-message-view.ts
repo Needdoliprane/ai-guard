@@ -5,7 +5,7 @@
 // the destination comes from a current conversation read. queued, transmitted, acknowledged and unknown are
 // shown distinctly, and none is presented as the instruction being executed.
 import { button, el } from "./dom.ts";
-import { formatDate } from "./format.ts";
+import { controlTime, copyReference } from "./control-reference.ts";
 import { HumanSuperseded, type HumanApiClient } from "./human-api.ts";
 import { HumanContractError, type HumanContext } from "./human-model.ts";
 import { CONTENT_PROBLEM_TEXT, MESSAGE_NOT_EXECUTED, MESSAGE_STATUS_BADGE, MESSAGE_STATUS_TEXT, MESSAGE_UNKNOWN_WARNING, SESSION_MESSAGE_CONTENT_BYTES,
@@ -156,13 +156,13 @@ export class SessionMessageView {
     return el("div", "sl-conversation",
       el("h4", "", "Destination retenue"),
       el("div", "sl-rows",
-        row("Session", mono(destination.sessionId)),
+        row("Session", copyReference("session", destination.sessionId)),
         row("Époque d’entrée", String(destination.inputEpoch)),
         row("Tenant", destination.tenantId),
         row("Source", mono(destination.sourceId)),
         row("Fournisseur", unknown(destination.provider)),
         row("Protocole", unknown(destination.protocol)),
-        row("Expire le", formatDate(destination.expiresAt, true))));
+        row("Expire le", controlTime(destination.expiresAt))));
   }
   #paintStatus() {
     const phase = this.#journey.phase;
@@ -201,11 +201,13 @@ export class SessionMessageView {
     const card = el("div", "panel sl-card",
       el("div", "sl-card-head", el("h3", "", "Consigne enregistrée"), badge(deliveryLabel[status], MESSAGE_STATUS_BADGE[status]),
         receipt.replayed ? badge("Rejeu exact", "blue") : badge("Durable", "teal")),
-      el("p", "muted", MESSAGE_STATUS_TEXT[status]),
-      el("p", "control-warning sl-warning", MESSAGE_NOT_EXECUTED),
+      el("ol", "sl-delivery",
+        el("li", "", el("strong", "", "Consigne humaine"), el("p", "", "Demande enregistrée par le contrôle · audit ", receipt.audit_seq)),
+        el("li", "", el("strong", "", "Livraison au canal"), el("p", "", MESSAGE_STATUS_TEXT[status])),
+        el("li", "", el("strong", "", "Exécution et réponse de la session"), el("p", "muted", MESSAGE_NOT_EXECUTED))),
       status === "unknown" ? el("p", "control-warning sl-warning", MESSAGE_UNKNOWN_WARNING) : null,
-      el("div", "sl-rows",
-        row("Session", mono(receipt.session_id)),
+      el("details", "", el("summary", "", "Références du message et de l’audit"), el("div", "sl-rows",
+        row("Session", copyReference("session", receipt.session_id)),
         row("Identifiant d’opération", mono(receipt.operation_id)),
         row("Identifiant de message", mono(receipt.message_id)),
         row("Époque d’entrée", String(receipt.input_epoch)),
@@ -214,7 +216,7 @@ export class SessionMessageView {
         row("Liaison épinglée", el("span", "mono", shortHash(receipt.binding_fingerprint))),
         row("Audit durable", `séquence ${receipt.audit_seq} · ${shortHash(receipt.audit_hash)}`),
         receipt.ack ? row("RPC émis", String(receipt.ack.rpc_id)) : null,
-        receipt.ack ? row("Turn corrélé", mono(receipt.ack.turn_id)) : null),
+        receipt.ack ? row("Turn corrélé", mono(receipt.ack.turn_id)) : null)),
       this.#journey.error ? el("p", "muted", `Dernière relecture du statut refusée : ${this.#journey.error.message} Le statut affiché reste le dernier état connu.`) : null,
       el("div", "sl-actions", refresh));
     return card;

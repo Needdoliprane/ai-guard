@@ -4,10 +4,10 @@ import { installNodes } from "./session-dom-fixture.mjs";
 import { el } from "../src/dom.ts";
 import { registerTable } from "../src/human-register-table.ts";
 import { brokerLeaseRemaining, parseHumanOwnedBrokerPage } from "../src/human-owned-brokers.ts";
-import { ownedBrokerPage } from "./owned-brokers-fixture.mjs";
+import { ownedBroker, ownedBrokerPage } from "./owned-brokers-fixture.mjs";
 
 import { register } from "node:module";
-import { catalogue, context, errorResponse, identity, own, page, resource } from "./human-fixtures.mjs";
+import { brokerIdentity, catalogue, context, errorResponse, event, identity, own, page, resource, secondUuid, tenantScope, uuid } from "./human-fixtures.mjs";
 register("data:text/javascript," + encodeURIComponent(
   'export async function load(url, ctx, next) { return url.endsWith(".css") ? { format: "module", source: "", shortCircuit: true } : next(url, ctx); }'
 ), import.meta.url);
@@ -92,6 +92,27 @@ test("la recherche conserve les autorisations et un budget épuisé bloque visib
   assert.equal(reads, after);
 });
 
+test("l’expiration d’une requête d’export n’annonce pas une durée totale fictive", async (t) => {
+  const personal = { ...context(), operations: catalogue({ resources_read: own, events_read_metadata: own,
+    events_export: ["granted", "own_and_shared", "available"] }) };
+  let dashboard;
+  t.after(() => dashboard?.close());
+  const root = installNodes(t, { fetch: async (path) => {
+    if (path.endsWith("/identity")) return Response.json({ ...identity(), contexts: [personal] });
+    if (path.startsWith("/api/v1/human/resources?")) return Response.json(page(personal.id, [resource()]));
+    if (path.startsWith("/api/v1/human/events?")) return Response.json(page(personal.id, [], { view: "metadata" }));
+    if (path.startsWith("/api/v1/human/export?")) throw new DOMException("Request timed out", "TimeoutError");
+    assert.fail("Lecture inattendue " + path);
+  } });
+  dashboard = new HumanDashboard(root, "fixture-owner", {
+    brand: () => document.createElement("span"), themeButton: () => document.createElement("button"),
+  }, () => assert.fail("Déconnexion inattendue"));
+  const click = async (key) => { root.querySelector(`[data-focus-key="${key}"]`).click(); await new Promise(setImmediate); };
+  await dashboard.start(); await click("context-0"); await click("resource-metadata-0"); await click("human-export");
+  assert.match(root.querySelector(".human-export-status").textContent, /délai de lecture/i);
+  assert.doesNotMatch(root.querySelector(".human-export-status").textContent, /60 secondes/);
+});
+
 test("relire le registre conserve l’aide et son focus, quitter le contexte les retire", async (t) => {
   const personal = { ...context(), operations: catalogue({ resources_read: own, events_read_metadata: own }) };
   let dashboard;
@@ -129,4 +150,147 @@ test("relire le registre conserve l’aide et son focus, quitter le contexte les
   assert.equal(byKey("human-export-help"), null);
   await openEventPage();
   assert.equal(byKey("human-export-help").parentElement.open, false);
+});
+
+test("le tri annoncé ne change ni les lignes filtrées ni les actions de la ligne", (t) => {
+  installNodes(t);
+  const items = ["worker-12", "worker-2", "worker-1"].map((id) => el("tr", "", el("td", "", id)));
+  const view = registerTable("Workers", ["Identifiant"], items, { query: "" });
+  const sort = view.querySelector("select");
+  const order = () => view.querySelector("tbody").children.map((row) => row.textContent);
+  for (const [value, expected, direction] of [
+    ["0-ascending", ["worker-1", "worker-2", "worker-12"], "ascending"],
+    ["0-descending", ["worker-12", "worker-2", "worker-1"], "descending"],
+    ["", ["worker-12", "worker-2", "worker-1"], "none"],
+  ]) {
+    sort.value = value; sort.dispatchEvent(new Event("change"));
+    assert.deepEqual(order(), expected);
+    assert.equal(view.querySelector("th").getAttribute("aria-sort"), direction);
+  }
+});
+
+test("une recherche du registre repart en première page, lit la tranche suivante et s’efface", async (t) => {
+  const personal = { ...context(), operations: catalogue({ resources_read: own, events_read_metadata: own }) };
+  const requests = [];
+  let dashboard;
+  t.after(() => dashboard?.close());
+  const root = installNodes(t, { fetch: async (path) => {
+    if (path.endsWith("/identity")) return Response.json({ ...identity(), contexts: [personal] });
+    const params = new URL(path, "http://localhost").searchParams;
+    const q = params.get("q"); const cursor = params.get("cursor"); requests.push([q, cursor]);
+    const selection = q ? { count_scope: "page", evaluated_at: "2026-11-01T12:00:00Z" } : {};
+    return Response.json(page(personal.id, q && !cursor ? [] : [resource(q ?? "premiere")],
+      { ...selection, has_more: !cursor, next_cursor: cursor ? null : "position-suivante" }));
+  } });
+  dashboard = new HumanDashboard(root, "fixture-owner", {
+    brand: () => document.createElement("span"), themeButton: () => document.createElement("button"),
+  }, () => assert.fail("Déconnexion inattendue"));
+  const byKey = (key) => root.querySelector(`[data-focus-key="${key}"]`);
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  await dashboard.start(); byKey("context-0").click(); await tick();
+  byKey("human-next").click(); await tick();
+  const input = byKey("registry-server-input");
+  input.value = "e\u0301quipe"; input.dispatchEvent(new Event("input"));
+  assert.equal(requests.length, 2, "Saisir une recherche n’envoie aucune lecture");
+  root.querySelector("form").dispatchEvent(new Event("submit")); await tick();
+  assert.match(root.textContent, /Aucune correspondance dans cette tranche/);
+  assert.equal(byKey("human-previous"), null);
+  byKey("human-next").click(); await tick();
+  assert.equal(byKey("registry-server-input").value, "équipe");
+  assert.match(root.querySelector(".human-resource-row").textContent, /équipe/);
+  byKey("registry-server-clear").click(); await tick();
+  assert.deepEqual(requests, [[null, null], [null, "position-suivante"], ["équipe", null], ["équipe", "position-suivante"], [null, null]]);
+  assert.equal(byKey("human-previous"), null);
+  assert.equal(byKey("registry-server-input").value, "");
+});
+
+for (const status of [403, 429, 503]) test(`recherche du registre et réponse HTTP ${status}`, async (t) => {
+  const personal = { ...context(), operations: catalogue({ resources_read: own, events_read_metadata: own }) };
+  let searches = 0;
+  let dashboard;
+  t.after(() => dashboard?.close());
+  const root = installNodes(t, { fetch: async (path) => {
+    if (path.endsWith("/identity")) return Response.json({ ...identity(), contexts: [personal] });
+    if (!path.includes("&q=")) return Response.json(page(personal.id, [resource("initiale")]));
+    searches++;
+    if (status === 403) return new Response(new ReadableStream({ start() {} }), { status });
+    return status === 429 ? errorResponse(status, "audit_read_budget_exhausted", "contact_operator") :
+      errorResponse(status, "audit_unavailable", "retry");
+  } });
+  dashboard = new HumanDashboard(root, "fixture-owner", {
+    brand: () => document.createElement("span"), themeButton: () => document.createElement("button"),
+  }, () => assert.fail("Déconnexion inattendue"));
+  const byKey = (key) => root.querySelector(`[data-focus-key="${key}"]`);
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  await dashboard.start(); byKey("context-0").click(); await tick();
+  const input = byKey("registry-server-input");
+  input.value = "recherche"; input.dispatchEvent(new Event("input"));
+  root.querySelector("form").dispatchEvent(new Event("submit")); await tick();
+  assert.equal(root.querySelector(".human-resource-row"), null);
+  if (status === 403) {
+    assert.equal(byKey("registry-server-input"), null, "retrait avant toute lecture du corps");
+    byKey("context-0").click(); await tick();
+    assert.equal(byKey("registry-server-input").value, "");
+    return;
+  }
+  assert.equal(byKey("registry-server-input").value, "recherche");
+  if (status === 429) {
+    assert.ok(root.querySelector(".human-budget-stop"));
+    root.querySelector("form").dispatchEvent(new Event("submit")); await tick();
+    assert.equal(searches, 1, "le budget reste suspendu");
+  } else {
+    assert.equal(root.querySelector(".human-budget-stop"), null);
+    assert.ok(byKey("human-retry"));
+    byKey("human-retry").click(); await tick();
+    assert.equal(searches, 2, "l’opérateur relit la recherche courante");
+  }
+});
+
+for (const registry of ["brokers", "events"]) test(`le détail ${registry} retrouve son identifiant ou une commande de navigation après relecture`, async (t) => {
+  const personal = { ...context(), operations: catalogue({ resources_read: own, events_read_metadata: own }) };
+  const makeEvent = (id) => {
+    const item = event();
+    return { ...item, metadata: { ...item.metadata, id } };
+  };
+  let ids = [uuid, secondUuid];
+  let dashboard; t.after(() => dashboard?.close());
+  const root = installNodes(t, { fetch: async (path) => {
+    if (path.endsWith("/identity")) {
+      if (registry === "events") return Response.json({ ...identity(), contexts: [personal] });
+      const supplied = brokerIdentity();
+      supplied.contexts[0].operations = catalogue({ brokers_read: tenantScope });
+      return Response.json(supplied);
+    }
+    if (path.startsWith("/api/v1/human/owned/brokers?")) return Response.json(ownedBrokerPage(ids.map((id) => ownedBroker({ broker_id: id }))));
+    if (path.startsWith("/api/v1/human/resources?")) return Response.json(page(personal.id, [resource("session-a")]));
+    if (path.startsWith("/api/v1/human/events?")) return Response.json(page(personal.id, ids.map(makeEvent), { view: "metadata" }));
+    if (path.startsWith("/api/v1/human/events/")) return Response.json(page(personal.id, [makeEvent(uuid)], { view: "metadata" }));
+    assert.fail("Lecture inattendue " + path);
+  } });
+  dashboard = new HumanDashboard(root, "fixture-owner", {
+    brand: () => document.createElement("span"), themeButton: () => document.createElement("button"),
+  }, () => assert.fail("Déconnexion inattendue"));
+  const byKey = (key) => root.querySelector(`[data-focus-key="${key}"]`);
+  const update = () => new Promise((resolve) => setImmediate(resolve));
+  await dashboard.start();
+  byKey("context-0").click(); await update();
+  if (registry === "events") { byKey("resource-metadata-0").click(); await update(); }
+  else { byKey("human-nav-brokers").click(); await update(); }
+  const key = `${registry === "events" ? "human-event" : "broker-detail"}-${uuid}`;
+  function open() {
+    const trigger = byKey(key);
+    assert.ok(trigger, "la ligne porte l’identité du détail");
+    trigger.focus(); trigger.click();
+  }
+  open(); await update();
+  ids = [secondUuid, uuid];
+  byKey("human-refresh").click(); await update();
+  root.querySelector("dialog").close();
+  assert.equal(document.activeElement, byKey(key));
+  open(); await update();
+  ids = [secondUuid]; byKey("human-refresh").click(); await update();
+  root.querySelector("dialog")?.close();
+  assert.equal(byKey(key), null);
+  const fallback = registry === "events" ? byKey("human-content-resources") : byKey("registry-server-input") ?? root.querySelector("h1");
+  assert.equal(document.activeElement, fallback);
 });

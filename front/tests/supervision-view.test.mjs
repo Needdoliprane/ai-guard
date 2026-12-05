@@ -169,3 +169,32 @@ test("les raccourcis pointent vers les registres proposés et la couverture cons
     assert.equal(correlation(), "1 worker déclare cette session · dernière fenêtre chargée, données périmées");
   } finally { view.close(); }
 });
+
+test("le retour du canal attend la ressource liée et remet le focus sur la commande du même worker", async (t) => {
+  let view; t.after(() => view?.close());
+  const body = installNodes(t);
+  const worker = fleetWorker(1);
+  let deliverResources;
+  const opened = [];
+  view = new SupervisionView({
+    reads: { readProfiles: { worker_registry: OWNED_WORKER_PROFILE }, readBudgetStopped: false,
+      workers: async () => workersPage([worker]), brokers: async () => brokersPage([]),
+      resources: () => new Promise((resolve) => { deliverResources = resolve; }) },
+    context: adminContext(undefined, { operations: catalogue({ resources_read: organization, workers_read: tenantScope }) }),
+    preferences: { ...defaultSupervisionPreferences(), cadence: 0 },
+    contextsComplete: () => true, onReviewAccess() {}, onAccessDoubt() {},
+    onReadStateChange() {}, openRegistry() {}, hasRegistry: () => true, openJournal: null,
+    canReadConversation: () => true, openConversation: (sessionId, workerId) => opened.push([sessionId, workerId]),
+    initialDetail: { kind: "worker", id: worker.worker_id, returnTo: "conversation" },
+  });
+  body.append(view.element); view.start();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(body.querySelector("dialog"), null);
+  deliverResources(resourcesPage([sessionResource(1)]));
+  await new Promise((resolve) => setImmediate(resolve));
+  const command = body.querySelector('[data-focus-key="sv-session-conversation"]');
+  assert.ok(command);
+  assert.equal(document.activeElement, command);
+  command.click();
+  assert.deepEqual(opened, [[worker.session_id, worker.worker_id]]);
+});

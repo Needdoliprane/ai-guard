@@ -93,3 +93,17 @@ test("le bearer n’est jamais renvoyé dans un corps d’erreur et une route ho
     await assert.rejects(client.sessionMessageSend(sendRequest), (error) => error instanceof HumanApiError && !error.message.includes("private-human-bearer-123456789"));
   } finally { client.close(); }
 });
+test("un refus de relecture du reçu retire le contexte qui en affichait le statut", async () => {
+  let available = true;
+  const client = make(async (path) => {
+    if (isIdentity(path)) return Response.json(sendIdentity());
+    return available ? Response.json(messageReceipt()) : errorResponse(403, "permission_denied", "review_permissions");
+  });
+  try {
+    await ready(client);
+    assert.equal((await client.sessionMessageReceipt(uuid)).status, "queued");
+    available = false;
+    await assert.rejects(client.sessionMessageReceipt(uuid), error => error instanceof HumanApiError && error.status === 403);
+    assert.equal(client.context, null);
+  } finally { client.close(); }
+});
