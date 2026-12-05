@@ -248,6 +248,13 @@ async function converse(page, sessionId, mode) {
     await writeFile(intentFile, String(channel.input_epoch), { mode: 0o600, flag: "wx" });
     send = await wire(page, "owned/sessions/messages", () => key(page, "sm-send").click());
     check(uuid(send.operation_id) && send.session_id === sessionId, "WRONG_QUEUE_RECEIPT");
+    if (mode === "conversation") {
+      report.focus_after_queue = await page.evaluate(async () => {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const active = document.activeElement;
+        return { tag: active?.localName ?? null, control: active?.getAttribute("data-focus-key") ?? null };
+      });
+    }
   }
   if (mode === "uncertain") {
     const result = await assertUncertainDelivery({ page, operationId: send.operation_id,
