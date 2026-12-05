@@ -484,15 +484,15 @@ impl Store {
                 Ok(execution) => execution,
                 Err(code) => return Ok(Err(code)),
             };
+        if launch.expired(clock.at()).map_err(fail)? {
+            return Ok(Err(ExecutionCode::LaunchClosed));
+        }
         if execution.template.conversation.is_some()
             && !self
                 .conversation_capable(tx, identity.broker_id(), clock.at())
                 .map_err(fail)?
         {
             return Ok(Err(ExecutionCode::OperationNotAvailable));
-        }
-        if launch.expired(clock.at()).map_err(fail)? {
-            return Ok(Err(ExecutionCode::LaunchClosed));
         }
         let receipt = launch.receipt;
         let material = OwnedLaunchMaterialV1 {
