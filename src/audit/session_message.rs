@@ -1041,11 +1041,12 @@ impl Store {
             );
             let conversation = timeline::selection(tx, session_id)?;
             let (closed, messages, messages_truncated) = if conversation.is_some() {
-                let closed = timeline::admitted_closure(tx, &binding, &event, self.control_now())?;
-                let (messages,truncated) = timeline::messages(tx,&binding,closed)?;
-                (closed,messages,truncated)
+                let clock = workload::control_time_at(tx, self.control_now())?;
+                let closed = timeline::admitted_closure(tx, &binding, &event, clock.at())?;
+                let (messages, truncated) = timeline::messages(tx, &binding, closed)?;
+                (closed, messages, truncated)
             } else {
-                (None,Vec::new(),false)
+                (None, Vec::new(), false)
             };
             Ok(SessionConversationViewV1 {
                 conversation,

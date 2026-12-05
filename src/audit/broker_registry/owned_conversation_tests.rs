@@ -293,6 +293,12 @@ impl Fixture {
     }
 
     fn read(&self) -> crate::control::session_control::SessionConversationViewV1 {
+        self.read_checked().unwrap()
+    }
+
+    fn read_checked(
+        &self,
+    ) -> anyhow::Result<crate::control::session_control::SessionConversationViewV1> {
         let n = &self.native;
         let scope = self.scope(ContextModeV1::Personal);
         let s = n.source("A");
@@ -300,7 +306,6 @@ impl Fixture {
         let a = HumanSourceAccess::read(&e, &s).unwrap();
         n.store("A")
             .modern_session_conversation(&a, &scope, &self.open.session_id.to_string())
-            .unwrap()
     }
 
     fn count(&self, kind: &str) -> i64 {
@@ -787,6 +792,14 @@ fn owned_conversation_expired_in_flight_is_uncertain_at_the_last_observed_coordi
         facts.last().unwrap().audit_seq
     );
     assert_eq!(f.count(crate::audit::session_message::ACKNOWLEDGED_KIND), 0);
+    // A clock earlier than the durable control floor cannot reopen this view.
+    f.native.store("A").advance_test_clock(-7200);
+    assert_eq!(
+        f.read_checked()
+            .unwrap_err()
+            .downcast_ref::<crate::workload::WorkloadFailureV1>(),
+        Some(&crate::workload::WorkloadFailureV1::ClockRegression)
+    );
 }
 
 #[test]
