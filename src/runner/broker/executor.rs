@@ -1115,7 +1115,6 @@ impl<'a> Execution<'a> {
             // observation; no timer or new claim is manufactured here.
             self.restore_claimed_worker_slot(&draft, runtime, owned)
                 .await?;
-            Box::pin(self.recover_conversation(&job, &worker)).await?;
             if !held_egress && let Some(relays) = &self.executor.relays {
                 let (current, _) = self.load().await?;
                 relays
