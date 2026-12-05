@@ -287,7 +287,7 @@ async function stop(page, sessionId, index) {
     await wire(page, "events", () => row.getByRole("button", { name: "Métadonnées", exact: true }).click());
   }
   await button.click();
-  await publish("stop-intent-" + index, { session_id: sessionId });
+  await writeFile(join(dir, "stop-intent-" + index + ".json"), JSON.stringify({ session_id: sessionId }), { flag: "wx", mode: 0o600 });
   const receipt = await wire(page, "owned/sessions/" + sessionId + "/stop",
     () => page.getByRole("button", { name: "Confirmer l’arrêt", exact: true }).click());
   check(receipt.session_id === sessionId && uuid(receipt.operation_id), "WRONG_STOP");
