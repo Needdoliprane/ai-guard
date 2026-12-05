@@ -131,7 +131,7 @@ fn full3_recovered_observation(
 }
 
 /// An acknowledged Running on the original claim remains evidence after the terminal ACK.
-fn has_acknowledged_running(draft: &Draft, worker: &WorkerV1) -> bool {
+pub(super) fn has_acknowledged_running(draft: &Draft, worker: &WorkerV1) -> bool {
     draft.operations.iter().any(|operation| {
         let Operation::WorkerMutation {
             request,
@@ -340,6 +340,16 @@ impl Execution<'_> {
             .context("retained worker ownership is missing")?;
         self.restore_claimed_worker_slot(draft, runtime, owned)
             .await?;
+        self.save_corroborated_full3_result(worker, owned, runtime)
+            .await
+    }
+
+    pub(super) async fn save_corroborated_full3_result(
+        &self,
+        worker: &WorkerV1,
+        owned: &OwnedContainerSnapshot,
+        runtime: &ManagedRuntime,
+    ) -> Result<()> {
         let terminal = runtime.resume_terminal(&owned.handle).await?;
         let observed = full3_recovered_observation(worker, owned, runtime.binding(), &terminal)?;
         ensure!(
