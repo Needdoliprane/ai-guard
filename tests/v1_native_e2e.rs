@@ -2795,6 +2795,8 @@ async fn owned_cli_cases(cases: &[CliCase]) -> Result<()> {
                 .spawn()
                 .context("spawn broker serve")?;
 
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let mut guardian = None;
             let test_result: Result<()> = async {
                 let (personal_ctx, admin_ctx) =
                     human_contexts(&client, &gw.origin, &operator_bearer).await?;
@@ -2833,6 +2835,19 @@ async fn owned_cli_cases(cases: &[CliCase]) -> Result<()> {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
 
+                if case == CliCase::PersonalStop {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    {
+                        guardian = Some(owned_post_stop_guardian::NativeGuardian::capture(
+                            &broker_root,
+                            Uuid::parse_str(&installation_id)?,
+                            broker_child.id().context("missing fixture broker")?,
+                            &cli_bin,
+                        ).await?);
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    bail!("Full3 test guardian custody unavailable on this host");
+                }
                 let run_broker_cli = |args: Vec<String>| {
                     let cli_bin = cli_bin.clone();
                     let root_path = root_path.clone();
@@ -3214,7 +3229,12 @@ async fn owned_cli_cases(cases: &[CliCase]) -> Result<()> {
                 // SAFETY: direct child process.
                 let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) };
             }
-            let _ = timeout(Duration::from_secs(15), broker_child.wait()).await;
+            let waited = timeout(Duration::from_secs(15), broker_child.wait()).await;
+            if case == CliCase::PersonalStop && waited.is_err() {
+                // A failed owner can retain the broker for recovery. This test holds
+                // the direct Child and the captured kernel identity of its guardian.
+                broker_child.kill().await?;
+            }
             let _ = gw.stop().await;
             if case == CliCase::PersonalStop {
                 owned_post_stop::remove_fixture_worker(
@@ -3224,6 +3244,10 @@ async fn owned_cli_cases(cases: &[CliCase]) -> Result<()> {
                     &install_dir.join("events.sqlite"),
                 )
                 .await?;
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if let Some(guardian) = guardian {
+                    guardian.close().await?;
+                }
             }
             test_result
         }
@@ -3256,6 +3280,8 @@ async fn owned_cli_cases(cases: &[CliCase]) -> Result<()> {
 
 #[path = "support/native_post_stop.rs"]
 mod owned_post_stop;
+#[path = "support/native_post_stop_guardian.rs"]
+mod owned_post_stop_guardian;
 
 fn volume_cleanup_candidates<'a>(
     owned_namespace_prefixes: &[String],
