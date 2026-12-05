@@ -266,6 +266,7 @@ impl Store {
             "session stop requires redaction"
         );
         let stored = self.append_authorized_in_transaction(&tx, event, payload, &clock)?;
+        super::session_message::pending::stop(&tx, &session_id.to_string())?;
         let receipt = receipt_of(&stored)?;
         still_authorized(&tx)?;
         // The STOP changes no identity authorization revision.

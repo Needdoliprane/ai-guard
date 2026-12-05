@@ -1051,6 +1051,7 @@ fn c16_session_message_send_guarded_aborts_before_commit_when_context_revoked() 
                     expected_input_epoch: 0,
                     content: "must abort before commit".into(),
                 },
+                None,
                 generation,
                 |_| Err(IdentityFailureV1::ContextRevoked.into()),
             )

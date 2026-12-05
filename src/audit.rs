@@ -169,6 +169,7 @@ pub(crate) fn control_delivery_kind(kind: &str) -> bool {
         .contains(&kind)
 }
 mod broker_registry;
+pub(crate) mod conversation_capability;
 #[cfg(feature = "mysql-storage")]
 pub(crate) use broker_registry::prepared_admin as prepared_broker_admin;
 #[cfg(test)]
@@ -392,6 +393,7 @@ pub struct Store {
 }
 
 struct SupervisionOrigin {
+    conversation_offers: conversation_capability::ConversationOffers,
     state: Mutex<SupervisionLease>,
     capacity: Mutex<capacity::Cache>,
     positive_bindings: arc_swap::ArcSwap<metadata::PositiveBindings>,
@@ -937,8 +939,17 @@ fn validate_schema_for(db: &Connection, admission: CatalogAdmission) -> anyhow::
             (1..=*count).map(move |ordinal| (format!("sqlite_autoindex_{table}_{ordinal}"), *table))
         })
         .collect::<Vec<_>>();
-    let inherited_objects =
-        || schema_objects(version, retention, prepare).chain(effect_capability.iter());
+    let conversation_indexes = if prepare && version == 15 && session_message::indexes::present(db)?
+    {
+        session_message::indexes::INDEXES
+    } else {
+        &[]
+    };
+    let inherited_objects = || {
+        schema_objects(version, retention, prepare)
+            .chain(effect_capability.iter())
+            .chain(conversation_indexes.iter())
+    };
     let normalize_inherited: fn(&str) -> String = if native16 {
         normalized_native16_inherited_schema
     } else {
@@ -963,6 +974,27 @@ fn validate_schema_for(db: &Connection, admission: CatalogAdmission) -> anyhow::
             anyhow::ensure!(
                 sql.as_deref() == Some(*ddl) && table == owner,
                 "unexpected Source16 schema object"
+            );
+            continue;
+        }
+        if let Some((_, _, ddl)) =
+            conversation_indexes
+                .iter()
+                .find(|(kind_expected, name_expected, _)| {
+                    kind == kind_expected && name == name_expected
+                })
+        {
+            let owner = match name.as_str() {
+                "owned_conversation_queue"
+                | "owned_conversation_timeline"
+                | "owned_conversation_principal_pending"
+                | "owned_conversation_session_pending" => "session_messages",
+                "owned_conversation_launch" => "session_launches",
+                _ => "events",
+            };
+            anyhow::ensure!(
+                sql.as_deref() == Some(*ddl) && table == owner,
+                "unexpected conversation catalog object"
             );
             continue;
         }
@@ -1324,6 +1356,7 @@ impl Store {
         let validated =
             validated::ValidatedSnapshot::new(validated_data_version, db.total_changes());
         let supervision_lease = Arc::new(SupervisionOrigin {
+            conversation_offers: Default::default(),
             capacity: Mutex::new(capacity),
             positive_bindings: arc_swap::ArcSwap::from_pointee(positive_bindings),
             state: Mutex::new(SupervisionLease {

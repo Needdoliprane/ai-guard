@@ -1,0 +1,186 @@
+//! Bounded, metadata-only historical delivery facts in a nominative read.
+use super::*;
+use crate::control::{
+    owned_conversation::{ConversationCloseReasonV2 as Reason, ConversationSelectionV2},
+    session_control::{
+        SessionConversationClosureV2 as Closure, SessionMessageFactV2 as Fact,
+        SessionMessageStepV2 as Step, SessionMessageTimelineV2 as Timeline,
+    },
+};
+
+pub(super) fn selection(
+    db: &Connection,
+    session_id: &str,
+) -> anyhow::Result<Option<ConversationSelectionV2>> {
+    if !super::indexes::present(db)? {
+        return Ok(None);
+    }
+    let (seq,expected_hash):(i64,String)=db.query_row(
+        "SELECT p.event_seq,p.event_hash FROM session_launches l JOIN session_preparations p ON p.operation_id=l.preparation_operation_id WHERE l.session_id=?1",
+        [session_id], |r|Ok((r.get(0)?,r.get(1)?)))?;
+    let prepared = stored_event(db, seq)?;
+    anyhow::ensure!(
+        prepared.hash == expected_hash
+            && prepared.event.kind == super::super::session_prepare::PREPARED_KIND,
+        IdentityFailureV1::Conflict
+    );
+    prepared
+        .event
+        .data
+        .get("conversation")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(Into::into)
+}
+
+fn human_reason(reason: Reason) -> Closure {
+    match reason {
+        Reason::Stop => Closure::Stop,
+        Reason::Expired => Closure::Expired,
+        Reason::RightsWithdrawn => Closure::RightsRevoked,
+        Reason::BrokerRotated => Closure::BrokerRotated,
+        Reason::AttemptEnded => Closure::AttemptEnded,
+        Reason::ChannelLost => Closure::ChannelLost,
+    }
+}
+
+pub(super) fn current_closure(
+    db: &Connection,
+    binding: &SessionConversationBindingV1,
+    source_event: &StoredEvent,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<Option<(Closure, Option<i64>)>> {
+    let session = Uuid::parse_str(&binding.session_id)?;
+    if let Some(stop) = owned::stop(db, session)? {
+        return Ok(Some((Closure::Stop, Some(stop.seq))));
+    }
+    if binding.status == SessionConversationStatusV1::Active
+        && let Some(id) = source_event.event.data.get("operation_id")
+        && let Some((opening, record)) =
+            owned::stored_record(db, serde_json::from_value(id.clone())?)?
+        && let Some(seq) = super::rights::withdrawal(db, record.link.session_id, opening.seq)?
+    {
+        return Ok(Some((Closure::RightsRevoked, Some(seq))));
+    }
+    if binding.status == SessionConversationStatusV1::Closed {
+        let operation = serde_json::from_value(source_event.event.data["operation_id"].clone())?;
+        if let Some((stored, record)) = owned::stored_record(db, operation)?
+            && let Some(reason) = record.closed
+        {
+            return Ok(Some((human_reason(reason), Some(stored.seq))));
+        }
+    }
+    if chrono::DateTime::parse_from_rfc3339(&binding.expires_at)? <= now {
+        return Ok(Some((Closure::Expired, None)));
+    }
+    if binding.status == SessionConversationStatusV1::Active
+        && let Some(broker_id) = &binding.broker_id
+        && let Some(broker) = crate::audit::broker_registry::broker_at(db, broker_id, i64::MAX)?
+        && (broker.revoked || Some(&broker.incarnation_id) != binding.broker_incarnation.as_ref())
+    {
+        return Ok(Some((Closure::BrokerRotated, None)));
+    }
+    if binding.status == SessionConversationStatusV1::Active
+        && let Some(worker_id) = &binding.worker_id
+        && let Some(worker) = crate::audit::control::load_worker(db, worker_id)?
+        && (worker.state != crate::control::WorkerStateV1::Running
+            || Some(&worker.attempt.attempt_id) != binding.attempt_id.as_ref()
+            || worker.attempt.container_id.as_ref() != binding.runtime_instance.as_ref())
+    {
+        return Ok(Some((Closure::AttemptEnded, None)));
+    }
+    Ok(None)
+}
+
+pub(super) fn messages(
+    db: &Connection,
+    binding: &SessionConversationBindingV1,
+    current: Option<(Closure, Option<i64>)>,
+) -> anyhow::Result<(Vec<Timeline>, bool)> {
+    let mut statement=db.prepare("SELECT operation_id FROM session_messages WHERE session_id=?1 ORDER BY event_seq DESC LIMIT 33")?;
+    let mut ids = statement
+        .query_map([&binding.session_id], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let more = ids.len() > 32;
+    ids.truncate(32);
+    let mut messages = Vec::with_capacity(ids.len());
+    for id in ids.into_iter().rev() {
+        let id = Uuid::parse_str(&id)?;
+        let row = message_row(db, &id.to_string())?.ok_or(IdentityFailureV1::Conflict)?;
+        let receipt = read_message_receipt(db, id, &row)?;
+        let mut closed = if receipt.input_epoch == binding.input_epoch {
+            current
+        } else {
+            None
+        };
+        let mut steps = vec![Step {
+            state: Fact::Queued,
+            audit_seq: receipt.audit_seq,
+        }];
+        let mut add = |state, audit_seq| steps.push(Step { state, audit_seq });
+        let enqueue: Enqueued =
+            serde_json::from_value(stored_event(db, row.event_seq)?.event.data)?;
+        if let Some(binding_id) = enqueue.owned_binding_id
+            && let Some((stored, record)) = owned::closure(db, binding_id)?
+            && let Some(reason) = record.closed
+            && closed.is_none()
+        {
+            closed = Some((human_reason(reason), Some(stored.seq)));
+        }
+        let issue = event_by_id(db, &message_event_id(EMISSION_ID_DOMAIN, id))?;
+        let sent = event_by_id(db, &message_event_id(TRANSMITTED_ID_DOMAIN, id))?;
+        let ack = event_by_id(db, &message_event_id(ACKNOWLEDGED_ID_DOMAIN, id))?;
+        if let Some(issue) = &issue {
+            add(Fact::EmissionAuthorized, issue.seq)
+        }
+        if let Some(sent) = &sent {
+            add(Fact::Transmitted, sent.seq)
+        }
+        let uncertainty = owned::uncertain(db, id)?;
+        if let Some((stored, _)) = &uncertainty {
+            add(Fact::DeliveryUncertain, stored.seq)
+        }
+        if let Some(ack) = &ack {
+            let committed = owned::stage(db, id, ACKNOWLEDGED_ID_DOMAIN)?;
+            let late = committed.as_ref().is_some_and(|(_, r)| r.closed.is_some());
+            add(
+                if late {
+                    Fact::LateAcknowledgement
+                } else {
+                    Fact::Acknowledged
+                },
+                ack.seq,
+            );
+        }
+        if let Some((stored, _)) = owned::result(db, id)? {
+            add(Fact::TurnResult, stored.seq)
+        }
+        if let Some((reason, fence)) = closed {
+            if let Some(seq) = fence
+                && issue.is_none()
+                && reason == Closure::Stop
+            {
+                add(Fact::InterruptedByStop, seq);
+            } else if let Some(issue) = &issue
+                && ack
+                    .as_ref()
+                    .is_none_or(|ack| fence.is_some_and(|seq| ack.seq > seq))
+                && uncertainty.is_none()
+            {
+                // A clock deadline has no event of its own. Its outstanding
+                // delivery uses the last observed emission coordinate.
+                let origin = sent.as_ref().map_or(issue.seq, |sent| sent.seq);
+                add(Fact::DeliveryUncertain, fence.unwrap_or(origin));
+            }
+        }
+        steps.sort_by_key(|step| step.audit_seq);
+        messages.push(Timeline {
+            operation_id: id,
+            input_epoch: receipt.input_epoch,
+            steps,
+            closed_reason: closed.map(|s| s.0),
+        });
+    }
+    Ok((messages, more))
+}
