@@ -1,12 +1,11 @@
 // Opt-in: exact responses of the real Rust gateway, captured by tests/supervision_stack_api.rs in the same
-// private QA run, decoded by the product parsers and model. Without the directory these tests are skipped
+// private QA run, checked against the federation contract and decoded by the applicable product parsers. Without the directory these tests are skipped
 // (NOT_RUN, never PASS). Nothing here is imported by the application.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { lstatSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { parseHumanEventPage, parseHumanWorkerPage, parseResourcePage } from "../src/human-model.ts";
-import { parseHumanOwnedBrokerPage } from "../src/human-owned-brokers.ts";
+import { brokerUuid, parseHumanEventPage, parseHumanWorkerPage, parseResourcePage } from "../src/human-model.ts";
 import { defaultFleetFilter, filterWorkers, joinFleet, sessionResource, sortWorkers, workerActivity, workerFlags } from "../src/supervision-model.ts";
 
 const directory = process.env.AIGUARD_SUPERVISION_WIRE_DIR;
@@ -20,13 +19,38 @@ const read = (name) => {
   return JSON.parse(readFileSync(path, "utf8"));
 };
 
-test("the real worker and owned broker pages decode, join and filter without loss or invention", { skip: !directory }, () => {
-  const first = parseHumanWorkerPage(read("workers-first.json"));
-  const next = parseHumanWorkerPage(read("workers-next.json"));
-  const brokers = parseHumanOwnedBrokerPage(read("brokers.json"));
+function readFederation(name) {
+  const { workers: workerPage, brokers, ...envelope } = read(name);
+  assert.deepEqual(envelope, { version: 1, source: "tenant_federation_registry", consistency: "independent_snapshots",
+    coverage: "partial", runtime_inventory: "unknown" });
+  const workers = parseHumanWorkerPage(workerPage);
+  // The composed route publishes the flat human broker registry. The owned route has a separate profile.
+  assert.equal(brokers.version, 1);
+  assert.equal(brokers.source, "tenant_broker_registry");
+  assert.equal(brokers.consistency, "live_keyset");
+  assert.equal(brokers.runtime_inventory, "unknown");
+  assert.ok(brokers.context_id === workers.context_id && brokers.authorization_version === workers.authorization_version,
+    "both registries belong to the same admitted context and rights revision");
+  assert.ok(brokerUuid(brokers.read_receipt.request_id) && brokerUuid(brokers.read_receipt.audit_event_id));
+  assert.notEqual(brokers.read_receipt.audit_event_id, workers.read_receipt.audit_event_id);
+  assert.equal(brokers.has_more, false);
+  assert.equal(brokers.next_cursor, null);
+  for (const broker of brokers.items) assert.ok(brokerUuid(broker.broker_id) && brokerUuid(broker.incarnation_id));
+  return { workers, brokers };
+}
+
+test("the real federation pages join and filter workers by their registered broker identities", { skip: !directory }, () => {
+  const { workers: first, brokers } = readFederation("federation-first.json");
+  const { workers: next, brokers: nextBrokers } = readFederation("federation-next.json");
+  assert.ok(first.context_id === next.context_id && first.authorization_version === next.authorization_version);
+  assert.equal(new Set([first, next, brokers, nextBrokers].map(page => page.read_receipt.audit_event_id)).size, 4);
   assert.ok(first.items.length >= 1 && first.items.length <= 100);
   assert.equal(first.has_more, true); assert.equal(next.has_more, false);
   assert.equal(brokers.items.length, 3);
+  assert.deepEqual(brokers.items.map(broker => broker.state).sort(), ["current", "revoked", "unseen"]);
+  const brokerIds = brokers.items.map(broker => broker.broker_id);
+  assert.equal(new Set(brokerIds).size, 3);
+  assert.deepEqual(nextBrokers.items.map(broker => broker.broker_id), brokerIds);
   const workers = [...first.items, ...next.items];
   assert.equal(new Set(workers.map((item) => item.worker_id)).size, workers.length, "no row repeats across the two real pages");
   assert.equal(workers.length, 120);
@@ -50,8 +74,7 @@ test("the real worker and owned broker pages decode, join and filter without los
 });
 
 test("a real empty registry decodes as a successful empty read with unknown runtime inventory", { skip: !directory }, () => {
-  const workers = parseHumanWorkerPage(read("workers-empty.json"));
-  const brokers = parseHumanOwnedBrokerPage(read("brokers-empty.json"));
+  const { workers, brokers } = readFederation("federation-empty.json");
   assert.deepEqual([workers.items.length, brokers.items.length], [0, 0]);
   assert.equal(workers.has_more, false); assert.equal(workers.runtime_inventory, "unknown");
   assert.deepEqual(joinFleet(brokers.items, workers.items), []);
@@ -64,12 +87,22 @@ test("real resources and session events decode and link by exact session identif
   for (const kind of ["session", "agent", "sandbox", "project"]) assert.ok(resources.items.some((item) => item.resource.kind === kind));
   const session = events.items[0].metadata.resource;
   assert.equal(session.kind, "session");
-  assert.ok(events.items.every((item) => item.metadata.resource.resource_id === session.resource_id && item.content === null));
-  assert.ok(sessionResource(resources.items, session.resource_id), "the real event resource is one of the real granted sessions");
-  // The fleet pages and this resource page come from one data set; the two files above from another.
+  assert.ok(events.context_id === resources.context_id && events.authorization_version === resources.authorization_version);
+  assert.equal(events.view, "metadata");
+  assert.ok(events.items.every((item) => item.metadata.resource.kind === "session" &&
+    item.metadata.resource.resource_id === session.resource_id && item.content === null));
+  const granted = sessionResource(resources.items, session.resource_id);
+  assert.ok(granted, "the event session is an explicitly granted resource");
+  assert.deepEqual(granted.permissions, { metadata: true, content: false, export: false });
+  // Each Rust scenario has its own installation and grants.
   const fleetResources = parseResourcePage(read("resources-fleet.json"));
-  const workers = [...parseHumanWorkerPage(read("workers-first.json")).items, ...parseHumanWorkerPage(read("workers-next.json")).items];
+  const { workers: first } = readFederation("federation-first.json");
+  const { workers: next } = readFederation("federation-next.json");
+  assert.ok(fleetResources.context_id === first.context_id && fleetResources.authorization_version === first.authorization_version);
+  const workers = [...first.items, ...next.items];
   const linked = workers.filter((item) => sessionResource(fleetResources.items, item.session_id));
-  assert.equal(linked.length, fleetResources.items.filter((item) => item.resource.kind === "session").length, "each real granted session is declared by exactly one real worker");
+  const sessions = fleetResources.items.filter(item => item.resource.kind === "session").map(item => item.resource.resource_id);
+  assert.ok(sessions.length > 0);
+  assert.deepEqual(linked.map(item => item.session_id).sort(), sessions.sort(), "each granted session matches its declared worker by exact identity");
   assert.equal(workers.filter((item) => sessionResource(resources.items, item.session_id)).length, 0, "identifiers of another data set never link");
 });

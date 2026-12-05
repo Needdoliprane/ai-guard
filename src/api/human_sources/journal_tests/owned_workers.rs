@@ -367,14 +367,23 @@ async fn worker_credential_revoked_after_read_refuses_publication(
     context: Value,
     previous_receipt_seq: i64,
 ) {
+    // Both waits include real authentication and source validation. The
+    // durable receipt and the publication hook establish the ordering.
+    const REQUEST_WATCHDOG: Duration = Duration::from_secs(60);
     let digest: [u8; 32] = Sha256::digest(bearer.as_bytes()).into();
     let (reached, release) = human::install_registry_publication_pause(state);
-    let pending =
+    let mut pending =
         tokio::spawn(async move { read(&router, &bearer, WORKERS, Some(&context)).await });
-    tokio::task::spawn_blocking(move || reached.recv_timeout(Duration::from_secs(5)))
-        .await
-        .unwrap()
-        .unwrap();
+    let committed = tokio::task::spawn_blocking(move || reached.recv_timeout(REQUEST_WATCHDOG));
+    tokio::select! {
+        signal = committed => signal.expect("publication watcher panicked")
+            .expect("worker read did not reach its post-commit publication hook"),
+        response = &mut pending => {
+            let (status, body) = response.expect("worker request panicked before publication");
+            let code = body["error"]["code"].as_str().unwrap_or("no error code");
+            panic!("worker read returned {status} ({code}) before its publication hook");
+        }
+    }
     let (audit_id, payload): (String, String) = database
         .query_row(
             "SELECT id,payload FROM events WHERE kind=?1 AND seq>?2",
@@ -415,10 +424,10 @@ async fn worker_credential_revoked_after_read_refuses_publication(
     drop(epoch);
     drop(release);
 
-    let (status, body) = tokio::time::timeout(Duration::from_secs(5), pending)
+    let (status, body) = tokio::time::timeout(REQUEST_WATCHDOG, pending)
         .await
-        .unwrap()
-        .unwrap();
+        .expect("worker read did not finish after releasing the publication hook")
+        .expect("worker request panicked after publication was released");
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["error"]["code"], "identity_unavailable");
     assert_eq!(body["error"]["retry_action"], "contact_operator");

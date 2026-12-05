@@ -21,6 +21,7 @@ const WORKER_MODE: &str = "run-workers-v1";
 const USAGE_MODE: &str = "run-usage-v1";
 const MEMBERSHIP_MODE: &str = "run-membership-v1";
 const GRANT_MODE: &str = "run-grants-v1";
+const READ_BUDGET_429_MODE: &str = "run-read-budget-429-v1";
 const DIST: &str = "AI_GUARD_OWNED_BROWSER_DIST";
 const CONTROL: &str = "AI_GUARD_OWNED_BROWSER_CONTROL";
 const SECONDS: &str = "AI_GUARD_OWNED_BROWSER_SECONDS";
@@ -308,6 +309,7 @@ impl Drop for Servers {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FixtureMode {
     Journal,
+    ReadBudget429,
     Workers,
     Usage,
     Membership,
@@ -816,7 +818,7 @@ async fn seed(mode: FixtureMode) -> Result<(NativeFixture, FixtureSeed)> {
                 .into_iter()
                 .collect();
             }
-            FixtureMode::Journal => {
+            FixtureMode::Journal | FixtureMode::ReadBudget429 => {
                 // The Journal tests profile refusal even when the owner holds the right.
                 membership.capabilities.insert(HumanCapabilityV1::Export);
             }
@@ -834,7 +836,7 @@ async fn seed(mode: FixtureMode) -> Result<(NativeFixture, FixtureSeed)> {
                 seed_membership(&opened, fixture.principal(), organization_scope)?
             }
             FixtureMode::Grant => seed_grant(&opened, fixture.principal())?,
-            FixtureMode::Journal => {
+            FixtureMode::Journal | FixtureMode::ReadBudget429 => {
                 let events = [1, 2]
                     .into_iter()
                     .map(|ordinal| {
@@ -1193,6 +1195,7 @@ async fn serve_owned_browser_fixture() -> Result<()> {
     let started = Instant::now();
     let (mode, opt_in) = match std::env::var(ENABLE).as_deref() {
         Ok("run-v1") => (FixtureMode::Journal, "run-v1"),
+        Ok(READ_BUDGET_429_MODE) => (FixtureMode::ReadBudget429, READ_BUDGET_429_MODE),
         Ok(WORKER_MODE) => (FixtureMode::Workers, WORKER_MODE),
         Ok(USAGE_MODE) => (FixtureMode::Usage, USAGE_MODE),
         Ok(MEMBERSHIP_MODE) => (FixtureMode::Membership, MEMBERSHIP_MODE),
@@ -1202,7 +1205,22 @@ async fn serve_owned_browser_fixture() -> Result<()> {
     let config = Config::load(opt_in)?;
     let deadline = started + Duration::from_secs(config.seconds) - CLOSE_RESERVE;
     let (fixture, seeded) = seed(mode).await?;
-    let bundle = fixture.owned_startup();
+    let bundle = if mode == FixtureMode::ReadBudget429 {
+        let mut request = fixture.owned_request();
+        for options in request.sources.values_mut() {
+            if let crate::human_authority::startup::HumanOwnedSourceOptions::TenantStore {
+                capacity,
+                ..
+            } = options
+            {
+                capacity.human_tenant.events = 4;
+                capacity.human_principal.events = 2;
+            }
+        }
+        crate::human_authority::startup::HumanOwnedStartupBundle::open_native_sqlite(request)?
+    } else {
+        fixture.owned_startup()
+    };
     let mut state = GatewayState::for_owned_human_sources(
         bundle,
         Policy::default(),
@@ -1218,7 +1236,7 @@ async fn serve_owned_browser_fixture() -> Result<()> {
         .context("owned source absent")?
         .sources[1]
         .descriptor();
-    if mode != FixtureMode::Journal {
+    if !matches!(mode, FixtureMode::Journal | FixtureMode::ReadBudget429) {
         ensure!(
             source.tenant_id.as_deref() == Some("B") && source.required_format == 15,
             "administration fixture requires the retained tenant B Store15"
@@ -1240,6 +1258,9 @@ async fn serve_owned_browser_fixture() -> Result<()> {
         });
         match &seeded {
             FixtureSeed::Journal(event_ids) => {
+                if mode == FixtureMode::ReadBudget429 {
+                    ready["mode"] = json!("read_budget_429");
+                }
                 ready["resource"] = json!({"kind":"session","resource_id":RESOURCE});
                 ready["event_ids"] = json!(event_ids);
             }

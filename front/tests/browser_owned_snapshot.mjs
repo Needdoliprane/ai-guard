@@ -19,6 +19,7 @@ const workersMode = fixtureMode === "run-workers-v1";
 const usageMode = fixtureMode === "run-usage-v1";
 const membershipMode = fixtureMode === "run-membership-v1";
 const grantMode = fixtureMode === "run-grants-v1";
+const readBudget429Mode = fixtureMode === "run-read-budget-429-v1";
 const FQN = egressMode
   ? "api::human_sources::tests::owned_browser_fixture::egress::serve_owned_egress_browser_fixture"
   : "api::human_sources::tests::owned_browser_fixture::serve_owned_browser_fixture";
@@ -40,6 +41,7 @@ const must = (condition, code) => { if (!condition) throw new Error(code); };
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const closed = (value, keys, code) => must(object(value) && same(Object.keys(value).sort(), [...keys].sort()), code);
+const normalizeBidiAccessibleText = (value) => value.replace(/[\u2066-\u2069]/gu, "").replace(/\s+/gu, " ").trim();
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const shaFile = async (path) => { const hash = createHash("sha256"); for await (const bytes of createReadStream(path)) hash.update(bytes); return hash.digest("hex"); };
 const exists = async (path) => access(path).then(() => true, (error) => { if (error.code === "ENOENT") return false; throw error; });
@@ -208,7 +210,7 @@ function validateReady(value) {
   must(url.protocol === "http:" && url.hostname === "127.0.0.1" && Number(url.port) > 0 && !url.username && !url.password && url.pathname === "/" && !url.search && !url.hash, "READY_LOOPBACK_URL");
   if (egressMode) return validateEgressReady(value);
   const fields = ["version", "dashboard_url", "bearer_b", "tenant_id", "budget_seconds", "commands", "acks", "command_limit"];
-  const scenarioFields = grantMode ? ["mode", "grant"] : membershipMode ? ["mode", "membership"] : usageMode ? ["mode", "usage"]
+  const scenarioFields = readBudget429Mode ? ["mode", "resource", "event_ids"] : grantMode ? ["mode", "grant"] : membershipMode ? ["mode", "membership"] : usageMode ? ["mode", "usage"]
     : workersMode ? ["mode", "worker"] : ["resource", "event_ids"];
   closed(value, [...fields, ...scenarioFields], "READY_CLOSED");
   must(value.tenant_id === "B", "READY_PROFILE");
@@ -223,6 +225,7 @@ function validateReady(value) {
       uuid(value.grant.member_principal.installation_id) && uuid(value.grant.member_principal.account_id), "READY_EXISTING_GRANT");
     return value;
   }
+  if (readBudget429Mode) must(value.mode === "read_budget_429", "READY_READ_BUDGET_MODE");
   if (membershipMode) {
     must(value.mode === "membership", "READY_MEMBERSHIP_MODE");
     closed(value.membership, ["membership_id", "display_name", "revision"], "READY_MEMBERSHIP");
@@ -623,11 +626,10 @@ async function runOwnedSnapshot() {
   await resourcesVisible(resources);
   const actualGrant = resources.items.find((item) => item.resource.resource_id === ready.resource.resource_id);
   must(actualGrant?.permissions.content === true && actualGrant.permissions.export === true, "RESOURCE_RIGHTS_MUST_NOT_BE_MUTATED");
-  must(await page.locator('[data-focus-key="resource-content-0"]').isDisabled(), "CONTENT_CONTROL_NOT_DISABLED");
-  must((await page.locator(".human-resource-panel").innerText()).includes("Contenu et export indisponibles pour ce profil"), "PROFILE_COVERAGE_REASON_MISSING");
+  must(await page.locator('[data-focus-key="resource-content-0"]').isEnabled(), "SQLITE_CONTENT_CONTROL_NOT_AVAILABLE");
   const events = await readByAction("/api/v1/human/events", 200, () => page.locator('[data-focus-key="resource-metadata-0"]').click());
   must(events.view === "metadata" && events.items.length === 2 && events.items.every((item) => item.content === null), "REAL_FORWARD_METADATA_ONLY");
-  must(await page.locator('[data-focus-key="human-export"]').isDisabled(), "EXPORT_CONTROL_NOT_DISABLED");
+  must(await page.locator('[data-focus-key="human-export"]').isEnabled(), "SQLITE_EXPORT_CONTROL_NOT_AVAILABLE");
   const details = page.locator('.human-event-row [data-focus-key^="human-event-"]');
   must(await details.count() === 2, "REAL_DETAIL_CONTROLS_REQUIRED");
   const eventId = events.items[0].metadata.id;
@@ -643,17 +645,19 @@ async function runOwnedSnapshot() {
     detailPage.items[0].content === null && detailPage.items[0].metadata.resource.kind === ready.resource.kind &&
     detailPage.items[0].metadata.resource.resource_id === ready.resource.resource_id, "REAL_METADATA_DETAIL_SCOPE");
   const dialog = page.getByRole("dialog");
-  await dialog.getByText(/^Métadonnées uniquement · Reçu du contrôle le /u).waitFor({ timeout: remaining() });
+  await dialog.getByText("Métadonnées uniquement", { exact: true }).waitFor({ timeout: remaining() });
+  must(await dialog.getByText(detailPage.read_receipt.audit_event_id, { exact: true }).count() === 1,
+    "DOM_REAL_METADATA_DETAIL_RECEIPT");
   await dialog.getByText("Toutes les métadonnées (JSON)", { exact: true }).click();
   const renderedDetail = JSON.parse(await dialog.locator("pre.code-block").innerText());
   must(renderedDetail.metadata.id === eventId && renderedDetail.content === null, "DOM_REAL_METADATA_DETAIL");
   await dialog.getByRole("button", { name: "Fermer les détails", exact: true }).click();
-  await page.waitForFunction(() => document.activeElement?.getAttribute("data-focus-key") === "human-event-0", undefined, { timeout: remaining() });
+  await page.waitForFunction((id) => document.activeElement?.getAttribute("data-focus-key") === `human-event-${id}`, eventId, { timeout: remaining() });
   await (compact ? picker : button("Journal")).focus(); body = await readByAction("/api/v1/human/events/recent", 200, () => openDestination("journal", "Journal", true)); await snapshotVisible(body);
   must(await heading("Journal d’audit.").evaluate((node) => document.activeElement === node), "NAVIGATION_HEADING_FOCUS_LOST");
   // Ressources and the metadata detail open no stream; only the Journal reopens its own from its sealed start.
   must(metadataStreamsOnly(navigationStart) && streamRequests(navigationStart).length === 1, "NAVIGATION_OPENED_UNSEALED_OR_CONTENT_STREAM"); await noSecret();
-  observed.scenario2 = "real_metadata_detail_with_grants_unchanged_closed_content_export_and_keyboard_focus";
+  observed.scenario2 = "real_metadata_detail_with_grants_unchanged_content_export_available_on_request_and_keyboard_focus";
 
   stage = "real_sqlite_busy_and_recovery";
   const previousReceipt = body.read_receipt.audit_event_id;
@@ -677,6 +681,49 @@ async function runOwnedSnapshot() {
     return url.searchParams.get("view") === "content" || url.pathname === "/api/v1/human/export";
   }), "CLOSED_OPERATION_OR_CONTENT_FALLBACK_ATTEMPTED");
   observed.scenario3 = "actual_sqlite_lock_503_withdrawal_restrictive_fact_and_explicit_200_recovery";
+  must(pageErrors.length === 0 && external.length === 0, "PAGE_ERROR_OR_EXTERNAL_DESTINATION");
+}
+
+async function runOwnedReadBudget429() {
+  await page.getByLabel("Jeton d’accès personnel").fill(bearer); await button("Ouvrir mon espace").click();
+  await heading("Choisir un contexte.").waitFor({ timeout: remaining() });
+  const initialSummary = await readByAction(summaryPath, 200, () => button("Ouvrir personnel · B").click());
+  await page.locator('.ov[data-state="ready"]').waitFor({ timeout: remaining() });
+  must(object(initialSummary.read_receipt) && object(initialSummary.sections)
+    && await page.locator(".ov-provenance").getByText("reçu de lecture", { exact: false }).count() === 1,
+    "BUDGET_INITIAL_SUMMARY_WITH_RECEIPT");
+
+  stage = "read_budget_positive_summary_read";
+  const journalStart = requests.length;
+  const refusedRead = waitForRead(summaryPath, 429);
+  refusedRead.catch(() => {});
+  await button("Actualiser la synthèse").focus();
+  await button("Actualiser la synthèse").press("Enter");
+  const refused = await refusedRead;
+  await settle();
+  must(requests.slice(journalStart).filter(({ path }) => new URL(path, "http://fixture.invalid").pathname === summaryPath).length === 1,
+    "MANUAL_SUMMARY_REFRESH_MUST_BE_ONE_GET");
+  closed(refused, ["error"], "BUDGET_REFUSAL_RESPONSE_SHAPE");
+  closed(refused.error, ["code", "message", "retry_action"], "BUDGET_REFUSAL_ERROR_SHAPE");
+  must(refused.error.code === "audit_read_budget_exhausted" && refused.error.retry_action === "contact_operator"
+    && typeof refused.error.message === "string" && !Object.hasOwn(refused, "sections")
+    && !Object.hasOwn(refused, "read_receipt") && !Object.hasOwn(refused, "next_cursor")
+    && !Object.hasOwn(refused, "live_cursor") && !Object.hasOwn(refused, "stream_mode"), "REAL_DURABLE_BUDGET_429_WITHOUT_DATA");
+  await page.locator(".human-budget-stop").getByText("Lecture automatique suspendue : budget durable de lecture atteint.", { exact: false })
+    .waitFor({ timeout: remaining() });
+  await page.locator(".human-budget-stop").getByText("Contactez l’opérateur", { exact: false }).waitFor({ timeout: remaining() });
+  must(await button("Actualiser").isDisabled(), "BUDGET_REFRESH_NOT_STOPPED");
+  await noSecret();
+  const after429Start = requests.length, quietAt = Date.now();
+  must(remaining(QUIET_MS + 1000) > QUIET_MS, "BUDGET_QUIET_WINDOW_BUDGET");
+  await page.waitForTimeout(QUIET_MS); await settle();
+  observed.quiet_after_429 = { elapsed_ms: Date.now() - quietAt, human_requests: requests.length - after429Start,
+    recent_requests: countRecent(after429Start), streams: streamRequests(after429Start).length };
+  must(observed.quiet_after_429.human_requests === 0, "AUTOMATIC_READ_AFTER_DURABLE_BUDGET_429");
+  for (const [width, theme] of [[1440, "light"], [390, "dark"]]) await screenshot(width, theme, [], page.locator(".human-budget-stop"));
+  observed.scenario1 = "real_durable_read_budget_429_without_data_or_automatic_reread_on_summary";
+  observed.positive_summary_reads = wires.filter((wire) => new URL(wire.path, "http://fixture.invalid").pathname === summaryPath && wire.status === 200).length;
+  observed.refused_summary_reads = wires.filter((wire) => new URL(wire.path, "http://fixture.invalid").pathname === summaryPath && wire.status === 429).length;
   must(pageErrors.length === 0 && external.length === 0, "PAGE_ERROR_OR_EXTERNAL_DESTINATION");
 }
 
@@ -798,7 +845,7 @@ async function runOwnedUsage() {
   must(await duration.getAttribute("title", { timeout: remaining() }) === "250\u202f000 ns" && await shortDuration.isVisible() &&
     await shortDuration.textContent({ timeout: remaining() }) === "< 1 s" &&
     await rows.getByRole("cell", { name: "< 1", exact: true }).count() === 1 &&
-    await rows.getByRole("cell", { name: "< 0,1 Gio", exact: true }).count() === 1, "DOM_SUBSECOND_ALLOCATION_IS_NOT_ZERO");
+    await rows.getByRole("cell", { name: "< 0,1 Gio·s", exact: true }).count() === 1, "DOM_SUBSECOND_ALLOCATION_IS_NOT_ZERO");
   await noSecret();
   observed.scenario1 = "owned_tenant_usage_store15_dashboard_and_receipts";
 }
@@ -1089,7 +1136,9 @@ async function runOwnedGrantRecovery() {
   stage = "owned_grant_review_confirmation";
   await dialog.getByRole("button", { name: "Vérifier le changement", exact: true }).click({ timeout: remaining() });
   stage = "owned_grant_review_preview";
-  await dialog.getByText(new RegExp(`${ready.grant.member_display_name} : ajout Contenu`, "u")).waitFor({ timeout: remaining() });
+  const preview = dialog.locator(".dg-diff-list li").filter({ hasText: ready.grant.member_display_name }).filter({ hasText: /ajout\s+Contenu/u });
+  await preview.waitFor({ timeout: remaining() });
+  must(await preview.count() === 1, "EXACT_GRANT_PREVIEW");
   stage = "owned_grant_review_post_gate";
   must(postedGrantRequests().length === 0, "GRANT_POST_BEFORE_CONFIRMATION");
 
@@ -1114,8 +1163,10 @@ async function runOwnedGrantRecovery() {
   must(same(freshIdentity.principal, identity.principal) && fresh.id !== admin.id &&
     fresh.authorization_version !== admin.authorization_version, "GRANT_RECOVERY_USES_FRESH_CONTEXT");
   await heading("Reprise du changement de partages").waitFor({ timeout: remaining() });
-  const retry = page.getByRole("button", { name: "Réessayer la même opération · tenant B · organisation synthetic-org", exact: true });
+  const retry = page.getByRole("button", { name: /^Réessayer la même opération/u });
   await retry.waitFor({ timeout: remaining() });
+  must(normalizeBidiAccessibleText(await retry.innerText()) ===
+    "Réessayer la même opération · tenant B · organisation synthetic-org", "GRANT_RETRY_EXACT_SCOPE");
   must(await page.locator("dialog.dg-dialog").count() === 0 && await page.locator(".dg-shares").count() === 0 &&
     await page.locator(".human-resource-panel").count() === 0, "GRANT_OLD_DIALOG_AND_RESOURCE_VIEW_PURGED");
   const post = { method: "POST", path: grantsPath };
@@ -1146,7 +1197,7 @@ async function runOwnedGrantRecovery() {
 }
 
 try {
-  must(fixtureMode === "run-v1" || egressMode || workersMode || usageMode || membershipMode || grantMode, "EXPLICIT_FIXTURE_GUARD_REQUIRED");
+  must(fixtureMode === "run-v1" || readBudget429Mode || egressMode || workersMode || usageMode || membershipMode || grantMode, "EXPLICIT_FIXTURE_GUARD_REQUIRED");
   const admittedLinuxArch = process.arch === "arm64" || (!egressMode && process.arch === "x64");
   const admittedLinux = process.platform === "linux" && admittedLinuxArch && process.getuid?.() === 1000 && process.getgid?.() === 1000;
   const admittedMac = process.platform === "darwin" && process.arch === "arm64" && process.geteuid?.() > 0;
@@ -1207,7 +1258,7 @@ try {
     }
   }
   stage = "browser_start";
-  const restrictedBrowser = egressMode || workersMode || usageMode || membershipMode || grantMode;
+  const restrictedBrowser = egressMode || readBudget429Mode || workersMode || usageMode || membershipMode || grantMode;
   browser = await playwright.chromium.launch({ headless: true, chromiumSandbox: true, timeout: remaining(60000),
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined,
     ...(restrictedBrowser ? { args: ["--no-proxy-server", "--host-resolver-rules=EXCLUDE 127.0.0.1, MAP * ~NOTFOUND"] } : {}),
@@ -1240,9 +1291,10 @@ try {
   page.on("pageerror", (error) => pageErrors.push(redact(error.message)));
   page.on("request", (request) => { const url = new URL(request.url()); if (url.pathname.startsWith("/api/v1/human/")) requests.push({ method: request.method(), path: url.pathname + url.search }); });
   page.on("response", (response) => { recordGrantReadStatus(response); const capture = captureResponse(response); capture.catch(() => {}); pendingWires.push(capture); });
-  stage = grantMode ? "login_and_grants" : membershipMode ? "login_and_membership" : usageMode ? "login_and_usage" : workersMode ? "login_and_workers" : "login_and_snapshot";
+  stage = readBudget429Mode ? "login_and_read_budget_429" : grantMode ? "login_and_grants" : membershipMode ? "login_and_membership" : usageMode ? "login_and_usage" : workersMode ? "login_and_workers" : "login_and_snapshot";
   await page.goto(ready.dashboard_url);
   if (egressMode) await runEgressJournal();
+  else if (readBudget429Mode) await runOwnedReadBudget429();
   else if (workersMode) await runOwnedWorkers();
   else if (usageMode) await runOwnedUsage();
   else if (membershipMode) await runOwnedMembership();
@@ -1342,6 +1394,21 @@ finally {
         observed.grant_sqlite_mutations = 1;
         observed.grant_revision = Number(durable.grant_revision);
       }
+      if (readBudget429Mode && !failure) {
+        const summaryWires = wires.filter((wire) => new URL(wire.path, "http://fixture.invalid").pathname === summaryPath);
+        must(same(summaryWires.map((wire) => wire.status), [200, 429]), "EXACT_POSITIVE_THEN_REFUSED_SUMMARY_WIRES");
+        const refusal = summaryWires[1].body;
+        must(refusal.error?.code === "audit_read_budget_exhausted" && refusal.error?.retry_action === "contact_operator"
+          && !Object.hasOwn(refusal, "sections") && !Object.hasOwn(refusal, "read_receipt")
+          && !Object.hasOwn(refusal, "next_cursor") && !Object.hasOwn(refusal, "live_cursor")
+          && !Object.hasOwn(refusal, "stream_mode"), "429_WIRE_HAS_NO_SUMMARY_OR_RECEIPT");
+        const summaryReceipts = receipts.records.filter(({ action }) => action === "summary");
+        must(summaryReceipts.length === 1 && summaryReceipts[0].request_id === summaryWires[0].body.read_receipt.request_id,
+          "ONLY_SUCCESSFUL_SUMMARY_READ_HAS_DURABLE_SQLITE_RECEIPT");
+        observed.real_http_429 = true;
+        observed.successful_summary_receipts = summaryReceipts.length;
+        observed.refused_summary_receipts = 0;
+      }
       const exit = await bounded(childDone, 15000, "LIBTEST_EXIT_DEADLINE"); must(exit?.code === 0 && exit.signal === null, "LIBTEST_EXIT_NOT_ZERO");
     } catch (error) { cleanupFailure ??= redact(error.message); }
     if (fixtureExit === null) {
@@ -1373,6 +1440,7 @@ console.log(interrupted ? "browser_owned_snapshot FAIL INTERRUPTED" : !fixtureSt
   : failure || cleanupFailure ? "browser_owned_snapshot FAIL; private result retained"
   : grantMode ? "browser_owned_snapshot PASS scenario=grant_recovery"
   : membershipMode ? "browser_owned_snapshot PASS scenario=membership_recovery"
+  : readBudget429Mode ? "browser_owned_snapshot PASS scenario=durable_read_budget_429"
   : usageMode ? "browser_owned_snapshot PASS scenario=usage"
   : workersMode ? "browser_owned_snapshot PASS scenario=worker_registry"
   : egressMode ? "browser_owned_snapshot PASS scenario=egress_journal" : "browser_owned_snapshot PASS scenarios=3");
