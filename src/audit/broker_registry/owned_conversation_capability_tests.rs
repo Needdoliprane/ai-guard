@@ -58,6 +58,36 @@ pub(super) fn poll(native: &NativeOwnedForTest, broker: &Broker, compatible: boo
         .unwrap();
 }
 
+/// Run the production lookup under a current broker proof, evaluating the
+/// retained launch at a precise control time without a wall-clock sleep.
+fn material_refusal_at(
+    native: &NativeOwnedForTest,
+    broker: &Broker,
+    launch: Uuid,
+    at: chrono::DateTime<chrono::Utc>,
+) -> crate::broker_registry::owned_execution::OwnedExecutionErrorCodeV1 {
+    use crate::audit::broker_registry::owned_supervision::OwnedProof;
+    let source = native.source("A");
+    let facts = OwnedRetainedSourceFacts::from_token(&source).unwrap();
+    let (generation, identity) = authenticated(native, "A", broker.token).unwrap();
+    let epoch = native.bundle().owner.try_read_epoch().unwrap();
+    let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+    let window = OwnedBrokerWindow::new(generation, broker.token);
+    let store = native.store("A");
+    store
+        .owned_business(
+            &access,
+            &OwnedProof::Windowed(&window, &identity),
+            false,
+            |tx, _| {
+                let clock = crate::audit::workload::control_time_at(tx, at).unwrap();
+                store.owned_launch_material_in(tx, &clock, &facts, &identity, launch, None)
+            },
+        )
+        .unwrap()
+        .unwrap_err()
+}
+
 #[test]
 fn conversation_prepare_and_launch_require_the_designated_brokers_current_offer() {
     let native = NativeOwnedForTest::new();
@@ -208,5 +238,23 @@ fn conversation_prepare_and_launch_require_the_designated_brokers_current_offer(
     assert_eq!(
         launch().unwrap().0.operation_id,
         launch_request.operation_id
+    );
+    use crate::broker_registry::owned_execution::OwnedExecutionErrorCodeV1 as Code;
+    poll(&native, &broker, false);
+    let operation = launch_request.operation_id;
+    let deadline = chrono::DateTime::parse_from_rfc3339(&prepare_request.expires_at)
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    assert_eq!(
+        material_refusal_at(&native, &broker, operation, chrono::Utc::now()),
+        Code::OperationNotAvailable
+    );
+    assert_eq!(
+        material_refusal_at(&native, &broker, operation, deadline),
+        Code::LaunchClosed
+    );
+    assert_eq!(
+        material_refusal_at(&native, &other, operation, deadline),
+        Code::NotFound
     );
 }
