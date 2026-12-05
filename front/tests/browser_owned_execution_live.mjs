@@ -337,7 +337,7 @@ async function main() {
       await record("initial_channel", async () => {
         const c = await wire(page, "owned/sessions/" + session + "/conversation",
           () => page.getByRole("button", { name: "Consulter le canal", exact: true }).click());
-        check(c.session_id === session && ["prepared", "active"].includes(c.status) && c.messages.length === 0, "INITIAL_CHANNEL_SCOPE");
+        check(c.session_id === session && ["prepared", "active"].includes(c.status) && (c.messages ?? []).length === 0, "INITIAL_CHANNEL_SCOPE");
         if (c.status === "prepared") {
           const label = page.getByText("Préparé · envoi indisponible", { exact: true }).first();
           await label.waitFor({ state: "visible" });
