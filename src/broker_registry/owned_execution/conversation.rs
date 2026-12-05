@@ -129,6 +129,35 @@ mod tests {
     use axum::http::Method;
 
     #[test]
+    fn v2_refusals_are_not_accepted_under_a_different_profile_or_status() {
+        use super::super::{
+            OwnedExecutionErrorCodeV1 as Code, OwnedExecutionRemoteFailureV1 as Failure,
+            classify_execution_failure, classify_execution_failure_for,
+        };
+        let body = Code::OperationConflict.body_for(owned_conversation::PROFILE);
+        assert_eq!(
+            classify_execution_failure_for(409, &body, owned_conversation::PROFILE),
+            Failure::Execution(Code::OperationConflict)
+        );
+        assert_eq!(
+            classify_execution_failure(409, &body),
+            Failure::Unrecognized
+        );
+        assert_eq!(
+            classify_execution_failure_for(403, &body, owned_conversation::PROFILE),
+            Failure::Unrecognized
+        );
+        assert_eq!(
+            classify_execution_failure_for(
+                409,
+                &Code::OperationConflict.body(),
+                owned_conversation::PROFILE
+            ),
+            Failure::Unrecognized
+        );
+    }
+
+    #[test]
     fn v2_members_require_control_and_a_canonical_worker_and_are_absent_from_v1() {
         let worker = Uuid::new_v4();
         for member in ConversationMember::ALL {
