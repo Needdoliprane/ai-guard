@@ -12,6 +12,27 @@ use super::*;
 use crate::control_fs::Directory;
 use std::{os::unix::fs::PermissionsExt, sync::Mutex};
 
+#[test]
+fn owned_terminal_releases_the_original_source_only_after_convergence() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().canonicalize()?;
+    let source = Arc::new(crate::workspace::AuthorizedSource::open(
+        &path,
+        std::slice::from_ref(&path),
+    )?);
+    let retained = Arc::downgrade(&source);
+    let job = ProfileJobs::new().job(Uuid::new_v4())?;
+    job.set_source(Some(source))?;
+    assert_eq!(
+        job.finish_owned_observation(Err(BrokerErrorCodeV1::NeedsReconciliation)),
+        Err(BrokerErrorCodeV1::NeedsReconciliation)
+    );
+    assert!(job.source()?.is_some() && retained.upgrade().is_some());
+    job.finish_owned_observation(Ok(()))?;
+    assert!(job.source()?.is_none() && retained.upgrade().is_none());
+    Ok(())
+}
+
 const INSTALLATION: &str = "11111111-1111-4111-8111-111111111111";
 const NAMESPACE: &str = "a3b4c5d6-e7f8-4091-92a3-b4c5d6e7f809";
 const BROKER: &str = "6f708192-a3b4-4c5d-9e6f-708192a3b4c5";

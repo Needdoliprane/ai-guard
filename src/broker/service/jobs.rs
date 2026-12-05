@@ -534,6 +534,16 @@ impl Job {
         }
         Ok(next)
     }
+    pub(super) fn finish_owned_observation(
+        &self,
+        outcome: Result<(), BrokerErrorCodeV1>,
+    ) -> Result<(), BrokerErrorCodeV1> {
+        // The live owner retained the authorized source when its result became
+        // uncertain. A confirmed terminal releases those directory handles.
+        let outcome = outcome.and_then(|()| self.set_source(None));
+        self.result(outcome.as_ref().err().copied());
+        outcome
+    }
     pub(super) fn result(&self, error: Option<BrokerErrorCodeV1>) {
         if let Ok(mut current) = self.error.lock() {
             *current = error;

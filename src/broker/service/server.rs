@@ -4661,8 +4661,7 @@ impl Service {
                                             .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)
                                     }
                                     .await;
-                                    observed.result(result.as_ref().err().copied());
-                                    result
+                                    observed.finish_owned_observation(result)
                                 })
                                 .is_err()
                             {
