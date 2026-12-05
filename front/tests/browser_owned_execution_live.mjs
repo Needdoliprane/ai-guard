@@ -246,14 +246,22 @@ async function converse(page, sessionId, mode) {
       el.selectionEnd === el.value.length && new TextEncoder().encode(el.value).length === 23), "INPUT_FOCUS_OR_BYTES");
     await snap(page, "canal-actif", input);
     await writeFile(intentFile, String(channel.input_epoch), { mode: 0o600, flag: "wx" });
-    send = await wire(page, "owned/sessions/messages", () => key(page, "sm-send").click());
+    const sendButton = key(page, "sm-send");
+    if (mode === "conversation") {
+      for (let n = 0; n < 6 && !await sendButton.evaluate(el => el === document.activeElement); n++)
+        await page.keyboard.press("Tab");
+      check(await sendButton.evaluate(el => el === document.activeElement), "SEND_UNREACHABLE_FROM_COMPOSER");
+    }
+    send = await wire(page, "owned/sessions/messages", () => mode === "conversation" ? page.keyboard.press("Enter") : sendButton.click());
     check(uuid(send.operation_id) && send.session_id === sessionId, "WRONG_QUEUE_RECEIPT");
     if (mode === "conversation") {
+      await key(page, "sm-receipt-title").waitFor({ state: "visible" });
       report.focus_after_queue = await page.evaluate(async () => {
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         const active = document.activeElement;
         return { tag: active?.localName ?? null, control: active?.getAttribute("data-focus-key") ?? null };
       });
+      check(report.focus_after_queue.tag === "h3" && report.focus_after_queue.control === "sm-receipt-title", "KEYBOARD_FOCUS_LOST_AFTER_QUEUE");
     }
   }
   if (mode === "uncertain") {
