@@ -1131,6 +1131,34 @@ fn owned_conversation_store16_reopens_with_its_native_limits_and_verified_delive
             .unwrap(),
         3
     );
+    let indexes: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='index' AND name GLOB 'owned_conversation_*'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexes, 9);
+    drop(db);
+    let source = f.native.source("A");
+    let epochs = crate::audit::retention::OwnedEpochs {
+        owner: &f.native.bundle().owner,
+        source: &source,
+    };
+    let backup = f
+        .native
+        ._directory
+        .path()
+        .join("owned-conversation-v2-backup");
+    let manifest = f
+        .native
+        .store("A")
+        .create_audit_backup_scoped(&epochs, &backup)
+        .unwrap();
+    assert_eq!(manifest.store_format, 16);
+    let verified = crate::audit::retention::backup::verify_audit_backup(&backup, "A").unwrap();
+    assert_eq!(verified.verdict, "verified");
+    assert_eq!(verified.manifest.unwrap().head_hash, manifest.head_hash);
 }
 
 #[path = "owned_conversation_oidc_tests.rs"]
