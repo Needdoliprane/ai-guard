@@ -9,6 +9,8 @@ Lire l'[état courant](engineering/CURRENT_STATE.md), le [registre de validation
 - **Environ cinq minutes (essai rapide) :** le démarrage à chaud après construction des images vise quelques minutes pour le plan de contrôle et le dashboard OVPT tout en conservant le confinement et l'audit ; distinguer le temps initial de construction des images/binaires du temps de démarrage à chaud. **Périmètre V1 :** l'exécution brokered de Codex CLI / Claude Code sur les profils `owned_execution` reste hors V1 (voir la section 6 ci-dessous).
 - **Images et déploiement sans Internet :** le client construit et distribue ses propres images depuis les Dockerfiles du dépôt ; aucune image publique préconstruite n'est obligatoire.
 
+- **Raccourci `Makefile` (post `git pull`) :** le [Makefile](../Makefile) à la racine regroupe des cibles prêtes à tester qui vérifient les prérequis, compilent les binaires/images et affichent les accès, fichiers privés `0600` à lire et commandes d'arrêt (`make help`, `make native-local-sqlite`, `make docker-local-sqlite ALLOW_ROOTFUL=1`, `make podman-local-sqlite`, `make docker-local-sso ALLOW_ROOTFUL=1`, `make docker-local-qwen ALLOW_ROOTFUL=1`, `make docker-local-mysql-tls`, `make k8s-preflight`).
+
 ## 1. Préparer les outils et compiler la V1
 
 | Outil | Utilité | Nécessaire sur l'hôte |

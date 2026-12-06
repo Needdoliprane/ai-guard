@@ -1,0 +1,800 @@
+# ai-guard — Makefile de démarrage rapide, prérequis, build et environnements de test
+#
+# Usage rapide après `git pull` :
+#   make help                           # Afficher toutes les cibles et options
+#   make native-local-sqlite            # Hôte natif SQLite (sans conteneur, le plus rapide)
+#   make docker-local-sqlite            # Full local Docker + SQLite (ajouter ALLOW_ROOTFUL=1 sur Docker Desktop)
+#   make podman-local-sqlite            # Full local Podman rootless + SQLite
+#   make docker-local-sqlite-rules      # Docker + SQLite + juge déterministe rust-rules
+#   make docker-local-sqlite-jev        # Docker + SQLite + Jev TypeSafe réel (JEV_KEY_FILE=...)
+#   make docker-local-qwen              # IA locale conteneurisée Qwen2.5-0.5B (<= 1 Go RAM)
+#   make docker-local-sso               # Découverte SSO OIDC Keycloak local (DEMO loopback)
+#   make podman-local-sso               # Découverte SSO OIDC Keycloak local sous Podman
+#   make docker-local-mysql-tls         # MySQL 8.4 Docker durci TLSv1.3 (mot de passe + REQUIRE SSL)
+#   make docker-local-mysql-mtls        # MySQL 8.4 Docker durci mTLS X.509 (REQUIRE X509)
+#   make k8s-preflight                  # Prévol Kubernetes lecture seule (docker-desktop)
+#
+# Invariant architecture : ce Makefile n'embarque aucune logique métier ; il délègue
+# systématiquement aux binaires Rust (agentsandbox, ai-guard-diagnose) et aux piles Compose.
+
+.DEFAULT_GOAL := help
+SHELL := /bin/sh
+
+# ---------------------------------------------------------------------------
+# Paramètres surchargeables en ligne de commande (ex: make docker-local-sqlite ALLOW_ROOTFUL=1)
+# ---------------------------------------------------------------------------
+PROFILE                ?= release
+CARGO_TARGET_DIR       ?= $(CURDIR)/target
+BIN_DIR                := $(CARGO_TARGET_DIR)/$(PROFILE)
+AIGUARD_BIN            := $(BIN_DIR)/agentsandbox
+DIAGNOSE_BIN           := $(BIN_DIR)/ai-guard-diagnose
+
+AIGUARD_CONFIG         ?= $(HOME)/.ai-guard-dev
+TENANT_ID              ?= tenant-local
+OPERATOR_NAME          ?= Local Admin
+OPERATOR_ORG           ?= Local Org
+
+GATEWAY_PORT           ?= 8787
+DASHBOARD_PORT         ?= 4000
+LOCAL_AI_PORT          ?= 18090
+MYSQL_PORT             ?= 13306
+SSO_IDP_HOST           ?= keycloak.ai-guard.test
+SSO_IDP_PORT           ?= 18080
+
+# Mettre ALLOW_ROOTFUL=1 sur Docker Desktop (ou tout moteur non rootless)
+ALLOW_ROOTFUL          ?= 0
+ifeq ($(ALLOW_ROOTFUL),1)
+  ROOTFUL_FLAG := --allow-rootful-runtime
+else
+  ROOTFUL_FLAG :=
+endif
+
+ifeq ($(PROFILE),release)
+  CARGO_PROFILE_FLAG := --release
+else
+  CARGO_PROFILE_FLAG :=
+endif
+
+# Noms de projets Compose isolés (aucune collision entre piles ni avec une prod)
+STACK_DOCKER_SQLITE    ?= agentsandbox
+STACK_PODMAN_SQLITE    ?= agentsandbox-podman
+STACK_DOCKER_SSO       ?= ai-guard-sso-make
+STACK_DOCKER_IDP       ?= ai-guard-keycloak-make
+STACK_PODMAN_SSO       ?= ai-guard-sso-podman-make
+STACK_PODMAN_IDP       ?= ai-guard-keycloak-podman-make
+STACK_LOCAL_AI         ?= ai-guard-local-ai
+STACK_MYSQL            ?= ai-guard-mysql-make
+
+# Tags d'images locales
+CONTROL_IMAGE          ?= agentsandbox-control:local
+SSO_CONTROL_IMAGE      ?= agentsandbox-control:local-sso
+SSO_IDP_IMAGE          ?= ai-guard-keycloak-demo:local-sso
+
+# Options Jev TypeSafe (uniquement pour docker-local-sqlite-jev)
+JEV_URL                ?= https://api.typesafe.ai/v1/systemone
+JEV_MODEL              ?= jev-latest
+JEV_KEY_FILE           ?=
+
+# Option MySQL 8.4 (digest manifeste SHA-256 64 hex de l'image locale mysql@sha256:...)
+MYSQL_IMAGE_DIGEST     ?=
+
+# Répertoires privés (0700) isolés par cible, toujours hors du dépôt Git
+CFG_NATIVE_SQLITE      := $(AIGUARD_CONFIG)/native-sqlite
+CFG_DOCKER_SQLITE      := $(AIGUARD_CONFIG)/docker-sqlite
+CFG_PODMAN_SQLITE      := $(AIGUARD_CONFIG)/podman-sqlite
+CFG_DOCKER_SSO         := $(AIGUARD_CONFIG)/docker-sso
+CFG_PODMAN_SSO         := $(AIGUARD_CONFIG)/podman-sso
+CFG_MYSQL              := $(AIGUARD_CONFIG)/mysql-qa
+
+.PHONY: help check-prereqs check-docker check-podman \
+	build-cli build-front build-images-docker build-images-podman \
+	native-local-sqlite docker-local-sqlite podman-local-sqlite \
+	docker-local-sqlite-rules docker-local-sqlite-jev \
+	docker-local-qwen docker-local-sso podman-local-sso \
+	docker-local-mysql-tls docker-local-mysql-mtls k8s-preflight \
+	diagnose status verify-audit test-quick \
+	down-native-local-sqlite down-docker-local-sqlite down-podman-local-sqlite \
+	down-docker-local-qwen down-docker-local-sso down-podman-local-sso \
+	down-docker-local-mysql down-all
+
+# ---------------------------------------------------------------------------
+# Aide interactive détaillée
+# ---------------------------------------------------------------------------
+help:
+	@printf '\n'
+	@printf '================================================================================\n'
+	@printf '  ai-guard (OVPT) — Environnements de démarrage rapide (post git pull)\n'
+	@printf '================================================================================\n\n'
+	@printf 'PRÉREQUIS & BUILD (appelés automatiquement par chaque cible up) :\n'
+	@printf '  make check-prereqs              Vérifier git, rustc/cargo (rust-toolchain.toml), node/npm, outils\n'
+	@printf '  make check-docker               Vérifier Docker + Compose + agentsandbox doctor (docker)\n'
+	@printf '  make check-podman               Vérifier Podman + Compose + agentsandbox doctor (podman)\n'
+	@printf '  make build-cli                  Compiler les binaires Rust (PROFILE=%s)\n' "$(PROFILE)"
+	@printf '  make build-front                Compiler le frontend TypeScript 2026 (front/dist/)\n'
+	@printf '  make build-images-docker        Construire les images Docker locales (agentsandbox-control:local)\n'
+	@printf '  make build-images-podman        Construire les images Podman locales\n\n'
+	@printf 'ENVIRONNEMENTS PRÊTS À TESTER (vérif prérequis -> build -> init -> up -> guide accès) :\n'
+	@printf '  make native-local-sqlite        Hôte natif SQLite Store15 + UI 2026 + rust-rules (sans conteneur)\n'
+	@printf '  make docker-local-sqlite        Full local Docker + SQLite Store15 (mode nominal V1)\n'
+	@printf '  make podman-local-sqlite        Full local Podman rootless + SQLite Store15\n'
+	@printf '  make docker-local-sqlite-rules  Docker + SQLite + juge déterministe rust-rules (0 clé API)\n'
+	@printf '  make docker-local-sqlite-jev    Docker + SQLite + Jev TypeSafe réel (exige JEV_KEY_FILE=...)\n'
+	@printf '  make docker-local-qwen          IA locale conteneurisée Qwen2.5-0.5B (<= 1 Go RAM, port %s)\n' "$(LOCAL_AI_PORT)"
+	@printf '  make docker-local-sso           Découverte SSO OIDC Keycloak DEMO sous Docker (loopback)\n'
+	@printf '  make podman-local-sso           Découverte SSO OIDC Keycloak DEMO sous Podman (loopback)\n'
+	@printf '  make docker-local-mysql-tls     MySQL 8.4 Docker durci TLSv1.3 (REQUIRE SSL, port %s)\n' "$(MYSQL_PORT)"
+	@printf '  make docker-local-mysql-mtls    MySQL 8.4 Docker durci mTLS X.509 (REQUIRE X509, port %s)\n' "$(MYSQL_PORT)"
+	@printf '  make k8s-preflight              Prévol Kubernetes lecture seule (contexte docker-desktop)\n\n'
+	@printf 'EXPLOITATION, DIAGNOSTIC & ARRÊT PROPRE (volumes & audits conservés) :\n'
+	@printf '  make status                     État des services actifs et sondes /healthz + /api/v1/status\n'
+	@printf '  make diagnose                   Diagnostic hors ligne en lecture seule (ai-guard-diagnose)\n'
+	@printf '  make verify-audit               Vérifier la chaîne cryptographique SQLite native\n'
+	@printf '  make test-quick                 Vérif rapide (cargo fmt, front tsc + 473 tests, release guard)\n'
+	@printf '  make down-native-local-sqlite   Arrêter gateway + dashboard natifs\n'
+	@printf '  make down-docker-local-sqlite   Arrêter la pile Docker SQLite\n'
+	@printf '  make down-podman-local-sqlite   Arrêter la pile Podman SQLite\n'
+	@printf '  make down-docker-local-qwen     Arrêter le conteneur IA locale Qwen\n'
+	@printf '  make down-docker-local-sso      Arrêter la pile Docker SSO + Keycloak DEMO\n'
+	@printf '  make down-podman-local-sso      Arrêter la pile Podman SSO + Keycloak DEMO\n'
+	@printf '  make down-docker-local-mysql    Arrêter MySQL 8.4 QA\n'
+	@printf '  make down-all                   Arrêter tous les environnements gérés par ce Makefile\n\n'
+	@printf 'OPTIONS UTILES (variables surchargeables) :\n'
+	@printf '  ALLOW_ROOTFUL=1                 Requis sur Docker Desktop (moteur non rootless)\n'
+	@printf '  PROFILE=debug|release           Profil Cargo (défaut: release ; debug plus rapide en dev)\n'
+	@printf '  AIGUARD_CONFIG=/chemin/prive    Dossier privé 0700 hors dépôt (défaut: %s)\n' "$(AIGUARD_CONFIG)"
+	@printf '  GATEWAY_PORT=8787 DASHBOARD_PORT=4000   Ports loopback publiés\n'
+	@printf '  TENANT_ID=%s  OPERATOR_NAME="%s"  OPERATOR_ORG="%s"\n' "$(TENANT_ID)" "$(OPERATOR_NAME)" "$(OPERATOR_ORG)"
+	@printf '  JEV_KEY_FILE=/chemin/0600       Fichier clé Bearer TypeSafe (pour docker-local-sqlite-jev)\n'
+	@printf '  MYSQL_IMAGE_DIGEST=<64hex>      Digest SHA-256 local mysql@sha256:... (pour MySQL 8.4)\n\n'
+	@printf 'EXEMPLES :\n'
+	@printf '  make native-local-sqlite PROFILE=debug\n'
+	@printf '  make docker-local-sqlite ALLOW_ROOTFUL=1\n'
+	@printf '  make docker-local-sso ALLOW_ROOTFUL=1\n'
+	@printf '  make docker-local-sqlite-jev ALLOW_ROOTFUL=1 JEV_KEY_FILE=$$HOME/.secrets/jev.key\n\n'
+
+# ---------------------------------------------------------------------------
+# 1. Vérification des prérequis & Builds
+# ---------------------------------------------------------------------------
+check-prereqs:
+	@set -eu; \
+	printf '[prereqs] Vérification de la toolchain et des outils...\n'; \
+	for cmd in git cargo rustc; do \
+	  command -v "$$cmd" >/dev/null 2>&1 || { printf '[ERREUR] Outil requis manquant : %s\n' "$$cmd" >&2; exit 1; }; \
+	done; \
+	expected_rust=$$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml | head -n 1); \
+	actual_rust=$$(rustc --version); \
+	printf '  - rustc : %s (rust-toolchain.toml : %s)\n' "$$actual_rust" "$$expected_rust"; \
+	printf '  - cargo : %s\n' "$$(cargo --version)"; \
+	if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then \
+	  printf '  - node  : %s / npm %s\n' "$$(node --version)" "$$(npm --version)"; \
+	else \
+	  printf '  - node  : absent (requis uniquement pour build-front / native-local-sqlite)\n'; \
+	fi; \
+	if command -v docker >/dev/null 2>&1; then printf '  - docker: %s\n' "$$(docker --version)"; else printf '  - docker: absent\n'; fi; \
+	if command -v podman >/dev/null 2>&1; then printf '  - podman: %s\n' "$$(podman --version)"; else printf '  - podman: absent\n'; fi; \
+	if command -v kubectl >/dev/null 2>&1; then printf '  - kubectl: présent\n'; else printf '  - kubectl: absent\n'; fi
+
+build-cli: check-prereqs
+	@set -eu; \
+	printf '[build] Compilation des binaires Rust (%s, --locked)...\n' "$(PROFILE)"; \
+	cargo build $(CARGO_PROFILE_FLAG) --locked --bin agentsandbox --bin ai-guard-diagnose; \
+	printf '[build] Binaires prêts : %s et %s\n' "$(AIGUARD_BIN)" "$(DIAGNOSE_BIN)"
+
+build-front: check-prereqs
+	@set -eu; \
+	command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 || { \
+	  printf '[ERREUR] node et npm sont requis pour compiler le frontend natif.\n' >&2; exit 1; \
+	}; \
+	printf '[build] Compilation du frontend TypeScript 2026 (front/dist/)...\n'; \
+	if [ ! -d front/node_modules ]; then (cd front && npm ci); fi; \
+	(cd front && npm run build); \
+	printf '[build] Frontend prêt : %s/front/dist\n' "$(CURDIR)"
+
+check-docker: build-cli
+	@set -eu; \
+	command -v docker >/dev/null 2>&1 || { printf '[ERREUR] docker introuvable dans le PATH.\n' >&2; exit 1; }; \
+	docker compose version >/dev/null 2>&1 || { printf '[ERREUR] docker compose v2 introuvable.\n' >&2; exit 1; }; \
+	printf '[prereqs] Diagnostic moteur Docker (agentsandbox doctor)...\n'; \
+	"$(AIGUARD_BIN)" doctor --runtime docker $(ROOTFUL_FLAG) || { \
+	  printf '\n[AIDE] Si vous êtes sur Docker Desktop (non rootless), relancez avec : ALLOW_ROOTFUL=1\n' >&2; \
+	  exit 1; \
+	}
+
+check-podman: build-cli
+	@set -eu; \
+	command -v podman >/dev/null 2>&1 || { printf '[ERREUR] podman introuvable dans le PATH.\n' >&2; exit 1; }; \
+	podman compose version >/dev/null 2>&1 || { printf '[ERREUR] podman compose introuvable (installez podman-compose ou docker-compose compatible).\n' >&2; exit 1; }; \
+	printf '[prereqs] Diagnostic moteur Podman (agentsandbox doctor)...\n'; \
+	"$(AIGUARD_BIN)" doctor --runtime podman $(ROOTFUL_FLAG)
+
+build-images-docker: check-docker
+	@set -eu; \
+	printf '[build] Construction des images locales Docker (agentsandbox build)...\n'; \
+	"$(AIGUARD_BIN)" build --runtime docker --source . $(ROOTFUL_FLAG)
+
+build-images-podman: check-podman
+	@set -eu; \
+	printf '[build] Construction des images locales Podman (agentsandbox build)...\n'; \
+	"$(AIGUARD_BIN)" build --runtime podman --source . $(ROOTFUL_FLAG)
+
+# ---------------------------------------------------------------------------
+# 2. Hôte natif SQLite Store15 (sans conteneur — le plus rapide pour tester l'UI & l'API)
+# ---------------------------------------------------------------------------
+native-local-sqlite: build-cli build-front
+	@set -eu; \
+	umask 077; \
+	mkdir -m 0700 -p "$(AIGUARD_CONFIG)" "$(CFG_NATIVE_SQLITE)" "$(CFG_NATIVE_SQLITE)/run"; \
+	if [ ! -f "$(CFG_NATIVE_SQLITE)/native/closure/manifest.json" ]; then \
+	  printf '[init] Initialisation Store15 SQLite natif dans %s/native...\n' "$(CFG_NATIVE_SQLITE)"; \
+	  "$(AIGUARD_BIN)" human-sources initialize-native \
+	    --output-dir "$(CFG_NATIVE_SQLITE)/native" \
+	    --tenant-id "$(TENANT_ID)" \
+	    --initial-operator-name "$(OPERATOR_NAME)" \
+	    --initial-operator-organization "$(OPERATOR_ORG)" \
+	    --initial-operator-capabilities "read-metadata,read-content,export,read-tenant-metadata,manage-memberships,manage-grants,read-broker-registry,read-worker-registry,approve-launch,read-memberships,read-configuration,launch-session,send-session-message,approve-egress,stop-session,settle-execution"; \
+	else \
+	  printf '[init] Store15 natif existant conservé : %s/native\n' "$(CFG_NATIVE_SQLITE)"; \
+	fi; \
+	for svc in gateway dashboard; do \
+	  pidf="$(CFG_NATIVE_SQLITE)/run/$$svc.pid"; \
+	  if [ -f "$$pidf" ] && kill -0 "$$(cat "$$pidf")" 2>/dev/null; then \
+	    printf '[up] %s déjà actif (PID %s), redémarrage propre...\n' "$$svc" "$$(cat "$$pidf")"; \
+	    kill "$$(cat "$$pidf")" 2>/dev/null || true; sleep 1; \
+	  fi; \
+	done; \
+	printf '[up] Démarrage gateway (127.0.0.1:%s) + dashboard (127.0.0.1:%s)...\n' "$(GATEWAY_PORT)" "$(DASHBOARD_PORT)"; \
+	nohup "$(AIGUARD_BIN)" gateway \
+	  --listen "127.0.0.1:$(GATEWAY_PORT)" \
+	  --tenants-file "$(CFG_NATIVE_SQLITE)/native/tenants.json" \
+	  --human-sources-manifest "$(CFG_NATIVE_SQLITE)/native/closure/manifest.json" \
+	  --human-control-config-revision 1 \
+	  --policy "$(CURDIR)/policies/default.json" \
+	  --jev-backend rust-rules \
+	  >"$(CFG_NATIVE_SQLITE)/run/gateway.log" 2>&1 </dev/null & echo $$! >"$(CFG_NATIVE_SQLITE)/run/gateway.pid"; \
+	nohup "$(AIGUARD_BIN)" dashboard \
+	  --listen "127.0.0.1:$(DASHBOARD_PORT)" \
+	  --upstream "http://127.0.0.1:$(GATEWAY_PORT)" \
+	  --human-source-mode owned_sources \
+	  --shared-tenants \
+	  --front-dir "$(CURDIR)/front/dist" \
+	  >"$(CFG_NATIVE_SQLITE)/run/dashboard.log" 2>&1 </dev/null & echo $$! >"$(CFG_NATIVE_SQLITE)/run/dashboard.pid"; \
+	i=0; until "$(AIGUARD_BIN)" healthcheck --url "http://127.0.0.1:$(GATEWAY_PORT)/healthz" --url "http://127.0.0.1:$(DASHBOARD_PORT)/healthz" >/dev/null 2>&1; do \
+	  i=$$((i + 1)); [ "$$i" -lt 30 ] || { printf '[ERREUR] Échec de démarrage — consultez %s/run/*.log\n' "$(CFG_NATIVE_SQLITE)" >&2; exit 1; }; \
+	  sleep 0.5; \
+	done; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] Environnement NATIVE LOCAL SQLITE démarré (Store15 + rust-rules + UI 2026)\n'; \
+	printf '================================================================================\n'; \
+	printf '  1. Accès Web & API (loopback uniquement) :\n'; \
+	printf '     - Dashboard OVPT 2026 : http://127.0.0.1:%s\n' "$(DASHBOARD_PORT)"; \
+	printf '     - Gateway API         : http://127.0.0.1:%s\n' "$(GATEWAY_PORT)"; \
+	printf '     - Identité publique   : http://127.0.0.1:%s/api/v1/status\n' "$(GATEWAY_PORT)"; \
+	printf '\n  2. Jeton opérateur nominatif (16/16 capacités, mode 0600 — jamais affiché ici) :\n'; \
+	printf '     - Fichier à lire      : %s/native/closure/initial-operator/credential\n' "$(CFG_NATIVE_SQLITE)"; \
+	printf '     - Reçu de création    : %s/native/closure/initial-operator/receipt.json\n' "$(CFG_NATIVE_SQLITE)"; \
+	printf '     - Pour le copier      : cat "%s/native/closure/initial-operator/credential"\n' "$(CFG_NATIVE_SQLITE)"; \
+	printf '       -> Coller ce jeton sur http://127.0.0.1:%s ("Jeton d’accès personnel")\n' "$(DASHBOARD_PORT)"; \
+	printf '\n  3. Commandes de vérification & journaux :\n'; \
+	printf '     - Vérifier l’audit    : make verify-audit AIGUARD_CONFIG=%s\n' "$(AIGUARD_CONFIG)"; \
+	printf '     - Diagnostic          : "%s" --tenants-file "%s/native/tenants.json"\n' "$(DIAGNOSE_BIN)" "$(CFG_NATIVE_SQLITE)"; \
+	printf '     - Logs locaux         : tail -f "%s/run/gateway.log" "%s/run/dashboard.log"\n' "$(CFG_NATIVE_SQLITE)" "$(CFG_NATIVE_SQLITE)"; \
+	printf '\n  4. Arrêt propre (conserve la base SQLite) :\n'; \
+	printf '     - make down-native-local-sqlite\n'; \
+	printf '================================================================================\n\n'
+
+# ---------------------------------------------------------------------------
+# 3. Full local Docker + SQLite (mode nominal V1 via agentsandbox up)
+# ---------------------------------------------------------------------------
+docker-local-sqlite: build-images-docker
+	@set -eu; \
+	umask 077; \
+	mkdir -m 0700 -p "$(AIGUARD_CONFIG)"; \
+	if [ ! -d "$(CFG_DOCKER_SQLITE)" ]; then \
+	  printf '[init] Préparation du répertoire privé %s (agentsandbox init)...\n' "$(CFG_DOCKER_SQLITE)"; \
+	  "$(AIGUARD_BIN)" init --config-dir "$(CFG_DOCKER_SQLITE)"; \
+	fi; \
+	if [ ! -d "$(CFG_DOCKER_SQLITE)/native-local" ]; then \
+	  printf '[up] Première initialisation + démarrage pile Docker (%s)...\n' "$(STACK_DOCKER_SQLITE)"; \
+	  "$(AIGUARD_BIN)" up --runtime docker --source . \
+	    --config-dir "$(CFG_DOCKER_SQLITE)" \
+	    --stack-name "$(STACK_DOCKER_SQLITE)" \
+	    --gateway-port "$(GATEWAY_PORT)" \
+	    --dashboard-port "$(DASHBOARD_PORT)" \
+	    --initialize-new \
+	    --initial-operator-name "$(OPERATOR_NAME)" \
+	    --initial-operator-organization "$(OPERATOR_ORG)" \
+	    $(ROOTFUL_FLAG); \
+	else \
+	  printf '[up] Réouverture sûre de la pile Docker existante (%s)...\n' "$(STACK_DOCKER_SQLITE)"; \
+	  "$(AIGUARD_BIN)" up --runtime docker --source . \
+	    --config-dir "$(CFG_DOCKER_SQLITE)" \
+	    --stack-name "$(STACK_DOCKER_SQLITE)" \
+	    --gateway-port "$(GATEWAY_PORT)" \
+	    --dashboard-port "$(DASHBOARD_PORT)" \
+	    $(ROOTFUL_FLAG); \
+	fi; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] Environnement DOCKER LOCAL SQLITE démarré (projet: %s)\n' "$(STACK_DOCKER_SQLITE)"; \
+	printf '================================================================================\n'; \
+	printf '  1. Accès Web & API :\n'; \
+	printf '     - Dashboard OVPT 2026 : http://127.0.0.1:%s\n' "$(DASHBOARD_PORT)"; \
+	printf '     - Gateway API         : http://127.0.0.1:%s\n' "$(GATEWAY_PORT)"; \
+	printf '     - Statut & santé      : http://127.0.0.1:%s/api/v1/status\n' "$(GATEWAY_PORT)"; \
+	printf '\n  2. Jeton opérateur initial (mode 0600 — jamais affiché ici) :\n'; \
+	printf '     - Fichier à lire      : %s/native-local/credential\n' "$(CFG_DOCKER_SQLITE)"; \
+	printf '     - Plan d’installation : %s/native-local/request.json\n' "$(CFG_DOCKER_SQLITE)"; \
+	printf '     - Pour le lire        : cat "%s/native-local/credential"\n' "$(CFG_DOCKER_SQLITE)"; \
+	printf '       -> Note: l’opérateur initial créé par `up` démarre en lecture métadonnées.\n'; \
+	printf '\n  3. Vérifications & supervision Docker :\n'; \
+	printf '     - Diagnostic          : "%s" --config-dir "%s"\n' "$(DIAGNOSE_BIN)" "$(CFG_DOCKER_SQLITE)"; \
+	printf '     - État conteneurs     : docker compose -p "%s" -f deploy/docker/compose.yaml ps\n' "$(STACK_DOCKER_SQLITE)"; \
+	printf '     - Logs gateway        : docker compose -p "%s" -f deploy/docker/compose.yaml logs -f gateway\n' "$(STACK_DOCKER_SQLITE)"; \
+	printf '\n  4. Arrêt propre (conserve le volume audit_data) :\n'; \
+	printf '     - make down-docker-local-sqlite\n'; \
+	printf '================================================================================\n\n'
+
+# ---------------------------------------------------------------------------
+# 4. Full local Podman rootless + SQLite
+# ---------------------------------------------------------------------------
+podman-local-sqlite: build-images-podman
+	@set -eu; \
+	umask 077; \
+	mkdir -m 0700 -p "$(AIGUARD_CONFIG)"; \
+	if [ ! -d "$(CFG_PODMAN_SQLITE)" ]; then \
+	  printf '[init] Préparation du répertoire privé %s (agentsandbox init)...\n' "$(CFG_PODMAN_SQLITE)"; \
+	  "$(AIGUARD_BIN)" init --config-dir "$(CFG_PODMAN_SQLITE)"; \
+	fi; \
+	if [ ! -d "$(CFG_PODMAN_SQLITE)/native-local" ]; then \
+	  printf '[up] Première initialisation + démarrage pile Podman (%s)...\n' "$(STACK_PODMAN_SQLITE)"; \
+	  "$(AIGUARD_BIN)" up --runtime podman --source . \
+	    --config-dir "$(CFG_PODMAN_SQLITE)" \
+	    --stack-name "$(STACK_PODMAN_SQLITE)" \
+	    --gateway-port "$(GATEWAY_PORT)" \
+	    --dashboard-port "$(DASHBOARD_PORT)" \
+	    --initialize-new \
+	    --initial-operator-name "$(OPERATOR_NAME)" \
+	    --initial-operator-organization "$(OPERATOR_ORG)" \
+	    $(ROOTFUL_FLAG); \
+	else \
+	  printf '[up] Réouverture sûre de la pile Podman existante (%s)...\n' "$(STACK_PODMAN_SQLITE)"; \
+	  "$(AIGUARD_BIN)" up --runtime podman --source . \
+	    --config-dir "$(CFG_PODMAN_SQLITE)" \
+	    --stack-name "$(STACK_PODMAN_SQLITE)" \
+	    --gateway-port "$(GATEWAY_PORT)" \
+	    --dashboard-port "$(DASHBOARD_PORT)" \
+	    $(ROOTFUL_FLAG); \
+	fi; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] Environnement PODMAN LOCAL SQLITE démarré (projet: %s)\n' "$(STACK_PODMAN_SQLITE)"; \
+	printf '================================================================================\n'; \
+	printf '  1. Accès Web & API :\n'; \
+	printf '     - Dashboard OVPT 2026 : http://127.0.0.1:%s\n' "$(DASHBOARD_PORT)"; \
+	printf '     - Gateway API         : http://127.0.0.1:%s\n' "$(GATEWAY_PORT)"; \
+	printf '\n  2. Jeton opérateur initial (mode 0600) :\n'; \
+	printf '     - Fichier à lire      : %s/native-local/credential\n' "$(CFG_PODMAN_SQLITE)"; \
+	printf '     - Pour le lire        : cat "%s/native-local/credential"\n' "$(CFG_PODMAN_SQLITE)"; \
+	printf '\n  3. Vérifications & arrêt propre :\n'; \
+	printf '     - Diagnostic          : "%s" --config-dir "%s"\n' "$(DIAGNOSE_BIN)" "$(CFG_PODMAN_SQLITE)"; \
+	printf '     - État conteneurs     : podman compose -p "%s" -f deploy/podman/compose.yaml ps\n' "$(STACK_PODMAN_SQLITE)"; \
+	printf '     - Arrêt propre        : make down-podman-local-sqlite\n'; \
+	printf '================================================================================\n\n'
+
+# ---------------------------------------------------------------------------
+# 5. Docker + SQLite + moteur Jev Rust déterministe (rust-rules, 0 clé API, 0 egress)
+# ---------------------------------------------------------------------------
+docker-local-sqlite-rules: docker-local-sqlite
+	@set -eu; \
+	printf '[up] Application de l’overlay rust-rules (0 clé API, 0 egress réseau)...\n'; \
+	AGENTSANDBOX_CONFIG_DIR="$(CFG_DOCKER_SQLITE)" \
+	AI_GUARD_CONTROL_IMAGE="$(CONTROL_IMAGE)" \
+	AI_GUARD_GATEWAY_PORT="$(GATEWAY_PORT)" \
+	AI_GUARD_DASHBOARD_PORT="$(DASHBOARD_PORT)" \
+	docker compose -p "$(STACK_DOCKER_SQLITE)" \
+	  -f deploy/docker/compose.yaml \
+	  -f deploy/docker/compose.jev-rules.example.yaml \
+	  up -d --no-build --pull never gateway dashboard ingress; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] Overlay JEV RUST-RULES activé sur %s\n' "$(STACK_DOCKER_SQLITE)"; \
+	printf '================================================================================\n'; \
+	printf '  - Dashboard / Gateway : http://127.0.0.1:%s  /  http://127.0.0.1:%s\n' "$(DASHBOARD_PORT)" "$(GATEWAY_PORT)"; \
+	printf '  - Jeton opérateur     : %s/native-local/credential\n' "$(CFG_DOCKER_SQLITE)"; \
+	printf '  - Moteur actif        : rust-rules (déterministe hors ligne, sans LLM ni egress)\n'; \
+	printf '  - Arrêt propre        : make down-docker-local-sqlite\n'; \
+	printf '================================================================================\n\n'
+
+# ---------------------------------------------------------------------------
+# 6. Docker + SQLite + Jev TypeSafe réel (exige JEV_KEY_FILE privé 0600)
+# ---------------------------------------------------------------------------
+docker-local-sqlite-jev: docker-local-sqlite
+	@set -eu; \
+	if [ -z "$(JEV_KEY_FILE)" ] || [ ! -f "$(JEV_KEY_FILE)" ]; then \
+	  printf '[ERREUR] Fournissez un fichier clé privé (mode 0600) via JEV_KEY_FILE=/chemin/jev.key\n' >&2; \
+	  printf '         Exemple : make docker-local-sqlite-jev ALLOW_ROOTFUL=1 JEV_KEY_FILE=$$HOME/.secrets/jev.key\n' >&2; \
+	  exit 1; \
+	fi; \
+	printf '[init] Projection sécurisée de mounted-secrets/jev (0444 dans dossier privé 0700)...\n'; \
+	install -m 0444 "$(JEV_KEY_FILE)" "$(CFG_DOCKER_SQLITE)/mounted-secrets/jev"; \
+	printf '[up] Application de l’overlay Jev TypeSafe (%s, modèle %s)...\n' "$(JEV_URL)" "$(JEV_MODEL)"; \
+	AGENTSANDBOX_CONFIG_DIR="$(CFG_DOCKER_SQLITE)" \
+	AI_GUARD_CONTROL_IMAGE="$(CONTROL_IMAGE)" \
+	AI_GUARD_GATEWAY_PORT="$(GATEWAY_PORT)" \
+	AI_GUARD_DASHBOARD_PORT="$(DASHBOARD_PORT)" \
+	JEV_URL="$(JEV_URL)" \
+	JEV_MODEL="$(JEV_MODEL)" \
+	docker compose -p "$(STACK_DOCKER_SQLITE)" \
+	  -f deploy/docker/compose.yaml \
+	  -f deploy/docker/compose.jev.example.yaml \
+	  up -d --no-build --pull never gateway dashboard ingress; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] Overlay JEV TYPESAFE activé sur %s\n' "$(STACK_DOCKER_SQLITE)"; \
+	printf '================================================================================\n'; \
+	printf '  - Dashboard / Gateway : http://127.0.0.1:%s  /  http://127.0.0.1:%s\n' "$(DASHBOARD_PORT)" "$(GATEWAY_PORT)"; \
+	printf '  - Endpoint Jev        : %s (modèle demandé : %s)\n' "$(JEV_URL)" "$(JEV_MODEL)"; \
+	printf '  - Secret projeté      : %s/mounted-secrets/jev (gateway uniquement, jamais dans workers)\n' "$(CFG_DOCKER_SQLITE)"; \
+	printf '  - Jeton opérateur     : %s/native-local/credential\n' "$(CFG_DOCKER_SQLITE)"; \
+	printf '  - Attention           : le gateway dispose d’un egress HTTPS vers Jev (coût API fournisseur)\n'; \
+	printf '  - Arrêt propre        : make down-docker-local-sqlite\n'; \
+	printf '================================================================================\n\n'
+
+# ---------------------------------------------------------------------------
+# 7. IA locale conteneurisée (Qwen2.5-0.5B-Instruct Q4_K_M, <= 1 Go RAM)
+# ---------------------------------------------------------------------------
+docker-local-qwen: build-images-docker
+	@set -eu; \
+	printf '[build] Validation et construction de l’image IA locale Qwen2.5-0.5B (~491 Mo au 1er build)...\n'; \
+	docker compose --env-file .env.exemple.local-qwen -p "$(STACK_LOCAL_AI)" -f deploy/local-ai/compose.yaml config --quiet; \
+	docker compose --env-file .env.exemple.local-qwen -p "$(STACK_LOCAL_AI)" -f deploy/local-ai/compose.yaml build model; \
+	printf '[up] Démarrage Qwen2.5-0.5B + relais loopback 127.0.0.1:%s...\n' "$(LOCAL_AI_PORT)"; \
+	AI_GUARD_CONTROL_IMAGE="$(CONTROL_IMAGE)" AI_GUARD_LOCAL_AI_PORT="$(LOCAL_AI_PORT)" \
+	docker compose --env-file .env.exemple.local-qwen -p "$(STACK_LOCAL_AI)" -f deploy/local-ai/compose.yaml up --no-build -d; \
+	printf '[up] Attente du healthcheck du modèle (jusqu’à 90s au démarrage à froid)...\n'; \
+	i=0; until "$(AIGUARD_BIN)" healthcheck --url "http://127.0.0.1:$(LOCAL_AI_PORT)/health" >/dev/null 2>&1; do \
+	  i=$$((i + 1)); [ "$$i" -lt 45 ] || { printf '[ERREUR] Modèle local non prêt — vérifiez docker compose -p %s -f deploy/local-ai/compose.yaml ps\n' "$(STACK_LOCAL_AI)" >&2; exit 1; }; \
+	  sleep 2; \
+	done; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] IA LOCALE QWEN2.5-0.5B démarrée (<= 1 Go RAM, 0 clé API)\n'; \
+	printf '================================================================================\n'; \
+	printf '  1. Endpoints loopback :\n'; \
+	printf '     - Santé        : http://127.0.0.1:%s/health\n' "$(LOCAL_AI_PORT)"; \
+	printf '     - API OpenAI   : http://127.0.0.1:%s/v1/chat/completions (modèle: qwen2.5-0.5b-q4km)\n' "$(LOCAL_AI_PORT)"; \
+	printf '\n  2. Test rapide borné (prompt public synthétique) :\n'; \
+	printf '     curl -sf --max-time 30 http://127.0.0.1:%s/v1/chat/completions \\\n' "$(LOCAL_AI_PORT)"; \
+	printf '       -H "Content-Type: application/json" \\\n'; \
+	printf '       -d '\''{"model":"qwen2.5-0.5b-q4km","messages":[{"role":"user","content":"Say ok"}],"max_tokens":16,"temperature":0}'\''\n'; \
+	printf '\n  3. Raccorder en juge local sur un gateway natif :\n'; \
+	printf '     --jev-backend local-openai --jev-local-url http://127.0.0.1:%s/v1/chat/completions --jev-local-model qwen2.5-0.5b-q4km --jev-allow-local-http\n' "$(LOCAL_AI_PORT)"; \
+	printf '     (Un Allow local reste consultatif et devient Review effectif.)\n'; \
+	printf '\n  4. Arrêt propre : make down-docker-local-qwen\n'; \
+	printf '================================================================================\n\n'
+
+# ---------------------------------------------------------------------------
+# 8. Découverte SSO OIDC Keycloak DEMO (Docker & Podman, loopback uniquement)
+# ---------------------------------------------------------------------------
+docker-local-sso: check-docker
+	@set -eu; \
+	umask 077; \
+	if ! grep -q "$(SSO_IDP_HOST)" /etc/hosts 2>/dev/null; then \
+	  printf '[AVERTISSEMENT] "%s" n’apparaît pas dans /etc/hosts.\n' "$(SSO_IDP_HOST)"; \
+	  printf '                Ajoutez "127.0.0.1 %s" à votre résolution hôte avant de vous connecter depuis le navigateur.\n' "$(SSO_IDP_HOST)"; \
+	fi; \
+	mkdir -m 0700 -p "$(AIGUARD_CONFIG)" "$(CFG_DOCKER_SSO)"; \
+	printf '[build] Construction des images locales SSO (%s et %s)...\n' "$(SSO_CONTROL_IMAGE)" "$(SSO_IDP_IMAGE)"; \
+	docker build -f images/control.Dockerfile -t "$(SSO_CONTROL_IMAGE)" .; \
+	docker build -f deploy/keycloak-demo/Dockerfile -t "$(SSO_IDP_IMAGE)" deploy/keycloak-demo; \
+	envf="$(CFG_DOCKER_SSO)/sso.env"; \
+	if [ ! -f "$$envf" ]; then cp .env.exemple.local-keycloak-sso "$$envf"; chmod 0600 "$$envf"; fi; \
+	printf '[up] Démarrage de Keycloak DEMO (projet %s)...\n' "$(STACK_DOCKER_IDP)"; \
+	docker compose --env-file "$$envf" -p "$(STACK_DOCKER_IDP)" -f deploy/keycloak-demo/compose.yaml --profile keycloak-demo-http \
+	  up -d --no-build --pull never keycloak-demo keycloak-demo-ingress; \
+	id_net=$$(docker network ls --filter "label=com.docker.compose.project=$(STACK_DOCKER_IDP)" --filter "label=com.docker.compose.network=identity_demo" --format '{{.Name}}' | head -n 1); \
+	[ -n "$$id_net" ] || { printf '[ERREUR] Réseau interne identity_demo introuvable pour %s\n' "$(STACK_DOCKER_IDP)" >&2; exit 1; }; \
+	printf '[init] Réseau interne d’identité résolu : %s\n' "$$id_net"; \
+	if [ ! -f "$(CFG_DOCKER_SSO)/.prepared" ]; then \
+	  printf '[init] Préparation initiale Store15 + AuthLedger5 (setup prepare --demo-defaults)...\n'; \
+	  AI_GUARD_SSO_IDENTITY_NETWORK="$$id_net" docker compose --env-file "$$envf" -p "$(STACK_DOCKER_SSO)" -f deploy/docker/compose.sso.yaml config --quiet; \
+	  AI_GUARD_SSO_IDENTITY_NETWORK="$$id_net" docker compose --env-file "$$envf" -p "$(STACK_DOCKER_SSO)" -f deploy/docker/compose.sso.yaml --profile sso-prepare \
+	    run --no-deps --pull never -T setup setup prepare --input - --output-dir /data/installation --demo-defaults < docs/setup/sso/examples/local-demo.json; \
+	  printf 'prepared\n' >"$(CFG_DOCKER_SSO)/.prepared"; \
+	else \
+	  printf '[init] Volume SSO déjà préparé — réouverture directe (sans relancer setup prepare).\n'; \
+	fi; \
+	printf '[up] Démarrage ai-guard SSO (gateway + dashboard + ingress)...\n'; \
+	AI_GUARD_SSO_IDENTITY_NETWORK="$$id_net" docker compose --env-file "$$envf" -p "$(STACK_DOCKER_SSO)" -f deploy/docker/compose.sso.yaml \
+	  up -d --no-build --pull never gateway dashboard ingress; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] Environnement DOCKER LOCAL SSO KEYCLOAK (DEMO LOOPBACK) démarré\n'; \
+	printf '================================================================================\n'; \
+	printf '  1. Prérequis DNS hôte (si non fait) :\n'; \
+	printf '     - Résoudre %s -> 127.0.0.1 (ex: /etc/hosts)\n' "$(SSO_IDP_HOST)"; \
+	printf '\n  2. URLs d’accès :\n'; \
+	printf '     - Dashboard OVPT 2026 (bouton SSO) : http://127.0.0.1:4000\n'; \
+	printf '     - Gateway API                      : http://127.0.0.1:8787\n'; \
+	printf '     - Issuer OIDC                      : http://%s:%s/realms/ai-guard-demo\n' "$(SSO_IDP_HOST)" "$(SSO_IDP_PORT)"; \
+	printf '     - Console Admin Keycloak DEMO      : http://%s:%s/admin/\n' "$(SSO_IDP_HOST)" "$(SSO_IDP_PORT)"; \
+	printf '\n  3. Comptes publics du realm de DÉMONSTRATION uniquement (loopback) :\n'; \
+	printf '     - admin-ai-guard / admin-ai-guard  -> Rôle applicatif admin (Vue 360° & administration)\n'; \
+	printf '     - user-1         / user-1          -> Compte personnel (sans rôle admin)\n'; \
+	printf '     - user-2         / user-2          -> Compte personnel distinct (test d’isolation)\n'; \
+	printf '     - admin          / admin           -> Admin realm master Keycloak uniquement (aucun accès ai-guard)\n'; \
+	printf '\n  4. Diagnostic & arrêt propre :\n'; \
+	printf '     - Réseau identité : %s  |  Env : %s\n' "$$id_net" "$$envf"; \
+	printf '     - Arrêt propre    : make down-docker-local-sso\n'; \
+	printf '================================================================================\n\n'
+
+podman-local-sso: check-podman
+	@set -eu; \
+	umask 077; \
+	if ! grep -q "$(SSO_IDP_HOST)" /etc/hosts 2>/dev/null; then \
+	  printf '[AVERTISSEMENT] Ajoutez "127.0.0.1 %s" à /etc/hosts avant connexion navigateur.\n' "$(SSO_IDP_HOST)"; \
+	fi; \
+	mkdir -m 0700 -p "$(AIGUARD_CONFIG)" "$(CFG_PODMAN_SSO)"; \
+	podman build -f images/control.Dockerfile -t "$(SSO_CONTROL_IMAGE)" .; \
+	podman build -f deploy/keycloak-demo/Dockerfile -t "$(SSO_IDP_IMAGE)" deploy/keycloak-demo; \
+	envf="$(CFG_PODMAN_SSO)/sso.env"; \
+	if [ ! -f "$$envf" ]; then cp .env.exemple.local-keycloak-sso "$$envf"; chmod 0600 "$$envf"; fi; \
+	podman compose --env-file "$$envf" -p "$(STACK_PODMAN_IDP)" -f deploy/keycloak-demo/compose.yaml --profile keycloak-demo-http \
+	  up -d --no-build --pull never keycloak-demo keycloak-demo-ingress; \
+	id_net=$$(podman network ls --filter "label=com.docker.compose.project=$(STACK_PODMAN_IDP)" --format '{{.Name}}' | grep 'identity_demo' | head -n 1); \
+	[ -n "$$id_net" ] || { printf '[ERREUR] Réseau interne identity_demo introuvable sous Podman pour %s\n' "$(STACK_PODMAN_IDP)" >&2; exit 1; }; \
+	if [ ! -f "$(CFG_PODMAN_SSO)/.prepared" ]; then \
+	  AI_GUARD_SSO_IDENTITY_NETWORK="$$id_net" podman compose --env-file "$$envf" -p "$(STACK_PODMAN_SSO)" -f deploy/podman/compose.sso.yaml --profile sso-prepare \
+	    run --no-deps --pull never -T setup setup prepare --input - --output-dir /data/installation --demo-defaults < docs/setup/sso/examples/local-demo.json; \
+	  printf 'prepared\n' >"$(CFG_PODMAN_SSO)/.prepared"; \
+	fi; \
+	AI_GUARD_SSO_IDENTITY_NETWORK="$$id_net" podman compose --env-file "$$envf" -p "$(STACK_PODMAN_SSO)" -f deploy/podman/compose.sso.yaml \
+	  up -d --no-build --pull never gateway dashboard ingress; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] Environnement PODMAN LOCAL SSO KEYCLOAK (DEMO LOOPBACK) démarré\n'; \
+	printf '================================================================================\n'; \
+	printf '  - Dashboard OVPT 2026 : http://127.0.0.1:4000  |  Gateway : http://127.0.0.1:8787\n'; \
+	printf '  - Keycloak DEMO       : http://%s:%s/admin/ (admin-ai-guard, user-1, user-2)\n' "$(SSO_IDP_HOST)" "$(SSO_IDP_PORT)"; \
+	printf '  - Arrêt propre        : make down-podman-local-sso\n'; \
+	printf '================================================================================\n\n'
+
+# ---------------------------------------------------------------------------
+# 9. MySQL 8.4 Docker durci (TLSv1.3 mot de passe / mTLS X.509 — tests/e2e/mysql)
+# ---------------------------------------------------------------------------
+$(CFG_MYSQL)/.pki-ready:
+	@set -eu; \
+	command -v openssl >/dev/null 2>&1 || { printf '[ERREUR] openssl 3 requis pour générer la PKI locale de test MySQL.\n' >&2; exit 1; }; \
+	umask 077; \
+	qa="$(CFG_MYSQL)"; \
+	mkdir -m 0700 -p "$(AIGUARD_CONFIG)" "$$qa" "$$qa/ca" "$$qa/password" "$$qa/mtls" "$$qa/client"; \
+	printf '[req]\ndistinguished_name=dn\n[dn]\n' > "$$qa/req.cnf"; \
+	openssl req -config "$$qa/req.cnf" -x509 -newkey rsa:3072 -sha256 -days 7 -noenc \
+	  -subj "/CN=ai-guard MySQL Local QA" -keyout "$$qa/ca/ca.key" -out "$$qa/ca/ca.pem" \
+	  -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' -addext 'keyUsage=critical,keyCertSign,cRLSign' >/dev/null 2>&1; \
+	for pair in "password:mysql-password" "mtls:mysql-mtls"; do \
+	  prof=$${pair%%:*}; cn=$${pair##*:}; \
+	  openssl req -config "$$qa/req.cnf" -new -newkey rsa:2048 -sha256 -noenc -subj "/CN=$$cn" \
+	    -keyout "$$qa/$$prof/server.key" -out "$$qa/$$prof/server.csr" >/dev/null 2>&1; \
+	  printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,DNS:%s\n' "$$cn" > "$$qa/$$prof/server.ext"; \
+	  openssl x509 -req -in "$$qa/$$prof/server.csr" -CA "$$qa/ca/ca.pem" -CAkey "$$qa/ca/ca.key" -CAcreateserial -days 3 -sha256 \
+	    -extfile "$$qa/$$prof/server.ext" -out "$$qa/$$prof/server.pem" >/dev/null 2>&1; \
+	  openssl rand -hex 24 > "$$qa/$$prof/root.password"; \
+	  openssl rand -hex 24 > "$$qa/$$prof/probe.password"; \
+	  chmod 0444 "$$qa/$$prof/server.pem" "$$qa/$$prof/server.key" "$$qa/$$prof/root.password" "$$qa/$$prof/probe.password"; \
+	done; \
+	openssl req -config "$$qa/req.cnf" -new -newkey rsa:2048 -sha256 -noenc -subj "/CN=qa-probe" \
+	  -keyout "$$qa/client/probe.key" -out "$$qa/client/probe.csr" >/dev/null 2>&1; \
+	printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n' > "$$qa/client/probe.ext"; \
+	openssl x509 -req -in "$$qa/client/probe.csr" -CA "$$qa/ca/ca.pem" -CAkey "$$qa/ca/ca.key" -CAcreateserial -days 3 -sha256 \
+	  -extfile "$$qa/client/probe.ext" -out "$$qa/client/probe.pem" >/dev/null 2>&1; \
+	chmod 0444 "$$qa/ca/ca.pem"; \
+	printf 'ready\n' > "$$qa/.pki-ready"
+
+docker-local-mysql-tls: check-docker $(CFG_MYSQL)/.pki-ready
+	@set -eu; \
+	digest="$(MYSQL_IMAGE_DIGEST)"; \
+	if [ -z "$$digest" ]; then \
+	  digest=$$(docker images --digests --format '{{.Repository}} {{.Digest}}' mysql 2>/dev/null | awk '$$2 ~ /^sha256:[0-9a-f]{64}$$/ {sub(/^sha256:/, "", $$2); print $$2; exit}'); \
+	fi; \
+	if [ -z "$$digest" ]; then \
+	  printf '[ERREUR] Aucune image mysql@sha256:<digest> trouvée localement (pull_policy: never).\n' >&2; \
+	  printf '         Téléchargez une fois l’image officielle MySQL 8.4 épinglée, puis passez MYSQL_IMAGE_DIGEST=<64hex>.\n' >&2; \
+	  printf '         Guide détaillé : tests/e2e/mysql/README.md\n' >&2; \
+	  exit 1; \
+	fi; \
+	printf '[up] Démarrage MySQL 8.4 TLSv1.3 (REQUIRE SSL) sur 127.0.0.1:%s...\n' "$(MYSQL_PORT)"; \
+	QA_MYSQL_PRIVATE_DIR="$(CFG_MYSQL)" QA_MYSQL_PROJECT="$(STACK_MYSQL)" QA_MYSQL_PORT="$(MYSQL_PORT)" QA_MYSQL_IMAGE_DIGEST="$$digest" \
+	  docker compose -p "$(STACK_MYSQL)" -f tests/e2e/mysql/compose.yaml --profile password up -d --wait mysql-password; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] MySQL 8.4 Docker TLSv1.3 (REQUIRE SSL) prêt sur 127.0.0.1:%s\n' "$(MYSQL_PORT)"; \
+	printf '================================================================================\n'; \
+	printf '  - Hôte / Port TCP     : localhost:%s (TLS obligatoire, 0 connexion en clair)\n' "$(MYSQL_PORT)"; \
+	printf '  - Compte QA           : qa_probe  |  CA publique : %s/ca/ca.pem\n' "$(CFG_MYSQL)"; \
+	printf '  - Mot de passe (0444) : %s/password/probe.password (jamais affiché ici)\n' "$(CFG_MYSQL)"; \
+	printf '  - Limites V1 MySQL    : pas d’OIDC sur tenant MySQL, pas de rétention offline, 2/18 opérations UI\n'; \
+	printf '  - Arrêt propre        : make down-docker-local-mysql\n'; \
+	printf '================================================================================\n\n'
+
+docker-local-mysql-mtls: check-docker $(CFG_MYSQL)/.pki-ready
+	@set -eu; \
+	digest="$(MYSQL_IMAGE_DIGEST)"; \
+	if [ -z "$$digest" ]; then \
+	  digest=$$(docker images --digests --format '{{.Repository}} {{.Digest}}' mysql 2>/dev/null | awk '$$2 ~ /^sha256:[0-9a-f]{64}$$/ {sub(/^sha256:/, "", $$2); print $$2; exit}'); \
+	fi; \
+	if [ -z "$$digest" ]; then \
+	  printf '[ERREUR] Aucune image mysql@sha256:<digest> trouvée localement. Passez MYSQL_IMAGE_DIGEST=<64hex>.\n' >&2; \
+	  exit 1; \
+	fi; \
+	printf '[up] Démarrage MySQL 8.4 mTLS X.509 (REQUIRE X509) sur 127.0.0.1:%s...\n' "$(MYSQL_PORT)"; \
+	QA_MYSQL_PRIVATE_DIR="$(CFG_MYSQL)" QA_MYSQL_PROJECT="$(STACK_MYSQL)" QA_MYSQL_PORT="$(MYSQL_PORT)" QA_MYSQL_IMAGE_DIGEST="$$digest" \
+	  docker compose -p "$(STACK_MYSQL)" -f tests/e2e/mysql/compose.yaml --profile mtls up -d --wait mysql-mtls; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] MySQL 8.4 Docker mTLS X.509 (REQUIRE X509) prêt sur 127.0.0.1:%s\n' "$(MYSQL_PORT)"; \
+	printf '================================================================================\n'; \
+	printf '  - Hôte / Port TCP     : localhost:%s (TLSv1.3 + certificat client X.509 obligatoires)\n' "$(MYSQL_PORT)"; \
+	printf '  - CA publique         : %s/ca/ca.pem\n' "$(CFG_MYSQL)"; \
+	printf '  - Certificat client   : %s/client/probe.pem  |  Clé privée : %s/client/probe.key\n' "$(CFG_MYSQL)" "$(CFG_MYSQL)"; \
+	printf '  - Mot de passe        : %s/mtls/probe.password\n' "$(CFG_MYSQL)"; \
+	printf '  - Limites V1 MySQL    : pas d’OIDC sur tenant MySQL, pas de rétention offline, 2/18 opérations UI\n'; \
+	printf '  - Arrêt propre        : make down-docker-local-mysql\n'; \
+	printf '================================================================================\n\n'
+
+# ---------------------------------------------------------------------------
+# 10. Prévol Kubernetes lecture seule (Docker Desktop — aucune mutation cluster)
+# ---------------------------------------------------------------------------
+k8s-preflight: build-cli
+	@set -eu; \
+	command -v kubectl >/dev/null 2>&1 || { printf '[ERREUR] kubectl introuvable dans le PATH.\n' >&2; exit 1; }; \
+	ctx=$$(kubectl config current-context 2>/dev/null || true); \
+	printf '[k8s] Contexte kubectl courant : %s\n' "$${ctx:-<aucun>}"; \
+	if [ "$$ctx" != "docker-desktop" ]; then \
+	  printf '[AVERTISSEMENT] Contexte différent de "docker-desktop" — arrêt préventif sans toucher le cluster.\n'; \
+	  exit 1; \
+	fi; \
+	kubectl --context docker-desktop version --short 2>/dev/null || kubectl --context docker-desktop version; \
+	kubectl --context docker-desktop get nodes -o wide; \
+	kubectl --context docker-desktop get storageclasses; \
+	kubectl --context docker-desktop get csidrivers; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] Prévol Kubernetes lecture seule terminé (0 objet créé)\n'; \
+	printf '================================================================================\n'; \
+	printf '  - Recette locale Docker Desktop : deploy/kubernetes/docker-desktop/README.fr.md\n'; \
+	printf '  - Limite V1 explicite           : lancement worker Mode 1 K8s hors V1 (execution_available=false).\n'; \
+	printf '================================================================================\n\n'
+
+# ---------------------------------------------------------------------------
+# 11. Diagnostic, Statut, Vérification d'audit & Tests rapides
+# ---------------------------------------------------------------------------
+diagnose: build-cli
+	@set -eu; \
+	found=0; \
+	if [ -f "$(CFG_NATIVE_SQLITE)/native/tenants.json" ]; then \
+	  found=1; printf '[diagnose] NATIVE SQLITE :\n'; \
+	  "$(DIAGNOSE_BIN)" --tenants-file "$(CFG_NATIVE_SQLITE)/native/tenants.json" || true; \
+	fi; \
+	if [ -d "$(CFG_DOCKER_SQLITE)" ]; then \
+	  found=1; printf '[diagnose] DOCKER SQLITE :\n'; \
+	  "$(DIAGNOSE_BIN)" --config-dir "$(CFG_DOCKER_SQLITE)" || true; \
+	fi; \
+	if [ -d "$(CFG_PODMAN_SQLITE)" ]; then \
+	  found=1; printf '[diagnose] PODMAN SQLITE :\n'; \
+	  "$(DIAGNOSE_BIN)" --config-dir "$(CFG_PODMAN_SQLITE)" || true; \
+	fi; \
+	if [ "$$found" -eq 0 ]; then \
+	  printf '[diagnose] Aucun environnement initialisé sous %s — lancez d’abord `make native-local-sqlite` ou `make docker-local-sqlite`.\n' "$(AIGUARD_CONFIG)"; \
+	fi
+
+status:
+	@set -eu; \
+	printf '=== État des environnements ai-guard ===\n'; \
+	for svc in gateway dashboard; do \
+	  pidf="$(CFG_NATIVE_SQLITE)/run/$$svc.pid"; \
+	  if [ -f "$$pidf" ] && kill -0 "$$(cat "$$pidf")" 2>/dev/null; then \
+	    printf '  [native] %s : ACTIF (PID %s)\n' "$$svc" "$$(cat "$$pidf")"; \
+	  else \
+	    printf '  [native] %s : arrêté\n' "$$svc"; \
+	  fi; \
+	done; \
+	if command -v curl >/dev/null 2>&1; then \
+	  printf '  [probe] gateway   127.0.0.1:%s/healthz -> %s\n' "$(GATEWAY_PORT)" "$$(curl -sf --max-time 2 "http://127.0.0.1:$(GATEWAY_PORT)/healthz" 2>/dev/null || echo 'indisponible')"; \
+	  printf '  [probe] dashboard 127.0.0.1:%s/healthz -> %s\n' "$(DASHBOARD_PORT)" "$$(curl -sf --max-time 2 "http://127.0.0.1:$(DASHBOARD_PORT)/healthz" 2>/dev/null || echo 'indisponible')"; \
+	  printf '  [probe] local-ai  127.0.0.1:%s/health  -> %s\n' "$(LOCAL_AI_PORT)" "$$(curl -sf --max-time 2 "http://127.0.0.1:$(LOCAL_AI_PORT)/health" 2>/dev/null || echo 'indisponible')"; \
+	fi; \
+	if command -v docker >/dev/null 2>&1; then \
+	  printf '\n--- Conteneurs Docker (projets ai-guard) ---\n'; \
+	  docker ps --filter "label=com.docker.compose.project" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' | grep -E 'NAMES|agentsandbox|ai-guard|mysql' || true; \
+	fi; \
+	if command -v podman >/dev/null 2>&1; then \
+	  printf '\n--- Conteneurs Podman ---\n'; \
+	  podman ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' 2>/dev/null || true; \
+	fi
+
+verify-audit: build-cli
+	@set -eu; \
+	cred=""; \
+	if [ -f "$(CFG_NATIVE_SQLITE)/native/closure/initial-operator/credential" ]; then \
+	  cred="$(CFG_NATIVE_SQLITE)/native/closure/initial-operator/credential"; \
+	elif [ -f "$(CFG_DOCKER_SQLITE)/native-local/credential" ]; then \
+	  cred="$(CFG_DOCKER_SQLITE)/native-local/credential"; \
+	elif [ -f "$(CFG_PODMAN_SQLITE)/native-local/credential" ]; then \
+	  cred="$(CFG_PODMAN_SQLITE)/native-local/credential"; \
+	fi; \
+	if [ -z "$$cred" ]; then \
+	  printf '[ERREUR] Aucun credential opérateur trouvé sous %s — lancez d’abord un environnement.\n' "$(AIGUARD_CONFIG)" >&2; \
+	  exit 1; \
+	fi; \
+	printf '[audit] Vérification de la chaîne d’audit via http://127.0.0.1:%s...\n' "$(GATEWAY_PORT)"; \
+	"$(AIGUARD_BIN)" verify-audit --gateway "http://127.0.0.1:$(GATEWAY_PORT)" --credential-file "$$cred"
+
+test-quick: check-prereqs
+	@set -eu; \
+	printf '[test] 1/3 cargo fmt --check...\n'; \
+	cargo fmt --all -- --check; \
+	printf '[test] 2/3 Frontend tsc + 473 tests...\n'; \
+	(cd front && ./node_modules/.bin/tsc --noEmit && npm test); \
+	printf '[test] 3/3 release_workflow_guard...\n'; \
+	cargo test --locked --offline --test release_workflow_guard
+
+# ---------------------------------------------------------------------------
+# 12. Arrêts propres (conservent toujours volumes & bases d'audit)
+# ---------------------------------------------------------------------------
+down-native-local-sqlite:
+	@set -eu; \
+	for svc in dashboard gateway; do \
+	  pidf="$(CFG_NATIVE_SQLITE)/run/$$svc.pid"; \
+	  if [ -f "$$pidf" ]; then \
+	    pid=$$(cat "$$pidf"); \
+	    if kill -0 "$$pid" 2>/dev/null; then \
+	      kill "$$pid" 2>/dev/null || true; \
+	      printf '[down] %s natif arrêté (PID %s)\n' "$$svc" "$$pid"; \
+	    fi; \
+	    rm -f "$$pidf"; \
+	  fi; \
+	done; \
+	printf '[down] Base SQLite conservée dans %s/native\n' "$(CFG_NATIVE_SQLITE)"
+
+down-docker-local-sqlite:
+	@set -eu; \
+	if [ -x "$(AIGUARD_BIN)" ] && [ -d "$(CFG_DOCKER_SQLITE)" ]; then \
+	  "$(AIGUARD_BIN)" down --runtime docker --source . --config-dir "$(CFG_DOCKER_SQLITE)" --stack-name "$(STACK_DOCKER_SQLITE)"; \
+	else \
+	  docker compose -p "$(STACK_DOCKER_SQLITE)" -f deploy/docker/compose.yaml stop 2>/dev/null || true; \
+	fi; \
+	printf '[down] Pile Docker %s arrêtée (volume audit_data conservé).\n' "$(STACK_DOCKER_SQLITE)"
+
+down-podman-local-sqlite:
+	@set -eu; \
+	if [ -x "$(AIGUARD_BIN)" ] && [ -d "$(CFG_PODMAN_SQLITE)" ]; then \
+	  "$(AIGUARD_BIN)" down --runtime podman --source . --config-dir "$(CFG_PODMAN_SQLITE)" --stack-name "$(STACK_PODMAN_SQLITE)"; \
+	else \
+	  podman compose -p "$(STACK_PODMAN_SQLITE)" -f deploy/podman/compose.yaml stop 2>/dev/null || true; \
+	fi; \
+	printf '[down] Pile Podman %s arrêtée (volume audit_data conservé).\n' "$(STACK_PODMAN_SQLITE)"
+
+down-docker-local-qwen:
+	@set -eu; \
+	docker compose --env-file .env.exemple.local-qwen -p "$(STACK_LOCAL_AI)" -f deploy/local-ai/compose.yaml stop 2>/dev/null || true; \
+	printf '[down] IA locale %s arrêtée.\n' "$(STACK_LOCAL_AI)"
+
+down-docker-local-sso:
+	@set -eu; \
+	envf="$(CFG_DOCKER_SSO)/sso.env"; \
+	if [ -f "$$envf" ]; then \
+	  AI_GUARD_SSO_IDENTITY_NETWORK=placeholder docker compose --env-file "$$envf" -p "$(STACK_DOCKER_SSO)" -f deploy/docker/compose.sso.yaml stop ingress dashboard gateway 2>/dev/null || true; \
+	  docker compose --env-file "$$envf" -p "$(STACK_DOCKER_IDP)" -f deploy/keycloak-demo/compose.yaml --profile keycloak-demo-http stop 2>/dev/null || true; \
+	fi; \
+	printf '[down] Pile Docker SSO (%s / %s) arrêtée (volumes conservés).\n' "$(STACK_DOCKER_SSO)" "$(STACK_DOCKER_IDP)"
+
+down-podman-local-sso:
+	@set -eu; \
+	envf="$(CFG_PODMAN_SSO)/sso.env"; \
+	if [ -f "$$envf" ]; then \
+	  AI_GUARD_SSO_IDENTITY_NETWORK=placeholder podman compose --env-file "$$envf" -p "$(STACK_PODMAN_SSO)" -f deploy/podman/compose.sso.yaml stop ingress dashboard gateway 2>/dev/null || true; \
+	  podman compose --env-file "$$envf" -p "$(STACK_PODMAN_IDP)" -f deploy/keycloak-demo/compose.yaml --profile keycloak-demo-http stop 2>/dev/null || true; \
+	fi; \
+	printf '[down] Pile Podman SSO (%s / %s) arrêtée (volumes conservés).\n' "$(STACK_PODMAN_SSO)" "$(STACK_PODMAN_IDP)"
+
+down-docker-local-mysql:
+	@set -eu; \
+	if [ -d "$(CFG_MYSQL)" ]; then \
+	  QA_MYSQL_PRIVATE_DIR="$(CFG_MYSQL)" QA_MYSQL_PROJECT="$(STACK_MYSQL)" QA_MYSQL_PORT="$(MYSQL_PORT)" QA_MYSQL_IMAGE_DIGEST="0000000000000000000000000000000000000000000000000000000000000000" \
+	    docker compose -p "$(STACK_MYSQL)" -f tests/e2e/mysql/compose.yaml --profile password --profile mtls stop 2>/dev/null || true; \
+	fi; \
+	printf '[down] MySQL 8.4 QA (%s) arrêté.\n' "$(STACK_MYSQL)"
+
+down-all: down-native-local-sqlite down-docker-local-sqlite down-podman-local-sqlite down-docker-local-qwen down-docker-local-sso down-podman-local-sso down-docker-local-mysql
+	@printf '[down] Tous les environnements Makefile ont été arrêtés proprement.\n'
