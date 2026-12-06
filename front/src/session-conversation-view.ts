@@ -12,6 +12,7 @@ interface SessionConversationHost extends SessionMessageHost {
   api: SessionMessageHost["api"] & Pick<HumanApiClient, "sessionConversation">;
   allowKnownSession: boolean;
   openJournal?: (sessionId: string) => void;
+  openResources?: () => void;
 }
 const statusLabel = {
   prepared: "Préparé · envoi indisponible", active: "Actif", closed: "Fermé",
@@ -119,17 +120,31 @@ export function deliveryStepperSvg(message: MessageDelivery): SVGSVGElement {
     }
   });
 
-  // Semantic branch nodes (delivery_uncertain, interrupted_by_stop, late_acknowledgement)
+  // Semantic branch nodes (delivery_uncertain, interrupted_by_stop, late_acknowledgement) with smooth quadratic Bezier curves
   if (hasBranch) {
     const anchorX = MAIN_STAGES[Math.max(0, lastMainIndex)]!.x;
+    const stepGap = 112;
+    const maxStart = 548 - (branches.length - 1) * stepGap;
+    const startX = Math.max(84, Math.min(maxStart, anchorX + 24));
+    let prevBx = anchorX;
     branches.forEach((branch, idx) => {
       const meta = BRANCH_META[branch.state]!;
-      const bx = Math.min(548, Math.max(84, anchorX + idx * 140));
+      const bx = Math.min(548, Math.max(84, startX + idx * stepGap));
       const path = svgNode("path");
-      path.setAttribute("d", idx === 0 ? `M${anchorX} 68 V84 H${bx}` : `M${bx - 128} 88 H${bx - 12}`);
+      let curve: string;
+      if (idx === 0) {
+        if (bx >= anchorX + 14) curve = `M${anchorX} 68 Q${anchorX} 88 ${bx - 12} 88`;
+        else if (bx <= anchorX - 14) curve = `M${anchorX} 68 Q${anchorX} 88 ${bx + 12} 88`;
+        else curve = `M${anchorX} 68 Q${anchorX - 10} 74 ${bx} 76`;
+      } else {
+        const midX = Math.round((prevBx + bx) / 2);
+        curve = `M${prevBx + 12} 88 Q${midX} 79 ${bx - 12} 88`;
+      }
+      path.setAttribute("d", curve);
       path.setAttribute("fill", "none");
       path.setAttribute("class", `sc-step-branch-line sc-branch-${meta.tone}`);
       svg.append(path);
+      prevBx = bx;
 
       const node = svgNode("circle");
       node.setAttribute("cx", String(bx));
@@ -156,6 +171,55 @@ export function deliveryStepperSvg(message: MessageDelivery): SVGSVGElement {
       svg.append(bLabel);
     });
   }
+  return svg;
+}
+
+/** Muted 5-stage Conversation v2 flow preview shown only when no session channel is open. Never fakes active state. */
+export function conversationProtocolPreviewSvg(): SVGSVGElement {
+  const svg = svgNode("svg");
+  svg.setAttribute("class", "sc-stepper-svg sc-preview-svg");
+  svg.setAttribute("role", "img");
+  svg.dataset.svgPreview = "conversation-v2-idle";
+  const labelText = "Aperçu du cycle de vie Conversation v2 : 1. En file, 2. Émission, 3. Transmis, 4. Acquitté, 5. Résultat";
+  svg.setAttribute("aria-label", labelText);
+  svg.setAttribute("viewBox", "0 0 600 66");
+  const title = svgNode("title");
+  title.textContent = labelText;
+  svg.append(title);
+
+  for (let i = 0; i < MAIN_STAGES.length - 1; i++) {
+    const line = svgNode("line");
+    line.setAttribute("x1", String(MAIN_STAGES[i]!.x + 12));
+    line.setAttribute("y1", "22");
+    line.setAttribute("x2", String(MAIN_STAGES[i + 1]!.x - 12));
+    line.setAttribute("y2", "22");
+    line.setAttribute("class", "sc-step-line");
+    svg.append(line);
+  }
+  MAIN_STAGES.forEach((stage, index) => {
+    const circle = svgNode("circle");
+    circle.setAttribute("cx", String(stage.x));
+    circle.setAttribute("cy", "22");
+    circle.setAttribute("r", "10");
+    circle.setAttribute("class", "sc-step-node sc-preview-node");
+    svg.append(circle);
+
+    const num = svgNode("text");
+    num.setAttribute("x", String(stage.x));
+    num.setAttribute("y", "26");
+    num.setAttribute("text-anchor", "middle");
+    num.setAttribute("class", "sc-preview-num");
+    num.textContent = String(index + 1);
+    svg.append(num);
+
+    const label = svgNode("text");
+    label.setAttribute("x", String(stage.x));
+    label.setAttribute("y", "49");
+    label.setAttribute("text-anchor", "middle");
+    label.setAttribute("class", "sc-step-label");
+    label.textContent = stage.short;
+    svg.append(label);
+  });
   return svg;
 }
 
@@ -482,12 +546,27 @@ export class SessionConversationView {
     } else {
       const refusal = this.#refused?.code;
       const status = refusal === "session_closed" ? statusLabel.closed : refusal ? statusLabel[refusal] : "";
+      const idle = !this.#read && !this.#sessionId && !this.#error && !refusal;
       const prompt = this.#read ? "Lecture du canal…" : this.#sessionId ? "Canal à relire." :
         this.#host.allowKnownSession ? "" : "Choisissez une session dont vous êtes propriétaire dans Ressources.";
-      const notices = [];
+      const notices: (HTMLElement | string)[] = [];
       if (status) notices.push(el("p", "", status));
       if (this.#error) notices.push(el("p", "control-error", this.#error));
       else if (prompt) notices.push(el("p", "muted", prompt));
+      if (idle) {
+        const preview = el("figure", "sc-idle-preview",
+          el("div", "sc-idle-head",
+            el("span", "badge badge-neutral", "Protocole v2"),
+            el("span", "mono muted", "En attente d’une session")),
+          conversationProtocolPreviewSvg(),
+          el("figcaption", "sc-idle-caption", "Cycle de vie d’une consigne · sélectionnez ou lancez une session pour ouvrir un canal"));
+        notices.push(preview);
+        if (this.#host.openResources) {
+          const openRes = button("Ouvrir mes ressources →", "button button-secondary", () => this.#host.openResources?.());
+          openRes.dataset.focusKey = "sc-open-resources";
+          notices.push(el("div", "sl-actions", openRes));
+        }
+      }
       this.#body.replaceChildren(...notices);
     }
     this.#host.onReadStateChange();

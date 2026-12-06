@@ -12,11 +12,14 @@ import { adminUrls, parseHumanIntegrity } from "../src/admin-model.ts";
 import { HumanApiClient } from "../src/human-api.ts";
 import { HumanContractError, OWNED_WORKER_PROFILE } from "../src/human-model.ts";
 import { componentDotState, buildIdentityFooter } from "../src/build-identity-view.ts";
-import { deliveryStepperSvg } from "../src/session-conversation-view.ts";
+import { deliveryStepperSvg, conversationProtocolPreviewSvg } from "../src/session-conversation-view.ts";
 import { JournalTrendsView } from "../src/journal-trends-view.ts";
 import { parseJournalTrends } from "../src/journal-trends-model.ts";
 import { journalDecisions } from "../src/journal-decisions.ts";
-import { configurationBody } from "./admin-fixtures.mjs";
+import { CommandPalette, fuzzyMatchScore } from "../src/command-palette.ts";
+import { bigIntRatio, radialDonut, radialGauge, segmentedBar } from "../src/overview-chart.ts";
+import { loginArchitectureSvg, loginHeroSection } from "../src/login-hero.ts";
+import { configurationBody, quotaBody, usagePage } from "./admin-fixtures.mjs";
 import { brokerIdentity, catalogue, context, event, identity, own, page, resource, secondUuid, tenantScope, uuid, worker, workerIdentity, workerPage } from "./human-fixtures.mjs";
 import { ownedBroker, ownedBrokerPage } from "./owned-brokers-fixture.mjs";
 import { installNodes } from "./session-dom-fixture.mjs";
@@ -28,7 +31,8 @@ export async function load(url, ctx, next) {
   return next(url, ctx);
 }`)}`, import.meta.url);
 
-const { ConfigurationView } = await import("../src/admin-views.ts");
+const { ConfigurationView, UsageView } = await import("../src/admin-views.ts");
+const { OverviewView, defaultOverviewPreferences } = await import("../src/overview-view.ts");
 const { JournalView, defaultJournalPreferences } = await import("../src/journal-view.ts");
 const { SupervisionView, defaultSupervisionPreferences } = await import("../src/supervision-view.ts");
 const { HumanDashboard } = await import("../src/human-view.ts");
@@ -450,4 +454,463 @@ test("HumanDashboard : nav groupée, contexte TTL/4 points, Ressources/Événeme
   await tick();
   assert.ok(root.querySelectorAll("svg").some((s) => s.getAttribute("class") === "seg-strip-svg"));
   assert.ok(root.querySelector(".human-worker-bars").querySelector("svg"));
+});
+
+function assertNoInlineStyles(root, label) {
+  for (const node of root.descendants()) {
+    assert.equal(node.getAttribute("style"), null, `${label} : aucun attribut style inline autorisé (CSP stricte)`);
+  }
+}
+
+function hasSvgClass(node, name) {
+  return (node.getAttribute("class") ?? "").split(/\s+/).includes(name);
+}
+
+test("CommandPalette : ouverture ⌘K/Ctrl+K, filtre flou, navigation clavier, garde d’accès et restitution focus", (t) => {
+  let palette;
+  t.after(() => palette?.destroy());
+  const body = installNodes(t);
+  const opener = document.createElement("button");
+  const inputField = document.createElement("input");
+  body.append(opener, inputField);
+  const executed = [];
+
+  palette = new CommandPalette({
+    container: body,
+    getItems: () => [
+      { id: "overview", label: "Vue 360°", group: "Pilotage", glyph: "overview", active: true, keywords: "synthese", run: () => executed.push("overview") },
+      { id: "journal", label: "Journal", group: "Pilotage", glyph: "journal", keywords: "audit", run: () => executed.push("journal") },
+      { id: "secret-admin", label: "Configuration", group: "Admin", glyph: "config", disabled: true, run: () => executed.push("forbidden") },
+      { id: "theme", label: "Basculer le thème clair / sombre", group: "Actions", glyph: "sun", run: () => executed.push("theme") },
+    ],
+  });
+
+  // Ignored when focus is inside an input element.
+  inputField.focus();
+  const blockedKey = Object.assign(new Event("keydown"), { metaKey: true, key: "k", preventDefault() {} });
+  window.dispatchEvent(blockedKey);
+  assert.equal(palette.isOpen, false, "⌘K ignoré dans un champ de saisie");
+  assert.equal(body.querySelector("dialog"), null);
+
+  // Opens on Ctrl+K when focus is on a normal button.
+  opener.focus();
+  const openKey = Object.assign(new Event("keydown"), { ctrlKey: true, key: "k", preventDefault() {} });
+  window.dispatchEvent(openKey);
+  assert.equal(palette.isOpen, true);
+  const dialog = body.querySelector("dialog");
+  assert.ok(dialog && dialog.className.includes("cmd-palette"));
+  assertNoInlineStyles(dialog, "CommandPalette");
+
+  // Disabled (unauthorized) items are never shown.
+  assert.equal(dialog.querySelectorAll(".cmd-option").length, 3);
+  assert.doesNotMatch(dialog.textContent, /Configuration/);
+
+  // Live fuzzy filter (diacritic-insensitive).
+  assert.ok(fuzzyMatchScore("theme", "Basculer le thème clair / sombre") > 0);
+  const input = dialog.querySelector("#cmd-palette-input") ?? dialog.querySelector("input");
+  input.value = "jour";
+  input.dispatchEvent(new Event("input"));
+  assert.equal(dialog.querySelectorAll(".cmd-option").length, 1);
+  assert.equal(dialog.querySelector(".cmd-option").dataset.commandId, "journal");
+
+  // Clear filter -> keyboard ArrowDown + Enter executes 2nd option ("journal").
+  input.value = "";
+  input.dispatchEvent(new Event("input"));
+  dialog.dispatchEvent(Object.assign(new Event("keydown"), { key: "ArrowDown", preventDefault() {} }));
+  const selected = dialog.querySelectorAll(".cmd-option")[1];
+  assert.equal(selected.getAttribute("aria-selected"), "true");
+  dialog.dispatchEvent(Object.assign(new Event("keydown"), { key: "Enter", preventDefault() {} }));
+  assert.deepEqual(executed, ["journal"]);
+  assert.equal(palette.isOpen, false);
+  assert.equal(body.querySelector("dialog"), null, "aucun <dialog> résiduel après fermeture");
+
+  // Re-open via API, press Escape -> closes and restores focus cleanly to opener.
+  opener.focus();
+  palette.open();
+  assert.equal(palette.isOpen, true);
+  body.querySelector("dialog").dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape", preventDefault() {} }));
+  assert.equal(palette.isOpen, false);
+  assert.equal(body.querySelector("dialog"), null);
+  assert.equal(document.activeElement, opener, "focus restauré sur le déclencheur après Échap");
+});
+
+test("radialDonut & radialGauge : SVG natif honnête (normal/warn/danger/vide/inconnu), BigInt et zéro style inline", (t) => {
+  const body = installNodes(t);
+
+  // Multi-segment donut
+  const donut = radialDonut([
+    { key: "allow", label: "Autorisé", count: 75n, tone: "teal" },
+    { key: "review", label: "À examiner", count: 15n, tone: "amber" },
+    { key: "deny", label: "Refusé", count: 10n, tone: "red" },
+  ], "100", "décisions", "Décisions d’audit");
+  body.append(donut);
+  assert.equal(donut.getAttribute("role"), "img");
+  assert.equal(donut.dataset.chart, "radial-donut");
+  const arcs = donut.querySelectorAll("circle").filter((c) => hasSvgClass(c, "ov-donut-arc"));
+  assert.equal(arcs.length, 3);
+  assert.ok(arcs.every((a) => a.getAttribute("stroke-linecap") === "butt"));
+  assert.match(donut.textContent, /100/);
+  assertNoInlineStyles(donut, "radialDonut");
+
+  // Empty donut renders honest dashed ring
+  const emptyDonut = radialDonut([{ key: "allow", label: "Autorisé", count: 0n, tone: "teal" }], "0", "aucune", "Aucune décision");
+  body.append(emptyDonut);
+  assert.equal(emptyDonut.querySelectorAll("circle").filter((c) => hasSvgClass(c, "ov-donut-arc")).length, 0);
+  const emptyCircle = emptyDonut.querySelectorAll("circle").find((c) => hasSvgClass(c, "ov-donut-empty"));
+  assert.ok(emptyCircle);
+  assert.equal(emptyCircle.dataset.empty, "true");
+  assert.equal(emptyCircle.getAttribute("stroke-dasharray"), "4 5");
+
+  // Radial gauges across normal / warn / danger / unknown levels + exact BigInt ratio
+  assert.equal(bigIntRatio(9007199254740993n, 18014398509481986n), 0.5);
+  assert.equal(bigIntRatio(1n, 0n), null);
+  const gNormal = radialGauge(0.4, "Workers", "40 %", "2 / 5", "normal", "Workers 40 %");
+  const gWarn = radialGauge(0.75, "CPU", "75 %", "3000 / 4000", "warn", "CPU 75 %");
+  const gDanger = radialGauge(0.95, "RAM", "95 %", "15 / 16 Gio", "danger", "RAM 95 %");
+  const gUnknown = radialGauge(null, "Durée", "—", "Non accordé", "unknown", "Durée inconnue");
+  body.append(gNormal, gWarn, gDanger, gUnknown);
+  const normalArc = gNormal.querySelectorAll("path").find((p) => hasSvgClass(p, "ov-gauge-normal"));
+  assert.equal(normalArc.getAttribute("pathLength"), "100");
+  assert.equal(gWarn.dataset.level, "warn");
+  assert.equal(gDanger.dataset.level, "danger");
+  const unknownArc = gUnknown.querySelectorAll("path").find((p) => hasSvgClass(p, "ov-gauge-unknown"));
+  assert.equal(unknownArc.dataset.empty, "true");
+  assertNoInlineStyles(body, "radialGauges");
+});
+
+test("Vue 360° Bento 2026 : rail d’alerte en tête, 4 KPI, 3 cartes Bento (donut/jauges/flotte) et ledger intact", async (t) => {
+  let view;
+  t.after(() => view?.close());
+  const body = installNodes(t);
+  const ctx = { id: "c".repeat(64), authorization_version: "a".repeat(64), mode: "administration", tenant_id: "A", operations: [] };
+  const ready = (data, coverage = "complete_registry") => ({ status: "ready", coverage, data });
+  const now = "2026-12-06T11:00:00Z";
+  const snap = {
+    version: 1, context_id: ctx.id, authorization_version: ctx.authorization_version, mode: "administration",
+    evaluated_at: now, period: { window: "24h", from: "2026-12-05T11:00:00Z", to: now }, consistency: "transaction_snapshot",
+    sections: {
+      resources: ready({ by_kind: { session: "4", agent: "2", sandbox: "1", project: "1" } }, "authorized_selection"),
+      decisions: ready({ by_outcome: { allow: "18", review: "2", deny: "1" }, complete: true, oldest_counted_at: null }, "verified_journal"),
+      workers: ready({ by_state: { running: "3", in_doubt: "1" }, quota_held: "4", groups: [], groups_complete: true, runtime_inventory: "unknown" }),
+      brokers: ready({ by_state: { current: "2", stale: "1", unseen: "0", expired: "0", revoked: "0", clock_uncertain: "0" } }),
+      quota: ready({ max_active_workers: "10", held_workers: "4", max_cpu_millis: "8000", held_cpu_millis: "6000", max_memory_bytes: "8589934592", held_memory_bytes: "4294967296" }),
+      usage: ready({ allocations: "6", duration_ns: "42000000000", cpu_millicore_nanoseconds: "12000000000" }),
+      attention: ready({ by_kind: { worker_in_doubt: "1" }, items: [{ kind: "worker_in_doubt", subject_kind: "worker", subject_id: uuid, at: now }], has_more: false }),
+      memberships: ready({ by_state: { active: "5", inactive: "1" }, inactive_accounts: "0" }, "authorized_selection"),
+    },
+    read_receipt: { request_id: uuid, audit_event_id: secondUuid, received_at: now },
+  };
+  const opened = [];
+  view = new OverviewView({
+    context: ctx,
+    preferences: { ...defaultOverviewPreferences(), cadence: 0 },
+    read: async () => snap,
+    budgetStopped: () => false,
+    onAccessDoubt: () => {},
+    onReadStateChange: () => {},
+    openSubject: (s) => opened.push(`subject:${s.kind}`),
+    openLedger: (row) => opened.push(`ledger:${row}`),
+    canOpenLedger: () => true,
+    openSessions: () => opened.push("sessions"),
+  });
+  body.append(view.element);
+  view.start();
+  await tick();
+
+  // Alert rail appears FIRST before the KPI strip and Bento row.
+  const bodyChildren = view.element.querySelector(".ov-body").children;
+  assert.ok(bodyChildren[0].className.includes("ov-attention-elevated"), "rail d’alerte affiché tout en haut");
+  assert.ok(bodyChildren[1].className.includes("ov-kpi-strip"), "bandeau 4 KPI en deuxième position");
+  assert.ok(bodyChildren[2].className.includes("ov-bento-grid"), "grille Bento 3 cartes en troisième position");
+  assert.ok(bodyChildren[3].className.includes("ov-ledger-panel"), "ledger détaillé préservé dessous");
+
+  // 3 Bento cards: Decisions donut, Quotas 4 radial gauges, Fleet & Resources strips.
+  const cards = view.element.querySelectorAll(".ov-bento-card");
+  assert.equal(cards.length, 3);
+  assert.equal(cards[0].querySelectorAll("svg").find((s) => s.dataset.chart === "radial-donut")?.dataset.chart, "radial-donut");
+  assert.equal(cards[1].querySelectorAll("svg").filter((s) => s.dataset.chart === "radial-gauge").length, 4, "4 jauges radiales Workers/CPU/RAM/Durée");
+  assert.match(cards[1].textContent, /Hors facturation/);
+  assert.equal(cards[2].querySelectorAll("svg").filter((s) => hasSvgClass(s, "seg-strip-svg")).length, 3, "3 bandes Brokers/Workers/Ressources");
+
+  // Bento jump links open exact destinations without colliding with ledgerOpen dataset.
+  cards[0].querySelector('[data-focus-key="ov-bento-open-decisions"]').click();
+  cards[2].querySelector('[data-focus-key="ov-bento-open-sessions"]').click();
+  assert.deepEqual(opened, ["ledger:decisions", "sessions"]);
+  assertNoInlineStyles(view.element, "OverviewView Bento");
+});
+
+test("Journal 196px Y-ticks + accents décision, Login SVG architectural, Bezier stepper, Supervision donuts et Integrity gauge", async (t) => {
+  let tView, jView, svView, cView;
+  t.after(() => { cView?.close(); svView?.close(); jView?.close(); tView?.close(); });
+  const body = installNodes(t);
+
+  // 1. Login architectural hero SVG
+  const hero = loginHeroSection();
+  const archSvg = loginArchitectureSvg();
+  body.append(hero, archSvg);
+  assert.equal(archSvg.dataset.archDiagram, "isolation-chain");
+  assert.match(archSvg.textContent, /Identité.*Contrôle.*Sandbox.*Audit/);
+  assert.ok(archSvg.querySelectorAll("rect").some((r) => hasSvgClass(r, "login-arch-citron")), "accent citron OVPT présent");
+  assertNoInlineStyles(hero, "loginHeroSection");
+
+  // 2. Conversation v2 Bezier branch curves (Q command)
+  const branched = deliveryStepperSvg({
+    operation_id: uuid, message_id: secondUuid, input_epoch: 1, body_sha256: hex64, body_bytes: 16,
+    latest_state: "interrupted_by_stop", latest_audit_seq: 6,
+    steps: [
+      { state: "queued", audit_seq: 1, audit_hash: hex64, recorded_at: "2026-12-06T10:00:01Z" },
+      { state: "transmitted", audit_seq: 2, audit_hash: hex64, recorded_at: "2026-12-06T10:00:02Z" },
+      { state: "delivery_uncertain", audit_seq: 3, audit_hash: hex64, recorded_at: "2026-12-06T10:00:03Z" },
+      { state: "interrupted_by_stop", audit_seq: 4, audit_hash: hex64, recorded_at: "2026-12-06T10:00:04Z" },
+    ],
+  });
+  const branchPaths = branched.querySelectorAll("path").filter((p) => hasSvgClass(p, "sc-step-branch-line"));
+  assert.equal(branchPaths.length, 2);
+  assert.ok(branchPaths.every((p) => p.getAttribute("d").includes("Q")), "courbes de Bézier quadratiques sur les branches");
+
+  // 3. Journal 196px SVG Y-axis ticks & decision row data-decision accents
+  const ref = { kind: "session", resource_id: sessionId(1) };
+  const date = new Date("2026-12-06T10:00:00Z");
+  const trendWire = {
+    version: 1, context_id: "context-a", authorization_version: hex64, window: "1h",
+    evaluated_at: date.toISOString(), time_basis: "received_at_utc",
+    buckets: Array.from({ length: 12 }, (_, i) => ({
+      start_at: new Date(+date - (12 - i) * 300_000).toISOString(),
+      end_at: new Date(+date - (11 - i) * 300_000).toISOString(),
+      coverage: "complete", counts: { allow: i === 3 ? 6 : 0, deny: i === 3 ? 2 : 0, review: 0, unspecified: 0 },
+    })),
+    read_receipt: { request_id: uuid, audit_event_id: secondUuid, received_at: date.toISOString() },
+  };
+  tView = new JournalTrendsView({ readBudgetStopped: false, journalTrends: async () => parseJournalTrends(trendWire, "1h") }, () => {});
+  body.append(tView.element);
+  await tView.read();
+  assert.equal(tView.element.querySelector("svg").dataset.trendChart, "stacked-196");
+  const yTicks = tView.element.querySelectorAll("text").filter((n) => hasSvgClass(n, "jr-trend-ytick")).map((n) => n.textContent);
+  assert.deepEqual(yTicks, ["8", "4", "0"], "graduations Y 100% / 50% / 0");
+  tView.element.querySelectorAll("g")[3].dispatchEvent(new Event("focus"));
+  assert.match(tView.element.querySelector(".jr-trend-detail").textContent, /Total 8.*Autorisés 6.*Refusés 2/);
+
+  jView = new JournalView({
+    reads: {
+      readBudgetStopped: false,
+      recentEvents: async () => recentPage([
+        eventOf(1, ref, { decision: "allow" }),
+        eventOf(2, ref, { decision: "review" }),
+        eventOf(3, ref, { decision: "deny" }),
+      ]),
+      listen: (_s, signal) => new Promise((resolve) => signal.addEventListener("abort", () => resolve(), { once: true })),
+      journalTrends: async () => parseJournalTrends(trendWire, "1h"),
+    },
+    context: { ...context("ctx-j2", "personal"), operations: catalogue({ events_read_metadata: own, events_stream: own }) },
+    preferences: defaultJournalPreferences(),
+    onReviewAccess: () => {}, onReadStateChange: () => {}, openWorkers: null,
+  });
+  body.append(jView.element);
+  jView.start();
+  await tick();
+  const decisions = jView.element.querySelector("tbody").querySelectorAll("tr").map((tr) => tr.dataset.decision);
+  assert.deepEqual(decisions, ["allow", "review", "deny"], "accents décision sur les lignes du Journal");
+
+  // 4. Supervision health cards pair compact radialDonut + pills
+  svView = new SupervisionView({
+    reads: {
+      readProfiles: { worker_registry: OWNED_WORKER_PROFILE }, readBudgetStopped: false,
+      workers: async () => workersPage([fleetWorker(1, { state: "running" })]),
+      brokers: async () => brokersPage([broker({ broker_id: brokerId(1), state: "current" })]),
+      resources: async () => resourcesPage([sessionResource(1)]),
+    },
+    context: adminContext(undefined, { operations: catalogue({ resources_read: own, workers_read: tenantScope, brokers_read: tenantScope }) }),
+    preferences: { ...defaultSupervisionPreferences(), cadence: 0 },
+    contextsComplete: () => true,
+    onReviewAccess() {}, onAccessDoubt() {}, onReadStateChange() {}, openRegistry() {}, hasRegistry: () => true, openJournal: null,
+  });
+  body.append(svView.element);
+  await svView.refresh();
+  assert.equal(svView.element.querySelectorAll("svg").filter((s) => hasSvgClass(s, "ov-donut-compact")).length, 2, "mini-donuts Brokers & Workers en Supervision");
+
+  // 5. Configuration Integrity card renders radialGauge + shield
+  cView = new ConfigurationView({
+    context: { ...context("ctx-adm2", "administration"), operations: catalogue({ configuration_read: tenantScope }) },
+    budgetStopped: () => false, onAccessDoubt: () => {}, onReadStateChange: () => {},
+    read: async () => configurationBody("ctx-adm2"),
+    integrity: async () => parseHumanIntegrity(integrityBody(), { tenantId: "tenant-a" }),
+  });
+  body.append(cView.element);
+  cView.start();
+  await tick();
+  cView.element.querySelector('[data-focus-key="ov-verify-integrity"]').click();
+  await tick();
+  assert.ok(cView.element.querySelectorAll("svg").some((s) => s.dataset.chart === "radial-gauge"), "jauge radiale Base vivante rendue");
+  assert.equal(cView.element.querySelector(".ov-integrity-shield").dataset.tone, "teal");
+  assertNoInlineStyles(body, "2026 modernization suite");
+});
+
+test("HumanDashboard : icônes sur chaque onglet, pastille contexte actif et palette ⌘K branchée", async (t) => {
+  let dash; t.after(() => dash?.close());
+  const ctx = {
+    ...context("ctx-shell", "administration"),
+    operations: catalogue({ resources_read: tenantScope, workers_read: tenantScope, configuration_read: tenantScope }),
+  };
+  let themeClicks = 0;
+  const root = installNodes(t, { fetch: async (path) => {
+    if (path === "/api/v1/human/identity") return Response.json({ ...identity(), contexts: [ctx] });
+    if (path.startsWith("/api/v1/human/resources")) return Response.json(page(ctx.id, []));
+    if (path.startsWith("/api/v1/human/workers")) return Response.json({ ...workerPage([]), context_id: ctx.id });
+    if (path === "/api/v1/human/admin/configuration") return Response.json(configurationBody(ctx.id));
+    assert.fail("Unexpected fetch " + path);
+  } });
+  dash = new HumanDashboard(root, "fixture-shell-2026", {
+    brand: () => document.createElement("span"),
+    themeButton: () => {
+      const btn = document.createElement("button");
+      btn.addEventListener("click", () => { themeClicks++; });
+      return btn;
+    },
+  }, () => assert.fail("unexpected logout"));
+  await dash.start();
+  root.querySelector('[data-focus-key="context-0"]').click();
+  await tick();
+
+  // Every nav tab contains a 16px SVG icon while preserving exact textContent.
+  const tabs = root.querySelectorAll(".human-tab");
+  assert.ok(tabs.length >= 4);
+  assert.ok(tabs.every((tab) => tab.querySelector("svg") !== null), "chaque onglet porte son icône SVG");
+
+  // Topbar context pill & ⌘K trigger present.
+  assert.ok(root.querySelector('[data-focus-key="human-context-pill"]'));
+  const cmdTrigger = root.querySelector('[data-focus-key="human-cmd-palette"]');
+  assert.ok(cmdTrigger);
+  cmdTrigger.click();
+  const paletteDialog = root.querySelector("dialog");
+  assert.ok(paletteDialog && paletteDialog.className.includes("cmd-palette"));
+  // Authorized destination "Configuration" is listed; unauthorized "Brokers" is absent.
+  assert.match(paletteDialog.textContent, /Configuration/);
+  assert.doesNotMatch(paletteDialog.textContent, /Brokers/);
+  // Trigger theme toggle quick action via palette option.
+  paletteDialog.querySelectorAll(".cmd-option").find((btn) => btn.dataset.commandId === "action-theme").click();
+  assert.equal(themeClicks, 1);
+  assert.equal(root.querySelector("dialog"), null);
+  assertNoInlineStyles(root, "HumanDashboard 2026 shell");
+});
+
+test("Wave 3 pixel polish : jauge hors arc, intégrité en tête, valeurs formatées, barres vides, pilule Sans avis, aperçu v2 et jauges Usage", async (t) => {
+  let cView, uView, oView, jView;
+  t.after(() => { cView?.close(); uView?.close(); oView?.close(); jView?.close(); });
+  const body = installNodes(t);
+
+  // 1. radialGauge places only value inside SVG and full label below in HTML .ov-gauge-label
+  const gauge = radialGauge(1, "Base vivante", "100%", "80 / 80", "normal", "Base vivante 100%");
+  body.append(gauge);
+  assert.equal(gauge.querySelector("svg").querySelectorAll("text").length, 1, "seule la valeur reste dans l’arc SVG");
+  assert.equal(gauge.querySelector(".ov-gauge-label").textContent, "Base vivante");
+
+  // 2. segmentedBar with 0 total renders honest empty track (data-empty=true, .seg-empty)
+  const emptyBar = segmentedBar("Vide", [{ key: "a", label: "A", count: 0n, tone: "teal" }], 6);
+  body.append(emptyBar);
+  assert.equal(emptyBar.dataset.empty, "true");
+  assert.ok(hasSvgClass(emptyBar.querySelector("rect"), "seg-empty"));
+
+  // 3. ConfigurationView: integrity card FIRST at top + formatted enum badges + raw toggle
+  const adminCtx = { ...context("ctx-w3", "administration"), operations: catalogue({ configuration_read: tenantScope, quota_read: tenantScope, usage_read: tenantScope }) };
+  cView = new ConfigurationView({
+    context: adminCtx,
+    budgetStopped: () => false, onAccessDoubt: () => {}, onReadStateChange: () => {},
+    read: async () => configurationBody("ctx-w3", {
+      entries: [
+        { axis: "storage", key: "backend", value: "sqlite", provenance: "configured" },
+        { axis: "identity", key: "oidc_transport", value: "not_applicable", provenance: "default" },
+        { axis: "identity", key: "oidc", value: "enabled", provenance: "configured" },
+      ],
+    }),
+    integrity: async () => parseHumanIntegrity(integrityBody(), { tenantId: "tenant-a" }),
+  });
+  body.append(cView.element);
+  cView.start();
+  await tick();
+  const cChildren = cView.element.querySelector(".ov-body").children;
+  assert.ok(cChildren[0].className.includes("ov-integrity-card"), "la carte Intégrité d’audit est tout en haut de Configuration");
+  assert.match(cView.element.textContent, /Non applicable/);
+  assert.match(cView.element.textContent, /Activé/);
+  assert.match(cView.element.textContent, /SQLite/);
+  const rawValues = cView.element.querySelectorAll(".ov-raw-value");
+  assert.ok(rawValues.length === 3 && rawValues.every((n) => n.hidden === true));
+  const toggleKeys = cView.element.querySelector("input");
+  toggleKeys.checked = true;
+  toggleKeys.dispatchEvent(new Event("change"));
+  assert.ok(cView.element.querySelectorAll(".ov-raw-value").every((n) => n.hidden === false));
+
+  // 4. UsageView renders 4 radialGauge SVG meters while preserving .ov-quota-meter strong
+  uView = new UsageView({
+    context: adminCtx,
+    budgetStopped: () => false, onAccessDoubt: () => {}, onReadStateChange: () => {}, focusRefresh: () => {},
+    quota: async () => quotaBody("ctx-w3"),
+    usage: async () => usagePage("ctx-w3"),
+  });
+  body.append(uView.element);
+  uView.start();
+  await tick();
+  assert.equal(uView.element.querySelectorAll("svg").filter((s) => s.dataset.chart === "radial-gauge").length, 4, "4 jauges radiales dans Quotas et usage");
+  assert.equal(uView.element.querySelector(".ov-quota-meter").querySelector("strong").textContent, "2");
+
+  // 5. OverviewView: tight % unit, 4+ zero states collapsed in <details>, ledger chips with arrow
+  const now = "2026-12-06T12:00:00Z";
+  const ready = (data, coverage = "complete_registry") => ({ status: "ready", coverage, data });
+  oView = new OverviewView({
+    context: adminCtx,
+    preferences: { ...defaultOverviewPreferences(), cadence: 0 },
+    read: async () => ({
+      version: 1, context_id: adminCtx.id, authorization_version: adminCtx.authorization_version, mode: "administration",
+      evaluated_at: now, period: { window: "24h", from: "2026-12-05T12:00:00Z", to: now }, consistency: "transaction_snapshot",
+      sections: {
+        resources: ready({ by_kind: { session: "0", agent: "0", sandbox: "0", project: "0" } }, "authorized_selection"),
+        decisions: ready({ by_outcome: { allow: "0", review: "0", deny: "0" }, complete: true, oldest_counted_at: null }, "verified_journal"),
+        workers: ready({ by_state: { reserved: "0", preparing: "0", created: "0", start_issued: "0", running: "0", stopping: "0", terminal: "0" }, quota_held: "0", groups: [], groups_complete: true, runtime_inventory: "unknown" }),
+        brokers: ready({ by_state: { unseen: "0", current: "0", stale: "0", expired: "0", revoked: "0", clock_uncertain: "0" } }),
+        quota: ready({ max_active_workers: "100", held_workers: "0", max_cpu_millis: "1000", held_cpu_millis: "0", max_memory_bytes: "1073741824", held_memory_bytes: "0" }),
+        usage: ready({ allocations: "0", duration_ns: "0", cpu_millicore_nanoseconds: "0" }),
+        attention: ready({ by_kind: {}, items: [], has_more: false }),
+        memberships: ready({ by_state: { active: "1", inactive: "0" }, inactive_accounts: "0" }, "authorized_selection"),
+      },
+      read_receipt: { request_id: uuid, audit_event_id: secondUuid, received_at: now },
+    }),
+    budgetStopped: () => false, onAccessDoubt: () => {}, onReadStateChange: () => {},
+    openSubject: null, openLedger: () => {}, canOpenLedger: () => true,
+  });
+  body.append(oView.element);
+  oView.start();
+  await tick();
+  assert.equal(oView.element.querySelector(".ov-kpi-unit").textContent, "%");
+  assert.ok(oView.element.querySelector(".ov-zero-disclosure"), "4+ états à zéro repliés dans un <details>");
+  assert.ok(oView.element.querySelector(".ov-ledger-chip"), "liens du ledger stylés en puces avec flèche");
+
+  // 6. JournalView: "Sans avis" compact pill with accessible aria-label="Décision non fournie"
+  const ref = { kind: "session", resource_id: sessionId(1) };
+  jView = new JournalView({
+    reads: {
+      readBudgetStopped: false,
+      recentEvents: async () => recentPage([eventOf(1, ref, { decision: null })]),
+      listen: (_s, signal) => new Promise((resolve) => signal.addEventListener("abort", () => resolve(), { once: true })),
+      journalTrends: async () => assert.fail("unused"),
+    },
+    context: { ...context("ctx-jw3", "personal"), operations: catalogue({ events_read_metadata: own, events_stream: own }) },
+    preferences: defaultJournalPreferences(),
+    onReviewAccess: () => {}, onReadStateChange: () => {}, openWorkers: null,
+  });
+  body.append(jView.element);
+  const nonePill = jView.element.querySelector(".jr-decision-pills").querySelectorAll(".pill-btn").find((b) => b.dataset.decision === "none");
+  assert.equal(nonePill.textContent, "Sans avis");
+  assert.equal(nonePill.getAttribute("aria-label"), "Décision non fournie");
+
+  // 7. Conversation v2 idle 5-stage preview SVG + BuildIdentityFooter separator
+  const preview = conversationProtocolPreviewSvg();
+  body.append(preview);
+  assert.equal(preview.dataset.svgPreview, "conversation-v2-idle");
+  assert.equal(preview.querySelectorAll("circle").length, 5);
+  assert.match(preview.textContent, /En file.*Émission.*Transmis.*Acquitté.*Résultat/);
+
+  const footer = buildIdentityFooter({ version: "0.0.1", build: { id: null, revision: null } }, async () => new Response(null, { status: 404 }));
+  body.append(footer.node);
+  t.after(() => footer.close());
+  assert.equal(footer.node.querySelector(".build-summary-sep").textContent, "·");
+  assertNoInlineStyles(body, "Wave 3 pixel polish");
 });

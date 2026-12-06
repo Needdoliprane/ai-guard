@@ -148,6 +148,7 @@ export class SessionLaunchView {
     const readTargets = host.api.sessionTargets?.bind(host.api);
     if (sessionLaunchOffers(host.context).prepare && host.context.mode === "personal" && readTargets) {
       this.#manual = false;
+      this.#modeButton.dataset.focusKey = "sl-target-mode";
       this.#targetPicker = new SessionTargetPicker(readTargets,
         target => {
           this.#targetInput.value = target?.launch_target_id ?? "";
@@ -155,9 +156,8 @@ export class SessionLaunchView {
           this.#setConversation(target?.conversation, target?.conversation_unavailable);
           this.#problems = [];
           this.#paintForm();
-        }, host.onReadStateChange, host.onAccessDoubt);
-      this.#modeButton.dataset.focusKey = "sl-target-mode";
-      this.#formEl.append(this.#targetPicker.element, el("div", "sl-actions", this.#modeButton));
+        }, host.onReadStateChange, host.onAccessDoubt, this.#modeButton);
+      this.#formEl.append(this.#targetPicker.element);
     }
     // Keep the form inputs permanently attached so typing never detaches or blurs the active field.
     // Status and validation alerts appear ABOVE the actions so they remain visible above the fold.
@@ -268,7 +268,7 @@ export class SessionLaunchView {
     this.#lookupSubmit.setAttribute("aria-disabled", String(sending));
     this.#lookupInput.readOnly = sending;
     this.#targetPicker?.lock(fixedIntent);
-    if (this.#targetPicker) this.#targetPicker.element.hidden = this.#manual;
+    this.#targetPicker?.setPickerHidden(this.#manual);
     this.#referenceFields.hidden = !this.#manual && !this.#targetInput.value;
     this.#referenceFields.className = !this.#manual && this.#targetInput.value ? "sl-field sl-ref-compact" : "sl-field";
     this.#modeButton.disabled = fixedIntent;

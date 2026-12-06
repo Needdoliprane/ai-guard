@@ -10,7 +10,7 @@ import { CADENCES, SupervisionStore, sessionAnnouncement, summarize } from "./su
 import { checkpointFacts, checkpointLabel, formatBrokerDate } from "./human-owned-brokers.ts";
 import { accessStateLabel } from "./access-model.ts";
 import { CAPABILITY_LABELS, sessionStopAvailable } from "./delegation-model.ts";
-import { segmentedBar, type SegmentItem } from "./overview-chart.ts";
+import { radialDonut, segmentedBar, type SegmentItem } from "./overview-chart.ts";
 import { SessionStopWidget } from "./session-stop-view.ts";
 import { accessLines, activityLabel, associationLabel, brokerAuthorityLabel, brokerStateLabel, defaultFleetFilter, FILTER_ANNOUNCE_MS, filterBrokers, filterResources, filterWorkers, fleetCoverage, freshness,
   heartbeatOfPreviousIncarnation, isDefaultFleetFilter, joinFleet, resourceKindLabel, SEARCH_MAX_LENGTH, sessionResource, shownOfLoaded, sortWorkers, sourceAnnouncement, windowSummary,
@@ -112,7 +112,11 @@ function denseTable(headers: string[], modifier = ""): DenseTable {
   node.append(caption, head, body);
   return { node, caption, body };
 }
-function emptyState(title: string, description: string) { return el("div", "empty-state sv-empty", el("h3", "", title), el("p", "", description)); }
+function emptyState(title: string, description: string, glyph = "info") {
+  const glyphBox = el("span", "empty-icon", icon(glyph));
+  glyphBox.setAttribute("aria-hidden", "true");
+  return el("div", "empty-state sv-empty", glyphBox, el("div", "", el("h3", "", title), el("p", "", description)));
+}
 function definition(entries: [string, Node | string | null][]) {
   return el("dl", "sv-definition", ...entries.filter(([, value]) => value !== null).map(([name, value]) => el("div", "", el("dt", "", name), el("dd", "", value))));
 }
@@ -347,7 +351,7 @@ export class SupervisionView {
     const search = searchInput(filter.text, "Identifiant, incarnation, état, autorité", (value) => { filter.text = value; this.#renderBrokers(); this.#countAfterPause("brokers"); });
     this.#brokerTools.append(field("Rechercher dans les brokers chargés", search, "sv-broker-search"));
     const heading = el("div", "panel-heading sv-registry-heading", el("div", "", el("h2", "", "Brokers et autorités"),
-      el("p", "", "Baux et autorités déclarées · associations d’autorité historiques uniquement, sans preuve d’exécution ni d’inventaire runtime.")));
+      el("p", "", "Baux et autorités déclarées du contrôle.")));
     this.#brokers.append(heading);
     if (this.#store.state.access.brokers) {
       heading.append(this.#brokerTools);
@@ -415,9 +419,8 @@ export class SupervisionView {
       chips, el("div", "sv-tool-actions", reset), more);
     this.#workers.append(
       el("div", "panel-heading", el("div", "", el("h2", "", "Workers"),
-        el("p", "", "État du contrôle et observation runtime séparés · consommation réelle inconnue, allocation non facturable."))),
-      this.#workerTools, this.#workerSummary, this.#workerBody,
-      el("p", "sv-note muted", "Filtres appliqués aux pages chargées uniquement ; d’autres cycles ouverts peuvent figurer sur les pages suivantes."));
+        el("p", "", "État du contrôle et dernière observation runtime."))),
+      this.#workerTools, this.#workerSummary, this.#workerBody);
   }
   #buildResourcePanel() {
     const filter = this.#preferences.resources;
@@ -432,7 +435,7 @@ export class SupervisionView {
     }
     this.#resources.append(
       el("div", "panel-heading", el("div", "", el("h2", "", "Ressources autorisées"),
-        el("p", "", "Sessions, agents, sandboxes et projets accessibles. Contenu et export exigent des droits distincts."))),
+        el("p", "", "Sessions, agents, sandboxes et projets accessibles."))),
       this.#resourceTools, this.#resourceSummary, this.#resourceBody);
   }
   #filtersChanged(announce = true) {
@@ -563,6 +566,13 @@ export class SupervisionView {
         { key: "unseen", label: "Non reçus", count: counts.unseen, tone: "muted" },
         { key: "revoked", label: "Expirés / révoqués", count: counts.revoked, tone: "red" },
       ];
+      const donut = radialDonut(
+        segments,
+        `${counts.current}/${brokers.length}`,
+        "courants",
+        `Santé brokers (${brokers.length} chargés) : ${counts.current} courants`,
+        true,
+      );
       const bar = segmentedBar(`Santé brokers (${brokers.length} chargés)`, segments, 8);
       const legend = el("div", "sv-health-legend", ...segments.filter((s) => s.count > 0n).map((seg) => {
         const btn = el("button", "sv-health-pill", el("span", `seg-swatch seg-swatch-${seg.tone}`), `${seg.label} ${seg.count}`);
@@ -576,8 +586,10 @@ export class SupervisionView {
         return btn;
       }));
       cards.push(el("div", "sv-health-card",
-        el("div", "seg-strip-head", el("strong", "", "Brokers"), el("span", "mono muted", `${brokers.length} chargé${brokers.length > 1 ? "s" : ""}`)),
-        bar, legend));
+        donut,
+        el("div", "sv-health-card-body",
+          el("div", "seg-strip-head", el("strong", "", "Brokers"), el("span", "mono muted", `${brokers.length} chargé${brokers.length > 1 ? "s" : ""}`)),
+          bar, legend)));
     }
     const workers = state.workers.value?.items;
     if (workers && workers.length > 0) {
@@ -588,6 +600,13 @@ export class SupervisionView {
         { key: "uncertain", label: "Incertains", count: counts.uncertain, tone: "amber" },
         { key: "ended", label: "Terminés", count: counts.ended, tone: "muted" },
       ];
+      const donut = radialDonut(
+        segments,
+        String(workers.length),
+        "workers",
+        `Santé workers (${workers.length} chargés) : ${counts.open} ouverts, ${counts.uncertain} incertains`,
+        true,
+      );
       const bar = segmentedBar(`Santé workers (${workers.length} chargés)`, segments, 8);
       const legend = el("div", "sv-health-legend", ...segments.filter((s) => s.count > 0n).map((seg) => {
         const active = this.#preferences.fleet.activity === seg.key;
@@ -606,8 +625,10 @@ export class SupervisionView {
         return btn;
       }));
       cards.push(el("div", "sv-health-card",
-        el("div", "seg-strip-head", el("strong", "", "Workers"), el("span", "mono muted", `${workers.length} chargé${workers.length > 1 ? "s" : ""}`)),
-        bar, legend));
+        donut,
+        el("div", "sv-health-card-body",
+          el("div", "seg-strip-head", el("strong", "", "Workers"), el("span", "mono muted", `${workers.length} chargé${workers.length > 1 ? "s" : ""}`)),
+          bar, legend)));
     }
     this.#healthBox.hidden = cards.length === 0;
     this.#healthBox.replaceChildren(...cards);
@@ -661,7 +682,7 @@ export class SupervisionView {
       "Couverture partielle · Contextes incomplets · Inventaire runtime inconnu");
     replaceIfChanged(this.#coverageNotes, ...coverage.notes.map((note) => {
       const item = el("li", "", note.text); item.dataset.tone = note.tone; return item;
-    }));
+    }), el("li", "", "Brokers et workers : associations d’autorité historiques uniquement, consommation réelle inconnue, allocation non facturable et filtres appliqués aux pages chargées."));
     // Said by #announceRead once the lists are rendered, with the counts this read changed.
     this.#sentence = sourceAnnouncement({ workers: { ...summaries.workers, busy: state.workers.busy }, brokers: { ...summaries.brokers, busy: state.brokers.busy },
       resources: { ...summaries.resources, busy: state.resources.busy } });
@@ -714,9 +735,9 @@ export class SupervisionView {
     const empty = brokers.phase === "unavailable" ? el("p", "sv-note muted", "Registre des brokers indisponible pour le profil de sources adopté : aucune lecture émise ; seules les associations portées par les lignes de workers sont affichées.") :
       brokers.phase === "not_granted" ? el("p", "sv-note muted", "Registre des brokers non accordé à ce contexte : seules les associations portées par les lignes de workers sont affichées.") :
       !brokers.value ? emptyState(brokers.phase === "forbidden" ? "Brokers retirés" : brokers.phase === "error" ? "Brokers inconnus" : "Lecture des brokers…",
-        brokers.phase === "forbidden" ? "La lecture a été refusée par le contrôle." : "Une lecture réussie est nécessaire avant de conclure. Une erreur n’est pas un registre vide.") :
-      !brokers.value.items.length ? emptyState("Aucun broker enregistré à cette lecture", "Le registre a répondu sans ligne. L’inventaire runtime reste inconnu.") :
-      !shown.length ? emptyState("Aucun broker chargé ne correspond", brokers.value.hasMore ? "D’autres pages existent au registre Brokers : un broker absent d’ici n’est pas absent du tenant." : "Aucun des brokers chargés ne correspond à la recherche.") : null;
+        brokers.phase === "forbidden" ? "La lecture a été refusée par le contrôle." : "Une lecture réussie est nécessaire avant de conclure. Une erreur n’est pas un registre vide.", "brokers") :
+      !brokers.value.items.length ? emptyState("Aucun broker enregistré à cette lecture", "Le registre a répondu sans ligne.", "brokers") :
+      !shown.length ? emptyState("Aucun broker chargé ne correspond", brokers.value.hasMore ? "D’autres pages existent au registre Brokers : un broker absent d’ici n’est pas absent du tenant." : "Aucun des brokers chargés ne correspond à la recherche.", "brokers") : null;
     replaceIfChanged(this.#brokerEmpty, empty);
     const others = groups.filter((group) => !group.broker);
     const otherLabel = (group: FleetGroup) => group.kind === "unlisted_broker" ? `Broker ${group.key} référencé par des workers, absent de la page brokers lue` :
@@ -783,9 +804,9 @@ export class SupervisionView {
       isDefaultFleetFilter(this.#preferences.fleet) ? "" : " · recherche et filtres appliqués aux seules lignes chargées"}${shown.length < filtered.length ? ` · ${shown.length} lignes rendues` : ""}` :
       "Aucune ligne chargée : contenu du registre inconnu.");
     const empty = !window ? emptyState(source.phase === "forbidden" ? "Workers retirés" : source.phase === "error" ? "Workers inconnus" : "Lecture des workers…",
-      source.phase === "forbidden" ? "La lecture a été refusée par le contrôle." : "La lecture doit réussir avant de conclure sur l’activité. Une erreur n’est pas une absence de worker.") :
-      !window.items.length ? emptyState("Aucun worker enregistré à cette lecture", "Le registre a répondu sans ligne pour ce tenant. L’inventaire runtime reste inconnu.") :
-      !filtered.length ? emptyState("Aucune ligne chargée ne correspond", window.hasMore ? "D’autres pages existent au contrôle : une ligne absente d’ici n’est pas absente du tenant. Élargissez les filtres ou chargez plus de lignes." : "Aucune des lignes chargées ne correspond à la recherche et aux filtres.") : null;
+      source.phase === "forbidden" ? "La lecture a été refusée par le contrôle." : "La lecture doit réussir avant de conclure sur l’activité. Une erreur n’est pas une absence de worker.", "workers") :
+      !window.items.length ? emptyState("Aucun worker enregistré à cette lecture", "Le registre a répondu sans ligne pour ce tenant.", "workers") :
+      !filtered.length ? emptyState("Aucune ligne chargée ne correspond", window.hasMore ? "D’autres pages existent au contrôle : une ligne absente d’ici n’est pas absente du tenant. Élargissez les filtres ou chargez plus de lignes." : "Aucune des lignes chargées ne correspond à la recherche et aux filtres.", "workers") : null;
     replaceIfChanged(this.#workerEmpty, empty);
     let reveal = false;
     if (window) {
@@ -828,9 +849,9 @@ export class SupervisionView {
     this.#counts.resources = window ? `${shownOfLoaded("resources", filtered.length, window.items.length)}.` : "";
     setText(this.#resourceSummary, window ? windowSummary({ shown: filtered.length, loaded: window.items.length, hasMore: window.hasMore, noun: "resources" }) : "Aucune ressource chargée : contenu inconnu.");
     const empty = !window ? emptyState(source.phase === "forbidden" ? "Ressources retirées" : source.phase === "error" ? "Ressources inconnues" : "Lecture des ressources…",
-      "La lecture doit réussir avant de conclure sur ce contexte.") :
-      !window.items.length ? emptyState("Aucune ressource autorisée à cette lecture", "Aucune ressource explicitement autorisée pour ce contexte. Une ancienne trace seule n’accorde aucun accès.") :
-      !filtered.length ? emptyState("Aucune ressource chargée ne correspond", "Modifiez la recherche ou le type.") : null;
+      "La lecture doit réussir avant de conclure sur ce contexte.", "resources") :
+      !window.items.length ? emptyState("Aucune ressource autorisée à cette lecture", "Aucune ressource explicitement autorisée pour ce contexte.", "resources") :
+      !filtered.length ? emptyState("Aucune ressource chargée ne correspond", "Modifiez la recherche ou le type.", "resources") : null;
     replaceIfChanged(this.#resourceEmpty, empty);
     let reveal = false;
     if (window) {

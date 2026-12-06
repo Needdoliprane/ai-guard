@@ -17,6 +17,7 @@ export class SessionTargetPicker {
   #cursors: (string | null)[] = [null];
   #status = el("p", "field-help");
   #details = el("div");
+  #pickerBody = el("div", "sl-field");
   #retry = button("Relire les cibles", "button button-secondary", () => { if (!this.#locked && !this.reading) void this.refresh(); });
   #prev = button("Page précédente", "button button-secondary", () => { if (!this.#locked && !this.reading && this.#cursors.length > 1) void this.#load(this.#cursors.slice(0, -1)); });
   #next = button("Page suivante", "button button-secondary", () => {
@@ -24,10 +25,11 @@ export class SessionTargetPicker {
   });
   #request: AbortController | null = null;
   #locked = false;
+  #pickerHidden = false;
   #closed = false;
 
   constructor(read: HumanApiClient["sessionTargets"], onSelection: (target: SessionLaunchTarget | null) => void,
-      onState: () => void, onAccessDoubt: () => void) {
+      onState: () => void, onAccessDoubt: () => void, trailingAction?: HTMLElement) {
     this.#read = read; this.#onSelection = onSelection; this.#onState = onState; this.#onAccessDoubt = onAccessDoubt;
     this.select.id = "sl-target-choice"; this.select.dataset.focusKey = "sl-target-choice";
     const label = el("label", "field-label", "Choisir une cible autorisée");
@@ -38,16 +40,20 @@ export class SessionTargetPicker {
       if (!this.reading && !this.#locked) this.#onSelection(this.#page?.items.find(item => item.launch_target_id === this.select.value) ?? null);
     });
     this.#retry.dataset.focusKey = "sl-target-reread";
-    this.element.append(label, this.select, this.#status, this.#details, el("div", "sl-actions", this.#prev, this.#next, this.#retry));
+    this.#pickerBody.append(label, this.select, this.#status, this.#details);
+    this.element.append(this.#pickerBody, el("div", "sl-actions sl-picker-actions", this.#prev, this.#next, this.#retry, trailingAction ?? null));
     this.#controls();
   }
   get reading() { return this.#request !== null; }
   lock(locked: boolean) { this.#locked = locked; this.#controls(); }
+  setPickerHidden(hidden: boolean) { this.#pickerHidden = hidden; this.#controls(); }
   refresh() { return this.#load([null]); }
   #controls() {
+    this.#pickerBody.hidden = this.#pickerHidden;
     this.select.disabled = this.#locked || this.reading || !this.#page?.items.length;
-    this.#prev.hidden = this.#cursors.length <= 1;
-    this.#next.hidden = !this.#page?.has_more;
+    this.#prev.hidden = this.#pickerHidden || this.#cursors.length <= 1;
+    this.#next.hidden = this.#pickerHidden || !this.#page?.has_more;
+    this.#retry.hidden = this.#pickerHidden;
     for (const action of [this.#prev, this.#next, this.#retry]) {
       action.disabled = this.#locked;
       action.setAttribute("aria-disabled", String(this.#locked || this.reading));
