@@ -80,6 +80,7 @@ pub(crate) struct BatchExecutor {
     egress_resolver: Option<Arc<crate::broker::egress_owner::resolve::Resolver>>,
     activity_root: Option<crate::control_fs::Directory>,
     activity_limits: crate::provider_activity::ActivityLimits,
+    stopping: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 impl fmt::Debug for BatchExecutor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -284,7 +285,17 @@ impl BatchExecutor {
             egress_resolver: None,
             activity_root: None,
             activity_limits: crate::provider_activity::ActivityLimits::default(),
+            stopping: None,
         }
+    }
+    pub(crate) fn with_stopping(mut self, stopping: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.stopping = Some(stopping);
+        self
+    }
+    fn is_stopping(&self) -> bool {
+        self.stopping
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
     }
     pub(crate) fn with_relays(
         mut self,
@@ -698,14 +709,109 @@ impl<'a> Execution<'a> {
             Ok(())
         })
         .await?;
-        self.rpc(Operation::Admission {
-            request,
-            owned_subject,
-            response: None,
-        })
-        .await?;
+        if request.admission.launch.egress.is_some()
+            && let Some(owned) = self.control.owned_client()
+        {
+            boxed_execution_phase(|| self.admit_owned_egress(job, request, owned_subject, &owned))
+                .await?;
+        } else {
+            self.rpc(Operation::Admission {
+                request,
+                owned_subject,
+                response: None,
+            })
+            .await?;
+        }
         let (_, draft) = self.load().await?;
         Ok(Box::new(draft))
+    }
+
+    async fn admit_owned_egress(
+        &self,
+        job: &AcceptedJobV1,
+        request: SupervisedAdmissionV1,
+        owned_subject: Option<crate::broker_registry::owned_reservation::OwnedReservationSubjectV1>,
+        owned: &crate::runner::broker::OwnedExecutionClient,
+    ) -> Result<()> {
+        use crate::{
+            broker_registry::owned_execution::{
+                OwnedBrokerExecutionOperationV1 as Member, OwnedExecutionErrorCodeV1,
+                OwnedExecutionRemoteFailureV1, OwnedExecutionTargetV1,
+            },
+            control::session_execution::OwnedLaunchMaterialV1,
+            runner::broker::OwnedExecutionRefusal,
+        };
+
+        loop {
+            self.generation_current()?;
+            ensure!(
+                !self.executor.is_stopping(),
+                "broker is stopping while waiting for session egress policy"
+            );
+            match self
+                .rpc(Operation::Admission {
+                    request: request.clone(),
+                    owned_subject: owned_subject.clone(),
+                    response: None,
+                })
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    let launch_closed =
+                        error
+                            .downcast_ref::<OwnedExecutionRefusal>()
+                            .is_some_and(|refusal| {
+                                refusal.failure
+                                    == OwnedExecutionRemoteFailureV1::Execution(
+                                        OwnedExecutionErrorCodeV1::LaunchClosed,
+                                    )
+                            });
+                    if !launch_closed {
+                        return Err(error);
+                    }
+                    let Some(launch) = job.intent().native_launch() else {
+                        return Err(error);
+                    };
+                    let target = OwnedExecutionTargetV1::launch(
+                        Member::LaunchMaterial,
+                        launch.launch_operation_id,
+                    )
+                    .map_err(|_| anyhow!("owned launch target is invalid"))?;
+                    let material: OwnedLaunchMaterialV1 = match owned.exchange(target, None).await {
+                        Ok(material) => material,
+                        Err(_) => return Err(error),
+                    };
+                    let expires = chrono::DateTime::parse_from_rfc3339(&material.expires_at)
+                        .map(|dt| dt.with_timezone(&chrono::Utc))
+                        .map_err(|_| anyhow!("owned launch expiry is invalid"))?;
+                    if material.material_hash().ok().as_deref()
+                        != Some(launch.material_hash.as_str())
+                        || expires <= chrono::Utc::now()
+                    {
+                        return Err(error);
+                    }
+                    let wait_until = tokio::time::Instant::now()
+                        + (expires - chrono::Utc::now())
+                            .to_std()
+                            .unwrap_or(Duration::ZERO)
+                            .min(Duration::from_secs(1));
+                    while tokio::time::Instant::now() < wait_until {
+                        self.generation_current()?;
+                        ensure!(
+                            !self.executor.is_stopping(),
+                            "broker is stopping while waiting for session egress policy"
+                        );
+                        let slice = wait_until
+                            .saturating_duration_since(tokio::time::Instant::now())
+                            .min(Duration::from_millis(250));
+                        if !slice.is_zero() {
+                            tokio::time::sleep(slice).await;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     async fn execute_active(
@@ -1159,6 +1265,7 @@ impl<'a> Execution<'a> {
         let hooks = opened
             .as_ref()
             .map(|(live, client)| live.hook_attacher(*client));
+        let delivery_gate = opened.as_ref().map(|(live, _)| live.delivery_gate());
         *activity = opened.map(|(session, _)| session);
         let conversation = self.conversation_owner(&job, &worker)?;
         let callback = |owned: OwnedContainerSnapshot| {
@@ -1188,6 +1295,9 @@ impl<'a> Execution<'a> {
                     boxed_execution_phase(|| self.arm_and_claim(runtime, durable, None)).await?;
                 Ok(match directive {
                     crate::runtime::PrearmedStartDirective::EmitOnce(mut control) => {
+                        if let Some(gate) = delivery_gate {
+                            gate.release();
+                        }
                         if let Some(tap) = tap {
                             control = control.with_stdout_tap(tap);
                         }
@@ -1201,10 +1311,29 @@ impl<'a> Execution<'a> {
             })
         };
         let (retained, egress_joined) = if held_egress {
-            boxed_execution_phase(|| {
+            match boxed_execution_phase(|| {
                 self.execute_held_egress(runtime, &spec, owned.as_ref(), callback, hooks)
             })
-            .await?
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    let Some(interruption) = error.downcast_ref::<JoinedPrearmedStop>() else {
+                        return Err(error);
+                    };
+                    if let Some(session) = activity.as_mut() {
+                        session.begin_producer_drain();
+                    }
+                    let source = cancelled::WorkerTerminalSource::JoinedPrearmedStop {
+                        runtime,
+                        interruption,
+                    };
+                    let reconciliation =
+                        boxed_execution_phase(|| self.reconcile_retained_worker_terminal(source))
+                            .await;
+                    return finish_joined_stop_reconciliation(reconciliation, error);
+                }
+            }
         } else {
             let relay_spec = spec.clone();
             let started = |observation: ContainerObservation| {

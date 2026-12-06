@@ -2096,3 +2096,349 @@ mod foreign_uid {
         }
     }
 }
+
+#[test]
+fn check_material_with_egress_accepts_managed_batch_egress_and_refuses_drift() {
+    use crate::{
+        control::{EgressLaunchV1, NetworkV1},
+        provider::{
+            AuthMode, ChoiceSource, ClientKind, ClientTransport, ProviderChoiceProvenanceV1,
+            ProviderResolutionV1,
+        },
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let mut profile = owned_operator_profile(directory.path());
+    profile.policy_profile = "observe".into();
+    profile.managed_clients = true;
+    profile.providers_file = Some(directory.path().join("providers.json"));
+    let egress = EgressLaunchV1::broker_proxy(3128).unwrap();
+    let launch_id = Uuid::new_v4();
+    let resolution = ProviderResolutionV1 {
+        version: 1,
+        client: ClientKind::Codex,
+        auth_mode: AuthMode::Api,
+        transport: ClientTransport::Batch,
+        profile_id: "codex-api".into(),
+        profile_revision: 1,
+        model: Some("gpt-6-luna".into()),
+        credential_binding_id: Uuid::new_v4(),
+        credential_names: vec![crate::provider::BOOTSTRAP_ENV.into()],
+        invocation_preset_version: 1,
+        provenance: ProviderChoiceProvenanceV1 {
+            client: ChoiceSource::Cli,
+            auth_mode: ChoiceSource::Cli,
+            profile: ChoiceSource::Profile,
+            model: ChoiceSource::Cli,
+        },
+    };
+    let mut good = material(launch_id);
+    good.execution.template.profile = "observe".into();
+    good.execution.template.network = NetworkV1::None;
+    good.execution.template.provider = "codex".into();
+    good.execution.template.egress = Some(egress.clone());
+    good.execution.template.command.argv =
+        crate::provider::bootstrap_argv(&resolution, Some("Reply with OK")).unwrap();
+    good.execution.template.provider_resolution = Some(resolution);
+    assert_eq!(
+        check_material_with_egress(&good, launch_id, id(BROKER), &profile, Some(&egress), now()),
+        Ok(())
+    );
+    // Podman runtime matches Podman profile.
+    let mut podman_profile = profile.clone();
+    podman_profile.runtime = RuntimeKind::Podman;
+    let mut podman_good = good.clone();
+    podman_good.execution.template.runtime_kind = RuntimeKindV1::Podman;
+    assert_eq!(
+        check_material_with_egress(
+            &podman_good,
+            launch_id,
+            id(BROKER),
+            &podman_profile,
+            Some(&egress),
+            now()
+        ),
+        Ok(())
+    );
+    // Wrong egress port is refused.
+    let other_egress = EgressLaunchV1::broker_proxy(3129).unwrap();
+    assert_eq!(
+        check_material_with_egress(
+            &good,
+            launch_id,
+            id(BROKER),
+            &profile,
+            Some(&other_egress),
+            now()
+        ),
+        Err(BrokerErrorCodeV1::Conflict)
+    );
+    // Bridge network on template or profile is refused (Q2).
+    let mut bridge_profile = profile.clone();
+    bridge_profile.network = NetworkMode::Bridge;
+    assert_eq!(
+        check_material_with_egress(
+            &good,
+            launch_id,
+            id(BROKER),
+            &bridge_profile,
+            Some(&egress),
+            now()
+        ),
+        Err(BrokerErrorCodeV1::Conflict)
+    );
+    // Conversation + mediated egress is refused in this lot (Q3).
+    let mut conv = good.clone();
+    conv.execution.template.conversation = Some(
+        crate::control::owned_conversation::ConversationSelectionV2 {
+            profile: crate::control::owned_conversation::PROFILE.into(),
+            protocol:
+                crate::control::owned_conversation::ConversationProtocolV2::DeterministicPeerV1,
+            client_revision: "peer-1".into(),
+        },
+    );
+    assert!(
+        check_material_with_egress(&conv, launch_id, id(BROKER), &profile, Some(&egress), now())
+            .is_err()
+    );
+    // Missing profile egress is refused.
+    assert_eq!(
+        check_material_with_egress(&good, launch_id, id(BROKER), &profile, None, now()),
+        Err(BrokerErrorCodeV1::Conflict)
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_managed_egress_launch_accepts_replays_and_repeats_with_same_binding_id() {
+    use crate::{
+        control::{EgressLaunchV1, NetworkV1},
+        provider::{
+            AuthMode, ChoiceSource, ClientKind, ClientTransport, ProviderChoiceProvenanceV1,
+            ProviderResolutionV1,
+        },
+    };
+    let enforcer_root = crate::test_support::broker_ipc_tempdir::fixture("ag-me-", "fo/enforcer");
+    let (enforcer, _peer) = super::super::full_owner_tests::empty_full_enforcer_in(
+        &enforcer_root.path().canonicalize().unwrap(),
+    )
+    .await;
+    let directory = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let base = directory.path().canonicalize().unwrap();
+    for child in ["broker", "config", "sources", "sources/project", "exports"] {
+        Directory::open_or_create(&base.join(child)).unwrap();
+    }
+    let config_dir = Directory::open_existing(&base.join("config")).unwrap();
+    let env_file = config_dir
+        .persistent_create(
+            "api.env",
+            b"OPENAI_API_KEY=sk-synthetic-owned-egress-0123456789\n",
+        )
+        .unwrap();
+    env_file.persistent_sync().unwrap();
+    let providers_file = config_dir
+        .persistent_create(
+            "providers.json",
+            &serde_json::to_vec(&json!({
+                "version": 1,
+                "profiles": [{
+                    "id": "codex-api",
+                    "revision": 1,
+                    "client": "codex",
+                    "auth_mode": "api",
+                    "model": "gpt-6-luna",
+                    "credential": {
+                        "kind": "api_env_file",
+                        "path": env_file.path(),
+                        "key": "OPENAI_API_KEY"
+                    }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    providers_file.persistent_sync().unwrap();
+    config_dir.sync().unwrap();
+
+    let mut reg = registry_wire(&base);
+    reg["egress_resolver"] = json!({
+        "version": 1,
+        "host_resolver_approved": true,
+        "control_ip_exclusions": ["127.0.0.1", "::1"]
+    });
+    reg["profiles"][0]["policy_profile"] = json!("observe");
+    reg["profiles"][0]["network"] = json!("none");
+    reg["profiles"][0]["managed_clients"] = json!(true);
+    reg["profiles"][0]["providers_file"] = json!(providers_file.path());
+    reg["profiles"][0]["egress"] =
+        json!({"version": 1, "profile": "broker_proxy_v1", "proxy_port": 3128});
+    let registry_root = Directory::open_or_create(&base.join("registry")).unwrap();
+    let reg_file = registry_root
+        .persistent_create("registry.json", &serde_json::to_vec(&reg).unwrap())
+        .unwrap();
+    reg_file.persistent_sync().unwrap();
+    registry_root.sync().unwrap();
+    let registry = Registry::load(reg_file.path()).unwrap();
+    let profile = registry.profile(PROFILE).unwrap().clone();
+    let real_identity =
+        AuthorizedSource::open(&base.join("sources/project"), &profile.source_roots)
+            .unwrap()
+            .identity_hash()
+            .unwrap();
+    let egress = EgressLaunchV1::broker_proxy(3128).unwrap();
+    let shared_binding_id = Uuid::new_v4();
+    let build_material = |launch_id: Uuid| {
+        let resolution = ProviderResolutionV1 {
+            version: 1,
+            client: ClientKind::Codex,
+            auth_mode: AuthMode::Api,
+            transport: ClientTransport::Batch,
+            profile_id: "codex-api".into(),
+            profile_revision: 1,
+            model: Some("gpt-6-luna".into()),
+            credential_binding_id: shared_binding_id,
+            credential_names: vec![crate::provider::BOOTSTRAP_ENV.into()],
+            invocation_preset_version: 1,
+            provenance: ProviderChoiceProvenanceV1 {
+                client: ChoiceSource::Cli,
+                auth_mode: ChoiceSource::Cli,
+                profile: ChoiceSource::Profile,
+                model: ChoiceSource::Cli,
+            },
+        };
+        let mut m = material(launch_id);
+        m.execution.source_identity_hash = real_identity.clone();
+        m.execution.template.profile = "observe".into();
+        m.execution.template.network = NetworkV1::None;
+        m.execution.template.provider = "codex".into();
+        m.execution.template.egress = Some(egress.clone());
+        m.execution.template.command.argv =
+            crate::provider::bootstrap_argv(&resolution, Some("Reply with OK")).unwrap();
+        m.execution.template.provider_resolution = Some(resolution);
+        m
+    };
+    let launch_1 = Uuid::new_v4();
+    let launch_2 = Uuid::new_v4();
+    let mat_1 = build_material(launch_1);
+    let mat_2 = build_material(launch_2);
+    let gateway = Arc::new(FixtureGateway {
+        responses: BTreeMap::from([
+            (material_path(launch_1), serde_json::to_vec(&mat_1).unwrap()),
+            (material_path(launch_2), serde_json::to_vec(&mat_2).unwrap()),
+        ]),
+        calls: Mutex::new(Vec::new()),
+    });
+    let transport: Arc<dyn crate::runner::broker::OwnedExecutionTransport> = gateway.clone();
+    let channel = OwnedProfileExecution {
+        client: Arc::new(crate::runner::broker::OwnedExecutionClient::new(
+            transport,
+            Redactor::new(Vec::new()),
+            Uuid::from_u128(0x5eed_0000_0000_4000_8000_0000_0000_0009),
+        )),
+        broker_id: id(BROKER),
+    };
+    assert!(
+        registry
+            .owned_executions
+            .set(BTreeMap::from([(PROFILE.to_owned(), Arc::new(channel))]))
+            .is_ok()
+    );
+    let service = Arc::new(Service {
+        registry: Arc::new(registry),
+        root: Directory::open_existing(&base.join("broker")).unwrap(),
+        material: Arc::new(Material {
+            literals: Vec::new(),
+            files: Vec::new(),
+            parents: Vec::new(),
+            exclusions: FsExclusions::new(),
+            complete: true,
+        }),
+        profiles: BTreeMap::from([(PROFILE.into(), Arc::new(ProfileJobs::new()))]),
+        enforcer: Some(ServiceEnforcer::Native(enforcer.clone().into())),
+        stop_enforcer: None,
+        blocking: Arc::new(Semaphore::new(2)),
+        preparation: Arc::new(Semaphore::new(2)),
+        execution: Arc::new(Semaphore::new(2)),
+        cold_owners: retained_audit::ColdOwners::new(2).unwrap(),
+        full_owners: FullOwners::new(2).unwrap(),
+        stopping: Arc::new(AtomicBool::new(false)),
+        fenced: Arc::new(AtomicBool::new(false)),
+    });
+
+    // Launch 1 accepts durably with provider binding + mediated egress.
+    let first = service
+        .dispatch(EnvelopeV1 {
+            version: OWNED_ENVELOPE_VERSION,
+            profile_id: PROFILE.into(),
+            credential: String::new(),
+            request: launch(launch_1),
+        })
+        .await
+        .unwrap();
+    let BrokerReplyV1::Accepted {
+        operation_id: op_1,
+        replayed: false,
+        ..
+    } = first.reply
+    else {
+        panic!("expected fresh acceptance for launch 1");
+    };
+    assert!(first.run.is_some());
+    drop(first.run);
+
+    let scope = crate::broker::service::profile_journal_scope(&service.registry, &profile).unwrap();
+    let writer = service.writer(PROFILE, &scope).await.unwrap();
+    let stored_1 = writer.load(op_1).await.unwrap().unwrap();
+    assert_eq!(stored_1.intent().egress(), Some(&egress));
+    assert!(stored_1.intent().native_launch().is_some());
+    let creds = crate::runner::broker::credentials_from_job(&stored_1, &config_dir)
+        .unwrap()
+        .expect("retained provider credential must load for accepted native owned egress job");
+    assert!(
+        creds
+            .secrets()
+            .iter()
+            .any(|s| s == "sk-synthetic-owned-egress-0123456789")
+    );
+
+    // Replay of launch 1 returns replayed=true without a second gateway read.
+    let replay = service
+        .dispatch(EnvelopeV1 {
+            version: OWNED_ENVELOPE_VERSION,
+            profile_id: PROFILE.into(),
+            credential: String::new(),
+            request: launch(launch_1),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        replay.reply,
+        BrokerReplyV1::Accepted {
+            operation_id,
+            replayed: true,
+            ..
+        } if operation_id == op_1
+    ));
+    assert_eq!(gateway.calls.lock().unwrap().len(), 1);
+
+    // Launch 2 of the SAME target revision with the SAME `credential_binding_id` also succeeds!
+    let second = service
+        .dispatch(EnvelopeV1 {
+            version: OWNED_ENVELOPE_VERSION,
+            profile_id: PROFILE.into(),
+            credential: String::new(),
+            request: launch(launch_2),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        second.reply,
+        BrokerReplyV1::Accepted {
+            replayed: false,
+            ..
+        }
+    ));
+    assert_eq!(gateway.calls.lock().unwrap().len(), 2);
+}

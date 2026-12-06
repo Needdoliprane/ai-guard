@@ -305,12 +305,12 @@ impl ClientTransport {
     }
 }
 
-pub(super) struct BootstrapArguments {
-    pub client: ClientKind,
-    pub auth_mode: AuthMode,
-    pub transport: ClientTransport,
-    pub model: Option<String>,
-    pub prompt: Option<String>,
+pub(crate) struct BootstrapArguments {
+    pub(crate) client: ClientKind,
+    pub(crate) auth_mode: AuthMode,
+    pub(crate) transport: ClientTransport,
+    pub(crate) model: Option<String>,
+    pub(crate) prompt: Option<String>,
 }
 
 fn validate_prompt(prompt: Option<&str>, transport: ClientTransport) -> Result<()> {
@@ -327,7 +327,10 @@ fn validate_prompt(prompt: Option<&str>, transport: ClientTransport) -> Result<(
     Ok(())
 }
 
-fn bootstrap_argv(resolution: &ProviderResolutionV1, prompt: Option<&str>) -> Result<Vec<String>> {
+pub fn bootstrap_argv(
+    resolution: &ProviderResolutionV1,
+    prompt: Option<&str>,
+) -> Result<Vec<String>> {
     validate_prompt(prompt, resolution.transport)?;
     let mut argv: Vec<String> = [
         BOOTSTRAP_PROGRAM,
@@ -353,7 +356,7 @@ fn bootstrap_argv(resolution: &ProviderResolutionV1, prompt: Option<&str>) -> Re
     Ok(argv)
 }
 
-pub(super) fn parse_bootstrap_argv(argv: &[String]) -> Result<BootstrapArguments> {
+pub(crate) fn parse_bootstrap_argv(argv: &[String]) -> Result<BootstrapArguments> {
     ensure!(
         argv.len() >= 10
             && argv[0] == BOOTSTRAP_PROGRAM

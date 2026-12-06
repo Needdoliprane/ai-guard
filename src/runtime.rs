@@ -2563,7 +2563,7 @@ impl Runtime {
                     authority,
                     created,
                     binding,
-                    attach.child,
+                    attach,
                     stdin,
                     ready,
                     stop,

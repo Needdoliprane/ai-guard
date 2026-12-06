@@ -338,18 +338,26 @@ impl Registry {
                 let mut profiles = Vec::with_capacity(wire.profiles.len());
                 for mut profile in wire.profiles {
                     if profile.owned_execution {
-                        // The first native slice: owned presence; no runner
-                        // key, provider or manual credential, relay, egress or
-                        // managed client; network none.
+                        // Native owned profiles: owned presence, network none,
+                        // never a runner key, manual credential file, or relay.
+                        // Managed clients require structured `providers_file`,
+                        // `observe` policy, mediated P1/G05 broker egress and
+                        // an installation-wide `egress_resolver`.
+                        let offline_generic = !profile.managed_clients
+                            && profile.providers_file.is_none()
+                            && profile.egress.is_none();
+                        let managed_mediated_egress = profile.managed_clients
+                            && profile.providers_file.is_some()
+                            && profile.egress.is_some()
+                            && profile.policy_profile == "observe"
+                            && egress_resolver.is_some();
                         ensure!(
                             profile.runner_token_file.is_none()
                                 && profile.presence_file.is_some()
-                                && profile.providers_file.is_none()
                                 && profile.manual_credential_file.is_none()
                                 && profile.relay.is_none()
-                                && profile.egress.is_none()
-                                && !profile.managed_clients
-                                && profile.network == NetworkMode::None,
+                                && profile.network == NetworkMode::None
+                                && (offline_generic || managed_mediated_egress),
                             "owned execution profile carries a runner key or an unqualified option"
                         );
                         native_launch_sources.insert(
@@ -1410,6 +1418,109 @@ mod tests {
             assert!(
                 !broker_root.exists(),
                 "{name}: failed registry load must never create broker root"
+            );
+        }
+    }
+
+    #[test]
+    fn owned_execution_profiles_admit_managed_providers_with_mediated_egress_only() {
+        let temporary = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let base = temporary.path().canonicalize().unwrap();
+        let directory = Directory::open_or_create(&base.join("registry")).unwrap();
+        let project = base.join("source-not-opened/project");
+        let target = Uuid::new_v4();
+        let load = |wire: &serde_json::Value| -> Result<Registry> {
+            let name = format!("registry-{}.json", Uuid::new_v4());
+            let file = directory.persistent_create(&name, &serde_json::to_vec(wire)?)?;
+            file.persistent_sync()?;
+            directory.sync()?;
+            Registry::load(file.path())
+        };
+        let mut owned = registry_fixture_v1(&base);
+        owned["version"] = json!(2);
+        owned["egress_resolver"] = json!({
+            "version": 1,
+            "host_resolver_approved": true,
+            "control_ip_exclusions": ["127.0.0.1", "::1"]
+        });
+        let profile = &mut owned["profiles"][0];
+        profile.as_object_mut().unwrap().remove("runner_token_file");
+        profile["owned_execution"] = json!(true);
+        profile["presence_file"] = json!(base.join("presence-not-opened.json"));
+        profile["launch_sources"] = json!([{"launch_target_id": target, "source": project}]);
+        profile["prearmed_start_profile"] = json!({"version": 1, "mode": "docker_minimal"});
+        profile["policy_profile"] = json!("observe");
+        profile["network"] = json!("none");
+        profile["managed_clients"] = json!(true);
+        profile["providers_file"] = json!(base.join("providers-not-opened.json"));
+        profile["egress"] = json!({"version": 1, "profile": "broker_proxy_v1", "proxy_port": 3128});
+
+        // Docker owned managed+egress loads cleanly.
+        let docker_registry = load(&owned).unwrap();
+        let resolved = docker_registry.profile("strict-docker").unwrap();
+        assert!(resolved.owned_execution && resolved.managed_clients);
+        assert_eq!(resolved.network, NetworkMode::None);
+        assert_eq!(resolved.policy_profile, "observe");
+        assert!(docker_registry.egress("strict-docker").is_some());
+        assert!(docker_registry.egress_resolver().is_some());
+
+        // Podman rootless owned managed+egress loads cleanly too.
+        let mut podman = owned.clone();
+        podman["profiles"][0]["runtime"] = json!("podman");
+        podman["profiles"][0]["runtime_program"] = json!("/opt/podman/bin/podman");
+        podman["profiles"][0]["prearmed_start_profile"] =
+            json!({"version": 1, "mode": "podman_minimal"});
+        let podman_registry = load(&podman).unwrap();
+        assert_eq!(
+            podman_registry.profile("strict-docker").unwrap().runtime,
+            RuntimeKind::Podman
+        );
+        assert!(podman_registry.egress("strict-docker").is_some());
+
+        // Every closed option or broken precondition fails closed.
+        type WireMutation = fn(&mut serde_json::Value, &Path);
+        let refused_variants: [(&str, WireMutation); 9] = [
+            ("missing-egress-resolver", |w, _| {
+                w.as_object_mut().unwrap().remove("egress_resolver");
+            }),
+            ("resolver-missing-gateway-ip", |w, _| {
+                w["egress_resolver"]["control_ip_exclusions"] = json!(["::1"]);
+            }),
+            ("bridge-network-refused", |w, _| {
+                w["profiles"][0]["network"] = json!("bridge");
+            }),
+            ("strict-policy-with-egress-refused", |w, _| {
+                w["profiles"][0]["policy_profile"] = json!("strict");
+            }),
+            ("manual-credential-file-refused", |w, base| {
+                w["profiles"][0]["manual_credential_file"] = json!(base.join("manual.env"));
+            }),
+            ("relay-refused", |w, base| {
+                w["profiles"][0]["relay"] = json!({
+                    "version": 1,
+                    "state_parent": base.join("relay-parent"),
+                    "max_channels": 1
+                });
+            }),
+            ("managed-without-egress-refused", |w, _| {
+                w["profiles"][0].as_object_mut().unwrap().remove("egress");
+            }),
+            ("egress-without-managed-clients-refused", |w, _| {
+                w["profiles"][0]["managed_clients"] = json!(false);
+            }),
+            ("egress-without-providers-file-refused", |w, _| {
+                w["profiles"][0]["providers_file"] = serde_json::Value::Null;
+            }),
+        ];
+        for (name, mutate) in refused_variants {
+            let mut wire = owned.clone();
+            mutate(&mut wire, &base);
+            assert!(
+                load(&wire).is_err(),
+                "{name}: invalid owned managed-provider/egress profile must be refused"
             );
         }
     }

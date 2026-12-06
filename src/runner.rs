@@ -1562,6 +1562,7 @@ enum PlanPreparation<'a> {
         session_id: Uuid,
         control_literals: &'a [String],
         egress: Option<&'a EgressLaunchV1>,
+        provider_binding_id: Option<Uuid>,
     },
 }
 
@@ -1649,10 +1650,14 @@ fn choose_plan_prepared(
     let mut provider_credential = None;
     let mut provider_record = None;
     if managed_selection {
-        let egress = match &preparation {
+        let (egress, provider_binding_id) = match &preparation {
             #[cfg(test)]
-            PlanPreparation::Legacy => None,
-            PlanPreparation::Broker { egress, .. } => *egress,
+            PlanPreparation::Legacy => (None, None),
+            PlanPreparation::Broker {
+                egress,
+                provider_binding_id,
+                ..
+            } => (*egress, *provider_binding_id),
         };
         validate_managed_provider_network(&options, egress)?;
         let providers_file = options
@@ -1690,7 +1695,7 @@ fn choose_plan_prepared(
             },
             &options.project,
             options.prompt.as_deref(),
-            Uuid::new_v4(),
+            provider_binding_id.unwrap_or_else(Uuid::new_v4),
         )?;
         prepared.credential.validate_source()?;
         let source = prepared.credential.source();
@@ -1705,12 +1710,15 @@ fn choose_plan_prepared(
                 provider_credential = Some(freeze_provider_credential(&config, &prepared)?);
             }
             PlanPreparation::Broker {
-                control_literals, ..
+                control_literals,
+                provider_binding_id,
+                ..
             } => {
                 let (reference, record) = freeze_provider_credential_retained(
                     &config,
                     &prepared,
                     Some(control_literals),
+                    provider_binding_id.is_some(),
                 )?;
                 provider_credential = Some(reference);
                 provider_record = Some(record);
@@ -1966,13 +1974,14 @@ fn freeze_provider_credential(
     config: &crate::control_fs::Directory,
     prepared: &crate::provider::PreparedProvider,
 ) -> Result<FrozenProviderCredentialV1> {
-    Ok(freeze_provider_credential_retained(config, prepared, None)?.0)
+    Ok(freeze_provider_credential_retained(config, prepared, None, false)?.0)
 }
 
 fn freeze_provider_credential_retained(
     config: &crate::control_fs::Directory,
     prepared: &crate::provider::PreparedProvider,
     control: Option<&[String]>,
+    ephemeral_staging: bool,
 ) -> Result<(FrozenProviderCredentialV1, crate::control_fs::PrivateFile)> {
     prepared.resolution.validate()?;
     prepared.resolution.validate_argv(&prepared.argv)?;
@@ -2005,9 +2014,20 @@ fn freeze_provider_credential_retained(
     );
     let bindings = config.child("credential-bindings")?;
     let file_name = format!("{binding_id}.json");
-    write_json_new(&bindings.path().join(&file_name), &record)?;
-    bindings.sync()?;
-    let file = bindings.read_private_file(&file_name, 512 * 1024)?;
+    let file = if ephemeral_staging {
+        let bytes = serde_json::to_vec(&record)?;
+        anyhow::ensure!(
+            bytes.len() <= 512 * 1024,
+            "private provider record exceeds its bound"
+        );
+        let snapshot = bindings.snapshot(&bytes)?;
+        bindings.sync()?;
+        snapshot.private_file()
+    } else {
+        write_json_new(&bindings.path().join(&file_name), &record)?;
+        bindings.sync()?;
+        bindings.read_private_file(&file_name, 512 * 1024)?
+    };
     Ok((
         FrozenProviderCredentialV1 {
             binding_id,

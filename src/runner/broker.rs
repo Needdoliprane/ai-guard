@@ -329,24 +329,30 @@ pub(crate) fn prepare_broker_submission_with_egress(
 }
 
 /// Prepare the immutable intent of one native owned launch. The operator's
-/// broker profile must reproduce the launch template exactly (command and
-/// policy profile); the decision request is then the one derived from the
-/// launch material alone, the same the control plane derives for the initial
-/// decision. The first native slice carries no credential, provider
-/// resolution or egress, and the session is the one the launch assigned.
+/// broker profile must reproduce the launch template exactly (command, policy
+/// profile, network `none`, and when selected, structured provider resolution
+/// plus mediated P1/G05 broker egress); the decision request is then the one
+/// derived from the launch material alone, the same the control plane derives
+/// for the initial decision. Manual credential files and `network: bridge` are
+/// always refused.
 pub(crate) fn prepare_native_launch_submission(
     options: RunOptions,
     operation_id: Uuid,
     material: &crate::control::session_execution::OwnedLaunchMaterialV1,
     control_literals: &[String],
 ) -> Result<PreparedSubmission> {
+    use crate::{
+        control::NetworkV1,
+        provider::{AuthPreference, ClientKind, ClientTransport},
+        runtime::NetworkMode,
+    };
+
     ensure!(
         !operation_id.is_nil()
             && options.approve_hash.is_none()
             && !options.interactive
             && options.secret_env_file.is_none()
-            && options.client.is_none()
-            && options.auth_mode.is_none(),
+            && options.network == NetworkMode::None,
         "native launch preparation requires the closed batch subset"
     );
     ensure!(
@@ -359,55 +365,168 @@ pub(crate) fn prepare_native_launch_submission(
     );
     let request = material.decision_request()?;
     let material_hash = material.material_hash()?;
+    let template = &material.execution.template;
     ensure!(
-        material.execution.template.egress.is_none(),
-        "owned egress channel is not available in the batch launch slice"
+        template.network == NetworkV1::None,
+        "native launch preparation refuses bridged worker networking"
     );
-    let chosen = choose_plan_prepared(
-        options,
-        PlanPreparation::Broker {
-            operation_id,
-            session_id: material.session_id,
-            control_literals,
-            egress: None,
-        },
-    )
-    .map_err(|_| anyhow!("native launch preparation failed"))?;
-    let mut plan = chosen.plan;
-    ensure!(
-        plan.session == material.session_id
-            && plan.request.command == request.command
-            && plan.request.profile == request.profile
-            && plan.request.provider_resolution.is_none()
-            && plan.request.execution_mode.is_none()
-            && plan.credential_source.is_none()
-            && plan.provider_credential.is_none()
-            && chosen.provider_record.is_none(),
-        "the broker profile does not reproduce the native launch template"
-    );
-    plan.request = request;
-    validate_provider_plan(&plan, None)?;
-    let intent = ExecutionIntentV1::from_projection(
-        plan.version,
-        plan.operation_id,
-        plan.session,
-        plan.options,
-        plan.request,
-        plan.provider_input,
-        None,
-        None,
-        Some(crate::broker::intent::OwnedLaunchCommitmentV1 {
-            conversation: material.execution.template.conversation.clone(),
-            launch_operation_id: material.launch_operation_id,
-            material_hash,
-        }),
-    )?;
-    Ok(PreparedSubmission {
-        intent,
-        binding: PreparedBinding::None,
-        config: chosen.config,
-        launch: None,
-    })
+    match (&template.provider_resolution, &template.egress) {
+        (None, None) => {
+            ensure!(
+                options.client.is_none()
+                    && options.auth_mode.is_none()
+                    && options.client_profile.is_none()
+                    && options.providers_file.is_none()
+                    && options.prompt.is_none()
+                    && options.model.is_none(),
+                "native launch preparation requires the closed batch subset"
+            );
+            let chosen = choose_plan_prepared(
+                options,
+                PlanPreparation::Broker {
+                    operation_id,
+                    session_id: material.session_id,
+                    control_literals,
+                    egress: None,
+                    provider_binding_id: None,
+                },
+            )
+            .map_err(|_| anyhow!("native launch preparation failed"))?;
+            let mut plan = chosen.plan;
+            ensure!(
+                plan.session == material.session_id
+                    && plan.request.command == request.command
+                    && plan.request.profile == request.profile
+                    && plan.request.provider_resolution.is_none()
+                    && plan.request.execution_mode.is_none()
+                    && plan.credential_source.is_none()
+                    && plan.provider_credential.is_none()
+                    && chosen.provider_record.is_none(),
+                "the broker profile does not reproduce the native launch template"
+            );
+            plan.request = request;
+            validate_provider_plan(&plan, None)?;
+            let intent = ExecutionIntentV1::from_projection(
+                plan.version,
+                plan.operation_id,
+                plan.session,
+                plan.options,
+                plan.request,
+                plan.provider_input,
+                None,
+                None,
+                Some(crate::broker::intent::OwnedLaunchCommitmentV1 {
+                    conversation: template.conversation.clone(),
+                    launch_operation_id: material.launch_operation_id,
+                    material_hash,
+                }),
+            )?;
+            Ok(PreparedSubmission {
+                intent,
+                binding: PreparedBinding::None,
+                config: chosen.config,
+                launch: None,
+            })
+        }
+        (Some(expected_resolution), Some(expected_egress)) => {
+            ensure!(
+                template.conversation.is_none()
+                    && template.profile == "observe"
+                    && options.profile == "observe"
+                    && expected_resolution.transport == ClientTransport::Batch,
+                "native managed egress launch requires batch mode with observe policy"
+            );
+            let expected_client = match expected_resolution.client {
+                ClientKind::Codex => "codex",
+                ClientKind::ClaudeCode => "claude-code",
+            };
+            ensure!(
+                options.providers_file.is_some()
+                    && options.client.as_deref() == Some(expected_client)
+                    && options.auth_mode
+                        == Some(AuthPreference::from(expected_resolution.auth_mode))
+                    && options.client_profile.as_deref()
+                        == Some(expected_resolution.profile_id.as_str())
+                    && options.model == expected_resolution.model
+                    && options.prompt.is_some(),
+                "the broker profile does not reproduce the native launch template"
+            );
+            let chosen = choose_plan_prepared(
+                options,
+                PlanPreparation::Broker {
+                    operation_id,
+                    session_id: material.session_id,
+                    control_literals,
+                    egress: Some(expected_egress),
+                    provider_binding_id: Some(expected_resolution.credential_binding_id),
+                },
+            )
+            .map_err(|_| anyhow!("native launch preparation failed"))?;
+            let mut plan = chosen.plan;
+            let actual_resolution = plan
+                .request
+                .provider_resolution
+                .as_ref()
+                .ok_or_else(|| anyhow!("native launch preparation failed"))?;
+            let provider_record = chosen
+                .provider_record
+                .ok_or_else(|| anyhow!("native launch preparation failed"))?;
+            let frozen = plan
+                .provider_credential
+                .as_ref()
+                .ok_or_else(|| anyhow!("native launch preparation failed"))?;
+            ensure!(
+                plan.session == material.session_id
+                    && plan.version == 3
+                    && plan.request.command == request.command
+                    && plan.request.profile == request.profile
+                    && plan.options.provider == template.provider
+                    && plan.request.execution_mode.is_none()
+                    && plan.credential_source.is_none()
+                    && actual_resolution.version == expected_resolution.version
+                    && actual_resolution.client == expected_resolution.client
+                    && actual_resolution.auth_mode == expected_resolution.auth_mode
+                    && actual_resolution.transport == expected_resolution.transport
+                    && actual_resolution.profile_id == expected_resolution.profile_id
+                    && actual_resolution.profile_revision == expected_resolution.profile_revision
+                    && actual_resolution.model == expected_resolution.model
+                    && actual_resolution.credential_binding_id
+                        == expected_resolution.credential_binding_id
+                    && actual_resolution.credential_names == expected_resolution.credential_names
+                    && actual_resolution.invocation_preset_version
+                        == expected_resolution.invocation_preset_version
+                    && frozen.binding_id == expected_resolution.credential_binding_id,
+                "the broker profile does not reproduce the native launch template"
+            );
+            plan.request = request;
+            validate_provider_plan(&plan, Some(expected_egress))?;
+            let intent = ExecutionIntentV1::from_projection(
+                plan.version,
+                plan.operation_id,
+                plan.session,
+                plan.options,
+                plan.request,
+                plan.provider_input,
+                plan.provider_credential
+                    .map(|reference| (reference.binding_id, reference.file_name, reference.digest)),
+                Some(expected_egress.clone()),
+                Some(crate::broker::intent::OwnedLaunchCommitmentV1 {
+                    conversation: None,
+                    launch_operation_id: material.launch_operation_id,
+                    material_hash,
+                }),
+            )?;
+            Ok(PreparedSubmission {
+                intent,
+                binding: PreparedBinding::Provider(provider_record),
+                config: chosen.config,
+                launch: None,
+            })
+        }
+        (Some(_), None) | (None, Some(_)) => Err(anyhow!(
+            "owned mediated egress requires a managed batch provider launch"
+        )),
+    }
 }
 
 /// The composition lot must establish a retained bootstrap before enabling this profile.
@@ -447,6 +566,7 @@ fn prepare_submission(
             session_id,
             control_literals,
             egress: egress.as_ref(),
+            provider_binding_id: None,
         },
     )?;
     let mut plan = chosen.plan;
@@ -603,7 +723,9 @@ pub fn credentials_from_job(
     job: &AcceptedJobV1,
     config: &Directory,
 ) -> Result<Option<BrokerCredentials>> {
-    require_retained_egress_runtime(job.intent().egress())?;
+    if job.intent().native_launch().is_none() {
+        require_retained_egress_runtime(job.intent().egress())?;
+    }
     credentials_from_binding(job, config)
         .map_err(|_| anyhow!("broker credential binding is unavailable or invalid"))
 }

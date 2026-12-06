@@ -167,6 +167,7 @@ async fn an_interrupted_session_leaves_coverage_open_for_terminal_replay() {
         pump: None,
         forwarder: None,
         stop,
+        delivery_gate: DeliveryGate(watch::channel(true).0),
         hook_task: Arc::new(Mutex::new(HookTask::Idle)),
         hook_stop,
     };
@@ -544,4 +545,32 @@ async fn replay_refuses_absent_busy_and_invalid_spools_without_inventing_coverag
     assert!(replay().await.is_err());
     assert_eq!(std::fs::read(&path).unwrap(), corrupt);
     assert!(destination.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn delivery_gate_holds_forwarding_until_released_after_start_claim() -> Result<()> {
+    let (_temporary, root, context) = retained_fixture();
+    let sink = RecordedActivity::default();
+    let session = LiveSession::open_with_delivery_gate(
+        &root,
+        context.clone(),
+        Redactor::new(Vec::new()),
+        sink.clone(),
+        ActivityLimits::default(),
+        true,
+        false,
+    )?;
+    let gate = session.delivery_gate();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        sink.0.lock().unwrap().is_empty(),
+        "deferred LiveSession must not POST before StartClaim releases the delivery gate"
+    );
+    gate.release();
+    session.finish(true).await?;
+    assert!(
+        !sink.0.lock().unwrap().is_empty(),
+        "releasing the delivery gate must flush spooled activity and final coverage"
+    );
+    Ok(())
 }
