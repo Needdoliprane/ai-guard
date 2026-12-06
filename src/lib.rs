@@ -25,6 +25,7 @@ pub mod ingress;
 pub mod jev;
 mod json;
 pub mod kubernetes_cli;
+pub mod local_pro;
 pub mod model;
 pub mod model_ingress;
 pub mod model_tls;

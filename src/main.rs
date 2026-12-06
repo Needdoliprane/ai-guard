@@ -70,6 +70,8 @@ enum Command {
     Setup(agentsandbox::setup::SetupArgs),
     /// Inspect an explicitly configured Kubernetes authority without admitting workers.
     Kubernetes(agentsandbox::kubernetes_cli::KubernetesArgs),
+    /// Opt-in Hector Local Pro non-interactive local confinement profile (validate, plan, run).
+    LocalPro(agentsandbox::local_pro::LocalProArgs),
     #[command(name = "__broker-enforcer", hide = true)]
     InternalBrokerEnforcer {
         #[arg(long)]
@@ -873,6 +875,7 @@ async fn run(matches: clap::ArgMatches) -> Result<()> {
         Command::PrepareMysqlOwned(args) => mysql_prepare_cli::run(args).await?,
         Command::Setup(args) => agentsandbox::setup::execute(args)?,
         Command::Kubernetes(args) => agentsandbox::kubernetes_cli::execute(args).await?,
+        Command::LocalPro(args) => agentsandbox::local_pro::execute(args).await?,
         Command::AuditRetention(args) => audit_retention_owned::print(
             agentsandbox::audit::retention::cli::run_with(args, &audit_retention_owned::open),
         ),
