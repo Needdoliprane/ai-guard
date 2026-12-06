@@ -3,17 +3,17 @@
 // successful page dated and marked stale after a failure, and withdraws everything on a refusal or on close.
 import { newRegistrySearch, registrySearchControl, searchPageEmpty } from "./registry-search.ts";
 import { pageSort } from "./human-register-table.ts";
-import { bdi, el, type Child } from "./dom.ts";
+import { bdi, el, icon, type Child } from "./dom.ts";
 import { formatDate } from "./format.ts";
 import { HumanApiError, HumanSuperseded } from "./human-api.ts";
 import { translateControlError, translateControlMessage } from "./human-messages.ts";
 import { accessExplanation, can } from "./access-model.ts";
 import type { HumanContext, Principal, ReadReceipt } from "./human-model.ts";
 import { USAGE_PAGE_SIZES, type ConfigurationProvenance, type HumanAuditIntegrity, type HumanConfiguration, type HumanQuota, type Membership, type MembershipPage, type UsagePage, type UsagePageSize } from "./admin-model.ts";
-import { inlineRatioBar, quotaMeters, segmentedBar, segmentedStrip, skeletonBlock, type SegmentItem } from "./overview-chart.ts";
+import { bigIntRatio, inlineRatioBar, radialGauge, segmentedBar, segmentedStrip, skeletonBlock, thresholdLevel, type GaugeLevel, type SegmentItem } from "./overview-chart.ts";
 import { controlTime, copyReference } from "./control-reference.ts";
 import { CAPABILITY_LABELS } from "./delegation-model.ts";
-import { grouped, perSecond } from "./summary-model.ts";
+import { gibibytes, grouped, perSecond } from "./summary-model.ts";
 
 export interface AdminHost {
   context: HumanContext;
@@ -348,15 +348,63 @@ export class UsageView extends AdminView<QuotaUsageRead> {
   protected render({ quota, usage, position }: QuotaUsageRead) {
     return [this.#renderQuota(quota), this.#renderUsage(usage, position)];
   }
+  #quotaCard(title: string, held: string, maximum: string, unit: string, label: string, memory: boolean) {
+    const amount = BigInt(held), limit = BigInt(maximum);
+    const format = memory ? gibibytes : grouped;
+    const exact = (value: string) => `${grouped(value)} ${value === "1" && unit.endsWith("s") ? unit.slice(0, -1) : unit}`;
+    const shown = (value: string) => memory && BigInt(value) > 0n && format(value) === gibibytes("0") ? "< 0,1 Gio" : format(value);
+    const exceeded = limit > 0n && amount > limit;
+    const zeroLimit = limit <= 0n;
+    const pct = !zeroLimit && !exceeded ? (amount * 100n / limit).toString() : null;
+    const level: GaugeLevel = zeroLimit || exceeded ? "danger" : thresholdLevel(amount, limit);
+    const exactLabel = `Réservation de ${exact(held)} sur ${exact(maximum)}`;
+    const gauge = radialGauge(
+      zeroLimit ? null : exceeded ? 1 : bigIntRatio(amount, limit),
+      title,
+      zeroLimit ? "—" : exceeded ? ">100%" : `${pct}%`,
+      `${shown(held)} / ${shown(maximum)}`,
+      level,
+      zeroLimit ? `${exactLabel} · plafond nul` : exceeded ? `${exactLabel} · plafond dépassé` : `${exactLabel} (${pct}%)`,
+    );
+    const remaining = !zeroLimit && !exceeded ? (limit - amount).toString() : null;
+    const available = remaining !== null ? `Reste disponible · ${memory ? shown(remaining) : exact(remaining)}` : null;
+    const card = el("div", "ov-stat ov-quota-meter ov-quota-card",
+      gauge,
+      el("div", "ov-quota-card-meta",
+        el("span", "ov-quota-head",
+          el("strong", "ov-num", shown(held)),
+          el("span", "ov-stat-label", `${label} ${shown(maximum)}`)),
+        zeroLimit || exceeded ? el("span", "ov-quota-status", exceeded ? "Plafond dépassé" : "Plafond nul") :
+          el("small", "ov-byte-count", available!),
+        memory ? el("small", "ov-byte-count", exactLabel) : null));
+    card.dataset.level = level;
+    card.title = exactLabel;
+    return card;
+  }
   #renderQuota(read: ReadPart<HumanQuota>) {
     const reservations = this.#panel("Quota du tenant", read);
     const quota = read.value;
     if (!quota) return reservations;
-    const timeoutTile = el("span", "ov-stat ov-quota-meter",
-      el("span", "ov-quota-head", el("strong", "ov-num", `${grouped(quota.max_timeout_seconds)} s`)),
-      el("span", "ov-stat-label", "Durée maximale d’un worker"),
-      el("small", "ov-byte-count", "Plafond par tentative · réservations durables"));
-    reservations.append(el("div", "ov-quota-grid", ...quotaMeters(quota.quota, true), timeoutTile));
+    const timeoutGauge = radialGauge(
+      null,
+      "Durée max",
+      `${grouped(quota.max_timeout_seconds)} s`,
+      "Par tentative",
+      "unknown",
+      `Durée maximale d’un worker : ${grouped(quota.max_timeout_seconds)} s par tentative`,
+    );
+    const timeoutTile = el("div", "ov-stat ov-quota-meter ov-quota-card",
+      timeoutGauge,
+      el("div", "ov-quota-card-meta",
+        el("span", "ov-quota-head",
+          el("strong", "ov-num", `${grouped(quota.max_timeout_seconds)} s`),
+          el("span", "ov-stat-label", "Durée maximale d’un worker")),
+        el("small", "ov-byte-count", "Plafond par tentative · réservations durables")));
+    reservations.append(el("div", "ov-quota-grid",
+      this.#quotaCard("Workers", quota.quota.held_workers, quota.quota.max_active_workers, "workers", "workers réservés sur", false),
+      this.#quotaCard("milliCPU", quota.quota.held_cpu_millis, quota.quota.max_cpu_millis, "milliCPU", "milliCPU réservés sur", false),
+      this.#quotaCard("Mémoire", quota.quota.held_memory_bytes, quota.quota.max_memory_bytes, "octets", "mémoire réservée sur", true),
+      timeoutTile));
     return reservations;
   }
   #pageSizeControl(position: UsagePosition) {
@@ -538,6 +586,34 @@ const settingLabel: Readonly<Record<string, string>> = {
   engine: "Moteur de décision", selection: "Sélection du moteur", declared_runtime_kinds: "Runtimes déclarés",
   kubernetes_held_create: "Politique de création Kubernetes réservée", mode: "Mode réseau", availability: "Disponibilité des clients IA",
 };
+const configValueFormat: Readonly<Record<string, { label: string; tone: "teal" | "blue" | "amber" | "neutral" }>> = {
+  not_applicable: { label: "Non applicable", tone: "neutral" },
+  enabled: { label: "Activé", tone: "teal" },
+  disabled: { label: "Désactivé", tone: "neutral" },
+  configured: { label: "Configuré", tone: "teal" },
+  not_configured: { label: "Non configuré", tone: "neutral" },
+  available: { label: "Disponible", tone: "teal" },
+  unavailable: { label: "Indisponible", tone: "amber" },
+  active: { label: "Actif", tone: "teal" },
+  inactive: { label: "Inactif", tone: "neutral" },
+  absent: { label: "Absent", tone: "neutral" },
+  present: { label: "Présent", tone: "teal" },
+  none: { label: "Aucun", tone: "neutral" },
+  unknown: { label: "Inconnu", tone: "amber" },
+  true: { label: "Oui", tone: "teal" },
+  false: { label: "Non", tone: "neutral" },
+  sqlite: { label: "SQLite", tone: "neutral" },
+  mysql: { label: "MySQL", tone: "neutral" },
+  mysql_mtls: { label: "MySQL · mTLS", tone: "teal" },
+  local: { label: "Local", tone: "neutral" },
+  cloud: { label: "Cloud", tone: "blue" },
+  deterministic: { label: "Déterministe", tone: "neutral" },
+  docker: { label: "Docker", tone: "neutral" },
+  podman: { label: "Podman", tone: "neutral" },
+  kubernetes: { label: "Kubernetes", tone: "blue" },
+  off: { label: "Désactivé", tone: "neutral" },
+  on: { label: "Activé", tone: "teal" },
+};
 export class ConfigurationView extends AdminView<HumanConfiguration> {
   #configurationHost: ConfigurationHost;
   #axis = "";
@@ -598,11 +674,17 @@ export class ConfigurationView extends AdminView<HumanConfiguration> {
     verify.setAttribute("aria-disabled", String(this.#integrityBusy || verify.disabled));
     verify.addEventListener("click", () => { if (!this.#integrityBusy) void this.#verifyIntegrity(); });
 
+    const shield = el("span", "ov-integrity-shield", icon(report ? (report.valid ? "shieldCheck" : "alert") : "shield"));
+    shield.setAttribute("aria-hidden", "true");
+    if (report) shield.dataset.tone = report.valid ? "teal" : "red";
+
     const children: (Element | null)[] = [
       el("div", "ov-integrity-head",
-        el("div", "",
-          el("h2", "", "Intégrité de la chaîne d’audit"),
-          el("p", "muted", "Vérification à la demande de la chaîne de hachage vivante et du registre de rétention.")),
+        el("div", "ov-integrity-title",
+          shield,
+          el("div", "",
+            el("h2", "", "Intégrité de la chaîne d’audit"),
+            el("p", "muted", "Vérification à la demande de la chaîne de hachage vivante et du registre de rétention."))),
         verify),
     ];
     if (this.#integrityError) {
@@ -610,12 +692,25 @@ export class ConfigurationView extends AdminView<HumanConfiguration> {
     }
     if (report) {
       const verdict = el("div", "ov-attention-head",
-        el("span", `badge badge-${report.valid ? "teal" : "red"}`, report.valid ? "Chaîne valide" : "Intégrité compromise"),
+        el("span", `badge badge-${report.valid ? "teal" : "red"}`,
+          icon(report.valid ? "shieldCheck" : "alert"),
+          report.valid ? "Chaîne valide" : "Intégrité compromise"),
         el("span", "muted mono", `Tenant ${report.tenant_id} · vérifié le `, controlTime(report.read_receipt.received_at)));
+      const storedBig = BigInt(report.stored_events);
+      const totalBig = BigInt(report.event_count);
+      const livePct = totalBig > 0n ? `${(storedBig * 100n / totalBig).toString()}%` : "—";
+      const storageGauge = radialGauge(
+        bigIntRatio(storedBig, totalBig),
+        "Base vivante",
+        livePct,
+        `${grouped(String(report.stored_events))} / ${grouped(String(report.event_count))}`,
+        totalBig === 0n ? "unknown" : report.valid ? "normal" : "danger",
+        `Base vivante : ${grouped(String(report.stored_events))} événements sur ${grouped(String(report.event_count))} (${livePct})`,
+      );
       const storageBar = report.event_count > 0 ? segmentedBar(
         `Audit · ${report.stored_events} en base vivante · ${report.retention.reclaimed_events} archivés`,
         [
-          { key: "stored", label: "Base vivante", count: BigInt(report.stored_events), tone: report.valid ? "teal" : "red" },
+          { key: "stored", label: "Base vivante", count: storedBig, tone: report.valid ? "teal" : "red" },
           { key: "archived", label: "Archivés", count: BigInt(report.retention.reclaimed_events), tone: "blue" },
         ], 6) : null;
       const headShort = `${report.head_hash.slice(0, 12)}…${report.head_hash.slice(-8)}`;
@@ -632,19 +727,21 @@ export class ConfigurationView extends AdminView<HumanConfiguration> {
         verdict,
         report.error ? el("p", "control-error", report.error) : null,
         storageBar,
-        facts,
-        el("p", "muted", "Couvre la base vivante et le registre de rétention ; la vérification des archives hors ligne s’effectue côté opérateur."));
+        el("div", "ov-integrity-hero", storageGauge, facts),
+        el("details", "ov-disclosure", el("summary", "", "Portée de la vérification"),
+          el("p", "muted", "Couvre la base vivante et le registre de rétention ; la vérification des archives hors ligne s’effectue côté opérateur.")));
     }
     this.#integrityBox.replaceChildren(...children.filter((n): n is Element => n !== null));
   }
   protected render(value: HumanConfiguration) {
     const title = "Réglages du contrôle";
     if (!value.entries.length) {
-      const out: HTMLElement[] = [el("p", "muted", "Aucun réglage publié dans ce contexte.")];
+      const out: HTMLElement[] = [];
       if (this.#configurationHost.integrity && this.host.context.mode === "administration") {
         this.#renderIntegrity();
         out.push(this.#integrityBox);
       }
+      out.push(el("p", "muted", "Aucun réglage publié dans ce contexte."));
       return out;
     }
     const axes = [...new Set(value.entries.map((entry) => entry.axis))];
@@ -700,9 +797,19 @@ export class ConfigurationView extends AdminView<HumanConfiguration> {
           })()
           : el("span", entry.provenance === "configured" ? "badge badge-teal" : entry.provenance === "derived" ? "badge badge-blue" : "badge",
             provenanceLabel[entry.provenance]);
+        const formatted = configValueFormat[entry.value];
+        const valueNode = formatted
+          ? (() => {
+            const valBadge = el("span", `badge badge-${formatted.tone}`, formatted.label);
+            valBadge.title = entry.value;
+            const raw = el("span", "mono muted ov-raw-value", entry.value);
+            raw.hidden = !this.#showKeys;
+            return el("div", "ov-config-val", valBadge, raw);
+          })()
+          : el("span", "mono-wrap", entry.value);
         const row = el("tr", "",
           labeledCell("Réglage", "", el("div", "ov-setting", name, !this.#axis ? el("small", "muted", axisLabel[entry.axis] ?? entry.axis) : null, key)),
-          labeledCell("Valeur", "mono", el("span", "mono-wrap", entry.value)),
+          labeledCell("Valeur", formatted ? "" : "mono", valueNode),
           labeledCell("Provenance", "", provBadge));
         row.dataset.configurationKey = `${entry.axis}/${entry.key}`;
         return row;
@@ -712,19 +819,20 @@ export class ConfigurationView extends AdminView<HumanConfiguration> {
     filter.addEventListener("change", () => { this.#axis = filter.value; syncPills(); renderRows(); });
     keys.addEventListener("change", () => { this.#showKeys = keys.checked; renderRows(); });
 
-    const out: HTMLElement[] = [
-      el("h2", "ov-table-heading", title),
+    const out: HTMLElement[] = [];
+    if (this.#configurationHost.integrity && this.host.context.mode === "administration") {
+      this.#renderIntegrity();
+      out.push(this.#integrityBox);
+    }
+    out.push(
+      el("div", "ov-config-head", icon("config"), el("h2", "ov-table-heading", title)),
       provStrip,
       el("div", "ov-toolbar ov-config-toolbar",
         pillGroup,
         el("label", "field ov-config-select", "Filtrer par domaine", filter),
         el("label", "dg-check", keys, "Afficher les clés techniques")),
       scrollRegion(table, "Réglages du contrôle"),
-    ];
-    if (this.#configurationHost.integrity && this.host.context.mode === "administration") {
-      this.#renderIntegrity();
-      out.push(this.#integrityBox);
-    }
+    );
     return out;
   }
 }

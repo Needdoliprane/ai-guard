@@ -26,12 +26,21 @@ function line(x1: number, y1: number, x2: number, y2: number, className: string)
 function bucketChart(data: JournalTrends) {
   const buckets = data.buckets;
   const max = Math.max(...buckets.map(({ counts }) => counts ? OUTCOMES.reduce((sum, key) => sum + counts[key], 0) : 0));
-  const width = buckets.length * 22;
+  const leftGutter = 38;
+  const rightPad = 8;
+  const colWidth = Math.max(24, Math.floor(680 / Math.max(1, buckets.length)));
+  const width = leftGutter + buckets.length * colWidth + rightPad;
+  const topY = 18;
+  const botY = 166;
+  const midY = Math.round((topY + botY) / 2);
+  const plotH = botY - topY;
   const svg = svgNode("svg");
-  svg.setAttribute("viewBox", `0 0 ${width} 100`);
-  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("viewBox", `0 0 ${width} 180`);
+  svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
   svg.setAttribute("role", "group");
   svg.setAttribute("aria-label", "Événements par tranche de réception. Flèches gauche et droite pour parcourir les tranches.");
+  svg.dataset.trendChart = "stacked-196";
+
   const defs = svgNode("defs");
   const pattern = svgNode("pattern");
   pattern.setAttribute("id", "jr-trend-gap"); pattern.setAttribute("width", "6"); pattern.setAttribute("height", "6");
@@ -39,52 +48,100 @@ function bucketChart(data: JournalTrends) {
   const stripes = svgNode("path"); stripes.setAttribute("d", "M-1 1L1 -1M0 6L6 0M5 7L7 5");
   stripes.setAttribute("stroke", "var(--muted)"); pattern.append(stripes); defs.append(pattern); svg.append(defs);
 
-  // Subtle horizontal Y gridlines (0%, 50%, 100%) and peak marker directly in SVG (not <g>, keeping bucket <g> count exact).
-  for (const gy of [7, 51, 95]) svg.append(line(0, gy, width, gy, "jr-trend-grid"));
+  // 3 horizontal dashed Y gridlines (100%, 50%, 0%) directly in SVG (not <g>, keeping bucket <g> count exact).
+  for (const gy of [topY, midY, botY]) svg.append(line(leftGutter, gy, width - rightPad, gy, "jr-trend-grid"));
+
+  // Peak badge first (keeps querySelector("text") consistent) + left-aligned monospace Y-axis numeric ticks.
   if (max > 0) {
     const peakTag = svgNode("text");
-    peakTag.setAttribute("x", "3");
-    peakTag.setAttribute("y", "14");
+    peakTag.setAttribute("x", String(width - rightPad));
+    peakTag.setAttribute("y", "11");
+    peakTag.setAttribute("text-anchor", "end");
     peakTag.setAttribute("class", "jr-trend-peak");
     peakTag.textContent = `pic ${max}`;
     svg.append(peakTag);
   }
+  const addYTick = (y: number, label: string, key: string) => {
+    const tick = svgNode("text");
+    tick.setAttribute("x", String(leftGutter - 6));
+    tick.setAttribute("y", String(y + 3));
+    tick.setAttribute("text-anchor", "end");
+    tick.setAttribute("class", "jr-trend-ytick");
+    tick.dataset.ytick = key;
+    tick.textContent = label;
+    svg.append(tick);
+  };
+  if (max > 0) {
+    addYTick(topY, String(max), "max");
+    if (max > 1) addYTick(midY, String(Math.round(max / 2)), "mid");
+  }
+  addYTick(botY, "0", "zero");
 
-  const detail = el("p", "jr-trend-detail");
+  const detail = el("div", "jr-trend-detail");
+  const renderReadout = (bucket: TrendBucket) => {
+    const range = el("span", "jr-trend-slice mono", `${period(bucket)} UTC`);
+    if (bucket.counts === null) {
+      detail.replaceChildren(range, el("span", "badge badge-neutral", "Couverture indéterminée"));
+      return;
+    }
+    const total = OUTCOMES.reduce((sum, key) => sum + bucket.counts![key], 0);
+    detail.replaceChildren(
+      range,
+      el("span", "jr-trend-readout-items",
+        el("span", "jr-readout-pill mono", el("strong", "", `Total ${total}`)),
+        ...OUTCOMES.map((key) => el("span", "jr-readout-pill mono",
+          el("span", `jr-swatch jr-${key}`), `${LABEL[key]} ${bucket.counts![key]}`))),
+    );
+  };
+
+  const barPad = Math.max(3, Math.round(colWidth * 0.16));
+  const barWidth = Math.max(8, colWidth - barPad * 2);
   const groups = buckets.map((bucket, index) => {
     const node = svgNode("g");
     const text = describe(bucket);
     node.setAttribute("role", "img"); node.setAttribute("aria-label", text);
     const title = svgNode("title"); title.textContent = text; node.append(title);
-    const x = index * 22;
-    node.append(rect(x, 0, 22, 100, "transparent"));
+    const x = leftGutter + index * colWidth;
+
+    const hoverCol = rect(x + 1, topY - 2, colWidth - 2, plotH + 4, "transparent");
+    hoverCol.setAttribute("rx", "2");
+    hoverCol.setAttribute("class", "jr-trend-col-bg");
+    node.append(hoverCol);
+
     if (bucket.counts === null) {
-      node.append(rect(x + 3, 5, 16, 90, "url(#jr-trend-gap)"));
+      const gap = rect(x + barPad, topY, barWidth, plotH, "url(#jr-trend-gap)");
+      gap.setAttribute("rx", "1.5");
+      node.append(gap);
     } else {
-      let y = 95;
+      let y = botY;
       for (const key of OUTCOMES) {
         const n = bucket.counts[key];
         if (!n) continue;
-        const height = 88 * n / max;
+        const height = Math.max(2, plotH * n / max);
         y -= height;
-        node.append(rect(x + 3, y, 16, height, FILL[key]));
+        const bar = rect(x + barPad, y, barWidth, height, FILL[key]);
+        bar.setAttribute("rx", "1.5");
+        node.append(bar);
       }
-      if (y === 95) node.append(rect(x + 3, 94, 16, 1, "var(--muted)"));
+      if (y === botY) node.append(rect(x + barPad, botY - 1.5, barWidth, 1.5, "var(--line-strong)"));
     }
-    const outline = rect(x + 0.7, 1, 20.6, 98, "none"); outline.setAttribute("class", "jr-trend-outline"); node.append(outline);
+    const outline = rect(x + 1, topY - 2, colWidth - 2, plotH + 4, "none");
+    outline.setAttribute("rx", "2");
+    outline.setAttribute("class", "jr-trend-outline");
+    node.append(outline);
     svg.append(node);
     return node;
   });
   const activate = (index: number) => {
     for (const [i, node] of groups.entries()) node.setAttribute("tabindex", i === index ? "0" : "-1");
-    detail.textContent = describe(buckets[index]!);
+    renderReadout(buckets[index]!);
   };
   groups.forEach((group, index) => {
     group.addEventListener("focus", () => activate(index));
-    group.addEventListener("pointerenter", () => { detail.textContent = describe(buckets[index]!); });
+    group.addEventListener("pointerenter", () => { renderReadout(buckets[index]!); });
     group.addEventListener("pointerleave", () => {
       const current = groups.findIndex((node) => node.getAttribute("tabindex") === "0");
-      detail.textContent = describe(buckets[current]!);
+      renderReadout(buckets[current >= 0 ? current : groups.length - 1]!);
     });
     group.addEventListener("click", () => group.focus());
     group.addEventListener("keydown", (event) => {
@@ -103,7 +160,7 @@ function bucketChart(data: JournalTrends) {
     buckets.some((bucket) => bucket.counts) ? "Aucun événement dans les tranches complètes" : "Couverture indéterminée sur toute la période";
   return el("figure", "jr-trend-figure", caption, el("p", "muted", peak), svg,
     el("div", "jr-trend-axis", el("span", "", stamp.format(new Date(buckets[0]!.start_at))),
-      el("span", "", stamp.format(new Date(data.evaluated_at)))), legend, detail);
+      el("span", "", stamp.format(new Date(data.evaluated_at)))), detail, legend);
 }
 
 function bucketTable(data: JournalTrends) {

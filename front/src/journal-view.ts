@@ -151,7 +151,7 @@ export class JournalView {
     search.addEventListener("input", () => { filter.text = search.value; changed(); });
     const decisionOptions: [EventFilter["decision"], string, string][] = [
       ["all", "Toutes", "Tous"], ["allow", "Autorisé", "Autorisé"], ["deny", "Refusé", "Refusé"],
-      ["review", "À examiner", "À examiner"], ["none", "Non fournie", "Non fournie"],
+      ["review", "À examiner", "À examiner"], ["none", "Non fournie", "Sans avis"],
     ];
     const decision = select<EventFilter["decision"]>(decisionOptions.map(([k, l]) => [k, l]), filter.decision, (value) => {
       filter.decision = value; syncDecision(); changed();
@@ -160,6 +160,7 @@ export class JournalView {
       const pill = el("button", "pill-btn", shortLabel);
       pill.type = "button";
       pill.dataset.decision = key;
+      if (key === "none") pill.setAttribute("aria-label", "Décision non fournie");
       pill.setAttribute("aria-pressed", String(filter.decision === key));
       pill.addEventListener("click", () => {
         filter.decision = key;
@@ -371,7 +372,7 @@ export class JournalView {
       cell("Action", el("div", "sv-row-actions",
         limited ? null : compact("Limiter", "Limiter à cette ressource", `jr-limit-${meta.id}`, () => this.#limitTo({ kind: meta.resource.kind, resource_id: meta.resource.resource_id })),
         meta.resource.kind === "session" && this.#host.openWorkers ? compact("Workers", "Voir les workers de cette session", `jr-workers-${meta.id}`, () => this.#host.openWorkers?.(meta.resource.resource_id)) : null)));
-    tr.setAttribute("role", "row"); tr.dataset.eventId = meta.id; tr.tabIndex = -1; return tr;
+    tr.setAttribute("role", "row"); tr.dataset.eventId = meta.id; tr.dataset.decision = meta.decision ?? "none"; tr.tabIndex = -1; return tr;
   }
   #renderList() {
     const state = this.#store.state; const resource = state.resource; const limited = !!resource;

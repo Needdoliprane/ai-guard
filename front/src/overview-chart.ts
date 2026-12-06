@@ -14,11 +14,176 @@ export function chartSvg(label: string, width: number, height: number) {
 }
 
 export type ThresholdLevel = "normal" | "warn" | "danger";
+export type GaugeLevel = ThresholdLevel | "unknown";
 
 export function thresholdLevel(value: bigint, maximum: bigint): ThresholdLevel {
   if (maximum <= 0n || value * 100n >= maximum * 90n) return "danger";
   if (value * 100n >= maximum * 70n) return "warn";
   return "normal";
+}
+
+/** Exact BigInt ratio in [0, 1], or null when the denominator is non-positive. */
+export function bigIntRatio(value: bigint, maximum: bigint): number | null {
+  if (maximum <= 0n) return null;
+  if (value <= 0n) return 0;
+  if (value >= maximum) return 1;
+  return Number(value * 10000n / maximum) / 10000;
+}
+
+/** Sleek 120×120 pure-SVG radial donut chart. Renders an honest dashed ring when total is 0 or unreadable. */
+export function radialDonut(
+  segments: readonly SegmentItem[],
+  centerLabel: string,
+  centerSub: string,
+  ariaLabel: string,
+  compact = false,
+): SVGSVGElement {
+  const svg = svgNode("svg");
+  svg.setAttribute("class", compact ? "ov-donut-svg ov-donut-compact" : "ov-donut-svg");
+  svg.setAttribute("viewBox", "0 0 120 120");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", ariaLabel);
+  svg.dataset.chart = "radial-donut";
+
+  const title = svgNode("title");
+  title.textContent = ariaLabel;
+  svg.append(title);
+
+  const radius = 46;
+  const circumference = 2 * Math.PI * radius;
+
+  const track = svgNode("circle");
+  track.setAttribute("cx", "60");
+  track.setAttribute("cy", "60");
+  track.setAttribute("r", String(radius));
+  track.setAttribute("fill", "none");
+  track.setAttribute("class", "ov-donut-track");
+  svg.append(track);
+
+  const positive = segments.filter((item) => item.count > 0n);
+  const total = positive.reduce((sum, item) => sum + item.count, 0n);
+
+  if (total === 0n) {
+    const empty = svgNode("circle");
+    empty.setAttribute("cx", "60");
+    empty.setAttribute("cy", "60");
+    empty.setAttribute("r", String(radius));
+    empty.setAttribute("fill", "none");
+    empty.setAttribute("stroke-dasharray", "4 5");
+    empty.setAttribute("class", "ov-donut-empty");
+    empty.dataset.empty = "true";
+    svg.append(empty);
+  } else {
+    const gap = positive.length > 1 ? 2.4 : 0;
+    let offset = 0;
+    positive.forEach((item, index) => {
+      const share = Number(item.count * 10000n / total) / 10000;
+      const rawLen = index === positive.length - 1 ? Math.max(0, circumference - offset) : share * circumference;
+      const arcLen = Math.max(2.5, rawLen - gap);
+      const arc = svgNode("circle");
+      arc.setAttribute("cx", "60");
+      arc.setAttribute("cy", "60");
+      arc.setAttribute("r", String(radius));
+      arc.setAttribute("fill", "none");
+      arc.setAttribute("stroke-linecap", "butt");
+      arc.setAttribute("stroke-dasharray", `${arcLen.toFixed(2)} ${circumference.toFixed(2)}`);
+      arc.setAttribute("stroke-dashoffset", (-offset).toFixed(2));
+      arc.setAttribute("transform", "rotate(-90 60 60)");
+      arc.setAttribute("class", `ov-donut-arc ov-arc-${item.tone}`);
+      arc.dataset.segment = item.key;
+      svg.append(arc);
+      offset += rawLen;
+    });
+  }
+
+  const totalText = svgNode("text");
+  totalText.setAttribute("x", "60");
+  totalText.setAttribute("y", "57");
+  totalText.setAttribute("text-anchor", "middle");
+  totalText.setAttribute("class", "ov-donut-total");
+  totalText.textContent = centerLabel;
+  svg.append(totalText);
+
+  const subText = svgNode("text");
+  subText.setAttribute("x", "60");
+  subText.setAttribute("y", "73");
+  subText.setAttribute("text-anchor", "middle");
+  subText.setAttribute("class", "ov-donut-sub");
+  subText.textContent = centerSub;
+  svg.append(subText);
+
+  return svg;
+}
+
+const GAUGE_ARC_PATH = "M 23.63 79 A 42 42 0 1 1 96.37 79";
+
+/** Sleek 240° pure-SVG radial arc gauge with centered readout and honest dashed unknown state. */
+export function radialGauge(
+  ratio: number | null,
+  label: string,
+  valueText: string,
+  subText: string,
+  level: GaugeLevel,
+  ariaLabel: string,
+): HTMLElement {
+  const svg = svgNode("svg");
+  svg.setAttribute("class", "ov-gauge-svg");
+  svg.setAttribute("viewBox", "0 0 120 88");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", ariaLabel);
+  svg.dataset.chart = "radial-gauge";
+  svg.dataset.level = level;
+
+  const title = svgNode("title");
+  title.textContent = ariaLabel;
+  svg.append(title);
+
+  const track = svgNode("path");
+  track.setAttribute("d", GAUGE_ARC_PATH);
+  track.setAttribute("pathLength", "100");
+  track.setAttribute("fill", "none");
+  track.setAttribute("stroke-linecap", "round");
+  track.setAttribute("class", "ov-gauge-track");
+  svg.append(track);
+
+  if (level === "unknown" || ratio === null || !Number.isFinite(ratio)) {
+    const unknown = svgNode("path");
+    unknown.setAttribute("d", GAUGE_ARC_PATH);
+    unknown.setAttribute("pathLength", "100");
+    unknown.setAttribute("fill", "none");
+    unknown.setAttribute("stroke-dasharray", "4 4");
+    unknown.setAttribute("class", "ov-gauge-arc ov-gauge-unknown");
+    unknown.dataset.empty = "true";
+    svg.append(unknown);
+  } else {
+    const clamped = Math.max(0, Math.min(1, ratio));
+    const pct = clamped === 0 ? 0 : Math.max(2, clamped * 100);
+    if (pct > 0) {
+      const arc = svgNode("path");
+      arc.setAttribute("d", GAUGE_ARC_PATH);
+      arc.setAttribute("pathLength", "100");
+      arc.setAttribute("fill", "none");
+      arc.setAttribute("stroke-linecap", "round");
+      arc.setAttribute("stroke-dasharray", `${pct.toFixed(1)} 100`);
+      arc.setAttribute("class", `ov-gauge-arc ov-gauge-${level}`);
+      svg.append(arc);
+    }
+  }
+
+  const valNode = svgNode("text");
+  valNode.setAttribute("x", "60");
+  valNode.setAttribute("y", "62");
+  valNode.setAttribute("text-anchor", "middle");
+  valNode.setAttribute("class", "ov-gauge-value");
+  valNode.textContent = valueText;
+  svg.append(valNode);
+
+  const labelEl = el("span", "ov-gauge-label", label);
+  const caption = el("figcaption", "ov-gauge-sub", subText);
+  const figure = el("figure", "ov-gauge-tile", svg, labelEl, caption);
+  figure.dataset.level = level;
+  figure.title = ariaLabel;
+  return figure;
 }
 
 /** Draw only a known fraction with a positive denominator; callers label other states. */
@@ -48,12 +213,13 @@ export function segmentedBar(label: string, segments: readonly SegmentItem[], he
   const svg = chartSvg(label, 1000, height);
   svg.setAttribute("class", "seg-strip-svg");
   if (total === 0n) {
+    svg.dataset.empty = "true";
     const empty = svgNode("rect");
     empty.setAttribute("x", "0");
     empty.setAttribute("y", "0");
     empty.setAttribute("width", "1000");
     empty.setAttribute("height", String(height));
-    empty.setAttribute("class", "seg-muted");
+    empty.setAttribute("class", "seg-empty");
     svg.append(empty);
     return svg;
   }
@@ -138,7 +304,7 @@ function quotaMeter(held: string, maximum: string, unit: string, label: string, 
   const meter = el("span", "ov-stat ov-quota-meter",
     el("span", "ov-quota-head",
       el("strong", "ov-num", shown(held)),
-      pct !== null ? el("span", `ov-quota-pct mono`, `${pct}\u00a0%`) : null),
+      pct !== null ? el("span", `ov-quota-pct mono`, `${pct}%`) : null),
     el("span", "ov-stat-label", `${label} ${shown(maximum)}`));
   if (level) meter.dataset.level = level;
   const exactLabel = `Réservation de ${exact(held)} sur ${exact(maximum)}`;

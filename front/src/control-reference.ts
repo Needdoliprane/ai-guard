@@ -7,6 +7,7 @@ const nouns = { session: "de session", worker: "du worker", broker: "du broker",
 /** Callers supply a published identifier from the current authorized projection. */
 export function copyReference(kind: ReferenceKind, value: string) {
   const label = bdi(value, "mono control-reference-value");
+  label.title = value;
   const group = el("span", "control-reference", label);
   if (!globalThis.navigator?.clipboard?.writeText) return group;
   const copy = el("button", "reference-copy", icon("copy"));

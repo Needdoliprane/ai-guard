@@ -7,6 +7,7 @@ import { HumanContractError } from "./human-model.ts";
 import { OidcSession, OidcSessionError } from "./oidc-session.ts";
 import { FRONTEND_IDENTITY } from "./frontend-version.ts";
 import { buildIdentityFooter } from "./build-identity-view.ts";
+import { loginHeroSection } from "./login-hero.ts";
 
 const root = document.querySelector<HTMLDivElement>("#app")!;
 let humanSession: HumanDashboard | null = null;
@@ -221,11 +222,7 @@ function login(message = "", tone: "error" | "info" = "error", returnToSso = fal
       el(
         "main",
         "login-content",
-        el(
-          "section",
-          "login-story",
-          el("h1", "", "Connexion"),
-        ),
+        loginHeroSection(),
         el(
           "section",
           "login-card",
@@ -234,7 +231,7 @@ function login(message = "", tone: "error" | "info" = "error", returnToSso = fal
           el(
             "div",
             "login-note",
-            icon("shield"),
+            icon("shieldCheck"),
             el(
               "p",
               "",
@@ -242,8 +239,6 @@ function login(message = "", tone: "error" | "info" = "error", returnToSso = fal
             ),
           ),
         ),
-        el("p", "login-lead",
-          "Le contrôle vérifie vos droits et ouvre vos espaces autorisés."),
       ),
       el(
         "footer",
