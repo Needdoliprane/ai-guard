@@ -422,11 +422,15 @@ fn validate_helper_environment_for(
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
     struct Environment {
+        #[serde(default)]
+        id: Option<String>,
         config: Values,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
     struct Values {
+        #[serde(default)]
+        hostname: Option<String>,
         env: Vec<String>,
     }
     const ALLOWED: &[&str] = &[
@@ -441,9 +445,23 @@ fn validate_helper_environment_for(
     ];
     let environment: Environment =
         serde_json::from_slice(bytes).map_err(|_| RelayExecError::Profile)?;
+    // Podman injects `HOSTNAME=<first 12 hex chars of container Id>` into
+    // `Config.Env` on container start alongside `container=podman`. Accept that
+    // exact public container-ID prefix only when `container=podman`, a valid
+    // immutable container `Id`, and a matching `Config.Hostname` all agree.
+    let podman_hostname = environment
+        .config
+        .env
+        .iter()
+        .any(|entry| entry == "container=podman")
+        .then_some(environment.id.as_deref())
+        .flatten()
+        .filter(|id| valid_immutable_id(id) && id.len() >= 12)
+        .map(|id| &id[..12])
+        .filter(|prefix| environment.config.hostname.as_deref() == Some(*prefix));
     let mut seen = std::collections::HashSet::new();
     if environment.config.env.len()
-        > ALLOWED.len() + EMPTY_EXEC_ENV.len() + 2 + required_environment.len()
+        > ALLOWED.len() + EMPTY_EXEC_ENV.len() + 3 + required_environment.len()
         || environment.config.env.iter().any(|entry| {
             let Some((key, value)) = entry.split_once('=') else {
                 return true;
@@ -455,6 +473,7 @@ fn validate_helper_environment_for(
                 && !EMPTY_EXEC_ENV.contains(&key)
                 && !(key == "NODE_VERSION" && short_version(value, Some("24")))
                 && !(key == "YARN_VERSION" && short_version(value, Some("1")))
+                && !(key == "HOSTNAME" && podman_hostname == Some(value))
                 && !required_environment
                     .iter()
                     .any(|(name, expected)| *name == key && expected.as_str() == value)

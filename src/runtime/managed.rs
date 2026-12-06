@@ -3352,9 +3352,20 @@ mod log_policy_tests {
         reordered["HostConfig"]["Tmpfs"]["/home/agent"] =
             json!("nodev,rprivate,U,mode=700,nosuid,size=65536k");
         validate_configuration(&worker, &bytes(&reordered), RuntimeKind::Podman).unwrap();
+        let mut resolved = observed.clone();
+        resolved["HostConfig"]["Tmpfs"]["/home/agent"] =
+            json!("size=64m,mode=0700,uid=1000,gid=1000,nosuid,nodev,rprivate");
+        validate_configuration(&worker, &bytes(&resolved), RuntimeKind::Podman).unwrap();
+        assert_eq!(
+            configuration_fingerprint(&bytes(&observed), 3, RuntimeKind::Podman),
+            configuration_fingerprint(&bytes(&resolved), 3, RuntimeKind::Podman)
+        );
         for (mount, options) in [
             ("/home/agent", home.replace(",U", "")),
             ("/home/agent", home.replace(",U", ",U=false")),
+            ("/home/agent", home.replace(",U", ",uid=0,gid=0")),
+            ("/home/agent", home.replace(",U", ",uid=1000")),
+            ("/home/agent", home.replace(",U", ",gid=1000")),
             ("/home/agent", home.replace("64m", "65m")),
             ("/home/agent", home.replace("0700", "0755")),
             ("/home/agent", home.replace("nosuid", "suid")),
@@ -3711,12 +3722,33 @@ fn valid_podman_tmpfs(options: &str, size: u64, mode: u32, flags: &[&str]) -> bo
 }
 
 fn valid_podman_home_mount(options: &str) -> bool {
-    valid_podman_tmpfs(
+    if valid_podman_tmpfs(
         options,
         64 * 1024 * 1024,
         0o700,
         &["U", "nosuid", "nodev", "rprivate"],
-    )
+    ) {
+        return true;
+    }
+    // Podman 6.1 resolves `U` to the container's configured `uid=1000,gid=1000`
+    // ownership on first start (matching `configuration_fingerprint`).
+    let Some(mut parsed) = parse_tmpfs_options(options) else {
+        return false;
+    };
+    let measured_size = parsed.remove("size").flatten().and_then(parse_memory_size);
+    let measured_mode = parsed
+        .remove("mode")
+        .flatten()
+        .and_then(|value| u32::from_str_radix(value, 8).ok());
+    let uid = parsed.remove("uid").flatten();
+    let gid = parsed.remove("gid").flatten();
+    let flags = ["nosuid", "nodev", "rprivate"];
+    measured_size == Some(64 * 1024 * 1024)
+        && measured_mode == Some(0o700)
+        && uid == Some("1000")
+        && gid == Some("1000")
+        && parsed.len() == flags.len()
+        && flags.iter().all(|flag| parsed.get(flag) == Some(&None))
 }
 
 fn valid_tmpfs(

@@ -279,10 +279,67 @@ fn inherited_environment_is_closed_instead_of_assumed_clean() {
         json!(["NODE_VERSION=24.00.1"]),
         json!(["YARN_VERSION=1.22.22-secret"]),
         json!(["OPENAI_API_KEY=first", "OPENAI_API_KEY=second"]),
+        json!(["HOSTNAME=b0c60779ac59"]),
+        json!(["container=podman", "HOSTNAME=secret-canary"]),
     ] {
         let error = validate_helper_environment(&input(env)).unwrap_err();
         assert_eq!(error, RelayExecError::Profile);
         assert!(!format!("{error:?} {error}").contains("secret-canary"));
+    }
+
+    // Podman runtime injects HOSTNAME=<first 12 hex chars of container Id>
+    // alongside container=podman. Accept only when Id, Config.Hostname and
+    // container=podman all match the immutable container ID prefix.
+    let podman_id = "b0c60779ac5964ce3f3e7869da46625180537345d925e9c0f7dd9080019a57ee";
+    let podman_ok = serde_json::to_vec(&json!({
+        "Id": podman_id,
+        "Config": {
+            "Hostname": "b0c60779ac59",
+            "Env": [
+                "HOME=/home/agent",
+                "container=podman",
+                "HOSTNAME=b0c60779ac59"
+            ]
+        }
+    }))
+    .unwrap();
+    validate_helper_environment(&podman_ok).unwrap();
+
+    for bad_podman in [
+        // Missing container=podman marker
+        json!({
+            "Id": podman_id,
+            "Config": { "Hostname": "b0c60779ac59", "Env": ["HOSTNAME=b0c60779ac59"] }
+        }),
+        // Mismatched HOSTNAME vs container Id prefix
+        json!({
+            "Id": podman_id,
+            "Config": {
+                "Hostname": "deadbeefcafe",
+                "Env": ["container=podman", "HOSTNAME=deadbeefcafe"]
+            }
+        }),
+        // Mismatched Config.Hostname vs Env HOSTNAME
+        json!({
+            "Id": podman_id,
+            "Config": {
+                "Hostname": "deadbeefcafe",
+                "Env": ["container=podman", "HOSTNAME=b0c60779ac59"]
+            }
+        }),
+        // Non-immutable Id
+        json!({
+            "Id": "short-id",
+            "Config": {
+                "Hostname": "short-id",
+                "Env": ["container=podman", "HOSTNAME=short-id"]
+            }
+        }),
+    ] {
+        assert_eq!(
+            validate_helper_environment(&serde_json::to_vec(&bad_podman).unwrap()),
+            Err(RelayExecError::Profile)
+        );
     }
 }
 

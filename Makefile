@@ -32,13 +32,17 @@ ifeq ($(HOST_OS),Darwin)
   DETECTED_CPUS        := $(shell sysctl -n hw.ncpu 2>/dev/null || echo 2)
   # macOS livre /usr/bin/openssl = LibreSSL 3.3 (incompatible -noenc). Préférer OpenSSL 3 Homebrew.
   OPENSSL_BIN          ?= $(shell for p in /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl /opt/homebrew/bin/openssl /usr/local/bin/openssl; do [ -x "$$p" ] && echo "$$p" && break; done || command -v openssl || true)
+  # Podman Desktop sur macOS installe souvent dans /opt/podman/bin/podman.
+  PODMAN_BIN           ?= $(shell for p in /opt/podman/bin/podman /opt/homebrew/bin/podman /usr/local/bin/podman; do [ -x "$$p" ] && echo "$$p" && break; done || command -v podman 2>/dev/null || true)
   # Podman sur macOS passe par la VM Podman Machine (socket Unix explicite pour agentsandbox).
-  PODMAN_ENDPOINT      ?= $(shell if command -v podman >/dev/null 2>&1; then sock=$$(podman machine inspect --format '{{.ConnectionInfo.PodmanSocket.Path}}' 2>/dev/null | head -n 1); if [ -n "$$sock" ]; then printf 'unix://%s' "$$sock"; else printf 'unix://%s/.local/share/containers/podman/machine/podman.sock' "$(HOME)"; fi; fi)
+  # Vérifie que le socket retourné par `podman machine inspect` existe réellement (insensible à TMPDIR), sinon utilise le lien symbolique stable ~/.local/share/containers/podman/machine/podman.sock.
+  PODMAN_ENDPOINT      ?= $(shell if [ -n "$(PODMAN_BIN)" ] && [ -x "$(PODMAN_BIN)" ]; then sock=$$("$(PODMAN_BIN)" machine inspect --format '{{.ConnectionInfo.PodmanSocket.Path}}' 2>/dev/null | head -n 1); home_sock="$(HOME)/.local/share/containers/podman/machine/podman.sock"; if [ -n "$$sock" ] && [ -S "$$sock" ]; then printf 'unix://%s' "$$sock"; elif [ -S "$$home_sock" ]; then printf 'unix://%s' "$$home_sock"; elif [ -n "$$sock" ]; then printf 'unix://%s' "$$sock"; else printf 'unix://%s' "$$home_sock"; fi; fi)
   DOCKER_ROOTFUL_HINT  := Sur macOS (Docker Desktop est rootful), relancez avec : ALLOW_ROOTFUL=1
 else ifeq ($(HOST_OS),Linux)
   HOST_LABEL           := Linux ($(HOST_ARCH))
   DETECTED_CPUS        := $(shell nproc 2>/dev/null || echo 2)
   OPENSSL_BIN          ?= $(shell command -v openssl 2>/dev/null || true)
+  PODMAN_BIN           ?= $(shell command -v podman 2>/dev/null || true)
   # Sur Linux, Podman rootless utilise son socket utilisateur natif sans VM (surchargeable via PODMAN_ENDPOINT).
   PODMAN_ENDPOINT      ?=
   DOCKER_ROOTFUL_HINT  := Sur Linux, utilisez Docker rootless ou ajoutez ALLOW_ROOTFUL=1 pour un daemon rootful
@@ -46,6 +50,7 @@ else
   HOST_LABEL           := $(HOST_OS) ($(HOST_ARCH))
   DETECTED_CPUS        := 2
   OPENSSL_BIN          ?= $(shell command -v openssl 2>/dev/null || true)
+  PODMAN_BIN           ?= $(shell command -v podman 2>/dev/null || true)
   PODMAN_ENDPOINT      ?=
   DOCKER_ROOTFUL_HINT  := Ajoutez ALLOW_ROOTFUL=1 si votre moteur de conteneurs n'est pas en mode rootless
 endif
@@ -53,10 +58,16 @@ endif
 # Parallélisme borné pour les builds conteneurs (au plus 4 pour préserver la RAM des VMs locales)
 BUILD_JOBS             ?= $(shell n=$(DETECTED_CPUS); if [ "$$n" -gt 4 ] 2>/dev/null; then echo 4; elif [ "$$n" -lt 1 ] 2>/dev/null; then echo 1; else echo "$$n"; fi)
 
-ifneq ($(strip $(PODMAN_ENDPOINT)),)
-  PODMAN_ENDPOINT_FLAG := --runtime-endpoint "$(PODMAN_ENDPOINT)"
+ifneq ($(strip $(PODMAN_BIN)),)
+  PODMAN_PROGRAM_FLAG  := --runtime-program "$(PODMAN_BIN)"
 else
-  PODMAN_ENDPOINT_FLAG :=
+  PODMAN_PROGRAM_FLAG  :=
+endif
+
+ifneq ($(strip $(PODMAN_ENDPOINT)),)
+  PODMAN_ENDPOINT_FLAG := $(PODMAN_PROGRAM_FLAG) --runtime-endpoint "$(PODMAN_ENDPOINT)"
+else
+  PODMAN_ENDPOINT_FLAG := $(PODMAN_PROGRAM_FLAG)
 endif
 
 # ---------------------------------------------------------------------------
@@ -222,8 +233,8 @@ check-prereqs:
 	  printf '  - openssl: absent (OpenSSL 3 requis uniquement pour MySQL QA)\n'; \
 	fi; \
 	if command -v docker >/dev/null 2>&1; then printf '  - docker : %s\n' "$$(docker --version)"; else printf '  - docker : absent\n'; fi; \
-	if command -v podman >/dev/null 2>&1; then \
-	  printf '  - podman : %s' "$$(podman --version)"; \
+	if [ -n "$(PODMAN_BIN)" ] && [ -x "$(PODMAN_BIN)" ]; then \
+	  printf '  - podman : %s (%s)' "$$("$(PODMAN_BIN)" --version)" "$(PODMAN_BIN)"; \
 	  if [ -n "$(PODMAN_ENDPOINT)" ]; then printf ' (endpoint: %s)' "$(PODMAN_ENDPOINT)"; fi; \
 	  printf '\n'; \
 	else \
@@ -259,8 +270,8 @@ check-docker: build-cli
 
 check-podman: build-cli
 	@set -eu; \
-	command -v podman >/dev/null 2>&1 || { printf '[ERREUR] podman introuvable dans le PATH.\n' >&2; exit 1; }; \
-	podman compose version >/dev/null 2>&1 || { printf '[ERREUR] podman compose introuvable (installez podman-compose ou docker-compose compatible).\n' >&2; exit 1; }; \
+	[ -n "$(PODMAN_BIN)" ] && [ -x "$(PODMAN_BIN)" ] || { printf '[ERREUR] podman introuvable (PATH ni /opt/podman/bin/podman).\n' >&2; exit 1; }; \
+	"$(PODMAN_BIN)" compose version >/dev/null 2>&1 || { printf '[ERREUR] podman compose introuvable (installez podman-compose ou docker-compose compatible).\n' >&2; exit 1; }; \
 	printf '[prereqs] Diagnostic moteur Podman (agentsandbox doctor, %s)...\n' "$(HOST_LABEL)"; \
 	"$(AIGUARD_BIN)" doctor --runtime podman $(PODMAN_ENDPOINT_FLAG) $(ROOTFUL_FLAG) || { \
 	  if [ "$(HOST_OS)" = "Darwin" ]; then \
@@ -279,7 +290,7 @@ build-images-docker: check-docker
 build-images-podman: check-podman
 	@set -eu; \
 	printf '[build] Construction des images locales Podman (agentsandbox build)...\n'; \
-	"$(AIGUARD_BIN)" build --runtime podman --source . $(PODMAN_ENDPOINT_FLAG) $(ROOTFUL_FLAG)
+	"$(AIGUARD_BIN)" build --runtime podman --source . $(PODMAN_PROGRAM_FLAG) $(ROOTFUL_FLAG)
 
 # ---------------------------------------------------------------------------
 # 2. Hôte natif SQLite Store15 (sans conteneur — le plus rapide pour tester l'UI & l'API)
@@ -411,7 +422,7 @@ podman-local-sqlite: build-images-podman
 	if [ ! -d "$(CFG_PODMAN_SQLITE)/native-local" ]; then \
 	  printf '[up] Première initialisation + démarrage pile Podman (%s)...\n' "$(STACK_PODMAN_SQLITE)"; \
 	  "$(AIGUARD_BIN)" up --runtime podman --source . \
-	    $(PODMAN_ENDPOINT_FLAG) \
+	    $(PODMAN_PROGRAM_FLAG) \
 	    --config-dir "$(CFG_PODMAN_SQLITE)" \
 	    --stack-name "$(STACK_PODMAN_SQLITE)" \
 	    --gateway-port "$(GATEWAY_PORT)" \
@@ -423,7 +434,7 @@ podman-local-sqlite: build-images-podman
 	else \
 	  printf '[up] Réouverture sûre de la pile Podman existante (%s)...\n' "$(STACK_PODMAN_SQLITE)"; \
 	  "$(AIGUARD_BIN)" up --runtime podman --source . \
-	    $(PODMAN_ENDPOINT_FLAG) \
+	    $(PODMAN_PROGRAM_FLAG) \
 	    --config-dir "$(CFG_PODMAN_SQLITE)" \
 	    --stack-name "$(STACK_PODMAN_SQLITE)" \
 	    --gateway-port "$(GATEWAY_PORT)" \
@@ -595,20 +606,20 @@ podman-local-sso: check-podman
 	  printf '[AVERTISSEMENT] Ajoutez "127.0.0.1 %s" à /etc/hosts avant connexion navigateur.\n' "$(SSO_IDP_HOST)"; \
 	fi; \
 	mkdir -m 0700 -p "$(AIGUARD_CONFIG)" "$(CFG_PODMAN_SSO)"; \
-	podman build --build-arg CARGO_BUILD_JOBS="$(BUILD_JOBS)" -f images/control.Dockerfile -t "$(SSO_CONTROL_IMAGE)" .; \
-	podman build -f deploy/keycloak-demo/Dockerfile -t "$(SSO_IDP_IMAGE)" deploy/keycloak-demo; \
+	"$(PODMAN_BIN)" build --build-arg CARGO_BUILD_JOBS="$(BUILD_JOBS)" -f images/control.Dockerfile -t "$(SSO_CONTROL_IMAGE)" .; \
+	"$(PODMAN_BIN)" build -f deploy/keycloak-demo/Dockerfile -t "$(SSO_IDP_IMAGE)" deploy/keycloak-demo; \
 	envf="$(CFG_PODMAN_SSO)/sso.env"; \
 	if [ ! -f "$$envf" ]; then cp .env.exemple.local-keycloak-sso "$$envf"; chmod 0600 "$$envf"; fi; \
-	podman compose --env-file "$$envf" -p "$(STACK_PODMAN_IDP)" -f deploy/keycloak-demo/compose.yaml --profile keycloak-demo-http \
+	"$(PODMAN_BIN)" compose --env-file "$$envf" -p "$(STACK_PODMAN_IDP)" -f deploy/keycloak-demo/compose.yaml --profile keycloak-demo-http \
 	  up -d --no-build --pull never keycloak-demo keycloak-demo-ingress; \
-	id_net=$$(podman network ls --filter "label=com.docker.compose.project=$(STACK_PODMAN_IDP)" --format '{{.Name}}' | grep 'identity_demo' | head -n 1); \
+	id_net=$$("$(PODMAN_BIN)" network ls --filter "label=com.docker.compose.project=$(STACK_PODMAN_IDP)" --format '{{.Name}}' | grep 'identity_demo' | head -n 1); \
 	[ -n "$$id_net" ] || { printf '[ERREUR] Réseau interne identity_demo introuvable sous Podman pour %s\n' "$(STACK_PODMAN_IDP)" >&2; exit 1; }; \
 	if [ ! -f "$(CFG_PODMAN_SSO)/.prepared" ]; then \
-	  AI_GUARD_SSO_IDENTITY_NETWORK="$$id_net" podman compose --env-file "$$envf" -p "$(STACK_PODMAN_SSO)" -f deploy/podman/compose.sso.yaml --profile sso-prepare \
+	  AI_GUARD_SSO_IDENTITY_NETWORK="$$id_net" "$(PODMAN_BIN)" compose --env-file "$$envf" -p "$(STACK_PODMAN_SSO)" -f deploy/podman/compose.sso.yaml --profile sso-prepare \
 	    run --no-deps --pull never -T setup setup prepare --input - --output-dir /data/installation --demo-defaults < docs/setup/sso/examples/local-demo.json; \
 	  printf 'prepared\n' >"$(CFG_PODMAN_SSO)/.prepared"; \
 	fi; \
-	AI_GUARD_SSO_IDENTITY_NETWORK="$$id_net" podman compose --env-file "$$envf" -p "$(STACK_PODMAN_SSO)" -f deploy/podman/compose.sso.yaml \
+	AI_GUARD_SSO_IDENTITY_NETWORK="$$id_net" "$(PODMAN_BIN)" compose --env-file "$$envf" -p "$(STACK_PODMAN_SSO)" -f deploy/podman/compose.sso.yaml \
 	  up -d --no-build --pull never gateway dashboard ingress; \
 	printf '\n================================================================================\n'; \
 	printf '  [OK] Environnement PODMAN LOCAL SSO KEYCLOAK (DEMO LOOPBACK) démarré\n'; \
@@ -795,9 +806,9 @@ status:
 	  printf '\n--- Conteneurs Docker (projets ai-guard) ---\n'; \
 	  docker ps --filter "label=com.docker.compose.project" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' | grep -E 'NAMES|agentsandbox|ai-guard|mysql' || true; \
 	fi; \
-	if command -v podman >/dev/null 2>&1; then \
+	if [ -n "$(PODMAN_BIN)" ] && [ -x "$(PODMAN_BIN)" ]; then \
 	  printf '\n--- Conteneurs Podman ---\n'; \
-	  podman ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' 2>/dev/null || true; \
+	  "$(PODMAN_BIN)" ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' 2>/dev/null || true; \
 	fi
 
 verify-audit: build-cli
@@ -857,9 +868,9 @@ down-docker-local-sqlite:
 down-podman-local-sqlite:
 	@set -eu; \
 	if [ -x "$(AIGUARD_BIN)" ] && [ -d "$(CFG_PODMAN_SQLITE)" ]; then \
-	  "$(AIGUARD_BIN)" down --runtime podman --source . $(PODMAN_ENDPOINT_FLAG) --config-dir "$(CFG_PODMAN_SQLITE)" --stack-name "$(STACK_PODMAN_SQLITE)"; \
-	else \
-	  podman compose -p "$(STACK_PODMAN_SQLITE)" -f deploy/podman/compose.yaml stop 2>/dev/null || true; \
+	  "$(AIGUARD_BIN)" down --runtime podman --source . $(PODMAN_PROGRAM_FLAG) --config-dir "$(CFG_PODMAN_SQLITE)" --stack-name "$(STACK_PODMAN_SQLITE)"; \
+	elif [ -n "$(PODMAN_BIN)" ] && [ -x "$(PODMAN_BIN)" ]; then \
+	  "$(PODMAN_BIN)" compose -p "$(STACK_PODMAN_SQLITE)" -f deploy/podman/compose.yaml stop 2>/dev/null || true; \
 	fi; \
 	printf '[down] Pile Podman %s arrêtée (volume audit_data conservé).\n' "$(STACK_PODMAN_SQLITE)"
 
@@ -880,9 +891,9 @@ down-docker-local-sso:
 down-podman-local-sso:
 	@set -eu; \
 	envf="$(CFG_PODMAN_SSO)/sso.env"; \
-	if [ -f "$$envf" ]; then \
-	  AI_GUARD_SSO_IDENTITY_NETWORK=placeholder podman compose --env-file "$$envf" -p "$(STACK_PODMAN_SSO)" -f deploy/podman/compose.sso.yaml stop ingress dashboard gateway 2>/dev/null || true; \
-	  podman compose --env-file "$$envf" -p "$(STACK_PODMAN_IDP)" -f deploy/keycloak-demo/compose.yaml --profile keycloak-demo-http stop 2>/dev/null || true; \
+	if [ -f "$$envf" ] && [ -n "$(PODMAN_BIN)" ] && [ -x "$(PODMAN_BIN)" ]; then \
+	  AI_GUARD_SSO_IDENTITY_NETWORK=placeholder "$(PODMAN_BIN)" compose --env-file "$$envf" -p "$(STACK_PODMAN_SSO)" -f deploy/podman/compose.sso.yaml stop ingress dashboard gateway 2>/dev/null || true; \
+	  "$(PODMAN_BIN)" compose --env-file "$$envf" -p "$(STACK_PODMAN_IDP)" -f deploy/keycloak-demo/compose.yaml --profile keycloak-demo-http stop 2>/dev/null || true; \
 	fi; \
 	printf '[down] Pile Podman SSO (%s / %s) arrêtée (volumes conservés).\n' "$(STACK_PODMAN_SSO)" "$(STACK_PODMAN_IDP)"
 
