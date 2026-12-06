@@ -82,6 +82,7 @@ mounted-secrets
 
 # Documentation, configuration, deployment, tests and tooling are not inputs.
 *.md
+Makefile
 config
 deploy
 docs
