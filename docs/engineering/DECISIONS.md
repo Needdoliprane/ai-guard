@@ -2,6 +2,27 @@
 
 Journal de décisions datées, distinct des preuves de livraison. Les compléments les plus récents remplacent les choix antérieurs incompatibles ; les entrées historiques restent conservées. Les exigences actuelles d'identité, de configuration et de découverte sont regroupées dans le [contrat canonique](../sso.md), celles des vues dans [ui.md](../ui.md). L'avancement est dans [CURRENT_STATE.md](CURRENT_STATE.md), avec les résultats de [VALIDATION.md](VALIDATION.md).
 
+## 6 décembre 2026 — socle d'exécution universel AI-Guard + Unleash (AIFM, Hector B2C/B2B et Local Pro)
+
+Par décision du mainteneur du 6 décembre 2026 (arbitrage complet `/grill-me`, 6 branches), **`ai-guard` et `Unleash` deviennent le socle universel d'exécution agentique, de sandboxing, de décision d'actions (`GuardPort v1.1` + Jev) et de contrôle réseau (`Egress Control`)** commun à **AIFM**, **Hector On-Premise (`edition-aifm-onprem`)**, **Hector Cloud B2C (`edition-cloud-b2c`)** et **`Hector Local Pro`**, en complément de la voie rapide RAG directe (`AIFM C10/C11/C14`).
+
+1. **Ancrages de gouvernance co-versionnés (4 dépôts séparés)** :
+   - `ovpt-aifm@0a2d7c5c2e3a27ddb61e09cd7e02cf1b5084f5b4` (`docs/adr/0011-socle-execution-ai-guard-unleash.md`, `docs/specs/worker-execution-v2.md`, tickets `AIFM-031` et `AIFM-032`, mandat amont `docs/agents/prompt-ai-guard-execution-v2.md`) ;
+   - `ovpt-hector@b7c015d1a374c9384c84b14ff68029e38408a42e` (`docs/adr/0007-hector-front-b2c-sur-aifm.md`) ;
+   - `Unleash@0c11887f56e8e0aad28d39539d306565909e4da7` (`.claude/architecture/adr/ADR-25-universal-aifm-hector-execution.md`, `.claude/specs/worker-missions-v2.md`).
+2. **Invariants `AGENTS.md` strictement préservés** :
+   - **Autonomie Mode 1 Standalone (Apache-2.0)** inchangée sans `--aifm-config` ni `--guard-v1-config` (`owned_sources` SQLite Store15/16 et MySQL owned 14/15 sans DDL supplémentaire, `/api/v1/installations/*` et `/v1/*` fermés `404` sans en-tête `Allow`).
+   - **Worker Zero-Secret** : aucune clé API LLM (OpenRouter, BYOM client) ni aucun token OAuth utilisateur ne pénètre jamais dans un Pod ou worker `Unleash` (inférence par relais mTLS `AIFM C14` décompté dans `C11` ; effets externes par `ActionBroker → GuardPort v1.1 + Egress Control → Tool Proxy C15/Hector`).
+   - **Zéro Legacy pré-V1 et honnêteté de qualification** : aucune réintroduction des credentials techniques partagés retirés, conservation intacte des preuves et entrées historiques datées, version produit maintenue à `v0.0.1` sans tag, et **aucune déclaration « production-ready »** — la présente décision est un contrat d'architecture pré-V1 et n'atteste aucune qualification runtime (`G05` et `G11` restent ouverts jusqu'aux preuves réelles sans mocks).
+3. **Binaire unifié `agentsandbox`** : le binaire Rust unique intègre déjà Mode 1 Standalone (`owned_sources`), Mode 2 AIFM (`src/aifm/`, `src/api/aifm.rs`), Mode 3 GuardPort v1/v1.1 (`src/guard_v1/`, `src/api/guard_v1.rs`, `src/guard_v1/approval.rs` + TLS 1.2+/1.3 & mTLS), Egress Control Plane (`src/api/egress.rs`, `src/api/egress_policy.rs`) et Multi-tenancy (`src/tenancy.rs`).
+4. **Feuille de route en 4 lots** :
+   - **Lot 1 (`AIFM-031`, priorité #1)** : alignement de gouvernance, unification sur `main` et remise de la fiche [AIFM_031_HANDOFF.md](AIFM_031_HANDOFF.md) pour le premier banc réel sans mocks (`AIFM C12` + `ai-guard` + `Unleash`) ;
+   - **Lot 2 (`AIFM-031`, `HREQ-28`)** : boucle `GuardPort v1.1 (approval_v1) ↔ AIFM C15`, transition `SUSPENDED_FOR_APPROVAL` avec destruction prouvée du Pod 1 + libération immédiate de quota, reprise sur Pod 2 éphémère (nouvel `Pod UID`), et kill-switch réel sur révocation (`/v1/revocations` / annulation Mode 2) ;
+   - **Lot 3 (`AIFM-032`, `HREQ-03`)** : durcissement Cloud multi-tenant **`1 Pod = 1 tentative`** d'un seul tenant (`gVisor`/`Kata`, zéro réutilisation inter-tenants), warm-pool optionnel de Pods vierges (`< 2–3 s`), et profil egress dédié `unleash-browser` (`web_research`) + relais `C14` (anti-SSRF strict) ;
+   - **Lot 4 (`AIFM-032`, `HCT-098`..`100`)** : profil de confinement local non interactif **`Hector Local Pro`** (macOS Apple Silicon + Linux, Docker/Podman rootless ou Seatbelt/bubblewrap+seccomp) garantissant `allow_external=false`.
+
+Références : [ADR — Socle d'exécution universel AI-Guard + Unleash](ADR_UNIVERSAL_EXECUTION_V2.md) · [Fiche de remise Lot 1 `AIFM-031`](AIFM_031_HANDOFF.md) · [Contrat d'architecture](ARCHITECTURE_CONTRACT.md#socle-dexécution-universel-ai-guard--unleash-décision-du-6-décembre-2026).
+
 ## 2 décembre 2026 — intégration AIFM-023 (Kubernetes, Unleash) et dualité Standalone / composant AIFM
 
 Le mainteneur tranche pour le ticket **`AIFM-023`** l'architecture duale d'ai-guard à partir du **même binaire Rust unique (`agentsandbox`)**, sans fork et sans affaiblissement des invariants V1 :

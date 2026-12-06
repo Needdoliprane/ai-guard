@@ -1,0 +1,143 @@
+# Fiche de remise Lot 1 (`AIFM-031`) — Socle unifié `ai-guard` pour le premier banc réel sans mocks
+
+**Date** : 6 décembre 2026  
+**Destinataires** : Équipes `ovpt-aifm` (`AIFM-031`), `Unleash` (`ADR-25` / `worker-missions.v2`) et coordination d'intégration  
+**Autorité** : [ADR — Socle d'exécution universel AI-Guard + Unleash](ADR_UNIVERSAL_EXECUTION_V2.md) · [Décision du 6 décembre 2026](DECISIONS.md#6-décembre-2026--socle-dexécution-universel-ai-guard--unleash-aifm-hector-b2cb2b-et-local-pro)  
+**Références externes co-ancrées** :
+- `ovpt-aifm@0a2d7c5c2e3a27ddb61e09cd7e02cf1b5084f5b4` (`docs/adr/0011-socle-execution-ai-guard-unleash.md`, `docs/specs/worker-execution-v2.md`, `AIFM-031`, `AIFM-032`)
+- `ovpt-hector@b7c015d1a374c9384c84b14ff68029e38408a42e` (`docs/adr/0007-hector-front-b2c-sur-aifm.md`)
+- `Unleash@0c11887f56e8e0aad28d39539d306565909e4da7` (`.claude/architecture/adr/ADR-25-universal-aifm-hector-execution.md`, `.claude/specs/worker-missions-v2.md`)
+
+> **Statut honnête** : Version produit `v0.0.1` (aucun tag de release créé). Cette fiche prépare la remise technique du **Lot 1** pour exécuter le premier banc d'intégration réel sans mocks (`AIFM C12` + `ai-guard` + `Unleash`). Elle ne constitue **pas** une déclaration « production-ready » et n'atteste aucune exécution du banc croisé (`NOT_RUN`). Les lots 2 (`approval_v1 ↔ C15`, `SUSPENDED_FOR_APPROVAL`, kill-switch réel), 3 (Cloud multi-tenant, warm-pool vierge, egress `unleash-browser`/`C14`) et 4 (`Hector Local Pro`) restent suivis dans [WORK_TRACKING.md](WORK_TRACKING.md).
+
+---
+
+## 1. Empreintes de livraison Lot 1 (à renseigner à la fusion `main`)
+
+| Artefact | Valeur |
+|---|---|
+| Version produit `Cargo.toml` | `0.0.1` (`v0.0.1`, aucun tag créé par ce lot) |
+| Binaire unique livré | `agentsandbox` (Rust ; Apache-2.0 ; Mode 1 Standalone intact sans `--aifm-config` ni `--guard-v1-config`) |
+| Commit `main` fusionné | <!-- TO_FILL_ON_MAIN_MERGE: MAIN_SHA --> |
+| Digest image OCI Linux ARM64 (`agentsandbox-control`) | <!-- TO_FILL_ON_MAIN_MERGE: IMAGE_DIGEST_ARM64 --> |
+| Surfaces intégrées dans le binaire unique | Mode 1 Standalone (`owned_sources`), Mode 2 AIFM (`src/aifm/`, `src/api/aifm.rs`), Mode 3 GuardPort v1/v1.1 (`src/guard_v1/`, `src/api/guard_v1.rs`, `src/guard_v1/approval.rs`), Egress Control Plane (`src/api/egress.rs`, `src/api/egress_policy.rs`), Multi-tenancy (`src/tenancy.rs`) |
+
+---
+
+## 2. Origines HTTPS privées de recette et surfaces exposées
+
+Le binaire `agentsandbox gateway` accepte simultanément `--aifm-config`, `--guard-v1-config` et la terminaison native `tokio-rustls` TLS 1.2+/1.3 + mTLS strict (`--tls-cert`, `--tls-key`, `--mtls-ca-cert`), avec fusion des secrets dans `Redactor` avant ouverture des stores (`SEC-02`, `src/main.rs`).
+
+| Surface | Origine privée de recette | Routes exactes | Authentification & transport |
+|---|---|---|---|
+| **GuardPort v1 / v1.1 (Mode 3)** | `https://127.0.0.1:8443` (défaut `GUARDPORT_PORT=8443`, `GUARDPORT_TLS=1`) | `GET /v1/health`, `GET /v1/capabilities`, `POST /v1/evaluate`, `POST /v1/revocations`, `GET /v1/revocations/{revocation_id}`, `GET /v1/policy/summary`, `GET /v1/audit/{audit_ref}` (+ préfixe optionnel `--guard-v1-prefix`) | TLS 1.2+/1.3 + mTLS strict (`WebPkiClientVerifier` + `mtls_allowed_identities`) + Bearer (`Runner` / `Viewer`) + signature JCS RFC 8785 / HMAC-SHA256. En-têtes : `x-unleash-guard-contract: unleash.guard.v1.1`, `x-unleash-request-id`, `x-unleash-timeout-ms`. |
+| **Mode 2 — Contrôle AIFM** | `https://127.0.0.1:8443/api/v1/installations/{installation_id}/*` (mode unifié TLS/mTLS) ou `http://127.0.0.1:8787/api/v1/installations/{installation_id}/*` (`make native-local-aifm`) | 10 routes : `PUT/GET /policy-revisions/{revision}`, `POST /policy-activations`, `GET /policy-activations/{operation_id}`, `GET /policy-observation`, `POST /mission-operations`, `GET /mission-operations/{operation_id}`, `GET /missions/{mission_id}/admission`, `POST /mission-operations/{operation_id}/cancel`, `POST /mission-operations/{operation_id}/remove` | Credentials machine par fichier `0600` (`read`, `policy_admin`, `mission_operator`) liés au couple `(tenant_id, installation_id)` ; aucune query string acceptée (`400`) ; store SQLite compagnon `<state_dir>/aifm_control.sqlite` isolé de Store15/16. |
+| **Egress Control Plane** | `https://127.0.0.1:8443/api/v1/egress/*` (ou origine gateway configurée) | Contrôle / permis durables (`src/api/egress.rs`) : `POST /api/v1/egress/channel-openings`, `POST /api/v1/egress/connect-permits`, `POST /api/v1/egress/decisions`, `POST /api/v1/egress/observations`, `POST /api/v1/egress/renewals`, `GET /api/v1/egress/events` ; Administration politique (`src/api/egress_policy.rs`) : `POST /api/v1/egress/policies/{inspect,replace,revoke}` ; Routes broker owned : `/api/v1/owned/brokers/workers/{id}/egress-{channel-openings,connect-permits,decisions,observations,renewals}` | Décisions durables commises dans l'audit du tenant avant réponse (`503` fail-closed si audit indisponible) ; administration par identité humaine nominative (`ApproveEgress`). |
+| **Mode 1 — Standalone (baseline)** | `http://127.0.0.1:8787` (gateway) · `http://127.0.0.1:4000` (dashboard) | `/healthz`, `/api/v1/status`, `/api/v1/human/*`, `/auth/oidc/*`, `/api/v1/owned/brokers/*` | Sans `--aifm-config` ni `--guard-v1-config`, `/api/v1/installations/*` et `/v1/*` renvoient `404` uniforme sans en-tête `Allow`. |
+
+---
+
+## 3. Commandes de démarrage exactes (CLI unifié et `Makefile`)
+
+### 3.1 Démarrage unifié CLI (Mode 1 + Mode 2 AIFM + Mode 3 GuardPort v1.1 en HTTPS mTLS sur `127.0.0.1:8443`)
+
+Initialiser d'abord un store SQLite natif (`owned_sources`, Store15) dans un répertoire privé `0700` hors dépôt (`$BENCH_DIR`, par exemple `/var/lib/ai-guard/bench-aifm-031` ou `$HOME/.ai-guard-dev/bench-aifm-031`) :
+
+```sh
+umask 077
+mkdir -m 0700 -p "$BENCH_DIR"/{native,state,secrets,pki,k8s}
+
+agentsandbox human-sources initialize-native \
+  --output-dir "$BENCH_DIR/native" \
+  --tenant-id "$TENANT_ID" \
+  --initial-operator-name "Bench Operator" \
+  --initial-operator-organization "OVPT Bench" \
+  --initial-operator-capabilities "read-metadata,read-content,export,read-tenant-metadata,manage-memberships,manage-grants,read-broker-registry,read-worker-registry,approve-launch,read-memberships,read-configuration,launch-session,send-session-message,approve-egress,stop-session,settle-execution"
+```
+
+Démarrer ensuite le gateway unifié exposant simultanément Mode 2 (`/api/v1/installations/{installation_id}/*`), Mode 3 GuardPort v1/v1.1 (`/v1/*`) et l'Egress Control Plane (`/api/v1/egress/*`) sur `https://127.0.0.1:8443` en TLS 1.3 + mTLS strict :
+
+```sh
+agentsandbox gateway \
+  --listen 127.0.0.1:8443 \
+  --tenants-file "$BENCH_DIR/native/tenants.json" \
+  --human-sources-manifest "$BENCH_DIR/native/closure/manifest.json" \
+  --human-control-config-revision 1 \
+  --policy "$BENCH_DIR/policy.json" \
+  --jev-backend rust-rules \
+  --aifm-config "$BENCH_DIR/aifm-config.json" \
+  --guard-v1-config "$BENCH_DIR/guard-v1.json" \
+  --tls-cert "$BENCH_DIR/pki/server.crt" \
+  --tls-key "$BENCH_DIR/pki/server.key" \
+  --mtls-ca-cert "$BENCH_DIR/pki/ca.crt"
+```
+
+*(Pour activer le juge Jev TypeSafe réel à la place de `rust-rules`, remplacer `--jev-backend rust-rules` par `--jev-backend typesafe` avec la référence de clé Bearer conforme au contrat Jev et `jev_max_timeout_ms <= 4500` dans `guard-v1.json`.)*
+
+Vérifications rapides en mTLS après démarrage :
+
+```sh
+# 1. Santé GuardPort v1.1 (mTLS + Bearer Runner)
+curl -sS --cacert "$BENCH_DIR/pki/ca.crt" \
+  --cert "$BENCH_DIR/pki/client.crt" --key "$BENCH_DIR/pki/client.key" \
+  -H "Authorization: Bearer $(cat "$BENCH_DIR/secrets/runner.token")" \
+  -H "x-unleash-guard-contract: unleash.guard.v1.1" \
+  https://127.0.0.1:8443/v1/health
+
+# 2. Observation live de la politique Mode 2 AIFM (mTLS + Bearer aifm-read)
+curl -sS --cacert "$BENCH_DIR/pki/ca.crt" \
+  --cert "$BENCH_DIR/pki/client.crt" --key "$BENCH_DIR/pki/client.key" \
+  -H "Authorization: Bearer $(cat "$BENCH_DIR/secrets/aifm-read.token")" \
+  "https://127.0.0.1:8443/api/v1/installations/$AIFM_INSTALLATION_ID/policy-observation"
+```
+
+### 3.2 Cibles `Makefile` de recette locale rapide
+
+Le `Makefile` racine délègue exclusivement aux binaires Rust (`agentsandbox`, `ai-guard-diagnose`), à `kubectl` et à Compose, avec matériel privé sous `$AIGUARD_CONFIG` (défaut `$HOME/.ai-guard-dev`, mode `0700`) :
+
+| Cible `Makefile` | Usage sur le banc local | Arrêt propre |
+|---|---|---|
+| `make native-local-guardport` | Démarre Mode 3 GuardPort v1/v1.1 + PKI TLS 1.3 / mTLS sur `https://127.0.0.1:8443` (`GUARDPORT_PORT=8443`, `GUARDPORT_TLS=1`) | `make down-native-local-guardport` |
+| `make k8s-local-up` | Provisionne la recette Kubernetes locale multi-tenant (CSI + RWOP + autorités K8s + `agentsandbox kubernetes doctor`) | `make down-k8s-local` |
+| `make native-local-aifm` | Démarre Mode 2 AIFM (`/api/v1/installations/{id}/*` sur `127.0.0.1:8787`) + dashboard (`127.0.0.1:4000`), couplé au cluster K8s si `k8s-local-up` a été exécuté | `make down-native-local-aifm` |
+| `make native-local-sqlite` | Baseline Mode 1 Standalone (SQLite Store15 + dashboard 2026, zéro dépendance AIFM/K8s) | `make down-native-local-sqlite` |
+| `make status` / `make verify-audit` | Contrôle d'état multi-environnements et vérification cryptographique de la chaîne SQLite | — |
+
+---
+
+## 4. Matériel mTLS, jetons et CA requis (`0600` strict, hors dépôt Git)
+
+Tous les fichiers ci-dessous doivent résider dans un répertoire privé `0700` hors dépôt Git (permissions fichiers **`0600`** ; jamais de secret inline dans `aifm-config.json` ni `guard-v1.json`, jamais de clé API LLM ni de token OAuth utilisateur dans l'environnement ou le système de fichiers d'un worker) :
+
+| Catégorie | Chemin relatif sous `$BENCH_DIR` | Mode | Rôle / contrainte |
+|---|---|---|---|
+| **PKI TLS 1.3 / mTLS** | `pki/ca.crt`, `pki/ca.key` | `0600` | CA privée du banc (`basicConstraints=CA:TRUE,pathlen:0`) ; `ca.key` ne quitte jamais le contrôle. |
+| **Certificat serveur** | `pki/server.crt`, `pki/server.key` | `0600` | `extendedKeyUsage=serverAuth`, `subjectAltName=DNS:localhost,IP:127.0.0.1` (ou hôte privé du banc). |
+| **Certificat client mTLS** | `pki/client.crt`, `pki/client.key` | `0600` | `extendedKeyUsage=clientAuth`, SAN DNS/URI ou CN déclaré dans `mtls_allowed_identities` de `guard-v1.json`. |
+| **Config & secrets GuardPort** | `guard-v1.json`, `secrets/hmac.key`, `secrets/runner.token`, `secrets/viewer.token` | `0600` | Schéma fermé `GuardV1Config` ; `hmac.key` partagé avec `unleash-guard-adapter` pour signature RFC 8785 JCS + HMAC-SHA256. |
+| **Config & secrets Mode 2 AIFM** | `aifm-config.json`, `policy.json`, `state/aifm_control.sqlite`, `secrets/aifm-read.token`, `secrets/aifm-policy-admin.token`, `secrets/aifm-mission-operator.token` | `0600` | Schéma fermé `ai-guard.aifm-config.v1` ([exemple public](../examples/aifm-config.example.json)) ; credentials machine strictement chargés via `token_file`. |
+| **Autorité Kubernetes Mode 2** | `k8s/authority.json`, `k8s/ca.pem`, `k8s/api.token` | `0600` | `authority.json` épinglé par `trust_sha256` (empreinte SHA-256 de `k8s/ca.pem`) ; jeton ServiceAccount dédié au contrôle (jamais monté dans les workers). |
+| **Sources humaines `owned_sources`** | `native/tenants.json`, `native/closure/manifest.json`, `native/closure/initial-operator/credential` | `0600` | Store15/16 SQLite natif initialisé par `agentsandbox human-sources initialize-native`. |
+
+---
+
+## 5. Les 5 oracles d'acceptation croisée sans mocks (`AIFM-031`)
+
+Le premier banc d'intégration réel réunit vrai serveur `AIFM C12` + `PostgreSQL 17` + vrai relais `C14`, vrai binaire `ai-guard` (`agentsandbox` unifié) et vrai worker `Unleash` (`dev@100ea958`+, `unleashd`, `unleash`, `unleash-process-host`, `unleash-aifm-bootstrap`). Aucun mock de contrôle n'est admis pour prononcer un `PASS`.
+
+| # | Oracle croisé sans mocks | Critère de succès observable | Dépendance / état |
+|---|---|---|---|
+| **1** | **Exécution nominale `worker-missions.v2` & Worker Zero-Secret (Relais `C14` + Artefact `C07`)** | `ai-guard` admet la mission, observe un `Pod UID` réel vérifié par `ownerReferences` ; le worker `Unleash` exécute la mission via le relais LLM mTLS `AIFM C14` décompté sur le budget `C11` (**zéro clé API LLM et zéro token OAuth** dans l'environnement, la mémoire ou le système de fichiers du Pod) ; le livrable est déposé avec empreinte SHA-256 dans `C07`. | `NOT_RUN` (banc croisé à exécuter après remise Lot 1) |
+| **2** | **Boucle `require_approval` (`GuardPort v1.1 / approval_v1`) → Checkpoint `C12` → Destruction prouvée du Pod 1 (`HREQ-28`)** | `Unleash ActionBroker` interroge `POST /v1/evaluate` (`unleash.guard.v1.1`) ; `ai-guard` renvoie `require_approval` lié au digest canonique de l'action et corrélé à `AIFM C15` ; `Unleash` persiste son checkpoint dans `C12` ; `ai-guard` exécute la transition `SUSPENDED_FOR_APPROVAL`, **arrête et détruit effectivement le Pod 1** (absence confirmée côté Kubernetes) et libère immédiatement les quotas CPU/RAM/worker du tenant. | `NOT_RUN` (exige raccord Lot 2 `approval_v1 ↔ C15` + `SUSPENDED_FOR_APPROVAL`) |
+| **3** | **Approbation humaine `C15` → Création Pod 2 (nouvel `Pod UID`) → Exécution unique via Tool Proxy** | Après approbation humaine dans Hector / Console AIFM (`C15`, revalidation courante `C04`, digest canonique inchangé et non expiré), `C12` soumet une nouvelle tentative ; `ai-guard` crée un **Pod 2 éphémère vierge** avec un **nouvel `Pod UID` distinct** ; `Unleash` reprend au checkpoint (`unleash worker resume`) et exécute l'effet approuvé **au plus une fois** via le Tool Proxy `C15`/Hector (zéro token OAuth dans le Pod ; toute perte de réponse tierce bascule explicitement en `UNKNOWN` réconciliable). | `NOT_RUN` (exige raccord Lot 2) |
+| **4** | **Refus egress non autorisé & Kill-switch réel sur révocation** | (a) Toute sortie réseau du worker hors `connect-permits`/politique (y compris tentatives SSRF vers RFC1918/loopback/métadonnées) est bloquée et auditée par `ai-guard` ; (b) une révocation émise pendant la mission (`POST /v1/revocations` et/ou `POST /api/v1/installations/{id}/mission-operations/{op}/cancel`) déclenche un **kill-switch effectif** qui termine le Job/Pod actif et rejette immédiatement tout `connect-permit` egress ou appel `GuardPort` tardif (`SUBJECT_REVOKED`). | `NOT_RUN` (exige raccord kill-switch Lot 2 + vérification egress réelle) |
+| **5** | **Non-régression stricte Mode 1 Standalone Apache-2.0** | Sans `--aifm-config` ni `--guard-v1-config`, le même binaire `agentsandbox` conserve intactes les bases `owned_sources` (SQLite Store15/16 & MySQL owned 14/15), répond `404` uniforme sans en-tête `Allow` sur `/api/v1/installations/*` et `/v1/*`, et passe la suite autonome hors réseau sans aucune dépendance AIFM, Hector ou Kubernetes. | Vérification locale ciblée à maintenir verte à chaque lot |
+
+---
+
+## 6. Références complémentaires dans `ai-guard`
+
+- Spécification Mode 2 AIFM : [docs/aifm-integration.md](../aifm-integration.md) · [docs/aifm-integration.fr.md](../aifm-integration.fr.md) · [fiche historique AIFM-023](AIFM_023_HANDOFF_RETURN.md)
+- Spécification Mode 3 GuardPort v1/v1.1 : [docs/unleash-guard-v1.md](../unleash-guard-v1.md) · [docs/unleash-guard-v1.fr.md](../unleash-guard-v1.fr.md) · [fiche historique GuardPort v1](UNLEASH_GUARD_V1_HANDOFF.md)
+- Contrat Egress Control : [docs/engineering/EGRESS_CONTROL.md](EGRESS_CONTROL.md)
+- Stratégie de tests et gates : [docs/engineering/TEST_STRATEGY.md](TEST_STRATEGY.md) · [docs/engineering/PRODUCTION_READINESS.md](PRODUCTION_READINESS.md)
