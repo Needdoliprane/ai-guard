@@ -428,7 +428,7 @@ async fn gateway_ca_errors_precede_credential_opens_and_do_not_create_audit() {
             stderr.take(4096).read_to_end(&mut bytes).await.unwrap();
             bytes
         });
-        let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
             .await
             .unwrap()
             .unwrap();

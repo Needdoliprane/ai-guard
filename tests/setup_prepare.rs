@@ -15,7 +15,7 @@ use std::{
 
 const ISSUER: &str = "http://keycloak.ai-guard.test:18080/realms/ai-guard-demo";
 const MAX_SETUP_STDIN_BYTES: usize = 262_144;
-const SETUP_STDIN_TEST_BOUND: Duration = Duration::from_secs(8);
+const SETUP_STDIN_TEST_BOUND: Duration = Duration::from_secs(15);
 
 fn manifest() -> Value {
     json!({

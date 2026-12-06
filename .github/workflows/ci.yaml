@@ -43,6 +43,18 @@ jobs:
         run: cargo test --locked --offline --lib --bins --example provider-matrix --example third_party_notices --no-fail-fast
       - name: Check release archives with the operator CLI
         run: cargo test --locked --offline --test release_workflow_guard
+      - name: Security, race, storage and V1 E2E regressions
+        run: >-
+          cargo test --locked --offline --no-fail-fast
+          --test api_security
+          --test runtime_security
+          --test runtime_races
+          --test audit_integrity
+          --test audit_security
+          --test control_fs
+          --test redaction_boundaries
+          --test human_sources_bootstrap
+          --test v1_native_e2e
       - name: Check provider selection with the diagnostic CLI
         run: >-
           cargo test --locked --offline --test diagnose_cli --
