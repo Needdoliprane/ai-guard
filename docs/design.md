@@ -9,7 +9,7 @@ L'architecture est validée : Rust hors frontend ; frontend TypeScript statique 
 ## Frontières de confiance
 
 - Le gateway/collecteur porte politique, authentification, audit et API. Une identité authentifiée détermine le client ; aucun champ libre de requête ou label worker ne le remplace.
-- Le dashboard sert le front et les lectures autorisées. Il n'obtient pas l'autorité runner ni le socket moteur. L'arrêt de l'IHM ne doit pas arrêter les contrôles.
+- Le dashboard sert le front et relaie les requêtes nominatives autorisées. Il n'obtient ni l'autorité broker ni le socket moteur. L'arrêt de l'IHM ne doit pas arrêter les contrôles.
 - Le broker est un composant Rust de confiance sur le poste ou la plateforme. Il pilote le runtime par programme et arguments séparés. Aucune commande métier ne se replie sur l'hôte.
 - Chaque worker non privilégié appartient à un seul client et utilise un volume de copie filtrée, jamais le projet original. Réseau coupé par défaut, capacités supprimées, racine en lecture seule et ressources bornées doivent être inspectés et testés par leurs effets.
 - Le rôle worker n'accède qu'au relais autorisé. Chaque échange nécessite un grant dirigé source/destination/canal, révocable ; les échanges inter-clients sont refusés.
@@ -18,7 +18,7 @@ G10 exige 100 réservations durables pour un client. La recette sur moteur réel
 
 ## Parcours et expérience attendus
 
-Un utilisateur doit pouvoir préparer son installation, diagnostiquer les prérequis, s'authentifier, lancer une session autorisée, comprendre un refus, suivre ses événements, examiner ses changements, exporter vers une destination neuve, arrêter et reprendre après panne. Les permissions de la CLI, de l'API et de l'interface restent explicites. L'IHM consultative actuelle ne devient pas une administration simplement parce qu'un bouton est dessiné.
+Un utilisateur doit pouvoir préparer son installation, diagnostiquer les prérequis, s'authentifier, lancer une session autorisée, comprendre un refus, suivre ses événements, examiner ses changements, exporter vers une destination neuve, arrêter et reprendre après panne. Les permissions de la CLI, de l'API et de l'interface restent explicites et sont toujours appliquées côté serveur en Rust : un bouton dessiné ne constitue jamais une autorisation.
 
 Chaque parcours traite chargement, vide, données partielles ou périmées, déconnexion, authentification refusée, permission insuffisante et erreur. Il indique la portée des données et une reprise utile. Aucun compteur ni statut de démonstration n'est injecté dans le produit. Une erreur de collecte n'est pas affichée comme zéro activité.
 
@@ -34,7 +34,7 @@ Une décision et ses traces obligatoires doivent être durables avant effet. Ré
 
 ## Livraison et maintenance
 
-Le produit comprend code, images, configurations explicites, contrats, procédures d'installation/mise à jour, diagnostic, reprise, limites, compatibilité et contribution. La licence retenue est [Apache-2.0](../LICENSE). Le canal privé de signalement des vulnérabilités reste à déterminer avant publication ; aucune adresse ou autorité n'est inventée.
+Le produit comprend code, images, configurations explicites, contrats, procédures d'installation/mise à jour, diagnostic, reprise, limites, compatibilité et contribution. La licence retenue est [Apache-2.0](../LICENSE). Le signalement privé des vulnérabilités passe par les GitHub Security Advisories ([SECURITY.fr.md](../SECURITY.fr.md) · [SECURITY.md](../SECURITY.md)).
 
 Docker et Podman exigent des preuves séparées sur Linux x86_64 et macOS ARM64. Kubernetes reste une cible d'adaptateur complète, avec identités, transport chiffré, réseau appliqué, stockage et reprise réels. Les comptes et infrastructures externes manquants bloquent leur qualification sans interrompre les travaux indépendants.
 

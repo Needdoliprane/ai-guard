@@ -2,122 +2,130 @@
 
 [English](README.md) · [Français](README.fr.md)
 
-ai-guard est un contrôle open source, local first, pour exécuter des commandes supervisées dans des copies de projet isolées, avec autorisation de politique, audit durable par tenant, dashboard unifié OVPT, examen des changements et export vérifié vers une destination neuve.
+**Plan de contrôle open source, local first, pour exécuter des commandes et agents supervisés dans des copies de projet isolées** — avec autorisation par politique, audit durable par tenant, dashboard unifié OVPT, examen des changements et export vérifié vers une destination neuve.
 
-La CLI et le broker Rust de confiance contrôlent les workers Docker/Podman. Un gateway Rust séparé porte les API et l’audit ; un dashboard Rust conteneurisé sert l’interface TypeScript statique (zéro dépendance npm d’exécution). Chaque tenant possède son périmètre authentifié et sa base SQLite Store15/Store16 (ou un stockage MySQL 8.4 TLS/mTLS aux limites V1 explicites). Les workers ne reçoivent ni socket du moteur de conteneurs ni montage du projet original.
+Développé en **Rust** (gateway, broker, CLI, serveur dashboard) avec une interface statique **TypeScript** (zéro dépendance npm d’exécution). Aucun compte cloud ni image publique préconstruite n’est requis : tout se compile et s’exécute depuis les sources.
 
-L’usage local ne demande aucun compte cloud ai-guard. L’opérateur construit et distribue ses images depuis les Dockerfiles fournis ; aucune image publique ai-guard préconstruite n’est obligatoire. Le [quick start V1](docs/quickstart.md) et l’[index du manuel](docs/setup/README.fr.md) couvrent les parcours V1 et le contrat produit ; le [bilan de livraison V1](docs/engineering/V1_DELIVERY.md) et l’[état d’implémentation](docs/engineering/CURRENT_STATE.md) distinguent ce qui est livré, qualifié ou hors périmètre V1.
-
-La qualification pour la production reste ouverte. Les limites explicites de la V1 — absence d’exécution brokered de Codex/Claude CLI sur les profils `owned_execution`, abonnements OAuth interactifs et inférence interne hors V1, transport sidecar egress runtime non livré, lancement de workers Kubernetes indisponible (`execution_available=false`), OIDC et rétention hors ligne absents sur MySQL, fédération multi-brokers physiques hors V1 — sont consignées dans le [registre de validation](docs/engineering/VALIDATION.md) et les [gates de production](docs/engineering/PRODUCTION_READINESS.md).
-
-## Environnements de test rapide (`Makefile`)
-
-Après un `git pull`, exécuter `make help` pour lister les cibles prêtes à l’emploi. Chaque cible vérifie les prérequis, compile les binaires Rust et le front/les images, démarre l’environnement choisi dans un dossier privé `0700` isolé (`$HOME/.ai-guard-dev`), puis affiche les URLs d’accès, les chemins `0600` des jetons à lire (jamais affichés en clair), les commandes de vérification et la commande d’arrêt propre :
-
-```sh
-make help                                  # Lister toutes les cibles, options et exemples
-make native-local-sqlite PROFILE=debug     # Hôte natif SQLite Store15 + UI 2026 + rust-rules (le plus rapide)
-make docker-local-sqlite ALLOW_ROOTFUL=1   # Full local Docker + SQLite (sans ALLOW_ROOTFUL=1 en rootless)
-make podman-local-sqlite                   # Full local Podman rootless + SQLite
-make docker-local-sqlite-rules ALLOW_ROOTFUL=1   # Docker + SQLite + rust-rules (0 clé API, 0 egress)
-make docker-local-sqlite-jev ALLOW_ROOTFUL=1 JEV_KEY_FILE=~/.secrets/jev.key  # Docker + Jev TypeSafe réel
-make docker-local-qwen ALLOW_ROOTFUL=1     # IA locale conteneurisée Qwen2.5-0.5B (<= 1 Go RAM)
-make docker-local-sso ALLOW_ROOTFUL=1      # Découverte SSO OIDC Keycloak DEMO sous Docker (loopback)
-make podman-local-sso                      # Découverte SSO OIDC Keycloak DEMO sous Podman (loopback)
-make docker-local-mysql-tls                # MySQL 8.4 durci TLSv1.3 (REQUIRE SSL)
-make docker-local-mysql-mtls               # MySQL 8.4 durci mTLS X.509 (REQUIRE X509)
-make k8s-preflight                         # Prévol Kubernetes docker-desktop en lecture seule (0 mutation)
-make status                                # État des services actifs et sondes /healthz
-make verify-audit                          # Vérifier la chaîne cryptographique SQLite via le gateway
-make down-all                              # Arrêter proprement toutes les piles (volumes & audits conservés)
+```mermaid
+flowchart LR
+    U["Opérateur<br/>Jeton local ou SSO OIDC"] --> D["Dashboard Rust<br/>UI OVPT · :4000"]
+    D -->|"Requêtes authentifiées /api/v1/human/*"| G["Gateway Rust<br/>Politique, RBAC & Audit · :8787"]
+    G --> DB[("Store15/16 par tenant<br/>SQLite ou MySQL TLS/mTLS")]
+    G -. "Moteur de décision optionnel" .-> J["rust-rules · local-openai · Jev TypeSafe"]
+    B["Broker Rust de confiance<br/>Supervision Full3"] -->|"Admission & audit"| G
+    B -->|"Copie filtrée · network=none"| W["Worker confiné<br/>Docker / Podman"]
+    W -->|"Export vérifié"| E["Destination neuve<br/>Projet original intact"]
 ```
 
-## Démarrer en local
+---
 
-Il faut Git, la toolchain Rust sélectionnée par [rust-toolchain.toml](rust-toolchain.toml), un moteur Docker démarré avec Compose et un répertoire de projet à copier. Le mode rootless est exigé par défaut. Pour utiliser Docker Desktop ou un autre moteur qui ne déclare pas ce mode, ajouter `--allow-rootful-runtime` à `doctor`, `build` et `up` (et définir `"allow_rootful_runtime": true` dans le profil du broker owned). Lorsque le diagnostic du moteur retourne `rootless=false`, `up` écrit un avertissement sur la sortie d’erreur standard. Pour installer Podman en mode rootless avec un fournisseur Compose compatible, suivre le [guide local](docs/setup/local/README.fr.md).
+## Démarrage rapide (`Makefile`)
 
-Exécuter depuis la racine de la distribution source. Remplacer `AIGUARD_PROJECT` par un chemin absolu existant. Garder la configuration privée hors de ce projet et de ce checkout. Préparer les dépendances de construction et les images avant de déconnecter une installation hors ligne.
+Après un `git pull`, lancer `make help` pour afficher toutes les cibles prêtes à tester. Chaque cible vérifie les prérequis, compile les binaires Rust et le front/les images, initialise un dossier privé `0700` sous `$HOME/.ai-guard-dev`, démarre la pile, puis affiche les URLs d’accès, les chemins `0600` des jetons (jamais affichés en clair), les commandes de vérification et la commande d’arrêt propre.
+
+| Besoin | Commande |
+|---|---|
+| Lister toutes les cibles, options et exemples | `make help` |
+| Démarrage le plus rapide (hôte natif SQLite Store15 + UI + `rust-rules`) | `make native-local-sqlite PROFILE=debug` |
+| Full local Docker + SQLite (`ALLOW_ROOTFUL=1` sur Docker Desktop) | `make docker-local-sqlite ALLOW_ROOTFUL=1` |
+| Full local Podman rootless + SQLite | `make podman-local-sqlite` |
+| Docker + SQLite + `rust-rules` (0 clé API, 0 egress) | `make docker-local-sqlite-rules ALLOW_ROOTFUL=1` |
+| Docker + Jev TypeSafe réel (`jev-latest`) | `make docker-local-sqlite-jev ALLOW_ROOTFUL=1 JEV_KEY_FILE=~/.secrets/jev.key` |
+| Petit modèle local conteneurisé (Qwen2.5-0.5B, `<= 1 Go` RAM) | `make docker-local-qwen ALLOW_ROOTFUL=1` |
+| Découverte SSO OIDC Keycloak DEMO sur loopback (Docker / Podman) | `make docker-local-sso ALLOW_ROOTFUL=1` · `make podman-local-sso` |
+| Stockage MySQL 8.4 durci (TLSv1.3 / mTLS X.509) | `make docker-local-mysql-tls` · `make docker-local-mysql-mtls` |
+| Prévol Kubernetes en lecture seule (0 mutation du cluster) | `make k8s-preflight` |
+| État des piles actives, vérification de l’audit ou arrêt propre | `make status` · `make verify-audit` · `make down-all` |
+
+> Besoin d’un pas-à-pas complet en français ? Consulter le **[Quick Start V1](docs/quickstart.md)**.
+
+---
+
+## Ce que livre la V1 — et limites explicites
+
+La qualification pour la production reste ouverte ; voir le [bilan de livraison V1](docs/engineering/V1_DELIVERY.md), l’[état d’implémentation](docs/engineering/CURRENT_STATE.md), le [registre de validation](docs/engineering/VALIDATION.md) et les [gates G01–G12](docs/engineering/PRODUCTION_READINESS.md).
+
+| Axe | Livré en V1 | Limites explicites V1 (non revendiquées) |
+|---|---|---|
+| **Identité & RBAC** | Comptes locaux nominatifs (`initialize-native`, `up --initialize-new`) et SSO OIDC public Authorization Code + PKCE S256 (DEMO Keycloak 4 comptes, contrat Entra ID/OIDC). Autorisations appliquées côté Rust ; anciens jetons partagés `runner`/`viewer` supprimés. | OIDC désactivé sur MySQL (`OwnedMysqlOidcUnavailable`) ; `refresh` CLI refusé en `owned_sources` ; qualification d’un IdP d’entreprise tiers ouverte. |
+| **Stockage & Audit** | Audit chaîné SQLite **Store15 / Store16** par tenant, `verify-audit`, vérification à la demande dans l’UI (`GET /api/v1/human/admin/integrity`), checkpoints signés Ed25519 hors ligne, sauvegarde vérifiée, rétention SQLite hors ligne et stockage MySQL 8.4 TLS/mTLS. | Le stockage MySQL owned est sans OIDC, sans sauvegarde/rétention hors ligne et borné aux lectures métadonnées/ressources (`2/18` opérations UI). |
+| **Broker, Workers & Export** | Broker Rust de confiance (`broker serve --enforcer-full3-new`), copie filtrée du workspace (`.env` et fichiers de contrôle exclus), `--pull=never`, racine en lecture seule, capacités supprimées, `network=none` par défaut, export vérifié vers une destination **neuve** uniquement, Conversation v2, 100 réservations durables (`G10`). | Les commandes directes sans broker (`agentsandbox run`, `worker-*`, `export-workspace`) ont été retirées. La matrice `SIGKILL` physique du broker et la fédération multi-brokers sont hors V1. |
+| **Décision & IA** | Trois moteurs sélectionnables explicitement sans bascule silencieuse : `rust-rules` (déterministe), `local-openai` (conteneurisé `<= 4B`, `<= 1 Go` RAM) et `typesafe` (Jev TypeSafe réel). Build d’images Codex/Claude épinglées et `providers init/status/check`. | Les profils broker `owned_execution` V1 interdisent `providers_file`, `managed_clients: true` et `network != None` : l’exécution brokered de Codex/Claude CLI, les abonnements OAuth interactifs et l’inférence interne administrée sont hors V1. |
+| **Dashboard unifié** | Un seul dashboard Rust/TS OVPT (`0` dépendance npm runtime) avec 13 vues RBAC (Vue 360°, Supervision, Sessions, Journal + Tendances UTC, Workers, Brokers, Utilisateurs, Quotas, Partages, Configuration + Intégrité d’audit), palette `⌘K`, thèmes Clair/Sombre, SSE temps réel. | Le sidecar egress runtime et les vues UI `egress_*` sont `NotInThisBuild` (registre de politiques API `/api/v1/egress/policies/*` uniquement). |
+| **Kubernetes** | Confiance HTTPS explicite et prévol Rust en lecture seule (`k8s-preflight`, contrôles NetPol/PVC). | Le lancement de workers Mode 1 est indisponible (`execution_available=false`) ; la qualification cluster production/gVisor fait l’objet d’un suivi séparé. |
+
+---
+
+## Parcours CLI manuel
+
+Prérequis : Git, la toolchain Rust épinglée dans [rust-toolchain.toml](rust-toolchain.toml) et un moteur Docker ou Podman rootless démarré avec Compose. Le mode rootless est exigé par défaut ; ajouter `--allow-rootful-runtime` à `doctor`, `build` et `up` sur Docker Desktop.
+
+### 1. Compiler et préparer la configuration privée
+
+Placer `$AIGUARD_CONFIG` hors du projet à inspecter et hors de ce checkout Git.
 
 ```sh
 cargo build --release --locked
 AIGUARD_BIN="$PWD/target/release/agentsandbox"
 AIGUARD_DIAGNOSE="$PWD/target/release/ai-guard-diagnose"
 AIGUARD_CONFIG="$HOME/.ai-guard"
-AIGUARD_PROJECT="/absolute/path/to/your/existing/project"
-AIGUARD_GATEWAY="http://127.0.0.1:8787"
+
 "$AIGUARD_BIN" init --config-dir "$AIGUARD_CONFIG"
 "$AIGUARD_BIN" doctor --runtime docker
 "$AIGUARD_BIN" build --runtime docker --source .
 ```
 
-`init` prépare le répertoire privé de configuration du contrôle (`0700`) sans créer de jetons techniques partagés `runner` ou `viewer`. Les installations natives V1 reposent sur des identités humaines nominatives (comptes locaux via `initialize-native` ou OIDC/SSO via `setup prepare`) et des identités broker enrôlées (`broker-identity enroll`), chacune adossée à sa base native SQLite Store15/Store16 ou MySQL configurée. Conserver configuration, credentials et données privés. Voir le [guide d’identité locale](docs/setup/identity/README.fr.md) ou le [guide SSO](docs/setup/sso/README.fr.md) pour amorcer comptes et sources possédées.
-
-`build`, `up` et `down` préparent des copies privées bornées des entrées source sélectionnées avant de les remettre au moteur. Conserver le digest source affiché et le résultat réel de la commande. La [procédure de source préparée](docs/setup/local/README.fr.md#prepared-source) explique la liste fixe d’entrées, les exigences du répertoire temporaire, les refus et les copies conservées après une terminaison inconnue. Cette préparation ne prouve ni des images reproductibles ni une qualification runtime.
-
-Avant de démarrer les services, inspecter la configuration :
+### 2. Diagnostiquer avant le lancement
 
 ```sh
 "$AIGUARD_DIAGNOSE" --config-dir "$AIGUARD_CONFIG"
 ```
 
-Le [diagnostic](docs/setup/diagnostics/README.fr.md) fonctionne en lecture seule et hors ligne par défaut. Il ne lance rien et signale ce qui n’est pas vérifié ou disponible. Il décrit par leurs métadonnées les fichiers que les fichiers inspectés désignent comme credential et signale ceux qu’il a ouverts avant d’identifier leur rôle. Il ne valide ni le contenu des credentials, ni l’accès au compte, ni l’intégrité SQLite, ni les checkpoints signés. Résoudre les erreurs et inconnues et lire les limites même lorsque le rapport affiche `OK`. Ajouter `--json` pour le rapport structuré.
+Le [diagnostic opérateur](docs/setup/diagnostics/README.fr.md) fonctionne en lecture seule et hors ligne par défaut : il ne lance rien, décrit par leurs métadonnées les fichiers que les fichiers inspectés désignent comme credential, signale tout fichier ouvert avant identification de son rôle et indique ce qui n’a pas été vérifié (ajouter `--json` pour la sortie structurée).
 
-La première initialisation sur un volume projet vide exige `--initialize-new` ainsi que l’identité nominative de l’opérateur local initial :
+### 3. Initialiser, démarrer et ouvrir le dashboard
+
+Le premier démarrage sur un volume vide exige `--initialize-new` avec l’opérateur nominatif initial :
 
 ```sh
-# Premier démarrage (initialise le Store local V1 et l'opérateur nominatif) :
+# Premier démarrage (crée Store15 et le credential privé dans $AIGUARD_CONFIG/native-local/credential) :
 "$AIGUARD_BIN" up --runtime docker --source . --config-dir "$AIGUARD_CONFIG" \
   --initialize-new --initial-operator-name "Alice" --initial-operator-organization "local-org"
 
-# Redémarrages ultérieurs de la pile déjà initialisée :
+# Redémarrages suivants :
 "$AIGUARD_BIN" up --runtime docker --source . --config-dir "$AIGUARD_CONFIG"
-"$AIGUARD_BIN" healthcheck --url "$AIGUARD_GATEWAY/healthz" --url http://127.0.0.1:4000/healthz
+"$AIGUARD_BIN" healthcheck --url http://127.0.0.1:8787/healthz --url http://127.0.0.1:4000/healthz
 ```
 
-Ouvrir `http://127.0.0.1:4000` et se connecter avec le credential opérateur nominatif privé créé par `--initialize-new` dans `$AIGUARD_CONFIG/native-local/credential` (ou avec un credential local créé par `initialize-native` / connexion OIDC SSO). Choisir le contexte personnel ou d’administration autorisé ; toutes les restrictions de rôle et de tenant sont appliquées côté serveur en Rust.
+Ouvrir **`http://127.0.0.1:4000`** et se connecter avec le credential `0600` écrit dans `$AIGUARD_CONFIG/native-local/credential` (ou via SSO OIDC si configuré). Pour lancer une seconde pile parallèle, utiliser des options `--stack-name`, `--gateway-port`, `--dashboard-port` et `--config-dir` distinctes ([lancer une seconde pile](docs/setup/local/README.fr.md#named-stack) · [consulter une pile CLI](docs/setup/local/README.fr.md#cli-up-stack) · [procédure de source préparée](docs/setup/local/README.fr.md#prepared-source)).
 
-Le nom de pile par défaut est `agentsandbox`, avec les ports loopback ci-dessus. Pour une seconde pile, utiliser `--stack-name`, `--gateway-port` et `--dashboard-port` avec une configuration privée distincte. Transmettre son nom à `down` avec le même `--config-dir`, le même moteur et la même source. [Lancer une seconde pile](docs/setup/local/README.fr.md#named-stack) · [Consulter une pile CLI](docs/setup/local/README.fr.md#cli-up-stack)
+### 4. Exécuter, vérifier l’audit et exporter
 
-## Lancer, suivre et examiner une session
+- **Enrôler un broker et lancer une session :** suivre le [guide de contrôle de session](docs/setup/session-control/README.fr.md) et le [guide du broker de confiance](docs/setup/broker/README.fr.md#configurer-un-profil-dexécution-owned) (`broker serve --enforcer-full3-new <role>`).
+- **Vérifier la chaîne d’audit :** lancer `agentsandbox verify-audit --gateway http://127.0.0.1:8787 --credential-file "$AIGUARD_CONFIG/native-local/credential"` ([procédure](docs/setup/local/README.fr.md#vérifier-laudit-avec-un-credential-opérateur-nominatif)) ou signer/ancrer des checkpoints hors ligne ([checkpoints signés](docs/setup/audit-signatures/README.fr.md)).
+- **Exporter les changements sans risque :** utiliser `agentsandbox broker export` vers un répertoire **neuf** hors du projet original ; les bits d’exécution sont retirés et le projet original n’est jamais réécrit ([examiner et exporter](docs/setup/local/README.fr.md#examiner-et-exporter-les-changements)).
+- **Réconcilier ou arrêter proprement :** utiliser `agentsandbox broker status` / `broker cancel` et `agentsandbox down` sans supprimer de volumes ([réconcilier](docs/setup/local/README.fr.md#réconcilier-le-worker-enregistré) · [arrêter et redémarrer](docs/setup/local/README.fr.md#arrêter-conserver-les-données-et-redémarrer)).
 
-Pour l’accès nominatif, suivre le [guide du dashboard owned](docs/setup/session-control/README.fr.md) et le [guide du broker de confiance](docs/setup/broker/README.fr.md#configurer-un-profil-dexécution-owned) pour enrôler un broker owned (`broker serve --enforcer-full3-new <role>`), provisionner et lancer une cible de session, vérifier les reçus durables, reprendre après perte du reçu de lancement et contrôler la livraison d’une consigne. Les commandes directes héritées `run` (sans `--broker-*`), `worker-status`, `worker-resume`, `worker-stop` et `export-workspace` ont été supprimées en V1.
+> **Règles de sécurité essentielles :** les exemples ne contiennent que des valeurs publiques — les copier dans un nouveau fichier privé `0600` sous un dossier `0700` avant modification. Compose lit les fichiers env uniquement via `--env-file` ; la CLI Rust ne source jamais `.env`. Aucun secret dans `argv`, Git, captures d’écran ou workspace exporté. Les relevés d’allocation restent `billable=false`, et un avis modèle ne lève jamais un refus obligatoire de politique, d’audit ou de runtime.
 
-Chaque worker s’exécute dans un conteneur confiné sur une copie filtrée du workspace (`.env` et fichiers de contrôle exclus), avec `--pull=never`, racine en lecture seule, capacités retirées et `network=none` par défaut. Admission, démarrage observé, fin d’exécution et export sont des faits audités distincts :
+---
 
-- **Vérifier la chaîne locale** avec un credential opérateur nominatif disposant de `read_tenant_metadata` (`--credential-file "$AIGUARD_CONFIG/native-local/credential"`, [procédure de vérification d’audit](docs/setup/local/README.fr.md#vérifier-laudit-avec-un-credential-opérateur-nominatif)). Les [checkpoints signés et vérifications anti-rollback avec ancre indépendante](docs/setup/audit-signatures/README.fr.md) sont des opérations hors ligne distinctes.
-- **Examiner et exporter les changements** via `agentsandbox broker export` uniquement vers une destination **neuve** hors du projet original, avec retrait des bits d’exécution et sans jamais réécrire le projet original automatiquement ([examiner et exporter](docs/setup/local/README.fr.md#examiner-et-exporter-les-changements)).
-- **Consulter, réconcilier ou arrêter** une session active ou interrompue via le plan de contrôle owned et `agentsandbox broker status` / `broker cancel` sans réutiliser un claim de démarrage consommé ni supprimer de volumes pour masquer un état inconnu ([réconcilier](docs/setup/local/README.fr.md#réconcilier-le-worker-enregistré) · [arrêter et redémarrer](docs/setup/local/README.fr.md#arrêter-conserver-les-données-et-redémarrer)).
+## Carte de la documentation
 
-## Choisir identité, IA et déploiement
+Consulter l’[index complet du manuel](docs/setup/README.fr.md) pour la table des consommateurs de fichiers et les combinaisons de piles.
 
-L’[index de configuration](docs/setup/README.fr.md) précise les consommateurs de fichiers, les exemples publics et leurs combinaisons. Identité, authentification fournisseur, moteur de décision et permissions réseau sont des choix indépendants.
-
-| Besoin | Guide |
+| Thème | Guides |
 |---|---|
-| Docker/Podman, configuration personnalisée, première session et reprise | [Poste local](docs/setup/local/README.fr.md) |
-| Diagnostiquer une configuration avant lancement | [Diagnostic opérateur](docs/setup/diagnostics/README.fr.md) |
-| Codex / Claude Code, abonnement ou API | [Fournisseurs IA](docs/setup/providers/README.fr.md) |
-| Comptes locaux nominatifs sans IdP | [Identité locale](docs/setup/identity/README.fr.md) |
-| SSO Web/CLI ai-guard et DEMO Keycloak locale explicitement activée | [Configuration SSO](docs/setup/sso/README.fr.md) · [Fournisseur Keycloak](docs/setup/keycloak/README.fr.md) |
-| Petit modèle de décision local et TLS vérifié | [IA locale](docs/setup/local-ai/README.fr.md) · [TLS](docs/setup/local-ai/TLS.fr.md) |
-| Tenants administrés, AC privées, inférence interne et exigences cloud | [Configuration entreprise](docs/setup/enterprise/README.fr.md) |
-| Autorité Kubernetes et inspection en lecture seule | [Kubernetes](docs/setup/kubernetes/README.fr.md) ; lancement de workers indisponible |
+| **Démarrer & Exécuter** | [Quick Start V1](docs/quickstart.md) · [Poste local](docs/setup/local/README.fr.md) · [Broker de confiance](docs/setup/broker/README.fr.md) · [Contrôle de session](docs/setup/session-control/README.fr.md) · [Diagnostic opérateur](docs/setup/diagnostics/README.fr.md) |
+| **Identité & Accès** | [Identité locale](docs/setup/identity/README.fr.md) · [Configuration SSO](docs/setup/sso/README.fr.md) · [DEMO Keycloak](docs/setup/keycloak/README.fr.md) · [Supervision unifiée](docs/setup/supervision/README.fr.md) · [Contrat d’identité](docs/sso.md) |
+| **IA & Décision** | [Fournisseurs IA (Codex / Claude)](docs/setup/providers/README.fr.md) · [IA locale (Qwen)](docs/setup/local-ai/README.fr.md) · [TLS IA locale](docs/setup/local-ai/TLS.fr.md) |
+| **Audit, Entreprise & K8s** | [Checkpoints signés](docs/setup/audit-signatures/README.fr.md) · [Rétention d’audit](docs/setup/audit-retention/README.fr.md) · [Entreprise](docs/setup/enterprise/README.fr.md) · [Kubernetes](docs/setup/kubernetes/README.fr.md) · [Runtime Kubernetes V2](docs/setup/kubernetes-runtime/README.fr.md) |
+| **Référence & Release** | [Architecture](docs/architecture.md) · [Sécurité](docs/security.md) · [API](docs/api.md) · [Exploitation](docs/operations.md) · [Direction UI](docs/ui.md) · [Métadonnées release](docs/setup/release/README.fr.md) · [Installer depuis une release GitHub](docs/setup/release/install.fr.md) · [Recettes E2E](tests/e2e/README.md) |
 
-Pour préparer Codex CLI / Claude Code, `agentsandbox build` épingle les versions exactes des clients et `agentsandbox providers init|status|check` valide les profils fournisseurs et la sélection explicite `--client`, `--auth-mode` et `--client-profile` (une demande d’abonnement ne devient jamais silencieusement une requête API facturée ; la connexion fournisseur reste distincte de la connexion ai-guard). **Limite de périmètre V1 :** la commande directe sans broker `agentsandbox run` a été supprimée en V1, et les profils broker `owned_execution` interdisent encore `providers_file`, `managed_clients: true` et `network != None` — l’exécution brokered de Codex/Claude CLI, les abonnements OAuth interactifs et l’inférence interne administrée restent hors périmètre V1 (voir le [guide fournisseurs](docs/setup/providers/README.fr.md) et le [guide entreprise](docs/setup/enterprise/README.fr.md)).
+---
 
-Les exemples ne contiennent que des valeurs publiques. Créer un **nouveau** fichier de configuration privé pour en adapter un, conserver credentials et données existants et référencer les secrets par leur chemin privé. Compose lit les exemples env via `--env-file` ; la CLI Rust ne source pas dotenv. Aucun credential dans argv, Git, captures d’écran ou workspace exporté. Un relevé d’allocation de ressources n’est pas une facture de CPU consommé ; un avis modèle ne lève aucun refus obligatoire de politique, d’audit ou de runtime.
+## Contribuer & sécurité
 
-[Exploitation](docs/operations.md) · [API](docs/api.md) · [Sécurité](docs/security.md) · [Architecture](docs/architecture.md) · [Licence](LICENSE)
-
-## Contribuer
-
-Le code applicatif hors frontend est en Rust. [AGENTS.md](AGENTS.md) précise architecture, règles et vérifications ciblées. Un changement de comportement met à jour les guides anglais/français et les exemples dans le même lot. Les essais auxiliaires Keycloak, Qwen et AC de test restent locaux et ignorés ; les régressions de sécurité et de runtime du produit restent dans le dépôt.
-
-Apache-2.0. Les vulnérabilités se signalent en privé par les GitHub Security Advisories ; voir [SECURITY.fr.md](SECURITY.fr.md) ([EN](SECURITY.md)).
-
-## Guides complémentaires
-
-- [Recettes de bout en bout pour les piles isolées, les essais fournisseurs et les contrôles Playwright](tests/e2e/README.md).
-- [Runtime Kubernetes V2 : mécanismes logiciels, effets produit fermés et plan de qualification cluster réel](docs/setup/kubernetes-runtime/README.fr.md).
-- [Métadonnées release : manifest/verify hors ligne, provenance déclarée et limites de qualification](docs/setup/release/README.fr.md).
-- [Installer depuis une release GitHub](docs/setup/release/install.fr.md).
+- **Contribuer :** le code applicatif hors `front/` est en Rust. Lire [CONTRIBUTING.fr.md](CONTRIBUTING.fr.md) et [AGENTS.md](AGENTS.md). Tout changement de comportement met à jour les guides EN/FR et les exemples ensemble.
+- **Sécurité :** signaler toute vulnérabilité en privé via GitHub Security Advisories — voir [SECURITY.fr.md](SECURITY.fr.md) ([EN](SECURITY.md)).
+- **Licence :** [Apache-2.0](LICENSE).

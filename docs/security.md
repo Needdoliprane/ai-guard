@@ -1,48 +1,41 @@
-# Sécurité : mécanismes, périmètres et vérifications
+# Sécurité : mécanismes, périmètres et vérifications (V1)
 
 ## Modèle de menace
 
-Les entrées d'un agent, son stdout/stderr, ses sorties JSON et le projet importé sont non fiables. Le poste, l'utilisateur opérateur, le binaire runner, la politique, les images choisies et le moteur de conteneurs appartiennent au domaine de confiance. Un administrateur du poste ou du moteur peut modifier ce domaine ; la solution ne prétend pas le neutraliser.
+Les entrées d’un agent, son stdout/stderr, ses sorties JSON et le projet importé sont non fiables. Le poste ou le service de contrôle, l’opérateur authentifié, les binaires Rust de contrôle (`agentsandbox` / gateway / broker), la politique, les images choisies et le moteur de conteneurs appartiennent au domaine de confiance. Un administrateur de l’hôte ou du moteur peut modifier ce domaine ; ai-guard ne prétend pas le neutraliser.
 
-Objectifs : protéger le projet original et les fichiers personnels, empêcher l'agent d'obtenir une autorité de runtime, conserver des traces indépendantes du worker, refuser un lancement sans autorisation tracée, distinguer déclarations et observations. Les failles noyau, du runtime et des images nécessitent leur propre maintenance et éventuellement une VM dédiée.
+**Objectifs :** protéger le projet original et les fichiers personnels, empêcher un worker d’obtenir une autorité sur le moteur de conteneurs ou le contrôle, conserver un audit durable indépendant du worker, refuser toute exécution sans autorisation tracée et distinguer explicitement faits observés et déclarations. Les failles du noyau, du moteur de conteneurs ou des images exigent leur propre maintenance et, si nécessaire, une isolation par VM dédiée.
 
-## Contrôles
+---
 
-| Contrôle | Mécanisme réel | Périmètre | Comment vérifier |
+## Contrôles mis en œuvre en V1
+
+| Contrôle | Mécanisme réel V1 | Périmètre | Vérification |
 |---|---|---|---|
-| Auth API | Deux secrets aléatoires distincts ; Bearer ; comparaison de hashes sans sortie anticipée | Viewer lit, runner ingère/demande une décision | Tests `api_security` ; POST avec viewer retourne 403 |
-| Auth IHM | Token en mémoire navigateur ; absence de cookie/session automatique | Lecture locale, pas d'action administrative dans l'IHM | Tests navigateur ; ni URL ni stockage local ne contiennent le token |
-| Secrets de contrôle | Originaux `0600`, projections de montage distinctes `0444` sous parent `0700` ; sources privées jamais montées | Gateway reçoit runner/viewer ; dashboard reçoit viewer ; worker ne reçoit aucun de ces secrets | Tests `runtime_operations` et exclusion `mounted-secrets` dans `runtime_security` ; qualification des montages sur moteur réel |
-| Ports | Publication explicite `127.0.0.1:4000` et `127.0.0.1:8787` | Hôte local | Inspect Compose ; vérifier écoute avec les outils de l'OS |
-| TLS | HTTPS avec rustls pour Jev ; refus des URL HTTP distantes et des redirections | Appel externe Jev | Tests client ; vérifier certificat de l'endpoint réel |
-| TLS / mTLS interne | Non activés sur la stack locale ; services dans un réseau de conteneurs dédié | Loopback hôte et réseau interne | Aucun claim de chiffrement de ce tronçon ; exposition distante nécessite une architecture TLS/auth dédiée |
-| Droits worker | UID non privilégié, all capabilities dropped, no-new-privileges, read-only root | Processus et descendants du worker | `inspect`, tests des arguments et essai réel de `/proc/self/status` |
-| Isolation moteur | Aucun socket Docker/Podman monté ; aucun mode privileged/host PID/host network | Tous les conteneurs applicatifs | Examiner mounts, cap_add, privileged et network_mode |
-| Isolation projet | Volume de session, copie filtrée ; pas de bind du dépôt original | Entrées/sorties du worker | Un marqueur modifié dans le worker ne modifie pas l'original |
-| Chemins | Refus de traversal, liens et entrées spéciales ; export attaché à des descripteurs de répertoire | Import/export d'archives et substitution concurrente de parent | Tests `runtime_security` et `runtime_races` |
-| Réseau worker | none par défaut ; bridge uniquement en observe et sur demande | Tous les processus du worker | Essai HTTPS échoue en none ; bridge est annoncé comme non filtré |
-| Ressources | Limites CPU, RAM, PID, tmpfs et durée de job | Worker | Inspect + tests de saturation dédiés sur moteur réel |
-| Journal indépendant | Volume audit seulement dans gateway ; identité runner jamais confiée au worker | Audit central | Inspect mounts + tentative d'accès depuis worker |
-| Masquage | Valeurs de secrets connues, champs sensibles, formats et options reconnus | Avant stockage/diffusion ; règles également sur commandes textuelles | Tests secrets et fixtures ; les secrets arbitraires inconnus ne sont pas détectables universellement |
-| Sorties | Capture stdout/stderr facultative et bornée | Réduction de volumétrie et exposition accidentelle | Tests de bornage ; préférer capture désactivée en usage courant |
-| Front non fiable | Données rendues comme texte ; CSP ; pas de scripts/HTML issus des logs | XSS et injection d'interface | Tests navigateur avec payloads HTML/JS |
-| Audit saturé | Plafond d'événements/payloads et refus des nouvelles traces | Fail-closed avant lancement | Test quota puis demande suivante refusée |
-| Intégrité | Chaînage local, vérification au démarrage, verrouillage après corruption détectée | Détection d'altération partielle | Modifier une ligne d'une copie de test ; intégrité invalide puis refus d'écrire |
+| **Authentification API** | Identités humaines nominatives (locale `initialize-native` ou OIDC public PKCE S256), identités `broker` enrôlées (`broker-identity enroll`) et identités `worker` bornées ; comparaison temps constant ; anciens jetons techniques partagés `runner`/`viewer` **supprimés** (`route_gate` renvoie `503 identity_unavailable`). | Le tenant et les permissions viennent uniquement de l’identité vérifiée côté Rust (jamais d’un header ou champ libre). | Tests `api_security`, `human_sources_*`, `oidc_*`, `expiry_fence`. |
+| **Authentification IHM & RBAC** | Jeton nominatif local en mémoire navigateur ou session OIDC (`HttpOnly`, `SameSite=Lax`, vérifiée côté gateway) ; barrière d’expiration (`SEC-01`) ; séparation stricte des contextes Personnel et Administration. | Toutes les restrictions de rôle et de tenant sont appliquées côté Rust ; retrait immédiat des données et fermeture SSE sur `403`/révocation. | Tests front (`473` tests) + vérifications navigateur live (aucun jeton en URL ni `localStorage`). |
+| **Secrets de contrôle** | Dossiers privés `0700`, credentials `0600`, projections de montage dédiées (`mounted-secrets/native-binding`) ; sources privées jamais montées dans un worker. | Le dashboard ne détient aucune clé broker/worker ; un worker ne reçoit ni identité humaine/broker ni socket moteur. | Tests `runtime_operations`, `runtime_security` et inspection des montages. |
+| **Ports** | Publication explicite sur loopback `127.0.0.1:4000` (dashboard) et `127.0.0.1:8787` (gateway). | Hôte local par défaut. | Inspection Compose / `lsof` / `ss`. |
+| **TLS externe & stockage** | HTTPS `rustls` vérifié pour Jev TypeSafe et OIDC (refus des URLs HTTP distantes et redirections) ; MySQL 8.4 durci TLSv1.3 (`REQUIRE SSL`) et mTLS X.509 (`REQUIRE X509`). | Appels Jev/OIDC distants et stockage MySQL distant. | Tests TLS/mTLS (`tests/e2e/mysql/`, `local-ai/TLS.fr.md`). |
+| **Transport interne local** | HTTP sur réseau interne dédié et loopback local par défaut (sans prétendre au chiffrement de ce tronçon local). | Stack locale uniquement ; toute exposition distante exige TLS/mTLS dédié. | Audit de topologie réseau et configuration ingress. |
+| **Confinement worker** | UID/GID non privilégié (`1000:1000`), `--pull=never`, toutes capacités retirées, `no-new-privileges`, racine en lecture seule (`readonly`). | Processus et descendants du worker. | `docker/podman inspect` + tests runtime. |
+| **Isolation moteur** | Aucun socket Docker/Podman monté ; aucun mode `privileged`, `host PID` ni `host network`. | Tous les conteneurs applicatifs. | Inspection mounts, `cap_add`, `privileged`, `network_mode`. |
+| **Isolation projet & chemins** | Volume de session alimenté par copie filtrée (`.env` et fichiers de contrôle exclus) ; original jamais monté ; refus des traversées, liens symboliques et entrées spéciales ; export sur descripteurs de répertoire vers une destination **neuve** (`0644`, bits d’exécution retirés). | Import de workspace et export `broker export`. | Tests `runtime_security`, `runtime_races`, `audit_workspace_export`. |
+| **Réseau worker** | `network=none` par défaut ; profils broker V1 `owned_execution` fermés à `network=none`. | Tous les workers V1. | Un essai réseau échoue en `none` ; le sidecar egress runtime est hors V1. |
+| **Ressources** | Limites CPU, RAM, PID, `tmpfs` et échéance durable (`broker` Full3). | Chaque worker. | Inspection conteneur + tests de saturation. |
+| **Audit indépendant & masquage** | Base par tenant (SQLite **Store15/Store16** ou MySQL) hors de portée du worker ; masquage des secrets reconnus avant persistance et diffusion SSE. | Gateway et flux temps réel. | Tests de masquage (des secrets arbitraires inconnus ne sont pas universellement détectables). |
+| **Durcissement front** | Rendu DOM textuel (`textContent`), zéro dépendance npm runtime, zéro style inline, CSP stricte incluant `form-action 'none'`. | Protection XSS et injection depuis les logs/sorties agents. | Tests front + en-têtes HTTP dashboard. |
+| **Saturation & intégrité** | Plafond fail-closed avant exécution ; chaînage cryptographique SQLite vérifié au démarrage et à la demande (`verify-audit`, `GET /api/v1/human/admin/integrity`) ; verrouillage sur corruption. | Détection d’altération partielle. | Tests d’altération + `verify-audit`. |
+| **Checkpoints & rétention** | Signature hors ligne Ed25519 et détection anti-rollback avec ancre externe (`ai-guard-audit-checkpoint`) ; sauvegarde vérifiée (`audit-backup`) et archivage/rétention hors ligne sans rupture de chaîne (`audit-retention` sur Store15). | Stores SQLite natifs sur chemins hôte. | Tests `audit_signed_checkpoint_cli`, `audit_retention_cli`. |
 
-## Ce qu'une politique n'assure pas
+---
 
-Une regex sur `rm` n'est pas une sandbox. Un interpréteur peut effectuer la même opération autrement. L'allowlist stricte porte donc sur des invocations exactes et ne s'appuie pas sur une liste de mots interdits comme seule frontière. `review` et `observe` autorisent davantage de programmes ; leurs effets restent dans le worker, mais ne sont pas tous réévalués individuellement.
+## Limites explicites
 
-Les hooks des agents améliorent la visibilité et peuvent influencer leurs permissions. Ils sont versionnés, partiels et parfois désactivables. Les parseurs de sortie fournis ici n'interceptent aucun syscall et ne bloquent pas une action passée. `compatibility.md` expose précisément ces limites.
+- **Ce qu’une politique ne garantit pas :** une regex sur `rm` n’est pas une sandbox ; un interpréteur peut effectuer la même action autrement. L’allowlist `strict` porte sur des invocations exactes, et les parseurs de sortie restent déclaratifs (ils n’interceptent aucun syscall). Voir [compatibility.md](compatibility.md).
+- **Secrets de fournisseurs :** un worker ne reçoit jamais automatiquement les identifiants ou caches OAuth/keychain du poste. Les secrets transmis explicitement restent accessibles au code exécuté dans ce worker ; le masquage réduit les fuites dans les logs sans remplacer l’isolation.
+- **Corruption et reprise :** en cas de corruption détectée, conserver une copie de diagnostic et ne jamais régénérer automatiquement la base ni les clés. Le redémarrage du dashboard n’interrompt ni les contrôles ni la persistance d’audit. Une panne d’audit bloque toute nouvelle exécution (fail-closed, sans repli non journalisé).
 
-## Secrets de fournisseurs
+## Signaler une vulnérabilité
 
-Le worker ne reçoit pas automatiquement les identifiants du poste. Un fichier de variables explicitement fourni est limité au parcours cloud déclaré ; les valeurs connues sont masquées localement avant publication des traces. Le moteur et l'opérateur de confiance peuvent lire la configuration du conteneur : ce mécanisme n'est pas un coffre contre l'administrateur du runtime. Une évolution possible consiste à fournir des identifiants courts via un proxy de fournisseur externe au worker.
-
-Éviter de placer des secrets dans les arguments, le prompt ou des fichiers du projet. Le masqueur réduit les fuites usuelles ; il ne peut reconnaître n'importe quelle chaîne sensible inconnue. Le fichier de secrets du projet est exclu de l'archive source distribuée.
-
-## Rétention et reprise
-
-La version courante préfère arrêter de nouvelles exécutions à supprimer silencieusement des preuves. Le plafond d'événements est configurable au démarrage ; la limite de payloads est documentée. Exporter JSONL, arrêter le collecteur, sauvegarder son volume de manière cohérente, puis démarrer un nouveau stockage selon une procédure opérateur contrôlée. Ne pas retirer des lignes d'une chaîne existante et prétendre que son intégrité est inchangée.
-
-En cas de corruption, conserver une copie pour diagnostic. Ne pas régénérer des clés, supprimer des sessions ou recréer la base automatiquement. Le redémarrage du dashboard est sans effet sur la persistance de l'audit. Une panne de disque ou une écriture refusée n'est pas récupérée par un fallback non journalisé.
+Ne pas ouvrir d’issue publique. Signaler toute faille en privé via les GitHub Security Advisories : voir [SECURITY.fr.md](../SECURITY.fr.md) ([EN](../SECURITY.md)).
