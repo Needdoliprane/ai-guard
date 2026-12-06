@@ -133,6 +133,11 @@ fn registry(
     ))?;
     input["root"] = json!(parent.join("broker-state"));
     let profile = &mut input["profiles"][0];
+    let obj = profile.as_object_mut().unwrap();
+    obj.remove("owned_execution");
+    obj.remove("presence_file");
+    obj.remove("launch_sources");
+    profile["prearmed_start_profile"] = json!({"version": 1, "mode": "legacy"});
     profile["gateway"] = json!(origin);
     profile["gateway_ca_bundle_file"] = json!(ca);
     profile["tenant_id"] = json!(TENANT);

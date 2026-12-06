@@ -128,12 +128,18 @@ fn registry_value(
     namespace: &str,
     ca: Option<&Path>,
 ) -> Result<Value> {
-    // This is the actual shipped operator example, not a parallel test schema.
+    // This starts from the actual shipped V1 operator example and adapts the
+    // legacy runner-keyed test fixture fields required by this unit harness.
     let mut input: Value = serde_json::from_str(include_str!(
         "../../../docs/setup/broker/examples/gateway-trust.json"
     ))?;
     input["root"] = json!(parent.join("broker-state"));
     let profile = &mut input["profiles"][0];
+    let obj = profile.as_object_mut().unwrap();
+    obj.remove("owned_execution");
+    obj.remove("presence_file");
+    obj.remove("launch_sources");
+    profile["prearmed_start_profile"] = json!({"version": 1, "mode": "legacy"});
     profile["gateway"] = json!(origin);
     profile["tenant_id"] = json!(TENANT);
     profile["control_namespace_uuid"] = json!(namespace);

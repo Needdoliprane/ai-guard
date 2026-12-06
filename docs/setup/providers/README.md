@@ -4,7 +4,9 @@
 
 Configure three independent choices: your ai-guard identity, the coding client and its subscription/API authentication, and the decision engine used by the control plane. Signing into an IdP does not sign into Codex or Claude Code. A Jev key authorizes a control-plane decision service; it never belongs in a worker credential file.
 
-## Prepare clients and a small first task
+> **V1 scope boundary:** In V1, direct unbrokered `agentsandbox run`, `worker-status` and `worker-stop` are removed and fail closed. Native V1 `owned_execution` broker profiles execute strict offline (`network=none`) commands only and refuse `providers_file`, `manual_credential_file`, `managed_clients: true`, `relay`, `egress` and non-`none` networking. Consequently, **worker image builds (`agentsandbox build`)**, **provider profile initialization and offline preflight (`providers init`, `providers status`, `providers check`)**, and **gateway decision engines (`--jev-backend typesafe|rust-rules|local-openai`)** are active in V1, whereas **live brokered Codex CLI / Claude Code execution (API or OAuth subscription)** and **managed internal inference** are outside V1 CLI operator scope.
+
+## Prepare clients and provider profiles
 
 Start the [local stack](../local/README.md) and keep its shell variables, engine and gateway URL. Choose a project without private credentials. Select a model available to your account and set a short task/time budget before starting: an API request can be billed by its provider, while a subscription follows that provider's eligibility and usage rules.
 
@@ -45,21 +47,18 @@ Create profile references and inspect the configured choices:
 "$AIGUARD_BIN" providers status --config-dir "$AIGUARD_CONFIG" --json
 ```
 
-`providers init` creates `providers.json` with `codex-api` and `claude-api`; it preserves an existing configuration and does not read the credential contents. `status` inspects configuration, not account validity or worker capabilities. Those prerequisites must be checked before the actual task; a service health check does not authenticate a provider.
-
-Start the API task with that explicit model:
+`providers init` creates `providers.json` with `codex-api` and `claude-api`; it preserves an existing configuration and does not read the credential contents. `status` inspects configuration, not account validity or worker capabilities. Validate the resolved API choice and credential reference metadata offline before any execution with `providers check`:
 
 ```sh
-"$AIGUARD_BIN" run --project "$AIGUARD_PROJECT" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY" --runtime docker --profile observe --network bridge --client codex --auth-mode api --client-profile codex-api --model "$AIGUARD_CODEX_MODEL" --timeout 120 --prompt "Report the top-level file names only. Do not modify files, run tests, or start subagents."
+"$AIGUARD_BIN" providers check --config-dir "$AIGUARD_CONFIG" \
+  --client codex --auth-mode api --client-profile codex-api \
+  --model "$AIGUARD_CODEX_MODEL" --json
+"$AIGUARD_BIN" providers check --config-dir "$AIGUARD_CONFIG" \
+  --client claude-code --auth-mode api --client-profile claude-api \
+  --model claude-haiku-5-5 --json
 ```
 
-For Claude Code/API, select the exact requested model rather than an alias:
-
-```sh
-"$AIGUARD_BIN" run --project "$AIGUARD_PROJECT" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY" --runtime docker --profile observe --network bridge --client claude-code --auth-mode api --client-profile claude-api --model claude-haiku-5-5 --timeout 120 --prompt "Report the top-level file names only. Do not modify files, run tests, or start subagents."
-```
-
-Replace the runtime for Podman and add a deliberate rootful exception when needed. `observe + bridge` is an explicit choice for these credential-bearing sessions. Bridge permits outbound traffic; it is not a destination allowlist. Treat data and the selected credential as accessible to the provider client, code inside its worker and the engine authority. Output masking does not prevent their access.
+Use an exact requested model such as `claude-haiku-5-5` rather than an alias. Live execution of managed Codex/Claude API sessions is outside V1 CLI operator scope: legacy unbrokered `agentsandbox run` was removed in V1, and V1 `owned_execution` broker profiles remain restricted to strict offline (`network=none`) commands. When managed brokered execution is enabled in a later release, `observe + bridge` remains an explicit choice (bridge permits outbound traffic and is not a destination allowlist), and data plus the selected credential must be treated as accessible to the provider client, code inside its worker and the engine authority.
 
 ## Subscription credentials
 
@@ -113,15 +112,19 @@ Create a **new** private `<config-dir>/providers-subscriptions.json`, leaving ex
 }
 ```
 
-Keep the configuration `0600` as well. Relative references resolve against its parent, not the project or working directory. Use normal file paths without links or traversal. The canonical Claude source name is `claude_oauth_env_file`; the previous spelling `claude_o_auth_env_file` remains accepted, and loading a configuration does not rewrite its file. Older binaries may reject files written with the canonical name. Inspect this selected file explicitly, then start the desired subscription session:
+Keep the configuration `0600` as well. Relative references resolve against its parent, not the project or working directory. Use normal file paths without links or traversal. The canonical Claude source name is `claude_oauth_env_file`; the previous spelling `claude_o_auth_env_file` remains accepted, and loading a configuration does not rewrite its file. Older binaries may reject files written with the canonical name. Inspect and preflight this selected file explicitly:
 
 ```sh
 "$AIGUARD_BIN" providers status --config-dir "$AIGUARD_CONFIG" --providers-file "$AIGUARD_CONFIG/providers-subscriptions.json" --json
-"$AIGUARD_BIN" run --project "$AIGUARD_PROJECT" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY" --runtime docker --profile observe --network bridge --providers-file "$AIGUARD_CONFIG/providers-subscriptions.json" --client codex --auth-mode subscription --client-profile codex-subscription --model "$AIGUARD_CODEX_MODEL" --timeout 120 --prompt "Report the top-level file names only. Do not modify files, run tests, or start subagents."
-"$AIGUARD_BIN" run --project "$AIGUARD_PROJECT" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY" --runtime docker --profile observe --network bridge --providers-file "$AIGUARD_CONFIG/providers-subscriptions.json" --client claude-code --auth-mode subscription --client-profile claude-subscription --model claude-haiku-5-5 --timeout 120 --prompt "Report the top-level file names only. Do not modify files, run tests, or start subagents."
+"$AIGUARD_BIN" providers check --config-dir "$AIGUARD_CONFIG" --providers-file "$AIGUARD_CONFIG/providers-subscriptions.json" \
+  --client codex --auth-mode subscription --client-profile codex-subscription \
+  --model "$AIGUARD_CODEX_MODEL" --json
+"$AIGUARD_BIN" providers check --config-dir "$AIGUARD_CONFIG" --providers-file "$AIGUARD_CONFIG/providers-subscriptions.json" \
+  --client claude-code --auth-mode subscription --client-profile claude-subscription \
+  --model claude-haiku-5-5 --json
 ```
 
-These are separate tasks; run only the one you intend to perform. Use `--interactive` instead of a batch-only workflow when you need an authorized real terminal, retaining explicit client/mode/profile choices. `--interactive` cannot be combined with `--capture-output`. Terminal continuity and session recovery do not imply that a consumed start can be attached again.
+Add `--interactive` to `providers check` to validate interactive TTY profile resolution. As noted at the top of this guide, live execution of OAuth subscription Codex/Claude sessions through a brokered V1 stack is outside V1 CLI operator scope (legacy unbrokered `agentsandbox run` was removed, and V1 `owned_execution` broker profiles only execute strict offline commands). Terminal continuity and session recovery do not imply that a consumed start can be attached again.
 
 ## Explicit selection and Auto
 
@@ -167,13 +170,13 @@ For TypeSafe or local-openai HTTPS with a private CA, configure `gateway --jev-c
 
 New decision records include the resolved backend, selection source and a non-secret configuration fingerprint. Historical replays retain their original decision and provenance. Scores, models and tokens remain provider-reported data. The [official TypeSafe response types](https://github.com/typesafe-ai/typesafe-sdk-js/blob/main/src/types.ts) permit null input/output token counts; unknown counts never become zero.
 
-For the built-in Rust catalogue, start the normal container stack with the [rules example](../../../.env.exemple.local-rules) and explicit override:
+For the built-in Rust catalogue, first initialize the base `agentsandbox` project volume and `mounted-secrets/native-binding` once with `agentsandbox up --initialize-new` (see the [local guide](../local/README.md)), then apply the [rules example](../../../.env.exemple.local-rules) and explicit override on the same `agentsandbox` project:
 
 ```sh
-docker compose --env-file .env.exemple.local-rules -f deploy/docker/compose.yaml -f deploy/docker/compose.jev-rules.example.yaml up -d
+docker compose --env-file .env.exemple.local-rules -p agentsandbox -f deploy/docker/compose.yaml -f deploy/docker/compose.jev-rules.example.yaml up -d
 ```
 
-Keep its configuration directory identical to the one passed to `init`. With Podman, use `podman compose` and `deploy/podman/compose.yaml`; retain the same rules override. It adds no model, credential mount or outbound network. The built-in exact commands are `/usr/bin/id`, `/usr/bin/true` and `/bin/pwd`, without arguments. Managed Codex/Claude bootstrap is recognized only after complete resolution/argv/mode/model validation and the mandatory policy. That validates invocation structure, not the prompt or transitive actions.
+Keep its configuration directory identical to the one passed to `init` and `up`. With Podman, use `podman compose` and `deploy/podman/compose.yaml`; retain the same rules override and `-p agentsandbox`. It adds no model, credential mount or outbound network. The built-in exact commands are `/usr/bin/id`, `/usr/bin/true` and `/bin/pwd`, without arguments. Managed Codex/Claude bootstrap is recognized only after complete resolution/argv/mode/model validation and the mandatory policy. That validates invocation structure, not the prompt or transitive actions.
 
 Choose one judge override. When switching between Rust rules and TypeSafe, replace that file in the Compose command; combining both retains incompatible parameters and is refused.
 
@@ -185,16 +188,16 @@ A custom catalogue has this versioned shape:
 
 Use a private existing file (`0600`, with safe ancestors) and pass its path explicitly with `--jev-rules-catalog`. It is retained and revalidated. Keep entries non-secret: at most 128 entries, 32 arguments and 8,192 bytes per entry, within a 65,536-byte file. Unknown fields, duplicate/conflicting entries, relative executables and control characters are refused. Matching is exact, without shell expansion, prefix matching or semantic understanding. No match overrides the mandatory policy.
 
-For real Jev, create a new private raw-key file `<config-dir>/secrets/jev`, mode `0600`. Enter **only the raw key** in an editor, without `JEV_API_KEY=`. Do not place it in `providers.env`. Refresh the control projection:
+For real Jev, create a new private raw-key file `<config-dir>/secrets/jev`, mode `0600`. Enter **only the raw key** in an editor, without `JEV_API_KEY=`. Do not place it in `providers.env`. Refresh the control projection (`mounted-secrets/jev`, written as `0444` for the container secret mount; in `--container-listen` mode the gateway accepts the projected `0444` `/run/secrets/jev` secret, while host-mode `gateway` requires a `0600` key file):
 
 ```sh
 "$AIGUARD_BIN" init --config-dir "$AIGUARD_CONFIG"
 ```
 
-In your private Compose env file, add the non-secret settings `JEV_URL=https://api.typesafe.ai/v1/systemone` and `JEV_MODEL=jev-latest`. Restart with the explicit override, retaining the same stack identity:
+In your private Compose env file (`$AIGUARD_CONFIG/local.env`, with `COMPOSE_PROJECT_NAME=agentsandbox` matching the stack initialized via `agentsandbox up --initialize-new`), add the non-secret settings `JEV_URL=https://api.typesafe.ai/v1/systemone` and `JEV_MODEL=jev-latest`. Restart with the explicit override, retaining the same stack identity (`-p agentsandbox`):
 
 ```sh
-docker compose --env-file "$AIGUARD_CONFIG/local.env" -f deploy/docker/compose.yaml -f deploy/docker/compose.jev.example.yaml up -d --force-recreate
+docker compose --env-file "$AIGUARD_CONFIG/local.env" -p agentsandbox -f deploy/docker/compose.yaml -f deploy/docker/compose.jev.example.yaml up -d --force-recreate
 ```
 
 With Podman, replace `docker compose` and the base file with `podman compose` and `deploy/podman/compose.yaml`; the Jev override path remains the same. The override mounts the Jev projection only into the gateway and adds **unrestricted outbound connectivity to that service**. Review that network decision separately from worker networking. CLI `up` does not load this override automatically. Keep it on every subsequent stack start that requires Jev.
@@ -203,7 +206,7 @@ The adapter uses the authenticated [System One API](https://docs.typesafe.ai/api
 
 ## Follow provider activity live
 
-**Current state.** On a legacy runner profile, live delivery still goes through the legacy runner batch route, which the V1 removes; an owned gateway answers that route `503 identity_unavailable` before reading the body, and the batch stays unacknowledged in the broker's local spool. The owned replacement is wired on both sides: an owned gateway serves the `ProviderActivity` member of the owned broker-execution profile, `OwnedActivitySink` posts through the owned execution channel (`OwnedExecutionClient::post_worker`) with the channel dictionary, and the broker executor opens it for live delivery and terminal replay on an owned channel. Because the owned decision and reservation members are not wired yet, no owned launch reaches worker start in a live stack yet; owned delivery is verified offline through the execution channel and the Store entry. The owned path serves SQLite owned formats 14 and 15 for now; MySQL owned and Store16 follow their storage lots. [Batch delivery contract](../../api.md#provider-activity-event-batch).
+**Current state.** The legacy runner batch route is removed in V1; an owned gateway answers that route `503 identity_unavailable` before reading the body. The owned replacement is wired end to end on both sides: an owned gateway serves the full owned broker-execution profile (including decision, reservation, lifecycle and `ProviderActivity` members) on SQLite Store15 and Store16 (when `source16_egress_limits` is configured), `OwnedActivitySink` posts through the owned execution channel (`OwnedExecutionClient::post_worker`) with the channel dictionary, and the broker executor opens it for live delivery and terminal replay on an owned channel. In V1, owned broker launches are restricted to strict offline (`network=none`) commands (no `managed_clients: true` or provider profiles); live brokered Codex/Claude provider activity delivery awaits the post-V1 managed-client owned broker profile. MySQL owned storage remains limited to `ResourcesRead` and `EventsReadMetadata`. [Batch delivery contract](../../api.md#provider-activity-event-batch).
 
 ai-guard collects what Codex CLI and Claude Code officially expose while the session runs. Everything a client reports stays **declared**. ai-guard separately records its observations of container lifecycle, exit code, workspace changes, decisions and the collection channels.
 
@@ -221,7 +224,7 @@ Each run of the session forwarder logs to the execution owner's standard error a
 - **Batch and interactive sessions.** The worker image installs managed hook configurations on its read-only root: `/etc/claude-code/managed-settings.json` (with `allowManagedHooksOnly`) and `/etc/codex/requirements.toml` (with `allow_managed_hooks_only`). The hooks call `/usr/local/bin/ai-guard-activity`, which hands each payload to the broker over a dedicated `exec` channel. The channel carries no credential and uses no network. A workspace `.claude/settings.json` or `.codex/config.toml` cannot add or remove these hooks. The bootstrap refuses to start a client whose managed configuration is missing or altered (`activity_unavailable`).
 - **Blocking on audit loss.** `PreToolUse` and `UserPromptSubmit` are acknowledged only after their record is durable in the broker spool. If the spool is unavailable, the undelivered backlog is over its bound, or the session budget is exhausted, these hooks refuse the action, and the stdout reading of a batch session pauses for a bounded time. This applies when the hook client runs. Claude Code 2.1.295 and later also block when the hook itself fails (`onFailure: "block"`); with Claude Code 2.1.140 and Codex, a hook that crashes or times out lets the tool run.
 - **Budgets and losses.** By default each session keeps at most 1,000 events and 2 MiB, with an undelivered backlog of 200 events or 512 KiB. The broker registry field `provider_activity` (`max_events`, `max_bytes`) raises them up to 5,000 events and 8 MiB; the backlog follows at one fifth of the events and one quarter of the bytes. Any loss is explicit: `activity.loss` events, and an `activity.coverage` summary at the end of the session with its counters per channel.
-- **Size the tenant audit.** Audit retention is an offline operator action for host SQLite stores at format 13. Automatic rotation is unavailable. Plan for at least 50 sessions before reaching either the audit event or byte limit. The default limits of 100,000 events and 256 MiB allow 100 sessions at 1,000 events each or 128 at 2 MiB each. `ai-guard-diagnose` warns below 50. [Audit retention and supported deployments](../audit-retention/README.md).
+- **Size the tenant audit.** Audit retention is an offline operator action for native V1 SQLite format-15 stores (through their owned sources) and historical host SQLite stores at format 13 (format 16, MySQL and the Compose volume are not served). Automatic rotation is unavailable. Plan for at least 50 sessions before reaching either the audit event or byte limit. The default limits of 100,000 events and 256 MiB allow 100 sessions at 1,000 events each or 128 at 2 MiB each. `ai-guard-diagnose` warns below 50. [Audit retention and supported deployments](../audit-retention/README.md).
 - **Sub-agents.** A Codex `spawn_agent` names the parent thread. An explicit link can still resolve after offline SQLite retention when both agent declarations are available to the reader. Claude hooks report sub-agents. The legacy SQLite reader can infer a parent when the call explicitly names its emitter and both events match by exact tool-call ID in one provider session. Both must be readable after the retention boundary, where the child must also be declared for the first time. Missing evidence, conflicting provider sessions in the same context, or exceeding the read budget leaves the parent unknown unless an explicit link resolves. The agent remains declared. [Sub-agent hierarchy after retention](../../adapters.md#reprise-de-la-hiérarchie-après-rétention-sqlite).
 
 | Capability | Claude Code 2.1.140 | Claude Code 2.1.329 | Codex CLI 0.165.0 / 0.170.0 |
@@ -257,9 +260,9 @@ The report shows the resolved choice and `credential_status`. `present_unverifie
 | Timeout or partial output | Inspect session/runtime status before retrying. Preserve the original attempt and its uncertainty; an API retry may incur another charge. |
 | Jev unavailable | Inspect the gateway decision-service configuration and control egress. Preserve the refusal; do not launch a worker on the host or switch engines implicitly. |
 
-After a task, use `worker-status`, audit inspection and the [fresh-destination export procedure](../local/README.md#inspect-and-export-changes). A client exit code or generated text does not prove all requested changes. [Provider events](../../../src/adapters.rs) have `provenance=declared`; their `coverage=observed` describes capture of a report, not independent observation of its effect. Launch authorization does not establish mediation before nested commands or remote Web/MCP actions; see [audit and coverage](../../operations.md#audit-sorties-et-couverture). Runtime observations keep their own provenance, and a durable audit record does not turn a declaration into an observed effect. Retain omission/truncation indicators rather than treating a bounded capture as a complete transcript.
+After an owned brokered task, inspect status and results with `broker status` / `broker result`, the nominative dashboard / audit APIs, and the [fresh-destination export procedure](../local/README.md#inspect-and-export-changes) (legacy `worker-status` was removed in V1). A client exit code or generated text does not prove all requested changes. [Provider events](../../../src/adapters.rs) have `provenance=declared`; their `coverage=observed` describes capture of a report, not independent observation of its effect. Launch authorization does not establish mediation before nested commands or remote Web/MCP actions; see [audit and coverage](../../operations.md#audit-sorties-et-couverture). Runtime observations keep their own provenance, and a durable audit record does not turn a declaration into an observed effect. Retain omission/truncation indicators rather than treating a bounded capture as a complete transcript.
 
-Stop active sessions with `worker-stop` and confirm observed terminal state before shutting down control services. Revoke or rotate credentials through their provider when required. Preserve retained session bindings with the same confidentiality as credentials; do not erase them to manufacture a clean recovery.
+Stop active sessions through the nominative human stop endpoint (`POST /api/v1/human/owned/sessions/{id}/stop` or the dashboard Stop action) or `broker cancel` and confirm observed terminal state before shutting down control services (legacy `worker-stop` was removed in V1). Revoke or rotate credentials through their provider when required. Preserve retained session bindings with the same confidentiality as credentials; do not erase them to manufacture a clean recovery.
 
 ## Replay the CLI and Chromium checks
 

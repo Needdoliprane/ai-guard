@@ -72,14 +72,14 @@ L'image `agentsandbox-worker:qa-managed-providers-20261030-ccgpe3`, ID `sha256:0
 
 ### Commandes et sélection
 
-```sh
+> **Note de périmètre V1 (6 décembre 2026) :** le bloc ci-dessous est conservé à titre historique (30 octobre 2026). En V1 native, la commande directe sans broker `agentsandbox run` a été **supprimée et échoue fermée**, les profils broker `owned_execution` interdisent `providers_file`, `managed_clients: true` et `network != None` (l'exécution brokered de Codex/Claude CLI reste hors périmètre V1), et le fichier `.env` privé doit être conservé **hors du répertoire projet**. En V1, utiliser `agentsandbox providers init|status|check` ; voir le [guide fournisseurs V1](../setup/providers/README.fr.md).
+
+```text
+# Historique pré-V1 (30 octobre 2026 — `agentsandbox run` direct retiré en V1) :
 agentsandbox providers init --config-dir /chemin/prive/controle \
-  --env-file /chemin/projet/.env
+  --env-file /chemin/prive/providers.env
 agentsandbox providers status --config-dir /chemin/prive/controle --json
-agentsandbox run --config-dir /chemin/prive/controle --project /chemin/projet \
-  --profile observe --network bridge --timeout 120 \
-  --client claude-code --auth-mode api --client-profile claude-api \
-  --model claude-haiku-5-5 --prompt "Inspecte le projet sans modifier les fichiers"
+# (pré-V1) agentsandbox run --config-dir ... --project ... --client claude-code --auth-mode api --model claude-haiku-5-5 ...
 ```
 
 Ces commandes décrivent la procédure livrée, à qualifier sur une image construite depuis ce checkout. Ajouter les options runtime et image propres à l'installation. Le modèle Claude est explicitement `claude-haiku-5-5` pour les prochains essais ; les anciens résultats avec l'alias `haiku` ne prouvent pas Haiku5.5.

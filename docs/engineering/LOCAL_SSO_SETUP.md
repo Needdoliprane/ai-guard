@@ -1,5 +1,7 @@
 # Local SSO installation — design and implementation plan
 
+> **V1 note (6 December 2026):** This document preserves the original pre-V1 design plan (schema5 + `runner`/`viewer` files). In native V1 (`src/setup/native.rs`), `agentsandbox setup prepare` creates native **Store15 + AuthLedger5 + `closure/manifest.json`** directly with **no `runner`/`viewer` credential files**, and the legacy `--initialize-oidc-audit` flag was removed and is rejected at startup. See [the V1 SSO guide](../setup/sso/README.md) for current V1 commands.
+
 Goal: prepare a new local installation that can authenticate the imported demo users through the existing Web/CLI OIDC clients. This implements the maintainer's requested ready-to-use local configuration. It does not qualify Keycloak or complete human execution delegation by itself.
 
 Base: `d6cb136b0309d2c231ca129d4a103416af3f1fee`. Worktree: `codex/sso-setup`. The main checkout's changes and the runtime qualification checkout are outside this worktree's scope. No automatic baseline Cargo build: the same commit has its targeted tests/static checks, and the runtime attempt owns the execution lease.

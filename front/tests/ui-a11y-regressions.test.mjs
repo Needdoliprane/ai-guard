@@ -553,7 +553,7 @@ test("le registre Workers traduit les états et affiche les réservations dans d
   const rows = root.querySelector("tbody").querySelectorAll("tr");
   assert.equal(rows[0].querySelectorAll("td")[1].textContent, "Démarrage émis");
   assert.match(rows[0].textContent, /2 CPU · 1 Gio/);
-  assert.match(rows[0].textContent, /Consommation réelle inconnue · non facturable/);
+  assert.match(root.querySelector(".human-registry-scope").textContent, /Consommation réelle inconnue · non facturable/);
   assert.equal(rows[1].querySelectorAll("td")[1].textContent, "Incertain");
   assert.match(rows[1].textContent, /1,25 CPU · 512 Mio/);
 });

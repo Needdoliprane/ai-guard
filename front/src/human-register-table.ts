@@ -16,16 +16,17 @@ export function registerDisclosure(owner: object, key: string, label: string, cl
 const sortOrders = new WeakMap<object, string>();
 const collator = new Intl.Collator("fr", { numeric: true, sensitivity: "base" });
 
-/** The selector stays reachable when narrow layouts turn headers into card labels. */
+/** Clickable desktop <th> sort headers synced with a compact mobile <select> fallback. */
 export function pageSort(owner: object, headers: HTMLTableCellElement[], body: HTMLTableSectionElement,
   rows: HTMLTableRowElement[], columns: number[]) {
   if (rows.length < 2) return null;
+  const labels = headers.map((header) => header.textContent ?? "");
   const select = el("select");
   select.dataset.focusKey = "registry-page-sort";
   const natural = el("option", "", "Ordre du contrôle"); natural.value = ""; select.append(natural);
   for (const index of columns) {
     for (const [direction, label] of [["ascending", "A à Z"], ["descending", "Z à A"]] as const) {
-      const option = el("option", "", `${headers[index]!.textContent} · ${label}`);
+      const option = el("option", "", `${labels[index]} · ${label}`);
       option.value = `${index}-${direction}`; select.append(option);
     }
   }
@@ -37,12 +38,30 @@ export function pageSort(owner: object, headers: HTMLTableCellElement[], body: H
     if (columns.includes(index)) ordered.sort((left, right) =>
       collator.compare(left.children[index]?.textContent ?? "", right.children[index]?.textContent ?? "") *
       (direction === "descending" ? -1 : 1));
-    headers.forEach((header, i) => { if (columns.includes(i)) header.setAttribute("aria-sort", i === index ? direction! : "none"); });
+    headers.forEach((header, i) => {
+      if (columns.includes(i)) header.setAttribute("aria-sort", i === index ? direction! : "none");
+    });
     body.replaceChildren(...ordered);
+  }
+  for (const index of columns) {
+    const header = headers[index];
+    if (!header) continue;
+    const btn = el("button", "th-sort-btn", labels[index]);
+    btn.type = "button";
+    btn.dataset.sortColumn = String(index);
+    btn.addEventListener("click", () => {
+      const current = select.value;
+      const next = current === `${index}-ascending` ? `${index}-descending` :
+        current === `${index}-descending` ? "" : `${index}-ascending`;
+      select.value = next;
+      sortOrders.set(owner, next);
+      apply();
+    });
+    header.replaceChildren(btn);
   }
   apply();
   select.addEventListener("change", () => { sortOrders.set(owner, select.value); apply(); });
-  return el("label", "", "Trier cette page", select);
+  return el("label", "human-page-sort-mobile", "Trier cette page", select);
 }
 
 /** One row model for wide tables, narrow labelled cards and local page search. */
@@ -67,7 +86,7 @@ export function registerTable(caption: string, columns: readonly string[], rows:
   });
   const body = el("tbody", "", ...rows);
   const table = el("table", `human-register-table ${tableClass}`.trim(),
-    el("caption", "", caption), el("thead", "", el("tr", "", ...headers)), body);
+    el("caption", "sr-only", caption), el("thead", "", el("tr", "", ...headers)), body);
   table.setAttribute("role", "table");
   const region = el("div", "human-broker-scroll", table);
   region.tabIndex = 0;
@@ -79,6 +98,7 @@ export function registerTable(caption: string, columns: readonly string[], rows:
   input.type = "search";
   input.maxLength = 256;
   input.value = filter.query;
+  input.placeholder = "Filtrer cette page…";
   input.dataset.focusKey = "human-register-search";
   const result = el("span", "muted");
   result.setAttribute("role", "status");
@@ -95,6 +115,6 @@ export function registerTable(caption: string, columns: readonly string[], rows:
   }
   input.addEventListener("input", apply);
   apply();
-  return el("div", "human-register", el("div", "human-register-tools",
-    el("label", "", "Filtrer sur cette page", input), sort, result), region);
+  return el("div", "human-register", el("div", "human-register-tools human-page-filter-bar",
+    el("label", "", "Filtre local (page affichée)", input), sort, result), region);
 }

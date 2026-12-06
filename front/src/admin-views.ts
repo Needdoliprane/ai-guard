@@ -1,4 +1,4 @@
-// Administration views of the 360° dashboard: memberships, quota and usage, configuration.
+// Administration views of the 360° dashboard: memberships, quota and usage, configuration (+ on-demand audit integrity).
 // Each view reads the offered Rust routes with the selected context, shows their provenance and read time, keeps the last
 // successful page dated and marked stale after a failure, and withdraws everything on a refusal or on close.
 import { newRegistrySearch, registrySearchControl, searchPageEmpty } from "./registry-search.ts";
@@ -9,8 +9,8 @@ import { HumanApiError, HumanSuperseded } from "./human-api.ts";
 import { translateControlError, translateControlMessage } from "./human-messages.ts";
 import { accessExplanation, can } from "./access-model.ts";
 import type { HumanContext, Principal, ReadReceipt } from "./human-model.ts";
-import { USAGE_PAGE_SIZES, type HumanConfiguration, type HumanQuota, type Membership, type MembershipPage, type UsagePage, type UsagePageSize } from "./admin-model.ts";
-import { quotaMeters } from "./overview-chart.ts";
+import { USAGE_PAGE_SIZES, type ConfigurationProvenance, type HumanAuditIntegrity, type HumanConfiguration, type HumanQuota, type Membership, type MembershipPage, type UsagePage, type UsagePageSize } from "./admin-model.ts";
+import { inlineRatioBar, quotaMeters, segmentedBar, segmentedStrip, skeletonBlock, type SegmentItem } from "./overview-chart.ts";
 import { controlTime, copyReference } from "./control-reference.ts";
 import { CAPABILITY_LABELS } from "./delegation-model.ts";
 import { grouped, perSecond } from "./summary-model.ts";
@@ -83,6 +83,7 @@ abstract class AdminView<T> {
     const value = this.value; const stale = this.#phase === "error" && value !== null;
     const stamp = value ? this.readStamp(value) : null;
     this.element.dataset.state = stale ? "stale" : this.#phase;
+    this.element.dataset.reloading = String(this.reading && value !== null);
     this.#status.replaceChildren(
       this.#phase === "loading" && !value ? el("p", "muted", "Lecture en cours…") : "",
       stamp ? provenance(stamp) : "",
@@ -90,7 +91,7 @@ abstract class AdminView<T> {
       this.#phase === "error" && !value ? el("div", "control-error", el("p", "", `Lecture indisponible. ${this.#error}`)) : "",
       this.#phase === "refused" ? el("div", "control-error", el("p", "", "Lecture refusée pour ce contexte. Vos accès sont relus ; aucune donnée antérieure n’est conservée.")) : "",
       this.host.budgetStopped() ? el("p", "muted", "Lecture suspendue : budget durable de lecture atteint.") : "");
-    this.#body.replaceChildren(...(value ? this.render(value) : []));
+    this.#body.replaceChildren(...(value ? this.render(value) : this.#phase === "loading" ? [skeletonBlock(3)] : []));
   }
 }
 function th(label: string) { const node = el("th", "", label); node.scope = "col"; return node; }
@@ -123,17 +124,19 @@ export interface MembershipsHost extends AdminHost {
 }
 type PagePosition = { cursor: string | null; history: readonly (string | null)[] };
 type MembershipRead = { page: MembershipPage; position: PagePosition };
+type MemberStatusFilter = "all" | "active" | "inactive";
 export class MembershipsView extends AdminView<MembershipRead> {
   #requestedPosition: PagePosition | null = null;
   #membershipHost: MembershipsHost;
   #search = "";
+  #statusFilter: MemberStatusFilter = "all";
   #server = newRegistrySearch();
   #control: ReturnType<typeof registrySearchControl>;
   constructor(host: MembershipsHost) {
     super(host, "ov-memberships"); this.#membershipHost = host;
     this.#control = registrySearchControl(this.#server, "Nom du compte ou identifiant d’appartenance",
       () => this.reading || this.host.budgetStopped(), (query) => {
-        if (this.#server.applied !== query) { this.value = null; this.#search = ""; }
+        if (this.#server.applied !== query) { this.value = null; this.#search = ""; this.#statusFilter = "all"; }
         this.#server.applied = query;
         this.#requestedPosition = { cursor: null, history: [] };
         void this.read();
@@ -141,7 +144,7 @@ export class MembershipsView extends AdminView<MembershipRead> {
     this.element.firstElementChild?.before(this.#control.element);
   }
   close() {
-    this.#server.draft = ""; this.#server.applied = ""; this.#search = ""; this.#requestedPosition = null;
+    this.#server.draft = ""; this.#server.applied = ""; this.#search = ""; this.#statusFilter = "all"; this.#requestedPosition = null;
     this.#control.element.replaceChildren(); super.close();
   }
   protected async fetch(signal: AbortSignal) {
@@ -159,7 +162,7 @@ export class MembershipsView extends AdminView<MembershipRead> {
     const caret = key === "membership-local-filter" ? (focused as HTMLInputElement).selectionStart : null;
     super.paint();
     if (this.element.dataset.state === "refused") {
-      this.#search = ""; this.#server.draft = ""; this.#server.applied = ""; this.#control.element.remove();
+      this.#search = ""; this.#statusFilter = "all"; this.#server.draft = ""; this.#server.applied = ""; this.#control.element.remove();
     }
     this.#control.refresh();
     if (direction !== "previous" && direction !== "next") {
@@ -181,11 +184,17 @@ export class MembershipsView extends AdminView<MembershipRead> {
     const headers = ["Compte", "Appartenance", "Capacités", "Action"].map(th);
     table.append(el("caption", "sr-only", title), el("thead", "", el("tr", "", ...headers)));
     const body = el("tbody");
+    let activeCount = 0n, inactiveCount = 0n, disabledAccountCount = 0n;
     for (const item of page.items) {
+      if (item.active) activeCount++;
+      else inactiveCount++;
+      if (!item.account_active) disabledAccountCount++;
       const tr = el("tr"); tr.dataset.membershipId = item.membership_id;
-      const action = item.own ? el("span", "muted", "Votre appartenance\u00a0: changement réservé au contrôle") :
+      const ownBadge = el("span", "badge badge-neutral", "Vous");
+      ownBadge.title = "Votre appartenance : changement réservé au contrôle";
+      const action = item.own ? ownBadge :
         this.#membershipHost.change ? (() => {
-          const button = el("button", "button button-quiet", "Modifier"); button.type = "button";
+          const button = el("button", "button button-secondary", "Modifier"); button.type = "button";
           button.dataset.focusKey = `ov-member-${item.membership_id}`;
           button.addEventListener("click", () => this.#membershipHost.change?.(item)); return button;
         })() : el("span", "muted", "Lecture seule");
@@ -202,32 +211,58 @@ export class MembershipsView extends AdminView<MembershipRead> {
     table.append(body);
     const query = el("input", "ov-member-search");
     query.type = "search"; query.dataset.focusKey = "membership-local-filter"; query.maxLength = 100; query.value = this.#search;
+    query.placeholder = "Filtrer cette page…";
     const matches = el("span", "ov-filter-count muted"); matches.setAttribute("role", "status");
     const rows = [...body.children] as HTMLTableRowElement[];
     const sort = pageSort(this, headers, body, rows, [0, 1]);
+    const statusPills: HTMLButtonElement[] = (["all", "active", "inactive"] as const).map((mode) => {
+      const label = mode === "all" ? "Tous" : mode === "active" ? "Actifs" : "Inactifs";
+      const count = mode === "all" ? page.items.length : mode === "active" ? Number(activeCount) : Number(inactiveCount);
+      const pill = el("button", "pill-btn", label, el("span", "pill-count", String(count)));
+      pill.type = "button";
+      pill.dataset.memberFilter = mode;
+      pill.setAttribute("aria-pressed", String(this.#statusFilter === mode));
+      pill.addEventListener("click", () => {
+        this.#statusFilter = mode;
+        for (const btn of statusPills) btn.setAttribute("aria-pressed", String(btn.dataset.memberFilter === mode));
+        filter();
+      });
+      return pill;
+    });
+    const statusGroup = el("div", "pill-group", ...statusPills);
+    statusGroup.setAttribute("role", "group");
+    statusGroup.setAttribute("aria-label", "Filtrer par statut");
     const filter = () => {
       this.#search = query.value;
       const term = query.value.trim().toLocaleLowerCase("fr");
       let shown = 0;
       page.items.forEach((item, index) => {
         const id = item.principal.kind === "human_local" ? item.principal.account_id : item.principal.subject;
-        const found = [item.display_name, id].some((text) => text.toLocaleLowerCase("fr").includes(term));
+        const textMatch = !term || [item.display_name, id].some((text) => text.toLocaleLowerCase("fr").includes(term));
+        const stateMatch = this.#statusFilter === "all" || (this.#statusFilter === "active" ? item.active : !item.active);
+        const found = textMatch && stateMatch;
         rows[index]!.hidden = !found;
         if (found) shown++;
       });
-      matches.textContent = term ? `${shown} sur ${rows.length} dans cette page` : "";
+      matches.textContent = term || this.#statusFilter !== "all" ? `${shown} sur ${rows.length} dans cette page` : "";
     };
     filter(); query.addEventListener("input", filter);
     const pager = el("div", "ov-toolbar");
     if (history.length) pager.append(this.#pageButton("Page précédente", "previous", { cursor: history.at(-1) ?? null, history: history.slice(0, -1) }));
     if (page.has_more && page.next_cursor) pager.append(this.#pageButton("Page suivante", "next", { cursor: page.next_cursor, history: [...history, cursor] }));
+    const breakdown = page.items.length ? segmentedStrip("Appartenances de la page", [
+      { key: "active", label: "Actives", count: activeCount, tone: "teal" },
+      { key: "inactive", label: "Inactives", count: inactiveCount, tone: "amber" },
+      ...(disabledAccountCount > 0n ? [{ key: "disabled", label: "Comptes désactivés", count: disabledAccountCount, tone: "red" as const }] : []),
+    ], `${page.items.length} sur la page`) : null;
     return [
       el("h2", "ov-table-heading", title),
-      ...(page.items.length > 1 || this.#search ? [el("div", "ov-toolbar", el("label", "field", "Filtrer les comptes sur cette page", query), sort, matches)] : []),
+      ...(breakdown ? [breakdown] : []),
+      ...(page.items.length > 1 || this.#search ? [el("div", "ov-toolbar", statusGroup, el("label", "field", "Filtre local", query), sort, matches)] : []),
       page.items.length ? scrollRegion(table, "Tableau des appartenances de l’organisation, défilement horizontal") : el("p", "", this.#server.applied ? searchPageEmpty(page.has_more) : "Aucune appartenance dans cette page de l’organisation."),
       pager,
       el("details", "ov-disclosure", el("summary", "", "Gestion des comptes et des droits"),
-        el("p", "muted", "L’opérateur crée les comptes et les identifiants hors ligne. Les droits réservés au contrôle restent gérés hors de cette vue."))];
+        el("p", "muted", "Les comptes, identifiants et droits réservés au contrôle sont gérés hors ligne par l’opérateur."))];
   }
   #pageButton(label: string, direction: "previous" | "next", position: PagePosition) {
     const button = el("button", "button button-quiet", label);
@@ -299,8 +334,9 @@ export class UsageView extends AdminView<QuotaUsageRead> {
     return this.#canUsage ? null : usage.value ?? quota.value;
   }
   protected partial({ quota, usage }: QuotaUsageRead) { return quota.error !== null || usage.error !== null; }
-  #panel<T extends ReadStamp>(title: string, { value, error }: ReadPart<T>) {
-    const panel = el("section", "panel ov-panel", el("h2", "", title));
+  #panel<T extends ReadStamp>(title: string, { value, error }: ReadPart<T>, extraBadge?: HTMLElement) {
+    const head = extraBadge ? el("div", "ov-attention-head", el("h2", "", title), extraBadge) : el("h2", "", title);
+    const panel = el("section", "panel ov-panel", head);
     if (this.#canUsage) {
       panel.dataset.state = error ? (value ? "stale" : "error") : "ready";
       if (value) panel.append(provenance(value));
@@ -316,12 +352,15 @@ export class UsageView extends AdminView<QuotaUsageRead> {
     const reservations = this.#panel("Quota du tenant", read);
     const quota = read.value;
     if (!quota) return reservations;
-    reservations.append(el("div", "ov-stats", ...quotaMeters(quota.quota, true)),
-      el("p", "muted", `Réservations durables. Durée maximale d’un worker : ${grouped(quota.max_timeout_seconds)} s.`));
+    const timeoutTile = el("span", "ov-stat ov-quota-meter",
+      el("span", "ov-quota-head", el("strong", "ov-num", `${grouped(quota.max_timeout_seconds)} s`)),
+      el("span", "ov-stat-label", "Durée maximale d’un worker"),
+      el("small", "ov-byte-count", "Plafond par tentative · réservations durables"));
+    reservations.append(el("div", "ov-quota-grid", ...quotaMeters(quota.quota, true), timeoutTile));
     return reservations;
   }
   #pageSizeControl(position: UsagePosition) {
-    const select = el("select", "select-input");
+    const select = el("select", "select-input ov-config-select");
     select.id = "allocation-page-size";
     select.dataset.focusKey = select.id;
     for (const limit of USAGE_PAGE_SIZES) {
@@ -329,20 +368,32 @@ export class UsageView extends AdminView<QuotaUsageRead> {
     }
     select.value = String(position.limit);
     select.disabled = this.reading || this.host.budgetStopped();
-    select.addEventListener("change", () => {
-      const limit = USAGE_PAGE_SIZES.find((size) => String(size) === select.value);
-      if (!limit || limit === position.limit || !this.value || this.reading || this.host.budgetStopped()) return;
-      const returnFocus = document.activeElement === select;
+    const changeLimit = (limit: UsagePageSize, returnFocus: boolean) => {
+      if (limit === position.limit || !this.value || this.reading || this.host.budgetStopped()) return;
       // The control seals cursors to their page size. Old pages and history do not describe the new selection.
       this.value = { ...this.value, position: { cursor: null, history: [], limit }, usage: { value: null, error: null } };
       void this.read();
       if (returnFocus) this.host.focusRefresh();
+    };
+    select.addEventListener("change", () => {
+      const limit = USAGE_PAGE_SIZES.find((size) => String(size) === select.value);
+      if (limit) changeLimit(limit, document.activeElement === select);
     });
+    const pills = el("div", "pill-group", ...USAGE_PAGE_SIZES.map((limit) => {
+      const pill = el("button", "pill-btn", String(limit));
+      pill.type = "button";
+      pill.disabled = select.disabled;
+      pill.setAttribute("aria-pressed", String(limit === position.limit));
+      pill.addEventListener("click", () => changeLimit(limit, true));
+      return pill;
+    }));
+    pills.setAttribute("role", "group");
+    pills.setAttribute("aria-label", "Allocations par page");
     const label = el("label", "", "Allocations par page"); label.htmlFor = select.id;
-    return el("div", "", label, select);
+    return el("div", "", label, pills, select);
   }
   #renderUsage(read: ReadPart<UsagePage>, position: UsagePosition) {
-    const allocations = this.#panel("Usage observé", read);
+    const allocations = this.#panel("Usage observé", read, el("span", "badge badge-neutral", "Hors facturation · Méthode 1"));
     const usage = read.value;
     if (!usage) {
       if (this.#canUsage) {
@@ -360,28 +411,35 @@ export class UsageView extends AdminView<QuotaUsageRead> {
     table.append(el("caption", "sr-only", subtitle),
       el("thead", "", el("tr", "", workerHeading, th("Fin observée"), durationHeading, th("milliCPU·s"), th("Mémoire (Gio·s)"), th("Autorité · runtime"))));
     const body = el("tbody");
+    const maxDur = usage.items.reduce((m, it) => BigInt(it.duration_ns) > m ? BigInt(it.duration_ns) : m, 0n);
+    const maxCpu = usage.items.reduce((m, it) => BigInt(it.cpu_millicore_nanoseconds) > m ? BigInt(it.cpu_millicore_nanoseconds) : m, 0n);
+    const maxMem = usage.items.reduce((m, it) => BigInt(it.memory_byte_nanoseconds) > m ? BigInt(it.memory_byte_nanoseconds) : m, 0n);
     const entries = usage.items.map((item) => {
       const tr = el("tr"); tr.dataset.attemptId = item.attempt_id;
+      const durBig = BigInt(item.duration_ns);
+      const cpuBig = BigInt(item.cpu_millicore_nanoseconds);
+      const memBig = BigInt(item.memory_byte_nanoseconds);
       const seconds = perSecond(item.duration_ns);
-      const duration = labeledCell("Durée allouée", "mono", el("span", "", `${seconds} s`));
+      const durBar = maxDur > 0n ? inlineRatioBar(durBig, maxDur) : null;
+      const duration = labeledCell("Durée allouée", "mono", el("span", "", `${seconds} s`), durBar);
       if (seconds === "0" && item.duration_ns !== "0") {
         const exact = `${grouped(item.duration_ns)} ns`;
         const short = el("span", "", "< 1 s");
         short.setAttribute("aria-hidden", "true");
         duration.title = exact;
-        duration.replaceChildren(short, el("span", "sr-only", `Moins d’une seconde, ${exact}.`));
+        duration.replaceChildren(short, el("span", "sr-only", `Moins d’une seconde, ${exact}.`), ...(durBar ? [durBar] : []));
       }
       const cpu = perSecond(item.cpu_millicore_nanoseconds);
       const cpuAllocation = cpu === "0" && item.cpu_millicore_nanoseconds !== "0" ? "< 1" : cpu;
-      const tenthsGiBSeconds = BigInt(item.memory_byte_nanoseconds) * 10n / ((1n << 30n) * 1_000_000_000n);
+      const tenthsGiBSeconds = memBig * 10n / ((1n << 30n) * 1_000_000_000n);
       const memoryAllocation = tenthsGiBSeconds === 0n && item.memory_byte_nanoseconds !== "0" ? "< 0,1" :
         `${grouped((tenthsGiBSeconds / 10n).toString())},${tenthsGiBSeconds % 10n}`;
       tr.append(
         labeledCell("Worker", "mono", copyReference("worker", item.worker_id)),
         labeledCell("Fin observée", "", controlTime(item.finished_at)),
         duration,
-        labeledCell("milliCPU·s", "mono", el("span", "", cpuAllocation)),
-        labeledCell("Mémoire (Gio·s)", "mono", el("span", "", `${memoryAllocation} Gio·s`)),
+        labeledCell("milliCPU·s", "mono", el("span", "", cpuAllocation), maxCpu > 0n ? inlineRatioBar(cpuBig, maxCpu) : null),
+        labeledCell("Mémoire (Gio·s)", "mono", el("span", "", `${memoryAllocation} Gio·s`), maxMem > 0n ? inlineRatioBar(memBig, maxMem) : null),
         labeledCell("Autorité · runtime", "", el("span", "", el("span", "mono mono-wrap", item.source.authority_id), el("span", "muted", ` · ${item.source.runtime_kind}`))));
       return { item, tr };
     });
@@ -405,18 +463,35 @@ export class UsageView extends AdminView<QuotaUsageRead> {
       durationHeading.setAttribute("aria-sort", this.#sort === "short" ? "ascending" : this.#sort === "long" ? "descending" : "none");
       body.replaceChildren(...ordered.map(({ tr }) => tr));
     };
+    if (entries.length > 1) {
+      const workerSortBtn = el("button", "th-sort-btn", "Worker");
+      workerSortBtn.type = "button";
+      workerSortBtn.addEventListener("click", () => {
+        sort.value = this.#sort === "worker" ? "control" : "worker";
+        orderRows();
+      });
+      workerHeading.replaceChildren(workerSortBtn);
+
+      const durSortBtn = el("button", "th-sort-btn", "Durée allouée");
+      durSortBtn.type = "button";
+      durSortBtn.addEventListener("click", () => {
+        sort.value = this.#sort === "short" ? "long" : this.#sort === "long" ? "control" : "short";
+        orderRows();
+      });
+      durationHeading.replaceChildren(durSortBtn);
+    }
     sort.addEventListener("change", orderRows);
     orderRows();
     const sortLabel = el("label", "", "Trier cette page"); sortLabel.htmlFor = sort.id;
     table.append(body);
     allocations.append(
       el("div", "allocation-page-tools",
-        el("p", "ov-table-subtitle", `Page ${position.history.length + 1} · ${usage.items.length} allocation${usage.items.length > 1 ? "s" : ""} sur cette page · sans facturation`),
+        el("p", "ov-table-subtitle", `Page ${position.history.length + 1} · ${usage.items.length} allocation${usage.items.length > 1 ? "s" : ""}`),
         entries.length > 1 ? el("div", "", sortLabel, sort) : null, this.#pageSizeControl(position)),
       usage.items.length ? scrollRegion(table, "Tableau des allocations terminales observées, défilement horizontal") :
         el("p", "", "Aucune allocation terminale dans cette page. La durée reste inconnue en l’absence d’une observation terminale complète."),
       el("details", "ov-disclosure", el("summary", "", "Méthode de mesure"),
-        el("p", "muted", "Méthode 1 · billable=false. Le contrôle relève le temps d’allocation CPU et mémoire à la fin observée.")));
+        el("p", "muted", "Méthode 1 · billable=false. Temps d’allocation CPU et mémoire relevé à la fin observée.")));
     const pageButton = (title: string, destination: PagePosition) => {
       const button = el("button", "button button-quiet", title); button.type = "button";
       button.disabled = this.reading || this.host.budgetStopped();
@@ -430,17 +505,29 @@ export class UsageView extends AdminView<QuotaUsageRead> {
       return button;
     };
     const { cursor, history } = position;
-    if (history.length > 1) allocations.append(pageButton("Première page", { cursor: null, history: [] }));
-    if (history.length) allocations.append(pageButton("Allocations précédentes", { cursor: history.at(-1) ?? null, history: history.slice(0, -1) }));
-    if (usage.has_more && usage.next_cursor) allocations.append(pageButton("Allocations suivantes", { cursor: usage.next_cursor, history: [...history, cursor] }));
+    const pagerButtons: HTMLButtonElement[] = [];
+    if (history.length > 1) pagerButtons.push(pageButton("Première page", { cursor: null, history: [] }));
+    if (history.length) pagerButtons.push(pageButton("Allocations précédentes", { cursor: history.at(-1) ?? null, history: history.slice(0, -1) }));
+    if (usage.has_more && usage.next_cursor) pagerButtons.push(pageButton("Allocations suivantes", { cursor: usage.next_cursor, history: [...history, cursor] }));
+    if (pagerButtons.length) allocations.append(el("div", "table-footer ov-usage-pager", ...pagerButtons));
     return allocations;
   }
 }
 
-export interface ConfigurationHost extends AdminHost { read: (signal: AbortSignal) => Promise<HumanConfiguration> }
+export interface ConfigurationHost extends AdminHost {
+  read: (signal: AbortSignal) => Promise<HumanConfiguration>;
+  /** On-demand audit chain integrity verification (GET /api/v1/human/admin/integrity). Never called automatically. */
+  integrity?: (signal: AbortSignal) => Promise<HumanAuditIntegrity>;
+}
 const axisLabel: Record<string, string> = { build: "Version", topology: "Topologie", identity: "Identité", storage: "Stockage", decision: "Décision",
   runtime: "Runtimes", egress: "Sorties réseau", providers: "Clients IA" };
 const provenanceLabel = { configured: "Configuré", default: "Valeur par défaut", derived: "Établi par le contrôle", declared: "Déclaré par un broker", unknown: "Inconnu de la passerelle" } as const;
+const provenanceShort: Record<ConfigurationProvenance, string> = {
+  configured: "Configuré", default: "Par défaut", derived: "Contrôle", declared: "Déclaré", unknown: "Inconnu",
+};
+const provenanceTone: Record<ConfigurationProvenance, "teal" | "blue" | "amber" | "muted"> = {
+  configured: "teal", declared: "teal", derived: "blue", default: "muted", unknown: "amber",
+};
 const settingLabel: Readonly<Record<string, string>> = {
   product_version: "Version du produit", source_profile: "Profil des sources", local_credentials: "Identité locale",
   oidc: "Authentification OIDC", oidc_transport: "Transport OIDC", oidc_close_debt: "Clôtures OIDC en attente",
@@ -455,19 +542,147 @@ export class ConfigurationView extends AdminView<HumanConfiguration> {
   #configurationHost: ConfigurationHost;
   #axis = "";
   #showKeys = false;
+  #integrityAbort: AbortController | null = null;
+  #integrityBusy = false;
+  #integrityResult: HumanAuditIntegrity | null = null;
+  #integrityError = "";
+  #integrityBox = el("section", "panel ov-panel ov-integrity-card");
   constructor(host: ConfigurationHost) { super(host, "ov-configuration"); this.#configurationHost = host; }
+  override close() {
+    this.#integrityAbort?.abort(); this.#integrityAbort = null;
+    this.#integrityBusy = false; this.#integrityResult = null; this.#integrityError = "";
+    this.#integrityBox.replaceChildren();
+    super.close();
+  }
   protected fetch(signal: AbortSignal) { return this.#configurationHost.read(signal); }
   protected readStamp(value: HumanConfiguration) { return value; }
+  async #verifyIntegrity() {
+    if (!this.#configurationHost.integrity || this.#integrityBusy || this.host.budgetStopped()) return;
+    this.#integrityAbort?.abort();
+    const controller = new AbortController();
+    this.#integrityAbort = controller;
+    this.#integrityBusy = true;
+    this.#integrityError = "";
+    this.#renderIntegrity();
+    this.host.onReadStateChange();
+    try {
+      const report = await this.#configurationHost.integrity(controller.signal);
+      if (controller.signal.aborted) return;
+      this.#integrityResult = report;
+      this.#integrityError = "";
+    } catch (error) {
+      if (controller.signal.aborted || error instanceof HumanSuperseded) return;
+      if (error instanceof HumanApiError && error.status === 403) {
+        this.#integrityResult = null;
+        this.#integrityError = translateControlMessage(error.message, error.code);
+        this.host.onAccessDoubt();
+      } else {
+        this.#integrityError = translateControlError(error);
+      }
+    } finally {
+      if (this.#integrityAbort === controller) {
+        this.#integrityAbort = null;
+        this.#integrityBusy = false;
+        this.#renderIntegrity();
+        this.host.onReadStateChange();
+      }
+    }
+  }
+  #renderIntegrity() {
+    if (!this.#configurationHost.integrity || this.host.context.mode !== "administration") return;
+    const report = this.#integrityResult;
+    const verify = el("button", "button button-secondary", this.#integrityBusy ? "Vérification…" : "Vérifier l’intégrité de l’audit");
+    verify.type = "button";
+    verify.dataset.focusKey = "ov-verify-integrity";
+    verify.disabled = this.host.budgetStopped();
+    verify.setAttribute("aria-disabled", String(this.#integrityBusy || verify.disabled));
+    verify.addEventListener("click", () => { if (!this.#integrityBusy) void this.#verifyIntegrity(); });
+
+    const children: (Element | null)[] = [
+      el("div", "ov-integrity-head",
+        el("div", "",
+          el("h2", "", "Intégrité de la chaîne d’audit"),
+          el("p", "muted", "Vérification à la demande de la chaîne de hachage vivante et du registre de rétention.")),
+        verify),
+    ];
+    if (this.#integrityError) {
+      children.push(el("div", "control-error", el("p", "", this.#integrityError)));
+    }
+    if (report) {
+      const verdict = el("div", "ov-attention-head",
+        el("span", `badge badge-${report.valid ? "teal" : "red"}`, report.valid ? "Chaîne valide" : "Intégrité compromise"),
+        el("span", "muted mono", `Tenant ${report.tenant_id} · vérifié le `, controlTime(report.read_receipt.received_at)));
+      const storageBar = report.event_count > 0 ? segmentedBar(
+        `Audit · ${report.stored_events} en base vivante · ${report.retention.reclaimed_events} archivés`,
+        [
+          { key: "stored", label: "Base vivante", count: BigInt(report.stored_events), tone: report.valid ? "teal" : "red" },
+          { key: "archived", label: "Archivés", count: BigInt(report.retention.reclaimed_events), tone: "blue" },
+        ], 6) : null;
+      const headShort = `${report.head_hash.slice(0, 12)}…${report.head_hash.slice(-8)}`;
+      const headEl = el("span", "mono mono-wrap", headShort);
+      headEl.title = report.head_hash;
+      const facts = el("dl", "ov-integrity-dl",
+        el("div", "", el("dt", "", "Événements totaux"), el("dd", "mono", grouped(String(report.event_count)))),
+        el("div", "", el("dt", "", "Base vivante"), el("dd", "mono", grouped(String(report.stored_events)))),
+        el("div", "", el("dt", "", "Archivés / segments"), el("dd", "mono", `${grouped(String(report.retention.reclaimed_events))} · ${report.retention.segments} segment${report.retention.segments > 1 ? "s" : ""}`)),
+        el("div", "", el("dt", "", "Archivé jusqu’au n°"), el("dd", "mono", grouped(String(report.retention.archived_through_seq)))),
+        el("div", "", el("dt", "", "Empreinte de tête"), el("dd", "", headEl)),
+        el("div", "", el("dt", "", "Reçu durable"), el("dd", "", copyReference("reçu", report.read_receipt.audit_event_id))));
+      children.push(
+        verdict,
+        report.error ? el("p", "control-error", report.error) : null,
+        storageBar,
+        facts,
+        el("p", "muted", "Couvre la base vivante et le registre de rétention ; la vérification des archives hors ligne s’effectue côté opérateur."));
+    }
+    this.#integrityBox.replaceChildren(...children.filter((n): n is Element => n !== null));
+  }
   protected render(value: HumanConfiguration) {
     const title = "Réglages du contrôle";
-    if (!value.entries.length) return [el("p", "muted", "Aucun réglage publié dans ce contexte.")];
+    if (!value.entries.length) {
+      const out: HTMLElement[] = [el("p", "muted", "Aucun réglage publié dans ce contexte.")];
+      if (this.#configurationHost.integrity && this.host.context.mode === "administration") {
+        this.#renderIntegrity();
+        out.push(this.#integrityBox);
+      }
+      return out;
+    }
     const axes = [...new Set(value.entries.map((entry) => entry.axis))];
     if (!axes.includes(this.#axis)) this.#axis = "";
-    const filter = el("select");
+    const filter = el("select", "ov-config-select");
     for (const axis of ["", ...axes]) {
       const option = el("option", "", axis ? axisLabel[axis] ?? axis : "Tous les domaines");
       option.value = axis; option.selected = axis === this.#axis; filter.append(option);
     }
+    const axisCounts = new Map<string, number>();
+    for (const entry of value.entries) axisCounts.set(entry.axis, (axisCounts.get(entry.axis) ?? 0) + 1);
+    const axisPills: HTMLButtonElement[] = ["", ...axes].map((axis) => {
+      const count = axis ? axisCounts.get(axis) ?? 0 : value.entries.length;
+      const pill = el("button", "pill-btn", axis ? axisLabel[axis] ?? axis : "Tous", el("span", "pill-count", String(count)));
+      pill.type = "button";
+      pill.dataset.axis = axis;
+      pill.setAttribute("aria-pressed", String(axis === this.#axis));
+      pill.addEventListener("click", () => {
+        this.#axis = axis;
+        filter.value = axis;
+        syncPills();
+        renderRows();
+      });
+      return pill;
+    });
+    const syncPills = () => {
+      for (const pill of axisPills) pill.setAttribute("aria-pressed", String(pill.dataset.axis === this.#axis));
+    };
+    const pillGroup = el("div", "pill-group", ...axisPills);
+    pillGroup.setAttribute("role", "group");
+    pillGroup.setAttribute("aria-label", "Filtrer par domaine");
+
+    const provCounts: Record<ConfigurationProvenance, bigint> = { configured: 0n, default: 0n, derived: 0n, declared: 0n, unknown: 0n };
+    for (const entry of value.entries) provCounts[entry.provenance]++;
+    const provStrip = segmentedStrip("Provenance des réglages", (["configured", "derived", "declared", "default", "unknown"] as const).map((key): SegmentItem => ({
+      key, label: provenanceShort[key], count: provCounts[key], tone: provenanceTone[key],
+    })), `${value.entries.length} réglages`);
+
     const keys = el("input");
     keys.type = "checkbox"; keys.checked = this.#showKeys;
     const table = el("table", "ov-groups ov-config-table");
@@ -477,22 +692,39 @@ export class ConfigurationView extends AdminView<HumanConfiguration> {
       body.replaceChildren(...value.entries.filter((entry) => !this.#axis || entry.axis === this.#axis).map((entry) => {
         const name = el("strong", "", settingLabel[entry.key] ?? entry.key);
         const key = el("code", "mono-wrap muted", entry.key); key.hidden = !this.#showKeys;
+        const provBadge = entry.provenance === "unknown"
+          ? (() => {
+            const b = el("span", "badge badge-amber", "Inconnu", el("span", "sr-only", " de la passerelle"));
+            b.title = provenanceLabel.unknown;
+            return b;
+          })()
+          : el("span", entry.provenance === "configured" ? "badge badge-teal" : entry.provenance === "derived" ? "badge badge-blue" : "badge",
+            provenanceLabel[entry.provenance]);
         const row = el("tr", "",
-          labeledCell("Réglage", "", el("div", "ov-setting", name, el("small", "muted", axisLabel[entry.axis] ?? entry.axis), key)),
+          labeledCell("Réglage", "", el("div", "ov-setting", name, !this.#axis ? el("small", "muted", axisLabel[entry.axis] ?? entry.axis) : null, key)),
           labeledCell("Valeur", "mono", el("span", "mono-wrap", entry.value)),
-          labeledCell("Provenance", "", el("span", entry.provenance === "unknown" ? "badge badge-amber" : "", provenanceLabel[entry.provenance])));
+          labeledCell("Provenance", "", provBadge));
         row.dataset.configurationKey = `${entry.axis}/${entry.key}`;
         return row;
       }));
     };
     renderRows(); table.append(body);
-    filter.addEventListener("change", () => { this.#axis = filter.value; renderRows(); });
+    filter.addEventListener("change", () => { this.#axis = filter.value; syncPills(); renderRows(); });
     keys.addEventListener("change", () => { this.#showKeys = keys.checked; renderRows(); });
-    return [
+
+    const out: HTMLElement[] = [
       el("h2", "ov-table-heading", title),
-      el("div", "ov-toolbar", el("label", "field", "Filtrer par domaine", filter),
+      provStrip,
+      el("div", "ov-toolbar ov-config-toolbar",
+        pillGroup,
+        el("label", "field ov-config-select", "Filtrer par domaine", filter),
         el("label", "dg-check", keys, "Afficher les clés techniques")),
       scrollRegion(table, "Réglages du contrôle"),
-      el("p", "muted", "Types et modes publiés par le contrôle.")];
+    ];
+    if (this.#configurationHost.integrity && this.host.context.mode === "administration") {
+      this.#renderIntegrity();
+      out.push(this.#integrityBox);
+    }
+    return out;
   }
 }

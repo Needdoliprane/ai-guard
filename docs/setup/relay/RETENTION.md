@@ -81,13 +81,7 @@ is a public, secret-free example equal to the shipped policy:
 For a strict guarantee that no sender under its share ever meets the tenant
 ceiling, set `sender` to `tenant ÷ (largest number of sending workers)`.
 
-- **Tenant registry.** Put the object in the optional `relay_retention_policy`
-  field of the tenant entry of `--tenants-file`. Each tenant has its own policy;
-  an absent field means the shipped policy.
-- **Local single-tenant gateway.** Copy the object into a new private regular
-  file, mode 0600 under a private 0700 control parent, at most 16 KiB, and add
-  `--relay-retention-file /absolute/private/ai-guard/relay-retention.json` to the
-  existing gateway command. The option conflicts with `--tenants-file`.
+- **Tenant registry (`--tenants-file`).** Put the object in the optional `relay_retention_policy` field of the tenant entry of `--tenants-file`. Each tenant has its own policy; an absent field means the shipped policy. (The legacy single-tenant `--relay-retention-file` gateway option was removed in V1 and is rejected at startup.)
 
 Every policy of the registry is validated before the first tenant database is
 opened or created; an invalid policy stops the gateway without touching any
@@ -243,21 +237,9 @@ for the same business message would be a second message.
 
 ## Diagnose
 
-`GET /api/v1/relay/retention?limit=32` returns the retained picture of the
-authenticated tenant to its runner or viewer credential. A worker proof is
-refused with 401. The tenant comes from the credential; the only query
-parameter is `limit`, 1 to 100 (default 32), and anything else is refused with
-400 `invalid_relay_request`. The read writes no audit event, returns no message
-body and works while supervision is inactive, as after a restart.
+> **V1 scope note:** In native V1 (`--human-source-mode owned_sources`), shared `runner` and `viewer` tokens were removed and the legacy route `GET /api/v1/relay/retention` returns `503 identity_unavailable`. The contract below documents the historical retention diagnostic payload schema.
 
-Keep the credential out of the command line. With a private file containing
-the single line `Authorization: Bearer <viewer credential>`:
-
-```sh
-curl --fail-with-body --silent --show-error --max-time 30 --noproxy '*' \
-  --header @/absolute/private/ai-guard/viewer-authorization.header \
-  'http://127.0.0.1:8787/api/v1/relay/retention?limit=32'
-```
+Historically, `GET /api/v1/relay/retention?limit=32` returned the retained picture of the authenticated tenant to its runner or viewer credential (a worker proof was refused with 401; the only query parameter was `limit`, 1 to 100, default 32). Its JSON shape was:
 
 ```json
 {

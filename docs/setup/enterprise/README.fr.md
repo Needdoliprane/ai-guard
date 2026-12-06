@@ -26,15 +26,17 @@ Utiliser la procédure Docker/Podman à hôte unique ci-dessous comme socle. Kub
 
 Construire le CLI release et les images selon le [guide local](../local/README.fr.md), avec les versions exactes des clients nécessaires. Hors ligne, construire ou importer à l'avance toutes les images, tous les modèles et toutes les dépendances ; conserver un inventaire des versions, digests et licences. Utiliser son propre registre ou processus de transfert hors ligne. Aucun runtime ne doit télécharger un remplacement ou basculer implicitement vers un service cloud public.
 
-Préparer un répertoire privé appartenant au compte de contrôle de confiance. Le parent doit déjà convenir à ce compte ; ne pas résoudre un problème de propriétaire en exécutant toutes les opérations en root. Depuis la racine du dépôt, créer une base SQLite Store15 native pour ce tenant et son premier opérateur local nominatif. Le guide MySQL ci-dessous décrit la préparation d’une base distante.
+Préparer un répertoire privé appartenant au compte de contrôle de confiance. Le parent doit déjà convenir à ce compte ; ne pas résoudre un problème de propriétaire en exécutant toutes les opérations en root.
+
+Pour la pile Compose conteneurisée Docker/Podman (`deploy/docker/compose.yaml`), initialiser d'abord le répertoire privé puis créer le volume `audit_data:/data/installation` (Store15) et la projection `mounted-secrets/native-binding` avec `agentsandbox up --initialize-new` (un `docker compose up` direct sur un répertoire ou un volume non initialisé échoue de manière fermée faute de `native-binding` et de `/data/installation`). Copier l'[exemple entreprise](../../../.env.exemple.entreprise) dans un fichier privé avec le même nom de projet (`COMPOSE_PROJECT_NAME=ai-guard-enterprise`) :
 
 ```sh
 AIGUARD_BIN="$PWD/target/release/agentsandbox"
 AIGUARD_CONFIG="/srv/ai-guard/config"
-"$AIGUARD_BIN" human-sources initialize-native \
-  --output-dir "$AIGUARD_CONFIG" \
-  --tenant-id tenant-a \
-  --initial-operator-name "Alice" \
+"$AIGUARD_BIN" init --config-dir "$AIGUARD_CONFIG"
+"$AIGUARD_BIN" up --runtime docker --source . --config-dir "$AIGUARD_CONFIG" \
+  --stack-name ai-guard-enterprise \
+  --initialize-new --initial-operator-name "Alice" \
   --initial-operator-organization "votre-org"
 (
   umask 077
@@ -43,13 +45,25 @@ AIGUARD_CONFIG="/srv/ai-guard/config"
 )
 ```
 
-Adapter ce fichier privé au chemin, à l'image et aux ports réels. L'[exemple entreprise](../../../.env.exemple.entreprise) configure le **transport Compose**, avec URL/modèle Jev non secrets facultatifs. Il ne crée ni utilisateurs, ni appartenances, ni politique OIDC, ni routage de modèle interne. Ceux-ci relèvent de configurations distinctes validées pour identité, tenants et inférence. Ne pas inventer des variables d'environnement en supposant que le CLI les consomme.
-
-Lancer les services de base derrière l'entrée de confiance choisie (gateway en mode natif `--human-source-mode owned_sources` et dashboard en `--human-owned-mode`) :
+Pour une installation native SQLite Store15 sur chemins hôte (exécution directe des binaires `gateway` et `dashboard` hors volume Compose), initialiser plutôt le répertoire hôte :
 
 ```sh
-docker compose --env-file "$AIGUARD_CONFIG/enterprise.env" -f deploy/docker/compose.yaml up -d
-docker compose --env-file "$AIGUARD_CONFIG/enterprise.env" -f deploy/docker/compose.yaml ps
+"$AIGUARD_BIN" human-sources initialize-native \
+  --output-dir "$AIGUARD_CONFIG" \
+  --tenant-id tenant-a \
+  --initial-operator-name "Alice" \
+  --initial-operator-organization "votre-org"
+```
+
+Le guide MySQL ci-dessous décrit la préparation d’une base distante.
+
+Adapter `$AIGUARD_CONFIG/enterprise.env` au chemin `AGENTSANDBOX_CONFIG_DIR`, à l'image, au nom de projet (`ai-guard-enterprise`) et aux ports réels. L'[exemple entreprise](../../../.env.exemple.entreprise) configure le **transport Compose**, avec URL/modèle Jev non secrets facultatifs. Il ne crée ni utilisateurs, ni appartenances, ni politique OIDC, ni routage de modèle interne. Ceux-ci relèvent de configurations distinctes validées pour identité, tenants et inférence. Ne pas inventer des variables d'environnement en supposant que le CLI les consomme.
+
+Une fois la pile initialisée par `agentsandbox up --initialize-new`, piloter ou rouvrir les services de base (gateway et dashboard tous deux en mode natif `--human-source-mode owned_sources`, avec `--shared-tenants` sur le dashboard) derrière l'entrée de confiance choisie :
+
+```sh
+docker compose --env-file "$AIGUARD_CONFIG/enterprise.env" -p ai-guard-enterprise -f deploy/docker/compose.yaml up -d
+docker compose --env-file "$AIGUARD_CONFIG/enterprise.env" -p ai-guard-enterprise -f deploy/docker/compose.yaml ps
 "$AIGUARD_BIN" healthcheck --url http://127.0.0.1:8787/healthz --url http://127.0.0.1:4000/healthz
 ```
 
@@ -107,7 +121,7 @@ Avant admission, vérifier disponibilité du contrôle, périmètre authentifié
 |---|---|
 | IdP ou modèle indisponible | Afficher la dépendance en erreur et conserver refus/état inconnu. Séparer le mode local autorisé de la politique SSO ; ne pas contourner une connexion exigée ni changer de modèle/moteur implicitement. |
 | Broker déconnecté | Présenter sa dernière observation comme périmée. Conserver échéances/claims durables et réconcilier son autorité avant un autre démarrage. L'absence d'événements frais n'est pas une activité nulle. |
-| Arrêt demandé | Persister `worker-stop`, puis contrôler l'état terminal observé. Un reçu d'intention durable ne prouve pas l'arrêt du processus. Conserver les issues inconnues sans faux succès. |
+| Arrêt demandé | Persister la demande d'arrêt de session owned (`POST /api/v1/human/owned/sessions/{id}/stop` ou l'action Arrêter du dashboard), puis contrôler l'état terminal observé et la réconciliation broker. Un reçu d'intention durable ne prouve pas l'arrêt du processus. Conserver les issues inconnues sans faux succès. |
 | Credential ou appartenance révoqués | Empêcher les nouvelles actions interdites, invalider accès/flux concernés et appliquer la politique de révocation d'exécution. Renouveler par le propriétaire ; ne pas réécrire l'audit. |
 | Limite disque/audit atteinte | Bloquer les actions dont l'audit obligatoire ne peut être persisté. Appliquer rétention/export approuvés ; ne pas effacer de preuves pour réussir l'admission. |
 | Export ou restauration incertains | Conserver source et destination publiée. Réconcilier identités/claims avant réactivation ; ne pas rejouer un démarrage consommé. |
@@ -121,7 +135,7 @@ Restaurer dans une destination contrôlée et vérifier compatibilité schéma/v
 Pour le socle Docker, un arrêt planifié conserve les données :
 
 ```sh
-docker compose --env-file "$AIGUARD_CONFIG/enterprise.env" -f deploy/docker/compose.yaml stop
+docker compose --env-file "$AIGUARD_CONFIG/enterprise.env" -p ai-guard-enterprise -f deploy/docker/compose.yaml stop
 ```
 
 Inclure toutes les surcharges relues utilisées au démarrage, dont Jev si choisi ; utiliser Podman lorsque pertinent. Redémarrer avec mêmes projet/env/fichiers, vérifier disponibilité et reprise, puis admettre de nouvelles tâches. Éviter `down -v`, `prune`, écrasement d'un realm/configuration existants et suppression d'une base comme procédure de réparation.

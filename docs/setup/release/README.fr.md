@@ -4,26 +4,13 @@
 
 Ce guide permet de décrire une source de build ai-guard dans un manifeste de livraison, un inventaire CycloneDX et un fichier `SHA256SUMS`, de lier à cette description les fichiers construits par nom, taille et SHA-256, puis de tout revérifier plus tard, hors ligne. Deux commandes opérateur du CLI Rust s'en chargent : `agentsandbox release manifest` et `agentsandbox release verify`. Elles ne lancent aucun moteur, n'ouvrent aucune connexion réseau, n'écrivent jamais dans la source et ne remplacent ni ne suppriment jamais un répertoire existant.
 
-**État (13 novembre 2026, composition validée).** Les commandes manifest/verify W1–W3 sont livrées et compilées : 123 parents release sélectionnés PASS, plus 144 Kubernetes et 5 broker dans la même campagne. Compilation et check toutes cibles PASS. Le harnais global sort RC99 : le sous-cas `it-manifest` parent0700 appartenant à un autre UID reste NOT_RUN faute de second compte ; les deux helpers ignorés restent NOT_RUN. Voir les [preuves courantes](../../engineering/evidence/2026-11-13/claude-composition/README.fr.md) ; le [dossier initial](../../engineering/evidence/2026-11-12/release-integrity/README.md) conserve son périmètre daté. Aucun build release ni image produit contrôle/worker construit ou inspecté. L’image outil QA seule a été inspectée. PW1/PW2/PW3/PW6/PW8 restent proposés et non appliqués. Aucune procédure de release qualifiée ni release produit publiée par cette campagne.
+**État (6 décembre 2026, intégration V1).** Les commandes `agentsandbox release manifest` et `agentsandbox release verify`, l'identité `BuildStatusV1` (`/api/v1/status`, `/api/v1/gateway/status`, `version --json`) et les gardes multi-plateformes du workflow de release sont implémentés et testés (`release_metadata` 12/12, `release_metadata_verify` 9/9, `release_workflow_guard` 19/19, `third_party_notices check --for-release` 337 crates, `release verify --source-only` SOURCE MATCH). La publication officielle d'un tag GitHub Release sur `main` (`release.yaml`) et la qualification runtime multi-plateforme restent suivies séparément dans [PRODUCTION_READINESS.md](../../engineering/PRODUCTION_READINESS.md) et [RELEASE_CHECKLIST.md](../../engineering/RELEASE_CHECKLIST.md).
 
 <a id="versions-and-updates"></a>
 
 ## Version produit, identité du build et mises à jour manuelles
 
-**Contrat candidat, 14 novembre 2026.** L'implémentation décrite ici a été lue
-sur la source `e0372db`. Compilation, tests ciblés, construction d'images,
-observations des composants, migration/restauration et déploiement de cette
-candidate sont **NOT_RUN dans ce lot documentaire**. Les résultats datés de
-manifest/verify ci-dessus gardent leur source ; ils ne qualifient pas cette
-nouvelle composition.
-
-**Retour arrière après un marqueur d’identité.** Une maintenance explicite de
-la base comme `migrate-human-rights` ajoute un marqueur de chaîne d’identité
-que les versions antérieures refusent de rejouer : après lui, une version
-antérieure n’ouvre plus la base du tenant. Revenir en arrière impose de
-restaurer la sauvegarde écrite par cette maintenance, ce qui abandonne tous les
-événements d’audit enregistrés après elle. Voir le
-[guide d’identité](../identity/README.fr.md#activer-les-capacités-des-droits-humains).
+**Compatibilité du stockage V1.** Les installations natives V1 initialisent directement un Store15 SQLite (avec prise en charge de Store16 lorsque `source16_egress_limits` est configuré) portant dès l'origine les marqueurs d'identité natifs ; les versions antérieures pré-V1 ne peuvent pas ouvrir ces bases, et les migrations legacy en place (`migrate-control`, `migrate-human-rights`) ont été retirées en V1. Conserver toujours une sauvegarde vérifiée avant toute mise à jour. Voir le [guide d’identité](../identity/README.fr.md#activer-les-capacités-des-droits-humains).
 
 ### Lire l'identité distribuée
 
@@ -44,7 +31,7 @@ données et sans lancer de fournisseur ni runtime :
 
 `-V` et `version` sont les variantes texte. Le texte donne composant/version,
 puis build et révision (`unknown` si absents) ; le JSON suit le contrat fermé
-[BuildStatusV1](../../api.md#build-status). `ai-guard-diagnose`, `ai-guard-provider`, `ai-guard-demo-pki`, `ai-guard-relay`
+[BuildStatusV1](../../api.md#build-status). `ai-guard-diagnose`, `ai-guard-provider`, `ai-guard-activity`, `ai-guard-demo-pki`, `ai-guard-relay`
 et `ai-guard-audit-checkpoint` fournissent les flags statiques `--version`/`-V` ;
 `version --json` appartient au CLI principal. Arguments de version
 supplémentaires/répétés : sortie 2 ; échec d’écriture/flush : sortie 74. Ne pas ajouter `--json` à `--version` ni combiner un flag de

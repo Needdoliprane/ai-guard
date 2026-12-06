@@ -300,57 +300,9 @@ Le plan version 1 contient :
   déclare 2000 milliCPU, 1024 Mio de mémoire, 128/64 Mio de workspace/tmp et
   60 secondes. Ces bornes et déclarations ne qualifient ni capacité ni délai.
 
-Le fichier de contrôle version 1 ne contient que `gateway`,
-`control_namespace_uuid` et `runner_token_file`, avec `version: 1`. Obtenir le
-namespace du contrôle existant authentifié, par exemple avec cette commande
-après remplacement du gateway et du chemin d'exemple :
+Dans les installations pré-V1, le fichier de contrôle version 1 associait `gateway`, `control_namespace_uuid` et un `runner_token_file` partagé, obtenu via l'ancienne commande `broker control-info` puis transmis à l'ancienne sous-commande `kubernetes preflight`. **Ces deux sous-commandes et `runner_token_file` ont été supprimés en V1 native.** Sur une installation Store15/Store16 V1 native, enrôler un broker Kubernetes via `agentsandbox human-sources broker-identity enroll --runtime-kind kubernetes`, consulter son périmètre lié via `GET /api/v1/owned/brokers/identity` et utiliser `GET /api/v1/owned/brokers/kubernetes/session-reservation-protocol` (voir [Contrôle de fédération owned](../federation-control/README.fr.md)). Le lancement de workers Kubernetes en Mode 1 reste indisponible en V1 (`execution_available=false`).
 
-```sh
-agentsandbox broker control-info \
-  --gateway https://gateway.example.invalid \
-  --token-file /absolute/private/control/runner
-```
-
-Utiliser son `control_namespace_uuid` exact, une identité runner et un schéma
-compatible 3–13 avec `broker_supervision_v1`. Le gateway est une origine HTTPS
-ou une origine HTTP loopback explicitement choisie ; ce fichier n'ajoute pas
-d'options AC privée ou mTLS à la connexion gateway. `runner_token_file` est
-un chemin absolu vers un fichier privé contenant au plus 4 Kio, pas la valeur du jeton. Le runner du
-contrôle et les credentials Kubernetes sont distincts. Il n'existe **aucun
-champ `tenant_id`** : le serveur authentifié fournit le tenant. L'empreinte de
-l'autorité Kubernetes choisie est liée à la demande auditée ; cela ne prouve
-ni propriété exclusive de ce Namespace par ce tenant, ni droit de lancement.
-
-Lancer l'essai préparé :
-
-```sh
-agentsandbox kubernetes preflight \
-  --authority-file /absolute/private/control/kubernetes/authority.json \
-  --ca-file /absolute/private/control/kubernetes/ca.pem \
-  --token-file /absolute/private/control/kubernetes/token \
-  --plan-file /absolute/private/control/kubernetes/preflight-plan.json \
-  --control-file /absolute/private/control/kubernetes/preflight-control.json
-```
-
-Pour mTLS Kubernetes, remplacer `--token-file` par les deux options de
-certificat ; le fichier de contrôle et son credential runner restent requis :
-
-```sh
-agentsandbox kubernetes preflight \
-  --authority-file /absolute/private/control/kubernetes/authority.json \
-  --ca-file /absolute/private/control/kubernetes/ca.pem \
-  --client-cert-file /absolute/private/control/kubernetes/client-chain.pem \
-  --client-key-file /absolute/private/control/kubernetes/client.key \
-  --plan-file /absolute/private/control/kubernetes/preflight-plan.json \
-  --control-file /absolute/private/control/kubernetes/preflight-control.json
-```
-
-Le contrôle vérifie d'abord l'identité/namespace du serveur et un reçu durable
-exact de `runtime.kubernetes.preflight.requested`. Ensuite seulement, un guard
-privé consommable lié à la cible et au reçu peut permettre le dry-run. Il
-revérifie les fichiers retenus d'autorité, de plan, de contrôle et de jeton
-runner et expire 60 secondes après l'accusé. L'adaptateur commence par les GET
-des deux ancres Namespace, puis soumet la question d'autorisation distincte :
+Pour référence historique, l'ancien prévol vérifiait les ancres Namespace puis soumettait la question d'autorisation distincte avant le dry-run :
 
 ```text
 POST /apis/authorization.k8s.io/v1/selfsubjectaccessreviews
@@ -594,90 +546,12 @@ ni libérer le quota sans son enregistrement obligatoire.
 ## Maintenir les réservations de session : schéma 10 vers 11
 
 > [!NOTE]
-> **Historique (supprimé en V1) :** `agentsandbox migrate-control` et les schémas SQLite legacy 1 à 14 ont été supprimés en V1 native. Les nouvelles installations initialisent une source owned neuve Store15/Store16 avec `agentsandbox human-sources initialize-native` (voir [Identité](../identity/README.fr.md)) et enrôlent les brokers Kubernetes via `agentsandbox human-sources broker-identity enroll --runtime-kind kubernetes` (voir [Contrôle de fédération owned](../federation-control/README.fr.md)). Conserver toute base historique 10–13 en archive en lecture seule.
-
-Employer une même version du produit pour gateway, brokers, clients, dashboard
-et maintenance hors ligne. Les anciens binaires ne peuvent pas ouvrir 11.
-Suivre d'abord les [migrations successives jusqu'à 10](../identity/WORKERS.fr.md#migrer-explicitement-le-stockage-existant)
-avec une sauvegarde neuve distincte à chaque étape. La migration 11 n'accepte
-qu'une source 10 vérifiée et ne s'exécute jamais automatiquement au démarrage.
-Garder tous les consommateurs et redémarrages automatiques arrêtés, préserver
-les ancres runtime/enforcement et utiliser l'UID/GID privé et le stockage
-existants du contrôle. `--confirm-control-stopped` est votre attestation,
-pas une exclusion de processus ou une preuve d'arrêt des workers.
-
-Remplacer chemins, tenant et `--max-events` par ceux de l'installation.
-La sauvegarde doit être un **nouveau fichier inexistant** dans son stockage privé :
-
-```sh
-agentsandbox migrate-control \
-  --data /private/control/tenant.sqlite \
-  --tenant-id tenant-a \
-  --backup /private/control/before-session11.sqlite \
-  --target-version 11 \
-  --confirm-control-stopped \
-  --max-events 10000
-```
-
-La cible par défaut reste 2 : demander 11 explicitement. Vérifier code de sortie
-et rapport : `from_version:10`, `to_version:11`, chemin de sauvegarde et
-séquence/hash de genèse. La migration vérifie/synchronise une sauvegarde 10
-exacte puis revérifie le head source avant le changement atomique du marqueur
-et des tables de réservation au schéma 11. Elle préserve événements/hashes,
-identités, claims, quotas et namespace antérieurs ; elle n'active pas la
-supervision, ne crée pas de credential et n'exécute rien. Conserver toute
-sauvegarde laissée après un échec et enquêter avant une autre destination neuve.
-Ne jamais écraser une sauvegarde, éditer `user_version` ou restaurer d'anciens
-claims pour contourner un refus. Cutover de propriété runtime, bootstrap,
-activation, workspace/transport exclusifs et confinement sur cluster réel
-restent non qualifiés ; cette procédure stockage/configuration ne ferme
-aucun gate de production.
+> **Historique (supprimé en V1) :** `agentsandbox migrate-control` et les schémas SQLite legacy 1 à 14 ont été supprimés en V1 native. Les nouvelles installations initialisent une source owned neuve Store15/Store16 avec `agentsandbox human-sources initialize-native` (voir [Identité](../identity/README.fr.md) et [Prérequis de stockage natif V1](../identity/WORKERS.fr.md#prérequis-de-stockage-natif-v1)) et enrôlent les brokers Kubernetes via `agentsandbox human-sources broker-identity enroll --runtime-kind kubernetes` (voir [Contrôle de fédération owned](../federation-control/README.fr.md)). Conserver toute base historique 10–13 en archive en lecture seule ; ne jamais éditer `PRAGMA user_version` ni réécrire l'audit. Cutover de propriété runtime, bootstrap, activation, workspace/transport exclusifs et confinement sur cluster réel restent non qualifiés ; cette procédure stockage/configuration ne ferme aucun gate de production.
 
 ## Maintenir l'audit : du schéma 8 au schéma 9
 
 > [!NOTE]
-> **Historique (supprimé en V1) :** `agentsandbox migrate-control` (schéma 8→9) a été supprimé en V1 native. Initialiser une source owned neuve Store15/Store16 via `agentsandbox human-sources initialize-native` plutôt que de migrer des schémas SQLite legacy.
-
-Le schéma 9 ajoute un marqueur durable de format de politique held-create à
-une base tenant existante et validée au schéma 8. Il n'ajoute aucune table,
-n'active aucune admission et ne crée aucun Pod. SQLite et la politique tenant
-restent au gateway ; les credentials Kubernetes restent au broker de confiance.
-
-Arrêter le gateway et tous les brokers utilisant cette base avant maintenance.
-`--confirm-control-stopped` est votre attestation ; il n'arrête pas ces processus
-et ne garantit pas leur exclusion. Adapter tous les chemins d'exemple et
-l'identifiant tenant à l'installation existante. Utiliser sa limite d'événements
-d'audit configurée (`10000` ci-dessous est un exemple), et un **fichier de sauvegarde neuf,
-inexistant** dans le stockage privé du contrôle :
-
-```sh
-agentsandbox migrate-control \
-  --data /private/control/tenant.sqlite \
-  --tenant-id tenant-a \
-  --backup /private/control/before-policy9.sqlite \
-  --target-version 9 \
-  --confirm-control-stopped \
-  --max-events 10000
-```
-
-La commande crée, vérifie et synchronise la sauvegarde au schéma 8, puis
-revérifie le head d'audit source avant de commiter le marqueur et la version 9.
-Conserver la sauvegarde et le rapport JSON de migration, dont séquence et
-empreinte du marqueur. Le namespace de contrôle, les projections, les quotas
-réservés et les valeurs CAS de révision/epoch existants sont préservés.
-Rouvrir la base ne réactive pas la supervision. Une sauvegarde existante est
-refusée, et une tentative échouée peut laisser un fichier de sauvegarde : le
-conserver et examiner l'échec avant de choisir une autre destination neuve.
-Ne jamais écraser une sauvegarde ni forcer un downgrade par modification de
-`PRAGMA user_version` ou réécriture de l'audit.
-
-La validation de l'audit V1 historique et la reconstruction des projections
-restent disponibles. Au schéma 9, le Store central produit maintenant les
-décisions V2 Admission et Reconcile. Les capacités mémoire V1 restent refusées
-sur 9 ; une capacité V2 courante appropriée peut récupérer le reçu historique
-V1 exact et son snapshot associé, sans append ni permission Fresh. Conserver
-les journaux en attente et les quotas des inconnues. Ni le schéma 9 ni la
-politique configurée n'activent le lancement de workers Kubernetes.
+> **Historique (supprimé en V1) :** `agentsandbox migrate-control` (schéma 8→9) a été supprimé en V1 native. Initialiser une source owned neuve Store15/Store16 via `agentsandbox human-sources initialize-native` plutôt que de migrer des schémas SQLite legacy. Conserver toute sauvegarde historique du schéma 8 en archive en lecture seule ; ne jamais forcer un downgrade par `PRAGMA user_version`. Ni le schéma 9 ni une politique configurée n'activent le lancement de workers Kubernetes en Mode 1 (`execution_available=false`).
 
 ## Utiliser l'API centrale de contrôle des brokers
 

@@ -45,7 +45,7 @@ Each guide contains prerequisites, configuration, startup, expected endpoints, d
 | `.env.exemple.entreprise` | Base Compose transport and optional Jev override; identities, tenants and inference policies have separate typed configuration. |
 | `<config-dir>/providers.json` | Rust provider selection, created/inspected with `providers init/status`; override through `--providers-file`. |
 | Private OIDC JSON and its public [examples](sso/README.md#prepare-the-private-gateway-json) | Gateway `--oidc-config`; a separate versioned file, with no environment interpolation. Explicit fresh audit initialization differs from normal reopen. |
-| Private runner/viewer/Jev files | Explicit Rust/control credential references, never global worker environment. |
+| Private local-operator, broker-identity and Jev files | Explicit Rust/control credential references, never global worker environment (legacy shared `runner`/`viewer` tokens are removed in V1). |
 
 The volume profile first requires `model-tls provision`: pass its base file, then the published `volumes.env`, using two `--env-file` options. The public example alone cannot activate it; do not invent selectors. The Rust CLI does not source dotenv. Compose expands `${HOME}` and reads these examples only when `--env-file` names one. Host environment variables may override Compose interpolation; inspect your shell configuration when values differ. CLI flags configure their named component, not every service.
 
@@ -55,10 +55,12 @@ For a new local SSO installation, start with the [fresh DEMO procedure](sso/READ
 
 ## Combine local contexts
 
-First build ai-guard and initialize the same private configuration directory as the [local guide](local/README.md). Then, from the repository root:
+First build ai-guard and initialize the private configuration directory and native Compose volume once with `agentsandbox init` and `agentsandbox up --initialize-new` (default stack name `agentsandbox`, matching `deploy/docker/compose.yaml` and `.env.exemple.local*`) as in the [local guide](local/README.md). A direct `docker compose up` against an uninitialized directory/volume fails closed because `mounted-secrets/native-binding` and `/data/installation` do not exist yet.
+
+Once initialized, reopen or combine the base stack (`-p agentsandbox`) with the separate Keycloak and local-AI projects from the repository root:
 
 ```sh
-docker compose --env-file .env.exemple.local-keycloak-qwen -p ai-guard-local -f deploy/docker/compose.yaml up -d
+docker compose --env-file .env.exemple.local-keycloak-qwen -p agentsandbox -f deploy/docker/compose.yaml up -d
 docker compose --env-file .env.exemple.local-keycloak-qwen -p ai-guard-keycloak -f deploy/keycloak-demo/compose.yaml --profile keycloak-demo-http up --build -d
 docker compose --env-file .env.exemple.local-keycloak-qwen -p ai-guard-local-ai -f deploy/local-ai/compose.yaml up --build -d
 ```
@@ -91,7 +93,7 @@ The CLI `up/down` workflow uses its own fixed project/default ports. Use the dir
 
 ## Secrets, TLS and responsibilities
 
-Generate legacy local ai-guard credentials with `init`, or prepare a new SSO installation with `setup prepare` as its guide specifies; do not initialize over an existing prepared volume. Obtain enterprise identity and AI credentials through the chosen operator/provider flow. A Keycloak administrator is not automatically an ai-guard administrator. Each tenant and permission mapping is administered by the control plane. A model backend may be shared only through distinct authenticated scopes, permissions and quotas.
+Prepare the private control directory with `init` and create a native V1 installation with `agentsandbox up --initialize-new` (Compose volume) or `human-sources initialize-native` (host path), or prepare a fresh SSO installation with `setup prepare` as its guide specifies; do not initialize over an existing prepared volume. Obtain enterprise identity and AI credentials through the chosen operator/provider flow. A Keycloak administrator is not automatically an ai-guard administrator. Each tenant and permission mapping is administered by the control plane. A model backend may be shared only through distinct authenticated scopes, permissions and quotas.
 
 For local certificate preparation, see [the Rust CA generator](../demo-pki.md). Keep CA private keys in the trusted control environment; clients receive only the appropriate public CA chain. Configure SAN/issuer names consistently and preserve TLS verification. The local HTTP examples use public demonstration accounts and are not enterprise transport settings.
 

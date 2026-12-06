@@ -72,15 +72,15 @@ A failure or timeout preserves new volumes and diagnostic identifiers. An unconf
 
 ## Start and diagnose
 
-Stop only an already active HTTP or bind model project first, using its original configuration; do not run a second model. Reconcile active operations before changing the control stack. Keep the **original control project name** and audit volume: the commands use `ai-guard-local`. Pass the base env **first**, then the published `volumes.env`; the latter supplies all five selectors. Do not source either file. Remove conflicting inherited `AI_GUARD_*`/`JEV_*` settings, because shell variables can override Compose interpolation. Select exactly one judge override.
+Stop only an already active HTTP or bind model project first, using its original configuration; do not run a second model. Reconcile active operations before changing the control stack. Keep the **original control project name** and audit volume initialized via `agentsandbox up --initialize-new` (default stack name `agentsandbox`, matching `deploy/docker/compose.yaml` and `.env.exemple.local-qwen-tls-volumes`). Pass the base env **first**, then the published `volumes.env`; the latter supplies all five selectors. Do not source either file. Remove conflicting inherited `AI_GUARD_*`/`JEV_*` settings, because shell variables can override Compose interpolation. Select exactly one judge override.
 
 ```sh
 docker compose --env-file "$AIGUARD_CONFIG/local-qwen-tls-volumes.env" --env-file "$AIGUARD_CONFIG/local-judge-tls-volumes/selection/volumes.env" -p ai-guard-local-ai-tls-volumes -f deploy/local-ai/compose.tls-volumes.yaml config --quiet
 docker compose --env-file "$AIGUARD_CONFIG/local-qwen-tls-volumes.env" --env-file "$AIGUARD_CONFIG/local-judge-tls-volumes/selection/volumes.env" -p ai-guard-local-ai-tls-volumes -f deploy/local-ai/compose.tls-volumes.yaml up --no-build --pull never -d
 docker compose --env-file "$AIGUARD_CONFIG/local-qwen-tls-volumes.env" --env-file "$AIGUARD_CONFIG/local-judge-tls-volumes/selection/volumes.env" -p ai-guard-local-ai-tls-volumes -f deploy/local-ai/compose.tls-volumes.yaml ps
-docker compose --env-file "$AIGUARD_CONFIG/local-qwen-tls-volumes.env" --env-file "$AIGUARD_CONFIG/local-judge-tls-volumes/selection/volumes.env" -p ai-guard-local -f deploy/docker/compose.yaml -f deploy/docker/compose.jev-local-tls-volumes.example.yaml config --quiet
-docker compose --env-file "$AIGUARD_CONFIG/local-qwen-tls-volumes.env" --env-file "$AIGUARD_CONFIG/local-judge-tls-volumes/selection/volumes.env" -p ai-guard-local -f deploy/docker/compose.yaml -f deploy/docker/compose.jev-local-tls-volumes.example.yaml up --no-build --pull never -d
-docker compose --env-file "$AIGUARD_CONFIG/local-qwen-tls-volumes.env" --env-file "$AIGUARD_CONFIG/local-judge-tls-volumes/selection/volumes.env" -p ai-guard-local -f deploy/docker/compose.yaml -f deploy/docker/compose.jev-local-tls-volumes.example.yaml exec -T gateway agentsandbox healthcheck --ca-file /run/ai-guard-trust/root-ca.pem --url https://llm.ai-guard.test:8443/health
+docker compose --env-file "$AIGUARD_CONFIG/local-qwen-tls-volumes.env" --env-file "$AIGUARD_CONFIG/local-judge-tls-volumes/selection/volumes.env" -p agentsandbox -f deploy/docker/compose.yaml -f deploy/docker/compose.jev-local-tls-volumes.example.yaml config --quiet
+docker compose --env-file "$AIGUARD_CONFIG/local-qwen-tls-volumes.env" --env-file "$AIGUARD_CONFIG/local-judge-tls-volumes/selection/volumes.env" -p agentsandbox -f deploy/docker/compose.yaml -f deploy/docker/compose.jev-local-tls-volumes.example.yaml up --no-build --pull never -d
+docker compose --env-file "$AIGUARD_CONFIG/local-qwen-tls-volumes.env" --env-file "$AIGUARD_CONFIG/local-judge-tls-volumes/selection/volumes.env" -p agentsandbox -f deploy/docker/compose.yaml -f deploy/docker/compose.jev-local-tls-volumes.example.yaml exec -T gateway agentsandbox healthcheck --ca-file /run/ai-guard-trust/root-ca.pem --url https://llm.ai-guard.test:8443/health
 ```
 
 The sample DNS is `llm.ai-guard.test`; when provisioning another name, use that same name in the manual health URL. The Compose alias, gateway URL and automatic relay healthcheck interpolate the selector. `up --no-build --pull never` requires the exact prepared local images; a missing image is a refusal, without downloading or rebuilding during activation.
@@ -96,10 +96,10 @@ For rootless Podman, use `--runtime podman` and `podman compose`. For the model 
 Stop new admissions and reconcile active operations before stopping control. Use the same two env files, project names and files for every lifecycle command, including the gateway override. For a planned stop and restart:
 
 ```sh
-docker compose --env-file "$AIGUARD_CONFIG/local-qwen-tls-volumes.env" --env-file "$AIGUARD_CONFIG/local-judge-tls-volumes/selection/volumes.env" -p ai-guard-local -f deploy/docker/compose.yaml -f deploy/docker/compose.jev-local-tls-volumes.example.yaml stop
+docker compose --env-file "$AIGUARD_CONFIG/local-qwen-tls-volumes.env" --env-file "$AIGUARD_CONFIG/local-judge-tls-volumes/selection/volumes.env" -p agentsandbox -f deploy/docker/compose.yaml -f deploy/docker/compose.jev-local-tls-volumes.example.yaml stop
 docker compose --env-file "$AIGUARD_CONFIG/local-qwen-tls-volumes.env" --env-file "$AIGUARD_CONFIG/local-judge-tls-volumes/selection/volumes.env" -p ai-guard-local-ai-tls-volumes -f deploy/local-ai/compose.tls-volumes.yaml stop
 docker compose --env-file "$AIGUARD_CONFIG/local-qwen-tls-volumes.env" --env-file "$AIGUARD_CONFIG/local-judge-tls-volumes/selection/volumes.env" -p ai-guard-local-ai-tls-volumes -f deploy/local-ai/compose.tls-volumes.yaml start
-docker compose --env-file "$AIGUARD_CONFIG/local-qwen-tls-volumes.env" --env-file "$AIGUARD_CONFIG/local-judge-tls-volumes/selection/volumes.env" -p ai-guard-local -f deploy/docker/compose.yaml -f deploy/docker/compose.jev-local-tls-volumes.example.yaml start
+docker compose --env-file "$AIGUARD_CONFIG/local-qwen-tls-volumes.env" --env-file "$AIGUARD_CONFIG/local-judge-tls-volumes/selection/volumes.env" -p agentsandbox -f deploy/docker/compose.yaml -f deploy/docker/compose.jev-local-tls-volumes.example.yaml start
 ```
 
 Re-run both `ps` and the in-gateway HTTPS diagnostic after restart. `stop` preserves containers, volumes and networks. An outage closes affected decisions; do not silently switch engines. If containers need recreation, use the same `up --no-build --pull never -d` commands. Do not remove the judge network while a gateway still uses it.

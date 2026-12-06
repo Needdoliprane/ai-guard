@@ -4,9 +4,9 @@ Ce parcours part d'un checkout existant et mène à une installation native V1 (
 
 Lire l'[état courant](engineering/CURRENT_STATE.md), le [registre de validation](engineering/VALIDATION.md) et les [gates G01–G12](engineering/PRODUCTION_READINESS.md) pour connaître le périmètre qualifié par plateforme et runtime.
 
-- **Zéro chemin Legacy :** les anciens credentials techniques partagés `runner`/`viewer` (`secrets/runner`, `secrets/viewer`), les bases SQLite antérieures au format 15 et le mode `--tenants-file` historique ont été supprimés en V1.
-- **Identité nominative et SSO facultatif :** le mode local nominatif fonctionne hors ligne et partage le même contrat d'autorisation et d'audit que le SSO OIDC (Keycloak, Entra ID ou autre fournisseur OIDC PKCE S256). Voir le [guide identité locale](setup/identity/README.fr.md), le [guide SSO](setup/sso/README.fr.md) et le [profil Keycloak de démonstration](setup/keycloak/README.fr.md).
-- **Environ cinq minutes (essai rapide) :** le démarrage à chaud après construction des images vise quelques minutes tout en conservant le confinement et l'audit ; distinguer le temps initial de construction des images/binaires du temps de démarrage à chaud.
+- **Zéro chemin Legacy :** les anciens credentials techniques partagés `runner`/`viewer` (`secrets/runner`, `secrets/viewer`), les bases SQLite antérieures au format 15 et les anciens fichiers `--tenants-file` contenant des clés `runner`/`viewer` (ou le mode `legacy`) ont été supprimés en V1.
+- **Identité nominative et SSO facultatif :** le mode local nominatif fonctionne hors ligne et partage le même contrat d'autorisation et d'audit que le SSO OIDC (Keycloak, Entra ID ou autre fournisseur OIDC PKCE S256 sur SQLite ; OIDC n'est pas ouvert sur MySQL en V1). Voir le [guide identité locale](setup/identity/README.fr.md), le [guide SSO](setup/sso/README.fr.md) et le [profil Keycloak de démonstration](setup/keycloak/README.fr.md).
+- **Environ cinq minutes (essai rapide) :** le démarrage à chaud après construction des images vise quelques minutes pour le plan de contrôle et le dashboard OVPT tout en conservant le confinement et l'audit ; distinguer le temps initial de construction des images/binaires du temps de démarrage à chaud. **Périmètre V1 :** l'exécution brokered de Codex CLI / Claude Code sur les profils `owned_execution` reste hors V1 (voir la section 6 ci-dessous).
 - **Images et déploiement sans Internet :** le client construit et distribue ses propres images depuis les Dockerfiles du dépôt ; aucune image publique préconstruite n'est obligatoire.
 
 ## 1. Préparer les outils et compiler la V1
@@ -46,7 +46,7 @@ PODMAN_SOCKET="$HOME/.local/share/containers/podman/machine/podman.sock"
 
 Sur Docker Desktop rootful, l'option `--allow-rootful-runtime` de `doctor` indique l'acceptation explicite de ce profil.
 
-Créer d'abord le répertoire parent privé en mode `0700`, puis initialiser l'installation native dans un sous-répertoire neuf (base SQLite Store15 dédiée au tenant, espace de noms durable, compte opérateur local nominatif initial et credentials broker owned) :
+Créer d'abord le répertoire parent privé en mode `0700`, puis initialiser l'installation native dans un sous-répertoire neuf (base SQLite Store15 dédiée au tenant, espace de noms durable et compte opérateur local nominatif initial ; les identités broker owned sont enrôlées séparément via `agentsandbox human-sources broker-identity enroll`) :
 
 ```sh
 install -d -m 0700 "$AIGUARD_PRIVATE"
@@ -56,6 +56,15 @@ install -d -m 0700 "$AIGUARD_PRIVATE"
   --initial-operator-name "Alice" \
   --initial-operator-organization "local-org"
 ```
+
+> **Alternative conteneurisée (Compose) :** pour lancer directement la pile gateway + dashboard dans Docker/Podman avec initialisation native intégrée sur le projet par défaut `agentsandbox`, utiliser :
+> ```sh
+> "$AIGUARD_BIN" init --config-dir "$AIGUARD_PRIVATE/compose"
+> "$AIGUARD_BIN" build --runtime docker --source .
+> "$AIGUARD_BIN" up --runtime docker --source . --config-dir "$AIGUARD_PRIVATE/compose" \
+>   --initialize-new --initial-operator-name "Alice" --initial-operator-organization "local-org"
+> ```
+> Le credential opérateur initial est écrit dans `$AIGUARD_PRIVATE/compose/native-local/credential`. Voir le [guide poste local](setup/local/README.fr.md#créer-la-configuration-de-la-pile).
 
 La sortie JSON indique le chemin privé dans `initial_operator.credential_file`. Affecter ce chemin à la variable des commandes suivantes. Pour cette arborescence native, `AIGUARD_OPERATOR_CREDENTIAL="$AIGUARD_CONTROL/closure/initial-operator/credential"`.
 
@@ -115,11 +124,15 @@ Ouvrir **[http://127.0.0.1:4000](http://127.0.0.1:4000)** et s'authentifier avec
 - le jeton nominatif local créé lors de `initialize-native` (conservé en mode `0600`, jamais saisi dans une URL ni dans un log), **ou**
 - le SSO OIDC si configuré (voir [guide SSO](setup/sso/README.fr.md) ou le [profil Keycloak de découverte](setup/keycloak/README.fr.md) avec ses quatre comptes publics de démonstration opt-in).
 
-Le dashboard unifié regroupe, selon les permissions vérifiées côté Rust pour le tenant authentifié :
-- **Synthèse** (état des sources, fraîcheur, périmètre, santé et compteurs réels),
-- **Ressources** (sessions personnelles et ressources explicitement partagées),
-- **Journal** (événements temps réel SSE avec reçu d'audit durable, mode dégradé explicite en cas de 503 et retrait immédiat sur 403/révocation),
-- **Workers**, **Brokers**, **Usage** (allocation `billable=false`), **Accès / Partages** et **Sorties réseau** (pour les rôles autorisés).
+Le dashboard unifié OVPT regroupe, selon le catalogue `operations` vérifié côté Rust pour le contexte authentifié :
+- **Vue 360° / Mon espace** (bandeau KPI, état des sources, fraîcheur, périmètre, points d'attention et compteurs réels),
+- **Supervision** (vue combinée flotte workers, brokers et ressources autorisées),
+- **Sessions** (découverte des cibles autorisées, préparation/lancement nominatif, **Conversation v2** par époque et arrêt **STOP**),
+- **Ressources** & **Événements** (sessions personnelles et ressources explicitement partagées, métadonnées/contenu/export borné),
+- **Journal** (événements temps réel SSE avec reçu d'audit durable, **Tendances** UTC `1h/6h/24h/7j`, mode dégradé explicite sur 503 et retrait immédiat sur 403/révocation),
+- **Workers**, **Brokers** (registre possédé), **Utilisateurs & Appartenances**, **Quotas et usage** (allocation `billable=false`), **Partages délégués** et **Configuration** (avec vérification à la demande **Intégrité de l'audit** via `GET /api/v1/human/admin/integrity`).
+
+> **Note de périmètre V1 :** les opérations UI de sorties réseau (`egress_*`) et le transport sidecar egress runtime ne sont pas livrés dans cette V1 (`NotInThisBuild`). Le registre de politiques egress reste administrable hors UI via les routes API `/api/v1/egress/policies/*` (`policy_registry_only`).
 
 ## 5. Exécuter une session, comprendre un refus et exporter dans une destination neuve
 
@@ -157,7 +170,9 @@ cargo test --locked --offline --test v1_native_e2e owned_native_rust_rules_decis
 
 La recette séparée `owned_native_real_engine_execution_and_audit_e2e` lance un worker sur Docker ou Podman, vérifie la copie filtrée, l'export dans une nouvelle destination et l'intégrité du projet original. Ses prérequis, sa commande et les autres parcours figurent dans [le guide de recette](../tests/e2e/README.md).
 
-## 6. Utiliser Codex CLI ou Claude Code (API ou abonnement)
+## 6. Préparer Codex CLI ou Claude Code (périmètre V1)
+
+> **Limite explicite V1 :** en V1 native, les commandes directes sans broker (`agentsandbox run`, `worker-status`, `worker-stop`) ont été retirées, et les profils broker `owned_execution` interdisent encore `providers_file`, `managed_clients: true` et `network != None`. **L'exécution brokered de Codex CLI ou Claude Code, les abonnements OAuth interactifs et le profil d'inférence interne ne sont donc pas livrés en CLI opérateur V1.** Les commandes ci-dessous préparent l'image worker épinglée et valident la résolution de profils (`providers init/status/check`) ; les parcours API réels qualifiés (Codex `gpt-6-luna`, Claude `claude-haiku-5-5`) s'exécutent via les harnais dédiés documentés dans [le guide de recette](../tests/e2e/README.md).
 
 Construire l'image worker avec les versions exactes épinglées (aucun `latest` ni plage) :
 
@@ -165,17 +180,18 @@ Construire l'image worker avec les versions exactes épinglées (aucun `latest` 
 "$AIGUARD_BIN" build --runtime docker --codex-version 0.165.0 --claude-code-version 2.1.140
 ```
 
-Configurer les profils fournisseurs à partir d'un fichier `.env` local privé (`0600`, ignoré par Git et exclu du workspace) contenant uniquement les clés retenues (`OPENAI_API_KEY` et/ou `ANTHROPIC_API_KEY`) :
+Préparer les profils fournisseurs à partir d'un fichier `.env` local privé (`0600`) placé **hors du répertoire projet et hors de tout dépôt Git** (jamais dans `$AIGUARD_PROJECT/.env`), contenant uniquement les clés retenues (`OPENAI_API_KEY` et/ou `ANTHROPIC_API_KEY`) :
 
 ```sh
-"$AIGUARD_BIN" providers init --config-dir "$AIGUARD_CONTROL" --env-file "$AIGUARD_PROJECT/.env"
+"$AIGUARD_BIN" providers init --config-dir "$AIGUARD_CONTROL" --env-file "$AIGUARD_PRIVATE/providers.env"
 "$AIGUARD_BIN" providers status --config-dir "$AIGUARD_CONTROL" --json
+"$AIGUARD_BIN" providers check --config-dir "$AIGUARD_CONTROL" --client claude-code --auth-mode api-key --model claude-haiku-5-5
 ```
 
 - La sélection explicite prime : un abonnement demandé ne bascule jamais silencieusement vers une clé API facturée.
 - Le contrôle ne transmet au worker que le credential minimal du client et du mode retenus, via un handoff privé (`AI_GUARD_PROVIDER_BOOTSTRAP`), jamais le `.env` complet et jamais dans `argv`.
 - Pour Claude Code, utiliser explicitement `claude-haiku-5-5` (aucun alias ambigu `haiku`).
-- Pour les abonnements OAuth, préparer le credential officiel dans un contexte isolé ; ai-guard n'extrait jamais automatiquement les caches OAuth ou le keychain hôte. Voir le [guide fournisseurs](setup/providers/README.fr.md).
+- Pour les abonnements OAuth, ai-guard n'extrait jamais automatiquement les caches OAuth ou le keychain hôte. Voir le [guide fournisseurs](setup/providers/README.fr.md) pour le détail des profils et des limites V1.
 
 ## Aller plus loin
 

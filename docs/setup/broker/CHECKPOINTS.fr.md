@@ -18,31 +18,9 @@ dans les preuves d'ingénierie.
 ## Configurer chaque broker de confiance
 
 > [!NOTE]
-> **Historique (supprimé en V1) :** `agentsandbox migrate-control` et les schémas SQLite legacy 1 à 14 ont été supprimés en V1 native. Sur une installation native owned V1 (Store15/Store16), ignorer la migration historique 11→12 ci-dessous, enrôler le broker hors ligne via `agentsandbox human-sources broker-identity enroll` (voir [Contrôle de fédération owned](../federation-control/README.fr.md)) et suivre le [guide du publisher owned](../federation-broker/README.fr.md).
+> **V1 native :** `agentsandbox migrate-control` et les schémas SQLite historiques 1 à 14 ont été retirés et supprimés en V1 native. Une installation native V1 Store15/Store16 dispose du support des checkpoints broker dès la création ; enrôler le broker hors ligne via `agentsandbox human-sources broker-identity enroll` (voir [Contrôle de fédération owned](../federation-control/README.fr.md)) et suivre le [guide du publisher owned](../federation-broker/README.fr.md).
 
-Dans les installations pré-V1, après arrêt de tous les writers du contrôle et brokers, l'étape suivante
-explicite depuis une base existante en schéma 11 était :
-
-```sh
-"/absolute/path/to/agentsandbox" migrate-control \
-  --data "/absolute/private/tenant.sqlite" \
-  --tenant-id "<authenticated-tenant-id>" \
-  --backup "/absolute/private/tenant-before-checkpoints-v12.sqlite" \
-  --target-version 12 --max-events 100000 --confirm-control-stopped
-```
-
-Employer la capacité d'audit réelle de l'installation et une destination de
-sauvegarde neuve. La migration conserve les anciens records, le namespace, les
-réservations retenues et quotas ; elle ajoute le marqueur du schéma 12 sans
-activer la supervision. Conserver son rapport et la sauvegarde vérifiée en 11.
-Une nouvelle tentative sur 12 ou sur un chemin de sauvegarde existant refuse ;
-ne pas supprimer source ou sauvegarde pour obtenir un autre résultat. Les
-schémas antérieurs exigent leurs migrations consécutives et sauvegardes neuves.
-
-1. Arrêter le writer de contrôle selon la maintenance normale, conserver sa
-   base et réaliser la migration 11→12 explicite avec sauvegarde. Un ancien
-   binaire doit refuser 12 avant de l'ouvrir comme une ancienne base. Les
-   records de présence V1 et les plans fermés 1/2/3 gardent leurs formats.
+1. En V1 native, initialiser l'installation avec `agentsandbox human-sources initialize-native` (ou `agentsandbox up --initialize-new`) puis enrôler l'identité broker via `agentsandbox human-sources broker-identity enroll`. (Les installations pré-V1 appliquaient une migration hors ligne 11→12 via l'ancienne commande `migrate-control` retirée.)
 2. Préparer le [credential Broker et son grant existants](PRESENCE.fr.md).
    Conserver namespace du tenant, broker, credential, incarnation et autorité
    unique exacte autorisés pour ce profil Registry2. L'activation du publisher

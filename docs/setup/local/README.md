@@ -351,11 +351,13 @@ In V1, execution runs through an owned broker configured with an explicit Full3 
 "$AIGUARD_BIN" broker serve --config "$AIGUARD_BROKER_CONFIG" --enforcer-full3-new full3-local
 ```
 
-3. Provision a native session target, prepare and confirm the session launch through the control plane (see [session control](../session-control/README.md#provision-a-native-session-target)), then execute the committed launch on the owned broker and inspect its status:
+3. Provision a native session target, prepare and confirm the session launch through the control plane (see [session control](../session-control/README.md#provision-a-native-session-target)), then execute the committed launch on the owned broker and inspect its status using the **derived broker `operation_id`** printed by `broker execute-launch` (distinct from `$AIGUARD_LAUNCH_OP`):
 
 ```sh
 "$AIGUARD_BIN" broker execute-launch --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --launch-operation-id "$AIGUARD_LAUNCH_OP"
-"$AIGUARD_BIN" broker status --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_LAUNCH_OP"
+# Copy the derived `operation_id` UUID printed in the JSON receipt above:
+AIGUARD_BROKER_OP="replace-with-derived-operation-id-from-execute-launch"
+"$AIGUARD_BIN" broker status --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_BROKER_OP"
 ```
 
 4. Verify the tenant audit chain with the nominative operator credential created by `up --initialize-new` (or `human-sources initialize-native`):
@@ -425,7 +427,7 @@ The copy excludes known sensitive names and dependency/cache directories, but it
 | Stack unavailable, or `named operator access was not confirmed within 45 seconds` | Inspect `ps` and bounded logs for the selected Compose project. Check both host ports and the named identity returned by each service. To stop the stack after a failed start, run `down` with the same name, configuration, source and engine options. [Inspect a CLI stack](#cli-up-stack) |
 | HTTP 429 through ingress | Distinguish the [upload/exchange budgets](#http-ingress-limits) from upstream quotas using the returned message. Reduce parallel requests and retry a read after capacity is available. Check the recorded session before repeating a launch. |
 | HTTP 408 or 413 while sending a body | Check the 5-second total/2-second idle deadlines and 256-KiB body limit. Reduce the payload or fix a stalled sender; changing the dotenv file does not extend these bounds. |
-| Owned gateway start refused with `The owned gateway does not serve a native SQLite16 tenant Store in this build. It stopped before opening any source; nothing was written.` | The installation has a Store16 tenant, which this build's serving gateway refuses before reading any source (R19/R20 BLOCKED). Nothing was written; keep the sources unchanged. |
+| Owned gateway start refused on a native SQLite16 tenant Store | A native Store16 tenant is served by the owned gateway when `source16_egress_limits` is configured; if refused before opening any source, check the explicit egress-limit configuration and keep the sources unchanged. |
 | Owned startup refused with `Native SQLite16 startup found a SQLite journal, WAL or shared-memory file next to a tenant Store.` | When only `<store>.sqlite-journal` is present, an interrupted write left its rollback journal: follow [Store16 journal after an interrupted write](#store16-hot-journal); never delete the journal. |
 | HTTP 503 with audit descriptor exhaustion (`EMFILE`/`ENFILE`) | Preserve the session and operation identity. Once descriptors are available, retry an authorized read that reaches Store validation; see [audit descriptor recovery](#audit-descriptor-recovery) before replaying a mutation. |
 | Unauthenticated or forbidden | Reconnect with the appropriate identity and authorized tenant/scope. Do not substitute a runner key for a missing user permission. |
@@ -578,7 +580,7 @@ The retention and its message were exercised with Rust fixture processes on Linu
 
 ### Store16 journal after an interrupted write
 
-**Status: target procedure, NOT_RUN.** The installer does not create a Store16 yet, and the serving owned gateway refuses a Store16 tenant before opening any source, so the case below cannot arise through the gateway in this build. The procedure has not been exercised on a crashed Store16; it describes the recovery to apply once both are wired.
+**Status: operator recovery procedure for native Store16.** The owned gateway serves native SQLite Store16 tenants when `source16_egress_limits` is configured (format-15 remains the default created by `initialize-native` and `up --initialize-new`). Apply this procedure if a Store16 tenant is left with a rollback journal after an interrupted write.
 
 A native Store16 keeps SQLite's rollback journal (`DELETE` mode), because each owned startup first reads it cold and refuses any SQLite companion file. If the gateway or the host stops during a write, SQLite leaves the uncommitted transaction's journal, `<store>.sqlite-journal`, next to the database. The next owned startup then refuses before opening any writer and prints:
 

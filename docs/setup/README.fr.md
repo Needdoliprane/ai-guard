@@ -45,7 +45,7 @@ Chaque guide couvre prérequis, configuration, lancement, accès attendus, diagn
 | `.env.exemple.entreprise` | Transport Compose du socle et override Jev optionnel ; identités, tenants et politiques d'inférence utilisent leurs configurations typées distinctes. |
 | `<config-dir>/providers.json` | Sélection fournisseur Rust, créée/examinée avec `providers init/status` ; choix explicite via `--providers-file`. |
 | JSON OIDC privé et ses [exemples publics](sso/README.fr.md#préparer-le-json-privé-du-gateway) | Gateway `--oidc-config` ; fichier versionné distinct, sans interpolation d'environnement. Initialisation explicite d'un audit neuf distincte de sa réouverture normale. |
-| Fichiers privés runner/viewer/Jev | Références explicites du contrôle Rust, jamais environnement global des workers. |
+| Fichiers privés d'opérateur local, d'identité broker et Jev | Références explicites du contrôle Rust, jamais environnement global des workers (les anciens jetons partagés `runner`/`viewer` sont supprimés en V1). |
 
 Le profil volumes exige d’abord `model-tls provision` : passer son fichier de base puis le `volumes.env` publié avec deux options `--env-file`. Il ne fonctionne pas avec le seul exemple public ; ne pas inventer les sélecteurs. La CLI Rust ne source pas dotenv. Compose développe `${HOME}` et lit ces exemples seulement avec `--env-file`. L'environnement du poste peut remplacer des valeurs d'interpolation Compose ; examiner la configuration du terminal si une valeur diffère. Une option CLI configure le composant nommé, pas tous les services.
 
@@ -55,10 +55,12 @@ Pour une installation SSO locale neuve, suivre la [procédure DEMO neuve](sso/RE
 
 ## Combiner les contextes locaux
 
-Construire ai-guard et initialiser le même répertoire privé que dans le [guide local](local/README.fr.md). Depuis la racine du dépôt :
+Construire d'abord ai-guard et initialiser une première fois le répertoire privé et le volume Compose natif via `agentsandbox init` puis `agentsandbox up --initialize-new` (nom de pile par défaut `agentsandbox`, identique à `deploy/docker/compose.yaml` et aux fichiers `.env.exemple.local*`) comme dans le [guide local](local/README.fr.md). Un `docker compose up` direct sur un répertoire ou volume non initialisé échoue de façon fermée faute de `mounted-secrets/native-binding` et de `/data/installation`.
+
+Une fois le socle initialisé, rouvrir ou combiner la pile de base (`-p agentsandbox`) avec les projets séparés Keycloak et IA locale depuis la racine du dépôt :
 
 ```sh
-docker compose --env-file .env.exemple.local-keycloak-qwen -p ai-guard-local -f deploy/docker/compose.yaml up -d
+docker compose --env-file .env.exemple.local-keycloak-qwen -p agentsandbox -f deploy/docker/compose.yaml up -d
 docker compose --env-file .env.exemple.local-keycloak-qwen -p ai-guard-keycloak -f deploy/keycloak-demo/compose.yaml --profile keycloak-demo-http up --build -d
 docker compose --env-file .env.exemple.local-keycloak-qwen -p ai-guard-local-ai -f deploy/local-ai/compose.yaml up --build -d
 ```
@@ -91,7 +93,7 @@ Le parcours CLI `up/down` possède son propre projet et ses ports par défaut. U
 
 ## Secrets, TLS et responsabilités
 
-Créer les anciens credentials locaux ai-guard avec `init`, ou préparer une installation SSO neuve avec `setup prepare` selon son guide ; ne pas initialiser par-dessus un volume déjà préparé. Obtenir identité d'entreprise et credentials IA par les parcours opérateur/fournisseur choisis. Un administrateur Keycloak n'est pas automatiquement administrateur ai-guard. Le contrôle administre chaque rattachement tenant et permission. Un backend modèle partagé conserve des périmètres authentifiés, permissions et quotas distincts.
+Préparer le répertoire privé de contrôle avec `init` et créer l'installation V1 native avec `agentsandbox up --initialize-new` (volume Compose) ou `human-sources initialize-native` (chemins hôte), ou préparer une installation SSO neuve avec `setup prepare` selon son guide ; ne pas initialiser par-dessus un volume déjà préparé. Obtenir identité d'entreprise et credentials IA par les parcours opérateur/fournisseur choisis. Un administrateur Keycloak n'est pas automatiquement administrateur ai-guard. Le contrôle administre chaque rattachement tenant et permission. Un backend modèle partagé conserve des périmètres authentifiés, permissions et quotas distincts.
 
 Pour préparer les certificats locaux, consulter le [générateur Rust d'AC](../demo-pki.fr.md). Garder les clés privées d'AC dans le contrôle de confiance ; transmettre uniquement la chaîne publique utile aux clients. Configurer SAN/issuer de façon cohérente et conserver la vérification TLS. Les exemples HTTP locaux utilisent des comptes publics de découverte ; ce ne sont pas des réglages de transport d'entreprise.
 

@@ -328,6 +328,15 @@ test("Les allocations positives sous l’unité restent distinctes d’un zéro 
   assert.match(panels(view)[1].textContent, /durée reste inconnue en l’absence d’une observation terminale complète/);
 });
 
+function findButton(root, label) {
+  for (const child of root.children) {
+    if (child.tag === "button" && child.textContent === label) return child;
+    const nested = findButton(child, label);
+    if (nested) return nested;
+  }
+  return undefined;
+}
+
 test("Allocations suivantes attend l’actualisation et rend le focus au repère de la vue", async (t) => {
   const cursor = "ab".repeat(16);
   const nextPath = adminUrls.usage(cursor);
@@ -338,7 +347,7 @@ test("Allocations suivantes attend l’actualisation et rend le focus au repère
     [nextPath]: () => Response.json(nextUsage),
   };
   const { view, calls } = await mount(t, replies);
-  const nextButton = () => panels(view)[1].children.find((child) => child.tag === "button" && child.textContent === "Allocations suivantes");
+  const nextButton = () => findButton(panels(view)[1], "Allocations suivantes");
   await view.refresh();
   calls.length = 0;
   const held = Promise.withResolvers();
@@ -378,7 +387,7 @@ test("la pagination des allocations conserve la position de la dernière page lu
   };
   const { view, calls } = await mount(t, replies);
   const navigate = async (label) => {
-    const button = panels(view)[1].children.find((node) => node.tag === "button" && node.textContent === label);
+    const button = findButton(panels(view)[1], label);
     assert.ok(button, label);
     button.focus(); button.dispatchEvent(new Event("click")); await new Promise(setImmediate);
     assert.equal(document.activeElement.dataset.focusKey, "human-refresh");
@@ -412,7 +421,7 @@ test("changer la taille des allocations retire les anciens curseurs et conserve 
   const usagePanel = () => panels(view)[1];
   const select = () => usagePanel().children.find((child) => child.className === "allocation-page-tools").children
     .flatMap((child) => child.children).find((child) => child.id === "allocation-page-size");
-  const paging = (label) => usagePanel().children.find((child) => child.tag === "button" && child.textContent === label);
+  const paging = (label) => findButton(usagePanel(), label);
   async function clickPage(label) {
     const button = paging(label); assert.ok(button); button.dispatchEvent(new Event("click")); await new Promise(setImmediate);
   }

@@ -1652,11 +1652,30 @@ fn registry_references_follow_the_gateway_reader() {
     assert_eq!(runner(report)["presence"], "absent");
     assert_eq!(*code, 3);
 
-    // The documented enterprise registry points at container paths: from the
+    // A container-path credential registry points at /run/secrets/*: from the
     // host they are not found, which is unknown, not an error.
-    let example = scenario.path("tenants.example.json");
-    fixtures::private_write(&example, include_str!("../config/tenants.example.json"));
-    let (text, json, report) = scenario.diagnose_both(["--tenants-file", arg(&example)]);
+    let container_example = scenario.path("tenants.container.json");
+    fixtures::private_write(
+        &container_example,
+        r#"{
+  "version": 1,
+  "tenants": [
+    {
+      "tenant_id": "tenant-a",
+      "data": "/data/tenant-a.sqlite",
+      "runner_token_file": "/run/secrets/tenant-a-runner",
+      "viewer_token_file": "/run/secrets/tenant-a-viewer"
+    },
+    {
+      "tenant_id": "tenant-b",
+      "data": "/data/tenant-b.sqlite",
+      "runner_token_file": "/run/secrets/tenant-b-runner",
+      "viewer_token_file": "/run/secrets/tenant-b-viewer"
+    }
+  ]
+}"#,
+    );
+    let (text, json, report) = scenario.diagnose_both(["--tenants-file", arg(&container_example)]);
     let not_found = finding(&report, "reference.not_found_from_here");
     assert_eq!(not_found["status"], "unknown");
     assert_eq!(not_found["subjects"]["total"], 2);
@@ -1672,6 +1691,13 @@ fn registry_references_follow_the_gateway_reader() {
         !text.stdout.contains("/run/secrets"),
         "an operator-chosen location is not shown without --show-paths"
     );
+
+    // The shipped V1 config/tenants.example.json carries zero legacy runner/viewer keys.
+    let shipped = scenario.path("tenants.example.json");
+    fixtures::private_write(&shipped, include_str!("../config/tenants.example.json"));
+    let (_, _, shipped_report) = scenario.diagnose_both(["--tenants-file", arg(&shipped)]);
+    assert_eq!(shipped_report["summary"]["counts"]["error"], 0);
+    assert!(entries(&shipped_report, "credential_references").is_empty());
 }
 
 // ---- T15 ------------------------------------------------------------------

@@ -155,7 +155,7 @@ agentsandbox human-sources broker-identity enroll \
   --backup-sha256 <64-lowercase-hex> \
   --tenant-id <tenant-id> \
   --new-broker \
-  --authority-id <authority-label> \
+  --authority-id 00000000-0000-4000-8000-000000000001 \
   --runtime-kind docker \
   --lease-seconds <1-300> \
   --grant-not-after <RFC3339-time> \
@@ -728,23 +728,8 @@ they leave unused entries or break existing tests. The tests that Root adapts
 and runs, the decisions D1/D2 and the activation order belong to the
 integration, not to this guide.
 
-The human identity response announces optional `read_profiles` only for an
-actual owned gateway: broker_registry=`human_broker_registry_owned_v1`,
-worker_registry=`human_worker_registry_owned_v1` on SQLite 14 and 15,
-federation_registry=`unavailable`. Legacy omits this object. The control
-revalidates `read_broker_registry` for Brokers and `read_worker_registry`
-for Workers in the offered administration context. The complete federation
-view remains an open product requirement. [Supervision](../supervision/README.md)
+The human identity response announces optional `read_profiles` for an actual owned gateway: `broker_registry="human_broker_registry_owned_v1"` and `worker_registry="human_worker_registry_owned_v1"` on native SQLite Store15 and Store16 (format 14 and the former `federation_registry` key were retired in V1). The control revalidates `read_broker_registry` for Brokers and `read_worker_registry` for Workers in the offered administration context. Multi-host physical broker federation remains outside V1 scope. [Supervision](../supervision/README.md)
 
 ## Qualification
 
-`NOT_RUN`: compilation, formatting, Clippy, unit and integration tests, CLI
-runs, backup verification on real files, gateway start with the owned routes,
-publisher interoperability, multi-host, Docker/Podman/Kubernetes, providers,
-TLS and infrastructure. No production gate is closed by this guide.
-
-Source/Control16 compatibility is a **mandatory next integration** for the
-joint federation and egress path. This profile currently refuses 16. An
-explicit semantic/versioned compatibility contract and software/runtime
-qualification are required; no numeric widening or global production claim
-follows from the current 14/15 implementation.
+Native V1 SQLite Store15 and Store16 (when `source16_egress_limits` is configured) are served by the owned gateway; format 14 is retired. Multi-host physical broker transport, real remote broker failover, and full Kubernetes cluster confinement remain open outside V1 scope — consult [CURRENT_STATE.md](../../engineering/CURRENT_STATE.md), [VALIDATION.md](../../engineering/VALIDATION.md), and [PRODUCTION_READINESS.md](../../engineering/PRODUCTION_READINESS.md) for dated evidence. No production gate is closed by this guide.

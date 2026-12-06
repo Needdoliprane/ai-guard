@@ -853,6 +853,7 @@ impl Channel<'_, '_> {
                 .to_owned();
         anyhow::ensure!(
             stop(self.tx, input.session_id)?.is_none()
+                && !super::expiry::has_committed_expiry(self.tx, input.session_id)?
                 && chrono::DateTime::parse_from_rfc3339(&binding.expires_at)? > self.clock.at(),
             Refusal::LaunchClosed
         );

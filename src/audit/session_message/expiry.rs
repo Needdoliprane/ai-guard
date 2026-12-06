@@ -29,6 +29,32 @@ impl Inspection {
     }
 }
 
+pub(crate) fn has_committed_expiry(db: &Connection, session_id: Uuid) -> anyhow::Result<bool> {
+    let session = session_id.to_string();
+    let Some(seq): Option<i64> = db
+        .query_row(
+            "SELECT event_seq FROM session_conversations WHERE session_id=?1",
+            [&session],
+            |row| row.get(0),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    let event = stored_event(db, seq)?;
+    if event.event.kind != CONVERSATION_CLOSED_KIND || event.event.data.get("expiry").is_none() {
+        return Ok(false);
+    }
+    let changed: ConversationChanged = serde_json::from_value(event.event.data.clone())?;
+    validate(
+        db,
+        &event,
+        &changed,
+        changed.expiry.as_ref().ok_or(IdentityFailureV1::Conflict)?,
+    )?;
+    Ok(true)
+}
+
 pub(super) fn latest_projection_is_expired(db: &Connection, session: &str) -> anyhow::Result<bool> {
     let seq: i64 = db.query_row(
         "SELECT event_seq FROM session_conversations WHERE session_id=?1",

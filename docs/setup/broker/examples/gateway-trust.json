@@ -11,7 +11,8 @@
       "tenant_id": "tenant-example",
       "control_namespace_uuid": "20000000-0000-4000-8000-000000000001",
       "config_dir": "/absolute/private/ai-guard/config",
-      "runner_token_file": "/absolute/private/ai-guard/credentials/runner",
+      "owned_execution": true,
+      "presence_file": "/absolute/private/ai-guard/broker/owned-presence.json",
       "runtime": "docker",
       "runtime_program": "/absolute/approved/docker",
       "runtime_endpoint": "unix:///absolute/engine/docker.sock",
@@ -26,7 +27,13 @@
       "manual_credential_file": null,
       "source_roots": ["/absolute/data/projects"],
       "export_roots": ["/absolute/data/exports"],
-      "prearmed_start_profile": { "version": 1, "mode": "legacy" }
+      "launch_sources": [
+        {
+          "launch_target_id": "30000000-0000-4000-8000-000000000001",
+          "source": "/absolute/data/projects/example"
+        }
+      ],
+      "prearmed_start_profile": { "version": 1, "mode": "docker_minimal" }
     }
   ],
   "additional_control_secret_files": []
