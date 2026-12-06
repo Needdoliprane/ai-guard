@@ -3,20 +3,31 @@
 #
 # Usage rapide après `git pull` :
 #   make help                           # Afficher toutes les cibles, options et plateforme détectée
-#   make native-local-sqlite            # Hôte natif SQLite (sans conteneur, le plus rapide)
+#   make native-local-sqlite            # Hôte natif SQLite (Mode 1, sans conteneur, le plus rapide)
+#   make native-local-guardport         # Mode 3 Unleash GuardPort v1/v1.1 + TLS 1.3 / mTLS natif Rust
+#   make native-local-aifm              # Mode 2 AIFM-023 (/api/v1/installations/*) + UI 2026
 #   make docker-local-sqlite            # Full local Docker + SQLite (ALLOW_ROOTFUL=1 sur Docker Desktop)
 #   make podman-local-sqlite            # Full local Podman rootless + SQLite (auto-socket macOS / natif Linux)
 #   make docker-local-sqlite-rules      # Docker + SQLite + juge déterministe rust-rules
+#   make podman-local-sqlite-rules      # Podman + SQLite + juge déterministe rust-rules
 #   make docker-local-sqlite-jev        # Docker + SQLite + Jev TypeSafe réel (JEV_KEY_FILE=...)
-#   make docker-local-qwen              # IA locale conteneurisée Qwen2.5-0.5B (<= 1 Go RAM)
-#   make docker-local-sso               # Découverte SSO OIDC Keycloak local (DEMO loopback)
-#   make podman-local-sso               # Découverte SSO OIDC Keycloak local sous Podman
+#   make podman-local-sqlite-jev        # Podman + SQLite + Jev TypeSafe réel (JEV_KEY_FILE=...)
+#   make docker-local-qwen              # IA locale conteneurisée Qwen2.5-0.5B sous Docker (<= 1 Go RAM)
+#   make podman-local-qwen              # IA locale conteneurisée Qwen2.5-0.5B sous Podman (<= 1 Go RAM)
+#   make docker-local-sso               # Découverte SSO OIDC Keycloak local sous Docker (DEMO loopback)
+#   make podman-local-sso               # Découverte SSO OIDC Keycloak local sous Podman (DEMO loopback)
 #   make docker-local-mysql-tls         # MySQL 8.4 Docker durci TLSv1.3 (mot de passe + REQUIRE SSL)
 #   make docker-local-mysql-mtls        # MySQL 8.4 Docker durci mTLS X.509 (REQUIRE X509)
-#   make k8s-preflight                  # Prévol Kubernetes lecture seule (K8S_CONTEXT=docker-desktop|kind-...|minikube)
+#   make podman-local-mysql-tls         # MySQL 8.4 Podman durci TLSv1.3 (mot de passe + REQUIRE SSL)
+#   make podman-local-mysql-mtls        # MySQL 8.4 Podman durci mTLS X.509 (REQUIRE X509)
+#   make k8s-preflight                  # Prévol Kubernetes lecture seule + rendu Kustomize hors ligne
+#   make k8s-local-inspect              # Provisionner l'identité K8s d'inspection + kubernetes doctor
+#   make k8s-local-up                   # Recette K8s multi-tenant complète (CSI + RWOP + tenant A/B + doctor)
+#   make k8s-local-doctor               # Rejouer kubernetes doctor --check-permissions (jetons renouvelés)
+#   make k8s-local-test-netpol          # Test CNI NetworkPolicy réel sur le cluster (docker_desktop_tcp_network_policy)
 #
 # Invariant architecture : ce Makefile n'embarque aucune logique métier ; il délègue
-# systématiquement aux binaires Rust (agentsandbox, ai-guard-diagnose) et aux piles Compose.
+# systématiquement aux binaires Rust (agentsandbox, ai-guard-diagnose), kubectl et Compose.
 
 .DEFAULT_GOAL := help
 SHELL := /bin/sh
@@ -57,6 +68,7 @@ endif
 
 # Parallélisme borné pour les builds conteneurs (au plus 4 pour préserver la RAM des VMs locales)
 BUILD_JOBS             ?= $(shell n=$(DETECTED_CPUS); if [ "$$n" -gt 4 ] 2>/dev/null; then echo 4; elif [ "$$n" -lt 1 ] 2>/dev/null; then echo 1; else echo "$$n"; fi)
+SHA256_CMD             ?= $(shell if command -v sha256sum >/dev/null 2>&1; then echo "sha256sum"; else echo "shasum -a 256"; fi)
 
 ifneq ($(strip $(PODMAN_BIN)),)
   PODMAN_PROGRAM_FLAG  := --runtime-program "$(PODMAN_BIN)"
@@ -86,11 +98,16 @@ OPERATOR_ORG           ?= Local Org
 
 GATEWAY_PORT           ?= 8787
 DASHBOARD_PORT         ?= 4000
+GUARDPORT_PORT         ?= 8443
+GUARDPORT_TLS          ?= 1
 LOCAL_AI_PORT          ?= 18090
 MYSQL_PORT             ?= 13306
 SSO_IDP_HOST           ?= keycloak.ai-guard.test
 SSO_IDP_PORT           ?= 18080
 K8S_CONTEXT            ?= docker-desktop
+K8S_ENABLE_PREFLIGHT_CREATE ?= 0
+AIFM_TENANT_ID         ?= 00000001-0000-4000-8000-000000000001
+AIFM_INSTALLATION_ID   ?= 00000002-0000-4000-8000-000000000001
 
 # Mettre ALLOW_ROOTFUL=1 sur Docker Desktop (macOS) ou un daemon Docker rootful (Linux)
 ALLOW_ROOTFUL          ?= 0
@@ -114,14 +131,16 @@ STACK_DOCKER_IDP       ?= ai-guard-keycloak-make
 STACK_PODMAN_SSO       ?= ai-guard-sso-podman-make
 STACK_PODMAN_IDP       ?= ai-guard-keycloak-podman-make
 STACK_LOCAL_AI         ?= ai-guard-local-ai
+STACK_PODMAN_LOCAL_AI  ?= ai-guard-local-ai-podman
 STACK_MYSQL            ?= ai-guard-mysql-make
+STACK_PODMAN_MYSQL     ?= ai-guard-mysql-podman-make
 
 # Tags d'images locales
 CONTROL_IMAGE          ?= agentsandbox-control:local
 SSO_CONTROL_IMAGE      ?= agentsandbox-control:local-sso
 SSO_IDP_IMAGE          ?= ai-guard-keycloak-demo:local-sso
 
-# Options Jev TypeSafe (uniquement pour docker-local-sqlite-jev)
+# Options Jev TypeSafe (pour docker-local-sqlite-jev / podman-local-sqlite-jev)
 JEV_URL                ?= https://api.typesafe.ai/v1/systemone
 JEV_MODEL              ?= jev-latest
 JEV_KEY_FILE           ?=
@@ -131,22 +150,33 @@ MYSQL_IMAGE_DIGEST     ?=
 
 # Répertoires privés (0700) isolés par cible, toujours hors du dépôt Git
 CFG_NATIVE_SQLITE      := $(AIGUARD_CONFIG)/native-sqlite
+CFG_NATIVE_GUARDPORT   := $(AIGUARD_CONFIG)/native-guardport
+CFG_NATIVE_AIFM        := $(AIGUARD_CONFIG)/native-aifm
 CFG_DOCKER_SQLITE      := $(AIGUARD_CONFIG)/docker-sqlite
 CFG_PODMAN_SQLITE      := $(AIGUARD_CONFIG)/podman-sqlite
 CFG_DOCKER_SSO         := $(AIGUARD_CONFIG)/docker-sso
 CFG_PODMAN_SSO         := $(AIGUARD_CONFIG)/podman-sso
 CFG_MYSQL              := $(AIGUARD_CONFIG)/mysql-qa
+CFG_K8S                := $(AIGUARD_CONFIG)/kubernetes
 
-.PHONY: help check-prereqs check-docker check-podman \
+.PHONY: help check-prereqs check-docker check-podman check-k8s \
 	build-cli build-front build-images-docker build-images-podman \
-	native-local-sqlite docker-local-sqlite podman-local-sqlite \
-	docker-local-sqlite-rules docker-local-sqlite-jev \
-	docker-local-qwen docker-local-sso podman-local-sso \
-	docker-local-mysql-tls docker-local-mysql-mtls k8s-preflight \
+	native-local-sqlite native-local-guardport native-local-aifm \
+	docker-local-sqlite podman-local-sqlite \
+	docker-local-sqlite-rules podman-local-sqlite-rules \
+	docker-local-sqlite-jev podman-local-sqlite-jev \
+	docker-local-qwen podman-local-qwen \
+	docker-local-sso podman-local-sso \
+	docker-local-mysql-tls docker-local-mysql-mtls \
+	podman-local-mysql-tls podman-local-mysql-mtls \
+	k8s-preflight k8s-local-inspect k8s-local-up k8s-local-doctor k8s-local-test-netpol \
 	diagnose status verify-audit test-quick \
-	down-native-local-sqlite down-docker-local-sqlite down-podman-local-sqlite \
-	down-docker-local-qwen down-docker-local-sso down-podman-local-sso \
-	down-docker-local-mysql down-all
+	down-native-local-sqlite down-native-local-guardport down-native-local-aifm \
+	down-docker-local-sqlite down-podman-local-sqlite \
+	down-docker-local-qwen down-podman-local-qwen \
+	down-docker-local-sso down-podman-local-sso \
+	down-docker-local-mysql down-podman-local-mysql \
+	down-k8s-local down-all
 
 # ---------------------------------------------------------------------------
 # Aide interactive détaillée
@@ -161,53 +191,77 @@ help:
 	@printf '  make check-prereqs              Vérifier OS, git, rustc/cargo, node/npm, openssl 3, moteurs\n'
 	@printf '  make check-docker               Vérifier Docker + Compose + agentsandbox doctor (docker)\n'
 	@printf '  make check-podman               Vérifier Podman + Compose + agentsandbox doctor (podman)\n'
+	@printf '  make check-k8s                  Vérifier kubectl, contexte K8S_CONTEXT, nœuds, CNI et CSI\n'
 	@printf '  make build-cli                  Compiler les binaires Rust (PROFILE=%s)\n' "$(PROFILE)"
 	@printf '  make build-front                Compiler le frontend TypeScript 2026 (front/dist/)\n'
 	@printf '  make build-images-docker        Construire les images Docker locales (agentsandbox-control:local)\n'
 	@printf '  make build-images-podman        Construire les images Podman locales\n\n'
-	@printf 'ENVIRONNEMENTS PRÊTS À TESTER (vérif prérequis -> build -> init -> up -> guide accès) :\n'
-	@printf '  make native-local-sqlite        Hôte natif SQLite Store15 + UI 2026 + rust-rules (sans conteneur)\n'
+	@printf 'HÔTE NATIF (Mode 1 Standalone, Mode 2 AIFM-023, Mode 3 Unleash GuardPort) :\n'
+	@printf '  make native-local-sqlite        Mode 1 : SQLite Store15 + UI 2026 + rust-rules (sans conteneur)\n'
+	@printf '  make native-local-guardport     Mode 3 : Unleash GuardPort v1/v1.1 + TLS 1.3 / mTLS (port %s)\n' "$(GUARDPORT_PORT)"
+	@printf '  make native-local-aifm          Mode 2 : AIFM-023 (/api/v1/installations/*) + UI 2026\n\n'
+	@printf 'DOCKER (SQLite, Juges, IA locale, SSO, MySQL 8.4) :\n'
 	@printf '  make docker-local-sqlite        Full local Docker + SQLite Store15 (mode nominal V1)\n'
-	@printf '  make podman-local-sqlite        Full local Podman rootless + SQLite Store15\n'
 	@printf '  make docker-local-sqlite-rules  Docker + SQLite + juge déterministe rust-rules (0 clé API)\n'
 	@printf '  make docker-local-sqlite-jev    Docker + SQLite + Jev TypeSafe réel (exige JEV_KEY_FILE=...)\n'
 	@printf '  make docker-local-qwen          IA locale conteneurisée Qwen2.5-0.5B (<= 1 Go RAM, port %s)\n' "$(LOCAL_AI_PORT)"
 	@printf '  make docker-local-sso           Découverte SSO OIDC Keycloak DEMO sous Docker (loopback)\n'
-	@printf '  make podman-local-sso           Découverte SSO OIDC Keycloak DEMO sous Podman (loopback)\n'
 	@printf '  make docker-local-mysql-tls     MySQL 8.4 Docker durci TLSv1.3 (REQUIRE SSL, port %s)\n' "$(MYSQL_PORT)"
-	@printf '  make docker-local-mysql-mtls    MySQL 8.4 Docker durci mTLS X.509 (REQUIRE X509, port %s)\n' "$(MYSQL_PORT)"
-	@printf '  make k8s-preflight              Prévol Kubernetes lecture seule (contexte %s)\n\n' "$(K8S_CONTEXT)"
+	@printf '  make docker-local-mysql-mtls    MySQL 8.4 Docker durci mTLS X.509 (REQUIRE X509, port %s)\n\n' "$(MYSQL_PORT)"
+	@printf 'PODMAN ROOTLESS (parité complète avec Docker — macOS Podman Desktop & Linux) :\n'
+	@printf '  make podman-local-sqlite        Full local Podman rootless + SQLite Store15\n'
+	@printf '  make podman-local-sqlite-rules  Podman + SQLite + juge déterministe rust-rules (0 clé API)\n'
+	@printf '  make podman-local-sqlite-jev    Podman + SQLite + Jev TypeSafe réel (exige JEV_KEY_FILE=...)\n'
+	@printf '  make podman-local-qwen          IA locale conteneurisée Qwen2.5-0.5B sous Podman (port %s)\n' "$(LOCAL_AI_PORT)"
+	@printf '  make podman-local-sso           Découverte SSO OIDC Keycloak DEMO sous Podman (loopback)\n'
+	@printf '  make podman-local-mysql-tls     MySQL 8.4 Podman durci TLSv1.3 (REQUIRE SSL, port %s)\n' "$(MYSQL_PORT)"
+	@printf '  make podman-local-mysql-mtls    MySQL 8.4 Podman durci mTLS X.509 (REQUIRE X509, port %s)\n\n' "$(MYSQL_PORT)"
+	@printf 'KUBERNETES (macOS docker-desktop / Linux kind|minikube|k3s — K8S_CONTEXT=%s) :\n' "$(K8S_CONTEXT)"
+	@printf '  make k8s-preflight              Prévol lecture seule + rendu Kustomize hors ligne (0 mutation)\n'
+	@printf '  make k8s-local-inspect          Provisionner ai-guard-preflight + CA/jeton 10m + kubernetes doctor\n'
+	@printf '  make k8s-local-up               Recette multi-tenant complète (CSI + RWOP + control + tenant A/B + doctor)\n'
+	@printf '  make k8s-local-doctor           Renouveler les jetons éphémères et relancer kubernetes doctor\n'
+	@printf '  make k8s-local-test-netpol      Test CNI NetworkPolicy réel (docker_desktop_tcp_network_policy)\n\n'
 	@printf 'EXPLOITATION, DIAGNOSTIC & ARRÊT PROPRE (volumes & audits conservés) :\n'
-	@printf '  make status                     État des services actifs et sondes /healthz + /api/v1/status\n'
+	@printf '  make status                     État natif, GuardPort, AIFM, Docker, Podman & Kubernetes\n'
 	@printf '  make diagnose                   Diagnostic hors ligne en lecture seule (ai-guard-diagnose)\n'
 	@printf '  make verify-audit               Vérifier la chaîne cryptographique SQLite native\n'
 	@printf '  make test-quick                 Vérif rapide (cargo fmt, front tsc + 473 tests, release guard)\n'
-	@printf '  make down-native-local-sqlite   Arrêter gateway + dashboard natifs\n'
+	@printf '  make down-native-local-sqlite   Arrêter gateway + dashboard natifs (Mode 1)\n'
+	@printf '  make down-native-local-guardport Arrêter la façade GuardPort v1/v1.1 (Mode 3)\n'
+	@printf '  make down-native-local-aifm     Arrêter le gateway AIFM-023 + dashboard (Mode 2)\n'
 	@printf '  make down-docker-local-sqlite   Arrêter la pile Docker SQLite\n'
 	@printf '  make down-podman-local-sqlite   Arrêter la pile Podman SQLite\n'
-	@printf '  make down-docker-local-qwen     Arrêter le conteneur IA locale Qwen\n'
-	@printf '  make down-docker-local-sso      Arrêter la pile Docker SSO + Keycloak DEMO\n'
-	@printf '  make down-podman-local-sso      Arrêter la pile Podman SSO + Keycloak DEMO\n'
-	@printf '  make down-docker-local-mysql    Arrêter MySQL 8.4 QA\n'
-	@printf '  make down-all                   Arrêter tous les environnements gérés par ce Makefile\n\n'
+	@printf '  make down-docker-local-qwen     Arrêter Qwen Docker\n'
+	@printf '  make down-podman-local-qwen     Arrêter Qwen Podman\n'
+	@printf '  make down-docker-local-sso      Arrêter Docker SSO + Keycloak DEMO\n'
+	@printf '  make down-podman-local-sso      Arrêter Podman SSO + Keycloak DEMO\n'
+	@printf '  make down-docker-local-mysql    Arrêter MySQL 8.4 Docker\n'
+	@printf '  make down-podman-local-mysql    Arrêter MySQL 8.4 Podman\n'
+	@printf '  make down-k8s-local             Désinstaller proprement les objets K8s locaux (ordre inverse sûr)\n'
+	@printf '  make down-all                   Arrêter tous les environnements locaux (hors cluster K8s)\n\n'
 	@printf 'OPTIONS UTILES (variables surchargeables) :\n'
 	@printf '  ALLOW_ROOTFUL=1                 Requis sur Docker Desktop (macOS) ou Docker rootful (Linux)\n'
 	@printf '  PROFILE=debug|release           Profil Cargo (défaut: release ; debug plus rapide en dev)\n'
 	@printf '  AIGUARD_CONFIG=/chemin/prive    Dossier privé 0700 hors dépôt (défaut: %s)\n' "$(AIGUARD_CONFIG)"
-	@printf '  GATEWAY_PORT=8787 DASHBOARD_PORT=4000   Ports loopback publiés\n'
+	@printf '  GATEWAY_PORT=8787 DASHBOARD_PORT=4000 GUARDPORT_PORT=8443 GUARDPORT_TLS=1|0\n'
 	@printf '  TENANT_ID=%s  OPERATOR_NAME="%s"  OPERATOR_ORG="%s"\n' "$(TENANT_ID)" "$(OPERATOR_NAME)" "$(OPERATOR_ORG)"
 	@printf '  PODMAN_ENDPOINT=unix://...      Socket Podman explicite (auto sur macOS, natif sur Linux)\n'
 	@printf '  K8S_CONTEXT=docker-desktop      Contexte kubectl ciblé (ex: kind-dev ou minikube sur Linux)\n'
+	@printf '  K8S_ENABLE_PREFLIGHT_CREATE=1   Ajoute le Role create pods (local-preflight.json) à k8s-local-inspect\n'
 	@printf '  OPENSSL_BIN=/chemin/openssl     Binaire OpenSSL 3+ (auto-détecté Homebrew sur macOS, natif Linux)\n'
-	@printf '  JEV_KEY_FILE=/chemin/0600       Fichier clé Bearer TypeSafe (pour docker-local-sqlite-jev)\n'
+	@printf '  JEV_KEY_FILE=/chemin/0600       Fichier clé Bearer TypeSafe (pour *-local-sqlite-jev)\n'
 	@printf '  MYSQL_IMAGE_DIGEST=<64hex>      Digest SHA-256 local mysql@sha256:... (auto-détecté si mysql:8.4 présent)\n\n'
 	@printf 'EXEMPLES :\n'
 	@printf '  make native-local-sqlite PROFILE=debug\n'
-	@printf '  make docker-local-sqlite ALLOW_ROOTFUL=1        # macOS Docker Desktop / Linux rootful\n'
-	@printf '  make docker-local-sqlite                        # Linux Docker rootless\n'
-	@printf '  make podman-local-sqlite                        # Linux Podman rootless / macOS Podman machine\n'
-	@printf '  make docker-local-mysql-tls ALLOW_ROOTFUL=1     # MySQL 8.4 TLSv1.3\n'
-	@printf '  make k8s-preflight K8S_CONTEXT=kind-dev         # Exemple Linux kind\n\n'
+	@printf '  make native-local-guardport PROFILE=debug             # Mode 3 Unleash GuardPort v1/v1.1 + mTLS\n'
+	@printf '  make native-local-aifm PROFILE=debug                  # Mode 2 AIFM-023 + UI 2026\n'
+	@printf '  make docker-local-sqlite ALLOW_ROOTFUL=1              # macOS Docker Desktop / Linux rootful\n'
+	@printf '  make podman-local-sqlite                              # Podman Desktop rootless / Linux Podman\n'
+	@printf '  make podman-local-mysql-mtls                          # MySQL 8.4 Podman mTLS X.509\n'
+	@printf '  make k8s-local-inspect PROFILE=debug                  # Inspection K8s + agentsandbox kubernetes doctor\n'
+	@printf '  make k8s-local-up PROFILE=debug                       # Recette K8s multi-tenant complète (CSI+RWOP+A/B)\n'
+	@printf '  make k8s-local-test-netpol                            # Test CNI NetworkPolicy réel\n\n'
 
 # ---------------------------------------------------------------------------
 # 1. Vérification des prérequis & Builds
@@ -282,6 +336,22 @@ check-podman: build-cli
 	  exit 1; \
 	}
 
+check-k8s:
+	@set -eu; \
+	command -v kubectl >/dev/null 2>&1 || { printf '[ERREUR] kubectl introuvable dans le PATH.\n' >&2; exit 1; }; \
+	ctx=$$(kubectl config current-context 2>/dev/null || true); \
+	printf '[prereqs] Contexte kubectl courant : %s (attendu : %s)\n' "$${ctx:-<aucun>}" "$(K8S_CONTEXT)"; \
+	if [ "$$ctx" != "$(K8S_CONTEXT)" ]; then \
+	  printf '[ERREUR] Contexte courant différent de "%s" — arrêt préventif sans toucher le cluster.\n' "$(K8S_CONTEXT)" >&2; \
+	  printf '         Passez K8S_CONTEXT=<contexte> explicitement ou basculez via `kubectl config use-context %s`.\n' "$(K8S_CONTEXT)" >&2; \
+	  exit 1; \
+	fi; \
+	kubectl --context "$(K8S_CONTEXT)" --request-timeout=10s version >/dev/null || { \
+	  printf '[ERREUR] API Kubernetes injoignable sur le contexte "%s".\n' "$(K8S_CONTEXT)" >&2; \
+	  exit 1; \
+	}; \
+	printf '[prereqs] Cluster Kubernetes joignable (%s).\n' "$(K8S_CONTEXT)"
+
 build-images-docker: check-docker
 	@set -eu; \
 	printf '[build] Construction des images locales Docker (agentsandbox build)...\n'; \
@@ -355,6 +425,229 @@ native-local-sqlite: build-cli build-front
 	printf '     - Logs locaux         : tail -f "%s/run/gateway.log" "%s/run/dashboard.log"\n' "$(CFG_NATIVE_SQLITE)" "$(CFG_NATIVE_SQLITE)"; \
 	printf '\n  4. Arrêt propre (conserve la base SQLite) :\n'; \
 	printf '     - make down-native-local-sqlite\n'; \
+	printf '================================================================================\n\n'
+
+# ---------------------------------------------------------------------------
+# 2b. Mode 3 — Unleash GuardPort v1 / v1.1 (TLS 1.3 + mTLS natif Rust par défaut)
+# ---------------------------------------------------------------------------
+native-local-guardport: build-cli build-front
+	@set -eu; \
+	ossl="$(OPENSSL_BIN)"; \
+	if [ "$(GUARDPORT_TLS)" = "1" ]; then \
+	  if [ -z "$$ossl" ] || [ ! -x "$$ossl" ]; then \
+	    printf '[ERREUR] OpenSSL 3+ requis pour générer la PKI mTLS GuardPort (ou passez GUARDPORT_TLS=0).\n' >&2; exit 1; \
+	  fi; \
+	  case "$$("$$ossl" version 2>/dev/null || true)" in "OpenSSL 3."*) ;; *) \
+	    printf '[ERREUR] OpenSSL 3+ requis (détecté : %s). Installez openssl@3 ou passez GUARDPORT_TLS=0.\n' "$$("$$ossl" version 2>/dev/null || true)" >&2; exit 1 ;; \
+	  esac; \
+	fi; \
+	umask 077; \
+	gp="$(CFG_NATIVE_GUARDPORT)"; \
+	mkdir -m 0700 -p "$(AIGUARD_CONFIG)" "$$gp" "$$gp/run" "$$gp/secrets" "$$gp/pki"; \
+	if [ ! -f "$$gp/native/closure/manifest.json" ]; then \
+	  printf '[init] Initialisation Store15 SQLite pour GuardPort dans %s/native...\n' "$$gp"; \
+	  "$(AIGUARD_BIN)" human-sources initialize-native \
+	    --output-dir "$$gp/native" \
+	    --tenant-id "$(TENANT_ID)" \
+	    --initial-operator-name "$(OPERATOR_NAME)" \
+	    --initial-operator-organization "$(OPERATOR_ORG)" \
+	    --initial-operator-capabilities "read-metadata,read-content,export,read-tenant-metadata,manage-memberships,manage-grants,read-broker-registry,read-worker-registry,approve-launch,read-memberships,read-configuration,launch-session,send-session-message,approve-egress,stop-session,settle-execution"; \
+	fi; \
+	if [ ! -f "$$gp/secrets/hmac.key" ]; then \
+	  python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_hex(32))' > "$$gp/secrets/hmac.key"; \
+	  python3 -c 'import secrets,sys; sys.stdout.write("gp-runner-" + secrets.token_hex(24))' > "$$gp/secrets/runner.token"; \
+	  python3 -c 'import secrets,sys; sys.stdout.write("gp-viewer-" + secrets.token_hex(24))' > "$$gp/secrets/viewer.token"; \
+	  chmod 0600 "$$gp/secrets/hmac.key" "$$gp/secrets/runner.token" "$$gp/secrets/viewer.token"; \
+	fi; \
+	mtls_ids='[]'; \
+	if [ "$(GUARDPORT_TLS)" = "1" ]; then \
+	  mtls_ids='["unleash-local"]'; \
+	  if [ ! -f "$$gp/pki/server.crt" ] || [ ! -f "$$gp/pki/client.crt" ]; then \
+	    printf '[init] Génération PKI TLS 1.3 + mTLS privée dans %s/pki...\n' "$$gp"; \
+	    printf '[req]\ndistinguished_name=dn\n[dn]\n' > "$$gp/pki/req.cnf"; \
+	    "$$ossl" req -config "$$gp/pki/req.cnf" -x509 -newkey rsa:2048 -sha256 -days 7 -noenc \
+	      -subj "/CN=ai-guard-guardport-ca" -keyout "$$gp/pki/ca.key" -out "$$gp/pki/ca.crt" \
+	      -addext "basicConstraints=critical,CA:TRUE,pathlen:0" -addext "keyUsage=critical,keyCertSign,cRLSign" >/dev/null 2>&1; \
+	    "$$ossl" req -config "$$gp/pki/req.cnf" -new -newkey rsa:2048 -sha256 -noenc \
+	      -subj "/CN=localhost" -keyout "$$gp/pki/server.key" -out "$$gp/pki/server.csr" >/dev/null 2>&1; \
+	    printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n' > "$$gp/pki/server.ext"; \
+	    "$$ossl" x509 -req -in "$$gp/pki/server.csr" -CA "$$gp/pki/ca.crt" -CAkey "$$gp/pki/ca.key" -CAcreateserial -days 7 -sha256 \
+	      -extfile "$$gp/pki/server.ext" -out "$$gp/pki/server.crt" >/dev/null 2>&1; \
+	    "$$ossl" req -config "$$gp/pki/req.cnf" -new -newkey rsa:2048 -sha256 -noenc \
+	      -subj "/CN=unleash-local" -keyout "$$gp/pki/client.key" -out "$$gp/pki/client.csr" >/dev/null 2>&1; \
+	    printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\nsubjectAltName=DNS:unleash-local\n' > "$$gp/pki/client.ext"; \
+	    "$$ossl" x509 -req -in "$$gp/pki/client.csr" -CA "$$gp/pki/ca.crt" -CAkey "$$gp/pki/ca.key" -CAcreateserial -days 7 -sha256 \
+	      -extfile "$$gp/pki/client.ext" -out "$$gp/pki/client.crt" >/dev/null 2>&1; \
+	    chmod 0600 "$$gp/pki/"*; \
+	  fi; \
+	fi; \
+	printf '{\n  "path_prefix": null,\n  "default_tenant": {\n    "rules": {\n      "policy_revision": 1,\n      "profile": "strict",\n      "allowed_workspace_roots": ["/workspace"],\n      "allowed_connectors": ["linear"],\n      "denied_connectors": [],\n      "allowed_egress_hosts": ["api.github.com"],\n      "denied_egress_hosts": [],\n      "allowed_model_providers": ["ollama"],\n      "model_local_only": false,\n      "default_allow_ttl_ms": 60000,\n      "default_approval_ttl_ms": 300000,\n      "default_server_budget_ms": 1800,\n      "jev_max_timeout_ms": 4500,\n      "jev_fail_mode": "unavailable",\n      "max_requests_per_second": 200,\n      "external_admin_url": null\n    }\n  },\n  "tenants": {\n    "%s": {\n      "hmac_key_file": "%s/secrets/hmac.key",\n      "runner_token_file": "%s/secrets/runner.token",\n      "viewer_token_file": "%s/secrets/viewer.token",\n      "mtls_allowed_identities": %s,\n      "rules": {\n        "policy_revision": 1,\n        "profile": "strict",\n        "allowed_workspace_roots": ["/workspace"]\n      }\n    }\n  }\n}\n' "$(TENANT_ID)" "$$gp" "$$gp" "$$gp" "$$mtls_ids" > "$$gp/guard-v1.json"; \
+	chmod 0600 "$$gp/guard-v1.json"; \
+	for svc in gateway dashboard; do \
+	  pidf="$$gp/run/$$svc.pid"; \
+	  if [ -f "$$pidf" ] && kill -0 "$$(cat "$$pidf")" 2>/dev/null; then \
+	    kill "$$(cat "$$pidf")" 2>/dev/null || true; sleep 1; \
+	  fi; \
+	done; \
+	if [ "$(GUARDPORT_TLS)" = "1" ]; then \
+	  printf '[up] Démarrage gateway Mode 3 GuardPort v1/v1.1 + mTLS sur https://127.0.0.1:%s...\n' "$(GUARDPORT_PORT)"; \
+	  nohup "$(AIGUARD_BIN)" gateway \
+	    --listen "127.0.0.1:$(GUARDPORT_PORT)" \
+	    --tenants-file "$$gp/native/tenants.json" \
+	    --human-sources-manifest "$$gp/native/closure/manifest.json" \
+	    --human-control-config-revision 1 \
+	    --policy "$(CURDIR)/policies/default.json" \
+	    --jev-backend rust-rules \
+	    --guard-v1-config "$$gp/guard-v1.json" \
+	    --tls-cert "$$gp/pki/server.crt" \
+	    --tls-key "$$gp/pki/server.key" \
+	    --mtls-ca-cert "$$gp/pki/ca.crt" \
+	    >"$$gp/run/gateway.log" 2>&1 </dev/null & echo $$! >"$$gp/run/gateway.pid"; \
+	  i=0; until curl -sf --cacert "$$gp/pki/ca.crt" --cert "$$gp/pki/client.crt" --key "$$gp/pki/client.key" \
+	    -H "Authorization: Bearer $$(cat "$$gp/secrets/runner.token")" \
+	    "https://127.0.0.1:$(GUARDPORT_PORT)/v1/health" >/dev/null 2>&1; do \
+	    i=$$((i + 1)); [ "$$i" -lt 30 ] || { printf '[ERREUR] Échec GuardPort mTLS — consultez %s/run/gateway.log\n' "$$gp" >&2; exit 1; }; \
+	    sleep 1; \
+	  done; \
+	  printf '\n================================================================================\n'; \
+	  printf '  [OK] Environnement MODE 3 UNLEASH GUARDPORT v1/v1.1 (TLS 1.3 + mTLS) démarré\n'; \
+	  printf '================================================================================\n'; \
+	  printf '  1. Endpoint mTLS (loopback) : https://127.0.0.1:%s/v1/*\n' "$(GUARDPORT_PORT)"; \
+	  printf '  2. Matériel privé (0600, jamais affiché ici) :\n'; \
+	  printf '     - Config GuardPort : %s/guard-v1.json\n' "$$gp"; \
+	  printf '     - Jeton runner     : %s/secrets/runner.token\n' "$$gp"; \
+	  printf '     - Jeton viewer     : %s/secrets/viewer.token\n' "$$gp"; \
+	  printf '     - Clé HMAC-SHA256  : %s/secrets/hmac.key\n' "$$gp"; \
+	  printf '     - PKI mTLS         : %s/pki/{ca.crt,client.crt,client.key}\n' "$$gp"; \
+	  printf '\n  3. Test rapide mTLS (v1 et v1.1) :\n'; \
+	  printf '     curl -sS --cacert "%s/pki/ca.crt" --cert "%s/pki/client.crt" --key "%s/pki/client.key" \\\n' "$$gp" "$$gp" "$$gp"; \
+	  printf '       -H "Authorization: Bearer $$(cat %s/secrets/runner.token)" \\\n' "$$gp"; \
+	  printf '       -H "x-unleash-guard-contract: unleash.guard.v1.1" \\\n'; \
+	  printf '       https://127.0.0.1:%s/v1/health\n' "$(GUARDPORT_PORT)"; \
+	  printf '\n  4. Arrêt propre : make down-native-local-guardport\n'; \
+	  printf '================================================================================\n\n'; \
+	else \
+	  printf '[up] Démarrage gateway Mode 3 GuardPort HTTP (127.0.0.1:%s) + dashboard UI 2026 (127.0.0.1:%s)...\n' "$(GATEWAY_PORT)" "$(DASHBOARD_PORT)"; \
+	  nohup "$(AIGUARD_BIN)" gateway \
+	    --listen "127.0.0.1:$(GATEWAY_PORT)" \
+	    --tenants-file "$$gp/native/tenants.json" \
+	    --human-sources-manifest "$$gp/native/closure/manifest.json" \
+	    --human-control-config-revision 1 \
+	    --policy "$(CURDIR)/policies/default.json" \
+	    --jev-backend rust-rules \
+	    --guard-v1-config "$$gp/guard-v1.json" \
+	    >"$$gp/run/gateway.log" 2>&1 </dev/null & echo $$! >"$$gp/run/gateway.pid"; \
+	  nohup "$(AIGUARD_BIN)" dashboard \
+	    --listen "127.0.0.1:$(DASHBOARD_PORT)" \
+	    --upstream "http://127.0.0.1:$(GATEWAY_PORT)" \
+	    --human-source-mode owned_sources --shared-tenants --front-dir "$(CURDIR)/front/dist" \
+	    >"$$gp/run/dashboard.log" 2>&1 </dev/null & echo $$! >"$$gp/run/dashboard.pid"; \
+	  i=0; until "$(AIGUARD_BIN)" healthcheck --url "http://127.0.0.1:$(GATEWAY_PORT)/healthz" --url "http://127.0.0.1:$(DASHBOARD_PORT)/healthz" >/dev/null 2>&1; do \
+	    i=$$((i + 1)); [ "$$i" -lt 30 ] || { printf '[ERREUR] Échec GuardPort HTTP — consultez %s/run/*.log\n' "$$gp" >&2; exit 1; }; \
+	    sleep 1; \
+	  done; \
+	  printf '\n================================================================================\n'; \
+	  printf '  [OK] Environnement MODE 3 GUARDPORT v1/v1.1 (HTTP loopback) + UI 2026 démarré\n'; \
+	  printf '================================================================================\n'; \
+	  printf '  - GuardPort API   : http://127.0.0.1:%s/v1/* (runner: %s/secrets/runner.token)\n' "$(GATEWAY_PORT)" "$$gp"; \
+	  printf '  - Dashboard 2026  : http://127.0.0.1:%s (opérateur: %s/native/closure/initial-operator/credential)\n' "$(DASHBOARD_PORT)" "$$gp"; \
+	  printf '  - Arrêt propre    : make down-native-local-guardport\n'; \
+	  printf '================================================================================\n\n'; \
+	fi
+
+# ---------------------------------------------------------------------------
+# 2c. Mode 2 — AIFM-023 (/api/v1/installations/{id}/*) + base compagnon isolée + UI 2026
+# ---------------------------------------------------------------------------
+native-local-aifm: build-cli build-front
+	@set -eu; \
+	umask 077; \
+	af="$(CFG_NATIVE_AIFM)"; \
+	mkdir -m 0700 -p "$(AIGUARD_CONFIG)" "$$af" "$$af/run" "$$af/secrets" "$$af/state" "$$af/k8s"; \
+	if [ ! -f "$$af/native/closure/manifest.json" ]; then \
+	  printf '[init] Initialisation Store15 SQLite + UI 2026 pour AIFM dans %s/native...\n' "$$af"; \
+	  "$(AIGUARD_BIN)" human-sources initialize-native \
+	    --output-dir "$$af/native" \
+	    --tenant-id "$(TENANT_ID)" \
+	    --initial-operator-name "$(OPERATOR_NAME)" \
+	    --initial-operator-organization "$(OPERATOR_ORG)" \
+	    --initial-operator-capabilities "read-metadata,read-content,export,read-tenant-metadata,manage-memberships,manage-grants,read-broker-registry,read-worker-registry,approve-launch,read-memberships,read-configuration,launch-session,send-session-message,approve-egress,stop-session,settle-execution"; \
+	fi; \
+	for role in read policy-admin mission-operator; do \
+	  if [ ! -f "$$af/secrets/aifm-$$role.token" ]; then \
+	    python3 -c 'import secrets,sys; sys.stdout.write("aifm-" + sys.argv[1] + "-" + secrets.token_hex(24))' "$$role" > "$$af/secrets/aifm-$$role.token"; \
+	    chmod 0600 "$$af/secrets/aifm-$$role.token"; \
+	  fi; \
+	done; \
+	k8s_auth_src="$(CFG_K8S)/cluster/authority-tenant-a.json"; \
+	k8s_ca_src="$(CFG_K8S)/cluster/ca.pem"; \
+	k8s_tok_src="$(CFG_K8S)/cluster/token-tenant-a"; \
+	if [ -f "$$k8s_auth_src" ] && [ -f "$$k8s_ca_src" ] && [ -f "$$k8s_tok_src" ]; then \
+	  printf '[init] Autorité Kubernetes locale détectée (%s) — couplage Mode 2 AIFM activé.\n' "$(K8S_CONTEXT)"; \
+	  cp "$$k8s_auth_src" "$$af/k8s/authority.json"; \
+	  cp "$$k8s_ca_src" "$$af/k8s/ca.pem"; \
+	  cp "$$k8s_tok_src" "$$af/k8s/api.token"; \
+	  chmod 0600 "$$af/k8s/authority.json" "$$af/k8s/ca.pem" "$$af/k8s/api.token"; \
+	  k8s_mode="cluster réel ($(K8S_CONTEXT), ai-guard-tenant-a)"; \
+	else \
+	  printf '[init] Aucun cluster local provisionné via `make k8s-local-up` — autorité loopback locale générée (politiques & audit Mode 2 prêts).\n'; \
+	  ossl="$(OPENSSL_BIN)"; \
+	  [ -n "$$ossl" ] && [ -x "$$ossl" ] || { printf '[ERREUR] OpenSSL requis pour générer la CA locale AIFM.\n' >&2; exit 1; }; \
+	  if [ ! -f "$$af/k8s/ca.pem" ]; then \
+	    printf '[req]\ndistinguished_name=dn\n[dn]\n' > "$$af/k8s/req.cnf"; \
+	    "$$ossl" req -config "$$af/k8s/req.cnf" -x509 -newkey rsa:2048 -sha256 -days 7 -noenc \
+	      -subj "/CN=ai-guard-aifm-local-ca" -keyout "$$af/k8s/ca.key" -out "$$af/k8s/ca.pem" \
+	      -addext "basicConstraints=critical,CA:TRUE,pathlen:0" -addext "keyUsage=critical,keyCertSign,cRLSign" >/dev/null 2>&1; \
+	    python3 -c 'import secrets,sys; sys.stdout.write("k8s-local-token-" + secrets.token_hex(24))' > "$$af/k8s/api.token"; \
+	    chmod 0600 "$$af/k8s/ca.key" "$$af/k8s/ca.pem" "$$af/k8s/api.token"; \
+	  fi; \
+	  ca_sha=$$($(SHA256_CMD) "$$af/k8s/ca.pem" | awk '{print $$1}'); \
+	  printf '{\n  "version": 1,\n  "authority_id": "00000003-0000-4000-8000-000000000001",\n  "endpoint": "https://127.0.0.1:6443/",\n  "cluster_namespace_uid": "11111111-1111-4111-8111-111111111111",\n  "namespace": "aifm-missions",\n  "namespace_uid": "22222222-2222-4222-8222-222222222222",\n  "trust_sha256": "%s"\n}\n' "$$ca_sha" > "$$af/k8s/authority.json"; \
+	  chmod 0600 "$$af/k8s/authority.json"; \
+	  k8s_mode="loopback hors ligne (lancez \`make k8s-local-up\` pour lier votre cluster)"; \
+	fi; \
+	printf '{\n  "allowed_argv": [["/usr/bin/id"], ["/bin/pwd"], ["/bin/echo", "sandbox-ok"]],\n  "denied_executables": ["sh", "bash", "sudo", "su", "rm", "dd", "mkfs", "curl", "wget", "docker", "podman", "nsenter", "unshare", "mount", "umount", "reboot", "shutdown"]\n}\n' > "$$af/policy.json"; chmod 0600 "$$af/policy.json"; \
+	python3 -c 'import json,sys; af,tid,iid=sys.argv[1:4]; auth=json.load(open(af+"/k8s/authority.json")); cfg={"schema_version":"ai-guard.aifm-config.v1","tenant_id":tid,"installation_id":iid,"state_dir":af+"/state","max_active_missions":16,"policy_freshness_window_seconds":30,"watched_policy_file":af+"/policy.json","credentials":[{"credential_id":"aifm-read-01","principal_id":"00000011-0000-4000-8000-000000000001","tenant_id":tid,"installation_id":iid,"role":"read","token_file":af+"/secrets/aifm-read.token"},{"credential_id":"aifm-policy-admin-01","principal_id":"00000012-0000-4000-8000-000000000001","tenant_id":tid,"installation_id":iid,"role":"policy_admin","token_file":af+"/secrets/aifm-policy-admin.token"},{"credential_id":"aifm-mission-operator-01","principal_id":"00000013-0000-4000-8000-000000000001","tenant_id":tid,"installation_id":iid,"role":"mission_operator","token_file":af+"/secrets/aifm-mission-operator.token"}],"kubernetes":{"cluster_id":"local-aifm-cluster","authority":auth,"ca_file":af+"/k8s/ca.pem","bearer_token_file":af+"/k8s/api.token","worker_service_account":"default","workload_issuer":"https://kubernetes.default.svc.cluster.local","projected_token_audience":"aifm-c12","projected_token_expiration_seconds":600,"gvisor_runtime_class_name":"gvisor","gvisor_runtime_class_handler":"runsc","allowed_images":[{"image_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","image_ref":"registry.internal.example.invalid/aifm/unleash-worker@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}}; open(af+"/aifm-config.json","w").write(json.dumps(cfg,indent=2)+"\n")' "$$af" "$(AIFM_TENANT_ID)" "$(AIFM_INSTALLATION_ID)"; \
+	chmod 0600 "$$af/aifm-config.json"; \
+	for svc in gateway dashboard; do \
+	  pidf="$$af/run/$$svc.pid"; \
+	  if [ -f "$$pidf" ] && kill -0 "$$(cat "$$pidf")" 2>/dev/null; then \
+	    kill "$$(cat "$$pidf")" 2>/dev/null || true; sleep 1; \
+	  fi; \
+	done; \
+	printf '[up] Démarrage gateway Mode 2 AIFM-023 (127.0.0.1:%s) + dashboard UI 2026 (127.0.0.1:%s)...\n' "$(GATEWAY_PORT)" "$(DASHBOARD_PORT)"; \
+	nohup "$(AIGUARD_BIN)" gateway \
+	  --listen "127.0.0.1:$(GATEWAY_PORT)" \
+	  --tenants-file "$$af/native/tenants.json" \
+	  --human-sources-manifest "$$af/native/closure/manifest.json" \
+	  --human-control-config-revision 1 \
+	  --policy "$$af/policy.json" \
+	  --jev-backend rust-rules \
+	  --aifm-config "$$af/aifm-config.json" \
+	  >"$$af/run/gateway.log" 2>&1 </dev/null & echo $$! >"$$af/run/gateway.pid"; \
+	nohup "$(AIGUARD_BIN)" dashboard \
+	  --listen "127.0.0.1:$(DASHBOARD_PORT)" \
+	  --upstream "http://127.0.0.1:$(GATEWAY_PORT)" \
+	  --human-source-mode owned_sources --shared-tenants --front-dir "$(CURDIR)/front/dist" \
+	  >"$$af/run/dashboard.log" 2>&1 </dev/null & echo $$! >"$$af/run/dashboard.pid"; \
+	i=0; until "$(AIGUARD_BIN)" healthcheck --url "http://127.0.0.1:$(GATEWAY_PORT)/healthz" --url "http://127.0.0.1:$(DASHBOARD_PORT)/healthz" >/dev/null 2>&1; do \
+	  i=$$((i + 1)); [ "$$i" -lt 30 ] || { printf '[ERREUR] Échec AIFM-023 — consultez %s/run/*.log\n' "$$af" >&2; exit 1; }; \
+	  sleep 1; \
+	done; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] Environnement MODE 2 AIFM-023 + UI 2026 démarré\n'; \
+	printf '================================================================================\n'; \
+	printf '  1. Endpoints (loopback) :\n'; \
+	printf '     - API AIFM-023    : http://127.0.0.1:%s/api/v1/installations/%s/*\n' "$(GATEWAY_PORT)" "$(AIFM_INSTALLATION_ID)"; \
+	printf '     - Dashboard 2026  : http://127.0.0.1:%s\n' "$(DASHBOARD_PORT)"; \
+	printf '     - Couplage K8s    : %s\n' "$$k8s_mode"; \
+	printf '\n  2. Credentials privés (0600, jamais affichés ici) :\n'; \
+	printf '     - Config AIFM     : %s/aifm-config.json (base compagnon: %s/state/aifm_control.sqlite)\n' "$$af" "$$af"; \
+	printf '     - Rôles machine   : %s/secrets/aifm-{read,policy-admin,mission-operator}.token\n' "$$af"; \
+	printf '     - Jeton humain UI : %s/native/closure/initial-operator/credential\n' "$$af"; \
+	printf '\n  3. Test rapide (observation de politique) :\n'; \
+	printf '     curl -sS -H "Authorization: Bearer $$(cat %s/secrets/aifm-read.token)" \\\n' "$$af"; \
+	printf '       http://127.0.0.1:%s/api/v1/installations/%s/policy-observation\n' "$(GATEWAY_PORT)" "$(AIFM_INSTALLATION_ID)"; \
+	printf '\n  4. Arrêt propre : make down-native-local-aifm\n'; \
 	printf '================================================================================\n\n'
 
 # ---------------------------------------------------------------------------
@@ -479,6 +772,26 @@ docker-local-sqlite-rules: docker-local-sqlite
 	printf '  - Arrêt propre        : make down-docker-local-sqlite\n'; \
 	printf '================================================================================\n\n'
 
+podman-local-sqlite-rules: podman-local-sqlite
+	@set -eu; \
+	printf '[up] Application de l’overlay rust-rules sous Podman (0 clé API, 0 egress réseau)...\n'; \
+	AGENTSANDBOX_CONFIG_DIR="$(CFG_PODMAN_SQLITE)" \
+	AI_GUARD_CONTROL_IMAGE="$(CONTROL_IMAGE)" \
+	AI_GUARD_GATEWAY_PORT="$(GATEWAY_PORT)" \
+	AI_GUARD_DASHBOARD_PORT="$(DASHBOARD_PORT)" \
+	"$(PODMAN_BIN)" compose -p "$(STACK_PODMAN_SQLITE)" \
+	  -f deploy/podman/compose.yaml \
+	  -f deploy/docker/compose.jev-rules.example.yaml \
+	  up -d --no-build --pull never gateway dashboard ingress; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] Overlay JEV RUST-RULES activé sous Podman (%s)\n' "$(STACK_PODMAN_SQLITE)"; \
+	printf '================================================================================\n'; \
+	printf '  - Dashboard / Gateway : http://127.0.0.1:%s  /  http://127.0.0.1:%s\n' "$(DASHBOARD_PORT)" "$(GATEWAY_PORT)"; \
+	printf '  - Jeton opérateur     : %s/native-local/credential\n' "$(CFG_PODMAN_SQLITE)"; \
+	printf '  - Moteur actif        : rust-rules (déterministe hors ligne, sans LLM ni egress)\n'; \
+	printf '  - Arrêt propre        : make down-podman-local-sqlite\n'; \
+	printf '================================================================================\n\n'
+
 # ---------------------------------------------------------------------------
 # 6. Docker + SQLite + Jev TypeSafe réel (exige JEV_KEY_FILE privé 0600)
 # ---------------------------------------------------------------------------
@@ -513,6 +826,35 @@ docker-local-sqlite-jev: docker-local-sqlite
 	printf '  - Arrêt propre        : make down-docker-local-sqlite\n'; \
 	printf '================================================================================\n\n'
 
+podman-local-sqlite-jev: podman-local-sqlite
+	@set -eu; \
+	if [ -z "$(JEV_KEY_FILE)" ] || [ ! -f "$(JEV_KEY_FILE)" ]; then \
+	  printf '[ERREUR] Fournissez un fichier clé privé (mode 0600) via JEV_KEY_FILE=/chemin/jev.key\n' >&2; \
+	  printf '         Exemple : make podman-local-sqlite-jev JEV_KEY_FILE=$$HOME/.secrets/jev.key\n' >&2; \
+	  exit 1; \
+	fi; \
+	printf '[init] Projection sécurisée de mounted-secrets/jev (0444 dans dossier privé 0700)...\n'; \
+	install -m 0444 "$(JEV_KEY_FILE)" "$(CFG_PODMAN_SQLITE)/mounted-secrets/jev"; \
+	printf '[up] Application de l’overlay Jev TypeSafe sous Podman (%s, modèle %s)...\n' "$(JEV_URL)" "$(JEV_MODEL)"; \
+	AGENTSANDBOX_CONFIG_DIR="$(CFG_PODMAN_SQLITE)" \
+	AI_GUARD_CONTROL_IMAGE="$(CONTROL_IMAGE)" \
+	AI_GUARD_GATEWAY_PORT="$(GATEWAY_PORT)" \
+	AI_GUARD_DASHBOARD_PORT="$(DASHBOARD_PORT)" \
+	JEV_URL="$(JEV_URL)" \
+	JEV_MODEL="$(JEV_MODEL)" \
+	"$(PODMAN_BIN)" compose -p "$(STACK_PODMAN_SQLITE)" \
+	  -f deploy/podman/compose.yaml \
+	  -f deploy/docker/compose.jev.example.yaml \
+	  up -d --no-build --pull never gateway dashboard ingress; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] Overlay JEV TYPESAFE activé sous Podman (%s)\n' "$(STACK_PODMAN_SQLITE)"; \
+	printf '================================================================================\n'; \
+	printf '  - Dashboard / Gateway : http://127.0.0.1:%s  /  http://127.0.0.1:%s\n' "$(DASHBOARD_PORT)" "$(GATEWAY_PORT)"; \
+	printf '  - Endpoint Jev        : %s (modèle demandé : %s)\n' "$(JEV_URL)" "$(JEV_MODEL)"; \
+	printf '  - Secret projeté      : %s/mounted-secrets/jev (gateway uniquement, jamais dans workers)\n' "$(CFG_PODMAN_SQLITE)"; \
+	printf '  - Arrêt propre        : make down-podman-local-sqlite\n'; \
+	printf '================================================================================\n\n'
+
 # ---------------------------------------------------------------------------
 # 7. IA locale conteneurisée (Qwen2.5-0.5B-Instruct Q4_K_M, <= 1 Go RAM)
 # ---------------------------------------------------------------------------
@@ -543,6 +885,27 @@ docker-local-qwen: build-images-docker
 	printf '     --jev-backend local-openai --jev-local-url http://127.0.0.1:%s/v1/chat/completions --jev-local-model qwen2.5-0.5b-q4km --jev-allow-local-http\n' "$(LOCAL_AI_PORT)"; \
 	printf '     (Un Allow local reste consultatif et devient Review effectif.)\n'; \
 	printf '\n  4. Arrêt propre : make down-docker-local-qwen\n'; \
+	printf '================================================================================\n\n'
+
+podman-local-qwen: build-images-podman
+	@set -eu; \
+	printf '[build] Validation et construction de l’image IA locale Qwen2.5-0.5B sous Podman...\n'; \
+	"$(PODMAN_BIN)" compose --env-file .env.exemple.local-qwen -p "$(STACK_PODMAN_LOCAL_AI)" -f deploy/local-ai/compose.yaml config --quiet; \
+	"$(PODMAN_BIN)" compose --env-file .env.exemple.local-qwen -p "$(STACK_PODMAN_LOCAL_AI)" -f deploy/local-ai/compose.yaml build model; \
+	printf '[up] Démarrage Qwen2.5-0.5B sous Podman + relais loopback 127.0.0.1:%s...\n' "$(LOCAL_AI_PORT)"; \
+	AI_GUARD_CONTROL_IMAGE="$(CONTROL_IMAGE)" AI_GUARD_LOCAL_AI_PORT="$(LOCAL_AI_PORT)" \
+	"$(PODMAN_BIN)" compose --env-file .env.exemple.local-qwen -p "$(STACK_PODMAN_LOCAL_AI)" -f deploy/local-ai/compose.yaml up --no-build -d; \
+	printf '[up] Attente du healthcheck du modèle (jusqu’à 90s au démarrage à froid)...\n'; \
+	i=0; until "$(AIGUARD_BIN)" healthcheck --url "http://127.0.0.1:$(LOCAL_AI_PORT)/health" >/dev/null 2>&1; do \
+	  i=$$((i + 1)); [ "$$i" -lt 45 ] || { printf '[ERREUR] Modèle local Podman non prêt — vérifiez %s compose -p %s -f deploy/local-ai/compose.yaml ps\n' "$(PODMAN_BIN)" "$(STACK_PODMAN_LOCAL_AI)" >&2; exit 1; }; \
+	  sleep 2; \
+	done; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] IA LOCALE QWEN2.5-0.5B démarrée sous PODMAN (<= 1 Go RAM, 0 clé API)\n'; \
+	printf '================================================================================\n'; \
+	printf '  - Santé / OpenAI API  : http://127.0.0.1:%s/health  |  /v1/chat/completions\n' "$(LOCAL_AI_PORT)"; \
+	printf '  - Modèle              : qwen2.5-0.5b-q4km\n'; \
+	printf '  - Arrêt propre        : make down-podman-local-qwen\n'; \
 	printf '================================================================================\n\n'
 
 # ---------------------------------------------------------------------------
@@ -740,29 +1103,265 @@ docker-local-mysql-mtls: check-docker $(CFG_MYSQL)/.pki-ready
 	printf '  - Arrêt propre        : make down-docker-local-mysql\n'; \
 	printf '================================================================================\n\n'
 
-# ---------------------------------------------------------------------------
-# 10. Prévol Kubernetes lecture seule (macOS docker-desktop / Linux kind|minikube)
-# ---------------------------------------------------------------------------
-k8s-preflight: build-cli
+podman-local-mysql-tls: check-podman $(CFG_MYSQL)/.pki-ready
 	@set -eu; \
-	command -v kubectl >/dev/null 2>&1 || { printf '[ERREUR] kubectl introuvable dans le PATH.\n' >&2; exit 1; }; \
-	ctx=$$(kubectl config current-context 2>/dev/null || true); \
-	printf '[k8s] Contexte kubectl courant : %s (attendu : %s)\n' "$${ctx:-<aucun>}" "$(K8S_CONTEXT)"; \
-	if [ "$$ctx" != "$(K8S_CONTEXT)" ]; then \
-	  printf '[AVERTISSEMENT] Contexte différent de "%s" — arrêt préventif sans toucher le cluster.\n' "$(K8S_CONTEXT)"; \
-	  printf '                Pour cibler explicitement un autre contexte local (ex: kind/minikube sur Linux), passez K8S_CONTEXT=<contexte>.\n'; \
+	digest="$(MYSQL_IMAGE_DIGEST)"; \
+	if [ -z "$$digest" ]; then \
+	  digest=$$("$(PODMAN_BIN)" inspect --format '{{index .RepoDigests 0}}' docker.io/library/mysql:8.4 2>/dev/null | sed -n 's/.*@sha256:\([0-9a-f]\{64\}\)$$/\1/p' || true); \
+	fi; \
+	if [ -z "$$digest" ]; then \
+	  digest=$$("$(PODMAN_BIN)" images --digests --format '{{.Repository}} {{.Digest}}' 2>/dev/null | awk '$$1 ~ /mysql$$/ && $$2 ~ /^sha256:[0-9a-f]{64}$$/ {sub(/^sha256:/, "", $$2); print $$2; exit}'); \
+	fi; \
+	if [ -z "$$digest" ]; then \
+	  printf '[ERREUR] Aucune image mysql@sha256:<digest> trouvée sous Podman (pull_policy: never).\n' >&2; \
+	  printf '         Exécutez une fois `%s pull docker.io/library/mysql:8.4` puis relancez (ou passez MYSQL_IMAGE_DIGEST=<64hex>).\n' "$(PODMAN_BIN)" >&2; \
 	  exit 1; \
 	fi; \
-	kubectl --context "$(K8S_CONTEXT)" version --short 2>/dev/null || kubectl --context "$(K8S_CONTEXT)" version; \
+	printf '[up] Démarrage MySQL 8.4 Podman TLSv1.3 (REQUIRE SSL) sur 127.0.0.1:%s...\n' "$(MYSQL_PORT)"; \
+	QA_MYSQL_PRIVATE_DIR="$(CFG_MYSQL)" QA_MYSQL_PROJECT="$(STACK_PODMAN_MYSQL)" QA_MYSQL_PORT="$(MYSQL_PORT)" QA_MYSQL_IMAGE_DIGEST="$$digest" \
+	  "$(PODMAN_BIN)" compose -p "$(STACK_PODMAN_MYSQL)" -f tests/e2e/mysql/compose.yaml --profile mysql-password up -d mysql-password; \
+	i=0; until (nc -z 127.0.0.1 "$(MYSQL_PORT)" >/dev/null 2>&1 || python3 -c "import socket; socket.create_connection(('127.0.0.1', $(MYSQL_PORT)), 1).close()" >/dev/null 2>&1); do \
+	  i=$$((i + 1)); [ "$$i" -lt 60 ] || { printf '[ERREUR] MySQL Podman non joignable sur 127.0.0.1:%s\n' "$(MYSQL_PORT)" >&2; exit 1; }; \
+	  sleep 1; \
+	done; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] MySQL 8.4 Podman TLSv1.3 (REQUIRE SSL) prêt sur 127.0.0.1:%s\n' "$(MYSQL_PORT)"; \
+	printf '================================================================================\n'; \
+	printf '  - Hôte / Port TCP     : localhost:%s (TLS obligatoire, 0 connexion en clair)\n' "$(MYSQL_PORT)"; \
+	printf '  - Compte QA           : qa_probe  |  CA publique : %s/ca/ca.pem\n' "$(CFG_MYSQL)"; \
+	printf '  - Mot de passe (0444) : %s/password/probe.password\n' "$(CFG_MYSQL)"; \
+	printf '  - Arrêt propre        : make down-podman-local-mysql\n'; \
+	printf '================================================================================\n\n'
+
+podman-local-mysql-mtls: check-podman $(CFG_MYSQL)/.pki-ready
+	@set -eu; \
+	digest="$(MYSQL_IMAGE_DIGEST)"; \
+	if [ -z "$$digest" ]; then \
+	  digest=$$("$(PODMAN_BIN)" inspect --format '{{index .RepoDigests 0}}' docker.io/library/mysql:8.4 2>/dev/null | sed -n 's/.*@sha256:\([0-9a-f]\{64\}\)$$/\1/p' || true); \
+	fi; \
+	if [ -z "$$digest" ]; then \
+	  digest=$$("$(PODMAN_BIN)" images --digests --format '{{.Repository}} {{.Digest}}' 2>/dev/null | awk '$$1 ~ /mysql$$/ && $$2 ~ /^sha256:[0-9a-f]{64}$$/ {sub(/^sha256:/, "", $$2); print $$2; exit}'); \
+	fi; \
+	if [ -z "$$digest" ]; then \
+	  printf '[ERREUR] Aucune image mysql@sha256:<digest> trouvée sous Podman. Lancez `%s pull docker.io/library/mysql:8.4` ou passez MYSQL_IMAGE_DIGEST=<64hex>.\n' "$(PODMAN_BIN)" >&2; \
+	  exit 1; \
+	fi; \
+	printf '[up] Démarrage MySQL 8.4 Podman mTLS X.509 (REQUIRE X509) sur 127.0.0.1:%s...\n' "$(MYSQL_PORT)"; \
+	QA_MYSQL_PRIVATE_DIR="$(CFG_MYSQL)" QA_MYSQL_PROJECT="$(STACK_PODMAN_MYSQL)" QA_MYSQL_PORT="$(MYSQL_PORT)" QA_MYSQL_IMAGE_DIGEST="$$digest" \
+	  "$(PODMAN_BIN)" compose -p "$(STACK_PODMAN_MYSQL)" -f tests/e2e/mysql/compose.yaml --profile mysql-mtls up -d mysql-mtls; \
+	i=0; until (nc -z 127.0.0.1 "$(MYSQL_PORT)" >/dev/null 2>&1 || python3 -c "import socket; socket.create_connection(('127.0.0.1', $(MYSQL_PORT)), 1).close()" >/dev/null 2>&1); do \
+	  i=$$((i + 1)); [ "$$i" -lt 60 ] || { printf '[ERREUR] MySQL Podman mTLS non joignable sur 127.0.0.1:%s\n' "$(MYSQL_PORT)" >&2; exit 1; }; \
+	  sleep 1; \
+	done; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] MySQL 8.4 Podman mTLS X.509 (REQUIRE X509) prêt sur 127.0.0.1:%s\n' "$(MYSQL_PORT)"; \
+	printf '================================================================================\n'; \
+	printf '  - Hôte / Port TCP     : localhost:%s (TLSv1.3 + certificat client X.509 obligatoires)\n' "$(MYSQL_PORT)"; \
+	printf '  - CA publique         : %s/ca/ca.pem\n' "$(CFG_MYSQL)"; \
+	printf '  - Certificat client   : %s/client/probe.pem  |  Clé privée : %s/client/probe.key\n' "$(CFG_MYSQL)" "$(CFG_MYSQL)"; \
+	printf '  - Mot de passe        : %s/mtls/probe.password\n' "$(CFG_MYSQL)"; \
+	printf '  - Arrêt propre        : make down-podman-local-mysql\n'; \
+	printf '================================================================================\n\n'
+
+# ---------------------------------------------------------------------------
+# 10. Kubernetes (macOS docker-desktop / Linux kind|minikube|k3s)
+# ---------------------------------------------------------------------------
+k8s-preflight: check-k8s build-cli
+	@set -eu; \
+	kubectl --context "$(K8S_CONTEXT)" version; \
 	kubectl --context "$(K8S_CONTEXT)" get nodes -o wide; \
+	kubectl --context "$(K8S_CONTEXT)" -n kube-system get daemonsets -o wide; \
 	kubectl --context "$(K8S_CONTEXT)" get storageclasses; \
 	kubectl --context "$(K8S_CONTEXT)" get csidrivers; \
+	printf '\n[k8s] Rendu Kustomize hors ligne (0 mutation du cluster)...\n'; \
+	for dir in csi-hostpath storage control tenant/tenant-a tenant/tenant-b; do \
+	  kubectl kustomize "deploy/kubernetes/docker-desktop/$$dir" >/dev/null; \
+	  printf '  - kustomize OK : deploy/kubernetes/docker-desktop/%s\n' "$$dir"; \
+	done; \
+	driver_sha=$$($(SHA256_CMD) deploy/kubernetes/docker-desktop/csi-hostpath/csi-hostpath-driverinfo.yaml | awk '{print $$1}'); \
+	expected_sha="464307265464b77189bd4b339774cd2de69589458a62a740028b248f248c7e9a"; \
+	[ "$$driver_sha" = "$$expected_sha" ] || { printf '[ERREUR] SHA-256 csi-hostpath-driverinfo.yaml inattendu : %s\n' "$$driver_sha" >&2; exit 1; }; \
+	printf '  - SHA-256 csi-hostpath-driverinfo.yaml vérifié (%s)\n' "$$driver_sha"; \
 	printf '\n================================================================================\n'; \
 	printf '  [OK] Prévol Kubernetes lecture seule terminé sur "%s" (0 objet créé)\n' "$(K8S_CONTEXT)"; \
 	printf '================================================================================\n'; \
-	printf '  - Recette locale Docker Desktop : deploy/kubernetes/docker-desktop/README.fr.md\n'; \
-	printf '  - Limite V1 explicite           : lancement worker Mode 1 K8s hors V1 (execution_available=false).\n'; \
+	printf '  Étapes suivantes disponibles :\n'; \
+	printf '  - Inspection légère + doctor : make k8s-local-inspect PROFILE=%s K8S_CONTEXT=%s\n' "$(PROFILE)" "$(K8S_CONTEXT)"; \
+	printf '  - Recette multi-tenant (A/B) : make k8s-local-up PROFILE=%s K8S_CONTEXT=%s\n' "$(PROFILE)" "$(K8S_CONTEXT)"; \
+	printf '  - Test CNI NetworkPolicy     : make k8s-local-test-netpol K8S_CONTEXT=%s\n' "$(K8S_CONTEXT)"; \
+	printf '  - Documentation              : deploy/kubernetes/docker-desktop/README.fr.md\n'; \
 	printf '================================================================================\n\n'
+
+k8s-local-inspect: check-k8s build-cli
+	@set -eu; \
+	umask 077; \
+	kdir="$(CFG_K8S)/inspect"; \
+	mkdir -m 0700 -p "$(AIGUARD_CONFIG)" "$(CFG_K8S)" "$$kdir"; \
+	if ! kubectl --context "$(K8S_CONTEXT)" get namespace ai-guard-preflight >/dev/null 2>&1; then \
+	  printf '[k8s] Création du profil d’inspection lecture seule (deploy/kubernetes/local-inspection.json)...\n'; \
+	  kubectl --context "$(K8S_CONTEXT)" --request-timeout=10s create -f deploy/kubernetes/local-inspection.json; \
+	else \
+	  printf '[k8s] Namespace ai-guard-preflight déjà présent (conservé sans écrasement).\n'; \
+	fi; \
+	if [ "$(K8S_ENABLE_PREFLIGHT_CREATE)" = "1" ]; then \
+	  if ! kubectl --context "$(K8S_CONTEXT)" -n ai-guard-preflight get role ai-guard-local-preflight >/dev/null 2>&1; then \
+	    printf '[k8s] Ajout explicite du Role create pods (deploy/kubernetes/local-preflight.json)...\n'; \
+	    kubectl --context "$(K8S_CONTEXT)" --request-timeout=10s create -f deploy/kubernetes/local-preflight.json; \
+	  fi; \
+	fi; \
+	ca_b64=$$(kubectl config view --raw --minify --context "$(K8S_CONTEXT)" -o jsonpath='{.clusters[0].cluster.certificate-authority-data}'); \
+	ca_path=$$(kubectl config view --raw --minify --context "$(K8S_CONTEXT)" -o jsonpath='{.clusters[0].cluster.certificate-authority}'); \
+	rm -f "$$kdir/ca.pem" "$$kdir/token" "$$kdir/authority.json"; \
+	if [ -n "$$ca_b64" ]; then \
+	  printf '%s' "$$ca_b64" | base64 --decode > "$$kdir/ca.pem" 2>/dev/null || printf '%s' "$$ca_b64" | base64 -D > "$$kdir/ca.pem"; \
+	elif [ -n "$$ca_path" ] && [ -f "$$ca_path" ]; then \
+	  cp "$$ca_path" "$$kdir/ca.pem"; \
+	else \
+	  printf '[ERREUR] Impossible d’extraire le CA public du contexte kubectl "%s".\n' "$(K8S_CONTEXT)" >&2; exit 1; \
+	fi; \
+	chmod 0600 "$$kdir/ca.pem"; \
+	kubectl --context "$(K8S_CONTEXT)" --request-timeout=10s --namespace ai-guard-preflight \
+	  create token ai-guard-inspector --duration=10m --allow-missing-template-keys=false \
+	  -o jsonpath='{.status.token}' > "$$kdir/token"; \
+	chmod 0600 "$$kdir/token"; \
+	endpoint=$$(kubectl config view --minify --context "$(K8S_CONTEXT)" -o jsonpath='{.clusters[0].cluster.server}'); \
+	ks_uid=$$(kubectl --context "$(K8S_CONTEXT)" get namespace kube-system -o jsonpath='{.metadata.uid}'); \
+	ns_uid=$$(kubectl --context "$(K8S_CONTEXT)" get namespace ai-guard-preflight -o jsonpath='{.metadata.uid}'); \
+	ca_sha=$$($(SHA256_CMD) "$$kdir/ca.pem" | awk '{print $$1}'); \
+	printf '{\n  "version": 1,\n  "authority_id": "10000000-0000-4000-8000-000000000001",\n  "endpoint": "%s/",\n  "cluster_namespace_uid": "%s",\n  "namespace": "ai-guard-preflight",\n  "namespace_uid": "%s",\n  "trust_sha256": "%s"\n}\n' "$${endpoint%/}" "$$ks_uid" "$$ns_uid" "$$ca_sha" > "$$kdir/authority.json"; \
+	chmod 0600 "$$kdir/authority.json"; \
+	printf '[k8s] Exécution de `agentsandbox kubernetes doctor --check-permissions`...\n'; \
+	"$(AIGUARD_BIN)" kubernetes doctor \
+	  --authority-file "$$kdir/authority.json" \
+	  --ca-file "$$kdir/ca.pem" \
+	  --token-file "$$kdir/token" \
+	  --check-permissions; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] Inspection Kubernetes + doctor vérifiés sur "%s"\n' "$(K8S_CONTEXT)"; \
+	printf '================================================================================\n'; \
+	printf '  - Fichier d’autorité (0600) : %s/authority.json\n' "$$kdir"; \
+	printf '  - CA publique (0600)        : %s/ca.pem\n' "$$kdir"; \
+	printf '  - Jeton éphémère 10m (0600) : %s/token (jamais affiché ici)\n' "$$kdir"; \
+	printf '  - Relancer doctor           : make k8s-local-doctor PROFILE=%s K8S_CONTEXT=%s\n' "$(PROFILE)" "$(K8S_CONTEXT)"; \
+	printf '  - Désinstaller proprement   : make down-k8s-local K8S_CONTEXT=%s\n' "$(K8S_CONTEXT)"; \
+	printf '================================================================================\n\n'
+
+k8s-local-up: check-k8s build-cli
+	@set -eu; \
+	umask 077; \
+	kdir="$(CFG_K8S)/cluster"; \
+	mkdir -m 0700 -p "$(AIGUARD_CONFIG)" "$(CFG_K8S)" "$$kdir"; \
+	printf '[k8s] 1/5 Application du driver CSI hostpath (ai-guard-csi-hostpath)...\n'; \
+	kubectl --context "$(K8S_CONTEXT)" apply --server-side --field-manager=ai-guard-docker-desktop-recipe -k deploy/kubernetes/docker-desktop/csi-hostpath; \
+	kubectl --context "$(K8S_CONTEXT)" -n ai-guard-csi-hostpath rollout status statefulset/csi-hostpathplugin --timeout=300s; \
+	printf '[k8s] 2/5 Application de la StorageClass ai-guard-rwop (ReadWriteOncePod)...\n'; \
+	kubectl --context "$(K8S_CONTEXT)" apply --server-side --field-manager=ai-guard-docker-desktop-recipe -k deploy/kubernetes/docker-desktop/storage; \
+	printf '[k8s] 3/5 Application du namespace ai-guard-control (ResourceQuota pods=0 + brokers A/B)...\n'; \
+	kubectl --context "$(K8S_CONTEXT)" apply --server-side --field-manager=ai-guard-docker-desktop-recipe -k deploy/kubernetes/docker-desktop/control; \
+	printf '[k8s] 4/5 Application des namespaces tenants restreints + NetworkPolicy default-deny...\n'; \
+	kubectl --context "$(K8S_CONTEXT)" apply --server-side --field-manager=ai-guard-docker-desktop-recipe -k deploy/kubernetes/docker-desktop/tenant/tenant-a; \
+	kubectl --context "$(K8S_CONTEXT)" apply --server-side --field-manager=ai-guard-docker-desktop-recipe -k deploy/kubernetes/docker-desktop/tenant/tenant-b; \
+	printf '[k8s] 5/5 Vérification RBAC + préparation autorités & doctor pour tenant-a et tenant-b...\n'; \
+	kubectl --context "$(K8S_CONTEXT)" auth can-i get pods -n ai-guard-tenant-a --as=system:serviceaccount:ai-guard-control:broker-tenant-a >/dev/null; \
+	if kubectl --context "$(K8S_CONTEXT)" auth can-i get pods -n ai-guard-tenant-b --as=system:serviceaccount:ai-guard-control:broker-tenant-a >/dev/null 2>&1; then \
+	  printf '[ERREUR] Isolation RBAC cassée : broker-tenant-a accède à ai-guard-tenant-b !\n' >&2; exit 1; \
+	fi; \
+	ca_b64=$$(kubectl config view --raw --minify --context "$(K8S_CONTEXT)" -o jsonpath='{.clusters[0].cluster.certificate-authority-data}'); \
+	ca_path=$$(kubectl config view --raw --minify --context "$(K8S_CONTEXT)" -o jsonpath='{.clusters[0].cluster.certificate-authority}'); \
+	rm -f "$$kdir/ca.pem"; \
+	if [ -n "$$ca_b64" ]; then \
+	  printf '%s' "$$ca_b64" | base64 --decode > "$$kdir/ca.pem" 2>/dev/null || printf '%s' "$$ca_b64" | base64 -D > "$$kdir/ca.pem"; \
+	elif [ -n "$$ca_path" ] && [ -f "$$ca_path" ]; then \
+	  cp "$$ca_path" "$$kdir/ca.pem"; \
+	else \
+	  printf '[ERREUR] Impossible d’extraire le CA public du contexte "%s".\n' "$(K8S_CONTEXT)" >&2; exit 1; \
+	fi; \
+	chmod 0600 "$$kdir/ca.pem"; \
+	endpoint=$$(kubectl config view --minify --context "$(K8S_CONTEXT)" -o jsonpath='{.clusters[0].cluster.server}'); \
+	ks_uid=$$(kubectl --context "$(K8S_CONTEXT)" get namespace kube-system -o jsonpath='{.metadata.uid}'); \
+	ca_sha=$$($(SHA256_CMD) "$$kdir/ca.pem" | awk '{print $$1}'); \
+	for pair in "tenant-a:20000000-0000-4000-8000-00000000000a" "tenant-b:20000000-0000-4000-8000-00000000000b"; do \
+	  t=$${pair%%:*}; aid=$${pair##*:}; ns="ai-guard-$$t"; sa="broker-$$t"; \
+	  rm -f "$$kdir/token-$$t" "$$kdir/authority-$$t.json"; \
+	  kubectl --context "$(K8S_CONTEXT)" --request-timeout=10s --namespace ai-guard-control \
+	    create token "$$sa" --duration=1h --allow-missing-template-keys=false \
+	    -o jsonpath='{.status.token}' > "$$kdir/token-$$t"; \
+	  chmod 0600 "$$kdir/token-$$t"; \
+	  ns_uid=$$(kubectl --context "$(K8S_CONTEXT)" get namespace "$$ns" -o jsonpath='{.metadata.uid}'); \
+	  printf '{\n  "version": 1,\n  "authority_id": "%s",\n  "endpoint": "%s/",\n  "cluster_namespace_uid": "%s",\n  "namespace": "%s",\n  "namespace_uid": "%s",\n  "trust_sha256": "%s"\n}\n' "$$aid" "$${endpoint%/}" "$$ks_uid" "$$ns" "$$ns_uid" "$$ca_sha" > "$$kdir/authority-$$t.json"; \
+	  chmod 0600 "$$kdir/authority-$$t.json"; \
+	  printf '\n--- agentsandbox kubernetes doctor (%s) ---\n' "$$ns"; \
+	  "$(AIGUARD_BIN)" kubernetes doctor \
+	    --authority-file "$$kdir/authority-$$t.json" \
+	    --ca-file "$$kdir/ca.pem" \
+	    --token-file "$$kdir/token-$$t" \
+	    --check-permissions; \
+	done; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] Recette Kubernetes multi-tenant prête sur "%s" (CSI + RWOP + tenant A/B)\n' "$(K8S_CONTEXT)"; \
+	printf '================================================================================\n'; \
+	printf '  1. Objets cluster actifs :\n'; \
+	printf '     - CSI / Stockage : ai-guard-csi-hostpath + StorageClass ai-guard-rwop (RWOP)\n'; \
+	printf '     - Contrôle RBAC  : ai-guard-control (pods=0, broker-tenant-a, broker-tenant-b)\n'; \
+	printf '     - Tenants isolés : ai-guard-tenant-a & ai-guard-tenant-b (PSS restricted + default-deny)\n'; \
+	printf '\n  2. Autorités & jetons éphémères 1h (mode 0600, jamais affichés ici) :\n'; \
+	printf '     - Tenant A : %s/authority-tenant-a.json  |  %s/token-tenant-a\n' "$$kdir" "$$kdir"; \
+	printf '     - Tenant B : %s/authority-tenant-b.json  |  %s/token-tenant-b\n' "$$kdir" "$$kdir"; \
+	printf '     - CA       : %s/ca.pem\n' "$$kdir"; \
+	printf '\n  3. Étapes suivantes :\n'; \
+	printf '     - Tester l’application CNI NetworkPolicy : make k8s-local-test-netpol K8S_CONTEXT=%s\n' "$(K8S_CONTEXT)"; \
+	printf '     - Coupler en Mode 2 AIFM-023             : make native-local-aifm PROFILE=%s\n' "$(PROFILE)"; \
+	printf '     - Importer l’image worker dans containerd (Docker Desktop) :\n'; \
+	printf '       docker save agentsandbox-worker:local | docker exec -i desktop-control-plane ctr --namespace k8s.io images import --digests -\n'; \
+	printf '     - Désinstaller proprement                : make down-k8s-local K8S_CONTEXT=%s\n' "$(K8S_CONTEXT)"; \
+	printf '================================================================================\n\n'
+
+k8s-local-doctor: check-k8s build-cli
+	@set -eu; \
+	umask 077; \
+	ran=0; \
+	if [ -f "$(CFG_K8S)/inspect/authority.json" ] && kubectl --context "$(K8S_CONTEXT)" get namespace ai-guard-preflight >/dev/null 2>&1; then \
+	  ran=1; \
+	  rm -f "$(CFG_K8S)/inspect/token"; \
+	  kubectl --context "$(K8S_CONTEXT)" --request-timeout=10s --namespace ai-guard-preflight \
+	    create token ai-guard-inspector --duration=10m --allow-missing-template-keys=false \
+	    -o jsonpath='{.status.token}' > "$(CFG_K8S)/inspect/token"; \
+	  chmod 0600 "$(CFG_K8S)/inspect/token"; \
+	  printf '[k8s] doctor ai-guard-preflight :\n'; \
+	  "$(AIGUARD_BIN)" kubernetes doctor \
+	    --authority-file "$(CFG_K8S)/inspect/authority.json" \
+	    --ca-file "$(CFG_K8S)/inspect/ca.pem" \
+	    --token-file "$(CFG_K8S)/inspect/token" \
+	    --check-permissions; \
+	fi; \
+	for t in tenant-a tenant-b; do \
+	  if [ -f "$(CFG_K8S)/cluster/authority-$$t.json" ] && kubectl --context "$(K8S_CONTEXT)" get namespace "ai-guard-$$t" >/dev/null 2>&1; then \
+	    ran=1; \
+	    rm -f "$(CFG_K8S)/cluster/token-$$t"; \
+	    kubectl --context "$(K8S_CONTEXT)" --request-timeout=10s --namespace ai-guard-control \
+	      create token "broker-$$t" --duration=1h --allow-missing-template-keys=false \
+	      -o jsonpath='{.status.token}' > "$(CFG_K8S)/cluster/token-$$t"; \
+	    chmod 0600 "$(CFG_K8S)/cluster/token-$$t"; \
+	    printf '[k8s] doctor ai-guard-%s :\n' "$$t"; \
+	    "$(AIGUARD_BIN)" kubernetes doctor \
+	      --authority-file "$(CFG_K8S)/cluster/authority-$$t.json" \
+	      --ca-file "$(CFG_K8S)/cluster/ca.pem" \
+	      --token-file "$(CFG_K8S)/cluster/token-$$t" \
+	      --check-permissions; \
+	  fi; \
+	done; \
+	if [ "$$ran" -eq 0 ]; then \
+	  printf '[ERREUR] Aucune autorité Kubernetes préparée sous %s — lancez d’abord `make k8s-local-inspect` ou `make k8s-local-up`.\n' "$(CFG_K8S)" >&2; \
+	  exit 1; \
+	fi
+
+k8s-local-test-netpol: check-k8s
+	@set -eu; \
+	kbin=$$(command -v kubectl); \
+	printf '[k8s] Lancement de la sonde CNI NetworkPolicy réelle (%s) via %s...\n' "$(K8S_CONTEXT)" "$$kbin"; \
+	AI_GUARD_QA_KUBE_CNI=1 AI_GUARD_QA_KUBECTL="$$kbin" \
+	  cargo test --locked --offline --test kubernetes_cni_live docker_desktop_tcp_network_policy \
+	  -- --ignored --exact --test-threads=1 --nocapture
 
 # ---------------------------------------------------------------------------
 # 11. Diagnostic, Statut, Vérification d'audit & Tests rapides
@@ -773,6 +1372,14 @@ diagnose: build-cli
 	if [ -f "$(CFG_NATIVE_SQLITE)/native/tenants.json" ]; then \
 	  found=1; printf '[diagnose] NATIVE SQLITE :\n'; \
 	  "$(DIAGNOSE_BIN)" --tenants-file "$(CFG_NATIVE_SQLITE)/native/tenants.json" || true; \
+	fi; \
+	if [ -f "$(CFG_NATIVE_GUARDPORT)/native/tenants.json" ]; then \
+	  found=1; printf '[diagnose] NATIVE GUARDPORT :\n'; \
+	  "$(DIAGNOSE_BIN)" --tenants-file "$(CFG_NATIVE_GUARDPORT)/native/tenants.json" || true; \
+	fi; \
+	if [ -f "$(CFG_NATIVE_AIFM)/native/tenants.json" ]; then \
+	  found=1; printf '[diagnose] NATIVE AIFM-023 :\n'; \
+	  "$(DIAGNOSE_BIN)" --tenants-file "$(CFG_NATIVE_AIFM)/native/tenants.json" || true; \
 	fi; \
 	if [ -d "$(CFG_DOCKER_SQLITE)" ]; then \
 	  found=1; printf '[diagnose] DOCKER SQLITE :\n'; \
@@ -789,13 +1396,16 @@ diagnose: build-cli
 status:
 	@set -eu; \
 	printf '=== État des environnements ai-guard (%s) ===\n' "$(HOST_LABEL)"; \
-	for svc in gateway dashboard; do \
-	  pidf="$(CFG_NATIVE_SQLITE)/run/$$svc.pid"; \
-	  if [ -f "$$pidf" ] && kill -0 "$$(cat "$$pidf")" 2>/dev/null; then \
-	    printf '  [native] %s : ACTIF (PID %s)\n' "$$svc" "$$(cat "$$pidf")"; \
-	  else \
-	    printf '  [native] %s : arrêté\n' "$$svc"; \
-	  fi; \
+	for pair in "native:$(CFG_NATIVE_SQLITE)" "guardport:$(CFG_NATIVE_GUARDPORT)" "aifm:$(CFG_NATIVE_AIFM)"; do \
+	  label=$${pair%%:*}; dir=$${pair##*:}; \
+	  for svc in gateway dashboard; do \
+	    pidf="$$dir/run/$$svc.pid"; \
+	    if [ -f "$$pidf" ] && kill -0 "$$(cat "$$pidf")" 2>/dev/null; then \
+	      printf '  [%s] %s : ACTIF (PID %s)\n' "$$label" "$$svc" "$$(cat "$$pidf")"; \
+	    elif [ -d "$$dir" ]; then \
+	      printf '  [%s] %s : arrêté\n' "$$label" "$$svc"; \
+	    fi; \
+	  done; \
 	done; \
 	if command -v curl >/dev/null 2>&1; then \
 	  printf '  [probe] gateway   127.0.0.1:%s/healthz -> %s\n' "$(GATEWAY_PORT)" "$$(curl -sf --max-time 2 "http://127.0.0.1:$(GATEWAY_PORT)/healthz" 2>/dev/null || echo 'indisponible')"; \
@@ -809,6 +1419,10 @@ status:
 	if [ -n "$(PODMAN_BIN)" ] && [ -x "$(PODMAN_BIN)" ]; then \
 	  printf '\n--- Conteneurs Podman ---\n'; \
 	  "$(PODMAN_BIN)" ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' 2>/dev/null || true; \
+	fi; \
+	if command -v kubectl >/dev/null 2>&1 && [ "$$(kubectl config current-context 2>/dev/null || true)" = "$(K8S_CONTEXT)" ]; then \
+	  printf '\n--- Namespaces Kubernetes ai-guard (%s) ---\n' "$(K8S_CONTEXT)"; \
+	  kubectl --context "$(K8S_CONTEXT)" get namespaces -o custom-columns='NAME:.metadata.name,STATUS:.status.phase' 2>/dev/null | grep -E 'NAME|^ai-guard-' || echo '  (aucun namespace ai-guard actif)'; \
 	fi
 
 verify-audit: build-cli
@@ -816,6 +1430,8 @@ verify-audit: build-cli
 	cred=""; \
 	if [ -f "$(CFG_NATIVE_SQLITE)/native/closure/initial-operator/credential" ]; then \
 	  cred="$(CFG_NATIVE_SQLITE)/native/closure/initial-operator/credential"; \
+	elif [ -f "$(CFG_NATIVE_AIFM)/native/closure/initial-operator/credential" ]; then \
+	  cred="$(CFG_NATIVE_AIFM)/native/closure/initial-operator/credential"; \
 	elif [ -f "$(CFG_DOCKER_SQLITE)/native-local/credential" ]; then \
 	  cred="$(CFG_DOCKER_SQLITE)/native-local/credential"; \
 	elif [ -f "$(CFG_PODMAN_SQLITE)/native-local/credential" ]; then \
@@ -856,6 +1472,36 @@ down-native-local-sqlite:
 	done; \
 	printf '[down] Base SQLite conservée dans %s/native\n' "$(CFG_NATIVE_SQLITE)"
 
+down-native-local-guardport:
+	@set -eu; \
+	for svc in dashboard gateway; do \
+	  pidf="$(CFG_NATIVE_GUARDPORT)/run/$$svc.pid"; \
+	  if [ -f "$$pidf" ]; then \
+	    pid=$$(cat "$$pidf"); \
+	    if kill -0 "$$pid" 2>/dev/null; then \
+	      kill "$$pid" 2>/dev/null || true; \
+	      printf '[down] %s GuardPort arrêté (PID %s)\n' "$$svc" "$$pid"; \
+	    fi; \
+	    rm -f "$$pidf"; \
+	  fi; \
+	done; \
+	printf '[down] Données GuardPort conservées dans %s\n' "$(CFG_NATIVE_GUARDPORT)"
+
+down-native-local-aifm:
+	@set -eu; \
+	for svc in dashboard gateway; do \
+	  pidf="$(CFG_NATIVE_AIFM)/run/$$svc.pid"; \
+	  if [ -f "$$pidf" ]; then \
+	    pid=$$(cat "$$pidf"); \
+	    if kill -0 "$$pid" 2>/dev/null; then \
+	      kill "$$pid" 2>/dev/null || true; \
+	      printf '[down] %s AIFM-023 arrêté (PID %s)\n' "$$svc" "$$pid"; \
+	    fi; \
+	    rm -f "$$pidf"; \
+	  fi; \
+	done; \
+	printf '[down] Base compagnon AIFM conservée dans %s/state\n' "$(CFG_NATIVE_AIFM)"
+
 down-docker-local-sqlite:
 	@set -eu; \
 	if [ -x "$(AIGUARD_BIN)" ] && [ -d "$(CFG_DOCKER_SQLITE)" ]; then \
@@ -877,7 +1523,14 @@ down-podman-local-sqlite:
 down-docker-local-qwen:
 	@set -eu; \
 	docker compose --env-file .env.exemple.local-qwen -p "$(STACK_LOCAL_AI)" -f deploy/local-ai/compose.yaml stop 2>/dev/null || true; \
-	printf '[down] IA locale %s arrêtée.\n' "$(STACK_LOCAL_AI)"
+	printf '[down] IA locale Docker %s arrêtée.\n' "$(STACK_LOCAL_AI)"
+
+down-podman-local-qwen:
+	@set -eu; \
+	if [ -n "$(PODMAN_BIN)" ] && [ -x "$(PODMAN_BIN)" ]; then \
+	  "$(PODMAN_BIN)" compose --env-file .env.exemple.local-qwen -p "$(STACK_PODMAN_LOCAL_AI)" -f deploy/local-ai/compose.yaml stop 2>/dev/null || true; \
+	fi; \
+	printf '[down] IA locale Podman %s arrêtée.\n' "$(STACK_PODMAN_LOCAL_AI)"
 
 down-docker-local-sso:
 	@set -eu; \
@@ -903,7 +1556,40 @@ down-docker-local-mysql:
 	  QA_MYSQL_PRIVATE_DIR="$(CFG_MYSQL)" QA_MYSQL_PROJECT="$(STACK_MYSQL)" QA_MYSQL_PORT="$(MYSQL_PORT)" QA_MYSQL_IMAGE_DIGEST="0000000000000000000000000000000000000000000000000000000000000000" \
 	    docker compose -p "$(STACK_MYSQL)" -f tests/e2e/mysql/compose.yaml --profile mysql-password --profile mysql-mtls stop 2>/dev/null || true; \
 	fi; \
-	printf '[down] MySQL 8.4 QA (%s) arrêté.\n' "$(STACK_MYSQL)"
+	printf '[down] MySQL 8.4 Docker QA (%s) arrêté.\n' "$(STACK_MYSQL)"
 
-down-all: down-native-local-sqlite down-docker-local-sqlite down-podman-local-sqlite down-docker-local-qwen down-docker-local-sso down-podman-local-sso down-docker-local-mysql
-	@printf '[down] Tous les environnements Makefile ont été arrêtés proprement.\n'
+down-podman-local-mysql:
+	@set -eu; \
+	if [ -d "$(CFG_MYSQL)" ] && [ -n "$(PODMAN_BIN)" ] && [ -x "$(PODMAN_BIN)" ]; then \
+	  QA_MYSQL_PRIVATE_DIR="$(CFG_MYSQL)" QA_MYSQL_PROJECT="$(STACK_PODMAN_MYSQL)" QA_MYSQL_PORT="$(MYSQL_PORT)" QA_MYSQL_IMAGE_DIGEST="0000000000000000000000000000000000000000000000000000000000000000" \
+	    "$(PODMAN_BIN)" compose -p "$(STACK_PODMAN_MYSQL)" -f tests/e2e/mysql/compose.yaml --profile mysql-password --profile mysql-mtls stop 2>/dev/null || true; \
+	fi; \
+	printf '[down] MySQL 8.4 Podman QA (%s) arrêté.\n' "$(STACK_PODMAN_MYSQL)"
+
+down-k8s-local: check-k8s
+	@set -eu; \
+	for ns in ai-guard-tenant-a ai-guard-tenant-b; do \
+	  if kubectl --context "$(K8S_CONTEXT)" get namespace "$$ns" >/dev/null 2>&1; then \
+	    pods=$$(kubectl --context "$(K8S_CONTEXT)" -n "$$ns" get pods -o name 2>/dev/null || true); \
+	    if [ -n "$$pods" ]; then \
+	      printf '[ERREUR] Des Pods subsistent dans %s (%s) — suivez la section 7 de deploy/kubernetes/docker-desktop/README.fr.md avant de désinstaller.\n' "$$ns" "$$pods" >&2; \
+	      exit 1; \
+	    fi; \
+	  fi; \
+	done; \
+	pvs=$$(kubectl --context "$(K8S_CONTEXT)" get persistentvolumes -o jsonpath='{range .items[?(@.spec.storageClassName=="ai-guard-rwop")]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true); \
+	if [ -n "$$pvs" ]; then \
+	  printf '[ERREUR] Des PersistentVolumes ai-guard-rwop subsistent (%s) — supprimez d’abord les PVC par UID avant de retirer le driver CSI.\n' "$$pvs" >&2; \
+	  exit 1; \
+	fi; \
+	for dir in tenant/tenant-a tenant/tenant-b control storage csi-hostpath; do \
+	  kubectl --context "$(K8S_CONTEXT)" delete -k "deploy/kubernetes/docker-desktop/$$dir" --ignore-not-found=true --timeout=300s; \
+	done; \
+	if kubectl --context "$(K8S_CONTEXT)" get namespace ai-guard-preflight >/dev/null 2>&1; then \
+	  kubectl --context "$(K8S_CONTEXT)" delete -f deploy/kubernetes/local-preflight.json --ignore-not-found=true --timeout=60s || true; \
+	  kubectl --context "$(K8S_CONTEXT)" delete -f deploy/kubernetes/local-inspection.json --ignore-not-found=true --timeout=120s; \
+	fi; \
+	printf '[down] Recette Kubernetes locale désinstallée proprement sur "%s".\n' "$(K8S_CONTEXT)"
+
+down-all: down-native-local-sqlite down-native-local-guardport down-native-local-aifm down-docker-local-sqlite down-podman-local-sqlite down-docker-local-qwen down-podman-local-qwen down-docker-local-sso down-podman-local-sso down-docker-local-mysql down-podman-local-mysql
+	@printf '[down] Tous les environnements locaux ont été arrêtés proprement (pour le cluster K8s, lancez `make down-k8s-local`).\n'

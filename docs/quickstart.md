@@ -26,7 +26,11 @@ make verify-audit
 make down-all
 ```
 
-Autres environnements prêts à tester : `make podman-local-sqlite`, `make docker-local-sqlite-rules ALLOW_ROOTFUL=1`, `make docker-local-sqlite-jev ALLOW_ROOTFUL=1 JEV_KEY_FILE=~/.secrets/jev.key`, `make docker-local-qwen ALLOW_ROOTFUL=1`, `make docker-local-sso ALLOW_ROOTFUL=1`, `make docker-local-mysql-tls`, `make docker-local-mysql-mtls`, `make k8s-preflight`.
+Autres environnements prêts à tester (macOS & Linux) :
+- **Natif Mode 2 / Mode 3** : `make native-local-aifm PROFILE=debug`, `make native-local-guardport PROFILE=debug` (TLS 1.3 + mTLS)
+- **Docker** : `make docker-local-sqlite-rules ALLOW_ROOTFUL=1`, `make docker-local-sqlite-jev ALLOW_ROOTFUL=1 JEV_KEY_FILE=~/.secrets/jev.key`, `make docker-local-qwen ALLOW_ROOTFUL=1`, `make docker-local-sso ALLOW_ROOTFUL=1`, `make docker-local-mysql-tls`, `make docker-local-mysql-mtls`
+- **Podman rootless** : `make podman-local-sqlite`, `make podman-local-sqlite-rules`, `make podman-local-sqlite-jev JEV_KEY_FILE=~/.secrets/jev.key`, `make podman-local-qwen`, `make podman-local-sso`, `make podman-local-mysql-tls`, `make podman-local-mysql-mtls`
+- **Kubernetes** : `make k8s-preflight`, `make k8s-local-inspect`, `make k8s-local-up`, `make k8s-local-doctor`, `make k8s-local-test-netpol`, `make down-k8s-local`
 
 ---
 

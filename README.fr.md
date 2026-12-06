@@ -26,16 +26,16 @@ Après un `git pull`, lancer `make help` pour afficher toutes les cibles prêtes
 | Besoin | Commande |
 |---|---|
 | Lister toutes les cibles, options et exemples | `make help` |
-| Démarrage le plus rapide (hôte natif SQLite Store15 + UI + `rust-rules`) | `make native-local-sqlite PROFILE=debug` |
-| Full local Docker + SQLite (`ALLOW_ROOTFUL=1` sur Docker Desktop) | `make docker-local-sqlite ALLOW_ROOTFUL=1` |
-| Full local Podman rootless + SQLite | `make podman-local-sqlite` |
-| Docker + SQLite + `rust-rules` (0 clé API, 0 egress) | `make docker-local-sqlite-rules ALLOW_ROOTFUL=1` |
-| Docker + Jev TypeSafe réel (`jev-latest`) | `make docker-local-sqlite-jev ALLOW_ROOTFUL=1 JEV_KEY_FILE=~/.secrets/jev.key` |
-| Petit modèle local conteneurisé (Qwen2.5-0.5B, `<= 1 Go` RAM) | `make docker-local-qwen ALLOW_ROOTFUL=1` |
+| Démarrage le plus rapide (Mode 1 hôte natif SQLite + UI + `rust-rules`) | `make native-local-sqlite PROFILE=debug` |
+| Mode 2 AIFM-023 (`/api/v1/installations/*` + UI) / Mode 3 GuardPort v1/v1.1 + mTLS | `make native-local-aifm PROFILE=debug` · `make native-local-guardport PROFILE=debug` |
+| Full local Docker / Podman rootless + SQLite | `make docker-local-sqlite ALLOW_ROOTFUL=1` · `make podman-local-sqlite` |
+| Docker / Podman + `rust-rules` (0 clé API, 0 egress) | `make docker-local-sqlite-rules ALLOW_ROOTFUL=1` · `make podman-local-sqlite-rules` |
+| Docker / Podman + Jev TypeSafe réel (`jev-latest`) | `make docker-local-sqlite-jev ALLOW_ROOTFUL=1 JEV_KEY_FILE=~/.secrets/jev.key` · `make podman-local-sqlite-jev JEV_KEY_FILE=...` |
+| Petit modèle local conteneurisé (Qwen2.5-0.5B, `<= 1 Go` RAM) | `make docker-local-qwen ALLOW_ROOTFUL=1` · `make podman-local-qwen` |
 | Découverte SSO OIDC Keycloak DEMO sur loopback (Docker / Podman) | `make docker-local-sso ALLOW_ROOTFUL=1` · `make podman-local-sso` |
-| Stockage MySQL 8.4 durci (TLSv1.3 / mTLS X.509) | `make docker-local-mysql-tls` · `make docker-local-mysql-mtls` |
-| Prévol Kubernetes en lecture seule (0 mutation du cluster) | `make k8s-preflight` |
-| État des piles actives, vérification de l’audit ou arrêt propre | `make status` · `make verify-audit` · `make down-all` |
+| Stockage MySQL 8.4 durci (TLSv1.3 / mTLS X.509 — Docker / Podman) | `make docker-local-mysql-tls` · `make docker-local-mysql-mtls` · `make podman-local-mysql-tls` · `make podman-local-mysql-mtls` |
+| Kubernetes : prévol, inspection, recette multi-tenant et test CNI NetPol | `make k8s-preflight` · `make k8s-local-inspect` · `make k8s-local-up` · `make k8s-local-doctor` · `make k8s-local-test-netpol` |
+| État des piles actives, vérification de l’audit ou arrêt propre | `make status` · `make verify-audit` · `make down-all` · `make down-k8s-local` |
 
 > Besoin d’un pas-à-pas complet en français ? Consulter le **[Quick Start V1](docs/quickstart.md)**.
 
