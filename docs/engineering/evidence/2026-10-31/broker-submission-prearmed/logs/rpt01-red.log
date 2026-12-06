@@ -1,5 +1,5 @@
     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
-     Running tests/runtime_prearmed.rs (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/runtime_prearmed-e13b35325cb0edd4)
+     Running tests/runtime_prearmed.rs (/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/runtime_prearmed-e13b35325cb0edd4)
 
 running 1 test
 

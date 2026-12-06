@@ -1,6 +1,6 @@
 # Retrait des slots du gardien : analyse D5 en lecture seule
 
-Date : 31 octobre 2026. Dépôt examiné : `/Users/louis/Documents/ai-guard/.worktrees/broker-service`. HEAD vérifié : `6c7b63ebcef4a92cadfc2ec95626033f48011576`. État Git initial vide. Les références ci-dessous sont relatives à ce checkout, à ce HEAD.
+Date : 31 octobre 2026. Dépôt examiné : `/home/operator/Documents/ai-guard/.worktrees/broker-service`. HEAD vérifié : `6c7b63ebcef4a92cadfc2ec95626033f48011576`. État Git initial vide. Les références ci-dessous sont relatives à ce checkout, à ce HEAD.
 
 Périmètre : source et contrats du gardien d'arrêt (`broker::enforcer`), ports runtime préarmés, nettoyage et reprise. Aucun Cargo, test, moteur, inspection de processus, lecture de credential/`.env`, service OS, cloud ou QA exécuté. Aucun fichier du dépôt modifié. Cette note privée est l'unique écriture demandée. Aucun fait de H10 n'est revendiqué.
 

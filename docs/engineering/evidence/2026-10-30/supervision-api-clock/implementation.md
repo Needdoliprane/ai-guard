@@ -1,6 +1,6 @@
 # Supervision HTTP API — implementation handoff
 
-2026-10-30. Worktree only: `/Users/louis/Documents/ai-guard/.worktrees/broker-supervision`, branch `codex/broker-supervision`, base `e2cda5eb889b9fc8f8053085ccbaf6942792be67`. No product file in the main checkout was changed, and this implementer ran no test, build, commit, push, provider or runtime call. Parent owns integration/review; Luna owns test execution.
+2026-10-30. Worktree only: `/home/operator/Documents/ai-guard/.worktrees/broker-supervision`, branch `codex/broker-supervision`, base `e2cda5eb889b9fc8f8053085ccbaf6942792be67`. No product file in the main checkout was changed, and this implementer ran no test, build, commit, push, provider or runtime call. Parent owns integration/review; Luna owns test execution.
 
 ## Scope and provenance
 

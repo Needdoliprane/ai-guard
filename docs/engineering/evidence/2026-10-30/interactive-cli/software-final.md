@@ -68,7 +68,7 @@ Logs : `/tmp/ai-guard-interactive-kernel-fixed-terminal.log`, `...-fmt.log`, `..
 
 ### Vérification du build release après contrôle PATH
 
-Le premier appel `cargo build --release --locked` avait utilisé un PATH qui omettait `/usr/bin`; l’erreur `cc not found` était donc un défaut d’invocation, pas une absence d’outilchain. Avec PATH explicite corrigé (`/Users/louis/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin` puis PATH hérité), `command -v cc` renvoie `/usr/bin/cc`, `xcrun --sdk macosx --show-sdk-path` renvoie `/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk`, et la relance unique **PASS** `cargo build --release --locked` termine en 19,04 s. Log : `/tmp/ai-guard-interactive-kernel-fixed-release-retry.log`. Le premier log d’invocation erronée reste conservé.
+Le premier appel `cargo build --release --locked` avait utilisé un PATH qui omettait `/usr/bin`; l’erreur `cc not found` était donc un défaut d’invocation, pas une absence d’outilchain. Avec PATH explicite corrigé (`/home/operator/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin` puis PATH hérité), `command -v cc` renvoie `/usr/bin/cc`, `xcrun --sdk macosx --show-sdk-path` renvoie `/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk`, et la relance unique **PASS** `cargo build --release --locked` termine en 19,04 s. Log : `/tmp/ai-guard-interactive-kernel-fixed-release-retry.log`. Le premier log d’invocation erronée reste conservé.
 
 ## Dernier contrôle statique intégré
 

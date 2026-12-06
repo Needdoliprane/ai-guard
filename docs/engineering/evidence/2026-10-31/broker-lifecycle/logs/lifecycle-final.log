@@ -1,6 +1,6 @@
-   Compiling agentsandbox v0.1.0 (/Users/louis/Documents/ai-guard/.worktrees/broker-service)
+   Compiling agentsandbox v0.1.0 (/home/operator/Documents/ai-guard/.worktrees/broker-service)
     Finished `release` profile [optimized] target(s) in 19.13s
-     Running tests/broker_lifecycle.rs (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target/release/deps/broker_lifecycle-8863d2b5e78080fc)
+     Running tests/broker_lifecycle.rs (/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target/release/deps/broker_lifecycle-8863d2b5e78080fc)
 
 running 6 tests
 test lifecycle_journal_and_checkpoint_v3_api_matches_the_contract ... ok

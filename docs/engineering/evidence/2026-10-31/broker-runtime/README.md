@@ -201,7 +201,7 @@ Les essais réels Docker utilisent la sélection suivante, **propre à cet hôte
 ```sh
 AGENTSANDBOX_TEST_RUNTIME=docker \
 AGENTSANDBOX_TEST_RUNTIME_PROGRAM=/opt/homebrew/bin/docker \
-AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///Users/louis/.docker/run/docker.sock \
+AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///home/operator/.docker/run/docker.sock \
 AGENTSANDBOX_TEST_IMAGE=sha256:7c64760cc4a5f29a40685cae2451afed914ce81671601166792cd087beab9db6 \
 AGENTSANDBOX_TEST_ALLOW_ROOTFUL=1 \
 AGENTSANDBOX_TEST_RETAIN_ENFORCER=1 \

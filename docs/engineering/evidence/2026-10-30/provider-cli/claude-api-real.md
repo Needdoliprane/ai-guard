@@ -8,7 +8,7 @@
 
 - Binaire `agentsandbox 0.1.0`.
 - Image existante, non reconstruite: `agentsandbox-worker:qa-claude-2.1.140-codex-0.165.0-20261030`, ID `sha256:d6b17dcb85e23a240fa0fef25e14247b117e62c5ce700712d5bef04573d1ae73`, `linux/arm64`.
-- Docker Desktop: client `29.2.1`, serveur `29.9.2`; programme `/opt/homebrew/bin/docker`, socket explicite `unix:///Users/louis/.docker/run/docker.sock`.
+- Docker Desktop: client `29.2.1`, serveur `29.9.2`; programme `/opt/homebrew/bin/docker`, socket explicite `unix:///home/operator/.docker/run/docker.sock`.
 - SHA-256: `src/runtime/terminal.rs` `5eef5abec5b351a079b7aa11badc46c8d46be4ff3c1e903772f75da7d847d823`; `src/runtime.rs` `7e878ebc1d7389c390f1d2cdfde6efadbc001677162515f1cf44ff48fae74a42`; test gelé `tests/runtime_interactive.rs` `a5f30e67a2b3078fbf8efa07fc1836f2f128445765e4371a3e6ea6683529cc4c`.
 - Gateway SQLite neuf, loopback `127.0.0.1:18787`, dossier privé `/tmp/ai-guard-claude-batch.sxcDi7` (mode `0700`). Projet source neuf sous `project/`; export séparé sous `exported/`.
 - Fichier de credential dédié hors projet: `/tmp/ai-guard-anthropic-private.azwq8v/anthropic-api.env`; mode `0600`, parent `0700`. Contrôle d'allowlist sans afficher sa valeur: une seule variable `ANTHROPIC_API_KEY`, valeur non vide. Le `.env` de la racine du dépôt n'a pas été utilisé. Aucun OAuth hôte n'a été transporté.
@@ -32,7 +32,7 @@ Fin de l'invocation vers `2026-10-30 11:35:46 Europe/Paris` (heure de dernière 
   --gateway http://127.0.0.1:18787 \
   --runtime docker \
   --runtime-program /opt/homebrew/bin/docker \
-  --runtime-endpoint unix:///Users/louis/.docker/run/docker.sock \
+  --runtime-endpoint unix:///home/operator/.docker/run/docker.sock \
   --allow-rootful-runtime \
   --image agentsandbox-worker:qa-claude-2.1.140-codex-0.165.0-20261030 \
   --profile observe --network bridge --timeout 120 --provider claude \

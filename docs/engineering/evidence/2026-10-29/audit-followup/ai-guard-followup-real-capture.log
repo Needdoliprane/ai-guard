@@ -1,5 +1,5 @@
     Blocking waiting for file lock on build directory
-   Compiling agentsandbox v0.1.0 (/Users/louis/Documents/ai-guard)
+   Compiling agentsandbox v0.1.0 (/home/operator/Documents/ai-guard)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 3.75s
      Running tests/runtime_smoke.rs (target/debug/deps/runtime_smoke-a520d245b0b0346f)
 

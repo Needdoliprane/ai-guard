@@ -1,6 +1,6 @@
 # Dashboard — identité authentifiée et bascule de client
 
-29 octobre 2026 ; `/Users/louis/Documents/ai-guard` ; périmètre frontend uniquement. Les contrats AGENTS/RTK/architecture/code/tests/UI et tenancy/usage/recette ont été lus. Les skills locaux `ai-guard-verify` n’ont pas été trouvés dans `.agents/skills/` ni `.claude/skills/` ; aucun chargement automatique revendiqué. Diagnostic systématique, tests avant comportement et vérification avant achèvement appliqués.
+29 octobre 2026 ; `/home/operator/Documents/ai-guard` ; périmètre frontend uniquement. Les contrats AGENTS/RTK/architecture/code/tests/UI et tenancy/usage/recette ont été lus. Les skills locaux `ai-guard-verify` n’ont pas été trouvés dans `.agents/skills/` ni `.claude/skills/` ; aucun chargement automatique revendiqué. Diagnostic systématique, tests avant comportement et vérification avant achèvement appliqués.
 
 ## Besoin et résultat
 
@@ -44,7 +44,7 @@ Un essai intermédiaire de la nouvelle fixture (`browser-identity-green.log`, co
 
 ## Vérification finale
 
-Node 24.22.2 ; npm 11.13.0 ; Google Chrome 156.0.8078.48 ; Darwin ARM64 ; macOS 27.2. Versions brutes : `versions.log`. Toutes les commandes front ont Node24 en tête de PATH : `/Users/louis/.npm/_npx/387698761821791d/node_modules/node/bin`.
+Node 24.22.2 ; npm 11.13.0 ; Google Chrome 156.0.8078.48 ; Darwin ARM64 ; macOS 27.2. Versions brutes : `versions.log`. Toutes les commandes front ont Node24 en tête de PATH : `/home/operator/.npm/_npx/387698761821791d/node_modules/node/bin`.
 
 | Statut | Commande dans `front/` | Résultat brut |
 |---|---|---|
@@ -56,7 +56,7 @@ Node 24.22.2 ; npm 11.13.0 ; Google Chrome 156.0.8078.48 ; Darwin ARM64 ; macOS 
 | NOT_RUN | Audit WCAG/lecteur d’écran complet | Vérifications fonctionnelles du navigateur seulement |
 | NOT_APPLICABLE | Cargo/clippy/tests Rust dans ce lot front | Aucun fichier Rust modifié par cet agent ; root vérifie son lot serveur |
 
-Variables navigateur : `CODEX_PRIMARY_RUNTIME_NODE_MODULES=/Users/louis/.npm/_npx/9833c18b2d85bc59/node_modules` et `PLAYWRIGHT_CHROMIUM_EXECUTABLE=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`.
+Variables navigateur : `CODEX_PRIMARY_RUNTIME_NODE_MODULES=/home/operator/.npm/_npx/9833c18b2d85bc59/node_modules` et `PLAYWRIGHT_CHROMIUM_EXECUTABLE=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`.
 
 Tous les logs mentionnés sont sous `/tmp/ai-guard-dashboard-identity/`. Les SHA256 finaux sont dans `sha256-final.txt`. `front/src/control-view.ts` reste `03f087ce5cf5d3ab99fa03253c313a31cba2fc16f261971d11ecd93c90a940b5` ; `front/package-lock.json` reste `30d12765534dd2b2f89ae78b0b9f180ccc0fbfeb755fac33bd972608c70f2c44`.
 

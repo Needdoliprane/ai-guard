@@ -17,7 +17,7 @@ Fichiers modifiés exclusivement dans le périmètre attribué :
 
 ## Commandes et résultats constatés
 
-Environnement explicitement utilisé : Node24.22.2, npm11.13.0, Vite7.3.7, TypeScript5.9.3, GoogleChrome156.0.8078.76, Playwright1.64.0-alpha-1790635538000. PATH Node : `/Users/louis/.npm/_npx/387698761821791d/node_modules/node/bin`. Playwright : `/Users/louis/.npm/_npx/9833c18b2d85bc59/node_modules`. Chromium : `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`.
+Environnement explicitement utilisé : Node24.22.2, npm11.13.0, Vite7.3.7, TypeScript5.9.3, GoogleChrome156.0.8078.76, Playwright1.64.0-alpha-1790635538000. PATH Node : `/home/operator/.npm/_npx/387698761821791d/node_modules/node/bin`. Playwright : `/home/operator/.npm/_npx/9833c18b2d85bc59/node_modules`. Chromium : `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`.
 
 Dans `front/` :
 

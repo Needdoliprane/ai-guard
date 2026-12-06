@@ -50,7 +50,7 @@ cargo check --all-targets --locked --offline
 | All-targets compilation | PASS, RC0,34.57s | `human-gateway-trust-check.log` | `eb350cdf26ec938416a87358e285bbe89aa8f32d1a25a2df3593d6f03cbd0000` |
 
 Private retention outside Git: archive `human-gateway-trust-checkpoint`, at
-`/Users/louis/Documents/.ai-guard-engineering-20261104.RhClps/kubernetes-held-create-20261105/human-gateway-trust-checkpoint/`.
+`/home/operator/Documents/.ai-guard-engineering-20261104.RhClps/kubernetes-held-create-20261105/human-gateway-trust-checkpoint/`.
 Its `MANIFEST.sha256` has SHA-256 `9c0759f65b86f527d8d8d0b64cd386584168fc54f32042c0bb081219db309e8d`;
 Root verified all12 payloads, retained400 under a private0700 parent. It binds the
 eight named logs, initial test, selected source archive/manifest and review note.

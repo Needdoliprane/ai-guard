@@ -2,7 +2,7 @@ Rapport Rust Core — fondation de contrôle v2, 29 octobre 2026
 
 Complément de revue ultérieur : `/tmp/ai-guard-reserved-sqlite-trigger-fix.md` décrit le défaut confirmé des triggers au préfixe SQLite, ses probes métier rouges, sa correction et les vérifications plus récentes. Les résultats ci-dessous décrivent le premier gel, avant ce complément.
 
-Périmètre : stockage et DTO dans `/Users/louis/Documents/ai-guard`. L'intégration API/runner, les effets moteur, les procédures opératoires et la revue indépendante sont détenus par root/autres agents. Cette fondation n'est pas une qualification de production ni une preuve de lancement utilisable avant intégration.
+Périmètre : stockage et DTO dans `/home/operator/Documents/ai-guard`. L'intégration API/runner, les effets moteur, les procédures opératoires et la revue indépendante sont détenus par root/autres agents. Cette fondation n'est pas une qualification de production ni une preuve de lancement utilisable avant intégration.
 
 Changements :
 

@@ -11,34 +11,34 @@ Rapport privé de Luna, lot test-only dans le worktree `broker-service`. Aucun c
 
 ## Commandes finales et modes
 
-Toutes les commandes Cargo ont utilisé `login:false`, le cache exclusif `CARGO_TARGET_DIR=/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target` et `CARGO_INCREMENTAL=0` quand indiqué. PATH : `/opt/homebrew/bin:/usr/bin:/bin:/Users/louis/.cargo/bin`.
+Toutes les commandes Cargo ont utilisé `login:false`, le cache exclusif `CARGO_TARGET_DIR=/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target` et `CARGO_INCREMENTAL=0` quand indiqué. PATH : `/opt/homebrew/bin:/usr/bin:/bin:/home/operator/.cargo/bin`.
 
 ```sh
-PATH=/opt/homebrew/bin:/usr/bin:/bin:/Users/louis/.cargo/bin CARGO_TARGET_DIR=/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target CARGO_INCREMENTAL=0 cargo test --locked --test broker_checkpoint -- --skip sqlite_store_receipts_cover_all_supervision_operation_variants 2>&1 | /usr/bin/tee /private/tmp/ai-guard-broker-checkpoint-v2-qualification/gel5/expanded-quick-fixed-replay.log
+PATH=/opt/homebrew/bin:/usr/bin:/bin:/home/operator/.cargo/bin CARGO_TARGET_DIR=/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target CARGO_INCREMENTAL=0 cargo test --locked --test broker_checkpoint -- --skip sqlite_store_receipts_cover_all_supervision_operation_variants 2>&1 | /usr/bin/tee /private/tmp/ai-guard-broker-checkpoint-v2-qualification/gel5/expanded-quick-fixed-replay.log
 # debug — PASS 5/5, 1 filtré, 1,84 s
 
-PATH=/opt/homebrew/bin:/usr/bin:/bin:/Users/louis/.cargo/bin CARGO_TARGET_DIR=/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target CARGO_INCREMENTAL=0 cargo test --release --locked --test broker_checkpoint 2>&1 | /usr/bin/tee /private/tmp/ai-guard-broker-checkpoint-v2-qualification/gel5/release-full-target.log
+PATH=/opt/homebrew/bin:/usr/bin:/bin:/home/operator/.cargo/bin CARGO_TARGET_DIR=/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target CARGO_INCREMENTAL=0 cargo test --release --locked --test broker_checkpoint 2>&1 | /usr/bin/tee /private/tmp/ai-guard-broker-checkpoint-v2-qualification/gel5/release-full-target.log
 # release — PASS 6/6, aucun ignoré; compile 52,72 s, tests 17,59 s
 
-PATH=/opt/homebrew/bin:/usr/bin:/bin:/Users/louis/.cargo/bin CARGO_TARGET_DIR=/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target CARGO_INCREMENTAL=0 cargo test --locked --test broker_journal 2>&1 | /usr/bin/tee /private/tmp/ai-guard-broker-checkpoint-v2-qualification/gel5/broker-journal-canary.log
+PATH=/opt/homebrew/bin:/usr/bin:/bin:/home/operator/.cargo/bin CARGO_TARGET_DIR=/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target CARGO_INCREMENTAL=0 cargo test --locked --test broker_journal 2>&1 | /usr/bin/tee /private/tmp/ai-guard-broker-checkpoint-v2-qualification/gel5/broker-journal-canary.log
 # debug — PASS 12/12, 1,41 s
 
-PATH=/opt/homebrew/bin:/usr/bin:/bin:/Users/louis/.cargo/bin CARGO_TARGET_DIR=/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target CARGO_INCREMENTAL=0 cargo test --locked --test supervision_store 2>&1 | /usr/bin/tee /private/tmp/ai-guard-broker-checkpoint-v2-qualification/gel5/supervision-store-canary.log
+PATH=/opt/homebrew/bin:/usr/bin:/bin:/home/operator/.cargo/bin CARGO_TARGET_DIR=/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target CARGO_INCREMENTAL=0 cargo test --locked --test supervision_store 2>&1 | /usr/bin/tee /private/tmp/ai-guard-broker-checkpoint-v2-qualification/gel5/supervision-store-canary.log
 # debug — PASS 9/9, 1,20 s
 
-PATH=/opt/homebrew/bin:/usr/bin:/bin:/Users/louis/.cargo/bin CARGO_TARGET_DIR=/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target CARGO_INCREMENTAL=0 cargo test --locked --test journal_sqlite 2>&1 | /usr/bin/tee /private/tmp/ai-guard-broker-checkpoint-v2-qualification/gel5/journal-sqlite-canary.log
+PATH=/opt/homebrew/bin:/usr/bin:/bin:/home/operator/.cargo/bin CARGO_TARGET_DIR=/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target CARGO_INCREMENTAL=0 cargo test --locked --test journal_sqlite 2>&1 | /usr/bin/tee /private/tmp/ai-guard-broker-checkpoint-v2-qualification/gel5/journal-sqlite-canary.log
 # debug — PASS 1/1, 0,15 s
 
-PATH=/opt/homebrew/bin:/usr/bin:/bin:/Users/louis/.cargo/bin CARGO_TARGET_DIR=/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target CARGO_INCREMENTAL=0 cargo test --locked --lib broker::journal::tests 2>&1 | /usr/bin/tee /private/tmp/ai-guard-broker-checkpoint-v2-qualification/gel5/journal-unit-canary.log
+PATH=/opt/homebrew/bin:/usr/bin:/bin:/home/operator/.cargo/bin CARGO_TARGET_DIR=/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target CARGO_INCREMENTAL=0 cargo test --locked --lib broker::journal::tests 2>&1 | /usr/bin/tee /private/tmp/ai-guard-broker-checkpoint-v2-qualification/gel5/journal-unit-canary.log
 # debug — PASS 4, ignorés 2 (child helpers); test parent de course lance effectivement writer_lock_race_child
 
-PATH=/opt/homebrew/bin:/usr/bin:/bin:/Users/louis/.cargo/bin CARGO_TARGET_DIR=/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target cargo fmt --all -- --check 2>&1 | /usr/bin/tee /private/tmp/ai-guard-broker-checkpoint-v2-qualification/gel5/fmt-expanded-final.log
+PATH=/opt/homebrew/bin:/usr/bin:/bin:/home/operator/.cargo/bin CARGO_TARGET_DIR=/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target cargo fmt --all -- --check 2>&1 | /usr/bin/tee /private/tmp/ai-guard-broker-checkpoint-v2-qualification/gel5/fmt-expanded-final.log
 # PASS, RC 0
 
-PATH=/opt/homebrew/bin:/usr/bin:/bin:/Users/louis/.cargo/bin CARGO_TARGET_DIR=/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target CARGO_INCREMENTAL=0 cargo clippy --locked --all-targets -- -D warnings 2>&1 | /usr/bin/tee /private/tmp/ai-guard-broker-checkpoint-v2-qualification/gel5/clippy-expanded-final.log
+PATH=/opt/homebrew/bin:/usr/bin:/bin:/home/operator/.cargo/bin CARGO_TARGET_DIR=/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target CARGO_INCREMENTAL=0 cargo clippy --locked --all-targets -- -D warnings 2>&1 | /usr/bin/tee /private/tmp/ai-guard-broker-checkpoint-v2-qualification/gel5/clippy-expanded-final.log
 # PASS, RC 0
 
-PATH=/opt/homebrew/bin:/usr/bin:/bin:/Users/louis/.cargo/bin CARGO_TARGET_DIR=/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target CARGO_INCREMENTAL=0 cargo build --release --locked 2>&1 | /usr/bin/tee /private/tmp/ai-guard-broker-checkpoint-v2-qualification/gel5/release-build.log
+PATH=/opt/homebrew/bin:/usr/bin:/bin:/home/operator/.cargo/bin CARGO_TARGET_DIR=/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target CARGO_INCREMENTAL=0 cargo build --release --locked 2>&1 | /usr/bin/tee /private/tmp/ai-guard-broker-checkpoint-v2-qualification/gel5/release-build.log
 # PASS, RC 0, profil release incrémental 0,12 s
 ```
 

@@ -1,6 +1,6 @@
 # Rapport de qualification ciblée — soumission broker / runtime préarmé
 
-Date : 2026-10-31. Worktree : `/Users/louis/Documents/ai-guard/.worktrees/broker-service`, HEAD `7098e204a91182229c1a67bc8017271cb3d20918`. Hôte : Darwin 27.2.0 arm64 (T8122), rustc/cargo 1.99.1. Cache Cargo pour les commandes finales : `/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target`.
+Date : 2026-10-31. Worktree : `/home/operator/Documents/ai-guard/.worktrees/broker-service`, HEAD `7098e204a91182229c1a67bc8017271cb3d20918`. Hôte : Darwin 27.2.0 arm64 (T8122), rustc/cargo 1.99.1. Cache Cargo pour les commandes finales : `/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target`.
 
 Ce lot couvre uniquement les coutures Rust de préparation/reprise d’une soumission broker et le runtime préarmé. Aucun moteur, fournisseur distant, modèle, worker réel, Docker ou parcours E2E n’a été lancé.
 

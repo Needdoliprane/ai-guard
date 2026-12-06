@@ -1,4 +1,4 @@
-    Checking agentsandbox v0.1.0 (/Users/louis/Documents/ai-guard)
+    Checking agentsandbox v0.1.0 (/home/operator/Documents/ai-guard)
 error: items after a test module
    --> src/control_fs.rs:630:1
     |

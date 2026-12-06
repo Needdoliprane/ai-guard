@@ -14,7 +14,7 @@ Les fixtures créent les répertoires 0700 et les fichiers SQLite 0600 dès cré
 
 ## Preuves exécutées
 
-Environnement : macOS 27.2 ARM64, `rustc 1.99.1 (58cf8f9c3 2026-10-13)` ; tous les shells `login:false`, PATH explicite `/Users/louis/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`.
+Environnement : macOS 27.2 ARM64, `rustc 1.99.1 (58cf8f9c3 2026-10-13)` ; tous les shells `login:false`, PATH explicite `/home/operator/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`.
 
 | État | Commande / résultat constaté |
 |---|---|

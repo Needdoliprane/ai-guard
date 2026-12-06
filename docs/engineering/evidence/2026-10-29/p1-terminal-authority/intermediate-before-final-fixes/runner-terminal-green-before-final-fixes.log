@@ -1,4 +1,4 @@
-   Compiling agentsandbox v0.1.0 (/Users/louis/Documents/ai-guard)
+   Compiling agentsandbox v0.1.0 (/home/operator/Documents/ai-guard)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 4.75s
      Running tests/runner_terminal_audit.rs (target/debug/deps/runner_terminal_audit-cf0a54cbd76b7805)
 

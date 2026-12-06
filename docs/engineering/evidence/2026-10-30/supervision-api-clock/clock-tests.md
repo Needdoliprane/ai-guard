@@ -1,6 +1,6 @@
 # Native broker clock — targeted tests
 
-Worktree: `/Users/louis/Documents/ai-guard/.worktrees/broker-supervision`  
+Worktree: `/home/operator/Documents/ai-guard/.worktrees/broker-supervision`  
 Branch: `codex/broker-supervision`  
 Host: macOS (from the task environment; Linux target was not run).  
 Scope: `tests/broker_clock.rs` plus test-only harness adjustment; no release, daemon, Docker/Podman, model, provider, or external service.

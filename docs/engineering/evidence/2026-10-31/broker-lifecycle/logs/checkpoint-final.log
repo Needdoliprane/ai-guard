@@ -1,5 +1,5 @@
     Finished `release` profile [optimized] target(s) in 0.11s
-     Running tests/broker_checkpoint.rs (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target/release/deps/broker_checkpoint-fbf2367c2d397b9c)
+     Running tests/broker_checkpoint.rs (/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target/release/deps/broker_checkpoint-fbf2367c2d397b9c)
 
 running 6 tests
 test approved_v1_runner_cannot_be_downgraded_by_first_v2_revision ... ok

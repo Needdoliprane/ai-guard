@@ -12,14 +12,14 @@ Date : 30 octobre 2026. Périmètre exclusif `front/**`. Aucun Rust, documentati
 
 Références lues visuellement, laissées intactes :
 
-1. `/Users/louis/Downloads/Logo OVPT minimaliste sur fond noir-1.png`
-2. `/Users/louis/Downloads/Bannière typographique minimaliste OVPT-2.png`
+1. `/home/operator/Downloads/Logo OVPT minimaliste sur fond noir-1.png`
+2. `/home/operator/Downloads/Bannière typographique minimaliste OVPT-2.png`
 
 La demande récente du mainteneur et les instructions transmises par root autorisent OVPT ; elles remplacent l’ancienne interdiction d’emprunt de marque. ai-guard reste le nom du produit, dans le titre du document, les exports et la signature.
 
 ## Commandes et résultats
 
-Environnement : Node24.22.2, npm11.13.0, Vite7.3.7, TypeScript5.9.3, Playwright1.64.0-alpha-1790635538000, GoogleChrome156.0.8078.76. PATH Node `/Users/louis/.npm/_npx/387698761821791d/node_modules/node/bin` ; Playwright `/Users/louis/.npm/_npx/9833c18b2d85bc59/node_modules` ; Chromium `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`.
+Environnement : Node24.22.2, npm11.13.0, Vite7.3.7, TypeScript5.9.3, Playwright1.64.0-alpha-1790635538000, GoogleChrome156.0.8078.76. PATH Node `/home/operator/.npm/_npx/387698761821791d/node_modules/node/bin` ; Playwright `/home/operator/.npm/_npx/9833c18b2d85bc59/node_modules` ; Chromium `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`.
 
 | Statut | Commande dans `front/` | Résultat | Journal |
 |---|---|---|---|

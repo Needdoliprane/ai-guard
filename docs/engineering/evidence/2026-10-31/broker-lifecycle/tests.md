@@ -70,7 +70,7 @@ Le gel lifecycle final `tests/broker_lifecycle.rs` SHA `a371631492665e8f593b1873
 
 Correction documentaire du 31 octobre 2026, sans changement des logs historiques : le quota central est libéré par la transaction Store `CancelReserved` avant l’ACK du checkpoint. Si la réponse est perdue, l’opération locale peut rester pending alors que le quota central est déjà libéré. L’oracle vérifie séparément qu’avant l’appel Store, le pending n’a pas libéré le quota, puis que la vraie mutation Store le libère ; il ne prétend pas que l’ACK déclenche la libération.
 
-Les binaires de test présents sous `/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target` sont :
+Les binaires de test présents sous `/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target` sont :
 
 - Lifecycle release final : `release/deps/broker_lifecycle-8863d2b5e78080fc`.
 - Checkpoint release : `release/deps/broker_checkpoint-fbf2367c2d397b9c`.

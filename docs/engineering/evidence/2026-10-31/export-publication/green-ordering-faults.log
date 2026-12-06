@@ -1,6 +1,6 @@
-   Compiling agentsandbox v0.1.0 (/Users/louis/Documents/ai-guard/.worktrees/broker-service)
+   Compiling agentsandbox v0.1.0 (/home/operator/Documents/ai-guard/.worktrees/broker-service)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 15.21s
-     Running unittests src/lib.rs (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/agentsandbox-31f20f78acafd423)
+     Running unittests src/lib.rs (/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/agentsandbox-31f20f78acafd423)
 
 running 5 tests
 test workspace::export_durability_tests::implicit_directory_and_depth_limits_precede_entry_creation ... ok

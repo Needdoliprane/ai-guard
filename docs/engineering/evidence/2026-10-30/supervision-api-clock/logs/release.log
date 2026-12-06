@@ -161,5 +161,5 @@
    Compiling uuid v1.29.0
    Compiling hex v0.4.3
    Compiling rusqlite v0.41.1
-   Compiling agentsandbox v0.1.0 (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision)
+   Compiling agentsandbox v0.1.0 (/home/operator/Documents/ai-guard/.worktrees/broker-supervision)
     Finished `release` profile [optimized] target(s) in 53.57s

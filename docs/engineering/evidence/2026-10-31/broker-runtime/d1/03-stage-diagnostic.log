@@ -1,5 +1,5 @@
     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.07s
-     Running unittests src/lib.rs (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/agentsandbox-31f20f78acafd423)
+     Running unittests src/lib.rs (/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/agentsandbox-31f20f78acafd423)
 
 running 1 test
 test broker::enforcer::client::stage_diagnostic_tests::final_spawn_snapshot_distinguishes_generation_phase_permit_and_freshness ... ok

@@ -1,5 +1,5 @@
     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.72s
-     Running tests/broker_outbox.rs (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/broker_outbox-6e1d6ac6d1b0c8d5)
+     Running tests/broker_outbox.rs (/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/broker_outbox-6e1d6ac6d1b0c8d5)
 
 running 1 test
 test wrong_context_secrets_strict_nested_decision_and_event_cap_are_rejected_without_writes ... 

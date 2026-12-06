@@ -69,7 +69,7 @@ and [FR](../../../../setup/broker/PRESENCE.fr.md) match this bounded behavior.
 ## Retention and limits
 
 Private archive outside Git:
-`/Users/louis/Documents/.ai-guard-engineering-20261104.RhClps/kubernetes-held-create-20261105/broker-presence-recovery-checkpoint/`.
+`/home/operator/Documents/.ai-guard-engineering-20261104.RhClps/kubernetes-held-create-20261105/broker-presence-recovery-checkpoint/`.
 `MANIFEST.sha256` has SHA-256 `c5a931cd036d2db2457365fe169d3279be53636332224c167c5b852e42837ef0`.
 Root verified11 payloads,400 under a0700 parent: selected RED/GREEN source
 archives, three file manifests, five parent-created logs and the review note.

@@ -48,7 +48,7 @@ Annulation/crash en phase active : aucune garantie d'arrêt asynchrone ou de rep
 
 Le masquage vérifié porte sur secrets connus et règles effectivement implémentées, avec frontières et encodages JSON testés. Ce n'est pas une garantie universelle de détection de toutes les données sensibles ou représentations arbitraires.
 
-Skill chargé : [security-audit](/Users/louis/.agents/skills/security-audit/SKILL.md), guidance de revue ciblée. Sa règle d'exécution exige « only inside an OS-enforced sandbox ». Le profil complet n'a pas été établi pour un probe personnel ; je n'ai pas contourné ce profil. Le parent a ensuite explicitement retenu la revue source et la lecture des reproductions fournies. Les contrats AGENTS/RTK, architecture/coding/readiness/tests ont été relus ; pas d'audit exhaustif ou de couverture globale revendiquée.
+Skill chargé : [security-audit](/home/operator/.agents/skills/security-audit/SKILL.md), guidance de revue ciblée. Sa règle d'exécution exige « only inside an OS-enforced sandbox ». Le profil complet n'a pas été établi pour un probe personnel ; je n'ai pas contourné ce profil. Le parent a ensuite explicitement retenu la revue source et la lecture des reproductions fournies. Les contrats AGENTS/RTK, architecture/coding/readiness/tests ont été relus ; pas d'audit exhaustif ou de couverture globale revendiquée.
 
 ## Identité du code gelé
 

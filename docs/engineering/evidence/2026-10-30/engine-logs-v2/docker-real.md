@@ -17,7 +17,7 @@ Exécution exacte (répertoire du dépôt, login:false, PATH Rust/Docker explici
     AGENTSANDBOX_TEST_IMAGE=agentsandbox-worker:qualification-20261029-runtime-resume-9be5e984
     AGENTSANDBOX_TEST_ALLOW_ROOTFUL=1
     AGENTSANDBOX_TEST_RUNTIME_PROGRAM=/opt/homebrew/bin/docker
-    AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///Users/louis/.docker/run/docker.sock
+    AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///home/operator/.docker/run/docker.sock
     cargo test --locked --release --test runtime_terminal_persistence rejected_terminal_audit_keeps_the_real_terminal_instance_inspectable -- --ignored --exact --nocapture
 
 Le test crée son serveur SQLite loopback réel, son projet temporaire et un fichier env factice privé à 0600 hors projet. Il génère une canary fictive pour TEST_CANARY dans le test; sa valeur n’est pas reproduite ici. Aucun credential réel, modèle ou appel réseau fournisseur n’est utilisé. Le lancement est provider=generic, observe, bridge explicite, timeout 20 s et capture activée. L’import workspace passe par son helper sans credential; le worker Docker est inspecté avec son CLI approuvé et son endpoint Unix explicite. Aucun champ Config.Env ni inspection intégrale du conteneur n’a été demandé.

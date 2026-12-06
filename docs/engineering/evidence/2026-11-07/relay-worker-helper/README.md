@@ -95,7 +95,7 @@ worker-image build or runtime transport test is claimed.
 ## Locked Tokio contract
 
 `Cargo.lock` selects Tokio **1.54.1**. Its primary registry source was read at
-`/Users/louis/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/io/async_fd.rs`
+`/home/operator/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/io/async_fd.rs`
 (SHA-256 `8d15003d40135ba61efb13a3403f086e4df3a5b59431662465dc5af300f7ae55`).
 
 Lines 224–241 specify **unsafe**

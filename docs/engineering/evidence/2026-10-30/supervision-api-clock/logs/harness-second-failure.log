@@ -6,7 +6,7 @@ warning: unused import: `path::Path`
    |
    = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
 
-   Compiling agentsandbox v0.1.0 (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision)
+   Compiling agentsandbox v0.1.0 (/home/operator/Documents/ai-guard/.worktrees/broker-supervision)
 warning: `agentsandbox` (test "supervision_api") generated 1 warning (run `cargo fix --test "supervision_api" -p agentsandbox` to apply 1 suggestion)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.31s
      Running tests/broker_clock.rs (target/debug/deps/broker_clock-a4ac45d5a613eab6)

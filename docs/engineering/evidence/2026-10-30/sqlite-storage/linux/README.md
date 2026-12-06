@@ -8,7 +8,7 @@ Instructions AGENTS récentes (OVPT compris), RTK, contrat d'architecture, règl
 
 Artefacts conservés : `/tmp/ai-guard-sqlite-linux.8QMTSx`. Archive `source.tar`, manifeste `SOURCE_SHA256SUMS.txt`, contexte de build, Dockerfile et logs restent en place. La vérification `shasum -a 256 -c SOURCE_SHA256SUMS.txt` sur le checkout après les essais et `sha256sum -c` dans l'image ont toutes deux terminé avec code 0 ; logs `host-source-verification.log` et `image-source-verification.log`. Le contenu Rust testé correspond au gel et au checkout à l'instant de ce contrôle, sans déduire un commit d'un dépôt entièrement non suivi. Pendant la relecture ultérieure, root a ajouté le mode privé 0700 à la création du tempdir dans `tests/runtime_terminal_persistence.rs` : ce fichier n'appartient pas aux quatre suites exécutées ici. La relecture constate alors 71/72 entrées du manifeste identiques au checkout courant ; le code applicatif et les quatre suites Linux sont inchangés. L'archive et l'image restent le périmètre exact de cette preuve.
 
-- Client explicite : `/opt/homebrew/bin/docker --host unix:///Users/louis/.docker/run/docker.sock`.
+- Client explicite : `/opt/homebrew/bin/docker --host unix:///home/operator/.docker/run/docker.sock`.
 - Docker client 29.2.1, serveur Engine 29.9.2, Docker Desktop 4.97.0 (244584).
 - Serveur Linux ARM64, noyau `7.0.14-linuxkit`, image Debian 12 bookworm ; `uname` observé `aarch64`.
 - Rust `1.99.1 (58cf8f9c3 2026-10-13)`, Cargo `1.99.1 (5f94df478 2026-08-27)`.
@@ -27,7 +27,7 @@ Préparation : archive locale filtrée, extraction dans un contexte neuf et `Lin
 Build :
 
 ```text
-docker --host unix:///Users/louis/.docker/run/docker.sock build --progress plain --network none -f LinuxTests.Dockerfile -t agentsandbox-sqlite-tests:qa-20261030-8QMTSx .
+docker --host unix:///home/operator/.docker/run/docker.sock build --progress plain --network none -f LinuxTests.Dockerfile -t agentsandbox-sqlite-tests:qa-20261030-8QMTSx .
 ```
 
 Ce Dockerfile exécute sous UID 1000 :

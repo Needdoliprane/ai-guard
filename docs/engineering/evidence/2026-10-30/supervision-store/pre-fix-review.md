@@ -15,7 +15,7 @@
 
 ## SVS-01 — P1 conditionnel à l'utilisation du Store : schéma valide assimilé à une autorisation d'exécution
 
-Sources : [require_v3](/Users/louis/Documents/ai-guard/src/audit/supervision.rs:221), [supervision_state](/Users/louis/Documents/ai-guard/src/audit/supervision.rs:916), [mutation commune](/Users/louis/Documents/ai-guard/src/audit/supervision.rs:1034), [EmitOnce](/Users/louis/Documents/ai-guard/src/audit/supervision.rs:1183), [migration](/Users/louis/Documents/ai-guard/src/audit/control.rs:1058).
+Sources : [require_v3](/home/operator/Documents/ai-guard/src/audit/supervision.rs:221), [supervision_state](/home/operator/Documents/ai-guard/src/audit/supervision.rs:916), [mutation commune](/home/operator/Documents/ai-guard/src/audit/supervision.rs:1034), [EmitOnce](/home/operator/Documents/ai-guard/src/audit/supervision.rs:1183), [migration](/home/operator/Documents/ai-guard/src/audit/control.rs:1058).
 
 `supervision_state.active` vaut directement `schema_version == 3`. Le passage par `require_v3` vérifie seulement cette version avant admission/arm/claim. Ni l'ouverture d'une base restaurée ni ces méthodes n'exigent un état de maintenance distinct ou une autorité d'activation extérieure à la copie. Le commentaire « no runtime activation or restore fencing is implied » de la migration contredit donc la métadonnée et les permissions réellement renvoyées par le Store.
 
@@ -29,7 +29,7 @@ Test nécessaire : scénario deux branches ci-dessus, copie après arm et avant 
 
 ## SVS-02 — P2 : un succès ancien neutralise un mismatch d'import plus récent
 
-Sources : [import_verified](/Users/louis/Documents/ai-guard/src/audit/supervision.rs:489), [observations distinctes](/Users/louis/Documents/ai-guard/src/audit/supervision.rs:746), [CreateIssued](/Users/louis/Documents/ai-guard/src/audit/control.rs:1220), [claim](/Users/louis/Documents/ai-guard/src/audit/supervision.rs:636), [subject keys](/Users/louis/Documents/ai-guard/src/control/supervision.rs:483).
+Sources : [import_verified](/home/operator/Documents/ai-guard/src/audit/supervision.rs:489), [observations distinctes](/home/operator/Documents/ai-guard/src/audit/supervision.rs:746), [CreateIssued](/home/operator/Documents/ai-guard/src/audit/control.rs:1220), [claim](/home/operator/Documents/ai-guard/src/audit/supervision.rs:636), [subject keys](/home/operator/Documents/ai-guard/src/control/supervision.rs:483).
 
 `import_verified` accepte dès qu'un des helpers terminaux de l'attempt porte un rapport égal au manifeste admis. Plusieurs ImportVerification sont légalement possibles, car leur sujet est unique par helper UUID. La protection terminale est individuelle au helper ; un résultat contradictoire d'un autre helper n'invalide pas le succès précédent.
 
@@ -43,7 +43,7 @@ Test nécessaire : success→mismatch avec deux helpers distincts, vérification
 
 ## SVS-03 — P2 : bind d'un legacy Created accepté, mais reprise définitivement impossible
 
-Sources : [Bind](/Users/louis/Documents/ai-guard/src/audit/supervision.rs:658), [claim](/Users/louis/Documents/ai-guard/src/audit/supervision.rs:636), [préconditions helper](/Users/louis/Documents/ai-guard/src/control/supervision.rs:523), [Prepare](/Users/louis/Documents/ai-guard/src/audit/control.rs:1586).
+Sources : [Bind](/home/operator/Documents/ai-guard/src/audit/supervision.rs:658), [claim](/home/operator/Documents/ai-guard/src/audit/supervision.rs:636), [préconditions helper](/home/operator/Documents/ai-guard/src/control/supervision.rs:523), [Prepare](/home/operator/Documents/ai-guard/src/audit/control.rs:1586).
 
 Le contrat v1 §7 conserve une première reprise d'un legacy Created non consommé après vérifications/quiescence. Le Store accepte précisément ce cas dans `bind_legacy_intent`. Toutefois, le claim exige une ImportVerification centrale, qui n'existait pas dans la base v2. Après migration, Import et ImportVerification ne peuvent être armés qu'en Preparing, sans create_operation_id. Le worker accepté par Bind est déjà Created avec create_operation_id et CID ; Prepare ne permet pas de le ramener à cet état. Il n'existe donc aucune séquence admise pour fournir la preuve manquante.
 

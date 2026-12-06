@@ -59,12 +59,12 @@ docker build --pull=false --network=none \
   --tag agentsandbox-worker:interactive-qualification \
   tests/runtime_fixtures
 
-AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///Users/louis/.docker/run/docker.sock \
+AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///home/operator/.docker/run/docker.sock \
 AGENTSANDBOX_TEST_INTERACTIVE_IMAGE=agentsandbox-worker:interactive-qualification \
 CARGO_INCREMENTAL=0 cargo test --locked --release --test runtime_interactive \
   docker_interactive_cli_forwards_tty_input_resize_and_worker_exit -- --ignored --exact
 
-AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///Users/louis/.docker/run/docker.sock \
+AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///home/operator/.docker/run/docker.sock \
 AGENTSANDBOX_TEST_INTERACTIVE_IMAGE=agentsandbox-worker:interactive-qualification \
 CARGO_INCREMENTAL=0 cargo test --locked --release --test runtime_interactive \
   docker_interactive_double_ctrl_x_stops_only_the_owned_worker -- --ignored --exact

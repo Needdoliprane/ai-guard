@@ -1,4 +1,4 @@
-   Compiling agentsandbox v0.1.0 (/Users/louis/Documents/ai-guard/.worktrees/broker-service)
+   Compiling agentsandbox v0.1.0 (/home/operator/Documents/ai-guard/.worktrees/broker-service)
 error[E0433]: cannot find type `LocalCommandRequestV1` in this scope
    --> src/broker/journal/confirmed.rs:129:48
     |

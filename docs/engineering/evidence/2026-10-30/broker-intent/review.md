@@ -1,6 +1,6 @@
 # Revue ciblée — intention d'exécution immuable
 
-Base : `11eb871db40ca9893a4492547561ec604247257c`. Worktree exclusif : `/Users/louis/Documents/ai-guard/.worktrees/broker-supervision`.
+Base : `11eb871db40ca9893a4492547561ec604247257c`. Worktree exclusif : `/home/operator/Documents/ai-guard/.worktrees/broker-supervision`.
 Périmètre : revue statique du contrat et, après gel, du delta intention. Aucun test, moteur, modèle, modification de code ou de document du dépôt exécuté par le reviewer. Skills de projet `.agents/skills` et `.claude/skills` absents ; lecture de RTK, AGENTS et des contrats imposés effectuée.
 
 ## Relecture de constructibilité initiale

@@ -8,7 +8,7 @@ use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 use uuid::Uuid;
 
 fn legacy_plan() -> Value {
-    let mut plan: Value = serde_json::from_str(include_str!("/Users/louis/Documents/ai-guard/.worktrees/broker-service/tests/fixtures/broker_intent-plan-v3.json")).unwrap();
+    let mut plan: Value = serde_json::from_str(include_str!("/home/operator/Documents/ai-guard/.worktrees/broker-service/tests/fixtures/broker_intent-plan-v3.json")).unwrap();
     plan["version"] = json!(1);
     plan["options"]["profile"] = json!("strict");
     plan["options"]["network"] = json!("none");

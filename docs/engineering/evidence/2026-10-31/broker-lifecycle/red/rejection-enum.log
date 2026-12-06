@@ -1,5 +1,5 @@
     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.07s
-     Running tests/broker_lifecycle.rs (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/broker_lifecycle-4bb0d0edb4b98a55)
+     Running tests/broker_lifecycle.rs (/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/broker_lifecycle-4bb0d0edb4b98a55)
 
 running 1 test
 

@@ -1,6 +1,6 @@
 # Supervision API tests — initial RED
 
-Worktree: `/Users/louis/Documents/ai-guard/.worktrees/broker-supervision`  
+Worktree: `/home/operator/Documents/ai-guard/.worktrees/broker-supervision`  
 Branch: `codex/broker-supervision` (base `e2cda5eb889b9fc8f8053085ccbaf6942792be67`)  
 Scope: new test file `tests/supervision_api.rs` only. No product source, docs, Cargo files, commit, or push changed by this validation.
 

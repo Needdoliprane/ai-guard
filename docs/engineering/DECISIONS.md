@@ -4,7 +4,7 @@ Journal de décisions datées, distinct des preuves de livraison. Les complémen
 
 ## 2 décembre 2026 — intégration AIFM-023 (Kubernetes, Unleash) et dualité Standalone / composant AIFM
 
-Le mainteneur (Louis) tranche pour le ticket **`AIFM-023`** l'architecture duale d'ai-guard à partir du **même binaire Rust unique (`agentsandbox`)**, sans fork et sans affaiblissement des invariants V1 :
+Le mainteneur tranche pour le ticket **`AIFM-023`** l'architecture duale d'ai-guard à partir du **même binaire Rust unique (`agentsandbox`)**, sans fork et sans affaiblissement des invariants V1 :
 
 1. **Invariant de dualité explicite (Mode 1 Standalone vs Mode 2 Composant d'AIFM)** :
    - **Mode 1 — Standalone (« PC de Michel » / poste local autonome)** reste le fonctionnement par défaut lorsque `--aifm-config` est omis (`GatewayState.aifm == None`). Il conserve zéro dépendance à AIFM ou Kubernetes, ses stores `owned_sources` V1 (SQLite Store15/16 ou MySQL owned 14/15), son identité locale nominative ou OIDC facultatif, son dashboard 360° et ses brokers Docker/Podman rootless (`docker_minimal` / `podman_minimal`). Toutes les routes `/api/v1/installations/{installation_id}/...` échouent fermé (`404` / indisponible) en Mode 1.

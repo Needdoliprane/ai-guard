@@ -32,17 +32,17 @@ Les octets PTY ne sont jamais imprimés comme transcript. Le PTY isolé ne touch
 L’image construite est déjà disponible. Pour rejouer le build sans contexte de dépôt complet :
 
 ```sh
-/opt/homebrew/bin/docker --host unix:///Users/louis/.docker/run/docker.sock image inspect --format '{{.Id}}' agentsandbox-worker:qualification-20261029-runtime-resume-9be5e984
+/opt/homebrew/bin/docker --host unix:///home/operator/.docker/run/docker.sock image inspect --format '{{.Id}}' agentsandbox-worker:qualification-20261029-runtime-resume-9be5e984
 # doit égaler sha256:7c64760cc4a5f29a40685cae2451afed914ce81671601166792cd087beab9db6
-/opt/homebrew/bin/docker --host unix:///Users/louis/.docker/run/docker.sock build --pull=false --network=none --file /tmp/ai-guard-interactive-build.Y6S2Wn/interactive.Dockerfile --tag agentsandbox-worker:interactive-qa-20261030 /tmp/ai-guard-interactive-build.Y6S2Wn
-/opt/homebrew/bin/docker --host unix:///Users/louis/.docker/run/docker.sock image inspect --format '{{.Id}}' agentsandbox-worker:interactive-qa-20261030
+/opt/homebrew/bin/docker --host unix:///home/operator/.docker/run/docker.sock build --pull=false --network=none --file /tmp/ai-guard-interactive-build.Y6S2Wn/interactive.Dockerfile --tag agentsandbox-worker:interactive-qa-20261030 /tmp/ai-guard-interactive-build.Y6S2Wn
+/opt/homebrew/bin/docker --host unix:///home/operator/.docker/run/docker.sock image inspect --format '{{.Id}}' agentsandbox-worker:interactive-qa-20261030
 ```
 
 Puis, après autorisation explicite des deux runs :
 
 ```sh
-export PATH=/opt/homebrew/bin:/Users/louis/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin
-AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///Users/louis/.docker/run/docker.sock \
+export PATH=/opt/homebrew/bin:/home/operator/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin
+AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///home/operator/.docker/run/docker.sock \
 AGENTSANDBOX_TEST_INTERACTIVE_IMAGE=agentsandbox-worker:interactive-qa-20261030 \
 CARGO_INCREMENTAL=0 cargo test --locked --release --test runtime_interactive -- --ignored
 ```

@@ -1,5 +1,5 @@
     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.24s
-     Running tests/broker_checkpoint.rs (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/broker_checkpoint-c1806e2183c70a88)
+     Running tests/broker_checkpoint.rs (/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/broker_checkpoint-c1806e2183c70a88)
 
 running 1 test
 test real_journal_promotes_v1_rev0_to_pending_decision_v2_without_rewriting_rev0 ... FAILED

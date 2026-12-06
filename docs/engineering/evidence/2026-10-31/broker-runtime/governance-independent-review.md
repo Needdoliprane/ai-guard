@@ -1,12 +1,12 @@
 # Revue indépendante — intégration documentaire broker-service
 
-Date : 1 novembre 2026. Checkout : `/Users/louis/Documents/ai-guard/.worktrees/broker-service`, branche `codex/broker-service`, HEAD observé `6c7b63ebcef4a92cadfc2ec95626033f48011576`.
+Date : 1 novembre 2026. Checkout : `/home/operator/Documents/ai-guard/.worktrees/broker-service`, branche `codex/broker-service`, HEAD observé `6c7b63ebcef4a92cadfc2ec95626033f48011576`.
 
 ## Périmètre et méthode
 
 Revue documentaire ciblée de quinze fichiers : AGENTS.md, PROMPT_PRODUCTION.md, README.md, docs/sso.md, docs/ui.md, docs/quickstart.md et engineering ARCHITECTURE_CONTRACT, CURRENT_STATE, DECISIONS, IMPLEMENTATION_PLAN, PRODUCTION_READINESS, RELEASE_CHECKLIST, SSO_OIDC, TEST_STRATEGY, VALIDATION.
 
-Comparaison par `git diff --no-index` avec les documents du checkout principal `/Users/louis/Documents/ai-guard` (branche main observée) et la sauvegarde avant fusion `/private/tmp/ai-guard-governance-integration.T9jCW4/branch`. Les suppressions ont été relues séparément des ajouts pour rechercher les pertes d’exigences et d’historique. SSO_OIDC.md n’existe pas dans main et n’est pas dans la sauvegarde branch listée ; son delta a donc été comparé à HEAD et ses mécanismes/propositions relus dans le fichier actuel. Les lignes ci-dessous sont celles du candidat relu.
+Comparaison par `git diff --no-index` avec les documents du checkout principal `/home/operator/Documents/ai-guard` (branche main observée) et la sauvegarde avant fusion `/private/tmp/ai-guard-governance-integration.T9jCW4/branch`. Les suppressions ont été relues séparément des ajouts pour rechercher les pertes d’exigences et d’historique. SSO_OIDC.md n’existe pas dans main et n’est pas dans la sauvegarde branch listée ; son delta a donc été comparé à HEAD et ses mécanismes/propositions relus dans le fichier actuel. Les lignes ci-dessous sont celles du candidat relu.
 
 Aucune modification du dépôt, aucun test applicatif, Cargo, npm, navigateur, moteur, fournisseur, Keycloak, service OS ou accès cloud/PKI lancé par le reviewer. Aucun `.env`, secret ou credential ouvert. Le seul fichier créé est ce rapport privé, hors dépôt, mode 0600. Les lectures ponctuelles de source servent seulement à vérifier les chemins et la réalité des commandes documentées ; elles ne constituent pas une revue applicative.
 

@@ -6,12 +6,12 @@
 
 ## Environment and setup
 
-- CLI: `/Users/louis/Documents/ai-guard/target/release/agentsandbox`; SHA-256 `91f0cc10b0e66c0b5633f4ca87ba22e5e527c6a5bb5cb3ffd0905abd6b2ae5a9` verified by the Rust harness before spawn.
-- Docker executable: `/opt/homebrew/bin/docker`; Docker server `29.9.2`; endpoint `unix:///Users/louis/.docker/run/docker.sock`.
+- CLI: `/home/operator/Documents/ai-guard/target/release/agentsandbox`; SHA-256 `91f0cc10b0e66c0b5633f4ca87ba22e5e527c6a5bb5cb3ffd0905abd6b2ae5a9` verified by the Rust harness before spawn.
+- Docker executable: `/opt/homebrew/bin/docker`; Docker server `29.9.2`; endpoint `unix:///home/operator/.docker/run/docker.sock`.
 - Host: macOS arm64.
 - Image: `agentsandbox-worker:qa-managed-providers-20261030-ccgpe3`, image ID `sha256:069ba7b703077238f22edbefc9295a11cc07e71e8dd490b8de7ab81da51ffa38`, platform `linux/arm64`.
 - New private project/config and SQLite gateway were created. QA credentials were generated locally, kept in mode-600 config files, and never printed. Child environments were cleared. No `.env`, real credential, provider, model, or external API was used.
-- Launched CLI argv (nonsecret): `run --project <private-project> --config-dir <private-config> --gateway http://127.0.0.1:49225 --runtime docker --runtime-program /opt/homebrew/bin/docker --runtime-endpoint unix:///Users/louis/.docker/run/docker.sock --allow-rootful-runtime --image agentsandbox-worker:qa-managed-providers-20261030-ccgpe3 --profile observe --network none --timeout 5 -- /usr/bin/sleep 20`.
+- Launched CLI argv (nonsecret): `run --project <private-project> --config-dir <private-config> --gateway http://127.0.0.1:49225 --runtime docker --runtime-program /opt/homebrew/bin/docker --runtime-endpoint unix:///home/operator/.docker/run/docker.sock --allow-rootful-runtime --image agentsandbox-worker:qa-managed-providers-20261030-ccgpe3 --profile observe --network none --timeout 5 -- /usr/bin/sleep 20`.
 
 ## What happened
 

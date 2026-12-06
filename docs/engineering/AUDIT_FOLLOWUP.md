@@ -328,7 +328,7 @@ historiques ci-dessous conservent leur périmètre et ne clôturent pas les déf
 résiduels du rapport final. Aucun verdict de qualification production n'est acquis.
 
 Les pièces primaires restent privées dans
-`~/security-audit-skill/ai-guard/run-1/` : `REPORT.md` (notamment section 10),
+`<private-audit-archive>/run-1/` : `REPORT.md` (notamment section 10),
 `PROMPT-CORRECTIFS-SUITE.md`, `FINDINGS-DETAIL.md`, `NEEDS-VALIDATION.md`,
 `findings.json` et `comparison-5e52807.json`. Ce registre en conserve la provenance
 et les suites ; il ne publie ni leurs reproductions ni leurs traces intégrales.
@@ -798,7 +798,7 @@ runtime restent ouverts ; G09 FAIL,0/12 gates globaux clos.
 L'audit courant reste ouvert. Ses sources sont `main@c4c4d2a` et
 `codex/broker-service@d6cb136` ; les correctifs repartent de
 `origin/codex/broker-service@0a41aac192f4139073a43830dbb71df01cb87abf`.
-Les pièces originales de `~/security-audit-skill/ai-guard/run-1/` restent en
+Les pièces originales de `<private-audit-archive>/run-1/` restent en
 lecture seule. Les sévérités fournies sont provisoires ; les constats futurs
 seront rapprochés du code courant, y compris des lots déjà intégrés.
 

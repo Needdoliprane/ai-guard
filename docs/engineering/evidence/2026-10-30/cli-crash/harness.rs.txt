@@ -18,9 +18,9 @@ use tokio::{
     process::{Child, Command},
 };
 
-const BIN: &str = "/Users/louis/Documents/ai-guard/target/release/agentsandbox";
+const BIN: &str = "/home/operator/Documents/ai-guard/target/release/agentsandbox";
 const DOCKER: &str = "/opt/homebrew/bin/docker";
-const ENDPOINT: &str = "unix:///Users/louis/.docker/run/docker.sock";
+const ENDPOINT: &str = "unix:///home/operator/.docker/run/docker.sock";
 const IMAGE: &str = "agentsandbox-worker:qa-managed-providers-20261030-ccgpe3";
 const EXPECTED_BIN_SHA: &str = "91f0cc10b0e66c0b5633f4ca87ba22e5e527c6a5bb5cb3ffd0905abd6b2ae5a9";
 const EXPECTED_IMAGE_ID: &str =
@@ -540,7 +540,7 @@ async fn main() -> Result<()> {
         .context("initialize new private QA config")?;
     let policy = root.join("policy.json");
     fs::copy(
-        "/Users/louis/Documents/ai-guard/policies/default.json",
+        "/home/operator/Documents/ai-guard/policies/default.json",
         &policy,
     )?;
     fs::set_permissions(&policy, fs::Permissions::from_mode(0o600))?;

@@ -1,6 +1,6 @@
 # Revue indépendante ciblée service/CLI — 31 octobre 2026
 
-Revue en lecture seule du worktree `/Users/louis/Documents/ai-guard/.worktrees/broker-service`, base c4c4d2a modifiée. Aucun fichier source édité par le reviewer ; aucun Cargo, test, moteur, service ou fournisseur exécuté. AGENTS, contrat d'architecture et règles de code relus ; skill security-audit utilisé en guidance pour cette revue ciblée. Le rapport demandé par l'orchestrateur est le seul artefact écrit. Le skill projet security-review absent n'est pas revendiqué.
+Revue en lecture seule du worktree `/home/operator/Documents/ai-guard/.worktrees/broker-service`, base c4c4d2a modifiée. Aucun fichier source édité par le reviewer ; aucun Cargo, test, moteur, service ou fournisseur exécuté. AGENTS, contrat d'architecture et règles de code relus ; skill security-audit utilisé en guidance pour cette revue ciblée. Le rapport demandé par l'orchestrateur est le seul artefact écrit. Le skill projet security-review absent n'est pas revendiqué.
 
 Périmètre : `src/broker/service/{profile,protocol,client,mod,server,jobs,targets}.rs`, `src/broker_cli.rs`, raccords de `src/main.rs`, `AuditClient::supervision_identity` dans `src/runner.rs`. Lecture supplémentaire seulement pour établir les coutures : getter `retained_registrations`, admission batch, événements/exports et validations des checkpoints. Le module enforcer écrit précédemment par ce reviewer n'est pas approuvé indépendamment ici ; le nouveau port admission écrit par Root a été relu comme interaction ciblée.
 

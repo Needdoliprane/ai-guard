@@ -1,4 +1,4 @@
-    Checking agentsandbox v0.1.0 (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision)
+    Checking agentsandbox v0.1.0 (/home/operator/Documents/ai-guard/.worktrees/broker-supervision)
 error: very complex type used. Consider factoring parts into `type` definitions
    --> tests/broker_journal.rs:536:20
     |

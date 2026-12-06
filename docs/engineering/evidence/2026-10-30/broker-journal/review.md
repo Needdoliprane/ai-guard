@@ -1,7 +1,7 @@
 # Revue ciblée FS/durabilité — journal broker
 
 État final : code, preuves et corrections documentaires relus ; constats codec/versions/lock/documentation clos. Aucun défaut bloquant résiduel identifié dans le périmètre ciblé. Aucun test exécuté par cette revue.
-Périmètre : `/Users/louis/Documents/ai-guard/.worktrees/broker-supervision`, branche `codex/broker-supervision`, base annoncée `3372150fdb99d8bc71700a33dd1d49c0e75c45b5`. Lecture seule ; aucune exécution de test, cargo, moteur ou modèle. Aucun fichier du dépôt modifié. Cette note ne vaut ni audit global ni qualification d'exécution.
+Périmètre : `/home/operator/Documents/ai-guard/.worktrees/broker-supervision`, branche `codex/broker-supervision`, base annoncée `3372150fdb99d8bc71700a33dd1d49c0e75c45b5`. Lecture seule ; aucune exécution de test, cargo, moteur ou modèle. Aucun fichier du dépôt modifié. Cette note ne vaut ni audit global ni qualification d'exécution.
 
 Les deux répertoires de skills projet `.agents/skills/` et `.claude/skills/` sont absents de ce checkout. Politique du mainteneur et contrats d'architecture/code/qualification/tests lus. Le skill générique security-audit a été consulté en mode guidance ciblée, sans activer son audit global ni son workflow Daybreak.
 

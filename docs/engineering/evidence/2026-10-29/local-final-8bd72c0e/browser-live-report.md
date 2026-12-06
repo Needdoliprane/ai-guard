@@ -72,8 +72,8 @@ La [documentation Playwright du routing](https://playwright.dev/docs/api/class-b
 ## Commande de reproduction sur cette installation QA autorisée
 
 ```sh
-export PATH=/Users/louis/.npm/_npx/387698761821791d/node_modules/node/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH
-export CODEX_PRIMARY_RUNTIME_NODE_MODULES=/Users/louis/.npm/_npx/9833c18b2d85bc59/node_modules
+export PATH=/home/operator/.npm/_npx/387698761821791d/node_modules/node/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH
+export CODEX_PRIMARY_RUNTIME_NODE_MODULES=/home/operator/.npm/_npx/9833c18b2d85bc59/node_modules
 export PLAYWRIGHT_CHROMIUM_EXECUTABLE='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
 export AI_GUARD_TEST_GATEWAY=http://127.0.0.1:48787
 export AI_GUARD_TEST_DASHBOARD=http://127.0.0.1:48400

@@ -1,6 +1,6 @@
 # Immutable execution intent — initial RED
 
-Worktree `/Users/louis/Documents/ai-guard/.worktrees/broker-supervision`, branch `codex/broker-supervision`, base `11eb871db40ca9893a4492547561ec604247257c`. Only authorized test files were added: `tests/broker_intent.rs` and three JSON fixtures under `tests/fixtures/`. No application code or unrelated docs were edited by this test work.
+Worktree `/home/operator/Documents/ai-guard/.worktrees/broker-supervision`, branch `codex/broker-supervision`, base `11eb871db40ca9893a4492547561ec604247257c`. Only authorized test files were added: `tests/broker_intent.rs` and three JSON fixtures under `tests/fixtures/`. No application code or unrelated docs were edited by this test work.
 
 ## RED evidence
 

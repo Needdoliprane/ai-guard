@@ -1,6 +1,6 @@
 # Journal managed-context and live anti-rollback tests (corrected)
 
-Worktree: `/Users/louis/Documents/ai-guard/.worktrees/broker-supervision`; base commit `537f8d2c072139bb4ced0f3b7bd385f15fb1e9dd`. Contract read: `docs/engineering/BROKER_JOURNAL.md`, especially rev0 initial-checkpoint, context validation, CAS, live writer floor, and explicit lack of post-restart anti-restore guarantees.
+Worktree: `/home/operator/Documents/ai-guard/.worktrees/broker-supervision`; base commit `537f8d2c072139bb4ced0f3b7bd385f15fb1e9dd`. Contract read: `docs/engineering/BROKER_JOURNAL.md`, especially rev0 initial-checkpoint, context validation, CAS, live writer floor, and explicit lack of post-restart anti-restore guarantees.
 
 ## Correction to the earlier report
 

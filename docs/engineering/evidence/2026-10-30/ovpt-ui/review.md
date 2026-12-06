@@ -6,7 +6,7 @@
 
 Les nouvelles consignes `AGENTS.md` remplacent les précédentes : OVPT devient la signature visuelle et ai-guard reste le produit. Le complément `docs/ui.md` impose une adaptation des deux visuels du mainteneur, le favicon lisible16/32px et un sombre composé de noirs neutres, de surfaces distinctes et de texte ivoire. Les contrats architecture/code/gates/tests avaient été lus lors de la revue éditoriale et sont conservés dans le périmètre de cette revue.
 
-Les deux images originales ont été ouvertes sans altération : `/Users/louis/Downloads/Logo OVPT minimaliste sur fond noir-1.png` et `/Users/louis/Downloads/Bannière typographique minimaliste OVPT-2.png`. L'adaptation livrée conserve les lettres massives et nettes, le séparateur et le nom ai-guard. Aucune attribution juridique ou URL externe n'en est déduite.
+Les deux images originales ont été ouvertes sans altération : `/home/operator/Downloads/Logo OVPT minimaliste sur fond noir-1.png` et `/home/operator/Downloads/Bannière typographique minimaliste OVPT-2.png`. L'adaptation livrée conserve les lettres massives et nettes, le séparateur et le nom ai-guard. Aucune attribution juridique ou URL externe n'en est déduite.
 
 ## Vérification indépendante du gel OVPT
 

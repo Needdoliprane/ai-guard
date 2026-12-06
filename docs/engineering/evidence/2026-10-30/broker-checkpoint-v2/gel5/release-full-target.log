@@ -1,6 +1,6 @@
-   Compiling agentsandbox v0.1.0 (/Users/louis/Documents/ai-guard/.worktrees/broker-service)
+   Compiling agentsandbox v0.1.0 (/home/operator/Documents/ai-guard/.worktrees/broker-service)
     Finished `release` profile [optimized] target(s) in 52.72s
-     Running tests/broker_checkpoint.rs (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target/release/deps/broker_checkpoint-fbf2367c2d397b9c)
+     Running tests/broker_checkpoint.rs (/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target/release/deps/broker_checkpoint-fbf2367c2d397b9c)
 
 running 6 tests
 test approved_v1_runner_cannot_be_downgraded_by_first_v2_revision ... ok

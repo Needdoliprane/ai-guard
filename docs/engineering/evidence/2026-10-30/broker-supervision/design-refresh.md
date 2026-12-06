@@ -4,7 +4,7 @@ Date : 30 octobre 2026. Propriétaire : `/root/broker_supervision_design_refresh
 
 ## Livrable
 
-Nouveau document seulement : `/Users/louis/Documents/ai-guard/docs/engineering/BROKER_SUPERVISION.md`, 101 lignes, environ 2 600 mots. SHA-256 : `afd625c2daaaf74f52f70ba29996d2f69b2064b0e0951cf2ff9d1095eb91e4cb`.
+Nouveau document seulement : `/home/operator/Documents/ai-guard/docs/engineering/BROKER_SUPERVISION.md`, 101 lignes, environ 2 600 mots. SHA-256 : `afd625c2daaaf74f52f70ba29996d2f69b2064b0e0951cf2ff9d1095eb91e4cb`.
 
 Statut explicite : DESIGN proposé, non approuvé, non implémenté. L'archive du 29 octobre, AGENTS.md, DECISIONS.md, CURRENT_STATE et tout code restent inchangés par cette tâche. Aucun service OS, test, runtime, compte distant ou secret réel consulté/modifié.
 

@@ -20,7 +20,7 @@ Signal vrai/canal fermé avant émission refuse start. Après signal, l'attente 
 
 ## Vérifications
 
-Commandes de Luna, avec `CARGO_TARGET_DIR=/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target` :
+Commandes de Luna, avec `CARGO_TARGET_DIR=/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target` :
 
 | Commande | Résultat constaté |
 |---|---|

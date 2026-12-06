@@ -1,4 +1,4 @@
-   Compiling agentsandbox v0.1.0 (/Users/louis/Documents/ai-guard/.worktrees/broker-service)
+   Compiling agentsandbox v0.1.0 (/home/operator/Documents/ai-guard/.worktrees/broker-service)
 warning: unused imports: `AdmissionResultV1`, `ArmedStartClaimV1`, `ExportRequestV1`, `HelperClaimResultV1`, `MutationResultV1`, and `WorkerStateV1`
   --> tests/broker_checkpoint.rs:5:9
    |
@@ -85,7 +85,7 @@ warning: function `run_helper_lifecycle` is never used
 
 warning: `agentsandbox` (test "broker_checkpoint") generated 12 warnings (run `cargo fix --test "broker_checkpoint" -p agentsandbox` to apply 1 suggestion)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 11.35s
-     Running tests/broker_checkpoint.rs (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/broker_checkpoint-c1806e2183c70a88)
+     Running tests/broker_checkpoint.rs (/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/broker_checkpoint-c1806e2183c70a88)
 
 running 1 test
 test prepared_managed_runner_can_match_a_pending_admission_without_worker ... ok

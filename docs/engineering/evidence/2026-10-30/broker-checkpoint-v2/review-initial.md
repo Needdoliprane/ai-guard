@@ -1,6 +1,6 @@
 # Revue indépendante — premier gel checkpoint V2
 
-30 octobre 2026. Worktree `/Users/louis/Documents/ai-guard/.worktrees/broker-service`, base/HEAD `3e2cffa86c0d0c4784507e78f289419a9e39890f`. Revue ciblée du code de checkpoint/journal et de la couture pure runner, sans audit global/Daybreak. AGENTS/RTK, contrats applicables, IMPLEMENTATION_PLAN actif et design-review privé pris en compte. Aucun test, Cargo, build, modèle, moteur ou runtime exécuté par le reviewer ; aucun fichier du dépôt modifié. Note privée 0600.
+30 octobre 2026. Worktree `/home/operator/Documents/ai-guard/.worktrees/broker-service`, base/HEAD `3e2cffa86c0d0c4784507e78f289419a9e39890f`. Revue ciblée du code de checkpoint/journal et de la couture pure runner, sans audit global/Daybreak. AGENTS/RTK, contrats applicables, IMPLEMENTATION_PLAN actif et design-review privé pris en compte. Aucun test, Cargo, build, modèle, moteur ou runtime exécuté par le reviewer ; aucun fichier du dépôt modifié. Note privée 0600.
 
 Gel vérifié directement :
 

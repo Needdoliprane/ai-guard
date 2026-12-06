@@ -1,6 +1,6 @@
 # Broker journal filesystem primitives — implementation handoff
 
-Worktree `/Users/louis/Documents/ai-guard/.worktrees/broker-supervision`, branch `codex/broker-supervision`, base `3372150fdb99d8bc71700a33dd1d49c0e75c45b5`.
+Worktree `/home/operator/Documents/ai-guard/.worktrees/broker-supervision`, branch `codex/broker-supervision`, base `3372150fdb99d8bc71700a33dd1d49c0e75c45b5`.
 
 Owner: journal_filesystem_core. Files owned and changed: `src/control_fs.rs` (only `pub(crate) mod persistent` declaration inherited from the initial draft) and new `src/control_fs/persistent.rs` (replacement of that draft). No other repository file edited; no commit or push. No application code in any language other than Rust.
 

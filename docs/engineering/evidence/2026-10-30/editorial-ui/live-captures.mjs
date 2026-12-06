@@ -1,9 +1,9 @@
 import { createRequire } from 'node:module';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
-const require = createRequire('/Users/louis/.npm/_npx/9833c18b2d85bc59/node_modules/');
+const require = createRequire('/home/operator/.npm/_npx/9833c18b2d85bc59/node_modules/');
 const { chromium } = require('playwright');
 const origin = 'http://127.0.0.1:48400';
-const output = '/Users/louis/Documents/ai-guard/docs/engineering/evidence/2026-10-30/editorial-ui';
+const output = '/home/operator/Documents/ai-guard/docs/engineering/evidence/2026-10-30/editorial-ui';
 let token = '', browser;
 try {
   await mkdir(output, { recursive: true });

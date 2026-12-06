@@ -1,6 +1,6 @@
 # Bootstrap frais Store3 — rapport d'implémentation
 
-Worktree exclusif : `/Users/louis/Documents/ai-guard/.worktrees/broker-service`, branche `codex/broker-service`, base `f46a23ecb8d17f098d325c017536e7c8a146ed83`. Aucun travail dans broker-supervision/main. Les artefacts précédents sont préservés.
+Worktree exclusif : `/home/operator/Documents/ai-guard/.worktrees/broker-service`, branche `codex/broker-service`, base `f46a23ecb8d17f098d325c017536e7c8a146ed83`. Aucun travail dans broker-supervision/main. Les artefacts précédents sont préservés.
 
 ## Changement et contrat
 

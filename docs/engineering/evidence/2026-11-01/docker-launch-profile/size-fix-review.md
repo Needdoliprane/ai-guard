@@ -1,6 +1,6 @@
 # Revue ciblée P0 — indirection privée du profil de start
 
-1 novembre 2026. Revue indépendante en lecture seule du code de `/Users/louis/Documents/ai-guard/.worktrees/docker-launch-profile`. Aucun source modifié, Cargo/test/build, moteur, processus applicatif, réseau, `.env` ou secret consulté/exécuté. Seule cette note privée est créée.
+1 novembre 2026. Revue indépendante en lecture seule du code de `/home/operator/Documents/ai-guard/.worktrees/docker-launch-profile`. Aucun source modifié, Cargo/test/build, moteur, processus applicatif, réseau, `.env` ou secret consulté/exécuté. Seule cette note privée est créée.
 
 Source revue : `src/runtime.rs`, SHA256 **`adddd62b03c85b0869caf29d9c8ec2cee82c224059c9a2fc42e0d237aad348ad`**, vérifié au début et à la fin de la lecture. Base comparée : `sources-after.tar.gz` de `/private/tmp/ai-guard-launch-profile-p0-qualification-20261101T030800Z`, runtime.rs SHA256 `aed653fb7af242f1b45619c0c22094ab17c29a9599e1933b59a9b856b8d758ea`.
 

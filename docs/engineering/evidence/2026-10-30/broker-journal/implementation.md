@@ -1,6 +1,6 @@
 # Journal broker — implémentation candidate
 
-Worktree exclusif `/Users/louis/Documents/ai-guard/.worktrees/broker-supervision`, base `3372150fdb99d8bc71700a33dd1d49c0e75c45b5`. Contrat autoritatif `docs/engineering/BROKER_JOURNAL.md`. Aucun commit/push ni modification du checkout principal par cet agent. Originaux de runner/control_fs/mod conservés `/tmp/ai-guard-broker-journal-original/`.
+Worktree exclusif `/home/operator/Documents/ai-guard/.worktrees/broker-supervision`, base `3372150fdb99d8bc71700a33dd1d49c0e75c45b5`. Contrat autoritatif `docs/engineering/BROKER_JOURNAL.md`. Aucun commit/push ni modification du checkout principal par cet agent. Originaux de runner/control_fs/mod conservés `/tmp/ai-guard-broker-journal-original/`.
 
 ## Changements
 

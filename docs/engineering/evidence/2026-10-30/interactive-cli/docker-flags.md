@@ -11,7 +11,7 @@ Docker CLI 29.2.1, serveur 29.9.2. Image préexistante `agentsandbox-worker:qual
 Commande exacte, via endpoint Unix explicite :
 
 ```sh
-/opt/homebrew/bin/docker --host unix:///Users/louis/.docker/run/docker.sock create \
+/opt/homebrew/bin/docker --host unix:///home/operator/.docker/run/docker.sock create \
   --name ai-guard-interactive-probe-20261030 \
   --label ai-guard.qualification=interactive-docker-flags-20261030 \
   --label ai-guard.purpose=tty-reattach-diagnostic \

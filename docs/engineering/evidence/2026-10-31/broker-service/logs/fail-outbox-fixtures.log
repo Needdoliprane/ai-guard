@@ -1,6 +1,6 @@
-   Compiling agentsandbox v0.1.0 (/Users/louis/Documents/ai-guard/.worktrees/broker-service)
+   Compiling agentsandbox v0.1.0 (/home/operator/Documents/ai-guard/.worktrees/broker-service)
     Finished `release` profile [optimized] target(s) in 1m 10s
-     Running tests/broker_outbox.rs (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target/release/deps/broker_outbox-0ea6de065e8de255)
+     Running tests/broker_outbox.rs (/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target/release/deps/broker_outbox-0ea6de065e8de255)
 
 running 5 tests
 test duplicate_divergent_and_conflicting_events_do_not_mutate_head ... ok

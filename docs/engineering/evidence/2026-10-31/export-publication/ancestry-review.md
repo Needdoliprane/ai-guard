@@ -1,6 +1,6 @@
 # Revue indépendante ciblée — ascendance de l’export
 
-31 octobre 2026. Lecture seule dans /Users/louis/Documents/ai-guard/.worktrees/broker-service. Périmètre : changements de src/workspace/authorized.rs et src/control_fs.rs, articulation des capacités avec l’export ; aucun jugement d’approbateur sur mon propre workspace.rs. Consignes AGENTS, RTK, ARCHITECTURE_CONTRACT, CODING_RULES et TEST_STRATEGY prises en compte. Skill security-audit employé comme guide de revue ciblée, sans campagne d’exécution. Aucune source, test ou binaire modifié ; aucune commande Cargo, moteur, fournisseur ou credential utilisé.
+31 octobre 2026. Lecture seule dans /home/operator/Documents/ai-guard/.worktrees/broker-service. Périmètre : changements de src/workspace/authorized.rs et src/control_fs.rs, articulation des capacités avec l’export ; aucun jugement d’approbateur sur mon propre workspace.rs. Consignes AGENTS, RTK, ARCHITECTURE_CONTRACT, CODING_RULES et TEST_STRATEGY prises en compte. Skill security-audit employé comme guide de revue ciblée, sans campagne d’exécution. Aucune source, test ou binaire modifié ; aucune commande Cargo, moteur, fournisseur ou credential utilisé.
 
 Résultat de lecture : aucun défaut bloquant concret établi dans ce périmètre et sur ces empreintes. Cette conclusion porte sur les contrôles décrits ci-dessous, pas sur une qualification de runtime ou de stockage.
 

@@ -1,6 +1,6 @@
-   Compiling agentsandbox v0.1.0 (/Users/louis/Documents/ai-guard/.worktrees/broker-service)
+   Compiling agentsandbox v0.1.0 (/home/operator/Documents/ai-guard/.worktrees/broker-service)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 1.34s
-     Running tests/broker_journal.rs (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/broker_journal-0cacbeecaf0cf892)
+     Running tests/broker_journal.rs (/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/broker_journal-0cacbeecaf0cf892)
 
 running 2 tests
 test journal_context_managed_checkpoint_live_floor_refuses_pointer_rollback ... ok

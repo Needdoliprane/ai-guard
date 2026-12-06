@@ -1,6 +1,6 @@
 # Coût des gardiens retenus — protocole passif borné
 
-1 novembre 2026. Analyse de source au checkout `/Users/louis/Documents/ai-guard/.worktrees/broker-service`, HEAD `b32711d`, arbre initial propre. Note privée, mode 0600. Aucune mesure de processus réalisée par son auteur ; aucun test, moteur, probe IPC, signal, nettoyage, credential, capability ou `.env` ouvert. Aucune édition du dépôt.
+1 novembre 2026. Analyse de source au checkout `/home/operator/Documents/ai-guard/.worktrees/broker-service`, HEAD `b32711d`, arbre initial propre. Note privée, mode 0600. Aucune mesure de processus réalisée par son auteur ; aucun test, moteur, probe IPC, signal, nettoyage, credential, capability ou `.env` ouvert. Aucune édition du dépôt.
 
 ## Résultat utile et limite
 

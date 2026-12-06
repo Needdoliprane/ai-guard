@@ -6,7 +6,7 @@ Date: 2026-10-30. Scope: the already-frozen clock producer and `tests/broker_clo
 
 - Frozen source archive: `/tmp/ai-guard-api-clock-qualified.wcFxCz/source.tar`, SHA-256 `3e1451dfb5ce997bb169b8fafef0529c5fd00266098c6c8c7677eff112bc1307` (matches the supplied archive identity). The tar has 115 entries: 100 regular files, no symlinks or other non-directory entries, top-levels only `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `src/`, `tests/`; exact-component screening found no `.env`, `front`, `node_modules`, `target`, secrets/credential directories, SQLite files or private-key/certificate files. The two broad filename matches were ordinary source/test filenames (`src/provider/credentials.rs`, `tests/credential_handoff.rs`), not secret material.
 - Selected source hashes in the extracted snapshot: `src/broker/clock.rs` `ec4b279749e502692dfd58b958efa53b2046ee58f651d5e26f7745e3190edd33`; `tests/broker_clock.rs` `96828d05b2ee6ee299a4b96f87c0cc644dd8234d708edeb935b58fd6a20be44a`; Cargo manifests match the frozen snapshot.
-- Docker CLI `/opt/homebrew/bin/docker`, explicit socket `unix:///Users/louis/.docker/run/docker.sock`; client 29.2.1, server 29.9.2. Existing cache image `agentsandbox-sqlite-tests:qa-20261030-8QMTSx`, ID `sha256:07f9d4821dc1acc9c882378cee7e64ff0f69d94b73d2e8c05719913610317f24`, Linux ARM64, user 1000:1000.
+- Docker CLI `/opt/homebrew/bin/docker`, explicit socket `unix:///home/operator/.docker/run/docker.sock`; client 29.2.1, server 29.9.2. Existing cache image `agentsandbox-sqlite-tests:qa-20261030-8QMTSx`, ID `sha256:07f9d4821dc1acc9c882378cee7e64ff0f69d94b73d2e8c05719913610317f24`, Linux ARM64, user 1000:1000.
 - New isolated context `/tmp/ai-guard-broker-clock-linux.xOuU0P`; archive extracted there with no repository path or mount. Dockerfile, logs, selected hashes and inspection outputs are mode 600 inside the private directory.
 
 ## Commands and results
@@ -14,7 +14,7 @@ Date: 2026-10-30. Scope: the already-frozen clock producer and `tests/broker_clo
 Build command:
 
 ```text
-docker --host unix:///Users/louis/.docker/run/docker.sock build --progress plain --network none -f /tmp/ai-guard-broker-clock-linux.xOuU0P/Dockerfile -t agentsandbox-broker-clock-linux:qa-20261030-intent /tmp/ai-guard-broker-clock-linux.xOuU0P
+docker --host unix:///home/operator/.docker/run/docker.sock build --progress plain --network none -f /tmp/ai-guard-broker-clock-linux.xOuU0P/Dockerfile -t agentsandbox-broker-clock-linux:qa-20261030-intent /tmp/ai-guard-broker-clock-linux.xOuU0P
 ```
 
 Build PASS, exit 0. Dockerfile copies the frozen source with `--chown=1000:1000`, uses fresh `/build/source`, keeps `/build/target` only as the pre-existing Cargo cache, runs as UID/GID 1000, and executes `cargo test --locked --offline --no-run --test broker_clock`. No network was available or needed.

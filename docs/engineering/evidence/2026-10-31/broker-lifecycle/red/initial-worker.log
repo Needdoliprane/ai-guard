@@ -1,6 +1,6 @@
-   Compiling agentsandbox v0.1.0 (/Users/louis/Documents/ai-guard/.worktrees/broker-service)
+   Compiling agentsandbox v0.1.0 (/home/operator/Documents/ai-guard/.worktrees/broker-service)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 1.55s
-     Running tests/broker_admission_client.rs (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/broker_admission_client-75cbe5c50ac6910c)
+     Running tests/broker_admission_client.rs (/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/broker_admission_client-75cbe5c50ac6910c)
 
 running 1 test
 

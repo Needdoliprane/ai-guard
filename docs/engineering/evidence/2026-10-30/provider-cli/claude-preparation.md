@@ -5,7 +5,7 @@ Périmètre : préparation du binaire et vérification statique sous contraintes
 
 ## Client hôte et authentification
 
-- `/Users/louis/.local/bin/claude --version` : `2.1.140 (Claude Code)`.
+- `/home/operator/.local/bin/claude --version` : `2.1.140 (Claude Code)`.
 - `claude --help` : disponible; le CLI expose le mode non interactif `-p/--print`. Cela confirme les options, pas le fonctionnement du TUI ni un appel fournisseur.
 - `claude auth status` : code de sortie 0. Sortie traitée uniquement en mémoire et réduite à des marqueurs booléens : OAuth présent, marqueur API key absent. Aucune identité, adresse, valeur de token ou ligne brute conservée.
 - `ANTHROPIC_API_KEY` hôte : absente (vérification de présence seulement).
@@ -25,7 +25,7 @@ Documentation officielle consultée : [variables d'environnement Claude Code](ht
 
 - Construction depuis `images/worker.Dockerfile`, avec arguments exacts `CODEX_VERSION=0.165.0` et `CLAUDE_CODE_VERSION=2.1.140`.
 - Tag neuf, sans remplacer les tags existants : `agentsandbox-worker:qa-claude-2.1.140-codex-0.165.0-20261030`.
-- Docker explicite : `/opt/homebrew/bin/docker --host unix:///Users/louis/.docker/run/docker.sock`.
+- Docker explicite : `/opt/homebrew/bin/docker --host unix:///home/operator/.docker/run/docker.sock`.
 - Image : `sha256:d6b17dcb85e23a240fa0fef25e14247b117e62c5ce700712d5bef04573d1ae73`, plateforme `linux/arm64` (Docker Desktop sur macOS ARM64).
 - La construction a réussi. npm a signalé que le script postinstall du paquet Claude n'était pas couvert par `allowScripts`; malgré cela, le binaire embarqué répond correctement aux vérifications suivantes.
 - Sous Docker `network=none`, `user=1000:1000`, `cap-drop=ALL`, `no-new-privileges`, rootfs en lecture seule et tmpfs seulement pour `/home/agent` et `/tmp` : Claude `2.1.140`, Codex `0.165.0`, et les deux commandes `--help` terminent avec code 0. Les avertissements Codex sur les alias PATH non inscriptibles sont compatibles avec le rootfs readonly et n'empêchent pas `--version`/`--help`.

@@ -1,4 +1,4 @@
-    Checking agentsandbox v0.1.0 (/Users/louis/Documents/ai-guard/.worktrees/broker-service)
+    Checking agentsandbox v0.1.0 (/home/operator/Documents/ai-guard/.worktrees/broker-service)
 error: large size difference between variants
    --> src/broker/checkpoint.rs:106:9
     |

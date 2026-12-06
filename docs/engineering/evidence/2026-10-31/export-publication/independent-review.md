@@ -1,6 +1,6 @@
 # Revue indépendante — publication durable des exports
 
-31 octobre 2026. Lecture seule de `/Users/louis/Documents/ai-guard/.worktrees/broker-service`, delta contre `858f50e`. Périmètre : `src/workspace.rs`, `src/workspace/authorized.rs`, `src/control_fs.rs`, nouveau `src/workspace/export_durability_tests.rs`, test bootstrap de `tests/broker_enforcer.rs` ; lecture des coutures results/outbox pour vérifier les annonces de succès. Aucun Cargo, service, moteur, navigateur, fournisseur ou test exécuté ; aucun fichier du dépôt modifié.
+31 octobre 2026. Lecture seule de `/home/operator/Documents/ai-guard/.worktrees/broker-service`, delta contre `858f50e`. Périmètre : `src/workspace.rs`, `src/workspace/authorized.rs`, `src/control_fs.rs`, nouveau `src/workspace/export_durability_tests.rs`, test bootstrap de `tests/broker_enforcer.rs` ; lecture des coutures results/outbox pour vérifier les annonces de succès. Aucun Cargo, service, moteur, navigateur, fournisseur ou test exécuté ; aucun fichier du dépôt modifié.
 
 **Résultat : aucun défaut P0/P1 confirmé dans le gel examiné.** C’est une conclusion de revue statique ciblée, pas une approbation automatique, une preuve d’exécution ou une qualification de release. Aucun constat reproductible bloquant à transmettre. Les résultats Luna doivent rester des preuves distinctes.
 

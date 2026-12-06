@@ -1,6 +1,6 @@
 # P1 — point de mesure du coût durable Journal/Writer
 
-Date : 1 novembre 2026. Inspection en lecture seule de `/Users/louis/Documents/ai-guard/.worktrees/broker-service`, HEAD vérifié `b32711dcebbc0aea120f4aee88362db14428cb7a`. État Git initial vide. Aucun changement applicatif, test, Cargo, moteur, processus gardien, QA, credential, claim, volume ou fournisseur exécuté/interrogé. Cette note privée est l'unique livrable écrit. Elle n'établit aucune cause de H10 et ne propose aucune optimisation.
+Date : 1 novembre 2026. Inspection en lecture seule de `/home/operator/Documents/ai-guard/.worktrees/broker-service`, HEAD vérifié `b32711dcebbc0aea120f4aee88362db14428cb7a`. État Git initial vide. Aucun changement applicatif, test, Cargo, moteur, processus gardien, QA, credential, claim, volume ou fournisseur exécuté/interrogé. Cette note privée est l'unique livrable écrit. Elle n'établit aucune cause de H10 et ne propose aucune optimisation.
 
 ## Références lues
 

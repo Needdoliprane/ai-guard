@@ -25,7 +25,7 @@ Le test auteur a été copié dans `/tmp/ai-guard-review-runtime-terminal-probes
 Compilation rustc édition 2024 `--test` contre `target/debug/deps/libagentsandbox-881ad779dc7021e6.rlib` et les dépendances existantes tempfile/tokio/uuid ; exit 0. Exécution :
 
 ```text
-PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/Users/louis/.cargo/bin /tmp/ai-guard-review-runtime-terminal-probes --nocapture
+PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/home/operator/.cargo/bin /tmp/ai-guard-review-runtime-terminal-probes --nocapture
 case podman_stopped: FAIL
 case podman_unknown_exit: FAIL
 case fast_success: PASS

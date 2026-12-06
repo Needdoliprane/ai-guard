@@ -1,6 +1,6 @@
 # Revue indépendante ciblée — frontend des échecs broker
 
-Date locale : 1 novembre 2026. Checkout : `/Users/louis/Documents/ai-guard/.worktrees/broker-service`, branche `codex/broker-service`, HEAD observé `6c7b63ebcef4a92cadfc2ec95626033f48011576`.
+Date locale : 1 novembre 2026. Checkout : `/home/operator/Documents/ai-guard/.worktrees/broker-service`, branche `codex/broker-service`, HEAD observé `6c7b63ebcef4a92cadfc2ec95626033f48011576`.
 
 ## Périmètre et méthode
 

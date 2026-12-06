@@ -4,7 +4,7 @@ Date : 30 octobre 2026. Périmètre : UX, rendu, adaptation, clavier et maintien
 
 ## Contrats lus
 
-- `AGENTS.md` et `/Users/louis/.codex/RTK.md`.
+- `AGENTS.md` et `/home/operator/.codex/RTK.md`.
 - `docs/ui.md`, version contenant le contrat visuel du 30 octobre 2026.
 - `docs/engineering/{ARCHITECTURE_CONTRACT,CODING_RULES,PRODUCTION_READINESS,TEST_STRATEGY}.md`.
 - `.agents/skills/` absent du checkout : aucune prétention d'application d'un skill projet absent.

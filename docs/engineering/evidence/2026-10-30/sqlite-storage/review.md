@@ -4,7 +4,7 @@
 
 ## Méthode et limites
 
-Guidance lue : `/Users/louis/.agents/skills/security-audit/SKILL.md`, mode revue ciblée. Politique du dépôt, contrats d’architecture/code/tests/gates et `/tmp/ai-guard-audit-filesystem-delta.md` lus. Les skills projet `ai-guard-security-review` sont absents de `.agents/` et `.claude/` dans ce checkout ; leur chargement automatique n’est pas confirmé.
+Guidance lue : `/home/operator/.agents/skills/security-audit/SKILL.md`, mode revue ciblée. Politique du dépôt, contrats d’architecture/code/tests/gates et `/tmp/ai-guard-audit-filesystem-delta.md` lus. Les skills projet `ai-guard-security-review` sont absents de `.agents/` et `.claude/` dans ce checkout ; leur chargement automatique n’est pas confirmé.
 
 Lectures et recherches de sources uniquement ; aucun build, test, binaire cible, probe, moteur, base ou sidecar n’a été exécuté ou modifié par le reviewer. Aucun secret, service cloud ou PKI consulté. Le fichier du présent rapport est la seule écriture autorisée de cette revue. Le checkout est entièrement non suivi : aucun commit ne peut identifier le delta. Les empreintes des fichiers gelés seront ajoutées à la revue finale.
 

@@ -44,7 +44,7 @@ Sur macOS, mode022=0 ne suffit pas : une ACL étendue peut accorder des droits d
 
 Sur Linux POSIX ACL, les bits de groupe reflètent le mask limitant les named users/groups ; mode022=0 exclut leur write effectif. Cela ne qualifie pas automatiquement ACL NFSv4/SMB/FUSE ni un filesystem distant. Définir et tester la portée supportée ; pas de succès silencieux si l'inspection requise échoue. La recherche détaillée du reviewer est dans /tmp/ai-guard-invocation-acl-read-bounds.md.
 
-Stat local sans exécution : /opt/homebrew/Cellar/docker/29.2.1/bin est louis:admin755 ; son docker555. /Applications/Docker.app/Contents/Resources/bin est louis:staff755 ; docker755. La règle leaf022=0 reste donc compatible avec ces installations observées malgré leurs ancêtres admin775. Les ACL de ces feuilles doivent encore être inspectées lors de l'implémentation.
+Stat local sans exécution : /opt/homebrew/Cellar/docker/29.2.1/bin est operator:admin755 ; son docker555. /Applications/Docker.app/Contents/Resources/bin est operator:staff755 ; docker755. La règle leaf022=0 reste donc compatible avec ces installations observées malgré leurs ancêtres admin775. Les ACL de ces feuilles doivent encore être inspectées lors de l'implémentation.
 
 ## PATH helpers
 

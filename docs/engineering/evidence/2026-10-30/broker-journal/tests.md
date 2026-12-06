@@ -1,6 +1,6 @@
 # Broker private journal — Luna test evidence (updated)
 
-Worktree: `/Users/louis/Documents/ai-guard/.worktrees/broker-supervision`, base `3372150fdb99d8bc71700a33dd1d49c0e75c45b5`. Contract: `docs/engineering/BROKER_JOURNAL.md` SHA256 `090cf39e1acfd6dbddd52daeb48a5304c7f40b5612d0a699c6fa270d3f5eec28`. Core implementation manifest: `/tmp/ai-guard-broker-journal-implementation.md` SHA256 `776eae0828c6b1e6852b4ecdd865199abd2a5973578b3eab2fd63bc202130978`. Luna changed only `tests/broker_journal.rs` and `src/broker/journal/tests.rs`; no application implementation, docs, commit or push by Luna.
+Worktree: `/home/operator/Documents/ai-guard/.worktrees/broker-supervision`, base `3372150fdb99d8bc71700a33dd1d49c0e75c45b5`. Contract: `docs/engineering/BROKER_JOURNAL.md` SHA256 `090cf39e1acfd6dbddd52daeb48a5304c7f40b5612d0a699c6fa270d3f5eec28`. Core implementation manifest: `/tmp/ai-guard-broker-journal-implementation.md` SHA256 `776eae0828c6b1e6852b4ecdd865199abd2a5973578b3eab2fd63bc202130978`. Luna changed only `tests/broker_journal.rs` and `src/broker/journal/tests.rs`; no application implementation, docs, commit or push by Luna.
 
 ## Final integration coverage
 

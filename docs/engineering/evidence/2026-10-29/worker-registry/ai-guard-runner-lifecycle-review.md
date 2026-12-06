@@ -59,7 +59,7 @@ L2 — **Fixture initialement moins fidèle, corrigée dans la source ; suite ap
 
 ## Snapshot et méthode
 
-Instructions lues : AGENTS.md, RTK.md, ARCHITECTURE_CONTRACT, CODING_RULES, PRODUCTION_READINESS, TEST_STRATEGY et contrats tenancy/usage/recette. Skill `/Users/louis/.agents/skills/security-audit/SKILL.md` appliqué en guidance ciblée sous le périmètre et le format de revue attribués par le coordinateur, sans full audit. Les skills projet `.agents/skills/ai-guard-security-review` et `.claude/skills/ai-guard-security-review` sont absents ; chargement automatique non confirmé.
+Instructions lues : AGENTS.md, RTK.md, ARCHITECTURE_CONTRACT, CODING_RULES, PRODUCTION_READINESS, TEST_STRATEGY et contrats tenancy/usage/recette. Skill `/home/operator/.agents/skills/security-audit/SKILL.md` appliqué en guidance ciblée sous le périmètre et le format de revue attribués par le coordinateur, sans full audit. Les skills projet `.agents/skills/ai-guard-security-review` et `.claude/skills/ai-guard-security-review` sont absents ; chargement automatique non confirmé.
 
 `git status --short` montre les fichiers préexistants non suivis ; aucun diff de commit fiable n’est disponible. Les commandes du reviewer ont été des lectures `cat`, `sed`, `nl`, `rg`, `wc`, `git status`, des empreintes `shasum` et une consultation de source primaire publique. Le seul fichier écrit est ce rapport externe, à la destination attribuée.
 

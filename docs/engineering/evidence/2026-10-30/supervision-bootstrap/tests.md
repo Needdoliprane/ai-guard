@@ -2,13 +2,13 @@
 
 ## Périmètre
 
-Worktree `/Users/louis/Documents/ai-guard/.worktrees/broker-service`, branche `codex/broker-service`, base `f46a23ecb8d17f098d325c017536e7c8a146ed83`. Les fichiers de test possédés pour ce lot sont `tests/supervision_bootstrap.rs` et, sur autorisation distincte, la préparation du clone dans `tests/supervision_store.rs`. Aucun code applicatif n’a été modifié par ce testeur.
+Worktree `/home/operator/Documents/ai-guard/.worktrees/broker-service`, branche `codex/broker-service`, base `f46a23ecb8d17f098d325c017536e7c8a146ed83`. Les fichiers de test possédés pour ce lot sont `tests/supervision_bootstrap.rs` et, sur autorisation distincte, la préparation du clone dans `tests/supervision_store.rs`. Aucun code applicatif n’a été modifié par ce testeur.
 
 Les tests utilisent SQLite temporaires, le vrai binaire gateway et des identités synthétiques. Aucun `.env` ou credential réel n’a été consulté. Les enfants gateway sont détenus par un guard RAII avec arrêt et attente bornés, y compris lors d’une assertion en panique.
 
 ## RED avant implémentation
 
-1. Première commande library : `CARGO_TARGET_DIR=/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target cargo test --locked --test supervision_bootstrap`.
+1. Première commande library : `CARGO_TARGET_DIR=/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target cargo test --locked --test supervision_bootstrap`.
 
 Résultat : échec de compilation attendu, 4 erreurs E0599 car `Store::create_supervised_for_tenant` était absent. Code 101, aucun test exécuté ; ce n’était pas un constat de défaut runtime. Logs/manifeste : `/tmp/ai-guard-supervision-bootstrap-red-20261030/`. Test SHA au RED : `6ea8ab876cbe5e067bdad2287b01e799071c5f965524d6831bd72fa3079265a8`; `src/audit.rs` `112b1044b2be813f47a3ab6adcfda94942fee05702bbb04d57313b99dfe877a3`; `src/main.rs` `48d73be68241017ef27ce36fd52a4ede72920f5f61ea0c7310fce4cd196893c1`.
 
@@ -16,7 +16,7 @@ Résultat : échec de compilation attendu, 4 erreurs E0599 car `Store::create_su
 
 ## Cible bootstrap finale après gel app
 
-Commande : `CARGO_TARGET_DIR=/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target cargo test --locked --test supervision_bootstrap`.
+Commande : `CARGO_TARGET_DIR=/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target cargo test --locked --test supervision_bootstrap`.
 
 Résultat final : **7 PASS, 0 FAIL, 1 ignored helper**. Le helper enfant F_GETLK/`PRAGMA journal_mode=DELETE` est explicitement invoqué par les tests parents avant et immédiatement après les refus ciblés ; il n’est pas compté comme réussite produit. Dans le refus factory, le probe post-refus est la première action après `Err`, avant tout appel Store. Le probe du retry CLI suit aussi immédiatement le processus refusé.
 

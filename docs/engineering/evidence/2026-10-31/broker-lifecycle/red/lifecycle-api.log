@@ -1,4 +1,4 @@
-   Compiling agentsandbox v0.1.0 (/Users/louis/Documents/ai-guard/.worktrees/broker-service)
+   Compiling agentsandbox v0.1.0 (/home/operator/Documents/ai-guard/.worktrees/broker-service)
 error[E0432]: unresolved imports `agentsandbox::broker::journal::JournalEntryKindV1`, `agentsandbox::broker::journal::JournalEntryV1`, `agentsandbox::broker::journal::JournalPageV1`, `agentsandbox::broker::journal::JournalStatusV1`, `agentsandbox::broker::journal::RejectionCodeV1`, `agentsandbox::broker::journal::RejectionPhaseV1`, `agentsandbox::broker::journal::RejectionReceiptV1`, `agentsandbox::broker::lifecycle`
  --> tests/broker_lifecycle.rs:5:58
   |

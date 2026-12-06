@@ -2,7 +2,7 @@
 
 État final : revue ciblée CLOSE, sans constat bloquant résiduel sur code, oracles, documentation ou preuves du périmètre annoncé. Aucun test exécuté par le reviewer.
 
-Base vérifiée `537f8d2c072139bb4ced0f3b7bd385f15fb1e9dd`, worktree `/Users/louis/Documents/ai-guard/.worktrees/broker-supervision`. Fichier externe privé0600. Revue source uniquement ; aucun test/cargo/runtime/modèle, édition du dépôt ou commit exécuté par le reviewer.
+Base vérifiée `537f8d2c072139bb4ced0f3b7bd385f15fb1e9dd`, worktree `/home/operator/Documents/ai-guard/.worktrees/broker-supervision`. Fichier externe privé0600. Revue source uniquement ; aucun test/cargo/runtime/modèle, édition du dépôt ou commit exécuté par le reviewer.
 
 ## Verdict source initial
 

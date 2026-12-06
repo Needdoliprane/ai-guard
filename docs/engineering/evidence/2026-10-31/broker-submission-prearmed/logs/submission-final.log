@@ -1,6 +1,6 @@
-   Compiling agentsandbox v0.1.0 (/Users/louis/Documents/ai-guard/.worktrees/broker-service)
+   Compiling agentsandbox v0.1.0 (/home/operator/Documents/ai-guard/.worktrees/broker-service)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.48s
-     Running tests/broker_submission.rs (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/broker_submission-2d92589cd3064760)
+     Running tests/broker_submission.rs (/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/broker_submission-2d92589cd3064760)
 
 running 5 tests
 test excessive_control_literals_fail_before_filesystem_access ... ok

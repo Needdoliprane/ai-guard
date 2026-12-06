@@ -16,7 +16,7 @@ La transaction centrale `CancelReserved` libère le quota **avant** l'ACK du che
 
 ## Validation ciblée
 
-Exécution par Luna sur macOS ARM64, Rust/Cargo1.99.1, cache `CARGO_TARGET_DIR=/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target`. Les commandes suivantes sont exécutées depuis la racine du worktree.
+Exécution par Luna sur macOS ARM64, Rust/Cargo1.99.1, cache `CARGO_TARGET_DIR=/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target`. Les commandes suivantes sont exécutées depuis la racine du worktree.
 
 | Commande | Résultat final constaté |
 |---|---|

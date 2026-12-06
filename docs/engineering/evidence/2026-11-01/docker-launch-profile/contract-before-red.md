@@ -1,6 +1,6 @@
 # Contrat proposé — profil Docker minimal figé au parent accepté
 
-1 novembre2026. Checkout exclusif `/Users/louis/Documents/ai-guard/.worktrees/docker-launch-profile`, branche `codex/docker-launch-profile`, HEAD `82f00d751ed233e1282505000891bad49164ffd0`, état initial propre. Lecture de AGENTS, architecture/règles, BROKER_JOURNAL, BROKER_SUPERVISION, gates/stratégie et `/tmp/ai-guard-d5-launch-profile-design.md`. Aucun source modifié, Cargo/test/build, réseau/moteur/fournisseur, configuration Docker, `.env` ou credential réel ouvert. Le worktree broker-service est hors périmètre.
+1 novembre2026. Checkout exclusif `/home/operator/Documents/ai-guard/.worktrees/docker-launch-profile`, branche `codex/docker-launch-profile`, HEAD `82f00d751ed233e1282505000891bad49164ffd0`, état initial propre. Lecture de AGENTS, architecture/règles, BROKER_JOURNAL, BROKER_SUPERVISION, gates/stratégie et `/tmp/ai-guard-d5-launch-profile-design.md`. Aucun source modifié, Cargo/test/build, réseau/moteur/fournisseur, configuration Docker, `.env` ou credential réel ouvert. Le worktree broker-service est hors périmètre.
 
 Cette note est un contrat à approuver avant code. Tous les noms marqués « proposé » sont nouveaux ; ils ne décrivent pas une API déjà livrée. Le profil ne constitue ni témoin de complétion D5, ni fencing, ni retrait de slot, ni nouvelle autorisation métier.
 

@@ -1,6 +1,6 @@
 # Revue indépendante ciblée — registre, API et identité du dashboard
 
-29 octobre 2026 ; `/Users/louis/Documents/ai-guard`. Revue en lecture seule avec `security-audit` en guidance ciblée. Aucun test, build, processus cible, navigateur, moteur, endpoint ou service distant exécuté par ce reviewer. Aucun fichier du dépôt modifié. Les seules écritures du reviewer sont ce rapport demandé, hors dépôt. Le checkout n’a aucun `HEAD` et son contenu est non suivi ; les empreintes ci-dessous identifient les sources réellement lues.
+29 octobre 2026 ; `/home/operator/Documents/ai-guard`. Revue en lecture seule avec `security-audit` en guidance ciblée. Aucun test, build, processus cible, navigateur, moteur, endpoint ou service distant exécuté par ce reviewer. Aucun fichier du dépôt modifié. Les seules écritures du reviewer sont ce rapport demandé, hors dépôt. Le checkout n’a aucun `HEAD` et son contenu est non suivi ; les empreintes ci-dessous identifient les sources réellement lues.
 
 AGENTS.md, RTK.md, ARCHITECTURE_CONTRACT, CODING_RULES, PRODUCTION_READINESS, TEST_STRATEGY, CLOUD_TENANCY, USAGE_METERING et LOCAL_CLOUD_TESTS lus. Le skill projet `ai-guard-security-review` est absent de `.agents/skills` et `.claude/skills` ; chargement automatique non confirmé. Il ne s’agit ni d’un audit exhaustif ni d’une qualification production.
 

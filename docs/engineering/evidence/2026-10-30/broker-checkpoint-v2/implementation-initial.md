@@ -1,6 +1,6 @@
 # Checkpoint broker V2 — rapport d'implémentation
 
-Base `3e2cffa86c0d0c4784507e78f289419a9e39890f`, worktree `/Users/louis/Documents/ai-guard/.worktrees/broker-service`. Contrat actif : section checkpoint V2 de `docs/engineering/IMPLEMENTATION_PLAN.md` et corrections de revue `/tmp/ai-guard-broker-checkpoint-v2-design-review.md`. RED root/Luna : RC101, module checkpoint/advance_supervised/getter absents, aucun test exécuté lors de ce RED. Aucun commit par cet agent.
+Base `3e2cffa86c0d0c4784507e78f289419a9e39890f`, worktree `/home/operator/Documents/ai-guard/.worktrees/broker-service`. Contrat actif : section checkpoint V2 de `docs/engineering/IMPLEMENTATION_PLAN.md` et corrections de revue `/tmp/ai-guard-broker-checkpoint-v2-design-review.md`. RED root/Luna : RC101, module checkpoint/advance_supervised/getter absents, aucun test exécuté lors de ce RED. Aucun commit par cet agent.
 
 ## Sources possédées et gel 1
 

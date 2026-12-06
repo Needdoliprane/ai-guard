@@ -10,7 +10,7 @@ Ce PASS ne vaut pas qualification du Dockerfile multi-stage complet, d’un work
 
 ## Source et environnement
 
-- Worktree `/Users/louis/Documents/ai-guard/.worktrees/broker-service`, base `f46a23e`; changements préexistants préservés, aucun fichier du dépôt édité.
+- Worktree `/home/operator/Documents/ai-guard/.worktrees/broker-service`, base `f46a23e`; changements préexistants préservés, aucun fichier du dépôt édité.
 - Archive source figée SHA-256 `79407466e2f2417389e7d32faad67207349959024f82080d61c07990a8339275`.
 - Manifeste112 SHA-256 `10d581fd0e445e9d3647e17b59b098245ea401d1d1b32619eb7f9cbbf4e44a68`; vérifié avant build et recopié depuis le builder arrêté avec **112/112 entrées conformes**. Contexte build isolé : ces 112 sources plus `policies/default.json`; aucun `.env` ou credential réel.
 - Docker serveur `29.9.2`, client `29.2.1`; daemon Linux/aarch64, noyau VM `7.0.14-linuxkit`.

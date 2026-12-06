@@ -1,6 +1,6 @@
 # Revue ciblée — bootstrap explicite Store3 frais
 
-Worktree `/Users/louis/Documents/ai-guard/.worktrees/broker-service`, base vérifiée `f46a23ecb8d17f098d325c017536e7c8a146ed83`. Revue en lecture seule, hors audit global/Daybreak. Aucun test/cargo/moteur/modèle exécuté par le reviewer et aucun fichier du dépôt modifié. Cette note externe est privée0600.
+Worktree `/home/operator/Documents/ai-guard/.worktrees/broker-service`, base vérifiée `f46a23ecb8d17f098d325c017536e7c8a146ed83`. Revue en lecture seule, hors audit global/Daybreak. Aucun test/cargo/moteur/modèle exécuté par le reviewer et aucun fichier du dépôt modifié. Cette note externe est privée0600.
 
 Politiques lues : AGENTS/RTK, ARCHITECTURE_CONTRACT, CODING_RULES, PRODUCTION_READINESS, TEST_STRATEGY, contrat actif IMPLEMENTATION_PLAN et contrats tenancy/recette/usage. Skills projet .agents/.claude absents dans ce checkout ; aucune invocation automatique projet prétendue.
 

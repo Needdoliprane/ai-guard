@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
-const require = createRequire('/Users/louis/.npm/_npx/9833c18b2d85bc59/node_modules/');
+const require = createRequire('/home/operator/.npm/_npx/9833c18b2d85bc59/node_modules/');
 const { chromium } = require('playwright');
 const origin = 'http://127.0.0.1:48400';
 const output = new URL('./captures/', import.meta.url);
@@ -20,7 +20,7 @@ try {
   browser=await chromium.launch({executablePath:'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true});
   const served=await fetch(origin+'/favicon.svg?v=ovpt-20261030',{redirect:'error'});
   assert.equal(served.status,200);
-  assert.equal(await served.text(),await readFile('/Users/louis/Documents/ai-guard/front/dist/favicon.svg','utf8'));
+  assert.equal(await served.text(),await readFile('/home/operator/Documents/ai-guard/front/dist/favicon.svg','utf8'));
   for (const theme of ['light','dark']) {
     const context=await browser.newContext({viewport:{width:320,height:568},colorScheme:theme,reducedMotion:'reduce',serviceWorkers:'block'});
     await context.route('**/*',r=>new URL(r.request().url()).origin===origin?r.continue():r.abort());

@@ -22,7 +22,7 @@ Les processus du même UID, root, les administrateurs moteur/stockage et les cha
 
 ## Commandes et résultats constatés
 
-Environnement : `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, macOS 27.2 build 26B123, ARM64 ; racine APFS locale. PATH de validation explicite : `/Users/louis/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin` (le PATH hérité omettait les outils système).
+Environnement : `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, macOS 27.2 build 26B123, ARM64 ; racine APFS locale. PATH de validation explicite : `/home/operator/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin` (le PATH hérité omettait les outils système).
 
 - **RED constaté** : les tests ont été écrits avant le nouveau module ; `cargo test --locked --test control_fs` échoue avec E0432, API absente. Le même premier essai révélait aussi `cc`/`xcrun` absents du PATH ; correction du PATH pour les validations suivantes. Cette phase démontre l'API manquante, pas une exploitation de l'ancien code.
 - **RED comportemental constaté** pour `absolute_path` : deux tests ajoutés avant son implémentation, stub refusant ; `cargo test --locked --test control_fs absolute_paths_` → 2 FAILED attendus avec « normalization is not implemented ». Après implémentation → GREEN.

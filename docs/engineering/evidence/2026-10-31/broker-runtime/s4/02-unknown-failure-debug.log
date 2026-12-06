@@ -1,5 +1,5 @@
     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.44s
-     Running unittests src/lib.rs (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/agentsandbox-31f20f78acafd423)
+     Running unittests src/lib.rs (/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/agentsandbox-31f20f78acafd423)
 
 running 1 test
 test runner::broker::executor::journal::tests::unknown_failure_is_durable_public_and_opaque_without_runtime_authority has been running for over 60 seconds

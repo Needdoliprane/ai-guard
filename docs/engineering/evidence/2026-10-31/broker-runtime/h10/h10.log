@@ -1,5 +1,5 @@
     Finished `release` profile [optimized] target(s) in 0.59s
-     Running tests/broker_runtime.rs (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target/release/deps/broker_runtime-0887fbc2c5518ee2)
+     Running tests/broker_runtime.rs (/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target/release/deps/broker_runtime-0887fbc2c5518ee2)
 
 running 1 test
 retained broker runtime evidence: /private/tmp/br-euAmXg

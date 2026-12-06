@@ -1,6 +1,6 @@
 # Revue indépendante — préparation broker et transport préarmé
 
-31 octobre 2026. Worktree exclusif `/Users/louis/Documents/ai-guard/.worktrees/broker-service`, base `7098e204a91182229c1a67bc8017271cb3d20918`. Lecture de code, contrats, oracles et logs ; aucun Cargo, test, moteur, modèle ou changement du dépôt par le reviewer. Les rapports détaillés privés sont `/tmp/ai-guard-broker-submission-review.md` et `/tmp/ai-guard-broker-runtime-review.md`.
+31 octobre 2026. Worktree exclusif `/home/operator/Documents/ai-guard/.worktrees/broker-service`, base `7098e204a91182229c1a67bc8017271cb3d20918`. Lecture de code, contrats, oracles et logs ; aucun Cargo, test, moteur, modèle ou changement du dépôt par le reviewer. Les rapports détaillés privés sont `/tmp/ai-guard-broker-submission-review.md` et `/tmp/ai-guard-broker-runtime-review.md`.
 
 ## Périmètre et gels
 

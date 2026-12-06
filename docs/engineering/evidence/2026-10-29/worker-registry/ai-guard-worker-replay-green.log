@@ -1,4 +1,4 @@
-   Compiling agentsandbox v0.1.0 (/Users/louis/Documents/ai-guard)
+   Compiling agentsandbox v0.1.0 (/home/operator/Documents/ai-guard)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.45s
      Running tests/control_migration.rs (target/debug/deps/control_migration-b8abfb1630b0634e)
 

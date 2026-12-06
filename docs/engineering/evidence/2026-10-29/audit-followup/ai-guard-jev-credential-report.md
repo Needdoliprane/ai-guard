@@ -6,12 +6,12 @@ Lot correctif Rust borné, réalisé le 29 octobre 2026. Il ne modifie ni les qu
 
 Une même valeur pouvait être utilisée à la fois comme clé Jev, destinée à un tiers, et comme credential runner ou viewer du gateway. L’initialisation publiait alors les projections correspondantes ; le gateway démarrait avec cette configuration. Le registre vérifiait déjà l’unicité des credentials de contrôle entre tenants, mais la clé Jev n’entrait pas dans cette validation.
 
-- [src/jev.rs:8](/Users/louis/Documents/ai-guard/src/jev.rs:8) ajoute un validateur commun minimal. Il refuse l’égalité avec n’importe quel credential runner/viewer fourni, sans inclure une valeur, un hash ou un identifiant de fichier dans le diagnostic.
-- [src/operations.rs:420](/Users/louis/Documents/ai-guard/src/operations.rs:420) vérifie le triplet après lecture des sources, avant validation/publication des projections. Un refus ne remplace aucun contenu ou inode source/projection existant. Les ajustements de modes déjà appliqués par `source` restent identiques ; aucune clé n’est tournée.
-- [src/main.rs:206](/Users/louis/Documents/ai-guard/src/main.rs:206) vérifie la clé Jev contre **tous** les credentials déjà lus, avant `JevClient::new`, l’ouverture des Stores et le service HTTP. La collecte précédente couvre aussi les tenants suivants du registre ; aucun arrêt au tenant A.
+- [src/jev.rs:8](/home/operator/Documents/ai-guard/src/jev.rs:8) ajoute un validateur commun minimal. Il refuse l’égalité avec n’importe quel credential runner/viewer fourni, sans inclure une valeur, un hash ou un identifiant de fichier dans le diagnostic.
+- [src/operations.rs:420](/home/operator/Documents/ai-guard/src/operations.rs:420) vérifie le triplet après lecture des sources, avant validation/publication des projections. Un refus ne remplace aucun contenu ou inode source/projection existant. Les ajustements de modes déjà appliqués par `source` restent identiques ; aucune clé n’est tournée.
+- [src/main.rs:206](/home/operator/Documents/ai-guard/src/main.rs:206) vérifie la clé Jev contre **tous** les credentials déjà lus, avant `JevClient::new`, l’ouverture des Stores et le service HTTP. La collecte précédente couvre aussi les tenants suivants du registre ; aucun arrêt au tenant A.
 - `src/gateway_config.rs` reste inchangé : ses contrôles d’identités et d’unicité restent utiles, et sa liste complète alimente déjà le contrôle commun.
-- [tests/runtime_operations.rs](/Users/louis/Documents/ai-guard/tests/runtime_operations.rs) vérifie le refus Jev=runner/viewer et la préservation du contenu/inode des six fichiers existants, ainsi qu’une réinitialisation conservant une clé Jev distincte.
-- [tests/jev_credentials.rs](/Users/louis/Documents/ai-guard/tests/jev_credentials.rs) exécute le vrai binaire sur des configurations temporaires : refus local runner/viewer, refus du runner/viewer du second tenant, démarrage positif avec Jev distinct et healthz local. Les refus ne créent aucune base tenant. stdout/stderr ne contiennent aucun des credentials factices.
+- [tests/runtime_operations.rs](/home/operator/Documents/ai-guard/tests/runtime_operations.rs) vérifie le refus Jev=runner/viewer et la préservation du contenu/inode des six fichiers existants, ainsi qu’une réinitialisation conservant une clé Jev distincte.
+- [tests/jev_credentials.rs](/home/operator/Documents/ai-guard/tests/jev_credentials.rs) exécute le vrai binaire sur des configurations temporaires : refus local runner/viewer, refus du runner/viewer du second tenant, démarrage positif avec Jev distinct et healthz local. Les refus ne créent aucune base tenant. stdout/stderr ne contiennent aucun des credentials factices.
 
 Le diagnostic de collision est : `Jev key must be distinct from all runner and viewer credentials; existing values were not changed`. Les lecteurs existants normalisent les espaces de bord avant la comparaison. Il s’agit d’une égalité de valeurs, indépendamment des chemins de fichiers choisis.
 
@@ -27,7 +27,7 @@ Le diagnostic de collision est : `Jev key must be distinct from all runner and v
 | Clippy ciblé | `CARGO_INCREMENTAL=0 cargo clippy --offline --locked --bin agentsandbox --test jev_credentials --test runtime_operations -- -D warnings` | **PASS**, exit 0, aucune alerte. |
 | Format owned | `rustfmt --edition 2024 --config skip_children=true --check src/jev.rs src/main.rs src/operations.rs tests/runtime_operations.rs tests/jev_credentials.rs` | **PASS**, exit 0. Aucun autre module n’a été reformaté. |
 
-Les commandes utilisent le PATH explicite de l’assignation avec `/Users/louis/.cargo/bin` en tête. `--offline --locked` interdit une résolution/téléchargement de nouvelles dépendances. Aucune dépendance ni outil installé.
+Les commandes utilisent le PATH explicite de l’assignation avec `/home/operator/.cargo/bin` en tête. `--offline --locked` interdit une résolution/téléchargement de nouvelles dépendances. Aucune dépendance ni outil installé.
 
 Logs bruts conservés : [RED](/tmp/ai-guard-jev-credential-red.log), [GREEN](/tmp/ai-guard-jev-credential-green.log), [Clippy](/tmp/ai-guard-jev-credential-clippy.log), [format](/tmp/ai-guard-jev-credential-fmt.log). **21 tests distincts PASS**, pas 35 : le log GREEN conserve aussi le premier passage des 14 tests d’intégration, sans le compter deux fois.
 

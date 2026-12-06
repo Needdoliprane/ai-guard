@@ -1,6 +1,6 @@
-   Compiling agentsandbox v0.1.0 (/Users/louis/Documents/ai-guard/.worktrees/broker-service)
+   Compiling agentsandbox v0.1.0 (/home/operator/Documents/ai-guard/.worktrees/broker-service)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 42.75s
-     Running tests/broker_lifecycle.rs (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/broker_lifecycle-4bb0d0edb4b98a55)
+     Running tests/broker_lifecycle.rs (/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/broker_lifecycle-4bb0d0edb4b98a55)
 
 running 1 test
 test lifecycle_wire_context_replay_caps_and_legacy_approval_boundaries ... ok

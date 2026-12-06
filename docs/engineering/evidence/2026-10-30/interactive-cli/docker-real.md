@@ -32,17 +32,17 @@ Les octets PTY ne sont jamais imprimés comme transcript. Le PTY isolé ne touch
 L’image construite est déjà disponible. Pour rejouer le build sans contexte de dépôt complet :
 
 ```sh
-/opt/homebrew/bin/docker --host unix:///Users/louis/.docker/run/docker.sock image inspect --format '{{.Id}}' agentsandbox-worker:qualification-20261029-runtime-resume-9be5e984
+/opt/homebrew/bin/docker --host unix:///home/operator/.docker/run/docker.sock image inspect --format '{{.Id}}' agentsandbox-worker:qualification-20261029-runtime-resume-9be5e984
 # doit égaler sha256:7c64760cc4a5f29a40685cae2451afed914ce81671601166792cd087beab9db6
-/opt/homebrew/bin/docker --host unix:///Users/louis/.docker/run/docker.sock build --pull=false --network=none --file /tmp/ai-guard-interactive-build.Y6S2Wn/interactive.Dockerfile --tag agentsandbox-worker:interactive-qa-20261030 /tmp/ai-guard-interactive-build.Y6S2Wn
-/opt/homebrew/bin/docker --host unix:///Users/louis/.docker/run/docker.sock image inspect --format '{{.Id}}' agentsandbox-worker:interactive-qa-20261030
+/opt/homebrew/bin/docker --host unix:///home/operator/.docker/run/docker.sock build --pull=false --network=none --file /tmp/ai-guard-interactive-build.Y6S2Wn/interactive.Dockerfile --tag agentsandbox-worker:interactive-qa-20261030 /tmp/ai-guard-interactive-build.Y6S2Wn
+/opt/homebrew/bin/docker --host unix:///home/operator/.docker/run/docker.sock image inspect --format '{{.Id}}' agentsandbox-worker:interactive-qa-20261030
 ```
 
 Puis, après autorisation explicite des deux runs :
 
 ```sh
-export PATH=/opt/homebrew/bin:/Users/louis/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin
-AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///Users/louis/.docker/run/docker.sock \
+export PATH=/opt/homebrew/bin:/home/operator/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin
+AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///home/operator/.docker/run/docker.sock \
 AGENTSANDBOX_TEST_INTERACTIVE_IMAGE=agentsandbox-worker:interactive-qa-20261030 \
 CARGO_INCREMENTAL=0 cargo test --locked --release --test runtime_interactive -- --ignored
 ```
@@ -72,7 +72,7 @@ Préconditions juste avant l’exécution : SHA-256 `src/runtime/terminal.rs`=`8
 Commande exacte lancée :
 
 ```sh
-PATH=/opt/homebrew/bin:/Users/louis/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///Users/louis/.docker/run/docker.sock AGENTSANDBOX_TEST_INTERACTIVE_IMAGE=agentsandbox-worker:interactive-qa-20261030 CARGO_INCREMENTAL=0 cargo test --locked --release --test runtime_interactive docker_interactive_cli_forwards_tty_input_resize_and_worker_exit -- --ignored --exact --nocapture
+PATH=/opt/homebrew/bin:/home/operator/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///home/operator/.docker/run/docker.sock AGENTSANDBOX_TEST_INTERACTIVE_IMAGE=agentsandbox-worker:interactive-qa-20261030 CARGO_INCREMENTAL=0 cargo test --locked --release --test runtime_interactive docker_interactive_cli_forwards_tty_input_resize_and_worker_exit -- --ignored --exact --nocapture
 ```
 
 Résultat : **FAIL**, 1 test, 100.09 s. L’assertion du harnais n’a jamais vu `PROBE_READY` pendant son délai clavier de 100 s. L’erreur finale affichée est `could not verify restored PTY termios`; le chemin actuel de `run_on_pty` peut faire primer cette erreur de vérification sur l’erreur initiale de l’action clavier. Cette tentative ne prouve donc pas pourquoi le worker n’a pas atteint son probe; phase observée : après admission/import/claim, avant démarrage effectif du processus worker.
@@ -119,7 +119,7 @@ Les préconditions étaient exactement celles du root : terminal=`5eef5abec5b351
 Commande exacte :
 
 ```sh
-PATH=/opt/homebrew/bin:/Users/louis/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///Users/louis/.docker/run/docker.sock AGENTSANDBOX_TEST_INTERACTIVE_IMAGE=agentsandbox-worker:interactive-qa-20261030 CARGO_INCREMENTAL=0 cargo test --locked --release --test runtime_interactive docker_interactive_cli_forwards_tty_input_resize_and_worker_exit -- --ignored --exact --nocapture
+PATH=/opt/homebrew/bin:/home/operator/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///home/operator/.docker/run/docker.sock AGENTSANDBOX_TEST_INTERACTIVE_IMAGE=agentsandbox-worker:interactive-qa-20261030 CARGO_INCREMENTAL=0 cargo test --locked --release --test runtime_interactive docker_interactive_cli_forwards_tty_input_resize_and_worker_exit -- --ignored --exact --nocapture
 ```
 
 Le test n’a pas terminé après plus de 6 minutes. Sur autorisation du root, le seul PID du test `89040` a été re-vérifié (binaire `target/release/deps/runtime_interactive-42ebfff7c42912ea`, filtre exact du premier cas), puis envoyé SIGTERM; Cargo s’est terminé naturellement avec le résultat signal 15. Aucun autre PID ni processus runtime n’a été arrêté. Un sample d’une seconde du PID montrait `__wait4` sur le thread du test, mais les symboles release ne permettent pas d’identifier la fonction Rust exacte. Le driver et le broker n’étaient plus présents.
@@ -139,7 +139,7 @@ Aucun deuxième test, stop/rm manuel, provider ou autre moteur n’a été lanc�
 Commande exacte :
 
 ```sh
-PATH=/Users/louis/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin CARGO_INCREMENTAL=0 cargo test --locked --release --test runtime_interactive local_pty_host_driver_help_smoke -- --exact --nocapture
+PATH=/home/operator/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin CARGO_INCREMENTAL=0 cargo test --locked --release --test runtime_interactive local_pty_host_driver_help_smoke -- --exact --nocapture
 ```
 
 Résultat **PASS** en 0,34 s (un test). Phases scalaires observées : `driver_started` PID `93980`; `broker_status` code 0 / aucun signal; drain terminé avec 1672 octets privés; termios vérifié PASS avant `ack_sent`; `driver_wait_complete exited=true`; smoke terminé PASS. Aucun contenu capturé/transcript n’a été affiché. Le test vérifie également le marqueur `Usage:` sans l’imprimer.
@@ -155,7 +155,7 @@ Après vérification préalable des empreintes produit (`terminal.rs`=`5eef5abec
 Commande exacte :
 
 ```sh
-PATH=/opt/homebrew/bin:/Users/louis/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///Users/louis/.docker/run/docker.sock AGENTSANDBOX_TEST_INTERACTIVE_IMAGE=agentsandbox-worker:interactive-qa-20261030 CARGO_INCREMENTAL=0 cargo test --locked --release --test runtime_interactive docker_interactive_cli_forwards_tty_input_resize_and_worker_exit -- --ignored --exact --nocapture
+PATH=/opt/homebrew/bin:/home/operator/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///home/operator/.docker/run/docker.sock AGENTSANDBOX_TEST_INTERACTIVE_IMAGE=agentsandbox-worker:interactive-qa-20261030 CARGO_INCREMENTAL=0 cargo test --locked --release --test runtime_interactive docker_interactive_cli_forwards_tty_input_resize_and_worker_exit -- --ignored --exact --nocapture
 ```
 
 Résultat **PASS**, 1 test, 12,89 s. Dossier privé conservé : `/var/folders/ny/3tnyr3194xq7zt80kp9_g5bm0000gn/T/ai-guard-interactive-rG4fBR`. Identifiants scalaires lus des colonnes dédiées SQLite : session `5d28f56a-352a-484f-a0af-4a30d780e9b7`, worker `9dbe3447-96af-4dec-8de2-cda01cfaa858`, CID `b7cf436ce49ea8a9b9d1b31c6a1e3e13f1c183d12836d68203db25597fbe177f`. État terminal, quota retenu `0`; une allocation, 25 événements; `PRAGMA integrity_check=ok`. Phases PTY : driver PID `94540`; broker code 1 (échec CLI attendu pour le code worker 7); capture privée drainée (783 octets, aucun transcript imprimé); termios restauré PASS avant ACK; driver sorti normalement. Assertions du test : saisie clavier acquittée, isatty fd0/1/2, taille initiale 80×24 puis 120×40 observée par le worker, worker exit 7 conservé comme échec CLI, séquences terminal dangereuses filtrées avant autorisation de sortie du helper, une allocation observée non facturable, quota libéré après ACK, audit valide après réouverture et projet source inchangé. La sortie de test confirme toutes ces assertions.
@@ -169,7 +169,7 @@ Préchecks effectués avant lancement : terminal=`5eef5abec5b351a079b7aa11badc46
 Commande exacte :
 
 ```sh
-PATH=/opt/homebrew/bin:/Users/louis/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///Users/louis/.docker/run/docker.sock AGENTSANDBOX_TEST_INTERACTIVE_IMAGE=agentsandbox-worker:interactive-qa-20261030 CARGO_INCREMENTAL=0 cargo test --locked --release --test runtime_interactive docker_interactive_double_ctrl_x_stops_only_the_owned_worker -- --ignored --exact --nocapture
+PATH=/opt/homebrew/bin:/home/operator/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///home/operator/.docker/run/docker.sock AGENTSANDBOX_TEST_INTERACTIVE_IMAGE=agentsandbox-worker:interactive-qa-20261030 CARGO_INCREMENTAL=0 cargo test --locked --release --test runtime_interactive docker_interactive_double_ctrl_x_stops_only_the_owned_worker -- --ignored --exact --nocapture
 ```
 
 Résultat **PASS**, 1 test, 13,90 s, le 2026-10-30 vers 10:38 CET (mtime de la base QA 10:38:29 CET). Dossier privé conservé : `/var/folders/ny/3tnyr3194xq7zt80kp9_g5bm0000gn/T/ai-guard-interactive-hvjuJb`. Identifiants scalaires depuis les colonnes dédiées SQLite : session `f13b97b2-eab6-4ac7-9cba-4ca60bcdffbc`, worker `7638fc7c-5a36-4246-b178-c38ead1745ce`, CID `244730457fed800a3ab5fd5fad2215acaa3c386aa3cef60d8692fb0915245d24`. État terminal, quota retenu `0`; une allocation et 25 événements; `PRAGMA integrity_check=ok`. Le test a rouvert le Store et validé l’audit applicatif.
@@ -187,7 +187,7 @@ Vérifications autorisées terminées : rustfmt du helper, `cargo test --locked 
 Base vérifiée avant build : `agentsandbox-worker:qualification-20261029-runtime-resume-9be5e984` = `sha256:7c64760cc4a5f29a40685cae2451afed914ce81671601166792cd087beab9db6`. L’ancienne image de qualification exit7/Ctrl-X est restée inchangée : `agentsandbox-worker:interactive-qa-20261030` = `sha256:ea216cf78c8e34275fc9e3a7cf309231c151b9653253a86f65875a261ec15588`. Un premier build local sans pull/réseau a échoué uniquement car `Read` n’était pas importé pour `read_exact`; l’import a été corrigé, puis le build suivant a réussi :
 
 ```sh
-PATH=/opt/homebrew/bin:/Users/louis/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin /opt/homebrew/bin/docker --host unix:///Users/louis/.docker/run/docker.sock build --pull=false --network=none --file tests/runtime_fixtures/interactive.Dockerfile --tag agentsandbox-worker:interactive-raw-keys-qa-20261030 tests/runtime_fixtures
+PATH=/opt/homebrew/bin:/home/operator/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin /opt/homebrew/bin/docker --host unix:///home/operator/.docker/run/docker.sock build --pull=false --network=none --file tests/runtime_fixtures/interactive.Dockerfile --tag agentsandbox-worker:interactive-raw-keys-qa-20261030 tests/runtime_fixtures
 ```
 
 Nouvelle image probe uniquement, aucun conteneur démarré : `agentsandbox-worker:interactive-raw-keys-qa-20261030` = `sha256:c16828672d0e01049b91b8bbe3d993e213eff7557076a9552908dd24d1e795bb`. Le test et helper finaux ont les SHA-256 `tests/runtime_interactive.rs`=`78e18be1a808265dc95579b9d65549731d7d44e7aa742cc7a4222dbd6381d0f6`, `tests/runtime_fixtures/interactive_probe.rs`=`9f4cb01878a24d0edbb6a7df91c525e376396007876a666decce2ffbd6c60860`; production `terminal.rs` et `runtime.rs` restent aux empreintes déjà gelées. Aucun Docker run, modèle, provider ou secret n’a été utilisé.
@@ -199,7 +199,7 @@ Empreintes immédiatement avant run revalidées : production terminal=`5eef5abec
 Commande exacte exécutée une seule fois, sous timeout externe de 180 s :
 
 ```sh
-PATH=/opt/homebrew/bin:/Users/louis/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///Users/louis/.docker/run/docker.sock AGENTSANDBOX_TEST_INTERACTIVE_IMAGE=agentsandbox-worker:interactive-raw-keys-qa-20261030 CARGO_INCREMENTAL=0 cargo test --locked --release --test runtime_interactive docker_interactive_raw_keys_preserve_control_and_utf8_bytes -- --ignored --exact --nocapture
+PATH=/opt/homebrew/bin:/home/operator/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///home/operator/.docker/run/docker.sock AGENTSANDBOX_TEST_INTERACTIVE_IMAGE=agentsandbox-worker:interactive-raw-keys-qa-20261030 CARGO_INCREMENTAL=0 cargo test --locked --release --test runtime_interactive docker_interactive_raw_keys_preserve_control_and_utf8_bytes -- --ignored --exact --nocapture
 ```
 
 Résultat **PASS**, 1 test, 12,29 s, vers 2026-10-30 11:12 CET. Sortie stdout/stderr Cargo originale capturée en mode fichier privé (`0600`) dans `/tmp/ai-guard-interactive-rawkeys-cargo.log`; c’est le log brut du test, à l’exception que stdout/stderr sont fusionnés par `2>&1`. La sonde n’écrit aucun octet brut PTY dans ce log : uniquement marqueurs hexadécimaux et faits scalaires. Le résumé scalaire Ctrl-X précédent reste distinct et n’est pas un stdout brut.
@@ -217,7 +217,7 @@ Préchecks run : production terminal=`5eef5abec5b351a079b7aa11badc46c8d46be4ff3c
 Commande exacte (une seule exécution; timeout externe 180 s) :
 
 ```sh
-PATH=/opt/homebrew/bin:/Users/louis/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///Users/louis/.docker/run/docker.sock AGENTSANDBOX_TEST_INTERACTIVE_IMAGE=agentsandbox-worker:interactive-qa-20261030 CARGO_INCREMENTAL=0 cargo test --locked --release --test runtime_interactive docker_interactive_double_ctrl_x_stops_only_the_owned_worker -- --ignored --exact --nocapture
+PATH=/opt/homebrew/bin:/home/operator/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin AGENTSANDBOX_TEST_RUNTIME_ENDPOINT=unix:///home/operator/.docker/run/docker.sock AGENTSANDBOX_TEST_INTERACTIVE_IMAGE=agentsandbox-worker:interactive-qa-20261030 CARGO_INCREMENTAL=0 cargo test --locked --release --test runtime_interactive docker_interactive_double_ctrl_x_stops_only_the_owned_worker -- --ignored --exact --nocapture
 ```
 
 Résultat **PASS**, 1 test, 13,57 s, vers 2026-10-30 11:15 CET. Sortie Cargo originale stdout/stderr fusionnée et archivée mode `0600` dans `/tmp/ai-guard-interactive-ctrlx-strict-cargo.log`. Dossier QA conservé `/var/folders/ny/3tnyr3194xq7zt80kp9_g5bm0000gn/T/ai-guard-interactive-uMFdeZ`; session `6bed5970-514c-4863-8c23-d90169b6dec7`, worker `d3ea8183-b60a-4495-bbf1-13d3402cf79e`, CID `8f65474c8022d1a62d3a7df7adbea5edafdd4e393cc3618d3b2782c5e90b09c2`. Phases PTY : driver PID `11237`, broker code 1, drain 815 octets, termios PASS avant ACK, driver sorti. La base après run contient état terminal/quota held 0, une allocation, 25 événements, `PRAGMA integrity_check=ok`; extraction scalaires du seul événement `command.failed` donne le motif Ctrl-X exact et `timed_out=0`. Le test valide aussi l’intégrité applicative après réouverture. Le délai second Ctrl-X → réception du statut broker est mesuré dans le test et satisfait `<30 s`; la valeur numérique n’est pas imprimée, seul le temps total Cargo 13,57 s est conservé. Aucun autre cas/provider/worker n’a été lancé. Le PASS précédent à 13,90 s et les deux FAIL initiaux restent conservés comme preuves historiques distinctes; aucune affirmation de témoin concurrent n’est ajoutée.

@@ -1,5 +1,5 @@
     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.70s
-     Running tests/broker_lifecycle.rs (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/broker_lifecycle-b0a2234ecc84211d)
+     Running tests/broker_lifecycle.rs (/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target/debug/deps/broker_lifecycle-b0a2234ecc84211d)
 
 running 1 test
 test lifecycle_wire_context_replay_caps_and_legacy_approval_boundaries ... ok

@@ -15,7 +15,7 @@ Date : 2026-10-30 (Europe/Paris)
 
 ## Environnement et commandes
 
-Docker CLI 29.2.1; Docker Desktop 4.97.0 (244584); moteur 29.9.2, `linux/arm64`. Build via `/opt/homebrew/bin/docker --host unix:///Users/louis/.docker/run/docker.sock build --progress=plain --file images/worker.Dockerfile --tag agentsandbox-worker:qa-managed-providers-20261030-ccgpe3 --build-arg CODEX_VERSION=0.165.0 --build-arg CLAUDE_CODE_VERSION=2.1.140 .`; code retour 0. La whitelist `.dockerignore` ne réinclut que les manifestes de build et fichiers Rust/config autorisés, plus les entrées front/images explicitement listées; `.env` et `.env.example` ne sont pas inclus.
+Docker CLI 29.2.1; Docker Desktop 4.97.0 (244584); moteur 29.9.2, `linux/arm64`. Build via `/opt/homebrew/bin/docker --host unix:///home/operator/.docker/run/docker.sock build --progress=plain --file images/worker.Dockerfile --tag agentsandbox-worker:qa-managed-providers-20261030-ccgpe3 --build-arg CODEX_VERSION=0.165.0 --build-arg CLAUDE_CODE_VERSION=2.1.140 .`; code retour 0. La whitelist `.dockerignore` ne réinclut que les manifestes de build et fichiers Rust/config autorisés, plus les entrées front/images explicitement listées; `.env` et `.env.example` ne sont pas inclus.
 
 La sonde a utilisé un seul conteneur nommé `qa-managed-providers-20261030-ccgpe3-probe`, conservé arrêté pour preuve. Commandes exécutées : versions locales et aides seulement, puis bootstrap sans variable de handoff. Aucun prompt, appel modèle, credential, fichier `.env`, cache OAuth, keychain ou secret hôte n’a été utilisé ou lu. Aucune image antérieure n’a été modifiée ni supprimée.
 

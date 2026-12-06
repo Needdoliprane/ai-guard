@@ -1,6 +1,6 @@
 # Revue ciblée de conception — checkpoint broker V2
 
-Revue du 30 octobre 2026, worktree `/Users/louis/Documents/ai-guard/.worktrees/broker-service`, HEAD vérifié `3e2cffa86c0d0c4784507e78f289419a9e39890f`, état Git propre au passage. Document relu : `/tmp/ai-guard-broker-checkpoint-v2-design.md`, SHA-256 `089df560a60cff22b479aabeaa82ae907988134250fca3dcb481f1cd1405311d`. AGENTS/RTK et contrats du périmètre déjà lus. Revue de conception et de sources uniquement ; aucun test, build, moteur, modèle ou runtime exécuté, aucun fichier du dépôt modifié.
+Revue du 30 octobre 2026, worktree `/home/operator/Documents/ai-guard/.worktrees/broker-service`, HEAD vérifié `3e2cffa86c0d0c4784507e78f289419a9e39890f`, état Git propre au passage. Document relu : `/tmp/ai-guard-broker-checkpoint-v2-design.md`, SHA-256 `089df560a60cff22b479aabeaa82ae907988134250fca3dcb481f1cd1405311d`. AGENTS/RTK et contrats du périmètre déjà lus. Revue de conception et de sources uniquement ; aucun test, build, moteur, modèle ou runtime exécuté, aucun fichier du dépôt modifié.
 
 ## Verdict
 

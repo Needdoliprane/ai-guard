@@ -1,5 +1,5 @@
     Finished `release` profile [optimized] target(s) in 0.23s
-     Running tests/broker_checkpoint.rs (/Users/louis/Documents/ai-guard/.worktrees/broker-supervision/target/release/deps/broker_checkpoint-fbf2367c2d397b9c)
+     Running tests/broker_checkpoint.rs (/home/operator/Documents/ai-guard/.worktrees/broker-supervision/target/release/deps/broker_checkpoint-fbf2367c2d397b9c)
 
 running 1 test
 

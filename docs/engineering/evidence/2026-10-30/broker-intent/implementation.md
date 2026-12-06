@@ -1,6 +1,6 @@
 # Immutable execution intent — implementation freeze
 
-2026-10-30. Worktree only `/Users/louis/Documents/ai-guard/.worktrees/broker-supervision`, base `11eb871db40ca9893a4492547561ec604247257c`. Scope: new `src/broker/intent.rs`, one export in `src/broker/mod.rs`, a bounded private bridge in `src/runner.rs`, and the root-approved pure prompt helper in `src/provider.rs`. No docs/tests/Cargo/other product module/main checkout, commit or push edited by this implementer. Existing runner/provider/mod baselines are preserved privately in `/tmp/ai-guard-broker-intent-baseline.mToxa0`.
+2026-10-30. Worktree only `/home/operator/Documents/ai-guard/.worktrees/broker-supervision`, base `11eb871db40ca9893a4492547561ec604247257c`. Scope: new `src/broker/intent.rs`, one export in `src/broker/mod.rs`, a bounded private bridge in `src/runner.rs`, and the root-approved pure prompt helper in `src/provider.rs`. No docs/tests/Cargo/other product module/main checkout, commit or push edited by this implementer. Existing runner/provider/mod baselines are preserved privately in `/tmp/ai-guard-broker-intent-baseline.mToxa0`.
 
 Root approved the existing design plus the concrete active-plan section. Luna captured preparatory RED before product code: `/tmp/ai-guard-broker-intent-red.WgIouT/test.log`, E0432 missing broker::intent, not a runtime vulnerability or useful compilation result. Luna owns tests/fixtures; test SHA at freeze `46986706813facad51726d62718df5d3763a215e7c06945cfdf4e84ad090cdad`.
 

@@ -11,7 +11,7 @@ Refus attendu sur le code actuel : Registry::load de V2 rejette la forme nouvell
 Commandes à confier à Luna après fin du build courant et gel vérifié, une seule exécution :
 
 ```sh
-# cwd: /Users/louis/Documents/ai-guard/.worktrees/docker-launch-profile
+# cwd: /home/operator/Documents/ai-guard/.worktrees/docker-launch-profile
 CARGO_INCREMENTAL=0 cargo test --locked --lib broker::service::profile::tests::registry_v2_accepts_explicit_minimal_docker_start_profile -- --exact --nocapture --test-threads=1
 ```
 
