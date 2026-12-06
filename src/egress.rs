@@ -6,6 +6,7 @@
 //! Neither is an execution capability, durable audit receipt or DNS witness.
 
 pub(crate) mod bootstrap_release;
+pub mod browser_profile;
 pub mod channel_helper;
 pub mod channel_protocol;
 pub mod frontend;
@@ -15,6 +16,14 @@ pub mod protocol;
 pub mod proxy_env;
 mod types;
 
+pub use browser_profile::{
+    BROWSER_EGRESS_PROFILE_SCHEMA_V1, BrowserEgressAuditRecordV1, BrowserEgressDecisionV1,
+    BrowserEgressDenyReasonV1, BrowserEgressOutcomeV1, BrowserEgressProfileError,
+    BrowserEgressProfileV1, BrowserEgressRouteV1, C12ChannelV1, C12RelayRequestV1,
+    DurableConnectPermitV1, EgressMissionKindV1, IpCidrV1, PinnedC12EndpointV1, SsrfBlockReasonV1,
+    validate_external_hostname_anti_ssrf, validate_resolved_ip_anti_ssrf,
+    validate_resolved_ips_anti_ssrf, verify_worker_zero_llm_secrets,
+};
 pub use policy::{EgressPolicyV1, ValidatedResolution};
 pub use protocol::Admission;
 pub use types::{
