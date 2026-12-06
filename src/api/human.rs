@@ -1860,6 +1860,7 @@ pub(super) async fn session_message_send(
         // checks its remaining dictionary only after authorizing the session.
         if super::oidc::human_bearer(&selected)
             .is_some_and(|presented| message.content.contains(presented))
+            || !state.redactor.preserves_session_message(&message.content)
         {
             return Err(session_message_failure(
                 crate::audit::session_message::SessionMessageFailureV1::ContentRequiresRedaction

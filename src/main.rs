@@ -604,6 +604,12 @@ struct GatewaySessionPolicies {
     )>,
 }
 
+type AifmAttachment = (
+    std::sync::Arc<agentsandbox::aifm::AifmService>,
+    std::sync::Arc<agentsandbox::policy::LivePolicyHandle>,
+    Redactor,
+);
+
 async fn serve_owned_human_gateway(
     args: &GatewayArgs,
     tenants: Vec<gateway_config::ConfiguredTenant>,
@@ -612,6 +618,20 @@ async fn serve_owned_human_gateway(
     jev: Option<JevBackend>,
     redactor: Redactor,
 ) -> Result<()> {
+    let aifm_attachment = match args.aifm_config.as_deref() {
+        Some(aifm_path) => Some(agentsandbox::aifm::AifmService::open_from_config(
+            aifm_path,
+            policy.clone(),
+            &policy_bytes,
+            Some(args.policy.clone()),
+            &redactor,
+        )?),
+        None => None,
+    };
+    let redactor = match &aifm_attachment {
+        Some((_, _, aifm_redactor)) => redactor.union(aifm_redactor),
+        None => redactor,
+    };
     let prepared = gateway_config::human_sources::resolve_owned_gateway_sources(
         args.human_sources_manifest
             .as_deref()
@@ -628,8 +648,16 @@ async fn serve_owned_human_gateway(
         redactor.clone(),
     )?
     .open_owned_gateway(args.require_native_compose_binding)?;
-    serve_prepared_owned_human_gateway(args, tenants, prepared, policy, policy_bytes, jev, redactor)
-        .await
+    serve_prepared_owned_human_gateway(
+        args,
+        tenants,
+        prepared,
+        policy,
+        jev,
+        redactor,
+        aifm_attachment,
+    )
+    .await
 }
 
 async fn serve_prepared_owned_human_gateway(
@@ -637,9 +665,9 @@ async fn serve_prepared_owned_human_gateway(
     tenants: Vec<gateway_config::ConfiguredTenant>,
     prepared: gateway_config::human_sources::OwnedGatewaySources,
     policy: Policy,
-    policy_bytes: Vec<u8>,
     jev: Option<JevBackend>,
     redactor: Redactor,
+    aifm_attachment: Option<AifmAttachment>,
 ) -> Result<()> {
     let policies = GatewaySessionPolicies::from_tenants(&tenants);
     let mysql_tenants = tenants
@@ -647,20 +675,10 @@ async fn serve_prepared_owned_human_gateway(
         .filter(|tenant| tenant.storage.is_owned_mysql())
         .map(|tenant| tenant.tenant_id.clone())
         .collect::<Vec<_>>();
-    let aifm_attachment = match args.aifm_config.as_deref() {
-        Some(aifm_path) => Some(agentsandbox::aifm::AifmService::open_from_config(
-            aifm_path,
-            policy.clone(),
-            &policy_bytes,
-            Some(args.policy.clone()),
-            &redactor,
-        )?),
-        None => None,
-    };
     let mut state = GatewayState::for_owned_human_sources(prepared.bundle, policy, jev, redactor)?;
     let aifm_banner = if let Some((aifm_service, _live_policy, aifm_redactor)) = aifm_attachment {
         let banner = (aifm_service.tenant_id(), aifm_service.installation_id());
-        state = state.with_aifm(aifm_service, aifm_redactor);
+        state = state.with_aifm(aifm_service, aifm_redactor)?;
         Some(banner)
     } else {
         None

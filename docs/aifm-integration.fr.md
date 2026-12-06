@@ -82,7 +82,7 @@ Les **10** routes ci-dessous sont exposées exclusivement sous `/api/v1/installa
 
 - **Rôle requis** : `policy_admin`. Plafond de corps : `2 Mio` (`MAX_POLICY_REVISION_BYTES`).
 - **Requête fermée (`ai-guard.policy-revision-request.v1`)** : `schema_version`, `operation_id` (UUID non nul), `revision` (entier positif `1..=i64::MAX`, égal au `{revision}` du chemin), `content_base64` (Base64 standard canonique strict, `<= 512 Kio`, politique décodée `<= 256 Kio`), `content_sha256` (`sha256:<64 hex minuscules>`), `profile` (identifiant valide), `administrator_id` (UUID non nul égal au `principal_id` du credential).
-- **Réponse fermée (`ai-guard.policy-revision-observation.v1`)** : `schema_version`, `operation_id`, `revision`, `content_sha256`, `administrator_id`, `profile`, `state` (`"stored"`), `observed_at` (horodatage Unix `i64`).
+- **Réponse fermée (`ai-guard.policy-revision-observation.v1`)** : `schema_version`, `operation_id`, `revision`, `content_sha256`, `administrator_id`, `profile`, `state` (`"stored"`), `replayed` (`bool`, `false` à la première écriture, `true` sur rejeu idempotent), `observed_at` (horodatage Unix `i64`).
 - **Vérifications côté Rust** :
   1. Décodage Base64 canonique strict (le ré-encodage doit correspondre octet pour octet à `content_base64`) et recalcul indépendant du SHA-256 canonique contre `content_sha256` (`400 INVALID_REQUEST` en cas de divergence).
   2. Validation complète de la grammaire et du plafond de privilèges via `Policy::parse_strict_aifm` (`400 INVALID_REQUEST` sur erreur de syntaxe/schéma ; `403 FORBIDDEN` sur violation du plafond de privilèges, avec refus audité).

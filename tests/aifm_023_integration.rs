@@ -1531,12 +1531,27 @@ fn run_j05_format_lot_suite(hyphen_restored: bool) -> FormatLotSuiteResult {
 // Harness assembling REAL GatewayState + REAL Mode 2 AifmService + Mock K8s
 // ---------------------------------------------------------------------------
 
-fn build_owned_sources_gateway_state(root: &Path, policy: Policy) -> (GatewayState, PathBuf) {
+fn build_owned_sources_gateway_state_with_redactor(
+    root: &Path,
+    policy: Policy,
+    redactor: Redactor,
+    with_operator: bool,
+) -> (GatewayState, PathBuf, Option<String>) {
     let native_dir = root.join("owned-native");
-    let installed = initialize_fresh_owned_sqlite(&native_dir, "tenant-a", 10_000, None, |_, _| {
-        Ok("ab".repeat(32))
-    })
-    .expect("initialize fresh owned sqlite");
+    let operator = with_operator.then(|| {
+        agentsandbox::operations::InitialOwnedOperator::administrator("sec02-admin", "org-a")
+    });
+    let installed =
+        initialize_fresh_owned_sqlite(&native_dir, "tenant-a", 10_000, operator, |_, _| {
+            Ok("ab".repeat(32))
+        })
+        .expect("initialize fresh owned sqlite");
+    let human_bearer = installed.initial_operator.as_ref().map(|files| {
+        std::fs::read_to_string(&files.credential_file)
+            .expect("read initial operator credential")
+            .trim()
+            .to_string()
+    });
     let manifest = PrivateFile::open(&installed.manifest, 1_048_576).expect("open owned manifest");
     let closure = HumanAuthorityClosureV1::from_bytes(manifest.bytes()).expect("parse closure");
     let files = closure
@@ -1554,7 +1569,7 @@ fn build_owned_sources_gateway_state(root: &Path, policy: Policy) -> (GatewaySta
     let descriptor = closure.sources[0].clone();
     let capacity = AuditCapacityPolicyV1::resolved(10_000);
     let options = HumanOwnedSourceOptions::TenantStore {
-        redactor: Redactor::new(vec![]),
+        redactor: redactor.clone(),
         max_events: 10_000,
         workload: WorkloadAuditPolicyV1::resolved(10_000, &capacity),
         capacity,
@@ -1572,8 +1587,14 @@ fn build_owned_sources_gateway_state(root: &Path, policy: Policy) -> (GatewaySta
         sources: BTreeMap::from([(descriptor.source_id, options)]),
     })
     .expect("open HumanOwnedStartupBundle");
-    let state = GatewayState::for_owned_human_sources(bundle, policy, None, Redactor::new(vec![]))
+    let state = GatewayState::for_owned_human_sources(bundle, policy, None, redactor)
         .expect("construct owned_sources GatewayState");
+    (state, db_path, human_bearer)
+}
+
+fn build_owned_sources_gateway_state(root: &Path, policy: Policy) -> (GatewayState, PathBuf) {
+    let (state, db_path, _) =
+        build_owned_sources_gateway_state_with_redactor(root, policy, Redactor::new(vec![]), false);
     (state, db_path)
 }
 
@@ -1705,7 +1726,8 @@ impl TestHarness {
             None,
             base_redactor,
         )
-        .with_aifm(Arc::clone(&aifm_service), aifm_redactor);
+        .with_aifm(Arc::clone(&aifm_service), aifm_redactor)
+        .expect("attach AIFM to standalone GatewayState");
         let router = gateway_router(gw_state);
 
         Self {
@@ -5799,8 +5821,11 @@ async fn reg_11_014_mode2_owned_sources_query_string_400_and_error_schema() {
     let owned_root = canonical_private_tempdir("aifm023-owned-m2-");
     let (owned_state, _db_path) =
         build_owned_sources_gateway_state(owned_root.path(), Policy::default());
-    let mode2_owned_router =
-        gateway_router(owned_state.with_aifm(Arc::clone(&h.aifm_service), Redactor::new(vec![])));
+    let mode2_owned_router = gateway_router(
+        owned_state
+            .with_aifm(Arc::clone(&h.aifm_service), Redactor::new(vec![]))
+            .expect("attach AIFM with empty additional redactor"),
+    );
 
     let qs_uri = format!(
         "/api/v1/installations/{}/policy-observation?unexpected=1",
@@ -6324,6 +6349,125 @@ async fn upgraded_v1_companion_preserves_history_and_allows_distinct_mission_att
                 .unwrap()
                 .operation_id,
             next.operation_id
+        );
+    }
+}
+
+#[tokio::test]
+async fn reg_sec02_owned_mode1_rejects_unredacted_aifm_attachment_and_screens_aifm_tokens() {
+    let h = TestHarness::new(4, true).await;
+    let aifm_redactor = Redactor::new(vec![
+        h.read_token.clone(),
+        h.admin_token.clone(),
+        h.operator_token.clone(),
+    ]);
+
+    // 1. Fail-closed: attaching AIFM onto an owned_sources GatewayState
+    // whose Store was opened without AIFM secrets must be refused.
+    let unredacted_root = canonical_private_tempdir("aifm023-sec02-unredacted-");
+    let (unredacted_state, _) =
+        build_owned_sources_gateway_state(unredacted_root.path(), Policy::default());
+    let err = match unredacted_state.with_aifm(Arc::clone(&h.aifm_service), aifm_redactor.clone()) {
+        Ok(_) => panic!("owned GatewayState without AIFM redaction coverage must fail closed"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string()
+            .contains("owned source redaction must cover AIFM secrets"),
+        "unexpected error: {err:#}"
+    );
+
+    // 2. When opened with AIFM redaction merged before open_owned_gateway
+    // (matching serve_owned_human_gateway), with_aifm succeeds and Mode 1
+    // POST /api/v1/human/owned/sessions/messages rejects Mode 2 AIFM tokens
+    // with 400 content_requires_redaction and never persists them in SQLite.
+    let merged_root = canonical_private_tempdir("aifm023-sec02-merged-");
+    let (merged_state, db_path, human_bearer) = build_owned_sources_gateway_state_with_redactor(
+        merged_root.path(),
+        Policy::default(),
+        aifm_redactor.clone(),
+        true,
+    );
+    let human_bearer = human_bearer.expect("initial local operator bearer");
+    let router = gateway_router(
+        merged_state
+            .with_aifm(Arc::clone(&h.aifm_service), aifm_redactor)
+            .expect("owned GatewayState with AIFM redaction coverage accepts attachment"),
+    );
+
+    let ctx_resp = router
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/human/identity")
+                .header(header::AUTHORIZATION, format!("Bearer {human_bearer}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ctx_resp.status(), StatusCode::OK);
+    let ctx_json: Value =
+        serde_json::from_slice(&ctx_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let context_id = ctx_json["contexts"][0]["id"]
+        .as_str()
+        .expect("first owned human context id")
+        .to_string();
+
+    // Positive control: Mode 2 AIFM operator_token inside a Mode 1 prompt -> 400 content_requires_redaction.
+    let leaked_body = serde_json::json!({
+        "version": 1,
+        "operation_id": Uuid::new_v4(),
+        "session_id": Uuid::new_v4(),
+        "expected_input_epoch": 1,
+        "content": format!("inspect deployment with {}", h.operator_token),
+    });
+    let leak_resp = router
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/human/owned/sessions/messages")
+                .header(header::AUTHORIZATION, format!("Bearer {human_bearer}"))
+                .header("x-aiguard-context", &context_id)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&leaked_body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(leak_resp.status(), StatusCode::BAD_REQUEST);
+    let leak_json: Value =
+        serde_json::from_slice(&leak_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(leak_json["error"]["code"], "content_requires_redaction");
+
+    // Negative control: clean text passes the redaction check and reaches session authorization.
+    let clean_body = serde_json::json!({
+        "version": 1,
+        "operation_id": Uuid::new_v4(),
+        "session_id": Uuid::new_v4(),
+        "expected_input_epoch": 1,
+        "content": "echo hello-world",
+    });
+    let clean_resp = router
+        .oneshot(
+            Request::post("/api/v1/human/owned/sessions/messages")
+                .header(header::AUTHORIZATION, format!("Bearer {human_bearer}"))
+                .header("x-aiguard-context", &context_id)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&clean_body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let clean_json: Value =
+        serde_json::from_slice(&clean_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_ne!(clean_json["error"]["code"], "content_requires_redaction");
+
+    // Raw Mode 1 SQLite bytes must never contain any Mode 2 AIFM bearer token.
+    let raw_db = std::fs::read(&db_path).expect("read Mode 1 SQLite bytes");
+    for secret in [&h.read_token, &h.admin_token, &h.operator_token] {
+        assert!(
+            !raw_db.windows(secret.len()).any(|w| w == secret.as_bytes()),
+            "Mode 2 AIFM bearer token must never persist in Mode 1 SQLite store"
         );
     }
 }

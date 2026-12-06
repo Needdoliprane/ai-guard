@@ -82,7 +82,7 @@ All **10** endpoints below are served exclusively under `/api/v1/installations/{
 
 - **Required role**: `policy_admin`. Body cap: `2 MiB` (`MAX_POLICY_REVISION_BYTES`).
 - **Closed request (`ai-guard.policy-revision-request.v1`)**: `schema_version`, `operation_id` (non-nil UUID), `revision` (positive integer `1..=i64::MAX`, matching path `{revision}`), `content_base64` (strict canonical standard Base64, `<= 512 KiB`, decoded policy `<= 256 KiB`), `content_sha256` (`sha256:<64 lowercase hex>`), `profile` (valid identifier), `administrator_id` (non-nil UUID matching credential `principal_id`).
-- **Closed response (`ai-guard.policy-revision-observation.v1`)**: `schema_version`, `operation_id`, `revision`, `content_sha256`, `administrator_id`, `profile`, `state` (`"stored"`), `observed_at` (Unix timestamp `i64`).
+- **Closed response (`ai-guard.policy-revision-observation.v1`)**: `schema_version`, `operation_id`, `revision`, `content_sha256`, `administrator_id`, `profile`, `state` (`"stored"`), `replayed` (`bool`, `false` on first store, `true` on idempotent replay), `observed_at` (Unix timestamp `i64`).
 - **Server-side checks**:
   1. Strict canonical Base64 decode (round-trip re-encode must match `content_base64`) and independent canonical SHA-256 verification against `content_sha256` (`400 INVALID_REQUEST` on mismatch).
   2. Strict policy grammar and privilege-ceiling validation via `Policy::parse_strict_aifm` (`400 INVALID_REQUEST` on syntax/schema violation; `403 FORBIDDEN` on privilege ceiling violation, with refusal audited).
