@@ -87,7 +87,7 @@ pub(super) fn is_guard_v1_template(template: &str, prefix: Option<&str>) -> bool
 pub(super) struct GuardV1Runtime {
     config: GuardV1Config,
     explicit_enabled: bool,
-    credential_index: HashMap<[u8; 32], CredentialBinding>,
+    credential_index: Vec<([u8; 32], CredentialBinding)>,
     rates: Mutex<HashMap<String, (Instant, u32)>>,
 }
 
@@ -106,16 +106,17 @@ impl GuardV1Runtime {
             );
         }
 
-        let mut credential_index = HashMap::new();
+        let mut credential_index: Vec<([u8; 32], CredentialBinding)> = Vec::new();
         let mut register_token =
             |tenant_index: usize, role: CredentialRole, token: &str| -> anyhow::Result<()> {
                 let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
                 anyhow::ensure!(
-                    credential_index
-                        .insert(digest, CredentialBinding { tenant_index, role })
-                        .is_none(),
+                    !credential_index
+                        .iter()
+                        .any(|(existing, _)| crate::audit::constant_time_eq(existing, &digest)),
                     "ambiguous or duplicate guard_v1 machine token"
                 );
+                credential_index.push((digest, CredentialBinding { tenant_index, role }));
                 Ok(())
             };
 
@@ -159,7 +160,13 @@ impl GuardV1Runtime {
 
     fn lookup_dedicated_token(&self, token: &str) -> Option<CredentialBinding> {
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        self.credential_index.get(&digest).copied()
+        let mut matched = None;
+        for (stored, binding) in &self.credential_index {
+            if crate::audit::constant_time_eq(stored, &digest) {
+                matched = Some(*binding);
+            }
+        }
+        matched
     }
 
     fn check_rate_limit(&self, tenant_id: &str, max_per_sec: u32) -> Result<(), u64> {

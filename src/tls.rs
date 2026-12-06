@@ -278,6 +278,8 @@ fn parse_x509_identities(der: &[u8]) -> Option<(Vec<String>, Vec<String>, Vec<St
                         names = next_gn;
                         if gn_val.is_ascii()
                             && let Ok(text) = std::str::from_utf8(gn_val)
+                            && !text.is_empty()
+                            && !text.chars().any(char::is_control)
                         {
                             match gn_tag {
                                 0x82 => san_dns.push(text.to_owned()),

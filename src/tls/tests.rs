@@ -143,3 +143,53 @@ fn key_section_grammar_rejects_nested_markers_for_every_supported_label() {
     }
     assert!(sections(&vec![b' '; MAX_KEY_BYTES + 1], &labels, MAX_KEY_BYTES).is_err());
 }
+
+#[test]
+fn san_parser_rejects_empty_and_control_characters() {
+    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if body.len() < 128 {
+            out.push(body.len() as u8);
+        } else {
+            assert!(body.len() < 256);
+            out.push(0x81);
+            out.push(body.len() as u8);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+    let general_names = [
+        der_tlv(0x82, b"valid.example.test"),
+        der_tlv(0x82, b""),
+        der_tlv(0x82, b"nul\0.example.test"),
+        der_tlv(0x82, b"crlf\r\n.example.test"),
+        der_tlv(0x86, b"spiffe://cluster.local/ns/default/sa/ok"),
+        der_tlv(0x86, b"spiffe://cluster.local/\0bad"),
+    ]
+    .concat();
+    let san_ext = der_tlv(
+        0x30,
+        &[
+            der_tlv(0x06, &[0x55, 0x1d, 0x11]),
+            der_tlv(0x04, &der_tlv(0x30, &general_names)),
+        ]
+        .concat(),
+    );
+    let extensions = der_tlv(0xa3, &der_tlv(0x30, &san_ext));
+    let mut tbs = Vec::new();
+    for _ in 0..4 {
+        tbs.extend_from_slice(&der_tlv(0x02, &[1]));
+    }
+    tbs.extend_from_slice(&der_tlv(0x30, &[])); // empty subject
+    tbs.extend_from_slice(&der_tlv(0x30, &[])); // spki
+    tbs.extend_from_slice(&extensions);
+    let cert = der_tlv(0x30, &der_tlv(0x30, &tbs));
+    let parsed = PeerClientCert::from_der(&cert);
+    assert_eq!(parsed.san_dns, vec!["valid.example.test"]);
+    assert_eq!(
+        parsed.san_uris,
+        vec!["spiffe://cluster.local/ns/default/sa/ok"]
+    );
+    assert!(!parsed.matches_allowed(""));
+    assert!(!parsed.matches_allowed("nul\0.example.test"));
+}
