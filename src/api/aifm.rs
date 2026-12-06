@@ -4,16 +4,20 @@
 //! Authentication (`AifmAuthenticated`) always runs BEFORE parsing `Path` or
 //! consuming request bodies. In Mode 1 Standalone (`state.aifm == None`), all
 //! routes fail closed with `404 Not Found`.
-use super::GatewayState;
-use crate::aifm::{
-    AifmErrorCodeV1, AifmErrorEnvelopeV1, AifmMachineIdentity, AifmService, AifmServiceError,
-    MissionMutationRequestV1, MissionOperationRequestV1, PolicyActivationRequestV1,
-    PutPolicyRevisionRequestV1,
+use super::{GatewayState, guard_v1};
+use crate::{
+    aifm::{
+        AifmErrorCodeV1, AifmErrorEnvelopeV1, AifmMachineIdentity, AifmService, AifmServiceError,
+        MissionMutationRequestV1, MissionObservationV1, MissionOperationRequestV1,
+        MissionResumeRequestV1, MissionSuspendForApprovalRequestV1, PolicyActivationRequestV1,
+        PutPolicyRevisionRequestV1,
+    },
+    guard_v1::kill_switch::{KillSwitchRecord, KillSwitchScope},
 };
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, FromRequestParts, Path},
+    extract::{DefaultBodyLimit, FromRequestParts, Path, State},
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -45,6 +49,9 @@ const AIFM_MISSION_CANCEL_PATH: &str =
     "/api/v1/installations/{installation_id}/mission-operations/{operation_id}/cancel";
 const AIFM_MISSION_REMOVE_PATH: &str =
     "/api/v1/installations/{installation_id}/mission-operations/{operation_id}/remove";
+const AIFM_MISSION_SUSPEND_FOR_APPROVAL_PATH: &str = "/api/v1/installations/{installation_id}/mission-operations/{operation_id}/suspend-for-approval";
+const AIFM_MISSION_RESUME_PATH: &str =
+    "/api/v1/installations/{installation_id}/mission-operations/{operation_id}/resume";
 
 pub(super) fn routes() -> Router<GatewayState> {
     Router::new()
@@ -86,6 +93,14 @@ pub(super) fn routes() -> Router<GatewayState> {
             "/installations/{installation_id}/mission-operations/{operation_id}/remove",
             post(remove_mission_operation),
         )
+        .route(
+            "/installations/{installation_id}/mission-operations/{operation_id}/suspend-for-approval",
+            post(suspend_mission_for_approval),
+        )
+        .route(
+            "/installations/{installation_id}/mission-operations/{operation_id}/resume",
+            post(resume_mission_operation),
+        )
 }
 
 pub(super) fn is_aifm_template(template: &str) -> bool {
@@ -100,6 +115,8 @@ pub(super) fn is_aifm_template(template: &str) -> bool {
             | AIFM_MISSION_ADMISSION_PATH
             | AIFM_MISSION_CANCEL_PATH
             | AIFM_MISSION_REMOVE_PATH
+            | AIFM_MISSION_SUSPEND_FOR_APPROVAL_PATH
+            | AIFM_MISSION_RESUME_PATH
     )
 }
 
@@ -413,7 +430,21 @@ async fn observe_policy(
     Ok((StatusCode::OK, Json(obs)).into_response())
 }
 
+fn bind_observation_egress(state: &GatewayState, obs: &MissionObservationV1) {
+    let tenant_id = obs.tenant_id.to_string();
+    let op_id = obs.operation_id.to_string();
+    let attempt_id = obs.mission.attempt_id.to_string();
+    state.kill_switch().bind_mission_egress(
+        &tenant_id,
+        obs.mission.mission_id,
+        Some(&op_id),
+        obs.pod_uid.as_deref(),
+        Some(&attempt_id),
+    );
+}
+
 async fn submit_mission_operation(
+    State(state): State<GatewayState>,
     auth: AifmAuthenticated,
     Path(installation_raw): Path<String>,
     headers: HeaderMap,
@@ -443,10 +474,12 @@ async fn submit_mission_operation(
         .submit_mission_operation(&identity, installation_id, request)
         .await
         .map_err(err_response)?;
+    bind_observation_egress(&state, &obs);
     Ok((status, Json(obs)).into_response())
 }
 
 async fn get_mission_operation(
+    State(state): State<GatewayState>,
     auth: AifmAuthenticated,
     Path((installation_raw, operation_raw)): Path<(String, String)>,
 ) -> AifmApiResult<Response> {
@@ -461,10 +494,12 @@ async fn get_mission_operation(
         .get_mission_operation(&identity, installation_id, operation_id)
         .await
         .map_err(err_response)?;
+    bind_observation_egress(&state, &obs);
     Ok((StatusCode::OK, Json(obs)).into_response())
 }
 
 async fn observe_mission_admission(
+    State(state): State<GatewayState>,
     auth: AifmAuthenticated,
     Path((installation_raw, mission_raw)): Path<(String, String)>,
 ) -> AifmApiResult<Response> {
@@ -479,10 +514,18 @@ async fn observe_mission_admission(
         .observe_mission_admission(&identity, installation_id, mission_id)
         .await
         .map_err(err_response)?;
+    state.kill_switch().bind_mission_egress(
+        &view.mission.tenant_id.to_string(),
+        view.mission.mission_id,
+        Some(&view.operation_id.to_string()),
+        view.pod_uid.as_deref(),
+        Some(&view.mission.attempt_id.to_string()),
+    );
     Ok((StatusCode::OK, Json(view)).into_response())
 }
 
 async fn cancel_mission_operation(
+    State(state): State<GatewayState>,
     auth: AifmAuthenticated,
     Path((installation_raw, operation_raw)): Path<(String, String)>,
     headers: HeaderMap,
@@ -509,14 +552,46 @@ async fn cancel_mission_operation(
     }
     let request: MissionMutationRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let req_id = request.request_id;
+    let req_reason = request
+        .reason
+        .clone()
+        .unwrap_or_else(|| "cancelled_by_operator".into());
     let (status, obs) = service
         .cancel_mission_operation(&identity, installation_id, operation_id, request)
         .await
         .map_err(err_response)?;
+
+    // Activate live kill-switch (revoking egress connect-permits immediately) AND
+    // record a durable GuardPort revocation so every late `/v1/evaluate` denies.
+    bind_observation_egress(&state, &obs);
+    let tenant_id = obs.tenant_id.to_string();
+    let revocation_id = format!("aifm-cancel-{req_id}");
+    state.kill_switch().activate(KillSwitchRecord {
+        revocation_id: revocation_id.clone(),
+        scope: KillSwitchScope::Mission {
+            tenant_id: tenant_id.clone(),
+            mission_id: obs.mission.mission_id,
+        },
+        reason: req_reason.clone(),
+        actor_id: identity.credential_id.clone(),
+        revoked_at_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    guard_v1::record_durable_mission_revocation(
+        &state,
+        &tenant_id,
+        obs.mission.mission_id,
+        revocation_id,
+        identity.credential_id,
+        req_reason,
+    )
+    .await;
+
     Ok((status, Json(obs)).into_response())
 }
 
 async fn remove_mission_operation(
+    State(state): State<GatewayState>,
     auth: AifmAuthenticated,
     Path((installation_raw, operation_raw)): Path<(String, String)>,
     headers: HeaderMap,
@@ -543,9 +618,120 @@ async fn remove_mission_operation(
     }
     let request: MissionMutationRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let req_id = request.request_id;
+    let req_reason = request
+        .reason
+        .clone()
+        .unwrap_or_else(|| "removed_by_operator".into());
     let (status, obs) = service
         .remove_mission_operation(&identity, installation_id, operation_id, request)
         .await
         .map_err(err_response)?;
+    if let Some(pod_uid) = &obs.pod_uid {
+        state.kill_switch().activate(KillSwitchRecord {
+            revocation_id: format!("aifm-remove-{req_id}"),
+            scope: KillSwitchScope::WorkerEgress {
+                tenant_id: obs.tenant_id.to_string(),
+                session_id: obs.operation_id.to_string(),
+                worker_id: pod_uid.clone(),
+            },
+            reason: req_reason,
+            actor_id: identity.credential_id,
+            revoked_at_ms: chrono::Utc::now().timestamp_millis(),
+        });
+    }
+    Ok((status, Json(obs)).into_response())
+}
+
+async fn suspend_mission_for_approval(
+    State(state): State<GatewayState>,
+    auth: AifmAuthenticated,
+    Path((installation_raw, operation_raw)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    let operation_id = parse_canonical_uuid(&operation_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    if !identity.role.can_operate_mission() {
+        audit_forbidden_role(
+            &service,
+            &identity,
+            "POST",
+            AIFM_MISSION_SUSPEND_FOR_APPROVAL_PATH,
+            "role_forbidden",
+        )
+        .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    let request: MissionSuspendForApprovalRequestV1 =
+        decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let req_id = request.request_id;
+    let (status, obs) = service
+        .suspend_mission_for_approval(&identity, installation_id, operation_id, request)
+        .await
+        .map_err(err_response)?;
+
+    // Revoke any lingering egress permits bound to the destroyed Pod 1 (without
+    // revoking `mission_id` itself, so Pod 2 can resume cleanly after approval).
+    let pod1_uid = obs
+        .approval_checkpoint
+        .as_ref()
+        .and_then(|c| c.pod1_uid.clone())
+        .or_else(|| obs.pod_uid.clone())
+        .unwrap_or_default();
+    state.kill_switch().activate(KillSwitchRecord {
+        revocation_id: format!("aifm-suspend-{req_id}"),
+        scope: KillSwitchScope::WorkerEgress {
+            tenant_id: obs.tenant_id.to_string(),
+            session_id: obs.operation_id.to_string(),
+            worker_id: pod1_uid,
+        },
+        reason: "suspended_for_approval_pod1_destroyed".into(),
+        actor_id: identity.credential_id,
+        revoked_at_ms: chrono::Utc::now().timestamp_millis(),
+    });
+
+    Ok((status, Json(obs)).into_response())
+}
+
+async fn resume_mission_operation(
+    State(state): State<GatewayState>,
+    auth: AifmAuthenticated,
+    Path((installation_raw, operation_raw)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    let operation_id = parse_canonical_uuid(&operation_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    if !identity.role.can_operate_mission() {
+        audit_forbidden_role(
+            &service,
+            &identity,
+            "POST",
+            AIFM_MISSION_RESUME_PATH,
+            "role_forbidden",
+        )
+        .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    let request: MissionResumeRequestV1 =
+        decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let (status, obs) = service
+        .resume_mission_operation(&identity, installation_id, operation_id, request)
+        .await
+        .map_err(err_response)?;
+    bind_observation_egress(&state, &obs);
     Ok((status, Json(obs)).into_response())
 }

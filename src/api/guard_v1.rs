@@ -20,20 +20,27 @@ use crate::{
     guard_v1::{
         APPROVAL_V1_PROFILE_ID, CONTRACT_V1, CONTRACT_V1_1, ContractVersion,
         DOMAIN_CANONICAL_REVOCATION_V1, GUARD_PORT_PROTOCOL_VERSION, MAX_GUARD_REQUEST_BYTES,
-        MAX_GUARD_RESPONSE_BYTES, NONE_ACCEPTED_PROFILE_ID, jcs,
+        MAX_GUARD_RESPONSE_BYTES, NONE_ACCEPTED_PROFILE_ID,
+        approval::{
+            ApprovalV1Correlation, HEADER_MAPPING_PROFILE, MappingProfile,
+            canonical_action_approval_digest, deterministic_approval_request_id,
+        },
+        jcs,
+        kill_switch::{KillSwitchCoordinator, KillSwitchRecord, KillSwitchScope},
         policy::{
             GuardV1Config, JevFailurePolicy, MAX_ALLOW_TTL_MS, NormalizedEvaluateInput,
             evaluate_static, validate_scope_project_id,
         },
         wire::{
             GuardAuditReferenceResponseV1, GuardCapabilitiesBodyV1, GuardCapabilitiesResponseV1,
-            GuardErrorCodeV1, GuardErrorDetailV1, GuardErrorResponseV1, GuardEvaluateRequestV1,
-            GuardEvaluateRequestV1_1, GuardEvaluateResponseV1, GuardEvaluateResponseV1_1,
-            GuardHealthResponseV1, GuardHealthResponseV1_1, GuardPolicySummaryResponseV1,
-            GuardRevocationRequestV1, GuardRevocationResponseV1, ReasonEntryV1_1,
-            SUPPORTED_EFFECT_CLASSES, WireGuardDecision, WireHealthStatus, WireValidationError,
-            bounded_revocation_ref, check_document_text, check_no_sensitive_text,
-            sanitize_response_text, validate_non_empty_wire_field, validate_revocation_subject,
+            GuardConstraintV1, GuardErrorCodeV1, GuardErrorDetailV1, GuardErrorResponseV1,
+            GuardEvaluateRequestV1, GuardEvaluateRequestV1_1, GuardEvaluateResponseV1,
+            GuardEvaluateResponseV1_1, GuardHealthResponseV1, GuardHealthResponseV1_1,
+            GuardPolicySummaryResponseV1, GuardRevocationRequestV1, GuardRevocationResponseV1,
+            ReasonEntryV1_1, SUPPORTED_EFFECT_CLASSES, WireGuardDecision, WireHealthStatus,
+            WireValidationError, bounded_revocation_ref, check_document_text,
+            check_no_sensitive_text, sanitize_response_text, validate_non_empty_wire_field,
+            validate_revocation_subject,
         },
     },
     model::Outcome,
@@ -52,7 +59,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -89,10 +96,16 @@ pub(super) struct GuardV1Runtime {
     explicit_enabled: bool,
     credential_index: Vec<([u8; 32], CredentialBinding)>,
     rates: Mutex<HashMap<String, (Instant, u32)>>,
+    kill_switch: Arc<KillSwitchCoordinator>,
+    consumed_approvals: Mutex<HashMap<(String, String), String>>,
 }
 
 impl GuardV1Runtime {
-    pub(super) fn new(config: GuardV1Config, tenant_order: &[String]) -> anyhow::Result<Self> {
+    pub(super) fn new(
+        config: GuardV1Config,
+        tenant_order: &[String],
+        kill_switch: Arc<KillSwitchCoordinator>,
+    ) -> anyhow::Result<Self> {
         config.validate()?;
         let mut tenant_positions = HashMap::new();
         for (idx, tenant_id) in tenant_order.iter().enumerate() {
@@ -143,7 +156,52 @@ impl GuardV1Runtime {
             explicit_enabled: true,
             credential_index,
             rates: Mutex::new(HashMap::new()),
+            kill_switch,
+            consumed_approvals: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub(super) fn kill_switch(&self) -> &Arc<KillSwitchCoordinator> {
+        &self.kill_switch
+    }
+
+    /// Enforce at-most-once consumption of a Phase 1 `require_approval` evaluation
+    /// under `approval_v1`. Returns `Ok(true)` if newly claimed, `Ok(false)` if
+    /// already owned by the exact same Phase 2 `evaluation_id`, or `Err(existing_id)`
+    /// if already consumed by another Phase 2 evaluation.
+    fn try_consume_approval(
+        &self,
+        tenant_id: &str,
+        previous_evaluation_id: &str,
+        evaluation_id: &str,
+    ) -> Result<bool, String> {
+        let mut guard = self
+            .consumed_approvals
+            .lock()
+            .map_err(|_| "lock_poisoned".to_owned())?;
+        let key = (tenant_id.to_owned(), previous_evaluation_id.to_owned());
+        if let Some(existing) = guard.get(&key) {
+            if existing == evaluation_id {
+                return Ok(false);
+            }
+            return Err(existing.clone());
+        }
+        guard.insert(key, evaluation_id.to_owned());
+        Ok(true)
+    }
+
+    fn release_consumed_approval(
+        &self,
+        tenant_id: &str,
+        previous_evaluation_id: &str,
+        evaluation_id: &str,
+    ) {
+        if let Ok(mut guard) = self.consumed_approvals.lock() {
+            let key = (tenant_id.to_owned(), previous_evaluation_id.to_owned());
+            if guard.get(&key).is_some_and(|owner| owner == evaluation_id) {
+                guard.remove(&key);
+            }
+        }
     }
 
     pub(super) fn explicit_enabled(&self) -> bool {
@@ -206,6 +264,7 @@ pub(super) fn routes() -> Router<GatewayState> {
 struct GuardCallContext {
     started_at: Instant,
     contract: ContractVersion,
+    mapping_profile: MappingProfile,
     request_id_header: Option<String>,
     client_timeout_ms: Option<u64>,
     tenant_index: usize,
@@ -509,6 +568,36 @@ fn negotiate_contract(
     })
 }
 
+fn parse_mapping_profile_header(
+    headers: &HeaderMap,
+    contract: ContractVersion,
+    request_id_header: Option<&str>,
+) -> Result<MappingProfile, Box<Response>> {
+    let Some(raw) = headers.get(HEADER_MAPPING_PROFILE) else {
+        return Ok(MappingProfile::NoneAccepted);
+    };
+    let parsed = raw
+        .to_str()
+        .ok()
+        .and_then(|s| MappingProfile::parse(s.trim()))
+        .filter(|_| headers.get_all(HEADER_MAPPING_PROFILE).iter().count() == 1);
+    match parsed {
+        Some(profile) => Ok(profile),
+        None => Err(error_box(
+            StatusCode::BAD_REQUEST,
+            GuardErrorCodeV1::InvalidRequest,
+            "En-tête x-unleash-guard-mapping-profile inconnu ou ambigu.",
+            false,
+            None,
+            contract,
+            request_id_header,
+            None,
+            None,
+            None,
+        )),
+    }
+}
+
 fn parse_timeout_header(
     headers: &HeaderMap,
     contract: ContractVersion,
@@ -662,10 +751,13 @@ fn authenticate_guard_request(
 
     let request_id_header = parsed_id?;
     let contract = negotiated?;
+    let mapping_profile =
+        parse_mapping_profile_header(headers, contract, request_id_header.as_deref())?;
     let client_timeout_ms = parse_timeout_header(headers, contract, request_id_header.as_deref())?;
     Ok(GuardCallContext {
         started_at,
         contract,
+        mapping_profile,
         request_id_header,
         client_timeout_ms,
         tenant_index: binding.tenant_index,
@@ -992,7 +1084,7 @@ where
     })
 }
 
-fn capabilities_body() -> GuardCapabilitiesBodyV1 {
+fn capabilities_body(supports_suspend_resume: bool) -> GuardCapabilitiesBodyV1 {
     GuardCapabilitiesBodyV1 {
         protocol_version: GUARD_PORT_PROTOCOL_VERSION.to_owned(),
         contract_versions: vec![CONTRACT_V1.to_owned(), CONTRACT_V1_1.to_owned()],
@@ -1002,7 +1094,7 @@ fn capabilities_body() -> GuardCapabilitiesBodyV1 {
         ],
         default_mapping_profile: NONE_ACCEPTED_PROFILE_ID.to_owned(),
         supports_revocation: true,
-        supports_suspend_resume: false,
+        supports_suspend_resume,
         supports_execute_authorized_action: false,
         supports_remote_approval: true,
         supports_remote_policy_write: false,
@@ -1085,7 +1177,7 @@ async fn health(State(state): State<GatewayState>, ctx: GuardCallContext) -> Res
                 policy_version,
                 policy_revision: rules.policy_revision,
                 policy_digest,
-                capabilities: capabilities_body(),
+                capabilities: capabilities_body(state.aifm.is_some()),
                 checked_at_ms,
                 signature_sha256: None,
             };
@@ -1112,7 +1204,7 @@ async fn health(State(state): State<GatewayState>, ctx: GuardCallContext) -> Res
 
 async fn capabilities(State(state): State<GatewayState>, ctx: GuardCallContext) -> Response {
     let tenant_cfg = state.guard_v1.config.for_tenant(&ctx.tenant.tenant_id);
-    let body = capabilities_body();
+    let body = capabilities_body(state.aifm.is_some());
     let mut resp = GuardCapabilitiesResponseV1 {
         schema_version: CONTRACT_V1.to_owned(),
         protocol_version: body.protocol_version,
@@ -1199,6 +1291,13 @@ fn build_evaluate_response_from_row(
     }
     match contract {
         ContractVersion::V1 => {
+            let constraints = if active_revocation.is_some() || row.response_json.is_empty() {
+                Vec::new()
+            } else {
+                serde_json::from_str::<GuardEvaluateResponseV1>(&row.response_json)
+                    .map(|saved| saved.constraints)
+                    .unwrap_or_default()
+            };
             let mut resp = GuardEvaluateResponseV1 {
                 schema_version: CONTRACT_V1.to_owned(),
                 request_id: incoming_request_id.to_owned(),
@@ -1208,7 +1307,7 @@ fn build_evaluate_response_from_row(
                 reason_code: reason_code.to_owned(),
                 reason_message: reason_message.to_owned(),
                 expires_at_ms,
-                constraints: Vec::new(),
+                constraints,
                 signature_sha256: None,
             };
             if let Some(key) = hmac_key
@@ -1231,15 +1330,18 @@ fn build_evaluate_response_from_row(
         }
         ContractVersion::V1_1 => {
             let policy_revision = row.policy_version.parse::<u64>().unwrap_or(1);
-            let reasons = if active_revocation.is_some() {
-                vec![ReasonEntryV1_1 {
-                    code: reason_code.to_owned(),
-                    message: reason_message.to_owned(),
-                    source: "revocation".to_owned(),
-                }]
+            let (reasons, constraints) = if active_revocation.is_some() {
+                (
+                    vec![ReasonEntryV1_1 {
+                        code: reason_code.to_owned(),
+                        message: reason_message.to_owned(),
+                        source: "revocation".to_owned(),
+                    }],
+                    Vec::new(),
+                )
             } else if row.response_json.is_empty() {
                 // Older audit events bind only the primary code and message.
-                Vec::new()
+                (Vec::new(), Vec::new())
             } else {
                 let Ok(saved) =
                     serde_json::from_str::<GuardEvaluateResponseV1_1>(&row.response_json)
@@ -1257,7 +1359,7 @@ fn build_evaluate_response_from_row(
                         None,
                     );
                 };
-                saved.reasons
+                (saved.reasons, saved.constraints)
             };
             let mut resp = GuardEvaluateResponseV1_1 {
                 schema_version: CONTRACT_V1_1.to_owned(),
@@ -1271,7 +1373,7 @@ fn build_evaluate_response_from_row(
                 reason_message: reason_message.to_owned(),
                 reasons,
                 expires_at_ms,
-                constraints: Vec::new(),
+                constraints,
                 audit_ref: format!("audit:{tenant_id}:seq:{audit_seq}"),
                 request_hash: row.request_hash.clone(),
                 signature_sha256: None,
@@ -1439,7 +1541,8 @@ async fn evaluate(
     let req_id_check = input.request_id.clone();
     let eval_id_check = input.authorization_evaluation_id.clone();
     let req_hash_check = input.canonical_request_hash.clone();
-    let subject_keys = input.subject_keys_for_revocation();
+    let mut subject_keys = input.subject_keys_for_revocation();
+    subject_keys.push(format!("tenant:{}", ctx.tenant.tenant_id));
     let subjects_check = subject_keys.clone();
     let project_check = input.project_id.clone();
     let precheck = match run_guard_store(&state, &ctx, false, move |store, access| {
@@ -1457,13 +1560,31 @@ async fn evaluate(
         Ok(check) => check,
         Err(resp) => return *resp,
     };
+    let live_revoked = state
+        .kill_switch()
+        .is_subject_revoked(&ctx.tenant.tenant_id, &subject_keys);
+    let synthetic_live_rev = live_revoked.as_ref().map(|rec| StoredGuardRevocation {
+        revocation_id: rec.revocation_id.clone(),
+        request_id: rec.revocation_id.clone(),
+        remote_ref: bounded_revocation_ref(format!("aig-rev-{}", rec.revocation_id)),
+        request_hash: String::new(),
+        subject_kind: "kill_switch".into(),
+        subject_key: String::new(),
+        scope: "global".into(),
+        project_id: None,
+        reason: rec.reason.clone(),
+        revision: 1,
+        actor_id: rec.actor_id.clone(),
+        revoked_at_ms: rec.revoked_at_ms,
+        audit_seq: 0,
+        audit_hash: String::new(),
+    });
+    let effective_precheck_rev = precheck.revocation.as_ref().or(synthetic_live_rev.as_ref());
 
     match precheck.idempotency {
         GuardIdempotencyCheck::Replay(existing) => {
-            let active_rev = precheck
-                .revocation
-                .as_ref()
-                .filter(|_| existing.decision != WireGuardDecision::Deny);
+            let active_rev =
+                effective_precheck_rev.filter(|_| existing.decision != WireGuardDecision::Deny);
             let expired_allow = active_rev.is_none()
                 && existing.decision == WireGuardDecision::Allow
                 && existing
@@ -1495,7 +1616,7 @@ async fn evaluate(
                 return match bound.idempotency {
                     GuardIdempotencyCheck::Replay(row) => build_evaluate_response_from_row(
                         &row,
-                        bound.revocation.as_ref(),
+                        bound.revocation.as_ref().or(synthetic_live_rev.as_ref()),
                         &ctx.tenant.tenant_id,
                         &input.request_id,
                         ctx.contract,
@@ -1533,7 +1654,7 @@ async fn evaluate(
             }
             return build_evaluate_response_from_row(
                 &existing,
-                precheck.revocation.as_ref(),
+                effective_precheck_rev,
                 &ctx.tenant.tenant_id,
                 &input.request_id,
                 ctx.contract,
@@ -1586,8 +1707,8 @@ async fn evaluate(
         })
     };
 
-    let (decision, reason_code, reason_message, reasons, expires_at_ms) = if precheck
-        .revocation
+    let mut consumed_approval_claim: Option<String> = None;
+    let (decision, reason_code, reason_message, reasons, expires_at_ms) = if effective_precheck_rev
         .is_some()
     {
         let msg = SUBJECT_REVOKED_MESSAGE.to_owned();
@@ -1613,162 +1734,380 @@ async fn evaluate(
             Ok(p) => p,
             Err(resp) => return *resp,
         };
-        let Some(prior) = prior else {
-            return error_response(
-                StatusCode::CONFLICT,
-                GuardErrorCodeV1::ApprovalStateConflict,
-                "Évaluation phase 1 introuvable pour ce tenant.",
-                false,
-                None,
-                ctx.contract,
-                ctx.request_id_header.as_deref(),
-                Some(input.request_id),
-                None,
-                None,
-            );
-        };
-        if prior.decision != WireGuardDecision::RequireApproval {
-            return error_response(
-                StatusCode::CONFLICT,
-                GuardErrorCodeV1::ApprovalStateConflict,
-                "L'évaluation référencée n'était pas en état require_approval.",
-                false,
-                None,
-                ctx.contract,
-                ctx.request_id_header.as_deref(),
-                Some(input.request_id),
-                Some(format!(
-                    "audit:{}:seq:{}",
-                    ctx.tenant.tenant_id, prior.audit_seq
-                )),
-                None,
-            );
-        }
-        if prior.action_id != input.action_id
-            || prior.intent_digest != input.intent_digest
-            || prior.target_scope != input.target_scope
-        {
-            return error_response(
-                StatusCode::CONFLICT,
-                GuardErrorCodeV1::ApprovalStateConflict,
-                "Dérive détectée entre la phase 1 et la phase 2 (action_id, intent_digest ou target_scope).",
-                false,
-                None,
-                ctx.contract,
-                ctx.request_id_header.as_deref(),
-                Some(input.request_id),
-                Some(format!(
-                    "audit:{}:seq:{}",
-                    ctx.tenant.tenant_id, prior.audit_seq
-                )),
-                None,
-            );
-        }
-        let now_ms = now_unix_ms();
-        let current = evaluate_static(&input, rules, &active_policy.policy, now_ms);
-        if prior.expires_at_ms.is_none_or(|exp| exp <= now_ms) {
-            let msg = "La fenêtre d'approbation phase 1 a expiré.".to_owned();
-            (
-                WireGuardDecision::Deny,
-                "APPROVAL_EXPIRED".to_owned(),
-                msg.clone(),
-                vec![ReasonEntryV1_1 {
-                    code: "APPROVAL_EXPIRED".to_owned(),
-                    message: msg,
-                    source: "approval".to_owned(),
-                }],
-                None,
-            )
-        } else if approval.decision == "denied" {
-            let msg = sanitize_response_text(
-                &format!("Action refusée par l'approbateur ({}).", approval.actor_id),
-                &state.redactor,
-            );
-            (
-                WireGuardDecision::Deny,
-                "APPROVAL_DENIED".to_owned(),
-                msg.clone(),
-                vec![ReasonEntryV1_1 {
-                    code: "APPROVAL_DENIED".to_owned(),
-                    message: msg,
-                    source: "approval".to_owned(),
-                }],
-                None,
-            )
-        } else if current.decision == WireGuardDecision::Deny {
-            let message = sanitize_response_text(&current.reason_message, &state.redactor);
-            let mut reasons = current.reasons;
-            for entry in &mut reasons {
-                entry.message = sanitize_response_text(&entry.message, &state.redactor);
-            }
-            (
-                WireGuardDecision::Deny,
-                current.reason_code.to_owned(),
-                message,
-                reasons,
-                None,
-            )
-        } else {
-            let binding = match context_hash() {
-                Ok(hash) => hash,
-                Err(response) => return *response,
-            };
-            if prior.approval_context_hash.as_deref() != Some(binding.as_str()) {
-                return error_response(
-                    StatusCode::CONFLICT,
-                    GuardErrorCodeV1::ApprovalStateConflict,
-                    "Le contexte d’approbation n’est pas confirmé pour cette action. Recommencer la phase 1.",
-                    false,
-                    None,
-                    ctx.contract,
-                    ctx.request_id_header.as_deref(),
-                    Some(input.request_id),
-                    Some(format!(
-                        "audit:{}:seq:{}",
-                        ctx.tenant.tenant_id, prior.audit_seq
-                    )),
-                    None,
-                );
-            }
-            // A resolution consumes the remaining validity of the original request.
-            let approval_deadline = input
-                .action_deadline_ms
-                .min(prior.expires_at_ms.unwrap_or(now_ms));
-            match compute_allow_expiry(now_ms, approval_deadline, rules.default_allow_ttl_ms) {
-                Some(exp) => {
-                    let msg = sanitize_response_text(
-                        &format!(
-                            "Approbation opérateur validée ({}, réf. {}).",
-                            approval.actor_id, approval.approval_id
-                        ),
-                        &state.redactor,
-                    );
+        match prior {
+            None => {
+                if ctx.mapping_profile == MappingProfile::ApprovalV1 {
+                    let msg = "Évaluation phase 1 introuvable pour ce tenant.".to_owned();
                     (
-                        WireGuardDecision::Allow,
-                        "APPROVAL_GRANTED".to_owned(),
+                        WireGuardDecision::Deny,
+                        "APPROVAL_STATE_CONFLICT".to_owned(),
                         msg.clone(),
                         vec![ReasonEntryV1_1 {
-                            code: "APPROVAL_GRANTED".to_owned(),
+                            code: "APPROVAL_STATE_CONFLICT".to_owned(),
                             message: msg,
                             source: "approval".to_owned(),
                         }],
-                        Some(exp),
+                        None,
                     )
+                } else {
+                    return error_response(
+                        StatusCode::CONFLICT,
+                        GuardErrorCodeV1::ApprovalStateConflict,
+                        "Évaluation phase 1 introuvable pour ce tenant.",
+                        false,
+                        None,
+                        ctx.contract,
+                        ctx.request_id_header.as_deref(),
+                        Some(input.request_id),
+                        None,
+                        None,
+                    );
                 }
-                None => {
+            }
+            Some(prior) if prior.decision != WireGuardDecision::RequireApproval => {
+                if ctx.mapping_profile == MappingProfile::ApprovalV1 {
                     let msg =
-                        "Échéance de l'action dépassée lors de la validation phase 2.".to_owned();
+                        "L'évaluation référencée n'était pas en état require_approval.".to_owned();
                     (
                         WireGuardDecision::Deny,
-                        "DEADLINE_EXPIRED".to_owned(),
+                        "APPROVAL_STATE_CONFLICT".to_owned(),
                         msg.clone(),
                         vec![ReasonEntryV1_1 {
-                            code: "DEADLINE_EXPIRED".to_owned(),
+                            code: "APPROVAL_STATE_CONFLICT".to_owned(),
                             message: msg,
-                            source: "deadline".to_owned(),
+                            source: "approval".to_owned(),
                         }],
                         None,
                     )
+                } else {
+                    return error_response(
+                        StatusCode::CONFLICT,
+                        GuardErrorCodeV1::ApprovalStateConflict,
+                        "L'évaluation référencée n'était pas en état require_approval.",
+                        false,
+                        None,
+                        ctx.contract,
+                        ctx.request_id_header.as_deref(),
+                        Some(input.request_id),
+                        Some(format!(
+                            "audit:{}:seq:{}",
+                            ctx.tenant.tenant_id, prior.audit_seq
+                        )),
+                        None,
+                    );
+                }
+            }
+            Some(prior) if ctx.mapping_profile == MappingProfile::ApprovalV1 => {
+                // Strict GuardPort v1.1 `approval_v1` verification:
+                // non-expiration, non-revocation, exact canonical digest equality,
+                // and at-most-once consumption -> any mismatch fails closed with `deny`.
+                let now_ms = now_unix_ms();
+                let current = evaluate_static(&input, rules, &active_policy.policy, now_ms);
+                if prior.expires_at_ms.is_none_or(|exp| exp <= now_ms)
+                    || input.action_deadline_ms <= now_ms
+                {
+                    let msg = "La fenêtre d'approbation phase 1 a expiré.".to_owned();
+                    (
+                        WireGuardDecision::Deny,
+                        "APPROVAL_EXPIRED".to_owned(),
+                        msg.clone(),
+                        vec![ReasonEntryV1_1 {
+                            code: "APPROVAL_EXPIRED".to_owned(),
+                            message: msg,
+                            source: "approval".to_owned(),
+                        }],
+                        None,
+                    )
+                } else if approval.decision == "denied" {
+                    let msg = sanitize_response_text(
+                        &format!("Action refusée par l'approbateur ({}).", approval.actor_id),
+                        &state.redactor,
+                    );
+                    (
+                        WireGuardDecision::Deny,
+                        "APPROVAL_DENIED".to_owned(),
+                        msg.clone(),
+                        vec![ReasonEntryV1_1 {
+                            code: "APPROVAL_DENIED".to_owned(),
+                            message: msg,
+                            source: "approval".to_owned(),
+                        }],
+                        None,
+                    )
+                } else if current.decision == WireGuardDecision::Deny {
+                    let message = sanitize_response_text(&current.reason_message, &state.redactor);
+                    let mut reasons = current.reasons;
+                    for entry in &mut reasons {
+                        entry.message = sanitize_response_text(&entry.message, &state.redactor);
+                    }
+                    (
+                        WireGuardDecision::Deny,
+                        current.reason_code.to_owned(),
+                        message,
+                        reasons,
+                        None,
+                    )
+                } else {
+                    let binding = match context_hash() {
+                        Ok(hash) => hash,
+                        Err(response) => return *response,
+                    };
+                    let prior_expires = prior.expires_at_ms.unwrap_or(0);
+                    let expected_digest = canonical_action_approval_digest(
+                        &ctx.tenant.tenant_id,
+                        &input,
+                        rules,
+                        &active_policy,
+                        prior_expires,
+                    );
+                    let expected_request_id = expected_digest.as_ref().ok().and_then(|digest| {
+                        deterministic_approval_request_id(
+                            &ctx.tenant.tenant_id,
+                            &approval.previous_evaluation_id,
+                            digest,
+                        )
+                        .ok()
+                    });
+                    let prior_constraints = extract_saved_constraints(&prior.response_json);
+                    let prior_corr = ApprovalV1Correlation::from_constraints(&prior_constraints);
+                    let digest_ok = expected_digest.as_ref().is_ok_and(|expected_digest| {
+                        prior.action_id == input.action_id
+                            && prior.intent_digest == input.intent_digest
+                            && prior.target_scope == input.target_scope
+                            && prior.approval_context_hash.as_deref() == Some(binding.as_str())
+                            && prior_corr.as_ref().is_some_and(|saved| {
+                                saved.tenant_id == ctx.tenant.tenant_id
+                                    && saved.evaluation_id == approval.previous_evaluation_id
+                                    && saved.approval_digest == *expected_digest
+                                    && expected_request_id.as_deref()
+                                        == Some(saved.approval_request_id.as_str())
+                            })
+                            && crate::audit::constant_time_eq(
+                                approval.approval_digest.as_bytes(),
+                                expected_digest.as_bytes(),
+                            )
+                    });
+                    if !digest_ok {
+                        let msg = "Divergence de digest canonique ou de contexte d'approbation (approval_v1).".to_owned();
+                        (
+                            WireGuardDecision::Deny,
+                            "APPROVAL_DIGEST_MISMATCH".to_owned(),
+                            msg.clone(),
+                            vec![ReasonEntryV1_1 {
+                                code: "APPROVAL_DIGEST_MISMATCH".to_owned(),
+                                message: msg,
+                                source: "approval".to_owned(),
+                            }],
+                            None,
+                        )
+                    } else {
+                        match state.guard_v1.try_consume_approval(
+                            &ctx.tenant.tenant_id,
+                            &approval.previous_evaluation_id,
+                            &input.authorization_evaluation_id,
+                        ) {
+                            Ok(newly_claimed) => {
+                                if newly_claimed {
+                                    consumed_approval_claim =
+                                        Some(approval.previous_evaluation_id.clone());
+                                }
+                                let approval_deadline = input.action_deadline_ms.min(prior_expires);
+                                match compute_allow_expiry(
+                                    now_ms,
+                                    approval_deadline,
+                                    rules.default_allow_ttl_ms,
+                                ) {
+                                    Some(exp) => {
+                                        let msg = sanitize_response_text(
+                                            &format!(
+                                                "Approbation opérateur validée ({}, réf. {}).",
+                                                approval.actor_id, approval.approval_id
+                                            ),
+                                            &state.redactor,
+                                        );
+                                        (
+                                            WireGuardDecision::Allow,
+                                            "APPROVAL_GRANTED".to_owned(),
+                                            msg.clone(),
+                                            vec![ReasonEntryV1_1 {
+                                                code: "APPROVAL_GRANTED".to_owned(),
+                                                message: msg,
+                                                source: "approval".to_owned(),
+                                            }],
+                                            Some(exp),
+                                        )
+                                    }
+                                    None => {
+                                        let msg =
+                                        "Échéance de l'action dépassée lors de la validation phase 2."
+                                            .to_owned();
+                                        (
+                                            WireGuardDecision::Deny,
+                                            "DEADLINE_EXPIRED".to_owned(),
+                                            msg.clone(),
+                                            vec![ReasonEntryV1_1 {
+                                                code: "DEADLINE_EXPIRED".to_owned(),
+                                                message: msg,
+                                                source: "deadline".to_owned(),
+                                            }],
+                                            None,
+                                        )
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                let msg =
+                                "Cette demande d'approbation a déjà été consommée (at-most-once)."
+                                    .to_owned();
+                                (
+                                    WireGuardDecision::Deny,
+                                    "APPROVAL_ALREADY_CONSUMED".to_owned(),
+                                    msg.clone(),
+                                    vec![ReasonEntryV1_1 {
+                                        code: "APPROVAL_ALREADY_CONSUMED".to_owned(),
+                                        message: msg,
+                                        source: "approval".to_owned(),
+                                    }],
+                                    None,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Some(prior) => {
+                if prior.action_id != input.action_id
+                    || prior.intent_digest != input.intent_digest
+                    || prior.target_scope != input.target_scope
+                {
+                    return error_response(
+                        StatusCode::CONFLICT,
+                        GuardErrorCodeV1::ApprovalStateConflict,
+                        "Dérive détectée entre la phase 1 et la phase 2 (action_id, intent_digest ou target_scope).",
+                        false,
+                        None,
+                        ctx.contract,
+                        ctx.request_id_header.as_deref(),
+                        Some(input.request_id),
+                        Some(format!(
+                            "audit:{}:seq:{}",
+                            ctx.tenant.tenant_id, prior.audit_seq
+                        )),
+                        None,
+                    );
+                }
+                let now_ms = now_unix_ms();
+                let current = evaluate_static(&input, rules, &active_policy.policy, now_ms);
+                if prior.expires_at_ms.is_none_or(|exp| exp <= now_ms) {
+                    let msg = "La fenêtre d'approbation phase 1 a expiré.".to_owned();
+                    (
+                        WireGuardDecision::Deny,
+                        "APPROVAL_EXPIRED".to_owned(),
+                        msg.clone(),
+                        vec![ReasonEntryV1_1 {
+                            code: "APPROVAL_EXPIRED".to_owned(),
+                            message: msg,
+                            source: "approval".to_owned(),
+                        }],
+                        None,
+                    )
+                } else if approval.decision == "denied" {
+                    let msg = sanitize_response_text(
+                        &format!("Action refusée par l'approbateur ({}).", approval.actor_id),
+                        &state.redactor,
+                    );
+                    (
+                        WireGuardDecision::Deny,
+                        "APPROVAL_DENIED".to_owned(),
+                        msg.clone(),
+                        vec![ReasonEntryV1_1 {
+                            code: "APPROVAL_DENIED".to_owned(),
+                            message: msg,
+                            source: "approval".to_owned(),
+                        }],
+                        None,
+                    )
+                } else if current.decision == WireGuardDecision::Deny {
+                    let message = sanitize_response_text(&current.reason_message, &state.redactor);
+                    let mut reasons = current.reasons;
+                    for entry in &mut reasons {
+                        entry.message = sanitize_response_text(&entry.message, &state.redactor);
+                    }
+                    (
+                        WireGuardDecision::Deny,
+                        current.reason_code.to_owned(),
+                        message,
+                        reasons,
+                        None,
+                    )
+                } else {
+                    let binding = match context_hash() {
+                        Ok(hash) => hash,
+                        Err(response) => return *response,
+                    };
+                    if prior.approval_context_hash.as_deref() != Some(binding.as_str()) {
+                        return error_response(
+                            StatusCode::CONFLICT,
+                            GuardErrorCodeV1::ApprovalStateConflict,
+                            "Le contexte d’approbation n’est pas confirmé pour cette action. Recommencer la phase 1.",
+                            false,
+                            None,
+                            ctx.contract,
+                            ctx.request_id_header.as_deref(),
+                            Some(input.request_id),
+                            Some(format!(
+                                "audit:{}:seq:{}",
+                                ctx.tenant.tenant_id, prior.audit_seq
+                            )),
+                            None,
+                        );
+                    }
+                    // A resolution consumes the remaining validity of the original request.
+                    let approval_deadline = input
+                        .action_deadline_ms
+                        .min(prior.expires_at_ms.unwrap_or(now_ms));
+                    match compute_allow_expiry(
+                        now_ms,
+                        approval_deadline,
+                        rules.default_allow_ttl_ms,
+                    ) {
+                        Some(exp) => {
+                            let msg = sanitize_response_text(
+                                &format!(
+                                    "Approbation opérateur validée ({}, réf. {}).",
+                                    approval.actor_id, approval.approval_id
+                                ),
+                                &state.redactor,
+                            );
+                            (
+                                WireGuardDecision::Allow,
+                                "APPROVAL_GRANTED".to_owned(),
+                                msg.clone(),
+                                vec![ReasonEntryV1_1 {
+                                    code: "APPROVAL_GRANTED".to_owned(),
+                                    message: msg,
+                                    source: "approval".to_owned(),
+                                }],
+                                Some(exp),
+                            )
+                        }
+                        None => {
+                            let msg =
+                                "Échéance de l'action dépassée lors de la validation phase 2."
+                                    .to_owned();
+                            (
+                                WireGuardDecision::Deny,
+                                "DEADLINE_EXPIRED".to_owned(),
+                                msg.clone(),
+                                vec![ReasonEntryV1_1 {
+                                    code: "DEADLINE_EXPIRED".to_owned(),
+                                    message: msg,
+                                    source: "deadline".to_owned(),
+                                }],
+                                None,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1945,6 +2284,7 @@ async fn evaluate(
     let policy_version = policy_revision.to_string();
     let observed_at_ms = now_unix_ms();
     let request_id = input.request_id.clone();
+    let evaluation_id_for_claim = input.authorization_evaluation_id.clone();
     let approval_context_hash = if decision == WireGuardDecision::RequireApproval {
         match context_hash() {
             Ok(hash) => Some(hash),
@@ -1952,6 +2292,37 @@ async fn evaluate(
         }
     } else {
         None
+    };
+    let response_constraints: Vec<GuardConstraintV1> = if decision
+        == WireGuardDecision::RequireApproval
+        && ctx.mapping_profile == MappingProfile::ApprovalV1
+    {
+        let exp = expires_at_ms.unwrap_or(input.action_deadline_ms);
+        match ApprovalV1Correlation::compute(
+            &ctx.tenant.tenant_id,
+            &input,
+            rules,
+            &active_policy,
+            exp,
+        ) {
+            Ok(corr) => vec![corr.to_guard_constraint()],
+            Err(_) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    GuardErrorCodeV1::InternalError,
+                    "Calcul de la corrélation approval_v1 impossible.",
+                    false,
+                    None,
+                    ctx.contract,
+                    ctx.request_id_header.as_deref(),
+                    Some(request_id),
+                    None,
+                    None,
+                );
+            }
+        }
+    } else {
+        Vec::new()
     };
     let live_policy = state.policy.clone();
     let committed = match run_guard_store(&state, &ctx, true, move |store, access| {
@@ -1976,7 +2347,14 @@ async fn evaluate(
                 agent_id: input.agent_id.as_deref(),
                 observed_at_ms,
             },
-            |effective| serialize_evaluation(contract, policy_revision, effective),
+            |effective| {
+                let effective_constraints = if effective.decision == WireGuardDecision::Deny {
+                    &[][..]
+                } else {
+                    response_constraints.as_slice()
+                };
+                serialize_evaluation(contract, policy_revision, effective_constraints, effective)
+            },
             || {
                 let wall_now = now_unix_ms();
                 anyhow::ensure!(
@@ -2001,52 +2379,107 @@ async fn evaluate(
     .await
     {
         Ok(res) => res,
-        Err(resp) => return *resp,
+        Err(resp) => {
+            if let Some(prev_id) = consumed_approval_claim.as_deref() {
+                state.guard_v1.release_consumed_approval(
+                    &ctx.tenant.tenant_id,
+                    prev_id,
+                    &evaluation_id_for_claim,
+                );
+            }
+            return *resp;
+        }
     };
 
     match committed.idempotency {
-        GuardIdempotencyCheck::Replay(row) => build_evaluate_response_from_row(
-            &row,
-            committed.revocation.as_ref(),
-            &ctx.tenant.tenant_id,
-            &request_id,
-            ctx.contract,
-            tenant_cfg.hmac_key.as_deref(),
-            ctx.request_id_header.as_deref(),
-        ),
+        GuardIdempotencyCheck::Replay(row) => {
+            if row.decision == WireGuardDecision::Deny
+                && let Some(prev_id) = consumed_approval_claim.as_deref()
+            {
+                state.guard_v1.release_consumed_approval(
+                    &ctx.tenant.tenant_id,
+                    prev_id,
+                    &evaluation_id_for_claim,
+                );
+            }
+            build_evaluate_response_from_row(
+                &row,
+                committed
+                    .revocation
+                    .as_ref()
+                    .or(synthetic_live_rev.as_ref()),
+                &ctx.tenant.tenant_id,
+                &request_id,
+                ctx.contract,
+                tenant_cfg.hmac_key.as_deref(),
+                ctx.request_id_header.as_deref(),
+            )
+        }
         GuardIdempotencyCheck::Conflict {
             existing_request_hash,
             audit_ref,
-        } => error_response(
-            StatusCode::CONFLICT,
-            GuardErrorCodeV1::IdempotencyConflict,
-            "Conflit d'idempotence concurrent sur request_id ou evaluation_id.",
-            false,
-            None,
-            ctx.contract,
-            ctx.request_id_header.as_deref(),
-            Some(request_id),
-            Some(audit_ref),
-            Some(existing_request_hash),
-        ),
-        GuardIdempotencyCheck::New => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            GuardErrorCodeV1::InternalError,
-            "État de persistance inattendu.",
-            false,
-            None,
-            ctx.contract,
-            ctx.request_id_header.as_deref(),
-            Some(request_id),
-            None,
-            None,
-        ),
+        } => {
+            if let Some(prev_id) = consumed_approval_claim.as_deref() {
+                state.guard_v1.release_consumed_approval(
+                    &ctx.tenant.tenant_id,
+                    prev_id,
+                    &evaluation_id_for_claim,
+                );
+            }
+            error_response(
+                StatusCode::CONFLICT,
+                GuardErrorCodeV1::IdempotencyConflict,
+                "Conflit d'idempotence concurrent sur request_id ou evaluation_id.",
+                false,
+                None,
+                ctx.contract,
+                ctx.request_id_header.as_deref(),
+                Some(request_id),
+                Some(audit_ref),
+                Some(existing_request_hash),
+            )
+        }
+        GuardIdempotencyCheck::New => {
+            if let Some(prev_id) = consumed_approval_claim.as_deref() {
+                state.guard_v1.release_consumed_approval(
+                    &ctx.tenant.tenant_id,
+                    prev_id,
+                    &evaluation_id_for_claim,
+                );
+            }
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                GuardErrorCodeV1::InternalError,
+                "État de persistance inattendu.",
+                false,
+                None,
+                ctx.contract,
+                ctx.request_id_header.as_deref(),
+                Some(request_id),
+                None,
+                None,
+            )
+        }
     }
+}
+
+fn extract_saved_constraints(response_json: &str) -> Vec<GuardConstraintV1> {
+    if response_json.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(saved) = serde_json::from_str::<GuardEvaluateResponseV1_1>(response_json) {
+        return saved.constraints;
+    }
+    if let Ok(saved) = serde_json::from_str::<GuardEvaluateResponseV1>(response_json) {
+        return saved.constraints;
+    }
+    Vec::new()
 }
 
 fn serialize_evaluation(
     contract: ContractVersion,
     policy_revision: u64,
+    constraints: &[GuardConstraintV1],
     evaluation: &NewGuardEvaluation<'_>,
 ) -> serde_json::Result<String> {
     match contract {
@@ -2059,7 +2492,7 @@ fn serialize_evaluation(
             reason_code: evaluation.reason_code.to_owned(),
             reason_message: evaluation.reason_message.to_owned(),
             expires_at_ms: evaluation.expires_at_ms,
-            constraints: Vec::new(),
+            constraints: constraints.to_vec(),
             signature_sha256: None,
         }),
         ContractVersion::V1_1 => serde_json::to_string(&GuardEvaluateResponseV1_1 {
@@ -2074,7 +2507,7 @@ fn serialize_evaluation(
             reason_message: evaluation.reason_message.to_owned(),
             reasons: evaluation.reasons.clone(),
             expires_at_ms: evaluation.expires_at_ms,
-            constraints: Vec::new(),
+            constraints: constraints.to_vec(),
             audit_ref: String::new(),
             request_hash: evaluation.request_hash.to_owned(),
             signature_sha256: None,
@@ -2222,6 +2655,22 @@ async fn create_revocation(
         );
     }
 
+    if req.subject_kind == "tenant" && req.subject_key != format!("tenant:{}", ctx.tenant.tenant_id)
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            GuardErrorCodeV1::TenantMismatch,
+            "La révocation de tenant doit viser exactement le tenant authentifié.",
+            false,
+            None,
+            ctx.contract,
+            ctx.request_id_header.as_deref(),
+            Some(body_req_id),
+            None,
+            None,
+        );
+    }
+
     let semantic = json!({
         "revocation_id": req.revocation_id,
         "subject_kind": req.subject_kind,
@@ -2260,14 +2709,17 @@ async fn create_revocation(
     };
 
     match committed {
-        GuardIdempotencyCheck::Replay(row) => build_revocation_response(
-            &row,
-            &ctx.tenant.tenant_id,
-            &body_req_id,
-            ctx.contract,
-            tenant_cfg.hmac_key.as_deref(),
-            ctx.request_id_header.as_deref(),
-        ),
+        GuardIdempotencyCheck::Replay(row) => {
+            activate_kill_switch_from_revocation(&state, &ctx.tenant.tenant_id, &row).await;
+            build_revocation_response(
+                &row,
+                &ctx.tenant.tenant_id,
+                &body_req_id,
+                ctx.contract,
+                tenant_cfg.hmac_key.as_deref(),
+                ctx.request_id_header.as_deref(),
+            )
+        }
         GuardIdempotencyCheck::Conflict {
             existing_request_hash,
             audit_ref,
@@ -2296,6 +2748,171 @@ async fn create_revocation(
             None,
         ),
     }
+}
+
+/// Propagate a committed GuardPort revocation into the live kill-switch coordinator,
+/// immediately revoking active egress `connect-permits` and actively stopping/deleting
+/// matching live AIFM Kubernetes Jobs/Pods for the same tenant.
+async fn activate_kill_switch_from_revocation(
+    state: &GatewayState,
+    tenant_id: &str,
+    row: &StoredGuardRevocation,
+) {
+    let scope = match row.subject_kind.as_str() {
+        "tenant" if row.subject_key == format!("tenant:{tenant_id}") => KillSwitchScope::Tenant {
+            tenant_id: tenant_id.to_owned(),
+        },
+        "mission" => row
+            .subject_key
+            .strip_prefix("mission:")
+            .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+            .map_or_else(
+                || KillSwitchScope::Subject {
+                    tenant_id: tenant_id.to_owned(),
+                    subject_kind: row.subject_kind.clone(),
+                    subject_key: row.subject_key.clone(),
+                },
+                |mission_id| KillSwitchScope::Mission {
+                    tenant_id: tenant_id.to_owned(),
+                    mission_id,
+                },
+            ),
+        _ => KillSwitchScope::Subject {
+            tenant_id: tenant_id.to_owned(),
+            subject_kind: row.subject_kind.clone(),
+            subject_key: row.subject_key.clone(),
+        },
+    };
+
+    state.kill_switch().activate(KillSwitchRecord {
+        revocation_id: row.revocation_id.clone(),
+        scope,
+        reason: row.reason.clone(),
+        actor_id: row.actor_id.clone(),
+        revoked_at_ms: row.revoked_at_ms,
+    });
+
+    let Some(aifm) = state.aifm.as_ref() else {
+        return;
+    };
+    if aifm.tenant_id().to_string() != tenant_id {
+        return;
+    }
+
+    let report = match row.subject_kind.as_str() {
+        "mission" => {
+            if let Some(mid) = row
+                .subject_key
+                .strip_prefix("mission:")
+                .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+            {
+                aifm.kill_switch_revoke_mission(mid, &row.revocation_id, &row.actor_id, &row.reason)
+                    .await
+                    .ok()
+            } else {
+                None
+            }
+        }
+        "tenant" => aifm
+            .kill_switch_revoke_all_active(&row.revocation_id, &row.actor_id, &row.reason)
+            .await
+            .ok(),
+        _ => {
+            if let Some((_, raw_id)) = row.subject_key.split_once(':') {
+                aifm.kill_switch_revoke_by_identifier(
+                    raw_id,
+                    &row.revocation_id,
+                    &row.actor_id,
+                    &row.reason,
+                )
+                .await
+                .ok()
+            } else {
+                None
+            }
+        }
+    };
+
+    if let Some(report) = report {
+        for pod_uid in report.pod_uids {
+            state.kill_switch().activate(KillSwitchRecord {
+                revocation_id: row.revocation_id.clone(),
+                scope: KillSwitchScope::WorkerEgress {
+                    tenant_id: tenant_id.to_owned(),
+                    session_id: String::new(),
+                    worker_id: pod_uid,
+                },
+                reason: row.reason.clone(),
+                actor_id: row.actor_id.clone(),
+                revoked_at_ms: row.revoked_at_ms,
+            });
+        }
+    }
+}
+
+/// Durably record a mission-scoped GuardPort revocation in the matching tenant's
+/// SQLite audit store when AIFM cancels/revokes a mission, so every late
+/// `/v1/evaluate` fails closed even across gateway restarts.
+pub(super) async fn record_durable_mission_revocation(
+    state: &GatewayState,
+    tenant_id: &str,
+    mission_id: uuid::Uuid,
+    revocation_id: String,
+    actor_id: String,
+    reason: String,
+) {
+    let Some((tenant_index, tenant)) = state
+        .tenants
+        .iter()
+        .enumerate()
+        .find(|(_, t)| t.tenant_id == tenant_id)
+    else {
+        return;
+    };
+    let Ok(store) = tenant.store.sqlite().cloned() else {
+        return;
+    };
+    let req = GuardRevocationRequestV1 {
+        schema_version: CONTRACT_V1.to_owned(),
+        request_id: format!("aifm-ks-req-{revocation_id}"),
+        revocation_id,
+        subject_kind: "mission".to_owned(),
+        subject_key: format!("mission:{mission_id}"),
+        scope: "global".to_owned(),
+        project_id: None,
+        reason: sanitize_response_text(&reason, &state.redactor),
+        revision: 1,
+        actor_id: sanitize_response_text(&actor_id, &state.redactor),
+    };
+    let semantic = json!({
+        "revocation_id": req.revocation_id,
+        "subject_kind": req.subject_kind,
+        "subject_key": req.subject_key,
+        "scope": req.scope,
+        "project_id": req.project_id,
+        "reason": req.reason,
+        "revision": req.revision,
+        "actor_id": req.actor_id,
+    });
+    let Ok(request_hash) =
+        jcs::domain_jcs_sha256_prefixed(DOMAIN_CANONICAL_REVOCATION_V1, &semantic)
+    else {
+        return;
+    };
+    let revoked_at_ms = now_unix_ms();
+    let owned = state.owned_human.clone();
+    let usage = owned.as_ref().and_then(|gw| gw.admit().ok());
+    let _ = tokio::task::spawn_blocking(move || {
+        let _usage = usage;
+        if let Some(owned) = &owned {
+            let _ = owned.with_guard_store_access(tenant_index, true, |access| {
+                store.guard_v1_record_revocation(Some(access), &req, &request_hash, revoked_at_ms)
+            });
+        } else {
+            let _ = store.guard_v1_record_revocation(None, &req, &request_hash, revoked_at_ms);
+        }
+    })
+    .await;
 }
 
 async fn get_revocation(

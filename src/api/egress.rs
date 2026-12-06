@@ -59,10 +59,26 @@ fn healthy(tenant: &TenantState) -> ApiResult<()> {
     }
 }
 
+fn revoked_egress() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"error":{"code":"egress_revoked","retry_action":"none"}})),
+    )
+}
+
 async fn decide(
+    State(state): State<GatewayState>,
     RunnerIdentity(tenant): RunnerIdentity,
     Json(request): Json<EgressDecideRequestV1>,
 ) -> ApiResult<Json<EgressDecisionV1>> {
+    if state.kill_switch().is_egress_revoked(
+        &tenant.tenant_id,
+        &request.binding.session_id,
+        &request.binding.worker_id,
+        Some(&request.binding.attempt_id),
+    ) {
+        return Err(revoked_egress());
+    }
     tenant.write_quota()?;
     healthy(&tenant)?;
     tenant
@@ -106,15 +122,34 @@ struct ConnectPermitRequestJson(
 );
 
 async fn issue_connect_permit(
+    State(state): State<GatewayState>,
     RunnerIdentity(tenant): RunnerIdentity,
     request: Result<Json<ConnectPermitRequestJson>, JsonRejection>,
 ) -> ApiResult<Json<EgressConnectPermitReceiptV1>> {
     let Json(ConnectPermitRequestJson(request)) =
         request.map_err(|rejection| invalid_request(rejection.status()))?;
-    write_egress(tenant, move |store| {
+    if state.kill_switch().is_egress_revoked(
+        &tenant.tenant_id,
+        &request.binding.session_id,
+        &request.binding.worker_id,
+        Some(&request.binding.attempt_id),
+    ) {
+        return Err(revoked_egress());
+    }
+    let tenant_id = tenant.tenant_id.clone();
+    let binding = request.binding.clone();
+    let decision_id = request.decision_id.as_str().to_owned();
+    let Json(receipt) = write_egress(tenant, move |store| {
         store.egress_issue_connect_permit(&request)
     })
-    .await
+    .await?;
+    state.kill_switch().track_active_egress_permit(
+        &tenant_id,
+        &binding,
+        receipt.permit_id.as_str(),
+        &decision_id,
+    );
+    Ok(Json(receipt))
 }
 
 async fn write_egress<T: Send + 'static>(
@@ -133,9 +168,22 @@ async fn write_egress<T: Send + 'static>(
 }
 
 async fn renew(
+    State(state): State<GatewayState>,
     RunnerIdentity(tenant): RunnerIdentity,
     Json(request): Json<EgressRenewRequestV1>,
 ) -> ApiResult<Json<EgressRenewResponseV1>> {
+    if state.kill_switch().is_egress_revoked(
+        &tenant.tenant_id,
+        &request.binding.session_id,
+        &request.binding.worker_id,
+        Some(&request.binding.attempt_id),
+    ) {
+        return Ok(Json(EgressRenewResponseV1 {
+            version: 1,
+            revoked: request.decisions,
+            expired: Vec::new(),
+        }));
+    }
     healthy(&tenant)?;
     tenant
         .blocking(false, move |tenant| {

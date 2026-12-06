@@ -852,11 +852,15 @@ impl NormalizedEvaluateInput {
         {
             keys.insert(format!("replay_worker:{rw}"));
         }
+        if let Some(mission) = &self.mission_id {
+            keys.insert(format!("mission:{mission}"));
+        }
         // A revocation against the declared cause can further restrict an action.
         // It does not supply a missing subject identity.
         if self.cause_ref.starts_with("invocation:")
             || self.cause_ref.starts_with("replay_worker:")
             || self.cause_ref.starts_with("control_plane:")
+            || self.cause_ref.starts_with("mission:")
         {
             keys.insert(self.cause_ref.clone());
         }

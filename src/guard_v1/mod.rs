@@ -4,8 +4,9 @@
 //! Coexists cleanly alongside existing `/healthz`, `/api/v1/decide`, `/api/decide`,
 //! supervision, owned human, and AIFM-023 routes without breaking any invariant.
 
-pub(crate) mod approval;
+pub mod approval;
 pub mod jcs;
+pub mod kill_switch;
 pub mod policy;
 pub mod wire;
 

@@ -1237,6 +1237,8 @@ pub fn validate_revocation_subject(
         "role_version" => "role:",
         "skill_version" => "skill:",
         "control_plane" => "control_plane:",
+        "mission" => "mission:",
+        "tenant" => "tenant:",
         _ => {
             return Err(WireValidationError::InvalidRequest(
                 "unsupported subject_kind for revocation",

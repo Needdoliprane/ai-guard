@@ -391,6 +391,12 @@ impl GatewayState {
         Ok(self)
     }
 
+    /// Access the live kill-switch coordinator shared across GuardPort, AIFM Mode 2,
+    /// and Egress `connect-permits`.
+    pub fn kill_switch(&self) -> &Arc<crate::guard_v1::kill_switch::KillSwitchCoordinator> {
+        self.guard_v1.kill_switch()
+    }
+
     /// Attach explicit Unleash GuardPort v1 / v1.1 (`EXT-GUARD`) configuration.
     /// Merges configured HMAC keys and machine tokens into the gateway redactor.
     pub fn with_guard_v1(
@@ -399,7 +405,8 @@ impl GatewayState {
     ) -> anyhow::Result<Self> {
         let tenant_order: Vec<String> = self.tenants.iter().map(|t| t.tenant_id.clone()).collect();
         let secrets = config.redaction_secrets();
-        let runtime = guard_v1::GuardV1Runtime::new(config, &tenant_order)?;
+        let kill_switch = Arc::clone(self.guard_v1.kill_switch());
+        let runtime = guard_v1::GuardV1Runtime::new(config, &tenant_order, kill_switch)?;
         if !secrets.is_empty() {
             let merged = self.redactor.union(&Redactor::new(secrets));
             if self.owned_human.is_some() {
