@@ -179,7 +179,7 @@ La recette moteur réelle (`owned_native_real_engine_execution_and_audit_e2e`) e
 
 ## 6. Préparer Codex CLI ou Claude Code (et limites V1)
 
-> **Limite explicite V1 :** les profils broker `owned_execution` interdisent encore `providers_file`, `managed_clients: true` et `network != None`. L’exécution brokered de Codex CLI / Claude Code, les abonnements OAuth interactifs et l’inférence interne administrée ne sont donc pas livrés en CLI opérateur V1. Les commandes ci-dessous préparent l’image worker épinglée et valident les profils ; les essais API réels (`gpt-6-luna`, `claude-haiku-5-5`) s’exécutent via les harnais dédiés dans [tests/e2e/README.md](../tests/e2e/README.md).
+> **Périmètre actuel (lot du 6 décembre 2026) :** les profils broker `owned_execution` admettent désormais le mode **`batch`** pour Codex CLI et Claude Code via `managed_clients: true` + `providers_file` + `policy_profile: "observe"` + `network: "none"` + egress médié P1/G05 (`broker_proxy_v1` + `egress_resolver`), prêts à lancer en une commande via `make broker-docker-local ALLOW_ROOTFUL=1` ou `make broker-podman-local` (puis `make broker-allow-session-egress SESSION_ID=<uuid> ALLOW=api.openai.com:443`). `network: bridge`, `manual_credential_file`, `relay` et `conversation + egress` demeurent refusés fail-closed ; les abonnements OAuth interactifs et l’inférence interne administrée restent ouverts. Les essais E2E automatisés (`gpt-6-luna`, `claude-haiku-5-5`) figurent dans [tests/owned_broker_egress_providers_e2e.rs](../tests/owned_broker_egress_providers_e2e.rs) et [tests/e2e/README.md](../tests/e2e/README.md).
 
 ```sh
 # Construire l’image worker avec versions exactes épinglées (aucun latest) :
