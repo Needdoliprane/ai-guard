@@ -129,13 +129,9 @@ Pour reproduire la recette historique, choisissez la **DEMO locale neuve** ci-de
 
 ## Préparer une DEMO locale neuve
 
-**Recette historique.** Utiliser les images de la recette et leurs formats SetupV2. La V1 native part du parcours SQLite ci-dessus.
+Ce parcours natif V1 explicitement activé utilise un nouveau projet Keycloak, un nouveau projet ai-guard, deux images construites localement et un nouveau volume privé de contrôle. Exécuter `setup prepare --demo-defaults` avec le manifeste public [local-demo.json](examples/local-demo.json) crée directement le stockage tenant SQLite **Store15** natif V1, l’audit d’authentification **AuthLedger5**, `closure/manifest.json` ainsi que les trois comptes et appartenances OIDC de démonstration — **sans aucune clé technique partagée `runner`/`viewer`**. Les services `gateway` et `dashboard` de `deploy/{docker,podman}/compose.sso.yaml` fonctionnent en mode natif V1 `--human-source-mode owned_sources`. La préparation ne crée ni sessions, ni grants de ressources, ni activité worker, ni délégation d’exécution humaine ; une liste personnelle de ressources autorisées vide après préparation est attendue.
 
-Ce parcours utilise un nouveau projet Keycloak, un nouveau projet ai-guard, deux images construites localement et un nouveau volume privé de contrôle. Il crée le stockage tenant schéma5, l’audit d’authentification séparé, les credentials techniques, comptes et memberships du manifeste public [local-demo.json](examples/local-demo.json). Il ne crée ni sessions, grants de ressources, activité worker ou délégation d’exécution humaine. Une liste personnelle de ressources autorisées vide après préparation est attendue.
-
-**SetupV2 — préparation hors ligne implémentée et vérifiée en logiciel.** Le `local-demo.json` fourni est désormais un manifeste explicite version2 avec une part `ai-guard-demo`. Il exige un binaire/une image contenant SetupV2 ; les anciens binaires n’acceptent que manifeste1. Ne mettez pas à jour un manifeste privé ou une installation existante pour recopier cet exemple public. Une nouvelle préparation manifeste2 produit directement V4/configuration2 ; les préparations SetupV1 conservées et la procédure manuelle V3→V4 ci-dessous gardent leur sens. Les tests logiciels ciblés couvrent préparation et reprise ; ils ne qualifient ni SSO/IdP ni exploitation runtime. Voir les [preuves bornées à leurs sources](../../engineering/evidence/2026-11-10/setup-authentication-v2/README.md).
-
-Les entrées [Docker](../../../deploy/docker/compose.sso.yaml) et [Podman](../../../deploy/podman/compose.sso.yaml) sont des piles autonomes explicitement activées. Ne les combinez pas avec l’ancien `deploy/*/compose.yaml` ou ses montages de secrets hôte. Le conteneur de préparation n’a pas de réseau ; seul le gateway rejoint ensuite le réseau interne d’identité sélectionné. Dashboard et workers ne le rejoignent pas. Aucun conteneur de préparation ou applicatif ne reçoit de socket moteur ou le projet exécuté.
+Les entrées [Docker](../../../deploy/docker/compose.sso.yaml) et [Podman](../../../deploy/podman/compose.sso.yaml) sont des piles autonomes explicitement activées. Ne les combinez pas avec `deploy/*/compose.yaml` ou ses montages de secrets hôte. Le conteneur de préparation n’a pas de réseau ; seul le gateway rejoint ensuite le réseau interne d’identité sélectionné. Dashboard et workers ne le rejoignent pas. Aucun conteneur de préparation ou applicatif ne reçoit de socket moteur ou le projet exécuté.
 
 ### 1. Vérifier les prérequis et choisir des noms neufs
 
@@ -240,13 +236,12 @@ Continuez seulement après un exit 0 et le statut JSON `prepared` pour `/data/in
 
 | Emplacement sous `/data/installation` | Fonction |
 |---|---|
-| `tenants.json`, `oidc.json` | Registre gateway privé et configuration OIDC référençant les chemins finaux. |
-| `authentication.sqlite` | Manifeste2 : auditV4 distinct avec exactement genesis+plan, deux entrées de bootstrap. Manifeste1 : V3/genesis1 inchangé. Aucune connexion fictive. |
-| `authentication-creation.json`, `authentication-origin.json` | V2 conserve inode/propriétaire/namespace réservés avant initialisation, puis son reçu de bootstrap2 vérifié. L’origine1 conserve le sens exact de genesis1. |
-| `tenants/<tenant>/audit.sqlite` | Stockage lié au tenant, schéma5, avec sauvegardes de migration et reçus d’identité conservés. |
-| `tenants/<tenant>/runner`, `viewer` | Credentials techniques générés ; jamais credentials de navigateur ou worker. |
+| `tenants.json`, `oidc.json` | Registre privé owned-sources du gateway (sans clés `runner`/`viewer`) et configuration OIDC référençant les chemins finaux. |
+| `closure/manifest.json` | Manifeste de clôture V1 owned-sources liant les descripteurs Store15 des tenants et AuthLedger5 pour `--human-sources-manifest`. |
+| `authentication.sqlite` | Audit d’authentification natif V1 AuthLedger5 initialisé avec genèse et plan de capacité ; aucune connexion fictive. |
+| `tenants/<tenant>/audit.sqlite` | Stockage natif V1 SQLite Store15 lié au tenant, avec comptes/appartenances DEMO provisionnés et reçus d’identité. |
 | `preparation.json`, `completion.json` et enregistrements d’origine/liaison | Identités de reprise, empreintes, liaisons et reçus de fin privés. |
-| `secret-material.json` | **Matériel privé de reprise contenant les credentials générés. Ne jamais l’afficher, le journaliser, l’exporter dans un rapport ou le distribuer.** |
+| `secret-material.json` | **Matériel privé de reprise généré par setup. Ne jamais l’afficher, le journaliser, l’exporter dans un rapport ou le distribuer.** |
 
 Les fichiers restent 0600 et les répertoires 0700 sous l’UID du contrôle. Préservez toute l’installation privée et son matériel de reprise. N’exécutez pas `init` dessus, ne répétez pas `prepare` sur la destination finale et ne régénérez pas des credentials manquants. La reprise est décrite plus bas.
 
@@ -677,30 +672,9 @@ Une capacité globale d’audit épuisée ou un échec d’écriture obligatoire
 
 ## Établir comptes, memberships et ressources
 
-**Historique.** Les mutations hors ligne ci-dessous visent les anciens schémas et les binaires associés.
+Sur une installation OIDC V1 neuve, `setup prepare` provisionne directement dans les bases Store15 natives des tenants les comptes et appartenances déclarés dans le manifeste version 2 relu ; une connexion ne les provisionne jamais. Les mises à jour déléguées d’appartenances (`manage_memberships`) et de partages de ressources (`manage_grants`) s’effectuent ensuite via les API humaines authentifiées et les éditeurs du dashboard (soumis aux règles de délégation Rust côté serveur).
 
-Dans le parcours manuel, l’opérateur doit créer un compte OIDC actif et un membership dans chaque base tenant voulue. Une connexion ne les provisionne pas. Le préparateur de DEMO neuve réalise déjà ces mutations de compte/membership pour son manifeste relu. Pour un stockage existant, utilisez ces modèles publics dans l’ordre :
-
-1. [account.json](examples/account.json) : principal `human_oidc` approuvé et nom affiché.
-2. [membership.json](examples/membership.json) : même principal, liaison tenant réelle, organisation et capacités permises.
-3. [resource-grant.json](examples/resource-grant.json) : ressource déjà connue dans ce tenant, avec propriétaire et organisation approuvés. L’exemple ne partage rien.
-
-Remplacez chaque UUID d’exemple par un UUID canonique neuf en minuscules et non nul pour son opération ou membership ; conservez chaque identité pour les retries exacts. Remplacez `REPLACE_WITH_VERIFIED_SUBJECT`, issuer, tenant, organisation et ID ressource de façon cohérente. Pour la DEMO, reprenez son issuer HTTP exact dans les trois modèles. Ces fichiers ne préattribuent aucun ID sujet. Un compte sans membership n’accorde aucun accès ; un membership seul n’attribue pas les ressources historiques.
-
-Enregistrez chaque mutation relue dans un fichier privé sous l’autorité de contrôle existante. Pour une base schéma4–10 existante validée à supervision inactive, lancez la commande suivante, puis répétez-la avec `oidc-membership.json` et `oidc-resource-grant.json` après la réussite de chaque commande précédente :
-
-```sh
-AIGUARD_BIN="/absolute/path/to/agentsandbox"
-AIGUARD_DATA="/absolute/private/ai-guard/tenant.sqlite"
-AIGUARD_TENANT="actual-configured-tenant"
-AIGUARD_PRIVATE="/absolute/private/ai-guard"
-"$AIGUARD_BIN" human apply \
-  --data "$AIGUARD_DATA" --tenant-id "$AIGUARD_TENANT" \
-  --mutation-file "$AIGUARD_PRIVATE/oidc-account.json" \
-  --max-events 100000 --confirm-control-stopped
-```
-
-L’entrée accepte seulement `version`, `operation_id` et `change` typé ; un champ `actor` est refusé. L’autorité vient de l’opérateur effectif du filesystem. Chaque mutation et son audit sont atomiques ; les trois commandes distinctes ne forment pas une seule transaction. Après un résultat ambigu, préservez le fichier et rejouez exactement opération et octets. Un sens différent exige un nouvel UUID d’opération. `expected_revision:0`/`revision:1` désigne une création ; modifier un enregistrement existant exige sa révision précédente exacte et la suivante. N’éditez pas directement les projections SQLite.
+L’ancienne commande CLI hors ligne `agentsandbox human apply` (qui appliquait des fichiers JSON de mutation sur les anciens schémas 4–10 pré-V1) a été retirée et supprimée en V1. Les modèles JSON [account.json](examples/account.json), [membership.json](examples/membership.json) et [resource-grant.json](examples/resource-grant.json) restent dans le dépôt uniquement comme documentation de schéma pour les principaux `human_oidc`, appartenances et partages de ressources. N’éditez jamais directement les projections SQLite.
 
 ### Configurer les permissions effectives
 
@@ -708,7 +682,7 @@ L’entrée accepte seulement `version`, `operation_id` et `change` typé ; un c
 
 Les droits effectifs sont l’intersection de ce plafond et du membership actif côté contrôle, puis du contexte choisi et des permissions de ressource. Les exemples permettent `read_metadata`, `read_content` et `export` en contexte personnel. La règle administrateur ajoute `read_tenant_metadata` ; le membership de l’administrateur voulu doit aussi le contenir explicitement. Les autres memberships ne doivent pas l’acquérir par la seule organisation commune. Les capacités administratives sont interdites dans `default_capabilities`.
 
-Les capacités acceptées sont `read_metadata`, `read_content`, `export`, `read_tenant_metadata`, `manage_memberships`, `manage_grants`, `read_broker_registry`, `read_worker_registry`, `approve_launch`, `read_memberships`, `read_configuration`, `launch_session`, `send_session_message`, `approve_egress`, `stop_session` et `settle_execution`. `approve_launch` sur une base legacy et les sept dernières exigent le [marqueur des droits humains](../identity/README.fr.md#activer-les-capacités-des-droits-humains) dans la base du tenant et un membership explicite côté contrôle ; `read_memberships`, `read_configuration`, `approve_egress` et `settle_execution` sont administratives et interdites dans `default_capabilities`. `settle_execution` est le droit dédié de solder une exécution owned dont l'incarnation de broker ne peut plus se présenter, distinct de la gestion des grants et de l'arrêt d'une session ; l'opérateur initial la détient par défaut et un administrateur du tenant qui la détient peut la déléguer ([solde par un opérateur](../federation-control/README.fr.md#réservation-supervisée-owned-côté-contrôle), un corps Store dont la route est en attente). Une capacité configurable ne prouve pas l’existence d’un parcours Web complet de mutation ou d’administration. Les contextes personnel et administration sont distincts et doivent être proposés par Rust. Administration du realm, noms de comptes et rôles d’un autre client ne donnent aucun droit applicatif ou accès inter-tenant implicite.
+Les capacités acceptées sont `read_metadata`, `read_content`, `export`, `read_tenant_metadata`, `manage_memberships`, `manage_grants`, `read_broker_registry`, `read_worker_registry`, `approve_launch`, `read_memberships`, `read_configuration`, `launch_session`, `send_session_message`, `approve_egress`, `stop_session` et `settle_execution`. Les installations natives V1 Store15/16 disposent de toutes les capacités de droits humains dès la création, sous réserve d’un membership explicite côté contrôle et du plafond des claims OIDC ; `read_memberships`, `read_configuration`, `approve_egress` et `settle_execution` sont administratives et interdites dans `default_capabilities`. `settle_execution` est le droit dédié de solder une exécution owned dont l’incarnation de broker ne peut plus se présenter (`POST /api/v1/human/owned/admin/workers/{worker_id}/settle`), distinct de la gestion des grants et de l’arrêt d’une session ; l’opérateur initial la détient par défaut et un administrateur du tenant qui la détient peut la déléguer ([solde par un opérateur](../federation-control/README.fr.md#réservation-supervisée-owned-côté-contrôle)). Une capacité configurable ne prouve pas l’existence d’un parcours Web complet de mutation ou d’administration. Les contextes personnel et administration sont distincts et doivent être proposés par Rust. Administration du realm, noms de comptes et rôles d’un autre client ne donnent aucun droit applicatif ou accès inter-tenant implicite.
 
 Changez `mapping.revision` à chaque évolution du mapping approuvé et redémarrez le gateway avec la configuration relue. Pour retirer membership/compte/grant, appliquez une nouvelle mutation hors ligne auditée avec révision incrémentée et `active:false` selon le cas. Arrêtez tous les consommateurs, puis redémarrez et imposez une nouvelle authentification. Un changement de rôle IdP seul ne révoque pas immédiatement un token émis ; les rôles changent avec de nouveaux claims vérifiés, tandis que les lectures humaines revalident les permissions du contrôle.
 
@@ -740,31 +714,35 @@ La page exige l'audit humain durable obligatoire, même vide, et partage les bud
 
 De vraies opérations d'enregistrement/heartbeat doivent déjà avoir alimenté le registre réel. Un registre vide est valide ; ne pas insérer d'observations de fixture. Cette vue ne qualifie ni déploiement réel navigateur/OIDC, ni fédération, ni inventaire runtime complet, ni release production. Les preuves d'ingénierie correspondantes indiquent ce qui a réellement été exécuté.
 
-## Démarrer ou rouvrir les services existants
+<a id="démarrer-ou-rouvrir-les-services-existants"></a>
 
-**Historique.** Ces commandes s’appliquent aux services SSO déjà préparés selon la recette correspondante.
+## Démarrer ou rouvrir les services OIDC natifs V1
 
-Ajoutez les arguments suivants au service gateway existant, en conservant ses vrais registre, politique et réglages de moteur de décision. Il s’agit du contrat d’arguments pour un déploiement conteneurisé préparé, **pas** d’une nouvelle pile Compose complète. Les chemins privés conteneur `/control/*` sont à remplacer. Avec l’entrypoint standard de l’image, la commande du service commence à `gateway` :
+Démarrer le gateway et le dashboard V1 préparés en `--human-source-mode owned_sources` avec les fichiers générés par `setup prepare` (`/data/installation/tenants.json`, `/data/installation/closure/manifest.json`, `/data/installation/oidc.json`), tels que configurés dans `deploy/{docker,podman}/compose.sso.yaml` :
 
 ```json
-["gateway", "--listen", "0.0.0.0:8787", "--container-listen",
- "--tenants-file", "/control/tenants.json", "--policy", "/control/policy.json",
- "--oidc-config", "/control/oidc.json", "--initialize-oidc-audit"]
+["gateway", "--listen", "0.0.0.0:8787", "--control-listen", "0.0.0.0:8788",
+ "--container-listen", "--human-source-mode", "owned_sources",
+ "--tenants-file", "/data/installation/tenants.json",
+ "--human-sources-manifest", "/data/installation/closure/manifest.json",
+ "--human-control-config-revision", "1",
+ "--human-oidc-mapping-revision", "1",
+ "--oidc-config", "/data/installation/oidc.json",
+ "--policy", "/app/policies/default.json"]
 ```
 
-Utilisez `--initialize-oidc-audit` uniquement pour une base d’authentification exclusivement neuve au chemin configuré. Le drapeau refuse un fichier existant, même vide ou partiel. Un échec peut conserver un fichier neuf partiel : préservez-le pour diagnostic ; l’initialisation n’est pas une réparation. Le drapeau ne crée/migre ni identités ni bases tenants.
+L’ancien drapeau `--initialize-oidc-audit` a été supprimé en V1 et est refusé au démarrage. Toujours préparer d’abord l’installation native Store15 + AuthLedger5 hors ligne avec `setup prepare` ; le démarrage normal rouvre ensuite le manifeste de clôture, les bases tenants et AuthLedger5 existants sans option d’initialisation. Sans `--oidc-config` (et `--human-oidc-mapping-revision`), le gateway n’active aucun SSO et n’appelle aucun fournisseur OIDC.
 
-À chaque redémarrage normal, **retirez `--initialize-oidc-audit`** et conservez `--oidc-config`. Version2 initialise V4 ; version1 initialise V3 de compatibilité et ne démarre pas un gateway multi-tenant. La réouverture exige audit existant, UUID original, politique globale identique et, en V4, plan durable exact. Modifier quotas, clients, valeurs ou ordre du plan ne constitue pas une migration. Une initialisation neuve ne répare, ne réinitialise ni ne met à niveau les données existantes. Sans `--oidc-config`, le gateway n’active aucun SSO et n’appelle aucun fournisseur OIDC.
-
-Activez le proxy fixe du dashboard avec la même origine Web publique exacte que `gateway.web_origin` :
+Activer le proxy fixe du dashboard en `--human-source-mode owned_sources` avec la même origine Web publique exacte que `gateway.web_origin` :
 
 ```json
 ["dashboard", "--listen", "0.0.0.0:4000", "--container-listen",
- "--upstream", "http://gateway:8787", "--shared-tenants",
- "--front-dir", "/app/front", "--oidc-web-origin", "https://guard.example.invalid"]
+ "--upstream", "http://gateway:8787", "--human-source-mode", "owned_sources",
+ "--shared-tenants", "--front-dir", "/app/front",
+ "--oidc-web-origin", "https://guard.example.invalid"]
 ```
 
-Adaptez l’upstream au vrai trajet interne gateway et vérifiez le chemin des assets compilés de votre image. `--shared-tenants` enlève l’exigence d’un fichier viewer fixe ; il n’accorde pas tous les tenants aux utilisateurs. Pour conserver un déploiement à viewer fixe, gardez plutôt sa configuration existante de fichier viewer. En DEMO, donnez à `--oidc-web-origin` la valeur `http://127.0.0.1:4000`. Le dashboard a seulement besoin de son trajet gateway fixe, pas d’un accès direct à l’IdP. Aucun des deux services n’a besoin d’un socket moteur ou du projet exécuté monté.
+Adapter l’upstream au vrai trajet interne gateway et vérifier le chemin des assets compilés de votre image. `--shared-tenants` est obligatoire pour le dashboard V1 `owned_sources` (l’ancien mode à jeton fixe viewer est supprimé en V1) ; il n’accorde pas tous les tenants aux utilisateurs. En DEMO locale, donner à `--oidc-web-origin` la valeur `http://127.0.0.1:4000`. Le dashboard a seulement besoin de son trajet gateway fixe, pas d’un accès direct à l’IdP. Aucun des deux services n’a besoin d’un socket moteur ou du projet exécuté monté.
 
 Les listeners Rust sont HTTP ; une origine publique HTTPS ne crée pas de terminaison TLS. Préparez et qualifiez le transport approuvé avant l’exposition de l’installation. Le [guide Keycloak existant](../keycloak/README.fr.md) couvre projet fournisseur, DNS et comptes publics DEMO. Les anciens Compose du socle ne raccordent pas le gateway au réseau d’identité. Les fichiers SSO autonomes ci-dessus le font via le réseau externe explicitement inspecté. Pour un déploiement manuel, préparez ce raccordement gateway restreint en conservant le même issuer et en laissant dashboard/workers hors de ce réseau ; une topologie déclarée ne prouve pas une interopérabilité réussie.
 

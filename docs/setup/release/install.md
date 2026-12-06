@@ -67,9 +67,9 @@ Check the binary reports the same identity:
 
 ## Platform notes
 
-**Linux x86_64.** The binaries are dynamically linked against glibc and were built on Ubuntu 22.04, so they need a glibc at least as recent as that system's (2.35). That floor has not been measured in this repository; check your system with `ldd --version`, and the real requirement of a binary with `objdump -T bin/agentsandbox | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1`. Distributions with an older glibc must build from source.
+**Linux x86_64 and ARM64.** The binaries are dynamically linked against glibc. Linux `x86_64` archives are built on Ubuntu 22.04 (glibc floor 2.35), and Linux `aarch64` archives are built on `ubuntu-24.04-arm` (glibc floor 2.39). These floors have not been exhaustively measured across all distributions in this repository; check your system with `ldd --version`, and the real requirement of a binary with `objdump -T bin/agentsandbox | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1`. Distributions with an older glibc must build from source.
 
-**macOS (Apple silicon).** The binaries carry only the linker's default ad-hoc code signature (no Apple Developer ID `TeamIdentifier`) and are not notarised. A file downloaded with a browser carries a quarantine flag and Gatekeeper will refuse to run it. After you have checked the digest, remove the flag from the extracted directory:
+**macOS (Apple silicon and Intel).** The binaries (`aarch64-apple-darwin` and `x86_64-apple-darwin`) carry only the linker's default ad-hoc code signature (no Apple Developer ID `TeamIdentifier`) and are not notarised. A file downloaded with a browser carries a quarantine flag and Gatekeeper will refuse to run it. After you have checked the digest, remove the flag from the extracted directory (replacing `aarch64-apple-darwin` with `x86_64-apple-darwin` on Intel Macs):
 
 ```sh
 xattr -dr com.apple.quarantine "ai-guard-$TAG-aarch64-apple-darwin"

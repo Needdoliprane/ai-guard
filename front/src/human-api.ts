@@ -4,8 +4,8 @@ import { registrySearchUrl, OWNED_WORKER_PROFILE, HumanContractError, boundedTex
 import type { HumanContext, HumanEventPage, HumanIdentity, HumanOperation, HumanRecentEventPage, HumanSelection, Principal, ResourceRef } from "./human-model.ts";
 import { humanOwnedBrokersUrl, parseHumanOwnedBrokerPage } from "./human-owned-brokers.ts";
 import { SUMMARY_PAGE_BYTES, humanSummaryUrl, parseHumanSummary, type HumanSummary, type SummaryWindow } from "./summary-model.ts";
-import { ADMIN_PAGE_BYTES, adminUrls, grantChangeBody, membershipChangeBody, parseGrantChangeReceipt, parseHumanConfiguration, parseHumanGrant, parseHumanQuota,
-  parseMembershipChangeReceipt, parseMembershipPage, parseUsagePage, type GrantChange, type GrantChangeReceipt, type HumanConfiguration, type HumanGrant,
+import { ADMIN_PAGE_BYTES, adminUrls, grantChangeBody, membershipChangeBody, parseGrantChangeReceipt, parseHumanConfiguration, parseHumanGrant, parseHumanIntegrity, parseHumanQuota,
+  parseMembershipChangeReceipt, parseMembershipPage, parseUsagePage, type GrantChange, type GrantChangeReceipt, type HumanAuditIntegrity, type HumanConfiguration, type HumanGrant,
   type HumanQuota, type MembershipChange, type MembershipChangeReceipt, type MembershipPage, type UsagePage, type UsagePageSize } from "./admin-model.ts";
 import { OPERATION_FACTS, access, availabilityText } from "./access-model.ts";
 import { exactTargetRevision, parseSessionLaunchReceipt, parseSessionPrepareReceipt, parseSessionTargets, sessionLaunchBody, sessionLaunchUrls, sessionPrepareBody,
@@ -151,6 +151,7 @@ export class HumanApiClient {
       !/^\/api\/v1\/human\/events\/recent(?:\?[^#]*)?$/.test(path) &&
       !/^\/api\/v1\/human\/owned\/brokers(?:\?[^#]*)?$/.test(path) &&
       !/^\/api\/v1\/human\/admin\/(memberships|quota|usage|configuration|grants)(?:\?[^#]*)?$/.test(path) &&
+      !(body === undefined && /^\/api\/v1\/human\/admin\/integrity$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/admin\/memberships\/[0-9a-fA-F-]{36}$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/owned\/sessions\/(prepare|launch)$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/owned\/sessions\/targets(?:\?[^#]*)?$/.test(path)) &&
@@ -375,6 +376,16 @@ export class HumanApiClient {
     this.#served(snapshot, "configuration_read");
     const body = await this.#json(await this.#request(adminUrls.configuration(), snapshot, signal), snapshot, ADMIN_PAGE_BYTES);
     return this.#finishRead(parseHumanConfiguration(body.value, this.#anchors(snapshot)), snapshot, signal);
+  }
+  /** On-demand audit chain integrity verification (Administration context + ReadTenantMetadata). */
+  async adminIntegrity(signal?: AbortSignal): Promise<HumanAuditIntegrity> {
+    const snapshot = this.#snapshot(true);
+    const context = snapshot.context;
+    if (!context || context.mode !== "administration") {
+      throw new HumanApiError(403, "permission_denied", "La vérification d’intégrité exige un contexte d’administration.", "review_permissions");
+    }
+    const body = await this.#json(await this.#request(adminUrls.integrity(), snapshot, signal), snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parseHumanIntegrity(body.value, { tenantId: context.tenant_id }), snapshot, signal);
   }
   /**
    * Retain one nominative launch preparation on the caller's own owned source. The control revalidates the personal

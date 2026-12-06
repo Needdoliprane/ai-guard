@@ -95,195 +95,33 @@ For a new installation, follow the [native V1 SQLite steps](#native-sqlite-v1).
 
 ### Prepare storage and authority
 
-**Historical.** This migration setup applies to binaries and formats that preceded V1. The V1 CLI omits the migration commands.
-
-Use the same trusted Rust binary as the gateway, a private control directory, and the tenant database already bound by the control. Never copy the database into a worker or expose the engine socket to a gateway. Stop the gateway, brokers and automatic restarts before offline maintenance. `--confirm-control-stopped` is an operator attestation, not a fencing mechanism. A normal reopen does not restore execution authority.
-
-The examples below assume an existing schema4 database. Replace paths and tenant with the installation's actual values. A CLI `--tenant-id` checks that existing binding; it does not select a remote user's scope. Upgrade older databases one exact step at a time following the [broker storage procedure](../broker/README.md#upgrade-storage-explicitly). Keep a distinct, new verified backup for every migration.
-
-```sh
-AIGUARD_BIN="/absolute/path/to/agentsandbox"
-AIGUARD_DATA="/absolute/private/ai-guard/audit.sqlite"
-AIGUARD_TENANT="configured-tenant-id"
-AIGUARD_PRIVATE="/absolute/private/ai-guard"
-"$AIGUARD_BIN" migrate-control \
-  --data "$AIGUARD_DATA" --tenant-id "$AIGUARD_TENANT" \
-  --backup "$AIGUARD_PRIVATE/before-human-access-v5.sqlite" \
-  --target-version 5 --max-events 100000 --confirm-control-stopped
-```
-
-Schema5 adds the durable human-read audit protocol. Changing `user_version` manually cannot replace migration. Update all readers together: old binaries refuse newer schemas. No automatic downgrade, restore, activation or account creation occurs. Provision, resume-provision and apply can maintain validated schemas4–10 with inactive supervision; ordinary HTTP human reads support5–10 and report `migration_required` before emitting their read audit on an older store. Broker registry reads and the new membership capability require7. The [workload guide](../workloads/README.md#enable-named-broker-registry-reads) covers explicit5→6→7 maintenance, including a store created by `setup prepare` at5.
-
-For a container-owned database, run offline maintenance as the existing control UID/GID against its existing data volume, with every other consumer stopped. A host CLI cannot assume ownership of a Docker Desktop volume. The one-shot container needs only that data volume and its trusted image; it needs neither a socket, runner credential, provider secret nor network. Preserve the original Compose project/volume identity. Do not initialize a replacement database to bypass a failed upgrade.
-
-For the standard Docker installation, inspect the existing `/data` mount's `.Name` on the stopped gateway with `docker inspect`. Build the current control image, then inspect its immutable ID with `docker image inspect --format '{{.Id}}' agentsandbox-control:local`; the old stopped gateway may still reference an older image. Set the actual values below, without guessing a volume name. These commands use an existing schema4 store and retain both one-shot containers. Their names and backup/output paths must be new; the subshell stops on the first failure:
-
-```sh
-AIGUARD_CONTROL_IMAGE_ID="sha256:inspected-current-control-image-id"
-AIGUARD_AUDIT_VOLUME="existing-inspected-audit-volume"
-(
-set -eu
-docker volume inspect --format '{{.Name}}' "$AIGUARD_AUDIT_VOLUME"
-docker run --name ai-guard-offline-human-v5 --pull never \
-  --user 1000:1000 --network none --read-only --cap-drop ALL \
-  --security-opt no-new-privileges:true --cpus 1 --memory 384m --memory-swap 384m --pids-limit 128 \
-  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777 \
-  --mount "type=volume,source=$AIGUARD_AUDIT_VOLUME,target=/data,volume-nocopy" \
-  "$AIGUARD_CONTROL_IMAGE_ID" migrate-control --data /data/audit.sqlite \
-  --tenant-id "$AIGUARD_TENANT" --backup /data/before-human-access-v5.sqlite \
-  --target-version 5 --max-events 100000 --confirm-control-stopped
-docker run --name ai-guard-offline-human-alice --pull never \
-  --user 1000:1000 --network none --read-only --cap-drop ALL \
-  --security-opt no-new-privileges:true --cpus 1 --memory 384m --memory-swap 384m --pids-limit 128 \
-  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777 \
-  --mount "type=volume,source=$AIGUARD_AUDIT_VOLUME,target=/data,volume-nocopy" \
-  "$AIGUARD_CONTROL_IMAGE_ID" human provision --data /data/audit.sqlite \
-  --tenant-id "$AIGUARD_TENANT" --name Alice --organization engineering \
-  --output-dir /data/human-alice --max-events 100000 --confirm-control-stopped
-)
-```
-
-Check each exit before continuing; retain failure evidence and use the matching resume command only for its exact preparation. The standard image entrypoint is the Rust CLI. For a Podman installation, use the same account/authority and corresponding `podman` commands against its own existing volume; qualify its UID mapping separately. Copy only `/data/human-alice/credential` from the retained provisioning container into a **new private host destination** for the user, using `docker cp` without `--archive`, then verify owner/mode0600. Never print it or distribute recovery records. Do not subsequently run the host provisioning example against a different database; the two maintenance paths are alternatives.
+**Historical (retired in V1).** The pre-V1 `migrate-control`, `human provision`, `human resume-provision` and `human apply` offline commands were removed from the V1 CLI. Native V1 starts fresh on SQLite Store15 via `agentsandbox human-sources initialize-native` (host path) or `agentsandbox up --initialize-new` (Compose volume) as shown in [Native SQLite V1](#native-sqlite-v1) above. Keep any legacy pre-V1 schema 1–14 databases archived read-only; do not attempt in-place migrations with the V1 binary.
 
 ### Provision an account and retain its recovery
 
-**Historical.** This offline provisioning applies to older schemas. Enroll the initial account of a fresh V1 Store with `human-sources initialize-native`.
-
-The output parent must already be private (`0700`). Choose a new output directory; the command refuses to overwrite or adopt an existing one.
-
-```sh
-"$AIGUARD_BIN" human provision \
-  --data "$AIGUARD_DATA" --tenant-id "$AIGUARD_TENANT" \
-  --name "Alice" --organization "engineering" \
-  --output-dir "$AIGUARD_PRIVATE/human-alice" \
-  --max-events 100000 --confirm-control-stopped
-```
-
-The command prepares `credential`, `recovery.json` and `completion.json` privately. It generates a random human credential without printing it. Account, credential binding and initial membership commit atomically with their audit. Standard output reports identifiers and file paths, not the credential. Default account capabilities are read metadata, read content and export; resource grants remain separately required. Restrict capabilities with `--capabilities read-metadata` when appropriate.
-
-After an interrupted or ambiguous result, preserve the exact output and database. Resume the same preparation:
-
-```sh
-"$AIGUARD_BIN" human resume-provision \
-  --data "$AIGUARD_DATA" --tenant-id "$AIGUARD_TENANT" \
-  --output-dir "$AIGUARD_PRIVATE/human-alice" \
-  --max-events 100000 --confirm-control-stopped
-```
-
-Resume verifies the retained namespace, credential digest, paths, files and operation identities. It does not rotate a credential or recreate missing preparation. Protect recovery/completion files as control records. Deliver only the user's credential through your private channel; do not distribute the full operator preparation. Keep the user's credential file `0600` under a private parent and outside the project being executed.
+**Historical (retired in V1).** Offline `human provision` and `human resume-provision` were removed from the V1 CLI. In native V1, enroll the initial local tenant administrator with `agentsandbox human-sources initialize-native` (or `agentsandbox up --initialize-new`), and enroll additional local content readers with `agentsandbox human-sources provision-local-reader` (with the control stopped). Keep each user's credential file `0600` under a private parent outside any executed workspace.
 
 ### Grant resources explicitly
 
-**Historical.** The offline commands below apply to older schemas. On V1 the initial account is the tenant administrator (see above), and each resource still requires explicit access.
-
-An account starts with no automatically attributed historical sessions. The trusted operator binds a known session, sandbox, agent or project to an organization and a human owner; optional shares specify metadata, content and export independently. A display name, matching project ID or tenant membership cannot establish authorship or access.
-
-Offline `human apply --data ... --tenant-id ... --mutation-file ... --confirm-control-stopped` accepts a private JSON object with `version`, a fresh `operation_id` and typed `change`. It refuses an input `actor`: operator authority comes from the checked control filesystem and effective UID. Changes are `account`, `credential`, `membership` or `resource_grant`, with the exact expected previous revision and the next record revision. Initial binding of historical resources belongs to the trusted operator. An exact replay uses the same operation ID and bytes; a changed meaning needs a new operation ID. See the [typed identity model](../../../src/identity/types.rs) for the complete field contract.
-
-For a first session binding, save this **template** in a new private0600 JSON file under the private parent. Replace every `<...>` value: the operation ID is a fresh canonical lowercase non-nil UUID, the session must already be known in this tenant, and the owner's two UUIDs come from that account's provision result. The organization must match its membership. This example shares nothing with other principals.
-
-```json
-{
-  "version": 1,
-  "operation_id": "<new-operation-uuid>",
-  "change": {
-    "action": "resource_grant",
-    "expected_revision": 0,
-    "grant": {
-      "version": 1,
-      "tenant_id": "<configured-tenant-id>",
-      "organization_scope": "engineering",
-      "resource": {"kind": "session", "resource_id": "<known-session-id>"},
-      "owner": {
-        "kind": "human_local",
-        "installation_id": "<account-installation-uuid>",
-        "account_id": "<account-uuid>"
-      },
-      "revision": 1,
-      "active": true,
-      "shares": []
-    }
-  }
-}
-```
-
-```sh
-"$AIGUARD_BIN" human apply \
-  --data "$AIGUARD_DATA" --tenant-id "$AIGUARD_TENANT" \
-  --mutation-file "$AIGUARD_PRIVATE/alice-session-grant.json" \
-  --max-events 100000 --confirm-control-stopped
-```
-
-Deactivate a credential, membership, account or grant through a new audited mutation, retaining its identity and increasing its revision. For this unchanged grant at revision1, a revocation uses a new operation UUID, `expected_revision:1`, grant `revision:2` and `active:false`, preserving its tenant, organization, resource and owner. A conflicting revision is a refusal: inspect the retained operator record rather than guessing. Do not delete the database, edit projections directly or reuse another account's credential. After rights change, old contexts expire or are refused; reacquire an offered context. Provisioning itself does not launch a worker or delegate runner authority.
+**Historical (retired in V1).** Offline `human apply` was removed from the V1 CLI. In native V1, the initial local account created by `initialize-native` / `up --initialize-new` holds the tenant administration capabilities (`manage_grants`, `manage_memberships`, etc.), and delegated share management (`manage_grants`) is performed through the authenticated V1 human APIs and the **Ressources → Gérer les partages** dashboard editor (with Rust server-side delegation checks). Do not edit SQLite projections directly.
 
 ### Authorize named broker registry readers
 
-**Historical.** This procedure prepares an older schema. V1 initialization includes the native catalog.
+**Historical (retired in V1).** Pre-V1 sequential `migrate-control` (5→6→7), `human provision --capabilities read-broker-registry` and `human apply` commands were removed from the V1 CLI. Native V1 Store15/16 installations include the owned human broker registry (`GET /api/v1/human/owned/brokers`) from creation.
 
-`read_broker_registry` is a separate administration capability for infrastructure metadata across the authenticated tenant. It does not expose resource content, raw broker grants, credentials, worker inventory or export. Existing `read_tenant_metadata` keeps its organization filter. Neither old memberships nor an administrator's name or IdP role acquires the new capability automatically.
-
-First perform the [explicit migration to7](../workloads/README.md#enable-named-broker-registry-reads) with all consumers stopped. On validated schema7 with inactive supervision, a trusted filesystem operator can create a **new** local reader with only this capability:
-
-```sh
-"$AIGUARD_BIN" human provision \
-  --data "$AIGUARD_DATA" --tenant-id "$AIGUARD_TENANT" \
-  --name "Infrastructure reader" --organization "engineering" \
-  --capabilities read-broker-registry \
-  --output-dir "$AIGUARD_PRIVATE/human-infrastructure-reader" \
-  --max-events 100000 --confirm-control-stopped
-```
-
-Use the installation's actual event limit instead of `100000` if different. When it uses an explicit human audit policy, also pass the same `--audit-capacity-file` as the other offline identity commands. The default provisioning capabilities remain `read-metadata,read-content,export`; the new option is never a default. Requesting it below7 fails before creating the preparation directory. `resume-provision` can replay an old exact preparation after migration without adding a grant or rotating its credential.
-
-For an **existing** local or OIDC account, use `human apply` and its actual membership record. The following is a closed JSON **template for a membership currently at revision1 with only `read_metadata`**. Replace every placeholder, keep the exact principal, tenant, organization and membership ID, and preserve every existing capability that is still intended. A real record at another revision requires its actual `expected_revision` and next `revision`:
-
-```json
-{
-  "version": 1,
-  "operation_id": "<new-operation-uuid>",
-  "change": {
-    "action": "membership",
-    "expected_revision": 1,
-    "membership": {
-      "version": 1,
-      "membership_id": "<existing-membership-uuid>",
-      "principal": {
-        "kind": "human_local",
-        "installation_id": "<existing-installation-uuid>",
-        "account_id": "<existing-account-uuid>"
-      },
-      "tenant_id": "<configured-tenant-id>",
-      "organization_scope": "engineering",
-      "revision": 2,
-      "active": true,
-      "capabilities": ["read_metadata", "read_broker_registry"]
-    }
-  }
-}
-```
-
-For OIDC the same `principal` position is `{"kind":"human_oidc","issuer":"<exact-approved-issuer>","subject":"<verified-subject>"}`. Use the existing principal bytes; changing principal or organization on a membership is refused. An initial membership uses `expected_revision:0` and `revision:1`, after its account exists. Save the reviewed mutation as a new private0600 file, without an `actor` field:
-
-```sh
-"$AIGUARD_BIN" human apply \
-  --data "$AIGUARD_DATA" --tenant-id "$AIGUARD_TENANT" \
-  --mutation-file "$AIGUARD_PRIVATE/broker-reader-membership.json" \
-  --max-events 100000 --confirm-control-stopped
-```
-
-Only authenticated trusted control or this checked offline authority can introduce or reactivate the tenant-wide capability. An organization administrator with `manage_memberships` may retain it on an already active membership, keep it dormant while inactive, remove it or deactivate the membership within that administrator's existing rights. The administrator cannot add it, restore it after removal, or reactivate an inactive membership carrying it, for themselves or another user. Do not create a second membership to change its immutable principal/organization or evade this boundary. OIDC additionally requires the explicit verified-claim ceiling described in the [SSO guide](../sso/README.md#opt-in-to-broker-registry-reads).
+`read_broker_registry` is a separate administration capability for infrastructure metadata across the authenticated tenant. It does not expose resource content, raw broker grants, credentials, worker inventory or export. Existing `read_tenant_metadata` keeps its organization filter. Only trusted control authority (or native initialization / OIDC manifest + verified-claim ceiling) may introduce or reactivate this tenant-wide capability; an organization administrator with `manage_memberships` may retain or remove it on an existing membership, never add or reactivate it. OIDC additionally requires the explicit verified-claim ceiling described in the [SSO guide](../sso/README.md#opt-in-to-broker-registry-reads).
 
 After the intended control services reopen, authenticate normally and choose a currently offered **administration** context containing `read_broker_registry`. The dashboard exposes **Brokers** and **Brokers enregistrés du tenant.**; a context with only this capability opens that view directly. It does not automatically read resources, events, exports or their SSE stream. There is no `human brokers` CLI or broker command in the foreground SSO CLI; use the dashboard or the [human HTTP contract](../../api.md#registre-brokers-humain--human-broker-registry). Never enter a runner key in the browser.
 
-The table and **Détails du broker** show the server evaluation time, current incarnation, grant/heartbeat revisions, declared authorities, last heartbeat reception, expiry and durable read receipt. **Bail courant** means the recorded lease is current; it is not proof of a running worker. **Heartbeat d’une ancienne incarnation** preserves the last received assertion without attributing it to a new incarnation. A successful empty page means no registered row at that position and evaluation time, never zero runtime activity. Rows come from the real trusted registration/heartbeat operations in the [workload guide](../workloads/README.md#grant-a-broker-and-interpret-its-heartbeat), not synthetic events or manually edited SQLite.
+The table and **Détails du broker** show the server evaluation time, current incarnation, grant/heartbeat revisions, declared authorities, last heartbeat reception, expiry and durable read receipt. **Bail courant** means the recorded lease is current; it is not proof of a running worker. **Heartbeat d’une ancienne incarnation** preserves the last received assertion without attributing it to a new incarnation. A successful empty page means no registered row at that position and evaluation time, never zero runtime activity. Rows come from real enrolled brokers ([federation control](../federation-control/README.md)), not synthetic events or manually edited SQLite.
 
-Pagination is live, at most100 rows and256KiB per response; the dashboard requests25. Changes can occur between pages, and no total or snapshot is supplied. Keep the exact opaque cursor with the same context, authorization version and limit. The server traversal budget is1000 pages/16MiB within the context's absolute lifetime of at most300seconds. This is a traversal bound, not a replenishable audit allowance.
+Pagination is live, at most 100 rows and 256 KiB per response; the dashboard requests 25. Changes can occur between pages, and no total or snapshot is supplied. Keep the exact opaque cursor with the same context, authorization version and limit. The server traversal budget is 1000 pages/16 MiB within the context's absolute lifetime of at most 300 seconds. This is a traversal bound, not a replenishable audit allowance.
 
-**Actualiser** rereads the selected view. Automatic refresh is triggered at most every30seconds while Brokers is visible; network latency, queueing, a suspended browser and a disconnected control can extend the time before any result. This is no response or permission-withdrawal deadline. A403 removes rows, details and cursors and offers **Relire mes accès**. Changing context, leaving Brokers or disconnecting aborts its reads and clears its page; late responses cannot refill the old view.
+**Actualiser** rereads the selected view. Automatic refresh is triggered at most every 30 seconds while Brokers is visible; network latency, queueing, a suspended browser and a disconnected control can extend the time before any result. This is no response or permission-withdrawal deadline. A 403 removes rows, details and cursors and offers **Relire mes accès**. Changing context, leaving Brokers or disconnecting aborts its reads and clears its page; late responses cannot refill the old view.
 
-Each page, including an empty one, requires a durable receipt sharing the existing human tenant/principal audit budgets. Authorization, bounded projection and receipt commit in one Store transaction; the route reauthenticates before publication. A receipt records the read, not proof of delivery, execution or an externally signed checkpoint. An audit failure returns no page. A503 `migration_required` requires offline migration; a429 `audit_read_budget_exhausted` with `contact_operator` requires intervention, not timer retries. The dashboard retains any previous page as dated/stale and stops automatic reads even through visibility changes or reselection. Preserve database, policy and receipts, inspect occupancy/reserves and repair the cause. After intervention use **Relire après intervention de l’opérateur** for one explicit attempt; a current success permits refresh again. Temporary capacity/transport failures remain distinct. Never delete audit, rotate credentials or reset storage to recover capacity.
+Each page, including an empty one, requires a durable receipt sharing the existing human tenant/principal audit budgets. Authorization, bounded projection and receipt commit in one Store transaction; the route reauthenticates before publication. A receipt records the read, not proof of delivery, execution or an externally signed checkpoint. An audit failure returns no page. A 429 `audit_read_budget_exhausted` with `contact_operator` requires intervention, not timer retries. The dashboard retains any previous page as dated/stale and stops automatic reads even through visibility changes or reselection. Preserve database, policy and receipts, inspect occupancy/reserves and repair the cause. After intervention use **Relire après intervention de l’opérateur** for one explicit attempt; a current success permits refresh again. Temporary capacity/transport failures remain distinct. Never delete audit, rotate credentials or reset storage to recover capacity.
 
-This registry view does not qualify multi-broker transport, federation, worker/session aggregation, runtime completeness, capacity100 or a production release. It changes no quota or billing contract: allocation remains nonbillable, and unobserved usage remains unknown. See the engineering records for the actual validation scope of the matching sources.
+This registry view does not qualify multi-broker transport, federation, worker/session aggregation, runtime completeness, capacity 100 or a production release. It changes no quota or billing contract: allocation remains nonbillable, and unobserved usage remains unknown. See the engineering records for the actual validation scope of the matching sources.
 
 ## Human-context capacity
 
@@ -414,17 +252,14 @@ records or changing credentials. `429 audit_write_budget_exhausted` with
 `contact_operator` is cumulative and has no timer retry.
 
 [audit-capacity.json](examples/audit-capacity.json) gives the resolved defaults
-for `--max-events 100000`. Copy it into your existing private control directory
-with mode0600. For a local gateway, add
-`--audit-capacity-file /absolute/private/ai-guard/audit-capacity.json` to its
-existing launch command. This option conflicts with `--tenants-file`: with a
-tenant registry, put the same JSON object in each relevant tenant's optional
-`audit_capacity_policy` field instead. Keep all other fields and existing data
-paths. Offline `human provision`, `resume-provision` and `apply` accept the same
-file option. Use the same intended policy and `--max-events` across consumers;
-the offline command defaults to `1000000` events and the gateway to `100000`.
-Policy changes never clear previously recorded usage. Start-up diagnostics print
-the resolved policy, its source and fingerprint, without proving free capacity.
+for `--max-events 100000`. In native V1 (`--tenants-file`), place the JSON
+object in each relevant tenant entry's optional `audit_capacity_policy` field
+instead (the legacy single-tenant `--audit-capacity-file` flag and offline
+`human provision`/`resume-provision`/`apply` commands were removed in V1). Keep
+all other fields and existing data paths. Use the same intended policy and
+`--max-events` across consumers. Policy changes never clear previously recorded
+usage. Start-up diagnostics print the resolved policy, its source and
+fingerprint, without proving free capacity.
 
 `429 audit_read_budget_exhausted` with `retry_action:"contact_operator"` is a
 cumulative refusal: do not retry on a timer. Preserve the database, policy and
@@ -454,49 +289,15 @@ autonomous eviction guarantee.
 
 ## Enable the human rights capabilities
 
-**Historical.** V1 creates its native markers directly. The migration below is absent from the V1 CLI.
+**Native V1:** Fresh SQLite Store15 installations created with `human-sources initialize-native`, `up --initialize-new`, or `setup prepare` automatically carry the `human_rights_v2` identity marker and the full `session_prepare_v1` catalogue from creation. The legacy offline maintenance commands `migrate-human-rights` and `human-sources human-rights install|resume` (as well as `--human-sources-activation`) were retired and removed from the V1 CLI.
 
-Seven capabilities are fenced by an explicit identity marker: `read_memberships`, `read_configuration`, `approve_egress` and `settle_execution` (administration contexts) and `launch_session`, `send_session_message` and `stop_session` (personal contexts). On a legacy store the marker also admits `approve_launch`, which the owned formats 14 and 15 already accept. Until a tenant store carries the marker, a membership or local preparation that contains any of them is refused with `migration_required` and nothing is appended; the new human read actions (summary, memberships, quota, usage, configuration and the session-control reads) are refused the same way. The marker does not change the store format; it is an identity-chain event that earlier releases refuse to replay: they open such a store unhealthy and refuse every operation on it. Keep the backup it creates if you may need to return to an earlier release.
-
-The marker requires a store that already carries the worker registry marker (formats 10 to 13, after the explicit 9→10 migration). Stop the gateway and every broker first, then run:
-
-```sh
-"$AIGUARD_BIN" migrate-human-rights --data <tenant.sqlite> --tenant-id <tenant> \
-  --backup <new-private-backup.sqlite> --confirm-control-stopped --max-events <capacity>
-```
-
-The command refuses to start without `--confirm-control-stopped`. It writes a verified new backup, appends the marker once and prints a JSON report whose `from_version` and `to_version` are both the unchanged format. A second run is refused with `the human rights marker is already installed`; a store below format 10 is refused with `requires the worker registry marker: store formats 10 to 13`.
-
-An earlier release cannot use a store that carries the marker: plan an upgrade, not a downgrade. Returning to an earlier release means restoring the backup into a new private destination, which **discards every audit event recorded after the marker**; the restored store refuses the fenced capabilities again. On owned source stores (formats 14 and 15), the fenced capabilities are admitted only when the verified marker is present: either install it on the legacy store before adopting it into the owned profile, or use the owned journaled maintenance below on an already adopted store. MySQL tenant stores refuse the marker and the fenced capabilities until the MySQL identity replay supports them.
+Seven capabilities belong to the human-rights model: `read_memberships`, `read_configuration`, `approve_egress` and `settle_execution` (administration contexts), plus `launch_session`, `send_session_message` and `stop_session` (personal contexts). Owned MySQL stores currently serve `ResourcesRead` and `EventsReadMetadata` only and do not expose these additional operations.
 
 ### Already adopted owned stores (formats 14 and 15)
 
-**Historical.** V1 omits adoption and its private activation workflow.
+**Retired in V1.** Pre-V1 adoption (`human-sources prepare|apply`) and in-place marker installation (`human-sources human-rights install|resume` with `--human-sources-activation`) were removed in V1. New V1 installations start directly on Store15 with all required markers installed.
 
-`migrate-human-rights` refuses an owned store. For a tenant already adopted through the [human sources workflow](../human-sources-maintenance/README.md), stop the gateway, dashboard, ingress and every broker, then install every pending in-place identity marker with the published activation:
-
-```sh
-agentsandbox human-sources human-rights install \
-  --human-sources-activation /absolute/control/human-preparation/activation.json \
-  --tenant-id tenant-a \
-  --maintenance-dir /absolute/control/human-rights-tenant-a \
-  --confirm-control-stopped
-```
-
-The maintenance directory must be new, private and outside the preparation directory and every source directory. The command writes its `plan.json` for the unchanged active closure, takes the owner locks of the whole union and publishes `identity-markers-intent-v1`. It copies the selected Store14/15 into `backups/source.sqlite`, verifies it through SQLite and publishes `identity-markers-backup-v1` before appending every pending marker in one transaction. After commit, it reopens and replays the source and publishes `identity-markers-confirmed-v1` with each marker receipt. The store format, anchor and gateway activation remain valid. The JSON report includes `state`, `backup_path`, the marker receipts and `readiness` set to `not_checked`.
-
-Refusals return one closed line `human_rights_step_refused; step=…; state=…`. A failure during confirmation can occur after the transaction commits.
-
-| `state` | Meaning and action |
-|---|---|
-| (missing flag) | Without `--confirm-control-stopped` the command does not start and creates nothing. |
-| `human_rights_owner_busy` | A gateway or another maintenance holds the owner locks. Stop it, then run `resume` on the same directory. |
-| `human_rights_already_installed` | Nothing is pending; no journal record or backup was written. The new directory holds only its plan; you may remove it. |
-| `human_rights_source_unknown` | The tenant is not a tenant store of this activation. |
-| `human_rights_format_unsupported` | The adopted source does not match the activation's format and anchor (for example a Store15 still published as Store14). |
-| `human_rights_backup_inventory_limit` | The backup inventory exceeds its bound. Preserve the directory for offline review. |
-| `human_rights_backup_directory_invalid` | The private backup directory or one of its entries could not be verified. Preserve the directory and verify the original owner, permissions and filesystem identity. |
-| `human_rights_journal_conflict` | The directory, its plan, journal or backup differ from this maintenance, or the directory overlaps the preparation. Preserve everything and reconcile; nothing is overwritten or repaired. |
+An organization administrator holding `manage_memberships` can retain or remove control-only capabilities (`read_memberships`, `read_configuration`, `launch_session`, `send_session_message`, `read_broker_registry`, `read_worker_registry`) via the dashboard membership editor, but can never add or reactivate them; `approve_egress`, `approve_launch` and `settle_execution` can only be delegated within the organization by an administrator whose active membership holds them (a right removed from oneself cannot be self-reactivated). `stop_session` follows the same ceiling; stopping a native session (`POST /api/v1/human/owned/sessions/{session_id}/stop`, [API](../../api.md#arrêt-humain-dune-session-native--human-stop-of-a-native-session)) requires a personal context (the session initiator can stop without it, and a holder can stop only a session whose grant shares `metadata` with them in the same tenant and organization). A capability alone opens no view or mutation: the gateway revalidates membership, OIDC ceiling and resource permissions on every request.
 
 After an interruption or a lost acknowledgement, keep the directory and run `resume` with the same flags once its checks can pass. It reuses the recorded plan and migration ID. If a copy was interrupted before the backup receipt was published, it can preserve that copy and publish a receipt for a new verified copy. A published receipt fixes `backup_path` for every later retry. The result is `installed` when this invocation commits the markers and `confirmed` when it replays an earlier commit. The reported backup is the return path. Restoring it into a new private destination discards every event recorded after the marker, as described above. [Backup limits and offline review](../human-sources-maintenance/README.md#in-place-identity-markers-on-adopted-stores)
 

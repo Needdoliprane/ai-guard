@@ -9,67 +9,16 @@ Consulter [l'état constaté](../../engineering/CURRENT_STATE.md), [la validatio
 ## Préparer le stockage sans activer l'exécution
 
 > [!NOTE]
-> **Historique (supprimé en V1) :** `agentsandbox migrate-control` et les migrations séquentielles SQLite legacy (2→7) ont été supprimés en V1 native. Les nouvelles installations initialisent une source owned neuve Store15/Store16 avec `agentsandbox human-sources initialize-native` (voir [Identité](../identity/README.fr.md)) et enrôlent les brokers avec `agentsandbox human-sources broker-identity enroll` (voir [Contrôle de fédération owned](../federation-control/README.fr.md)). Conserver toute base historique 2–14 en archive en lecture seule plutôt que de tenter une migration en place.
-
-Utiliser le binaire de contrôle relu, la base existante du tenant et son compte privé de contrôle. Arrêter le gateway, tous les brokers et les autres consommateurs de la base, y compris les redémarrages automatiques. Préserver leurs ancres runtime/enforcement ; un gateway arrêté ne prouve pas qu'un worker est arrêté. `--confirm-control-stopped` est une attestation opérateur, pas un mécanisme de fencing runtime.
-
-| Schéma | Frontière des lecteurs et fonctions |
-|---|---|
-| 2 | Contrôle local standard ; incompatible avec le contrôle de supervision du broker. |
-| 3 | Supervision ; lecteur du protocole broker compatible. |
-| 4 | Stockage des identités humaines ; lecteur du protocole broker compatible. |
-| 5 | Audit obligatoire des lectures humaines ; lecteur du protocole broker compatible. |
-| 6 | Bindings workload, registre des brokers, relais et plancher UTC durable ; lecteur du protocole broker compatible. Ces contrats workload exigent cette migration explicite. |
-| 7 | Projection nominative distincte du registre brokers et marqueur de capacité d’audit ;6→7 explicite, sans grant ou activation automatique. |
-
-La compatibilité broker exige aussi namespace, tenant, rôle runner et `broker_supervision_v1` configurés. Submit, approve, resume et export frais exigent une supervision active. **Migrer ou rouvrir une base ne l'active pas.** Une réouverture ordinaire des schémas 3–7 reste en maintenance inactive ; aucune procédure de réactivation sûre n'est livrée. Ne pas éditer les métadonnées, supprimer le stockage ou réutiliser l'initialisation exclusive d'une base neuve pour contourner cette condition. Voir [contrôle actif et reprise](../broker/README.fr.md#exiger-un-contrôle-compatible-et-actif).
-
-La maintenance humaine hors ligne (`human provision`, `human resume-provision` et `human apply`) accepte une base existante validée de schéma 4–7 avec supervision inactive. Après la migration explicite 5→6, utiliser le même système de fichiers privé du contrôle, le binding du tenant et l'attestation `--confirm-control-stopped`. Ces commandes ne créent ni ne migrent la base et ne réactivent pas la supervision. Préserver credentials privés et fichiers de reprise ; reprendre uniquement la préparation exacte conservée, sans renouveler son credential ni écraser ses fichiers. Suivre [la création du compte et sa reprise](../identity/README.fr.md#créer-le-compte-et-conserver-sa-reprise) et conserver la même politique de capacité d'audit entre consommateurs.
-
-Pour une base existante de schéma 5, remplacer chaque référence d'installation ci-dessous. La destination de sauvegarde doit être neuve ; son parent privé doit déjà exister. La migration vérifie une sauvegarde et avance d'une seule version. Sa cible par défaut reste 2 : indiquer explicitement 6 :
-
-```sh
-"/absolute/path/to/agentsandbox" migrate-control \
-  --data "/absolute/private/ai-guard/audit.sqlite" \
-  --tenant-id "<configured-tenant-id>" \
-  --backup "/absolute/private/ai-guard/before-workloads-v6.sqlite" \
-  --target-version 6 --max-events 100000 --confirm-control-stopped
-```
-
-Pour les sources plus anciennes, appliquer chaque migration suivante avec une sauvegarde neuve distincte : 2→3→4→5→6, suivant [la maintenance hors ligne](../../operations.md#répertoire-sqlite-privé). Mettre tous les lecteurs à jour ensemble ; les anciens binaires refusent les nouveaux schémas. Préserver binding du tenant, namespace, événements, claims consommés, credentials et sauvegardes vérifiées. Une édition SQLite de `user_version` ne remplace jamais une migration. Pour le stockage appartenant à un conteneur, utiliser l'UID/GID du contrôle existant et son volume existant inspecté, autres consommateurs arrêtés ; le [guide d'identité](../identity/README.fr.md#préparer-le-stockage-et-lautorité) explique cette frontière de maintenance. Ne pas deviner un nom de volume ni initialiser une base de remplacement.
+> **Historique (supprimé en V1) :** `agentsandbox migrate-control` et les migrations séquentielles SQLite legacy (2→7) ont été supprimés en V1 native. Les nouvelles installations initialisent une source owned neuve Store15/Store16 avec `agentsandbox human-sources initialize-native` (voir [Identité](../identity/README.fr.md)) et enrôlent les brokers avec `agentsandbox human-sources broker-identity enroll` (voir [Contrôle de fédération owned](../federation-control/README.fr.md)). Conserver toute base historique 2–14 en archive en lecture seule plutôt que de tenter une migration en place ou d'éditer `user_version`.
 
 ## Activer la lecture nominative du registre brokers
 
 > [!NOTE]
-> **Historique (supprimé en V1) :** `agentsandbox migrate-control` (schéma 6→7) a été supprimé en V1 native. Les sources owned Store15/Store16 initialisées par `agentsandbox human-sources initialize-native` incluent déjà la vue humaine des brokers owned (`GET /api/v1/human/owned/brokers`) ; voir [Contrôle de fédération owned](../federation-control/README.fr.md).
-
-Le schéma7 ajoute la projection humaine autorisée séparément de ce registre existant. Elle utilise la **même base SQLite du tenant**, les mêmes brokers et la capacité d'audit humain ; elle n'ajoute ni transport worker ni enregistrement automatique de broker. Mettre ensemble gateway, lecteurs broker/STOP, clients natifs et dashboard compilé à la version acceptant7. Ces lecteurs conservent les contrats historiques5/6 ; les anciens binaires ignorant7 ne peuvent pas le rouvrir. Migration, valeurs par défaut et rejeu d'ancienne préparation n'accordent pas la nouvelle capacité.
-
-Une base issue de `setup prepare` est en5 : appliquer d'abord la commande explicite5→6 ci-dessus, vérifier son rapport de succès et conserver sa sauvegarde vérifiée du schéma5. Puis, tous consommateurs toujours arrêtés, migrer **la même** base6→7. Remplacer chemins/tenant et utiliser le véritable `--max-events` de l'installation ; ne pas rejouer5→6 sur une base7 :
-
-```sh
-"/absolute/path/to/agentsandbox" migrate-control \
-  --data "/absolute/private/ai-guard/audit.sqlite" \
-  --tenant-id "<tenant-configure>" \
-  --backup "/absolute/private/ai-guard/before-human-brokers-v7.sqlite" \
-  --target-version 7 --max-events 100000 --confirm-control-stopped
-```
-
-Pour une base appartenant au conteneur, suivre la [frontière hors ligne du guide identité](../identity/README.fr.md#préparer-le-stockage-et-lautorité) : UID/GID de contrôle existant, volume existant inspecté, aucun réseau/socket, image correspondante et autres consommateurs arrêtés. `/data/installation/tenants/<tenant>/audit.sqlite` concerne un volume SSO préparé au lieu du `/data/audit.sqlite` historique ; inspecter et conserver l'installation utilisée. Chaque sauvegarde utilise un nouveau chemin privé sur ce stockage. Ne pas remplacer le volume ou deviner son nom depuis cet exemple.
-
-La migration crée et vérifie une sauvegarde neuve du6 contre sa tête d'audit exacte, puis ajoute atomiquement le marqueur chaîné `control.identity.brokers_access.genesis` et passe au7. Elle n'ajoute ni table/index, ne vide aucun budget, ne réécrit aucun grant, ne délivre aucun credential et n'active aucune exécution. Un échec de la transaction finale laisse version/tête source inchangées ; une sauvegarde créée peut subsister et doit être conservée. Vérifier le code de sortie et `from_version:6`, `to_version:7`, `backup_path`, `genesis_seq`, `genesis_hash` du rapport de succès avant de poursuivre. Aucune restauration/downgrade automatique n'est fournie. Ne pas éditer `user_version`, marqueurs, reçus ou projections pour contourner un refus.
-
-La réouverture à froid ordinaire reste en maintenance inactive au7. Nouvelles admissions, arms et claims restent refusés ; cette procédure ne réactive pas la supervision et ne contourne aucun écart de fencing/reprise. Conserver ancres runtime/enforcement et claims consommés. Rouvrir pour lire ne donne aucun droit de lancer un worker de remplacement.
-
-Ensuite [accorder explicitement `read_broker_registry`](../identity/README.fr.md#autoriser-la-lecture-nominative-du-registre-brokers) depuis le contrôle de confiance/hors ligne. OIDC exige aussi le [plafond sur claims vérifiés](../sso/README.fr.md#activer-explicitement-la-lecture-du-registre-brokers). `setup prepare` prépare toujours5 et refuse cette capacité avant publication : ne pas l'ajouter au manifeste setup. Conserver `--max-events` et la politique voulue identiques entre gateway et consommateurs d'identité hors ligne. `migrate-control` n'a pas d'option `--audit-capacity-file` ; cette option appartient au gateway et aux commandes d'identité hors ligne. La migration consomme l'audit d'identité obligatoire et ne contourne pas un journal plein.
-
-La route humaine est `GET /api/v1/human/brokers`, avec preuve locale/OIDC admise et contexte administration. Elle diffère de `GET /api/v1/brokers` technique : aucun grant brut ou ID/digest de credential ne va au navigateur. Le [contrat API](../../api.md#registre-brokers-humain--human-broker-registry) définit query/réponse fermées. Les lignes apparaissent seulement après un véritable enregistrement autorisé du contrôle ; utiliser ci-dessous les contrats issue/grant/heartbeat pour le broker réel concerné. Ne pas publier d'observations de fixture ou d'événements d'audit synthétiques pour remplir le dashboard. Cette vue ne fournit ni inventaire runtime, ni fédération, ni qualification production.
+> **Historique (supprimé en V1) :** `agentsandbox migrate-control` (schéma 6→7) et `GET /api/v1/human/brokers` ont été supprimés/fermés en V1 native. Les sources owned Store15/Store16 initialisées par `agentsandbox human-sources initialize-native`, `agentsandbox up --initialize-new` ou `agentsandbox setup prepare` incluent déjà la vue humaine des brokers owned (`GET /api/v1/human/owned/brokers`, contexte Administration + capacité explicite `read_broker_registry` ; voir [Identité](../identity/README.fr.md#autoriser-la-lecture-nominative-du-registre-brokers), [SSO](../sso/README.fr.md#activer-explicitement-la-lecture-du-registre-brokers) et [Contrôle de fédération owned](../federation-control/README.fr.md)).
 
 ## Fixer un budget d'audit workload borné
 
-[workload-audit.json](examples/workload-audit.json) est un exemple V1 public sans secret, pour `--max-events 100000` avec les réserves contrôle/identité par défaut. Le copier dans un fichier régulier privé **neuf**, mode 0600 sous un parent de contrôle privé 0700, hors des arbres source/export. Le fichier de politique est limité à 16 Kio et chargé au démarrage ; son édition n'est pas un rechargement à chaud. Pour le gateway local mono-tenant, ajouter `--workload-audit-file /absolute/private/ai-guard/workload-audit.json` à sa commande de lancement existante. C'est une option gateway, pas un champ du registre broker ou un sélecteur d'environnement.
-
-Cette option est incompatible avec `--tenants-file`. Avec un registre de tenants, placer plutôt le même objet JSON dans le champ facultatif `workload_audit_policy` de l'entrée concernée. Conserver ses `data`, références de credentials, quota et éventuel `audit_capacity_policy` existants ; ni un exemple public ni un corps de requête ne choisissent le tenant. Utiliser les mêmes `--max-events` et politiques de capacité prévues entre consommateurs.
+[workload-audit.json](examples/workload-audit.json) est un exemple V1 public sans secret, pour `--max-events 100000` avec les réserves contrôle/identité par défaut. En V1 native (`--tenants-file`), placer cet objet JSON dans le champ facultatif `workload_audit_policy` de l'entrée du tenant concerné (l'ancien drapeau CLI mono-tenant `--workload-audit-file` a été supprimé en V1). Conserver `data`, quota et éventuel `audit_capacity_policy` cohérents entre consommateurs ; ni un exemple public ni un corps de requête ne choisissent le tenant.
 
 | Budget de l'exemple fourni | Événements | Octets de payload d'audit préparé |
 |---|---:|---:|
@@ -413,39 +362,9 @@ Un nouveau grant utilise un UUID d'incarnation jamais employé et un binding bro
 
 ## Lire les workers répartis entre brokers enregistrés
 
-Le gateway accepte `GET /api/v1/federation/workers?limit=50` avec un credential
-viewer ou runner technique. La vue technique Workers utilise le proxy en
-lecture seule du dashboard, qui accepte uniquement un viewer et refuse les
-credentials runner. Le credential authentifié sélectionne le tenant ; aucun
-sélecteur tenant ou autorité n'est accepté. Les credentials worker/broker et humains ne
-peuvent pas utiliser cette route. Les contrats existants de liste et détail
-`/api/v1/workers` restent inchangés. La nouvelle projection conserve les vrais
-workers des schémas2–5 avec `registry_status:"migration_required"` et des
-associations `registry_unavailable` : leur registre broker est structurellement
-absent. La vue propose une procédure de migration nommée, sans l'effectuer.
-Les schémas6 et ultérieurs supportés indiquent `registry_status:"available"`.
-Un échec d'I/O, d'intégrité ou de lecture worker reste une erreur, jamais
-cette limite structurelle ou une liste vide.
+> **Retiré en V1 :** La route technique `GET /api/v1/federation/workers` (credentials partagés `viewer`/`runner`) ainsi que la route composée `GET /api/v1/human/federation/workers` ont été retirées en V1 native (`route_gate` renvoie `503 identity_unavailable`). En V1, utiliser les routes humaines nominatives **`GET /api/v1/human/workers`** (`read_worker_registry`) et **`GET /api/v1/human/owned/brokers`** (`read_broker_registry`), ou la vue **Supervision** du dashboard nominatif ([guide supervision](../supervision/README.fr.md)).
 
-La page version1 séparée contient `source:"tenant_worker_broker_registry"`,
-`consistency:"snapshot_per_page"`, `evaluated_at`,
-`runtime_inventory:"unknown"`, `registry_status`, `items` et `next_cursor`. Chaque élément
-contient le `worker` existant, puis `launch_broker` et `observation_broker`
-résolus depuis leurs IDs d'autorité distincts dans la même transaction
-vérifiée. Une autorité absente est `authority_unknown` ; une autorité absente
-du registre est `unregistered`. Aucun de ces états ne signifie zéro worker
-ou broker déconnecté.
-
-Une association `registered` indique le broker propriétaire historique,
-son `current_incarnation_id`, les révisions courantes grant/heartbeat en
-chaînes décimales, l'état du bail et les derniers horaires de réception et
-d'expiration. `in_current_grant` distingue propriété historique et inclusion
-dans le grant courant ; `runtime_matches` compare le runtime enregistré à
-ce fait worker. La projection broker n'inclut ni credential ni chemin hôte.
-Une association peut être enregistrée après le lancement ou l'observation du
-worker. Elle ne prouve ni quel broker a effectué ces actions, ni disponibilité
-runtime, inventaire complet ou permission d'exécuter ou d'échanger. Les états
-révoqués et périmés restent visibles.
+Les champs descriptifs d'association (`launch_broker`, `observation_broker`, `in_current_grant`, `runtime_matches`) restent portés par `GET /api/v1/human/workers` (`src/broker_registry/federation.rs`), conservant la propriété historique d'autorité sans promettre d'inventaire runtime, de preuve d'exécution ni de fédération multi-hôtes.
 
 Les pages sont bornées à 1–100 lignes (50 par défaut) et 512Kio. La borne
 d'octets peut produire une page plus courte ; reprendre son `next_cursor`

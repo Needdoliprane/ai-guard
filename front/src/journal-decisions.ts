@@ -9,8 +9,10 @@ const categories = [
   ["none", "Décision non fournie", "var(--muted)"],
 ] as const;
 
+export type DecisionBucket = "allow" | "deny" | "review" | "none";
+
 /** Only filtered metadata currently in memory. An omitted verdict remains a separate category. */
-export function journalDecisions(filtered: HumanEvent[], stale: boolean) {
+export function journalDecisions(filtered: HumanEvent[], stale: boolean, onSelect?: (decision: DecisionBucket) => void) {
   const events = filtered.slice(0, 25);
   if (!events.length) return null;
   const counts = { allow: 0, deny: 0, review: 0, none: 0 };
@@ -29,12 +31,24 @@ export function journalDecisions(filtered: HumanEvent[], stale: boolean) {
       segment.setAttribute("width", String(count));
       segment.setAttribute("height", "8");
       segment.setAttribute("fill", fill);
+      if (onSelect) {
+        segment.dataset.decision = key;
+        segment.addEventListener("click", () => onSelect(key));
+      }
       graphic.append(segment);
       offset += count;
     }
     const swatch = el("span", `jr-swatch jr-${key}`);
     swatch.setAttribute("aria-hidden", "true");
-    legend.append(el("li", "", swatch, values[index]));
+    if (onSelect) {
+      const trigger = el("button", "jr-legend-btn", swatch, values[index]);
+      trigger.type = "button";
+      trigger.dataset.decision = key;
+      trigger.addEventListener("click", () => onSelect(key));
+      legend.append(el("li", "", trigger));
+    } else {
+      legend.append(el("li", "", swatch, values[index]));
+    }
   });
   return el("figure", "jr-distribution", el("figcaption", "", scope + " · 25 plus récents au maximum"), graphic, legend);
 }

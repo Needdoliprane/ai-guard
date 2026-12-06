@@ -9,7 +9,8 @@ import { controlTime, copyReference } from "./control-reference.ts";
 import { CADENCES, SupervisionStore, sessionAnnouncement, summarize } from "./supervision-store.ts";
 import { checkpointFacts, checkpointLabel, formatBrokerDate } from "./human-owned-brokers.ts";
 import { accessStateLabel } from "./access-model.ts";
-import { sessionStopAvailable } from "./delegation-model.ts";
+import { CAPABILITY_LABELS, sessionStopAvailable } from "./delegation-model.ts";
+import { segmentedBar, type SegmentItem } from "./overview-chart.ts";
 import { SessionStopWidget } from "./session-stop-view.ts";
 import { accessLines, activityLabel, associationLabel, brokerAuthorityLabel, brokerStateLabel, defaultFleetFilter, FILTER_ANNOUNCE_MS, filterBrokers, filterResources, filterWorkers, fleetCoverage, freshness,
   heartbeatOfPreviousIncarnation, isDefaultFleetFilter, joinFleet, resourceKindLabel, SEARCH_MAX_LENGTH, sessionResource, shownOfLoaded, sortWorkers, sourceAnnouncement, windowSummary,
@@ -48,6 +49,7 @@ export interface SupervisionHost {
 type Detail = { kind: "worker"; id: string } | { kind: "broker"; id: string } | { kind: "resource"; resourceKind: ResourceKind; id: string };
 /** The three lists of the view, in the order their counts are said. */
 type List = "workers" | "brokers" | "resources";
+type SupervisionTab = "all" | List;
 const LISTS: readonly List[] = ["workers", "brokers", "resources"];
 
 const browserClock: SupervisionClock = { now: () => Date.now(), visible: () => document.visibilityState === "visible",
@@ -170,9 +172,14 @@ export class SupervisionView {
   #counts: Record<List, string> = { workers: "", brokers: "", resources: "" }; #countsSaid: Record<List, string> = { workers: "", brokers: "", resources: "" };
   /** Lists whose search or filter the person just changed: their count is said by the pause, not by a read. */
   #paused = new Set<List>(); #pauseTimer: ReturnType<typeof setTimeout> | undefined;
-  #sourcesBox = el("div", "sv-sources"); #errorsBox = el("div", "sv-errors"); #coverageBox = el("details", "sv-coverage");
+  #sourcesBox = el("div", "sv-sources"); #errorsBox = el("div", "sv-errors"); #healthBox = el("div", "sv-health-bars"); #coverageBox = el("details", "sv-coverage");
   #coverageTitle = el("summary", "", "Couverture partielle · Inventaire runtime inconnu"); #coverageNotes = el("ul", "sv-notes");
-  #refreshButton = reader("Actualiser maintenant", "sv-refresh", () => { void this.#ask(() => this.#store.refresh(false)); }); #autoNote = el("p", "muted sv-auto");
+  #autoNote = el("p", "muted sv-auto");
+  #activeTab: SupervisionTab = "all";
+  #subtabs = el("div", "sv-subtabs");
+  #tabButtons = new Map<SupervisionTab, { button: HTMLButtonElement; count: HTMLElement | null }>();
+  #sections: { id: List; label: string; anchor: string; node: HTMLElement }[] = [];
+  #syncWorkerControls: (() => void) | null = null;
   #brokers = el("section", "panel sv-panel"); #workers = el("section", "panel sv-panel"); #resources = el("section", "panel sv-panel");
   #brokerTools = el("div", "sv-toolbar sv-toolbar-short"); #brokerSummary = summaryLine(); #brokerBody = el("div", "sv-body");
   #brokerTable = denseTable(["Broker", "État du bail", "Autorités déclarées", "Dernière réception observée", "Workers associés", "Détail"]);
@@ -210,21 +217,30 @@ export class SupervisionView {
     this.#statusFacts.tabIndex = -1; this.#statusFacts.append(this.#sourcesBox, this.#errorsBox);
     const access = this.#store.state.access;
     this.#buildStatusControls(); this.#buildAccess(); this.#buildBrokerPanel(); this.#buildWorkerPanel(); this.#buildResourcePanel();
-    const sections: [string, string, HTMLElement][] = [];
-    if (access.brokers || access.brokersUnavailable || access.workers) sections.push(["Brokers", "sv-brokers", this.#brokers]);
-    if (access.workers || access.workersUnavailable) sections.push(["Workers", "sv-workers", this.#workers]);
-    sections.push(["Ressources", "sv-resources", this.#resources]);
+    const sections: { id: List; label: string; anchor: string; node: HTMLElement }[] = [];
+    if (access.brokers || access.brokersUnavailable || access.workers) sections.push({ id: "brokers", label: "Brokers", anchor: "sv-brokers", node: this.#brokers });
+    if (access.workers || access.workersUnavailable) sections.push({ id: "workers", label: "Workers", anchor: "sv-workers", node: this.#workers });
+    sections.push({ id: "resources", label: "Ressources", anchor: "sv-resources", node: this.#resources });
+    this.#sections = sections;
     const links = el("nav", "sv-jumps");
     links.setAttribute("aria-label", "Registres de supervision");
     const references = el("div", "sv-references", this.#coverageBox, this.#access);
     if (sections.length > 1) references.append(links);
-    this.#status.append(references);
+    this.#status.append(this.#healthBox, references);
     this.element.append(this.#status);
-    for (const [label, id, section] of sections) {
+    if (sections.length > 1) {
+      this.#buildSubtabs();
+      this.element.append(this.#subtabs);
+    }
+    for (const { label, anchor, node: section } of sections) {
       const heading = section.querySelector("h2");
       if (heading) {
-        heading.id = id; heading.tabIndex = -1;
-        const link = el("a", "", label); link.setAttribute("href", `#${id}`); links.append(link);
+        heading.id = anchor; heading.tabIndex = -1;
+        const link = el("a", "", label); link.setAttribute("href", `#${anchor}`);
+        link.addEventListener("click", () => {
+          if (this.#activeTab !== "all") this.#setTab("all");
+        });
+        links.append(link);
       }
       this.element.append(section);
     }
@@ -259,17 +275,63 @@ export class SupervisionView {
     this.element.replaceChildren();
   }
 
+  #buildSubtabs() {
+    this.#subtabs.setAttribute("role", "tablist");
+    this.#subtabs.setAttribute("aria-label", "Sections de supervision");
+    const group = el("div", "pill-group");
+    const order: SupervisionTab[] = [];
+    if (this.#sections.some((s) => s.id === "workers")) order.push("workers");
+    if (this.#sections.some((s) => s.id === "brokers")) order.push("brokers");
+    if (this.#sections.some((s) => s.id === "resources")) order.push("resources");
+    order.push("all");
+    const labels: Record<SupervisionTab, string> = { workers: "Workers", brokers: "Brokers", resources: "Ressources", all: "Tout" };
+    for (const id of order) {
+      const count = id === "all" ? null : el("span", "pill-count", "—");
+      const tab = el("button", "pill-btn", labels[id], count);
+      tab.type = "button";
+      tab.setAttribute("role", "tab");
+      tab.dataset.focusKey = `sv-tab-${id}`;
+      tab.dataset.tab = id;
+      tab.setAttribute("aria-selected", String(id === this.#activeTab));
+      tab.addEventListener("click", () => this.#setTab(id));
+      this.#tabButtons.set(id, { button: tab, count });
+      group.append(tab);
+    }
+    this.#subtabs.replaceChildren(group);
+  }
+  #setTab(tab: SupervisionTab) {
+    this.#activeTab = tab;
+    for (const [id, entry] of this.#tabButtons) {
+      entry.button.setAttribute("aria-selected", String(id === tab));
+    }
+    for (const section of this.#sections) {
+      section.node.hidden = tab !== "all" && section.id !== tab;
+    }
+  }
+  #updateSubtabCounts() {
+    const state = this.#store.state;
+    const counts: Record<List, string> = {
+      workers: state.workers.value ? `${state.workers.value.items.length}${state.workers.value.hasMore ? "+" : ""}` : "—",
+      brokers: state.brokers.value ? `${state.brokers.value.items.length}${state.brokers.value.hasMore ? "+" : ""}` : "—",
+      resources: state.resources.value ? `${state.resources.value.items.length}${state.resources.value.hasMore ? "+" : ""}` : "—",
+    };
+    for (const id of LISTS) {
+      const entry = this.#tabButtons.get(id);
+      if (entry?.count) setText(entry.count, counts[id]);
+    }
+  }
   #buildStatusControls() {
     const access = this.#store.state.access;
     // The automatic cycle reads the registries only: without any of them there is no period to choose.
     const cadence = access.workers || access.brokers ? field("Rythme d’actualisation", select<string>(CADENCES.map((value): [string, string] => [String(value), cadenceLabel(value)]),
       String(this.#store.state.cadence), (value) => { this.#preferences.cadence = Number(value); this.#store.setCadence(Number(value)); }), "sv-cadence") : null;
-    this.#status.append(this.#announce, this.#statusFacts, el("div", "sv-controls", cadence, this.#refreshButton, this.#autoNote));
+    this.#status.append(this.#announce, this.#statusFacts, el("div", "sv-controls", cadence, this.#autoNote));
   }
   #buildAccess() {
     const context = this.#host.context;
+    const translated = context.capabilities.map((cap) => CAPABILITY_LABELS[cap as keyof typeof CAPABILITY_LABELS] ?? cap);
     this.#access.append(el("summary", "", icon("chevron"), el("span", "", "Accès de ce contexte")),
-      el("p", "muted", `Capacités fournies par le contrôle : ${context.capabilities.join(", ") || "aucune"}. Les accès ci-dessous viennent du catalogue d’opérations que le contrôle a établi pour ce contexte ; le navigateur n’en déduit aucun droit et chaque lecture est autorisée de nouveau par le serveur.`),
+      el("p", "muted", `Capacités accordées : ${translated.join(", ") || "aucune"}. Les droits effectifs proviennent du catalogue établi par le contrôle et sont réévalués à chaque lecture.`),
       el("ul", "sv-access-list", ...accessLines(context).map((line) => el("li", "", badge(accessStateLabel[line.state], line.state === "granted" ? "teal" : line.state === "unavailable" ? "amber" : "neutral"),
         el("div", "", el("strong", "", line.label), el("p", "muted", line.detail))))));
   }
@@ -285,7 +347,7 @@ export class SupervisionView {
     const search = searchInput(filter.text, "Identifiant, incarnation, état, autorité", (value) => { filter.text = value; this.#renderBrokers(); this.#countAfterPause("brokers"); });
     this.#brokerTools.append(field("Rechercher dans les brokers chargés", search, "sv-broker-search"));
     const heading = el("div", "panel-heading sv-registry-heading", el("div", "", el("h2", "", "Brokers et autorités"),
-      el("p", "", "Baux et autorités déclarées au contrôle. L’activité des workers et la libération du quota restent inconnues à partir du seul bail.")));
+      el("p", "", "Baux et autorités déclarées · associations d’autorité historiques uniquement, sans preuve d’exécution ni d’inventaire runtime.")));
     this.#brokers.append(heading);
     if (this.#store.state.access.brokers) {
       heading.append(this.#brokerTools);
@@ -304,32 +366,58 @@ export class SupervisionView {
     }
     const filter = this.#preferences.fleet;
     const search = searchInput(filter.text, "Identifiant, session, état, broker", (value) => { filter.text = value; this.#filtersChanged(); });
-    this.#brokerSelect = select<string>([["all", "Tous"]], "all", (value) => { filter.broker = value; this.#filtersChanged(); });
-    const flagged = action("Points d’attention", "sv-flagged", () => {
-      filter.flagged = !filter.flagged; flagged.setAttribute("aria-pressed", String(filter.flagged)); this.#filtersChanged();
-    });
-    flagged.classList.add("sv-toggle"); flagged.setAttribute("aria-pressed", String(filter.flagged));
+    this.#brokerSelect = select<string>([["all", "Tous"]], "all", (value) => { filter.broker = value; syncControls(); this.#filtersChanged(); });
     const activity = select<FleetFilter["activity"]>([["all", "Tous"], ["open", activityLabel.open], ["uncertain", activityLabel.uncertain], ["ended", activityLabel.ended]],
-      filter.activity, (value) => { filter.activity = value; this.#filtersChanged(); });
-    const runtime = select<FleetFilter["runtime"]>([["all", "Tous"], ["docker", "docker"], ["podman", "podman"]], filter.runtime, (value) => { filter.runtime = value; this.#filtersChanged(); });
-    const observed = select<FleetFilter["observed"]>([["all", "Toutes"], ["observed", "Relevée"], ["unknown", "Inconnue"]], filter.observed, (value) => { filter.observed = value; this.#filtersChanged(); });
+      filter.activity, (value) => { filter.activity = value; syncControls(); this.#filtersChanged(); });
+    const runtime = select<FleetFilter["runtime"]>([["all", "Tous"], ["docker", "docker"], ["podman", "podman"]], filter.runtime, (value) => { filter.runtime = value; syncControls(); this.#filtersChanged(); });
+    const observed = select<FleetFilter["observed"]>([["all", "Toutes"], ["observed", "Relevée"], ["unknown", "Inconnue"]], filter.observed, (value) => { filter.observed = value; syncControls(); this.#filtersChanged(); });
     // A sort changes no count: nothing is announced for it.
     const order = select<WorkerOrder>([["activity", "État puis relevé récent"], ["observation", "Relevé récent"], ["identifier", "Identifiant"]], this.#preferences.order,
       (value) => { this.#preferences.order = value; this.#filtersChanged(false); });
+    const chipActive = el("button", "pill-btn sv-chip", "Actifs");
+    chipActive.type = "button"; chipActive.dataset.focusKey = "sv-chip-open";
+    chipActive.addEventListener("click", () => { filter.activity = filter.activity === "open" ? "all" : "open"; syncControls(); this.#filtersChanged(); });
+    const chipUncertain = el("button", "pill-btn sv-chip", "Incertains");
+    chipUncertain.type = "button"; chipUncertain.dataset.focusKey = "sv-chip-uncertain";
+    chipUncertain.addEventListener("click", () => { filter.activity = filter.activity === "uncertain" ? "all" : "uncertain"; syncControls(); this.#filtersChanged(); });
+    const flagged = el("button", "pill-btn sv-chip sv-toggle", "Attention");
+    flagged.type = "button"; flagged.dataset.focusKey = "sv-flagged";
+    flagged.setAttribute("aria-label", "Points d’attention");
+    flagged.addEventListener("click", () => { filter.flagged = !filter.flagged; syncControls(); this.#filtersChanged(); });
+    const moreSummary = el("summary", "", "Filtres");
+    const syncControls = () => {
+      activity.value = filter.activity;
+      runtime.value = filter.runtime;
+      observed.value = filter.observed;
+      if (this.#brokerSelect) this.#brokerSelect.value = filter.broker;
+      order.value = this.#preferences.order;
+      chipActive.setAttribute("aria-pressed", String(filter.activity === "open"));
+      chipUncertain.setAttribute("aria-pressed", String(filter.activity === "uncertain"));
+      flagged.setAttribute("aria-pressed", String(filter.flagged));
+      const extra = [filter.runtime !== "all", filter.broker !== "all", filter.observed !== "all", filter.activity === "ended"].filter(Boolean).length;
+      setText(moreSummary, extra ? `Filtres (${extra})` : "Filtres");
+    };
+    this.#syncWorkerControls = syncControls;
+    syncControls();
     const reset = action("Réinitialiser", "sv-reset", () => {
       Object.assign(filter, defaultFleetFilter()); this.#preferences.order = "activity";
-      search.value = ""; activity.value = "all"; runtime.value = "all"; observed.value = "all"; order.value = "activity";
-      if (this.#brokerSelect) this.#brokerSelect.value = "all";
-      flagged.setAttribute("aria-pressed", "false"); this.#filtersChanged(); search.focus();
+      search.value = ""; syncControls(); this.#filtersChanged(); search.focus();
     });
-    this.#workerTools.append(field("Rechercher dans les lignes chargées", search, "sv-worker-search"), field("État du contrôle", activity, "sv-worker-activity"),
-      field("Runtime déclaré", runtime, "sv-worker-runtime"), field("Broker ou autorité", this.#brokerSelect, "sv-worker-broker"),
-      field("Observation runtime", observed, "sv-worker-observed"), field("Tri", order, "sv-worker-order"), el("div", "sv-tool-actions", flagged, reset));
+    const chips = el("div", "pill-group sv-chips", chipActive, chipUncertain, flagged);
+    chips.setAttribute("role", "group"); chips.setAttribute("aria-label", "Filtres rapides workers");
+    const more = el("details", "sv-more-filters", moreSummary, el("div", "sv-more-grid",
+      field("État du contrôle", activity, "sv-worker-activity"),
+      field("Runtime déclaré", runtime, "sv-worker-runtime"),
+      field("Broker ou autorité", this.#brokerSelect, "sv-worker-broker"),
+      field("Observation runtime", observed, "sv-worker-observed"),
+      field("Tri", order, "sv-worker-order")));
+    this.#workerTools.append(field("Rechercher dans les lignes chargées", search, "sv-worker-search"),
+      chips, el("div", "sv-tool-actions", reset), more);
     this.#workers.append(
       el("div", "panel-heading", el("div", "", el("h2", "", "Workers"),
-        el("p", "", "État du contrôle et observation runtime sont présentés séparément. Consommation réelle inconnue, allocation non facturable."))),
+        el("p", "", "État du contrôle et observation runtime séparés · consommation réelle inconnue, allocation non facturable."))),
       this.#workerTools, this.#workerSummary, this.#workerBody,
-      el("p", "sv-note muted", "Les filtres portent sur les pages chargées. Des cycles ouverts peuvent figurer sur les pages suivantes du registre, trié par identifiant."));
+      el("p", "sv-note muted", "Filtres appliqués aux pages chargées uniquement ; d’autres cycles ouverts peuvent figurer sur les pages suivantes."));
   }
   #buildResourcePanel() {
     const filter = this.#preferences.resources;
@@ -348,12 +436,14 @@ export class SupervisionView {
       this.#resourceTools, this.#resourceSummary, this.#resourceBody);
   }
   #filtersChanged(announce = true) {
-    this.#preferences.rendered = RENDER_STEP; this.#renderWorkers(); this.#renderBrokers();
+    this.#preferences.rendered = RENDER_STEP; this.#renderHealthBars(); this.#renderWorkers(); this.#renderBrokers();
     if (announce) this.#countAfterPause("workers");
   }
   /** Shows the workers of one broker or association status, from a broker row or a detail. */
   #filterBroker(key: string) {
-    this.#preferences.fleet.broker = key; if (this.#brokerSelect) this.#brokerSelect.value = key;
+    this.#preferences.fleet.broker = key;
+    if (this.#activeTab === "brokers") this.#setTab("workers");
+    this.#syncWorkerControls?.();
     // From a detail, its closing would hand the focus back to the broker row: the filtered result takes it instead.
     this.#afterDialog = this.#dialog?.open ? this.#workerSummary : null;
     // The result line takes the focus and is read from there: its count is not announced as well.
@@ -434,7 +524,7 @@ export class SupervisionView {
     // A footer control with nothing more to read is replaced by a note; a row that left the window, by the result summary of its list.
     const end = footer?.isConnected ? footer.querySelector<HTMLElement>(".sv-end") : null;
     const summary = region?.isConnected ? region.querySelector<HTMLElement>(".sv-summary") : null;
-    (end ?? summary ?? (this.#refreshButton.disabled ? this.#statusFacts : this.#refreshButton)).focus();
+    (end ?? summary ?? this.#statusFacts).focus();
   }
   #freshnessBadge(label: string, state: Source<{ items: unknown[]; hasMore: boolean; oldestReadAt?: number }>) {
     const cadence = this.#store.state.cadence;
@@ -446,9 +536,81 @@ export class SupervisionView {
       state.phase === "error" ? state.error?.kind === "unreachable" ? "Contrôle injoignable" : state.error?.kind === "withdrawn" ? "Données retirées · accès à relire" : "Données indisponibles" :
       state.stale ? state.error?.kind === "unreachable" ? "Contrôle injoignable · dernière lecture conservée" : "Données périmées · dernière lecture conservée" :
       freshness({ loadedAt: since, now: Date.now(), cadence, stale: false }) === "aging" ? "Données à actualiser" : state.busy ? "Actualisation…" : "Lecture réussie";
-    return el("span", "sv-source", el("strong", "", label), badge(text, state.phase === "ready" && !state.stale && !state.error && text === "Données à actualiser" ? "amber" : tone),
+    const dot = el("span", "status-dot");
+    dot.setAttribute("aria-hidden", "true");
+    dot.dataset.tone = state.phase === "forbidden" ? "red" :
+      state.error || state.stale || text === "Données à actualiser" ? "amber" :
+      state.phase === "ready" ? "teal" : "muted";
+    return el("span", "sv-source", dot, el("strong", "", label), badge(text, state.phase === "ready" && !state.stale && !state.error && text === "Données à actualiser" ? "amber" : tone),
       el("span", "muted", state.loadedAt === null || since === null ? "Aucune lecture réussie" :
         state.loadedAt - since >= 1000 ? `Pages lues entre ${clockTime(since)} et ${clockTime(state.loadedAt)}` : `Lu le ${clockTime(state.loadedAt)}`));
+  }
+  #renderHealthBars() {
+    const state = this.#store.state;
+    const cards: HTMLElement[] = [];
+    const brokers = state.brokers.value?.items;
+    if (brokers && brokers.length > 0) {
+      const counts = { current: 0n, stale: 0n, unseen: 0n, revoked: 0n };
+      for (const b of brokers) {
+        if (b.state === "current") counts.current++;
+        else if (b.state === "stale" || b.state === "clock_uncertain") counts.stale++;
+        else if (b.state === "unseen") counts.unseen++;
+        else counts.revoked++;
+      }
+      const segments: SegmentItem[] = [
+        { key: "current", label: "Courants", count: counts.current, tone: "teal" },
+        { key: "stale", label: "Périmés / incertains", count: counts.stale, tone: "amber" },
+        { key: "unseen", label: "Non reçus", count: counts.unseen, tone: "muted" },
+        { key: "revoked", label: "Expirés / révoqués", count: counts.revoked, tone: "red" },
+      ];
+      const bar = segmentedBar(`Santé brokers (${brokers.length} chargés)`, segments, 8);
+      const legend = el("div", "sv-health-legend", ...segments.filter((s) => s.count > 0n).map((seg) => {
+        const btn = el("button", "sv-health-pill", el("span", `seg-swatch seg-swatch-${seg.tone}`), `${seg.label} ${seg.count}`);
+        btn.type = "button";
+        btn.dataset.healthKind = "brokers";
+        btn.dataset.healthKey = seg.key;
+        btn.addEventListener("click", () => {
+          if (this.#sections.length > 1) this.#setTab("brokers");
+          this.#brokerSummary.focus();
+        });
+        return btn;
+      }));
+      cards.push(el("div", "sv-health-card",
+        el("div", "seg-strip-head", el("strong", "", "Brokers"), el("span", "mono muted", `${brokers.length} chargé${brokers.length > 1 ? "s" : ""}`)),
+        bar, legend));
+    }
+    const workers = state.workers.value?.items;
+    if (workers && workers.length > 0) {
+      const counts = { open: 0n, uncertain: 0n, ended: 0n };
+      for (const w of workers) counts[workerActivity(w.state)]++;
+      const segments: SegmentItem[] = [
+        { key: "open", label: "Ouverts", count: counts.open, tone: "teal" },
+        { key: "uncertain", label: "Incertains", count: counts.uncertain, tone: "amber" },
+        { key: "ended", label: "Terminés", count: counts.ended, tone: "muted" },
+      ];
+      const bar = segmentedBar(`Santé workers (${workers.length} chargés)`, segments, 8);
+      const legend = el("div", "sv-health-legend", ...segments.filter((s) => s.count > 0n).map((seg) => {
+        const active = this.#preferences.fleet.activity === seg.key;
+        const btn = el("button", "sv-health-pill", el("span", `seg-swatch seg-swatch-${seg.tone}`), `${seg.label} ${seg.count}`);
+        btn.type = "button";
+        btn.dataset.healthKind = "workers";
+        btn.dataset.healthKey = seg.key;
+        btn.setAttribute("aria-pressed", String(active));
+        btn.addEventListener("click", () => {
+          const next = this.#preferences.fleet.activity === seg.key ? "all" : seg.key as FleetFilter["activity"];
+          this.#preferences.fleet.activity = next;
+          this.#syncWorkerControls?.();
+          if (this.#activeTab !== "all" && this.#activeTab !== "workers") this.#setTab("workers");
+          this.#filtersChanged();
+        });
+        return btn;
+      }));
+      cards.push(el("div", "sv-health-card",
+        el("div", "seg-strip-head", el("strong", "", "Workers"), el("span", "mono muted", `${workers.length} chargé${workers.length > 1 ? "s" : ""}`)),
+        bar, legend));
+    }
+    this.#healthBox.hidden = cards.length === 0;
+    this.#healthBox.replaceChildren(...cards);
   }
   #errorLine(error: SourceError | null, forbidden: boolean, key: string) {
     if (forbidden) return el("div", "control-error sv-error", el("p", "", "Consultation refusée par le contrôle. Les lignes, détails et positions de lecture ont été retirés. Relisez vos accès puis sélectionnez un contexte actuellement autorisé."),
@@ -468,7 +630,7 @@ export class SupervisionView {
       state.access.brokersUnavailable ? "le profil brokers est indisponible" : null;
     const auto = state.autoPaused === "not_granted" ? unavailableLabel ?
       `Aucun registre disponible pour ce contexte : ${unavailableLabel}. Aucune lecture automatique ; l’activité reste inconnue.` :
-      "Aucun registre n’est accordé à ce contexte : rien n’est relu automatiquement. Les ressources sont relues par « Actualiser maintenant »." :
+      "Aucun registre accordé à ce contexte : ressources relues sur « Actualiser »." :
       state.cadence === 0 ? "Lecture manuelle des registres et des ressources." :
       state.autoPaused === "hidden" ? "Actualisation automatique suspendue : onglet masqué." :
       state.autoPaused === "window" ? "Actualisation automatique suspendue : la fenêtre dépasse deux pages. Utilisez Actualiser pour relire toute la fenêtre." :
@@ -479,8 +641,9 @@ export class SupervisionView {
     const fleetError = fleet.find((item) => item.error)?.error ?? null;
     setText(this.#autoNote, auto);
     const reading = this.#reading();
-    waiting(this.#refreshButton, reading, this.#host.reads.readBudgetStopped);
     replaceIfChanged(this.#sourcesBox, this.#freshnessBadge("Workers", state.workers), this.#freshnessBadge("Brokers", state.brokers), this.#freshnessBadge("Ressources", state.resources));
+    this.#renderHealthBars();
+    this.#updateSubtabCounts();
     // An error line is created when its message appears or changes, never again while it lasts: it is an alert.
     const focused = this.#errorsBox.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.focusKey : undefined;
     const errorsChanged = replaceIfChanged(this.#errorsBox,
@@ -516,19 +679,18 @@ export class SupervisionView {
     const heartbeat = item.last_heartbeat;
     const associated = group.workers.length ?
       el("div", "sv-links", el("p", "", description),
-        el("p", "muted", "Association historique d’autorité · ne prouve pas l’exécution par ce broker."),
         this.#workerGroupAction(group, `sv-broker-workers-${group.key}`, visible)) :
       el("p", "muted", description);
     return tableRow(cell("Broker", el("p", "mono sv-id", item.broker_id), el("p", "muted", `Incarnation ${item.incarnation_id}`)),
-      cell("État du bail", badge(brokerStateLabel[item.state], item.state === "current" ? "neutral" : "amber"),
-        item.state === "stale" ? el("p", "muted", "Broker déconnecté possible · dernier bail périmé, état runtime inconnu") : null,
+      cell("État du bail", badge(brokerStateLabel[item.state], item.state === "current" ? "teal" : "amber"),
+        item.state === "stale" ? el("p", "muted", "Bail périmé · état runtime inconnu") : null,
         item.owned ? el("p", "muted", checkpointLabel(item)) : null,
-        item.owned?.clock_uncertain && item.state !== "clock_uncertain" ? badge("Horloge incertaine du checkpoint", "amber") : null),
+        item.owned?.clock_uncertain && item.state !== "clock_uncertain" ? badge("Horloge incertaine", "amber") : null),
       cell("Autorités déclarées", el("ul", "sv-plain", ...item.authorities.map((authority) => el("li", "", el("span", "mono", brokerAuthorityLabel(authority)), ` · ${authority.runtime_kind}`)))),
       cell("Dernière réception", heartbeat ? el("p", "", formatBrokerDate(heartbeat.received_at, true)) : el("p", "muted", "Aucun heartbeat reçu"),
-        heartbeat ? el("p", "muted", "Heartbeat déclaré · réception observée") : null,
+        heartbeat ? el("p", "muted", "Déclaré · réception observée") : null,
         // The registry keeps this fact across a new grant: it is not the last contact of the current incarnation.
-        heartbeatOfPreviousIncarnation(item) ? badge("Heartbeat d’une ancienne incarnation", "amber") : null),
+        heartbeatOfPreviousIncarnation(item) ? badge("Ancienne incarnation", "amber") : null),
       cell("Workers associés", associated),
       cell("Détail", action("Détails du broker", `sv-broker-${item.broker_id}`, () => this.#open({ kind: "broker", id: item.broker_id }))));
   }
@@ -587,14 +749,18 @@ export class SupervisionView {
   }
   #workerRow(item: HumanWorker, linked: boolean) {
     const flags = workerFlags(item); const observation = item.last_observation;
-    return tableRow(cell("Worker", el("p", "mono sv-id", item.worker_id), el("p", "muted", `Session déclarée ${item.session_id}`),
-        linked ? badge("Ressource autorisée correspondante", "teal") : null),
-      cell("État du contrôle", el("p", "sv-state", badge(workerStateLabel[item.state], workerActivity(item.state) === "uncertain" ? "amber" : "neutral"), el("span", "mono muted", item.state)),
-        el("p", "muted", `${activityLabel[workerActivity(item.state)]} · ${item.quota_held ? "quota réservé" : "quota non réservé"}`)),
+    const noFlags = el("span", "muted", "—");
+    noFlags.title = "Aucun point d’attention signalé par le registre";
+    noFlags.setAttribute("aria-label", noFlags.title);
+    const act = workerActivity(item.state);
+    return tableRow(cell("Worker", el("p", "mono sv-id", item.worker_id), el("p", "muted", `Session ${item.session_id}`),
+        linked ? badge("Session autorisée", "teal") : null),
+      cell("État du contrôle", el("p", "sv-state", badge(workerStateLabel[item.state], act === "uncertain" ? "amber" : act === "open" ? "teal" : "neutral")),
+        el("p", "muted", `${activityLabel[act]} · ${item.quota_held ? "quota réservé" : "sans quota"}`)),
       cell("Dernière observation", observation ? el("p", "", `Relevé : ${observation.status}`) : el("p", "muted", "Observation inconnue"),
         observation ? el("p", "muted", time(observation.observed_at, observation.observed_at_status)) : null),
       cell("Autorité du lancement", this.#association(item.launch_broker, item.runtime_kind)),
-      cell("Points d’attention", flags.length ? el("div", "sv-flags", ...flags.map((flag) => badge(workerFlagLabel[flag], "amber"))) : el("p", "muted", "Aucun signalé par le registre")),
+      cell("Points d’attention", flags.length ? el("div", "sv-flags", ...flags.map((flag) => badge(workerFlagLabel[flag], "amber"))) : noFlags),
       cell("Détail", action("Détails", `sv-worker-${item.worker_id}`, () => this.#open({ kind: "worker", id: item.worker_id }))));
   }
   #renderWorkers() {
@@ -633,13 +799,17 @@ export class SupervisionView {
     if (reveal && this.#loadMore.isConnected) this.#loadMore.scrollIntoView({ block: "nearest" });
   }
   #resourceRow(item: HumanResource, correlation: string | null) {
+    const unknownCorr = el("span", "muted", "—");
+    unknownCorr.title = item.resource.kind === "agent"
+      ? "Relations de l’agent avec sessions et sous-agents inconnues"
+      : "Relation non fournie par le contrôle";
+    unknownCorr.setAttribute("aria-label", unknownCorr.title);
     return tableRow(cell("Type", badge(resourceKindLabel[item.resource.kind])),
       cell("Identifiant", el("p", "mono sv-id", item.resource.resource_id)),
-      cell("Propriétaire", el("p", "muted", item.owner.kind === "human_local" ? `Compte local ${item.owner.account_id}` : `${item.owner.subject} · ${item.owner.issuer}`)),
+      cell("Propriétaire", el("p", "muted", item.owner.kind === "human_local" ? `Local · ${item.owner.account_id}` : `${item.owner.subject} · ${item.owner.issuer}`)),
       cell("Droits de ce contexte", el("p", "muted", [["métadonnées", item.permissions.metadata], ["contenu", item.permissions.content], ["export", item.permissions.export]]
         .map(([name, granted]) => `${name} ${granted ? "oui" : "non"}`).join(" · "))),
-      cell("Corrélation", el("p", "muted", correlation ?? (item.resource.kind === "agent" ?
-        "Relations de l’agent avec sessions et sous-agents inconnues" : "Relation non fournie par le contrôle"))),
+      cell("Corrélation", correlation !== null ? el("p", "muted", correlation) : unknownCorr),
       cell("Détail", action("Détails", `sv-resource-${item.resource.kind}-${item.resource.resource_id}`, () => this.#open({ kind: "resource", resourceKind: item.resource.kind, id: item.resource.resource_id }))));
   }
   #renderResources() {

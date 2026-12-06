@@ -18,30 +18,9 @@ remain separate in engineering evidence.
 ## Configure each trusted broker
 
 > [!NOTE]
-> **Historical (removed in V1):** `agentsandbox migrate-control` and legacy SQLite schemas 1–14 were removed in native V1. For a V1 native owned installation (Store15/Store16), skip the historical 11→12 migration below, enroll the broker offline with `agentsandbox human-sources broker-identity enroll` (see [Owned federation control](../federation-control/README.md)), and follow the [owned publisher guide](../federation-broker/README.md).
+> **Native V1:** `agentsandbox migrate-control` and legacy SQLite schemas 1–14 were retired and removed in native V1. A native V1 owned Store15/Store16 installation includes broker checkpoint support from creation; enroll the broker offline with `agentsandbox human-sources broker-identity enroll` (see [Owned federation control](../federation-control/README.md)) and follow the [owned publisher guide](../federation-broker/README.md).
 
-In pre-V1 installations, with every control writer and broker stopped, the explicit next step from an
-existing schema 11 store was:
-
-```sh
-"/absolute/path/to/agentsandbox" migrate-control \
-  --data "/absolute/private/tenant.sqlite" \
-  --tenant-id "<authenticated-tenant-id>" \
-  --backup "/absolute/private/tenant-before-checkpoints-v12.sqlite" \
-  --target-version 12 --max-events 100000 --confirm-control-stopped
-```
-
-Use the installation's actual audit capacity and a new backup destination. The
-migration preserves existing records, namespace, held reservations and quotas;
-it adds the schema 12 marker without activating supervision. Keep its report
-and verified schema 11 backup. A retry on schema 12 or an existing backup path
-refuses; do not delete the source or backup to obtain another result. Earlier
-schemas require their own explicit consecutive migrations and new backups.
-
-1. Stop the control writer according to the normal maintenance procedure,
-   preserve its database, and perform the explicit backed-up 11→12 migration.
-   An older binary must refuse schema 12 before opening it as an older store.
-   Presence V1 records and closed plans 1/2/3 keep their original formats.
+1. On native V1, initialize the installation with `agentsandbox human-sources initialize-native` (or `agentsandbox up --initialize-new`) and enroll the broker identity via `agentsandbox human-sources broker-identity enroll`. (Pre-V1 installations performed an offline 11→12 migration with the retired `migrate-control` command.)
 2. Prepare the existing [Broker credential and grant](PRESENCE.md#prepare-authority-and-private-storage).
    Retain the same tenant namespace, broker, credential, incarnation and exact
    single authority approved for this Registry2 profile. No credential is

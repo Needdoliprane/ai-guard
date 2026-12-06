@@ -84,7 +84,7 @@ For a gateway on the same host as the model's loopback publication, an isolated 
   --listen 127.0.0.1:18787 \
   --human-source-mode owned_sources \
   --tenants-file "$AIGUARD_CONFIG/tenants.json" \
-  --human-sources-manifest "$AIGUARD_CONFIG/human-sources.json" \
+  --human-sources-manifest "$AIGUARD_CONFIG/closure/manifest.json" \
   --human-control-config-revision 1 \
   --policy "$PWD/policies/default.json" \
   --jev-backend local-openai \

@@ -484,7 +484,12 @@ impl Store {
                 Ok(execution) => execution,
                 Err(code) => return Ok(Err(code)),
             };
-        if launch.expired(clock.at()).map_err(fail)? {
+        let session_id =
+            Uuid::parse_str(&launch.receipt.session_id).map_err(|error| fail(error.into()))?;
+        if launch.expired(clock.at()).map_err(fail)?
+            || crate::audit::session_message::expiry::has_committed_expiry(tx, session_id)
+                .map_err(fail)?
+        {
             return Ok(Err(ExecutionCode::LaunchClosed));
         }
         if execution.template.conversation.is_some()
@@ -499,7 +504,7 @@ impl Store {
             version: 1,
             launch_operation_id,
             launch_id: receipt.launch_id,
-            session_id: Uuid::parse_str(&receipt.session_id).map_err(|error| fail(error.into()))?,
+            session_id,
             launch_target_id: receipt.launch_target_id,
             target_revision: receipt.target_revision,
             control_namespace_uuid: namespace(tx).map_err(fail)?,
@@ -549,14 +554,19 @@ impl Store {
                     .is_ok_and(|execution| {
                         execution.template.conversation.is_none() || conversation_offered
                     });
-                if !designated || launch.expired(clock.at()).map_err(fail)? {
+                let session_id = Uuid::parse_str(&launch.receipt.session_id)
+                    .map_err(|error| fail(error.into()))?;
+                if !designated
+                    || launch.expired(clock.at()).map_err(fail)?
+                    || crate::audit::session_message::expiry::has_committed_expiry(tx, session_id)
+                        .map_err(fail)?
+                {
                     continue;
                 }
                 let receipt = launch.receipt;
                 entries.push(OwnedLaunchInboxEntryV1 {
                     launch_operation_id: receipt.operation_id,
-                    session_id: Uuid::parse_str(&receipt.session_id)
-                        .map_err(|error| fail(error.into()))?,
+                    session_id,
                     launch_target_id: receipt.launch_target_id,
                     target_revision: receipt.target_revision,
                     launch_audit_seq: receipt.audit_seq,

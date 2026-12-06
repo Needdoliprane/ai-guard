@@ -11,13 +11,32 @@ import { SHARE_PERMISSIONS, type GrantChange, type GrantChangeReceipt, type Huma
   type MembershipChangeReceipt, type MembershipPage, type SharePermission } from "./admin-model.ts";
 import { CAPABILITY_LABELS, CHANGE_PHASE_TEXT, CHOICE_REASON, ChangeFlow, MEMBERSHIP_PROBLEM_TEXT, PERMISSION_LABELS, SHARE_PROBLEM_TEXT,
   canonical, capabilityChoices, draftHolds, membershipChangeKey, membershipDiff, membershipDraft, membershipProblems, permissionAddable, shareCandidates, shareDiff,
-  shareProblems, toggleCapability, type MembershipDraft, type ShareDraft } from "./delegation-model.ts";
+  shareProblems, toggleCapability, type CapabilityChoice, type MembershipDraft, type ShareDraft } from "./delegation-model.ts";
 import { principalKey } from "./supervision-model.ts";
 
 export function principalLabel(principal: Principal) {
   return principal.kind === "human_local" ? `Compte local ${principal.account_id.slice(0, 8)}` : `OIDC ${principal.subject}`;
 }
-const list = (items: string[], none: string) => items.length ? items.join(", ") : none;
+function diffPills(items: string[], tone: "teal" | "red", prefix: string, none: string): HTMLElement[] {
+  if (!items.length) return [el("span", "muted", none)];
+  return items.map((item) => el("span", `badge badge-${tone}`, `${prefix} ${item}`));
+}
+function stepBar(step: "edit" | "confirm", firstLabel: string): HTMLElement {
+  const first = el("span", "dg-step-pill", `1. ${firstLabel}`);
+  if (step === "edit") first.dataset.active = "true";
+  else first.dataset.done = "true";
+  const second = el("span", "dg-step-pill", "2. Vérification");
+  if (step === "confirm") second.dataset.active = "true";
+  return el("div", "dg-steps", first, el("span", "", "→"), second);
+}
+
+const CAPABILITY_GROUPS: readonly { title: string; keys: readonly Capability[]; note?: string }[] = [
+  { title: "Consultation", keys: ["read_metadata", "read_content", "export", "read_tenant_metadata"] },
+  { title: "Sessions et approbations", keys: ["approve_launch", "approve_egress", "stop_session", "settle_execution"] },
+  { title: "Administration déléguée", keys: ["manage_memberships", "manage_grants"] },
+  { title: "Réservées au contrôle", keys: ["read_broker_registry", "read_worker_registry", "read_memberships", "read_configuration", "launch_session", "send_session_message"],
+    note: CHOICE_REASON.control_only },
+];
 
 /** Shared shell: a modal detail with its own status region, closed by Escape, its button or its host. */
 abstract class EditorDialog {
@@ -111,19 +130,30 @@ export class MembershipEditor extends EditorDialog {
     if (phase !== "ready" && phase !== "applied") this.say(CHANGE_PHASE_TEXT[phase as Exclude<typeof phase, "ready" | "applied">]);
     if (this.step === "edit") {
       const problems = membershipProblems(context, membership, this.#draft);
-      const choices = capabilityChoices(context, membership).map((choice) => {
+      const byKey = new Map<Capability, CapabilityChoice>(capabilityChoices(context, membership).map((choice) => [choice.capability, choice]));
+      const renderChoice = (choice: CapabilityChoice, omitControlHint: boolean) => {
         const checked = draftHolds(this.#draft, choice.capability);
         const disabled = settled || (!choice.current && !choice.addable);
-        const hint = choice.reason === "control_only" ? CHOICE_REASON.control_only : !choice.current && choice.reason ? CHOICE_REASON[choice.reason] : undefined;
+        const hint = choice.reason === "control_only" ? (omitControlHint ? undefined : CHOICE_REASON.control_only) :
+          !choice.current && choice.reason ? CHOICE_REASON[choice.reason] : undefined;
         return check(choice.label, `dg-cap-${choice.capability}`, checked, disabled, (value) => {
           this.#draft = toggleCapability(this.#draft, choice.capability, value); this.render();
         }, hint);
+      };
+      const groups = CAPABILITY_GROUPS.map((group) => {
+        const items = group.keys.map((key) => byKey.get(key)).filter((item): item is CapabilityChoice => item !== undefined);
+        return el("div", "dg-group",
+          el("h4", "dg-group-title", group.title),
+          group.note ? el("p", "dg-group-hint", group.note) : null,
+          el("fieldset", "dg-choices", el("legend", "sr-only", group.title),
+            ...items.map((choice) => renderChoice(choice, Boolean(group.note)))));
       });
-      this.paint(this.stepTitle("Capacités de cette appartenance"),
-        el("p", "muted", "Une capacité se conserve ou se retire. Elle ne s’ajoute que si ce contexte la détient et qu’elle n’est pas réservée au contrôle. Le contrôle vérifie de nouveau chaque règle avant tout effet."),
-        el("fieldset", "dg-choices", el("legend", "sr-only", "Capacités"), ...choices),
-        check("Appartenance active", "dg-active", this.#draft.active, settled, (value) => { this.#draft.active = value; this.render(); },
-          membership.active ? "Désactiver retire tous les accès de ce compte dans cette organisation." : "Réactiver réactive les capacités conservées ; chacune doit pouvoir être ajoutée par ce contexte."),
+      this.paint(stepBar("edit", "Capacités"), this.stepTitle("Capacités de cette appartenance"),
+        el("p", "muted", "Ajout limité aux capacités détenues par ce contexte. Le contrôle revalide chaque règle."),
+        ...groups,
+        el("div", "dg-group",
+          check("Appartenance active", "dg-active", this.#draft.active, settled, (value) => { this.#draft.active = value; this.render(); },
+            membership.active ? "Désactiver retire tous les accès de ce compte dans cette organisation." : "Réactiver exige de pouvoir ajouter les capacités conservées.")),
         problems.length ? el("ul", "dg-problems", ...problems.map((problem) => el("li", "", MEMBERSHIP_PROBLEM_TEXT[problem]))) : null,
         el("div", "dg-actions", this.action("Vérifier le changement", "dg-review", () => this.goTo("confirm"), settled || problems.length > 0, true),
           this.action("Fermer", "dg-cancel", () => this.close())));
@@ -132,14 +162,15 @@ export class MembershipEditor extends EditorDialog {
     const diff = membershipDiff(membership, this.#draft);
     const label = (capabilities: Capability[]) => capabilities.map((capability) => CAPABILITY_LABELS[capability]);
     const sending = phase === "sending";
-    this.paint(this.stepTitle("Vérifier le changement"),
+    this.paint(stepBar("confirm", "Capacités"), this.stepTitle("Vérifier le changement"),
       el("dl", "dg-diff",
-        el("div", "", el("dt", "", "Ajoutées"), el("dd", "", list(label(diff.added), "Aucune"))),
-        el("div", "", el("dt", "", "Retirées"), el("dd", "", list(label(diff.removed), "Aucune"))),
-        el("div", "", el("dt", "", "Appartenance"), el("dd", "", diff.activation === "deactivated" ? "Désactivée" : diff.activation === "reactivated" ? "Réactivée" : this.#draft.active ? "Reste active" : "Reste inactive"))),
+        el("div", "", el("dt", "", "Ajoutées"), el("dd", "", ...diffPills(label(diff.added), "teal", "+", "Aucune"))),
+        el("div", "", el("dt", "", "Retirées"), el("dd", "", ...diffPills(label(diff.removed), "red", "−", "Aucune"))),
+        el("div", "", el("dt", "", "Appartenance"), el("dd", "", el("span", diff.activation === "deactivated" ? "badge badge-red" : diff.activation === "reactivated" ? "badge badge-teal" : "",
+          diff.activation === "deactivated" ? "Désactivée" : diff.activation === "reactivated" ? "Réactivée" : this.#draft.active ? "Reste active" : "Reste inactive")))),
       diff.removesAllAccess ? el("p", "control-warning dg-warning", diff.activation === "deactivated" ?
         "La désactivation retire tous les accès de ce compte dans cette organisation." : "Aucune capacité n’est conservée : ce compte ne garde aucun accès dans cette organisation.") : null,
-      el("p", "muted", "Le changement crée une nouvelle révision d’autorisation : vos accès sont relus et ce contexte est choisi de nouveau, puis la page est relue."),
+      el("p", "muted", "Crée une nouvelle révision d’autorisation ; vos accès et la page sont relus après confirmation."),
       this.#flow.pendingOperation ? el("p", "mono dg-operation", `Opération ${this.#flow.pendingOperation}`) : null,
       el("div", "dg-actions",
         this.action(phase === "unknown" ? "Réessayer la même opération" : "Confirmer le changement", "dg-confirm", () => { void this.#submit(); }, settled, true),
@@ -245,7 +276,7 @@ export class GrantEditor extends EditorDialog {
     }
     const phase = this.#flow.phase; const settled = ["not_found", "invalid"].includes(phase);
     if (phase !== "ready" && phase !== "applied" && phase !== "conflict") this.say(CHANGE_PHASE_TEXT[phase as Exclude<typeof phase, "ready" | "applied">]);
-    const provenance = el("p", "ov-provenance", `Lu le ${formatDate(grant.evaluated_at, true)} · révision ${grant.revision} · ${grant.active ? "ressource active" : "ressource inactive"}`);
+    const provenance = el("p", "ov-provenance", `Lu le ${formatDate(grant.evaluated_at, true)} · révision ${grant.revision} · ${grant.active ? "active" : "inactive"}`);
     if (this.step === "edit") {
       const problems = shareProblems(context, grant, this.#draft, self);
       const rows = this.#draft.map((share) => {
@@ -276,13 +307,13 @@ export class GrantEditor extends EditorDialog {
         }));
       const addable = this.#candidatePermissions.filter((permission) => permissionAddable(context, permission));
       const field = el("label", "field", "Membre de l’organisation", select); field.htmlFor = select.id;
-      this.paint(this.stepTitle("Partages de la ressource"), provenance,
-        el("p", "", "Propriétaire\u00a0: ", bdi(grant.owner_display_name), ` · ${principalLabel(grant.owner)}. Il ne reçoit pas de partage et ne change pas ici.`),
-        rows.length ? el("ul", "dg-shares", ...rows) : el("p", "muted", "Aucun partage : seul le propriétaire et les lecteurs de l’organisation y accèdent selon leurs droits."),
+      this.paint(stepBar("edit", "Partages"), this.stepTitle("Partages de la ressource"), provenance,
+        el("p", "", "Propriétaire\u00a0: ", bdi(grant.owner_display_name), ` · ${principalLabel(grant.owner)}`),
+        rows.length ? el("ul", "dg-shares", ...rows) : el("p", "muted", "Aucun partage actif sur cette ressource."),
         el("section", "dg-add", el("h3", "", "Ajouter un partage"),
-          candidates.length ? field : el("p", "muted", "Aucun autre membre actif de cette page ne peut recevoir de partage. Vous-même et le propriétaire n’apparaissent jamais ici."),
+          candidates.length ? field : el("p", "muted", "Aucun autre membre actif éligible sur cette page."),
           el("div", "dg-permissions", ...newPermissions),
-          el("p", "dg-hint", "Une permission ne s’ajoute que si ce contexte détient sa capacité : métadonnées, contenus ou export."),
+          el("p", "dg-hint", "Permissions ajoutables limitées aux capacités de ce contexte."),
           el("div", "dg-actions",
             this.action("Ajouter ce partage", "dg-add-share", () => {
               const member = candidates.find((item) => item.membership_id === this.#candidate); if (!member || !addable.length) return;
@@ -296,14 +327,16 @@ export class GrantEditor extends EditorDialog {
       return;
     }
     const diff = shareDiff(grant, this.#draft);
-    const permissions = (items: SharePermission[]) => items.map((permission) => PERMISSION_LABELS[permission]).join(", ");
+    const permNames = (items: SharePermission[]) => items.map((permission) => PERMISSION_LABELS[permission]);
     const sending = phase === "sending";
-    this.paint(this.stepTitle("Vérifier le changement"), provenance,
+    this.paint(stepBar("confirm", "Partages"), this.stepTitle("Vérifier le changement"), provenance,
       el("ul", "dg-diff-list",
-        ...diff.added.map((share) => el("li", "", "Nouveau partage\u00a0: ", bdi(share.display_name), ` · ${permissions(share.permissions)}`)),
-        ...diff.changed.map((share) => el("li", "", bdi(share.display_name), `\u00a0: ${share.added.length ? `ajout ${permissions(share.added)}` : ""}${share.added.length && share.removed.length ? " · " : ""}${share.removed.length ? `retrait ${permissions(share.removed)}` : ""}`)),
-        ...diff.removed.map((share) => el("li", "", "Partage retiré\u00a0: ", bdi(share.display_name), ` perd l’accès partagé (${permissions(share.permissions)})`))),
-      el("p", "muted", "La liste remplace celle de la révision lue. Un partage retiré quitte les vues du membre à sa prochaine lecture. Vos accès sont ensuite relus et ce contexte est choisi de nouveau."),
+        ...diff.added.map((share) => el("li", "", el("strong", "", bdi(share.display_name)), ...diffPills(permNames(share.permissions), "teal", "+", ""))),
+        ...diff.changed.map((share) => el("li", "", el("strong", "", bdi(share.display_name)),
+          ...(share.added.length ? diffPills(permNames(share.added), "teal", "+", "") : []),
+          ...(share.removed.length ? diffPills(permNames(share.removed), "red", "−", "") : []))),
+        ...diff.removed.map((share) => el("li", "", el("strong", "", bdi(share.display_name)), ...diffPills(permNames(share.permissions), "red", "−", "")))),
+      el("p", "muted", "Remplace la liste de cette révision ; vos accès sont ensuite relus."),
       this.#flow.pendingOperation ? el("p", "mono dg-operation", `Opération ${this.#flow.pendingOperation}`) : null,
       el("div", "dg-actions",
         this.action("Confirmer le changement", "dg-confirm", () => { void this.#submit(); }, settled, true),

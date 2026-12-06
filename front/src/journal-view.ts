@@ -7,7 +7,7 @@ import { formatDate } from "./format.ts";
 import { can } from "./access-model.ts";
 import { JournalTrendsView } from "./journal-trends-view.ts";
 import type { JournalTrends, TrendWindow } from "./journal-trends-model.ts";
-import { journalDecisions } from "./journal-decisions.ts";
+import { journalDecisions, type DecisionBucket } from "./journal-decisions.ts";
 import { decisionLabel, journalEgressEventPresentation, journalPolicyEventLabel } from "./journal-policy-event.ts";
 import { JOURNAL_MAX_EVENTS, JournalStore, journalAnnouncement } from "./journal-store.ts";
 import { FILTER_ANNOUNCE_MS, SEARCH_MAX_LENGTH, defaultEventFilter, filterEvents, resourceKindLabel, shownOfLoaded } from "./supervision-model.ts";
@@ -71,12 +71,24 @@ export class JournalView {
   #trends: JournalTrendsView | null;
   #distribution = el("div", "jr-chart-slot");
   #caption = el("caption", "sr-only", "Événements autorisés, du plus récent au plus ancien");
-  // Like every control of this view that starts a read, it stays focusable while a read is in flight:
-  // announced as unavailable, it ignores activation and keeps the focus.
-  #reload = action("Relire depuis les plus récents", "jr-reload", () => { void this.#readAgain(); });
   #reconnect = action("Reconnecter maintenant", "jr-reconnect", () => { this.#store.reconnectLive(); });
   #controls = el("div", "sv-controls");
   #scope = el("details", "jr-scope");
+  #syncDecision: (() => void) | null = null;
+  #seenReceived = 0;
+  #unseenLive = 0;
+  #newPill = button("", "jr-new-pill", () => {
+    this.#unseenLive = 0;
+    this.#newPill.hidden = true;
+    this.#summary.scrollIntoView?.({ block: "start" });
+    this.#summary.focus({ preventScroll: true });
+  });
+  #onScroll = () => {
+    if (!this.#closed && (globalThis.scrollY ?? 0) <= 120 && this.#unseenLive > 0) {
+      this.#unseenLive = 0;
+      this.#newPill.hidden = true;
+    }
+  };
   /** « Réessayer » was activated and its read is in flight: its error line stays, so that it keeps the focus. */
   #retrying = false;
   #tools = el("div", "sv-toolbar sv-toolbar-journal"); #limit = el("div", "sv-limit"); #summary = el("p", "sv-summary"); #body = el("div", "sv-body");
@@ -93,7 +105,8 @@ export class JournalView {
     this.#summary.tabIndex = -1; this.#end.tabIndex = -1;
     this.#trends = can(host.context, "journal_trends_read") ? new JournalTrendsView(host.reads, (text) => this.#say(text)) : null;
     this.#buildTools(); this.#buildTable();
-    this.#controls.append(this.#reload);
+    this.#newPill.hidden = true;
+    this.#newPill.dataset.focusKey = "jr-new-pill";
     this.#status.append(this.#announce, this.#sourcesBox, this.#errorsBox, this.#controls);
     this.#scope.append(el("summary", "", "Portée du journal"),
       el("p", "", "Seules les métadonnées des ressources autorisées sont listées. Les reçus de lecture et les autres ressources sont exclus. L’inventaire runtime reste inconnu."),
@@ -102,7 +115,8 @@ export class JournalView {
     this.#panel.append(this.#tools, this.#limit, this.#summary, this.#distribution, this.#body);
     this.element.append(this.#status);
     if (this.#trends) this.element.append(this.#trends.element);
-    this.element.append(this.#panel);
+    this.element.append(this.#panel, this.#newPill);
+    if (typeof window !== "undefined") window.addEventListener("scroll", this.#onScroll, { passive: true });
     this.#render();
   }
   start() { void this.#store.open(); }
@@ -111,7 +125,11 @@ export class JournalView {
   get reading() { return this.#store.state.busy; }
   suspend() { this.#store.suspend(); }
   resume() { this.#store.resume(); }
-  close() { this.#closed = true; clearTimeout(this.#countTimer); clearTimeout(this.#resultTimer); this.#store.close(); this.#trends?.close(); this.element.replaceChildren(); }
+  close() {
+    this.#closed = true; clearTimeout(this.#countTimer); clearTimeout(this.#resultTimer);
+    if (typeof window !== "undefined") window.removeEventListener("scroll", this.#onScroll);
+    this.#store.close(); this.#trends?.close(); this.element.replaceChildren();
+  }
 
   #changed() {
     if (this.#closed) return;
@@ -131,18 +149,45 @@ export class JournalView {
     const search = el("input", "search-input sv-search"); search.type = "search"; search.maxLength = SEARCH_MAX_LENGTH; search.value = filter.text;
     search.autocomplete = "off"; search.spellcheck = false; search.placeholder = "Type, ressource, source, identifiant";
     search.addEventListener("input", () => { filter.text = search.value; changed(); });
-    const decision = select<EventFilter["decision"]>([["all", "Toutes"], ["allow", "Autorisé"], ["deny", "Refusé"], ["review", "À examiner"], ["none", "Non fournie"]], filter.decision, (value) => { filter.decision = value; changed(); });
+    const decisionOptions: [EventFilter["decision"], string, string][] = [
+      ["all", "Toutes", "Tous"], ["allow", "Autorisé", "Autorisé"], ["deny", "Refusé", "Refusé"],
+      ["review", "À examiner", "À examiner"], ["none", "Non fournie", "Non fournie"],
+    ];
+    const decision = select<EventFilter["decision"]>(decisionOptions.map(([k, l]) => [k, l]), filter.decision, (value) => {
+      filter.decision = value; syncDecision(); changed();
+    });
+    const decisionPills = decisionOptions.map(([key, , shortLabel]) => {
+      const pill = el("button", "pill-btn", shortLabel);
+      pill.type = "button";
+      pill.dataset.decision = key;
+      pill.setAttribute("aria-pressed", String(filter.decision === key));
+      pill.addEventListener("click", () => {
+        filter.decision = key;
+        syncDecision();
+        changed();
+      });
+      return pill;
+    });
+    const syncDecision = () => {
+      decision.value = filter.decision;
+      for (const pill of decisionPills) pill.setAttribute("aria-pressed", String(pill.dataset.decision === filter.decision));
+    };
+    this.#syncDecision = syncDecision;
+    const decisionGroup = el("div", "pill-group jr-decision-pills", ...decisionPills);
+    decisionGroup.setAttribute("role", "group");
+    decisionGroup.setAttribute("aria-label", "Filtrer par décision");
+    const decisionSr = el("div", "jr-decision-select", field("Décision", decision, "jr-decision"));
     const provenance = select<EventFilter["provenance"]>([["all", "Toutes"], ["observed", "Observé"], ["declared", "Déclaré"], ["inferred", "Inféré"]], filter.provenance, (value) => { filter.provenance = value; changed(); });
     const kind = select<EventFilter["kind"]>([["all", "Toutes"], ["session", "Sessions"], ["agent", "Agents"], ["sandbox", "Sandboxes"], ["project", "Projets"]], filter.kind, (value) => { filter.kind = value; changed(); });
     const period = select<NonNullable<EventFilter["period"]>>([["all", "Toute la période"], ["24h", "24 heures"], ["7d", "7 jours"], ["30d", "30 jours"]], filter.period ?? "all", (value) => { filter.period = value; filter.periodReference = null; changed(); });
     const reset = action("Réinitialiser", "jr-reset", () => {
-      Object.assign(filter, defaultEventFilter()); search.value = ""; decision.value = "all"; provenance.value = "all"; kind.value = "all"; period.value = "all"; changed(); search.focus();
+      Object.assign(filter, defaultEventFilter()); search.value = ""; syncDecision(); provenance.value = "all"; kind.value = "all"; period.value = "all"; changed(); search.focus();
     });
     const more = el("details", "jr-more-filters", caption, el("div", "jr-filter-fields",
       field("Période", period, "jr-period"), field("Provenance", provenance, "jr-provenance"),
       field("Type de ressource", kind, "jr-kind")));
     this.#tools.append(field("Rechercher dans les événements chargés", search, "jr-search"),
-      field("Décision", decision, "jr-decision"), reset, more);
+      decisionGroup, decisionSr, reset, more);
   }
   /** One table for the life of the view: only its rows change. */
   #buildTable() {
@@ -236,20 +281,35 @@ export class JournalView {
       state.phase === "refused" ? "Ressource non accordée" : state.phase === "error" ? state.error?.kind === "unreachable" ? "Contrôle injoignable" : "Données indisponibles" :
       state.phase === "idle" ? "Lecture requise" : state.stale ? "Données périmées · dernière lecture conservée" : state.busy ? "Lecture en cours…" :
       state.olderError ? "Page plus ancienne indisponible" : "Lecture réussie";
-    const detail = state.live === "live" ? `${state.received} ${state.received > 1 ? "événements reçus" : "événement reçu"} depuis la relecture des plus récents` :
+    const detail = state.live === "live" ? (state.received > 0 ? `+${state.received} en direct` : "En écoute") :
       state.live === "refused" || state.live === "off" ? state.liveMessage :
       state.live === "retrying" ? `${state.liveMessage || "Connexion au contrôle interrompue — nouvelle tentative automatique…"} Reprise depuis la dernière position reçue.` :
       state.live === "suspended" ? "Le retour sur l’onglet relit depuis les plus récents." : "";
+    if (state.received < this.#seenReceived) {
+      this.#seenReceived = state.received;
+      this.#unseenLive = 0;
+      this.#newPill.hidden = true;
+    } else if (state.received > this.#seenReceived) {
+      const delta = state.received - this.#seenReceived;
+      this.#seenReceived = state.received;
+      if ((globalThis.scrollY ?? 0) > 220) {
+        this.#unseenLive += delta;
+        this.#newPill.textContent = `↑ ${this.#unseenLive} nouveau${this.#unseenLive > 1 ? "x" : ""}`;
+        this.#newPill.hidden = false;
+      }
+    }
     const showReconnect = state.phase === "ready" && (state.live === "retrying" || state.live === "off") && !this.#host.reads.readBudgetStopped;
-    place(this.#controls, this.#reload, showReconnect ? this.#reconnect : null, this.#scope);
+    place(this.#controls, showReconnect ? this.#reconnect : null, this.#scope);
     this.#reconnect.setAttribute("aria-disabled", String(state.busy));
     const readError = this.#readError(state);
+    const receiptPill = state.receipt ? el("span", "muted mono", `Reçu ${state.receipt.audit_event_id.slice(0, 8)}…`) : null;
+    if (receiptPill && state.receipt) receiptPill.title = `Lecture auditée le ${formatDate(state.receipt.received_at, true)} · reçu ${state.receipt.audit_event_id}`;
     replaceIfChanged(this.#historyStatus, el("strong", "", "Journal"), badge(read, readError || state.stale || state.phase === "forbidden" ? "amber" : "neutral"),
       el("span", "muted", state.loadedAt === null ? "Aucune lecture réussie" :
-        `Dernière page lue le ${formatDate(new Date(state.loadedAt).toISOString(), true)}`),
-      state.receipt ? el("span", "muted", `Lecture auditée le ${formatDate(state.receipt.received_at, true)} · reçu ${state.receipt.audit_event_id}`) : null);
+        `Lu le ${formatDate(new Date(state.loadedAt).toISOString(), true)}`),
+      receiptPill);
     this.#liveStatus.dataset.state = state.live;
-    replaceIfChanged(this.#liveStatus, badge(live, tone), el("span", "muted", detail));
+    replaceIfChanged(this.#liveStatus, badge(live, tone), detail ? el("span", "muted", detail) : null);
     // An error line is created when its message appears or changes, never again while it lasts: it is an alert.
     const error = state.phase === "forbidden" ?
       el("div", "control-error sv-error", el("p", "", "Consultation refusée par le contrôle. Les événements affichés ont été retirés. Relisez vos accès puis sélectionnez un contexte actuellement autorisé."),
@@ -270,7 +330,6 @@ export class JournalView {
     }
     // The marks are set on the displayed nodes, outside the markup that decides whether the line is created again.
     this.#errorsBox.querySelector('[data-focus-key="jr-retry"]')?.setAttribute("aria-disabled", String(state.busy));
-    this.#reload.setAttribute("aria-disabled", String(state.busy)); this.#reload.disabled = this.#host.reads.readBudgetStopped;
     this.#announceState(state);
     this.#announceCount(state);
   }
@@ -300,10 +359,14 @@ export class JournalView {
     // Compact controls with their full purpose as accessible name: a dense journal stays two lines per event.
     const compact = (label: string, purpose: string, key: string, call: () => void) => { const node = action(label, key, call); node.setAttribute("aria-label", purpose); node.title = purpose; return node; };
     const time = el("time", "mono", received); time.dateTime = meta.received_at; time.title = meta.received_at;
+    const provShort = { observed: "Obs.", declared: "Décl.", inferred: "Inf." }[meta.provenance] ?? meta.provenance;
+    const covLabel = egress ? "partielle" : meta.coverage;
+    const provNode = el("p", "muted", `${provShort} · ${covLabel}${policyLabel ? " · registre" : ""}`);
+    provNode.title = `${meta.provenance} · couverture ${covLabel}${policyLabel ? " du registre" : ""}`;
     const tr = el("tr", "", cell("Reçu le", time, stamped === received ? null : el("p", "muted", `Source\u00a0: ${stamped}`)),
       cell("Type", el("p", "", el("strong", "", policyLabel ?? egress?.label ?? meta.kind)), typeSource),
       cell("Ressource", el("p", "", resourceKindLabel[meta.resource.kind]), el("p", "mono sv-id", meta.resource.resource_id)),
-      cell("Provenance", el("p", "muted", `${meta.provenance} · couverture ${egress ? "partielle" : meta.coverage}${policyLabel ? " du registre" : ""}`)),
+      cell("Provenance", provNode),
       cell("Décision", decision),
       cell("Action", el("div", "sv-row-actions",
         limited ? null : compact("Limiter", "Limiter à cette ressource", `jr-limit-${meta.id}`, () => this.#limitTo({ kind: meta.resource.kind, resource_id: meta.resource.resource_id })),
@@ -323,7 +386,15 @@ export class JournalView {
         olderNeedsReload ? "relisez depuis les plus récents pour poursuivre la lecture de l’historique" :
           state.hasOlder ? "des événements plus anciens existent au contrôle" : "début de la sélection autorisée atteint"}${shown.length < filtered.length ? ` · ${shown.length} lignes rendues` : ""}` :
       "Aucun événement chargé : contenu de la sélection inconnu.");
-    replaceIfChanged(this.#distribution, state.phase === "ready" ? journalDecisions(filtered, state.stale) : null);
+    const toggleDecision = (key: DecisionBucket) => {
+      const filter = this.#preferences.filter;
+      filter.decision = filter.decision === key ? "all" : key;
+      this.#syncDecision?.();
+      this.#preferences.rendered = JOURNAL_RENDER_STEP;
+      this.#renderList();
+      this.#announceResult();
+    };
+    replaceIfChanged(this.#distribution, state.phase === "ready" ? journalDecisions(filtered, state.stale, toggleDecision) : null);
     // An event never changes: a row keeps its node, and a live batch only inserts the rows it brings.
     syncRows(this.#rows, state.phase === "ready" ? shown.map((item) => ({ key: item.metadata.id, signature: `${signatureOf(item)}\n${limited}`, build: () => this.#row(item, limited) })) : []);
     const empty = (title: string, description: string) => el("div", "empty-state sv-empty", el("h3", "", title), el("p", "", description));

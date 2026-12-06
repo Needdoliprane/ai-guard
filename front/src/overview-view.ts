@@ -3,14 +3,14 @@
 // refused section as zero, and keeps the last summary dated and marked stale when a later read fails.
 import { el, type Child } from "./dom.ts";
 import "./overview.css";
-import { quotaMeters } from "./overview-chart.ts";
+import { fractionBar, quotaMeters, segmentedBar, skeletonBlock, thresholdLevel, type SegmentItem } from "./overview-chart.ts";
 import { formatDate } from "./format.ts";
 import type { HumanContext } from "./human-model.ts";
 import { HumanApiError, HumanSuperseded } from "./human-api.ts";
 import { translateControlError, translateControlMessage } from "./human-messages.ts";
 import {
   BROKER_STATES, DECISION_OUTCOMES, MEMBERSHIP_STATES, RESOURCE_KINDS, SUMMARY_WINDOWS, WORKER_STATES, countOf, grouped, perSecond,
-  type AttentionKind, type Counts, type HumanSummary, type LedgerRow, type SummarySection, type SummaryWindow, type SummaryUnavailable,
+  type AttentionKind, type Counts, type HumanSummary, type LedgerRow, type SummaryQuota, type SummarySection, type SummaryWindow, type SummaryUnavailable,
 } from "./summary-model.ts";
 
 export const OVERVIEW_CADENCES = [120000, 30000, 0] as const;
@@ -37,10 +37,14 @@ export interface OverviewHost {
    *  the view reads again with its own authorization, so a link never carries a value or a right. */
   openLedger?: (row: LedgerRow, period?: HumanSummary["period"] | null) => void;
   canOpenLedger?: (row: LedgerRow) => boolean;
+  /** When hosted inside HumanDashboard, the shell toolbar already provides #human-refresh. */
+  hideRefresh?: boolean;
+  focusRefresh?: () => void;
 }
 
 type Phase = "loading" | "ready" | "error" | "refused";
 const windowLabel: Record<SummaryWindow, string> = { "24h": "24 heures", "7d": "7 jours", "30d": "30 jours", all: "Tout l’historique" };
+const windowShort: Record<SummaryWindow, string> = { "24h": "24h", "7d": "7j", "30d": "30j", all: "Tout" };
 const cadenceLabel = (cadence: number) => cadence === 0 ? "Manuelle" : cadence === 30000 ? "Toutes les 30 s" : "Toutes les 2 min";
 const workerStateLabel: Record<typeof WORKER_STATES[number], string> = { reserved: "Réservés", preparing: "Préparation", created: "Créés",
   start_issued: "Démarrage émis", running: "En cours selon le contrôle", stopping: "Arrêt en cours", terminal: "Terminés", in_doubt: "Incertains", cancelled: "Annulés" };
@@ -81,6 +85,43 @@ function statText(shown: string, label: string, title?: string) {
 }
 function stat(value: string, label: string) { return statText(grouped(value), label); }
 
+function sumKnown(counts: Counts, keys: readonly string[]): bigint {
+  return keys.reduce((total, key) => {
+    const raw = countOf(counts, key);
+    return raw !== null ? total + BigInt(raw) : total;
+  }, 0n);
+}
+
+function workerSegments(byState: Counts): SegmentItem[] {
+  const running = sumKnown(byState, ["running"]);
+  const open = sumKnown(byState, ["reserved", "preparing", "created", "start_issued", "stopping"]);
+  const uncertain = sumKnown(byState, ["in_doubt"]);
+  const ended = sumKnown(byState, ["terminal", "cancelled"]);
+  return [
+    { key: "running", label: "En cours", count: running, tone: "teal" },
+    { key: "open", label: "Actifs", count: open, tone: "blue" },
+    { key: "uncertain", label: "Incertains", count: uncertain, tone: "amber" },
+    { key: "ended", label: "Terminés", count: ended, tone: "muted" },
+  ];
+}
+
+function quotaPeak(quota: SummaryQuota): { label: string; held: bigint; max: bigint; pct: bigint | null; exceeded: boolean; zeroLimit: boolean } {
+  const dims: { label: string; held: bigint; max: bigint }[] = [
+    { label: "Workers", held: BigInt(quota.held_workers), max: BigInt(quota.max_active_workers) },
+    { label: "CPU", held: BigInt(quota.held_cpu_millis), max: BigInt(quota.max_cpu_millis) },
+    { label: "Mémoire", held: BigInt(quota.held_memory_bytes), max: BigInt(quota.max_memory_bytes) },
+  ];
+  const exceeded = dims.find((d) => d.held > d.max);
+  if (exceeded) return { ...exceeded, pct: null, exceeded: true, zeroLimit: exceeded.max === 0n };
+  const active = dims.filter((d) => d.max > 0n);
+  if (!active.length) return { ...dims[0]!, pct: null, exceeded: false, zeroLimit: true };
+  let best = active[0]!;
+  for (const dim of active.slice(1)) {
+    if (dim.held * best.max > best.held * dim.max) best = dim;
+  }
+  return { ...best, pct: best.held * 100n / best.max, exceeded: false, zeroLimit: false };
+}
+
 export class OverviewView {
   readonly element = el("div", "ov");
   #host: OverviewHost;
@@ -89,11 +130,14 @@ export class OverviewView {
   #announce = el("p", "sr-only"); #said = "";
   #toolbar = el("div", "ov-toolbar"); #status = el("div", "ov-status"); #body = el("div", "ov-body");
   #refresh = el("button", "button button-secondary", "Actualiser la synthèse");
+  #periodSelect: HTMLSelectElement | null = null;
+  #periodPills: HTMLButtonElement[] = [];
 
   constructor(host: OverviewHost) {
     this.#host = host;
     this.#announce.setAttribute("role", "status"); this.#announce.setAttribute("aria-live", "polite");
     this.#refresh.type = "button"; this.#refresh.dataset.focusKey = "ov-refresh";
+    this.#refresh.hidden = Boolean(host.hideRefresh);
     this.#refresh.addEventListener("click", () => { if (!this.reading) void this.#read(true); });
     this.#buildToolbar();
     this.element.append(this.#toolbar, this.#announce, this.#status, this.#body);
@@ -122,6 +166,25 @@ export class OverviewView {
     if (this.#closed || this.#phase === "refused" || this.#host.budgetStopped() || document.visibilityState !== "visible") return;
     if (now) { void this.#read(false); return; }
     if (cadence > 0) this.#timer = setTimeout(() => void this.#read(false), cadence);
+  }
+  #selectWindow(next: SummaryWindow) {
+    this.#host.preferences.window = next;
+    if (this.#periodSelect) this.#periodSelect.value = next;
+    this.#syncPeriodPills();
+    // Supersede any in-flight read and immediately withdraw the previous
+    // period's receipt so a stale receipt is never shown as ready.
+    this.#controller?.abort();
+    this.#controller = null;
+    this.#summary = null;
+    this.#phase = "loading";
+    this.#error = "";
+    void this.#read(true);
+  }
+  #syncPeriodPills() {
+    const current = this.#host.preferences.window;
+    for (const pill of this.#periodPills) {
+      pill.setAttribute("aria-pressed", String(pill.dataset.window === current));
+    }
   }
   async #read(asked: boolean) {
     if (this.#closed || this.#controller || (!asked && this.#host.budgetStopped())) return;
@@ -178,30 +241,47 @@ export class OverviewView {
       const option = el("option", "", windowLabel[window]); option.value = window; option.selected = window === this.#host.preferences.window; return option;
     }));
     period.id = "ov-window"; period.dataset.focusKey = "ov-window";
-    period.addEventListener("change", () => {
-      this.#host.preferences.window = period.value as SummaryWindow;
-      // Supersede any in-flight read and immediately withdraw the previous
-      // period's receipt so a stale receipt is never shown as ready.
-      this.#controller?.abort();
-      this.#controller = null;
-      this.#summary = null;
-      this.#phase = "loading";
-      this.#error = "";
-      void this.#read(true);
+    period.addEventListener("change", () => this.#selectWindow(period.value as SummaryWindow));
+    this.#periodSelect = period;
+
+    this.#periodPills = SUMMARY_WINDOWS.map((window) => {
+      const pill = el("button", "pill-btn", windowShort[window]);
+      pill.type = "button";
+      pill.dataset.window = window;
+      pill.dataset.focusKey = `ov-window-${window}`;
+      pill.setAttribute("aria-label", `Période ${windowLabel[window]}`);
+      pill.setAttribute("aria-pressed", String(window === this.#host.preferences.window));
+      pill.addEventListener("click", () => {
+        if (this.#host.preferences.window !== window) this.#selectWindow(window);
+      });
+      return pill;
     });
+    const pillGroup = el("div", "pill-group ov-period-pills", ...this.#periodPills);
+    pillGroup.setAttribute("role", "group");
+    pillGroup.setAttribute("aria-label", "Période");
+
     const cadence = el("select", "", ...OVERVIEW_CADENCES.map((value) => {
       const option = el("option", "", cadenceLabel(value)); option.value = String(value); option.selected = value === this.#host.preferences.cadence; return option;
     }));
     cadence.id = "ov-cadence"; cadence.dataset.focusKey = "ov-cadence";
     cadence.addEventListener("change", () => { this.#host.preferences.cadence = Number(cadence.value); this.#schedule(); });
-    const field = (label: string, control: HTMLSelectElement) => { const node = el("label", "field", label, control); node.htmlFor = control.id; return node; };
-    this.#toolbar.append(field("Période des décisions et de l’usage", period), field("Relecture automatique", cadence), this.#refresh);
+    const field = (label: string, control: HTMLSelectElement, extraClass = "") => {
+      const node = el("label", `field ${extraClass}`.trim(), label, control); node.htmlFor = control.id; return node;
+    };
+    this.#toolbar.append(
+      el("div", "ov-period-control", el("span", "ov-field-caption", "Période"), pillGroup),
+      field("Période", period, "ov-window-select"),
+      field("Relecture auto", cadence),
+      ...(this.#host.hideRefresh ? [] : [this.#refresh]),
+    );
   }
   #render() {
     if (this.#closed) return;
     this.#refresh.setAttribute("aria-disabled", String(this.reading));
+    this.#syncPeriodPills();
     const summary = this.#summary;
     const stale = this.#phase === "error" && summary !== null;
+    this.element.dataset.reloading = String(this.reading && summary !== null);
     this.#status.replaceChildren(
       this.#phase === "loading" && !summary ? el("p", "muted", "Lecture de la synthèse…") : "",
       summary ? el("p", "ov-provenance",
@@ -216,12 +296,112 @@ export class OverviewView {
     this.element.dataset.state = stale ? "stale" : this.#phase;
     // A reread rebuilds the ledger: a command that had the focus keeps it when it is still offered.
     const focused = document.activeElement instanceof HTMLElement && this.#body.contains(document.activeElement) ? document.activeElement.dataset.focusKey : undefined;
-    this.#body.replaceChildren(...(summary ? this.#sections(summary) : []));
+    this.#body.replaceChildren(...(summary ? this.#sections(summary) : this.#phase === "loading" ? [skeletonBlock(4)] : []));
     if (focused) {
       const same = [...this.#body.querySelectorAll<HTMLElement>("[data-focus-key]")].find((node) => node.dataset.focusKey === focused);
-      // A command the reread withdrew hands the focus to the summary's own refresh, never to the page body.
-      (same ?? this.#refresh).focus({ preventScroll: true });
+      if (same) same.focus({ preventScroll: true });
+      else if (this.#host.hideRefresh && this.#host.focusRefresh) this.#host.focusRefresh();
+      else this.#refresh.focus({ preventScroll: true });
     }
+  }
+  #heroStrip(summary: HumanSummary): HTMLElement {
+    const cards: HTMLElement[] = [];
+
+    // 1. Workers KPI
+    const workers = summary.sections.workers;
+    if (workers.status === "ready") {
+      const segs = workerSegments(workers.data.by_state);
+      const total = segs.reduce((s, item) => s + item.count, 0n);
+      const running = BigInt(countOf(workers.data.by_state, "running") ?? "0");
+      const inDoubt = BigInt(countOf(workers.data.by_state, "in_doubt") ?? "0");
+      cards.push(el("article", "ov-kpi-card",
+        el("div", "ov-kpi-top", el("span", "ov-kpi-label", "Workers"),
+          inDoubt > 0n ? badge(`${grouped(inDoubt.toString())} incertain${inDoubt > 1n ? "s" : ""}`, "amber") :
+            badge(`${grouped(workers.data.quota_held)} quota`, "neutral")),
+        el("strong", "ov-kpi-value mono", grouped(total.toString())),
+        el("span", "ov-kpi-sub", total === 0n ? "Aucun worker enregistré" : `${grouped(running.toString())} en cours · hors runtime`),
+        segmentedBar(`Workers · ${grouped(total.toString())} total`, segs, 6)));
+    } else {
+      cards.push(el("article", "ov-kpi-card ov-kpi-muted",
+        el("div", "ov-kpi-top", el("span", "ov-kpi-label", "Workers"), badge(workers.status === "not_granted" ? "Non accordé" : "Indisponible")),
+        el("strong", "ov-kpi-value mono", "—"),
+        el("span", "ov-kpi-sub", workers.status === "not_granted" ? "Aucune lecture émise" : "Hors budget de synthèse")));
+    }
+
+    // 2. Decisions KPI
+    const decisions = summary.sections.decisions;
+    if (decisions.status === "ready") {
+      const allow = BigInt(countOf(decisions.data.by_outcome, "allow") ?? "0");
+      const review = BigInt(countOf(decisions.data.by_outcome, "review") ?? "0");
+      const deny = BigInt(countOf(decisions.data.by_outcome, "deny") ?? "0");
+      const total = allow + review + deny;
+      const allowPct = total > 0n ? `${(allow * 100n / total).toString()}\u00a0%` : "—";
+      const segs: SegmentItem[] = [
+        { key: "allow", label: "Autorisées", count: allow, tone: "teal" },
+        { key: "review", label: "À revoir", count: review, tone: "amber" },
+        { key: "deny", label: "Refusées", count: deny, tone: "red" },
+      ];
+      cards.push(el("article", "ov-kpi-card",
+        el("div", "ov-kpi-top", el("span", "ov-kpi-label", `Décisions · ${windowShort[summary.period.window]}`),
+          deny > 0n ? badge(`${grouped(deny.toString())} refus`, "red") : badge(allowPct, total > 0n ? "teal" : "neutral")),
+        el("strong", "ov-kpi-value mono", grouped(total.toString())),
+        el("span", "ov-kpi-sub", total === 0n ? "Aucune décision sur la période" : `${allowPct} autorisées · ${grouped(review.toString())} à revoir`),
+        segmentedBar(`Décisions · ${grouped(total.toString())} sur ${windowLabel[summary.period.window]}`, segs, 6)));
+    } else {
+      cards.push(el("article", "ov-kpi-card ov-kpi-muted",
+        el("div", "ov-kpi-top", el("span", "ov-kpi-label", "Décisions"), badge(decisions.status === "not_granted" ? "Non accordé" : "Indisponible")),
+        el("strong", "ov-kpi-value mono", "—"),
+        el("span", "ov-kpi-sub", decisions.status === "not_granted" ? "Aucune lecture émise" : "Hors budget de synthèse")));
+    }
+
+    // 3. Brokers KPI
+    const brokers = summary.sections.brokers;
+    if (brokers.status === "ready") {
+      const current = BigInt(countOf(brokers.data.by_state, "current") ?? "0");
+      const stale = BigInt(countOf(brokers.data.by_state, "stale") ?? "0");
+      const unseen = BigInt(countOf(brokers.data.by_state, "unseen") ?? "0");
+      const bad = sumKnown(brokers.data.by_state, ["expired", "revoked", "clock_uncertain"]);
+      const total = current + stale + unseen + bad;
+      const segs: SegmentItem[] = [
+        { key: "current", label: "Bail courant", count: current, tone: "teal" },
+        { key: "stale", label: "Bail périmé", count: stale, tone: "amber" },
+        { key: "unseen", label: "Sans heartbeat", count: unseen, tone: "muted" },
+        { key: "bad", label: "Expiré/révoqué", count: bad, tone: "red" },
+      ];
+      cards.push(el("article", "ov-kpi-card",
+        el("div", "ov-kpi-top", el("span", "ov-kpi-label", "Brokers"),
+          stale + bad > 0n ? badge(`${grouped((stale + bad).toString())} alerte`, "amber") :
+            badge(total > 0n ? "Baux sains" : "Aucun", total > 0n ? "teal" : "neutral")),
+        el("strong", "ov-kpi-value mono", total === 0n ? "0" : `${grouped(current.toString())}/${grouped(total.toString())}`),
+        el("span", "ov-kpi-sub", total === 0n ? "Aucun broker enregistré" : `${grouped(current.toString())} bail courant · ${grouped(unseen.toString())} sans heartbeat`),
+        segmentedBar(`Brokers · ${grouped(current.toString())} courants sur ${grouped(total.toString())}`, segs, 6)));
+    } else {
+      cards.push(el("article", "ov-kpi-card ov-kpi-muted",
+        el("div", "ov-kpi-top", el("span", "ov-kpi-label", "Brokers"), badge(brokers.status === "not_granted" ? "Non accordé" : "Indisponible")),
+        el("strong", "ov-kpi-value mono", "—"),
+        el("span", "ov-kpi-sub", brokers.status === "not_granted" ? "Aucune lecture émise" : "Hors budget de synthèse")));
+    }
+
+    // 4. Quota Peak KPI
+    const quota = summary.sections.quota;
+    if (quota.status === "ready") {
+      const peak = quotaPeak(quota.data);
+      const level = peak.exceeded || peak.zeroLimit ? "danger" : thresholdLevel(peak.held, peak.max);
+      const tone = level === "danger" ? "red" : level === "warn" ? "amber" : "teal";
+      cards.push(el("article", "ov-kpi-card",
+        el("div", "ov-kpi-top", el("span", "ov-kpi-label", "Pic de quota"),
+          badge(peak.exceeded ? "Dépassé" : peak.zeroLimit ? "Plafond nul" : peak.label, tone)),
+        el("strong", "ov-kpi-value mono", peak.pct !== null ? `${peak.pct.toString()}\u00a0%` : "—"),
+        el("span", "ov-kpi-sub", peak.exceeded ? `Plafond ${peak.label} dépassé` : peak.zeroLimit ? "Plafond à zéro" : `Dimension la plus chargée · ${peak.label}`),
+        peak.pct !== null ? fractionBar(`Pic de quota ${peak.label} · ${peak.pct.toString()} %`, peak.held, peak.max, level) : null));
+    } else {
+      cards.push(el("article", "ov-kpi-card ov-kpi-muted",
+        el("div", "ov-kpi-top", el("span", "ov-kpi-label", "Pic de quota"), badge(quota.status === "not_granted" ? "Non accordé" : "Indisponible")),
+        el("strong", "ov-kpi-value mono", "—"),
+        el("span", "ov-kpi-sub", quota.status === "not_granted" ? "Aucune lecture émise" : "Hors budget de synthèse")));
+    }
+
+    return el("section", "ov-kpi-strip", ...cards);
   }
   #sections(summary: HumanSummary): HTMLElement[] {
     const administration = summary.mode === "administration";
@@ -255,19 +435,18 @@ export class OverviewView {
     row("memberships", "Utilisateurs", summary.sections.memberships, (data) => [
       ...states(data.by_state, membershipLabel, MEMBERSHIP_STATES),
       stat(data.inactive_accounts, "comptes désactivés encore membres"),
-    ], () => "Appartenances de l’organisation sélectionnée.");
+    ]);
     row("workers", "Workers", summary.sections.workers, (data) => [
       ...(Object.keys(data.by_state).length ? states(data.by_state, workerStateLabel, WORKER_STATES) : [el("span", "muted", "Aucun worker enregistré à cette lecture.")]),
       stat(data.quota_held, "Quota retenu"),
-    ], () => "États du contrôle. Inventaire runtime inconnu.");
+    ], () => "États du contrôle · hors runtime.");
     row("brokers", "Brokers", summary.sections.brokers, (data) => states(data.by_state, brokerStateLabel, BROKER_STATES),
-      () => "Un bail courant ne prouve pas qu’un worker fonctionne.");
+      () => "Bail seul · hors état runtime.");
     row("resources", "Ressources", summary.sections.resources, (data) => states(data.by_kind, resourceLabel, RESOURCE_KINDS));
     row("decisions", `Décisions · ${windowLabel[summary.period.window]}`, summary.sections.decisions,
       (data) => states(data.by_outcome, decisionLabel, DECISION_OUTCOMES),
       (data) => data.complete ? null : `Résultat partiel : 20\u202f000 dernières entrées par séquence (plus ancienne observée : ${formatDate(data.oldest_counted_at, true)}) — budget de lecture du journal atteint.`);
-    row("quota", "Quota du tenant", summary.sections.quota, quotaMeters,
-      () => "Réservations durables au niveau du tenant.");
+    row("quota", "Quota du tenant", summary.sections.quota, quotaMeters);
     const allocationStat = (nanos: string, label: string) => {
       const shown = perSecond(nanos);
       return statText(shown === "0" && nanos !== "0" ? "< 1" : shown, label);
@@ -276,22 +455,28 @@ export class OverviewView {
       stat(data.allocations, "allocations terminales"),
       allocationStat(data.duration_ns, "secondes allouées"),
       allocationStat(data.cpu_millicore_nanoseconds, "milliCPU·s"),
-    ], () => "Allocations non facturables · méthode 1 · billable=false.");
+    ], () => "Méthode 1 · hors facturation (billable=false).");
     table.append(body);
+
+    const attention = summary.sections.attention;
+    const hasAlerts = attention.status === "ready" && attention.data.items.length > 0;
     const sections: HTMLElement[] = [
+      this.#heroStrip(summary),
+      ...(hasAlerts ? [this.#attention(attention.data, true)] : []),
       el("h2", "ov-table-heading", title),
       scrollRegion(table, `Tableau « ${title} », défilement horizontal`),
     ];
     const workers = summary.sections.workers;
     if (workers.status === "ready" && workers.data.groups.length) sections.push(this.#groups(workers.data));
-    const attention = summary.sections.attention;
-    if (attention.status === "ready") sections.push(this.#attention(attention.data));
+    if (attention.status === "ready" && !hasAlerts) sections.push(this.#attention(attention.data, false));
     return sections;
   }
   /** The exact view behind a row, when this context offers it now; otherwise the cell says there is none. */
   #ledgerLink(key: LedgerRow, label: string) {
     const open = this.#host.openLedger;
-    if (!open || this.#host.canOpenLedger?.(key) !== true) return el("span", "muted", "Aucune vue détaillée offerte");
+    if (!open || this.#host.canOpenLedger?.(key) !== true) {
+      return el("span", "muted", "—", el("span", "sr-only", "Aucune vue détaillée offerte"));
+    }
     const button = el("button", "button button-quiet", ledgerAction[key]);
     button.type = "button"; button.dataset.focusKey = `ov-open-ledger-${key}`; button.dataset.ledgerOpen = key;
     button.setAttribute("aria-label", `${ledgerAction[key]} · ${label}`);
@@ -308,13 +493,17 @@ export class OverviewView {
       const tr = el("tr");
       tr.dataset.brokerId = group.broker?.broker_id ?? "";
       const stale = group.broker && group.broker.state !== "current";
+      const groupSegs = workerSegments(group.by_state);
+      const groupTotal = groupSegs.reduce((s, item) => s + item.count, 0n);
       tr.append(
         labeledCell("Broker", "", el("span", "", group.broker ? el("span", "mono mono-wrap", group.broker.broker_id) : el("span", "", group.association === "unregistered" ? "Autorité non enregistrée" : "Autorité inconnue"),
           el("span", "muted", ` · ${group.runtime_kind}`))),
         labeledCell("État du bail", "", group.broker ? badge(brokerStateLabel[group.broker.state], stale ? "amber" : "teal") : badge("Sans broker enregistré", "amber")),
         labeledCell("Dernière réception observée", "", group.broker?.last_received_at ? el("time", "mono", formatDate(group.broker.last_received_at, true)) : el("span", "muted", "Aucune réception de l’incarnation courante")),
-        labeledCell("Workers", "", el("div", "ov-caps", ...Object.entries(group.by_state).map(([state, value]) => el("span", "ov-inline", `${workerStateLabel[state as typeof WORKER_STATES[number]]} ${grouped(value)}`))),
-          stale ? el("p", "muted ov-note", "Dernier état connu enregistré : le broker ne rapporte plus de bail courant.") : ""),
+        labeledCell("Workers", "",
+          groupTotal > 0n ? segmentedBar(`Workers du groupe · ${grouped(groupTotal.toString())}`, groupSegs, 5) : null,
+          el("div", "ov-caps", ...Object.entries(group.by_state).map(([state, value]) => el("span", "ov-inline", `${workerStateLabel[state as typeof WORKER_STATES[number]]} ${grouped(value)}`))),
+          stale ? el("p", "muted ov-note", "Dernier état connu enregistré · bail non courant.") : ""),
         labeledCell("Quota retenu", "mono", el("span", "", grouped(group.quota_held))));
       body.append(tr);
     }
@@ -324,7 +513,7 @@ export class OverviewView {
       scrollRegion(table, "Tableau de la flotte par broker, défilement horizontal"),
       data.groups_complete ? "" : el("p", "muted", `Les ${data.groups.length} premiers groupes sont affichés ; ouvrez la flotte pour le registre complet.`));
   }
-  #attention(data: Extract<HumanSummary["sections"]["attention"], { status: "ready" }>["data"]) {
+  #attention(data: Extract<HumanSummary["sections"]["attention"], { status: "ready" }>["data"], elevated: boolean) {
     const kinds = Object.entries(data.by_kind);
     const list = el("ol", "ov-attention");
     for (const item of data.items) {
@@ -340,8 +529,10 @@ export class OverviewView {
       }
       list.append(li);
     }
-    return el("section", "panel ov-panel", el("h2", "", "Points d’attention"),
-      el("p", "muted", "Dérivés des seuls états durables du contrôle ; ce n’est pas un suivi d’incidents."),
+    return el("section", elevated ? "panel ov-panel ov-attention-elevated" : "panel ov-panel",
+      el("div", "ov-attention-head", el("h2", "", "Points d’attention"),
+        elevated ? badge(`${data.items.length} signal${data.items.length > 1 ? "s" : ""}`, "amber") : badge("Aucun signal", "teal")),
+      el("p", "muted", "Signaux durables du contrôle."),
       kinds.length ? el("p", "ov-kinds", ...kinds.map(([kind, value]) => el("span", "ov-inline", `${attentionLabel[kind as AttentionKind]} : ${grouped(value)}`))) :
         el("p", "", "Aucun point d’attention dans les registres lus."),
       list, data.has_more ? el("p", "muted", `Les ${data.items.length} plus récents sont listés ; les comptes ci-dessus couvrent tout le registre.`) : "");

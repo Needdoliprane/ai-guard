@@ -354,11 +354,13 @@ En V1, l'exécution passe par un broker owned configuré avec un rôle explicite
 "$AIGUARD_BIN" broker serve --config "$AIGUARD_BROKER_CONFIG" --enforcer-full3-new full3-local
 ```
 
-3. Provisionner une cible de session native, préparer et confirmer le lancement via le plan de contrôle (voir [contrôle des sessions](../session-control/README.fr.md#provisionner-une-cible-de-session-native)), puis exécuter le lancement engagé sur le broker owned et consulter son statut :
+3. Provisionner une cible de session native, préparer et confirmer le lancement via le plan de contrôle (voir [contrôle des sessions](../session-control/README.fr.md#provisionner-une-cible-de-session-native)), puis exécuter le lancement engagé sur le broker owned et consulter son statut avec l'**`operation_id` broker dérivé** retourné par `broker execute-launch` (distinct de `$AIGUARD_LAUNCH_OP`) :
 
 ```sh
 "$AIGUARD_BIN" broker execute-launch --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --launch-operation-id "$AIGUARD_LAUNCH_OP"
-"$AIGUARD_BIN" broker status --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_LAUNCH_OP"
+# Reprendre l'UUID `operation_id` dérivé imprimé dans le reçu JSON ci-dessus :
+AIGUARD_BROKER_OP="replace-with-derived-operation-id-from-execute-launch"
+"$AIGUARD_BIN" broker status --broker-config "$AIGUARD_BROKER_CONFIG" --profile "$AIGUARD_BROKER_PROFILE" --operation-id "$AIGUARD_BROKER_OP"
 ```
 
 4. Vérifier la chaîne d'audit du tenant avec le credential opérateur nominatif créé par `up --initialize-new` (ou `human-sources initialize-native`) :
@@ -428,7 +430,7 @@ La copie exclut des noms sensibles connus et des répertoires de dépendances/ca
 | Pile indisponible, ou `named operator access was not confirmed within 45 seconds` | Consulter `ps` et les journaux bornés du projet Compose choisi. Vérifier les deux ports hôte et l’identité nominative retournée par chaque service. Pour arrêter la pile après un démarrage en erreur, utiliser `down` avec le même nom, la même configuration, la même source et les mêmes options moteur. [Consulter une pile CLI](#cli-up-stack) |
 | HTTP 429 via l'ingress | Distinguer les [budgets de lecture/échange](#bornes-du-relais-http) des quotas amont à l'aide du message retourné. Réduire les requêtes parallèles et réessayer une lecture lorsque la capacité est disponible. Vérifier la session enregistrée avant de répéter un lancement. |
 | HTTP 408 ou 413 pendant l'envoi d'un corps | Vérifier les délais de 5 secondes au total/2 secondes sans fragment et la limite de 256 Kio. Réduire le contenu ou corriger l'émetteur bloqué ; modifier le fichier dotenv ne relève pas ces bornes. |
-| Démarrage du gateway owned refusé avec `The owned gateway does not serve a native SQLite16 tenant Store in this build. It stopped before opening any source; nothing was written.` | L'installation a un tenant Store16, que le gateway servi de ce build refuse avant de lire la moindre source (R19/R20 BLOCKED). Rien n'a été écrit ; garder les sources intactes. |
+| Démarrage du gateway owned refusé sur un Store tenant SQLite16 natif | Un tenant Store16 natif est servi par le gateway owned lorsque `source16_egress_limits` est configuré ; en cas de refus avant ouverture, vérifier la configuration explicite des limites egress et garder les sources intactes. |
 | Démarrage owned refusé avec `Native SQLite16 startup found a SQLite journal, WAL or shared-memory file next to a tenant Store.` | Si seul `<store>.sqlite-journal` est présent, une écriture interrompue a laissé son journal de rollback : suivre [journal d'un Store16 après une écriture interrompue](#store16-hot-journal) ; ne jamais supprimer ce journal. |
 | HTTP 503 avec pénurie de descripteurs d'audit (`EMFILE`/`ENFILE`) | Conserver la session et l'identité de l'opération. Une fois les descripteurs disponibles, reprendre une lecture autorisée qui atteint la validation du Store ; consulter la [reprise des descripteurs d'audit](#reprise-des-descripteurs-daudit) avant de rejouer une mutation. |
 | Non authentifié ou interdit | Se reconnecter avec l'identité et le tenant/périmètre autorisés. Ne pas remplacer une permission utilisateur manquante par une clé runner. |
@@ -581,7 +583,7 @@ La conservation et son message ont été exercés avec des processus de fixture 
 
 ### Journal d'un Store16 après une écriture interrompue
 
-**Statut : procédure cible, NOT_RUN.** L'installateur ne crée pas encore de Store16, et le gateway owned servi refuse un tenant Store16 avant d'ouvrir la moindre source : le cas ci-dessous ne peut donc pas survenir par le gateway dans ce build. La procédure n'a pas été exercée sur un Store16 interrompu ; elle décrit la reprise à appliquer une fois les deux raccordés.
+**Statut : procédure de reprise opérateur pour Store16 natif.** Le gateway owned sert les tenants SQLite Store16 natifs lorsque `source16_egress_limits` est configuré (le format 15 reste le format par défaut créé par `initialize-native` et `up --initialize-new`). Appliquer cette procédure si un tenant Store16 conserve un journal de rollback après une écriture interrompue.
 
 Un Store16 natif garde le journal de rollback de SQLite (mode `DELETE`), car chaque démarrage owned le lit d'abord à froid et refuse tout fichier compagnon SQLite. Si le gateway ou l'hôte s'arrête pendant une écriture, SQLite laisse le journal de la transaction non validée, `<store>.sqlite-journal`, à côté de la base. Le démarrage owned suivant refuse alors avant d'ouvrir le moindre writer et affiche (message en anglais) :
 

@@ -247,7 +247,97 @@ export const adminUrls = {
     return `/api/v1/human/admin/usage?${new URLSearchParams({ limit: String(limit), ...(cursor ? { cursor } : {}) })}`;
   },
   configuration: () => "/api/v1/human/admin/configuration",
+  integrity: () => "/api/v1/human/admin/integrity",
   membershipChange: (membershipId: string) => { require(uuid(membershipId)); return `/api/v1/human/admin/memberships/${membershipId}`; },
   grant: (resource: ResourceRef) => { const ref = resourceRef(resource); return `/api/v1/human/admin/grants?${new URLSearchParams({ resource_kind: ref.kind, resource_id: ref.resource_id })}`; },
   grantChange: () => "/api/v1/human/admin/grants",
 };
+
+const nonNegInt = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+export interface RetentionSegmentSummary {
+  segment_index: number;
+  archive_id: string;
+  manifest_sha256: string;
+  first_seq: number;
+  last_seq: number;
+  last_hash: string;
+  reclaimed_events: number;
+  reclaimed_bytes: number;
+  retention_event_seq: number;
+}
+export interface RetentionLedger {
+  capability: boolean;
+  segments: number;
+  archived_through_seq: number;
+  reclaimed_events: number;
+  reclaimed_bytes: number;
+  last: RetentionSegmentSummary | null;
+  segment_list: RetentionSegmentSummary[];
+}
+export interface HumanAuditIntegrity {
+  tenant_id: string;
+  valid: boolean;
+  event_count: number;
+  head_hash: string;
+  error: string | null;
+  stored_events: number;
+  retention: RetentionLedger;
+  read_receipt: ReadReceipt;
+}
+function parseRetentionSegment(value: unknown): RetentionSegmentSummary {
+  closed(value, ["segment_index", "archive_id", "manifest_sha256", "first_seq", "last_seq", "last_hash", "reclaimed_events", "reclaimed_bytes", "retention_event_seq"]);
+  require(nonNegInt(value.segment_index) && text(value.archive_id, 256) && hex64(value.manifest_sha256) &&
+    nonNegInt(value.first_seq) && nonNegInt(value.last_seq) && value.last_seq >= value.first_seq &&
+    hex64(value.last_hash) && nonNegInt(value.reclaimed_events) && nonNegInt(value.reclaimed_bytes) &&
+    nonNegInt(value.retention_event_seq));
+  return {
+    segment_index: value.segment_index,
+    archive_id: value.archive_id,
+    manifest_sha256: value.manifest_sha256,
+    first_seq: value.first_seq,
+    last_seq: value.last_seq,
+    last_hash: value.last_hash,
+    reclaimed_events: value.reclaimed_events,
+    reclaimed_bytes: value.reclaimed_bytes,
+    retention_event_seq: value.retention_event_seq,
+  };
+}
+/** Strict fail-closed parser for `GET /api/v1/human/admin/integrity` (`OwnedAuditIntegrity`). */
+export function parseHumanIntegrity(value: unknown, expected: { tenantId: string }): HumanAuditIntegrity {
+  closed(value, ["tenant_id", "valid", "event_count", "head_hash", "error", "stored_events", "retention", "read_receipt"]);
+  require(text(value.tenant_id, 128) && value.tenant_id === expected.tenantId &&
+    typeof value.valid === "boolean" && nonNegInt(value.event_count) && hex64(value.head_hash) &&
+    (value.error === null || text(value.error, 1024)) && (!value.valid || value.error === null) &&
+    nonNegInt(value.stored_events));
+  closed(value.retention, ["capability", "segments", "archived_through_seq", "reclaimed_events", "reclaimed_bytes", "last", "segment_list"]);
+  const ret = value.retention;
+  require(typeof ret.capability === "boolean" && nonNegInt(ret.segments) && nonNegInt(ret.archived_through_seq) &&
+    nonNegInt(ret.reclaimed_events) && nonNegInt(ret.reclaimed_bytes) && Array.isArray(ret.segment_list) &&
+    ret.segment_list.length <= 4096 && value.event_count - ret.reclaimed_events === value.stored_events);
+  const last = ret.last === null ? null : parseRetentionSegment(ret.last);
+  const segmentList = ret.segment_list.map(parseRetentionSegment);
+  if (ret.segments === 0) {
+    require(last === null && ret.archived_through_seq === 0 && ret.reclaimed_events === 0 &&
+      ret.reclaimed_bytes === 0 && segmentList.length === 0);
+  }
+  return {
+    tenant_id: value.tenant_id,
+    valid: value.valid,
+    event_count: value.event_count,
+    head_hash: value.head_hash,
+    error: value.error,
+    stored_events: value.stored_events,
+    retention: {
+      capability: ret.capability,
+      segments: ret.segments,
+      archived_through_seq: ret.archived_through_seq,
+      reclaimed_events: ret.reclaimed_events,
+      reclaimed_bytes: ret.reclaimed_bytes,
+      last,
+      segment_list: segmentList,
+    },
+    read_receipt: receipt(value.read_receipt),
+  };
+}

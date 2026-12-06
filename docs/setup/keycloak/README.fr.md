@@ -28,7 +28,7 @@ Ces quatre variables configurent le fournisseur d'identité local :
 
 Utilisez le même fichier pour toutes les commandes ci-dessous. Pour associer Keycloak à Qwen, remplacez partout `.env.exemple.local-keycloak` par `.env.exemple.local-keycloak-qwen`. Ces variables configurent le fournisseur ; la configuration d'identité du produit est décrite séparément plus bas. Les valeurs de l'environnement du shell priment sur celles du fichier d'environnement Compose ; résolvez les réglages contradictoires avant le démarrage.
 
-Conservez `-p ai-guard-keycloak` dans chaque commande Compose d'identité. Les exemples fixent `COMPOSE_PROJECT_NAME=ai-guard-local` pour l'application principale ; l'option de projet explicite maintient l'IdP séparé.
+Conservez `-p ai-guard-keycloak` dans chaque commande Compose d'identité. Les exemples `.env.exemple.local*` fixent `COMPOSE_PROJECT_NAME=agentsandbox` pour la pile principale (comme `agentsandbox up`) ; l'option explicite `-p ai-guard-keycloak` maintient l'IdP séparé.
 
 ## Préparer le DNS, les images et un projet neuf
 

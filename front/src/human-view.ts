@@ -12,7 +12,7 @@ import { RENDER_STEP, SupervisionView, defaultSupervisionPreferences } from "./s
 import { JournalView, defaultJournalPreferences } from "./journal-view.ts";
 import { OverviewView, defaultOverviewPreferences, type LedgerRow } from "./overview-view.ts";
 import type { OverviewPreferences } from "./overview-view.ts";
-import { brokerAuthorityLabel, defaultEventFilter, defaultFleetFilter, grantKey, landingDestination, ledgerDestination, principalKey, supervisionAccess, workerExitCodeLabel, workerStateLabel } from "./supervision-model.ts";
+import { brokerAuthorityLabel, defaultEventFilter, defaultFleetFilter, grantKey, landingDestination, ledgerDestination, principalKey, supervisionAccess, workerActivity, workerExitCodeLabel, workerStateLabel } from "./supervision-model.ts";
 import { grouped } from "./summary-model.ts";
 import { GrantEditor, MembershipEditor } from "./delegation-views.ts";
 import { SessionLaunchView, type PendingSessionOperation } from "./session-launch-view.ts";
@@ -31,9 +31,10 @@ import type { JournalPreferences } from "./journal-view.ts";
 import type { HumanOperation, Principal, ResourceRef } from "./human-model.ts";
 import type { HumanBroker, HumanBrokerPage, HumanWorker, HumanWorkerPage, HumanWorkerAssociation, HumanWorkerTimeStatus, HumanContext, HumanEvent, HumanEventPage, HumanIdentity, ResourcePage, HumanResource, HumanView } from "./human-model.ts";
 import { decisionLabel } from "./journal-policy-event.ts";
+import { journalDecisions } from "./journal-decisions.ts";
 import { newRegistrySearch, registrySearchControl, searchPageEmpty, type RegistrySearch } from "./registry-search.ts";
 import { registerDisclosure, registerTable } from "./human-register-table.ts";
-import { fractionBar } from "./overview-chart.ts";
+import { fractionBar, inlineRatioBar, segmentedStrip, type SegmentItem, type ThresholdLevel } from "./overview-chart.ts";
 import { brokerLeaseRemaining, checkpointFacts, checkpointLabel, formatBrokerDate } from "./human-owned-brokers.ts";
 
 interface ReadState<T> {
@@ -47,6 +48,9 @@ interface HumanChrome { brand: () => HTMLElement; themeButton: () => HTMLButtonE
 const readState = <T>(): ReadState<T> => ({ query: "", search: newRegistrySearch(), value: null, loading: false, error: "", loadedAt: null, stale: false, cursor: null, history: [] });
 const modeName = (context: HumanContext) => context.mode === "administration" ? "Administration" : "Personnel";
 const kindName: Record<HumanResource["resource"]["kind"], string> = { session: "Session", sandbox: "Sandbox", agent: "Agent", project: "Projet" };
+const kindIcon: Record<HumanResource["resource"]["kind"], string> = { session: "terminal", sandbox: "box", agent: "agents", project: "folder" };
+const kindPlural: Record<HumanResource["resource"]["kind"], string> = { session: "Sessions", sandbox: "Sandboxes", agent: "Agents", project: "Projets" };
+const shortRef = (id: string) => id.length > 18 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id;
 const brokerStateName: Record<HumanBroker["state"], string> = { unseen: "Heartbeat non reçu", current: "Bail courant", stale: "Bail périmé", expired: "Autorisation expirée", revoked: "Autorisation révoquée", clock_uncertain: "Horloge incertaine" };
 function workerTimeLabel(value: string | null, status: HumanWorkerTimeStatus) {
   if (status === "absent") return "Non fourni";
@@ -70,7 +74,7 @@ export type HumanResumeIntent = ResumeIntent<ViewPreferences>;
 /** Shown while a resume the person confirmed waits for the control to propose a context that is not elapsed. */
 const RESUME_PENDING = "Reprise confirmée. Le contrôle propose encore le contexte expiré : vos accès sont relus dans un instant, puis la vue se rouvre sans autre action.";
 /** Shown when the tab was hidden before a confirmed resume reopened the view, whatever the control proposes meanwhile: nothing reopens by itself any more. */
-const RESUME_INTERRUPTED = "Reprise interrompue : l’onglet a été masqué avant que la vue se rouvre, et rien ne se rouvre dans un onglet masqué. Vos accès sont relus à votre retour sur l’onglet ; si le contrôle propose alors un contexte de mêmes droits, la reprise vous sera proposée de nouveau et attendra votre confirmation.";
+const RESUME_INTERRUPTED = "Reprise interrompue (onglet masqué). Confirmez à nouveau ci-dessous après relecture de vos accès.";
 const IDENTITY_REVALIDATION_FAILED = "Revalidation des accès impossible. ";
 const DELEGATED_ACCESS_CHANGED = `Vos accès actuels ne permettent plus de reprendre ce changement. ${DELEGATED_OUTCOME_UNKNOWN}`;
 function badge(label: string, tone = "neutral") { return el("span", `badge badge-${tone}`, label); }
@@ -190,10 +194,12 @@ export class HumanDashboard {
   #page: HTMLElement | null = null;
   #notice: HTMLElement | null = null;
   #scopeLabel: HTMLElement | null = null;
+  #orgLabel: HTMLElement | null = null;
   #expiryLabel: HTMLElement | null = null;
   #streamLabel: HTMLElement | null = null;
   #navigation: HTMLElement | null = null;
   #pageSelect: HTMLSelectElement | null = null;
+  #resourceKindFilter: "all" | HumanResource["resource"]["kind"] = "all";
   #poll: ReturnType<typeof setInterval> | undefined;
   #expiryTick: ReturnType<typeof setInterval> | undefined;
   #closed = false;
@@ -430,7 +436,7 @@ export class HumanDashboard {
     this.#scope.abort(); this.#scope = new AbortController();
     this.#selectionAbort.abort(); this.#selectionAbort = new AbortController();
     this.#exportAbort.abort(); this.#detailAbort.abort();
-    this.#context = null; this.#selection = null; this.#resources = readState(); this.#events = readState();
+    this.#context = null; this.#selection = null; this.#resources = readState(); this.#resourceKindFilter = "all"; this.#events = readState();
     this.#closeSupervision(); this.#supervisionPreferences = defaultSupervisionPreferences();
     this.#closeJournal(); this.#journalPreferences = defaultJournalPreferences();
     this.#journalOrigin = null; this.#conversationOrigin = null;
@@ -618,7 +624,11 @@ export class HumanDashboard {
         change: delegationOffers(context).memberships && this.#delegatedChange.phase === null ? (membership) => this.#editMembership(membership) : null }) :
       mode === "usage" ? new UsageView({ ...host,
         quota: (signal) => this.#api.quota(signal), usage: (cursor, signal, limit) => this.#api.usage(cursor, signal, limit) }) :
-        new ConfigurationView({ ...host, read: (signal) => this.#api.configuration(signal) });
+        new ConfigurationView({
+          ...host,
+          read: (signal) => this.#api.configuration(signal),
+          integrity: context.mode === "administration" ? (signal) => this.#api.adminIntegrity(signal) : undefined,
+        });
     this.#admin = { mode, view }; view.start();
   }
   #closeEditor() { const editor = this.#editor; this.#editor = null; editor?.close(); }
@@ -912,7 +922,7 @@ export class HumanDashboard {
       this.#streamStatus = "Registre · sans flux temps réel"; this.#refreshActive(false);
     } else if (mode === "resources" && this.#canResources()) {
       this.#stopViewReads(); this.#purgeBrokers(); this.#purgeWorkers(); this.#mode = mode; this.#resources = readState();
-      this.#events = readState(); this.#selection = null;
+      this.#resourceKindFilter = "all"; this.#events = readState(); this.#selection = null;
       this.#streamStatus = "Ressources · lectures ponctuelles";
       if (returning?.view === "resources") {
         const state = this.#resources;
@@ -1013,6 +1023,8 @@ export class HumanDashboard {
     const logout = action("Se déconnecter", "human-logout", () => this.logout());
     logout.classList.add("header-logout"); logout.replaceChildren(icon("logout"), el("span", "", "Se déconnecter")); logout.setAttribute("aria-label", "Se déconnecter");
     this.#scopeLabel = el("strong", "authenticated-scope", bdi(this.#identity?.display_name ?? "Compte personnel"));
+    this.#orgLabel = el("span", "human-org-pill");
+    this.#orgLabel.hidden = true;
     this.#expiryLabel = el("span", "human-context-expiry mono");
     this.#expiryLabel.hidden = true;
     this.#streamLabel = el("span", "stream-pill", "Aucun contexte sélectionné");
@@ -1038,7 +1050,8 @@ export class HumanDashboard {
     const skip = el("a", "skip-link", "Aller au contenu"); skip.href = "#human-content";
     this.#root.replaceChildren(skip, el("div", "app-shell human-shell",
       el("header", "topbar", el("div", "header-inner", this.#chrome.brand(),
-        el("div", "header-scope", this.#scopeLabel, this.#streamLabel, this.#expiryLabel),
+        el("div", "header-scope", this.#scopeLabel,
+          el("div", "header-scope-meta", this.#streamLabel, this.#orgLabel, this.#expiryLabel)),
         el("div", "topbar-actions", this.#chrome.themeButton(), logout))),
       this.#navigation, el("div", "main-shell", this.#notice, this.#page)));
   }
@@ -1055,6 +1068,19 @@ export class HumanDashboard {
       bdi(this.#identity?.display_name ?? "Compte personnel"),
       this.#context ? ` · ${modeName(this.#context)} · ${this.#context.tenant_id}` : "",
     );
+    if (this.#orgLabel) {
+      if (this.#context) {
+        this.#orgLabel.hidden = false;
+        this.#orgLabel.replaceChildren(
+          icon("shield"),
+          this.#identity?.authentication.method === "oidc_access_token" ? "OIDC · " : "Local · ",
+          bdi(this.#context.organization_scope),
+        );
+      } else {
+        this.#orgLabel.hidden = true;
+        this.#orgLabel.replaceChildren();
+      }
+    }
     const readStatus = this.#api.readBudgetStopped ? "Lecture automatique suspendue" : this.#streamStatus;
     this.#streamLabel!.textContent = this.#context ? readStatus : "Aucun contexte sélectionné";
     this.#navigation.setAttribute("aria-label", this.#context?.mode === "administration" ? "Espace d’administration" :
@@ -1086,18 +1112,41 @@ export class HumanDashboard {
     this.#notice.hidden = !message;
     if (this.#notice.textContent !== message) this.#notice.textContent = message;
     const changeSending = this.#delegatedChange.phase === "sending";
-    const destinations: DashboardMode[] = ["contexts", ...(this.#overviewState() ? ["overview" as const] : []), ...ADMIN_MODES.filter((mode) => this.#adminState(mode)), ...(this.#canSupervise() ? ["supervision" as const] : []), ...(this.#canJournal() ? ["journal" as const] : []), ...(this.#canSessions() ? ["sessions" as const] : []), "resources", "events", ...(this.#canBrokers() ? ["brokers" as const] : []), ...(this.#canWorkers() ? ["workers" as const] : [])];
-    const nav = destinations.map((mode) => {
-      const label = { contexts: "Contextes", overview: this.#context?.mode === "administration" ? "Vue 360°" : "Mon espace",
-        memberships: "Utilisateurs", usage: "Quotas et usage", configuration: "Configuration", supervision: "Supervision", journal: "Journal", sessions: "Sessions", resources: "Ressources", events: "Événements", brokers: "Brokers", workers: "Workers" }[mode];
-      const node = action(label, `human-nav-${mode}`, () => this.#openView(mode),
-        changeSending || mode === "resources" && !this.#canResources() || mode === "events" && (!this.#selection || !this.#canEvents()));
-      node.value = mode; node.className = "button human-tab"; if (mode === this.#mode) node.setAttribute("aria-current", "page"); return node;
+    // Grouped navigation: Contextes | Pilotage | Registres | Admin. No permanently disabled Événements tab.
+    const rawGroups: DashboardMode[][] = [
+      ["contexts"],
+      [...(this.#overviewState() ? ["overview" as const] : []), ...(this.#canSupervise() ? ["supervision" as const] : []), ...(this.#canJournal() ? ["journal" as const] : []), ...(this.#canSessions() ? ["sessions" as const] : [])],
+      ["resources", ...(this.#canBrokers() ? ["brokers" as const] : []), ...(this.#canWorkers() ? ["workers" as const] : [])],
+      ADMIN_MODES.filter((mode) => this.#adminState(mode)),
+    ];
+    const groups = rawGroups.filter((group) => group.length > 0);
+    const labelFor = (mode: DashboardMode) => ({
+      contexts: "Contextes", overview: this.#context?.mode === "administration" ? "Vue 360°" : "Mon espace",
+      memberships: "Utilisateurs", usage: "Quotas et usage", configuration: "Configuration",
+      supervision: "Supervision", journal: "Journal", sessions: "Sessions",
+      resources: "Ressources", events: "Événements", brokers: "Brokers", workers: "Workers",
+    }[mode]);
+    const nav: HTMLButtonElement[] = [];
+    const navChildren: HTMLElement[] = [];
+    groups.forEach((group, groupIndex) => {
+      if (groupIndex > 0) {
+        const sep = el("span", "human-nav-sep");
+        sep.setAttribute("aria-hidden", "true");
+        navChildren.push(sep);
+      }
+      for (const mode of group) {
+        const node = action(labelFor(mode), `human-nav-${mode}`, () => this.#openView(mode),
+          changeSending || mode === "resources" && !this.#canResources());
+        node.value = mode; node.className = "button human-tab";
+        if (mode === this.#mode) node.setAttribute("aria-current", "page");
+        nav.push(node);
+        navChildren.push(node);
+      }
     });
     // The destination row may scroll sideways: keep the user's position, bring a newly opened destination into
     // view, and bring into view whichever destination takes the keyboard focus.
     const scrolled = this.#navigation.querySelector<HTMLElement>(".human-nav")?.scrollLeft ?? 0;
-    const row = el("div", "human-nav", ...nav);
+    const row = el("div", "human-nav", ...navChildren);
     row.addEventListener("focusin", (event) => { if (event.target instanceof HTMLElement) event.target.scrollIntoView({ block: "nearest", inline: "nearest" }); });
     row.addEventListener("scroll", () => this.#markNavigation(), { passive: true });
     // While the accesses or the unified view are read, « Actualiser » stays focusable: unavailable, it ignores
@@ -1120,7 +1169,8 @@ export class HumanDashboard {
       }));
       select.dataset.options = optionState;
     }
-    if (changed || this.#navigation.dataset.mode !== this.#mode) select.value = this.#mode;
+    const pickerMode = this.#mode === "events" ? "resources" : this.#mode;
+    if (changed || this.#navigation.dataset.mode !== this.#mode) select.value = pickerMode;
     select.disabled = changeSending || nav.every((tab) => tab.disabled || tab.getAttribute("aria-current") === "page");
     // Preserve the native picker when other data in the active view refreshes.
     const picker = select.parentElement!;
@@ -1133,19 +1183,18 @@ export class HumanDashboard {
     const heading = el("h1", "", { contexts: "Choisir un contexte.", overview: this.#context?.mode === "administration" ? "Vue 360° du tenant." : "Mon espace.",
       memberships: "Utilisateurs de l’organisation.", usage: "Quotas et usage du tenant.", configuration: "Configuration effective.", supervision: this.#context?.mode === "administration" ? "Supervision du tenant." : "Supervision de mon espace.", journal: "Journal d’audit.", sessions: "Sessions.", resources: "Ressources autorisées.", events: "Événements autorisés.", brokers: "Brokers enregistrés du tenant.", workers: "Workers enregistrés du tenant." }[this.#mode]);
     heading.tabIndex = -1;
+    const breadcrumb = this.#mode === "events" && this.#selection
+      ? el("p", "human-breadcrumb", `Ressources / ${kindName[this.#selection.item.resource.kind]} ${shortRef(this.#selection.item.resource.resource_id)}`)
+      : null;
     const descriptions: Partial<Record<DashboardMode, string>> = {
-      overview: this.#context?.mode === "administration" ? "Instantané du tenant pour vos droits actuels." : "Vos ressources et celles partagées avec vous.",
-      resources: "Les droits de consultation et d’export sont indiqués par ressource.",
-      events: "Événements et droits d’export de la ressource sélectionnée.",
       brokers: "Présences et baux évalués par le contrôle.",
       workers: "Réservations du tenant et dernières observations du runtime.",
-      memberships: "Appartenances gérées dans cette organisation. L’opérateur crée les comptes.",
       usage: "Quotas réservés et allocations terminales observées, hors facturation.",
     };
     const description = descriptions[this.#mode];
     const origin = this.#mode === "journal" ? this.#journalOrigin : null;
     const conversationOrigin = this.#mode === "sessions" ? this.#conversationOrigin : null;
-    const sections = [el("div", "page-heading", heading, description ? el("p", "page-description", description) : null,
+    const sections = [el("div", "page-heading", breadcrumb, heading, description ? el("p", "page-description", description) : null,
       origin ? action(origin.view === "sessions" ? "Revenir au canal" : origin.view === "workers" ? "Revenir au worker" : "Revenir à la supervision",
         "journal-return", () => this.#returnFromJournal()) : null,
       conversationOrigin ? action(conversationOrigin.view === "resources" ? "Revenir aux ressources" : "Revenir au worker en supervision",
@@ -1157,10 +1206,6 @@ export class HumanDashboard {
           this.#api.allowReadAfterOperatorAction();
           void this.#refreshAfterOperatorAction();
         }, changeSending || this.#identityLoading || this.#brokers.loading || this.#workers.loading || this.#resources.loading || this.#events.loading))] : []),
-      this.#context ? el("div", "human-context-summary",
-        el("span", "", icon("shield"), this.#identity?.authentication.method === "oidc_access_token" ? "Compte OIDC" : "Compte local"),
-        el("span", "", "Organisation · ", bdi(this.#context.organization_scope)),
-        el("span", "", `Contexte vérifié par le contrôle jusqu’au ${formatDate(this.#context.expires_at, true)}`)) : "",
       this.#mode === "supervision" || this.#mode === "journal" || this.#mode === "sessions" ? "" : this.#mode === "overview" ? (this.#overview ? "" : this.#renderUnavailable("Synthèse indisponible pour ce contexte", ["summary_read"], "human-overview-access")) :
         isAdminMode(this.#mode) ? (this.#admin ? "" : this.#renderUnavailable({ memberships: "Utilisateurs indisponibles pour ce contexte", usage: "Quotas et usage indisponibles pour ce contexte",
           configuration: "Configuration indisponible pour ce contexte" }[this.#mode], ADMIN_DESTINATIONS[this.#mode], `human-${this.#mode}-access`)) : this.#mode === "contexts" ? this.#renderContexts() : this.#mode === "resources" ? this.#renderResources() : this.#mode === "brokers" ? this.#renderBrokers() : this.#mode === "workers" ? this.#renderWorkers() : this.#renderEvents()];
@@ -1327,34 +1372,71 @@ export class HumanDashboard {
         `${lost} Un nouveau contexte de mêmes droits est disponible. Confirmez pour rouvrir la vue avec vos filtres.`),
       confirm) : null;
     resume?.setAttribute("role", "status");
-    return el("section", "human-contexts", resume,
-      el("p", "muted", el("strong", "", this.#identity?.authentication.method === "oidc_access_token" ? "Compte OIDC" :
-        this.#identity?.authentication.method === "local_credential" ? "Compte local" : "Identité"), "\u00a0: ",
-        bdi(this.#identity?.display_name ?? "Inconnue"), ". Contextes accordés selon vos appartenances."),
-      this.#identityLoading ? el("p", "control-status", "Lecture des accès…") : "",
-      this.#identityError ? this.#error(this.#identityError, () => { void this.#loadIdentity(); }) : "",
-      coverage,
-      !this.#context && !contexts.length && complete === true && !this.#identityLoading && !this.#identityError ? empty("Aucun contexte autorisé", "Votre compte est authentifié mais aucun contexte actif n’est proposé. Faites vérifier vos appartenances par l’opérateur.") : "",
-      el("div", "human-context-grid", ...contexts.map((context, index) => el("article", "panel human-context-card",
-        el("h2", "", `${modeName(context)} · ${context.tenant_id}`), el("p", "muted", "Organisation\u00a0: ", bdi(context.organization_scope)),
-        el("p", "muted", `Valable jusqu’au ${formatDate(context.expires_at, true)}`),
-        registerDisclosure(context, `human-context-capabilities-${index}`, `Capacités accordées (${context.capabilities.length})`, "",
-          el("p", "mono", `Capacités serveur\u00a0: ${context.capabilities.join(", ") || "aucune"}`)),
+    const now = Date.now();
+    const contextCard = (context: HumanContext, index: number) => {
+      const remainingMs = Math.max(0, Date.parse(context.expires_at) - now);
+      const ttlStatus = formatContextRemaining(context.expires_at, now);
+      const clampedMs = BigInt(Math.min(300_000, Math.round(remainingMs)));
+      const ttlLevel: ThresholdLevel = remainingMs <= 30_000 ? "danger" : remainingMs <= 90_000 ? "warn" : "normal";
+      const ttlText = el("span", "human-context-expiry mono", ttlStatus.label);
+      ttlText.dataset.urgent = String(ttlStatus.urgent);
+      ttlText.title = `Valable jusqu’au ${formatDate(context.expires_at, true)}`;
+      const matrix: [string, boolean][] = [
+        ["Synthèse", destinationState(context, "summary_read") === "view"],
+        ["Flotte", can(context, "workers_read") || can(context, "brokers_read")],
+        ["Journal", supervisionAccess(context).journal],
+        ["Sessions", sessionLaunchAvailable(context) || sessionMessageAvailable(context)],
+      ];
+      const dots = el("div", "human-context-dots", ...matrix.map(([label, on]) => {
+        const d = el("span", "human-context-dot");
+        d.dataset.on = String(on);
+        d.setAttribute("aria-hidden", "true");
+        const item = el("span", "human-context-dot-item", d, label);
+        item.title = `${label} : ${on ? "accessible" : "non accordé"}`;
+        return item;
+      }));
+      const caps = context.capabilities.map((cap) => CAPABILITY_LABELS[cap as keyof typeof CAPABILITY_LABELS] ?? cap);
+      const openBtn = button(`Ouvrir ${modeName(context).toLowerCase()} · ${context.tenant_id}`, "button button-primary", () => {
+        try {
+          const selected = this.#selectOfferedContext(context.id);
+          if (!selected) return;
+          const landing = landingDestination(selected) ?? (this.#canSessionMessage() ? "sessions" : null);
+          if (landing) this.#openView(landing);
+          else { this.#mode = "contexts"; this.#message = "Ce contexte n’offre aucune opération de consultation disponible dans ce build. Faites vérifier vos accès."; this.#render(); }
+        } catch (error) { this.#identityError = failure(error); this.#render(); }
+      });
+      openBtn.dataset.focusKey = `context-${index}`;
+      openBtn.disabled = contextChoiceDisabled || ttlStatus.expired;
+      return el("article", "panel human-context-card",
+        el("div", "human-context-card-head",
+          el("div", "",
+            el("h2", "", `${modeName(context)} · ${context.tenant_id}`),
+            el("p", "muted", "Organisation\u00a0: ", bdi(context.organization_scope))),
+          badge(context.mode === "administration" ? "Admin" : "Personnel", context.mode === "administration" ? "blue" : "neutral")),
+        el("div", "human-context-ttl",
+          ttlText,
+          fractionBar(ttlStatus.label, clampedMs, 300_000n, ttlLevel)),
+        dots,
+        registerDisclosure(context, `human-context-capabilities-${index}`,
+          `${context.capabilities.length} capacité${context.capabilities.length > 1 ? "s" : ""}`, "",
+          caps.length ? el("div", "human-cap-chips", ...caps.map((label) => badge(label))) : el("p", "muted", "Aucune capacité accordée.")),
         el("div", "human-context-actions",
-          action(`Ouvrir ${modeName(context).toLowerCase()} · ${context.tenant_id}`, `context-${index}`, () => {
-            try {
-              const selected = this.#selectOfferedContext(context.id);
-              if (!selected) return;
-              const landing = landingDestination(selected) ?? (this.#canSessionMessage() ? "sessions" : null);
-              if (landing) this.#openView(landing);
-              else { this.#mode = "contexts"; this.#message = "Ce contexte n’offre aucune opération de consultation disponible dans ce build. Faites vérifier vos accès."; this.#render(); }
-            } catch (error) { this.#identityError = failure(error); this.#render(); }
-          }, contextChoiceDisabled || Date.parse(context.expires_at) <= Date.now()),
+          openBtn,
           supervisionAccess(context).any ? action(`Superviser ${modeName(context).toLowerCase()} · ${context.tenant_id}`, `context-supervise-${index}`, () => {
             try {
               if (this.#selectOfferedContext(context.id)) this.#openView("supervision");
             } catch (error) { this.#identityError = failure(error); this.#render(); }
-          }, contextChoiceDisabled || Date.parse(context.expires_at) <= Date.now()) : null)))),
+          }, contextChoiceDisabled || ttlStatus.expired) : null));
+    };
+    return el("section", "human-contexts", resume,
+      el("p", "muted", el("strong", "", this.#identity?.authentication.method === "oidc_access_token" ? "Compte OIDC" :
+        this.#identity?.authentication.method === "local_credential" ? "Compte local" : "Identité"), " · ",
+        bdi(this.#identity?.display_name ?? "Inconnue")),
+      this.#identityLoading ? el("p", "control-status", "Lecture des accès…") : "",
+      this.#identityError ? this.#error(this.#identityError, () => { void this.#loadIdentity(); }) : "",
+      coverage,
+      !this.#context && !contexts.length && complete === true && !this.#identityLoading && !this.#identityError ? empty("Aucun contexte autorisé", "Votre compte est authentifié mais aucun contexte actif n’est proposé. Faites vérifier vos appartenances par l’opérateur.") : "",
+      el("div", "human-context-grid", ...contexts.map(contextCard)),
       registerDisclosure(this.#identity ?? contexts, "human-context-help", "Portée des accès et déconnexion", "human-register-help",
         el("p", "field-help", "La vue personnelle des workers reste à raccorder à une chaîne authentifiée d’initiation et de délégation. Une référence de session déclarée ne prouve pas la propriété humaine."),
         el("p", "field-help", "La déconnexion efface ce jeton de l’onglet. Sa révocation et ses permissions restent contrôlées côté serveur.")));
@@ -1467,33 +1549,67 @@ export class HumanDashboard {
   }
   #renderWorkers() {
     const state = this.#workers;
-    const rows = state.value?.items.map((item) => el("tr", "",
-      el("td", "", el("p", "mono control-id", item.worker_id), el("p", "muted", `Session déclarée\u00a0: ${item.session_id}`), el("p", "muted", `Révision ${item.revision} · ${item.runtime_kind}`)),
-      el("td", "", badge(workerStateLabel[item.state]), item.allocation_inconsistent ? badge("Allocation incohérente", "amber") : null),
-      el("td", "", item.last_observation ? el("div", "", badge(`Observé\u00a0: ${item.last_observation.status}`),
-        el("p", "muted", `Relevé\u00a0: ${workerTimeLabel(item.last_observation.observed_at, item.last_observation.observed_at_status)}`),
-        el("p", "muted", `Début fourni\u00a0: ${workerTimeLabel(item.last_observation.started_at, item.last_observation.started_at_status)}`),
-        el("p", "muted", `Fin fournie\u00a0: ${workerTimeLabel(item.last_observation.finished_at, item.last_observation.finished_at_status)}`),
-        el("p", "mono", `Code de sortie\u00a0: ${workerExitCodeLabel(item.last_observation)}`)) : el("p", "muted", "Observation inconnue")),
-      el("td", "", this.#workerAssociation(item.launch_broker, "Autorité du lancement"), this.#workerAssociation(item.observation_broker, "Autorité de l’inspection")),
-      el("td", "", badge(item.quota_held ? "Quota réservé" : "Quota non réservé"), el("p", "muted", `${(item.cpu_millis / 1000).toLocaleString("fr-FR")} CPU · ${workerMemoryLabel(item.memory_bytes)} alloués`), el("p", "muted", "Consommation réelle inconnue · non facturable")),
-      el("td", "", action("Détails", `human-worker-${item.worker_id}`, () => this.#showWorker(item))))) ?? [];
+    const page = state.value;
+    const items = page?.items ?? [];
+    let maxCpu = 0n, maxMem = 0n;
+    const activityCounts = { open: 0n, uncertain: 0n, ended: 0n };
+    for (const item of items) {
+      const cpu = BigInt(item.cpu_millis), mem = BigInt(item.memory_bytes);
+      if (cpu > maxCpu) maxCpu = cpu;
+      if (mem > maxMem) maxMem = mem;
+      activityCounts[workerActivity(item.state)]++;
+    }
+    const statusStrip = items.length > 0 ? segmentedStrip("Répartition des états (page)", [
+      { key: "open", label: "Ouverts", count: activityCounts.open, tone: "teal" },
+      { key: "uncertain", label: "Incertains", count: activityCounts.uncertain, tone: "amber" },
+      { key: "ended", label: "Terminés", count: activityCounts.ended, tone: "muted" },
+    ], `${items.length} worker${items.length > 1 ? "s" : ""}`) : null;
+    const sameAssoc = (a: HumanWorkerAssociation, b: HumanWorkerAssociation) =>
+      a.status === b.status && a.runtime_kind === b.runtime_kind && a.broker?.broker_id === b.broker?.broker_id;
+    const rows = items.map((item) => {
+      const obs = item.last_observation;
+      const act = workerActivity(item.state);
+      const stateTone = act === "uncertain" ? "amber" : act === "open" ? "teal" : "neutral";
+      const assocCell = sameAssoc(item.launch_broker, item.observation_broker)
+        ? this.#workerAssociation(item.launch_broker, "Lancement & inspection")
+        : el("div", "", this.#workerAssociation(item.launch_broker, "Lancement"), this.#workerAssociation(item.observation_broker, "Inspection"));
+      const cpuLabel = `${(item.cpu_millis / 1000).toLocaleString("fr-FR")} CPU · ${workerMemoryLabel(item.memory_bytes)}`;
+      const microBars = el("div", "human-worker-bars",
+        maxCpu > 0n ? inlineRatioBar(BigInt(item.cpu_millis), maxCpu) : null,
+        maxMem > 0n ? inlineRatioBar(BigInt(item.memory_bytes), maxMem) : null);
+      return el("tr", "",
+        el("td", "", el("p", "mono control-id", item.worker_id),
+          el("p", "muted", `Session ${item.session_id} · Rév. ${item.revision} · ${item.runtime_kind}`)),
+        el("td", "", badge(workerStateLabel[item.state], stateTone),
+          item.allocation_inconsistent ? badge("Allocation incohérente", "amber") : null),
+        el("td", "", obs ? el("div", "",
+          el("p", "", badge(obs.status), el("span", "mono", ` Code de sortie\u00a0: ${workerExitCodeLabel(obs)}`)),
+          el("p", "muted", `Relevé\u00a0: ${workerTimeLabel(obs.observed_at, obs.observed_at_status)}`)) : el("p", "muted", "Observation inconnue")),
+        el("td", "", assocCell),
+        el("td", "", badge(item.quota_held ? "Quota réservé" : "Sans quota"),
+          el("p", "mono muted", cpuLabel), microBars),
+        el("td", "", action("Détails", `human-worker-${item.worker_id}`, () => this.#showWorker(item))));
+    });
     const scroll = registerTable("Workers de la page · inventaire runtime inconnu",
-      ["Worker / session déclarée", "État du contrôle", "Dernière observation runtime", "Associations historiques", "Réservation", "Détail"],
+      ["Worker / session", "État du contrôle", "Observation", "Autorité", "Réservation", "Détail"],
       rows, state, "human-broker-table");
-    return el("section", "panel human-broker-panel", el("div", "panel-heading", el("div", "", el("h2", "", "Registre des workers"),
-      el("p", "", "Source : contrôle du tenant authentifié. Une référence de session déclarée n’attribue aucun propriétaire humain."))),
-      this.#status(state), state.value ? el("p", "human-broker-evaluation muted", `Évaluation serveur : ${formatDate(state.value.evaluated_at, true)} · source tenant_worker_broker_registry · snapshot par page, pages successives vivantes.`) : null,
+    return el("section", "panel human-broker-panel",
+      el("div", "human-registry-scope", badge("Couverture partielle", "amber"),
+        el("span", "", `Consommation réelle inconnue · non facturable · référence de session déclarée.${page ? ` Évaluation serveur : ${formatDate(page.evaluated_at, true)}.` : ""}`)),
+      this.#status(state, formatDate, page?.evaluated_at),
+      statusStrip,
       this.#workerForbidden ? null : this.#registrySearch("workers", "Identifiant du worker, de session, de demande ou de tentative"),
       this.#workerForbidden ? this.#forbiddenError(state.error, "human-worker-access") :
         state.error ? this.#error(state.error, () => { void this.#loadWorkers(); }) : null,
-      !state.value ? empty(state.loading ? "Chargement des workers…" : "Workers inconnus", "La lecture doit réussir avant de conclure sur l’activité.") :
-        !state.value.items.length ? empty("Aucun worker sur cette page", state.search.applied ? searchPageEmpty(state.value.has_more) : "Le registre n’a retourné aucune ligne pour cette lecture autorisée. L’inventaire runtime reste inconnu.") : scroll,
+      !page ? empty(state.loading ? "Chargement des workers…" : "Workers inconnus", "La lecture doit réussir avant de conclure sur l’activité.") :
+        !items.length ? empty("Aucun worker sur cette page", state.search.applied ? searchPageEmpty(page.has_more) : "Le registre n’a retourné aucune ligne pour cette lecture autorisée. L’inventaire runtime reste inconnu.") : scroll,
       this.#pagination(state, (cursor, history) => { void this.#loadWorkers(cursor, history); }),
-      registerDisclosure(state, "human-workers-help", "Lire les dates et les associations", "human-register-help",
-        el("p", "muted", "Une date connue est une valeur interprétable fournie, sans preuve de chronologie cohérente ou de fin réelle. Aucune durée n’est calculée depuis ces dates. Une date inconnue reste distincte d’une valeur non fournie."),
-        el("p", "muted", "Une association historique d’autorité peut être postérieure au fait worker ; elle ne prouve pas le broker physique ayant exécuté ou inspecté la session. Le bail du broker ne prouve aucun état du worker."),
-        el("p", "muted", "Actualisation au plus toutes les 30 secondes sur cette vue. Délai de notification non garanti. Le registre personnel requiert une chaîne d’attribution authentifiée.")));
+      registerDisclosure(state, "human-workers-help", "Dates, associations et source", "human-register-help",
+        el("dl", "human-broker-details",
+          el("div", "", el("dt", "", "Source"), el("dd", "", "Registre workers du tenant (snapshot par page, pages vivantes)")),
+          el("div", "", el("dt", "", "Dates runtime"), el("dd", "", "Valeurs fournies sans preuve de chronologie ; aucune durée calculée ici.")),
+          el("div", "", el("dt", "", "Associations"), el("dd", "", "Historiques d’autorité uniquement ; ne prouvent pas le broker physique d’exécution.")),
+          el("div", "", el("dt", "", "Actualisation"), el("dd", "", "Toutes les 30 s max sur cette vue, sans délai de notification garanti.")))));
   }
   #showWorker(item: HumanWorker) {
     const page = this.#workers.value;
@@ -1505,19 +1621,31 @@ export class HumanDashboard {
     const dialog = el("dialog", "detail-dialog"); dialog.setAttribute("aria-labelledby", heading.id);
     const close = button("", "icon-button", () => dialog.close(), "x"); close.setAttribute("aria-label", "Fermer les détails");
     const data = el("pre", "code-block"); data.textContent = JSON.stringify(item, null, 2);
+    const obs = item.last_observation;
+    const journalLink = this.#canJournal() ? button("Journal de la session →", "button button-primary", () => {
+      this.#openSessionJournal(item.session_id, { view: "workers", workerId: item.worker_id, position: registryPosition(this.#workers) });
+    }) : null;
+    if (journalLink) {
+      journalLink.dataset.focusKey = "worker-session-journal";
+      journalLink.setAttribute("aria-label", "Événements de cette session dans le Journal");
+    }
     dialog.append(el("div", "detail-header", heading, close), el("div", "detail-body",
       el("div", "detail-badges", badge(workerStateLabel[item.state]),
-        item.last_observation ? badge(`Observé · ${item.last_observation.status}`) : badge("Observation inconnue", "amber")),
+        obs ? badge(`Observé · ${obs.status}`) : badge("Observation inconnue", "amber"),
+        item.allocation_inconsistent ? badge("Allocation incohérente", "amber") : null),
+      journalLink,
       el("dl", "human-broker-details",
         el("div", "", el("dt", "", "Worker"), el("dd", "", copyReference("worker", item.worker_id))),
         el("div", "", el("dt", "", "Session déclarée"), el("dd", "", copyReference("session", item.session_id))),
         el("div", "", el("dt", "", "Lecture du contrôle"), el("dd", "", controlTime(page.evaluated_at))),
-        el("div", "", el("dt", "", "Allocation"), el("dd", "", `${(item.cpu_millis / 1000).toLocaleString("fr-FR")} CPU · ${workerMemoryLabel(item.memory_bytes)}`))),
-      this.#canJournal() ? action("Événements de cette session", "worker-session-journal", () => {
-        this.#openSessionJournal(item.session_id, { view: "workers", workerId: item.worker_id, position: registryPosition(this.#workers) });
-      }) : null,
-      el("p", "muted", `Début historique : ${workerTimeLabel(item.observed_started_at, item.observed_started_at_status)}.`),
-      item.last_observation ? el("p", "mono", `Code de sortie\u00a0: ${workerExitCodeLabel(item.last_observation)}`) : null,
+        el("div", "", el("dt", "", "Allocation"), el("dd", "", `${(item.cpu_millis / 1000).toLocaleString("fr-FR")} CPU · ${workerMemoryLabel(item.memory_bytes)} (non facturable)`)),
+        el("div", "", el("dt", "", "Début historique"), el("dd", "", workerTimeLabel(item.observed_started_at, item.observed_started_at_status))),
+        ...(obs ? [
+          el("div", "", el("dt", "", "Relevé runtime"), el("dd", "", workerTimeLabel(obs.observed_at, obs.observed_at_status))),
+          el("div", "", el("dt", "", "Début fourni"), el("dd", "", workerTimeLabel(obs.started_at, obs.started_at_status))),
+          el("div", "", el("dt", "", "Fin fournie"), el("dd", "", workerTimeLabel(obs.finished_at, obs.finished_at_status))),
+          el("div", "", el("dt", "", "Code de sortie"), el("dd", "mono", `Code de sortie\u00a0: ${workerExitCodeLabel(obs)}`)),
+        ] : [])),
       this.#workerAssociation(item.launch_broker, "Autorité du lancement", true),
       this.#workerAssociation(item.observation_broker, "Autorité de l’inspection", true),
       el("p", "muted", "Reçu durable de lecture · ", copyReference("reçu", page.read_receipt.audit_event_id)),
@@ -1540,46 +1668,72 @@ export class HumanDashboard {
     const state = this.#brokers;
     const profiles = this.#api.readProfiles;
     const page = state.value;
-    const rows = page?.items.map((item) => {
+    const items = page?.items ?? [];
+    const leaseCounts = { current: 0n, stale: 0n, unseen: 0n, revoked: 0n };
+    for (const item of items) {
+      if (item.state === "current") leaseCounts.current++;
+      else if (item.state === "stale" || item.state === "clock_uncertain") leaseCounts.stale++;
+      else if (item.state === "unseen") leaseCounts.unseen++;
+      else leaseCounts.revoked++;
+    }
+    const healthStrip = items.length > 0 ? segmentedStrip("Santé des baux (page)", [
+      { key: "current", label: "Courants", count: leaseCounts.current, tone: "teal" },
+      { key: "stale", label: "Périmés / incertains", count: leaseCounts.stale, tone: "amber" },
+      { key: "unseen", label: "Non reçus", count: leaseCounts.unseen, tone: "muted" },
+      { key: "revoked", label: "Expirés / révoqués", count: leaseCounts.revoked, tone: "red" },
+    ], `${items.length} broker${items.length > 1 ? "s" : ""}`) : null;
+    const rows = items.map((item) => {
       const heartbeat = item.last_heartbeat;
-      const lease = brokerLeaseRemaining(item, page.evaluated_at);
-      return el("tr", "", el("td", "", el("p", "mono control-id", item.broker_id), el("p", "muted", "Incarnation courante"), el("p", "mono control-id", item.incarnation_id)),
-        el("td", "", badge(brokerStateName[item.state], item.state === "current" ? "neutral" : "amber"),
+      const lease = page ? brokerLeaseRemaining(item, page.evaluated_at) : null;
+      const leaseLevel: ThresholdLevel = lease
+        ? (lease.remaining * 100n <= lease.duration * 10n ? "danger" : lease.remaining * 100n <= lease.duration * 30n ? "warn" : "normal")
+        : "normal";
+      return el("tr", "",
+        el("td", "", el("p", "mono control-id", item.broker_id),
+          el("p", "mono muted", `Incarnation ${item.incarnation_id}`)),
+        el("td", "", badge(brokerStateName[item.state], item.state === "current" ? "teal" : item.state === "revoked" || item.state === "expired" ? "red" : "amber"),
           lease ? el("div", "human-lease-snapshot",
-            fractionBar(`Bail restant · ${lease.label}`, lease.remaining, lease.duration),
-            el("span", "muted", lease.label)) : null,
-          item.state === "stale" ? el("p", "muted", "Broker déconnecté possible · état runtime inconnu") : null,
-          item.owned?.clock_uncertain && item.state !== "clock_uncertain" ? badge("Horloge du checkpoint incertaine", "amber") : null),
+            fractionBar(`Bail restant · ${lease.label}`, lease.remaining, lease.duration, leaseLevel),
+            el("span", "mono muted", lease.label)) : null,
+          item.owned?.clock_uncertain && item.state !== "clock_uncertain" ? badge("Horloge incertaine", "amber") : null),
         el("td", "", this.#brokerAuthorities(item)),
-        el("td", "", heartbeat ? el("div", "", el("p", "", formatBrokerDate(heartbeat.received_at, true)), el("p", "muted", "Heartbeat déclaré · réception observée"),
-          heartbeat.incarnation_id !== item.incarnation_id ? badge("Heartbeat d’une ancienne incarnation", "amber") : null) : el("p", "muted", "Aucun heartbeat reçu dans le registre")),
-        el("td", "", el("p", "muted", `Autorisation\u00a0: ${formatBrokerDate(item.not_after, true)}`),
-          heartbeat ? el("p", "muted", `Bail déclaré\u00a0: ${formatBrokerDate(heartbeat.lease_expires_at, true)}`) : null),
-        el("td", "", el("p", "", checkpointLabel(item)), item.owned?.checkpoint.status === "received" ?
-          el("p", "muted", `Réception observée\u00a0: ${formatBrokerDate(item.owned.checkpoint.received_at, true)} · couverture déclarée partielle`) :
-          el("p", "muted", "L’activité reste inconnue")),
+        el("td", "",
+          heartbeat
+            ? el("div", "",
+                el("p", "", `Reçu : ${formatBrokerDate(heartbeat.received_at, true)}`),
+                el("p", "muted", `Expire : ${formatBrokerDate(heartbeat.lease_expires_at, true)} · Grant : ${formatBrokerDate(item.not_after, true)}`),
+                heartbeat.incarnation_id !== item.incarnation_id ? badge("Ancienne incarnation", "amber") : null)
+            : el("div", "",
+                el("p", "muted", "Aucun heartbeat reçu"),
+                el("p", "muted", `Grant : ${formatBrokerDate(item.not_after, true)}`)),
+          item.owned ? el("p", "muted", checkpointLabel(item)) : null),
         el("td", "", action("Détails du broker", `broker-detail-${item.broker_id}`, () => this.#showBroker(item))));
-    }) ?? [];
+    });
     const scroll = registerTable("Registre des brokers · page du tenant",
-      ["Broker / incarnation", "État du bail", "Autorités déclarées", "Dernière réception observée", "Expiration", "Checkpoint déclaré", "Détails"],
+      ["Broker / incarnation", "État du bail", "Autorités déclarées", "Heartbeat & Expiration", "Détails"],
       rows, state, "human-broker-table");
     return el("section", "panel human-broker-panel",
       el("div", "human-registry-scope", badge("Couverture partielle", "amber"),
-        el("span", "", "Page du registre central · inventaire runtime inconnu.",
+        el("span", "", "Registre central (heartbeat déclaré, réception observée) · inventaire runtime inconnu.",
           profiles?.worker_registry === "unavailable" ? " Registre des workers indisponible." : "")),
       this.#status(state, formatBrokerDate, page?.evaluated_at),
+      healthStrip,
       this.#brokerForbidden ? null : this.#registrySearch("brokers", "Identifiant du broker ou de son incarnation"),
       this.#brokerForbidden ? this.#forbiddenError(state.error, "human-broker-access") :
         state.error ? this.#error(state.error, () => { void this.#loadBrokers(); }) : null,
-      !state.value ? empty(state.loading ? "Chargement du registre…" : "Registre indisponible", this.#brokerForbidden ? "L’accès a été refusé. Les données, détails et positions de lecture ont été retirés." :
-        "Une lecture réussie est nécessaire pour connaître les brokers enregistrés. L’inventaire runtime reste inconnu.") :
-        !state.value.items.length ? empty(state.search.applied ? "Aucun broker sur cette page" : state.history.length ? "Fin de cette traversée live" : "Aucun broker enregistré à cette lecture", state.search.applied ? searchPageEmpty(state.value.has_more) : "Cette page décrit le registre à l’heure d’évaluation. L’inventaire runtime reste inconnu.") : scroll,
+      !page ? empty(state.loading ? "Chargement du registre…" : "Registre indisponible", this.#brokerForbidden ? "L’accès a été refusé. Les données, détails et positions de lecture ont été retirés." :
+        "Une lecture réussie est nécessaire avant de conclure sur le registre.") :
+        !items.length ? empty(state.search.applied ? "Aucun broker sur cette page" : state.history.length ? "Fin de cette traversée live" : "Aucun broker enregistré à cette lecture", state.search.applied ? searchPageEmpty(page.has_more) : "Cette page reflète le registre à l’heure d’évaluation.") : scroll,
       this.#brokerForbidden ? null : this.#pagination(state, (cursor, history) => { void this.#loadBrokers(cursor, history); }),
       registerDisclosure(state, "human-brokers-help", "Source, reçus et accès", "human-register-help",
-        el("p", "", "Bail et checkpoint évalués séparément. Activité runtime inconnue. Les lignes peuvent changer entre deux pages."),
-        ...(page ? [el("p", "muted", `Évaluation serveur : ${formatBrokerDate(page.evaluated_at)} · source tenant_broker_registry · cohérence live_keyset · count_scope page.`),
-          el("p", "muted", `Reçu du contrôle : ${formatBrokerDate(page.read_receipt.received_at)}${state.loadedAt ? ` · Lu le ${formatBrokerDate(state.loadedAt)}` : ""}`)] : []),
-        el("p", "muted", "Profil human_broker_registry_owned_v1. Actualisation au plus toutes les 30 secondes sur cette vue, sans flux ni délai de notification garanti."),
+        el("dl", "human-broker-details",
+          el("div", "", el("dt", "", "Source"), el("dd", "", "Registre brokers du tenant (bail et checkpoint évalués séparément)")),
+          el("div", "", el("dt", "", "Cohérence"), el("dd", "", "Parcours live par curseur · portée limitée à la page")),
+          ...(page ? [
+            el("div", "", el("dt", "", "Évaluation serveur"), el("dd", "", formatBrokerDate(page.evaluated_at))),
+            el("div", "", el("dt", "", "Reçu du contrôle"), el("dd", "", `${formatBrokerDate(page.read_receipt.received_at)}${state.loadedAt ? ` · Lu le ${formatBrokerDate(state.loadedAt)}` : ""}`)),
+          ] : []),
+          el("div", "", el("dt", "", "Actualisation"), el("dd", "", "Toutes les 30 s max sur cette vue, sans flux temps réel."))),
         ...(this.#brokerForbidden ? [] : [action("Relire mes accès", "human-owned-profile-access", () => this.#openView("contexts"))])));
   }
   #showBroker(item: HumanBroker) {
@@ -1596,14 +1750,19 @@ export class HumanDashboard {
     const h = item.last_heartbeat;
     dialog.append(el("div", "detail-header", heading, close), el("div", "detail-body",
       el("p", "muted", `Métadonnées de la page évaluée le ${formatBrokerDate(page.evaluated_at, true)}. Inventaire runtime inconnu.`),
+      el("h3", "", "Identité & Bail"),
       el("dl", "human-broker-details", detail("Broker", copyReference("broker", item.broker_id)), detail("Incarnation courante", item.incarnation_id),
-        detail("État du bail", brokerStateName[item.state]), detail("Révision de l’autorisation", item.grant_revision), detail("Révision du heartbeat", item.heartbeat_revision),
+        detail("État du bail", brokerStateName[item.state]), detail("Révision d’autorisation", item.grant_revision), detail("Révision du heartbeat", item.heartbeat_revision),
         detail("Autorisation accordée", formatBrokerDate(item.granted_at, true)), detail("Expiration de l’autorisation", formatBrokerDate(item.not_after, true)),
-        detail("Révocation", item.revoked_at ? formatBrokerDate(item.revoked_at, true) : "Aucune révocation enregistrée"), detail("Autorités déclarées", this.#brokerAuthorities(item)),
+        detail("Révocation", item.revoked_at ? formatBrokerDate(item.revoked_at, true) : "Aucune révocation"),
         detail("Heartbeat déclaré", h ? `Séquence ${h.sequence} · incarnation ${h.incarnation_id}${h.incarnation_id !== item.incarnation_id ? " · ancienne incarnation" : ""}` : "Aucun heartbeat reçu"),
-        detail("Réception observée", h ? formatBrokerDate(h.received_at, true) : "Inconnue"), detail("Expiration du bail déclaré", h ? formatBrokerDate(h.lease_expires_at, true) : "Inconnue"),
-        ...(item.owned ? [detail("Profil", "human_broker_registry_owned_v1"), detail("Durée du bail autorisée", `${item.owned.lease_seconds} s`),
-          detail("Horloge", item.owned.clock_uncertain ? "Incertaine pour le heartbeat ou le checkpoint" : "Aucune incertitude signalée par le contrôle"),
+        detail("Réception observée", h ? formatBrokerDate(h.received_at, true) : "Inconnue"), detail("Expiration du bail", h ? formatBrokerDate(h.lease_expires_at, true) : "Inconnue")),
+      el("h3", "", "Autorités"),
+      this.#brokerAuthorities(item),
+      el("h3", "", "Checkpoint & Reçu"),
+      el("dl", "human-broker-details",
+        ...(item.owned ? [detail("Durée du bail autorisée", `${item.owned.lease_seconds} s`),
+          detail("Horloge", item.owned.clock_uncertain ? "Incertaine pour le heartbeat ou le checkpoint" : "Aucune incertitude signalée"),
           ...checkpointFacts(item).map(([label, value]) => detail(label, label === "Réception du checkpoint" || label === "Expiration du checkpoint" ? formatBrokerDate(value, true) : value))] : []),
         detail("Demande de lecture", page.read_receipt.request_id), detail("Événement du reçu", copyReference("reçu", page.read_receipt.audit_event_id)),
         detail("Reçu durable du contrôle", formatBrokerDate(page.read_receipt.received_at, true))),
@@ -1662,35 +1821,100 @@ export class HumanDashboard {
   }
   #renderResources() {
     const state = this.#resources;
+    const items = state.value?.items ?? [];
+    const kindCounts: Record<HumanResource["resource"]["kind"], bigint> = { session: 0n, agent: 0n, sandbox: 0n, project: 0n };
+    for (const item of items) kindCounts[item.resource.kind]++;
+    const kindSegments: SegmentItem[] = [
+      { key: "session", label: "Sessions", count: kindCounts.session, tone: "teal" },
+      { key: "agent", label: "Agents", count: kindCounts.agent, tone: "blue" },
+      { key: "sandbox", label: "Sandboxes", count: kindCounts.sandbox, tone: "amber" },
+      { key: "project", label: "Projets", count: kindCounts.project, tone: "muted" },
+    ];
+    const typeStrip = items.length > 0 ? segmentedStrip("Types sur cette page", kindSegments, `${items.length} ressource${items.length > 1 ? "s" : ""}`) : null;
+    const kindFilter = this.#resourceKindFilter;
+    const kindsPresent = (["session", "agent", "sandbox", "project"] as const).filter((k) => kindCounts[k] > 0n);
+    const kindBar = items.length > 0 && kindsPresent.length > 1 ? el("div", "human-kind-bar",
+      (() => {
+        const pills = (["all", ...kindsPresent] as const).map((k) => {
+          const count = k === "all" ? items.length : Number(kindCounts[k]);
+          const pill = el("button", "pill-btn",
+            k === "all" ? null : icon(kindIcon[k]),
+            k === "all" ? "Tous" : kindPlural[k],
+            el("span", "pill-count", String(count)));
+          pill.type = "button";
+          pill.dataset.kind = k;
+          pill.setAttribute("aria-pressed", String(kindFilter === k));
+          pill.addEventListener("click", () => { this.#resourceKindFilter = k; this.#render(); });
+          return pill;
+        });
+        const grp = el("div", "pill-group", ...pills);
+        grp.setAttribute("role", "group");
+        grp.setAttribute("aria-label", "Filtrer par type de ressource");
+        return grp;
+      })()) : null;
+    const indexed = items.map((item, index) => ({ item, index }))
+      .filter(({ item }) => kindFilter === "all" || item.resource.kind === kindFilter);
+    const permChip = (letter: string, granted: boolean, name: string) => {
+      const node = badge(letter, granted ? "teal" : "neutral");
+      node.title = `${name} : ${granted ? "autorisé" : "non autorisé"}`;
+      node.setAttribute("aria-label", node.title);
+      return node;
+    };
     return el("section", "panel human-resource-panel",
       el("p", "muted", "Droits explicites du contrôle · sélection paginée. Inventaire runtime inconnu."),
       this.#contentUnserved() || this.#exportUnserved() ? el("p", "muted", this.#contentUnserved() && this.#exportUnserved() ?
         "Contenu et export indisponibles pour ce profil, quels que soient les droits accordés." :
         this.#contentUnserved() ? "Contenu indisponible pour ce profil, quels que soient les droits accordés." :
           "Export indisponible pour ce profil, quels que soient les droits accordés.") : null,
+      typeStrip,
+      kindBar,
       this.#registrySearch("resources", "Identifiant de ressource"),
       this.#status(state, formatDate, state.value?.evaluated_at), state.error ? this.#error(state.error, () => { void this.#loadResources(); }) : "",
       !state.value ? empty(state.loading ? "Chargement des ressources…" : "Ressources inconnues", "La lecture doit réussir avant de conclure sur ce contexte.") :
-        !state.value.items.length ? empty("Aucune ressource sur cette page", state.search.applied ? searchPageEmpty(state.value.has_more) : "Aucune ressource explicitement autorisée dans cette sélection. Une ancienne trace seule n’accorde aucun accès.") :
+        !items.length ? empty("Aucune ressource sur cette page", state.search.applied ? searchPageEmpty(state.value.has_more) : "Aucune ressource explicitement autorisée dans cette sélection. Une ancienne trace seule n’accorde aucun accès.") :
+          !indexed.length ? empty("Aucune ressource de ce type sur cette page", "Sélectionnez « Tous » ou changez de page.") :
           registerTable("Ressources autorisées sur cette page", ["Ressource", "Propriétaire", "Accès"],
-            state.value.items.map((item, index) => el("tr", "human-resource-row",
-            el("td", "", el("strong", "", kindName[item.resource.kind]), el("p", "mono control-id", item.resource.resource_id),
-              el("p", "muted", `Révision ${item.revision}`)),
-            el("td", "",
-              el("p", "muted", item.owner.kind === "human_local" ? `Propriétaire local : ${item.owner.account_id}` :
-                `Propriétaire OIDC : ${item.owner.subject} · ${item.owner.issuer}`)),
-            el("td", "", el("div", "human-resource-actions",
-              action("Métadonnées", `resource-metadata-${index}`, () => this.#select(item, "metadata"), !this.#canEvents() || !item.permissions.metadata),
-              action("Contenu", `resource-content-${index}`, () => this.#select(item, "content"), !this.#canContent() || !item.permissions.metadata || !item.permissions.content),
-              this.#canReadConversation(item) ? action("Consulter le canal", `resource-conversation-${item.resource.resource_id}`, () => {
-                if (this.#mode === "resources" && this.#resources.value?.items.includes(item) && this.#canReadConversation(item))
-                  this.#openConversation(item.resource.resource_id, { view: "resources", sessionId: item.resource.resource_id, position: registryPosition(state) });
-              }) : null,
-              this.#offersStop(item) ? action("Arrêter la session", `resource-stop-${index}`, () => this.#showSessionStop(item)) : null,
-              badge(item.permissions.export ? this.#exportUnserved() ? "Droit d’export accordé · indisponible pour ce profil" : "Export autorisé selon la projection" : "Export non autorisé"),
-              // Delegated sharing: offered in the administration context when the catalogue grants and serves grants_manage.
-              this.#context?.mode === "administration" && delegationOffers(this.#context).grants && this.#delegatedChange.phase === null ?
-                action("Gérer les partages", `resource-grants-${index}`, () => this.#editGrant(item.resource)) : null)))), state),
+            indexed.map(({ item, index }) => {
+              const canMeta = this.#canEvents() && item.permissions.metadata;
+              const openMeta = button("Ouvrir", canMeta ? "button button-primary" : "button button-secondary", () => this.#select(item, "metadata"));
+              openMeta.dataset.focusKey = `resource-metadata-${index}`;
+              openMeta.disabled = !canMeta;
+              openMeta.setAttribute("aria-label", `Ouvrir les métadonnées · ${kindName[item.resource.kind]} ${item.resource.resource_id}`);
+              const stopBtn = this.#offersStop(item) ? button("Arrêter la session", "button button-danger-quiet", () => this.#showSessionStop(item)) : null;
+              if (stopBtn) stopBtn.dataset.focusKey = `resource-stop-${index}`;
+              const ownerLabel = item.owner.kind === "human_local" ? item.owner.account_id : `${item.owner.subject} · ${item.owner.issuer}`;
+              const exportTag = item.permissions.export
+                ? (this.#exportUnserved() ? badge("Export indisponible", "amber") : badge("Export ✓", "teal"))
+                : badge("Export ✗", "neutral");
+              exportTag.title = item.permissions.export
+                ? (this.#exportUnserved() ? "Droit d’export accordé · indisponible pour ce profil" : "Export autorisé selon la projection")
+                : "Export non autorisé";
+              return el("tr", "human-resource-row",
+                el("td", "",
+                  el("span", "human-resource-kind", icon(kindIcon[item.resource.kind]), el("strong", "", kindName[item.resource.kind])),
+                  el("p", "mono control-id", item.resource.resource_id),
+                  el("p", "muted", `Rév. ${item.revision}`)),
+                el("td", "",
+                  el("div", "human-owner-cell",
+                    badge(item.owner.kind === "human_local" ? "Local" : "OIDC", "neutral"),
+                    el("span", "muted mono-wrap", bdi(ownerLabel)))),
+                el("td", "", el("div", "human-resource-actions",
+                  el("span", "human-perm-matrix",
+                    permChip("M", item.permissions.metadata, "Métadonnées"),
+                    permChip("C", item.permissions.content, "Contenu"),
+                    permChip("E", item.permissions.export, "Export")),
+                  exportTag,
+                  openMeta,
+                  action("Contenu", `resource-content-${index}`, () => this.#select(item, "content"), !this.#canContent() || !item.permissions.metadata || !item.permissions.content),
+                  this.#canReadConversation(item) ? action("Consulter le canal", `resource-conversation-${item.resource.resource_id}`, () => {
+                    if (this.#mode === "resources" && this.#resources.value?.items.includes(item) && this.#canReadConversation(item))
+                      this.#openConversation(item.resource.resource_id, { view: "resources", sessionId: item.resource.resource_id, position: registryPosition(state) });
+                  }) : null,
+                  stopBtn,
+                  // Delegated sharing: offered in the administration context when the catalogue grants and serves grants_manage.
+                  this.#context?.mode === "administration" && delegationOffers(this.#context).grants && this.#delegatedChange.phase === null ?
+                    action("Gérer les partages", `resource-grants-${index}`, () => this.#editGrant(item.resource)) : null)));
+            }), state),
       this.#pagination(state, (next, previous) => { void this.#loadResources(next, previous); }));
   }
   #showSessionStop(item: HumanResource) {
@@ -1783,28 +2007,61 @@ export class HumanDashboard {
     }
     return el("div", "human-export", this.#selectionStop.element);
   }
+  #switchEventView(view: HumanView) {
+    const selection = this.#selection;
+    if (!selection || this.#mode !== "events" || selection.view === view) return;
+    if (view === "content" && (!this.#canContent() || !selection.item.permissions.content)) return;
+    if (!this.#canEvents() || !selection.item.permissions.metadata) return;
+    this.#selectionGeneration++; this.#selectionAbort.abort(); this.#selectionAbort = new AbortController();
+    this.#exportAbort.abort(); this.#detailAbort.abort();
+    this.#dialog?.close(); this.#dialog?.remove(); this.#dialog = null;
+    if (this.#downloadUrl) URL.revokeObjectURL(this.#downloadUrl); this.#downloadUrl = null;
+    this.#events = readState(); this.#exporting = false; this.#exportMessage = ""; this.#exportPages = 0; this.#exportBytes = 0;
+    this.#selection = { item: selection.item, view }; this.#message = "";
+    this.#render(); void this.#loadEvents();
+  }
   #renderEvents() {
     const selection = this.#selection; const state = this.#events;
     if (!selection) return empty("Sélection requise", "Choisissez une ressource autorisée.");
+    const canContent = this.#canContent() && selection.item.permissions.metadata && selection.item.permissions.content;
+    const metaPill = el("button", "pill-btn", "Métadonnées");
+    metaPill.type = "button"; metaPill.dataset.focusKey = "human-view-metadata";
+    metaPill.setAttribute("aria-pressed", String(selection.view === "metadata"));
+    metaPill.addEventListener("click", () => this.#switchEventView("metadata"));
+    const contentPill = el("button", "pill-btn", "Contenu");
+    contentPill.type = "button"; contentPill.dataset.focusKey = "human-view-content";
+    contentPill.disabled = !canContent;
+    contentPill.setAttribute("aria-pressed", String(selection.view === "content"));
+    contentPill.addEventListener("click", () => this.#switchEventView("content"));
+    const viewSwitch = el("div", "pill-group", metaPill, contentPill);
+    viewSwitch.setAttribute("role", "group");
+    viewSwitch.setAttribute("aria-label", "Mode de lecture des événements");
+    const decisionsBar = state.value?.items.length ? journalDecisions(state.value.items, state.stale) : null;
+    const provShort = (p: string) => ({ observed: "Obs.", declared: "Décl.", inferred: "Inf." }[p] ?? p);
     return el("section", "panel human-event-panel", el("div", "panel-heading", el("div", "", el("h2", "", `${kindName[selection.item.resource.kind]} · ${selection.view === "metadata" ? "Métadonnées" : "Contenu autorisé"}`),
       el("p", "mono control-id", selection.item.resource.resource_id),
-      el("p", "", "Portée\u00a0: cette ressource, dans le contexte sélectionné. Les événements proviennent du journal autorisé ; aucune chaîne complète ni observation runtime n’est déduite.")),
-      action("Revenir aux ressources", "human-content-resources", () => this.#openView("resources"))),
+      el("p", "", "Journal autorisé de cette ressource · aucune chaîne complète ni observation runtime déduite.")),
+      el("div", "human-event-head-actions", viewSwitch, action("Revenir aux ressources", "human-content-resources", () => this.#openView("resources")))),
       this.#status(state),
       state.error ? this.#error(state.error, () => { void this.#loadEvents(); }) : "",
-      state.error && selection.view === "content" ? el("p", "muted", "Le contenu n’a pas été lu. Vous pouvez demander les métadonnées depuis Ressources.") : null,
+      state.error && selection.view === "content" ? el("p", "muted", "Le contenu n’a pas été lu. Basculez sur « Métadonnées » ci-dessus.") : null,
       this.#contentUnserved() && this.#exportUnserved() ? el("p", "muted", "Profil de métadonnées uniquement. Contenu et export indisponibles.") : null,
       state.value?.archived_through_seq ? el("p", "notice notice-info retention-notice",
         `Historique archivé hors ligne jusqu’à l’événement n° ${state.value.archived_through_seq}\u00a0: les événements retirés de la base vivante n’apparaissent ni dans ce journal ni dans ses exports. Leur vérification exige les archives de l’opérateur.`) : null,
+      decisionsBar,
       !state.value ? empty(state.loading ? "Chargement des événements…" : "Événements inconnus", "Une lecture absente ou refusée ne constitue pas une absence d’activité.") :
         !state.value.items.length ? empty("Aucun événement sur cette page", "Aucune trace reçue pour cette sélection autorisée, à cette lecture.") :
           registerTable("Événements de la ressource sur cette page", ["Événement", "Origine", "Décision", "Inspection"],
-            state.value.items.map((item) => el("tr", "human-event-row",
-              el("td", "", el("strong", "", item.metadata.kind), el("p", "muted", formatDate(item.metadata.timestamp, true))),
-              el("td", "", el("strong", "", item.metadata.source), el("p", "muted", `Reçu le ${formatDate(item.metadata.received_at, true)}`),
-                el("div", "detail-badges", badge(`Provenance\u00a0: ${item.metadata.provenance}`), badge(`Couverture\u00a0: ${item.metadata.coverage}`))),
-              el("td", "", item.metadata.decision ? badge(decisionLabel[item.metadata.decision], item.metadata.decision === "deny" ? "red" : item.metadata.decision === "review" ? "amber" : "teal") : el("span", "muted", "Décision non fournie")),
-              el("td", "", action("Détails", `human-event-${item.metadata.id}`, () => { void this.#showEvent(item); }, !this.#canShowEvent(selection, item))))), state),
+            state.value.items.map((item) => {
+              const provBadge = badge(`${provShort(item.metadata.provenance)} · ${item.metadata.coverage}`);
+              provBadge.title = `Provenance : ${item.metadata.provenance} · Couverture : ${item.metadata.coverage}`;
+              return el("tr", "human-event-row",
+                el("td", "", el("strong", "", item.metadata.kind), el("p", "muted", formatDate(item.metadata.timestamp, true))),
+                el("td", "", el("strong", "", item.metadata.source), el("p", "muted", `Reçu le ${formatDate(item.metadata.received_at, true)}`),
+                  el("div", "detail-badges", provBadge)),
+                el("td", "", item.metadata.decision ? badge(decisionLabel[item.metadata.decision], item.metadata.decision === "deny" ? "red" : item.metadata.decision === "review" ? "amber" : "teal") : el("span", "muted", "Non fournie")),
+                el("td", "", action("Détails", `human-event-${item.metadata.id}`, () => { void this.#showEvent(item); }, !this.#canShowEvent(selection, item))));
+            }), state),
       this.#pagination(state, (next, previous) => { void this.#loadEvents(next, previous); }), this.#selectionStopNode(selection), this.#renderExport());
   }
   #canShowEvent(selection: { item: HumanResource; view: HumanView }, item: HumanEvent) {
@@ -1857,18 +2114,25 @@ export class HumanDashboard {
     const permitted = !!this.#selection?.item.permissions.export;
     // A granted export the profile does not serve is named as such, never as a missing grant.
     const covered = !this.#exportUnserved();
-    const status = el("p", "human-export-status", this.#exporting ? `Réception en cours · ${this.#exportPages} page(s) · ${this.#exportBytes.toLocaleString("fr-FR")} octets reçus.` : this.#exportMessage);
+    const status = el("p", "human-export-status", this.#exporting ? `Réception · ${this.#exportPages} / 25 pages · ${this.#exportBytes.toLocaleString("fr-FR")} octets.` : this.#exportMessage);
     status.setAttribute("role", "status");
+    const blockedReason = !covered ? "Export indisponible pour ce profil." :
+      this.#api.readBudgetStopped ? "Export suspendu : budget durable de lecture atteint." :
+      !offered ? "Opération events_export absente de ce contexte." :
+      !permitted ? "Droit d’export non accordé pour cette ressource." : null;
+    const progress = this.#exporting ? el("div", "human-export-progress",
+      el("span", "mono muted", `${this.#exportPages} / 25 pages`),
+      fractionBar(`Pages exportées : ${this.#exportPages} sur 25`, BigInt(Math.min(this.#exportPages, 25)), 25n),
+      el("span", "mono muted", `${(this.#exportBytes / (1024 * 1024)).toFixed(2).replace(".", ",")} / 4 Mio`),
+      fractionBar(`Volume exporté : ${this.#exportBytes} octets sur 4 Mio`, BigInt(Math.min(this.#exportBytes, 4 * 1024 * 1024)), 4_194_304n)) : null;
     return el("section", "human-export", el("h3", "", "Exporter cette sélection"),
-      el("p", "muted", "JSON · sélection autorisée complète avec reçus, indépendamment de la recherche sur cette page."),
+      el("p", "muted", "JSON · sélection autorisée complète avec reçus (hors filtre local)."),
       registerDisclosure(this.#events, "human-export-help", "Limites de l’export", "", el("p", "muted", "25 pages, 4 Mio, 60 secondes. Le téléchargement est proposé après réception de toutes les pages.")),
       action(`Exporter ${this.#selection?.view === "content" ? "le contenu" : "les métadonnées"}`, "human-export", () => { void this.#export(); },
         !covered || !offered || !permitted || this.#api.readBudgetStopped || this.#exporting),
       this.#exporting ? action("Annuler l’export", "human-export-cancel", () => this.#exportAbort.abort()) : null,
-      !covered ? el("p", "muted", "Export indisponible pour ce profil.") : null,
-      this.#api.readBudgetStopped ? el("p", "muted", "Export suspendu par le budget durable de lecture. Contactez l’opérateur.") : null,
-      !offered && covered ? el("p", "muted", "Ce contexte n’offre pas l’opération events_export : aucun export n’est émis.") : null,
-      !permitted ? el("p", "muted", "Le contrôle n’accorde pas le droit d’export pour cette ressource.") : null, status);
+      progress,
+      blockedReason ? el("p", "muted", blockedReason) : null, status);
   }
   async #export() {
     const selection = this.#selection; if (!selection || this.#mode !== "events" || !this.#canEvents() || !this.#canExport() || !selection.item.permissions.export || this.#exporting || this.#api.readBudgetStopped) return;

@@ -221,13 +221,13 @@ export function sessionMessageAvailable(context: HumanContext | null): boolean {
 
 /** Truthful, distinct delivery labels. None of these states means the instruction was executed. */
 export const MESSAGE_STATUS_TEXT: Readonly<Record<SessionMessageStatus, string>> = {
-  queued: "Enregistrée durablement (queued). Ce reçu confirme la mise en file.",
-  transmitted: "Trame complète écrite au canal exact (transmitted). Aucune réponse officielle corrélée n’est encore reçue.",
-  acknowledged: "Réponse officielle corrélée reçue (acknowledged). Le client a accusé réception de l’entrée.",
-  unknown: "Émission possible sans réponse réconciliable (unknown). La livraison reste incertaine ; aucun renvoi automatique.",
+  queued: "En file (queued) · reçu durable enregistré.",
+  transmitted: "Transmise au canal (transmitted) · en attente d’accusé.",
+  acknowledged: "Acquittée par le client (acknowledged) · réponse corrélée.",
+  unknown: "Livraison incertaine (unknown) · aucun renvoi automatique.",
 };
 export const MESSAGE_STATUS_BADGE: Readonly<Record<SessionMessageStatus, string>> = {
   queued: "neutral", transmitted: "blue", acknowledged: "teal", unknown: "amber",
 };
-export const MESSAGE_NOT_EXECUTED = "Aucun de ces états ne signifie que la consigne a été exécutée. L’exécution observée reste un fait distinct, non prouvé ici.";
-export const MESSAGE_UNKNOWN_WARNING = "Une émission a pu avoir lieu sans réponse réconciliable : l’incertitude est conservée et la consigne n’est jamais renvoyée automatiquement. Vous pouvez choisir de rédiger une nouvelle consigne pour un canal actif.";
+export const MESSAGE_NOT_EXECUTED = "Aucun de ces états ne signifie que la consigne a été exécutée (livraison ≠ exécution observée).";
+export const MESSAGE_UNKNOWN_WARNING = "Émission possible sans accusé réconciliable : la consigne n’est jamais renvoyée automatiquement. Rédigez une nouvelle consigne sur un canal actif si nécessaire.";

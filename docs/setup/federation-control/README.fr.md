@@ -161,7 +161,7 @@ agentsandbox human-sources broker-identity enroll \
   --backup-sha256 <64-hex-minuscules> \
   --tenant-id <tenant-id> \
   --new-broker \
-  --authority-id <libelle-autorite> \
+  --authority-id 00000000-0000-4000-8000-000000000001 \
   --runtime-kind docker \
   --lease-seconds <1-300> \
   --grant-not-after <heure-RFC3339> \
@@ -765,24 +765,11 @@ partie, elles laissent des entrées inutilisées ou cassent des tests
 existants. Les tests que Root adapte et exécute, les décisions D1/D2 et
 l'ordre d'activation relèvent de l'intégration, pas de ce guide.
 
-L'identité humaine annonce `read_profiles` seulement sur le vrai gateway
-owned : broker_registry=`human_broker_registry_owned_v1`,
-worker_registry=`human_worker_registry_owned_v1` sur SQLite 14 et 15,
-federation_registry=`unavailable`. Le profil legacy omet cet objet. Le contrôle
-revalide `read_broker_registry` pour Brokers et `read_worker_registry` pour
-Workers dans le contexte d’administration proposé. La vue complète de
-fédération reste une exigence produit ouverte. [Supervision](../supervision/README.fr.md)
+L'identité humaine annonce `read_profiles` sur le gateway owned : `broker_registry="human_broker_registry_owned_v1"` et `worker_registry="human_worker_registry_owned_v1"` sur SQLite natif Store15 et Store16 (le format 14 et l'ancienne clé `federation_registry` ont été retirés en V1). Le contrôle revalide `read_broker_registry` pour Brokers et `read_worker_registry` pour Workers dans le contexte d’administration proposé. La fédération physique multi-brokers reste hors périmètre V1. [Supervision](../supervision/README.fr.md)
 
 ## Qualification
 
-`NOT_RUN` : compilation, formatage, Clippy, tests unitaires et
-d'intégration, exécutions du CLI, vérification de sauvegarde sur de vrais
-fichiers, démarrage du gateway avec les routes owned, interopérabilité avec
-le publisher, multi-hôte, Docker/Podman/Kubernetes, fournisseurs, TLS et
-infrastructure. Ce guide ne ferme aucun gate de production.
-
-La compatibilité Source/Control16 est un **raccord suivant obligatoire** pour
-le parcours commun fédération et egress. Ce profil refuse actuellement 16.
+Les sources SQLite natives V1 Store15 et Store16 (avec `source16_egress_limits` configuré) sont servies par le gateway owned ; le format 14 est retiré. Le transport multi-hôtes de brokers distants, la bascule physique et la qualification cluster Kubernetes restent ouverts hors périmètre V1 — consulter [CURRENT_STATE.md](../../engineering/CURRENT_STATE.md), [VALIDATION.md](../../engineering/VALIDATION.md) et [PRODUCTION_READINESS.md](../../engineering/PRODUCTION_READINESS.md) pour les preuves datées. Ce guide ne ferme aucun gate de production.
 Contrat sémantique/versionné explicite et qualifications logicielles/runtime
 sont requis ; aucun widening numérique ni qualification production globale
 ne découle de l'implémentation 14/15 actuelle.

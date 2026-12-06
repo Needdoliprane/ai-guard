@@ -176,7 +176,7 @@ export class SessionStopWidget {
     }
 
     if (this.#phase === "idle") {
-      const openBtn = button("Arrêter la session", "button button-secondary", () => this.#openConfirm());
+      const openBtn = button("Arrêter la session", "button button-danger-quiet", () => this.#openConfirm());
       openBtn.dataset.focusKey = `ss-open-${id}`;
       this.#body.replaceChildren(el("div", "ss-actions", openBtn));
       return;

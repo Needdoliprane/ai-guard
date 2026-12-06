@@ -1,8 +1,11 @@
 {
-  "version": 1,
-  "gateway": "https://control.example.invalid/",
-  "expected_tenant_id": "<authenticated-tenant>",
+  "version": 2,
+  "gateway": "https://control.example.invalid",
+  "tenant_id": "<authenticated-tenant>",
   "control_namespace_uuid": "<approved-control-namespace-uuid>",
-  "runner_token_file": "/absolute/private/control/runner",
-  "ca_bundle_file": null
+  "broker_id": "<enrolled-broker-uuid>",
+  "incarnation_id": "<enrolled-incarnation-uuid>",
+  "credential_id": "<enrolled-broker-credential-uuid>",
+  "broker_token_file": "/absolute/private/broker-identity/<plan>/bearer",
+  "gateway_ca_file": null
 }

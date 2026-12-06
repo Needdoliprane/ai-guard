@@ -392,6 +392,81 @@ fn read_token(path: &Path) -> Result<String> {
     agentsandbox::human_authority::private_input::parse_private_token_file(file.bytes())
 }
 
+#[cfg(unix)]
+fn read_projected_compose_secret_in(parent_dir: &Path, path: &Path) -> Result<String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let abs_parent = absolute_path(parent_dir)?;
+    let abs = absolute_path(path)?;
+    anyhow::ensure!(
+        abs.parent() == Some(abs_parent.as_path()),
+        "Le secret projeté doit résider directement dans le répertoire de secrets monté"
+    );
+    let parent_meta = std::fs::symlink_metadata(&abs_parent)
+        .context("Impossible de vérifier le répertoire des secrets montés")?;
+    anyhow::ensure!(
+        parent_meta.file_type().is_dir() && parent_meta.mode() & 0o022 == 0,
+        "Le répertoire des secrets montés doit être un répertoire non modifiable par groupe/autres"
+    );
+    let open = || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&abs)
+            .context("Impossible de lire le fichier de secret projeté")
+    };
+    let mut file = open()?;
+    let facts = file.metadata()?;
+    anyhow::ensure!(
+        facts.is_file()
+            && facts.nlink() == 1
+            && matches!(facts.mode() & 0o7777, 0o400 | 0o444 | 0o600)
+            && facts.len() <= 1025,
+        "Le fichier de secret projeté exige un fichier régulier à lien unique en mode 0400, 0444 ou 0600"
+    );
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(1026)
+        .read_to_end(&mut bytes)?;
+    let identity = |m: &std::fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mode(),
+            m.nlink(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    anyhow::ensure!(
+        bytes.len() as u64 == facts.len()
+            && bytes.len() <= 1025
+            && identity(&facts) == identity(&file.metadata()?)
+            && identity(&facts) == identity(&open()?.metadata()?),
+        "Le fichier de secret projeté a changé pendant sa lecture"
+    );
+    agentsandbox::human_authority::private_input::parse_private_token_file(&bytes)
+}
+
+#[cfg(unix)]
+fn read_gateway_secret_file(path: &Path, container_listen: bool) -> Result<String> {
+    if container_listen
+        && absolute_path(path)
+            .ok()
+            .is_some_and(|abs| abs.parent() == Some(Path::new("/run/secrets")))
+    {
+        return read_projected_compose_secret_in(Path::new("/run/secrets"), path);
+    }
+    read_token(path)
+}
+
+#[cfg(not(unix))]
+fn read_gateway_secret_file(path: &Path, _container_listen: bool) -> Result<String> {
+    read_token(path)
+}
+
 #[cfg(not(unix))]
 fn read_token(path: &Path) -> Result<String> {
     let file = std::fs::OpenOptions::new()
@@ -544,6 +619,12 @@ struct GatewaySessionPolicies {
     )>,
 }
 
+type AifmAttachment = (
+    std::sync::Arc<agentsandbox::aifm::AifmService>,
+    std::sync::Arc<agentsandbox::policy::LivePolicyHandle>,
+    Redactor,
+);
+
 async fn serve_owned_human_gateway(
     args: &GatewayArgs,
     tenants: Vec<gateway_config::ConfiguredTenant>,
@@ -565,6 +646,20 @@ async fn serve_owned_human_gateway(
     };
     let redactor = match &guard_v1_config {
         Some(cfg) => redactor.union(&Redactor::new(cfg.redaction_secrets())),
+        None => redactor,
+    };
+    let aifm_attachment = match args.aifm_config.as_deref() {
+        Some(aifm_path) => Some(agentsandbox::aifm::AifmService::open_from_config(
+            aifm_path,
+            policy.clone(),
+            &policy_bytes,
+            Some(args.policy.clone()),
+            &redactor,
+        )?),
+        None => None,
+    };
+    let redactor = match &aifm_attachment {
+        Some((_, _, aifm_redactor)) => redactor.union(aifm_redactor),
         None => redactor,
     };
     let public_tls = match (&args.tls_cert, &args.tls_key) {
@@ -598,9 +693,9 @@ async fn serve_owned_human_gateway(
         tenants,
         prepared,
         policy,
-        policy_bytes,
         jev,
         redactor,
+        aifm_attachment,
         guard_v1_config,
         public_tls,
     )
@@ -613,9 +708,9 @@ async fn serve_prepared_owned_human_gateway(
     tenants: Vec<gateway_config::ConfiguredTenant>,
     prepared: gateway_config::human_sources::OwnedGatewaySources,
     policy: Policy,
-    policy_bytes: Vec<u8>,
     jev: Option<JevBackend>,
     redactor: Redactor,
+    aifm_attachment: Option<AifmAttachment>,
     guard_v1_config: Option<agentsandbox::guard_v1::policy::GuardV1Config>,
     public_tls: Option<agentsandbox::tls::ServerIdentity>,
 ) -> Result<()> {
@@ -625,20 +720,10 @@ async fn serve_prepared_owned_human_gateway(
         .filter(|tenant| tenant.storage.is_owned_mysql())
         .map(|tenant| tenant.tenant_id.clone())
         .collect::<Vec<_>>();
-    let aifm_attachment = match args.aifm_config.as_deref() {
-        Some(aifm_path) => Some(agentsandbox::aifm::AifmService::open_from_config(
-            aifm_path,
-            policy.clone(),
-            &policy_bytes,
-            Some(args.policy.clone()),
-            &redactor,
-        )?),
-        None => None,
-    };
     let mut state = GatewayState::for_owned_human_sources(prepared.bundle, policy, jev, redactor)?;
     let aifm_banner = if let Some((aifm_service, _live_policy, aifm_redactor)) = aifm_attachment {
         let banner = (aifm_service.tenant_id(), aifm_service.installation_id());
-        state = state.with_aifm(aifm_service, aifm_redactor);
+        state = state.with_aifm(aifm_service, aifm_redactor)?;
         Some(banner)
     } else {
         None
@@ -697,7 +782,9 @@ async fn serve_prepared_owned_human_gateway(
             );
         }
         for tenant in &mysql_tenants {
-            eprintln!("Tenant {tenant} — owned MySQL source opened; runner/viewer routes closed (no technical credential); human routes closed until MySQL human reads");
+            eprintln!(
+                "Tenant {tenant} — owned MySQL source opened; runner/viewer routes closed (no technical credential); human reads open for resources and metadata events"
+            );
         }
         Ok(())
     }).await
@@ -839,10 +926,11 @@ async fn run(matches: clap::ArgMatches) -> Result<()> {
             let jev = match selected_jev {
                 SelectedJev::Disabled => None,
                 SelectedJev::TypeSafe(source) => {
-                    let key = read_token(
+                    let key = read_gateway_secret_file(
                         args.jev_key_file
                             .as_deref()
                             .context("TypeSafe key file required")?,
+                        args.container_listen,
                     )?;
                     validate_credential_separation(&key, secrets.iter().map(String::as_str))?;
                     secrets.push(key.clone());
@@ -873,7 +961,7 @@ async fn run(matches: clap::ArgMatches) -> Result<()> {
                     let key = args
                         .jev_local_key_file
                         .as_deref()
-                        .map(read_token)
+                        .map(|path| read_gateway_secret_file(path, args.container_listen))
                         .transpose()?;
                     if let Some(key) = &key {
                         validate_credential_separation(key, secrets.iter().map(String::as_str))?;
@@ -2127,5 +2215,54 @@ mod tests {
             args.control_listen,
             Some("127.0.0.1:8788".parse::<SocketAddr>().unwrap())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v11_projected_compose_secret_accepts_0444_without_weakening_host_read_token() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let secrets_dir = root.path().join("secrets");
+        std::fs::create_dir(&secrets_dir).unwrap();
+        std::fs::set_permissions(&secrets_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let secret = "jev-compose-secret-0123456789abcdef";
+        let jev_0444 = secrets_dir.join("jev");
+        std::fs::write(&jev_0444, format!("{secret}\n")).unwrap();
+        std::fs::set_permissions(&jev_0444, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        // Host mode (!container_listen) MUST still reject 0444.
+        assert!(read_gateway_secret_file(&jev_0444, false).is_err());
+        // Projected Compose mount accepts regular single-link 0444 secret.
+        assert_eq!(
+            read_projected_compose_secret_in(&secrets_dir, &jev_0444).unwrap(),
+            secret
+        );
+
+        // Writable 0644, executable 0445, symlink, and hardlink remain rejected.
+        let bad_0644 = secrets_dir.join("jev.0644");
+        std::fs::write(&bad_0644, format!("{secret}\n")).unwrap();
+        std::fs::set_permissions(&bad_0644, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_projected_compose_secret_in(&secrets_dir, &bad_0644).is_err());
+
+        let bad_exec = secrets_dir.join("jev.0445");
+        std::fs::write(&bad_exec, format!("{secret}\n")).unwrap();
+        std::fs::set_permissions(&bad_exec, std::fs::Permissions::from_mode(0o445)).unwrap();
+        assert!(read_projected_compose_secret_in(&secrets_dir, &bad_exec).is_err());
+
+        let sym = secrets_dir.join("jev.sym");
+        std::os::unix::fs::symlink(&jev_0444, &sym).unwrap();
+        assert!(read_projected_compose_secret_in(&secrets_dir, &sym).is_err());
+
+        let hard = secrets_dir.join("jev.hard");
+        let hard_alias = secrets_dir.join("jev.hard.alias");
+        std::fs::write(&hard, format!("{secret}\n")).unwrap();
+        std::fs::set_permissions(&hard, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::hard_link(&hard, &hard_alias).unwrap();
+        assert!(read_projected_compose_secret_in(&secrets_dir, &hard).is_err());
     }
 }

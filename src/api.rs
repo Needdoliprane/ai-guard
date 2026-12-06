@@ -367,10 +367,28 @@ impl GatewayState {
     /// 11-050 / 12B-001: `self.policy` stays strictly bound to the local
     /// `--policy` file for human owned launches. `AifmService` owns and
     /// enforces its own `LivePolicyHandle` exclusively for Mode 2 missions.
-    pub fn with_aifm(mut self, service: Arc<crate::aifm::AifmService>, redactor: Redactor) -> Self {
-        self.redactor = Arc::new(self.redactor.union(&redactor));
+    pub fn with_aifm(
+        mut self,
+        service: Arc<crate::aifm::AifmService>,
+        redactor: Redactor,
+    ) -> anyhow::Result<Self> {
+        let merged = self.redactor.union(&redactor);
+        if self.owned_human.is_some() {
+            anyhow::ensure!(
+                self.tenants
+                    .iter()
+                    .all(|tenant| tenant.store.owned_redaction_covers(&merged)),
+                "owned source redaction must cover AIFM secrets before attachment"
+            );
+        } else {
+            let tenants = Arc::make_mut(&mut self.tenants);
+            for tenant in tenants.iter_mut() {
+                tenant.store = tenant.store.clone().bind_redaction(&merged)?;
+            }
+        }
+        self.redactor = Arc::new(merged);
         self.aifm = Some(service);
-        self
+        Ok(self)
     }
 
     /// Attach explicit Unleash GuardPort v1 / v1.1 (`EXT-GUARD`) configuration.

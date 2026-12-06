@@ -204,7 +204,7 @@ Ajouter `--json` ou `--show-paths` après le répertoire, comme sur un hôte ; l
 
 ### Profils fournisseur
 
-Le fichier de profils d'un répertoire de configuration est inspecté avec le répertoire. Un fichier donné par `--providers-file` est inspecté à sa place, comme le lit `agentsandbox run` :
+Le fichier de profils d'un répertoire de configuration est inspecté avec le répertoire. Un fichier donné par `--providers-file` est inspecté à sa place, selon les mêmes règles de résolution que `agentsandbox providers check` (note : la commande directe sans broker `agentsandbox run` a été supprimée en V1, et l'exécution brokered de Codex/Claude CLI sur les profils `owned_execution` reste hors périmètre V1 ; voir [Fournisseurs IA](../providers/README.fr.md)) :
 
 ```sh
 "$AIGUARD_DIAGNOSE" --config-dir "$AIGUARD_CONFIG" --providers-file "$AIGUARD_CONFIG/providers-subscriptions.json"
@@ -255,7 +255,7 @@ Les sorties complètes sont [report.providers-two-modes.txt](examples/report.pro
 
 ### Le profil que sélectionne un lancement géré
 
-Donner à l'outil les options de sélection de `agentsandbox run`, avec les mêmes valeurs : `--client`, `--auth-mode`, `--client-profile` et `--model`. Une option omise est résolue automatiquement, comme le fait `run`. Le choix est fait par la fonction du produit qu'emploie un lancement géré : l'outil ne réécrit aucune règle, et cette fonction ne lit aucun fichier de credential. `$AIGUARD_CODEX_MODEL` est la variable de modèle définie dans le [guide des fournisseurs](../providers/README.fr.md).
+Donner à l'outil les options de sélection de profil (`--client`, `--auth-mode`, `--client-profile` et `--model`), avec les mêmes valeurs que `agentsandbox providers check`. Une option omise est résolue automatiquement. Le choix est fait par la fonction du produit qui évalue les profils fournisseurs : l'outil ne réécrit aucune règle, et cette fonction ne lit aucun fichier de credential. `$AIGUARD_CODEX_MODEL` est la variable de modèle définie dans le [guide des fournisseurs](../providers/README.fr.md).
 
 ```sh
 "$AIGUARD_DIAGNOSE" --config-dir "$AIGUARD_TRY" --providers-file "$AIGUARD_TRY/providers.two-modes.json" --client claude-code --auth-mode subscription
@@ -294,9 +294,9 @@ Les sorties complètes sont [report.providers-explicit-subscription.txt](example
 | Le fichier de credential d'un profil que la sélection ne résout pas est absent ou non sûr | `provider.unselected_profile_reference_absent` ou `provider.unselected_profile_reference_unsafe`, des avertissements | inchangé |
 | Le fichier de credential d'un profil est conforme, et son répertoire n'est pas un répertoire privé 0700 | `reference.private_rule_not_evaluated`, non vérifié : seul son lecteur contrôle le système de fichiers et les entrées d'accès du fichier | inchangé |
 
-Sans aucune option de sélection, le rapport est calculé pour le lancement géré entièrement automatique : la sélection que construit `agentsandbox run` quand `--client`, `--auth-mode`, `--client-profile` et `--model` sont tous omis, par exemple avec `--prompt` ou `--providers-file` seul. Quand le produit refuse cette sélection, parce que plusieurs profils correspondent et que ni `default_profile` ni `auto_priority` ne nomme l'un d'eux, ou parce qu'aucun profil ne correspond, le rapport porte `provider.selection_ambiguous` ou `provider.selection_no_profile`, le statut `error` et le code de sortie 3, alors qu'une sélection qui nomme un profil déclaré par `--client-profile ID` le résout. Donner à l'outil les options de sélection du lancement visé, pour obtenir le verdict de ce lancement.
+Sans aucune option de sélection, le rapport est calculé pour la sélection automatique de profil fournisseur (quand `--client`, `--auth-mode`, `--client-profile` et `--model` sont tous omis). Quand le produit refuse cette sélection, parce que plusieurs profils correspondent et que ni `default_profile` ni `auto_priority` ne nomme l'un d'eux, ou parce qu'aucun profil ne correspond, le rapport porte `provider.selection_ambiguous` ou `provider.selection_no_profile`, le statut `error` et le code de sortie 3, alors qu'une sélection qui nomme un profil déclaré par `--client-profile ID` le résout. Donner à l'outil les options de sélection du profil visé pour obtenir son verdict.
 
-La sélection n'établit ni la présence du client dans l'image du worker, ni sa version, ni la validité du compte ou de l'abonnement : ces points restent parmi les limites de tout rapport. Le contenu du credential sélectionné n'est pas vérifié non plus : `agentsandbox run` le valide avant l'autorisation.
+La sélection n'établit ni la présence du client dans l'image du worker, ni sa version, ni la validité du compte ou de l'abonnement : ces points restent parmi les limites de tout rapport. Le contenu du credential sélectionné n'est pas vérifié non plus ; utiliser `agentsandbox providers check` pour valider la syntaxe et la disponibilité du credential.
 
 ### Autres entrées
 

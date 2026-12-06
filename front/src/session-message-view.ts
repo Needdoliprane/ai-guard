@@ -4,7 +4,7 @@
 // retained binding and the masking policy before the mandatory audit. Every value shown comes from a control receipt;
 // the destination comes from a current conversation read. queued, transmitted, acknowledged and unknown are
 // shown distinctly, and none is presented as the instruction being executed.
-import { button, el } from "./dom.ts";
+import { button, el, svgNode } from "./dom.ts";
 import { controlTime, copyReference } from "./control-reference.ts";
 import { HumanSuperseded, type HumanApiClient } from "./human-api.ts";
 import { HumanContractError, type HumanContext } from "./human-model.ts";
@@ -50,6 +50,8 @@ export class SessionMessageView {
   #problem: ContentProblem | null = null;
   #announce = el("p", "sr-only"); #said = "";
   #contentInput = el("textarea", "text-input sm-textarea");
+  #budgetSvg = svgNode("svg");
+  #budgetFill = svgNode("rect");
   #contentError = el("p", "control-error");
   #contentCount = el("p", "field-help");
   #field = el("div", "sl-field");
@@ -65,9 +67,19 @@ export class SessionMessageView {
     this.#contentInput.id = "sm-content";
     const label = el("label", "field-label", "Consigne");
     label.htmlFor = this.#contentInput.id;
+    this.#budgetSvg.setAttribute("class", "sm-budget-bar");
+    this.#budgetSvg.setAttribute("viewBox", "0 0 1000 4");
+    this.#budgetSvg.setAttribute("preserveAspectRatio", "none");
+    this.#budgetSvg.setAttribute("aria-hidden", "true");
+    this.#budgetFill.setAttribute("x", "0");
+    this.#budgetFill.setAttribute("y", "0");
+    this.#budgetFill.setAttribute("height", "4");
+    this.#budgetFill.setAttribute("rx", "2");
+    this.#budgetFill.setAttribute("width", "0");
+    this.#budgetSvg.append(this.#budgetFill);
     this.#contentCount.id = "sm-content-count";
     this.#contentError.id = "sm-content-error";
-    this.#field.append(label, this.#contentInput, this.#contentCount, this.#contentError);
+    this.#field.append(label, this.#contentInput, this.#budgetSvg, this.#contentCount, this.#contentError);
     this.#contentInput.addEventListener("input", () => { this.#problem = null; this.#paintContent(); });
     this.element.append(this.#form, this.#announce, this.#status, this.#result);
     this.#render();
@@ -149,6 +161,10 @@ export class SessionMessageView {
     const limit = SESSION_MESSAGE_CONTENT_BYTES;
     // Avoid allocating an encoded copy of a paste already known to exceed the limit.
     const bytes = content.length <= limit ? new TextEncoder().encode(content).length : null;
+    const ratio = bytes === null ? 1000 : Math.min(1000, Math.round((bytes / limit) * 1000));
+    const level = bytes === null || bytes > limit ? "danger" : bytes * 100 >= limit * 90 ? "danger" : bytes * 100 >= limit * 70 ? "warn" : "normal";
+    this.#budgetSvg.dataset.level = level;
+    this.#budgetFill.setAttribute("width", String(ratio));
     this.#contentCount.textContent = bytes === null ? `Limite de ${limit} octets dépassée.` : `${bytes} / ${limit} octets`;
     this.#contentError.hidden = !this.#problem;
     this.#contentError.textContent = this.#problem ? CONTENT_PROBLEM_TEXT[this.#problem] : "";
@@ -158,17 +174,24 @@ export class SessionMessageView {
   #destinationCard() {
     const destination = this.#destination;
     if (!destination) return el("p", "muted", "Aucune session retenue. Choisissez un canal actif.");
-    const unknown = (value: string | null) => value === null ? el("span", "muted", "Inconnu · en attente de l’admission du broker") : mono(value);
-    return el("div", "sl-conversation",
-      el("h4", "", "Destination retenue"),
-      el("div", "sl-rows",
-        row("Session", copyReference("session", destination.sessionId)),
-        row("Époque d’entrée", String(destination.inputEpoch)),
-        row("Tenant", destination.tenantId),
-        row("Source", mono(destination.sourceId)),
-        row("Fournisseur", unknown(destination.provider)),
-        row("Protocole", unknown(destination.protocol)),
-        row("Expire le", controlTime(destination.expiresAt))));
+    const unknown = (value: string | null) => value === null ? el("span", "muted", "Inconnu") : mono(value);
+    const shortId = `${destination.sessionId.slice(0, 8)}…${destination.sessionId.slice(-4)}`;
+    return el("div", "sm-dest-bar",
+      el("div", "sm-dest-pill",
+        badge("Canal épinglé", "teal"),
+        el("span", "mono", shortId),
+        el("span", "muted", `· Époque d’entrée ${destination.inputEpoch} · Expire `),
+        controlTime(destination.expiresAt)),
+      el("details", "sm-dest-details",
+        el("summary", "", "Détails de la destination"),
+        el("div", "sl-rows",
+          row("Session", copyReference("session", destination.sessionId)),
+          row("Époque d’entrée", String(destination.inputEpoch)),
+          row("Tenant", destination.tenantId),
+          row("Source", mono(destination.sourceId)),
+          row("Fournisseur", unknown(destination.provider)),
+          row("Protocole", unknown(destination.protocol)),
+          row("Expire le", controlTime(destination.expiresAt)))));
   }
   #paintStatus() {
     const phase = this.#journey.phase;

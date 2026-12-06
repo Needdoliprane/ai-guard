@@ -17,11 +17,18 @@ function rect(x: number, y: number, width: number, height: number, fill: string)
   return shape;
 }
 
+function line(x1: number, y1: number, x2: number, y2: number, className: string) {
+  const shape = svgNode("line");
+  for (const [key, value] of Object.entries({ x1, y1, x2, y2, class: className })) shape.setAttribute(key, String(value));
+  return shape;
+}
+
 function bucketChart(data: JournalTrends) {
   const buckets = data.buckets;
   const max = Math.max(...buckets.map(({ counts }) => counts ? OUTCOMES.reduce((sum, key) => sum + counts[key], 0) : 0));
+  const width = buckets.length * 22;
   const svg = svgNode("svg");
-  svg.setAttribute("viewBox", `0 0 ${buckets.length * 22} 100`);
+  svg.setAttribute("viewBox", `0 0 ${width} 100`);
   svg.setAttribute("preserveAspectRatio", "none");
   svg.setAttribute("role", "group");
   svg.setAttribute("aria-label", "Événements par tranche de réception. Flèches gauche et droite pour parcourir les tranches.");
@@ -31,6 +38,17 @@ function bucketChart(data: JournalTrends) {
   pattern.setAttribute("patternUnits", "userSpaceOnUse");
   const stripes = svgNode("path"); stripes.setAttribute("d", "M-1 1L1 -1M0 6L6 0M5 7L7 5");
   stripes.setAttribute("stroke", "var(--muted)"); pattern.append(stripes); defs.append(pattern); svg.append(defs);
+
+  // Subtle horizontal Y gridlines (0%, 50%, 100%) and peak marker directly in SVG (not <g>, keeping bucket <g> count exact).
+  for (const gy of [7, 51, 95]) svg.append(line(0, gy, width, gy, "jr-trend-grid"));
+  if (max > 0) {
+    const peakTag = svgNode("text");
+    peakTag.setAttribute("x", "3");
+    peakTag.setAttribute("y", "14");
+    peakTag.setAttribute("class", "jr-trend-peak");
+    peakTag.textContent = `pic ${max}`;
+    svg.append(peakTag);
+  }
 
   const detail = el("p", "jr-trend-detail");
   const groups = buckets.map((bucket, index) => {
@@ -113,49 +131,86 @@ interface TrendReads {
   journalTrends(window: TrendWindow, signal?: AbortSignal): Promise<JournalTrends>;
 }
 
+const SHORT_WINDOW: Record<TrendWindow, string> = { "1h": "1h", "6h": "6h", "24h": "24h", "7d": "7j" };
+
 export class JournalTrendsView {
   readonly element = el("section", "panel jr-trends");
   #reads: TrendReads;
   #say: (text: string) => void;
   #select = el("select", "select-input");
+  #windowPills: HTMLButtonElement[] = [];
   #command = button("Lire les tendances", "button button-secondary", () => { void this.read(); });
   #note = el("p", "jr-trend-status");
   #output = el("div", "jr-trend-output");
   #pending: AbortController | null = null;
   #window: TrendWindow = "1h";
+  #loaded = false;
   #closed = false;
   #forbidden = false;
 
   constructor(reads: TrendReads, say: (text: string) => void) {
     this.#reads = reads; this.#say = say;
+    this.element.dataset.idle = "true";
     const label = el("label", "", "Période"); label.htmlFor = this.#select.id = "jr-trend-window";
-    for (const [key, spec] of Object.entries(TREND_WINDOWS)) {
-      const option = el("option", "", spec.label); option.value = key; this.#select.append(option);
+    const windows = Object.keys(TREND_WINDOWS) as TrendWindow[];
+    for (const key of windows) {
+      const option = el("option", "", TREND_WINDOWS[key].label); option.value = key; this.#select.append(option);
+      const pill = el("button", "pill-btn", SHORT_WINDOW[key]);
+      pill.type = "button";
+      pill.dataset.window = key;
+      pill.setAttribute("aria-label", `Tendances sur ${TREND_WINDOWS[key].label}`);
+      pill.setAttribute("aria-pressed", "false");
+      pill.addEventListener("click", () => {
+        if (this.#reads.readBudgetStopped || this.#forbidden) return;
+        this.#cancel(); this.#output.replaceChildren(); this.#note.textContent = "";
+        this.#window = key;
+        this.#select.value = key;
+        this.#syncPills();
+        void this.read();
+      });
+      this.#windowPills.push(pill);
     }
     this.#select.value = this.#window;
     this.#select.addEventListener("change", () => {
       this.#cancel(); this.#output.replaceChildren(); this.#note.textContent = "";
       this.#window = this.#select.value as TrendWindow;
+      this.#syncPills();
       void this.read();
     });
+    const pillGroup = el("div", "pill-group", ...this.#windowPills);
+    pillGroup.setAttribute("role", "group");
+    pillGroup.setAttribute("aria-label", "Fenêtre des tendances");
     this.#command.dataset.focusKey = "jr-trends-read";
     this.element.setAttribute("aria-label", "Tendances du journal");
-    this.element.append(el("div", "jr-trend-head", el("div", "", el("h2", "", "Tendances du journal"),
-      el("p", "muted", "Le contrôle compte les événements reçus sur tout le périmètre autorisé. Les filtres de la liste s’appliquent à la répartition locale.")),
-      el("div", "jr-trend-controls", el("div", "sv-field", label, this.#select), this.#command)), this.#note, this.#output);
+    const srSelect = el("div", "jr-trend-select-sr", label, this.#select);
+    this.element.append(
+      el("div", "jr-trend-strip",
+        el("div", "jr-trend-strip-left", el("span", "jr-trend-label", "Tendances :"), pillGroup),
+        el("div", "jr-trend-controls", srSelect, this.#command)),
+      this.#note, this.#output);
     this.#controls();
   }
 
+  #syncPills() {
+    for (const pill of this.#windowPills) {
+      pill.setAttribute("aria-pressed", String(this.#loaded && pill.dataset.window === this.#window));
+    }
+  }
   #cancel() { this.#pending?.abort(); this.#pending = null; }
   #controls() {
-    this.#command.disabled = this.#reads.readBudgetStopped || this.#forbidden;
-    this.#select.disabled = this.#command.disabled;
-    this.#command.setAttribute("aria-disabled", String(!!this.#pending || this.#command.disabled));
+    const disabled = this.#reads.readBudgetStopped || this.#forbidden;
+    this.#command.disabled = disabled;
+    this.#select.disabled = disabled;
+    for (const pill of this.#windowPills) pill.disabled = disabled;
+    this.#command.setAttribute("aria-disabled", String(!!this.#pending || disabled));
+    this.#command.textContent = this.#loaded ? "Relire" : "Lire les tendances";
+    this.#syncPills();
   }
   /** A refused history page or stream invalidates even a trends read still in flight. */
   update(forbidden: boolean) {
     if (forbidden) {
-      this.#cancel(); this.#output.replaceChildren();
+      this.#cancel(); this.#loaded = false; this.element.dataset.idle = "true";
+      this.#output.replaceChildren();
       this.#note.textContent = "Tendances retirées. Relisez vos accès au journal.";
     } else if (this.#forbidden) this.#note.textContent = "";
     this.#forbidden = forbidden; this.#controls();
@@ -163,21 +218,26 @@ export class JournalTrendsView {
   async read() {
     if (this.#closed || this.#pending || this.#forbidden || this.#reads.readBudgetStopped) return;
     const request = new AbortController(); this.#pending = request;
+    this.element.dataset.idle = "false";
     this.#controls(); this.#note.textContent = "Lecture des tendances en cours…";
     try {
       const data = await this.#reads.journalTrends(this.#window, request.signal);
       if (request.signal.aborted) return;
+      this.#loaded = true;
       const held = this.#output.contains(document.activeElement);
       const tableOpen = this.#output.querySelector("details")?.open ?? false;
       const table = bucketTable(data);
       table.open = tableOpen;
       this.#output.replaceChildren(bucketChart(data), table);
       if (held) this.#command.focus({ preventScroll: true });
-      this.#note.textContent = `Évalué le ${stamp.format(new Date(data.evaluated_at))} UTC · reçu ${data.read_receipt.audit_event_id}`;
+      const receiptId = data.read_receipt.audit_event_id;
+      this.#note.textContent = `Évalué le ${stamp.format(new Date(data.evaluated_at))} UTC · reçu ${receiptId.slice(0, 8)}…`;
+      this.#note.title = `Reçu complet : ${receiptId}`;
       this.#say(`Tendances lues sur ${TREND_WINDOWS[data.window].label}. ${data.buckets.length} tranches disponibles.`);
     } catch (error) {
       if (request.signal.aborted || error instanceof HumanSuperseded) return;
       if (error instanceof HumanApiError && (error.status === 401 || error.status === 403)) {
+        this.#loaded = false; this.element.dataset.idle = "true";
         this.#output.replaceChildren(); this.#note.textContent = "Lecture des tendances refusée. Relisez vos accès au journal.";
       } else {
         const prefix = this.#output.firstChild ? "Dernière tendance périmée." : "Tendance inconnue.";
@@ -189,6 +249,6 @@ export class JournalTrendsView {
     }
   }
   close() {
-    this.#closed = true; this.#cancel(); this.#note.textContent = ""; this.#output.replaceChildren(); this.element.replaceChildren();
+    this.#closed = true; this.#loaded = false; this.#cancel(); this.#note.textContent = ""; this.#output.replaceChildren(); this.element.replaceChildren();
   }
 }

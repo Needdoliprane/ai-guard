@@ -65,7 +65,9 @@ test("a refreshed page withdraws a selected session and its STOP while other pag
   reread.resolve(Response.json(page(personal.id, [resource(uuid)], { has_more: true, next_cursor: "another-page" })));
   await tick();
   assert.ok(!byKey(`ss-open-${secondUuid}`), "STOP requires the selected session to remain visible in the refreshed page");
-  assert.ok(byKey("human-nav-events").disabled, "the previous selection can no longer be opened");
+  assert.equal(byKey("human-nav-events"), null, "no permanently disabled Événements tab in global nav");
+  assert.equal(root.querySelector("nav").dataset.mode, "resources", "the previous selection was withdrawn and returned to Ressources");
+  assert.equal(root.querySelector(".human-breadcrumb"), null, "event breadcrumb removed with withdrawn selection");
   assert.match(document.activeElement.textContent, /page relue/);
 });
 
