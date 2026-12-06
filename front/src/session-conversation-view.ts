@@ -1,10 +1,10 @@
 import { signatureOf, syncRows } from "./dom-sync.ts";
-import { button, el } from "./dom.ts";
+import { button, el, svgNode } from "./dom.ts";
 import { HumanApiError, HumanSuperseded, type HumanApiClient } from "./human-api.ts";
 import { HumanContractError } from "./human-model.ts";
 import { translateControlMessage } from "./human-messages.ts";
 import { controlTime, copyReference } from "./control-reference.ts";
-import { CHANNEL_CLOSE_TEXT, DELIVERY_STEP_TEXT, isNonNilCanonicalUuid, messageDestination, type MessageDelivery, type SessionConversationViewV1, type SessionMessageDestination } from "./session-message-model.ts";
+import { CHANNEL_CLOSE_TEXT, DELIVERY_STEP_TEXT, isNonNilCanonicalUuid, messageDestination, type DeliveryStep, type MessageDelivery, type SessionConversationViewV1, type SessionMessageDestination } from "./session-message-model.ts";
 import type { MessageDestinationRefusal } from "./session-message-flow.ts";
 import { SessionMessageView, type SessionMessageHost } from "./session-message-view.ts";
 
@@ -28,6 +28,137 @@ function sameChannel(previous: SessionConversationViewV1, current: SessionConver
     previous.expires_at === current.expires_at;
 }
 
+const MAIN_STAGES: readonly { state: DeliveryStep; short: string; x: number }[] = [
+  { state: "queued", short: "En file", x: 52 },
+  { state: "emission_authorized", short: "Émission", x: 176 },
+  { state: "transmitted", short: "Transmis", x: 300 },
+  { state: "acknowledged", short: "Acquitté", x: 424 },
+  { state: "turn_result", short: "Résultat", x: 548 },
+];
+const BRANCH_META: Partial<Record<DeliveryStep, { short: string; glyph: string; tone: string }>> = {
+  delivery_uncertain: { short: "Incertaine", glyph: "?", tone: "warn" },
+  interrupted_by_stop: { short: "STOP", glyph: "■", tone: "stop" },
+  late_acknowledgement: { short: "Accusé tardif", glyph: "+", tone: "late" },
+};
+
+/** 5-node horizontal native SVG Conversation v2 Delivery Stepper with semantic branches & audit_seq tags. */
+export function deliveryStepperSvg(message: MessageDelivery): SVGSVGElement {
+  const stepByState = new Map<DeliveryStep, number>();
+  for (const step of message.steps) stepByState.set(step.state, step.audit_seq);
+  const branches = message.steps.filter((step) => Object.hasOwn(BRANCH_META, step.state));
+  const hasBranch = branches.length > 0;
+  const height = hasBranch ? 124 : 74;
+  const svg = svgNode("svg");
+  svg.setAttribute("class", "sc-stepper-svg");
+  svg.setAttribute("role", "img");
+  svg.dataset.svgStepper = "conversation-v2";
+  const summary = message.steps.map((step) => `${DELIVERY_STEP_TEXT[step.state]} (#${step.audit_seq})`).join(" → ");
+  svg.setAttribute("aria-label", `Progression de livraison : ${summary}`);
+  svg.setAttribute("viewBox", `0 0 600 ${height}`);
+  const title = svgNode("title");
+  title.textContent = `Progression de livraison : ${summary}`;
+  svg.append(title);
+
+  let lastMainIndex = -1;
+  MAIN_STAGES.forEach((stage, index) => {
+    if (stepByState.has(stage.state)) lastMainIndex = index;
+  });
+
+  // Main horizontal track lines
+  for (let i = 0; i < MAIN_STAGES.length - 1; i++) {
+    const line = svgNode("line");
+    line.setAttribute("x1", String(MAIN_STAGES[i]!.x + 12));
+    line.setAttribute("y1", "24");
+    line.setAttribute("x2", String(MAIN_STAGES[i + 1]!.x - 12));
+    line.setAttribute("y2", "24");
+    line.setAttribute("class", i < lastMainIndex ? "sc-step-line sc-step-line-done" : "sc-step-line");
+    svg.append(line);
+  }
+
+  // Main 5 stage nodes
+  const lastState = message.steps.at(-1)?.state;
+  MAIN_STAGES.forEach((stage, index) => {
+    const seq = stepByState.get(stage.state);
+    const reached = seq !== undefined;
+    const isCurrent = reached && stage.state === lastState;
+    const circle = svgNode("circle");
+    circle.setAttribute("cx", String(stage.x));
+    circle.setAttribute("cy", "24");
+    circle.setAttribute("r", "10");
+    circle.setAttribute("class", isCurrent ? "sc-step-node sc-step-node-active" :
+      reached ? "sc-step-node sc-step-node-done" : "sc-step-node");
+    circle.dataset.stage = stage.state;
+    svg.append(circle);
+
+    if (reached) {
+      const mark = svgNode("text");
+      mark.setAttribute("x", String(stage.x));
+      mark.setAttribute("y", "28");
+      mark.setAttribute("text-anchor", "middle");
+      mark.setAttribute("class", isCurrent ? "sc-step-glyph sc-step-glyph-active" : "sc-step-glyph");
+      mark.textContent = stage.state === "turn_result" ? "✓" : String(index + 1);
+      svg.append(mark);
+    }
+
+    const label = svgNode("text");
+    label.setAttribute("x", String(stage.x));
+    label.setAttribute("y", "49");
+    label.setAttribute("text-anchor", "middle");
+    label.setAttribute("class", reached ? "sc-step-label sc-step-label-reached" : "sc-step-label");
+    label.textContent = stage.short;
+    svg.append(label);
+
+    if (reached) {
+      const seqText = svgNode("text");
+      seqText.setAttribute("x", String(stage.x));
+      seqText.setAttribute("y", "63");
+      seqText.setAttribute("text-anchor", "middle");
+      seqText.setAttribute("class", "sc-step-seq");
+      seqText.textContent = `#${seq}`;
+      svg.append(seqText);
+    }
+  });
+
+  // Semantic branch nodes (delivery_uncertain, interrupted_by_stop, late_acknowledgement)
+  if (hasBranch) {
+    const anchorX = MAIN_STAGES[Math.max(0, lastMainIndex)]!.x;
+    branches.forEach((branch, idx) => {
+      const meta = BRANCH_META[branch.state]!;
+      const bx = Math.min(548, Math.max(84, anchorX + idx * 140));
+      const path = svgNode("path");
+      path.setAttribute("d", idx === 0 ? `M${anchorX} 68 V84 H${bx}` : `M${bx - 128} 88 H${bx - 12}`);
+      path.setAttribute("fill", "none");
+      path.setAttribute("class", `sc-step-branch-line sc-branch-${meta.tone}`);
+      svg.append(path);
+
+      const node = svgNode("circle");
+      node.setAttribute("cx", String(bx));
+      node.setAttribute("cy", "88");
+      node.setAttribute("r", "10");
+      node.setAttribute("class", `sc-step-node sc-step-node-${meta.tone}`);
+      node.dataset.branch = branch.state;
+      svg.append(node);
+
+      const glyph = svgNode("text");
+      glyph.setAttribute("x", String(bx));
+      glyph.setAttribute("y", "92");
+      glyph.setAttribute("text-anchor", "middle");
+      glyph.setAttribute("class", `sc-step-glyph sc-glyph-${meta.tone}`);
+      glyph.textContent = meta.glyph;
+      svg.append(glyph);
+
+      const bLabel = svgNode("text");
+      bLabel.setAttribute("x", String(bx));
+      bLabel.setAttribute("y", "112");
+      bLabel.setAttribute("text-anchor", "middle");
+      bLabel.setAttribute("class", `sc-step-label sc-label-${meta.tone}`);
+      bLabel.textContent = `${meta.short} · #${branch.audit_seq}`;
+      svg.append(bLabel);
+    });
+  }
+  return svg;
+}
+
 function deliveryRow(message: MessageDelivery) {
   const timeline = el("ol", "sc-timeline");
   for (const [index, step] of message.steps.entries()) {
@@ -38,11 +169,14 @@ function deliveryRow(message: MessageDelivery) {
     timeline.append(point);
   }
   const node = el("li", "sc-message",
-    el("h4", "", `Consigne · reçu ${message.steps[0]!.audit_seq}`),
-    el("p", "muted", message.closed_reason ? `Époque ${message.input_epoch} fermée · ${CHANNEL_CLOSE_TEXT[message.closed_reason]}` :
-      `Époque ${message.input_epoch}`), timeline,
+    el("div", "sc-message-head",
+      el("h4", "", `Consigne · reçu ${message.steps[0]!.audit_seq}`),
+      el("span", "muted mono", message.closed_reason ? `Époque ${message.input_epoch} fermée · ${CHANNEL_CLOSE_TEXT[message.closed_reason]}` :
+        `Époque ${message.input_epoch}`)),
+    deliveryStepperSvg(message),
+    timeline,
     message.steps.at(-1)?.state === "delivery_uncertain" ? el("p", "control-warning sl-warning",
-      "Le worker a pu recevoir cette consigne. Relisez le canal pour vérifier si un accusé tardif a été enregistré. Une nouvelle consigne demande un canal actif.") : null,
+      "Livraison incertaine : relisez le canal pour un éventuel accusé tardif. Aucun renvoi automatique.") : null,
     el("details", "", el("summary", "", "Référence de l’opération"), copyReference("opération", message.operation_id)));
   node.dataset.conversationMessage = message.operation_id;
   return node;
@@ -327,7 +461,7 @@ export class SessionConversationView {
     this.#selectButton = null;
     if (facts && status) {
       if (status === "active" && !this.#selected) {
-        const select = button("Utiliser ce canal", "button button-secondary", () => this.#select(facts));
+        const select = button("Utiliser ce canal", "button button-primary", () => this.#select(facts));
         select.dataset.focusKey = "sc-select";
         select.disabled = this.#cannotSelect();
         this.#selectButton = select;

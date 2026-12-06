@@ -7,10 +7,11 @@ export const newRegistrySearch = (): RegistrySearch => ({ draft: "", applied: ""
 export function registrySearchControl(state: RegistrySearch, fieldLabel: string, blocked: () => boolean, read: (query: string) => void) {
   const input = el("input", "text-input human-register-search");
   input.type = "search"; input.value = state.draft; input.maxLength = 128;
+  input.placeholder = "Rechercher sur le contrôle…";
   input.dataset.focusKey = "registry-server-input";
-  const submit = el("button", "button button-secondary", "Rechercher sur le contrôle");
+  const submit = el("button", "button button-secondary", "Rechercher");
   submit.type = "submit"; submit.dataset.focusKey = "registry-server-submit";
-  const clear = el("button", "button button-quiet", "Effacer la recherche");
+  const clear = el("button", "button button-quiet", "Effacer");
   clear.type = "button"; clear.dataset.focusKey = "registry-server-clear";
   const scope = el("span", "badge badge-neutral");
   const feedback = el("span", "muted"); feedback.id = "registry-search-feedback"; feedback.setAttribute("role", "status");
@@ -21,7 +22,7 @@ export function registrySearchControl(state: RegistrySearch, fieldLabel: string,
     submit.setAttribute("aria-disabled", String(blocked()));
     clear.setAttribute("aria-disabled", String(blocked()));
     clear.hidden = !state.applied && !state.draft;
-    scope.textContent = state.applied ? `Périmètre autorisé · « ${state.applied} »` : "Périmètre autorisé";
+    scope.textContent = state.applied ? `Recherche · « ${state.applied} »` : "Périmètre autorisé";
   }
   input.addEventListener("input", () => { state.draft = input.value; feedback.textContent = ""; input.setAttribute("aria-invalid", "false"); refresh(); });
   element.addEventListener("submit", (event) => {

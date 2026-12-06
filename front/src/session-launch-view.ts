@@ -4,6 +4,7 @@
 // comes from a control receipt; an unknown broker-side fact stays unknown, and an accepted launch is never a running worker.
 import { button, el } from "./dom.ts";
 import { controlTime, copyReference } from "./control-reference.ts";
+import { fractionBar } from "./overview-chart.ts";
 import { HumanSuperseded, type HumanApiClient } from "./human-api.ts";
 import { CONVERSATION_UNAVAILABLE, translateControlMessage } from "./human-messages.ts";
 import type { HumanContext } from "./human-model.ts";
@@ -76,6 +77,7 @@ export class SessionLaunchView {
   #prepareButton = el("button", "button button-primary", "Préparer le lancement");
   #resetButton = button("Recommencer", "button button-secondary", () => { if (!this.#journey.sending) this.#reset(); });
   #formEl = el("form", "sl-form-fields");
+  #stepper = el("ol", "sl-stepper");
   #form = el("section", "panel sl-form");
   #status = el("section", "sl-status");
   #result = el("section", "sl-result");
@@ -167,9 +169,11 @@ export class SessionLaunchView {
       this.#offerSlot,
       this.#status,
       el("div", "sl-actions", this.#prepareButton, this.#resetButton));
+    this.#stepper.setAttribute("aria-label", "Étapes du lancement");
     this.#form.append(
+      this.#stepper,
       el("h2", "", "Nouvelle session IA"),
-      el("p", "muted", "Préparez la cible, puis confirmez son lancement. Le contrôle détermine le fournisseur, le mode d’accès et les ressources."),
+      el("p", "muted", "Préparez la cible puis confirmez le lancement. Le contrôle choisit le fournisseur et les ressources."),
       this.#formEl);
     if (sessionLaunchOffers(host.context).prepare && host.api.sessionPreparation) {
       this.#lookupInput.id = "sl-lookup-operation";
@@ -235,9 +239,22 @@ export class SessionLaunchView {
     else void picker.refresh();
   }
 
+  #paintStepper() {
+    const phase = this.#journey.phase;
+    const activeIndex = phase === "launched" ? 2 :
+      phase === "prepared" || phase === "launching" || this.#journey.launchUnknown ? 1 : 0;
+    const steps = ["1. Cible", "2. Préparation", "3. Lancement"];
+    this.#stepper.replaceChildren(...steps.map((label, index) => {
+      const state = phase === "launched" ? "done" : index < activeIndex ? "done" : index === activeIndex ? "active" : "pending";
+      const item = el("li", "sl-step", label);
+      item.dataset.stepState = state;
+      if (state === "active") item.setAttribute("aria-current", "step");
+      return item;
+    }));
+  }
   #render() {
     if (this.#closed) return;
-    this.#paintForm(); this.#paintStatus(); this.#paintResult();
+    this.#paintStepper(); this.#paintForm(); this.#paintStatus(); this.#paintResult();
     this.#host.onReadStateChange();
   }
   #paintForm() {
@@ -253,6 +270,7 @@ export class SessionLaunchView {
     this.#targetPicker?.lock(fixedIntent);
     if (this.#targetPicker) this.#targetPicker.element.hidden = this.#manual;
     this.#referenceFields.hidden = !this.#manual && !this.#targetInput.value;
+    this.#referenceFields.className = !this.#manual && this.#targetInput.value ? "sl-field sl-ref-compact" : "sl-field";
     this.#modeButton.disabled = fixedIntent;
     this.#conversationField.hidden = prepared || launchUnknown || !this.#conversation && !this.#conversationUnavailable;
     this.#conversationChoice.disabled = fixedIntent || this.#conversationUnavailable;
@@ -421,9 +439,16 @@ export class SessionLaunchView {
     hashEl.title = receipt.input_hash;
     const auditEl = el("span", "mono mono-wrap", `séquence ${receipt.audit_seq} · ${shortHash(receipt.audit_hash)}`);
     auditEl.title = receipt.audit_hash;
+    const remainingMs = Math.max(0, Date.parse(receipt.expires_at) - this.#now());
+    const ttlCapped = Math.min(remainingMs, SESSION_PREPARE_TTL_MS);
+    const ttlSeconds = Math.ceil(remainingMs / 1000);
+    const ttlLevel = remainingMs <= 60_000 ? "danger" : remainingMs <= 120_000 ? "warn" : "normal";
     const card = el("div", "panel sl-card",
       el("div", "sl-card-head", el("h3", "", "Préparation retenue"), receipt.replayed ? badge("Rejeu exact", "blue") : badge("Durable", "teal"),
         expired ? badge("Expirée", "amber") : null),
+      !expired ? el("div", "sl-ttl-bar",
+        fractionBar(`Validité restante de la préparation · ${ttlSeconds} s`, BigInt(ttlCapped), BigInt(SESSION_PREPARE_TTL_MS), ttlLevel),
+        el("span", "mono muted", `Valide ~${ttlSeconds} s`)) : null,
       el("div", "sl-rows",
         row("Cible", mono(receipt.launch_target_id)),
         row("Révision retenue", String(receipt.target_revision)),
@@ -493,7 +518,7 @@ export class SessionLaunchView {
     const unknown = (value: string | null) => value === null ? el("span", "muted", "Inconnu") : mono(value);
     return el("div", "sl-conversation",
       el("h4", "", "Canal de conversation retenu"),
-      el("p", "muted", "Les informations d’exécution restent inconnues jusqu’à l’admission du broker."),
+      el("p", "muted", "Renseigné dès l’admission du broker."),
       el("details", "", el("summary", "", "Liaison préparée et échéance"), el("div", "sl-rows",
         row("Statut", badge("Préparé", "neutral")),
         row("Tenant", binding.tenant_id),

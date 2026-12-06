@@ -44,7 +44,7 @@ function brand(): HTMLElement {
       el("span", "brand-caption", "CONTRÔLE NOMINATIF")));
   mark.setAttribute("role", "img");
   mark.setAttribute("aria-label", "OVPT · ai-guard · Contrôle nominatif");
-  return el("div", "brand-identity", mark, el("span", "brand-version", `Version ${FRONTEND_IDENTITY.version}`));
+  return el("div", "brand-identity", mark);
 }
 
 function footerBrand(): HTMLElement {
@@ -72,6 +72,19 @@ function login(message = "", tone: "error" | "info" = "error", returnToSso = fal
   token.autocomplete = "off";
   token.spellcheck = false;
   token.setAttribute("aria-describedby", "token-help");
+  let tokenVisible = false;
+  const toggleToken = el("button", "token-toggle", icon("eye"));
+  toggleToken.type = "button";
+  toggleToken.setAttribute("aria-label", "Afficher le jeton");
+  toggleToken.setAttribute("aria-pressed", "false");
+  toggleToken.addEventListener("click", () => {
+    tokenVisible = !tokenVisible;
+    token.type = tokenVisible ? "text" : "password";
+    toggleToken.replaceChildren(icon(tokenVisible ? "eyeOff" : "eye"));
+    toggleToken.setAttribute("aria-label", tokenVisible ? "Masquer le jeton" : "Afficher le jeton");
+    toggleToken.setAttribute("aria-pressed", String(tokenVisible));
+  });
+  const tokenField = el("div", "token-input-wrap", token, toggleToken);
   const error = el("div", tone === "info" ? "login-status" : "login-error", message);
   error.setAttribute("role", tone === "info" ? "status" : "alert");
   error.tabIndex = -1;
@@ -95,26 +108,30 @@ function login(message = "", tone: "error" | "info" = "error", returnToSso = fal
     "Saisissez le jeton local remis par votre opérateur.",
   );
   help.id = "token-help";
-  const form = el("form", "login-form", label, token, help, error, authStatus, submit);
+  const form = el("form", "login-form", label, tokenField, help, error, authStatus, submit);
 
   const methods = el("div", "login-methods", form);
   const sso = el("div", "login-note");
+  sso.hidden = true;
   methods.append(sso);
   sso.setAttribute("aria-live", "polite");
   const ssoStatus = el("p", "muted");
+  const divider = el("div", "login-divider", el("span", "", "ou"));
+  divider.setAttribute("aria-hidden", "true");
   const inspectSso = async (retry?: HTMLButtonElement) => {
     if (retry?.getAttribute("aria-disabled") === "true") return;
     if (retry) retry.setAttribute("aria-disabled", "true");
     else sso.replaceChildren(ssoStatus);
-    ssoStatus.textContent = "Vérification de la connexion SSO…";
+    ssoStatus.textContent = "Vérification SSO…";
     const candidate = new OidcSession();
     try {
       const status = await candidate.status();
       if (currentAuthenticationView !== authenticationView) { candidate.close(); return; }
       const restoreFocus = retry === document.activeElement || (returnToSso && document.activeElement === error);
       if (!status.enabled) {
-        ssoStatus.textContent = "SSO non activé sur ce contrôle.";
-        sso.replaceChildren(ssoStatus);
+        sso.hidden = true;
+        sso.replaceChildren();
+        divider.remove();
         candidate.close();
         if (restoreFocus) token.focus();
         return;
@@ -145,20 +162,23 @@ function login(message = "", tone: "error" | "info" = "error", returnToSso = fal
           }
         }
       });
+      sso.hidden = false;
       sso.className = "login-sso";
       methods.insertBefore(sso, form);
+      methods.insertBefore(divider, form);
       submit.classList.replace("button-primary", "button-secondary");
       sso.replaceChildren(el("h3", "", "Compte d’organisation"), connect,
-        el("p", "field-help", `Fournisseur d’identité · ${status.issuer}`));
+        el("p", "field-help", `Fournisseur · ${status.issuer}`));
       if (restoreFocus) connect.focus();
     } catch {
       if (currentAuthenticationView !== authenticationView) return;
       candidate.close();
+      sso.hidden = false;
       ssoStatus.textContent = "État SSO indisponible.";
       if (retry) retry.removeAttribute("aria-disabled");
       else {
         const retryButton = button("Réessayer", "button button-secondary", () => { void inspectSso(retryButton); });
-        sso.append(retryButton);
+        sso.replaceChildren(ssoStatus, retryButton);
       }
     }
   };
@@ -175,6 +195,8 @@ function login(message = "", tone: "error" | "info" = "error", returnToSso = fal
     authStatus.textContent = "Connexion…";
     authStatus.hidden = false;
     error.hidden = true;
+    tokenVisible = false;
+    token.type = "password";
     token.value = "";
     const candidate = new HumanDashboard(root, value, { brand, themeButton }, (notice, noticeTone) => {
       if (humanSession !== candidate) return;
@@ -216,12 +238,12 @@ function login(message = "", tone: "error" | "info" = "error", returnToSso = fal
             el(
               "p",
               "",
-              "Votre jeton local reste en mémoire. Recharger la page ferme la session locale.",
+              "Jeton conservé en mémoire uniquement ; fermé au rechargement.",
             ),
           ),
         ),
         el("p", "login-lead",
-          "Le contrôle vérifie vos droits et vous propose les espaces auxquels vous avez accès."),
+          "Le contrôle vérifie vos droits et ouvre vos espaces autorisés."),
       ),
       el(
         "footer",
