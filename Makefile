@@ -148,6 +148,13 @@ JEV_KEY_FILE           ?=
 # Option MySQL 8.4 (digest manifeste SHA-256 64 hex de l'image locale mysql@sha256:...)
 MYSQL_IMAGE_DIGEST     ?=
 
+# Versions optionnelles des clients IA embarqués dans l'image worker (ex: CODEX_VERSION=0.174.0 CLAUDE_CODE_VERSION=2.1.337)
+CODEX_VERSION          ?=
+CLAUDE_CODE_VERSION    ?=
+PROVIDER_BUILD_FLAGS   := $(if $(strip $(CODEX_VERSION)),--codex-version "$(CODEX_VERSION)") $(if $(strip $(CLAUDE_CODE_VERSION)),--claude-code-version "$(CLAUDE_CODE_VERSION)")
+FORCE_REBUILD          ?= 0
+SKIP_IMAGE_BUILD       ?= 0
+
 # Répertoires privés (0700) isolés par cible, toujours hors du dépôt Git
 CFG_NATIVE_SQLITE      := $(AIGUARD_CONFIG)/native-sqlite
 CFG_NATIVE_GUARDPORT   := $(AIGUARD_CONFIG)/native-guardport
@@ -354,13 +361,28 @@ check-k8s:
 
 build-images-docker: check-docker
 	@set -eu; \
-	printf '[build] Construction des images locales Docker (agentsandbox build)...\n'; \
-	"$(AIGUARD_BIN)" build --runtime docker --source . $(ROOTFUL_FLAG)
+	if [ "$(SKIP_IMAGE_BUILD)" = "1" ]; then \
+	  docker image inspect "$(CONTROL_IMAGE)" >/dev/null 2>&1 || { printf '[ERREUR] SKIP_IMAGE_BUILD=1 mais image %s absente sous Docker.\n' "$(CONTROL_IMAGE)" >&2; exit 1; }; \
+	  docker image inspect agentsandbox-worker:local >/dev/null 2>&1 || { printf '[ERREUR] SKIP_IMAGE_BUILD=1 mais image agentsandbox-worker:local absente sous Docker.\n' >&2; exit 1; }; \
+	  printf '[build] Images Docker préchargées vérifiées (%s, agentsandbox-worker:local ; SKIP_IMAGE_BUILD=1).\n' "$(CONTROL_IMAGE)"; \
+	else \
+	  printf '[build] Construction des images locales Docker (agentsandbox build)...\n'; \
+	  "$(AIGUARD_BIN)" build --runtime docker --source . $(PROVIDER_BUILD_FLAGS) $(ROOTFUL_FLAG); \
+	fi
 
 build-images-podman: check-podman
 	@set -eu; \
-	printf '[build] Construction des images locales Podman (agentsandbox build)...\n'; \
-	"$(AIGUARD_BIN)" build --runtime podman --source . $(PODMAN_PROGRAM_FLAG) $(ROOTFUL_FLAG)
+	if [ "$(SKIP_IMAGE_BUILD)" = "1" ]; then \
+	  "$(PODMAN_BIN)" image inspect "$(CONTROL_IMAGE)" >/dev/null 2>&1 || { printf '[ERREUR] SKIP_IMAGE_BUILD=1 mais image %s absente sous Podman.\n' "$(CONTROL_IMAGE)" >&2; exit 1; }; \
+	  "$(PODMAN_BIN)" image inspect agentsandbox-worker:local >/dev/null 2>&1 || { printf '[ERREUR] SKIP_IMAGE_BUILD=1 mais image agentsandbox-worker:local absente sous Podman.\n' >&2; exit 1; }; \
+	  printf '[build] Images Podman préchargées vérifiées (%s, agentsandbox-worker:local ; SKIP_IMAGE_BUILD=1).\n' "$(CONTROL_IMAGE)"; \
+	else \
+	  printf '[build] Construction des images locales Podman (agentsandbox build)...\n'; \
+	  "$(AIGUARD_BIN)" build --runtime podman --source . $(PODMAN_PROGRAM_FLAG) $(PROVIDER_BUILD_FLAGS) $(ROOTFUL_FLAG) || { \
+	    printf '[ERREUR] Échec du build Podman. Sur macOS Podman Machine sans swap, la compilation release Rust requiert >= 10 GiB RAM dans la VM (ou importez les images OCI CI/Docker via `docker save ... | podman load` puis relancez avec SKIP_IMAGE_BUILD=1).\n' >&2; \
+	    exit 1; \
+	  }; \
+	fi
 
 # ---------------------------------------------------------------------------
 # 2. Hôte natif SQLite Store15 (sans conteneur — le plus rapide pour tester l'UI & l'API)
@@ -481,7 +503,7 @@ native-local-guardport: build-cli build-front
 	    chmod 0600 "$$gp/pki/"*; \
 	  fi; \
 	fi; \
-	printf '{\n  "path_prefix": null,\n  "default_tenant": {\n    "rules": {\n      "policy_revision": 1,\n      "profile": "strict",\n      "allowed_workspace_roots": ["/workspace"],\n      "allowed_connectors": ["linear"],\n      "denied_connectors": [],\n      "allowed_egress_hosts": ["api.github.com"],\n      "denied_egress_hosts": [],\n      "allowed_model_providers": ["ollama"],\n      "model_local_only": false,\n      "default_allow_ttl_ms": 60000,\n      "default_approval_ttl_ms": 300000,\n      "default_server_budget_ms": 1800,\n      "jev_max_timeout_ms": 4500,\n      "jev_fail_mode": "unavailable",\n      "max_requests_per_second": 200,\n      "external_admin_url": null\n    }\n  },\n  "tenants": {\n    "%s": {\n      "hmac_key_file": "%s/secrets/hmac.key",\n      "runner_token_file": "%s/secrets/runner.token",\n      "viewer_token_file": "%s/secrets/viewer.token",\n      "mtls_allowed_identities": %s,\n      "rules": {\n        "policy_revision": 1,\n        "profile": "strict",\n        "allowed_workspace_roots": ["/workspace"]\n      }\n    }\n  }\n}\n' "$(TENANT_ID)" "$$gp" "$$gp" "$$gp" "$$mtls_ids" > "$$gp/guard-v1.json"; \
+	printf '{\n  "path_prefix": null,\n  "default_tenant": {\n    "rules": {\n      "policy_revision": 1,\n      "profile": "strict",\n      "allowed_workspace_roots": ["/workspace"],\n      "allowed_connectors": ["linear"],\n      "denied_connectors": [],\n      "allowed_egress_hosts": ["api.github.com"],\n      "denied_egress_hosts": [],\n      "allowed_model_providers": ["ollama"],\n      "model_local_only": false,\n      "default_allow_ttl_ms": 60000,\n      "default_approval_ttl_ms": 300000,\n      "default_server_budget_ms": 1800,\n      "jev_max_timeout_ms": 4500,\n      "jev_fail_mode": "unavailable",\n      "max_requests_per_second": 200,\n      "external_admin_url": null\n    }\n  },\n  "tenants": {\n    "%s": {\n      "hmac_key_file": "%s/secrets/hmac.key",\n      "runner_token_file": "%s/secrets/runner.token",\n      "viewer_token_file": "%s/secrets/viewer.token",\n      "mtls_allowed_identities": %s,\n      "rules": {\n        "policy_revision": 1,\n        "profile": "strict",\n        "allowed_workspace_roots": ["/workspace"],\n        "allowed_connectors": ["linear"],\n        "allowed_egress_hosts": ["api.github.com"],\n        "allowed_model_providers": ["ollama"]\n      }\n    }\n  }\n}\n' "$(TENANT_ID)" "$$gp" "$$gp" "$$gp" "$$mtls_ids" > "$$gp/guard-v1.json"; \
 	chmod 0600 "$$gp/guard-v1.json"; \
 	for svc in gateway dashboard; do \
 	  pidf="$$gp/run/$$svc.pid"; \
@@ -862,7 +884,11 @@ docker-local-qwen: build-images-docker
 	@set -eu; \
 	printf '[build] Validation et construction de l’image IA locale Qwen2.5-0.5B (~491 Mo au 1er build)...\n'; \
 	docker compose --env-file .env.exemple.local-qwen -p "$(STACK_LOCAL_AI)" -f deploy/local-ai/compose.yaml config --quiet; \
-	docker compose --env-file .env.exemple.local-qwen -p "$(STACK_LOCAL_AI)" -f deploy/local-ai/compose.yaml build model; \
+	if [ "$(FORCE_REBUILD)" = "1" ] || ! docker image inspect ai-guard-local-ai:qwen2.5-0.5b-q4km >/dev/null 2>&1; then \
+	  docker compose --env-file .env.exemple.local-qwen -p "$(STACK_LOCAL_AI)" -f deploy/local-ai/compose.yaml build model; \
+	else \
+	  printf '[build] Image ai-guard-local-ai:qwen2.5-0.5b-q4km déjà présente (passez FORCE_REBUILD=1 pour reconstruire).\n'; \
+	fi; \
 	printf '[up] Démarrage Qwen2.5-0.5B + relais loopback 127.0.0.1:%s...\n' "$(LOCAL_AI_PORT)"; \
 	AI_GUARD_CONTROL_IMAGE="$(CONTROL_IMAGE)" AI_GUARD_LOCAL_AI_PORT="$(LOCAL_AI_PORT)" \
 	docker compose --env-file .env.exemple.local-qwen -p "$(STACK_LOCAL_AI)" -f deploy/local-ai/compose.yaml up --no-build -d; \
@@ -891,7 +917,11 @@ podman-local-qwen: build-images-podman
 	@set -eu; \
 	printf '[build] Validation et construction de l’image IA locale Qwen2.5-0.5B sous Podman...\n'; \
 	"$(PODMAN_BIN)" compose --env-file .env.exemple.local-qwen -p "$(STACK_PODMAN_LOCAL_AI)" -f deploy/local-ai/compose.yaml config --quiet; \
-	"$(PODMAN_BIN)" compose --env-file .env.exemple.local-qwen -p "$(STACK_PODMAN_LOCAL_AI)" -f deploy/local-ai/compose.yaml build model; \
+	if [ "$(FORCE_REBUILD)" = "1" ] || ! "$(PODMAN_BIN)" image inspect ai-guard-local-ai:qwen2.5-0.5b-q4km >/dev/null 2>&1; then \
+	  "$(PODMAN_BIN)" compose --env-file .env.exemple.local-qwen -p "$(STACK_PODMAN_LOCAL_AI)" -f deploy/local-ai/compose.yaml build model; \
+	else \
+	  printf '[build] Image ai-guard-local-ai:qwen2.5-0.5b-q4km déjà présente sous Podman (FORCE_REBUILD=1 pour reconstruire).\n'; \
+	fi; \
 	printf '[up] Démarrage Qwen2.5-0.5B sous Podman + relais loopback 127.0.0.1:%s...\n' "$(LOCAL_AI_PORT)"; \
 	AI_GUARD_CONTROL_IMAGE="$(CONTROL_IMAGE)" AI_GUARD_LOCAL_AI_PORT="$(LOCAL_AI_PORT)" \
 	"$(PODMAN_BIN)" compose --env-file .env.exemple.local-qwen -p "$(STACK_PODMAN_LOCAL_AI)" -f deploy/local-ai/compose.yaml up --no-build -d; \
@@ -919,9 +949,18 @@ docker-local-sso: check-docker
 	  printf '                Ajoutez "127.0.0.1 %s" à /etc/hosts avant de vous connecter depuis le navigateur.\n' "$(SSO_IDP_HOST)"; \
 	fi; \
 	mkdir -m 0700 -p "$(AIGUARD_CONFIG)" "$(CFG_DOCKER_SSO)"; \
-	printf '[build] Construction des images locales SSO (%s et %s, jobs=%s)...\n' "$(SSO_CONTROL_IMAGE)" "$(SSO_IDP_IMAGE)" "$(BUILD_JOBS)"; \
-	docker build --build-arg CARGO_BUILD_JOBS="$(BUILD_JOBS)" -f images/control.Dockerfile -t "$(SSO_CONTROL_IMAGE)" .; \
-	docker build -f deploy/keycloak-demo/Dockerfile -t "$(SSO_IDP_IMAGE)" deploy/keycloak-demo; \
+	printf '[build] Préparation des images locales SSO (%s et %s, jobs=%s)...\n' "$(SSO_CONTROL_IMAGE)" "$(SSO_IDP_IMAGE)" "$(BUILD_JOBS)"; \
+	if [ "$(FORCE_REBUILD)" = "1" ] || ! docker image inspect "$(SSO_CONTROL_IMAGE)" >/dev/null 2>&1; then \
+	  if [ "$(FORCE_REBUILD)" != "1" ] && docker image inspect "$(CONTROL_IMAGE)" >/dev/null 2>&1; then \
+	    printf '[build] Réutilisation de %s -> %s (FORCE_REBUILD=1 pour reconstruire).\n' "$(CONTROL_IMAGE)" "$(SSO_CONTROL_IMAGE)"; \
+	    docker tag "$(CONTROL_IMAGE)" "$(SSO_CONTROL_IMAGE)"; \
+	  else \
+	    docker build --build-arg CARGO_BUILD_JOBS="$(BUILD_JOBS)" -f images/control.Dockerfile -t "$(SSO_CONTROL_IMAGE)" .; \
+	  fi; \
+	fi; \
+	if [ "$(FORCE_REBUILD)" = "1" ] || ! docker image inspect "$(SSO_IDP_IMAGE)" >/dev/null 2>&1; then \
+	  docker build -f deploy/keycloak-demo/Dockerfile -t "$(SSO_IDP_IMAGE)" deploy/keycloak-demo; \
+	fi; \
 	envf="$(CFG_DOCKER_SSO)/sso.env"; \
 	if [ ! -f "$$envf" ]; then cp .env.exemple.local-keycloak-sso "$$envf"; chmod 0600 "$$envf"; fi; \
 	printf '[up] Démarrage de Keycloak DEMO (projet %s)...\n' "$(STACK_DOCKER_IDP)"; \
@@ -969,8 +1008,17 @@ podman-local-sso: check-podman
 	  printf '[AVERTISSEMENT] Ajoutez "127.0.0.1 %s" à /etc/hosts avant connexion navigateur.\n' "$(SSO_IDP_HOST)"; \
 	fi; \
 	mkdir -m 0700 -p "$(AIGUARD_CONFIG)" "$(CFG_PODMAN_SSO)"; \
-	"$(PODMAN_BIN)" build --build-arg CARGO_BUILD_JOBS="$(BUILD_JOBS)" -f images/control.Dockerfile -t "$(SSO_CONTROL_IMAGE)" .; \
-	"$(PODMAN_BIN)" build -f deploy/keycloak-demo/Dockerfile -t "$(SSO_IDP_IMAGE)" deploy/keycloak-demo; \
+	if [ "$(FORCE_REBUILD)" = "1" ] || ! "$(PODMAN_BIN)" image inspect "$(SSO_CONTROL_IMAGE)" >/dev/null 2>&1; then \
+	  if [ "$(FORCE_REBUILD)" != "1" ] && "$(PODMAN_BIN)" image inspect "$(CONTROL_IMAGE)" >/dev/null 2>&1; then \
+	    printf '[build] Réutilisation de %s -> %s sous Podman (FORCE_REBUILD=1 pour reconstruire).\n' "$(CONTROL_IMAGE)" "$(SSO_CONTROL_IMAGE)"; \
+	    "$(PODMAN_BIN)" tag "$(CONTROL_IMAGE)" "$(SSO_CONTROL_IMAGE)"; \
+	  else \
+	    "$(PODMAN_BIN)" build --build-arg CARGO_BUILD_JOBS="$(BUILD_JOBS)" -f images/control.Dockerfile -t "$(SSO_CONTROL_IMAGE)" .; \
+	  fi; \
+	fi; \
+	if [ "$(FORCE_REBUILD)" = "1" ] || ! "$(PODMAN_BIN)" image inspect "$(SSO_IDP_IMAGE)" >/dev/null 2>&1; then \
+	  "$(PODMAN_BIN)" build -f deploy/keycloak-demo/Dockerfile -t "$(SSO_IDP_IMAGE)" deploy/keycloak-demo; \
+	fi; \
 	envf="$(CFG_PODMAN_SSO)/sso.env"; \
 	if [ ! -f "$$envf" ]; then cp .env.exemple.local-keycloak-sso "$$envf"; chmod 0600 "$$envf"; fi; \
 	"$(PODMAN_BIN)" compose --env-file "$$envf" -p "$(STACK_PODMAN_IDP)" -f deploy/keycloak-demo/compose.yaml --profile keycloak-demo-http \

@@ -25,10 +25,12 @@ ARG AI_GUARD_BUILD_REVISION=""
 ENV AI_GUARD_VERSION=${AI_GUARD_VERSION} \
     AI_GUARD_BUILD_ID=${AI_GUARD_BUILD_ID} \
     AI_GUARD_BUILD_REVISION=${AI_GUARD_BUILD_REVISION}
-# Bound the Rust compiler concurrency on local build VMs and disable ThinLTO by
-# default inside container builds so `agentsandbox build` finishes well inside
-# its 30-minute safety bound (override with --build-arg CARGO_PROFILE_RELEASE_LTO=thin).
-ARG CARGO_BUILD_JOBS=2
+# Bound the Rust compiler concurrency to 1 job by default on local build VMs
+# (e.g. 8 GiB 0-swap Podman Machine) and disable ThinLTO by default inside
+# container builds so `agentsandbox build` stays within RAM and finishes well
+# inside its 30-minute safety bound (override with --build-arg CARGO_BUILD_JOBS=4
+# or CARGO_PROFILE_RELEASE_LTO=thin on larger CI runners).
+ARG CARGO_BUILD_JOBS=1
 ARG CARGO_PROFILE_RELEASE_LTO=off
 ENV CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO}
 RUN cargo build --jobs "$CARGO_BUILD_JOBS" --release --locked --bin agentsandbox --bin ai-guard-audit-checkpoint --bin ai-guard-diagnose
