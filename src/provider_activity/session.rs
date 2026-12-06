@@ -97,6 +97,17 @@ enum HookTask {
 
 type HookSlot = Arc<Mutex<HookTask>>;
 
+/// Clonable gate that holds provider-activity HTTP delivery until the worker's
+/// `StartClaim` has durably committed on the control plane (`started(&worker)`).
+#[derive(Clone)]
+pub(crate) struct DeliveryGate(watch::Sender<bool>);
+
+impl DeliveryGate {
+    pub(crate) fn release(&self) {
+        self.0.send_replace(true);
+    }
+}
+
 pub(crate) struct LiveSession {
     collector: ActivityCollector,
     reopened_spool: bool,
@@ -104,6 +115,7 @@ pub(crate) struct LiveSession {
     pump: Option<SessionTask<PumpOutcome>>,
     forwarder: Option<SessionTask<ForwardOutcome>>,
     stop: watch::Sender<bool>,
+    delivery_gate: DeliveryGate,
     hook_task: HookSlot,
     hook_stop: watch::Sender<bool>,
 }
@@ -131,6 +143,7 @@ impl LiveSession {
     /// private `root` and start its forwarder; with `live_stdout`, for a
     /// batch session whose owner taps the client stdout, also its pump. The
     /// activity is durable before any start is emitted.
+    #[cfg(test)]
     pub(crate) fn open(
         root: &Directory,
         context: ActivityContext,
@@ -139,14 +152,41 @@ impl LiveSession {
         limits: ActivityLimits,
         live_stdout: bool,
     ) -> Result<Self> {
+        Self::open_with_delivery_gate(root, context, redactor, client, limits, live_stdout, true)
+    }
+
+    /// Open the durable spool and stdout pump immediately, optionally gating
+    /// HTTP delivery until [`DeliveryGate::release`] is called after durable
+    /// `StartClaim` commits so owned delivery never races `Preparing`/`Created`.
+    pub(crate) fn open_with_delivery_gate(
+        root: &Directory,
+        context: ActivityContext,
+        redactor: Redactor,
+        client: impl ActivitySink + 'static,
+        limits: ActivityLimits,
+        live_stdout: bool,
+        deliver_immediately: bool,
+    ) -> Result<Self> {
         let live_stdout = live_stdout && !context.interactive;
         let (spool, recovery) = ActivitySpool::open_or_create(root, context.session)?;
         let collector = ActivityCollector::new(spool, context, redactor, limits)?;
         let (stop, stopped) = watch::channel(false);
+        let (delivery_tx, mut delivery_rx) = watch::channel(deliver_immediately);
+        let delivery_gate = DeliveryGate(delivery_tx);
         let forwarder = {
             let collector = collector.clone();
             SessionTask::new(tokio::spawn(async move {
-                forward(collector, &client, stopped, FORWARD_DRAIN).await
+                let mut stop_wait = stopped.clone();
+                let released = tokio::select! {
+                    biased;
+                    res = delivery_rx.wait_for(|ready| *ready) => res.is_ok(),
+                    _ = stop_wait.wait_for(|done| *done) => false,
+                };
+                if released || *delivery_rx.borrow() {
+                    forward(collector, &client, stopped, FORWARD_DRAIN).await
+                } else {
+                    ForwardOutcome::default()
+                }
             }))
         };
         let (tap, pump) = if !live_stdout {
@@ -165,9 +205,15 @@ impl LiveSession {
             pump,
             forwarder: Some(forwarder),
             stop,
+            delivery_gate,
             hook_task: Arc::new(Mutex::new(HookTask::Idle)),
             hook_stop,
         })
+    }
+
+    /// Clonable handle to release HTTP delivery once the worker has started.
+    pub(crate) fn delivery_gate(&self) -> DeliveryGate {
+        self.delivery_gate.clone()
     }
 
     /// The stdout tap for the start control; taken at most once.

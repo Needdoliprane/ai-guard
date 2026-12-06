@@ -13,7 +13,7 @@ use super::{
     channel_protocol::{
         self, CommonEgressChannelError, EgressFrameReader, FRAME_TIME, HANDSHAKE_TIME,
     },
-    frontend::ConnectState,
+    frontend::{ConnectState, FrontendError},
     protocol::{
         Admission, DirectionV1, EgressChannelState, EgressMessageV1, EgressProtocolError,
         EgressReasonV1, MAX_DATA_BYTES,
@@ -386,10 +386,11 @@ impl LocalOwner {
                 .emit(output, EgressMessageV1::HalfClose { flow_id: id })
                 .await;
         }
-        client
-            .state
-            .tunnel_data(&bytes[..count], now_ms)
-            .map_err(|_| CommonEgressHelperError::Protocol)?;
+        match client.state.tunnel_data(&bytes[..count], now_ms) {
+            Ok(()) => {}
+            Err(FrontendError::Timeout) => return self.cancel(index, output).await,
+            Err(_) => return Err(CommonEgressHelperError::Protocol),
+        }
         client.send_credit = client
             .send_credit
             .checked_sub(count)
@@ -415,10 +416,11 @@ impl LocalOwner {
                 let client = self.clients[index]
                     .as_mut()
                     .ok_or(CommonEgressHelperError::Protocol)?;
-                let response = client
-                    .state
-                    .broker_accepted(now_ms)
-                    .map_err(|_| CommonEgressHelperError::Protocol)?;
+                let response = match client.state.broker_accepted(now_ms) {
+                    Ok(response) => response,
+                    Err(FrontendError::Timeout) => return self.cancel(index, output).await,
+                    Err(_) => return Err(CommonEgressHelperError::Protocol),
+                };
                 if write_client(&mut client.socket, response).await.is_err() {
                     return self.cancel(index, output).await;
                 }
@@ -436,10 +438,11 @@ impl LocalOwner {
                 let mut client = self.clients[index]
                     .take()
                     .ok_or(CommonEgressHelperError::Protocol)?;
-                let response = client
-                    .state
-                    .broker_rejected(now_ms)
-                    .map_err(|_| CommonEgressHelperError::Protocol)?;
+                let response = match client.state.broker_rejected(now_ms) {
+                    Ok(response) => response,
+                    Err(FrontendError::Timeout) => return Ok(()),
+                    Err(_) => return Err(CommonEgressHelperError::Protocol),
+                };
                 let _ = write_client(&mut client.socket, response).await;
                 Ok(())
             }
@@ -460,10 +463,11 @@ impl LocalOwner {
                 let client = self.clients[index]
                     .as_mut()
                     .ok_or(CommonEgressHelperError::Protocol)?;
-                client
-                    .state
-                    .tunnel_data(&bytes, now_ms)
-                    .map_err(|_| CommonEgressHelperError::Protocol)?;
+                match client.state.tunnel_data(&bytes, now_ms) {
+                    Ok(()) => {}
+                    Err(FrontendError::Timeout) => return self.cancel(index, output).await,
+                    Err(_) => return Err(CommonEgressHelperError::Protocol),
+                }
                 if write_client(&mut client.socket, &bytes).await.is_err() {
                     return self.cancel(index, output).await;
                 }

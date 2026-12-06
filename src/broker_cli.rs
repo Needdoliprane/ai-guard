@@ -12,6 +12,9 @@ use clap::{ArgGroup, Args, Subcommand};
 use std::path::PathBuf;
 use uuid::Uuid;
 
+mod allow_egress;
+#[cfg(unix)]
+mod init_local;
 mod policy;
 
 #[derive(Args)]
@@ -22,6 +25,11 @@ pub struct BrokerArgs {
 
 #[derive(Subcommand)]
 enum BrokerCommand {
+    /// Initialize a private local owned-broker installation with managed providers and mediated egress.
+    #[cfg(unix)]
+    InitLocal(init_local::InitLocalArgs),
+    /// Replace the tenant or session E1 egress policy with explicit allowed host:port destinations.
+    AllowEgress(allow_egress::AllowEgressArgs),
     /// Prepare and explicitly submit retained owned policy registry operations.
     Policy {
         #[command(subcommand)]
@@ -378,6 +386,9 @@ async fn send(connection: ConnectionArgs, command: BrokerCommandV1) -> Result<()
 
 pub async fn execute(args: BrokerArgs) -> Result<()> {
     match args.command {
+        #[cfg(unix)]
+        BrokerCommand::InitLocal(args) => init_local::execute(args),
+        BrokerCommand::AllowEgress(args) => allow_egress::execute(args).await,
         BrokerCommand::Policy { command } => policy::execute(command).await,
         BrokerCommand::PrepareClient {
             broker_config,

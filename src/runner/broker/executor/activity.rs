@@ -135,6 +135,8 @@ impl Execution<'_> {
     }
 
     /// Open live activity before starting a supported provider client.
+    /// Delivery is gated until durable `StartClaim` commits so owned activity
+    /// never races `Preparing`/`Created` with `409 owned_execution_state_conflict`.
     pub(super) async fn open_activity(
         &self,
         draft: &super::Draft,
@@ -142,16 +144,27 @@ impl Execution<'_> {
         let Some(context) = activity_context(draft) else {
             return Ok(None);
         };
+        let already_started = draft.worker().ok().is_some_and(|worker| {
+            worker.attempt.start_operation_id.is_some()
+                && !matches!(
+                    worker.state,
+                    crate::control::WorkerStateV1::Reserved
+                        | crate::control::WorkerStateV1::Preparing
+                        | crate::control::WorkerStateV1::Created
+                        | crate::control::WorkerStateV1::Cancelled
+                )
+        });
         let client = context.client;
         let sink = activity_sink(&self.control, &context)?;
         let root = self.prepare_activity_directory().await?;
-        let session = LiveSession::open(
+        let session = LiveSession::open_with_delivery_gate(
             root,
             context,
             self.control.redactor().clone(),
             sink,
             self.executor.activity_limits,
             true,
+            already_started,
         )
         .context(BrokerStep::ActivitySpool)?;
         Ok(Some((session, client)))

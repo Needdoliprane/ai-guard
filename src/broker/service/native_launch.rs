@@ -146,11 +146,23 @@ pub(super) fn material_refusal(error: &anyhow::Error) -> BrokerErrorCodeV1 {
 /// The material designates this broker, this profile and this launch, and
 /// the operator profile reproduces the values the broker supplies itself.
 /// The control plane revalidates the complete prepared launch at admission.
+#[cfg(test)]
 pub(super) fn check_material(
     material: &OwnedLaunchMaterialV1,
     launch_operation_id: Uuid,
     broker_id: Uuid,
     profile: &ControlProfileV1,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), BrokerErrorCodeV1> {
+    check_material_with_egress(material, launch_operation_id, broker_id, profile, None, now)
+}
+
+pub(super) fn check_material_with_egress(
+    material: &OwnedLaunchMaterialV1,
+    launch_operation_id: Uuid,
+    broker_id: Uuid,
+    profile: &ControlProfileV1,
+    profile_egress: Option<&crate::control::EgressLaunchV1>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), BrokerErrorCodeV1> {
     material
@@ -173,11 +185,24 @@ pub(super) fn check_material(
         RuntimeKind::Docker => RuntimeKindV1::Docker,
         RuntimeKind::Podman => RuntimeKindV1::Podman,
     };
+    let managed_egress_ok = match (&template.provider_resolution, &template.egress) {
+        (None, None) => !profile.managed_clients && profile_egress.is_none(),
+        (Some(resolution), Some(egress)) => {
+            profile.managed_clients
+                && profile.providers_file.is_some()
+                && profile.policy_profile == "observe"
+                && profile_egress == Some(egress)
+                && template.conversation.is_none()
+                && resolution.transport == crate::provider::ClientTransport::Batch
+        }
+        (Some(_), None) | (None, Some(_)) => false,
+    };
     if template.image_ref != profile.image
         || template.profile != profile.policy_profile
         || template.runtime_kind != runtime
         || profile.network != NetworkMode::None
-        || template.egress.is_some()
+        || template.network != crate::control::NetworkV1::None
+        || !managed_egress_ok
         || template.timeout_seconds > profile.max_timeout_seconds
         || (template.capture_output && !profile.allow_capture_output)
     {
@@ -579,11 +604,13 @@ impl Service {
             .exchange(target, None)
             .await
             .map_err(|error| material_refusal(&error))?;
-        check_material(
+        let profile_egress = self.registry.egress(&profile.id).cloned();
+        check_material_with_egress(
             &material,
             launch_operation_id,
             owned.broker_id(),
             &profile,
+            profile_egress.as_ref(),
             chrono::Utc::now(),
         )?;
         let source_path = self
@@ -592,13 +619,41 @@ impl Service {
             .ok_or(BrokerErrorCodeV1::Forbidden)?
             .to_owned();
         let template = &material.execution.template;
+        let execution = match &template.provider_resolution {
+            None => RequestedExecutionV1::Command {
+                argv: template.command.argv.clone(),
+            },
+            Some(resolution) => {
+                let parsed = crate::provider::parse_bootstrap_argv(&template.command.argv)
+                    .map_err(|_| BrokerErrorCodeV1::IncompatibleControl)?;
+                let prompt = parsed
+                    .prompt
+                    .ok_or(BrokerErrorCodeV1::IncompatibleControl)?;
+                if parsed.client != resolution.client
+                    || parsed.auth_mode != resolution.auth_mode
+                    || parsed.transport != crate::provider::ClientTransport::Batch
+                    || parsed.model != resolution.model
+                {
+                    return Err(BrokerErrorCodeV1::IncompatibleControl);
+                }
+                let client = match resolution.client {
+                    crate::provider::ClientKind::Codex => "codex",
+                    crate::provider::ClientKind::ClaudeCode => "claude-code",
+                };
+                RequestedExecutionV1::Client {
+                    client: client.into(),
+                    auth_mode: Some(crate::provider::AuthPreference::from(resolution.auth_mode)),
+                    client_profile: Some(resolution.profile_id.clone()),
+                    prompt,
+                    model: resolution.model.clone(),
+                }
+            }
+        };
         let submit = SubmitV1 {
             version: 1,
             operation_id: operation,
             project: source_path,
-            execution: RequestedExecutionV1::Command {
-                argv: template.command.argv.clone(),
-            },
+            execution,
             timeout_seconds: Some(template.timeout_seconds),
             capture_output: template.capture_output,
         };
@@ -639,7 +694,11 @@ impl Service {
         let preparation_generation = job.cancel.current();
         let owner = self.reserve_full_owner()?;
         let ticket = match writer
-            .reserve_with_mode(operation, payload, ReservationMode::AllowNew(None))
+            .reserve_with_mode(
+                operation,
+                payload,
+                ReservationMode::AllowNew(profile_egress.clone()),
+            )
             .await
             .map_err(jobs::journal_error)?
         {

@@ -2372,7 +2372,8 @@ impl Service {
             BatchExecutor::new(writer, self.full_enforcer()?.clone(), Arc::new(clock))
                 .with_relays(self.registry.relay_service.get().cloned())
                 .with_egress_resolver(self.registry.egress_resolver())
-                .with_activity_root(self.root.clone(), limits),
+                .with_activity_root(self.root.clone(), limits)
+                .with_stopping(Arc::clone(&self.stopping)),
         )
     }
     async fn connection(self: Arc<Self>, mut stream: UnixStream) {

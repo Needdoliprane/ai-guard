@@ -6,6 +6,9 @@
 #   make native-local-sqlite            # Hôte natif SQLite (Mode 1, sans conteneur, le plus rapide)
 #   make native-local-guardport         # Mode 3 Unleash GuardPort v1/v1.1 + TLS 1.3 / mTLS natif Rust
 #   make native-local-aifm              # Mode 2 AIFM-023 (/api/v1/installations/*) + UI 2026
+#   make broker-docker-local            # Broker owned_execution + providers_file + egress P1/G05 (Docker, ALLOW_ROOTFUL=1 sur macOS)
+#   make broker-podman-local            # Broker owned_execution + providers_file + egress P1/G05 (Podman rootless)
+#   make broker-allow-session-egress    # Approuver la politique E1 d'egress d'une session (SESSION_ID=... ALLOW=...)
 #   make docker-local-sqlite            # Full local Docker + SQLite (ALLOW_ROOTFUL=1 sur Docker Desktop)
 #   make podman-local-sqlite            # Full local Podman rootless + SQLite (auto-socket macOS / natif Linux)
 #   make docker-local-sqlite-rules      # Docker + SQLite + juge déterministe rust-rules
@@ -155,10 +158,25 @@ PROVIDER_BUILD_FLAGS   := $(if $(strip $(CODEX_VERSION)),--codex-version "$(CODE
 FORCE_REBUILD          ?= 0
 SKIP_IMAGE_BUILD       ?= 0
 
+# Options Broker local owned_execution + managed_clients + egress médié P1/G05
+BROKER_IMAGE           ?= agentsandbox-worker:local
+BROKER_ENV_FILE        ?= $(CURDIR)/.env
+BROKER_PROXY_PORT      ?= 3128
+BROKER_EGRESS_ALLOW    ?= api.openai.com:443,api.anthropic.com:443
+BROKER_CODEX_MODEL     ?= gpt-6-luna
+BROKER_CLAUDE_MODEL    ?= claude-haiku-5-5
+BROKER_TIMEOUT_SECONDS ?= 180
+BROKER_SOURCE_DIR      ?=
+BROKER_RUNTIME         ?=
+SESSION_ID             ?=
+ALLOW                  ?= api.openai.com:443
+
 # Répertoires privés (0700) isolés par cible, toujours hors du dépôt Git
 CFG_NATIVE_SQLITE      := $(AIGUARD_CONFIG)/native-sqlite
 CFG_NATIVE_GUARDPORT   := $(AIGUARD_CONFIG)/native-guardport
 CFG_NATIVE_AIFM        := $(AIGUARD_CONFIG)/native-aifm
+CFG_BROKER_DOCKER      := $(AIGUARD_CONFIG)/broker-docker
+CFG_BROKER_PODMAN      := $(AIGUARD_CONFIG)/broker-podman
 CFG_DOCKER_SQLITE      := $(AIGUARD_CONFIG)/docker-sqlite
 CFG_PODMAN_SQLITE      := $(AIGUARD_CONFIG)/podman-sqlite
 CFG_DOCKER_SSO         := $(AIGUARD_CONFIG)/docker-sso
@@ -169,6 +187,7 @@ CFG_K8S                := $(AIGUARD_CONFIG)/kubernetes
 .PHONY: help check-prereqs check-docker check-podman check-k8s \
 	build-cli build-front build-images-docker build-images-podman \
 	native-local-sqlite native-local-guardport native-local-aifm \
+	broker-docker-local broker-podman-local broker-allow-session-egress \
 	docker-local-sqlite podman-local-sqlite \
 	docker-local-sqlite-rules podman-local-sqlite-rules \
 	docker-local-sqlite-jev podman-local-sqlite-jev \
@@ -179,6 +198,7 @@ CFG_K8S                := $(AIGUARD_CONFIG)/kubernetes
 	k8s-preflight k8s-local-inspect k8s-local-up k8s-local-doctor k8s-local-test-netpol \
 	diagnose status verify-audit test-quick \
 	down-native-local-sqlite down-native-local-guardport down-native-local-aifm \
+	down-broker-docker-local down-broker-podman-local \
 	down-docker-local-sqlite down-podman-local-sqlite \
 	down-docker-local-qwen down-podman-local-qwen \
 	down-docker-local-sso down-podman-local-sso \
@@ -207,6 +227,10 @@ help:
 	@printf '  make native-local-sqlite        Mode 1 : SQLite Store15 + UI 2026 + rust-rules (sans conteneur)\n'
 	@printf '  make native-local-guardport     Mode 3 : Unleash GuardPort v1/v1.1 + TLS 1.3 / mTLS (port %s)\n' "$(GUARDPORT_PORT)"
 	@printf '  make native-local-aifm          Mode 2 : AIFM-023 (/api/v1/installations/*) + UI 2026\n\n'
+	@printf 'BROKER LOCAL OWNED + PROVIDERS + EGRESS MÉDIÉ P1/G05 (network=none + broker_proxy_v1) :\n'
+	@printf '  make broker-docker-local        Gateway + UI + broker serve owned (Docker, Codex + Claude API)\n'
+	@printf '  make broker-podman-local        Gateway + UI + broker serve owned (Podman rootless, Codex + Claude API)\n'
+	@printf '  make broker-allow-session-egress Approuver l’egress E1 d’une session (SESSION_ID=... ALLOW=...)\n\n'
 	@printf 'DOCKER (SQLite, Juges, IA locale, SSO, MySQL 8.4) :\n'
 	@printf '  make docker-local-sqlite        Full local Docker + SQLite Store15 (mode nominal V1)\n'
 	@printf '  make docker-local-sqlite-rules  Docker + SQLite + juge déterministe rust-rules (0 clé API)\n'
@@ -237,6 +261,8 @@ help:
 	@printf '  make down-native-local-sqlite   Arrêter gateway + dashboard natifs (Mode 1)\n'
 	@printf '  make down-native-local-guardport Arrêter la façade GuardPort v1/v1.1 (Mode 3)\n'
 	@printf '  make down-native-local-aifm     Arrêter le gateway AIFM-023 + dashboard (Mode 2)\n'
+	@printf '  make down-broker-docker-local   Arrêter broker owned + gateway + dashboard (Docker)\n'
+	@printf '  make down-broker-podman-local   Arrêter broker owned + gateway + dashboard (Podman)\n'
 	@printf '  make down-docker-local-sqlite   Arrêter la pile Docker SQLite\n'
 	@printf '  make down-podman-local-sqlite   Arrêter la pile Podman SQLite\n'
 	@printf '  make down-docker-local-qwen     Arrêter Qwen Docker\n'
@@ -671,6 +697,245 @@ native-local-aifm: build-cli build-front
 	printf '       http://127.0.0.1:%s/api/v1/installations/%s/policy-observation\n' "$(GATEWAY_PORT)" "$(AIFM_INSTALLATION_ID)"; \
 	printf '\n  4. Arrêt propre : make down-native-local-aifm\n'; \
 	printf '================================================================================\n\n'
+
+# ---------------------------------------------------------------------------
+# 2d. Broker local owned_execution + managed_clients + egress médié P1/G05
+#     (network=none + broker_proxy_v1 + observe + providers.json 0600)
+# ---------------------------------------------------------------------------
+broker-docker-local: check-docker build-front
+	@set -eu; \
+	umask 077; \
+	[ -f "$(BROKER_ENV_FILE)" ] || { printf '[ERREUR] Fichier .env introuvable : %s (passez BROKER_ENV_FILE=/chemin/0600).\n' "$(BROKER_ENV_FILE)" >&2; exit 1; }; \
+	img_id=$$(docker image inspect --format '{{.Id}}' "$(BROKER_IMAGE)" 2>/dev/null || true); \
+	[ -n "$$img_id" ] || { printf '[ERREUR] Image worker %s absente sous Docker — lancez d’abord `make build-images-docker ALLOW_ROOTFUL=1`.\n' "$(BROKER_IMAGE)" >&2; exit 1; }; \
+	case "$$img_id" in sha256:*) ;; *) img_id="sha256:$$img_id" ;; esac; \
+	docker_bin=$$(command -v docker); \
+	docker_ep=$$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || echo 'unix:///var/run/docker.sock'); \
+	mkdir -m 0700 -p "$(AIGUARD_CONFIG)" "$(CFG_BROKER_DOCKER)" "$(CFG_BROKER_DOCKER)/run"; \
+	dir=$$(cd "$(CFG_BROKER_DOCKER)" && pwd -P); \
+	for svc in broker dashboard gateway; do \
+	  pidf="$$dir/run/$$svc.pid"; \
+	  if [ -f "$$pidf" ] && kill -0 "$$(cat "$$pidf")" 2>/dev/null; then \
+	    printf '[up] %s broker-docker déjà actif (PID %s), arrêt propre...\n' "$$svc" "$$(cat "$$pidf")"; \
+	    kill -INT "$$(cat "$$pidf")" 2>/dev/null || kill "$$(cat "$$pidf")" 2>/dev/null || true; sleep 1; \
+	  fi; \
+	  rm -f "$$pidf"; \
+	done; \
+	src_args=""; \
+	if [ -n "$(BROKER_SOURCE_DIR)" ]; then src_args="--source-dir $(BROKER_SOURCE_DIR)"; fi; \
+	printf '[init] Provisioning owned broker Docker dans %s (agentsandbox broker init-local)...\n' "$$dir"; \
+	"$(AIGUARD_BIN)" broker init-local \
+	  --dir "$$dir" \
+	  --runtime docker \
+	  --runtime-program "$$docker_bin" \
+	  --runtime-endpoint "$$docker_ep" \
+	  --image "$(BROKER_IMAGE)" \
+	  --image-id "$$img_id" \
+	  --gateway "http://127.0.0.1:$(GATEWAY_PORT)" \
+	  --tenant-id "$(TENANT_ID)" \
+	  --operator-name "$(OPERATOR_NAME)" \
+	  --operator-organization "$(OPERATOR_ORG)" \
+	  --env-file "$(BROKER_ENV_FILE)" \
+	  --proxy-port "$(BROKER_PROXY_PORT)" \
+	  --codex-model "$(BROKER_CODEX_MODEL)" \
+	  --claude-model "$(BROKER_CLAUDE_MODEL)" \
+	  --timeout-seconds "$(BROKER_TIMEOUT_SECONDS)" \
+	  $$src_args $(ROOTFUL_FLAG) >"$$dir/run/init-summary.json"; \
+	role="g-$$(date +%H%M%S)"; \
+	printf '%s\n' "$$role" >"$$dir/run/enforcer.role"; \
+	printf '[up] Démarrage gateway (127.0.0.1:%s) + dashboard (127.0.0.1:%s) + broker serve owned (Full3 %s)...\n' "$(GATEWAY_PORT)" "$(DASHBOARD_PORT)" "$$role"; \
+	nohup "$(AIGUARD_BIN)" gateway \
+	  --listen "127.0.0.1:$(GATEWAY_PORT)" \
+	  --human-source-mode owned_sources \
+	  --tenants-file "$$dir/native/tenants.json" \
+	  --human-sources-manifest "$$dir/native/closure/manifest.json" \
+	  --human-control-config-revision 1 \
+	  --policy "$(CURDIR)/policies/default.json" \
+	  --jev-backend rust-rules \
+	  >"$$dir/run/gateway.log" 2>&1 </dev/null & echo $$! >"$$dir/run/gateway.pid"; \
+	nohup "$(AIGUARD_BIN)" dashboard \
+	  --listen "127.0.0.1:$(DASHBOARD_PORT)" \
+	  --upstream "http://127.0.0.1:$(GATEWAY_PORT)" \
+	  --human-source-mode owned_sources \
+	  --shared-tenants \
+	  --front-dir "$(CURDIR)/front/dist" \
+	  >"$$dir/run/dashboard.log" 2>&1 </dev/null & echo $$! >"$$dir/run/dashboard.pid"; \
+	i=0; until "$(AIGUARD_BIN)" healthcheck --url "http://127.0.0.1:$(GATEWAY_PORT)/healthz" --url "http://127.0.0.1:$(DASHBOARD_PORT)/healthz" >/dev/null 2>&1; do \
+	  i=$$((i + 1)); [ "$$i" -lt 30 ] || { printf '[ERREUR] Échec de démarrage gateway/dashboard — consultez %s/run/*.log\n' "$$dir" >&2; exit 1; }; \
+	  sleep 1; \
+	done; \
+	set --; \
+	raw="$(BROKER_EGRESS_ALLOW)"; \
+	old_ifs=$$IFS; IFS=,; \
+	for dest in $$raw; do \
+	  [ -n "$$dest" ] && set -- "$$@" --allow "$$dest"; \
+	done; \
+	IFS=$$old_ifs; \
+	printf '[egress] Installation du plafond tenant E1 (%s)...\n' "$(BROKER_EGRESS_ALLOW)"; \
+	"$(AIGUARD_BIN)" broker allow-egress \
+	  --gateway "http://127.0.0.1:$(GATEWAY_PORT)" \
+	  --token-file "$$dir/native/closure/initial-operator/credential" \
+	  "$$@" >"$$dir/run/tenant-egress-policy.json"; \
+	nohup "$(AIGUARD_BIN)" broker serve \
+	  --config "$$dir/broker-config/registry.json" \
+	  --enforcer-full3-new "$$role" \
+	  >"$$dir/run/broker.log" 2>&1 </dev/null & echo $$! >"$$dir/run/broker.pid"; \
+	sleep 2; \
+	kill -0 "$$(cat "$$dir/run/broker.pid")" 2>/dev/null || { printf '[ERREUR] broker serve s’est arrêté au démarrage — consultez %s/run/broker.log\n' "$$dir" >&2; cat "$$dir/run/broker.log" >&2; exit 1; }; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] BROKER OWNED DOCKER démarré (network=none + broker_proxy_v1 + observe)\n'; \
+	printf '================================================================================\n'; \
+	printf '  1. Endpoints (loopback) :\n'; \
+	printf '     - Dashboard OVPT 2026 : http://127.0.0.1:%s\n' "$(DASHBOARD_PORT)"; \
+	printf '     - Gateway API         : http://127.0.0.1:%s\n' "$(GATEWAY_PORT)"; \
+	printf '     - Proxy egress worker : 127.0.0.1:%s (médié Rust hors worker, network=none)\n' "$(BROKER_PROXY_PORT)"; \
+	printf '\n  2. Cibles prêtes à lancer depuis le dashboard :\n'; \
+	printf '     - Codex API local       (modèle %s, profil codex-api)\n' "$(BROKER_CODEX_MODEL)"; \
+	printf '     - Claude Code API local (modèle %s, profil claude-api)\n' "$(BROKER_CLAUDE_MODEL)"; \
+	printf '     - Plafond tenant E1     : %s\n' "$(BROKER_EGRESS_ALLOW)"; \
+	printf '\n  3. Jeton opérateur nominatif (16/16 capacités, mode 0600 — jamais affiché ici) :\n'; \
+	printf '     - cat "%s/native/closure/initial-operator/credential"\n' "$$dir"; \
+	printf '\n  4. Approuver la politique E1 d’une session après lancement depuis l’UI :\n'; \
+	printf '     - make broker-allow-session-egress SESSION_ID=<uuid> ALLOW=api.openai.com:443\n'; \
+	printf '     - make broker-allow-session-egress SESSION_ID=<uuid> ALLOW=api.anthropic.com:443\n'; \
+	printf '\n  5. Journaux & arrêt propre (audit et exports conservés) :\n'; \
+	printf '     - tail -f "%s/run/broker.log" "%s/run/gateway.log"\n' "$$dir" "$$dir"; \
+	printf '     - make down-broker-docker-local\n'; \
+	printf '================================================================================\n\n'
+
+broker-podman-local: check-podman build-front
+	@set -eu; \
+	umask 077; \
+	[ -f "$(BROKER_ENV_FILE)" ] || { printf '[ERREUR] Fichier .env introuvable : %s (passez BROKER_ENV_FILE=/chemin/0600).\n' "$(BROKER_ENV_FILE)" >&2; exit 1; }; \
+	img_id=$$("$(PODMAN_BIN)" image inspect --format '{{.Id}}' "$(BROKER_IMAGE)" 2>/dev/null || true); \
+	[ -n "$$img_id" ] || { printf '[ERREUR] Image worker %s absente sous Podman — importez-la (`docker save %s | %s load`) ou lancez `make build-images-podman`.\n' "$(BROKER_IMAGE)" "$(BROKER_IMAGE)" "$(PODMAN_BIN)" >&2; exit 1; }; \
+	case "$$img_id" in sha256:*) ;; *) img_id="sha256:$$img_id" ;; esac; \
+	podman_ep="$(PODMAN_ENDPOINT)"; \
+	if [ -z "$$podman_ep" ]; then podman_ep="unix:///run/user/$$(id -u)/podman/podman.sock"; fi; \
+	mkdir -m 0700 -p "$(AIGUARD_CONFIG)" "$(CFG_BROKER_PODMAN)" "$(CFG_BROKER_PODMAN)/run"; \
+	dir=$$(cd "$(CFG_BROKER_PODMAN)" && pwd -P); \
+	for svc in broker dashboard gateway; do \
+	  pidf="$$dir/run/$$svc.pid"; \
+	  if [ -f "$$pidf" ] && kill -0 "$$(cat "$$pidf")" 2>/dev/null; then \
+	    printf '[up] %s broker-podman déjà actif (PID %s), arrêt propre...\n' "$$svc" "$$(cat "$$pidf")"; \
+	    kill -INT "$$(cat "$$pidf")" 2>/dev/null || kill "$$(cat "$$pidf")" 2>/dev/null || true; sleep 1; \
+	  fi; \
+	  rm -f "$$pidf"; \
+	done; \
+	src_args=""; \
+	if [ -n "$(BROKER_SOURCE_DIR)" ]; then src_args="--source-dir $(BROKER_SOURCE_DIR)"; fi; \
+	printf '[init] Provisioning owned broker Podman rootless dans %s (agentsandbox broker init-local)...\n' "$$dir"; \
+	"$(AIGUARD_BIN)" broker init-local \
+	  --dir "$$dir" \
+	  --runtime podman \
+	  --runtime-program "$(PODMAN_BIN)" \
+	  --runtime-endpoint "$$podman_ep" \
+	  --image "$(BROKER_IMAGE)" \
+	  --image-id "$$img_id" \
+	  --gateway "http://127.0.0.1:$(GATEWAY_PORT)" \
+	  --tenant-id "$(TENANT_ID)" \
+	  --operator-name "$(OPERATOR_NAME)" \
+	  --operator-organization "$(OPERATOR_ORG)" \
+	  --env-file "$(BROKER_ENV_FILE)" \
+	  --proxy-port "$(BROKER_PROXY_PORT)" \
+	  --codex-model "$(BROKER_CODEX_MODEL)" \
+	  --claude-model "$(BROKER_CLAUDE_MODEL)" \
+	  --timeout-seconds "$(BROKER_TIMEOUT_SECONDS)" \
+	  $$src_args $(ROOTFUL_FLAG) >"$$dir/run/init-summary.json"; \
+	role="g-$$(date +%H%M%S)"; \
+	printf '%s\n' "$$role" >"$$dir/run/enforcer.role"; \
+	printf '[up] Démarrage gateway (127.0.0.1:%s) + dashboard (127.0.0.1:%s) + broker serve owned Podman (Full3 %s)...\n' "$(GATEWAY_PORT)" "$(DASHBOARD_PORT)" "$$role"; \
+	nohup "$(AIGUARD_BIN)" gateway \
+	  --listen "127.0.0.1:$(GATEWAY_PORT)" \
+	  --human-source-mode owned_sources \
+	  --tenants-file "$$dir/native/tenants.json" \
+	  --human-sources-manifest "$$dir/native/closure/manifest.json" \
+	  --human-control-config-revision 1 \
+	  --policy "$(CURDIR)/policies/default.json" \
+	  --jev-backend rust-rules \
+	  >"$$dir/run/gateway.log" 2>&1 </dev/null & echo $$! >"$$dir/run/gateway.pid"; \
+	nohup "$(AIGUARD_BIN)" dashboard \
+	  --listen "127.0.0.1:$(DASHBOARD_PORT)" \
+	  --upstream "http://127.0.0.1:$(GATEWAY_PORT)" \
+	  --human-source-mode owned_sources \
+	  --shared-tenants \
+	  --front-dir "$(CURDIR)/front/dist" \
+	  >"$$dir/run/dashboard.log" 2>&1 </dev/null & echo $$! >"$$dir/run/dashboard.pid"; \
+	i=0; until "$(AIGUARD_BIN)" healthcheck --url "http://127.0.0.1:$(GATEWAY_PORT)/healthz" --url "http://127.0.0.1:$(DASHBOARD_PORT)/healthz" >/dev/null 2>&1; do \
+	  i=$$((i + 1)); [ "$$i" -lt 30 ] || { printf '[ERREUR] Échec de démarrage gateway/dashboard — consultez %s/run/*.log\n' "$$dir" >&2; exit 1; }; \
+	  sleep 1; \
+	done; \
+	set --; \
+	raw="$(BROKER_EGRESS_ALLOW)"; \
+	old_ifs=$$IFS; IFS=,; \
+	for dest in $$raw; do \
+	  [ -n "$$dest" ] && set -- "$$@" --allow "$$dest"; \
+	done; \
+	IFS=$$old_ifs; \
+	printf '[egress] Installation du plafond tenant E1 (%s)...\n' "$(BROKER_EGRESS_ALLOW)"; \
+	"$(AIGUARD_BIN)" broker allow-egress \
+	  --gateway "http://127.0.0.1:$(GATEWAY_PORT)" \
+	  --token-file "$$dir/native/closure/initial-operator/credential" \
+	  "$$@" >"$$dir/run/tenant-egress-policy.json"; \
+	nohup "$(AIGUARD_BIN)" broker serve \
+	  --config "$$dir/broker-config/registry.json" \
+	  --enforcer-full3-new "$$role" \
+	  >"$$dir/run/broker.log" 2>&1 </dev/null & echo $$! >"$$dir/run/broker.pid"; \
+	sleep 2; \
+	kill -0 "$$(cat "$$dir/run/broker.pid")" 2>/dev/null || { printf '[ERREUR] broker serve Podman s’est arrêté au démarrage — consultez %s/run/broker.log\n' "$$dir" >&2; cat "$$dir/run/broker.log" >&2; exit 1; }; \
+	printf '\n================================================================================\n'; \
+	printf '  [OK] BROKER OWNED PODMAN ROOTLESS démarré (network=none + broker_proxy_v1 + observe)\n'; \
+	printf '================================================================================\n'; \
+	printf '  1. Endpoints (loopback) :\n'; \
+	printf '     - Dashboard OVPT 2026 : http://127.0.0.1:%s\n' "$(DASHBOARD_PORT)"; \
+	printf '     - Gateway API         : http://127.0.0.1:%s\n' "$(GATEWAY_PORT)"; \
+	printf '     - Proxy egress worker : 127.0.0.1:%s (médié Rust hors worker, network=none)\n' "$(BROKER_PROXY_PORT)"; \
+	printf '\n  2. Cibles prêtes à lancer depuis le dashboard :\n'; \
+	printf '     - Codex API local       (modèle %s, profil codex-api)\n' "$(BROKER_CODEX_MODEL)"; \
+	printf '     - Claude Code API local (modèle %s, profil claude-api)\n' "$(BROKER_CLAUDE_MODEL)"; \
+	printf '     - Plafond tenant E1     : %s\n' "$(BROKER_EGRESS_ALLOW)"; \
+	printf '\n  3. Jeton opérateur nominatif (16/16 capacités, mode 0600 — jamais affiché ici) :\n'; \
+	printf '     - cat "%s/native/closure/initial-operator/credential"\n' "$$dir"; \
+	printf '\n  4. Approuver la politique E1 d’une session après lancement depuis l’UI :\n'; \
+	printf '     - make broker-allow-session-egress SESSION_ID=<uuid> ALLOW=api.openai.com:443\n'; \
+	printf '     - make broker-allow-session-egress SESSION_ID=<uuid> ALLOW=api.anthropic.com:443\n'; \
+	printf '\n  5. Journaux & arrêt propre (audit et exports conservés) :\n'; \
+	printf '     - tail -f "%s/run/broker.log" "%s/run/gateway.log"\n' "$$dir" "$$dir"; \
+	printf '     - make down-broker-podman-local\n'; \
+	printf '================================================================================\n\n'
+
+broker-allow-session-egress: build-cli
+	@set -eu; \
+	[ -n "$(SESSION_ID)" ] || { printf '[ERREUR] SESSION_ID requis : make broker-allow-session-egress SESSION_ID=<uuid> ALLOW=api.openai.com:443\n' >&2; exit 1; }; \
+	cred=""; \
+	if [ "$(BROKER_RUNTIME)" = "docker" ]; then \
+	  cred="$(CFG_BROKER_DOCKER)/native/closure/initial-operator/credential"; \
+	elif [ "$(BROKER_RUNTIME)" = "podman" ]; then \
+	  cred="$(CFG_BROKER_PODMAN)/native/closure/initial-operator/credential"; \
+	elif [ -f "$(CFG_BROKER_DOCKER)/run/gateway.pid" ] && kill -0 "$$(cat "$(CFG_BROKER_DOCKER)/run/gateway.pid")" 2>/dev/null; then \
+	  cred="$(CFG_BROKER_DOCKER)/native/closure/initial-operator/credential"; \
+	elif [ -f "$(CFG_BROKER_PODMAN)/run/gateway.pid" ] && kill -0 "$$(cat "$(CFG_BROKER_PODMAN)/run/gateway.pid")" 2>/dev/null; then \
+	  cred="$(CFG_BROKER_PODMAN)/native/closure/initial-operator/credential"; \
+	elif [ -f "$(CFG_BROKER_DOCKER)/native/closure/initial-operator/credential" ]; then \
+	  cred="$(CFG_BROKER_DOCKER)/native/closure/initial-operator/credential"; \
+	elif [ -f "$(CFG_BROKER_PODMAN)/native/closure/initial-operator/credential" ]; then \
+	  cred="$(CFG_BROKER_PODMAN)/native/closure/initial-operator/credential"; \
+	fi; \
+	[ -n "$$cred" ] && [ -f "$$cred" ] || { printf '[ERREUR] Aucun broker owned initialisé sous %s — lancez d’abord `make broker-docker-local` ou `make broker-podman-local`.\n' "$(AIGUARD_CONFIG)" >&2; exit 1; }; \
+	cred_dir=$$(cd "$$(dirname "$$cred")" && pwd -P); \
+	cred="$$cred_dir/$$(basename "$$cred")"; \
+	set --; \
+	raw="$(ALLOW)"; \
+	old_ifs=$$IFS; IFS=,; \
+	for dest in $$raw; do \
+	  [ -n "$$dest" ] && set -- "$$@" --allow "$$dest"; \
+	done; \
+	IFS=$$old_ifs; \
+	"$(AIGUARD_BIN)" broker allow-egress \
+	  --gateway "http://127.0.0.1:$(GATEWAY_PORT)" \
+	  --token-file "$$cred" \
+	  --session "$(SESSION_ID)" \
+	  "$$@"
 
 # ---------------------------------------------------------------------------
 # 3. Full local Docker + SQLite (mode nominal V1 via agentsandbox up)
@@ -1429,6 +1694,14 @@ diagnose: build-cli
 	  found=1; printf '[diagnose] NATIVE AIFM-023 :\n'; \
 	  "$(DIAGNOSE_BIN)" --tenants-file "$(CFG_NATIVE_AIFM)/native/tenants.json" || true; \
 	fi; \
+	if [ -f "$(CFG_BROKER_DOCKER)/native/tenants.json" ]; then \
+	  found=1; printf '[diagnose] BROKER OWNED DOCKER :\n'; \
+	  "$(DIAGNOSE_BIN)" --tenants-file "$(CFG_BROKER_DOCKER)/native/tenants.json" || true; \
+	fi; \
+	if [ -f "$(CFG_BROKER_PODMAN)/native/tenants.json" ]; then \
+	  found=1; printf '[diagnose] BROKER OWNED PODMAN :\n'; \
+	  "$(DIAGNOSE_BIN)" --tenants-file "$(CFG_BROKER_PODMAN)/native/tenants.json" || true; \
+	fi; \
 	if [ -d "$(CFG_DOCKER_SQLITE)" ]; then \
 	  found=1; printf '[diagnose] DOCKER SQLITE :\n'; \
 	  "$(DIAGNOSE_BIN)" --config-dir "$(CFG_DOCKER_SQLITE)" || true; \
@@ -1444,13 +1717,13 @@ diagnose: build-cli
 status:
 	@set -eu; \
 	printf '=== État des environnements ai-guard (%s) ===\n' "$(HOST_LABEL)"; \
-	for pair in "native:$(CFG_NATIVE_SQLITE)" "guardport:$(CFG_NATIVE_GUARDPORT)" "aifm:$(CFG_NATIVE_AIFM)"; do \
+	for pair in "native:$(CFG_NATIVE_SQLITE)" "guardport:$(CFG_NATIVE_GUARDPORT)" "aifm:$(CFG_NATIVE_AIFM)" "broker-docker:$(CFG_BROKER_DOCKER)" "broker-podman:$(CFG_BROKER_PODMAN)"; do \
 	  label=$${pair%%:*}; dir=$${pair##*:}; \
-	  for svc in gateway dashboard; do \
+	  for svc in gateway dashboard broker; do \
 	    pidf="$$dir/run/$$svc.pid"; \
 	    if [ -f "$$pidf" ] && kill -0 "$$(cat "$$pidf")" 2>/dev/null; then \
 	      printf '  [%s] %s : ACTIF (PID %s)\n' "$$label" "$$svc" "$$(cat "$$pidf")"; \
-	    elif [ -d "$$dir" ]; then \
+	    elif [ -d "$$dir" ] && [ "$$svc" != "broker" -o "$$label" = "broker-docker" -o "$$label" = "broker-podman" ]; then \
 	      printf '  [%s] %s : arrêté\n' "$$label" "$$svc"; \
 	    fi; \
 	  done; \
@@ -1476,10 +1749,18 @@ status:
 verify-audit: build-cli
 	@set -eu; \
 	cred=""; \
-	if [ -f "$(CFG_NATIVE_SQLITE)/native/closure/initial-operator/credential" ]; then \
+	if [ -f "$(CFG_BROKER_DOCKER)/run/gateway.pid" ] && kill -0 "$$(cat "$(CFG_BROKER_DOCKER)/run/gateway.pid")" 2>/dev/null && [ -f "$(CFG_BROKER_DOCKER)/native/closure/initial-operator/credential" ]; then \
+	  cred="$(CFG_BROKER_DOCKER)/native/closure/initial-operator/credential"; \
+	elif [ -f "$(CFG_BROKER_PODMAN)/run/gateway.pid" ] && kill -0 "$$(cat "$(CFG_BROKER_PODMAN)/run/gateway.pid")" 2>/dev/null && [ -f "$(CFG_BROKER_PODMAN)/native/closure/initial-operator/credential" ]; then \
+	  cred="$(CFG_BROKER_PODMAN)/native/closure/initial-operator/credential"; \
+	elif [ -f "$(CFG_NATIVE_SQLITE)/native/closure/initial-operator/credential" ]; then \
 	  cred="$(CFG_NATIVE_SQLITE)/native/closure/initial-operator/credential"; \
 	elif [ -f "$(CFG_NATIVE_AIFM)/native/closure/initial-operator/credential" ]; then \
 	  cred="$(CFG_NATIVE_AIFM)/native/closure/initial-operator/credential"; \
+	elif [ -f "$(CFG_BROKER_DOCKER)/native/closure/initial-operator/credential" ]; then \
+	  cred="$(CFG_BROKER_DOCKER)/native/closure/initial-operator/credential"; \
+	elif [ -f "$(CFG_BROKER_PODMAN)/native/closure/initial-operator/credential" ]; then \
+	  cred="$(CFG_BROKER_PODMAN)/native/closure/initial-operator/credential"; \
 	elif [ -f "$(CFG_DOCKER_SQLITE)/native-local/credential" ]; then \
 	  cred="$(CFG_DOCKER_SQLITE)/native-local/credential"; \
 	elif [ -f "$(CFG_PODMAN_SQLITE)/native-local/credential" ]; then \
@@ -1549,6 +1830,40 @@ down-native-local-aifm:
 	  fi; \
 	done; \
 	printf '[down] Base compagnon AIFM conservée dans %s/state\n' "$(CFG_NATIVE_AIFM)"
+
+down-broker-docker-local:
+	@set -eu; \
+	for svc in broker dashboard gateway; do \
+	  pidf="$(CFG_BROKER_DOCKER)/run/$$svc.pid"; \
+	  if [ -f "$$pidf" ]; then \
+	    pid=$$(cat "$$pidf"); \
+	    if kill -0 "$$pid" 2>/dev/null; then \
+	      if [ "$$svc" = "broker" ]; then kill -INT "$$pid" 2>/dev/null || true; else kill "$$pid" 2>/dev/null || true; fi; \
+	      i=0; while kill -0 "$$pid" 2>/dev/null && [ "$$i" -lt 10 ]; do sleep 1; i=$$((i + 1)); done; \
+	      if kill -0 "$$pid" 2>/dev/null; then kill "$$pid" 2>/dev/null || true; fi; \
+	      printf '[down] %s broker-docker arrêté (PID %s)\n' "$$svc" "$$pid"; \
+	    fi; \
+	    rm -f "$$pidf"; \
+	  fi; \
+	done; \
+	printf '[down] Base SQLite et exports conservés dans %s\n' "$(CFG_BROKER_DOCKER)"
+
+down-broker-podman-local:
+	@set -eu; \
+	for svc in broker dashboard gateway; do \
+	  pidf="$(CFG_BROKER_PODMAN)/run/$$svc.pid"; \
+	  if [ -f "$$pidf" ]; then \
+	    pid=$$(cat "$$pidf"); \
+	    if kill -0 "$$pid" 2>/dev/null; then \
+	      if [ "$$svc" = "broker" ]; then kill -INT "$$pid" 2>/dev/null || true; else kill "$$pid" 2>/dev/null || true; fi; \
+	      i=0; while kill -0 "$$pid" 2>/dev/null && [ "$$i" -lt 10 ]; do sleep 1; i=$$((i + 1)); done; \
+	      if kill -0 "$$pid" 2>/dev/null; then kill "$$pid" 2>/dev/null || true; fi; \
+	      printf '[down] %s broker-podman arrêté (PID %s)\n' "$$svc" "$$pid"; \
+	    fi; \
+	    rm -f "$$pidf"; \
+	  fi; \
+	done; \
+	printf '[down] Base SQLite et exports conservés dans %s\n' "$(CFG_BROKER_PODMAN)"
 
 down-docker-local-sqlite:
 	@set -eu; \
@@ -1639,5 +1954,5 @@ down-k8s-local: check-k8s
 	fi; \
 	printf '[down] Recette Kubernetes locale désinstallée proprement sur "%s".\n' "$(K8S_CONTEXT)"
 
-down-all: down-native-local-sqlite down-native-local-guardport down-native-local-aifm down-docker-local-sqlite down-podman-local-sqlite down-docker-local-qwen down-podman-local-qwen down-docker-local-sso down-podman-local-sso down-docker-local-mysql down-podman-local-mysql
+down-all: down-native-local-sqlite down-native-local-guardport down-native-local-aifm down-broker-docker-local down-broker-podman-local down-docker-local-sqlite down-podman-local-sqlite down-docker-local-qwen down-podman-local-qwen down-docker-local-sso down-podman-local-sso down-docker-local-mysql down-podman-local-mysql
 	@printf '[down] Tous les environnements locaux ont été arrêtés proprement (pour le cluster K8s, lancez `make down-k8s-local`).\n'

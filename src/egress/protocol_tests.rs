@@ -671,3 +671,51 @@ fn egress_protocol_forwarding_completion_after_a_reset_is_a_no_op() {
     assert!(!state.is_closed());
     assert_eq!(state.buffered_bytes(), 0);
 }
+
+#[test]
+fn egress_protocol_credit_crossing_half_close_is_stale_in_both_directions() {
+    let mut state = ready();
+    accepted(&mut state, 1, 0);
+    accepted(&mut state, 2, 0);
+    // Direction 1: broker sends HalfClose (upstream EOF) while worker's Credit
+    // for the last Data chunk is still in flight on the full-duplex pipe.
+    state
+        .on_broker(&EgressMessageV1::HalfClose { flow_id: 1 }, 1)
+        .unwrap();
+    assert_eq!(
+        state.on_worker(
+            &EgressMessageV1::Credit {
+                flow_id: 1,
+                bytes: 4_096,
+            },
+            2,
+        ),
+        Ok(super::protocol::Admission::Stale)
+    );
+    assert!(
+        !state.is_closed(),
+        "stale Credit crossing broker HalfClose must not kill the egress channel"
+    );
+    // Direction 2: worker sends HalfClose while broker's Credit for the last
+    // upstream write is still in flight.
+    state
+        .on_worker(&EgressMessageV1::HalfClose { flow_id: 2 }, 3)
+        .unwrap();
+    assert_eq!(
+        state.on_broker(
+            &EgressMessageV1::Credit {
+                flow_id: 2,
+                bytes: 4_096,
+            },
+            4,
+        ),
+        Ok(super::protocol::Admission::Stale)
+    );
+    assert!(
+        !state.is_closed(),
+        "stale Credit crossing worker HalfClose must not kill the egress channel"
+    );
+    // Subsequent opens and active flow traffic continue normally on the same epoch.
+    accepted(&mut state, 3, 5);
+    assert_eq!(state.flow_count(), 3);
+}

@@ -720,7 +720,9 @@ impl EgressChannelState {
                 return Ok(Admission::Stale);
             }
             match message {
-                EgressMessageV1::Open { flow_id, .. } if worker => self.open(*flow_id, now_ms),
+                EgressMessageV1::Open { flow_id, .. } if worker => {
+                    self.open(*flow_id, now_ms).map(|()| Admission::Applied)
+                }
                 EgressMessageV1::Accepted { flow_id } if !worker => {
                     let index = self.flow_index(*flow_id)?;
                     let flow = self.flows[index]
@@ -731,18 +733,18 @@ impl EgressChannelState {
                     }
                     flow.pending = false;
                     flow.last_active = now_ms;
-                    Ok(())
+                    Ok(Admission::Applied)
                 }
                 EgressMessageV1::Rejected { flow_id, .. } if !worker => {
                     let index = self.flow_index(*flow_id)?;
                     if !self.flows[index].as_ref().is_some_and(|flow| flow.pending) {
                         return Err(EgressProtocolError::State);
                     }
-                    self.remove_flow(index)
+                    self.remove_flow(index).map(|()| Admission::Applied)
                 }
-                EgressMessageV1::Data { flow_id, data_b64 } => {
-                    self.admit_data(*flow_id, sender.index(), decoded_length(data_b64)?, now_ms)
-                }
+                EgressMessageV1::Data { flow_id, data_b64 } => self
+                    .admit_data(*flow_id, sender.index(), decoded_length(data_b64)?, now_ms)
+                    .map(|()| Admission::Applied),
                 EgressMessageV1::Credit { flow_id, bytes } => {
                     self.admit_credit(*flow_id, 1 - sender.index(), *bytes as usize, now_ms)
                 }
@@ -761,13 +763,13 @@ impl EgressChannelState {
                     flow.credit[sender.index()] = 0;
                     flow.half_closed[sender.index()] = true;
                     flow.last_active = now_ms;
-                    Ok(())
+                    Ok(Admission::Applied)
                 }
                 EgressMessageV1::Reset { flow_id, reason }
                     if !worker || *reason == EgressReasonV1::Cancelled =>
                 {
                     let index = self.flow_index(*flow_id)?;
-                    self.remove_flow(index)
+                    self.remove_flow(index).map(|()| Admission::Applied)
                 }
                 EgressMessageV1::Closed { flow_id, .. } if !worker => {
                     let index = self.flow_index(*flow_id)?;
@@ -777,11 +779,10 @@ impl EgressChannelState {
                     if flow.pending || flow.buffered != [0; 2] {
                         return Err(EgressProtocolError::State);
                     }
-                    self.remove_flow(index)
+                    self.remove_flow(index).map(|()| Admission::Applied)
                 }
                 _ => Err(EgressProtocolError::Protocol),
             }
-            .map(|()| Admission::Applied)
         })();
         self.finish(result)
     }
@@ -866,13 +867,19 @@ impl EgressChannelState {
         direction: usize,
         bytes: usize,
         now_ms: u64,
-    ) -> Result<(), EgressProtocolError> {
+    ) -> Result<Admission, EgressProtocolError> {
         let index = self.flow_index(id)?;
         let flow = self.flows[index]
             .as_mut()
             .ok_or(EgressProtocolError::State)?;
-        if flow.pending || flow.half_closed[direction] {
+        if flow.pending {
             return Err(EgressProtocolError::State);
+        }
+        if flow.half_closed[direction] {
+            // In full-duplex framing, a receiver's Credit for pre-HalfClose
+            // Data routinely crosses the sender's HalfClose in flight. Ignore
+            // it without adding credit to the closed direction.
+            return Ok(Admission::Stale);
         }
         let outstanding = self.credit[direction]
             .checked_add(self.buffered[direction])
@@ -884,7 +891,7 @@ impl EgressChannelState {
         flow.credit[direction] += bytes;
         flow.last_active = now_ms;
         self.credit[direction] += bytes;
-        Ok(())
+        Ok(Admission::Applied)
     }
 
     /// Trusted owner's forwarding completion only; not callable by a wire

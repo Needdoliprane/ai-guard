@@ -287,7 +287,7 @@ pub(super) async fn supervise(
     authority: &ManagedRuntime,
     created: &OwnedContainerSnapshot,
     binding: HeldBootstrapBinding,
-    mut child: Child,
+    mut attach: super::PrearmedAttach<'_>,
     stdin: Result<PrearmedBootstrapStdin>,
     on_ready: BootstrapReady<'_>,
     mut stop: watch::Receiver<bool>,
@@ -304,13 +304,13 @@ pub(super) async fn supervise(
             .map(crate::provider_activity::StdoutTap::stall_release);
         let mut tasks = TransportTasks::default();
         let stdout = tokio::spawn(capture_stream_tapped(
-            child.stdout.take().context("missing stdout")?,
+            attach.child.stdout.take().context("missing stdout")?,
             stdout_limit,
             stdout_tap,
         ));
         tasks.0.push(stdout.abort_handle());
         let stderr = tokio::spawn(capture_stream(
-            child.stderr.take().context("missing stderr")?,
+            attach.child.stderr.take().context("missing stderr")?,
             256 * 1024,
         ));
         tasks.0.push(stderr.abort_handle());
@@ -322,7 +322,7 @@ pub(super) async fn supervise(
                 stopped?;
                 anyhow::bail!("stop signalled before the retained bootstrap handoff completed");
             }
-            status = child.wait() => {
+            status = attach.child.wait() => {
                 status.context("retained bootstrap CLI wait failed")?;
                 anyhow::bail!("retained bootstrap CLI exited before handoff completed");
             }
@@ -347,46 +347,57 @@ pub(super) async fn supervise(
             } => ready?,
         }
 
-        let finish = async {
-            let status = child.wait().await?;
-            if let Some(release) = &stdout_release {
-                release.send_replace(true);
-            }
-            let state = authority
-                .inspect_process(created.handle.id(), &created.observation)
-                .await?;
-            state.validate_terminal(authority.binding().kind)?;
-            let stdout = timeout(Duration::from_secs(10), stdout)
-                .await
-                .context("stdout pipe did not close")???;
-            let stderr = timeout(Duration::from_secs(10), stderr)
-                .await
-                .context("stderr pipe did not close")???;
-            Ok(ExecutionResult {
-                stdout,
-                stderr,
-                state,
-                exit_code: status.code(),
-                timed_out: false,
-                duration_ms: start.elapsed().as_millis(),
-                transport_stop_reason: None,
-            })
-        };
-        tokio::select! {
+        let joined = tokio::select! {
             biased;
             stopped = wait_prearmed_stop(&mut stop, stdout_release.as_ref()) => {
+                let joined = attach.drain().await?;
                 stopped?;
-                anyhow::bail!("stop signalled during retained bootstrap execution");
+                let progress = super::StartedCallbackProgress {
+                    entered: std::sync::atomic::AtomicBool::new(true),
+                    acknowledged: true,
+                };
+                return Err(joined.stopped(
+                    &progress,
+                    "stop signalled during retained bootstrap execution",
+                ));
             }
-            result = finish => result,
-        }
+            joined = attach.wait() => {
+                let joined = joined?;
+                if let Some(release) = &stdout_release {
+                    release.send_replace(true);
+                }
+                joined
+            }
+        };
+        let state = authority
+            .inspect_process(created.handle.id(), &created.observation)
+            .await?;
+        state.validate_terminal(authority.binding().kind)?;
+        let stdout = timeout(Duration::from_secs(10), stdout)
+            .await
+            .context("stdout pipe did not close")???;
+        let stderr = timeout(Duration::from_secs(10), stderr)
+            .await
+            .context("stderr pipe did not close")???;
+        Ok(ExecutionResult {
+            stdout,
+            stderr,
+            state,
+            exit_code: joined.status.code(),
+            timed_out: false,
+            duration_ms: start.elapsed().as_millis(),
+            transport_stop_reason: None,
+        })
     }
     .await;
 
-    // The owned handoff and attach CLI have been dropped. Request stop only
-    // for the snapshot of this attempt. An uncertain effect stays with the
-    // independently armed enforcer and reconciler.
+    // The owned handoff and attach CLI have been dropped. A JoinedPrearmedStop
+    // carries the drained attach proof for direct terminal reconciliation; any
+    // earlier failure requests exact-snapshot stop and retains the instance.
     if let Err(error) = result {
+        if error.downcast_ref::<super::JoinedPrearmedStop>().is_some() {
+            return Err(error);
+        }
         return match authority.stop_snapshot_owned(created).await {
             Ok(_) => Err(error.context("retained bootstrap failed; owned snapshot retained")),
             Err(_) => {
