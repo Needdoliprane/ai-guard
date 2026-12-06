@@ -36,6 +36,36 @@ import { newRegistrySearch, registrySearchControl, searchPageEmpty, type Registr
 import { registerDisclosure, registerTable } from "./human-register-table.ts";
 import { fractionBar, inlineRatioBar, segmentedStrip, type SegmentItem, type ThresholdLevel } from "./overview-chart.ts";
 import { brokerLeaseRemaining, checkpointFacts, checkpointLabel, formatBrokerDate } from "./human-owned-brokers.ts";
+import { CommandPalette, type CommandGroup, type CommandPaletteItem } from "./command-palette.ts";
+
+const NAV_ICON: Record<DashboardMode, string> = {
+  contexts: "contexts",
+  overview: "overview",
+  supervision: "supervision",
+  journal: "journal",
+  sessions: "sessions",
+  resources: "resources",
+  events: "journal",
+  brokers: "brokers",
+  workers: "workers",
+  memberships: "users",
+  usage: "quotas",
+  configuration: "config",
+};
+const NAV_KEYWORDS: Record<DashboardMode, string> = {
+  contexts: "contexte tenant organisation portee changer",
+  overview: "360 synthese tableau de bord mon espace accueil",
+  supervision: "flotte brokers workers ressources surveillance",
+  journal: "audit logs evenements direct tendances decisions",
+  sessions: "lancer preparer canal conversation consigne",
+  resources: "sessions agents sandboxes projets partages",
+  events: "evenements metadata contenu export",
+  brokers: "baux heartbeat autorites registre",
+  workers: "reservations cpu memoire runtime registre",
+  memberships: "utilisateurs membres roles capacites comptes",
+  usage: "quotas allocations plafonds cpu memoire",
+  configuration: "reglages parametres integrite audit chaine",
+};
 
 interface ReadState<T> {
   query: string; search: RegistrySearch;
@@ -193,10 +223,15 @@ export class HumanDashboard {
   #detailGeneration = 0;
   #page: HTMLElement | null = null;
   #notice: HTMLElement | null = null;
+  #contextPill: HTMLButtonElement | null = null;
+  #ttlDot: HTMLElement | null = null;
   #scopeLabel: HTMLElement | null = null;
   #orgLabel: HTMLElement | null = null;
   #expiryLabel: HTMLElement | null = null;
   #streamLabel: HTMLElement | null = null;
+  #streamText: HTMLElement | null = null;
+  #themeBtn: HTMLButtonElement | null = null;
+  #palette: CommandPalette | null = null;
   #navigation: HTMLElement | null = null;
   #pageSelect: HTMLSelectElement | null = null;
   #resourceKindFilter: "all" | HumanResource["resource"]["kind"] = "all";
@@ -321,7 +356,8 @@ export class HumanDashboard {
     window.addEventListener("resize", this.#navigationResize);
   }
   close() {
-    this.#closed = true; this.#purgeContext(); this.#api.close(); this.#identity = null;
+    this.#closed = true; this.#palette?.destroy(); this.#palette = null;
+    this.#purgeContext(); this.#api.close(); this.#identity = null;
     clearInterval(this.#poll); clearInterval(this.#expiryTick); this.#expiryTick = undefined;
     this.#recoveredSessionOp = null;
     this.#page?.replaceChildren(); if (this.#mounted) this.#root.replaceChildren();
@@ -429,6 +465,7 @@ export class HumanDashboard {
     this.close(); this.#onLogout(detail, tone);
   }
   #purgeContext(keepDelegatedChange = false) {
+    this.#palette?.close(false);
     if (keepDelegatedChange) this.#delegatedChange.withdrawOffer();
     else this.#delegatedChange.clear();
     this.#closeEditor();
@@ -525,7 +562,8 @@ export class HumanDashboard {
       openSubject: this.#canWorkers() || this.#canBrokers() ? (subject) => this.#openSubject(subject) : null,
       canOpenSubject: (kind) => kind === "worker" ? this.#canWorkers() : this.#canBrokers(),
       openLedger: (row, period) => this.#openLedger(row, period),
-      canOpenLedger: (row) => ledgerDestination(this.#context, row) !== null });
+      canOpenLedger: (row) => ledgerDestination(this.#context, row) !== null,
+      openSessions: this.#canSessions() ? () => this.#openView("sessions") : null });
     this.#overview = view; view.start();
   }
   /** From a summary row to its detailed view; the view reads again under its own authorization. */
@@ -574,6 +612,7 @@ export class HumanDashboard {
     if (this.#canSessionMessage()) {
       const view = new SessionConversationView({ context, api: this.#api, allowKnownSession: !this.#canResources(),
         openJournal: this.#canJournal() ? (sessionId) => this.#openSessionJournal(sessionId, { view: "sessions", sessionId, conversationOrigin: this.#conversationOrigin }) : undefined,
+        openResources: this.#canResources() ? () => this.#openView("resources") : undefined,
         onAccessDoubt: () => { if (!this.#closed && this.#sessionConversation === view) void this.#loadIdentity(); },
         onReadStateChange: () => this.#updateRefreshState() });
       this.#sessionConversation = view; page.append(view.element);
@@ -978,12 +1017,16 @@ export class HumanDashboard {
       this.#expiryLabel.hidden = true;
       this.#expiryLabel.textContent = "";
       delete this.#expiryLabel.dataset.urgent;
+      if (this.#ttlDot) delete this.#ttlDot.dataset.state;
       return;
     }
     const status = formatContextRemaining(this.#context.expires_at, Date.now());
     this.#expiryLabel.hidden = false;
     this.#expiryLabel.textContent = status.label;
     this.#expiryLabel.dataset.urgent = String(status.urgent);
+    if (this.#ttlDot) {
+      this.#ttlDot.dataset.state = status.expired ? "expired" : status.urgent ? "urgent" : "active";
+    }
   }
   #startExpiryTick() {
     clearInterval(this.#expiryTick);
@@ -1019,15 +1062,105 @@ export class HumanDashboard {
     const refresh = this.#navigation?.querySelector<HTMLButtonElement>('[data-focus-key="human-refresh"]');
     if (refresh) refresh.setAttribute("aria-disabled", String(refresh.disabled || this.#refreshReading()));
   }
+  #labelForMode(mode: DashboardMode): string {
+    return ({
+      contexts: "Contextes", overview: this.#context?.mode === "administration" ? "Vue 360°" : "Mon espace",
+      memberships: "Utilisateurs", usage: "Quotas et usage", configuration: "Configuration",
+      supervision: "Supervision", journal: "Journal", sessions: "Sessions",
+      resources: "Ressources", events: "Événements", brokers: "Brokers", workers: "Workers",
+    })[mode];
+  }
+  #paletteItems(): CommandPaletteItem[] {
+    const changeSending = this.#delegatedChange.phase === "sending";
+    const items: CommandPaletteItem[] = [];
+    const addNav = (mode: DashboardMode, group: CommandGroup, disabled = false) => {
+      items.push({
+        id: `nav-${mode}`,
+        label: this.#labelForMode(mode),
+        group,
+        glyph: NAV_ICON[mode],
+        active: this.#mode === mode,
+        disabled: changeSending || disabled,
+        keywords: NAV_KEYWORDS[mode],
+        run: () => this.#openView(mode),
+      });
+    };
+    if (this.#overviewState()) addNav("overview", "Pilotage");
+    if (this.#canSupervise()) addNav("supervision", "Pilotage");
+    if (this.#canJournal()) addNav("journal", "Pilotage");
+    if (this.#canSessions()) addNav("sessions", "Pilotage");
+    if (this.#canResources()) addNav("resources", "Registres");
+    if (this.#canBrokers()) addNav("brokers", "Registres");
+    if (this.#canWorkers()) addNav("workers", "Registres");
+    for (const mode of ADMIN_MODES) {
+      if (this.#adminState(mode)) addNav(mode, "Admin");
+    }
+    const refreshBlocked = this.#api.readBudgetStopped || this.#mode === "brokers" && this.#brokerForbidden || this.#mode === "workers" && this.#workerForbidden;
+    items.push({
+      id: "action-refresh",
+      label: "Actualiser la vue",
+      group: "Actions",
+      glyph: "refresh",
+      disabled: refreshBlocked || this.#refreshReading(),
+      keywords: "rafraichir relire synchroniser",
+      run: () => {
+        if (this.#refreshReading()) return;
+        if (this.#mode === "contexts") void this.#loadIdentity();
+        else this.#refreshActive(false);
+      },
+    });
+    items.push({
+      id: "action-theme",
+      label: "Basculer le thème clair / sombre",
+      group: "Actions",
+      glyph: "sun",
+      keywords: "mode sombre clair apparence couleur",
+      run: () => { this.#themeBtn?.click(); },
+    });
+    items.push({
+      id: "action-contexts",
+      label: "Changer de contexte",
+      group: "Actions",
+      glyph: "contexts",
+      active: this.#mode === "contexts",
+      disabled: changeSending,
+      keywords: "tenant organisation portee contexte",
+      run: () => this.#openView("contexts"),
+    });
+    return items;
+  }
   #shell() {
     const logout = action("Se déconnecter", "human-logout", () => this.logout());
     logout.classList.add("header-logout"); logout.replaceChildren(icon("logout"), el("span", "", "Se déconnecter")); logout.setAttribute("aria-label", "Se déconnecter");
+    this.#themeBtn = this.#chrome.themeButton();
+    const cmdTrigger = el("button", "cmd-trigger",
+      icon("search"),
+      el("span", "cmd-trigger-label", "Rechercher"),
+      el("kbd", "cmd-kbd", "⌘K"));
+    cmdTrigger.type = "button";
+    cmdTrigger.dataset.focusKey = "human-cmd-palette";
+    cmdTrigger.setAttribute("aria-label", "Ouvrir la palette de commandes (⌘K)");
+    cmdTrigger.addEventListener("click", () => this.#palette?.open());
+
+    this.#ttlDot = el("span", "header-ttl-dot");
+    this.#ttlDot.setAttribute("aria-hidden", "true");
     this.#scopeLabel = el("strong", "authenticated-scope", bdi(this.#identity?.display_name ?? "Compte personnel"));
+    this.#contextPill = el("button", "header-context-pill", this.#ttlDot, this.#scopeLabel);
+    this.#contextPill.type = "button";
+    this.#contextPill.dataset.focusKey = "human-context-pill";
+    this.#contextPill.setAttribute("aria-label", "Changer de contexte actif");
+    this.#contextPill.addEventListener("click", () => {
+      if (this.#context && this.#delegatedChange.phase !== "sending") this.#openView("contexts");
+    });
+
     this.#orgLabel = el("span", "human-org-pill");
     this.#orgLabel.hidden = true;
     this.#expiryLabel = el("span", "human-context-expiry mono");
     this.#expiryLabel.hidden = true;
-    this.#streamLabel = el("span", "stream-pill", "Aucun contexte sélectionné");
+    const streamDot = el("span", "status-dot");
+    streamDot.setAttribute("aria-hidden", "true");
+    this.#streamText = el("span", "", "Aucun contexte sélectionné");
+    this.#streamLabel = el("span", "stream-pill", streamDot, this.#streamText);
     this.#navigation = el("nav", "human-toolbar");
     const select = el("select", "human-route-select");
     select.setAttribute("aria-label", "Changer de page");
@@ -1050,10 +1183,12 @@ export class HumanDashboard {
     const skip = el("a", "skip-link", "Aller au contenu"); skip.href = "#human-content";
     this.#root.replaceChildren(skip, el("div", "app-shell human-shell",
       el("header", "topbar", el("div", "header-inner", this.#chrome.brand(),
-        el("div", "header-scope", this.#scopeLabel,
+        el("div", "header-scope", this.#contextPill,
           el("div", "header-scope-meta", this.#streamLabel, this.#orgLabel, this.#expiryLabel)),
-        el("div", "topbar-actions", this.#chrome.themeButton(), logout))),
+        el("div", "topbar-actions", cmdTrigger, this.#themeBtn, logout))),
       this.#navigation, el("div", "main-shell", this.#notice, this.#page)));
+    this.#palette?.destroy();
+    this.#palette = new CommandPalette({ container: this.#root, getItems: () => this.#paletteItems() });
   }
   #render() {
     if (this.#closed || !this.#page || !this.#notice || !this.#navigation) return;
@@ -1064,10 +1199,15 @@ export class HumanDashboard {
     const search = key === "human-register-search" ? active as HTMLInputElement : null;
     const range = search && search.selectionStart != null && search.selectionEnd != null
       ? [search.selectionStart, search.selectionEnd] as const : null;
+    const changeSending = this.#delegatedChange.phase === "sending";
     this.#scopeLabel!.replaceChildren(
       bdi(this.#identity?.display_name ?? "Compte personnel"),
       this.#context ? ` · ${modeName(this.#context)} · ${this.#context.tenant_id}` : "",
     );
+    if (this.#contextPill) {
+      this.#contextPill.disabled = !this.#context || changeSending;
+      this.#contextPill.title = this.#context ? "Cliquer pour changer de contexte actif" : "Sélectionnez un contexte ci-dessous";
+    }
     if (this.#orgLabel) {
       if (this.#context) {
         this.#orgLabel.hidden = false;
@@ -1082,7 +1222,9 @@ export class HumanDashboard {
       }
     }
     const readStatus = this.#api.readBudgetStopped ? "Lecture automatique suspendue" : this.#streamStatus;
-    this.#streamLabel!.textContent = this.#context ? readStatus : "Aucun contexte sélectionné";
+    this.#streamText!.textContent = this.#context ? readStatus : "Aucun contexte sélectionné";
+    this.#streamLabel!.dataset.stream = this.#api.readBudgetStopped ? "retrying" :
+      this.#context && this.#mode === "journal" ? "live" : "idle";
     this.#navigation.setAttribute("aria-label", this.#context?.mode === "administration" ? "Espace d’administration" :
       this.#context ? "Espace personnel" : "Choix du contexte");
     this.#updateExpiryLabel();
@@ -1111,7 +1253,6 @@ export class HumanDashboard {
     }
     this.#notice.hidden = !message;
     if (this.#notice.textContent !== message) this.#notice.textContent = message;
-    const changeSending = this.#delegatedChange.phase === "sending";
     // Grouped navigation: Contextes | Pilotage | Registres | Admin. No permanently disabled Événements tab.
     const rawGroups: DashboardMode[][] = [
       ["contexts"],
@@ -1120,12 +1261,6 @@ export class HumanDashboard {
       ADMIN_MODES.filter((mode) => this.#adminState(mode)),
     ];
     const groups = rawGroups.filter((group) => group.length > 0);
-    const labelFor = (mode: DashboardMode) => ({
-      contexts: "Contextes", overview: this.#context?.mode === "administration" ? "Vue 360°" : "Mon espace",
-      memberships: "Utilisateurs", usage: "Quotas et usage", configuration: "Configuration",
-      supervision: "Supervision", journal: "Journal", sessions: "Sessions",
-      resources: "Ressources", events: "Événements", brokers: "Brokers", workers: "Workers",
-    }[mode]);
     const nav: HTMLButtonElement[] = [];
     const navChildren: HTMLElement[] = [];
     groups.forEach((group, groupIndex) => {
@@ -1135,9 +1270,11 @@ export class HumanDashboard {
         navChildren.push(sep);
       }
       for (const mode of group) {
-        const node = action(labelFor(mode), `human-nav-${mode}`, () => this.#openView(mode),
-          changeSending || mode === "resources" && !this.#canResources());
-        node.value = mode; node.className = "button human-tab";
+        const label = this.#labelForMode(mode);
+        const node = button(label, "button human-tab", () => this.#openView(mode), NAV_ICON[mode]);
+        node.dataset.focusKey = `human-nav-${mode}`;
+        node.disabled = changeSending || mode === "resources" && !this.#canResources();
+        node.value = mode;
         if (mode === this.#mode) node.setAttribute("aria-current", "page");
         nav.push(node);
         navChildren.push(node);
@@ -1151,11 +1288,13 @@ export class HumanDashboard {
     row.addEventListener("scroll", () => this.#markNavigation(), { passive: true });
     // While the accesses or the unified view are read, « Actualiser » stays focusable: unavailable, it ignores
     // activation and keeps the focus, so that the same key asks again once that read ended.
-    const refresh = action("Actualiser", "human-refresh", () => {
+    const refresh = button("Actualiser", "button button-secondary", () => {
       if (this.#refreshReading()) return;
       if (this.#mode === "contexts") void this.#loadIdentity();
       else this.#refreshActive(false);
-    }, this.#api.readBudgetStopped || this.#mode === "brokers" && this.#brokerForbidden || this.#mode === "workers" && this.#workerForbidden);
+    }, "refresh");
+    refresh.dataset.focusKey = "human-refresh";
+    refresh.disabled = this.#api.readBudgetStopped || this.#mode === "brokers" && this.#brokerForbidden || this.#mode === "workers" && this.#workerForbidden;
     refresh.setAttribute("aria-disabled", String(refresh.disabled || this.#refreshReading()));
     const select = this.#pageSelect!;
     const optionState = JSON.stringify(nav.map((tab) => [tab.value, tab.textContent, tab.disabled]));

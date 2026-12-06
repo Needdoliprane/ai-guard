@@ -30,8 +30,10 @@ export function buildIdentityFooter(frontend: FrontendIdentity, request: typeof 
   const summaryText = el("span", "build-summary-state");
   const dots = el("span", "build-dots", dot("Interface", "match"), dot("Dashboard", "unknown"), dot("Gateway", "unknown"));
   dots.setAttribute("aria-hidden", "true");
+  const sep = el("span", "build-summary-sep", "·");
+  sep.setAttribute("aria-hidden", "true");
   const summary = el("summary", "build-summary", el("strong", "", `ai-guard ${frontend.version}`),
-    dots, el("span", "build-summary-id", `Build : ${frontend.build.id ?? "inconnu"}`), summaryText);
+    dots, el("span", "build-summary-id", `Build : ${frontend.build.id ?? "inconnu"}`), sep, summaryText);
   const rows = el("dl", "build-rows");
   const announcement = el("p", "sr-only");
   announcement.setAttribute("role", "status");

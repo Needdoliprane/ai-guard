@@ -1,15 +1,15 @@
 // Vue 360° / Mon espace: one summary of the selected context, read from the Rust control.
 // Every value comes from one transaction of the control; the view adds no count, never shows an unread or
 // refused section as zero, and keeps the last summary dated and marked stale when a later read fails.
-import { el, type Child } from "./dom.ts";
+import { el, icon, type Child } from "./dom.ts";
 import "./overview.css";
-import { fractionBar, quotaMeters, segmentedBar, skeletonBlock, thresholdLevel, type SegmentItem } from "./overview-chart.ts";
+import { bigIntRatio, fractionBar, quotaMeters, radialDonut, radialGauge, segmentedBar, skeletonBlock, thresholdLevel, type GaugeLevel, type SegmentItem } from "./overview-chart.ts";
 import { formatDate } from "./format.ts";
 import type { HumanContext } from "./human-model.ts";
 import { HumanApiError, HumanSuperseded } from "./human-api.ts";
 import { translateControlError, translateControlMessage } from "./human-messages.ts";
 import {
-  BROKER_STATES, DECISION_OUTCOMES, MEMBERSHIP_STATES, RESOURCE_KINDS, SUMMARY_WINDOWS, WORKER_STATES, countOf, grouped, perSecond,
+  BROKER_STATES, DECISION_OUTCOMES, MEMBERSHIP_STATES, RESOURCE_KINDS, SUMMARY_WINDOWS, WORKER_STATES, countOf, gibibytes, grouped, perSecond,
   type AttentionKind, type Counts, type HumanSummary, type LedgerRow, type SummaryQuota, type SummarySection, type SummaryWindow, type SummaryUnavailable,
 } from "./summary-model.ts";
 
@@ -37,6 +37,8 @@ export interface OverviewHost {
    *  the view reads again with its own authorization, so a link never carries a value or a right. */
   openLedger?: (row: LedgerRow, period?: HumanSummary["period"] | null) => void;
   canOpenLedger?: (row: LedgerRow) => boolean;
+  /** Opens the Sessions destination when this context grants and serves launch or conversation. */
+  openSessions?: (() => void) | null;
   /** When hosted inside HumanDashboard, the shell toolbar already provides #human-refresh. */
   hideRefresh?: boolean;
   focusRefresh?: () => void;
@@ -129,7 +131,7 @@ export class OverviewView {
   #controller: AbortController | null = null; #timer: ReturnType<typeof setTimeout> | undefined; #closed = false;
   #announce = el("p", "sr-only"); #said = "";
   #toolbar = el("div", "ov-toolbar"); #status = el("div", "ov-status"); #body = el("div", "ov-body");
-  #refresh = el("button", "button button-secondary", "Actualiser la synthèse");
+  #refresh = el("button", "button button-quiet ov-refresh-btn", icon("refresh"), "Actualiser la synthèse");
   #periodSelect: HTMLSelectElement | null = null;
   #periodPills: HTMLButtonElement[] = [];
 
@@ -315,7 +317,8 @@ export class OverviewView {
       const running = BigInt(countOf(workers.data.by_state, "running") ?? "0");
       const inDoubt = BigInt(countOf(workers.data.by_state, "in_doubt") ?? "0");
       cards.push(el("article", "ov-kpi-card",
-        el("div", "ov-kpi-top", el("span", "ov-kpi-label", "Workers"),
+        el("div", "ov-kpi-top",
+          el("span", "ov-kpi-label", icon("workers"), "Workers"),
           inDoubt > 0n ? badge(`${grouped(inDoubt.toString())} incertain${inDoubt > 1n ? "s" : ""}`, "amber") :
             badge(`${grouped(workers.data.quota_held)} quota`, "neutral")),
         el("strong", "ov-kpi-value mono", grouped(total.toString())),
@@ -323,7 +326,7 @@ export class OverviewView {
         segmentedBar(`Workers · ${grouped(total.toString())} total`, segs, 6)));
     } else {
       cards.push(el("article", "ov-kpi-card ov-kpi-muted",
-        el("div", "ov-kpi-top", el("span", "ov-kpi-label", "Workers"), badge(workers.status === "not_granted" ? "Non accordé" : "Indisponible")),
+        el("div", "ov-kpi-top", el("span", "ov-kpi-label", icon("workers"), "Workers"), badge(workers.status === "not_granted" ? "Non accordé" : "Indisponible")),
         el("strong", "ov-kpi-value mono", "—"),
         el("span", "ov-kpi-sub", workers.status === "not_granted" ? "Aucune lecture émise" : "Hors budget de synthèse")));
     }
@@ -335,21 +338,21 @@ export class OverviewView {
       const review = BigInt(countOf(decisions.data.by_outcome, "review") ?? "0");
       const deny = BigInt(countOf(decisions.data.by_outcome, "deny") ?? "0");
       const total = allow + review + deny;
-      const allowPct = total > 0n ? `${(allow * 100n / total).toString()}\u00a0%` : "—";
+      const allowPct = total > 0n ? `${(allow * 100n / total).toString()}%` : "—";
       const segs: SegmentItem[] = [
         { key: "allow", label: "Autorisées", count: allow, tone: "teal" },
         { key: "review", label: "À revoir", count: review, tone: "amber" },
         { key: "deny", label: "Refusées", count: deny, tone: "red" },
       ];
       cards.push(el("article", "ov-kpi-card",
-        el("div", "ov-kpi-top", el("span", "ov-kpi-label", `Décisions · ${windowShort[summary.period.window]}`),
+        el("div", "ov-kpi-top", el("span", "ov-kpi-label", icon("journal"), `Décisions · ${windowShort[summary.period.window]}`),
           deny > 0n ? badge(`${grouped(deny.toString())} refus`, "red") : badge(allowPct, total > 0n ? "teal" : "neutral")),
         el("strong", "ov-kpi-value mono", grouped(total.toString())),
         el("span", "ov-kpi-sub", total === 0n ? "Aucune décision sur la période" : `${allowPct} autorisées · ${grouped(review.toString())} à revoir`),
         segmentedBar(`Décisions · ${grouped(total.toString())} sur ${windowLabel[summary.period.window]}`, segs, 6)));
     } else {
       cards.push(el("article", "ov-kpi-card ov-kpi-muted",
-        el("div", "ov-kpi-top", el("span", "ov-kpi-label", "Décisions"), badge(decisions.status === "not_granted" ? "Non accordé" : "Indisponible")),
+        el("div", "ov-kpi-top", el("span", "ov-kpi-label", icon("journal"), "Décisions"), badge(decisions.status === "not_granted" ? "Non accordé" : "Indisponible")),
         el("strong", "ov-kpi-value mono", "—"),
         el("span", "ov-kpi-sub", decisions.status === "not_granted" ? "Aucune lecture émise" : "Hors budget de synthèse")));
     }
@@ -369,7 +372,7 @@ export class OverviewView {
         { key: "bad", label: "Expiré/révoqué", count: bad, tone: "red" },
       ];
       cards.push(el("article", "ov-kpi-card",
-        el("div", "ov-kpi-top", el("span", "ov-kpi-label", "Brokers"),
+        el("div", "ov-kpi-top", el("span", "ov-kpi-label", icon("brokers"), "Brokers"),
           stale + bad > 0n ? badge(`${grouped((stale + bad).toString())} alerte`, "amber") :
             badge(total > 0n ? "Baux sains" : "Aucun", total > 0n ? "teal" : "neutral")),
         el("strong", "ov-kpi-value mono", total === 0n ? "0" : `${grouped(current.toString())}/${grouped(total.toString())}`),
@@ -377,7 +380,7 @@ export class OverviewView {
         segmentedBar(`Brokers · ${grouped(current.toString())} courants sur ${grouped(total.toString())}`, segs, 6)));
     } else {
       cards.push(el("article", "ov-kpi-card ov-kpi-muted",
-        el("div", "ov-kpi-top", el("span", "ov-kpi-label", "Brokers"), badge(brokers.status === "not_granted" ? "Non accordé" : "Indisponible")),
+        el("div", "ov-kpi-top", el("span", "ov-kpi-label", icon("brokers"), "Brokers"), badge(brokers.status === "not_granted" ? "Non accordé" : "Indisponible")),
         el("strong", "ov-kpi-value mono", "—"),
         el("span", "ov-kpi-sub", brokers.status === "not_granted" ? "Aucune lecture émise" : "Hors budget de synthèse")));
     }
@@ -389,19 +392,217 @@ export class OverviewView {
       const level = peak.exceeded || peak.zeroLimit ? "danger" : thresholdLevel(peak.held, peak.max);
       const tone = level === "danger" ? "red" : level === "warn" ? "amber" : "teal";
       cards.push(el("article", "ov-kpi-card",
-        el("div", "ov-kpi-top", el("span", "ov-kpi-label", "Pic de quota"),
+        el("div", "ov-kpi-top", el("span", "ov-kpi-label", icon("quotas"), "Pic de quota"),
           badge(peak.exceeded ? "Dépassé" : peak.zeroLimit ? "Plafond nul" : peak.label, tone)),
-        el("strong", "ov-kpi-value mono", peak.pct !== null ? `${peak.pct.toString()}\u00a0%` : "—"),
+        peak.pct !== null
+          ? el("strong", "ov-kpi-value mono", peak.pct.toString(), el("span", "ov-kpi-unit", "%"))
+          : el("strong", "ov-kpi-value mono", "—"),
         el("span", "ov-kpi-sub", peak.exceeded ? `Plafond ${peak.label} dépassé` : peak.zeroLimit ? "Plafond à zéro" : `Dimension la plus chargée · ${peak.label}`),
-        peak.pct !== null ? fractionBar(`Pic de quota ${peak.label} · ${peak.pct.toString()} %`, peak.held, peak.max, level) : null));
+        peak.pct !== null ? fractionBar(`Pic de quota ${peak.label} · ${peak.pct.toString()}%`, peak.held, peak.max, level) : null));
     } else {
       cards.push(el("article", "ov-kpi-card ov-kpi-muted",
-        el("div", "ov-kpi-top", el("span", "ov-kpi-label", "Pic de quota"), badge(quota.status === "not_granted" ? "Non accordé" : "Indisponible")),
+        el("div", "ov-kpi-top", el("span", "ov-kpi-label", icon("quotas"), "Pic de quota"), badge(quota.status === "not_granted" ? "Non accordé" : "Indisponible")),
         el("strong", "ov-kpi-value mono", "—"),
         el("span", "ov-kpi-sub", quota.status === "not_granted" ? "Aucune lecture émise" : "Hors budget de synthèse")));
     }
 
     return el("section", "ov-kpi-strip", ...cards);
+  }
+  #bentoLink(key: LedgerRow, label: string): HTMLButtonElement | null {
+    const open = this.#host.openLedger;
+    if (!open || this.#host.canOpenLedger?.(key) !== true) return null;
+    const btn = el("button", "button button-quiet ov-bento-link", `${label} →`);
+    btn.type = "button";
+    btn.dataset.focusKey = `ov-bento-open-${key}`;
+    btn.dataset.bentoOpen = key;
+    btn.addEventListener("click", () => {
+      if (!this.#closed && this.#host.canOpenLedger?.(key) === true) open(key, this.#summary?.period ?? null);
+    });
+    return btn;
+  }
+  #quotaRadialGauge(label: string, heldRaw: string, maxRaw: string, unit: string, memory: boolean): HTMLElement {
+    const held = BigInt(heldRaw), max = BigInt(maxRaw);
+    const fmt = (raw: string) => memory
+      ? (BigInt(raw) > 0n && gibibytes(raw) === gibibytes("0") ? "< 0,1 Gio" : gibibytes(raw))
+      : grouped(raw);
+    const exactAria = `${label} : ${grouped(heldRaw)} sur ${grouped(maxRaw)} ${unit}`;
+    if (max <= 0n) {
+      return radialGauge(null, label, "—", "Plafond nul", "danger", `${exactAria} · plafond nul`);
+    }
+    if (held > max) {
+      return radialGauge(1, label, ">100%", `${fmt(heldRaw)} / ${fmt(maxRaw)}`, "danger", `${exactAria} · plafond dépassé`);
+    }
+    const pct = (held * 100n / max).toString();
+    const level: GaugeLevel = thresholdLevel(held, max);
+    return radialGauge(bigIntRatio(held, max), label, `${pct}%`, `${fmt(heldRaw)} / ${fmt(maxRaw)}`, level, `${exactAria} (${pct}%)`);
+  }
+  #bentoRow(summary: HumanSummary): HTMLElement {
+    // Card A — Décisions d'audit (radialDonut + 2-col legend + journal jump)
+    const decisions = summary.sections.decisions;
+    const decCard = el("article", "panel ov-bento-card");
+    decCard.dataset.bentoCard = "decisions";
+    decCard.append(el("div", "ov-bento-head",
+      el("div", "ov-bento-title", icon("journal"), el("h3", "", "Décisions d’audit"), badge(windowShort[summary.period.window], "neutral")),
+      this.#bentoLink("decisions", "Ouvrir le journal")));
+    if (decisions.status === "ready") {
+      const allow = BigInt(countOf(decisions.data.by_outcome, "allow") ?? "0");
+      const review = BigInt(countOf(decisions.data.by_outcome, "review") ?? "0");
+      const deny = BigInt(countOf(decisions.data.by_outcome, "deny") ?? "0");
+      const other = Object.entries(decisions.data.by_outcome)
+        .filter(([k]) => k !== "allow" && k !== "review" && k !== "deny")
+        .reduce((s, [, v]) => s + (v ? BigInt(v) : 0n), 0n);
+      const total = allow + review + deny + other;
+      const segs: SegmentItem[] = [
+        { key: "allow", label: "Autorisé", count: allow, tone: "teal" },
+        { key: "review", label: "À examiner", count: review, tone: "amber" },
+        { key: "deny", label: "Refusé", count: deny, tone: "red" },
+        ...(other > 0n ? [{ key: "other", label: "Autres", count: other, tone: "muted" as const }] : []),
+      ];
+      const donut = radialDonut(
+        segs,
+        grouped(total.toString()),
+        total === 0n ? "aucune" : "décisions",
+        `Décisions d’audit (${windowLabel[summary.period.window]}) : ${segs.map((s) => `${s.label} ${grouped(s.count.toString())}`).join(", ")}`,
+      );
+      const legend = el("ul", "ov-donut-legend", ...segs.map((seg) => {
+        const share = total > 0n ? `${(seg.count * 100n / total).toString()}%` : "—";
+        return el("li", "",
+          el("span", "ov-donut-legend-left", el("span", `seg-swatch seg-swatch-${seg.tone}`), el("span", "", seg.label)),
+          el("span", "mono ov-donut-legend-val", grouped(seg.count.toString()), el("small", "muted", ` · ${share}`)));
+      }));
+      decCard.append(el("div", "ov-donut-layout", donut, legend));
+      if (!decisions.data.complete) {
+        decCard.append(el("p", "muted ov-note", "Couverture partielle · budget des 20\u202f000 dernières entrées."));
+      }
+    } else {
+      const stateText = decisions.status === "not_granted" ? "Non accordé" : "Indisponible";
+      decCard.append(
+        el("div", "ov-donut-layout",
+          radialDonut([], "—", stateText.toLowerCase(), `Décisions d’audit · ${stateText}`),
+          el("p", "muted ov-bento-empty", decisions.status === "not_granted" ? "Aucune lecture émise pour ce contexte." : unavailableText[decisions.code])));
+    }
+
+    // Card B — Quotas & Capacité (4 radialGauge 240° SVG gauges + Hors facturation pill + link)
+    const quota = summary.sections.quota;
+    const usage = summary.sections.usage;
+    const quotaCard = el("article", "panel ov-bento-card");
+    quotaCard.dataset.bentoCard = "quota";
+    quotaCard.append(el("div", "ov-bento-head",
+      el("div", "ov-bento-title", icon("quotas"), el("h3", "", "Quotas & Capacité"), badge("Hors facturation", "neutral")),
+      this.#bentoLink("quota", "Quotas et usage")));
+    if (quota.status === "ready") {
+      const durationGauge = usage.status === "ready"
+        ? (() => {
+          const secs = perSecond(usage.data.duration_ns);
+          const shown = secs === "0" && usage.data.duration_ns !== "0" ? "< 1 s" : `${grouped(secs)} s`;
+          return radialGauge(null, "Durée", shown, `${grouped(usage.data.allocations)} alloc. · ${windowShort[summary.period.window]}`,
+            "unknown", `Usage observé : ${shown} sur ${grouped(usage.data.allocations)} allocations terminales`);
+        })()
+        : radialGauge(null, "Durée", "—", usage.status === "not_granted" ? "Usage non accordé" : "Usage indisponible",
+          "unknown", "Durée observée indisponible");
+      quotaCard.append(el("div", "ov-bento-gauges",
+        this.#quotaRadialGauge("Workers", quota.data.held_workers, quota.data.max_active_workers, "workers", false),
+        this.#quotaRadialGauge("CPU", quota.data.held_cpu_millis, quota.data.max_cpu_millis, "milliCPU", false),
+        this.#quotaRadialGauge("RAM", quota.data.held_memory_bytes, quota.data.max_memory_bytes, "octets", true),
+        durationGauge));
+    } else {
+      const stateText = quota.status === "not_granted" ? "Non accordé" : "Indisponible";
+      quotaCard.append(el("div", "ov-donut-layout",
+        radialGauge(null, "Quotas", "—", stateText, "unknown", `Quotas · ${stateText}`),
+        el("p", "muted ov-bento-empty", quota.status === "not_granted" ? "Aucune lecture émise pour ce contexte." : unavailableText[quota.code])));
+    }
+
+    // Card C — Flotte & Ressources (stacked segmented strips + status pills + 1-click links)
+    const fleetCard = el("article", "panel ov-bento-card");
+    fleetCard.dataset.bentoCard = "fleet";
+    const sessionsJump = this.#host.openSessions ? (() => {
+      const btn = el("button", "button button-quiet ov-bento-link", "Sessions →");
+      btn.type = "button";
+      btn.dataset.focusKey = "ov-bento-open-sessions";
+      btn.dataset.bentoOpen = "sessions";
+      btn.addEventListener("click", () => { if (!this.#closed) this.#host.openSessions?.(); });
+      return btn;
+    })() : null;
+    fleetCard.append(el("div", "ov-bento-head",
+      el("div", "ov-bento-title", icon("supervision"), el("h3", "", "Flotte & Ressources")),
+      sessionsJump));
+
+    const fleetRows = el("div", "ov-fleet-rows");
+
+    // C1. Brokers strip
+    const brokers = summary.sections.brokers;
+    if (brokers.status === "ready") {
+      const current = BigInt(countOf(brokers.data.by_state, "current") ?? "0");
+      const stale = BigInt(countOf(brokers.data.by_state, "stale") ?? "0");
+      const unseen = BigInt(countOf(brokers.data.by_state, "unseen") ?? "0");
+      const bad = sumKnown(brokers.data.by_state, ["expired", "revoked", "clock_uncertain"]);
+      const total = current + stale + unseen + bad;
+      const segs: SegmentItem[] = [
+        { key: "current", label: "Courant", count: current, tone: "teal" },
+        { key: "stale", label: "Périmé", count: stale, tone: "amber" },
+        { key: "unseen", label: "Sans signal", count: unseen, tone: "muted" },
+        { key: "bad", label: "Alerte", count: bad, tone: "red" },
+      ];
+      fleetRows.append(el("div", "ov-fleet-row",
+        el("div", "ov-fleet-row-head",
+          el("span", "ov-fleet-row-name", icon("brokers"), el("strong", "", "Brokers"),
+            badge(total === 0n ? "0" : `${grouped(current.toString())}/${grouped(total.toString())} sains`, stale + bad > 0n ? "amber" : total > 0n ? "teal" : "neutral")),
+          this.#bentoLink("brokers", "Brokers")),
+        segmentedBar(`Brokers · ${grouped(total.toString())} total`, segs, 7)));
+    } else {
+      fleetRows.append(el("div", "ov-fleet-row",
+        el("div", "ov-fleet-row-head",
+          el("span", "ov-fleet-row-name", icon("brokers"), el("strong", "", "Brokers"),
+            badge(brokers.status === "not_granted" ? "Non accordé" : "Indisponible")),
+          this.#bentoLink("brokers", "Brokers"))));
+    }
+
+    // C2. Workers strip
+    const workers = summary.sections.workers;
+    if (workers.status === "ready") {
+      const segs = workerSegments(workers.data.by_state);
+      const total = segs.reduce((s, item) => s + item.count, 0n);
+      const inDoubt = BigInt(countOf(workers.data.by_state, "in_doubt") ?? "0");
+      fleetRows.append(el("div", "ov-fleet-row",
+        el("div", "ov-fleet-row-head",
+          el("span", "ov-fleet-row-name", icon("workers"), el("strong", "", "Workers"),
+            badge(`${grouped(total.toString())} total`, inDoubt > 0n ? "amber" : total > 0n ? "teal" : "neutral")),
+          this.#bentoLink("workers", "Supervision")),
+        segmentedBar(`Workers · ${grouped(total.toString())} total`, segs, 7)));
+    } else {
+      fleetRows.append(el("div", "ov-fleet-row",
+        el("div", "ov-fleet-row-head",
+          el("span", "ov-fleet-row-name", icon("workers"), el("strong", "", "Workers"),
+            badge(workers.status === "not_granted" ? "Non accordé" : "Indisponible")),
+          this.#bentoLink("workers", "Supervision"))));
+    }
+
+    // C3. Resources strip
+    const resources = summary.sections.resources;
+    if (resources.status === "ready") {
+      const segs: SegmentItem[] = [
+        { key: "session", label: "Sessions", count: BigInt(countOf(resources.data.by_kind, "session") ?? "0"), tone: "teal" },
+        { key: "agent", label: "Agents", count: BigInt(countOf(resources.data.by_kind, "agent") ?? "0"), tone: "blue" },
+        { key: "sandbox", label: "Sandboxes", count: BigInt(countOf(resources.data.by_kind, "sandbox") ?? "0"), tone: "amber" },
+        { key: "project", label: "Projets", count: BigInt(countOf(resources.data.by_kind, "project") ?? "0"), tone: "muted" },
+      ];
+      const total = segs.reduce((s, item) => s + item.count, 0n);
+      fleetRows.append(el("div", "ov-fleet-row",
+        el("div", "ov-fleet-row-head",
+          el("span", "ov-fleet-row-name", icon("resources"), el("strong", "", "Ressources"),
+            badge(`${grouped(total.toString())} autorisées`, total > 0n ? "blue" : "neutral")),
+          this.#bentoLink("resources", "Ressources")),
+        segmentedBar(`Ressources · ${grouped(total.toString())} autorisées`, segs, 7)));
+    } else {
+      fleetRows.append(el("div", "ov-fleet-row",
+        el("div", "ov-fleet-row-head",
+          el("span", "ov-fleet-row-name", icon("resources"), el("strong", "", "Ressources"),
+            badge(resources.status === "not_granted" ? "Non accordé" : "Indisponible")),
+          this.#bentoLink("resources", "Ressources"))));
+    }
+
+    fleetCard.append(fleetRows);
+    return el("section", "ov-bento-grid", decCard, quotaCard, fleetCard);
   }
   #sections(summary: HumanSummary): HTMLElement[] {
     const administration = summary.mode === "administration";
@@ -428,8 +629,20 @@ export class OverviewView {
       const known = order.filter((key) => countOf(counts, key) !== null);
       const zeros = known.filter((key) => counts[key] === "0");
       if (zeros.length < 2) return known.map((key) => stat(counts[key]!, labels[key]!));
-      const values = known.filter((key) => counts[key] !== "0").map((key) => stat(counts[key]!, labels[key]!));
-      values.push(el("span", "ov-zero-states", `À zéro · ${zeros.map((key) => labels[key]!).join(" · ")}`));
+      const values: HTMLElement[] = known.filter((key) => counts[key] !== "0").map((key) => stat(counts[key]!, labels[key]!));
+      const zeroText = `À zéro · ${zeros.map((key) => labels[key]!).join(" · ")}`;
+      if (zeros.length >= 4) {
+        const disclosure = el("details", "ov-zero-disclosure",
+          el("summary", "", `+${zeros.length} états à zéro`),
+          el("span", "ov-zero-states", zeroText));
+        if (!values.length) {
+          values.push(el("div", "ov-zero-row", badge("0 actif", "neutral"), disclosure));
+        } else {
+          values.push(disclosure);
+        }
+      } else {
+        values.push(el("span", "ov-zero-states", zeroText));
+      }
       return values;
     };
     row("memberships", "Utilisateurs", summary.sections.memberships, (data) => [
@@ -460,11 +673,16 @@ export class OverviewView {
 
     const attention = summary.sections.attention;
     const hasAlerts = attention.status === "ready" && attention.data.items.length > 0;
+    const ledgerPanel = el("section", "panel ov-panel ov-ledger-panel",
+      el("div", "ov-ledger-head",
+        el("h2", "ov-table-heading", title),
+        el("p", "ov-table-subtitle", "Détail par source & provenance")),
+      scrollRegion(table, `Tableau « ${title} », défilement horizontal`));
     const sections: HTMLElement[] = [
-      this.#heroStrip(summary),
       ...(hasAlerts ? [this.#attention(attention.data, true)] : []),
-      el("h2", "ov-table-heading", title),
-      scrollRegion(table, `Tableau « ${title} », défilement horizontal`),
+      this.#heroStrip(summary),
+      this.#bentoRow(summary),
+      ledgerPanel,
     ];
     const workers = summary.sections.workers;
     if (workers.status === "ready" && workers.data.groups.length) sections.push(this.#groups(workers.data));
@@ -477,7 +695,9 @@ export class OverviewView {
     if (!open || this.#host.canOpenLedger?.(key) !== true) {
       return el("span", "muted", "—", el("span", "sr-only", "Aucune vue détaillée offerte"));
     }
-    const button = el("button", "button button-quiet", ledgerAction[key]);
+    const arrow = el("span", "ov-ledger-arrow", "→");
+    arrow.setAttribute("aria-hidden", "true");
+    const button = el("button", "button button-quiet ov-ledger-chip", ledgerAction[key], arrow);
     button.type = "button"; button.dataset.focusKey = `ov-open-ledger-${key}`; button.dataset.ledgerOpen = key;
     button.setAttribute("aria-label", `${ledgerAction[key]} · ${label}`);
     button.addEventListener("click", () => { if (!this.#closed && this.#host.canOpenLedger?.(key) === true) open(key, this.#summary?.period ?? null); });
