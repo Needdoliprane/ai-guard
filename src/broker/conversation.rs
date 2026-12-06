@@ -99,14 +99,20 @@ impl<T> Default for PendingPredecessor<T> {
 
 impl<T> PendingPredecessor<T> {
     fn install(&self, predecessor: Arc<T>) -> anyhow::Result<()> {
-        let mut slot = self.slot.lock().expect("conversation predecessor");
+        let mut slot = self
+            .slot
+            .lock()
+            .map_err(|_| anyhow::anyhow!("conversation predecessor lock poisoned"))?;
         anyhow::ensure!(slot.is_none(), "previous conversation reap is pending");
         *slot = Some(predecessor);
         Ok(())
     }
 
     fn reap(&self, reap: impl FnOnce(&T) -> anyhow::Result<()>) -> anyhow::Result<()> {
-        let mut slot = self.slot.lock().expect("conversation predecessor");
+        let mut slot = self
+            .slot
+            .lock()
+            .map_err(|_| anyhow::anyhow!("conversation predecessor lock poisoned"))?;
         let Some(predecessor) = slot.as_ref() else {
             return Ok(());
         };

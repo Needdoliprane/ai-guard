@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.99"
 description = "Local container sandbox and verifiable agent supervision"
 license = "Apache-2.0"
+repository = "https://github.com/Needdoliprane/ai-guard"
+homepage = "https://github.com/Needdoliprane/ai-guard"
+readme = "README.md"
 publish = false
 default-run = "agentsandbox"
 

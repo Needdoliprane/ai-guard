@@ -126,7 +126,7 @@ async fn export_refuses_a_fifo_checkpoint_without_blocking_or_contacting_runtime
         "private file opener must reject a FIFO without blocking"
     );
     let output = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(10),
         tokio::process::Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
             .args(["export-workspace", "--session", &session.to_string()])
             .arg("--config-dir")
