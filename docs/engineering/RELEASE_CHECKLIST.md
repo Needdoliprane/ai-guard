@@ -141,7 +141,9 @@ en code 0 et ne conserve que l'avertissement informatif `chrono` non maintenu
 (RUSTSEC-2026-0543), qui reste ouvert. `cargo-audit 0.23` lit
 `.cargo/audit.toml` ou `~/.cargo/audit.toml`, pas un `audit.toml` à la racine.
 Mise à jour du 5–6 décembre 2026 (`408882ba`, Cible A, `337` crates liées, `348`
-entrées `Cargo.lock`) : l'avertissement `pin-project-lite 0.2.17` (yanked) relevé
+entrées `Cargo.lock` ; branche superset Cible C `feat/unleash-guard-v1` : `339`
+crates liées, `350` entrées `Cargo.lock` incluant `serde_jcs 0.2.0` et
+`ryu-js 0.2.2`) : l'avertissement `pin-project-lite 0.2.17` (yanked) relevé
 au 5 décembre a été soldé par la mise à niveau vers `pin-project-lite 0.2.19`
 (`0` vulnérabilité, `0` crate yanked hors avertissement informatif `chrono` et
 exception bornée `RUSTSEC-2023-0071`). Le job `dependency-audit` sur `main`

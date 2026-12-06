@@ -1,22 +1,26 @@
-# Intégration Unleash ↔ AI-Guard (`GuardPort v1` / `EXT-GUARD`)
+# Unleash ↔ AI-Guard Integration (`GuardPort v1` / `EXT-GUARD`)
 
-Ce document décrit le contrat HTTP/TLS, le modèle de sécurité, l'exploitation et les limites connues de la façade **Unleash GuardPort v1 / v1.1** (`EXT-GUARD`) exposée par la passerelle `agentsandbox gateway`.
+[English](unleash-guard-v1.md) · [Français](unleash-guard-v1.fr.md)
 
-## 1. Coexistence avec les surfaces historiques
+This document specifies the HTTP/TLS contract, security model, operations, and explicit V1 limits of the **Unleash GuardPort v1 / v1.1** (`EXT-GUARD`) opt-in facade served by `agentsandbox gateway`.
 
-La façade dédiée `/v1/*` coexiste sans régression avec l'ensemble des surfaces existantes :
+## 1. Coexistence with V1 Surfaces
 
-- `/healthz` (sonde orchestrateur non authentifiée)
-- `/api/v1/decide` et `/api/decide` (décision commande `argv/cwd` historique)
-- `/api/v1/supervision/*`, `/api/v1/human/*`, `/api/v1/installations/{installation_id}/*` (supervision, sources humaines possédées et mode 2 AIFM-023)
+The dedicated `/v1/*` facade coexists cleanly alongside all active `agentsandbox gateway` surfaces in nominal V1 `owned_sources` mode:
 
-En mode `owned_sources` (mode nominal V1 de `agentsandbox gateway`), la façade `/v1/*` est **fermée par défaut (`404 Not Found`)** tant que `--guard-v1-config <fichier>` n'est pas fourni explicitement. Un préfixe optionnel (`--guard-v1-prefix /tenant-a` ou `path_prefix` dans le fichier de configuration) peut être monté en complément de `/v1/*`.
+- `/healthz`, `/api/v1/status`, `/api/v1/gateway/status` (orchestrator probe and public build identity)
+- `/api/v1/human/*`, `/auth/oidc/*`, `/api/v1/egress/policies/*`, `/api/v1/owned/brokers/*` (V1 nominative `owned_sources` control plane)
+- `/api/v1/installations/{installation_id}/*` (opt-in Mode 2 AIFM-023 surface, enabled only with `--aifm-config`)
 
-En mode autonome, le gateway renvoie un 404 vide, sans en-tête `Allow`, pour les deux familles désactivées. Cette fermeture intervient avant les vérifications d’origine du navigateur. Les routes actives gardent leur contrôle d’origine.
+*(V1 note: retired legacy routes `/api/v1/decide` and `/api/decide` return `503 identity_unavailable` in `owned_sources` mode; there is no `/api/v1/supervision/*` route — the Supervision UI reads `/api/v1/human/*` routes.)*
 
-## 2. Endpoints `/v1/*` et matrice d'autorisation
+In default V1 `owned_sources` mode, `/v1/*` is **closed by default (`404 Not Found`)** unless `--guard-v1-config <file>` is explicitly provided. An optional prefix (`--guard-v1-prefix /tenant-a` or `path_prefix` in config) may be mounted in addition to `/v1/*`.
 
-| Route | `Runner` | `Viewer` | Sans jeton |
+In standalone mode, the gateway returns an empty `404` without an `Allow` header for both disabled machine namespaces (`/v1/*` and `/api/v1/installations/*`). This closure executes before browser origin checks; active routes retain their origin enforcement.
+
+## 2. `/v1/*` Endpoints and Authorization Matrix
+
+| Route | `Runner` | `Viewer` | No token |
 |---|---|---|---|
 | `GET /v1/health` | `200` | `200` | `401 UNAUTHORIZED` |
 | `GET /v1/capabilities` | `200` | `200` | `401 UNAUTHORIZED` |
@@ -26,19 +30,19 @@ En mode autonome, le gateway renvoie un 404 vide, sans en-tête `Allow`, pour le
 | `GET /v1/policy/summary` | `200` | `200` | `401 UNAUTHORIZED` |
 | `GET /v1/audit/{audit_ref}` | `200` | `200` | `401 UNAUTHORIZED` |
 
-L'authentification Bearer et le contrôle éventuel du certificat mTLS s'exécutent **avant** la lecture du corps JSON et la résolution des paramètres de route. Le `tenant_id` provient exclusivement du jeton authentifié (jamais du payload). Le gateway refuse les attributs réservés `tenant`, `tenant_id` et `credential_role` avec `400 INVALID_REQUEST` avant tout enregistrement de décision.
+Bearer authentication and optional mTLS client certificate checks execute **before** reading the JSON body or resolving path parameters. `tenant_id` derives exclusively from the authenticated credential (never the request payload). Reserved attributes `tenant`, `tenant_id`, and `credential_role` are refused with `400 INVALID_REQUEST` before any decision is persisted.
 
-### Versionnement négocié (`v1` fermé vs `v1.1` étendu)
+### Negotiated Versioning (Closed `v1` vs Extended `v1.1`)
 
-- `x-unleash-guard-contract: unleash.guard.v1` (ou absent) : réponses strictement fermées sans aucun champ racine supplémentaire sur `GET /v1/health` (6 champs max) et `POST /v1/evaluate` (10 champs max), compatibles bit à bit avec `#[serde(deny_unknown_fields)]` dans `unleash-guard-adapter`.
-- `x-unleash-guard-contract: unleash.guard.v1.1` : enveloppe structurée étendue (`policy_revision`, `policy_digest`, `capabilities`, `subject`, `isolation_requirements`, `approval_resolution`, `reasons[]`, `audit_ref`, `request_hash`).
-- Toute version inconnue ou incohérente entre l'en-tête et `schema_version` renvoie `400 UNSUPPORTED_CONTRACT_VERSION`.
+- `x-unleash-guard-contract: unleash.guard.v1` (or omitted): strictly closed responses with zero extra root fields on `GET /v1/health` (max 6 fields) and `POST /v1/evaluate` (max 10 fields), bit-compatible with `#[serde(deny_unknown_fields)]` in `unleash-guard-adapter`.
+- `x-unleash-guard-contract: unleash.guard.v1.1`: extended structured envelope (`policy_revision`, `policy_digest`, `capabilities`, `subject`, `isolation_requirements`, `approval_resolution`, `reasons[]`, `audit_ref`, `request_hash`).
+- Any unknown or mismatched version between header and `schema_version` returns `400 UNSUPPORTED_CONTRACT_VERSION`.
 
-Les POST vérifient l’accord entre la version du corps et celle de l’en-tête. Les deux contrats ont des réponses distinctes pour `health` et `evaluate`. Les ressources communes conservent leur schéma v1 et leur domaine HMAC. Sur une route active, les paramètres de requête inattendus, une méthode non prise en charge et les refus HTTP du gateway donnent une erreur structurée. Le contrôle des rôles et du type de contenu précède la lecture des 256 Kio autorisés. Les échecs de négociation TLS interviennent avant HTTP. Une réponse HEAD ne contient aucun corps.
+`POST` endpoints verify agreement between body and header versions. Both contracts have distinct schemas for `health` and `evaluate`; shared resources preserve their v1 schema and HMAC domain. On active routes, unexpected query parameters, unsupported HTTP methods, and gateway HTTP rejections produce structured errors. Role and `Content-Type` checks precede reading the 256 KiB cap. TLS handshake failures occur before HTTP. `HEAD` responses carry an empty body.
 
-### Schémas JSON Draft 2020-12 et vecteurs cryptographiques
+### Draft 2020-12 JSON Schemas and Cryptographic Test Vectors
 
-Tous les schémas fermés (`additionalProperties: false`) et vecteurs canoniques RFC 8785 JCS + HMAC-SHA256 sont versionnés sous [`schemas/`](../schemas/) :
+All closed schemas (`additionalProperties: false`) and canonical RFC 8785 JCS + HMAC-SHA256 test vectors live under [`schemas/`](../schemas/):
 
 - [guard-v1-health.schema.json](../schemas/guard-v1-health.schema.json)
 - [guard-v1-capabilities.schema.json](../schemas/guard-v1-capabilities.schema.json)
@@ -52,11 +56,11 @@ Tous les schémas fermés (`additionalProperties: false`) et vecteurs canoniques
 - [guard-v1-error.schema.json](../schemas/guard-v1-error.schema.json)
 - [guard-v1-jcs-hmac-vectors.json](../schemas/guard-v1-jcs-hmac-vectors.json)
 
-Les deux côtés utilisent `serde_jcs 0.2.0` pour produire les octets à signer suivant le RFC 8785. Les nombres du protocole qui représentent une révision, un compteur ou un temps doivent rester des entiers exacts entre −(2⁵³−1) et 2⁵³−1. Une réponse historique hors de cet intervalle est refusée, que la signature HMAC soit activée ou non. Une échéance absente est omise du document signé. La forme signée de `deny` diffère ainsi de celle d’un `allow` avec une échéance.
+Both peers use `serde_jcs 0.2.0` to canonicalize signed bytes per RFC 8785. Integer protocol fields representing revisions, counters, or timestamps must remain exact integers in `[-(2^53 - 1), 2^53 - 1]`. Missing expiries are omitted from the signed payload (so `deny` signs differently from `allow` with an expiry).
 
-## 3. Transport TLS 1.2+ / TLS 1.3 et mTLS natif
+## 3. Native TLS 1.2+ / TLS 1.3 and mTLS Transport
 
-La passerelle `agentsandbox gateway` accepte désormais les drapeaux natifs `tokio-rustls` (sans dépendance OpenSSL système, TLS < 1.2 interdit) :
+`agentsandbox gateway` supports native `tokio-rustls` transport flags (zero system OpenSSL dependency; TLS < 1.2 forbidden):
 
 ```bash
 agentsandbox gateway \
@@ -71,13 +75,11 @@ agentsandbox gateway \
   --mtls-ca-cert /etc/ai-guard/pki/ca.crt
 ```
 
-- `--tls-cert` et `--tls-key` activent TLS 1.3 / TLS 1.2 sur le listener public.
-- `--mtls-ca-cert` active `WebPkiClientVerifier` obligatoire dès la poignée de main TLS : tout client sans certificat valide signé par cette CA est rejeté au niveau transport.
-- Si `mtls_allowed_identities` est défini pour un tenant dans `--guard-v1-config`, la passerelle vérifie que le certificat client présenté correspond par SAN DNS, SAN URI, CN ou empreinte `sha256:<64hex>` ; tout écart renvoie `403 MTLS_IDENTITY_MISMATCH`.
+- `--tls-cert` and `--tls-key` enable TLS 1.3 / TLS 1.2 on the public listener.
+- `--mtls-ca-cert` enforces `WebPkiClientVerifier` at the TLS handshake: clients without a valid certificate chained to this CA are rejected at transport level.
+- When `mtls_allowed_identities` is configured for a tenant in `--guard-v1-config`, the gateway matches the presented client certificate against SAN DNS, SAN URI, CN, or SHA-256 fingerprint (`sha256:<64hex>`); mismatches return `403 MTLS_IDENTITY_MISMATCH`.
 
-Le listener applique la même échéance à la négociation TLS et à la réception des en-têtes. Un arrêt demandé interrompt aussi une négociation en cours. Les identités DNS et URI restent distinctes lors de la lecture du certificat. Un CN issu d’un RDN multivalué ou encodé en BMPString est décodé avant comparaison avec la configuration du tenant.
-
-### Format de `--guard-v1-config`
+### `--guard-v1-config` Format
 
 ```json
 {
@@ -118,55 +120,34 @@ Le listener applique la même échéance à la négociation TLS et à la récept
 }
 ```
 
-Les fichiers secrets référencés (`hmac_key_file`, `runner_token_file`, `viewer_token_file`) sont lus par `control_fs::read_trusted_projected_file` et fusionnés dans le `Redactor` avant ouverture des bases SQLite.
+Referenced secret files (`hmac_key_file`, `runner_token_file`, `viewer_token_file`) are loaded via `control_fs::read_trusted_projected_file` and merged into the gateway `Redactor` **before** opening SQLite stores; `GatewayState::with_guard_v1` enforces fail-closed that `owned_sources` stores cover all GuardPort secrets.
 
-Les règles de chemin comparent des segments POSIX. Une racine et un nom voisin restent distincts. En profil ou isolation stricte, un inventaire de ressources incomplet impose une revue après vérification des refus obligatoires sur les ressources connues. Une adresse IPv6 avec port se note entre crochets. Le classement réseau porte sur le nom ou l’adresse déclarés. La décision sur une ressource ne prouve ni résolution DNS ni connexion effective. Le profil de modèle local accepte la valeur `local_only` d’Unleash et la valeur historique `local`.
+## 4. SQLite Storage, Genesis Activation, and Integrity (`Store::validate_schema`)
 
-## 4. Stockage SQLite, migration et intégrité (`Store::validate_schema`)
+AI-Guard uses its native **genesis-activated capability family** mechanism without destructive migrations across `user_version` 2..=16:
 
-AI-Guard utilise le mécanisme natif de **famille de capacités activée par événement genesis** (sans imposer de migration destructive ni casser les formats existants `user_version` 2..=16) :
+1. Until a tenant performs its first GuardPort v1 write, its SQLite schema stays completely unchanged.
+2. On the first `/v1/evaluate` or `/v1/revocations` write for a tenant, one atomic transaction appends `control.guard_v1.genesis` into the hash-chained `events` log, creates `guard_v1_meta`, `guard_v1_evaluations`, `guard_v1_revocations` + indexes, and writes the event and indexed projection.
+3. On subsequent opens and on every `GET /v1/audit/{audit_ref}`, `Store::validate_schema` validates exact table/index allowlists and row counts, `audit::control::validate_projections` replays events against projections, and `GET /v1/audit/{audit_ref}` runs `PRAGMA integrity_check` + full `prev_hash`/`hash` verification (`500 AUDIT_INTEGRITY_ERROR` on tampering, flipping `GET /v1/health` to `"unavailable"`).
 
-1. Tant qu'aucune écriture GuardPort v1 n'a eu lieu sur un tenant, son schéma SQLite reste strictement identique (aucune table ajoutée, aucune régression `validate_schema`).
-2. Lors de la première évaluation `/v1/evaluate` ou révocation `/v1/revocations` sur un tenant, une unique transaction atomique :
-   - ajoute l'événement chaîné `control.guard_v1.genesis` dans `events` (chaîne `agentsandbox:audit:v1\0`),
-   - crée les tables `guard_v1_meta`, `guard_v1_evaluations`, `guard_v1_revocations` et les index `guard_v1_evaluations_action`, `guard_v1_revocations_subject`,
-   - enregistre l'événement `control.guard_v1.evaluate` ou `control.guard_v1.revocation` dans `events` et sa projection indexée.
-3. À chaque ouverture ultérieure (ouverture possédée pour Store16, ouverture historique pour les formats qu’elle accepte) et à chaque `GET /v1/audit/{audit_ref}` :
-   - `Store::validate_schema` vérifie la liste blanche exacte des tables, index explicites et auto-index SQLite, la concordance `guard_v1_meta.genesis_seq/hash`, et l'égalité exacte du nombre de lignes entre `events` et les projections `guard_v1_*`.
-   - `audit::control::validate_projections` rejoue chaque événement `control.guard_v1.*` contre sa projection.
-   - `GET /v1/audit/{audit_ref}` exécute `PRAGMA integrity_check` et vérifie l'intégrité complète de la chaîne `prev_hash`/`hash` ; toute altération renvoie `500 AUDIT_INTEGRITY_ERROR` et fait passer `GET /v1/health` à `"status": "unavailable"`.
+## 5. Timeout Budgets (Unleash vs Jev) and Rate Limiting
 
-L’ouverture du Store rejoue les projections. Une lecture réutilise la validation du snapshot courant et la renouvelle après un changement détecté. La consultation du reçu contrôle aussi l’intégrité SQLite et la chaîne. Un Store occupé ou sans autorité de lecture entraîne une indisponibilité. Une incohérence d’audit constatée donne une erreur d’intégrité.
+- **Without remote Jev LLM**: Unleash default `evaluate_timeout_ms = 2000` and AI-Guard `default_server_budget_ms = 1800` work out of the box.
+- **With remote Jev LLM (`--jev-backend typesafe`)**: configure **`evaluate_timeout_ms = 6000`** on Unleash and server budget `5000 ms` with `jev_max_timeout_ms <= 4500` on AI-Guard.
+- **TCP drop recovery**: replay with the same `request_id` or `evaluation_id` (dual idempotency returns the committed decision without re-invoking Jev) or query `GET /v1/audit/eval:<evaluation_id>` / `GET /v1/audit/req:<request_id>` (secondary replay `request_id` aliases are durably chained via `control.guard_v1.request_alias`; divergent reuse returns `409 IDEMPOTENCY_CONFLICT`).
+- **Backpressure `429`**: exceeding `max_requests_per_second` returns `429 RATE_LIMITED` with integer `Retry-After` in `1..=60` and never fabricates a `deny`.
 
-Le contrôle compare les colonnes métier de chaque projection Guard à son événement. Pour une nouvelle évaluation, l’événement engage aussi les octets de la réponse conservée. Les événements antérieurs à cette empreinte permettent de vérifier la décision et son motif principal. La restitution des raisons détaillées utilise les données effectivement vérifiables. La sauvegarde du Store16 inclut les événements historiques et les projections.
+## 6. Advertised Capabilities and Explicit V1 Limits
 
-Sur un Store16 natif, `audit-retention plan` vérifie l’origine de la base et consulte le catalogue hérité au format 15. Avec un historique de moins de 24 heures, la commande a renvoyé le code de sortie `2` et `nothing_to_reclaim`. La phase `reclaim_segment` de `apply` contrôle le format physique et refuse le format 16. La purge effective de ce format reste hors qualification.
-
-## 5. Budgets de timeout (Unleash vs Jev) et rate limiting
-
-- **Sans Jev LLM distant** : le budget par défaut `evaluate_timeout_ms = 2000` côté Unleash et `default_server_budget_ms = 1800` côté AI-Guard conviennent directement.
-- **Avec Jev LLM distant (`--jev-backend typesafe`)** : configurer **`evaluate_timeout_ms = 6000`** côté Unleash et, côté gateway, un budget serveur de `5000 ms` avec `jev_max_timeout_ms <= 4500`. L’adaptateur Unleash au gel `503d7a5c` applique son timeout local et omet l’en-tête de budget. Dans ce cas, le serveur utilise sa configuration et l’échéance de l’action.
-- Pour chaque requête `POST /v1/evaluate`, AI-Guard calcule un budget serveur borné par `x-unleash-timeout-ms` (marge de `200 ms`) et par `action_deadline_ms - now_ms - 100 ms`. L'appel Jev reçoit un timeout dynamique `min(jev_max_timeout_ms, remaining_ms - 150 ms)` ; en dessous de `200 ms`, aucun appel Jev n'est lancé (`503 BUDGET_EXHAUSTED` en mode `unavailable`, ou `require_approval` en mode `require_approval`). La dernière vérification de budget précède l’admission au COMMIT SQLite. La durée du fsync, de la sérialisation et du transit reste distincte. Un reçu favorable déjà expiré est consultable dans l’audit et ne peut plus autoriser un nouveau départ.
-- **Reprise après coupure TCP** : Unleash peut rejouer avec le même `request_id` ou le même `evaluation_id` (l'idempotence duale renvoie la décision commise sans nouvel appel Jev) ou consulter `GET /v1/audit/eval:<evaluation_id>` / `GET /v1/audit/req:<request_id>`.
-- **Backpressure `429`** : tout dépassement de `max_requests_per_second` retourne `429 RATE_LIMITED` avec en-tête obligatoire `Retry-After` entier dans `1..=60` et ne crée jamais de décision `deny`.
-
-Le rapprochement par `req:` couvre à la fois le `request_id` de première écriture et tout `request_id` secondaire admis lors d’un rejeu idempotent par `evaluation_id` ou `revocation_id` (lié de façon durable dans la chaîne d’audit via `control.guard_v1.request_alias`, sans dupliquer l’événement de décision ou de révocation). Après redémarrage, `GET /v1/audit/req:<request_id>`, `eval:` et `rev:` résolvent le même reçu engagé, et toute réutilisation ultérieure d’un `request_id` secondaire sur une autre opération ou un payload divergent échoue en `409 IDEMPOTENCY_CONFLICT`.
-
-Une autorisation de deuxième phase exige un contexte d’action et de politique engagé par la première phase. Une approbation antérieure à cet engagement nécessite une nouvelle évaluation avant un accord. L’acteur indiqué dans la résolution est une déclaration du Runner authentifié. La comparaison d’identité au gateway et le dispatch local unique d’Unleash relèvent de deux contrôles distincts.
-
-## 6. Capacités exposées et limites connues
-
-| Capacité (`GET /v1/capabilities`) | Valeur V1 | Justification / Limite connue |
+| Capability (`GET /v1/capabilities`) | V1 Value | Rationale / Explicit Limit |
 |---|---|---|
-| `supports_revocation` | `true` | Révocations durables SQLite (`agent`, `invocation`, `replay_worker`, `principal`, `role_version`, `skill_version`, `control_plane`) survivant aux redémarrages. |
-| `supports_remote_approval` | `true` | Phase 1 `require_approval` + Phase 2 résolue via `attributes` (`v1`) ou `approval_resolution` (`v1.1`), vérifiant corrélation et absence de révocation intermédiaire. |
-| `supports_policy_summary` | `true` | `GET /v1/policy/summary` signé HMAC. |
-| `supports_audit_reference` | `true` | `GET /v1/audit/{audit_ref}` (`audit:<t>:seq:<n>`, `eval:<uuid>`, `req:<uuid>`, `rev:<uuid>`) avec contrôle d'intégrité SQLite. |
-| `supported_obligations` | `[]` | Profil initial `unleash.guard_mapping.none_accepted.v1` : tout `allow` émet `constraints: []`. |
-| `supports_suspend_resume` | `false` | Suspension/reprise temporaire non implémentée en V1 (seule la révocation définitive est active). |
-| `supports_execute_authorized_action` | `false` | Exécution déléguée hors périmètre V1 (`ADR-10` : Unleash exécute localement). |
-| `supports_remote_policy_write` | `false` | Les politiques restent administrées côté opérateur AI-Guard (lecture seule distante). |
-| Stockage MySQL pour `/v1/*` | Non activé en V1 | La façade `/v1/*` requiert un `Store` SQLite par tenant ; un tenant MySQL retourne `503 SERVICE_UNAVAILABLE` (fail-closed). |
-| Arbitrage Jev sur `rust-rules` / `local-openai` | `review` conservateur | Pour les 10 classes d'effets GuardPort v1, seul le backend TypeSafe évalue l'état structuré multi-effets ; les backends locaux retournent `review` (`require_approval`) par prudence. |
-
-L’adaptateur Unleash au gel `503d7a5c` implémente la santé et l’évaluation signées. Le POST de révocation, la lecture de politique et la lecture d’audit demandent un appel HTTP dédié. Le broker résout localement ses approbations et conserve un cache d’autorisations borné par la durée de validité. Une révocation reçue par le gateway s’applique au prochain appel distant. Les identités disponibles pour la révocation dépendent des champs réellement transmis par l’adaptateur.
+| `supports_revocation` | `true` | Durable SQLite revocations (`agent`, `invocation`, `replay_worker`, `principal`, `role_version`, `skill_version`, `control_plane`) surviving restarts. |
+| `supports_remote_approval` | `true` | Two-phase `require_approval` flow verifying action/policy correlation and absence of intervening revocations. |
+| `supports_policy_summary` | `true` | HMAC-signed `GET /v1/policy/summary`. |
+| `supports_audit_reference` | `true` | `GET /v1/audit/{audit_ref}` (`audit:<t>:seq:<n>`, `eval:<uuid>`, `req:<uuid>`, `rev:<uuid>`) with SQLite integrity verification. |
+| `supported_obligations` | `[]` | Initial profile `unleash.guard_mapping.none_accepted.v1`: every `allow` emits `constraints: []`. |
+| `supports_suspend_resume` | `false` | Temporary suspend/resume is outside V1 (permanent revocation only). |
+| `supports_execute_authorized_action` | `false` | Delegated execution is outside V1 (`ADR-10`: Unleash executes locally). |
+| `supports_remote_policy_write` | `false` | Policies remain operator-managed on AI-Guard (read-only over `/v1/*`). |
+| MySQL storage for `/v1/*` | Disabled in V1 | `/v1/*` requires per-tenant SQLite `Store`; MySQL tenants return `503 SERVICE_UNAVAILABLE` (fail-closed). |
+| Jev arbitration on `rust-rules` / `local-openai` | Conservative `review` | Only the TypeSafe backend evaluates the structured 10-effect GuardPort state; local backends return conservative `review` (`require_approval`). |

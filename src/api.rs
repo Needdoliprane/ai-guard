@@ -402,7 +402,14 @@ impl GatewayState {
         let runtime = guard_v1::GuardV1Runtime::new(config, &tenant_order)?;
         if !secrets.is_empty() {
             let merged = self.redactor.union(&Redactor::new(secrets));
-            if self.owned_human.is_none() {
+            if self.owned_human.is_some() {
+                anyhow::ensure!(
+                    self.tenants
+                        .iter()
+                        .all(|tenant| tenant.store.owned_redaction_covers(&merged)),
+                    "owned source redaction must cover GuardPort v1 secrets before attachment"
+                );
+            } else {
                 let tenants = Arc::make_mut(&mut self.tenants);
                 for tenant in tenants.iter_mut() {
                     tenant.store = tenant.store.clone().bind_redaction(&merged)?;

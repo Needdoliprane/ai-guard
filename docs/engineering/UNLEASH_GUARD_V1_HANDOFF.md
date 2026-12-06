@@ -7,6 +7,12 @@
 
 ---
 
+## Rectificatif du 6 décembre 2026 — Consolidation V1 GA (`SEC-02`, `pin-project-lite 0.2.19`, parité EN/FR)
+
+- `SEC-02` clôturé symétriquement sur Mode 2 (`GatewayState::with_aifm`) et Mode 3 (`GatewayState::with_guard_v1`) : les secrets `--guard-v1-config` et `--aifm-config` sont fusionnés dans `Redactor` **avant** l'ouverture des `Store` `owned_sources` (`src/main.rs`), et l'attachement sur `owned_human.is_some()` échoue fail-closed si un `Store` ne couvre pas ces secrets (`src/api.rs`).
+- `Cargo.lock` aligné sur `pin-project-lite 0.2.19` (`0` vulnérabilité, `0` crate yanked dans `cargo audit`), `339` crates liées dans `third_party_notices check --for-release` (`350` dans `Cargo.lock`, incluant `serde_jcs 0.2.0` et `ryu-js 0.2.2`).
+- Parité documentaire EN/FR complétée : [docs/unleash-guard-v1.md](../unleash-guard-v1.md) (EN) et [docs/unleash-guard-v1.fr.md](../unleash-guard-v1.fr.md) (FR) corrigent la section 1 de coexistence V1 (`owned_sources`).
+
 ## Rectificatif du 4 décembre 2026 pour le gel `110938ea`
 
 Le journal historique ci-dessous désigne le stockage créé par `human-sources initialize-native` comme un Store16. Au gel, cette commande sélectionne `FreshTenantProfile::Store15` dans `src/gateway_config/human_sources.rs`. Le format constaté par `PRAGMA user_version` est 15. Les résultats de cette recette concernent le Store15. Une recette Store16 doit demander explicitement `FreshTenantProfile::Store16` au constructeur de sources possédées, contrôler la version 16 et son événement de genèse sur la base créée, puis démarrer le gateway avec ces sources.
