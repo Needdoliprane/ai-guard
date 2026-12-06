@@ -10,6 +10,28 @@ Local use needs no ai-guard cloud account. You build and distribute images from 
 
 Production qualification remains open. Explicit V1 scope boundaries — including no direct brokered Codex/Claude CLI execution on `owned_execution` broker profiles, no interactive OAuth subscriptions or internal inference profile, no runtime egress sidecar enforcement, no Kubernetes worker launch (`execution_available=false`), no OIDC or offline retention on MySQL, and no physical multi-broker federation — are tracked in the [validation register](docs/engineering/VALIDATION.md) and [production gates](docs/engineering/PRODUCTION_READINESS.md).
 
+## Quick-start environments (`Makefile`)
+
+After `git pull`, run `make help` to list ready-to-test targets. Every target checks prerequisites, builds the Rust CLI and images/frontend, starts the selected environment with an isolated private `0700` directory under `$HOME/.ai-guard-dev`, and prints access URLs, `0600` credential paths (never printed in cleartext), verification commands, and clean stop commands:
+
+```sh
+make help                                  # List all targets, options and examples
+make native-local-sqlite PROFILE=debug     # Native host SQLite Store15 + 2026 UI + rust-rules (fastest)
+make docker-local-sqlite ALLOW_ROOTFUL=1   # Full local Docker + SQLite (omit ALLOW_ROOTFUL=1 on rootless)
+make podman-local-sqlite                   # Full local Podman rootless + SQLite
+make docker-local-sqlite-rules ALLOW_ROOTFUL=1   # Docker + SQLite + rust-rules (0 API key, 0 egress)
+make docker-local-sqlite-jev ALLOW_ROOTFUL=1 JEV_KEY_FILE=~/.secrets/jev.key  # Docker + real TypeSafe Jev
+make docker-local-qwen ALLOW_ROOTFUL=1     # Containerized local AI Qwen2.5-0.5B (<= 1 GB RAM)
+make docker-local-sso ALLOW_ROOTFUL=1      # Local loopback Keycloak OIDC discovery DEMO (Docker)
+make podman-local-sso                      # Local loopback Keycloak OIDC discovery DEMO (Podman)
+make docker-local-mysql-tls                # Hardened MySQL 8.4 TLSv1.3 (REQUIRE SSL)
+make docker-local-mysql-mtls               # Hardened MySQL 8.4 mTLS X.509 (REQUIRE X509)
+make k8s-preflight                         # Read-only Kubernetes docker-desktop preflight (0 mutation)
+make status                                # Status & /healthz probes across active environments
+make verify-audit                          # Verify tenant SQLite audit hash chain via gateway
+make down-all                              # Stop all Makefile-managed stacks (preserves volumes/audits)
+```
+
 ## Start locally
 
 You need Git, the Rust toolchain selected by [rust-toolchain.toml](rust-toolchain.toml), a running Docker engine with Compose, and a project directory to copy. Rootless operation is required by default. To use Docker Desktop or another engine that does not report rootless operation, pass `--allow-rootful-runtime` to `doctor`, `build` and `up` (and set `"allow_rootful_runtime": true` in the broker profile when running an owned broker). When the engine diagnostic reports `rootless=false`, `up` writes a warning to standard error. For a rootless Podman installation with a compatible Compose provider, see the [local guide](docs/setup/local/README.md).
