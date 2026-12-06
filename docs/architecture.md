@@ -1,109 +1,76 @@
 # Architecture, choix techniques et périmètre
 
-Ce document décrit le produit demandé et ses frontières ; il ne qualifie pas son implémentation. Autorités : `AGENTS.md`, `PROMPT_PRODUCTION.md` et `docs/engineering/ARCHITECTURE_CONTRACT.md`. L'état du checkout et les résultats exécutés sont dans `docs/engineering/CURRENT_STATE.md` et `docs/engineering/VALIDATION.md`. Les rapports `docs/validation.md` et `validation.md` sont historiques.
+Ce document résume l’architecture V1 et ses frontières de confiance. Autorités : [AGENTS.md](../AGENTS.md), [PROMPT_PRODUCTION.md](../PROMPT_PRODUCTION.md) et [ARCHITECTURE_CONTRACT.md](engineering/ARCHITECTURE_CONTRACT.md). L’état constaté et les preuves figurent dans [V1_DELIVERY.md](engineering/V1_DELIVERY.md), [CURRENT_STATE.md](engineering/CURRENT_STATE.md) et [VALIDATION.md](engineering/VALIDATION.md).
 
-Les chemins cités dans ce document partent de la racine du dépôt, afin de conserver cette copie et `architecture.md` identiques.
+## 1. Principes validés
 
-## 1. Mandat et décisions validées
+- **Open source, local first**, avec une déclinaison cloud partageant majoritairement le même code Rust.
+- **Rust** pour tout le code applicatif hors frontend (gateway, broker, CLI, collecteur, serveur dashboard, diagnostics et outils hors ligne) ; **TypeScript statique** (`0` dépendance npm d’exécution) servi par le dashboard Rust. Aucun serveur Node en production.
+- **Séparation stricte des composants :** dashboard, gateway/collecteur, broker de confiance et workers sont distincts. Aucun conteneur applicatif ne reçoit le socket moteur ni le montage du projet original.
+- **Une base par tenant :** SQLite natif **Store15/Store16** par défaut, ou **MySQL 8.4** distant (TLSv1.3 / mTLS X.509) selon la configuration. Le changement de stockage ne transfère aucun historique automatiquement.
 
-Construire un produit open source local-first, avec une déclinaison cloud partageant majoritairement le même code. Il doit être utile, simple à prendre en main, soigné et exploitable. La cible production reste une exigence à démontrer ; un build, des fixtures ou une maquette ne suffisent pas.
-
-Le code applicatif hors frontend est en Rust. Le frontend existant reste en TypeScript et ses fichiers statiques sont servis par un dashboard Rust dans Docker/Podman. Le gateway/collecteur, le dashboard et les workers sont distincts ; le broker Rust appartient au contrôle de confiance. SQLite est conservé avec une base distincte liée durablement à chaque client. Toute modification structurelle exige une décision motivée avant réalisation.
-
-Restent à établir par environnement : moteurs et versions, restrictions effectivement appliquées, ressources, débit, reprise, interfaces fournisseurs, accès et transports cloud. Une configuration `deployment_mode=cloud` et la métadonnée `runtime=kubernetes` ne constituent pas un déploiement cloud ou un adaptateur de lancement de pods.
-
-## 2. Vue d'ensemble cible
+## 2. Vue d’ensemble V1
 
 ```mermaid
 flowchart TD
-    U["Navigateur · identité viewer"] --> I["Entrée Rust · ports loopback"]
-    I --> D["Dashboard Rust + front TS · réseau interne"]
-    D -->|"Lecture authentifiée"| G["Gateway / collecteur Rust · contrôle de confiance"]
-    G --> A["Base SQLite du client A"]
-    G --> B["Base SQLite du client B"]
-    R["Broker Rust · contrôle de confiance"] -->|"Décisions et audit durables"| I
-    I --> G
-    R --> E["Adaptateur Docker / Podman / Kubernetes"]
-    E --> W["Workers non privilégiés · un client chacun"]
-    W --> V["Volumes de session · copies filtrées"]
-    W -->|"Identité worker · grant dirigé"| L["Relais Rust autorisé"]
-    L --> G
-    G -. "Option explicite : API HTTPS" .-> J["Jev"]
+    U["Navigateur / CLI · identité nominative<br/>(locale ou SSO OIDC PKCE S256)"] --> D["Dashboard Rust + front TS OVPT · :4000"]
+    D -->|"Requêtes authentifiées /api/v1/human/*"| G["Gateway / collecteur Rust · :8787<br/>Politique, RBAC & Audit"]
+    G --> A[("Store15/16 · Tenant A<br/>SQLite ou MySQL TLS/mTLS")]
+    G --> B[("Store15/16 · Tenant B<br/>SQLite ou MySQL TLS/mTLS")]
+    G -. "Moteur sélectionnable" .-> J["rust-rules · local-openai · Jev TypeSafe"]
+    R["Broker Rust de confiance · Full3"] -->|"Identité broker enrôlée<br/>Admission & audit durables"| G
+    R --> E["Runtime Docker / Podman<br/>(K8s Mode 1 : prévol lecture seule)"]
+    E --> W["Workers non privilégiés · 1 client chacun<br/>network=none par défaut"]
+    W --> V["Volume de session · copie filtrée"]
+    V -->|"Export vérifié (broker export)"| X["Destination neuve<br/>Projet original intact"]
 ```
 
-Le diagramme représente la cible complète ; registre, relais, usage, Kubernetes et parcours dashboard associés doivent être rapprochés de l'état courant avant toute affirmation de disponibilité. Les Compose historiques ne sont pas une preuve de cette topologie multi-client.
+- Le navigateur et le dashboard n’obtiennent jamais l’autorité broker ni l’accès au moteur de conteneurs.
+- Les anciens jetons techniques partagés `runner`/`viewer` et le mode `legacy` ont été supprimés en V1 (`route_gate` bloque toutes les routes historiques avec `503 identity_unavailable`).
+- La métadonnée `runtime=kubernetes` et le prévol en lecture seule ne constituent pas un lancement de workers Mode 1 (`execution_available=false` en V1).
 
-Le navigateur et le dashboard n'obtiennent pas l'autorité runner. Aucun conteneur applicatif ne reçoit le socket moteur, de privilège hôte ni le projet original. Le broker utilise le moteur depuis le poste local ou un service de plateforme appartenant au contrôle de confiance. Déplacer cette autorité ou modifier les frontières impose une décision d'architecture.
+## 3. Séparation des fichiers, des identités et des clients
 
-Le relais d'entrée local autorisé par le mainteneur transmet vers deux destinations fixes ; seul ce conteneur rejoint aussi le réseau de publication. Il ne monte ni credential, données ni socket et ne journalise pas les secrets qu'il transmet. Gateway/dashboard restent internes. Cette entrée HTTP est distincte du relais métier inter-workers représenté dans la cible.
+- **Fichiers :** chaque session travaille sur un volume alimenté par copie filtrée (`.env` et fichiers de contrôle exclus) ; le projet original n’est jamais monté ni réécrit. L’export crée une destination **neuve**, extérieure à l’original, avec refus des traversées, liens et fichiers spéciaux.
+- **Identités & tenants :** le tenant est toujours dérivé de l’identité authentifiée côté Rust (jamais d’un header libre, query string ou champ JSON) :
+  - **Humain nominatif** (compte local `initialize-native` ou OIDC PKCE S256) : accède à ses contextes autorisés (Personnel et/ou Administration).
+  - **Broker enrôlé** (`broker-identity enroll`) : soumet admissions, reçus d’exécution, réconciliations et exports pour son périmètre.
+  - **Worker borné** : appartient exclusivement à un seul tenant ; aucun accès aux secrets du contrôle ni aux autres tenants.
+- **Échelle (G10) :** un tenant peut réserver jusqu’à 100 réservations durables ; la recette locale sur moteur exerce 3 workers (A1/A2 chez A, B1 chez B). Le dimensionnement à 100 workers actifs simultanés relève d’une campagne dédiée. Voir [CLOUD_TENANCY.md](engineering/CLOUD_TENANCY.md).
 
-## 3. Séparation des fichiers et des clients
+## 4. Pourquoi Rust et TypeScript sans framework
 
-Chaque session travaille dans un volume alimenté par copie filtrée ; le projet original n'est jamais monté ni réécrit automatiquement. L'export crée une destination neuve, extérieure à l'original. Les liens, traversées, fichiers spéciaux et substitutions concurrentes sont refusés selon les contrats d'import/export. L'existence d'une vérification de chemin ne dispense pas de tests négatifs et d'effets réels.
-
-Le client est choisi par l'identité authentifiée, jamais par un header libre, une querystring, un corps JSON ou un label worker. `runner` appartient au contrôle ; `viewer` consulte son client ; `worker` n'utilise que son relais autorisé, sans accès au registre, aux métriques globales ni aux secrets du contrôle. Chaque worker appartient exclusivement à un client.
-
-G10 vérifie 100 réservations durables pour un client. La recette locale sur moteur utilise trois workers, A1/A2 chez A et B1 chez B, plus les services de contrôle. Les mesures à 100 workers actifs relèvent du dimensionnement. Un même client ne donne pas de droit implicite de communication : le relais exige `source → destination + canal`, avec révocation et durée si configurée ; les échanges entre clients sont refusés.
-
-Sources internes : `docs/engineering/CLOUD_TENANCY.md`, `docs/engineering/LOCAL_CLOUD_TESTS.md` et `docs/engineering/USAGE_METERING.md`.
-
-## 4. Pourquoi Rust et TypeScript
-
-| Option | Décision et conséquence |
+| Choix | Justification |
 |---|---|
-| Rust | Langage imposé pour domaine, API, broker, collecteur, runtime, adaptateurs et automatismes applicatifs ; contrats et erreurs restent explicites. |
-| Go | Option étudiée historiquement, non retenue ; ne justifie pas un second backend. |
-| TypeScript sans framework | Choix conservé pour le frontend existant et ses tests ; le navigateur exécute le bundle statique. |
-| React / Vue / Svelte | Pas de migration imposée ; un changement de stack doit répondre à un besoin démontré et respecter les frontières. |
-| Python ou JavaScript hors frontend | Pas de nouvelle logique applicative ; les fichiers de configuration et commandes d'utilisation restent déclaratifs. |
+| **Rust** | Typage fort, gestion explicite des erreurs, binaire unique déployable sans runtime tiers, empreinte mémoire faible pour gateway, broker, CLI et serveur dashboard. |
+| **TypeScript sans framework** | Bundle statique minimal (`0` dépendance npm d’exécution), CSP stricte sans style inline, exécution rapide et maintenance lisible ; Node n’intervient qu’à la compilation (`front/dist`). |
+| **Pas de logique métier en scripts** | TOML, YAML, JSON, Dockerfiles et `Makefile` restent déclaratifs ou d’orchestration locale ; toute logique de sécurité et de contrôle vit en Rust. |
 
-Les dépendances résolues et la toolchain sont consignées dans `Cargo.lock`, `front/package-lock.json` et `rust-toolchain.toml`. Node intervient dans le build du frontend ; aucun serveur Node n'est requis en production. Le choix d'une stack légère n'écarte ni accessibilité, ni gestion des erreurs, ni maintenabilité.
+## 5. Profils de politique et leurs limites
 
-## 5. Le sens exact des profils
-
-| Profil | Autorisation au broker | Réseau et limites de preuve |
+| Profil | Autorisation au broker | Réseau et portée |
 |---|---|---|
-| `strict` | Invocation exacte de l'allowlist ; refus du reste | `none` ; une autorisation de premier niveau ne prouve pas le contrôle individuel de toutes les actions transitives. |
-| `review` | Allowlist ou approbation explicite liée au hash de la demande ; refus absolus conservés | `none` ; la confirmation porte sur cette invocation et son contexte. |
-| `observe` | Invocation journalisée, refus directs de politique conservés | `none` par défaut ; `bridge` sur choix explicite, sans le présenter comme un filtrage egress applicatif. |
+| `strict` | Invocation exacte de l’allowlist ; refus du reste. | `none` ; n’intercepte pas individuellement les sous-actions internes d’un interpréteur autorisé. |
+| `review` | Allowlist ou approbation explicite liée au hash de la demande ; refus absolus maintenus. | `none` ; l’approbation porte sur cette invocation précise. |
+| `observe` | Invocation journalisée, refus directs de politique maintenus. | `none` par défaut (en V1, les profils broker `owned_execution` restent fermés à `none`). |
 
-Un agent ne choisit pas son profil depuis le worker. Une commande autorisée peut exécuter du code du projet ; une liste de noms d'exécutables ne suffit pas à maîtriser ses actions internes. Les intégrations natives doivent démontrer leur canal de médiation avant l'action et leurs tests de contournement. Un parseur de logs reste une source de déclarations.
+Un agent ne choisit jamais son profil depuis un worker. Un parseur de logs reste une source déclarative (`declared`), distincte d’une observation runtime (`observed`).
 
-Les secrets injectés dans un worker y sont accessibles. Leur masquage dans les traces ne les protège pas de ce code. Le transport, la gestion des credentials et les restrictions réseau doivent être qualifiés pour le périmètre annoncé, particulièrement en cloud ; un canal non maîtrisé demeure un écart ouvert.
+## 6. Cycle d’une action et reprise
 
-## 6. Cycle d'une action et reprise
+1. **Identité vérifiée :** fixe le tenant, la session, la corrélation et les droits effectifs.
+2. **Durabilité avant effet :** demande et décision sont persistées avant lancement ; toute panne d’audit bloque le parcours (fail-closed).
+3. **Décision :** politique déterministe + moteur Jev configuré (`rust-rules`, `local-openai` ou `typesafe`). Un avis modèle peut durcir ou refuser, jamais lever un refus obligatoire.
+4. **Exécution supervisée :** le broker prépare la copie filtrée, lance le conteneur par programme/arguments séparés (`--pull=never`, non privilégié) et observe son démarrage réel côté moteur.
+5. **Reprise & idempotence :** un replay identique restitue le reçu existant ; une divergence sous la même identité est refusée en conflit ; une fin non observée reste à réconcilier sans supprimer les volumes.
 
-1. L'identité authentifiée fixe le client ; les identités de session, agent, sandbox, corrélation et trace sont établies dans ce périmètre.
-2. La demande et les traces obligatoires sont durables avant tout effet nécessitant autorisation. Une panne d'audit bloque le parcours, sans repli métier sur l'hôte.
-3. La politique déterministe décide ; Jev peut ajouter un refus selon sa configuration sans élargir une permission locale.
-4. La décision est enregistrée durablement avant réponse. Refus et attente d'approbation ne créent pas de worker d'exécution.
-5. Après autorisation, le broker prépare la copie filtrée et le worker avec réseau, ressources et restrictions fixés, puis soumet le lancement au runtime par programme et arguments séparés.
-6. Le démarrage vient d'une observation inspectée du runtime. Le démarrage de son client CLI n'est pas une preuve suffisante.
-7. Résultat, erreurs, code de sortie, changements et limites de couverture restent distincts. Une observation terminale manquante laisse un état inconnu à réconcilier.
-8. Réservations, transitions de workers, grants, messages, libérations et mesure terminale exigent transactions durables et audit obligatoire. Un replay identique est idempotent ; un contenu divergent pour la même identité est un conflit.
+## 7. Moteurs de décision Jev et fournisseurs
 
-Ces étapes sont des obligations à vérifier dans le code et sur les moteurs ; leur présence dans ce document ne prouve pas leur implémentation. Le redémarrage du dashboard ne doit pas interrompre les contrôles. Les pannes du gateway, du broker et du moteur doivent laisser un état récupérable et une procédure opérateur vérifiée.
+- **Trois moteurs Jev sélectionnables** sans bascule silencieuse en cas d’erreur : `rust-rules` (déterministe Rust), `local-openai` (petit modèle conteneurisé `<= 4B`, `<= 1 Go` RAM, provenance `local_openai`) et `typesafe` (API TypeSafe `POST https://api.typesafe.ai/v1/systemone`, `jev-latest`, clé privée côté contrôle uniquement).
+- **Fournisseurs IA :** les contrats d’adaptateurs sont dans [adapters.md](adapters.md), [compatibility.md](compatibility.md) et [sources.md](sources.md). En V1, `agentsandbox build` épingle Codex CLI / Claude Code et `providers init/status/check` valide les profils, tandis que l’exécution brokered sur profils `owned_execution`, les abonnements OAuth interactifs et l’inférence interne restent explicitement hors périmètre V1.
 
-## 7. Fournisseurs et Jev
+## 8. Audit, usage et qualification
 
-Les contrats et limites d'adaptateurs sont dans `docs/adapters.md`, `docs/compatibility.md` et `docs/sources.md`. Une version fournisseur doit être fixée et testée sur ses interfaces réelles avant de qualifier son intégration. L'arbre générique exige des IDs et parents explicites ; aucun sous-agent ne doit être inventé à partir d'un nom ou d'un texte.
-
-Jev reste optionnel et désactivé par défaut. Son endpoint, modèle et compte sont configurés explicitement ; aucun modèle auto-hébergé n'est supposé. Une erreur, un timeout ou une réponse non concluante ne constitue pas une autorisation. Un serveur HTTP de test prouve un contrat logiciel, pas le comportement d'un modèle distant. Les clés et accès fournisseurs ne sont pas inventés pour fermer une qualification.
-
-## 8. Audit, usage et exploitation
-
-L'audit est conservé hors de l'autorité du worker, dans la base de son client. Les identités, séquences, hashes et contrôles d'intégrité ne doivent pas être confondus avec une signature ou un stockage résistant à une réécriture complète par l'administrateur. Les exigences de rétention, sauvegarde/restauration, migration, saturation et reprise ont leur propre preuve. Les protections supplémentaires telles qu'un ancrage externe sont évaluées selon la menace annoncée ; elles ne sont pas prétendues actives.
-
-Le masquage précède persistance et diffusion. Les corps de messages du relais sont des données métier dans la base client ; l'audit ne les duplique pas. Sans mécanisme de protection explicite, le relais ne doit pas transporter de secrets.
-
-Le modèle distingue `observed`, `declared` et `inferred`, ainsi que couverture native et générique. Une information absente reste inconnue. CPU/RAM alloués × temps ne représentent pas le CPU réellement consommé ; le relevé d'allocation reste `billable=false`, sans prix ni facture avant qualification de l'autorité de mesure, de la réconciliation et des règles commerciales.
-
-## 9. Produit complet, lots et qualification
-
-Les lots du plan `docs/engineering/IMPLEMENTATION_PLAN.md` servent à relire et intégrer progressivement le travail. L'ancien découpage « MVP livré / V2 » est abandonné comme règle de périmètre. Toute exigence obligatoire non satisfaite reste un écart ouvert ; un document de conception ou un mock permanent ne la clôture pas.
-
-L'acceptation porte sur des parcours de bout en bout : installation et diagnostic, authentification, lancement et refus, observation, examen des fichiers, export neuf, arrêt et reprise. L'interface traite chargement, vide, partiel, périmé, déconnexion, interdiction et erreur, avec les données réelles et une action de reprise utile. Elle reste lisible, accessible au clavier, adaptable et légère sous la charge annoncée. La CLI demeure utilisable sans dashboard.
-
-L'exploitation, la compatibilité, les migrations, les sauvegardes/restaurations, la documentation et la contribution font partie du produit. Docker et Podman sont qualifiés séparément sur Linux x86_64 et macOS ARM64. Kubernetes reste un adaptateur obligatoire distinct, avec identité de workload, chiffrement, politiques réseau effectivement appliquées, reprise et autorité de comptage cloud.
-
-Les vues utilisateur et l'administration unifiée selon les permissions Rust sont obligatoires, conformément à `docs/ui.md` et `docs/sso.md` ; elles restent à implémenter et qualifier. MicroVM et intégrations OTLP/Prometheus peuvent être des extensions facultatives lorsque le besoin et les gates le permettent ; elles ne remplacent pas les contrôles et preuves obligatoires. Aucun changement structurel n'est engagé sans décision motivée. La release exige les gates applicables G01–G12, leur preuve acceptable et la fermeture des écarts bloquants, selon `docs/engineering/PRODUCTION_READINESS.md` et `docs/engineering/RELEASE_CHECKLIST.md`.
+- L’audit chaîné par tenant vit hors de l’autorité du worker et est complété hors ligne par les checkpoints signés Ed25519 (`ai-guard-audit-checkpoint`), la sauvegarde vérifiée (`audit-backup`) et la rétention archivable (`audit-retention` sur Store15).
+- Le modèle de données distingue `observed`, `declared` et `inferred`. Les relevés d’allocation CPU/RAM × durée restent **`billable=false`** et ne constituent pas une facturation.
+- Le dashboard OVPT 2026 livré couvre les 13 vues utilisateur et administration pilotées par les permissions Rust (voir [docs/ui.md](ui.md) et [docs/sso.md](sso.md)). Les écarts ouverts et conditions de qualification finale sont suivis dans [PRODUCTION_READINESS.md](engineering/PRODUCTION_READINESS.md) et [RELEASE_CHECKLIST.md](engineering/RELEASE_CHECKLIST.md).
