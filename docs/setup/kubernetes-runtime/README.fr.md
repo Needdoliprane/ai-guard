@@ -968,36 +968,7 @@ routes de session :
 > [!NOTE]
 > **Historique (supprimé en V1) :** `agentsandbox enable-kubernetes-session-effects` et les formats SQLite legacy 11 à 13 ont été supprimés en V1 native. Les installations owned natives Store15/Store16 utilisent les routes de session Kubernetes owned (`/api/v1/owned/brokers/kubernetes/session-reservations/...`, voir [Contrôle de fédération owned](../federation-control/README.fr.md#routes-de-supervision-owned-côté-contrôle)) sans commande séparée de migration legacy.
 
-`SessionProtocolV2.effects_available` vaut `true` lorsque le tenant dispose d’une
-politique d’effets et que son Store SQLite (format 11 à 13, historique) contient le marqueur
-durable d’activation du registre. Un échec de lecture du Store renvoie une erreur.
-Dans les installations pré-V1, le registre était activé une fois par Store, hors ligne, avec un nouveau chemin de
-sauvegarde privé :
-
-```sh
-agentsandbox enable-kubernetes-session-effects \
-  --tenant-id tenant-a \
-  --data /private/path/tenant-a.sqlite \
-  --backup /private/path/tenant-a.before-effects.sqlite \
-  --confirm-control-stopped
-```
-
-`--confirm-control-stopped` est une attestation de l'opérateur que le gateway
-et tous les brokers sont arrêtés, pas une barrière d'exécution. La commande
-vérifie la sauvegarde, ajoute un marqueur de genèse, conserve le format, affiche
-un rapport JSON et refuse une seconde exécution. Sans elle, les routes d'effet
-répondent HTTP 503 `session_lifecycle_unavailable`.
-
-Limites : les sessions Kubernetes ne fonctionnent aujourd'hui que sur les
-formats de Store 11 à 13 ; en mode sources détenues (formats 14 et 15), les
-routes de session refusent avant tout effet. Le mainteneur a décidé le
-21 novembre 2026 que les Stores détenus doivent atteindre la même capacité.
-Cette parité est une cible, non livrée : elle exige une authentification broker
-détenue à chaque requête, une transaction de Store délimitée pour chaque entrée
-de session, le marqueur d'effets installé par la maintenance détenue en place
-et la décision d'egress détenue, chacun restant à implémenter et à relire. Un CREATE incertain garde le quota retenu jusqu'à ce qu'une reprise
-autorisée le résolve. Les tenants MySQL refusent la famille jusqu'à l'arrivée
-de son portage.
+Limites : en V1, le lancement de Pods workers Kubernetes en Mode 1 reste indisponible (`execution_available=false`) ; une réservation incertaine retient son quota jusqu’à résolution autorisée, et les tenants MySQL possédés refusent la famille de session Kubernetes. La qualification sur cluster réel avec `RuntimeClass` gVisor et CNI de production reste ouverte hors V1.
 
 ## 14. Protocole de session v3
 

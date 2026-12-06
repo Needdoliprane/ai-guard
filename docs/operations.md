@@ -341,15 +341,16 @@ Un accusé de demande d'arrêt ne prouve pas à lui seul la fin terminale du con
 
 ## Jev optionnel
 
-Le gateway distingue explicitement trois moteurs de décision sélectionnables par `--jev-backend` (ou `JEV_BACKEND`), sans basculement silencieux en cas de panne :
+Le gateway distingue explicitement trois moteurs de décision sélectionnables par `--jev-backend` (ou `JEV_BACKEND`), sans basculement silencieux en cas de panne. Lorsque `--jev-backend` (et `JEV_BACKEND`) sont omis sans URL Jev héritée, le juge additionnel est **désactivé** (`Disabled`) et seule la politique Rust obligatoire s'applique :
 
 | Moteur (`--jev-backend`) | Comportement et portée |
 |---|---|
-| `rust-rules` (défaut sans Jev externe) | Moteur Rust déterministe sans modèle, hors ligne. Couverture sémantique incomplète et imparfaite ; ne garantit pas la compréhension des effets transitifs. Catalogue optionnel via `--jev-rules-catalog`. |
+| *(omis)* (`Disabled`, défaut) | Aucun juge Jev additionnel : la politique Rust obligatoire s'applique seule. |
+| `rust-rules` | Catalogue de veto Rust déterministe sans modèle, hors ligne, appliqué après la politique obligatoire. Couverture sémantique incomplète et imparfaite ; ne garantit pas la compréhension des effets transitifs. Catalogue optionnel via `--jev-rules-catalog`. |
 | `local-openai` | Petit modèle local conteneurisé compatible OpenAI (`--jev-local-url`, `--jev-local-model`, `--jev-local-timeout-seconds`, `--jev-local-key-file` optionnel, `--jev-ca-file` ou `--jev-allow-local-http` sur loopback). Sortie validée et bornée ; voir le [guide d'inférence locale](setup/local-ai/README.fr.md). |
 | `typesafe` | Client Jev réel sur `https://api.typesafe.ai/v1/systemone` (`--jev-url`, `--jev-key-file` / `JEV_API_KEY_FILE`, `--jev-model jev-latest`, `--jev-min-confidence`). Question `choice` `execution_policy` ; aucun header `TypeSafe-Danger-Zone-Long-Context` envoyé par défaut. Conserver le modèle effectivement retourné. Voir [System One](https://docs.typesafe.ai/api/system-one), [Choice](https://docs.typesafe.ai/primitives/choice) et [modèles](https://docs.typesafe.ai/models). |
 
-Aucun moteur Jev ne peut lever un refus impératif, une erreur d'audit ou une restriction tenant/runtime. L'indisponibilité, une réponse malformée ou une confiance insuffisante refuse le lancement. La clé Jev reste strictement distincte des credentials humains et broker et n'est jamais transmise à un worker. Pour la pile Compose locale, placer la clé brute seule dans `<config-dir>/secrets/jev` (`0600`), relancer `agentsandbox init --config-dir <config-dir>` pour projeter `mounted-secrets/jev` (`0444`), puis charger explicitement `deploy/docker/compose.jev.example.yaml` ([contrat API Jev](api.md#adaptateur-jev-réel-optionnel)).
+Aucun moteur Jev ne peut lever un refus impératif, une erreur d'audit ou une restriction tenant/runtime. L'indisponibilité, une réponse malformée ou une confiance insuffisante refuse le lancement. La clé Jev reste strictement distincte des credentials humains et broker et n'est jamais transmise à un worker. En mode hôte (sans `--container-listen`), `--jev-key-file` exige un fichier privé en `0600` (`$AIGUARD_CONFIG/secrets/jev`) appartenant à l'utilisateur effectif. Pour la pile Compose locale, placer la clé brute seule dans `$AIGUARD_CONFIG/secrets/jev` (`0600`), relancer `agentsandbox init --config-dir "$AIGUARD_CONFIG"` pour projeter `mounted-secrets/jev` (`0444`), puis charger explicitement `deploy/docker/compose.jev.example.yaml` sur le projet `agentsandbox` initialisé : sous `--container-listen`, le gateway accepte la projection en lecture seule `/run/secrets/jev` (`0444`) tout en refusant tout fichier modifiable par le groupe ou les autres ([contrat API Jev](api.md#adaptateur-jev-réel-optionnel)).
 
 ## Vérifications sur le poste cible
 

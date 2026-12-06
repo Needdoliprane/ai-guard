@@ -28,7 +28,7 @@ These four variables configure the local identity provider:
 
 Use the same file for every command below. To combine Keycloak with Qwen, replace `.env.exemple.local-keycloak` with `.env.exemple.local-keycloak-qwen` throughout. These variables configure the provider; the product's identity configuration is described separately below. Shell environment values take precedence over values in a Compose environment file; resolve conflicting settings before starting.
 
-Keep `-p ai-guard-keycloak` on every identity Compose command. The examples set `COMPOSE_PROJECT_NAME=ai-guard-local` for the main application; the explicit project option keeps the IdP separate.
+Keep `-p ai-guard-keycloak` on every identity Compose command. The local `.env.exemple.local*` files set `COMPOSE_PROJECT_NAME=agentsandbox` for the main application stack (matching `agentsandbox up`); the explicit `-p ai-guard-keycloak` project option keeps the IdP separate.
 
 ## Prepare DNS, images and a new project
 

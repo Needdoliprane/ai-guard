@@ -34,19 +34,9 @@ Le fonctionnement rootless est l'exigence normale. `allow_rootful_runtime: true`
 
 Les RPC du broker authentifient de nouveau leur credential **présenté** avec `GET /control/api/v1/control/protocol` sur l'origine publiée. Le broker exige `role: "runner"`, le tenant et le namespace configurés, `schema_version` 3 à 13 et le protocole `broker_supervision_v1`. Submit, approve, resume et export exigent aussi `active: true`. Status, list, recovery-status et cancel peuvent s'authentifier auprès d'un contrôle compatible inactif. Leurs autres dépendances et vérifications de sûreté restent applicables. Un même UID Unix donne accès au transport. Le gateway authentifie le tenant.
 
-> **Section historique (retirée en V1) :** `broker control-info` et `migrate-control` ont été retirés avec les credentials techniques partagés et les schémas Legacy (<= 14). Sur une installation native V1 `owned_sources`, ignorer cette section historique et utiliser `agentsandbox human-sources initialize-native`, `agentsandbox human-sources broker-identity enroll`, `agentsandbox broker source-identity` et le [profil d'exécution owned](#configurer-un-profil-dexécution-owned) ci-dessous.
+> **Section historique (retirée en V1) :** `broker control-info`, `migrate-control`, les credentials techniques partagés `runner` (`runner_token_file`) et les anciens schémas SQLite (≤ 14) ont été retirés en V1 native. Sur une installation native V1 `owned_sources`, ignorer cette section historique et utiliser `agentsandbox human-sources initialize-native`, `agentsandbox human-sources broker-identity enroll`, `agentsandbox broker source-identity` et le [profil d'exécution owned](#configurer-un-profil-dexécution-owned) ci-dessous.
 
-Référence historique uniquement (non acceptée par la CLI V1) : lire les vrais tenant, namespace, rôle et état de supervision sur une ancienne base schéma3–13 :
-
-```sh
-"/absolute/path/to/agentsandbox" broker control-info \
-  --gateway "http://127.0.0.1:8787" \
-  --token-file "/absolute/private/ai-guard/credentials/runner"
-```
-
-Cette lecture ne nécessite ni registre ni broker démarré. Elle affiche les métadonnées validées du contrôle en JSON, dont `schema_version`, `active` et les `protocols` disponibles. Un succès confirme une lecture authentifiée des métadonnées ; vérifier séparément les prérequis de contrôle actif ci-dessus. Ce diagnostic utilise explicitement l'API publique authentifiée existante : un viewer peut lire les métadonnées de son tenant avec le rôle `viewer`. L'exécution broker utilise le protocole runner distinct ; le diagnostic ne donne aucun accès à ce canal et ne sert pas de repli après son refus. Le schéma2 possède déjà un namespace et est annoncé inactif. Authentification, fichier de credential non sûr et réponse incompatible/indisponible produisent un code non nul ; le credential n'est jamais affiché. Si une métadonnée contient ce credential, la commande refuse la sortie au lieu de réécrire l'identité.
-
-Ne pas deviner le namespace, recopier un UUID de test, choisir un autre tenant dans le registre ou coller un runner dans le dashboard. Le `runner_token_file` configuré sert à la réconciliation autonome du broker ; il ne remplace pas l'authentification d'une requête client. Le `--token-file` du client désigne le credential présenté pour cette requête.
+Dans les installations pré-V1 (schémas 3–13), `broker control-info` lisait les métadonnées du contrôle (`schema_version`, `active`, `protocols`) à l'aide d'un fichier jeton partagé `runner` ou `viewer`. Cette sous-commande est absente du CLI V1. Ne pas deviner le namespace, recopier un UUID de test, choisir un autre tenant dans le registre ou coller un credential technique dans le dashboard.
 
 Les fichiers Compose locaux standards démarrent le contrôle schéma2. `/healthz` établit seulement la disponibilité du service. Ni une stack saine ni `init` n'établissent le protocole de supervision ou une autorité d'exécution fraîche. Le [bootstrap exclusif existant pour des bases de contrôle supervisé neuves](../../operations.md#initialiser-un-contrôle-de-supervision-neuf) utilise l'option gateway `--initialize-supervised-stores BACKUP_ROOT`, avec destinations de bases absentes, sauvegardes privées vérifiées et fichiers de credentials existants. Il doit être intégré au déploiement conteneurisé du contrôle par l'opérateur ; ce guide broker ne fournit pas de profil Compose schéma3.
 
@@ -62,20 +52,7 @@ Mettre à jour ensemble CLI, gateway et ingress. Un ancien gateway sans route de
 
 ### Mettre à jour le stockage explicitement
 
-> **Section historique (retirée en V1) :** `migrate-control` n'existe plus dans la CLI V1 ; les installations natives V1 démarrent neuves sur Store15 via `agentsandbox human-sources initialize-native` (voir [profil d'exécution owned](#configurer-un-profil-dexécution-owned)).
-
-Arrêter le gateway et tous les brokers/consommateurs de la base du tenant, y compris les redémarrages automatiques. `migrate-control --target-version` accepte la version suivante exacte entre 2 et 12 ; son défaut reste 2. Utiliser une sauvegarde neuve distincte pour chaque étape. Le schéma5 ajoute l'audit nominatif obligatoire des lectures, décrit dans le guide [accès local nominatif](../identity/README.fr.md). Le schéma6 ajoute bindings workload, registre des brokers, relais dirigé et plancher UTC durable ; suivre le [guide workload](../workloads/README.fr.md) pour la migration explicite5→6, les budgets d'audit protégés et les contrats HTTP par rôle. Cela ne raccorde pas les workers à un transport runtime et n'active pas la supervision. Pour une ancienne source schéma3 pré-V1 :
-
-```sh
-"/absolute/path/to/agentsandbox" migrate-control \
-  --data "/absolute/private/ai-guard/audit.sqlite" \
-  --tenant-id "<configured-tenant-id>" \
-  --backup "/absolute/private/ai-guard/audit-before-identities-v4.sqlite" \
-  --target-version 4 --max-events 100000 \
-  --confirm-control-stopped
-```
-
-Mettre à jour ensemble les lecteurs gateway et broker avant d'ouvrir le schéma4. La sauvegarde vérifiée, les anciens événements, le namespace, la liaison tenant et les claims consommés sont préservés ; un ancien binaire refuse le nouveau schéma. Migration/réouverture n'activent pas une supervision inactive. Le schéma4 prépare le stockage d'identité humaine et de permissions ; il ne crée pas de compte, n'attribue pas les anciens événements à une personne, ne transforme pas une clé technique en credential humain et n'effectue pas de connexion OIDC. Conserver backups et rapports après un échec et enquêter avant de choisir une nouvelle destination. Voir la [maintenance hors ligne](../../operations.md#répertoire-sqlite-privé) pour la sauvegarde vérifiée et les limites de restauration.
+> **Section historique (retirée en V1) :** `migrate-control` et les anciens schémas SQLite 2 à 14 ont été retirés et supprimés de la CLI V1. Les installations natives V1 démarrent neuves sur Store15 via `agentsandbox human-sources initialize-native` ou `agentsandbox up --initialize-new` (voir [profil d'exécution owned](#configurer-un-profil-dexécution-owned)), qui incluent dès la création l'identité humaine, le registre brokers et le contrôle de session. Conserver toute ancienne base pré-V1 archivée en lecture seule ; ne pas tenter de migration sur place avec le binaire V1.
 
 ### Lire les brokers enregistrés après migration7
 
@@ -478,16 +455,17 @@ AIGUARD_BROKER_SELECTION="/absolute/private/ai-guard/operator/client-selection"
   --profile "$AIGUARD_BROKER_PROFILE" --destination "$AIGUARD_BROKER_SELECTION"
 ```
 
-Avec le broker actif, `run` soumet un batch et attend le résultat. Le broker détient le job et son échéance. Conserver l’UUID affiché sur la sortie d’erreur ou le fournir avant la soumission pour reprendre après perte d’une réponse.
+Avec le broker actif sur un profil V1 `owned_execution`, exécuter un lancement engagé via `broker execute-launch` (voir [Configurer un profil d'exécution owned](#configurer-un-profil-dexécution-owned)) puis consulter son résultat terminal avec `broker result` en passant l'`operation_id` dérivé retourné par `execute-launch` :
 
 ```sh
-"$AIGUARD_BIN" run --broker-selection "$AIGUARD_BROKER_SELECTION" \
-  --operation-id "$AIGUARD_OPERATION" --project "$AIGUARD_PROJECT" --timeout 30 \
-  -- /usr/bin/id
+"$AIGUARD_BIN" broker execute-launch --broker-selection "$AIGUARD_BROKER_SELECTION" \
+  --launch-operation-id "$AIGUARD_LAUNCH_OP"
 
 "$AIGUARD_BIN" broker result --broker-selection "$AIGUARD_BROKER_SELECTION" \
   --operation-id "$AIGUARD_OPERATION"
 ```
+
+(La soumission directe IPC v1 `run --broker-selection` ciblait les anciens profils `runner_token_file` pré-V1 et est refusée sur les profils V1 `owned_execution` ; la commande directe sans broker `agentsandbox run` a été supprimée en V1.)
 
 Les autres formes restent disponibles. Avec `--broker-config`, utiliser `--broker-profile` pour `run` et `--profile` pour les commandes `broker`. Avec une racine explicite, utiliser `--broker-root`, `--broker-profile` et `--broker-token-file` pour `run`, ou `--root`, `--profile` et `--token-file` pour `broker`. Choisir une seule forme. Une modification du registre pendant l’attente interrompt la lecture côté CLI. Après vérification, publier une nouvelle sélection dans un dossier neuf, puis relire l’opération avec son UUID d’origine.
 

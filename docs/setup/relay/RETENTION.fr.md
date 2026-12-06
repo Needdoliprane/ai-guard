@@ -85,14 +85,7 @@ Pour garantir strictement qu'aucun émetteur sous sa part ne rencontre le
 plafond du tenant, régler `sender` à `tenant ÷ (nombre maximal de workers
 émetteurs)`.
 
-- **Registre des tenants.** Placer l'objet dans le champ optionnel
-  `relay_retention_policy` de l'entrée du tenant dans `--tenants-file`. Chaque
-  tenant a sa propre politique ; un champ absent signifie la politique livrée.
-- **Gateway local mono-tenant.** Copier l'objet dans un fichier régulier privé
-  neuf, mode 0600 sous un parent de contrôle privé 0700, d'au plus 16 Kio, et
-  ajouter `--relay-retention-file /absolute/private/ai-guard/relay-retention.json`
-  à la commande gateway existante. L'option est incompatible avec
-  `--tenants-file`.
+- **Registre des tenants (`--tenants-file`).** Placer l'objet dans le champ optionnel `relay_retention_policy` de l'entrée du tenant dans `--tenants-file`. Chaque tenant a sa propre politique ; un champ absent signifie la politique livrée. (L'ancienne option mono-tenant `--relay-retention-file` du gateway a été supprimée en V1 et est refusée au démarrage.)
 
 Toutes les politiques du registre sont validées avant l'ouverture ou la
 création de la première base de tenant ; une politique invalide arrête le
@@ -263,22 +256,9 @@ identifiant d'opération pour le même message métier serait un second message.
 
 ## Diagnostiquer
 
-`GET /api/v1/relay/retention?limit=32` rend l'état de rétention du tenant
-authentifié à son credential runner ou viewer. Une preuve worker est refusée
-en 401. Le tenant vient du credential ; le seul paramètre de requête est
-`limit`, de 1 à 100 (défaut 32), et tout autre paramètre est refusé en 400
-`invalid_relay_request`. La lecture n'écrit aucun événement d'audit, ne rend
-aucun corps de message et fonctionne supervision inactive, comme après un
-redémarrage.
+> **Périmètre V1 :** En V1 native (`--human-source-mode owned_sources`), les jetons partagés `runner` et `viewer` sont supprimés et l'ancienne route `GET /api/v1/relay/retention` renvoie `503 identity_unavailable`. Le contrat ci-dessous documente le schéma historique de la charge utile de diagnostic de rétention.
 
-Garder le credential hors de la ligne de commande. Avec un fichier privé
-contenant la seule ligne `Authorization: Bearer <credential viewer>` :
-
-```sh
-curl --fail-with-body --silent --show-error --max-time 30 --noproxy '*' \
-  --header @/absolute/private/ai-guard/viewer-authorization.header \
-  'http://127.0.0.1:8787/api/v1/relay/retention?limit=32'
-```
+Historiquement, `GET /api/v1/relay/retention?limit=32` rendait l'état de rétention du tenant authentifié à son credential runner ou viewer (une preuve worker était refusée en 401 ; le seul paramètre de requête était `limit`, de 1 à 100, défaut 32). Sa forme JSON était :
 
 ```json
 {

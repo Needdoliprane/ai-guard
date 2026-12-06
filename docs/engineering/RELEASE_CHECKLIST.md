@@ -2,7 +2,7 @@
 
 Cette checklist prépare une décision sur une candidate identifiée ; elle ne déclare aucun gate réussi et n'autorise pas une publication. Le périmètre global reste le produit complet local-first/cloud. Une preuve locale restreinte n'autorise pas à annoncer cloud, Kubernetes ou capacité 100 qualifiés. Autorités : [AGENTS.md](../../AGENTS.md), [gates G01–G12](PRODUCTION_READINESS.md), [stratégie de tests](TEST_STRATEGY.md), [état courant](CURRENT_STATE.md) et [preuves courantes](VALIDATION.md).
 
-> **Relevé du 1er décembre 2026 (`claude/v1-integration-20261121`, macOS ARM64)** : `third_party_notices check --for-release` PASS (337 crates), compilation `--release --bins` des 6 binaires livrés à 0 avertissement (`ai-guard-demo-pki` exclu par `EXCLUDED_BINARIES`), `release manifest` + `release verify --source-only` SOURCE MATCH (SBOM CycloneDX 1.6, 417 composants), archive locale `ai-guard-v0.0.1-aarch64-apple-darwin.tar.gz` (`LICENSE`, `NOTICE`, `THIRD-PARTY-NOTICES`, `BUILD-INFO`, 6 binaires, `COPYFILE_DISABLE=1`) vérifiée par `release verify-archive` + `release verify --artifact` + rejet 1 octet (`DIVERGENT artifact-changed`), et audit sécurité `run-3` publié ([`AUDIT_RUN_3_20261130.md`](AUDIT_RUN_3_20261130.md)). Restent en attente de la décision du mainteneur sur `main` : exécution manuelle de `release.yaml` pour les archives Linux x86_64/macOS ARM64 officielles, transfert GitHub Release et test d’un avis privé GitHub Security Advisories. ([Preuves détaillées](VALIDATION.md#1er-décembre-2026--campagne-e2e-v1-native-et-remédiation-audit-astra-62-claudev1-integration-20261121))
+> **Relevé du 6 décembre 2026 (`claude/v1-integration-20261121`, base `408882ba`, macOS ARM64)** : remédiation de clôture V1 intégrée (`TEST-01`, `SEC-01`, `INFRA-01`, `pin-project-lite 0.2.17 → 0.2.19` → **0 vulnérabilité et 0 crate yanked** dans `cargo audit`, `ci.yaml` `timeout-minutes: 90`, `deploy/keycloak-demo/compose.yaml` `pull_policy: never`), `third_party_notices check --for-release` PASS (**337 crates**, 0 exception `no-text:`), `release_workflow_guard` **19/19 PASS**, `release_metadata` **12/12 PASS**, `release_metadata_verify` **9/9 PASS**, `release manifest` + `release verify --source-only` SOURCE MATCH (`1 031` fichiers, SBOM CycloneDX 1.6), 6 binaires livrés (`ai-guard-demo-pki` exclu par `EXCLUDED_BINARIES`), `NOTICE` (`Copyright 2026 Needdoliprane`), et synchronisation documentaire V1 (`0` lien interne cassé, `0` bloc CLI retiré copiable). Restent en attente de la décision du mainteneur sur `main` : consolidation sur `main`, run `ci.yaml` vert sur le SHA exact (avec base RustSec rafraîchie), test d’un avis privé brouillon GitHub Security Advisories, puis exécution manuelle de `release.yaml` pour les archives officielles. ([Preuves `run-18`](VALIDATION.md#5-décembre-2026--intégration-run-18-protocole-conversationnel-v2-réconciliation-full3-post-stop-preuve-orphelin-c2-conflit-409sse-c7-et-clôture-dhorloge-expiry_fence-claudev1-integration-20261121) · [Relevé du 1er déc.](VALIDATION.md#1er-décembre-2026--campagne-e2e-v1-native-et-remédiation-audit-astra-62-claudev1-integration-20261121))
 
 ## Dossier de candidate
 
@@ -140,6 +140,12 @@ signalé et la commande échoue ; avec `.cargo/audit.toml`, `cargo audit` sort
 en code 0 et ne conserve que l'avertissement informatif `chrono` non maintenu
 (RUSTSEC-2026-0543), qui reste ouvert. `cargo-audit 0.23` lit
 `.cargo/audit.toml` ou `~/.cargo/audit.toml`, pas un `audit.toml` à la racine.
+Mise à jour du 5–6 décembre 2026 (`408882ba`, Cible A, `337` crates liées, `348`
+entrées `Cargo.lock`) : l'avertissement `pin-project-lite 0.2.17` (yanked) relevé
+au 5 décembre a été soldé par la mise à niveau vers `pin-project-lite 0.2.19`
+(`0` vulnérabilité, `0` crate yanked hors avertissement informatif `chrono` et
+exception bornée `RUSTSEC-2023-0071`). Le job `dependency-audit` sur `main`
+confirmera le verrou contre la base RustSec live avant tout tag.
 
 **Paquets système de l’image de contrôle.** Le rapprochement du 24
 novembre 2026 couvre 65 paquets source Debian Bookworm installés dans

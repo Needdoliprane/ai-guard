@@ -204,7 +204,7 @@ Add `--json` or `--show-paths` after the directory, as on a host; the paths prin
 
 ### Provider profiles
 
-The profile file of a config directory is inspected with the directory. A file given by `--providers-file` is inspected in its place, as `agentsandbox run` reads it:
+The profile file of a config directory is inspected with the directory. A file given by `--providers-file` is inspected in its place, using the same provider-resolution rules as `agentsandbox providers check` (note: direct unbrokered `agentsandbox run` was removed in V1, and live brokered Codex/Claude CLI execution on `owned_execution` broker profiles remains outside V1 scope; see [AI providers](../providers/README.md)):
 
 ```sh
 "$AIGUARD_DIAGNOSE" --config-dir "$AIGUARD_CONFIG" --providers-file "$AIGUARD_CONFIG/providers-subscriptions.json"
@@ -255,7 +255,7 @@ The complete outputs are [report.providers-two-modes.txt](examples/report.provid
 
 ### The profile a managed launch selects
 
-Give the tool the selection options of `agentsandbox run`, with the same values: `--client`, `--auth-mode`, `--client-profile` and `--model`. An option that is left out is resolved automatically, as `run` does. The choice is made by the product function that a managed launch uses: the tool restates no rule, and that function reads no credential file. `$AIGUARD_CODEX_MODEL` is the model variable set in the [provider guide](../providers/README.md).
+Give the tool the provider-selection options (`--client`, `--auth-mode`, `--client-profile` and `--model`), with the same values accepted by `agentsandbox providers check`. An option that is left out is resolved automatically. The choice is made by the product function that evaluates managed provider profiles: the tool restates no rule, and that function reads no credential file. `$AIGUARD_CODEX_MODEL` is the model variable set in the [provider guide](../providers/README.md).
 
 ```sh
 "$AIGUARD_DIAGNOSE" --config-dir "$AIGUARD_TRY" --providers-file "$AIGUARD_TRY/providers.two-modes.json" --client claude-code --auth-mode subscription
@@ -294,9 +294,9 @@ The complete outputs are [report.providers-explicit-subscription.txt](examples/r
 | The credential file of a profile that the selection does not resolve is absent or unsafe | `provider.unselected_profile_reference_absent` or `provider.unselected_profile_reference_unsafe`, warnings | unchanged |
 | The credential file of a profile conforms, and its directory is not a private 0700 directory | `reference.private_rule_not_evaluated`, not checked: only its reader checks the file system and the access entries of the file | unchanged |
 
-With no selection option, the report is computed for the fully automatic managed launch: the selection that `agentsandbox run` builds when `--client`, `--auth-mode`, `--client-profile` and `--model` are all left out, for example with `--prompt` or `--providers-file` alone. When the product refuses that selection, because several profiles match and neither `default_profile` nor `auto_priority` names one of them, or because no profile matches, the report has `provider.selection_ambiguous` or `provider.selection_no_profile`, status `error` and exit code 3, although a selection that names a declared profile with `--client-profile ID` resolves it. Give the tool the selection options of the launch you intend, to get the verdict of that launch.
+With no selection option, the report is computed for the fully automatic provider selection (when `--client`, `--auth-mode`, `--client-profile` and `--model` are all left out). When the product refuses that selection, because several profiles match and neither `default_profile` nor `auto_priority` names one of them, or because no profile matches, the report has `provider.selection_ambiguous` or `provider.selection_no_profile`, status `error` and exit code 3, although a selection that names a declared profile with `--client-profile ID` resolves it. Give the tool the selection options of the profile you intend, to get its verdict.
 
-The selection establishes neither the presence of the client in the worker image, nor its version, nor the validity of the account or of the subscription: these stay among the limits of every report. The content of the selected credential is not checked either: `agentsandbox run` validates it before authorization.
+The selection establishes neither the presence of the client in the worker image, nor its version, nor the validity of the account or of the subscription: these stay among the limits of every report. The content of the selected credential is not checked either; validate credential syntax and readiness with `agentsandbox providers check`.
 
 ### Other inputs
 

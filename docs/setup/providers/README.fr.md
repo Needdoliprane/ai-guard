@@ -4,7 +4,9 @@
 
 Configurer trois choix indépendants : identité ai-guard, client de développement et son authentification abonnement/API, puis moteur de décision du contrôle. Une connexion à l'IdP ne connecte pas Codex ou Claude Code. Une clé Jev autorise un service de décision du contrôle ; elle n'appartient jamais à un fichier de credentials worker.
 
-## Préparer les clients et une petite première tâche
+> **Périmètre V1 :** En V1, les commandes directes sans broker `agentsandbox run`, `worker-status` et `worker-stop` sont supprimées et échouent de façon fermée. Les profils broker natifs V1 `owned_execution` n'exécutent que des commandes strictement hors ligne (`network=none`) et refusent `providers_file`, `manual_credential_file`, `managed_clients: true`, `relay`, `egress` et tout réseau autre que `none`. En conséquence, **la construction d'images worker (`agentsandbox build`)**, **l'initialisation et la vérification hors ligne des profils fournisseurs (`providers init`, `providers status`, `providers check`)** et **les moteurs de décision du gateway (`--jev-backend typesafe|rust-rules|local-openai`)** sont actifs en V1, tandis que **l'exécution en direct via broker de Codex CLI / Claude Code (API ou abonnement OAuth)** et **l'inférence interne gérée** restent hors du périmètre opérateur CLI V1.
+
+## Préparer les clients et les profils fournisseurs
 
 Lancer la [pile locale](../local/README.fr.md) et conserver ses variables shell, son moteur et son URL gateway. Choisir un projet sans credentials privés. Sélectionner un modèle disponible pour son compte et borner la tâche et sa durée avant de commencer : une requête API peut être facturée par le fournisseur, tandis qu'un abonnement suit ses règles d'éligibilité et d'usage.
 
@@ -45,21 +47,18 @@ Créer les références de profils et examiner les choix configurés :
 "$AIGUARD_BIN" providers status --config-dir "$AIGUARD_CONFIG" --json
 ```
 
-`providers init` crée `providers.json` avec `codex-api` et `claude-api` ; il préserve une configuration existante et ne lit pas les credentials. `status` examine la configuration, pas la validité du compte ou les capacités du worker. Ces prérequis doivent être vérifiés avant la tâche réelle ; un contrôle de disponibilité du service n'authentifie pas un fournisseur.
-
-Lancer la tâche API avec ce modèle explicite :
+`providers init` crée `providers.json` avec `codex-api` et `claude-api` ; il préserve une configuration existante et ne lit pas les credentials. `status` examine la configuration, pas la validité du compte ou les capacités du worker. Valider hors ligne le choix API résolu et les métadonnées de référence du credential avant toute exécution avec `providers check` :
 
 ```sh
-"$AIGUARD_BIN" run --project "$AIGUARD_PROJECT" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY" --runtime docker --profile observe --network bridge --client codex --auth-mode api --client-profile codex-api --model "$AIGUARD_CODEX_MODEL" --timeout 120 --prompt "Report the top-level file names only. Do not modify files, run tests, or start subagents."
+"$AIGUARD_BIN" providers check --config-dir "$AIGUARD_CONFIG" \
+  --client codex --auth-mode api --client-profile codex-api \
+  --model "$AIGUARD_CODEX_MODEL" --json
+"$AIGUARD_BIN" providers check --config-dir "$AIGUARD_CONFIG" \
+  --client claude-code --auth-mode api --client-profile claude-api \
+  --model claude-haiku-5-5 --json
 ```
 
-Pour Claude Code/API, choisir le modèle exact demandé plutôt qu'un alias :
-
-```sh
-"$AIGUARD_BIN" run --project "$AIGUARD_PROJECT" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY" --runtime docker --profile observe --network bridge --client claude-code --auth-mode api --client-profile claude-api --model claude-haiku-5-5 --timeout 120 --prompt "Report the top-level file names only. Do not modify files, run tests, or start subagents."
-```
-
-Adapter le runtime pour Podman et ajouter volontairement l'exception rootful si nécessaire. `observe + bridge` est un choix explicite pour ces sessions avec credential. Bridge autorise le trafic sortant ; ce n'est pas une liste de destinations approuvées. Considérer les données et le credential choisi comme accessibles au client fournisseur, au code du worker et à l'autorité moteur. Le masquage des sorties n'empêche pas cet accès.
+Choisir un modèle exact tel que `claude-haiku-5-5` plutôt qu'un alias. L'exécution en direct de sessions API gérées Codex/Claude est hors du périmètre opérateur CLI V1 : l'ancien `agentsandbox run` sans broker est supprimé en V1 et les profils broker V1 `owned_execution` restent limités aux commandes strictement hors ligne (`network=none`). Lorsque l'exécution gérée par broker sera ouverte dans une version ultérieure, `observe + bridge` restera un choix explicite (bridge autorise le trafic sortant et n'est pas une liste de destinations approuvées), et les données ainsi que le credential choisi doivent être considérés comme accessibles au client fournisseur, au code du worker et à l'autorité moteur.
 
 ## Credentials d'abonnement
 
@@ -113,15 +112,19 @@ Créer un **nouveau** fichier privé `<config-dir>/providers-subscriptions.json`
 }
 ```
 
-Garder aussi cette configuration en `0600`. Les références relatives partent de son parent, pas du projet ou du répertoire courant. Utiliser des chemins ordinaires sans lien ni traversée. Le nom canonique de la source Claude est `claude_oauth_env_file` ; l'ancienne graphie `claude_o_auth_env_file` reste acceptée et le chargement ne réécrit pas le fichier. Les anciens binaires peuvent refuser un fichier écrit avec le nom canonique. Examiner explicitement ce fichier, puis lancer la session abonnement souhaitée :
+Garder aussi cette configuration en `0600`. Les références relatives partent de son parent, pas du projet ou du répertoire courant. Utiliser des chemins ordinaires sans lien ni traversée. Le nom canonique de la source Claude est `claude_oauth_env_file` ; l'ancienne graphie `claude_o_auth_env_file` reste acceptée et le chargement ne réécrit pas le fichier. Les anciens binaires peuvent refuser un fichier écrit avec le nom canonique. Examiner et vérifier hors ligne ce fichier sélectionné :
 
 ```sh
 "$AIGUARD_BIN" providers status --config-dir "$AIGUARD_CONFIG" --providers-file "$AIGUARD_CONFIG/providers-subscriptions.json" --json
-"$AIGUARD_BIN" run --project "$AIGUARD_PROJECT" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY" --runtime docker --profile observe --network bridge --providers-file "$AIGUARD_CONFIG/providers-subscriptions.json" --client codex --auth-mode subscription --client-profile codex-subscription --model "$AIGUARD_CODEX_MODEL" --timeout 120 --prompt "Report the top-level file names only. Do not modify files, run tests, or start subagents."
-"$AIGUARD_BIN" run --project "$AIGUARD_PROJECT" --config-dir "$AIGUARD_CONFIG" --gateway "$AIGUARD_GATEWAY" --runtime docker --profile observe --network bridge --providers-file "$AIGUARD_CONFIG/providers-subscriptions.json" --client claude-code --auth-mode subscription --client-profile claude-subscription --model claude-haiku-5-5 --timeout 120 --prompt "Report the top-level file names only. Do not modify files, run tests, or start subagents."
+"$AIGUARD_BIN" providers check --config-dir "$AIGUARD_CONFIG" --providers-file "$AIGUARD_CONFIG/providers-subscriptions.json" \
+  --client codex --auth-mode subscription --client-profile codex-subscription \
+  --model "$AIGUARD_CODEX_MODEL" --json
+"$AIGUARD_BIN" providers check --config-dir "$AIGUARD_CONFIG" --providers-file "$AIGUARD_CONFIG/providers-subscriptions.json" \
+  --client claude-code --auth-mode subscription --client-profile claude-subscription \
+  --model claude-haiku-5-5 --json
 ```
 
-Il s'agit de tâches distinctes ; ne lancer que celle voulue. Utiliser `--interactive` lorsqu'un véritable terminal autorisé est nécessaire, en conservant les choix explicites client/mode/profil. `--interactive` ne se combine pas avec `--capture-output`. La continuité du terminal et la reprise de session ne signifient pas qu'un démarrage consommé peut être attaché à nouveau.
+Ajouter `--interactive` à `providers check` pour vérifier la résolution d'un profil TTY interactif. Comme indiqué en tête de ce guide, l'exécution en direct de sessions Codex/Claude par abonnement OAuth sur une pile V1 à broker reste hors du périmètre opérateur CLI V1 (l'ancien `agentsandbox run` sans broker est supprimé et les profils broker V1 `owned_execution` n'exécutent que des commandes strictement hors ligne). La continuité du terminal et la reprise de session ne signifient pas qu'un démarrage consommé peut être attaché à nouveau.
 
 ## Sélection explicite et Auto
 
@@ -167,13 +170,13 @@ Pour TypeSafe ou local-openai HTTPS avec AC privée, configurer `gateway --jev-c
 
 Les nouvelles décisions conservent backend résolu, source de sélection et empreinte de configuration non secrète. Les replays historiques gardent leur décision et provenance initiales. Scores, modèles et tokens restent des données déclarées par le fournisseur. Les [types officiels de réponse TypeSafe](https://github.com/typesafe-ai/typesafe-sdk-js/blob/main/src/types.ts) acceptent null pour les compteurs entrée/sortie ; une inconnue ne devient jamais zéro.
 
-Pour le catalogue Rust intégré, lancer la pile conteneurisée avec l'[exemple rules](../../../.env.exemple.local-rules) et la surcharge explicite :
+Pour le catalogue Rust intégré, initialiser d'abord une première fois le volume du projet `agentsandbox` et `mounted-secrets/native-binding` avec `agentsandbox up --initialize-new` (voir le [guide local](../local/README.fr.md)), puis appliquer l'[exemple rules](../../../.env.exemple.local-rules) et la surcharge explicite sur ce même projet `agentsandbox` :
 
 ```sh
-docker compose --env-file .env.exemple.local-rules -f deploy/docker/compose.yaml -f deploy/docker/compose.jev-rules.example.yaml up -d
+docker compose --env-file .env.exemple.local-rules -p agentsandbox -f deploy/docker/compose.yaml -f deploy/docker/compose.jev-rules.example.yaml up -d
 ```
 
-Garder son répertoire de configuration identique à celui passé à `init`. Avec Podman, utiliser `podman compose` et `deploy/podman/compose.yaml`, en conservant la même surcharge rules. Aucun modèle, montage de credential ou réseau sortant n'est ajouté. Les commandes exactes intégrées sont `/usr/bin/id`, `/usr/bin/true` et `/bin/pwd`, sans argument. Le bootstrap géré Codex/Claude n'est reconnu qu'après validation complète résolution/argv/mode/modèle et politique obligatoire. Cela valide la structure d'invocation, pas le prompt ni les actions transitives.
+Garder son répertoire de configuration identique à celui passé à `init` et `up`. Avec Podman, utiliser `podman compose` et `deploy/podman/compose.yaml`, en conservant la même surcharge rules et `-p agentsandbox`. Aucun modèle, montage de credential ou réseau sortant n'est ajouté. Les commandes exactes intégrées sont `/usr/bin/id`, `/usr/bin/true` et `/bin/pwd`, sans argument. Le bootstrap géré Codex/Claude n'est reconnu qu'après validation complète résolution/argv/mode/modèle et politique obligatoire. Cela valide la structure d'invocation, pas le prompt ni les actions transitives.
 
 Choisir une seule surcharge de juge. Pour passer du catalogue Rust à TypeSafe ou inversement, remplacer ce fichier dans la commande Compose ; leur combinaison conserve des paramètres incompatibles et est refusée.
 
@@ -185,16 +188,16 @@ Un catalogue personnalisé suit cette forme versionnée :
 
 Utiliser un fichier existant privé (`0600`, ascendance sûre), référencé explicitement par `--jev-rules-catalog`. Il est retenu puis revalidé. Garder ses entrées non secrètes : au plus 128 entrées, 32 arguments et 8 192 octets par entrée, dans un fichier de 65 536 octets. Champs inconnus, entrées dupliquées/contradictoires, exécutables relatifs et caractères de contrôle sont refusés. La correspondance est exacte, sans expansion shell, préfixe ou compréhension sémantique. Aucun match ne lève la politique obligatoire.
 
-Pour Jev réel, créer un nouveau fichier de clé brute privé `<config-dir>/secrets/jev`, mode `0600`. Y placer **uniquement la clé brute** dans un éditeur, sans `JEV_API_KEY=`. Ne pas la placer dans `providers.env`. Actualiser la projection de contrôle :
+Pour Jev réel, créer un nouveau fichier de clé brute privé `<config-dir>/secrets/jev`, mode `0600`. Y placer **uniquement la clé brute** dans un éditeur, sans `JEV_API_KEY=`. Ne pas la placer dans `providers.env`. Actualiser la projection de contrôle (`mounted-secrets/jev`, écrite en `0444` pour le montage secret conteneur ; en mode `--container-listen`, le gateway accepte le secret projeté `/run/secrets/jev` en `0444`, tandis que le mode hôte exige un fichier de clé en `0600`) :
 
 ```sh
 "$AIGUARD_BIN" init --config-dir "$AIGUARD_CONFIG"
 ```
 
-Dans le fichier env Compose privé, ajouter les réglages non secrets `JEV_URL=https://api.typesafe.ai/v1/systemone` et `JEV_MODEL=jev-latest`. Redémarrer avec la surcharge explicite en gardant l'identité de la pile :
+Dans le fichier env Compose privé (`$AIGUARD_CONFIG/local.env`, avec `COMPOSE_PROJECT_NAME=agentsandbox` identique à la pile initialisée via `agentsandbox up --initialize-new`), ajouter les réglages non secrets `JEV_URL=https://api.typesafe.ai/v1/systemone` et `JEV_MODEL=jev-latest`. Redémarrer avec la surcharge explicite en gardant l'identité de la pile (`-p agentsandbox`) :
 
 ```sh
-docker compose --env-file "$AIGUARD_CONFIG/local.env" -f deploy/docker/compose.yaml -f deploy/docker/compose.jev.example.yaml up -d --force-recreate
+docker compose --env-file "$AIGUARD_CONFIG/local.env" -p agentsandbox -f deploy/docker/compose.yaml -f deploy/docker/compose.jev.example.yaml up -d --force-recreate
 ```
 
 Avec Podman, remplacer `docker compose` et le fichier de base par `podman compose` et `deploy/podman/compose.yaml` ; le chemin de surcharge Jev reste identique. Celle-ci monte la projection Jev uniquement dans le gateway et ajoute une **connectivité sortante non filtrée à ce service**. Examiner ce choix réseau séparément de celui des workers. Le CLI `up` ne charge pas automatiquement la surcharge. La conserver à chaque démarrage de pile qui nécessite Jev.
@@ -203,7 +206,7 @@ L'adaptateur utilise l'[API System One](https://docs.typesafe.ai/api/system-one)
 
 ## Suivre l'activité du fournisseur en direct
 
-**État actuel.** Sur un profil runner legacy, la livraison en direct passe encore par la route de lot du runner legacy, que la V1 retire ; un gateway owned répond à cette route `503 identity_unavailable` avant de lire le corps, et le lot reste en attente dans le spool local du broker. Le remplacement owned est raccordé des deux côtés : un gateway owned sert le membre `ProviderActivity` du profil d'exécution owned, `OwnedActivitySink` transmet par le canal d'exécution owned (`OwnedExecutionClient::post_worker`) avec le dictionnaire du canal, et l'exécuteur du broker l'ouvre pour la livraison en direct et le rejeu terminal sur un canal owned. Comme les membres owned de décision et de réservation ne sont pas encore raccordés, aucun lancement owned n'atteint encore le démarrage d'un worker sur une pile en direct ; la livraison owned est vérifiée hors ligne sur le canal d'exécution et l'entrée Store. Le chemin owned sert pour l'instant les formats SQLite owned 14 et 15 ; MySQL owned et Store16 suivent leurs lots de stockage. [Contrat de livraison des lots](../../api.md#provider-activity-event-batch).
+**État actuel.** La route historique de lots du runner legacy est supprimée en V1 ; un gateway owned répond `503 identity_unavailable` avant de lire le corps. Le remplacement owned est raccordé de bout en bout des deux côtés : un gateway owned sert le profil complet d'exécution broker owned (membres décision, réservation, cycle de vie et `ProviderActivity`) sur SQLite Store15 et Store16 (quand `source16_egress_limits` est configuré), `OwnedActivitySink` transmet par le canal d'exécution owned (`OwnedExecutionClient::post_worker`) avec le dictionnaire du canal, et l'exécuteur du broker l'ouvre pour la livraison en direct et le rejeu terminal sur un canal owned. En V1, les lancements broker owned restent limités aux commandes strictement hors ligne (`network=none`, sans `managed_clients: true` ni profils fournisseurs) ; la livraison en direct de l'activité Codex/Claude via broker attend la tranche post-V1 des profils broker owned pour clients gérés. Le stockage MySQL owned reste limité à `ResourcesRead` et `EventsReadMetadata`. [Contrat de livraison des lots](../../api.md#provider-activity-event-batch).
 
 ai-guard collecte ce que Codex CLI et Claude Code exposent officiellement pendant la session. Tout ce qu'un client rapporte reste **déclaré**. ai-guard consigne séparément ses observations sur le cycle de vie du conteneur, le code de sortie, les changements de l'espace de travail, les décisions et les canaux de collecte.
 
@@ -221,7 +224,7 @@ Chaque exécution du transmetteur d'une session écrit sur la sortie d'erreur du
 - **Sessions batch et interactives.** L'image du worker installe des configurations de hooks gérées sur sa racine en lecture seule : `/etc/claude-code/managed-settings.json` (avec `allowManagedHooksOnly`) et `/etc/codex/requirements.toml` (avec `allow_managed_hooks_only`). Les hooks appellent `/usr/local/bin/ai-guard-activity`, qui remet chaque charge au broker par un canal `exec` dédié. Ce canal ne transporte aucun credential et n'utilise pas le réseau. Un `.claude/settings.json` ou un `.codex/config.toml` de l'espace de travail ne peut ni ajouter ni retirer ces hooks. Le bootstrap refuse de démarrer un client dont la configuration gérée manque ou a été modifiée (`activity_unavailable`).
 - **Blocage en cas de perte d'audit.** `PreToolUse` et `UserPromptSubmit` ne sont acquittés qu'une fois leur enregistrement durable dans le spool du broker. Si le spool est indisponible, si l'arriéré non livré dépasse sa borne ou si le budget de la session est épuisé, ces hooks refusent l'action, et la lecture du stdout d'une session batch est suspendue pour une durée bornée. Cela vaut lorsque le client de hook s'exécute. Claude Code 2.1.295 et suivants bloquent aussi lorsque le hook lui-même échoue (`onFailure: "block"`) ; avec Claude Code 2.1.140 et Codex, un hook qui plante ou expire laisse l'outil s'exécuter.
 - **Budgets et pertes.** Par défaut, chaque session conserve au plus 1 000 événements et 2 Mio, avec un arriéré non livré de 200 événements ou 512 Kio. Le champ `provider_activity` (`max_events`, `max_bytes`) du registre du broker les relève jusqu'à 5 000 événements et 8 Mio ; l'arriéré suit au cinquième des événements et au quart des octets. Toute perte est explicite : événements `activity.loss`, puis un bilan `activity.coverage` en fin de session avec ses compteurs par canal.
-- **Dimensionner l'audit du tenant.** La rétention est une opération hors ligne pour les Stores SQLite au format 13 accessibles depuis l'hôte. La rotation automatique reste indisponible. Prévoir au moins 50 sessions avant d'atteindre l'une des limites de l'audit, en événements ou en octets. Les limites par défaut de 100 000 événements et 256 Mio permettent 100 sessions à 1 000 événements chacune ou 128 à 2 Mio chacune. `ai-guard-diagnose` avertit en dessous de 50. [Rétention de l'audit et déploiements pris en charge](../audit-retention/README.fr.md).
+- **Dimensionner l'audit du tenant.** La rétention est une opération hors ligne pour les Stores SQLite natifs V1 au format 15 (via leurs sources possédées) et les Stores SQLite hôtes historiques au format 13 (le format 16, MySQL et le volume Compose ne sont pas desservis). La rotation automatique reste indisponible. Prévoir au moins 50 sessions avant d'atteindre l'une des limites de l'audit, en événements ou en octets. Les limites par défaut de 100 000 événements et 256 Mio permettent 100 sessions à 1 000 événements chacune ou 128 à 2 Mio chacune. `ai-guard-diagnose` avertit en dessous de 50. [Rétention de l'audit et déploiements pris en charge](../audit-retention/README.fr.md).
 - **Sous-agents.** Un `spawn_agent` Codex nomme le fil parent. Un lien explicite peut toujours être résolu après rétention SQLite hors ligne si les deux fiches d'agent sont disponibles au lecteur. Les hooks Claude déclarent les sous-agents. Le lecteur legacy SQLite peut inférer un parent si l'appel nomme son émetteur et si les deux événements concordent par ID d'appel exact dans une même session fournisseur. Les deux doivent être relus après la borne de rétention, et l'enfant doit y être déclaré pour la première fois. Une preuve manquante, des sessions fournisseur contradictoires dans le même contexte ou un dépassement du budget de lecture laissent le parent inconnu, sauf si un lien explicite est résolu. L'agent reste déclaré. [Hiérarchie des sous-agents après rétention](../../adapters.md#reprise-de-la-hiérarchie-après-rétention-sqlite).
 
 | Capacité | Claude Code 2.1.140 | Claude Code 2.1.329 | Codex CLI 0.165.0 / 0.170.0 |
@@ -257,9 +260,9 @@ Le rapport affiche le choix résolu et `credential_status`. `present_unverified`
 | Délai dépassé ou sortie partielle | Examiner l'état session/runtime avant de réessayer. Conserver tentative et incertitude ; une nouvelle requête API peut être facturée. |
 | Jev indisponible | Examiner configuration du service de décision et sortie réseau du contrôle. Conserver le refus ; ne pas lancer sur l'hôte ni changer implicitement de moteur. |
 
-Après une tâche, utiliser `worker-status`, l'audit et la [procédure d'export vers une destination neuve](../local/README.fr.md#examiner-et-exporter-les-changements). Un code de sortie client ou un texte généré ne prouve pas tous les changements demandés. Les [événements fournisseur](../../../src/adapters.rs) ont `provenance=declared` ; leur `coverage=observed` décrit la capture d'une déclaration, pas une observation indépendante de son effet. L'autorisation du lancement ne prouve pas une médiation avant les commandes imbriquées ou les actions Web/MCP distantes ; voir [audit et couverture](../../operations.md#audit-sorties-et-couverture). Les observations runtime gardent leur propre provenance, et une trace d'audit durable ne transforme pas une déclaration en effet observé. Conserver les indicateurs d'omission/troncature au lieu de présenter une capture bornée comme une transcription complète.
+Après une tâche exécutée par broker owned, consulter statut et résultats via `broker status` / `broker result`, les API/dashboard nominatifs d'audit et la [procédure d'export vers une destination neuve](../local/README.fr.md#examiner-et-exporter-les-changements) (l'ancien `worker-status` est supprimé en V1). Un code de sortie client ou un texte généré ne prouve pas tous les changements demandés. Les [événements fournisseur](../../../src/adapters.rs) ont `provenance=declared` ; leur `coverage=observed` décrit la capture d'une déclaration, pas une observation indépendante de son effet. L'autorisation du lancement ne prouve pas une médiation avant les commandes imbriquées ou les actions Web/MCP distantes ; voir [audit et couverture](../../operations.md#audit-sorties-et-couverture). Les observations runtime gardent leur propre provenance, et une trace d'audit durable ne transforme pas une déclaration en effet observé. Conserver les indicateurs d'omission/troncature au lieu de présenter une capture bornée comme une transcription complète.
 
-Arrêter les sessions actives par `worker-stop` et confirmer l'état terminal observé avant d'arrêter les services de contrôle. Révoquer ou renouveler les credentials auprès de leur fournisseur si nécessaire. Conserver les bindings de session avec la même confidentialité que les credentials ; ne pas les effacer pour fabriquer une reprise propre.
+Arrêter les sessions actives via la route nominative d'arrêt (`POST /api/v1/human/owned/sessions/{id}/stop` ou l'action Arrêter du dashboard) ou `broker cancel` et confirmer l'état terminal observé avant d'arrêter les services de contrôle (l'ancien `worker-stop` est supprimé en V1). Révoquer ou renouveler les credentials auprès de leur fournisseur si nécessaire. Conserver les bindings de session avec la même confidentialité que les credentials ; ne pas les effacer pour fabriquer une reprise propre.
 
 ## Rejouer la recette CLI et Chromium
 

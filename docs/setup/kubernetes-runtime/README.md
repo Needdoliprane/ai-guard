@@ -903,34 +903,7 @@ session routes:
 > [!NOTE]
 > **Historical (removed in V1):** `agentsandbox enable-kubernetes-session-effects` and legacy SQLite store formats 11–13 were removed in native V1. Native V1 Store15/Store16 owned installations use the owned Kubernetes broker session routes (`/api/v1/owned/brokers/kubernetes/session-reservations/...`, see [Owned federation control](../federation-control/README.md#owned-supervision-routes-control-side)) without any separate legacy ledger migration command.
 
-`SessionProtocolV2.effects_available` is `true` when the tenant has an effect
-policy and its SQLite store (format 11–13, historical) contains the ledger's durable
-activation marker. A failed store read returns an error. In pre-V1 installations, the ledger was enabled once
-per tenant store, offline, using a new private backup path:
-
-```sh
-agentsandbox enable-kubernetes-session-effects \
-  --tenant-id tenant-a \
-  --data /private/path/tenant-a.sqlite \
-  --backup /private/path/tenant-a.before-effects.sqlite \
-  --confirm-control-stopped
-```
-
-`--confirm-control-stopped` is an operator attestation that the gateway and
-every broker are stopped, not a runtime fence. The command verifies the backup,
-appends one genesis marker, keeps the format, prints a JSON report and refuses
-a second run. Without it, the effect routes answer HTTP 503
-`session_lifecycle_unavailable`.
-
-Limits: Kubernetes sessions currently run on store formats 11–13 only; in
-owned-source mode (formats 14 and 15) the session routes refuse before any
-effect. The maintainer decided on 21 November 2026 that owned stores must reach
-the same capability. That parity is a target, not delivered: it needs a
-per-request owned broker authentication, a scoped Store transaction for every
-session entry, the effect marker installed by the owned in-place maintenance
-and the owned egress decision, each still to implement and review. An uncertain
-CREATE keeps the quota held until an authorized recovery resolves it. MySQL
-tenants refuse the family until its port lands.
+Limits: in V1, Mode 1 Kubernetes worker Pod launch remains unavailable (`execution_available=false`); an uncertain reservation keeps its quota held until an authorized recovery resolves it, and MySQL owned tenants refuse the Kubernetes session family. Real cluster confinement with gVisor `RuntimeClass` and production CNI remains outside V1 qualification.
 
 ## 14. Session protocol v3
 

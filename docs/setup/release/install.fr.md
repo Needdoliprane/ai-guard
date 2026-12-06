@@ -67,9 +67,9 @@ Vérifiez que le binaire annonce la même identité :
 
 ## Notes par plateforme
 
-**Linux x86_64.** Les binaires sont liés dynamiquement à la glibc et construits sur Ubuntu 22.04 ; ils exigent donc une glibc au moins aussi récente que celle de ce système (2.35). Ce plancher n'a pas été mesuré dans ce dépôt ; contrôlez votre système avec `ldd --version`, et l'exigence réelle d'un binaire avec `objdump -T bin/agentsandbox | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1`. Les distributions dont la glibc est plus ancienne doivent construire depuis les sources.
+**Linux x86_64 et ARM64.** Les binaires sont liés dynamiquement à la glibc. Les archives Linux `x86_64` sont construites sur Ubuntu 22.04 (plancher glibc 2.35) et les archives Linux `aarch64` sur `ubuntu-24.04-arm` (plancher glibc 2.39). Ces planchers n'ont pas été mesurés exhaustivement sur toutes les distributions dans ce dépôt ; contrôlez votre système avec `ldd --version`, et l'exigence réelle d'un binaire avec `objdump -T bin/agentsandbox | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1`. Les distributions dont la glibc est plus ancienne doivent construire depuis les sources.
 
-**macOS (puce Apple).** Les binaires ne portent que la signature ad hoc par défaut de l'éditeur de liens (aucune signature d'éditeur Apple Developer ID / `TeamIdentifier`) et ne sont pas notarisés. Un fichier téléchargé avec un navigateur porte un indicateur de quarantaine, et Gatekeeper refusera de l'exécuter. Après avoir vérifié l'empreinte, retirez l'indicateur du dossier extrait :
+**macOS (puce Apple et Intel).** Les binaires (`aarch64-apple-darwin` et `x86_64-apple-darwin`) ne portent que la signature ad hoc par défaut de l'éditeur de liens (aucune signature d'éditeur Apple Developer ID / `TeamIdentifier`) et ne sont pas notarisés. Un fichier téléchargé avec un navigateur porte un indicateur de quarantaine, et Gatekeeper refusera de l'exécuter. Après avoir vérifié l'empreinte, retirez l'indicateur du dossier extrait (remplacer `aarch64-apple-darwin` par `x86_64-apple-darwin` sur Mac Intel) :
 
 ```sh
 xattr -dr com.apple.quarantine "ai-guard-$TAG-aarch64-apple-darwin"

@@ -122,13 +122,9 @@ To reproduce the historical test, choose the **fresh local DEMO** below to prepa
 
 ## Prepare a fresh local DEMO
 
-**Historical recipe.** Use the images and SetupV2 formats from its evidence. Native V1 starts with the SQLite sequence above.
+This opt-in V1 native recipe uses a new Keycloak project, a new ai-guard project, two locally built images and a new private control volume. Running `setup prepare --demo-defaults` against the public manifest [local-demo.json](examples/local-demo.json) creates native V1 SQLite **Store15** tenant storage, the **AuthLedger5** authentication audit, `closure/manifest.json`, and the three demo OIDC accounts and memberships—with **no shared `runner`/`viewer` technical keys**. Both `gateway` and `dashboard` in `deploy/{docker,podman}/compose.sso.yaml` run in V1 `--human-source-mode owned_sources` mode. It creates no sessions, resource grants, worker activity or human execution delegation; an empty authorized resource list after preparation is expected.
 
-This path uses a new Keycloak project, a new ai-guard project, two locally built images and a new private control volume. It creates schema5 tenant storage, the separate authentication audit, technical credentials, accounts and memberships from the public [local-demo.json](examples/local-demo.json). It creates no sessions, resource grants, worker activity or human execution delegation. An empty authorized resource list after preparation is expected.
-
-**SetupV2 — offline preparation implemented and checked in software.** The supplied `local-demo.json` is now an explicit version2 manifest with the `ai-guard-demo` capacity part. It requires a matching binary/image containing SetupV2; older binaries accept only manifest1. Do not update an existing private manifest or installation in place to match this public example. New manifest2 preparation produces V4/configuration2 directly; retained SetupV1 preparations and the manual V3→V4 procedure below keep their meaning. Targeted software tests cover preparation and resume; they do not qualify SSO/IdP or runtime operation. See the [source-scoped evidence](../../engineering/evidence/2026-11-10/setup-authentication-v2/README.md).
-
-The shipped [Docker](../../../deploy/docker/compose.sso.yaml) and [Podman](../../../deploy/podman/compose.sso.yaml) entry points are standalone opt-in stacks. Do not combine them with the legacy `deploy/*/compose.yaml` or its host-secret mounts. The setup container has no network; only the gateway later joins the selected internal identity network. Dashboard and workers do not join it. No preparation or application container receives an engine socket or the project being executed.
+The shipped [Docker](../../../deploy/docker/compose.sso.yaml) and [Podman](../../../deploy/podman/compose.sso.yaml) entry points are standalone opt-in stacks. Do not combine them with `deploy/*/compose.yaml` or its host-secret mounts. The setup container has no network; only the gateway later joins the selected internal identity network. Dashboard and workers do not join it. No preparation or application container receives an engine socket or the project being executed.
 
 ### 1. Check prerequisites and choose new names
 
@@ -233,13 +229,12 @@ Proceed only after exit 0 and JSON status `prepared` for `/data/installation`. K
 
 | Location under `/data/installation` | Purpose |
 |---|---|
-| `tenants.json`, `oidc.json` | Private gateway registry and OIDC configuration referring to the final paths. |
-| `authentication.sqlite` | Manifest2: separate V4 audit with exactly genesis+plan, two bootstrap entries. Manifest1: unchanged V3/genesis1. Neither is a fabricated login. |
-| `authentication-creation.json`, `authentication-origin.json` | V2 retains reserved inode/owner/namespace before initialization, then its verified bootstrap receipt at sequence 2. Legacy origin1 retains the exact genesis1 meaning. |
-| `tenants/<tenant>/audit.sqlite` | Tenant-bound schema5 storage, with retained migration backups and identity receipts. |
-| `tenants/<tenant>/runner`, `viewer` | Generated technical credentials; never browser or worker credentials. |
+| `tenants.json`, `oidc.json` | Private gateway owned-sources registry (no `runner`/`viewer` keys) and OIDC configuration referring to the final paths. |
+| `closure/manifest.json` | Published V1 owned-sources closure manifest binding tenant Store15 and AuthLedger5 descriptors for `--human-sources-manifest`. |
+| `authentication.sqlite` | Native V1 AuthLedger5 authentication audit initialized with genesis and capacity plan; no fabricated login. |
+| `tenants/<tenant>/audit.sqlite` | Tenant-bound native V1 SQLite Store15 storage with the provisioned demo accounts, memberships and identity receipts. |
 | `preparation.json`, `completion.json` and origin/binding records | Private recovery identities, fingerprints, bindings and completion receipts. |
-| `secret-material.json` | **Private credential recovery material containing the generated secrets. Never display, log, export to a report or distribute it.** |
+| `secret-material.json` | **Private recovery material produced by setup. Never display, log, export to a report or distribute it.** |
 
 Files remain 0600 and directories 0700 under the control UID. Preserve the whole private installation and recovery material. Do not run `init` over it, repeat `prepare` on the final path or regenerate missing credentials. Recovery is described below.
 
@@ -659,30 +654,9 @@ Missing global audit capacity or a failed mandatory write returns `503 audit_una
 
 ## Establish accounts, memberships and resources
 
-**Historical.** The offline mutations below apply to older schemas and their matching binaries.
+On a fresh V1 OIDC installation, `setup prepare` provisions the accounts and memberships declared in the reviewed version-2 manifest directly into the native Store15 tenant databases; sign-in itself never provisions accounts or memberships. Delegated membership updates (`manage_memberships`) and resource share updates (`manage_grants`) are then performed through the authenticated human APIs and dashboard editors (subject to server-side Rust delegation rules).
 
-On the manual route, the operator must create an active OIDC account and membership in each intended tenant database. Sign-in does not provision either. The fresh DEMO preparer already performs these account/membership mutations for its reviewed manifest. For existing storage use these public templates in order:
-
-1. [account.json](examples/account.json): the approved `human_oidc` principal and display name.
-2. [membership.json](examples/membership.json): the same principal, actual tenant binding, organization and allowed capabilities.
-3. [resource-grant.json](examples/resource-grant.json): an already known resource in that tenant, with the approved owner and organization. The example shares nothing.
-
-Replace every sample UUID with a fresh canonical lowercase non-nil UUID for its new operation or membership; keep each identity stable for exact retries. Replace `REPLACE_WITH_VERIFIED_SUBJECT`, issuer, tenant, organization and resource ID consistently. For the DEMO, use its exact HTTP issuer in all three templates. No subject IDs are preassigned by these files. Creating an account without a membership grants no access; a membership alone grants no ownership of historical resources.
-
-Save each reviewed mutation privately under the existing control authority. For an existing validated schema4–10 database with inactive supervision, run the following command, then repeat it with `oidc-membership.json` and `oidc-resource-grant.json` after each preceding command succeeds:
-
-```sh
-AIGUARD_BIN="/absolute/path/to/agentsandbox"
-AIGUARD_DATA="/absolute/private/ai-guard/tenant.sqlite"
-AIGUARD_TENANT="actual-configured-tenant"
-AIGUARD_PRIVATE="/absolute/private/ai-guard"
-"$AIGUARD_BIN" human apply \
-  --data "$AIGUARD_DATA" --tenant-id "$AIGUARD_TENANT" \
-  --mutation-file "$AIGUARD_PRIVATE/oidc-account.json" \
-  --max-events 100000 --confirm-control-stopped
-```
-
-The input accepts only `version`, `operation_id` and typed `change`; an `actor` field is refused. The effective filesystem operator supplies authority. Each mutation and its audit commit together; the three separate commands are not one transaction. On an ambiguous result, preserve the file and retry the exact operation and bytes. A changed meaning needs a new operation UUID. `expected_revision:0`/`revision:1` means initial creation; changing an existing record requires its exact previous revision and the next revision. Do not edit SQLite projections directly.
+The legacy offline CLI command `agentsandbox human apply` (which applied raw mutation JSON files against pre-V1 schema 4–10 stores) was retired and removed in V1. The JSON templates [account.json](examples/account.json), [membership.json](examples/membership.json) and [resource-grant.json](examples/resource-grant.json) remain in the repository strictly as schema documentation of `human_oidc` principal, membership and resource-grant shapes. Do not edit SQLite projections directly.
 
 ### Configure effective permissions
 
@@ -690,7 +664,7 @@ The input accepts only `version`, `operation_id` and typed `change`; an `actor` 
 
 Effective rights are the intersection of this ceiling and the active control-side membership, then the selected context and resource permissions. The examples allow `read_metadata`, `read_content` and `export` in personal contexts. The administrator rule adds `read_tenant_metadata`; the intended administrator's membership must also explicitly contain it. Other users' memberships must not acquire it merely because they share an organization. Administrative capabilities cannot appear in `default_capabilities`.
 
-The accepted capability names are `read_metadata`, `read_content`, `export`, `read_tenant_metadata`, `manage_memberships`, `manage_grants`, `read_broker_registry`, `read_worker_registry`, `approve_launch`, `read_memberships`, `read_configuration`, `launch_session`, `send_session_message`, `approve_egress`, `stop_session` and `settle_execution`. `approve_launch` on a legacy store and the last seven require the [human rights marker](../identity/README.md#enable-the-human-rights-capabilities) on the tenant store and an explicit control-side membership; `read_memberships`, `read_configuration`, `approve_egress` and `settle_execution` are administrative and cannot appear in `default_capabilities`. `settle_execution` is the dedicated right to settle an owned execution whose broker incarnation can no longer present, distinct from grant management and from stopping a session; the initial operator holds it by default and a tenant administrator who holds it can delegate it ([operator settlement](../federation-control/README.md#owned-supervised-reservation-control-side), a Store body whose route is pending). A configurable capability does not imply that a complete Web mutation or administration workflow exists. Broker registry access is a separate explicit opt-in described below. Personal and administration contexts are distinct and must be offered by Rust. Realm administration, account names and roles from another client confer no implicit application permission or cross-tenant access.
+The accepted capability names are `read_metadata`, `read_content`, `export`, `read_tenant_metadata`, `manage_memberships`, `manage_grants`, `read_broker_registry`, `read_worker_registry`, `approve_launch`, `read_memberships`, `read_configuration`, `launch_session`, `send_session_message`, `approve_egress`, `stop_session` and `settle_execution`. Native V1 Store15/16 installations carry all human-rights capabilities from creation, subject to explicit control-side membership and OIDC claim ceiling; `read_memberships`, `read_configuration`, `approve_egress` and `settle_execution` are administrative and cannot appear in `default_capabilities`. `settle_execution` is the dedicated right to settle an owned execution whose broker incarnation can no longer present (`POST /api/v1/human/owned/admin/workers/{worker_id}/settle`), distinct from grant management and from stopping a session; the initial operator holds it by default and a tenant administrator who holds it can delegate it ([operator settlement](../federation-control/README.md#owned-supervised-reservation-control-side)). A configurable capability does not imply that a complete Web mutation or administration workflow exists. Broker registry access is a separate explicit opt-in described below. Personal and administration contexts are distinct and must be offered by Rust. Realm administration, account names and roles from another client confer no implicit application permission or cross-tenant access.
 
 Change `mapping.revision` whenever the approved mapping changes and restart the gateway with reviewed configuration. For membership/account/grant withdrawal, perform a new audited offline mutation with incremented revision and `active:false` as appropriate. Stop all consumers first, then restart and require users to authenticate again. Changing an IdP role alone is not immediate revocation of an already issued token; role changes become visible through new verified claims, while control-side permissions are revalidated by human reads.
 
@@ -722,31 +696,35 @@ The page requires mandatory durable human audit, including empty results, and sh
 
 Actual broker registration and heartbeat operations must already have populated the real registry. Empty is valid; do not insert fixture observations. This view does not qualify a real browser/OIDC deployment, federation, complete runtime inventory or production release. Refer to the matching engineering validation for what was actually run.
 
-## Start or reopen the existing services
+<a id="start-or-reopen-the-existing-services"></a>
 
-**Historical.** These commands apply to SSO services prepared by the matching earlier recipe.
+## Start or reopen the native V1 OIDC services
 
-Add the following arguments to your existing gateway service, retaining its actual registry, policy and decision-engine settings. This is an argument contract for a prepared container deployment, **not** a complete new Compose stack. `/control/*` paths are replaceable private container paths. With the standard image entrypoint, the service command starts at `gateway`:
+Start the prepared V1 native gateway and dashboard in `--human-source-mode owned_sources` using the files created by `setup prepare` (`/data/installation/tenants.json`, `/data/installation/closure/manifest.json`, `/data/installation/oidc.json`), as wired in `deploy/{docker,podman}/compose.sso.yaml`:
 
 ```json
-["gateway", "--listen", "0.0.0.0:8787", "--container-listen",
- "--tenants-file", "/control/tenants.json", "--policy", "/control/policy.json",
- "--oidc-config", "/control/oidc.json", "--initialize-oidc-audit"]
+["gateway", "--listen", "0.0.0.0:8787", "--control-listen", "0.0.0.0:8788",
+ "--container-listen", "--human-source-mode", "owned_sources",
+ "--tenants-file", "/data/installation/tenants.json",
+ "--human-sources-manifest", "/data/installation/closure/manifest.json",
+ "--human-control-config-revision", "1",
+ "--human-oidc-mapping-revision", "1",
+ "--oidc-config", "/data/installation/oidc.json",
+ "--policy", "/app/policies/default.json"]
 ```
 
-Use `--initialize-oidc-audit` only for an exclusively new authentication database at the configured path. It refuses an existing file, including an empty or partial one. A failure may retain a partial new file: preserve it for diagnosis; initialization is not a repair operation. The flag does not create/migrate tenant identities or databases.
+The legacy `--initialize-oidc-audit` flag was removed in V1 and is rejected at startup. Always prepare the native Store15 + AuthLedger5 installation offline with `setup prepare` first; normal startup then reopens the existing closure manifest, tenant stores and AuthLedger5 without an initialization flag. Without `--oidc-config` (and `--human-oidc-mapping-revision`), the gateway enables no SSO and makes no OIDC provider calls.
 
-On every normal restart, **remove `--initialize-oidc-audit`** and retain `--oidc-config`. Version2 initializes V4; version1 initializes compatibility V3 and cannot start a multi-tenant gateway. Reopen requires the existing audit, original installation UUID, identical global policy and, for V4, the exact durable plan. Editing quotas, clients, plan values or ordering is not a migration. New initialization is never a repair, capacity reset or upgrade of existing data. Without `--oidc-config`, the gateway enables no SSO and makes no OIDC provider calls.
-
-Enable the dashboard's fixed proxy with the same exact public Web origin as `gateway.web_origin`:
+Enable the dashboard's fixed proxy in `--human-source-mode owned_sources` with the same exact public Web origin as `gateway.web_origin`:
 
 ```json
 ["dashboard", "--listen", "0.0.0.0:4000", "--container-listen",
- "--upstream", "http://gateway:8787", "--shared-tenants",
- "--front-dir", "/app/front", "--oidc-web-origin", "https://guard.example.invalid"]
+ "--upstream", "http://gateway:8787", "--human-source-mode", "owned_sources",
+ "--shared-tenants", "--front-dir", "/app/front",
+ "--oidc-web-origin", "https://guard.example.invalid"]
 ```
 
-Adapt the upstream to the actual internal gateway route and verify the built asset path in your image. `--shared-tenants` removes the fixed viewer-file requirement; it does not grant users all tenants. If retaining a fixed viewer deployment, keep its existing viewer-file configuration instead. For the DEMO set `--oidc-web-origin` to `http://127.0.0.1:4000`. The dashboard needs only its fixed gateway route, not direct access to the IdP. Neither service requires an engine socket or a mount of the project being executed.
+Adapt the upstream to the actual internal gateway route and verify the built asset path in your image. `--shared-tenants` is required for the V1 `owned_sources` dashboard (legacy fixed viewer-token mode was removed in V1); it does not grant users access to all tenants. For the local DEMO set `--oidc-web-origin` to `http://127.0.0.1:4000`. The dashboard needs only its fixed gateway route, not direct access to the IdP. Neither service requires an engine socket or a mount of the project being executed.
 
 The Rust listeners are HTTP listeners; configuring an HTTPS public origin does not create TLS termination. Prepare and qualify the approved transport before exposing the installation. The existing [Keycloak guide](../keycloak/README.md) covers the provider project, DNS and public DEMO accounts. The legacy base Compose files do not attach the gateway to the identity network. The standalone SSO files above do, using the explicitly inspected external network. For a manual deployment, prepare that narrowly scoped gateway connection while preserving the same issuer and leaving dashboard/workers outside it; a declared topology does not prove successful interoperability.
 

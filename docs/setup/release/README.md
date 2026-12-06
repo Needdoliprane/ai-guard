@@ -4,24 +4,13 @@
 
 Use this guide to describe an ai-guard build source in a release manifest, a CycloneDX inventory and a `SHA256SUMS` file, to bind the files you built to that description by name, size and SHA-256, and to check all of it again later, offline. Two operator commands of the Rust CLI do this: `agentsandbox release manifest` and `agentsandbox release verify`. They start no engine, open no network connection, never write into the source and never replace or remove an existing directory.
 
-**Status (13 November 2026, validated composition).** W1–W3 manifest/verify commands are delivered and compiled: 123 selected release parents PASS, alongside 144 Kubernetes and 5 broker parents in the same campaign. Compilation and all-targets check PASS. The global harness returns RC99: the `it-manifest` other-UID parent0700 subcase remains NOT_RUN because no second account was available; two ignored helpers remain NOT_RUN. See [current evidence](../../engineering/evidence/2026-11-13/claude-composition/README.md); the [original record](../../engineering/evidence/2026-11-12/release-integrity/README.md) retains its dated scope. No release build or product control/worker image was built or inspected. Only the QA tool image was inspected. PW1/PW2/PW3/PW6/PW8 remain proposed and unapplied. No qualified release procedure or product release was established by this campaign.
+**Status (6 December 2026, V1 integration).** `agentsandbox release manifest`, `agentsandbox release verify`, `BuildStatusV1` (`/api/v1/status`, `/api/v1/gateway/status`, `version --json`), and the multi-platform release workflow guards are implemented and tested (`release_metadata` 12/12, `release_metadata_verify` 9/9, `release_workflow_guard` 19/19, `third_party_notices check --for-release` 337 crates, `release verify --source-only` SOURCE MATCH). Official GitHub Release tag publication on `main` (`release.yaml`) and multi-platform runtime qualification remain tracked separately in [PRODUCTION_READINESS.md](../../engineering/PRODUCTION_READINESS.md) and [RELEASE_CHECKLIST.md](../../engineering/RELEASE_CHECKLIST.md).
 
 <a id="versions-and-updates"></a>
 
 ## Product version, build identity and manual updates
 
-**Candidate contract, 14 November 2026.** The implementation described here
-was read in source `e0372db`. Compilation, targeted tests, image construction,
-component observations, migration/restore and rollout for this candidate are
-**NOT_RUN in this documentation lot**. The dated manifest/verify results above
-keep their original source; they do not qualify this new composition.
-
-**Downgrades after an identity marker.** Explicit store maintenance such as
-`migrate-human-rights` appends an identity-chain marker that earlier releases
-refuse to replay: after it, an earlier release no longer opens the tenant
-store. Going back requires restoring the backup that maintenance wrote, which
-discards every audit event recorded after it. See the
-[identity guide](../identity/README.md#enable-the-human-rights-capabilities).
+**V1 storage compatibility.** Native V1 installations initialize SQLite Store15 directly (with Store16 supported when `source16_egress_limits` is configured) and carry the native identity markers from creation; earlier pre-V1 releases cannot open Store15/Store16 databases, and in-place legacy migrations (`migrate-control`, `migrate-human-rights`) were retired in V1. Always keep a verified backup before upgrading. See the [identity guide](../identity/README.md#enable-the-human-rights-capabilities).
 
 ### Read the delivered identity
 
@@ -41,7 +30,7 @@ data and without starting a provider or runtime:
 
 `-V` and `version` are the text alternatives. Text prints the component/version,
 then build and revision (`unknown` when absent); JSON is the closed
-[BuildStatusV1 contract](../../api.md#build-status). `ai-guard-diagnose`, `ai-guard-provider`, `ai-guard-demo-pki`, `ai-guard-relay`
+[BuildStatusV1 contract](../../api.md#build-status). `ai-guard-diagnose`, `ai-guard-provider`, `ai-guard-activity`, `ai-guard-demo-pki`, `ai-guard-relay`
 and `ai-guard-audit-checkpoint` support static `--version`/`-V`; `version --json`
 belongs to the main CLI. Extra/repeated version arguments return 2; output
 write/flush failure returns 74.
