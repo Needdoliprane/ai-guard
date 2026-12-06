@@ -10,6 +10,28 @@ L’usage local ne demande aucun compte cloud ai-guard. L’opérateur construit
 
 La qualification pour la production reste ouverte. Les limites explicites de la V1 — absence d’exécution brokered de Codex/Claude CLI sur les profils `owned_execution`, abonnements OAuth interactifs et inférence interne hors V1, transport sidecar egress runtime non livré, lancement de workers Kubernetes indisponible (`execution_available=false`), OIDC et rétention hors ligne absents sur MySQL, fédération multi-brokers physiques hors V1 — sont consignées dans le [registre de validation](docs/engineering/VALIDATION.md) et les [gates de production](docs/engineering/PRODUCTION_READINESS.md).
 
+## Environnements de test rapide (`Makefile`)
+
+Après un `git pull`, exécuter `make help` pour lister les cibles prêtes à l’emploi. Chaque cible vérifie les prérequis, compile les binaires Rust et le front/les images, démarre l’environnement choisi dans un dossier privé `0700` isolé (`$HOME/.ai-guard-dev`), puis affiche les URLs d’accès, les chemins `0600` des jetons à lire (jamais affichés en clair), les commandes de vérification et la commande d’arrêt propre :
+
+```sh
+make help                                  # Lister toutes les cibles, options et exemples
+make native-local-sqlite PROFILE=debug     # Hôte natif SQLite Store15 + UI 2026 + rust-rules (le plus rapide)
+make docker-local-sqlite ALLOW_ROOTFUL=1   # Full local Docker + SQLite (sans ALLOW_ROOTFUL=1 en rootless)
+make podman-local-sqlite                   # Full local Podman rootless + SQLite
+make docker-local-sqlite-rules ALLOW_ROOTFUL=1   # Docker + SQLite + rust-rules (0 clé API, 0 egress)
+make docker-local-sqlite-jev ALLOW_ROOTFUL=1 JEV_KEY_FILE=~/.secrets/jev.key  # Docker + Jev TypeSafe réel
+make docker-local-qwen ALLOW_ROOTFUL=1     # IA locale conteneurisée Qwen2.5-0.5B (<= 1 Go RAM)
+make docker-local-sso ALLOW_ROOTFUL=1      # Découverte SSO OIDC Keycloak DEMO sous Docker (loopback)
+make podman-local-sso                      # Découverte SSO OIDC Keycloak DEMO sous Podman (loopback)
+make docker-local-mysql-tls                # MySQL 8.4 durci TLSv1.3 (REQUIRE SSL)
+make docker-local-mysql-mtls               # MySQL 8.4 durci mTLS X.509 (REQUIRE X509)
+make k8s-preflight                         # Prévol Kubernetes docker-desktop en lecture seule (0 mutation)
+make status                                # État des services actifs et sondes /healthz
+make verify-audit                          # Vérifier la chaîne cryptographique SQLite via le gateway
+make down-all                              # Arrêter proprement toutes les piles (volumes & audits conservés)
+```
+
 ## Démarrer en local
 
 Il faut Git, la toolchain Rust sélectionnée par [rust-toolchain.toml](rust-toolchain.toml), un moteur Docker démarré avec Compose et un répertoire de projet à copier. Le mode rootless est exigé par défaut. Pour utiliser Docker Desktop ou un autre moteur qui ne déclare pas ce mode, ajouter `--allow-rootful-runtime` à `doctor`, `build` et `up` (et définir `"allow_rootful_runtime": true` dans le profil du broker owned). Lorsque le diagnostic du moteur retourne `rootless=false`, `up` écrit un avertissement sur la sortie d’erreur standard. Pour installer Podman en mode rootless avec un fournisseur Compose compatible, suivre le [guide local](docs/setup/local/README.fr.md).
