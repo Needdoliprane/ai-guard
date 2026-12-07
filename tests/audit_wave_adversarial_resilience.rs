@@ -36,15 +36,18 @@ mod relay_admission_fixture;
 use agentsandbox::{
     aifm::{
         AifmAllowedImageV1, AifmClock, AifmMachineCredentialConfig, AifmMachineRole, AifmService,
-        AifmServiceRuntimeOptions, MISSION_CANCEL_REQUEST_V1, MISSION_OPERATION_REQUEST_V1,
-        MISSION_RESUME_REQUEST_V1, MISSION_SUSPEND_FOR_APPROVAL_REQUEST_V1, MissionAssignmentV1,
-        MissionMutationRequestV1, MissionObservationV1, MissionOperationRequestV1,
-        MissionOperationStateV1, MissionResumeRequestV1, MissionSuspendForApprovalRequestV1,
+        AifmServiceRuntimeOptions, BrowserEgressEvaluateRequestV1, C12EgressEvaluateRequestV1,
+        MISSION_CANCEL_REQUEST_V1, MISSION_OPERATION_REQUEST_V1, MISSION_RESUME_REQUEST_V1,
+        MISSION_SUSPEND_FOR_APPROVAL_REQUEST_V1, MissionAssignmentV1, MissionMutationRequestV1,
+        MissionObservationV1, MissionOperationRequestV1, MissionOperationStateV1,
+        MissionResumeRequestV1, MissionSuspendForApprovalRequestV1, WarmPoolStatusSnapshotV1,
+        WarmPoolTerminateRequestV1,
         warm_pool::{
-            AttemptBindingV1, CloudMissionKindV1, IsolationProfileV1, PodResourceAllocationV1,
-            PodUidV1, QualifiedRuntimeClassV1, TenantQuotaConfigV1, VirginNetworkModeV1,
-            VirginPodCandidateV1, WARM_POOL_CONFIG_SCHEMA_V1, WarmPoolConfigV1, WarmPoolError,
-            WarmPoolManager, verify_kernel_isolation_runtime_class,
+            AttemptBindingV1, CloudMissionKindV1, IsolationProfileV1, PodClaimReceiptV1,
+            PodResourceAllocationV1, PodUidV1, QualifiedRuntimeClassV1, TenantQuotaConfigV1,
+            TerminationReasonV1, VirginNetworkModeV1, VirginPodCandidateV1,
+            WARM_POOL_CONFIG_SCHEMA_V1, WarmPoolConfigV1, WarmPoolError, WarmPoolManager,
+            verify_kernel_isolation_runtime_class,
         },
     },
     api::{GatewayState, TenantGateway, gateway_router},
@@ -58,15 +61,17 @@ use agentsandbox::{
     },
     egress::{
         browser_profile::{
-            BROWSER_EGRESS_PROFILE_SCHEMA_V1, BrowserEgressDenyReasonV1, BrowserEgressOutcomeV1,
-            BrowserEgressProfileV1, C12ChannelV1, C12RelayRequestV1, DurableConnectPermitV1,
-            EgressMissionKindV1, IpCidrV1, PinnedC12EndpointV1, verify_worker_zero_llm_secrets,
+            BROWSER_EGRESS_PROFILE_SCHEMA_V1, BrowserEgressDecisionV1, BrowserEgressDenyReasonV1,
+            BrowserEgressOutcomeV1, BrowserEgressProfileV1, C12ChannelV1, C12RelayRequestV1,
+            DurableConnectPermitV1, EgressMissionKindV1, IpCidrV1, PinnedC12EndpointV1,
+            verify_worker_zero_llm_secrets,
         },
         ids::{DigestV1, IdV1},
     },
     guard_v1::{
         APPROVAL_V1_PROFILE_ID, CONTRACT_V1, CONTRACT_V1_1,
         approval::{ApprovalV1Correlation, HEADER_MAPPING_PROFILE},
+        kill_switch::{KillSwitchCoordinator, KillSwitchScope},
         policy::{GuardProfileMode, GuardV1Config, GuardV1PolicyRules, GuardV1TenantConfig},
         wire::{GuardEvaluateResponseV1_1, GuardRevocationResponseV1, WireGuardDecision},
     },
@@ -172,6 +177,7 @@ fn write_private(path: &Path, content: &[u8]) {
 #[derive(Default)]
 struct FaultyK8sState {
     jobs: HashMap<String, (ObservedJob, Vec<ObservedJobPod>)>,
+    manifests: HashMap<String, Value>,
     deleted_jobs: Vec<(String, String)>,
     rev_counter: u64,
 }
@@ -199,6 +205,10 @@ impl FaultyK8sBackend {
 
     fn live_job_count(&self) -> usize {
         self.state.lock().unwrap().jobs.len()
+    }
+
+    fn manifest_for_job(&self, job_name: &str) -> Option<Value> {
+        self.state.lock().unwrap().manifests.get(job_name).cloned()
     }
 }
 
@@ -228,11 +238,12 @@ impl MissionRuntimeBackend for FaultyK8sBackend {
     }
     fn create_job<'a>(&'a self, spec: &'a JobLaunchSpec) -> BackendFuture<'a, ObservedJob> {
         Box::pin(async move {
-            let _manifest = spec.render_job_manifest()?;
+            let manifest = spec.render_job_manifest()?;
             let mut guard = self.state.lock().unwrap();
             if guard.jobs.contains_key(&spec.job_name) {
                 return Err(KubernetesJobError::AlreadyExists);
             }
+            guard.manifests.insert(spec.job_name.clone(), manifest);
             guard.rev_counter += 1;
             let job = ObservedJob {
                 cluster_id: self.cluster_id.clone(),
@@ -333,6 +344,7 @@ struct RestartableLot2Harness {
     clock: Arc<ManualClock>,
     store_a: Arc<Store>,
     aifm: Arc<AifmService>,
+    kill_switch: Arc<KillSwitchCoordinator>,
     router: Router,
     policy_sha256: String,
 }
@@ -367,7 +379,7 @@ impl RestartableLot2Harness {
         let clock = ManualClock::new(BASE_NOW);
         let policy_sha256 = canonical_policy_sha256(READINESS_POLICY_JSON.as_bytes());
 
-        let (aifm, router) = Self::build_runtime(
+        let (aifm, kill_switch, router) = Self::build_runtime(
             &aifm_state_dir,
             &op_tok_path,
             &read_tok_path,
@@ -396,6 +408,7 @@ impl RestartableLot2Harness {
             clock,
             store_a,
             aifm,
+            kill_switch,
             router,
             policy_sha256,
         }
@@ -414,7 +427,7 @@ impl RestartableLot2Harness {
         store_a: Arc<Store>,
         k8s: Arc<FaultyK8sBackend>,
         clock: Arc<ManualClock>,
-    ) -> (Arc<AifmService>, Router) {
+    ) -> (Arc<AifmService>, Arc<KillSwitchCoordinator>, Router) {
         let initial_policy: Policy = serde_json::from_str(READINESS_POLICY_JSON).unwrap();
         let (aifm, _policy_handle, aifm_redactor) = AifmService::new(
             aifm_state_dir,
@@ -489,9 +502,9 @@ impl RestartableLot2Harness {
         .unwrap()
         .with_guard_v1(guard_cfg)
         .unwrap();
-
+        let kill_switch = Arc::clone(state.kill_switch());
         let router = gateway_router(state);
-        (aifm, router)
+        (aifm, kill_switch, router)
     }
 
     /// True cold restart: rebuilds `Store`, `AifmService`, `GuardV1Runtime`, and `KillSwitchCoordinator`
@@ -506,7 +519,7 @@ impl RestartableLot2Harness {
             )
             .expect("reopen Store15 SQLite after cold restart"),
         );
-        let (aifm, router) = Self::build_runtime(
+        let (aifm, kill_switch, router) = Self::build_runtime(
             &self.aifm_state_dir,
             &self.op_tok_path,
             &self.read_tok_path,
@@ -521,6 +534,7 @@ impl RestartableLot2Harness {
         );
         self.store_a = reopened_store;
         self.aifm = aifm;
+        self.kill_switch = kill_switch;
         self.router = router;
     }
 
@@ -2512,6 +2526,12 @@ async fn m0_mode1_standalone_closed_against_aifm_and_guard_v1_all_methods() {
         "/v1/revocations",
         "/api/v1/installations/00000000-0000-0000-0000-000000000001/policy-observation",
         "/api/v1/installations/00000000-0000-0000-0000-000000000001/mission-operations",
+        "/api/v1/installations/00000000-0000-0000-0000-000000000001/warm-pool/status",
+        "/api/v1/installations/00000000-0000-0000-0000-000000000001/warm-pool/virgin-pods",
+        "/api/v1/installations/00000000-0000-0000-0000-000000000001/warm-pool/claim",
+        "/api/v1/installations/00000000-0000-0000-0000-000000000001/warm-pool/pods/pod-uid-01/terminate",
+        "/api/v1/installations/00000000-0000-0000-0000-000000000001/egress/browser-evaluate",
+        "/api/v1/installations/00000000-0000-0000-0000-000000000001/egress/c12-evaluate",
     ];
     for path in paths {
         for method in [
@@ -2539,4 +2559,661 @@ async fn m0_mode1_standalone_closed_against_aifm_and_guard_v1_all_methods() {
             );
         }
     }
+}
+
+// ============================================================================
+// WAVE 2 RUNTIME WIRING TESTS (`W-01`, `L2-M19b`, `L2-M19c`)
+// ============================================================================
+
+#[tokio::test]
+async fn lot2_resume_job_manifest_carries_execution_mode_resume_and_checkpoint_without_secrets() {
+    let h = RestartableLot2Harness::create(1, default_guard_rules());
+    let mission_id = Uuid::new_v4();
+    let (op1, obs1) = h.submit_mission(mission_id).await;
+    let job1_name = obs1.job_name.clone();
+    let job1_uid = obs1.job_uid.clone().expect("Job 1 UID");
+    let pod1_uid = obs1.pod_uid.clone().expect("Pod 1 UID");
+
+    let manifest1 = h
+        .k8s
+        .manifest_for_job(&job1_name)
+        .expect("Job 1 manifest recorded");
+    assert_eq!(
+        manifest1["metadata"]["labels"]["ai-guard.ovpt.io/execution-mode"],
+        "initial"
+    );
+
+    let approval_digest = format!("sha256:{HASH_A}");
+    let ckpt_sha = format!("sha256:{HASH_B}");
+    let (st_susp, val_susp) = h
+        .send(
+            Method::POST,
+            &format!(
+                "/api/v1/installations/{}/mission-operations/{op1}/suspend-for-approval",
+                h.installation_id
+            ),
+            AIFM_OP_TOKEN,
+            &[],
+            Some(
+                serde_json::to_value(MissionSuspendForApprovalRequestV1 {
+                    schema_version: MISSION_SUSPEND_FOR_APPROVAL_REQUEST_V1.into(),
+                    request_id: Uuid::new_v4(),
+                    expected_generation: 1,
+                    job_uid: Some(job1_uid),
+                    pod_uid: Some(pod1_uid.clone()),
+                    approval_request_id: "appr_v1_resume_manifest_0001".into(),
+                    approval_digest: approval_digest.clone(),
+                    checkpoint_sha256: ckpt_sha.clone(),
+                    checkpoint_generation: 1,
+                    approval_expires_at: Some(BASE_NOW + 600),
+                    reason: Some("manifest_verification".into()),
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(st_susp, StatusCode::OK, "suspend: {val_susp}");
+
+    let op2 = Uuid::new_v4();
+    let (st_res, val_res) = h
+        .send(
+            Method::POST,
+            &format!(
+                "/api/v1/installations/{}/mission-operations/{op1}/resume",
+                h.installation_id
+            ),
+            AIFM_OP_TOKEN,
+            &[],
+            Some(
+                serde_json::to_value(MissionResumeRequestV1 {
+                    schema_version: MISSION_RESUME_REQUEST_V1.into(),
+                    resume_operation_id: op2,
+                    resume_attempt_id: Uuid::new_v4(),
+                    expected_generation: 1,
+                    expected_policy_generation: 1,
+                    policy_digest: h.policy_sha256.clone(),
+                    approval_request_id: "appr_v1_resume_manifest_0001".into(),
+                    approval_digest,
+                    approval_id: "c15-manifest-001".into(),
+                    approver_id: "user:operator-1".into(),
+                    approved_at: BASE_NOW + 20,
+                    checkpoint_sha256: ckpt_sha.clone(),
+                    checkpoint_generation: 1,
+                    expires_at: BASE_NOW + 600,
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(st_res, StatusCode::ACCEPTED, "resume: {val_res}");
+    let obs2: MissionObservationV1 = serde_json::from_value(val_res).unwrap();
+    let job2_name = obs2.job_name;
+    assert_ne!(obs2.pod_uid.as_deref(), Some(pod1_uid.as_str()));
+
+    let manifest2 = h
+        .k8s
+        .manifest_for_job(&job2_name)
+        .expect("Job 2 manifest recorded");
+    assert_eq!(
+        manifest2["metadata"]["labels"]["ai-guard.ovpt.io/execution-mode"],
+        "resume"
+    );
+    assert_eq!(
+        manifest2["metadata"]["labels"]["ai-guard.ovpt.io/resumed-from-operation-id"],
+        op1.to_string()
+    );
+    assert_eq!(
+        manifest2["metadata"]["annotations"]["ai-guard.ovpt.io/checkpoint-sha256"],
+        ckpt_sha
+    );
+    assert_eq!(
+        manifest2["metadata"]["annotations"]["ai-guard.ovpt.io/checkpoint-generation"],
+        "1"
+    );
+    assert_eq!(
+        manifest2["metadata"]["annotations"]["ai-guard.ovpt.io/approval-request-id"],
+        "appr_v1_resume_manifest_0001"
+    );
+
+    let worker_env = manifest2["spec"]["template"]["spec"]["containers"][0]["env"]
+        .as_array()
+        .expect("worker env");
+    for (k, v) in [
+        ("AIGUARD_EXECUTION_MODE", "resume".to_owned()),
+        ("AIGUARD_RESUMED_FROM_OPERATION_ID", op1.to_string()),
+        (
+            "AIGUARD_APPROVAL_REQUEST_ID",
+            "appr_v1_resume_manifest_0001".to_owned(),
+        ),
+        ("AIGUARD_CHECKPOINT_SHA256", ckpt_sha),
+        ("AIGUARD_CHECKPOINT_GENERATION", "1".to_owned()),
+    ] {
+        assert!(
+            worker_env.iter().any(|e| e["name"] == k && e["value"] == v),
+            "missing expected resume env {k}={v} in {worker_env:?}"
+        );
+    }
+
+    // Zero-secret invariant: no provider keys, OAuth tokens, or control tokens in Pod 2 manifest.
+    let manifest_raw = serde_json::to_string(&manifest2).unwrap();
+    for forbidden in [
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        AIFM_OP_TOKEN,
+        RUNNER_A,
+    ] {
+        assert!(
+            !manifest_raw.contains(forbidden),
+            "Pod 2 manifest leaked forbidden secret/key marker: {forbidden}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn lot3_http_warm_pool_lifecycle_kill_switch_callback_and_broadcast_push() {
+    let h = RestartableLot2Harness::create(2, default_guard_rules());
+    let wp_db = h.aifm_state_dir.join("aifm_warm_pool.sqlite");
+    let wp_cfg = WarmPoolConfigV1 {
+        schema_version: WARM_POOL_CONFIG_SCHEMA_V1.into(),
+        enabled: true,
+        max_virgin_pods: 4,
+        virgin_pod_ttl_ms: 120_000,
+        target_admission_latency_ms: 2_500,
+        isolation_profile: IsolationProfileV1::CloudMultiTenant,
+        default_tenant_quota: TenantQuotaConfigV1 {
+            max_active_workers: 2,
+            max_cpu_millicores: 4_000,
+            max_memory_mib: 4_096,
+        },
+    };
+    let manager = Arc::new(WarmPoolManager::open_durable(&wp_db, wp_cfg).unwrap());
+    h.aifm
+        .attach_warm_pool(Arc::clone(&manager))
+        .expect("attach warm pool");
+
+    // Subscribe to live push channel BEFORE triggering kill-switch.
+    let mut ks_rx = h.kill_switch.subscribe();
+
+    // 1. GET /warm-pool/status works with Read role.
+    let status_uri = format!(
+        "/api/v1/installations/{}/warm-pool/status",
+        h.installation_id
+    );
+    let (st, val) = h
+        .send(Method::GET, &status_uri, AIFM_READ_TOKEN, &[], None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "status: {val}");
+    let snap: WarmPoolStatusSnapshotV1 = serde_json::from_value(val).unwrap();
+    assert!(snap.enabled);
+    assert_eq!(snap.virgin_pods, 0);
+    assert_eq!(snap.bound_pods, 0);
+
+    // 2. Read role cannot admit virgin pods (403).
+    let admit_uri = format!(
+        "/api/v1/installations/{}/warm-pool/virgin-pods",
+        h.installation_id
+    );
+    let pod1_uid = PodUidV1::random();
+    let candidate = VirginPodCandidateV1 {
+        pod_uid: pod1_uid.clone(),
+        pod_name: "aig-wp-0001".into(),
+        namespace: "aifm-audit".into(),
+        image_ref: IMAGE_REF.into(),
+        runtime_class_name: "gvisor".into(),
+        runtime_class_handler: "runsc".into(),
+        runtime_class_deleting: false,
+        read_only_root_filesystem: true,
+        allow_privilege_escalation: false,
+        run_as_non_root: true,
+        network_mode: VirginNetworkModeV1::None,
+        mounted_volumes: vec![],
+        env_vars: BTreeMap::new(),
+        secret_refs: vec![],
+        labels: BTreeMap::from([(
+            "app.kubernetes.io/managed-by".to_owned(),
+            "ai-guard-warmpool".to_owned(),
+        )]),
+        annotations: BTreeMap::new(),
+        resources: PodResourceAllocationV1 {
+            cpu_millicores: 1_000,
+            memory_mib: 1_024,
+        },
+    };
+    let (st_forbid, _) = h
+        .send(
+            Method::POST,
+            &admit_uri,
+            AIFM_READ_TOKEN,
+            &[],
+            Some(serde_json::to_value(&candidate).unwrap()),
+        )
+        .await;
+    assert_eq!(st_forbid, StatusCode::FORBIDDEN);
+
+    // 3. Untrusted `runc` runtime class rejected fail-closed.
+    let mut bad_candidate = candidate.clone();
+    bad_candidate.pod_uid = PodUidV1::random();
+    bad_candidate.runtime_class_name = "runc".into();
+    bad_candidate.runtime_class_handler = "runc".into();
+    let (st_runc, _) = h
+        .send(
+            Method::POST,
+            &admit_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(serde_json::to_value(&bad_candidate).unwrap()),
+        )
+        .await;
+    assert!(
+        st_runc == StatusCode::BAD_REQUEST || st_runc == StatusCode::FORBIDDEN,
+        "runc candidate must be refused, got {st_runc}"
+    );
+
+    // 4. MissionOperator admits two virgin gVisor pods.
+    let (st_admit1, val_admit1) = h
+        .send(
+            Method::POST,
+            &admit_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(serde_json::to_value(&candidate).unwrap()),
+        )
+        .await;
+    assert_eq!(st_admit1, StatusCode::CREATED, "admit1: {val_admit1}");
+
+    let mut candidate2 = candidate.clone();
+    candidate2.pod_uid = PodUidV1::random();
+    candidate2.pod_name = "aig-wp-0002".into();
+    let (st_admit2, val_admit2) = h
+        .send(
+            Method::POST,
+            &admit_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(serde_json::to_value(&candidate2).unwrap()),
+        )
+        .await;
+    assert_eq!(st_admit2, StatusCode::CREATED, "admit2: {val_admit2}");
+
+    // 5. Cross-tenant claim refused with 403.
+    let claim_uri = format!(
+        "/api/v1/installations/{}/warm-pool/claim",
+        h.installation_id
+    );
+    let mission_id = Uuid::new_v4();
+    let foreign_binding = AttemptBindingV1 {
+        tenant_id: Uuid::new_v4(),
+        mission_id,
+        attempt_id: Uuid::new_v4(),
+        generation: 1,
+        mission_kind: CloudMissionKindV1::WorkflowRun,
+    };
+    let (st_xtenant, _) = h
+        .send(
+            Method::POST,
+            &claim_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(serde_json::to_value(&foreign_binding).unwrap()),
+        )
+        .await;
+    assert_eq!(st_xtenant, StatusCode::FORBIDDEN);
+
+    // 6. Valid tenant claim binds wp-http-pod-0001.
+    let binding = AttemptBindingV1 {
+        tenant_id: h.tenant_a_uuid,
+        mission_id,
+        attempt_id: Uuid::new_v4(),
+        generation: 1,
+        mission_kind: CloudMissionKindV1::WorkflowRun,
+    };
+    let (st_claim, val_claim) = h
+        .send(
+            Method::POST,
+            &claim_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(serde_json::to_value(&binding).unwrap()),
+        )
+        .await;
+    assert_eq!(st_claim, StatusCode::OK, "claim: {val_claim}");
+    let receipt: PodClaimReceiptV1 = serde_json::from_value(val_claim).unwrap();
+    assert_eq!(receipt.pod_uid, pod1_uid);
+    assert!(receipt.from_warm_pool);
+
+    // 7. Fire GuardPort POST /v1/revocations for mission_id:
+    //    - Must immediately push via `KillSwitchCoordinator::subscribe()` broadcast channel
+    //    - Must invoke the live `GatewayState::with_aifm` callback to transition the bound
+    //      warm-pool pod to `Terminated(RevokedKillSwitch)` (`pending_destruction_pods == 1`)!
+    let (st_rev, val_rev) = h
+        .send(
+            Method::POST,
+            "/v1/revocations",
+            RUNNER_A,
+            &[("x-unleash-guard-contract", CONTRACT_V1_1)],
+            Some(json!({
+                "schema_version": CONTRACT_V1_1,
+                "request_id": Uuid::new_v4().to_string(),
+                "revocation_id": "rev-wave2-warmpool-001",
+                "subject_kind": "mission",
+                "subject_key": format!("mission:{mission_id}"),
+                "scope": "global",
+                "reason": "operator_emergency_stop",
+                "revision": 1,
+                "actor_id": "user:secops"
+            })),
+        )
+        .await;
+    assert_eq!(st_rev, StatusCode::OK, "revocation: {val_rev}");
+
+    let (pushed_record, _revoked_workers) = ks_rx
+        .try_recv()
+        .expect("live kill-switch broadcast subscriber must receive revocation immediately");
+    assert_eq!(pushed_record.revocation_id, "rev-wave2-warmpool-001");
+    assert!(matches!(
+        pushed_record.scope,
+        KillSwitchScope::Mission { mission_id: mid, .. } if mid == mission_id
+    ));
+
+    // Verify status snapshot reflects live callback termination of bound pod.
+    let (st_s2, val_s2) = h
+        .send(Method::GET, &status_uri, AIFM_READ_TOKEN, &[], None)
+        .await;
+    assert_eq!(st_s2, StatusCode::OK);
+    let snap2: WarmPoolStatusSnapshotV1 = serde_json::from_value(val_s2).unwrap();
+    assert_eq!(snap2.bound_pods, 0);
+    assert_eq!(snap2.pending_destruction_pods, 1);
+    assert_eq!(snap2.tenant_quota_usage.active_workers, 1);
+
+    // 8. Late claim for the revoked mission must fail-closed with 409 Conflict!
+    let late_binding = AttemptBindingV1 {
+        attempt_id: Uuid::new_v4(),
+        generation: 2,
+        ..binding.clone()
+    };
+    let (st_late, _) = h
+        .send(
+            Method::POST,
+            &claim_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(serde_json::to_value(&late_binding).unwrap()),
+        )
+        .await;
+    assert_eq!(
+        st_late,
+        StatusCode::CONFLICT,
+        "revoked mission must not claim a fresh warm-pool pod"
+    );
+
+    // 9. Confirm destruction via POST /warm-pool/pods/{pod_uid}/terminate -> releases quota.
+    let term_uri = format!(
+        "/api/v1/installations/{}/warm-pool/pods/{}/terminate",
+        h.installation_id,
+        receipt.pod_uid.as_str()
+    );
+    let (st_term, val_term) = h
+        .send(
+            Method::POST,
+            &term_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(
+                serde_json::to_value(WarmPoolTerminateRequestV1 {
+                    reason: TerminationReasonV1::RevokedKillSwitch,
+                    confirm_destroyed: true,
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(st_term, StatusCode::OK, "terminate: {val_term}");
+
+    let (st_s3, val_s3) = h
+        .send(Method::GET, &status_uri, AIFM_READ_TOKEN, &[], None)
+        .await;
+    assert_eq!(st_s3, StatusCode::OK);
+    let snap3: WarmPoolStatusSnapshotV1 = serde_json::from_value(val_s3).unwrap();
+    assert_eq!(snap3.pending_destruction_pods, 0);
+    assert_eq!(snap3.tenant_quota_usage.active_workers, 0);
+    assert_eq!(snap3.tenant_quota_usage.allocated_cpu_millicores, 0);
+    assert_eq!(snap3.tenant_quota_usage.allocated_memory_mib, 0);
+}
+
+#[tokio::test]
+async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant_and_kill_switch() {
+    let h = RestartableLot2Harness::create(2, default_guard_rules());
+    let mission_id = Uuid::new_v4();
+    let attempt_id = Uuid::new_v4();
+    let now_ms = BASE_NOW * 1_000;
+
+    let profile = sample_browser_profile(h.tenant_a_uuid, mission_id, attempt_id);
+    let permit = active_permit(
+        h.tenant_a_uuid,
+        mission_id,
+        attempt_id,
+        "docs.example.com",
+        443,
+        now_ms,
+    );
+
+    let browser_uri = format!(
+        "/api/v1/installations/{}/egress/browser-evaluate",
+        h.installation_id
+    );
+    let c12_uri = format!(
+        "/api/v1/installations/{}/egress/c12-evaluate",
+        h.installation_id
+    );
+
+    // 1. Valid web_research request allowed + returns pinned public IPs.
+    let (st1, val1) = h
+        .send(
+            Method::POST,
+            &browser_uri,
+            AIFM_READ_TOKEN,
+            &[],
+            Some(
+                serde_json::to_value(BrowserEgressEvaluateRequestV1 {
+                    profile: profile.clone(),
+                    target_url: "https://docs.example.com/guide".into(),
+                    resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+                    permits: vec![permit.clone()],
+                    redirect_from_url: None,
+                    redirect_hop_index: None,
+                    max_redirect_hops: None,
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(st1, StatusCode::OK, "browser allow: {val1}");
+    let d1: BrowserEgressDecisionV1 = serde_json::from_value(val1).unwrap();
+    assert!(d1.allowed);
+    assert_eq!(d1.pinned_resolved_ips.len(), 1);
+
+    // 2. SSRF IMDS 169.254.169.254 denied.
+    let (st2, val2) = h
+        .send(
+            Method::POST,
+            &browser_uri,
+            AIFM_READ_TOKEN,
+            &[],
+            Some(
+                serde_json::to_value(BrowserEgressEvaluateRequestV1 {
+                    profile: profile.clone(),
+                    target_url: "https://docs.example.com/latest/meta-data".into(),
+                    resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))],
+                    permits: vec![permit.clone()],
+                    redirect_from_url: None,
+                    redirect_hop_index: None,
+                    max_redirect_hops: None,
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(st2, StatusCode::OK);
+    let d2: BrowserEgressDecisionV1 = serde_json::from_value(val2).unwrap();
+    assert!(!d2.allowed);
+    assert!(matches!(
+        d2.deny_reason,
+        Some(BrowserEgressDenyReasonV1::SsrfBlocked(_))
+    ));
+
+    // 3. Cross-tenant profile rejected with 403.
+    let mut foreign_profile = profile.clone();
+    foreign_profile.tenant_id = Uuid::new_v4();
+    let (st3, _) = h
+        .send(
+            Method::POST,
+            &browser_uri,
+            AIFM_READ_TOKEN,
+            &[],
+            Some(
+                serde_json::to_value(BrowserEgressEvaluateRequestV1 {
+                    profile: foreign_profile,
+                    target_url: "https://docs.example.com/guide".into(),
+                    resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+                    permits: vec![permit.clone()],
+                    redirect_from_url: None,
+                    redirect_hop_index: None,
+                    max_redirect_hops: None,
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(st3, StatusCode::FORBIDDEN);
+
+    // 4. Valid pinned mTLS C12/C14 request allowed; path traversal & LLM key rejected.
+    let c12_ok_req = C12RelayRequestV1 {
+        channel: C12ChannelV1::LlmRelayC14,
+        host: profile.c12_control_endpoint.host.clone(),
+        port: 8443,
+        using_mtls: true,
+        presented_ca_sha256: Some(profile.c12_control_endpoint.pinned_ca_sha256.clone()),
+    };
+    let (st4, val4) = h
+        .send(
+            Method::POST,
+            &c12_uri,
+            AIFM_READ_TOKEN,
+            &[],
+            Some(
+                serde_json::to_value(C12EgressEvaluateRequestV1 {
+                    profile: profile.clone(),
+                    request: c12_ok_req.clone(),
+                    request_path: "/internal/v1/worker-missions/llm-relay/completions".into(),
+                    resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(10, 96, 12, 10))],
+                    worker_env_keys: vec!["AIGUARD_MISSION_ID".into()],
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(st4, StatusCode::OK, "c12 allow: {val4}");
+    let d4: BrowserEgressDecisionV1 = serde_json::from_value(val4).unwrap();
+    assert!(d4.allowed, "c12 decision denied unexpectedly: {d4:?}");
+
+    let (st5, val5) = h
+        .send(
+            Method::POST,
+            &c12_uri,
+            AIFM_READ_TOKEN,
+            &[],
+            Some(
+                serde_json::to_value(C12EgressEvaluateRequestV1 {
+                    profile: profile.clone(),
+                    request: c12_ok_req.clone(),
+                    request_path: "/internal/v1/worker-missions/llm-relay/../admin".into(),
+                    resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(10, 96, 12, 10))],
+                    worker_env_keys: vec!["OPENAI_API_KEY".into()],
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(st5, StatusCode::OK);
+    let d5: BrowserEgressDecisionV1 = serde_json::from_value(val5).unwrap();
+    assert!(!d5.allowed);
+
+    // 5. Revoke mission via GuardPort -> both browser-evaluate and c12-evaluate immediately deny!
+    let (st_rev, _) = h
+        .send(
+            Method::POST,
+            "/v1/revocations",
+            RUNNER_A,
+            &[("x-unleash-guard-contract", CONTRACT_V1_1)],
+            Some(json!({
+                "schema_version": CONTRACT_V1_1,
+                "request_id": Uuid::new_v4().to_string(),
+                "revocation_id": "rev-wave2-egress-001",
+                "subject_kind": "mission",
+                "subject_key": format!("mission:{mission_id}"),
+                "scope": "global",
+                "reason": "egress_kill_switch",
+                "revision": 1,
+                "actor_id": "user:secops"
+            })),
+        )
+        .await;
+    assert_eq!(st_rev, StatusCode::OK);
+
+    let (st6, val6) = h
+        .send(
+            Method::POST,
+            &browser_uri,
+            AIFM_READ_TOKEN,
+            &[],
+            Some(
+                serde_json::to_value(BrowserEgressEvaluateRequestV1 {
+                    profile: profile.clone(),
+                    target_url: "https://docs.example.com/guide".into(),
+                    resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+                    permits: vec![permit],
+                    redirect_from_url: None,
+                    redirect_hop_index: None,
+                    max_redirect_hops: None,
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(st6, StatusCode::OK);
+    let d6: BrowserEgressDecisionV1 = serde_json::from_value(val6).unwrap();
+    assert!(!d6.allowed);
+    assert_eq!(
+        d6.deny_reason,
+        Some(BrowserEgressDenyReasonV1::PermitRevoked)
+    );
+    assert_eq!(d6.audit_record.reason_code, "kill_switch_revoked");
+
+    let (st7, val7) = h
+        .send(
+            Method::POST,
+            &c12_uri,
+            AIFM_READ_TOKEN,
+            &[],
+            Some(
+                serde_json::to_value(C12EgressEvaluateRequestV1 {
+                    profile,
+                    request: c12_ok_req,
+                    request_path: "/internal/v1/worker-missions/llm-relay/completions".into(),
+                    resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(10, 96, 12, 10))],
+                    worker_env_keys: vec![],
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(st7, StatusCode::OK);
+    let d7: BrowserEgressDecisionV1 = serde_json::from_value(val7).unwrap();
+    assert!(!d7.allowed);
+    assert_eq!(
+        d7.deny_reason,
+        Some(BrowserEgressDenyReasonV1::PermitRevoked)
+    );
+    assert_eq!(d7.audit_record.reason_code, "kill_switch_revoked");
 }
