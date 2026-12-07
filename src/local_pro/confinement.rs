@@ -526,7 +526,7 @@ async fn run_linux_bubblewrap(
     #[cfg(target_os = "linux")]
     {
         use std::io::Write;
-        use std::os::fd::AsRawFd;
+        use std::os::fd::FromRawFd;
 
         // Create an anonymous pipe to feed the compiled seccomp-BPF bytecode on seccomp_fd.
         let mut pipe_fds = [0i32; 2];
