@@ -595,6 +595,13 @@ fn default_guard_rules() -> GuardV1PolicyRules {
     }
 }
 
+fn with_approval_resolution(mut body: Value, approval_resolution: Option<Value>) -> Value {
+    if let Some(res) = approval_resolution {
+        body["approval_resolution"] = res;
+    }
+    body
+}
+
 fn eval_v1_1_connector_write_with_deadline(
     request_id: &str,
     eval_id: &str,
@@ -603,9 +610,8 @@ fn eval_v1_1_connector_write_with_deadline(
     agent_id: &str,
     arg_target: &str,
     deadline_ms: i64,
-    approval_resolution: Option<Value>,
 ) -> Value {
-    let mut body = json!({
+    json!({
         "schema_version": CONTRACT_V1_1,
         "request_id": request_id,
         "authorization_evaluation_id": eval_id,
@@ -637,11 +643,7 @@ fn eval_v1_1_connector_write_with_deadline(
             "recipient": arg_target,
             "subject_line": "Quarterly summary"
         }
-    });
-    if let Some(res) = approval_resolution {
-        body["approval_resolution"] = res;
-    }
-    body
+    })
 }
 
 fn eval_v1_1_connector_write(
@@ -653,7 +655,7 @@ fn eval_v1_1_connector_write(
     arg_target: &str,
     approval_resolution: Option<Value>,
 ) -> Value {
-    eval_v1_1_connector_write_with_deadline(
+    let body = eval_v1_1_connector_write_with_deadline(
         request_id,
         eval_id,
         action_id,
@@ -661,8 +663,8 @@ fn eval_v1_1_connector_write(
         agent_id,
         arg_target,
         future_deadline_ms(),
-        approval_resolution,
-    )
+    );
+    with_approval_resolution(body, approval_resolution)
 }
 
 // =========================================================================
@@ -710,7 +712,6 @@ async fn guard_v1_1_approval_v1_deterministic_correlation_hmac_and_at_most_once(
         &agent_id,
         "finance@example.invalid",
         deadline_ms,
-        None,
     );
     let headers_v1_1 = [
         ("x-unleash-guard-contract", CONTRACT_V1_1),
@@ -761,14 +762,16 @@ async fn guard_v1_1_approval_v1_deterministic_correlation_hmac_and_at_most_once(
     // Phase 2 with valid C15 `ApprovalResolutionV1_1` carrying exact `approval_digest` -> Allow
     let p2_req = Uuid::new_v4().to_string();
     let p2_eval = Uuid::new_v4().to_string();
-    let p2_body = eval_v1_1_connector_write_with_deadline(
-        &p2_req,
-        &p2_eval,
-        &action_id,
-        &mission_id,
-        &agent_id,
-        "finance@example.invalid",
-        deadline_ms,
+    let p2_body = with_approval_resolution(
+        eval_v1_1_connector_write_with_deadline(
+            &p2_req,
+            &p2_eval,
+            &action_id,
+            &mission_id,
+            &agent_id,
+            "finance@example.invalid",
+            deadline_ms,
+        ),
         Some(json!({
             "approval_id": "c15-appr-001",
             "previous_evaluation_id": p1_eval,
@@ -814,14 +817,16 @@ async fn guard_v1_1_approval_v1_deterministic_correlation_hmac_and_at_most_once(
     assert_eq!(r2_rep.decision, WireGuardDecision::Allow);
 
     // Double-spend attempt: reusing the SAME `previous_evaluation_id` under a NEW `evaluation_id` -> fail-closed DENY!
-    let p2_double_spend = eval_v1_1_connector_write_with_deadline(
-        &Uuid::new_v4().to_string(),
-        &Uuid::new_v4().to_string(),
-        &action_id,
-        &mission_id,
-        &agent_id,
-        "finance@example.invalid",
-        deadline_ms,
+    let p2_double_spend = with_approval_resolution(
+        eval_v1_1_connector_write_with_deadline(
+            &Uuid::new_v4().to_string(),
+            &Uuid::new_v4().to_string(),
+            &action_id,
+            &mission_id,
+            &agent_id,
+            "finance@example.invalid",
+            deadline_ms,
+        ),
         Some(json!({
             "approval_id": "c15-appr-001",
             "previous_evaluation_id": p1_eval,
