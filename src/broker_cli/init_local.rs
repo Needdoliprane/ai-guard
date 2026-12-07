@@ -184,11 +184,13 @@ fn validate_gateway_origin(gateway: &str) -> Result<()> {
 }
 
 fn validate_private_env_file(raw: &Path) -> Result<PathBuf> {
-    let resolved = fs::canonicalize(raw)
-        .with_context(|| format!("providers env file is missing: {}", raw.display()))?;
+    let resolved = absolute_path(raw)
+        .with_context(|| format!("providers env file path is invalid: {}", raw.display()))?;
+    let meta = fs::symlink_metadata(&resolved)
+        .with_context(|| format!("providers env file is missing: {}", resolved.display()))?;
     ensure!(
-        resolved.is_file(),
-        "providers env file is missing: {}",
+        !meta.file_type().is_symlink() && meta.is_file(),
+        "providers env file must be a regular non-symlink file: {}",
         resolved.display()
     );
     let _checked = PrivateFile::open(&resolved, 64 * 1024).map_err(|_| {

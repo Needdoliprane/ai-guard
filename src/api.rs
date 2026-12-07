@@ -387,6 +387,9 @@ impl GatewayState {
             }
         }
         self.redactor = Arc::new(merged);
+        service
+            .hydrate_kill_switch(self.guard_v1.kill_switch())
+            .map_err(|err| anyhow::anyhow!("failed to hydrate AIFM kill-switch state: {err:?}"))?;
         self.aifm = Some(service);
         Ok(self)
     }
@@ -407,6 +410,37 @@ impl GatewayState {
         let secrets = config.redaction_secrets();
         let kill_switch = Arc::clone(self.guard_v1.kill_switch());
         let runtime = guard_v1::GuardV1Runtime::new(config, &tenant_order, kill_switch)?;
+        // Cold-restart hydration: reload durable GuardPort revocations into the shared
+        // kill-switch coordinator AND reload consumed approval_v1 claims so neither
+        // revocations nor at-most-once approvals are lost across gateway restarts.
+        for (tenant_index, tenant) in self.tenants.iter().enumerate() {
+            if let Ok(store) = tenant.store.sqlite() {
+                let (revocations, consumed) = if let Some(owned) = &self.owned_human {
+                    let _usage = owned.admit().map_err(|(status, _)| {
+                        anyhow::anyhow!(
+                            "owned human source unavailable during GuardPort hydration ({status})"
+                        )
+                    })?;
+                    owned.with_guard_store_access(tenant_index, false, |access| {
+                        let revs = store.guard_v1_list_revocations(Some(access))?;
+                        let cons = store.guard_v1_list_consumed_approvals(Some(access))?;
+                        Ok((revs, cons))
+                    })?
+                } else {
+                    let revs = store.guard_v1_list_revocations(None)?;
+                    let cons = store.guard_v1_list_consumed_approvals(None)?;
+                    (revs, cons)
+                };
+                for row in revocations {
+                    guard_v1::hydrate_kill_switch_from_revocation(
+                        runtime.kill_switch(),
+                        &tenant.tenant_id,
+                        &row,
+                    );
+                }
+                runtime.hydrate_consumed_approvals(&tenant.tenant_id, consumed);
+            }
+        }
         if !secrets.is_empty() {
             let merged = self.redactor.union(&Redactor::new(secrets));
             if self.owned_human.is_some() {

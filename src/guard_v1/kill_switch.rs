@@ -17,9 +17,17 @@ use uuid::Uuid;
 pub enum KillSwitchScope {
     /// Revoke one mission (and any bound worker/pod/session egress permits).
     Mission { tenant_id: String, mission_id: Uuid },
-    /// Revoke a GuardPort subject key (e.g. `agent:...`, `principal:...`, `invocation:...`).
+    /// Revoke a GuardPort subject key globally within the tenant (e.g. `agent:...`, `principal:...`, `invocation:...`).
     Subject {
         tenant_id: String,
+        subject_kind: String,
+        subject_key: String,
+    },
+    /// Revoke a GuardPort subject key strictly within one `(tenant_id, project_id)` scope.
+    /// Never escalates to tenant-wide or cross-project revocation.
+    ProjectSubject {
+        tenant_id: String,
+        project_id: String,
         subject_kind: String,
         subject_key: String,
     },
@@ -38,6 +46,7 @@ impl KillSwitchScope {
         match self {
             Self::Mission { tenant_id, .. }
             | Self::Subject { tenant_id, .. }
+            | Self::ProjectSubject { tenant_id, .. }
             | Self::Tenant { tenant_id }
             | Self::WorkerEgress { tenant_id, .. } => tenant_id,
         }
@@ -84,6 +93,8 @@ struct KillSwitchState {
     revoked_tenants: HashMap<String, KillSwitchRecord>,
     revoked_missions: HashMap<(String, Uuid), KillSwitchRecord>,
     revoked_subjects: HashMap<(String, String), KillSwitchRecord>,
+    /// Project-scoped subject revocations keyed by `(tenant_id, project_id, subject_key)`.
+    revoked_project_subjects: HashMap<(String, String, String), KillSwitchRecord>,
     revoked_egress_sessions: HashMap<(String, String), KillSwitchRecord>,
     revoked_egress_workers: HashMap<(String, String), KillSwitchRecord>,
     revoked_egress_attempts: HashMap<(String, String), KillSwitchRecord>,
@@ -196,30 +207,61 @@ impl KillSwitchCoordinator {
         permit_id: &str,
         decision_id: &str,
     ) {
-        let Ok(mut state) = self.inner.write() else {
-            return;
+        let _ = self.track_active_egress_permit_checked(tenant_id, binding, permit_id, decision_id);
+    }
+
+    /// Track an active issued egress `connect-permit` and return `true` if a
+    /// revocation raced while the permit was being committed (in which case
+    /// callbacks are immediately notified for this permit and the caller must
+    /// refuse with `403 egress_revoked`).
+    pub fn track_active_egress_permit_checked(
+        &self,
+        tenant_id: &str,
+        binding: &EgressBindingV1,
+        permit_id: &str,
+        decision_id: &str,
+    ) -> bool {
+        let (raced_record, callbacks) = {
+            let Ok(mut state) = self.inner.write() else {
+                // Poisoned lock -> fail closed!
+                return true;
+            };
+            let key = (tenant_id.to_owned(), permit_id.to_owned());
+            let already_revoked = Self::lookup_egress_revocation_locked(
+                &state,
+                tenant_id,
+                &binding.session_id,
+                &binding.worker_id,
+                Some(&binding.attempt_id),
+            );
+            state.active_permits.insert(
+                key,
+                TrackedEgressPermit {
+                    tenant_id: tenant_id.to_owned(),
+                    permit_id: permit_id.to_owned(),
+                    decision_id: decision_id.to_owned(),
+                    session_id: binding.session_id.clone(),
+                    worker_id: binding.worker_id.clone(),
+                    attempt_id: binding.attempt_id.clone(),
+                    revoked: already_revoked.is_some(),
+                    revocation_id: already_revoked.as_ref().map(|r| r.revocation_id.clone()),
+                },
+            );
+            let cbs = if already_revoked.is_some() {
+                state.callbacks.clone()
+            } else {
+                Vec::new()
+            };
+            (already_revoked, cbs)
         };
-        let key = (tenant_id.to_owned(), permit_id.to_owned());
-        let already_revoked = Self::lookup_egress_revocation_locked(
-            &state,
-            tenant_id,
-            &binding.session_id,
-            &binding.worker_id,
-            Some(&binding.attempt_id),
-        );
-        state.active_permits.insert(
-            key,
-            TrackedEgressPermit {
-                tenant_id: tenant_id.to_owned(),
-                permit_id: permit_id.to_owned(),
-                decision_id: decision_id.to_owned(),
-                session_id: binding.session_id.clone(),
-                worker_id: binding.worker_id.clone(),
-                attempt_id: binding.attempt_id.clone(),
-                revoked: already_revoked.is_some(),
-                revocation_id: already_revoked.map(|r| r.revocation_id),
-            },
-        );
+        if let Some(rec) = raced_record {
+            let permit_list = [permit_id.to_owned()];
+            for cb in callbacks {
+                cb(&rec, &permit_list);
+            }
+            return true;
+        }
+        false
     }
 
     /// Activate the kill-switch for `record.scope`, immediately revoking any matching
@@ -358,6 +400,19 @@ impl KillSwitchCoordinator {
                         }
                     }
                 }
+                KillSwitchScope::ProjectSubject {
+                    tenant_id,
+                    project_id,
+                    subject_key,
+                    ..
+                } => {
+                    // Strictly project-scoped: never escalates to tenant-wide revocation
+                    // or unrelated projects.
+                    state.revoked_project_subjects.insert(
+                        (tenant_id.clone(), project_id.clone(), subject_key.clone()),
+                        record.clone(),
+                    );
+                }
                 KillSwitchScope::WorkerEgress {
                     tenant_id,
                     session_id,
@@ -422,13 +477,37 @@ impl KillSwitchCoordinator {
         summary
     }
 
+    fn poisoned_lock_record(tenant_id: &str) -> KillSwitchRecord {
+        KillSwitchRecord {
+            revocation_id: "kill_switch_lock_poisoned".to_owned(),
+            scope: KillSwitchScope::Tenant {
+                tenant_id: tenant_id.to_owned(),
+            },
+            reason: "kill_switch_lock_poisoned_fail_closed".to_owned(),
+            actor_id: "system".to_owned(),
+            revoked_at_ms: 0,
+        }
+    }
+
+    /// Check if an entire tenant is revoked in the live kill-switch.
+    /// Fails closed if the internal lock is poisoned.
+    pub fn is_tenant_revoked(&self, tenant_id: &str) -> Option<KillSwitchRecord> {
+        let Ok(state) = self.inner.read() else {
+            return Some(Self::poisoned_lock_record(tenant_id));
+        };
+        state.revoked_tenants.get(tenant_id).cloned()
+    }
+
     /// Check if a mission is revoked in the live kill-switch for `tenant_id`.
+    /// Fails closed if the internal lock is poisoned.
     pub fn is_mission_revoked(
         &self,
         tenant_id: &str,
         mission_id: Uuid,
     ) -> Option<KillSwitchRecord> {
-        let state = self.inner.read().ok()?;
+        let Ok(state) = self.inner.read() else {
+            return Some(Self::poisoned_lock_record(tenant_id));
+        };
         if let Some(rec) = state.revoked_tenants.get(tenant_id) {
             return Some(rec.clone());
         }
@@ -438,13 +517,27 @@ impl KillSwitchCoordinator {
             .cloned()
     }
 
-    /// Check if any of the subject keys (or the tenant itself) is revoked.
+    /// Check if any of the subject keys (or the tenant itself) is revoked globally.
+    /// Fails closed if the internal lock is poisoned.
     pub fn is_subject_revoked(
         &self,
         tenant_id: &str,
         subject_keys: &[String],
     ) -> Option<KillSwitchRecord> {
-        let state = self.inner.read().ok()?;
+        self.is_subject_revoked_in_project(tenant_id, subject_keys, None)
+    }
+
+    /// Check if any of the subject keys (or the tenant itself) is revoked globally
+    /// OR within the optional `project_id` scope. Fails closed on poisoned lock.
+    pub fn is_subject_revoked_in_project(
+        &self,
+        tenant_id: &str,
+        subject_keys: &[String],
+        project_id: Option<&str>,
+    ) -> Option<KillSwitchRecord> {
+        let Ok(state) = self.inner.read() else {
+            return Some(Self::poisoned_lock_record(tenant_id));
+        };
         if let Some(rec) = state.revoked_tenants.get(tenant_id) {
             return Some(rec.clone());
         }
@@ -452,6 +545,15 @@ impl KillSwitchCoordinator {
             if let Some(rec) = state
                 .revoked_subjects
                 .get(&(tenant_id.to_owned(), key.clone()))
+            {
+                return Some(rec.clone());
+            }
+            if let Some(pid) = project_id
+                && let Some(rec) = state.revoked_project_subjects.get(&(
+                    tenant_id.to_owned(),
+                    pid.to_owned(),
+                    key.clone(),
+                ))
             {
                 return Some(rec.clone());
             }

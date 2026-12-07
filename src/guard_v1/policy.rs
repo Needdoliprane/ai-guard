@@ -405,9 +405,24 @@ struct GuardV1TenantConfigFile {
 }
 
 impl GuardV1TenantConfigFile {
+    fn read_private_secret(path: &Path, label: &str) -> Result<Vec<u8>> {
+        let abs = crate::control_fs::absolute_path(path)
+            .with_context(|| format!("invalid {label} path {}", path.display()))?;
+        let private = crate::control_fs::PrivateFile::open(&abs, 4096).with_context(|| {
+            format!(
+                "{label} must be a private 0600 regular file owned by the current user: {}",
+                path.display()
+            )
+        })?;
+        let bytes = private.bytes().to_vec();
+        private
+            .revalidate()
+            .with_context(|| format!("{label} changed while reading {}", path.display()))?;
+        Ok(bytes)
+    }
+
     fn read_token_file(path: &Path) -> Result<String> {
-        let raw = crate::control_fs::read_trusted_projected_file(path, 4096)
-            .with_context(|| format!("cannot read GuardPort v1 token file {}", path.display()))?;
+        let raw = Self::read_private_secret(path, "GuardPort v1 token file")?;
         let text = std::str::from_utf8(&raw)
             .context("GuardPort v1 token file must be UTF-8")?
             .trim()
@@ -419,8 +434,7 @@ impl GuardV1TenantConfigFile {
     fn into_runtime(self) -> Result<GuardV1TenantConfig> {
         let hmac_key = match self.hmac_key_file {
             Some(path) => {
-                let raw = crate::control_fs::read_trusted_projected_file(&path, 4096)
-                    .with_context(|| format!("cannot read HMAC key file {}", path.display()))?;
+                let raw = Self::read_private_secret(&path, "GuardPort v1 HMAC key file")?;
                 let trimmed = std::str::from_utf8(&raw)
                     .map(|s| s.trim_end_matches(['\r', '\n']).as_bytes().to_vec())
                     .unwrap_or(raw);

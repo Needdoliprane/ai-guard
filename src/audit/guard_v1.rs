@@ -171,6 +171,18 @@ pub(crate) fn validate_replay_event(db: &Connection, stored: &StoredEvent) -> an
                 );
                 projection["approval_context_hash"] = json!(binding);
             }
+            if let Some(consumed_prev) = stored
+                .event
+                .data
+                .get("consumed_approval_evaluation_id")
+                .and_then(Value::as_str)
+            {
+                anyhow::ensure!(
+                    row.decision == WireGuardDecision::Allow && !consumed_prev.trim().is_empty(),
+                    "invalid GuardPort consumed approval commitment"
+                );
+                projection["consumed_approval_evaluation_id"] = json!(consumed_prev);
+            }
             anyhow::ensure!(
                 stored.event.data == projection,
                 "guard_v1 evaluation projection differs from its event"
@@ -355,6 +367,7 @@ pub struct NewGuardEvaluation<'a> {
     pub reasons: Vec<ReasonEntryV1_1>,
     pub subject_keys: &'a [String],
     pub approval_context_hash: Option<&'a str>,
+    pub consumed_approval_evaluation_id: Option<&'a str>,
     pub intent_digest: &'a str,
     pub target_scope: &'a str,
     pub project_id: Option<&'a str>,
@@ -895,11 +908,45 @@ impl Store {
             new_eval.reason_message = SUBJECT_REVOKED_MESSAGE;
             new_eval.expires_at_ms = None;
             new_eval.approval_context_hash = None;
+            new_eval.consumed_approval_evaluation_id = None;
             new_eval.reasons = vec![ReasonEntryV1_1 {
                 code: new_eval.reason_code.to_owned(),
                 message: new_eval.reason_message.to_owned(),
                 source: "revocation".to_owned(),
             }];
+        }
+        // Durable atomic at-most-once approval consumption check inside the IMMEDIATE
+        // transaction so concurrent Phase 2 evaluations or cold gateway restarts can
+        // never double-spend a Phase 1 `require_approval` evaluation.
+        if new_eval.decision == WireGuardDecision::Allow
+            && let Some(prev_eval_id) = new_eval.consumed_approval_evaluation_id
+            && enabled(&tx)?
+        {
+            let already_consumed: bool = tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM events
+                    WHERE kind=?1
+                      AND json_extract(payload,'$.data.decision')='allow'
+                      AND json_extract(payload,'$.data.consumed_approval_evaluation_id')=?2
+                      AND json_extract(payload,'$.data.evaluation_id')<>?3
+                )",
+                params![EVALUATE_KIND, prev_eval_id, new_eval.evaluation_id],
+                |row| row.get(0),
+            )?;
+            if already_consumed {
+                new_eval.decision = WireGuardDecision::Deny;
+                new_eval.reason_code = "APPROVAL_ALREADY_CONSUMED";
+                new_eval.reason_message =
+                    "Cette demande d'approbation a déjà été consommée (at-most-once).";
+                new_eval.expires_at_ms = None;
+                new_eval.approval_context_hash = None;
+                new_eval.consumed_approval_evaluation_id = None;
+                new_eval.reasons = vec![ReasonEntryV1_1 {
+                    code: new_eval.reason_code.to_owned(),
+                    message: new_eval.reason_message.to_owned(),
+                    source: "approval".to_owned(),
+                }];
+            }
         }
         let response_json = serialize_response(&new_eval)?;
         let response: Value = serde_json::from_str(&response_json)?;
@@ -943,6 +990,11 @@ impl Store {
         });
         if let Some(binding) = new_eval.approval_context_hash {
             event.data["approval_context_hash"] = json!(binding);
+        }
+        if new_eval.decision == WireGuardDecision::Allow
+            && let Some(prev_eval_id) = new_eval.consumed_approval_evaluation_id
+        {
+            event.data["consumed_approval_evaluation_id"] = json!(prev_eval_id);
         }
         let (event, payload) = prepare_guard_event(&self.redactor, event)?;
         let stored = self.append_in_transaction(&tx, event, payload)?;
@@ -1298,6 +1350,69 @@ impl Store {
 
         tx.rollback()?;
         Ok(found)
+    }
+
+    /// List all durably committed GuardPort revocations to hydrate the live
+    /// kill-switch coordinator on cold gateway restart.
+    pub(crate) fn guard_v1_list_revocations(
+        &self,
+        access: Option<&HumanSourceAccess<'_>>,
+    ) -> anyhow::Result<Vec<StoredGuardRevocation>> {
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
+        let tx = self.begin_guard_tx(&mut db, access)?;
+        let out = if enabled(&tx)? {
+            let query = format!("{REV_SELECT} ORDER BY audit_seq ASC");
+            let mut stmt = tx.prepare(&query)?;
+            let rows = stmt.query_map([], read_revocation_row)?;
+            let mut collected = Vec::new();
+            for row in rows {
+                collected.push(row?);
+            }
+            collected
+        } else {
+            Vec::new()
+        };
+        tx.rollback()?;
+        Ok(out)
+    }
+
+    /// List all `(previous_evaluation_id, consuming_evaluation_id)` pairs durably
+    /// committed as `Allow` under `approval_v1` to hydrate at-most-once state on restart.
+    pub(crate) fn guard_v1_list_consumed_approvals(
+        &self,
+        access: Option<&HumanSourceAccess<'_>>,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
+        let tx = self.begin_guard_tx(&mut db, access)?;
+        let out = if enabled(&tx)? {
+            let mut stmt = tx.prepare(
+                "SELECT json_extract(payload,'$.data.consumed_approval_evaluation_id'),
+                        json_extract(payload,'$.data.evaluation_id')
+                 FROM events
+                 WHERE kind=?1
+                   AND json_extract(payload,'$.data.decision')='allow'
+                   AND json_extract(payload,'$.data.consumed_approval_evaluation_id') IS NOT NULL
+                 ORDER BY seq ASC",
+            )?;
+            let rows = stmt.query_map([EVALUATE_KIND], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut collected = Vec::new();
+            for row in rows {
+                collected.push(row?);
+            }
+            collected
+        } else {
+            Vec::new()
+        };
+        tx.rollback()?;
+        Ok(out)
     }
 
     /// Check both SQLite integrity and hash-chain validity for `GET /v1/health`.

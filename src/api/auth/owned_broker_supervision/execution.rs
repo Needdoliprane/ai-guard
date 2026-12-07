@@ -89,6 +89,11 @@ impl OwnedBrokerExecutionWork {
         &self.identity.state
     }
 
+    /// Authenticated tenant identifier for this accepted execution work.
+    pub(in crate::api) fn tenant_id(&self) -> &str {
+        &self.identity.tenant.tenant_id
+    }
+
     /// Request screening dictionary (gateway secrets + this broker's bearer).
     pub(in crate::api) fn redactor(&self) -> &Redactor {
         &self.identity.redactor

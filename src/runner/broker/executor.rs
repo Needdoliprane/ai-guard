@@ -742,6 +742,10 @@ impl<'a> Execution<'a> {
             runner::broker::OwnedExecutionRefusal,
         };
 
+        const MAX_TRANSIENT_RETRIES: u32 = 15;
+        let mut known_expires: Option<chrono::DateTime<chrono::Utc>> = None;
+        let mut transient_retries: u32 = 0;
+
         loop {
             self.generation_current()?;
             ensure!(
@@ -758,6 +762,20 @@ impl<'a> Execution<'a> {
             {
                 Ok(_) => return Ok(()),
                 Err(error) => {
+                    if is_transient_owned_egress_error(&error) {
+                        if let Some(expires) = known_expires
+                            && expires <= chrono::Utc::now()
+                        {
+                            return Err(error);
+                        }
+                        transient_retries = transient_retries.saturating_add(1);
+                        if transient_retries > MAX_TRANSIENT_RETRIES {
+                            return Err(error);
+                        }
+                        self.wait_owned_egress_backoff(known_expires, Duration::from_millis(500))
+                            .await?;
+                        continue;
+                    }
                     let launch_closed =
                         error
                             .downcast_ref::<OwnedExecutionRefusal>()
@@ -779,39 +797,74 @@ impl<'a> Execution<'a> {
                     )
                     .map_err(|_| anyhow!("owned launch target is invalid"))?;
                     let material: OwnedLaunchMaterialV1 = match owned.exchange(target, None).await {
-                        Ok(material) => material,
-                        Err(_) => return Err(error),
+                        Ok(material) => {
+                            transient_retries = 0;
+                            material
+                        }
+                        Err(material_error) => {
+                            if is_transient_owned_egress_error(&material_error) {
+                                if let Some(expires) = known_expires
+                                    && expires <= chrono::Utc::now()
+                                {
+                                    return Err(error);
+                                }
+                                transient_retries = transient_retries.saturating_add(1);
+                                if transient_retries <= MAX_TRANSIENT_RETRIES {
+                                    self.wait_owned_egress_backoff(
+                                        known_expires,
+                                        Duration::from_millis(500),
+                                    )
+                                    .await?;
+                                    continue;
+                                }
+                            }
+                            return Err(error);
+                        }
                     };
                     let expires = chrono::DateTime::parse_from_rfc3339(&material.expires_at)
                         .map(|dt| dt.with_timezone(&chrono::Utc))
                         .map_err(|_| anyhow!("owned launch expiry is invalid"))?;
+                    known_expires = Some(expires);
                     if material.material_hash().ok().as_deref()
                         != Some(launch.material_hash.as_str())
                         || expires <= chrono::Utc::now()
                     {
                         return Err(error);
                     }
-                    let wait_until = tokio::time::Instant::now()
-                        + (expires - chrono::Utc::now())
-                            .to_std()
-                            .unwrap_or(Duration::ZERO)
-                            .min(Duration::from_secs(1));
-                    while tokio::time::Instant::now() < wait_until {
-                        self.generation_current()?;
-                        ensure!(
-                            !self.executor.is_stopping(),
-                            "broker is stopping while waiting for session egress policy"
-                        );
-                        let slice = wait_until
-                            .saturating_duration_since(tokio::time::Instant::now())
-                            .min(Duration::from_millis(250));
-                        if !slice.is_zero() {
-                            tokio::time::sleep(slice).await;
-                        }
-                    }
+                    self.wait_owned_egress_backoff(Some(expires), Duration::from_secs(1))
+                        .await?;
                 }
             }
         }
+    }
+
+    async fn wait_owned_egress_backoff(
+        &self,
+        expires: Option<chrono::DateTime<chrono::Utc>>,
+        max_wait: Duration,
+    ) -> Result<()> {
+        let remaining = expires
+            .map(|exp| {
+                (exp - chrono::Utc::now())
+                    .to_std()
+                    .unwrap_or(Duration::ZERO)
+            })
+            .unwrap_or(max_wait);
+        let wait_until = tokio::time::Instant::now() + remaining.min(max_wait);
+        while tokio::time::Instant::now() < wait_until {
+            self.generation_current()?;
+            ensure!(
+                !self.executor.is_stopping(),
+                "broker is stopping while waiting for session egress policy"
+            );
+            let slice = wait_until
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(Duration::from_millis(250));
+            if !slice.is_zero() {
+                tokio::time::sleep(slice).await;
+            }
+        }
+        Ok(())
     }
 
     async fn execute_active(
@@ -1509,4 +1562,97 @@ fn finish_joined_stop_reconciliation(
     // Retain the joined transport as private context while the reporter classifies the cause.
     reconciliation.context(interruption)?;
     Ok(ControlFlow::Continue(()))
+}
+
+/// Return `true` when an owned egress control-plane error is a transient
+/// availability/capacity/transport failure that should be retried until
+/// launch expiry or broker STOP instead of failing closed permanently.
+pub(crate) fn is_transient_owned_egress_error(error: &anyhow::Error) -> bool {
+    use crate::{
+        broker_registry::{
+            owned_execution::OwnedExecutionRemoteFailureV1, owned_supervision::OwnedRetryClassV2,
+        },
+        runner::broker::OwnedExecutionRefusal,
+    };
+    error
+        .downcast_ref::<OwnedExecutionRefusal>()
+        .is_some_and(|refusal| {
+            matches!(
+                refusal.failure.retry(),
+                OwnedRetryClassV2::RetrySameOperation | OwnedRetryClassV2::ReconcileSameOperation
+            ) || (refusal.failure == OwnedExecutionRemoteFailureV1::Unrecognized
+                && refusal.status == Some(503))
+        })
+}
+
+#[cfg(test)]
+mod owned_egress_retry_tests {
+    use super::is_transient_owned_egress_error;
+    use crate::{
+        broker_registry::{
+            owned_execution::{OwnedExecutionErrorCodeV1, OwnedExecutionRemoteFailureV1},
+            owned_supervision::OwnedRemoteFailureV2,
+        },
+        runner::broker::OwnedExecutionRefusal,
+    };
+
+    #[test]
+    fn transient_owned_egress_errors_are_retryable_while_policy_refusals_fail_closed() {
+        // Retryable: 503 ExecutionUnavailable, 429 GatewayCapacityBusy, 502/504 TransportOutcomeUnknown, unframed 503
+        for retryable in [
+            OwnedExecutionRefusal::new(
+                OwnedExecutionRemoteFailureV1::Execution(
+                    OwnedExecutionErrorCodeV1::ExecutionUnavailable,
+                ),
+                Some(503),
+            ),
+            OwnedExecutionRefusal::new(
+                OwnedExecutionRemoteFailureV1::Transport(OwnedRemoteFailureV2::GatewayCapacityBusy),
+                Some(429),
+            ),
+            OwnedExecutionRefusal::new(
+                OwnedExecutionRemoteFailureV1::Transport(
+                    OwnedRemoteFailureV2::TransportOutcomeUnknown,
+                ),
+                Some(502),
+            ),
+            OwnedExecutionRefusal::new(OwnedExecutionRemoteFailureV1::Unrecognized, Some(503)),
+        ] {
+            let err: anyhow::Error = retryable.into();
+            assert!(
+                is_transient_owned_egress_error(&err),
+                "expected retryable for {:?}",
+                retryable
+            );
+        }
+
+        // Non-retryable (fail-closed): Forbidden, LaunchClosed, NotFound, AuditUnavailable (even on HTTP 503!)
+        for non_retryable in [
+            OwnedExecutionRefusal::new(
+                OwnedExecutionRemoteFailureV1::Execution(OwnedExecutionErrorCodeV1::Forbidden),
+                Some(403),
+            ),
+            OwnedExecutionRefusal::new(
+                OwnedExecutionRemoteFailureV1::Execution(OwnedExecutionErrorCodeV1::LaunchClosed),
+                Some(409),
+            ),
+            OwnedExecutionRefusal::new(
+                OwnedExecutionRemoteFailureV1::Execution(OwnedExecutionErrorCodeV1::NotFound),
+                Some(404),
+            ),
+            OwnedExecutionRefusal::new(
+                OwnedExecutionRemoteFailureV1::Execution(
+                    OwnedExecutionErrorCodeV1::AuditUnavailable,
+                ),
+                Some(503),
+            ),
+        ] {
+            let err: anyhow::Error = non_retryable.into();
+            assert!(
+                !is_transient_owned_egress_error(&err),
+                "expected non-retryable for {:?}",
+                non_retryable.failure
+            );
+        }
+    }
 }

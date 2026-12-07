@@ -575,6 +575,14 @@ async fn operate(
             if request.binding.worker_id != worker_id || !work.screens(&request) {
                 return Err(Code::InvalidRequest);
             }
+            if work.state().kill_switch().is_egress_revoked(
+                work.tenant_id(),
+                &request.binding.session_id,
+                &request.binding.worker_id,
+                Some(&request.binding.attempt_id),
+            ) {
+                return Err(Code::Forbidden);
+            }
             work.charge_write_quota()?;
             let result = work
                 .run(move |store, access, window, facts, broker| {
@@ -606,6 +614,14 @@ async fn operate(
                 serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
             if request.binding.worker_id != worker_id || !work.screens(&request) {
                 return Err(Code::InvalidRequest);
+            }
+            if work.state().kill_switch().is_egress_revoked(
+                work.tenant_id(),
+                &request.binding.session_id,
+                &request.binding.worker_id,
+                Some(&request.binding.attempt_id),
+            ) {
+                return Err(Code::Forbidden);
             }
             work.charge_write_quota()?;
             let result = work
@@ -639,8 +655,18 @@ async fn operate(
             if request.binding.worker_id != worker_id || !work.screens(&request) {
                 return Err(Code::InvalidRequest);
             }
+            if work.state().kill_switch().is_egress_revoked(
+                work.tenant_id(),
+                &request.binding.session_id,
+                &request.binding.worker_id,
+                Some(&request.binding.attempt_id),
+            ) {
+                return Err(Code::Forbidden);
+            }
             work.charge_write_quota()?;
-            let result = work
+            let binding_for_track = request.binding.clone();
+            let decision_id_for_track = request.decision_id.as_str().to_owned();
+            let result = Arc::clone(&work)
                 .run(move |store, access, window, facts, broker| {
                     with_oidc_admits(oidc.as_deref(), |check| {
                         store
@@ -659,6 +685,18 @@ async fn operate(
                     })
                 })
                 .await?;
+            if work
+                .state()
+                .kill_switch()
+                .track_active_egress_permit_checked(
+                    work.tenant_id(),
+                    &binding_for_track,
+                    result.permit_id.as_str(),
+                    &decision_id_for_track,
+                )
+            {
+                return Err(Code::Forbidden);
+            }
             published(route, &result)
         }
         Operation::EgressObserve => {
@@ -699,6 +737,19 @@ async fn operate(
                 serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
             if request.binding.worker_id != worker_id || !work.screens(&request) {
                 return Err(Code::InvalidRequest);
+            }
+            if work.state().kill_switch().is_egress_revoked(
+                work.tenant_id(),
+                &request.binding.session_id,
+                &request.binding.worker_id,
+                Some(&request.binding.attempt_id),
+            ) {
+                let revoked = crate::control::egress_decision::EgressRenewResponseV1 {
+                    version: 1,
+                    revoked: request.decisions,
+                    expired: Vec::new(),
+                };
+                return published(route, &revoked);
             }
             let result = work
                 .run(move |store, access, window, facts, broker| {

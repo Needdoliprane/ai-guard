@@ -557,37 +557,76 @@ async fn cancel_mission_operation(
         .reason
         .clone()
         .unwrap_or_else(|| "cancelled_by_operator".into());
-    let (status, obs) = service
+    let cancel_result = service
         .cancel_mission_operation(&identity, installation_id, operation_id, request)
-        .await
-        .map_err(err_response)?;
+        .await;
 
-    // Activate live kill-switch (revoking egress connect-permits immediately) AND
-    // record a durable GuardPort revocation so every late `/v1/evaluate` denies.
-    bind_observation_egress(&state, &obs);
-    let tenant_id = obs.tenant_id.to_string();
-    let revocation_id = format!("aifm-cancel-{req_id}");
-    state.kill_switch().activate(KillSwitchRecord {
-        revocation_id: revocation_id.clone(),
-        scope: KillSwitchScope::Mission {
-            tenant_id: tenant_id.clone(),
-            mission_id: obs.mission.mission_id,
-        },
-        reason: req_reason.clone(),
-        actor_id: identity.credential_id.clone(),
-        revoked_at_ms: chrono::Utc::now().timestamp_millis(),
-    });
-    guard_v1::record_durable_mission_revocation(
-        &state,
-        &tenant_id,
-        obs.mission.mission_id,
-        revocation_id,
-        identity.credential_id,
-        req_reason,
-    )
-    .await;
+    // Even if Kubernetes deletion returned a transient error (e.g. 503), `AifmStore`
+    // has already durably committed the cancellation; activate the live kill-switch
+    // and durable GuardPort revocation immediately so the live Pod is cut off!
+    match cancel_result {
+        Ok((status, obs)) => {
+            bind_observation_egress(&state, &obs);
+            let tenant_id = obs.tenant_id.to_string();
+            let revocation_id = format!("aifm-cancel-{req_id}");
+            state.kill_switch().activate(KillSwitchRecord {
+                revocation_id: revocation_id.clone(),
+                scope: KillSwitchScope::Mission {
+                    tenant_id: tenant_id.clone(),
+                    mission_id: obs.mission.mission_id,
+                },
+                reason: req_reason.clone(),
+                actor_id: identity.credential_id.clone(),
+                revoked_at_ms: chrono::Utc::now().timestamp_millis(),
+            });
+            guard_v1::record_durable_mission_revocation(
+                &state,
+                &tenant_id,
+                obs.mission.mission_id,
+                revocation_id,
+                identity.credential_id,
+                req_reason,
+            )
+            .await;
 
-    Ok((status, Json(obs)).into_response())
+            Ok((status, Json(obs)).into_response())
+        }
+        Err(err) => {
+            if let Some((mission_id, pod_uid, true)) =
+                service.lookup_operation_kill_switch_target(operation_id)
+            {
+                let tenant_id = service.tenant_id().to_string();
+                let revocation_id = format!("aifm-cancel-{req_id}");
+                state.kill_switch().bind_mission_egress(
+                    &tenant_id,
+                    mission_id,
+                    Some(&operation_id.to_string()),
+                    pod_uid.as_deref(),
+                    None,
+                );
+                state.kill_switch().activate(KillSwitchRecord {
+                    revocation_id: revocation_id.clone(),
+                    scope: KillSwitchScope::Mission {
+                        tenant_id: tenant_id.clone(),
+                        mission_id,
+                    },
+                    reason: req_reason.clone(),
+                    actor_id: identity.credential_id.clone(),
+                    revoked_at_ms: chrono::Utc::now().timestamp_millis(),
+                });
+                guard_v1::record_durable_mission_revocation(
+                    &state,
+                    &tenant_id,
+                    mission_id,
+                    revocation_id,
+                    identity.credential_id,
+                    req_reason,
+                )
+                .await;
+            }
+            Err(err_response(err))
+        }
+    }
 }
 
 async fn remove_mission_operation(
@@ -627,19 +666,17 @@ async fn remove_mission_operation(
         .remove_mission_operation(&identity, installation_id, operation_id, request)
         .await
         .map_err(err_response)?;
-    if let Some(pod_uid) = &obs.pod_uid {
-        state.kill_switch().activate(KillSwitchRecord {
-            revocation_id: format!("aifm-remove-{req_id}"),
-            scope: KillSwitchScope::WorkerEgress {
-                tenant_id: obs.tenant_id.to_string(),
-                session_id: obs.operation_id.to_string(),
-                worker_id: pod_uid.clone(),
-            },
-            reason: req_reason,
-            actor_id: identity.credential_id,
-            revoked_at_ms: chrono::Utc::now().timestamp_millis(),
-        });
-    }
+    state.kill_switch().activate(KillSwitchRecord {
+        revocation_id: format!("aifm-remove-{req_id}"),
+        scope: KillSwitchScope::WorkerEgress {
+            tenant_id: obs.tenant_id.to_string(),
+            session_id: obs.operation_id.to_string(),
+            worker_id: obs.pod_uid.clone().unwrap_or_default(),
+        },
+        reason: req_reason,
+        actor_id: identity.credential_id,
+        revoked_at_ms: chrono::Utc::now().timestamp_millis(),
+    });
     Ok((status, Json(obs)).into_response())
 }
 
@@ -672,32 +709,53 @@ async fn suspend_mission_for_approval(
     let request: MissionSuspendForApprovalRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
     let req_id = request.request_id;
-    let (status, obs) = service
+    let suspend_result = service
         .suspend_mission_for_approval(&identity, installation_id, operation_id, request)
-        .await
-        .map_err(err_response)?;
+        .await;
 
-    // Revoke any lingering egress permits bound to the destroyed Pod 1 (without
-    // revoking `mission_id` itself, so Pod 2 can resume cleanly after approval).
-    let pod1_uid = obs
-        .approval_checkpoint
-        .as_ref()
-        .and_then(|c| c.pod1_uid.clone())
-        .or_else(|| obs.pod_uid.clone())
-        .unwrap_or_default();
-    state.kill_switch().activate(KillSwitchRecord {
-        revocation_id: format!("aifm-suspend-{req_id}"),
-        scope: KillSwitchScope::WorkerEgress {
-            tenant_id: obs.tenant_id.to_string(),
-            session_id: obs.operation_id.to_string(),
-            worker_id: pod1_uid,
-        },
-        reason: "suspended_for_approval_pod1_destroyed".into(),
-        actor_id: identity.credential_id,
-        revoked_at_ms: chrono::Utc::now().timestamp_millis(),
-    });
+    match suspend_result {
+        Ok((status, obs)) => {
+            // Revoke any lingering egress permits bound to the destroyed Pod 1 (without
+            // revoking `mission_id` itself, so Pod 2 can resume cleanly after approval).
+            let pod1_uid = obs
+                .approval_checkpoint
+                .as_ref()
+                .and_then(|c| c.pod1_uid.clone())
+                .or_else(|| obs.pod_uid.clone())
+                .unwrap_or_default();
+            state.kill_switch().activate(KillSwitchRecord {
+                revocation_id: format!("aifm-suspend-{req_id}"),
+                scope: KillSwitchScope::WorkerEgress {
+                    tenant_id: obs.tenant_id.to_string(),
+                    session_id: obs.operation_id.to_string(),
+                    worker_id: pod1_uid,
+                },
+                reason: "suspended_for_approval_pod1_destroyed".into(),
+                actor_id: identity.credential_id,
+                revoked_at_ms: chrono::Utc::now().timestamp_millis(),
+            });
 
-    Ok((status, Json(obs)).into_response())
+            Ok((status, Json(obs)).into_response())
+        }
+        Err(err) => {
+            if let Some((_, pod_uid, true)) =
+                service.lookup_operation_kill_switch_target(operation_id)
+            {
+                state.kill_switch().activate(KillSwitchRecord {
+                    revocation_id: format!("aifm-suspend-{req_id}"),
+                    scope: KillSwitchScope::WorkerEgress {
+                        tenant_id: service.tenant_id().to_string(),
+                        session_id: operation_id.to_string(),
+                        worker_id: pod_uid.unwrap_or_default(),
+                    },
+                    reason: "suspended_for_approval_k8s_pending".into(),
+                    actor_id: identity.credential_id,
+                    revoked_at_ms: chrono::Utc::now().timestamp_millis(),
+                });
+            }
+            Err(err_response(err))
+        }
+    }
 }
 
 async fn resume_mission_operation(

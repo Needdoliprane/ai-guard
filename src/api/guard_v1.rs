@@ -165,6 +165,20 @@ impl GuardV1Runtime {
         &self.kill_switch
     }
 
+    pub(super) fn hydrate_consumed_approvals(
+        &self,
+        tenant_id: &str,
+        entries: Vec<(String, String)>,
+    ) {
+        if let Ok(mut guard) = self.consumed_approvals.lock() {
+            for (prev_eval_id, eval_id) in entries {
+                guard
+                    .entry((tenant_id.to_owned(), prev_eval_id))
+                    .or_insert(eval_id);
+            }
+        }
+    }
+
     /// Enforce at-most-once consumption of a Phase 1 `require_approval` evaluation
     /// under `approval_v1`. Returns `Ok(true)` if newly claimed, `Ok(false)` if
     /// already owned by the exact same Phase 2 `evaluation_id`, or `Err(existing_id)`
@@ -1560,9 +1574,11 @@ async fn evaluate(
         Ok(check) => check,
         Err(resp) => return *resp,
     };
-    let live_revoked = state
-        .kill_switch()
-        .is_subject_revoked(&ctx.tenant.tenant_id, &subject_keys);
+    let live_revoked = state.kill_switch().is_subject_revoked_in_project(
+        &ctx.tenant.tenant_id,
+        &subject_keys,
+        input.project_id.as_deref(),
+    );
     let synthetic_live_rev = live_revoked.as_ref().map(|rec| StoredGuardRevocation {
         revocation_id: rec.revocation_id.clone(),
         request_id: rec.revocation_id.clone(),
@@ -1708,6 +1724,7 @@ async fn evaluate(
     };
 
     let mut consumed_approval_claim: Option<String> = None;
+    let mut durable_consumed_approval_prev_id: Option<String> = None;
     let (decision, reason_code, reason_message, reasons, expires_at_ms) = if effective_precheck_rev
         .is_some()
     {
@@ -1797,8 +1814,15 @@ async fn evaluate(
                     );
                 }
             }
-            Some(prior) if ctx.mapping_profile == MappingProfile::ApprovalV1 => {
-                // Strict GuardPort v1.1 `approval_v1` verification:
+            Some(prior)
+                if ctx.mapping_profile == MappingProfile::ApprovalV1
+                    || ApprovalV1Correlation::from_constraints(&extract_saved_constraints(
+                        &prior.response_json,
+                    ))
+                    .is_some() =>
+            {
+                // Strict GuardPort v1.1 `approval_v1` verification (also enforced if Phase 1
+                // emitted an `approval_v1` correlation, closing any profile-downgrade bypass):
                 // non-expiration, non-revocation, exact canonical digest equality,
                 // and at-most-once consumption -> any mismatch fails closed with `deny`.
                 let now_ms = now_unix_ms();
@@ -1911,6 +1935,8 @@ async fn evaluate(
                                     consumed_approval_claim =
                                         Some(approval.previous_evaluation_id.clone());
                                 }
+                                durable_consumed_approval_prev_id =
+                                    Some(approval.previous_evaluation_id.clone());
                                 let approval_deadline = input.action_deadline_ms.min(prior_expires);
                                 match compute_allow_expiry(
                                     now_ms,
@@ -2341,6 +2367,7 @@ async fn evaluate(
                 reasons,
                 subject_keys: &subject_keys,
                 approval_context_hash: approval_context_hash.as_deref(),
+                consumed_approval_evaluation_id: durable_consumed_approval_prev_id.as_deref(),
                 intent_digest: &input.intent_digest,
                 target_scope: &input.target_scope,
                 project_id: input.project_id.as_deref(),
@@ -2750,6 +2777,63 @@ async fn create_revocation(
     }
 }
 
+/// Rehydrate a single durably committed GuardPort revocation into the live
+/// kill-switch coordinator (used both on live `/v1/revocations` and on cold
+/// gateway startup). Respects `scope == "project"` strictly so project-scoped
+/// revocations never escalate into tenant-wide kill-switches.
+pub(super) fn hydrate_kill_switch_from_revocation(
+    kill_switch: &KillSwitchCoordinator,
+    tenant_id: &str,
+    row: &StoredGuardRevocation,
+) {
+    let scope = if row.scope == "project"
+        && let Some(project_id) = row.project_id.as_deref()
+    {
+        KillSwitchScope::ProjectSubject {
+            tenant_id: tenant_id.to_owned(),
+            project_id: project_id.to_owned(),
+            subject_kind: row.subject_kind.clone(),
+            subject_key: row.subject_key.clone(),
+        }
+    } else {
+        match row.subject_kind.as_str() {
+            "tenant" if row.subject_key == format!("tenant:{tenant_id}") => {
+                KillSwitchScope::Tenant {
+                    tenant_id: tenant_id.to_owned(),
+                }
+            }
+            "mission" => row
+                .subject_key
+                .strip_prefix("mission:")
+                .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+                .map_or_else(
+                    || KillSwitchScope::Subject {
+                        tenant_id: tenant_id.to_owned(),
+                        subject_kind: row.subject_kind.clone(),
+                        subject_key: row.subject_key.clone(),
+                    },
+                    |mission_id| KillSwitchScope::Mission {
+                        tenant_id: tenant_id.to_owned(),
+                        mission_id,
+                    },
+                ),
+            _ => KillSwitchScope::Subject {
+                tenant_id: tenant_id.to_owned(),
+                subject_kind: row.subject_kind.clone(),
+                subject_key: row.subject_key.clone(),
+            },
+        }
+    };
+
+    kill_switch.activate(KillSwitchRecord {
+        revocation_id: row.revocation_id.clone(),
+        scope,
+        reason: row.reason.clone(),
+        actor_id: row.actor_id.clone(),
+        revoked_at_ms: row.revoked_at_ms,
+    });
+}
+
 /// Propagate a committed GuardPort revocation into the live kill-switch coordinator,
 /// immediately revoking active egress `connect-permits` and actively stopping/deleting
 /// matching live AIFM Kubernetes Jobs/Pods for the same tenant.
@@ -2758,39 +2842,12 @@ async fn activate_kill_switch_from_revocation(
     tenant_id: &str,
     row: &StoredGuardRevocation,
 ) {
-    let scope = match row.subject_kind.as_str() {
-        "tenant" if row.subject_key == format!("tenant:{tenant_id}") => KillSwitchScope::Tenant {
-            tenant_id: tenant_id.to_owned(),
-        },
-        "mission" => row
-            .subject_key
-            .strip_prefix("mission:")
-            .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
-            .map_or_else(
-                || KillSwitchScope::Subject {
-                    tenant_id: tenant_id.to_owned(),
-                    subject_kind: row.subject_kind.clone(),
-                    subject_key: row.subject_key.clone(),
-                },
-                |mission_id| KillSwitchScope::Mission {
-                    tenant_id: tenant_id.to_owned(),
-                    mission_id,
-                },
-            ),
-        _ => KillSwitchScope::Subject {
-            tenant_id: tenant_id.to_owned(),
-            subject_kind: row.subject_kind.clone(),
-            subject_key: row.subject_key.clone(),
-        },
-    };
+    hydrate_kill_switch_from_revocation(state.kill_switch(), tenant_id, row);
 
-    state.kill_switch().activate(KillSwitchRecord {
-        revocation_id: row.revocation_id.clone(),
-        scope,
-        reason: row.reason.clone(),
-        actor_id: row.actor_id.clone(),
-        revoked_at_ms: row.revoked_at_ms,
-    });
+    // Project-scoped revocations must not kill unrelated AIFM missions across the tenant.
+    if row.scope == "project" {
+        return;
+    }
 
     let Some(aifm) = state.aifm.as_ref() else {
         return;
@@ -2834,6 +2891,19 @@ async fn activate_kill_switch_from_revocation(
     };
 
     if let Some(report) = report {
+        for op_id in report.affected_operation_ids {
+            state.kill_switch().activate(KillSwitchRecord {
+                revocation_id: row.revocation_id.clone(),
+                scope: KillSwitchScope::WorkerEgress {
+                    tenant_id: tenant_id.to_owned(),
+                    session_id: op_id.to_string(),
+                    worker_id: String::new(),
+                },
+                reason: row.reason.clone(),
+                actor_id: row.actor_id.clone(),
+                revoked_at_ms: row.revoked_at_ms,
+            });
+        }
         for pod_uid in report.pod_uids {
             state.kill_switch().activate(KillSwitchRecord {
                 revocation_id: row.revocation_id.clone(),

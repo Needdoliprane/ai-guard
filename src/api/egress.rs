@@ -107,11 +107,20 @@ struct OpeningRequestJson(
 );
 
 async fn open_channel(
+    State(state): State<GatewayState>,
     RunnerIdentity(tenant): RunnerIdentity,
     request: Result<Json<OpeningRequestJson>, JsonRejection>,
 ) -> ApiResult<Json<EgressChannelOpeningReceiptV1>> {
     let Json(OpeningRequestJson(request)) =
         request.map_err(|rejection| invalid_request(rejection.status()))?;
+    if state.kill_switch().is_egress_revoked(
+        &tenant.tenant_id,
+        &request.binding.session_id,
+        &request.binding.worker_id,
+        Some(&request.binding.attempt_id),
+    ) {
+        return Err(revoked_egress());
+    }
     write_egress(tenant, move |store| store.egress_open_channel(&request)).await
 }
 
@@ -143,12 +152,14 @@ async fn issue_connect_permit(
         store.egress_issue_connect_permit(&request)
     })
     .await?;
-    state.kill_switch().track_active_egress_permit(
+    if state.kill_switch().track_active_egress_permit_checked(
         &tenant_id,
         &binding,
         receipt.permit_id.as_str(),
         &decision_id,
-    );
+    ) {
+        return Err(revoked_egress());
+    }
     Ok(Json(receipt))
 }
 

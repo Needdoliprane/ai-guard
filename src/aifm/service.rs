@@ -311,7 +311,12 @@ impl AifmService {
         base_redactor: &Redactor,
     ) -> Result<(Arc<Self>, Arc<LivePolicyHandle>, Redactor)> {
         let config = AifmConfigV1::load_private_file(config_path)?;
-        let credentials = load_kubernetes_credentials(&config.kubernetes)?;
+        let (credentials, k8s_secrets) = load_kubernetes_credentials(&config.kubernetes)?;
+        let effective_redactor = if k8s_secrets.is_empty() {
+            base_redactor.clone()
+        } else {
+            base_redactor.with_secrets(k8s_secrets)
+        };
         let backend = KubernetesJobBackend::connect(
             config.kubernetes.cluster_id.clone(),
             config.kubernetes.authority.clone(),
@@ -343,7 +348,7 @@ impl AifmService {
             initial_policy_bytes,
             Arc::new(backend),
             Arc::new(SystemClock),
-            base_redactor,
+            &effective_redactor,
         )
     }
 
@@ -1287,6 +1292,20 @@ impl AifmService {
             active_deadline_seconds: profile.active_deadline_seconds(),
         };
 
+        // Pre-dispatch revocation/cancellation guard: abort without creating a K8s Job
+        // if a concurrent cancel/remove/kill-switch committed after reservation.
+        if self.store.is_tenant_revoked(self.tenant_id)?
+            || self.store.is_mission_revoked(reserved.mission_id)?
+            || self
+                .store
+                .get_operation(self.installation_id, self.tenant_id, reserved.operation_id)?
+                .is_some_and(|current| {
+                    current.cancel_requested || current.remove_requested || current.terminal
+                })
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        }
+
         match self.backend.create_job(&spec).await {
             Ok(observed_job) => {
                 let with_job = self.store.record_job_created(
@@ -1298,6 +1317,39 @@ impl AifmService {
                     &observed_job.resource_version,
                     self.clock.now_unix(),
                 )?;
+                // Post-create race guard: if a concurrent kill-switch or /cancel ran while
+                // `create_job` was in flight, immediately delete the newly created Job so no
+                // orphan Pod can survive for a revoked/cancelled mission.
+                let raced_revoked = with_job.cancel_requested
+                    || with_job.remove_requested
+                    || with_job.terminal
+                    || self.store.is_mission_revoked(with_job.mission_id)?
+                    || self.store.is_tenant_revoked(self.tenant_id)?;
+                if raced_revoked {
+                    self.invalidate_k8s_read_cache(&with_job.job_name);
+                    if let Ok(DeleteJobOutcome::Deleted | DeleteJobOutcome::AlreadyAbsent) = self
+                        .backend
+                        .delete_job_with_uid(&with_job.job_name, &observed_job.job_uid)
+                        .await
+                    {
+                        let _ = self.store.mark_delete_accepted(
+                            with_job.operation_id,
+                            self.installation_id,
+                            self.tenant_id,
+                            &identity.credential_id,
+                            self.clock.now_unix(),
+                        );
+                    }
+                    let _ = self
+                        .reconcile(
+                            with_job,
+                            &identity.credential_id,
+                            MissionRequestPurpose::Mutation,
+                            false,
+                        )
+                        .await;
+                    return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+                }
                 let reconciled = self
                     .reconcile(
                         with_job,
@@ -1791,6 +1843,26 @@ impl AifmService {
             }
         }
 
+        // Capture Pod 1 UID before deleting Job 1 if it has not been observed yet,
+        // ensuring HREQ-28 `pod2_uid != pod1_uid` cannot be bypassed on early suspend.
+        if row.pod_uid.is_none()
+            && let Some(job_uid) = row.job_uid.clone()
+            && let Ok(pods) = self
+                .backend
+                .observe_job_pods_for(MissionRequestPurpose::Mutation, &row.job_name, &job_uid)
+                .await
+            && let Some(pod) = pods.first()
+            && let Ok(updated) = self.store.record_observed_pod_uid_if_missing(
+                row.operation_id,
+                self.installation_id,
+                self.tenant_id,
+                &pod.pod_name,
+                &pod.pod_uid,
+            )
+        {
+            row = updated;
+        }
+
         let absence_confirmed = if let Some(job_uid) = row.job_uid.clone() {
             match self
                 .backend
@@ -2024,6 +2096,40 @@ impl AifmService {
             .await
     }
 
+    /// Hydrate durable AIFM revocations, mission bindings, and suspended/cancelled
+    /// Pod 1 egress revocations into `KillSwitchCoordinator` on cold gateway startup.
+    pub fn hydrate_kill_switch(
+        &self,
+        kill_switch: &crate::guard_v1::kill_switch::KillSwitchCoordinator,
+    ) -> std::result::Result<(), AifmServiceError> {
+        self.store
+            .hydrate_kill_switch(kill_switch)
+            .map_err(AifmServiceError::from)
+    }
+
+    /// Look up `(mission_id, pod_uid, cancel_or_suspend_recorded)` for an operation
+    /// so HTTP handlers can activate the live kill-switch even if Kubernetes deletion
+    /// transiently returns `503 ServiceUnavailable`.
+    pub fn lookup_operation_kill_switch_target(
+        &self,
+        operation_id: Uuid,
+    ) -> Option<(Uuid, Option<String>, bool)> {
+        let row = self
+            .store
+            .get_operation(self.installation_id, self.tenant_id, operation_id)
+            .ok()??;
+        let pod_uid = row
+            .approval_checkpoint
+            .as_ref()
+            .and_then(|c| c.pod1_uid.clone())
+            .or(row.pod_uid);
+        let mutated = row.cancel_requested
+            || row.remove_requested
+            || row.approval_checkpoint.is_some()
+            || row.revoked_at.is_some();
+        Some((row.mission_id, pod_uid, mutated))
+    }
+
     /// Real kill-switch handler: durably revokes `mission_id`, actively stops and
     /// deletes any live Kubernetes Job/Pod for that mission, and confirms absence.
     pub async fn kill_switch_revoke_mission(
@@ -2122,21 +2228,32 @@ impl AifmService {
                 report.pod_uids.push(pod_uid.clone());
             }
             self.invalidate_k8s_read_cache(&row.job_name);
-            if row.job_uid.is_none()
-                && let Ok(Some(job)) = self
+            if row.job_uid.is_none() {
+                match self
                     .backend
                     .get_job_for(MissionRequestPurpose::Mutation, &row.job_name)
                     .await
-            {
-                row = self.store.record_job_created(
-                    row.operation_id,
-                    self.installation_id,
-                    self.tenant_id,
-                    actor_id,
-                    &job.job_uid,
-                    &job.resource_version,
-                    self.clock.now_unix(),
-                )?;
+                {
+                    Ok(Some(job)) => {
+                        row = self.store.record_job_created(
+                            row.operation_id,
+                            self.installation_id,
+                            self.tenant_id,
+                            actor_id,
+                            &job.job_uid,
+                            &job.resource_version,
+                            self.clock.now_unix(),
+                        )?;
+                    }
+                    Ok(None) => {
+                        // Explicit K8s 404 NotFound confirms no Job exists.
+                    }
+                    Err(_) => {
+                        // Never mark delete_accepted when K8s is unreachable!
+                        report.cleanup_confirmed = false;
+                        continue;
+                    }
+                }
             }
             if let Some(job_uid) = row.job_uid.clone() {
                 match self
@@ -2156,14 +2273,41 @@ impl AifmService {
                         row.delete_accepted = true;
                     }
                     Ok(DeleteJobOutcome::PreconditionConflict) => {
-                        self.store.mark_delete_accepted(
-                            row.operation_id,
-                            self.installation_id,
-                            self.tenant_id,
-                            actor_id,
-                            self.clock.now_unix(),
-                        )?;
-                        row.delete_accepted = true;
+                        // Verify the original Job UID and all its owned Pods are actually gone
+                        // before confirming delete_accepted.
+                        let orig_gone = match (
+                            self.backend
+                                .get_job_for(MissionRequestPurpose::Mutation, &row.job_name)
+                                .await,
+                            self.backend
+                                .observe_job_pods_for(
+                                    MissionRequestPurpose::Mutation,
+                                    &row.job_name,
+                                    &job_uid,
+                                )
+                                .await,
+                        ) {
+                            (Ok(current_job), Ok(orig_pods)) => {
+                                current_job
+                                    .as_ref()
+                                    .is_none_or(|observed| observed.job_uid != job_uid)
+                                    && orig_pods.is_empty()
+                            }
+                            _ => false,
+                        };
+                        if orig_gone {
+                            self.store.mark_delete_accepted(
+                                row.operation_id,
+                                self.installation_id,
+                                self.tenant_id,
+                                actor_id,
+                                self.clock.now_unix(),
+                            )?;
+                            row.delete_accepted = true;
+                        } else {
+                            report.cleanup_confirmed = false;
+                            continue;
+                        }
                     }
                     Err(_) => {
                         report.cleanup_confirmed = false;
@@ -2458,6 +2602,7 @@ impl AifmService {
         let mut next_pod_uid = row.pod_uid.clone();
         let mut next_identity = row.identity.clone();
         let mut pod_replacement_detected = row.pod_replacement_detected;
+        let mut pod_reuse_detected = false;
         let mut terminal = row.terminal;
         let mut terminal_reason = row.terminal_reason.clone();
         let mut revocation_reason = row.revocation_reason.clone();
@@ -2521,6 +2666,7 @@ impl AifmService {
                 .is_some_and(|prev| prev == pod.pod_uid)
             {
                 // HREQ-28 invariant: resumed Pod 2 MUST have a brand-new distinct Pod UID (`pod2_uid != pod1_uid`).
+                pod_reuse_detected = true;
                 next_accepted = false;
                 next_state = MissionOperationStateV1::Failed;
                 terminal = true;
@@ -2660,6 +2806,51 @@ impl AifmService {
             next_accepted = false;
         }
 
+        let mut effective_resources_absent = job_uid_absent && pods.is_empty();
+        let mut effective_cleanup_confirmed = row.cleanup_confirmed && effective_resources_absent;
+        let mut effective_quota_held = row.quota_held;
+
+        // Actively destroy the hostile Job 2 when Pod UID reuse across resume is detected,
+        // releasing quota only once Kubernetes confirms deletion/absence.
+        if pod_reuse_detected {
+            self.invalidate_k8s_read_cache(&row.job_name);
+            if let Ok(DeleteJobOutcome::Deleted | DeleteJobOutcome::AlreadyAbsent) = self
+                .backend
+                .delete_job_with_uid(&row.job_name, &job_uid)
+                .await
+            {
+                let _ = self.store.mark_delete_accepted(
+                    row.operation_id,
+                    self.installation_id,
+                    self.tenant_id,
+                    actor_id,
+                    now,
+                );
+                let gone = matches!(
+                    (
+                        self.backend
+                            .get_job_for(MissionRequestPurpose::Mutation, &row.job_name)
+                            .await,
+                        self.backend
+                            .observe_job_pods_for(
+                                MissionRequestPurpose::Mutation,
+                                &row.job_name,
+                                &job_uid,
+                            )
+                            .await,
+                    ),
+                    (Ok(current_job), Ok(orig_pods))
+                        if current_job.as_ref().is_none_or(|j| j.job_uid != job_uid)
+                            && orig_pods.is_empty()
+                );
+                if gone {
+                    effective_resources_absent = true;
+                    effective_cleanup_confirmed = true;
+                    effective_quota_held = false;
+                }
+            }
+        }
+
         let updated = self
             .store
             .apply_reconciled_observation(ReconciledMissionUpdate {
@@ -2678,11 +2869,11 @@ impl AifmService {
                 identity: next_identity,
                 terminal,
                 terminal_reason,
-                resources_absent: job_uid_absent && pods.is_empty(),
-                cleanup_confirmed: row.cleanup_confirmed && job_uid_absent && pods.is_empty(),
+                resources_absent: effective_resources_absent,
+                cleanup_confirmed: effective_cleanup_confirmed,
                 revocation_reason,
                 revoked_at,
-                quota_held: row.quota_held,
+                quota_held: effective_quota_held,
                 audit_kind,
                 audit_payload,
             })?;
@@ -2719,7 +2910,9 @@ impl AifmService {
     }
 }
 
-fn load_kubernetes_credentials(config: &AifmKubernetesConfigV1) -> Result<KubernetesCredentials> {
+fn load_kubernetes_credentials(
+    config: &AifmKubernetesConfigV1,
+) -> Result<(KubernetesCredentials, Vec<String>)> {
     let ca_abs =
         control_fs::absolute_path(&config.ca_file).context("invalid Kubernetes ca_file")?;
     let ca = control_fs::PrivateFile::open(&ca_abs, 65_536)
@@ -2734,7 +2927,14 @@ fn load_kubernetes_credentials(config: &AifmKubernetesConfigV1) -> Result<Kubern
                 .context("invalid Kubernetes bearer_token_file")?;
             let token = control_fs::PrivateFile::open(&abs, 8192)
                 .context("Kubernetes bearer_token_file must be a private regular file")?;
-            Ok(KubernetesCredentials::bearer(ca, token))
+            let mut secrets = Vec::new();
+            if let Ok(raw) = std::str::from_utf8(token.bytes()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    secrets.push(trimmed.to_owned());
+                }
+            }
+            Ok((KubernetesCredentials::bearer(ca, token), secrets))
         }
         (None, Some(cert_path), Some(key_path)) => {
             let cert_abs = control_fs::absolute_path(cert_path)
@@ -2745,7 +2945,7 @@ fn load_kubernetes_credentials(config: &AifmKubernetesConfigV1) -> Result<Kubern
                 .context("Kubernetes client_cert_file must be a private regular file")?;
             let key = control_fs::PrivateFile::open(&key_abs, 16_384)
                 .context("Kubernetes client_key_file must be a private regular file")?;
-            Ok(KubernetesCredentials::mutual_tls(ca, cert, key))
+            Ok((KubernetesCredentials::mutual_tls(ca, cert, key), Vec::new()))
         }
         _ => anyhow::bail!(
             "AIFM Kubernetes config must specify either bearer_token_file OR both client_cert_file and client_key_file"

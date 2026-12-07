@@ -485,7 +485,7 @@ native-local-guardport: build-cli build-front
 	  if [ -z "$$ossl" ] || [ ! -x "$$ossl" ]; then \
 	    printf '[ERREUR] OpenSSL 3+ requis pour générer la PKI mTLS GuardPort (ou passez GUARDPORT_TLS=0).\n' >&2; exit 1; \
 	  fi; \
-	  case "$$("$$ossl" version 2>/dev/null || true)" in "OpenSSL 3."*) ;; *) \
+	  case "$$("$$ossl" version 2>/dev/null || true)" in "OpenSSL 3."*|"OpenSSL 4."*) ;; *) \
 	    printf '[ERREUR] OpenSSL 3+ requis (détecté : %s). Installez openssl@3 ou passez GUARDPORT_TLS=0.\n' "$$("$$ossl" version 2>/dev/null || true)" >&2; exit 1 ;; \
 	  esac; \
 	fi; \
@@ -551,8 +551,8 @@ native-local-guardport: build-cli build-front
 	    --tls-key "$$gp/pki/server.key" \
 	    --mtls-ca-cert "$$gp/pki/ca.crt" \
 	    >"$$gp/run/gateway.log" 2>&1 </dev/null & echo $$! >"$$gp/run/gateway.pid"; \
-	  i=0; until curl -sf --cacert "$$gp/pki/ca.crt" --cert "$$gp/pki/client.crt" --key "$$gp/pki/client.key" \
-	    -H "Authorization: Bearer $$(cat "$$gp/secrets/runner.token")" \
+	  i=0; until printf 'header = "Authorization: Bearer %s"\n' "$$(cat "$$gp/secrets/runner.token")" | curl -sf -K - \
+	    --cacert "$$gp/pki/ca.crt" --cert "$$gp/pki/client.crt" --key "$$gp/pki/client.key" \
 	    "https://127.0.0.1:$(GUARDPORT_PORT)/v1/health" >/dev/null 2>&1; do \
 	    i=$$((i + 1)); [ "$$i" -lt 30 ] || { printf '[ERREUR] Échec GuardPort mTLS — consultez %s/run/gateway.log\n' "$$gp" >&2; exit 1; }; \
 	    sleep 1; \
