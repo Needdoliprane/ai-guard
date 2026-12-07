@@ -20,7 +20,7 @@
 | Binaire unique livré | `agentsandbox` (Rust ; Apache-2.0 ; Mode 1 Standalone intact sans `--aifm-config` ni `--guard-v1-config` ni `local-pro`) |
 | Commit code unifié (`main`, compilé dans l'image ci-dessous) | `88ffef1140c0262b922d42a03029d8503467fee5` *(ce commit documentaire `AIFM_031_HANDOFF.md` est son successeur direct par fast-forward sur `main`)* |
 | Digest image OCI Linux ARM64 (`agentsandbox-control:local`) | `sha256:8161959e95af738956a46b07876ab448dc9e8fa2bbde007af04b53df078c20b7` |
-| Surfaces intégrées dans le binaire unique | Mode 1 Standalone (`owned_sources`, `broker serve` `owned_execution` + `providers_file` + `managed_clients` + `broker_proxy_v1`), Mode 2 AIFM (`src/aifm/`, `src/api/aifm.rs`, `suspend-for-approval`/`resume`, `src/aifm/warm_pool.rs`), Mode 3 GuardPort v1/v1.1 (`src/guard_v1/`, `src/api/guard_v1.rs`, `src/guard_v1/approval.rs`, `src/guard_v1/kill_switch.rs`), Egress Control Plane (`src/api/egress.rs`, `src/api/egress_policy.rs`, `src/egress/browser_profile.rs`), Confinement local `Hector Local Pro` (`agentsandbox local-pro {validate,plan,run}`), Multi-tenancy (`src/tenancy.rs`) |
+| Surfaces intégrées dans le binaire unique | **Exposées au runtime HTTP/CLI** : Mode 1 Standalone (`owned_sources`, `broker serve` `owned_execution` + `providers_file` + `managed_clients` + `broker_proxy_v1`), Mode 2 AIFM (`src/aifm/`, `src/api/aifm.rs`, `suspend-for-approval`/`resume`), Mode 3 GuardPort v1/v1.1 (`src/guard_v1/`, `src/api/guard_v1.rs`, `src/guard_v1/approval.rs`, `src/guard_v1/kill_switch.rs` avec réhydratation SQLite au redémarrage à froid), Egress Control Plane (`src/api/egress_policy.rs` + routes broker owned `/api/v1/owned/brokers/workers/{id}/egress-*` câblées au kill-switch), Confinement local `Hector Local Pro` (`agentsandbox local-pro {validate,plan,run}`), Multi-tenancy (`src/tenancy.rs`). **Bibliothèques Lot 3 non encore câblées aux endpoints HTTP/K8s du gateway** : `src/aifm/warm_pool.rs` (`WarmPoolManager`) et `src/egress/browser_profile.rs` (`BrowserEgressProfileV1`) — vérifiées en tests Rust dédiés uniquement, à raccorder dans le lot d'intégration K8s/HTTP avant `AIFM-032`. |
 
 ---
 
@@ -32,7 +32,7 @@ Le binaire `agentsandbox gateway` accepte simultanément `--aifm-config`, `--gua
 |---|---|---|---|
 | **GuardPort v1 / v1.1 (Mode 3)** | `https://127.0.0.1:8443` (défaut `GUARDPORT_PORT=8443`, `GUARDPORT_TLS=1`) | `GET /v1/health`, `GET /v1/capabilities`, `POST /v1/evaluate`, `POST /v1/revocations`, `GET /v1/revocations/{revocation_id}`, `GET /v1/policy/summary`, `GET /v1/audit/{audit_ref}` (+ préfixe optionnel `--guard-v1-prefix`) | TLS 1.2+/1.3 + mTLS strict (`WebPkiClientVerifier` + `mtls_allowed_identities`) + Bearer (`Runner` / `Viewer`) + signature JCS RFC 8785 / HMAC-SHA256. En-têtes : `x-unleash-guard-contract: unleash.guard.v1.1`, `x-unleash-request-id`, `x-unleash-timeout-ms`. |
 | **Mode 2 — Contrôle AIFM** | `https://127.0.0.1:8443/api/v1/installations/{installation_id}/*` (mode unifié TLS/mTLS) ou `http://127.0.0.1:8787/api/v1/installations/{installation_id}/*` (`make native-local-aifm`) | 12 routes : `PUT/GET /policy-revisions/{revision}`, `POST /policy-activations`, `GET /policy-activations/{operation_id}`, `GET /policy-observation`, `POST /mission-operations`, `GET /mission-operations/{operation_id}`, `GET /missions/{mission_id}/admission`, `POST /mission-operations/{operation_id}/suspend-for-approval`, `POST /mission-operations/{operation_id}/resume`, `POST /mission-operations/{operation_id}/cancel`, `POST /mission-operations/{operation_id}/remove` | Credentials machine par fichier `0600` (`read`, `policy_admin`, `mission_operator`) liés au couple `(tenant_id, installation_id)` ; aucune query string acceptée (`400`) ; store SQLite compagnon `<state_dir>/aifm_control.sqlite` isolé de Store15/16 ; libération immédiate de Pod 1 + quota sur `SUSPENDED_FOR_APPROVAL`, nouvel `Pod UID` imposé sur `resume`, kill-switch bidirectionnel câblé à `src/guard_v1/kill_switch.rs`. |
-| **Egress Control Plane** | `https://127.0.0.1:8443/api/v1/egress/*` (ou origine gateway configurée) | Contrôle / permis durables (`src/api/egress.rs`) : `POST /api/v1/egress/channel-openings`, `POST /api/v1/egress/connect-permits`, `POST /api/v1/egress/decisions`, `POST /api/v1/egress/observations`, `POST /api/v1/egress/renewals`, `GET /api/v1/egress/events` ; Administration politique (`src/api/egress_policy.rs`) : `POST /api/v1/egress/policies/{inspect,replace,revoke}` ; Routes broker owned : `/api/v1/owned/brokers/workers/{id}/egress-{channel-openings,connect-permits,decisions,observations,renewals}` | Décisions durables commises dans l'audit du tenant avant réponse (`503` fail-closed si audit indisponible) ; administration par identité humaine nominative (`ApproveEgress`). |
+| **Egress Control Plane** | `https://127.0.0.1:8443/api/v1/owned/brokers/*` & `/api/v1/egress/policies/*` | En mode production `owned_sources` (`--human-sources-manifest`) : routes broker owned `/api/v1/owned/brokers/workers/{id}/egress-{channel-openings,connect-permits,decisions,observations,renewals}` (câblées au `KillSwitchCoordinator`) + administration politique nominative `POST /api/v1/egress/policies/{inspect,replace,revoke}` (`src/api/egress_policy.rs`). *(Note : les routes historiques `RunnerIdentity` `/api/v1/egress/{channel-openings,connect-permits,decisions,observations,renewals}` restent intentionnellement fermées en `503 identity_unavailable` sous `owned_sources`.)* | Décisions durables commises dans l'audit du tenant avant réponse (`503` fail-closed si audit indisponible) ; administration par identité humaine nominative (`ApproveEgress`). |
 | **Mode 1 — Standalone (baseline)** | `http://127.0.0.1:8787` (gateway) · `http://127.0.0.1:4000` (dashboard) | `/healthz`, `/api/v1/status`, `/api/v1/human/*`, `/auth/oidc/*`, `/api/v1/owned/brokers/*` | Sans `--aifm-config` ni `--guard-v1-config`, `/api/v1/installations/*` et `/v1/*` renvoient `404` uniforme sans en-tête `Allow`. |
 
 ---
@@ -45,7 +45,8 @@ Initialiser d'abord un store SQLite natif (`owned_sources`, Store15) dans un ré
 
 ```sh
 umask 077
-mkdir -m 0700 -p "$BENCH_DIR"/{native,state,secrets,pki,k8s}
+# Ne PAS pré-créer "$BENCH_DIR/native" : initialize-native exige une destination neuve.
+mkdir -m 0700 -p "$BENCH_DIR"/{state,secrets,pki,k8s}
 
 agentsandbox human-sources initialize-native \
   --output-dir "$BENCH_DIR/native" \
@@ -55,7 +56,7 @@ agentsandbox human-sources initialize-native \
   --initial-operator-capabilities "read-metadata,read-content,export,read-tenant-metadata,manage-memberships,manage-grants,read-broker-registry,read-worker-registry,approve-launch,read-memberships,read-configuration,launch-session,send-session-message,approve-egress,stop-session,settle-execution"
 ```
 
-Démarrer ensuite le gateway unifié exposant simultanément Mode 2 (`/api/v1/installations/{installation_id}/*`), Mode 3 GuardPort v1/v1.1 (`/v1/*`) et l'Egress Control Plane (`/api/v1/egress/*`) sur `https://127.0.0.1:8443` en TLS 1.3 + mTLS strict :
+Démarrer ensuite le gateway unifié exposant simultanément Mode 2 (`/api/v1/installations/{installation_id}/*`), Mode 3 GuardPort v1/v1.1 (`/v1/*`) et l'Egress Control Plane (`/api/v1/owned/brokers/workers/{id}/egress-*` et `/api/v1/egress/policies/*`) sur `https://127.0.0.1:8443` en TLS 1.3 + mTLS strict :
 
 ```sh
 agentsandbox gateway \
@@ -74,21 +75,21 @@ agentsandbox gateway \
 
 *(Pour activer le juge Jev TypeSafe réel à la place de `rust-rules`, remplacer `--jev-backend rust-rules` par `--jev-backend typesafe` avec la référence de clé Bearer conforme au contrat Jev et `jev_max_timeout_ms <= 4500` dans `guard-v1.json`.)*
 
-Vérifications rapides en mTLS après démarrage :
+Vérifications rapides en mTLS après démarrage (jetons Bearer passés par `stdin` via `curl -K -`, jamais en `argv`) :
 
 ```sh
-# 1. Santé GuardPort v1.1 (mTLS + Bearer Runner)
-curl -sS --cacert "$BENCH_DIR/pki/ca.crt" \
-  --cert "$BENCH_DIR/pki/client.crt" --key "$BENCH_DIR/pki/client.key" \
-  -H "Authorization: Bearer $(cat "$BENCH_DIR/secrets/runner.token")" \
-  -H "x-unleash-guard-contract: unleash.guard.v1.1" \
-  https://127.0.0.1:8443/v1/health
+# 1. Santé GuardPort v1.1 (mTLS + Bearer Runner via stdin)
+printf 'header = "Authorization: Bearer %s"\n' "$(cat "$BENCH_DIR/secrets/runner.token")" \
+  | curl -sS -K - --cacert "$BENCH_DIR/pki/ca.crt" \
+    --cert "$BENCH_DIR/pki/client.crt" --key "$BENCH_DIR/pki/client.key" \
+    -H "x-unleash-guard-contract: unleash.guard.v1.1" \
+    https://127.0.0.1:8443/v1/health
 
-# 2. Observation live de la politique Mode 2 AIFM (mTLS + Bearer aifm-read)
-curl -sS --cacert "$BENCH_DIR/pki/ca.crt" \
-  --cert "$BENCH_DIR/pki/client.crt" --key "$BENCH_DIR/pki/client.key" \
-  -H "Authorization: Bearer $(cat "$BENCH_DIR/secrets/aifm-read.token")" \
-  "https://127.0.0.1:8443/api/v1/installations/$AIFM_INSTALLATION_ID/policy-observation"
+# 2. Observation live de la politique Mode 2 AIFM (mTLS + Bearer aifm-read via stdin)
+printf 'header = "Authorization: Bearer %s"\n' "$(cat "$BENCH_DIR/secrets/aifm-read.token")" \
+  | curl -sS -K - --cacert "$BENCH_DIR/pki/ca.crt" \
+    --cert "$BENCH_DIR/pki/client.crt" --key "$BENCH_DIR/pki/client.key" \
+    "https://127.0.0.1:8443/api/v1/installations/$AIFM_INSTALLATION_ID/policy-observation"
 ```
 
 ### 3.2 Cibles `Makefile` de recette locale rapide
@@ -130,7 +131,7 @@ Le premier banc d'intégration réel réunit vrai serveur `AIFM C12` + `PostgreS
 | **1** | **Exécution nominale `worker-missions.v2` & Worker Zero-Secret (Relais `C14` + Artefact `C07`)** | `ai-guard` admet la mission, observe un `Pod UID` réel vérifié par `ownerReferences` ; le worker `Unleash` exécute la mission via le relais LLM mTLS `AIFM C14` décompté sur le budget `C11` (**zéro clé API LLM et zéro token OAuth** dans l'environnement, la mémoire ou le système de fichiers du Pod) ; le livrable est déposé avec empreinte SHA-256 dans `C07`. | `NOT_RUN` (banc croisé `AIFM C12 + ai-guard + Unleash` à exécuter) |
 | **2** | **Boucle `require_approval` (`GuardPort v1.1 / approval_v1`) → Checkpoint `C12` → Destruction prouvée du Pod 1 (`HREQ-28`)** | `Unleash ActionBroker` interroge `POST /v1/evaluate` (`unleash.guard.v1.1`) ; `ai-guard` renvoie `require_approval` lié au digest canonique de l'action et corrélé à `AIFM C15` ; `Unleash` persiste son checkpoint dans `C12` ; `ai-guard` exécute la transition `SUSPENDED_FOR_APPROVAL`, **arrête et détruit effectivement le Pod 1** (absence confirmée côté Kubernetes) et libère immédiatement les quotas CPU/RAM/worker du tenant. | `NOT_RUN` sur banc croisé (code Lot 2 intégré et vérifié en tests d'intégration `mandate_lot2_approval_killswitch`) |
 | **3** | **Approbation humaine `C15` → Création Pod 2 (nouvel `Pod UID`) → Exécution unique via Tool Proxy** | Après approbation humaine dans Hector / Console AIFM (`C15`, revalidation courante `C04`, digest canonique inchangé et non expiré), `C12` soumet une nouvelle tentative ; `ai-guard` crée un **Pod 2 éphémère vierge** avec un **nouvel `Pod UID` distinct** ; `Unleash` reprend au checkpoint (`unleash worker resume`) et exécute l'effet approuvé **au plus une fois** via le Tool Proxy `C15`/Hector (zéro token OAuth dans le Pod ; toute perte de réponse tierce bascule explicitement en `UNKNOWN` réconciliable). | `NOT_RUN` sur banc croisé (code Lot 2 intégré et vérifié en tests d'intégration `mandate_lot2_approval_killswitch`) |
-| **4** | **Refus egress non autorisé & Kill-switch réel sur révocation** | (a) Toute sortie réseau du worker hors `connect-permits`/politique (y compris tentatives SSRF vers RFC1918/loopback/métadonnées) est bloquée et auditée par `ai-guard` ; (b) une révocation émise pendant la mission (`POST /v1/revocations` et/ou `POST /api/v1/installations/{id}/mission-operations/{op}/cancel`) déclenche un **kill-switch effectif** qui termine le Job/Pod actif et rejette immédiatement tout `connect-permit` egress ou appel `GuardPort` tardif (`SUBJECT_REVOKED`). | `NOT_RUN` sur banc croisé (code Lots 2 & 3 intégré et vérifié dans `mandate_lot2_approval_killswitch` & `mandate_lot3_cloud_warmpool_egress`) |
+| **4** | **Refus egress non autorisé & Kill-switch réel sur révocation** | (a) Toute sortie réseau du worker hors `connect-permits`/politique (y compris tentatives SSRF vers RFC1918/loopback/métadonnées) est bloquée et auditée par `ai-guard` ; (b) une révocation émise pendant la mission (`POST /v1/revocations` et/ou `POST /api/v1/installations/{id}/mission-operations/{op}/cancel`) déclenche un **kill-switch effectif** qui termine le Job/Pod actif et rejette immédiatement tout `connect-permit` egress ou appel `GuardPort` tardif (`SUBJECT_REVOKED`), y compris après redémarrage à froid du gateway. | `NOT_RUN` sur banc croisé (kill-switch Lot 2 + routes egress broker owned câblés et vérifiés dans `mandate_lot2_approval_killswitch` & `audit_wave_adversarial_resilience` ; `BrowserEgressProfileV1` Lot 3 vérifié en bibliothèque dans `mandate_lot3_cloud_warmpool_egress`, raccordement runtime K8s/HTTP restant à effectuer) |
 | **5** | **Non-régression stricte Mode 1 Standalone Apache-2.0** | Sans `--aifm-config` ni `--guard-v1-config` ni `local-pro`, le même binaire `agentsandbox` conserve intactes les bases `owned_sources` (SQLite Store15/16 & MySQL owned 14/15), répond `404` uniforme sans en-tête `Allow` sur `/api/v1/installations/*` et `/v1/*`, et passe la suite autonome hors réseau sans aucune dépendance AIFM, Hector ou Kubernetes. | **PASS local** (vérifié sur `dev` avant promotion `main`) |
 
 ---
