@@ -107,6 +107,40 @@ pub const FORBIDDEN_SECRET_ENV_KEYS: &[&str] = &[
     "http_proxy",
     "https_proxy",
     "all_proxy",
+    // TLS verification disable & CA injection vectors (never weaken TLS!)
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "GIT_SSL_NO_VERIFY",
+    "PYTHONHTTPSVERIFY",
+    "CURL_INSECURE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    // Dynamic linker, shell startup, and runtime code-injection hooks
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "NODE_OPTIONS",
+    "JAVA_TOOL_OPTIONS",
+    "PERL5OPT",
+    "RUBYOPT",
+    // Host socket / daemon / inference-redirect vectors
+    "OLLAMA_HOST",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "KUBECONFIG",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "CONTAINER_HOST",
 ];
 
 /// Suffixes/substrings that mark an environment variable as carrying a credential or secret.
@@ -125,6 +159,8 @@ const FORBIDDEN_SECRET_SUBSTRINGS: &[&str] = &[
     "CREDENTIAL",
     "SESSION_TOKEN",
     "COOKIE",
+    "_TOKEN",
+    "_PROXY",
 ];
 
 /// Parsed and validated outbound HTTPS Hector / AIFM pull endpoint.
@@ -316,15 +352,59 @@ pub fn validate_local_inference_endpoint(
 }
 
 fn is_cloud_metadata_host(host: &str) -> bool {
-    matches!(
-        host,
-        "169.254.169.254"
-            | "169.254.170.2"
-            | "100.100.100.200"
-            | "fd00:ec2::254"
-            | "metadata.google.internal"
+    let clean = host
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if matches!(
+        clean.as_str(),
+        "metadata.google.internal"
+            | "metadata.goog"
             | "metadata"
-    )
+            | "instance-data"
+            | "instance-data.ec2.internal"
+    ) || clean.ends_with(".metadata.google.internal")
+        || clean.ends_with(".metadata.goog")
+    {
+        return true;
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return is_cloud_metadata_or_link_local_ip(ip);
+    }
+    false
+}
+
+fn is_cloud_metadata_or_link_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, d] = v4.octets();
+            v4.is_link_local()
+                || v4.is_unspecified()
+                || (a == 100 && b == 100 && c == 100 && d == 200)
+                || (a == 192 && b == 0 && c == 0 && d == 192)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_cloud_metadata_or_link_local_ip(IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            // Deprecated IPv4-compatible `::/96` (non-loopback)
+            if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_cloud_metadata_or_link_local_ip(IpAddr::V4(embedded));
+            }
+            // AWS IMDSv2 IPv6 (`fd00:ec2::254`), link-local `fe80::/10`, unspecified `::`
+            v6.is_unspecified()
+                || (segs[0] & 0xffc0) == 0xfe80
+                || segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+        }
+    }
 }
 
 /// Evaluate a proposed outbound URL against the strict two-channel Local Pro egress policy.
@@ -332,17 +412,28 @@ pub fn evaluate_outbound_target(
     validated: &ValidatedLocalProConfig,
     target_url: &str,
 ) -> EgressVerdictV1 {
+    if target_url.chars().any(char::is_control) {
+        return EgressVerdictV1::Deny {
+            reason: "outbound URL contains forbidden control characters".to_owned(),
+        };
+    }
     let Ok(url) = reqwest::Url::parse(target_url) else {
         return EgressVerdictV1::Deny {
             reason: "malformed outbound URL".to_owned(),
         };
     };
+    if !url.username().is_empty() || url.password().is_some() {
+        return EgressVerdictV1::Deny {
+            reason: "outbound URL must not embed credentials (userinfo)".to_owned(),
+        };
+    }
     let Some(raw_host) = url.host_str() else {
         return EgressVerdictV1::Deny {
             reason: "missing host in outbound URL".to_owned(),
         };
     };
     let host = raw_host
+        .trim_end_matches('.')
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_ascii_lowercase();
@@ -429,6 +520,9 @@ pub fn is_forbidden_secret_env_key(key: &str) -> bool {
     {
         return true;
     }
+    if upper.starts_with("LD_") || upper.starts_with("DYLD_") {
+        return true;
+    }
     if FORBIDDEN_SECRET_SUBSTRINGS
         .iter()
         .any(|needle| upper.contains(needle))
@@ -458,7 +552,7 @@ pub fn validate_extra_env_zero_secret(extra_env: &BTreeMap<String, String>) -> R
             );
         }
         ensure!(
-            value.len() <= 1024 && !value.chars().any(|c| c == '\0' || c == '\n' || c == '\r'),
+            value.len() <= 1024 && !value.chars().any(char::is_control),
             "extra_env value for '{key}' exceeds 1024 bytes or contains forbidden control characters"
         );
         // Also refuse obvious secret token prefixes in values (defense-in-depth; never echo value!)
@@ -473,16 +567,25 @@ pub fn validate_extra_env_zero_secret(extra_env: &BTreeMap<String, String>) -> R
 
 fn looks_like_secret_value(value: &str) -> bool {
     let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
     trimmed.starts_with("sk-")
         || trimmed.starts_with("sk-ant-")
         || trimmed.starts_with("sk-or-")
         || trimmed.starts_with("ghp_")
         || trimmed.starts_with("gho_")
+        || trimmed.starts_with("github_pat_")
         || trimmed.starts_with("glpat-")
         || trimmed.starts_with("xoxb-")
         || trimmed.starts_with("xoxp-")
         || trimmed.starts_with("AIza")
         || trimmed.starts_with("AKIA")
+        || trimmed.starts_with("ASIA")
+        || trimmed.starts_with("hf_")
+        || trimmed.starts_with("gsk_")
+        || trimmed.starts_with("xai-")
+        || trimmed.starts_with("eyJ")
+        || lower.starts_with("bearer ")
+        || lower.starts_with("basic ")
         || trimmed.starts_with("-----BEGIN ")
 }
 

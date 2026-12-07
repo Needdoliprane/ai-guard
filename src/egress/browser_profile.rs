@@ -210,6 +210,12 @@ impl IpCidrV1 {
         let Some((addr_str, prefix_str)) = raw.split_once('/') else {
             return Err(BrowserEgressProfileError::InvalidCidr);
         };
+        if prefix_str.is_empty()
+            || !prefix_str.bytes().all(|b| b.is_ascii_digit())
+            || (prefix_str.len() > 1 && prefix_str.starts_with('0'))
+        {
+            return Err(BrowserEgressProfileError::InvalidCidr);
+        }
         let addr: IpAddr = addr_str
             .parse()
             .map_err(|_| BrowserEgressProfileError::InvalidCidr)?;
@@ -388,6 +394,7 @@ impl BrowserEgressProfileV1 {
             ));
         }
 
+        let extra_cidrs = self.parsed_extra_cidrs()?;
         for ip in resolved_ips {
             if let Some(reason) = c12_ip_block_reason(*ip) {
                 return Ok(self.deny(
@@ -396,6 +403,15 @@ impl BrowserEgressProfileV1 {
                     resolved_ips.len(),
                     None,
                     BrowserEgressDenyReasonV1::SsrfBlocked(reason),
+                ));
+            }
+            if extra_cidrs.iter().any(|cidr| cidr.contains(*ip)) {
+                return Ok(self.deny(
+                    audit_host,
+                    Some(request.port),
+                    resolved_ips.len(),
+                    None,
+                    BrowserEgressDenyReasonV1::SsrfBlocked(SsrfBlockReasonV1::DeniedByOperatorCidr),
                 ));
             }
             if !self.c12_control_endpoint.pinned_ips.is_empty()
@@ -417,6 +433,7 @@ impl BrowserEgressProfileV1 {
                 channel: request.channel,
             }),
             deny_reason: None,
+            pinned_resolved_ips: resolved_ips.to_vec(),
             audit_record: BrowserEgressAuditRecordV1 {
                 tenant_id: self.tenant_id,
                 mission_id: self.mission_id,
@@ -430,6 +447,86 @@ impl BrowserEgressProfileV1 {
                 resolved_ip_count: resolved_ips.len(),
             },
         })
+    }
+
+    /// Evaluate a worker C12 request AND verify that `request_path` strictly stays
+    /// within the declared channel's canonical path prefix (no traversal or sibling
+    /// prefix bypass).
+    pub fn evaluate_c12_request_with_path(
+        &self,
+        request: &C12RelayRequestV1,
+        request_path: &str,
+        resolved_ips: &[IpAddr],
+        worker_env_keys: &[&str],
+    ) -> Result<BrowserEgressDecisionV1, BrowserEgressProfileError> {
+        let decision = self.evaluate_c12_request(request, resolved_ips, worker_env_keys)?;
+        if !decision.allowed {
+            return Ok(decision);
+        }
+        let prefix = request.channel.path_prefix();
+        let path_ok = !request_path.is_empty()
+            && !request_path.chars().any(char::is_control)
+            && !request_path.contains('\\')
+            && !request_path.contains('?')
+            && !request_path.contains('#')
+            && !request_path.split('/').any(|seg| seg == "..")
+            && (request_path == prefix
+                || request_path
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/')));
+        if !path_ok {
+            return Ok(self.deny(
+                decision.audit_record.target_host_redacted,
+                Some(request.port),
+                resolved_ips.len(),
+                None,
+                BrowserEgressDenyReasonV1::C12ChannelNotAllowed,
+            ));
+        }
+        Ok(decision)
+    }
+
+    /// Evaluate an HTTP 30x redirect hop (`from_url` -> `location_url`), enforcing
+    /// a strict hop limit, forbidding `https -> http` scheme downgrade, and
+    /// re-running full anti-SSRF and durable `connect-permit` validation on the
+    /// redirect destination.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_redirect_hop(
+        &self,
+        from_url: &str,
+        location_url: &str,
+        hop_index: u8,
+        max_hops: u8,
+        resolved_ips: &[IpAddr],
+        permits: &[DurableConnectPermitV1],
+        now_ms: i64,
+    ) -> Result<BrowserEgressDecisionV1, BrowserEgressProfileError> {
+        self.validate()?;
+        if hop_index >= max_hops {
+            return Ok(self.deny(
+                "[redacted_invalid_target]".to_owned(),
+                None,
+                resolved_ips.len(),
+                None,
+                BrowserEgressDenyReasonV1::RedirectHopLimitExceeded,
+            ));
+        }
+        let from_scheme = from_url
+            .split_once("://")
+            .map(|(s, _)| s.to_ascii_lowercase());
+        let to_scheme = location_url
+            .split_once("://")
+            .map(|(s, _)| s.to_ascii_lowercase());
+        if from_scheme.as_deref() == Some("https") && to_scheme.as_deref() != Some("https") {
+            return Ok(self.deny(
+                "[redacted_invalid_target]".to_owned(),
+                None,
+                resolved_ips.len(),
+                None,
+                BrowserEgressDenyReasonV1::SchemeNotPermitted,
+            ));
+        }
+        self.evaluate_web_request(location_url, resolved_ips, permits, now_ms)
     }
 
     /// Evaluate an external web request from `unleash-browser` (URL or authority)
@@ -459,10 +556,16 @@ impl BrowserEgressProfileV1 {
             }
         };
 
+        let audit_host = if valid_dns_hostname_strict(&target.host) {
+            target.host.clone()
+        } else {
+            "[redacted_invalid_target]".to_owned()
+        };
+
         // 2. External web hosts are strictly forbidden for non-web_research missions.
         if !self.mission_kind.allows_external_web_research() {
             return Ok(self.deny(
-                target.host,
+                audit_host,
                 Some(target.port),
                 resolved_ips.len(),
                 None,
@@ -473,7 +576,7 @@ impl BrowserEgressProfileV1 {
         // 3. Validate host against anti-SSRF hostname rules (localhost, metadata, internal).
         if let Err(ssrf_reason) = validate_external_hostname_anti_ssrf(&target.host) {
             return Ok(self.deny(
-                target.host,
+                audit_host,
                 Some(target.port),
                 resolved_ips.len(),
                 None,
@@ -482,21 +585,24 @@ impl BrowserEgressProfileV1 {
         }
 
         // 4. Validate EVERY resolved IP address against anti-SSRF rules & core ValidatedResolution.
-        if let Err(ssrf_reason) = validate_resolved_ips_anti_ssrf(
+        let validated_ips = match validate_resolved_ips_anti_ssrf(
             &target.host,
             target.port,
             resolved_ips,
             self.max_resolution_ips,
             &extra_cidrs,
         ) {
-            return Ok(self.deny(
-                target.host,
-                Some(target.port),
-                resolved_ips.len(),
-                None,
-                BrowserEgressDenyReasonV1::SsrfBlocked(ssrf_reason),
-            ));
-        }
+            Ok(ips) => ips,
+            Err(ssrf_reason) => {
+                return Ok(self.deny(
+                    audit_host,
+                    Some(target.port),
+                    resolved_ips.len(),
+                    None,
+                    BrowserEgressDenyReasonV1::SsrfBlocked(ssrf_reason),
+                ));
+            }
+        };
 
         // 5. Require an active, durable, non-revoked, non-expired connect-permit matching
         //    (tenant_id, mission_id, attempt_id, host, port) and any pinned resolution digest.
@@ -509,7 +615,7 @@ impl BrowserEgressProfileV1 {
 
         if matching_host_port.is_empty() {
             return Ok(self.deny(
-                target.host,
+                audit_host,
                 Some(target.port),
                 resolved_ips.len(),
                 None,
@@ -525,7 +631,7 @@ impl BrowserEgressProfileV1 {
                 permit,
                 &target.host,
                 target.port,
-                resolved_ips,
+                &validated_ips,
                 now_ms,
             ) {
                 Ok(()) => {
@@ -536,6 +642,7 @@ impl BrowserEgressProfileV1 {
                             port: target.port,
                         }),
                         deny_reason: None,
+                        pinned_resolved_ips: validated_ips,
                         audit_record: BrowserEgressAuditRecordV1 {
                             tenant_id: self.tenant_id,
                             mission_id: self.mission_id,
@@ -552,13 +659,16 @@ impl BrowserEgressProfileV1 {
                 }
                 Err(reason) => {
                     last_rejection = reason;
-                    last_permit_id = Some(permit.permit_id.clone());
+                    // Never leak another tenant's permit_id UUID into this tenant's audit record.
+                    if permit.tenant_id == self.tenant_id {
+                        last_permit_id = Some(permit.permit_id.clone());
+                    }
                 }
             }
         }
 
         Ok(self.deny(
-            target.host,
+            audit_host,
             Some(target.port),
             resolved_ips.len(),
             last_permit_id,
@@ -621,6 +731,7 @@ impl BrowserEgressProfileV1 {
             allowed: false,
             route: None,
             deny_reason: Some(reason),
+            pinned_resolved_ips: Vec::new(),
             audit_record: BrowserEgressAuditRecordV1 {
                 tenant_id: self.tenant_id,
                 mission_id: self.mission_id,
@@ -751,6 +862,7 @@ pub enum BrowserEgressDenyReasonV1 {
     C12EndpointMismatch,
     C12ChannelNotAllowed,
     WorkerContainsLlmSecret,
+    RedirectHopLimitExceeded,
     SsrfBlocked(SsrfBlockReasonV1),
 }
 
@@ -773,6 +885,7 @@ impl BrowserEgressDenyReasonV1 {
             Self::C12EndpointMismatch => "c12_endpoint_mismatch",
             Self::C12ChannelNotAllowed => "c12_channel_not_allowed",
             Self::WorkerContainsLlmSecret => "worker_contains_llm_secret",
+            Self::RedirectHopLimitExceeded => "redirect_hop_limit_exceeded",
             Self::SsrfBlocked(ssrf) => ssrf.code(),
         }
     }
@@ -796,7 +909,8 @@ pub struct BrowserEgressAuditRecordV1 {
     pub resolved_ip_count: usize,
 }
 
-/// Complete decision + redacted audit record for an evaluated browser/C12 request.
+/// Complete decision + redacted audit record + connect-time pinned IPs for an
+/// evaluated browser/C12 request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserEgressDecisionV1 {
@@ -805,6 +919,9 @@ pub struct BrowserEgressDecisionV1 {
     pub route: Option<BrowserEgressRouteV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deny_reason: Option<BrowserEgressDenyReasonV1>,
+    /// Connect-time validated IP addresses the dialer MUST pin (never re-resolve DNS).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_resolved_ips: Vec<IpAddr>,
     pub audit_record: BrowserEgressAuditRecordV1,
 }
 
@@ -849,11 +966,35 @@ impl std::error::Error for BrowserEgressProfileError {}
 /// Verify the Worker Zero-Secret invariant: a confined worker must NEVER carry
 /// LLM provider API keys or cloud secret keys in its environment.
 pub fn verify_worker_zero_llm_secrets(env_keys: &[&str]) -> Result<(), BrowserEgressDenyReasonV1> {
+    const EXTRA_FORBIDDEN_KEYS: &[&str] = &[
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_AUTH_TOKEN",
+        "OPENAI_AUTH_TOKEN",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SESSION_TOKEN",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "HF_TOKEN",
+        "HUGGINGFACE_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
+        "REPLICATE_API_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "OAUTH_TOKEN",
+        "ACCESS_TOKEN",
+        "REFRESH_TOKEN",
+        "BEARER_TOKEN",
+        "AZURE_OPENAI_KEY",
+    ];
     for key in env_keys {
         let upper = key.trim().to_ascii_uppercase();
         if FORBIDDEN_WORKER_LLM_ENV_KEYS.contains(&upper.as_str())
+            || EXTRA_FORBIDDEN_KEYS.contains(&upper.as_str())
             || upper.ends_with("_API_KEY")
             || upper.ends_with("_SECRET_KEY")
+            || upper.ends_with("_AUTH_TOKEN")
+            || upper.ends_with("_OAUTH_TOKEN")
+            || upper.ends_with("_ACCESS_TOKEN")
+            || upper.ends_with("_API_TOKEN")
             || upper.contains("OPENROUTER")
             || upper.contains("ANTHROPIC_API")
             || upper.contains("OPENAI_API")
@@ -910,11 +1051,15 @@ pub fn validate_resolved_ips_anti_ssrf(
 
 /// Validate an external web hostname against SSRF hostname bypass vectors.
 pub fn validate_external_hostname_anti_ssrf(host: &str) -> Result<(), SsrfBlockReasonV1> {
-    let trimmed = host.trim();
-    if trimmed.is_empty() || trimmed.len() > 253 || !trimmed.is_ascii() || trimmed.ends_with('.') {
+    if host.is_empty()
+        || host.len() > 253
+        || !host.is_ascii()
+        || host.chars().any(|c| c.is_control() || c.is_whitespace())
+        || host.ends_with('.')
+    {
         return Err(SsrfBlockReasonV1::ForbiddenInternalHostname);
     }
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = host.to_ascii_lowercase();
 
     // Direct IPv4 / IPv6 / bracketed / integer / hex / octal / shorthand IP literals.
     if looks_like_ip_literal(&lower) {
@@ -1049,6 +1194,8 @@ fn c12_ip_block_reason(ip: IpAddr) -> Option<SsrfBlockReasonV1> {
             let [a, b, c, d] = v4.octets();
             if a == 0 {
                 Some(SsrfBlockReasonV1::Unspecified)
+            } else if a == 127 {
+                Some(SsrfBlockReasonV1::Loopback)
             } else if (a == 169 && b == 254 && c == 169 && d == 254)
                 || (a == 169 && b == 254 && c == 170 && d == 2)
                 || (a == 100 && b == 100 && c == 100 && d == 200)
@@ -1068,7 +1215,22 @@ fn c12_ip_block_reason(ip: IpAddr) -> Option<SsrfBlockReasonV1> {
             let segs = v6.segments();
             if v6.is_unspecified() {
                 Some(SsrfBlockReasonV1::Unspecified)
-            } else if v6.to_ipv4_mapped().is_some() {
+            } else if v6.is_loopback() {
+                Some(SsrfBlockReasonV1::Loopback)
+            } else if v6.to_ipv4_mapped().is_some()
+                || (segs[0] == 0
+                    && segs[1] == 0
+                    && segs[2] == 0
+                    && segs[3] == 0
+                    && segs[4] == 0
+                    && segs[5] == 0)
+                || (segs[0] == 0
+                    && segs[1] == 0
+                    && segs[2] == 0
+                    && segs[3] == 0
+                    && segs[4] == 0xffff
+                    && segs[5] == 0)
+            {
                 Some(SsrfBlockReasonV1::Ipv6MappedIpv4)
             } else if segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
                 Some(SsrfBlockReasonV1::CloudMetadata)
@@ -1076,6 +1238,12 @@ fn c12_ip_block_reason(ip: IpAddr) -> Option<SsrfBlockReasonV1> {
                 Some(SsrfBlockReasonV1::LinkLocal)
             } else if segs[0] & 0xff00 == 0xff00 {
                 Some(SsrfBlockReasonV1::Multicast)
+            } else if (segs[0] == 0x0064 && segs[1] == 0xff9b)
+                || segs[0] == 0x2002
+                || (segs[0] == 0x2001 && segs[1] == 0x0000)
+            {
+                // NAT64 (64:ff9b::/96, 64:ff9b:1::/48), 6to4 (2002::/16), Teredo (2001::/32).
+                Some(SsrfBlockReasonV1::ReservedOrSpecial)
             } else {
                 None
             }
@@ -1160,11 +1328,10 @@ fn parse_untrusted_browser_url(
         (authority, default_port)
     };
 
-    // Only HTTPS port 443 (or HTTP port 80 when explicitly enabled) is allowed for web_research.
-    match port {
-        443 => {}
-        80 if allow_http_port_80 => {}
-        _ => return Err(BrowserEgressDenyReasonV1::PortNotPermitted),
+    // Enforce exact scheme/port pairing: https -> 443, http -> 80 (only when enabled).
+    // Prevents plaintext HTTP downgrade onto port-443 HTTPS permits (`http://host:443/`).
+    if port != default_port {
+        return Err(BrowserEgressDenyReasonV1::PortNotPermitted);
     }
 
     let lower_host = raw_host.to_ascii_lowercase();

@@ -479,11 +479,19 @@ async fn run_macos_seatbelt(
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
 
-        // Write SBPL profile into a dedicated 0600 temp file inside private_temp_dir.
+        // Place the SBPL policy in a dedicated host-only 0700 temp directory OUTSIDE
+        // `validated.private_temp_dir` (which is writable by the worker) so a concurrent
+        // worker process cannot overwrite the profile before `sandbox-exec` parses it.
+        let policy_dir = tempfile::Builder::new()
+            .prefix(".hector-local-pro-sbpl-")
+            .tempdir()
+            .context("failed to create host-only Seatbelt profile directory")?;
+        std::fs::set_permissions(policy_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .context("failed to set 0700 permissions on host-only Seatbelt directory")?;
         let mut profile_file = tempfile::Builder::new()
-            .prefix(".hector-local-pro-")
+            .prefix("policy-")
             .suffix(".sb")
-            .tempfile_in(&validated.private_temp_dir)
+            .tempfile_in(policy_dir.path())
             .context("failed to create private Seatbelt profile file")?;
         std::fs::set_permissions(profile_file.path(), std::fs::Permissions::from_mode(0o600))
             .context("failed to set 0600 permissions on Seatbelt profile")?;
@@ -505,9 +513,20 @@ async fn run_macos_seatbelt(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // Isolate the sandboxed worker in its own process group so a timeout kills
+        // forked grandchildren too (`killpg`).
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
 
-        let outcome = spawn_and_collect_bounded(cmd, plan, deadline).await;
+        let outcome = spawn_and_collect_bounded(cmd, plan, deadline, true, || {}).await;
         drop(profile_file);
+        drop(policy_dir);
         outcome
     }
 }
@@ -528,9 +547,9 @@ async fn run_linux_bubblewrap(
         use std::io::Write;
         use std::os::fd::FromRawFd;
 
-        // Create an anonymous pipe to feed the compiled seccomp-BPF bytecode on seccomp_fd.
+        // Create an anonymous O_CLOEXEC pipe to feed the compiled seccomp-BPF bytecode on seccomp_fd.
         let mut pipe_fds = [0i32; 2];
-        let rc = unsafe { libc::pipe(pipe_fds.as_mut_ptr()) };
+        let rc = unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) };
         ensure!(rc == 0, "failed to create seccomp pipe");
         let read_fd = pipe_fds[0];
         let write_fd = pipe_fds[1];
@@ -567,9 +586,20 @@ async fn run_linux_bubblewrap(
                 Ok(())
             });
         }
-        let outcome = spawn_and_collect_bounded(cmd, plan, deadline).await;
-        unsafe {
-            libc::close(read_fd);
+        // Close the parent's copy of `read_fd` immediately after spawn (whether spawn succeeds or fails).
+        let mut read_fd_slot = Some(read_fd);
+        let outcome = spawn_and_collect_bounded(cmd, plan, deadline, false, || {
+            if let Some(fd) = read_fd_slot.take() {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+        })
+        .await;
+        if let Some(fd) = read_fd_slot.take() {
+            unsafe {
+                libc::close(fd);
+            }
         }
         outcome
     }
@@ -600,17 +630,20 @@ async fn run_rootless_container(
             cmd.env(host_var, val);
         }
     }
-    spawn_and_collect_bounded(cmd, plan, deadline).await
+    spawn_and_collect_bounded(cmd, plan, deadline, false, || {}).await
 }
 
-async fn spawn_and_collect_bounded(
+async fn spawn_and_collect_bounded<F: FnOnce()>(
     mut cmd: Command,
     plan: &ConfinementPlanV1,
     deadline: Duration,
+    kill_process_group: bool,
+    after_spawn: F,
 ) -> Result<LocalProRunOutcomeV1> {
-    let mut child = cmd
-        .spawn()
-        .context("failed to spawn confined Local Pro process")?;
+    let spawn_res = cmd.spawn();
+    after_spawn();
+    let mut child = spawn_res.context("failed to spawn confined Local Pro process")?;
+    let child_pid = child.id();
     let stdout_pipe = child
         .stdout
         .take()
@@ -620,8 +653,8 @@ async fn spawn_and_collect_bounded(
         .take()
         .context("confined child stderr unavailable")?;
 
-    let stdout_task = tokio::spawn(read_bounded_stream(stdout_pipe, MAX_CAPTURED_OUTPUT_BYTES));
-    let stderr_task = tokio::spawn(read_bounded_stream(stderr_pipe, MAX_CAPTURED_OUTPUT_BYTES));
+    let mut stdout_task = tokio::spawn(read_bounded_stream(stdout_pipe, MAX_CAPTURED_OUTPUT_BYTES));
+    let mut stderr_task = tokio::spawn(read_bounded_stream(stderr_pipe, MAX_CAPTURED_OUTPUT_BYTES));
 
     let (exit_code, timed_out) = match timeout(deadline, child.wait()).await {
         Ok(status_res) => {
@@ -629,18 +662,42 @@ async fn spawn_and_collect_bounded(
             (status.code(), false)
         }
         Err(_) => {
+            #[cfg(unix)]
+            if kill_process_group
+                && let Some(pid) = child_pid
+                && let Ok(pgid) = i32::try_from(pid)
+            {
+                unsafe {
+                    libc::killpg(pgid, libc::SIGKILL);
+                }
+            }
             let _ = child.kill().await;
-            let _ = child.wait().await;
+            let _ = timeout(Duration::from_secs(2), child.wait()).await;
             (None, true)
         }
     };
+    #[cfg(not(unix))]
+    let _ = (kill_process_group, child_pid);
 
-    let (stdout_bytes, stdout_truncated) = stdout_task
-        .await
-        .context("stdout collector task failed")??;
-    let (stderr_bytes, stderr_truncated) = stderr_task
-        .await
-        .context("stderr collector task failed")??;
+    let drain_grace = if timed_out {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(2)
+    };
+    let (stdout_bytes, stdout_truncated) = match timeout(drain_grace, &mut stdout_task).await {
+        Ok(joined) => joined.context("stdout collector task failed")??,
+        Err(_) => {
+            stdout_task.abort();
+            (Vec::new(), true)
+        }
+    };
+    let (stderr_bytes, stderr_truncated) = match timeout(drain_grace, &mut stderr_task).await {
+        Ok(joined) => joined.context("stderr collector task failed")??,
+        Err(_) => {
+            stderr_task.abort();
+            (Vec::new(), true)
+        }
+    };
 
     Ok(LocalProRunOutcomeV1 {
         schema_version: HECTOR_LOCAL_PRO_SCHEMA_VERSION,

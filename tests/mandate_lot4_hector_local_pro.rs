@@ -1,15 +1,17 @@
 //! Lot 4 (`AIFM-032` / `HCT-098`..`100`) integration & live confinement tests for
 //! `Hector Local Pro` non-interactive local confinement profile.
 
+#[cfg(target_os = "macos")]
+use agentsandbox::local_pro::LocalProRunOutcomeV1;
 use agentsandbox::local_pro::{
     BubblewrapBackendOptionsV1, ConfinementBackendPlanV1, ContainerBackendOptionsV1,
     EgressVerdictV1, HECTOR_LOCAL_PRO_SCHEMA_VERSION, HectorLocalProConfigV1, HectorMtlsChannelV1,
     LinuxSeccompArch, LocalInferenceConfigV1, LocalInferenceRuntimeV1, LocalProBackendV1,
-    LocalProRunOutcomeV1, ResourceLimitsV1, ValidationVerdictV1, WorkerIdentityBindingV1,
-    build_seccomp_bpf_filter, build_validation_verdict, build_zero_secret_environment,
-    check_backend_availability, evaluate_outbound_target, generate_seatbelt_profile,
-    is_forbidden_external_llm_host, is_forbidden_secret_env_key, load_config_file,
-    plan_confined_execution, plan_confined_execution_with_ambient_keys, run_confined_execution,
+    ResourceLimitsV1, ValidationVerdictV1, WorkerIdentityBindingV1, build_seccomp_bpf_filter,
+    build_validation_verdict, build_zero_secret_environment, check_backend_availability,
+    evaluate_outbound_target, generate_seatbelt_profile, is_forbidden_external_llm_host,
+    is_forbidden_secret_env_key, load_config_file, plan_confined_execution,
+    plan_confined_execution_with_ambient_keys, run_confined_execution,
 };
 use std::{
     collections::BTreeMap,
@@ -127,7 +129,7 @@ impl TestFixture {
             allow_external: false,
             backend,
             worker_identity: WorkerIdentityBindingV1 {
-                account_id: "acct-louis-01".to_owned(),
+                account_id: "acct-operator-01".to_owned(),
                 tenant_id: "tenant-local-pro-01".to_owned(),
                 generation: 1,
             },
@@ -619,11 +621,11 @@ fn seatbelt_profile_enforces_deny_default_loopback_only_and_sensitive_path_denie
         "wildcard remote TCP must NEVER appear in Seatbelt profile"
     );
     for needle in [
-        r#"/\.ssh($|/)"#,
-        r#"/\.aws($|/)"#,
-        r#"/\.gnupg($|/)"#,
-        r#"/Library/Keychains($|/)"#,
-        r#"/\.env($|/|\.)"#,
+        r#"/\.[sS][sS][hH]($|/)"#,
+        r#"/\.[aA][wW][sS]($|/)"#,
+        r#"/\.[gG][nN][uU][pP][gG]($|/)"#,
+        r#"/[lL][iI][bB][rR][aA][rR][yY]/[kK][eE][yY][cC][hH][aA][iI][nN][sS]($|/)"#,
+        r#"/\.[eE][nN][vV]($|/|\.|[rR][cC]$|[-a-zA-Z0-9_])"#,
     ] {
         assert!(
             profile.sbpl.contains(needle),

@@ -44,7 +44,7 @@ pub const DEFAULT_TARGET_ADMISSION_LATENCY_MS: u64 = 3_000;
 const FORBIDDEN_SYSTEM_NAMESPACES: [&str; 4] =
     ["default", "kube-system", "kube-public", "kube-node-lease"];
 
-const FORBIDDEN_VIRGIN_IDENTITY_TOKENS: [&str; 14] = [
+const FORBIDDEN_VIRGIN_IDENTITY_TOKENS: [&str; 29] = [
     "tenant",
     "mission",
     "attempt",
@@ -59,6 +59,21 @@ const FORBIDDEN_VIRGIN_IDENTITY_TOKENS: [&str; 14] = [
     "token",
     "credential",
     "api-key",
+    "api_key",
+    "password",
+    "passwd",
+    "oauth",
+    "jwt",
+    "bearer",
+    "org",
+    "customer",
+    "client",
+    "session",
+    "workspace",
+    "repo",
+    "email",
+    "aifm",
+    "auth",
 ];
 
 /// Mission kinds defined by `worker-missions.v2`.
@@ -111,11 +126,33 @@ pub enum KernelIsolationKindV1 {
 /// Attested kernel-isolation `RuntimeClass`, constructible ONLY through
 /// [`verify_kernel_isolation_runtime_class`] or [`verify_runtime_class_for_profile`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "QualifiedRuntimeClassWire")]
 pub struct QualifiedRuntimeClassV1 {
     name: String,
     handler: String,
     kind: KernelIsolationKindV1,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QualifiedRuntimeClassWire {
+    name: String,
+    handler: String,
+    kind: KernelIsolationKindV1,
+}
+
+impl TryFrom<QualifiedRuntimeClassWire> for QualifiedRuntimeClassV1 {
+    type Error = WarmPoolError;
+
+    fn try_from(wire: QualifiedRuntimeClassWire) -> Result<Self, Self::Error> {
+        let verified = verify_kernel_isolation_runtime_class(&wire.name, &wire.handler, false)?;
+        if verified.kind != wire.kind {
+            return Err(WarmPoolError::RuntimeClassNotQualified(
+                "deserialized RuntimeClass kind does not match verified handler",
+            ));
+        }
+        Ok(verified)
+    }
 }
 
 impl QualifiedRuntimeClassV1 {
@@ -704,20 +741,11 @@ fn classify_qualified_kernel_handler(
 ) -> Result<KernelIsolationKindV1, WarmPoolError> {
     match handler {
         "runsc" | "gvisor" => Ok(KernelIsolationKindV1::GVisor),
-        "kata" => Ok(KernelIsolationKindV1::KataContainers),
-        other => {
-            if let Some(suffix) = other.strip_prefix("kata-")
-                && valid_k8s_dns_label(suffix)
-                && !suffix.contains("runc")
-                && !suffix.contains("unconfined")
-                && !suffix.contains("default")
-            {
-                return Ok(KernelIsolationKindV1::KataContainers);
-            }
-            Err(WarmPoolError::RuntimeClassNotQualified(
-                "handler must be explicitly qualified gVisor (runsc/gvisor) or Kata (kata/kata-*)",
-            ))
-        }
+        "kata" | "kata-qemu" | "kata-clh" | "kata-fc" | "kata-dragonball" | "kata-stratovirt"
+        | "kata-remote" => Ok(KernelIsolationKindV1::KataContainers),
+        _ => Err(WarmPoolError::RuntimeClassNotQualified(
+            "handler must be an explicitly allowlisted gVisor (runsc/gvisor) or Kata VMM shim",
+        )),
     }
 }
 
@@ -906,10 +934,32 @@ impl WarmPoolManager {
     /// across attempts or tenants.
     pub fn open_durable(db_path: &Path, config: WarmPoolConfigV1) -> Result<Self, WarmPoolError> {
         config.validate()?;
-        let conn = Connection::open(db_path)
+        if let Ok(meta) = std::fs::symlink_metadata(db_path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(WarmPoolError::DurableStoreFailure(
+                "sqlite registry path must not be a symlink",
+            ));
+        }
+        let open_path = match (db_path.parent(), db_path.file_name()) {
+            (Some(parent), Some(file_name)) if !parent.as_os_str().is_empty() => {
+                let canonical_parent = std::fs::canonicalize(parent).map_err(|_| {
+                    WarmPoolError::DurableStoreFailure("sqlite registry parent directory invalid")
+                })?;
+                canonical_parent.join(file_name)
+            }
+            _ => db_path.to_path_buf(),
+        };
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let conn = Connection::open_with_flags(&open_path, flags)
             .map_err(|_| WarmPoolError::DurableStoreFailure("failed to open sqlite registry"))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| WarmPoolError::DurableStoreFailure("failed to set busy_timeout"))?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA trusted_schema = OFF;
+             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS cloud_pod_bindings_v1 (
@@ -1016,6 +1066,9 @@ impl WarmPoolManager {
                     memory_mib: u64::try_from(mem_raw)
                         .map_err(|_| WarmPoolError::DurableStoreFailure("corrupt memory"))?,
                 };
+                resources
+                    .validate()
+                    .map_err(|_| WarmPoolError::DurableStoreFailure("corrupt resource bounds"))?;
                 let tenant_id = Uuid::parse_str(&tenant_raw)
                     .map_err(|_| WarmPoolError::DurableStoreFailure("corrupt tenant_id"))?;
                 let mission_id = Uuid::parse_str(&mission_raw)
@@ -1034,13 +1087,19 @@ impl WarmPoolManager {
                     generation,
                     mission_kind,
                 };
+                binding
+                    .validate()
+                    .map_err(|_| WarmPoolError::DurableStoreFailure("corrupt attempt binding"))?;
                 let destroyed_confirmed = destroyed_raw != 0;
                 let state = match terminated_at_ms {
                     Some(ts) => {
-                        let reason: TerminationReasonV1 = term_reason_raw
-                            .as_deref()
-                            .and_then(|s| serde_json::from_str(&format!("\"{s}\"")).ok())
-                            .unwrap_or(TerminationReasonV1::AttemptCompleted);
+                        let reason_str = term_reason_raw.as_deref().ok_or(
+                            WarmPoolError::DurableStoreFailure("missing termination_reason"),
+                        )?;
+                        let reason: TerminationReasonV1 =
+                            serde_json::from_str(&format!("\"{reason_str}\"")).map_err(|_| {
+                                WarmPoolError::DurableStoreFailure("corrupt termination_reason")
+                            })?;
                         WarmPodStateV1::Terminated {
                             binding: Some(binding.clone()),
                             terminated_at_ms: ts,
@@ -1048,11 +1107,21 @@ impl WarmPoolManager {
                             destroyed_confirmed,
                         }
                     }
-                    None => WarmPodStateV1::Bound {
-                        binding: binding.clone(),
-                        bound_at_ms,
-                        admission_latency_ms: u64::try_from(latency_raw).unwrap_or(0),
-                    },
+                    None => {
+                        if destroyed_confirmed {
+                            return Err(WarmPoolError::DurableStoreFailure(
+                                "corrupt row: bound pod marked destroyed_confirmed",
+                            ));
+                        }
+                        let admission_latency_ms = u64::try_from(latency_raw).map_err(|_| {
+                            WarmPoolError::DurableStoreFailure("corrupt admission_latency_ms")
+                        })?;
+                        WarmPodStateV1::Bound {
+                            binding: binding.clone(),
+                            bound_at_ms,
+                            admission_latency_ms,
+                        }
+                    }
                 };
                 let quota_held = !destroyed_confirmed;
                 if quota_held {
@@ -1289,24 +1358,18 @@ impl WarmPoolManager {
             return Err(err);
         }
 
-        // Pop atomically now that quota & attempt uniqueness are verified.
-        let pod_uid = guard
-            .virgin_queue
-            .pop_front()
-            .ok_or(WarmPoolError::NoVirginPodAvailable)?;
-        let admission_latency_ms =
-            u64::try_from(now_ms.saturating_sub(requested_at_ms)).unwrap_or(u64::MAX);
-        let within_slo = admission_latency_ms <= self.config.target_admission_latency_ms;
-
+        // Validate virgin state BEFORE popping or touching durable storage / K8s.
         let (pod_name, namespace, runtime_class, resources) = {
             let record = guard
                 .pods
-                .get(&pod_uid)
+                .get(&candidate_uid)
                 .ok_or(WarmPoolError::NoVirginPodAvailable)?;
             if !matches!(record.state, WarmPodStateV1::Virgin { .. })
                 || record.ever_bound_tenant.is_some()
             {
-                return Err(WarmPoolError::PodAlreadyBound { pod_uid });
+                return Err(WarmPoolError::PodAlreadyBound {
+                    pod_uid: candidate_uid,
+                });
             }
             (
                 record.pod_name.clone(),
@@ -1316,8 +1379,11 @@ impl WarmPoolManager {
             )
         };
 
+        let admission_latency_ms =
+            u64::try_from(now_ms.saturating_sub(requested_at_ms)).unwrap_or(u64::MAX);
+        let within_slo = admission_latency_ms <= self.config.target_admission_latency_ms;
         let receipt = PodClaimReceiptV1 {
-            pod_uid: pod_uid.clone(),
+            pod_uid: candidate_uid.clone(),
             pod_name: pod_name.clone(),
             namespace: namespace.clone(),
             runtime_class: runtime_class.clone(),
@@ -1329,8 +1395,28 @@ impl WarmPoolManager {
             from_warm_pool: true,
         };
 
-        // Run specialization while holding exclusive ownership of the popped Pod.
+        // Durability BEFORE side-effect (AGENTS.md "Audit avant effet"): commit the
+        // exclusive Pod binding into SQLite under BEGIN IMMEDIATE BEFORE popping or
+        // executing `specialize(&receipt)` so a DB error can never leave a live
+        // specialized K8s Pod untracked in `Virgin` state.
+        persist_pod_binding_if_durable(guard.db.as_mut(), &receipt, None)?;
+
+        let pod_uid = guard
+            .virgin_queue
+            .pop_front()
+            .ok_or(WarmPoolError::NoVirginPodAvailable)?;
+        debug_assert_eq!(pod_uid, candidate_uid);
+
+        // Run specialization while holding exclusive durable ownership of the Pod.
         if specialize(&receipt).is_err() {
+            let _ = update_durable_termination_if_present(
+                guard.db.as_mut(),
+                &pod_uid,
+                now_ms,
+                TerminationReasonV1::SpecializationFailed,
+                false,
+                true,
+            );
             if let Some(record) = guard.pods.get_mut(&pod_uid) {
                 record.ever_bound_tenant = Some(binding.tenant_id);
                 record.state = WarmPodStateV1::Terminated {
@@ -1341,12 +1427,12 @@ impl WarmPoolManager {
                 };
                 record.quota_held = true;
             }
+            // Record attempt_key consistently with SQLite UNIQUE(tenant_id, mission_id,
+            // attempt_id, generation) so retries require a fresh generation instead of
+            // racing into a split-brain UNIQUE failure after specializing a 2nd Pod.
+            guard.bound_attempts.insert(attempt_key, pod_uid.clone());
+            guard.seen_pods_durable.insert(pod_uid.clone());
             add_tenant_usage(&mut guard.tenant_usage, binding.tenant_id, resources);
-            persist_pod_binding_if_durable(
-                guard.db.as_ref(),
-                &receipt,
-                Some((now_ms, TerminationReasonV1::SpecializationFailed, false)),
-            )?;
             push_audit(
                 &mut guard,
                 now_ms,
@@ -1360,7 +1446,6 @@ impl WarmPoolManager {
             return Err(WarmPoolError::SpecializationFailed { pod_uid });
         }
 
-        persist_pod_binding_if_durable(guard.db.as_ref(), &receipt, None)?;
         if let Some(record) = guard.pods.get_mut(&pod_uid) {
             record.ever_bound_tenant = Some(binding.tenant_id);
             record.state = WarmPodStateV1::Bound {
@@ -1509,7 +1594,7 @@ impl WarmPoolManager {
             within_slo: true,
             from_warm_pool: false,
         };
-        persist_pod_binding_if_durable(guard.db.as_ref(), &receipt, None)?;
+        persist_pod_binding_if_durable(guard.db.as_mut(), &receipt, None)?;
 
         guard.pods.insert(
             pod_uid.clone(),
@@ -1620,8 +1705,15 @@ impl WarmPoolManager {
             return Ok(());
         }
 
+        update_durable_termination_if_present(
+            guard.db.as_mut(),
+            pod_uid,
+            now_ms,
+            reason,
+            false,
+            binding.is_some(),
+        )?;
         guard.virgin_queue.retain(|uid| uid != pod_uid);
-        update_durable_termination_if_present(guard.db.as_ref(), pod_uid, now_ms, reason, false)?;
 
         if let Some(record) = guard.pods.get_mut(pod_uid) {
             record.state = WarmPodStateV1::Terminated {
@@ -1696,7 +1788,14 @@ impl WarmPoolManager {
             }
         };
 
-        update_durable_termination_if_present(guard.db.as_ref(), pod_uid, term_ts, reason, true)?;
+        update_durable_termination_if_present(
+            guard.db.as_mut(),
+            pod_uid,
+            term_ts,
+            reason,
+            true,
+            tenant_id.is_some(),
+        )?;
         if let Some(record) = guard.pods.get_mut(pod_uid) {
             if let WarmPodStateV1::Terminated {
                 destroyed_confirmed,
@@ -1918,7 +2017,7 @@ fn push_audit(
 }
 
 fn persist_pod_binding_if_durable(
-    db: Option<&Connection>,
+    db: Option<&mut Connection>,
     receipt: &PodClaimReceiptV1,
     termination: Option<(i64, TerminationReasonV1, bool)>,
 ) -> Result<(), WarmPoolError> {
@@ -1929,7 +2028,10 @@ fn persist_pod_binding_if_durable(
         Some((ts, reason, confirmed)) => (Some(ts), Some(reason.code()), i64::from(confirmed)),
         None => (None, None, 0),
     };
-    conn.execute(
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| WarmPoolError::DurableStoreFailure("failed to begin immediate binding tx"))?;
+    tx.execute(
         "INSERT INTO cloud_pod_bindings_v1 (
             pod_uid, pod_name, namespace, runtime_class_name, runtime_class_handler,
             cpu_millicores, memory_mib, tenant_id, mission_id, attempt_id,
@@ -1957,30 +2059,46 @@ fn persist_pod_binding_if_durable(
         ],
     )
     .map_err(|_| WarmPoolError::DurableStoreFailure("failed to persist durable Pod binding"))?;
+    tx.commit()
+        .map_err(|_| WarmPoolError::DurableStoreFailure("failed to commit durable Pod binding"))?;
     Ok(())
 }
 
 fn update_durable_termination_if_present(
-    db: Option<&Connection>,
+    db: Option<&mut Connection>,
     pod_uid: &PodUidV1,
     terminated_at_ms: i64,
     reason: TerminationReasonV1,
     destroyed_confirmed: bool,
+    require_row: bool,
 ) -> Result<(), WarmPoolError> {
     let Some(conn) = db else {
         return Ok(());
     };
-    conn.execute(
-        "UPDATE cloud_pod_bindings_v1
-         SET terminated_at_ms = ?1, termination_reason = ?2, destroyed_confirmed = ?3
-         WHERE pod_uid = ?4",
-        params![
-            terminated_at_ms,
-            reason.code(),
-            i64::from(destroyed_confirmed),
-            pod_uid.as_str(),
-        ],
-    )
-    .map_err(|_| WarmPoolError::DurableStoreFailure("failed to update durable termination"))?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| {
+            WarmPoolError::DurableStoreFailure("failed to begin immediate termination tx")
+        })?;
+    let affected = tx
+        .execute(
+            "UPDATE cloud_pod_bindings_v1
+             SET terminated_at_ms = ?1, termination_reason = ?2, destroyed_confirmed = ?3
+             WHERE pod_uid = ?4",
+            params![
+                terminated_at_ms,
+                reason.code(),
+                i64::from(destroyed_confirmed),
+                pod_uid.as_str(),
+            ],
+        )
+        .map_err(|_| WarmPoolError::DurableStoreFailure("failed to update durable termination"))?;
+    if require_row && affected == 0 {
+        return Err(WarmPoolError::DurableStoreFailure(
+            "bound pod missing from durable registry during termination update",
+        ));
+    }
+    tx.commit()
+        .map_err(|_| WarmPoolError::DurableStoreFailure("failed to commit durable termination"))?;
     Ok(())
 }

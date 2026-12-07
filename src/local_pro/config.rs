@@ -217,6 +217,7 @@ pub struct ValidatedLocalProConfig {
     pub ca_bundle_sha256: String,
     pub client_cert_sha256: String,
     pub local_relay_socket: Option<PathBuf>,
+    pub local_inference_socket: Option<PathBuf>,
     pub hector_endpoint: ParsedHectorEndpoint,
     pub local_inference_endpoint: ParsedLocalInferenceEndpoint,
 }
@@ -321,18 +322,24 @@ impl HectorLocalProConfigV1 {
         let workspace_root = validate_workspace_dir(&self.workspace_root)?;
         let private_temp_dir = validate_private_temp_dir(&self.private_temp_dir)?;
         ensure!(
-            workspace_root != private_temp_dir,
-            "private_temp_dir must be distinct from workspace_root"
+            !paths_equal_or_nested(&workspace_root, &private_temp_dir)
+                && !paths_equal_or_nested(&private_temp_dir, &workspace_root),
+            "private_temp_dir must be distinct from and non-overlapping with workspace_root"
         );
         ensure!(
-            !client_key_path.starts_with(&workspace_root),
+            !paths_equal_or_nested(&client_key_path, &workspace_root),
             "client_key_path must never reside inside workspace_root (Worker Zero-Secret)"
+        );
+        ensure!(
+            !paths_equal_or_nested(&client_key_path, &private_temp_dir),
+            "client_key_path must never reside inside private_temp_dir (Worker Zero-Secret)"
         );
 
         // Validate Worker Zero-Secret on extra_env
         validate_extra_env_zero_secret(&self.extra_env)?;
 
         // Validate backend-specific options
+        let mut local_inference_socket = None;
         match self.backend {
             LocalProBackendV1::DockerRootless | LocalProBackendV1::PodmanRootless => {
                 let container = self.container.as_ref().context(
@@ -368,7 +375,7 @@ impl HectorLocalProConfigV1 {
                     "container options must not be set for linux_bubblewrap backend"
                 );
                 if let Some(bw) = &self.bubblewrap {
-                    validate_bubblewrap_options(bw)?;
+                    local_inference_socket = validate_bubblewrap_options(bw)?;
                 }
             }
         }
@@ -383,6 +390,7 @@ impl HectorLocalProConfigV1 {
             ca_bundle_sha256,
             client_cert_sha256,
             local_relay_socket,
+            local_inference_socket,
             hector_endpoint,
             local_inference_endpoint,
         })
@@ -486,13 +494,14 @@ fn validate_container_options(opts: &ContainerBackendOptionsV1) -> Result<()> {
                 && net.len() <= 64
                 && !matches!(
                     lower.as_str(),
-                    "host" | "bridge" | "default" | "slirp4netns"
+                    "host" | "bridge" | "default" | "slirp4netns" | "pasta" | "podman" | "private"
                 )
                 && !lower.starts_with("container:")
+                && !lower.starts_with("ns:")
                 && net
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
-            "container.loopback_egress_network '{net}' is invalid or forbidden (host/bridge/default refused)"
+            "container.loopback_egress_network '{net}' is invalid or forbidden (host/bridge/default/pasta/podman/private refused)"
         );
     }
     Ok(())
@@ -515,7 +524,7 @@ fn validate_non_root_container_user(user: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_bubblewrap_options(opts: &BubblewrapBackendOptionsV1) -> Result<()> {
+fn validate_bubblewrap_options(opts: &BubblewrapBackendOptionsV1) -> Result<Option<PathBuf>> {
     ensure!(
         (3..=31).contains(&opts.seccomp_fd),
         "bubblewrap.seccomp_fd must be in 3..=31"
@@ -527,21 +536,25 @@ fn validate_bubblewrap_options(opts: &BubblewrapBackendOptionsV1) -> Result<()> 
             "bubblewrap.bwrap_program must be an absolute path"
         );
     }
-    if let Some(sock) = &opts.local_inference_socket {
-        let _ = validate_safe_socket_path(sock)?;
-    }
-    Ok(())
+    let normalized_socket = match &opts.local_inference_socket {
+        Some(sock) => Some(validate_safe_socket_path(sock)?),
+        None => None,
+    };
+    Ok(normalized_socket)
 }
 
-/// Normalize a path without following symlinks; refuses parent traversal (`..`) and control chars.
+/// Normalize a path without following symlinks; refuses parent traversal (`..`), control chars,
+/// quotes, backslashes, and container `--mount` CSV delimiters (`,` / `=`).
 pub(crate) fn normalize_no_traversal(path: &Path) -> Result<PathBuf> {
     let text = path.to_str().context("path must be valid UTF-8")?;
     ensure!(
         !text.is_empty()
             && !text.chars().any(char::is_control)
             && !text.contains('"')
-            && !text.contains('\\'),
-        "path contains forbidden control characters, quotes, or backslashes"
+            && !text.contains('\\')
+            && !text.contains(',')
+            && !text.contains('='),
+        "path contains forbidden control characters, quotes, backslashes, commas, or '='"
     );
     let joined = if path.is_absolute() {
         path.to_owned()
@@ -618,6 +631,28 @@ fn validate_safe_socket_path(path: &Path) -> Result<PathBuf> {
     Ok(normalized)
 }
 
+/// Case-aware path containment check: returns `true` when `child` equals `parent`
+/// or resides inside `parent` (case-insensitive on macOS APFS).
+fn paths_equal_or_nested(child: &Path, parent: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let child_comps: Vec<String> = child
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        let parent_comps: Vec<String> = parent
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        child_comps.len() >= parent_comps.len()
+            && child_comps[..parent_comps.len()] == parent_comps[..]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        child == parent || child.starts_with(parent)
+    }
+}
+
 fn validate_workspace_dir(path: &Path) -> Result<PathBuf> {
     ensure!(
         path.is_absolute(),
@@ -650,7 +685,16 @@ fn validate_workspace_dir(path: &Path) -> Result<PathBuf> {
     ];
     let norm_str = normalized.to_string_lossy();
     ensure!(
-        !forbidden_exact.iter().any(|p| norm_str == *p),
+        !forbidden_exact.iter().any(|p| {
+            #[cfg(target_os = "macos")]
+            {
+                norm_str.eq_ignore_ascii_case(p)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                norm_str == *p
+            }
+        }),
         "workspace_root refuses system or top-level root directory: {}",
         normalized.display()
     );
@@ -658,7 +702,8 @@ fn validate_workspace_dir(path: &Path) -> Result<PathBuf> {
         && let Ok(norm_home) = normalize_no_traversal(&home)
     {
         ensure!(
-            normalized != norm_home,
+            !(paths_equal_or_nested(&normalized, &norm_home)
+                && paths_equal_or_nested(&norm_home, &normalized)),
             "workspace_root must not be the user's HOME directory directly"
         );
         for sensitive in [
@@ -671,7 +716,7 @@ fn validate_workspace_dir(path: &Path) -> Result<PathBuf> {
         ] {
             let blocked = norm_home.join(sensitive);
             ensure!(
-                !normalized.starts_with(&blocked),
+                !paths_equal_or_nested(&normalized, &blocked),
                 "workspace_root must not target sensitive directory: {}",
                 blocked.display()
             );
@@ -698,8 +743,8 @@ fn validate_private_temp_dir(path: &Path) -> Result<PathBuf> {
         use std::os::unix::fs::MetadataExt;
         let mode = meta.mode() & 0o7777;
         ensure!(
-            mode & 0o022 == 0,
-            "private_temp_dir must not be group- or world-writable (found mode {:04o}; expected 0700 or 0750)",
+            mode & 0o027 == 0,
+            "private_temp_dir must not be group-writable or world-accessible (found mode {:04o}; expected 0700 or 0750)",
             mode
         );
     }
@@ -774,12 +819,19 @@ fn validate_pem_key_file(path: &Path) -> Result<PathBuf> {
             perm
         );
     }
-    let bytes = read_bounded_file(&normalized, MAX_KEY_FILE_BYTES)?;
-    let _parsed = PrivateKeyDer::from_pem_slice(&bytes).map_err(|_| {
+    let mut bytes = read_bounded_file(&normalized, MAX_KEY_FILE_BYTES)?;
+    let parsed = PrivateKeyDer::from_pem_slice(&bytes).map_err(|_| {
         anyhow::anyhow!("hector_channel.client_key_path is not a valid PEM private key")
-    })?;
-    // Private key bytes are never stored, logged, or echoed.
+    });
+    // Scrub private key bytes from memory before releasing the buffer (never stored, logged, or echoed).
+    for byte in &mut bytes {
+        unsafe {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     drop(bytes);
+    let _parsed = parsed?;
     Ok(normalized)
 }
 

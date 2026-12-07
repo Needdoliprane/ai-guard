@@ -35,21 +35,27 @@ pub struct SeatbeltProfileV1 {
 }
 
 /// Sensitive path regexes denied across the entire filesystem (last-match-wins in SBPL).
+/// Case-insensitive POSIX ERE classes are used because macOS APFS is case-insensitive by
+/// default while Seatbelt `regex` matching is case-sensitive.
 const SENSITIVE_PATH_REGEXES: &[&str] = &[
-    r"/\.ssh($|/)",
-    r"/\.aws($|/)",
-    r"/\.gnupg($|/)",
-    r"/Library/Keychains($|/)",
-    r"/\.kube($|/)",
-    r"/\.docker($|/)",
-    r"/\.config/gcloud($|/)",
-    r"/\.azure($|/)",
-    r"/\.claude($|/)",
-    r"/\.codex($|/)",
-    r"/\.netrc$",
-    r"/\.npmrc$",
-    r"/\.pypirc$",
-    r"/\.env($|/|\.)",
+    r"/\.[sS][sS][hH]($|/)",
+    r"/\.[aA][wW][sS]($|/)",
+    r"/\.[gG][nN][uU][pP][gG]($|/)",
+    r"/[lL][iI][bB][rR][aA][rR][yY]/[kK][eE][yY][cC][hH][aA][iI][nN][sS]($|/)",
+    r"/\.[kK][uU][bB][eE]($|/)",
+    r"/\.[dD][oO][cC][kK][eE][rR]($|/)",
+    r"/\.[cC][oO][nN][fF][iI][gG]/[gG][cC][lL][oO][uU][dD]($|/)",
+    r"/\.[aA][zZ][uU][rR][eE]($|/)",
+    r"/\.[cC][lL][aA][uU][dD][eE]($|/)",
+    r"/\.[cC][oO][dD][eE][xX]($|/)",
+    r"/\.[nN][eE][tT][rR][cC]$",
+    r"/\.[nN][pP][mM][rR][cC]$",
+    r"/\.[pP][yY][pP][iI][rR][cC]$",
+    r"/\.[gG][iI][tT]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]$",
+    r"/\.[eE][nN][vV]($|/|\.|[rR][cC]$|[-a-zA-Z0-9_])",
+    r"\.[eE][nN][vV]$",
+    r"/[iI][dD]_[rR][sS][aA]($|\.)",
+    r"/[iI][dD]_[eE][dD]25519($|\.)",
 ];
 
 /// Sensitive home-relative paths explicitly denied by literal subpath when `$HOME` is known.
@@ -138,10 +144,12 @@ pub fn generate_seatbelt_profile(validated: &ValidatedLocalProConfig) -> Result<
             .to_owned(),
     );
 
-    // Minimal read-only OS runtime + authorized workspace & private temp dir
+    // Minimal read-only OS runtime + authorized workspace & private temp dir.
+    // Never grant `(subpath "/dev")` (which would expose `/dev/ttys*` terminals) or
+    // broad `/private/var/db` (only timezone & dyld shared cache subpaths are needed).
     lines.push("(allow file-read-metadata)".to_owned());
     lines.push(format!(
-        r#"(allow file-read* (literal "/") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/System") (subpath "/Library/Preferences") (subpath "/private/var/db") (subpath "/dev") (subpath "{workspace}") (subpath "{temp_dir}"))"#
+        r#"(allow file-read* (literal "/") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/System") (subpath "/Library/Preferences") (subpath "/private/var/db/timezone") (subpath "/private/var/db/dyld") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom") (literal "/dev/dtracehelper") (subpath "{workspace}") (subpath "{temp_dir}"))"#
     ));
 
     // Writes strictly restricted to authorized workspace, private temp dir, and /dev/null

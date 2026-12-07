@@ -23,14 +23,18 @@ pub const DEFAULT_SECCOMP_FD: u32 = 3;
 // Classic BPF constants (`linux/filter.h` / `linux/seccomp.h`)
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JMP_JEQ_K: u16 = 0x15;
+const BPF_JMP_JGE_K: u16 = 0x35;
 const BPF_RET_K: u16 = 0x06;
 const SECCOMP_DATA_NR_OFFSET: u32 = 0;
 const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
 const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM(1)
+const SECCOMP_RET_ERRNO_ENOSYS: u32 = 0x0005_0026; // SECCOMP_RET_ERRNO | ENOSYS(38)
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
 const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+const SYS_CLONE3_NR: u32 = 435; // Identical on Linux x86_64 and aarch64
 
 /// Supported Linux seccomp-BPF target architectures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +77,7 @@ impl LinuxSeccompArch {
                 ("init_module", 175),
                 ("delete_module", 176),
                 ("kexec_load", 246),
+                ("kexec_file_load", 320),
                 ("setns", 308),
                 ("unshare", 272),
                 ("finit_module", 313),
@@ -80,6 +85,33 @@ impl LinuxSeccompArch {
                 ("listen", 50),
                 ("accept", 43),
                 ("accept4", 288),
+                ("io_uring_setup", 425),
+                ("io_uring_enter", 426),
+                ("io_uring_register", 427),
+                ("userfaultfd", 323),
+                ("process_vm_readv", 310),
+                ("process_vm_writev", 311),
+                ("pidfd_getfd", 438),
+                ("kcmp", 312),
+                ("name_to_handle_at", 303),
+                ("open_by_handle_at", 304),
+                ("add_key", 248),
+                ("request_key", 249),
+                ("keyctl", 250),
+                ("perf_event_open", 298),
+                ("personality", 135),
+                ("syslog", 103),
+                ("acct", 163),
+                ("quotactl", 179),
+                ("quotactl_fd", 443),
+                ("open_tree", 428),
+                ("move_mount", 429),
+                ("fsopen", 430),
+                ("fsconfig", 431),
+                ("fsmount", 432),
+                ("fspick", 433),
+                ("mount_setattr", 442),
+                ("memfd_secret", 447),
             ],
             Self::Aarch64 => &[
                 ("ptrace", 117),
@@ -93,6 +125,7 @@ impl LinuxSeccompArch {
                 ("init_module", 105),
                 ("delete_module", 106),
                 ("kexec_load", 104),
+                ("kexec_file_load", 294),
                 ("setns", 268),
                 ("unshare", 97),
                 ("finit_module", 273),
@@ -100,6 +133,33 @@ impl LinuxSeccompArch {
                 ("listen", 201),
                 ("accept", 202),
                 ("accept4", 242),
+                ("io_uring_setup", 425),
+                ("io_uring_enter", 426),
+                ("io_uring_register", 427),
+                ("userfaultfd", 282),
+                ("process_vm_readv", 270),
+                ("process_vm_writev", 271),
+                ("pidfd_getfd", 438),
+                ("kcmp", 272),
+                ("name_to_handle_at", 264),
+                ("open_by_handle_at", 265),
+                ("add_key", 217),
+                ("request_key", 218),
+                ("keyctl", 219),
+                ("perf_event_open", 241),
+                ("personality", 92),
+                ("syslog", 116),
+                ("acct", 89),
+                ("quotactl", 60),
+                ("quotactl_fd", 443),
+                ("open_tree", 428),
+                ("move_mount", 429),
+                ("fsopen", 430),
+                ("fsconfig", 431),
+                ("fsmount", 432),
+                ("fspick", 433),
+                ("mount_setattr", 442),
+                ("memfd_secret", 447),
             ],
         }
     }
@@ -122,7 +182,14 @@ pub struct SeccompBpfFilterV1 {
 /// Compile a real little-endian Linux `sock_filter` seccomp-BPF program.
 pub fn build_seccomp_bpf_filter(arch: LinuxSeccompArch) -> SeccompBpfFilterV1 {
     let denied = arch.denied_syscalls();
-    let mut insns: Vec<(u16, u8, u8, u32)> = Vec::with_capacity(denied.len() + 6);
+    let n = denied.len();
+    // Classic BPF jump offsets `jt`/`jf` are `u8` (max 255). Guard against silent truncation.
+    assert!(
+        n <= 250,
+        "seccomp deny list length ({n}) exceeds single-byte BPF jump table budget"
+    );
+
+    let mut insns: Vec<(u16, u8, u8, u32)> = Vec::with_capacity(n + 10);
 
     // 0: load seccomp_data.arch
     insns.push((BPF_LD_W_ABS, 0, 0, SECCOMP_DATA_ARCH_OFFSET));
@@ -133,19 +200,37 @@ pub fn build_seccomp_bpf_filter(arch: LinuxSeccompArch) -> SeccompBpfFilterV1 {
     // 3: load seccomp_data.nr
     insns.push((BPF_LD_W_ABS, 0, 0, SECCOMP_DATA_NR_OFFSET));
 
-    // 4..4+N: if nr == denied_nr, jump to DENY_RET at index (4 + N + 1)
-    let n = denied.len();
+    // On x86_64, reject x32 ABI syscalls (nr >= __X32_SYSCALL_BIT == 0x40000000) fail-closed
+    // so an attacker cannot bypass the deny list by ORing 0x40000000 onto any syscall number.
+    if arch == LinuxSeccompArch::X86_64 {
+        // if nr >= 0x4000_0000, fall through to KILL (jt=0); else skip KILL (jf=1)
+        insns.push((BPF_JMP_JGE_K, 0, 1, X32_SYSCALL_BIT));
+        insns.push((BPF_RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS));
+    }
+
+    // Block `clone3` with ENOSYS (not EPERM) so modern glibc/musl/Tokio cleanly fall back
+    // to `clone` while preventing `clone3` namespace flag expansion.
+    // Layout after this instruction:
+    //   [0..n)  : denied_syscalls checks (jump to EPERM at index `base + n + 1`)
+    //   base+n  : RET ALLOW
+    //   base+n+1: RET EPERM
+    //   base+n+2: RET ENOSYS
+    let clone3_jt = u8::try_from(n + 2).expect("clone3 jump offset fits in u8");
+    insns.push((BPF_JMP_JEQ_K, clone3_jt, 0, SYS_CLONE3_NR));
+
+    // For each denied syscall at `idx`, next instruction is `base + idx + 1` and
+    // `RET EPERM` is at `base + n + 1`, so `jt = (base + n + 1) - (base + idx + 1) = n - idx`.
     for (idx, &(_, nr)) in denied.iter().enumerate() {
-        // Jump offset from next instruction (4 + idx + 1) to DENY_RET (4 + n + 1):
-        // delta = (4 + n + 1) - (4 + idx + 1) = n - idx
-        let jt = (n - idx) as u8;
+        let jt = u8::try_from(n - idx).expect("deny jump offset fits in u8");
         insns.push((BPF_JMP_JEQ_K, jt, 0, nr));
     }
 
-    // 4 + N: default allow
+    // base + n: default allow
     insns.push((BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW));
-    // 4 + N + 1: deny with EPERM
+    // base + n + 1: deny with EPERM
     insns.push((BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO_EPERM));
+    // base + n + 2: deny `clone3` with ENOSYS
+    insns.push((BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO_ENOSYS));
 
     let mut bytecode = Vec::with_capacity(insns.len() * 8);
     for (code, jt, jf, k) in &insns {
@@ -155,12 +240,15 @@ pub fn build_seccomp_bpf_filter(arch: LinuxSeccompArch) -> SeccompBpfFilterV1 {
         bytecode.extend_from_slice(&k.to_le_bytes());
     }
 
+    let mut denied_names: Vec<String> = denied.iter().map(|(name, _)| (*name).to_owned()).collect();
+    denied_names.push("clone3".to_owned());
+
     let sha256 = format!("sha256:{}", hex::encode(Sha256::digest(&bytecode)));
     SeccompBpfFilterV1 {
         arch,
         default_action: "allow_confined_after_deny_list".to_owned(),
         wrong_arch_action: "kill_process".to_owned(),
-        denied_syscalls: denied.iter().map(|(name, _)| (*name).to_owned()).collect(),
+        denied_syscalls: denied_names,
         instruction_count: insns.len(),
         program_bytes_len: bytecode.len(),
         sha256,
@@ -218,6 +306,8 @@ pub fn generate_bubblewrap_plan(
         "/proc".to_owned(),
         "--dev".to_owned(),
         "/dev".to_owned(),
+        "--size".to_owned(),
+        (validated.config.limits.tmpfs_mb.saturating_mul(1024 * 1024)).to_string(),
         "--tmpfs".to_owned(),
         "/tmp".to_owned(),
         "--bind".to_owned(),
@@ -236,7 +326,7 @@ pub fn generate_bubblewrap_plan(
         argv.push(target_sock.clone());
         mounted_local_proxy_sockets.push(target_sock);
     }
-    if let Some(inf_sock) = bw_opts.and_then(|o| o.local_inference_socket.as_ref()) {
+    if let Some(inf_sock) = &validated.local_inference_socket {
         let host_sock = inf_sock.to_string_lossy().into_owned();
         let target_sock = "/run/hector-local-pro/local-inference.sock".to_owned();
         argv.push("--ro-bind".to_owned());
