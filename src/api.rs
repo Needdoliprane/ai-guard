@@ -390,6 +390,12 @@ impl GatewayState {
         service
             .hydrate_kill_switch(self.guard_v1.kill_switch())
             .map_err(|err| anyhow::anyhow!("failed to hydrate AIFM kill-switch state: {err:?}"))?;
+        let service_for_cb = Arc::clone(&service);
+        self.guard_v1
+            .kill_switch()
+            .register_callback(Arc::new(move |record, _permits| {
+                service_for_cb.on_kill_switch_record(record);
+            }));
         self.aifm = Some(service);
         Ok(self)
     }

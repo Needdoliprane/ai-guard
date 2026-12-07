@@ -21,18 +21,29 @@ use crate::{
             PutPolicyRevisionOutcome, ReconciledMissionUpdate, RecordMutationOutcome,
             ReserveMissionOutcome,
         },
+        warm_pool::{
+            AttemptBindingV1, PodClaimReceiptV1, PodUidV1, TerminationReasonV1,
+            VirginPodCandidateV1, WarmPoolConfigV1, WarmPoolError, WarmPoolManager,
+            WarmPoolStatusSnapshotV1,
+        },
     },
     control_fs,
+    egress::browser_profile::{
+        BrowserEgressDecisionV1, BrowserEgressDenyReasonV1, BrowserEgressProfileV1,
+        C12RelayRequestV1, DurableConnectPermitV1,
+    },
+    guard_v1::kill_switch::{KillSwitchCoordinator, KillSwitchRecord, KillSwitchScope},
     policy::{
         ActivePolicySnapshot, DEFAULT_POLICY_FRESHNESS_WINDOW_SECONDS, LivePolicyHandle,
         MAX_AIFM_POLICY_BYTES, Policy, canonical_policy_sha256,
     },
     redaction::Redactor,
     runtime::kubernetes::{
-        DeleteJobOutcome, JobLaunchSpec, KubernetesAuthorityV1, KubernetesCredentials,
-        KubernetesError, KubernetesJobBackend, KubernetesJobError, MissionRequestPurpose,
-        MissionResourceProfileV1, MissionRuntimeBackend, ObservedJob, ObservedJobPod,
-        ProjectedTokenSpec, RuntimeClassObservation, deterministic_job_name, valid_immutable_image,
+        DeleteJobOutcome, JobLaunchSpec, JobResumeContextV1, KubernetesAuthorityV1,
+        KubernetesCredentials, KubernetesError, KubernetesJobBackend, KubernetesJobError,
+        MissionRequestPurpose, MissionResourceProfileV1, MissionRuntimeBackend, ObservedJob,
+        ObservedJobPod, ProjectedTokenSpec, RuntimeClassObservation, deterministic_job_name,
+        valid_immutable_image,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -123,6 +134,9 @@ pub struct AifmConfigV1 {
     pub watched_policy_file: Option<PathBuf>,
     pub credentials: Vec<AifmMachineCredentialConfig>,
     pub kubernetes: AifmKubernetesConfigV1,
+    /// Optional Lot 3 Cloud Warm-Pool configuration (disabled by default; opt-in only).
+    #[serde(default)]
+    pub warm_pool: Option<WarmPoolConfigV1>,
 }
 
 impl AifmConfigV1 {
@@ -204,6 +218,10 @@ impl AifmConfigV1 {
             .authority
             .validate()
             .context("invalid Kubernetes authority in AIFM config")?;
+        if let Some(wp) = &self.warm_pool {
+            wp.validate()
+                .map_err(|err| anyhow::anyhow!("invalid warm_pool config: {err}"))?;
+        }
         Ok(())
     }
 }
@@ -222,6 +240,69 @@ pub struct KillSwitchMissionReport {
     pub deleted_job_names: Vec<String>,
     pub pod_uids: Vec<String>,
     pub cleanup_confirmed: bool,
+}
+
+/// Closed request body for `POST /api/v1/installations/{id}/warm-pool/pods/{pod_uid}/terminate`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarmPoolTerminateRequestV1 {
+    pub reason: TerminationReasonV1,
+    #[serde(default)]
+    pub confirm_destroyed: bool,
+}
+
+/// Closed request body for `POST /api/v1/installations/{id}/egress/browser-evaluate`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserEgressEvaluateRequestV1 {
+    pub profile: BrowserEgressProfileV1,
+    pub target_url: String,
+    pub resolved_ips: Vec<std::net::IpAddr>,
+    #[serde(default)]
+    pub permits: Vec<DurableConnectPermitV1>,
+    #[serde(default)]
+    pub redirect_from_url: Option<String>,
+    #[serde(default)]
+    pub redirect_hop_index: Option<u8>,
+    #[serde(default)]
+    pub max_redirect_hops: Option<u8>,
+}
+
+/// Closed request body for `POST /api/v1/installations/{id}/egress/c12-evaluate`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct C12EgressEvaluateRequestV1 {
+    pub profile: BrowserEgressProfileV1,
+    pub request: C12RelayRequestV1,
+    pub request_path: String,
+    pub resolved_ips: Vec<std::net::IpAddr>,
+    #[serde(default)]
+    pub worker_env_keys: Vec<String>,
+}
+
+fn map_warm_pool_error(err: WarmPoolError) -> AifmServiceError {
+    let code = match err {
+        WarmPoolError::InvalidConfig(_)
+        | WarmPoolError::InvalidBinding(_)
+        | WarmPoolError::InvalidTimestamp => AifmErrorCodeV1::InvalidRequest,
+        WarmPoolError::WarmPoolDisabled | WarmPoolError::PodNotFound { .. } => {
+            AifmErrorCodeV1::NotFound
+        }
+        WarmPoolError::TenantQuotaExceeded(_) => AifmErrorCodeV1::QuotaExceeded,
+        WarmPoolError::RuntimeClassNotQualified(_)
+        | WarmPoolError::VirginityViolation(_)
+        | WarmPoolError::CrossTenantReuseRefused { .. } => AifmErrorCodeV1::Forbidden,
+        WarmPoolError::PoolCapacityReached
+        | WarmPoolError::NoVirginPodAvailable
+        | WarmPoolError::PodAlreadyBound { .. }
+        | WarmPoolError::PodAlreadyTerminated { .. }
+        | WarmPoolError::AttemptAlreadyBound
+        | WarmPoolError::SpecializationFailed { .. } => AifmErrorCodeV1::Conflict,
+        WarmPoolError::DurableStoreFailure(_) | WarmPoolError::LockPoisoned => {
+            AifmErrorCodeV1::ServiceUnavailable
+        }
+    };
+    AifmServiceError::new(code)
 }
 
 #[derive(Clone, Debug)]
@@ -290,6 +371,7 @@ pub struct AifmService {
     auth_audit_rate: Mutex<(i64, u32)>,
     credential_inflight: HashMap<String, Arc<Semaphore>>,
     k8s_read_cache: Mutex<HashMap<String, CachedK8sObservation>>,
+    warm_pool: std::sync::OnceLock<Arc<WarmPoolManager>>,
 }
 
 impl fmt::Debug for AifmService {
@@ -340,7 +422,7 @@ impl AifmService {
             gvisor_runtime_class_handler: config.kubernetes.gvisor_runtime_class_handler.clone(),
             allowed_images: config.kubernetes.allowed_images.clone(),
         };
-        Self::new(
+        let (service, policy_handle, redactor) = Self::new(
             &config.state_dir,
             options,
             &config.credentials,
@@ -349,7 +431,14 @@ impl AifmService {
             Arc::new(backend),
             Arc::new(SystemClock),
             &effective_redactor,
-        )
+        )?;
+        if let Some(wp_cfg) = config.warm_pool {
+            let wp_db = config.state_dir.join("aifm_warm_pool.sqlite");
+            let mgr = WarmPoolManager::open_durable(&wp_db, wp_cfg)
+                .map_err(|err| anyhow::anyhow!("open AIFM durable warm-pool registry: {err}"))?;
+            service.attach_warm_pool(Arc::new(mgr))?;
+        }
+        Ok((service, policy_handle, redactor))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -535,9 +624,23 @@ impl AifmService {
             auth_audit_rate: Mutex::new((now.saturating_sub(60), 0)),
             credential_inflight,
             k8s_read_cache: Mutex::new(HashMap::new()),
+            warm_pool: std::sync::OnceLock::new(),
         });
 
         Ok((service, policy_handle, redactor))
+    }
+
+    /// Attach a durable or in-memory `WarmPoolManager` to this Mode 2 AIFM service
+    /// (opt-in Lot 3 runtime wiring). Fails closed if already attached.
+    pub fn attach_warm_pool(&self, manager: Arc<WarmPoolManager>) -> Result<()> {
+        self.warm_pool
+            .set(manager)
+            .map_err(|_| anyhow::anyhow!("AIFM warm-pool manager is already attached"))
+    }
+
+    /// Return the attached `WarmPoolManager`, if configured for this installation.
+    pub fn warm_pool(&self) -> Option<&Arc<WarmPoolManager>> {
+        self.warm_pool.get()
     }
 
     pub fn tenant_id(&self) -> Uuid {
@@ -1273,6 +1376,23 @@ impl AifmService {
                     expiration_seconds: self.projected_token_expiration_seconds,
                 });
 
+        let resume_context = match (
+            &reserved.resumed_from_operation_id,
+            &reserved.approval_checkpoint,
+        ) {
+            (Some(from_op), Some(ckpt)) => Some(JobResumeContextV1 {
+                resumed_from_operation_id: *from_op,
+                approval_request_id: ckpt.approval_request_id.clone(),
+                checkpoint_sha256: ckpt.checkpoint_sha256.clone(),
+                checkpoint_generation: ckpt.checkpoint_generation,
+                previous_pod_uid: reserved
+                    .previous_pod_uid
+                    .clone()
+                    .or_else(|| ckpt.pod1_uid.clone()),
+            }),
+            _ => None,
+        };
+
         let spec = JobLaunchSpec {
             cluster_id: self.backend.cluster_id().to_owned(),
             namespace: self.backend.namespace().to_owned(),
@@ -1290,6 +1410,7 @@ impl AifmService {
             runtime_class_handler: verified_rc.as_ref().map(|rc| rc.handler.clone()),
             projected_token,
             active_deadline_seconds: profile.active_deadline_seconds(),
+            resume_context,
         };
 
         // Pre-dispatch revocation/cancellation guard: abort without creating a K8s Job
@@ -2130,6 +2251,29 @@ impl AifmService {
         Some((row.mission_id, pod_uid, mutated))
     }
 
+    /// Live callback invoked synchronously by `KillSwitchCoordinator::register_callback`
+    /// whenever a revocation fires, ensuring bound warm-pool pods are marked for
+    /// immediate destruction even for revocations triggered outside HTTP MissionOperator.
+    pub fn on_kill_switch_record(&self, record: &KillSwitchRecord) {
+        let Some(wp) = self.warm_pool.get() else {
+            return;
+        };
+        let now_ms = self.clock.now_unix().saturating_mul(1_000).max(1);
+        let my_tenant = self.tenant_id.to_string();
+        match &record.scope {
+            KillSwitchScope::Tenant { tenant_id } if *tenant_id == my_tenant => {
+                let _ = wp.terminate_pods_for_tenant(self.tenant_id, now_ms);
+            }
+            KillSwitchScope::Mission {
+                tenant_id,
+                mission_id,
+            } if *tenant_id == my_tenant => {
+                let _ = wp.terminate_pods_for_mission(self.tenant_id, *mission_id, now_ms);
+            }
+            _ => {}
+        }
+    }
+
     /// Real kill-switch handler: durably revokes `mission_id`, actively stops and
     /// deletes any live Kubernetes Job/Pod for that mission, and confirms absence.
     pub async fn kill_switch_revoke_mission(
@@ -2140,6 +2284,13 @@ impl AifmService {
         reason: &str,
     ) -> std::result::Result<KillSwitchMissionReport, AifmServiceError> {
         let now = self.clock.now_unix();
+        if let Some(wp) = self.warm_pool.get() {
+            let _ = wp.terminate_pods_for_mission(
+                self.tenant_id,
+                mission_id,
+                now.saturating_mul(1_000).max(1),
+            );
+        }
         let affected = self.store.record_kill_switch_revocation_for_mission(
             self.installation_id,
             self.tenant_id,
@@ -2163,6 +2314,9 @@ impl AifmService {
         reason: &str,
     ) -> std::result::Result<KillSwitchMissionReport, AifmServiceError> {
         let now = self.clock.now_unix();
+        if let Some(wp) = self.warm_pool.get() {
+            let _ = wp.terminate_pods_for_tenant(self.tenant_id, now.saturating_mul(1_000).max(1));
+        }
         let affected = self.store.record_kill_switch_revocation_all_active(
             self.installation_id,
             self.tenant_id,
@@ -2339,6 +2493,240 @@ impl AifmService {
             }
         }
         Ok(report)
+    }
+
+    /// Lot 3 Mode 2 runtime: live warm-pool observability snapshot (`Read` role).
+    pub fn warm_pool_status(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+    ) -> std::result::Result<WarmPoolStatusSnapshotV1, AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        let wp = self
+            .warm_pool
+            .get()
+            .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::NotFound))?;
+        wp.status_snapshot(self.tenant_id)
+            .map_err(map_warm_pool_error)
+    }
+
+    /// Lot 3 Mode 2 runtime: admit a pre-warmed virgin Pod candidate (`MissionOperator` role).
+    pub fn warm_pool_admit_virgin(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        candidate: VirginPodCandidateV1,
+    ) -> std::result::Result<PodUidV1, AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_operate_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let wp = self
+            .warm_pool
+            .get()
+            .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::NotFound))?;
+        let now_ms = self.clock.now_unix().saturating_mul(1_000).max(1);
+        wp.admit_virgin_pod(candidate, now_ms)
+            .map_err(map_warm_pool_error)
+    }
+
+    /// Lot 3 Mode 2 runtime: atomically claim & bind one virgin Pod to an attempt
+    /// (`MissionOperator` role, tenant pinned to authenticated installation, fail-closed on kill-switch).
+    pub fn warm_pool_claim(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        binding: AttemptBindingV1,
+        kill_switch: &KillSwitchCoordinator,
+    ) -> std::result::Result<PodClaimReceiptV1, AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_operate_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if binding.tenant_id != self.tenant_id {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let tenant_str = self.tenant_id.to_string();
+        if self.store.is_tenant_revoked(self.tenant_id)?
+            || self.store.is_mission_revoked(binding.mission_id)?
+            || kill_switch.is_tenant_revoked(&tenant_str).is_some()
+            || kill_switch
+                .is_mission_revoked(&tenant_str, binding.mission_id)
+                .is_some()
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        }
+        let wp = self
+            .warm_pool
+            .get()
+            .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::NotFound))?;
+        let now_ms = self.clock.now_unix().saturating_mul(1_000).max(1);
+        wp.claim_virgin_pod(binding, now_ms, now_ms)
+            .map_err(map_warm_pool_error)
+    }
+
+    /// Lot 3 Mode 2 runtime: irreversibly terminate (and optionally confirm destruction of)
+    /// a warm-pool Pod (`MissionOperator` role).
+    pub fn warm_pool_terminate_pod(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        pod_uid_raw: &str,
+        req: WarmPoolTerminateRequestV1,
+    ) -> std::result::Result<(), AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_operate_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let wp = self
+            .warm_pool
+            .get()
+            .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::NotFound))?;
+        let pod_uid = PodUidV1::parse(pod_uid_raw).map_err(map_warm_pool_error)?;
+        // Enforce tenant ownership before terminating a bound/terminated pod.
+        if let Some(state) = wp.pod_state(&pod_uid).map_err(map_warm_pool_error)? {
+            let foreign_tenant = match &state {
+                crate::aifm::warm_pool::WarmPodStateV1::Bound { binding, .. } => {
+                    binding.tenant_id != self.tenant_id
+                }
+                crate::aifm::warm_pool::WarmPodStateV1::Terminated {
+                    binding: Some(binding),
+                    ..
+                } => binding.tenant_id != self.tenant_id,
+                _ => false,
+            };
+            if foreign_tenant {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+            }
+        }
+        let now_ms = self.clock.now_unix().saturating_mul(1_000).max(1);
+        wp.begin_pod_termination(&pod_uid, req.reason, now_ms)
+            .map_err(map_warm_pool_error)?;
+        if req.confirm_destroyed {
+            wp.confirm_pod_destroyed(&pod_uid, now_ms)
+                .map_err(map_warm_pool_error)?;
+        }
+        Ok(())
+    }
+
+    /// Lot 3 Mode 2 runtime: evaluate an `unleash-browser` external web/redirect egress
+    /// request against `BrowserEgressProfileV1`, live `KillSwitchCoordinator`, durable
+    /// `connect-permits`, and strict dual-layer anti-SSRF.
+    pub fn evaluate_browser_egress(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        req: BrowserEgressEvaluateRequestV1,
+        kill_switch: &KillSwitchCoordinator,
+    ) -> std::result::Result<BrowserEgressDecisionV1, AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if req.profile.tenant_id != self.tenant_id {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let now_ms = self.clock.now_unix().saturating_mul(1_000).max(1);
+        let tenant_str = self.tenant_id.to_string();
+        // Fail closed immediately if tenant or mission is revoked in durable store or live kill-switch.
+        if self.store.is_tenant_revoked(self.tenant_id)?
+            || self.store.is_mission_revoked(req.profile.mission_id)?
+            || kill_switch.is_tenant_revoked(&tenant_str).is_some()
+            || kill_switch
+                .is_mission_revoked(&tenant_str, req.profile.mission_id)
+                .is_some()
+        {
+            return Ok(BrowserEgressDecisionV1 {
+                allowed: false,
+                route: None,
+                deny_reason: Some(BrowserEgressDenyReasonV1::PermitRevoked),
+                pinned_resolved_ips: Vec::new(),
+                audit_record: crate::egress::browser_profile::BrowserEgressAuditRecordV1 {
+                    tenant_id: self.tenant_id,
+                    mission_id: req.profile.mission_id,
+                    attempt_id: req.profile.attempt_id,
+                    mission_kind: req.profile.mission_kind,
+                    target_host_redacted: "[revoked_kill_switch]".to_owned(),
+                    target_port: None,
+                    outcome: crate::egress::browser_profile::BrowserEgressOutcomeV1::Denied,
+                    reason_code: "kill_switch_revoked".to_owned(),
+                    permit_id: None,
+                    resolved_ip_count: req.resolved_ips.len(),
+                },
+            });
+        }
+        let decision = match (
+            req.redirect_from_url.as_deref(),
+            req.redirect_hop_index,
+            req.max_redirect_hops,
+        ) {
+            (Some(from_url), Some(hop_idx), Some(max_hops)) => req
+                .profile
+                .evaluate_redirect_hop(
+                    from_url,
+                    &req.target_url,
+                    hop_idx,
+                    max_hops,
+                    &req.resolved_ips,
+                    &req.permits,
+                    now_ms,
+                )
+                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?,
+            (None, None, None) => req
+                .profile
+                .evaluate_web_request(&req.target_url, &req.resolved_ips, &req.permits, now_ms)
+                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?,
+            _ => return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest)),
+        };
+        Ok(decision)
+    }
+
+    /// Lot 3 Mode 2 runtime: evaluate a pinned mTLS `AIFM C12/C14` relay request
+    /// (channel path prefix, CA pin, anti-SSRF, Worker Zero-Secret, and live kill-switch).
+    pub fn evaluate_c12_egress(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        req: C12EgressEvaluateRequestV1,
+        kill_switch: &KillSwitchCoordinator,
+    ) -> std::result::Result<BrowserEgressDecisionV1, AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if req.profile.tenant_id != self.tenant_id {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let tenant_str = self.tenant_id.to_string();
+        if self.store.is_tenant_revoked(self.tenant_id)?
+            || self.store.is_mission_revoked(req.profile.mission_id)?
+            || kill_switch.is_tenant_revoked(&tenant_str).is_some()
+            || kill_switch
+                .is_mission_revoked(&tenant_str, req.profile.mission_id)
+                .is_some()
+        {
+            return Ok(BrowserEgressDecisionV1 {
+                allowed: false,
+                route: None,
+                deny_reason: Some(BrowserEgressDenyReasonV1::PermitRevoked),
+                pinned_resolved_ips: Vec::new(),
+                audit_record: crate::egress::browser_profile::BrowserEgressAuditRecordV1 {
+                    tenant_id: self.tenant_id,
+                    mission_id: req.profile.mission_id,
+                    attempt_id: req.profile.attempt_id,
+                    mission_kind: req.profile.mission_kind,
+                    target_host_redacted: "[revoked_kill_switch]".to_owned(),
+                    target_port: Some(req.request.port),
+                    outcome: crate::egress::browser_profile::BrowserEgressOutcomeV1::Denied,
+                    reason_code: "kill_switch_revoked".to_owned(),
+                    permit_id: None,
+                    resolved_ip_count: req.resolved_ips.len(),
+                },
+            });
+        }
+        let env_refs: Vec<&str> = req.worker_env_keys.iter().map(String::as_str).collect();
+        req.profile
+            .evaluate_c12_request_with_path(
+                &req.request,
+                &req.request_path,
+                &req.resolved_ips,
+                &env_refs,
+            )
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))
     }
 
     pub async fn reconcile_operation_row(

@@ -440,6 +440,20 @@ impl FullOwners {
     }
 }
 
+/// Strictly pre-start worker predicate (`M0-H2`): never clears a failure without
+/// reconciliation once tenant quota is held (`quota_held == true`), a container
+/// exists, or allocation consistency is compromised.
+fn worker_is_strictly_prestart(worker: &crate::control::WorkerV1) -> bool {
+    use crate::control::WorkerStateV1;
+    worker.attempt.container_id.is_none()
+        && !worker.quota_held
+        && matches!(
+            worker.state,
+            WorkerStateV1::Reserved | WorkerStateV1::Preparing
+        )
+        && !worker.allocation_inconsistent
+}
+
 /// Whether an executor failure happened strictly before any worker container
 /// was created or armed (`runtime_effect` known: no worker started), so the
 /// job failure can be recorded cleanly without permanently latching the broker
@@ -447,17 +461,10 @@ impl FullOwners {
 fn known_prestart_failure(durable: &AcceptedJobV1) -> bool {
     use crate::{
         broker::{checkpoint::SupervisionOperationV1, lifecycle::LocalFailurePhaseV1},
-        control::{ArmSubjectV1, WorkerStateV1},
+        control::ArmSubjectV1,
     };
     let context = durable.checkpoint().broker_context();
-    let worker_never_created = context.worker.as_ref().is_none_or(|worker| {
-        worker.attempt.container_id.is_none()
-            && matches!(
-                worker.state,
-                WorkerStateV1::Reserved | WorkerStateV1::Preparing
-            )
-            && !worker.allocation_inconsistent
-    });
+    let worker_never_created = context.worker.is_none_or(worker_is_strictly_prestart);
     if !worker_never_created {
         return false;
     }
@@ -5769,5 +5776,88 @@ mod tests {
             material.screen(&json!({"prompt":"a"}), "a"),
             Err(BrokerErrorCodeV1::InvalidInput)
         );
+    }
+
+    #[test]
+    fn worker_is_strictly_prestart_rejects_held_tenant_quota() {
+        use crate::control::{
+            DecisionPhaseV1, DecisionReceiptV1, LaunchSpecV1, NetworkV1, RestartPolicyV1,
+            RuntimeKindV1, SecurityPresetV1, WorkerAttemptV1, WorkerStateV1, WorkerV1,
+        };
+        let mut worker = WorkerV1 {
+            worker_id: "w-prestart-test".into(),
+            admission_operation_id: "op-1".into(),
+            request_id: "req-1".into(),
+            receipt: DecisionReceiptV1 {
+                version: 1,
+                request_id: "req-1".into(),
+                request_hash: "a".repeat(64),
+                phase: DecisionPhaseV1::Initial,
+                audit_seq: 1,
+                audit_hash: "b".repeat(64),
+            },
+            launch: LaunchSpecV1 {
+                conversation: None,
+                version: 1,
+                session_id: "sess-1".into(),
+                command: crate::model::CommandSpec {
+                    argv: vec!["/usr/bin/id".into()],
+                    cwd: "/workspace".into(),
+                },
+                profile: "strict".into(),
+                runtime_kind: RuntimeKindV1::Docker,
+                authority_id: "local-broker-1".into(),
+                image_ref: "agentsandbox-worker:local".into(),
+                image_id: format!("sha256:{}", "e".repeat(64)),
+                network: NetworkV1::None,
+                cpu_millis: 1000,
+                memory_bytes: 512 * 1024 * 1024,
+                pids_limit: 64,
+                timeout_seconds: 60,
+                security_preset: SecurityPresetV1::FixedSandboxV2,
+                restart_policy: RestartPolicyV1::No,
+                workspace_manifest_digest: "f".repeat(64),
+                workspace_import_policy_version: 1,
+                provider: "generic".into(),
+                capture_output: false,
+                credential_binding_id: None,
+                credential_names: Vec::new(),
+                provider_resolution: None,
+                egress: None,
+            },
+            spec_hash: "c".repeat(64),
+            policy_hash: "d".repeat(64),
+            state: WorkerStateV1::Reserved,
+            quota_held: false,
+            revision: 1,
+            attempt: WorkerAttemptV1 {
+                attempt_id: "att-1".into(),
+                stable_name: "aig-w-1".into(),
+                volume_name: "aig-v-1".into(),
+                container_id: None,
+                created_inspection: None,
+                create_operation_id: None,
+                start_operation_id: None,
+                start_emitter_id: None,
+            },
+            observed_started_at: None,
+            allocation_inconsistent: false,
+            last_observation: None,
+            unknown_reason: None,
+            cleanup_removed: None,
+            cleanup_error: None,
+        };
+        assert!(worker_is_strictly_prestart(&worker));
+        worker.quota_held = true;
+        assert!(
+            !worker_is_strictly_prestart(&worker),
+            "reserved worker with held tenant quota must force reconciliation"
+        );
+        worker.quota_held = false;
+        worker.attempt.container_id = Some("cid-123".into());
+        assert!(!worker_is_strictly_prestart(&worker));
+        worker.attempt.container_id = None;
+        worker.allocation_inconsistent = true;
+        assert!(!worker_is_strictly_prestart(&worker));
     }
 }

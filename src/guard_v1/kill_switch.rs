@@ -114,9 +114,16 @@ struct MissionEgressBindings {
 
 /// Thread-safe, tenant-isolated live kill-switch coordinator shared across
 /// GuardPort `/v1/*`, AIFM Mode 2 `/api/v1/installations/*`, and Egress `/api/v1/egress/*`.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct KillSwitchCoordinator {
     inner: Arc<RwLock<KillSwitchState>>,
+    events: tokio::sync::broadcast::Sender<(KillSwitchRecord, Vec<String>)>,
+}
+
+impl Default for KillSwitchCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl fmt::Debug for KillSwitchCoordinator {
@@ -128,7 +135,17 @@ impl fmt::Debug for KillSwitchCoordinator {
 
 impl KillSwitchCoordinator {
     pub fn new() -> Self {
-        Self::default()
+        let (events, _) = tokio::sync::broadcast::channel(256);
+        Self {
+            inner: Arc::new(RwLock::new(KillSwitchState::default())),
+            events,
+        }
+    }
+
+    /// Subscribe to real-time push notifications of every kill-switch activation
+    /// `(record, revoked_permit_ids)` for live egress proxies and stream consumers.
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<(KillSwitchRecord, Vec<String>)> {
+        self.events.subscribe()
     }
 
     /// Register a callback invoked whenever a kill-switch fires (receives the
@@ -474,6 +491,9 @@ impl KillSwitchCoordinator {
         for cb in callbacks {
             cb(&record, &summary.revoked_permit_ids);
         }
+        let _ = self
+            .events
+            .send((record, summary.revoked_permit_ids.clone()));
         summary
     }
 

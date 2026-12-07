@@ -50,9 +50,9 @@ pub(crate) mod session_test_peer;
 pub mod session_worker;
 mod transport;
 pub use job::{
-    BackendFuture, DeleteJobOutcome, JobLaunchSpec, KubernetesJobBackend, KubernetesJobError,
-    MissionRequestPurpose, MissionResourceProfileV1, MissionRuntimeBackend, ObservedJob,
-    ObservedJobPod, ProjectedTokenSpec, deterministic_job_name,
+    BackendFuture, DeleteJobOutcome, JobLaunchSpec, JobResumeContextV1, KubernetesJobBackend,
+    KubernetesJobError, MissionRequestPurpose, MissionResourceProfileV1, MissionRuntimeBackend,
+    ObservedJob, ObservedJobPod, ProjectedTokenSpec, deterministic_job_name,
 };
 pub use observation::{
     KubernetesConfiguredLimitsV1, KubernetesPodHandle, KubernetesPodObservationV1,

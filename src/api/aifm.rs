@@ -8,9 +8,10 @@ use super::{GatewayState, guard_v1};
 use crate::{
     aifm::{
         AifmErrorCodeV1, AifmErrorEnvelopeV1, AifmMachineIdentity, AifmService, AifmServiceError,
+        AttemptBindingV1, BrowserEgressEvaluateRequestV1, C12EgressEvaluateRequestV1,
         MissionMutationRequestV1, MissionObservationV1, MissionOperationRequestV1,
         MissionResumeRequestV1, MissionSuspendForApprovalRequestV1, PolicyActivationRequestV1,
-        PutPolicyRevisionRequestV1,
+        PutPolicyRevisionRequestV1, VirginPodCandidateV1, WarmPoolTerminateRequestV1,
     },
     guard_v1::kill_switch::{KillSwitchRecord, KillSwitchScope},
 };
@@ -52,6 +53,16 @@ const AIFM_MISSION_REMOVE_PATH: &str =
 const AIFM_MISSION_SUSPEND_FOR_APPROVAL_PATH: &str = "/api/v1/installations/{installation_id}/mission-operations/{operation_id}/suspend-for-approval";
 const AIFM_MISSION_RESUME_PATH: &str =
     "/api/v1/installations/{installation_id}/mission-operations/{operation_id}/resume";
+const AIFM_WARM_POOL_STATUS_PATH: &str = "/api/v1/installations/{installation_id}/warm-pool/status";
+const AIFM_WARM_POOL_ADMIT_VIRGIN_PATH: &str =
+    "/api/v1/installations/{installation_id}/warm-pool/virgin-pods";
+const AIFM_WARM_POOL_CLAIM_PATH: &str = "/api/v1/installations/{installation_id}/warm-pool/claim";
+const AIFM_WARM_POOL_TERMINATE_POD_PATH: &str =
+    "/api/v1/installations/{installation_id}/warm-pool/pods/{pod_uid}/terminate";
+const AIFM_EGRESS_BROWSER_EVALUATE_PATH: &str =
+    "/api/v1/installations/{installation_id}/egress/browser-evaluate";
+const AIFM_EGRESS_C12_EVALUATE_PATH: &str =
+    "/api/v1/installations/{installation_id}/egress/c12-evaluate";
 
 pub(super) fn routes() -> Router<GatewayState> {
     Router::new()
@@ -101,6 +112,30 @@ pub(super) fn routes() -> Router<GatewayState> {
             "/installations/{installation_id}/mission-operations/{operation_id}/resume",
             post(resume_mission_operation),
         )
+        .route(
+            "/installations/{installation_id}/warm-pool/status",
+            get(get_warm_pool_status),
+        )
+        .route(
+            "/installations/{installation_id}/warm-pool/virgin-pods",
+            post(admit_warm_pool_virgin_pod),
+        )
+        .route(
+            "/installations/{installation_id}/warm-pool/claim",
+            post(claim_warm_pool_pod),
+        )
+        .route(
+            "/installations/{installation_id}/warm-pool/pods/{pod_uid}/terminate",
+            post(terminate_warm_pool_pod),
+        )
+        .route(
+            "/installations/{installation_id}/egress/browser-evaluate",
+            post(evaluate_browser_egress),
+        )
+        .route(
+            "/installations/{installation_id}/egress/c12-evaluate",
+            post(evaluate_c12_egress),
+        )
 }
 
 pub(super) fn is_aifm_template(template: &str) -> bool {
@@ -117,6 +152,12 @@ pub(super) fn is_aifm_template(template: &str) -> bool {
             | AIFM_MISSION_REMOVE_PATH
             | AIFM_MISSION_SUSPEND_FOR_APPROVAL_PATH
             | AIFM_MISSION_RESUME_PATH
+            | AIFM_WARM_POOL_STATUS_PATH
+            | AIFM_WARM_POOL_ADMIT_VIRGIN_PATH
+            | AIFM_WARM_POOL_CLAIM_PATH
+            | AIFM_WARM_POOL_TERMINATE_POD_PATH
+            | AIFM_EGRESS_BROWSER_EVALUATE_PATH
+            | AIFM_EGRESS_C12_EVALUATE_PATH
     )
 }
 
@@ -792,4 +833,221 @@ async fn resume_mission_operation(
         .map_err(err_response)?;
     bind_observation_egress(&state, &obs);
     Ok((status, Json(obs)).into_response())
+}
+
+async fn get_warm_pool_status(
+    auth: AifmAuthenticated,
+    Path(installation_raw): Path<String>,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    let snapshot =
+        tokio::task::spawn_blocking(move || service.warm_pool_status(&identity, installation_id))
+            .await
+            .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
+            .map_err(err_response)?;
+    Ok((StatusCode::OK, Json(snapshot)).into_response())
+}
+
+async fn admit_warm_pool_virgin_pod(
+    auth: AifmAuthenticated,
+    Path(installation_raw): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    if !identity.role.can_operate_mission() {
+        audit_forbidden_role(
+            &service,
+            &identity,
+            "POST",
+            AIFM_WARM_POOL_ADMIT_VIRGIN_PATH,
+            "role_forbidden",
+        )
+        .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    let candidate: VirginPodCandidateV1 =
+        decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let pod_uid = tokio::task::spawn_blocking(move || {
+        service.warm_pool_admit_virgin(&identity, installation_id, candidate)
+    })
+    .await
+    .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
+    .map_err(err_response)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "pod_uid": pod_uid.as_str(), "state": "virgin" })),
+    )
+        .into_response())
+}
+
+async fn claim_warm_pool_pod(
+    State(state): State<GatewayState>,
+    auth: AifmAuthenticated,
+    Path(installation_raw): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    if !identity.role.can_operate_mission() {
+        audit_forbidden_role(
+            &service,
+            &identity,
+            "POST",
+            AIFM_WARM_POOL_CLAIM_PATH,
+            "role_forbidden",
+        )
+        .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    let binding: AttemptBindingV1 =
+        decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let ks = Arc::clone(state.kill_switch());
+    let receipt = tokio::task::spawn_blocking(move || {
+        service.warm_pool_claim(&identity, installation_id, binding, &ks)
+    })
+    .await
+    .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
+    .map_err(err_response)?;
+    // Bind the newly claimed warm-pool pod into the live kill-switch coordinator so
+    // any revocation of its mission immediately revokes its egress permits too.
+    state.kill_switch().bind_mission_egress(
+        &receipt.binding.tenant_id.to_string(),
+        receipt.binding.mission_id,
+        None,
+        Some(receipt.pod_uid.as_str()),
+        Some(&receipt.binding.attempt_id.to_string()),
+    );
+    Ok((StatusCode::OK, Json(receipt)).into_response())
+}
+
+async fn terminate_warm_pool_pod(
+    State(state): State<GatewayState>,
+    auth: AifmAuthenticated,
+    Path((installation_raw, pod_uid_raw)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    if !identity.role.can_operate_mission() {
+        audit_forbidden_role(
+            &service,
+            &identity,
+            "POST",
+            AIFM_WARM_POOL_TERMINATE_POD_PATH,
+            "role_forbidden",
+        )
+        .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    let req: WarmPoolTerminateRequestV1 =
+        decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let tenant_id = service.tenant_id().to_string();
+    let actor_id = identity.credential_id.clone();
+    let pod_uid_for_ks = pod_uid_raw.clone();
+    let reason_code = req.reason.code().to_owned();
+    let confirm_destroyed = req.confirm_destroyed;
+    tokio::task::spawn_blocking(move || {
+        service.warm_pool_terminate_pod(&identity, installation_id, &pod_uid_raw, req)
+    })
+    .await
+    .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
+    .map_err(err_response)?;
+    // Immediately revoke any egress permits bound to the terminated pod UID.
+    state.kill_switch().activate(KillSwitchRecord {
+        revocation_id: format!("aifm-warmpool-term-{}", Uuid::new_v4()),
+        scope: KillSwitchScope::WorkerEgress {
+            tenant_id,
+            session_id: String::new(),
+            worker_id: pod_uid_for_ks.clone(),
+        },
+        reason: reason_code,
+        actor_id,
+        revoked_at_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "pod_uid": pod_uid_for_ks,
+            "state": "terminated",
+            "destroyed_confirmed": confirm_destroyed
+        })),
+    )
+        .into_response())
+}
+
+async fn evaluate_browser_egress(
+    State(state): State<GatewayState>,
+    auth: AifmAuthenticated,
+    Path(installation_raw): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    let req: BrowserEgressEvaluateRequestV1 =
+        decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let ks = Arc::clone(state.kill_switch());
+    let decision = tokio::task::spawn_blocking(move || {
+        service.evaluate_browser_egress(&identity, installation_id, req, &ks)
+    })
+    .await
+    .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
+    .map_err(err_response)?;
+    Ok((StatusCode::OK, Json(decision)).into_response())
+}
+
+async fn evaluate_c12_egress(
+    State(state): State<GatewayState>,
+    auth: AifmAuthenticated,
+    Path(installation_raw): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    let req: C12EgressEvaluateRequestV1 =
+        decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let ks = Arc::clone(state.kill_switch());
+    let decision = tokio::task::spawn_blocking(move || {
+        service.evaluate_c12_egress(&identity, installation_id, req, &ks)
+    })
+    .await
+    .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
+    .map_err(err_response)?;
+    Ok((StatusCode::OK, Json(decision)).into_response())
 }

@@ -910,6 +910,19 @@ impl fmt::Debug for WarmPoolManager {
     }
 }
 
+/// Live observability snapshot of the warm-pool manager for Mode 2 HTTP endpoints.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarmPoolStatusSnapshotV1 {
+    pub enabled: bool,
+    pub isolation_profile: IsolationProfileV1,
+    pub max_virgin_pods: usize,
+    pub virgin_pods: usize,
+    pub bound_pods: usize,
+    pub pending_destruction_pods: usize,
+    pub tenant_quota_usage: TenantQuotaUsageV1,
+}
+
 impl WarmPoolManager {
     /// Create an in-memory `WarmPoolManager` enforcing all isolation invariants.
     pub fn new(config: WarmPoolConfigV1) -> Result<Self, WarmPoolError> {
@@ -1830,6 +1843,121 @@ impl WarmPoolManager {
     pub fn virgin_pool_len(&self) -> Result<usize, WarmPoolError> {
         let guard = self.inner.lock().map_err(|_| WarmPoolError::LockPoisoned)?;
         Ok(guard.virgin_queue.len())
+    }
+
+    /// Snapshot of live warm-pool state and per-tenant quota usage for Mode 2 HTTP observability.
+    /// Bound and pending-destruction counts are scoped strictly to `tenant_id` (zero cross-tenant visibility).
+    pub fn status_snapshot(
+        &self,
+        tenant_id: Uuid,
+    ) -> Result<WarmPoolStatusSnapshotV1, WarmPoolError> {
+        let guard = self.inner.lock().map_err(|_| WarmPoolError::LockPoisoned)?;
+        let bound_pods = guard
+            .pods
+            .values()
+            .filter(|rec| {
+                matches!(
+                    &rec.state,
+                    WarmPodStateV1::Bound { binding, .. } if binding.tenant_id == tenant_id
+                )
+            })
+            .count();
+        let pending_destruction_pods = guard
+            .pods
+            .values()
+            .filter(|rec| {
+                matches!(
+                    &rec.state,
+                    WarmPodStateV1::Terminated {
+                        binding: Some(binding),
+                        destroyed_confirmed: false,
+                        ..
+                    } if binding.tenant_id == tenant_id
+                )
+            })
+            .count();
+        let tenant_quota_usage = guard
+            .tenant_usage
+            .get(&tenant_id)
+            .cloned()
+            .unwrap_or_default();
+        Ok(WarmPoolStatusSnapshotV1 {
+            enabled: self.config.enabled,
+            isolation_profile: self.config.isolation_profile,
+            max_virgin_pods: self.config.max_virgin_pods,
+            virgin_pods: guard.virgin_queue.len(),
+            bound_pods,
+            pending_destruction_pods,
+            tenant_quota_usage,
+        })
+    }
+
+    /// Immediately transition every live `Bound` warm-pool pod belonging to
+    /// `(tenant_id, mission_id)` to `Terminated(RevokedKillSwitch)` for destruction.
+    pub fn terminate_pods_for_mission(
+        &self,
+        tenant_id: Uuid,
+        mission_id: Uuid,
+        now_ms: i64,
+    ) -> Result<Vec<PodUidV1>, WarmPoolError> {
+        let target_uids: Vec<PodUidV1> = {
+            let guard = self.inner.lock().map_err(|_| WarmPoolError::LockPoisoned)?;
+            guard
+                .pods
+                .values()
+                .filter(|rec| {
+                    matches!(
+                        &rec.state,
+                        WarmPodStateV1::Bound { binding, .. }
+                            if binding.tenant_id == tenant_id && binding.mission_id == mission_id
+                    )
+                })
+                .map(|rec| rec.pod_uid.clone())
+                .collect()
+        };
+        let mut terminated = Vec::with_capacity(target_uids.len());
+        for uid in target_uids {
+            if self
+                .begin_pod_termination(&uid, TerminationReasonV1::RevokedKillSwitch, now_ms)
+                .is_ok()
+            {
+                terminated.push(uid);
+            }
+        }
+        Ok(terminated)
+    }
+
+    /// Immediately transition every live `Bound` warm-pool pod belonging to
+    /// `tenant_id` to `Terminated(RevokedKillSwitch)` for destruction.
+    pub fn terminate_pods_for_tenant(
+        &self,
+        tenant_id: Uuid,
+        now_ms: i64,
+    ) -> Result<Vec<PodUidV1>, WarmPoolError> {
+        let target_uids: Vec<PodUidV1> = {
+            let guard = self.inner.lock().map_err(|_| WarmPoolError::LockPoisoned)?;
+            guard
+                .pods
+                .values()
+                .filter(|rec| {
+                    matches!(
+                        &rec.state,
+                        WarmPodStateV1::Bound { binding, .. } if binding.tenant_id == tenant_id
+                    )
+                })
+                .map(|rec| rec.pod_uid.clone())
+                .collect()
+        };
+        let mut terminated = Vec::with_capacity(target_uids.len());
+        for uid in target_uids {
+            if self
+                .begin_pod_termination(&uid, TerminationReasonV1::RevokedKillSwitch, now_ms)
+                .is_ok()
+            {
+                terminated.push(uid);
+            }
+        }
+        Ok(terminated)
     }
 
     /// List all Pods in `Terminated { destroyed_confirmed: false }` awaiting

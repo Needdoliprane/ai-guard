@@ -27,7 +27,8 @@ pub use model::{
 };
 pub use service::{
     AIFM_CONFIG_SCHEMA_V1, AifmAllowedImageV1, AifmClock, AifmConfigV1, AifmKubernetesConfigV1,
-    AifmService, AifmServiceError, AifmServiceRuntimeOptions, KillSwitchMissionReport, SystemClock,
+    AifmService, AifmServiceError, AifmServiceRuntimeOptions, BrowserEgressEvaluateRequestV1,
+    C12EgressEvaluateRequestV1, KillSwitchMissionReport, SystemClock, WarmPoolTerminateRequestV1,
 };
 pub use store::{AifmStore, AifmStoreError};
 pub use warm_pool::{
@@ -36,6 +37,6 @@ pub use warm_pool::{
     TenantQuotaConfigV1, TenantQuotaUsageV1, TerminationReasonV1, VirginNetworkModeV1,
     VirginPodCandidateV1, VirginityViolationV1, WARM_POOL_CONFIG_SCHEMA_V1, WarmPodStateV1,
     WarmPoolAuditEventV1, WarmPoolAuditKindV1, WarmPoolConfigV1, WarmPoolError, WarmPoolManager,
-    verify_kernel_isolation_runtime_class, verify_runtime_class_for_profile,
-    verify_runtime_class_observation, verify_virgin_pod,
+    WarmPoolStatusSnapshotV1, verify_kernel_isolation_runtime_class,
+    verify_runtime_class_for_profile, verify_runtime_class_observation, verify_virgin_pod,
 };

@@ -567,9 +567,9 @@ native-local-guardport: build-cli build-front
 	  printf '     - Jeton viewer     : %s/secrets/viewer.token\n' "$$gp"; \
 	  printf '     - Clé HMAC-SHA256  : %s/secrets/hmac.key\n' "$$gp"; \
 	  printf '     - PKI mTLS         : %s/pki/{ca.crt,client.crt,client.key}\n' "$$gp"; \
-	  printf '\n  3. Test rapide mTLS (v1 et v1.1) :\n'; \
-	  printf '     curl -sS --cacert "%s/pki/ca.crt" --cert "%s/pki/client.crt" --key "%s/pki/client.key" \\\n' "$$gp" "$$gp" "$$gp"; \
-	  printf '       -H "Authorization: Bearer $$(cat %s/secrets/runner.token)" \\\n' "$$gp"; \
+	  printf '\n  3. Test rapide mTLS (v1 et v1.1, Bearer passé via stdin) :\n'; \
+	  printf '     printf '\''header = "Authorization: Bearer %%s"\\n'\'' "$$(cat "%s/secrets/runner.token")" | curl -sS -K - \\\n' "$$gp"; \
+	  printf '       --cacert "%s/pki/ca.crt" --cert "%s/pki/client.crt" --key "%s/pki/client.key" \\\n' "$$gp" "$$gp" "$$gp"; \
 	  printf '       -H "x-unleash-guard-contract: unleash.guard.v1.1" \\\n'; \
 	  printf '       https://127.0.0.1:%s/v1/health\n' "$(GUARDPORT_PORT)"; \
 	  printf '\n  4. Arrêt propre : make down-native-local-guardport\n'; \

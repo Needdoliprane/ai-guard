@@ -188,6 +188,51 @@ impl ProjectedTokenSpec {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobResumeContextV1 {
+    pub resumed_from_operation_id: Uuid,
+    pub approval_request_id: String,
+    pub checkpoint_sha256: String,
+    pub checkpoint_generation: u64,
+    pub previous_pod_uid: Option<String>,
+}
+
+impl JobResumeContextV1 {
+    pub fn validate(&self) -> Result<(), KubernetesJobError> {
+        let valid_sha = self
+            .checkpoint_sha256
+            .strip_prefix("sha256:")
+            .is_some_and(|hex| {
+                hex.len() == 64
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            });
+        if self.resumed_from_operation_id.is_nil()
+            || self.approval_request_id.is_empty()
+            || self.approval_request_id.len() > 128
+            || !self
+                .approval_request_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            || !valid_sha
+            || self.checkpoint_generation == 0
+        {
+            return Err(KubernetesJobError::InvalidSpec(
+                "invalid resume context in Kubernetes Job spec".into(),
+            ));
+        }
+        if let Some(prev_uid) = &self.previous_pod_uid
+            && !valid_uid(prev_uid)
+        {
+            return Err(KubernetesJobError::InvalidSpec(
+                "invalid previous_pod_uid in resume context".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobLaunchSpec {
     pub cluster_id: String,
     pub namespace: String,
@@ -205,6 +250,7 @@ pub struct JobLaunchSpec {
     pub runtime_class_handler: Option<String>,
     pub projected_token: Option<ProjectedTokenSpec>,
     pub active_deadline_seconds: u32,
+    pub resume_context: Option<JobResumeContextV1>,
 }
 
 impl JobLaunchSpec {
@@ -264,6 +310,9 @@ impl JobLaunchSpec {
         if let Some(token) = &self.projected_token {
             token.validate()?;
         }
+        if let Some(resume) = &self.resume_context {
+            resume.validate()?;
+        }
         Ok(())
     }
 
@@ -292,12 +341,35 @@ impl JobLaunchSpec {
             json!({ "name": "workspace", "mountPath": "/workspace" }),
         ];
 
-        // Non-secret mission identifiers exposed to the container.
-        let mission_env = json!([
-            { "name": "AIGUARD_MISSION_ID", "value": self.mission_id.to_string() },
-            { "name": "AIGUARD_ATTEMPT_ID", "value": self.attempt_id.to_string() },
-            { "name": "AIGUARD_OPERATION_ID", "value": self.operation_id.to_string() }
-        ]);
+        // Non-secret mission identifiers exposed to the container (zero secrets, zero OAuth tokens).
+        let mut mission_env_items = vec![
+            json!({ "name": "AIGUARD_MISSION_ID", "value": self.mission_id.to_string() }),
+            json!({ "name": "AIGUARD_ATTEMPT_ID", "value": self.attempt_id.to_string() }),
+            json!({ "name": "AIGUARD_OPERATION_ID", "value": self.operation_id.to_string() }),
+            json!({
+                "name": "AIGUARD_EXECUTION_MODE",
+                "value": if self.resume_context.is_some() { "resume" } else { "initial" }
+            }),
+        ];
+        if let Some(resume) = &self.resume_context {
+            mission_env_items.push(json!({
+                "name": "AIGUARD_RESUMED_FROM_OPERATION_ID",
+                "value": resume.resumed_from_operation_id.to_string()
+            }));
+            mission_env_items.push(json!({
+                "name": "AIGUARD_APPROVAL_REQUEST_ID",
+                "value": resume.approval_request_id
+            }));
+            mission_env_items.push(json!({
+                "name": "AIGUARD_CHECKPOINT_SHA256",
+                "value": resume.checkpoint_sha256
+            }));
+            mission_env_items.push(json!({
+                "name": "AIGUARD_CHECKPOINT_GENERATION",
+                "value": resume.checkpoint_generation.to_string()
+            }));
+        }
+        let mission_env = Value::Array(mission_env_items);
 
         let container_security_context = json!({
             "runAsNonRoot": true,
@@ -404,34 +476,100 @@ impl JobLaunchSpec {
             obj.insert("runtimeClassName".into(), Value::String(rc.clone()));
         }
 
+        let mut job_labels = serde_json::Map::from_iter([
+            ("app.kubernetes.io/managed-by".into(), json!("ai-guard")),
+            (
+                "ai-guard.ovpt.io/installation-id".into(),
+                json!(self.installation_id.to_string()),
+            ),
+            (
+                "ai-guard.ovpt.io/mission-id".into(),
+                json!(self.mission_id.to_string()),
+            ),
+            (
+                "ai-guard.ovpt.io/operation-id".into(),
+                json!(self.operation_id.to_string()),
+            ),
+            (
+                "ai-guard.ovpt.io/profile".into(),
+                json!(self.profile.canonical_name()),
+            ),
+            (
+                "ai-guard.ovpt.io/execution-mode".into(),
+                json!(if self.resume_context.is_some() {
+                    "resume"
+                } else {
+                    "initial"
+                }),
+            ),
+        ]);
+        let mut pod_labels = serde_json::Map::from_iter([
+            ("app.kubernetes.io/managed-by".into(), json!("ai-guard")),
+            ("job-name".into(), json!(self.job_name)),
+            (
+                "ai-guard.ovpt.io/mission-id".into(),
+                json!(self.mission_id.to_string()),
+            ),
+            (
+                "ai-guard.ovpt.io/profile".into(),
+                json!(self.profile.canonical_name()),
+            ),
+            (
+                "ai-guard.ovpt.io/execution-mode".into(),
+                json!(if self.resume_context.is_some() {
+                    "resume"
+                } else {
+                    "initial"
+                }),
+            ),
+        ]);
+        let mut annotations = serde_json::Map::new();
+        if let Some(resume) = &self.resume_context {
+            job_labels.insert(
+                "ai-guard.ovpt.io/resumed-from-operation-id".into(),
+                json!(resume.resumed_from_operation_id.to_string()),
+            );
+            pod_labels.insert(
+                "ai-guard.ovpt.io/resumed-from-operation-id".into(),
+                json!(resume.resumed_from_operation_id.to_string()),
+            );
+            annotations.insert(
+                "ai-guard.ovpt.io/checkpoint-sha256".into(),
+                json!(resume.checkpoint_sha256),
+            );
+            annotations.insert(
+                "ai-guard.ovpt.io/checkpoint-generation".into(),
+                json!(resume.checkpoint_generation.to_string()),
+            );
+            annotations.insert(
+                "ai-guard.ovpt.io/approval-request-id".into(),
+                json!(resume.approval_request_id),
+            );
+        }
+
+        let mut job_meta = serde_json::Map::from_iter([
+            ("name".into(), json!(self.job_name)),
+            ("namespace".into(), json!(self.namespace)),
+            ("labels".into(), Value::Object(job_labels)),
+        ]);
+        let mut pod_meta =
+            serde_json::Map::from_iter([("labels".into(), Value::Object(pod_labels))]);
+        if !annotations.is_empty() {
+            job_meta.insert("annotations".into(), Value::Object(annotations.clone()));
+            pod_meta.insert("annotations".into(), Value::Object(annotations));
+        }
+
         Ok(json!({
             "apiVersion": "batch/v1",
             "kind": "Job",
-            "metadata": {
-                "name": self.job_name,
-                "namespace": self.namespace,
-                "labels": {
-                    "app.kubernetes.io/managed-by": "ai-guard",
-                    "ai-guard.ovpt.io/installation-id": self.installation_id.to_string(),
-                    "ai-guard.ovpt.io/mission-id": self.mission_id.to_string(),
-                    "ai-guard.ovpt.io/operation-id": self.operation_id.to_string(),
-                    "ai-guard.ovpt.io/profile": self.profile.canonical_name()
-                }
-            },
+            "metadata": Value::Object(job_meta),
             "spec": {
                 "parallelism": 1,
                 "completions": 1,
                 "backoffLimit": 0,
                 "activeDeadlineSeconds": self.active_deadline_seconds,
                 "template": {
-                    "metadata": {
-                        "labels": {
-                            "app.kubernetes.io/managed-by": "ai-guard",
-                            "job-name": self.job_name,
-                            "ai-guard.ovpt.io/mission-id": self.mission_id.to_string(),
-                            "ai-guard.ovpt.io/profile": self.profile.canonical_name()
-                        }
-                    },
+                    "metadata": Value::Object(pod_meta),
                     "spec": pod_spec
                 }
             }
@@ -1019,6 +1157,7 @@ mod tests {
             runtime_class_handler: Some("runsc".into()),
             projected_token: None,
             active_deadline_seconds: 300,
+            resume_context: None,
         };
         let manifest = base_spec.render_job_manifest().unwrap();
         let pod_spec = &manifest["spec"]["template"]["spec"];
@@ -1133,5 +1272,108 @@ mod tests {
         assert_eq!(pods[0].pod_uid, owned_uid);
         assert!(pods[0].oom_killed);
         assert_eq!(pods[0].exit_code, Some(137));
+    }
+
+    #[test]
+    fn resume_context_manifest_emits_resume_env_labels_annotations_and_rejects_invalid() {
+        let tenant_id = Uuid::new_v4();
+        let mission_id = Uuid::new_v4();
+        let operation_id = Uuid::new_v4();
+        let attempt_id = Uuid::new_v4();
+        let resumed_from = Uuid::new_v4();
+        let ckpt = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mut spec = JobLaunchSpec {
+            cluster_id: "cluster-recette".into(),
+            namespace: "aifm-recette".into(),
+            job_name: deterministic_job_name(mission_id, attempt_id, 2),
+            mission_id,
+            attempt_id,
+            operation_id,
+            generation: 2,
+            installation_id: Uuid::new_v4(),
+            tenant_id,
+            image: "registry.internal/aifm/unleash-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            service_account_name: "unleash-worker".into(),
+            profile: MissionResourceProfileV1::BootstrapAbcV1,
+            runtime_class_name: Some("gvisor".into()),
+            runtime_class_handler: Some("runsc".into()),
+            active_deadline_seconds: 300,
+            projected_token: Some(ProjectedTokenSpec {
+                volume_name: "identite-aifm".into(),
+                mount_path: "/run/aifm/identity".into(),
+                path: "token".into(),
+                audience: "aifm-c12".into(),
+                expiration_seconds: 600,
+            }),
+            resume_context: Some(JobResumeContextV1 {
+                resumed_from_operation_id: resumed_from,
+                previous_pod_uid: Some("00000001-abcd-4abc-8123-000000000001".into()),
+                approval_request_id: "appr_v1_unit_resume_0001".into(),
+                checkpoint_sha256: ckpt.into(),
+                checkpoint_generation: 1,
+            }),
+        };
+
+        let manifest = spec.render_job_manifest().expect("valid resume manifest");
+        assert_eq!(
+            manifest["metadata"]["labels"]["ai-guard.ovpt.io/execution-mode"],
+            "resume"
+        );
+        assert_eq!(
+            manifest["metadata"]["labels"]["ai-guard.ovpt.io/resumed-from-operation-id"],
+            resumed_from.to_string()
+        );
+        assert_eq!(
+            manifest["metadata"]["annotations"]["ai-guard.ovpt.io/checkpoint-sha256"],
+            ckpt
+        );
+        assert_eq!(
+            manifest["metadata"]["annotations"]["ai-guard.ovpt.io/checkpoint-generation"],
+            "1"
+        );
+        assert_eq!(
+            manifest["metadata"]["annotations"]["ai-guard.ovpt.io/approval-request-id"],
+            "appr_v1_unit_resume_0001"
+        );
+        let worker_env = manifest["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap();
+        assert!(
+            worker_env
+                .iter()
+                .any(|e| { e["name"] == "AIGUARD_EXECUTION_MODE" && e["value"] == "resume" })
+        );
+        assert!(worker_env.iter().any(|e| {
+            e["name"] == "AIGUARD_RESUMED_FROM_OPERATION_ID"
+                && e["value"] == resumed_from.to_string()
+        }));
+        assert!(worker_env.iter().any(|e| {
+            e["name"] == "AIGUARD_APPROVAL_REQUEST_ID" && e["value"] == "appr_v1_unit_resume_0001"
+        }));
+        assert!(
+            worker_env
+                .iter()
+                .any(|e| { e["name"] == "AIGUARD_CHECKPOINT_SHA256" && e["value"] == ckpt })
+        );
+        assert!(
+            worker_env
+                .iter()
+                .any(|e| { e["name"] == "AIGUARD_CHECKPOINT_GENERATION" && e["value"] == "1" })
+        );
+
+        // Invalid checkpoint digest must fail closed.
+        spec.resume_context.as_mut().unwrap().checkpoint_sha256 = "not-a-sha256".into();
+        assert!(matches!(
+            spec.render_job_manifest(),
+            Err(KubernetesJobError::InvalidSpec(_))
+        ));
+
+        // Zero checkpoint generation must fail closed.
+        spec.resume_context.as_mut().unwrap().checkpoint_sha256 = ckpt.into();
+        spec.resume_context.as_mut().unwrap().checkpoint_generation = 0;
+        assert!(matches!(
+            spec.render_job_manifest(),
+            Err(KubernetesJobError::InvalidSpec(_))
+        ));
     }
 }
