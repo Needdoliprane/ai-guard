@@ -11,9 +11,10 @@ use crate::{
             AifmErrorCodeV1, AifmErrorEnvelopeV1, MISSION_CANCEL_REQUEST_V1,
             MISSION_REMOVE_REQUEST_V1, MissionAdmissionViewV1, MissionMutationRequestV1,
             MissionObservationV1, MissionOperationRequestV1, MissionOperationStateV1,
-            POLICY_OBSERVATION_V1, PolicyActivationObservationV1, PolicyActivationRequestV1,
-            PolicyObservationV1, PolicyRevisionObservationV1, PutPolicyRevisionRequestV1,
-            WorkloadIdentityV1, valid_sha256_prefixed,
+            MissionResumeRequestV1, MissionSuspendForApprovalRequestV1, POLICY_OBSERVATION_V1,
+            PolicyActivationObservationV1, PolicyActivationRequestV1, PolicyObservationV1,
+            PolicyRevisionObservationV1, PutPolicyRevisionRequestV1, WorkloadIdentityV1,
+            valid_sha256_prefixed,
         },
         store::{
             ActivatePolicyOutcome, AifmStore, AifmStoreError, MissionOperationRow,
@@ -211,6 +212,16 @@ struct CachedK8sObservation {
     cached_at_unix: i64,
     job: Option<ObservedJob>,
     pods_for_job_uid: Option<(String, Vec<ObservedJobPod>)>,
+}
+
+/// Summary of live AIFM missions stopped and deleted by a kill-switch revocation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KillSwitchMissionReport {
+    pub revoked_mission_ids: Vec<Uuid>,
+    pub affected_operation_ids: Vec<Uuid>,
+    pub deleted_job_names: Vec<String>,
+    pub pod_uids: Vec<String>,
+    pub cleanup_confirmed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1700,6 +1711,492 @@ impl AifmService {
         Ok((status, obs))
     }
 
+    /// Transition an active mission attempt into `SUSPENDED_FOR_APPROVAL` (`HREQ-28`),
+    /// immediately stop and confirm destruction of Pod 1 / Job 1, release the tenant's
+    /// active mission quota slot, and persist the durable checkpoint reference.
+    pub async fn suspend_mission_for_approval(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        operation_id: Uuid,
+        req: MissionSuspendForApprovalRequestV1,
+    ) -> std::result::Result<(StatusCode, MissionObservationV1), AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_operate_mission() {
+            self.record_auth_refusal(
+                "auth.refused.forbidden",
+                &identity.credential_id,
+                "POST",
+                "suspend_for_approval",
+                "role_forbidden",
+            );
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if operation_id.is_nil() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+        }
+        req.validate(operation_id)
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+        let request_sha256 = canonical_json_sha256(&req)
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+
+        let now = self.clock.now_unix();
+        let (replayed, mut row) = match self.store.record_suspend_for_approval_request(
+            self.installation_id,
+            self.tenant_id,
+            &identity.credential_id,
+            operation_id,
+            &req,
+            &request_sha256,
+            now,
+        )? {
+            RecordMutationOutcome::Recorded(row) => (false, row),
+            RecordMutationOutcome::Replayed(row) => (true, row),
+        };
+
+        if row.state == MissionOperationStateV1::SuspendedForApproval
+            && row.cleanup_confirmed
+            && row.resources_absent
+            && !row.quota_held
+        {
+            return Ok((
+                StatusCode::OK,
+                self.redact_observation(row.to_observation(self.clock.now_unix())),
+            ));
+        }
+
+        self.invalidate_k8s_read_cache(&row.job_name);
+
+        if row.job_uid.is_none() {
+            match self
+                .backend
+                .get_job_for(MissionRequestPurpose::Mutation, &row.job_name)
+                .await
+            {
+                Ok(Some(job)) => {
+                    row = self.store.record_job_created(
+                        row.operation_id,
+                        self.installation_id,
+                        self.tenant_id,
+                        &identity.credential_id,
+                        &job.job_uid,
+                        &job.resource_version,
+                        self.clock.now_unix(),
+                    )?;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    return Err(AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable));
+                }
+            }
+        }
+
+        let absence_confirmed = if let Some(job_uid) = row.job_uid.clone() {
+            match self
+                .backend
+                .delete_job_with_uid(&row.job_name, &job_uid)
+                .await
+            {
+                Ok(DeleteJobOutcome::Deleted | DeleteJobOutcome::AlreadyAbsent) => {
+                    self.store.mark_delete_accepted(
+                        operation_id,
+                        self.installation_id,
+                        self.tenant_id,
+                        &identity.credential_id,
+                        self.clock.now_unix(),
+                    )?;
+                    let current_job = self
+                        .backend
+                        .get_job_for(MissionRequestPurpose::Mutation, &row.job_name)
+                        .await
+                        .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+                    let orig_pods = self
+                        .backend
+                        .observe_job_pods_for(
+                            MissionRequestPurpose::Mutation,
+                            &row.job_name,
+                            &job_uid,
+                        )
+                        .await
+                        .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+                    let orig_job_gone = current_job
+                        .as_ref()
+                        .is_none_or(|observed| observed.job_uid != job_uid);
+                    orig_job_gone && orig_pods.is_empty()
+                }
+                Ok(DeleteJobOutcome::PreconditionConflict) => {
+                    let current_job = self
+                        .backend
+                        .get_job_for(MissionRequestPurpose::Mutation, &row.job_name)
+                        .await
+                        .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+                    let orig_pods = self
+                        .backend
+                        .observe_job_pods_for(
+                            MissionRequestPurpose::Mutation,
+                            &row.job_name,
+                            &job_uid,
+                        )
+                        .await
+                        .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+                    let orig_job_gone = current_job
+                        .as_ref()
+                        .is_none_or(|observed| observed.job_uid != job_uid);
+                    if orig_job_gone && orig_pods.is_empty() {
+                        true
+                    } else {
+                        return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+                    }
+                }
+                Err(_) => {
+                    return Err(AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable));
+                }
+            }
+        } else {
+            true
+        };
+
+        if absence_confirmed {
+            let confirmed = self.store.confirm_suspended_for_approval(
+                operation_id,
+                self.installation_id,
+                self.tenant_id,
+                &identity.credential_id,
+                self.clock.now_unix(),
+            )?;
+            return Ok((
+                StatusCode::OK,
+                self.redact_observation(confirmed.to_observation(self.clock.now_unix())),
+            ));
+        }
+
+        let mut obs = self.redact_observation(row.to_observation(self.clock.now_unix()));
+        obs.state = MissionOperationStateV1::Accepted;
+        obs.accepted = false;
+        let status = if replayed {
+            StatusCode::OK
+        } else {
+            StatusCode::ACCEPTED
+        };
+        Ok((status, obs))
+    }
+
+    /// Resume a `SUSPENDED_FOR_APPROVAL` mission on a brand-new ephemeral Pod 2
+    /// (`unleash worker resume`), verifying non-revocation, non-expiration, exact
+    /// approval digest & checkpoint equality, acquiring a fresh quota slot, and
+    /// enforcing at-most-once resume idempotency and `pod2_uid != pod1_uid`.
+    pub async fn resume_mission_operation(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        suspended_operation_id: Uuid,
+        req: MissionResumeRequestV1,
+    ) -> std::result::Result<(StatusCode, MissionObservationV1), AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_operate_mission() {
+            self.record_auth_refusal(
+                "auth.refused.forbidden",
+                &identity.credential_id,
+                "POST",
+                "resume",
+                "role_forbidden",
+            );
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if suspended_operation_id.is_nil() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+        }
+        req.validate(suspended_operation_id)
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+        let resume_request_sha256 = canonical_json_sha256(&req)
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+
+        // Fast idempotent replay check on `resume_operation_id`.
+        if let Some(existing_op2) = self.store.get_operation(
+            self.installation_id,
+            self.tenant_id,
+            req.resume_operation_id,
+        )? {
+            if existing_op2.resumed_from_operation_id != Some(suspended_operation_id)
+                || existing_op2.request_sha256 != resume_request_sha256
+            {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+            }
+            return self
+                .handle_existing_mission_replay(existing_op2, identity)
+                .await;
+        }
+
+        let op1 = self
+            .store
+            .get_operation(self.installation_id, self.tenant_id, suspended_operation_id)?
+            .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::NotFound))?;
+
+        let now = self.clock.now_unix();
+        if self.store.is_mission_revoked(op1.mission_id)?
+            || op1.revoked_at.is_some()
+            || op1.cancel_requested
+            || op1.remove_requested
+            || op1.terminal
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        }
+        if op1.state != MissionOperationStateV1::SuspendedForApproval
+            || !op1.cleanup_confirmed
+            || !op1.resources_absent
+            || op1.quota_held
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        }
+        if now >= req.expires_at {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+
+        let Some(profile) = MissionResourceProfileV1::from_profile_name(&op1.request.profile)
+        else {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+        };
+        let Some(image_ref) = self
+            .allowed_images
+            .get(&op1.request.mission.image_digest)
+            .cloned()
+        else {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        };
+
+        let policy_obs = self.evaluate_policy_state(now, false)?;
+        if policy_obs.replica_divergent
+            || !policy_obs.fresh
+            || self.policy_handle.load_checked().is_err()
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::PolicyDivergent));
+        }
+        if policy_obs.policy_generation != req.expected_policy_generation
+            || policy_obs.content_sha256 != req.policy_digest
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        }
+
+        let verified_rc = self
+            .verify_sandbox_for_mission(
+                profile,
+                req.resume_operation_id,
+                &op1.request.profile,
+                identity,
+            )
+            .await?;
+
+        let now_after_rc = self.clock.now_unix();
+        if now_after_rc >= req.expires_at {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+
+        let next_generation = op1
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        let job_name =
+            deterministic_job_name(op1.mission_id, req.resume_attempt_id, next_generation);
+
+        let reserved_op2 = match self.store.reserve_mission_resume(
+            self.installation_id,
+            self.tenant_id,
+            &identity.credential_id,
+            suspended_operation_id,
+            &req,
+            &resume_request_sha256,
+            policy_obs.policy_generation,
+            self.backend.cluster_id(),
+            self.backend.namespace(),
+            &job_name,
+            self.max_active_missions,
+            now_after_rc,
+        )? {
+            ReserveMissionOutcome::Existing(existing) => {
+                return self
+                    .handle_existing_mission_replay(existing, identity)
+                    .await;
+            }
+            ReserveMissionOutcome::Reserved(row) => row,
+        };
+
+        self.dispatch_job_creation(reserved_op2, profile, image_ref, verified_rc, identity)
+            .await
+    }
+
+    /// Real kill-switch handler: durably revokes `mission_id`, actively stops and
+    /// deletes any live Kubernetes Job/Pod for that mission, and confirms absence.
+    pub async fn kill_switch_revoke_mission(
+        &self,
+        mission_id: Uuid,
+        revocation_id: &str,
+        actor_id: &str,
+        reason: &str,
+    ) -> std::result::Result<KillSwitchMissionReport, AifmServiceError> {
+        let now = self.clock.now_unix();
+        let affected = self.store.record_kill_switch_revocation_for_mission(
+            self.installation_id,
+            self.tenant_id,
+            mission_id,
+            revocation_id,
+            actor_id,
+            reason,
+            now,
+        )?;
+        self.kill_switch_delete_operations(vec![mission_id], affected, actor_id)
+            .await
+    }
+
+    /// Real kill-switch handler for a tenant-scoped revocation: durably revokes
+    /// every active/suspended mission in this installation and actively stops &
+    /// deletes every live Kubernetes Job/Pod.
+    pub async fn kill_switch_revoke_all_active(
+        &self,
+        revocation_id: &str,
+        actor_id: &str,
+        reason: &str,
+    ) -> std::result::Result<KillSwitchMissionReport, AifmServiceError> {
+        let now = self.clock.now_unix();
+        let affected = self.store.record_kill_switch_revocation_all_active(
+            self.installation_id,
+            self.tenant_id,
+            revocation_id,
+            actor_id,
+            reason,
+            now,
+        )?;
+        let mut mission_ids: Vec<Uuid> = affected.iter().map(|r| r.mission_id).collect();
+        mission_ids.sort();
+        mission_ids.dedup();
+        self.kill_switch_delete_operations(mission_ids, affected, actor_id)
+            .await
+    }
+
+    /// Resolve a `mission_id`, `operation_id`, `pod_uid`, or `job_name` identifier
+    /// from a GuardPort subject revocation and apply the live kill-switch.
+    pub async fn kill_switch_revoke_by_identifier(
+        &self,
+        identifier: &str,
+        revocation_id: &str,
+        actor_id: &str,
+        reason: &str,
+    ) -> std::result::Result<KillSwitchMissionReport, AifmServiceError> {
+        let mission_ids = self.store.find_mission_ids_for_identifier(
+            self.installation_id,
+            self.tenant_id,
+            identifier,
+        )?;
+        let mut report = KillSwitchMissionReport {
+            cleanup_confirmed: true,
+            ..Default::default()
+        };
+        for mid in mission_ids {
+            let sub = self
+                .kill_switch_revoke_mission(mid, revocation_id, actor_id, reason)
+                .await?;
+            report.revoked_mission_ids.extend(sub.revoked_mission_ids);
+            report
+                .affected_operation_ids
+                .extend(sub.affected_operation_ids);
+            report.deleted_job_names.extend(sub.deleted_job_names);
+            report.pod_uids.extend(sub.pod_uids);
+            report.cleanup_confirmed &= sub.cleanup_confirmed;
+        }
+        Ok(report)
+    }
+
+    async fn kill_switch_delete_operations(
+        &self,
+        mission_ids: Vec<Uuid>,
+        affected: Vec<MissionOperationRow>,
+        actor_id: &str,
+    ) -> std::result::Result<KillSwitchMissionReport, AifmServiceError> {
+        let mut report = KillSwitchMissionReport {
+            revoked_mission_ids: mission_ids,
+            cleanup_confirmed: true,
+            ..Default::default()
+        };
+        for mut row in affected {
+            report.affected_operation_ids.push(row.operation_id);
+            if let Some(pod_uid) = &row.pod_uid {
+                report.pod_uids.push(pod_uid.clone());
+            }
+            self.invalidate_k8s_read_cache(&row.job_name);
+            if row.job_uid.is_none()
+                && let Ok(Some(job)) = self
+                    .backend
+                    .get_job_for(MissionRequestPurpose::Mutation, &row.job_name)
+                    .await
+            {
+                row = self.store.record_job_created(
+                    row.operation_id,
+                    self.installation_id,
+                    self.tenant_id,
+                    actor_id,
+                    &job.job_uid,
+                    &job.resource_version,
+                    self.clock.now_unix(),
+                )?;
+            }
+            if let Some(job_uid) = row.job_uid.clone() {
+                match self
+                    .backend
+                    .delete_job_with_uid(&row.job_name, &job_uid)
+                    .await
+                {
+                    Ok(DeleteJobOutcome::Deleted | DeleteJobOutcome::AlreadyAbsent) => {
+                        report.deleted_job_names.push(row.job_name.clone());
+                        self.store.mark_delete_accepted(
+                            row.operation_id,
+                            self.installation_id,
+                            self.tenant_id,
+                            actor_id,
+                            self.clock.now_unix(),
+                        )?;
+                        row.delete_accepted = true;
+                    }
+                    Ok(DeleteJobOutcome::PreconditionConflict) => {
+                        self.store.mark_delete_accepted(
+                            row.operation_id,
+                            self.installation_id,
+                            self.tenant_id,
+                            actor_id,
+                            self.clock.now_unix(),
+                        )?;
+                        row.delete_accepted = true;
+                    }
+                    Err(_) => {
+                        report.cleanup_confirmed = false;
+                        continue;
+                    }
+                }
+            } else {
+                self.store.mark_delete_accepted(
+                    row.operation_id,
+                    self.installation_id,
+                    self.tenant_id,
+                    actor_id,
+                    self.clock.now_unix(),
+                )?;
+                row.delete_accepted = true;
+            }
+            match self
+                .reconcile(row, actor_id, MissionRequestPurpose::Mutation, false)
+                .await
+            {
+                Ok(obs) => {
+                    if !obs.cleanup_confirmed || !obs.resources_absent {
+                        report.cleanup_confirmed = false;
+                    }
+                }
+                Err(_) => {
+                    report.cleanup_confirmed = false;
+                }
+            }
+        }
+        Ok(report)
+    }
+
     pub async fn reconcile_operation_row(
         &self,
         row: MissionOperationRow,
@@ -1723,6 +2220,15 @@ impl AifmService {
         use_read_cache: bool,
     ) -> std::result::Result<MissionObservationV1, AifmServiceError> {
         if row.terminal && row.cleanup_confirmed && row.resources_absent && !row.quota_held {
+            return Ok(self.redact_observation(row.to_observation(self.clock.now_unix())));
+        }
+        if row.state == MissionOperationStateV1::SuspendedForApproval
+            && row.cleanup_confirmed
+            && row.resources_absent
+            && !row.quota_held
+            && !row.cancel_requested
+            && !row.remove_requested
+        {
             return Ok(self.redact_observation(row.to_observation(self.clock.now_unix())));
         }
 
@@ -1884,6 +2390,24 @@ impl AifmService {
             .map(|j| j.resource_version.clone())
             .or_else(|| row.job_resource_version.clone());
 
+        // Confirmed absence after pending suspend_for_approval -> finalize SuspendedForApproval
+        // and release quota immediately.
+        if row.approval_checkpoint.is_some()
+            && !row.cancel_requested
+            && !row.remove_requested
+            && job_uid_absent
+            && pods.is_empty()
+        {
+            let confirmed = self.store.confirm_suspended_for_approval(
+                row.operation_id,
+                self.installation_id,
+                self.tenant_id,
+                actor_id,
+                now,
+            )?;
+            return Ok(self.redact_observation(confirmed.to_observation(now)));
+        }
+
         // Confirmed absence after accepted UID-preconditioned remove -> release quota ONLY now!
         if row.remove_requested && row.delete_accepted && job_uid_absent && pods.is_empty() {
             let updated = self
@@ -1991,7 +2515,30 @@ impl AifmService {
             };
             next_identity = Some(workload_identity);
 
-            if !sa_matches || !image_matches {
+            if row
+                .previous_pod_uid
+                .as_deref()
+                .is_some_and(|prev| prev == pod.pod_uid)
+            {
+                // HREQ-28 invariant: resumed Pod 2 MUST have a brand-new distinct Pod UID (`pod2_uid != pod1_uid`).
+                next_accepted = false;
+                next_state = MissionOperationStateV1::Failed;
+                terminal = true;
+                terminal_reason = Some("pod_uid_reused_across_resume".into());
+                if revocation_reason.is_none() {
+                    revocation_reason = Some("pod_uid_reused_across_resume".into());
+                    revoked_at = Some(now);
+                }
+                if !row.terminal {
+                    audit_kind = Some("mission.pod.resume_uid_reuse_refused".into());
+                    audit_payload = json!({
+                        "operation_id": row.operation_id,
+                        "mission_id": row.mission_id,
+                        "resumed_from_operation_id": row.resumed_from_operation_id,
+                        "reused_pod_uid": pod.pod_uid,
+                    });
+                }
+            } else if !sa_matches || !image_matches {
                 next_accepted = false;
                 next_state = MissionOperationStateV1::Failed;
                 terminal = true;
@@ -2132,10 +2679,10 @@ impl AifmService {
                 terminal,
                 terminal_reason,
                 resources_absent: job_uid_absent && pods.is_empty(),
-                cleanup_confirmed: false,
+                cleanup_confirmed: row.cleanup_confirmed && job_uid_absent && pods.is_empty(),
                 revocation_reason,
                 revoked_at,
-                quota_held: true,
+                quota_held: row.quota_held,
                 audit_kind,
                 audit_payload,
             })?;

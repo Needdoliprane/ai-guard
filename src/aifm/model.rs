@@ -13,6 +13,9 @@ pub const MISSION_OBSERVATION_V1: &str = "ai-guard.mission-observation.v1";
 pub const MISSION_ADMISSION_V1: &str = "ai-guard.mission-admission.v1";
 pub const MISSION_CANCEL_REQUEST_V1: &str = "ai-guard.mission-cancel-request.v1";
 pub const MISSION_REMOVE_REQUEST_V1: &str = "ai-guard.mission-remove-request.v1";
+pub const MISSION_SUSPEND_FOR_APPROVAL_REQUEST_V1: &str =
+    "ai-guard.mission-suspend-for-approval-request.v1";
+pub const MISSION_RESUME_REQUEST_V1: &str = "ai-guard.mission-resume-request.v1";
 pub const AIFM_ERROR_V1: &str = "ai-guard.aifm-error.v1";
 
 pub fn valid_sha256_prefixed(value: &str) -> bool {
@@ -261,6 +264,7 @@ pub struct WorkloadIdentityV1 {
 pub enum MissionOperationStateV1 {
     Accepted,
     PodObserved,
+    SuspendedForApproval,
     Refused,
     Failed,
     Cancelled,
@@ -272,6 +276,7 @@ impl MissionOperationStateV1 {
         match self {
             Self::Accepted => "accepted",
             Self::PodObserved => "pod_observed",
+            Self::SuspendedForApproval => "suspended_for_approval",
             Self::Refused => "refused",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -283,6 +288,7 @@ impl MissionOperationStateV1 {
         match value {
             "accepted" => Some(Self::Accepted),
             "pod_observed" => Some(Self::PodObserved),
+            "suspended_for_approval" => Some(Self::SuspendedForApproval),
             "refused" => Some(Self::Refused),
             "failed" => Some(Self::Failed),
             "cancelled" => Some(Self::Cancelled),
@@ -290,6 +296,23 @@ impl MissionOperationStateV1 {
             _ => None,
         }
     }
+}
+
+/// Durable checkpoint & Pod 1 destruction proof recorded when a mission enters
+/// `SUSPENDED_FOR_APPROVAL` (`HREQ-28`) awaiting `AIFM C15` human approval.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MissionApprovalCheckpointV1 {
+    pub approval_request_id: String,
+    pub approval_digest: String,
+    pub checkpoint_sha256: String,
+    pub checkpoint_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod1_uid: Option<String>,
+    pub pod1_destruction_confirmed: bool,
+    pub suspended_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -325,6 +348,16 @@ pub struct MissionObservationV1 {
     pub cleanup_confirmed: bool,
     pub revocation_reason: Option<String>,
     pub revoked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_checkpoint: Option<MissionApprovalCheckpointV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_from_operation_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_pod_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_operation_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<String>,
 }
 
 /// Wire projection served by the installation-scoped mission admission endpoint.
@@ -350,6 +383,10 @@ pub struct MissionAdmissionViewV1 {
     pub observed_at: i64,
     pub revocation_reason: Option<String>,
     pub revoked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_from_operation_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_pod_uid: Option<String>,
 }
 
 impl From<MissionObservationV1> for MissionAdmissionViewV1 {
@@ -374,6 +411,8 @@ impl From<MissionObservationV1> for MissionAdmissionViewV1 {
             observed_at: value.observed_at,
             revocation_reason: value.revocation_reason,
             revoked_at: value.revoked_at,
+            resumed_from_operation_id: value.resumed_from_operation_id,
+            previous_pod_uid: value.previous_pod_uid,
         }
     }
 }
@@ -412,6 +451,135 @@ impl MissionMutationRequestV1 {
             && !valid_nonempty_text(reason, 256)
         {
             return Err("invalid mutation reason");
+        }
+        Ok(())
+    }
+}
+
+/// Closed request to suspend an active mission attempt into `SUSPENDED_FOR_APPROVAL`,
+/// immediately destroy Pod 1 / Job 1, release tenant quota, and persist the durable
+/// checkpoint bound to `GuardPort v1.1 (approval_v1)` / `AIFM C15`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MissionSuspendForApprovalRequestV1 {
+    pub schema_version: String,
+    pub request_id: Uuid,
+    pub expected_generation: u64,
+    pub job_uid: Option<String>,
+    pub pod_uid: Option<String>,
+    pub approval_request_id: String,
+    pub approval_digest: String,
+    pub checkpoint_sha256: String,
+    pub checkpoint_generation: u64,
+    #[serde(default)]
+    pub approval_expires_at: Option<i64>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl MissionSuspendForApprovalRequestV1 {
+    pub fn validate(&self, operation_id: Uuid) -> Result<(), &'static str> {
+        if self.schema_version != MISSION_SUSPEND_FOR_APPROVAL_REQUEST_V1 {
+            return Err("invalid suspend_for_approval schema_version");
+        }
+        if self.request_id.is_nil() || self.request_id == operation_id {
+            return Err("suspend request_id must be a distinct non-nil UUID");
+        }
+        if !valid_positive_i64(self.expected_generation) {
+            return Err("invalid expected_generation");
+        }
+        for uid in [&self.job_uid, &self.pod_uid].into_iter().flatten() {
+            if !Uuid::parse_str(uid)
+                .is_ok_and(|parsed| !parsed.is_nil() && parsed.to_string() == *uid)
+            {
+                return Err("invalid resource UID");
+            }
+        }
+        if !valid_nonempty_text(&self.approval_request_id, 256) {
+            return Err("invalid approval_request_id");
+        }
+        if !valid_sha256_prefixed(&self.approval_digest) {
+            return Err("invalid approval_digest");
+        }
+        if !valid_sha256_prefixed(&self.checkpoint_sha256) {
+            return Err("invalid checkpoint_sha256");
+        }
+        if !valid_positive_i64(self.checkpoint_generation) {
+            return Err("invalid checkpoint_generation");
+        }
+        if let Some(exp) = self.approval_expires_at
+            && exp <= 0
+        {
+            return Err("invalid approval_expires_at");
+        }
+        if let Some(reason) = &self.reason
+            && !valid_nonempty_text(reason, 256)
+        {
+            return Err("invalid suspension reason");
+        }
+        Ok(())
+    }
+}
+
+/// Closed request to resume a `SUSPENDED_FOR_APPROVAL` mission on a brand-new
+/// ephemeral Pod 2 (`unleash worker resume`) after verified `AIFM C15` approval.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MissionResumeRequestV1 {
+    pub schema_version: String,
+    pub resume_operation_id: Uuid,
+    pub resume_attempt_id: Uuid,
+    pub expected_generation: u64,
+    pub expected_policy_generation: u64,
+    pub policy_digest: String,
+    pub approval_request_id: String,
+    pub approval_digest: String,
+    pub approval_id: String,
+    pub approver_id: String,
+    pub approved_at: i64,
+    pub checkpoint_sha256: String,
+    pub checkpoint_generation: u64,
+    pub expires_at: i64,
+}
+
+impl MissionResumeRequestV1 {
+    pub fn validate(&self, suspended_operation_id: Uuid) -> Result<(), &'static str> {
+        if self.schema_version != MISSION_RESUME_REQUEST_V1 {
+            return Err("invalid resume schema_version");
+        }
+        if self.resume_operation_id.is_nil() || self.resume_operation_id == suspended_operation_id {
+            return Err("resume_operation_id must be a distinct non-nil UUID");
+        }
+        if self.resume_attempt_id.is_nil() {
+            return Err("resume_attempt_id must be non-nil");
+        }
+        if !valid_positive_i64(self.expected_generation)
+            || !valid_positive_i64(self.expected_policy_generation)
+        {
+            return Err("invalid generation bound");
+        }
+        if !valid_sha256_prefixed(&self.policy_digest) {
+            return Err("invalid policy_digest");
+        }
+        if !valid_nonempty_text(&self.approval_request_id, 256) {
+            return Err("invalid approval_request_id");
+        }
+        if !valid_sha256_prefixed(&self.approval_digest) {
+            return Err("invalid approval_digest");
+        }
+        if !valid_nonempty_text(&self.approval_id, 256)
+            || !valid_nonempty_text(&self.approver_id, 256)
+        {
+            return Err("invalid approval_id or approver_id");
+        }
+        if self.approved_at <= 0 || self.expires_at <= 0 {
+            return Err("invalid approved_at or expires_at");
+        }
+        if !valid_sha256_prefixed(&self.checkpoint_sha256) {
+            return Err("invalid checkpoint_sha256");
+        }
+        if !valid_positive_i64(self.checkpoint_generation) {
+            return Err("invalid checkpoint_generation");
         }
         Ok(())
     }

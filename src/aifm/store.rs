@@ -7,10 +7,12 @@
 //! `aifm_audit_events` log whose payloads are passed through `Redactor`.
 use crate::{
     aifm::model::{
-        AifmErrorCodeV1, MISSION_OBSERVATION_V1, MissionMutationRequestV1, MissionObservationV1,
-        MissionOperationRequestV1, MissionOperationStateV1, POLICY_ACTIVATION_OBSERVATION_V1,
-        POLICY_REVISION_OBSERVATION_V1, PolicyActivationObservationV1, PolicyActivationRequestV1,
-        PolicyRevisionObservationV1, PutPolicyRevisionRequestV1, WorkloadIdentityV1,
+        AifmErrorCodeV1, MISSION_OBSERVATION_V1, MissionApprovalCheckpointV1,
+        MissionMutationRequestV1, MissionObservationV1, MissionOperationRequestV1,
+        MissionOperationStateV1, MissionResumeRequestV1, MissionSuspendForApprovalRequestV1,
+        POLICY_ACTIVATION_OBSERVATION_V1, POLICY_REVISION_OBSERVATION_V1,
+        PolicyActivationObservationV1, PolicyActivationRequestV1, PolicyRevisionObservationV1,
+        PutPolicyRevisionRequestV1, WorkloadIdentityV1,
     },
     control_fs,
     redaction::Redactor,
@@ -118,6 +120,11 @@ CREATE TABLE mission_operations (
     created_at INTEGER NOT NULL,
     observed_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
+    approval_checkpoint_json TEXT,
+    resumed_from_operation_id TEXT,
+    previous_pod_uid TEXT,
+    resume_operation_id TEXT,
+    execution_mode TEXT,
     UNIQUE (mission_id, attempt_id)
 );
 
@@ -149,6 +156,17 @@ CREATE TABLE mission_mutations (
     action TEXT NOT NULL,
     request_sha256 TEXT NOT NULL,
     recorded_at INTEGER NOT NULL
+);
+
+CREATE TABLE revoked_missions (
+    mission_id TEXT PRIMARY KEY,
+    installation_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    revocation_id TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    revoked_at INTEGER NOT NULL,
+    audit_seq INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE aifm_audit_events (
@@ -261,6 +279,11 @@ pub struct MissionOperationRow {
     pub created_at: i64,
     pub observed_at: i64,
     pub expires_at: i64,
+    pub approval_checkpoint: Option<MissionApprovalCheckpointV1>,
+    pub resumed_from_operation_id: Option<Uuid>,
+    pub previous_pod_uid: Option<String>,
+    pub resume_operation_id: Option<Uuid>,
+    pub execution_mode: Option<String>,
 }
 
 impl MissionOperationRow {
@@ -296,6 +319,11 @@ impl MissionOperationRow {
             cleanup_confirmed: self.cleanup_confirmed,
             revocation_reason: self.revocation_reason.clone(),
             revoked_at: self.revoked_at,
+            approval_checkpoint: self.approval_checkpoint.clone(),
+            resumed_from_operation_id: self.resumed_from_operation_id,
+            previous_pod_uid: self.previous_pod_uid.clone(),
+            resume_operation_id: self.resume_operation_id,
+            execution_mode: self.execution_mode.clone(),
         }
     }
 }
@@ -1108,6 +1136,19 @@ impl AifmStore {
             ));
         }
 
+        let mission_revoked: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM revoked_missions WHERE mission_id = ?1)",
+                params![req.mission.mission_id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|_| AifmStoreError::Unavailable("query revoked_missions failed".into()))?;
+        if mission_revoked {
+            return Err(AifmStoreError::Conflict(
+                "mission_id has been revoked by kill-switch".into(),
+            ));
+        }
+
         // 11-002: Enforce uniqueness on (mission_id, attempt_id) AND ensure no
         // other active/non-terminal (or quota-holding) attempt exists for mission_id.
         let attempt_exists: Option<String> = tx
@@ -1617,12 +1658,920 @@ impl AifmStore {
         )
         .map_err(|_| AifmStoreError::Unavailable("revoke mission admissions failed".into()))?;
 
+        if action == "cancel" {
+            tx.execute(
+                "INSERT OR REPLACE INTO revoked_missions (
+                    mission_id, installation_id, tenant_id, revocation_id,
+                    actor_id, reason, revoked_at, audit_seq
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    existing.mission_id.to_string(),
+                    installation_id.to_string(),
+                    tenant_id.to_string(),
+                    format!("aifm-cancel-{}", req.request_id),
+                    actor_id,
+                    revocation_reason,
+                    now_unix,
+                    audit_seq,
+                ],
+            )
+            .map_err(|_| AifmStoreError::Unavailable("insert revoked_missions failed".into()))?;
+        }
+
         let updated =
             load_operation_tx(&tx, &operation_id.to_string())?.ok_or(AifmStoreError::NotFound)?;
         tx.commit()
             .map_err(|_| AifmStoreError::Unavailable("commit mutation failed".into()))?;
         self.record_audit_high_water(audit_seq);
         Ok(RecordMutationOutcome::Recorded(updated))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_suspend_for_approval_request(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        actor_id: &str,
+        operation_id: Uuid,
+        req: &MissionSuspendForApprovalRequestV1,
+        request_sha256: &str,
+        now_unix: i64,
+    ) -> Result<RecordMutationOutcome, AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AifmStoreError::Unavailable("begin suspend tx failed".into()))?;
+
+        let existing = load_operation_tx(&tx, &operation_id.to_string())?
+            .filter(|row| row.installation_id == installation_id && row.tenant_id == tenant_id)
+            .ok_or(AifmStoreError::NotFound)?;
+
+        let prev_mutation: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT operation_id, action, request_sha256 FROM mission_mutations
+                 WHERE request_id = ?1",
+                params![req.request_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| AifmStoreError::Unavailable("query mission mutation failed".into()))?;
+
+        if let Some((prev_op, prev_action, prev_sha)) = prev_mutation {
+            if prev_op == operation_id.to_string()
+                && prev_action == "suspend_for_approval"
+                && prev_sha == request_sha256
+            {
+                tx.commit()
+                    .map_err(|_| AifmStoreError::Unavailable("commit failed".into()))?;
+                return Ok(RecordMutationOutcome::Replayed(existing));
+            }
+            return Err(AifmStoreError::Conflict(
+                "suspend request_id already used with divergent intent".into(),
+            ));
+        }
+
+        let mission_revoked: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM revoked_missions WHERE mission_id = ?1)",
+                params![existing.mission_id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|_| AifmStoreError::Unavailable("query revoked_missions failed".into()))?;
+        if mission_revoked
+            || existing.terminal
+            || existing.revoked_at.is_some()
+            || existing.cancel_requested
+            || existing.remove_requested
+        {
+            return Err(AifmStoreError::Conflict(
+                "cannot suspend a revoked or terminal mission".into(),
+            ));
+        }
+        if existing.state == MissionOperationStateV1::SuspendedForApproval
+            || existing.approval_checkpoint.is_some()
+        {
+            return Err(AifmStoreError::Conflict(
+                "mission is already suspended for approval".into(),
+            ));
+        }
+        if existing.generation != req.expected_generation {
+            return Err(AifmStoreError::Conflict(
+                "expected_generation does not match mission operation".into(),
+            ));
+        }
+        if let Some(expected_job_uid) = &req.job_uid
+            && existing.job_uid.as_deref() != Some(expected_job_uid.as_str())
+        {
+            return Err(AifmStoreError::Conflict(
+                "expected job_uid does not match observed Job UID".into(),
+            ));
+        }
+        if let Some(expected_pod_uid) = &req.pod_uid
+            && existing.pod_uid.as_deref() != Some(expected_pod_uid.as_str())
+        {
+            return Err(AifmStoreError::Conflict(
+                "expected pod_uid does not match observed Pod UID".into(),
+            ));
+        }
+
+        let checkpoint = MissionApprovalCheckpointV1 {
+            approval_request_id: self.redactor.text(&req.approval_request_id),
+            approval_digest: req.approval_digest.clone(),
+            checkpoint_sha256: req.checkpoint_sha256.clone(),
+            checkpoint_generation: req.checkpoint_generation,
+            approval_expires_at: req.approval_expires_at,
+            pod1_uid: existing.pod_uid.clone().or_else(|| req.pod_uid.clone()),
+            pod1_destruction_confirmed: false,
+            suspended_at: now_unix,
+        };
+        let checkpoint_json = serde_json::to_string(&checkpoint).map_err(|_| {
+            AifmStoreError::Unavailable("serialize approval checkpoint failed".into())
+        })?;
+
+        tx.execute(
+            "INSERT INTO mission_mutations (request_id, operation_id, action, request_sha256, recorded_at)
+             VALUES (?1, ?2, 'suspend_for_approval', ?3, ?4)",
+            params![
+                req.request_id.to_string(),
+                operation_id.to_string(),
+                request_sha256,
+                now_unix,
+            ],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("insert suspend mutation failed".into()))?;
+
+        let audit_seq = append_audit_event_tx(
+            &tx,
+            &self.redactor,
+            installation_id,
+            tenant_id,
+            actor_id,
+            "mission.suspend_for_approval.requested",
+            &json!({
+                "operation_id": operation_id,
+                "mission_id": existing.mission_id,
+                "request_id": req.request_id,
+                "approval_request_id": checkpoint.approval_request_id,
+                "approval_digest": checkpoint.approval_digest,
+                "checkpoint_sha256": checkpoint.checkpoint_sha256,
+                "checkpoint_generation": checkpoint.checkpoint_generation,
+                "pod1_uid": checkpoint.pod1_uid,
+            }),
+            now_unix,
+        )
+        .map_err(|_| AifmStoreError::Unavailable("append suspend audit failed".into()))?;
+
+        tx.execute(
+            "UPDATE mission_operations
+             SET accepted = 0,
+                 last_request_id = ?1,
+                 last_request_action = 'suspend_for_approval',
+                 approval_checkpoint_json = ?2,
+                 observed_at = ?3,
+                 audit_seq = MAX(audit_seq, ?4)
+             WHERE operation_id = ?5",
+            params![
+                req.request_id.to_string(),
+                checkpoint_json,
+                now_unix,
+                audit_seq,
+                operation_id.to_string(),
+            ],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("update suspend mission failed".into()))?;
+
+        tx.execute(
+            "UPDATE mission_admissions
+             SET active = 0,
+                 revoked_at = COALESCE(revoked_at, ?1),
+                 revocation_reason = COALESCE(revocation_reason, 'suspended_for_approval')
+             WHERE mission_id = ?2 AND active = 1",
+            params![now_unix, existing.mission_id.to_string()],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("close admission on suspend failed".into()))?;
+
+        let updated =
+            load_operation_tx(&tx, &operation_id.to_string())?.ok_or(AifmStoreError::NotFound)?;
+        tx.commit()
+            .map_err(|_| AifmStoreError::Unavailable("commit suspend failed".into()))?;
+        self.record_audit_high_water(audit_seq);
+        Ok(RecordMutationOutcome::Recorded(updated))
+    }
+
+    /// Persist confirmed Pod 1 / Job 1 destruction and immediately release the
+    /// tenant's active mission quota slot (`quota_held = 0`) while retaining the
+    /// durable `SUSPENDED_FOR_APPROVAL` checkpoint for Pod 2 resume.
+    #[allow(clippy::too_many_arguments)]
+    pub fn confirm_suspended_for_approval(
+        &self,
+        operation_id: Uuid,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        actor_id: &str,
+        now_unix: i64,
+    ) -> Result<MissionOperationRow, AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AifmStoreError::Unavailable("begin confirm suspend tx failed".into()))?;
+
+        let existing = load_operation_tx(&tx, &operation_id.to_string())?
+            .filter(|row| row.installation_id == installation_id && row.tenant_id == tenant_id)
+            .ok_or(AifmStoreError::NotFound)?;
+
+        let mut checkpoint = existing.approval_checkpoint.clone().ok_or_else(|| {
+            AifmStoreError::Conflict("mission has no pending approval checkpoint".into())
+        })?;
+        if existing.state == MissionOperationStateV1::SuspendedForApproval
+            && checkpoint.pod1_destruction_confirmed
+            && existing.resources_absent
+            && existing.cleanup_confirmed
+            && !existing.quota_held
+        {
+            tx.commit()
+                .map_err(|_| AifmStoreError::Unavailable("commit failed".into()))?;
+            return Ok(existing);
+        }
+        checkpoint.pod1_destruction_confirmed = true;
+        if checkpoint.pod1_uid.is_none() {
+            checkpoint.pod1_uid = existing.pod_uid.clone();
+        }
+        let checkpoint_json = serde_json::to_string(&checkpoint).map_err(|_| {
+            AifmStoreError::Unavailable("serialize approval checkpoint failed".into())
+        })?;
+
+        let audit_seq = append_audit_event_tx(
+            &tx,
+            &self.redactor,
+            installation_id,
+            tenant_id,
+            actor_id,
+            "mission.suspended_for_approval.confirmed",
+            &json!({
+                "operation_id": operation_id,
+                "mission_id": existing.mission_id,
+                "approval_request_id": checkpoint.approval_request_id,
+                "approval_digest": checkpoint.approval_digest,
+                "checkpoint_sha256": checkpoint.checkpoint_sha256,
+                "checkpoint_generation": checkpoint.checkpoint_generation,
+                "pod1_uid": checkpoint.pod1_uid,
+                "pod1_destruction_confirmed": true,
+                "quota_released": true,
+            }),
+            now_unix,
+        )
+        .map_err(|_| AifmStoreError::Unavailable("append confirm suspend audit failed".into()))?;
+
+        tx.execute(
+            "UPDATE mission_operations
+             SET state = 'suspended_for_approval',
+                 accepted = 0,
+                 delete_accepted = 1,
+                 resources_absent = 1,
+                 cleanup_confirmed = 1,
+                 quota_held = 0,
+                 approval_checkpoint_json = ?1,
+                 observed_at = ?2,
+                 audit_seq = MAX(audit_seq, ?3)
+             WHERE operation_id = ?4",
+            params![
+                checkpoint_json,
+                now_unix,
+                audit_seq,
+                operation_id.to_string(),
+            ],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("confirm suspended_for_approval failed".into()))?;
+
+        let updated =
+            load_operation_tx(&tx, &operation_id.to_string())?.ok_or(AifmStoreError::NotFound)?;
+        tx.commit()
+            .map_err(|_| AifmStoreError::Unavailable("commit confirm suspend failed".into()))?;
+        self.record_audit_high_water(audit_seq);
+        Ok(updated)
+    }
+
+    /// Atomically verify checkpoint/digest/non-revocation/non-expiration, enforce
+    /// at-most-once resume idempotency, acquire a fresh tenant quota slot, and
+    /// reserve a brand-new Pod 2 operation (`execution_mode = "resume"`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_mission_resume(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        actor_id: &str,
+        suspended_operation_id: Uuid,
+        req: &MissionResumeRequestV1,
+        resume_request_sha256: &str,
+        policy_generation: u64,
+        cluster_id: &str,
+        namespace: &str,
+        job_name: &str,
+        max_active_missions: u32,
+        now_unix: i64,
+    ) -> Result<ReserveMissionOutcome, AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AifmStoreError::Unavailable("begin resume tx failed".into()))?;
+
+        let op1 = load_operation_tx(&tx, &suspended_operation_id.to_string())?
+            .filter(|row| row.installation_id == installation_id && row.tenant_id == tenant_id)
+            .ok_or(AifmStoreError::NotFound)?;
+
+        // 1. Idempotent replay check on `resume_operation_id`.
+        if let Some(existing_op2) = load_operation_tx(&tx, &req.resume_operation_id.to_string())? {
+            if existing_op2.installation_id != installation_id
+                || existing_op2.tenant_id != tenant_id
+                || existing_op2.resumed_from_operation_id != Some(suspended_operation_id)
+            {
+                return Err(AifmStoreError::Conflict(
+                    "resume_operation_id already belongs to another operation".into(),
+                ));
+            }
+            if existing_op2.request_sha256 == resume_request_sha256 {
+                tx.commit()
+                    .map_err(|_| AifmStoreError::Unavailable("commit failed".into()))?;
+                return Ok(ReserveMissionOutcome::Existing(existing_op2));
+            }
+            return Err(AifmStoreError::Conflict(
+                "resume_operation_id already reserved with divergent payload".into(),
+            ));
+        }
+
+        // 2. Enforce at-most-once resume on `op1`.
+        if op1.resume_operation_id.is_some() {
+            return Err(AifmStoreError::Conflict(
+                "suspended mission was already resumed by another resume_operation_id".into(),
+            ));
+        }
+
+        // 3. Fail closed if mission was revoked, cancelled, removed, or terminated.
+        let mission_revoked: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM revoked_missions WHERE mission_id = ?1)",
+                params![op1.mission_id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|_| AifmStoreError::Unavailable("query revoked_missions failed".into()))?;
+        if mission_revoked
+            || op1.revoked_at.is_some()
+            || op1.cancel_requested
+            || op1.remove_requested
+            || op1.terminal
+        {
+            return Err(AifmStoreError::Conflict(
+                "cannot resume a revoked or terminated mission".into(),
+            ));
+        }
+
+        // 4. Require confirmed SUSPENDED_FOR_APPROVAL + Pod 1 destruction + released quota.
+        if op1.state != MissionOperationStateV1::SuspendedForApproval
+            || !op1.cleanup_confirmed
+            || !op1.resources_absent
+            || op1.quota_held
+        {
+            return Err(AifmStoreError::Conflict(
+                "mission is not suspended with confirmed Pod 1 destruction".into(),
+            ));
+        }
+
+        let Some(checkpoint) = op1.approval_checkpoint.clone() else {
+            return Err(AifmStoreError::Conflict(
+                "suspended mission has no durable approval checkpoint".into(),
+            ));
+        };
+        if !checkpoint.pod1_destruction_confirmed {
+            return Err(AifmStoreError::Conflict(
+                "Pod 1 destruction not yet confirmed".into(),
+            ));
+        }
+        if op1.generation != req.expected_generation {
+            return Err(AifmStoreError::Conflict(
+                "expected_generation does not match suspended mission".into(),
+            ));
+        }
+
+        // 5. Verify exact approval correlation, canonical digest, and checkpoint match.
+        let digest_match = crate::audit::constant_time_eq(
+            checkpoint.approval_digest.as_bytes(),
+            req.approval_digest.as_bytes(),
+        );
+        let ckpt_match = crate::audit::constant_time_eq(
+            checkpoint.checkpoint_sha256.as_bytes(),
+            req.checkpoint_sha256.as_bytes(),
+        );
+        if checkpoint.approval_request_id != req.approval_request_id
+            || !digest_match
+            || !ckpt_match
+            || checkpoint.checkpoint_generation != req.checkpoint_generation
+        {
+            let audit_seq = append_audit_event_tx(
+                &tx,
+                &self.redactor,
+                installation_id,
+                tenant_id,
+                actor_id,
+                "mission.resume.refused.mismatch",
+                &json!({
+                    "suspended_operation_id": suspended_operation_id,
+                    "resume_operation_id": req.resume_operation_id,
+                    "mission_id": op1.mission_id,
+                }),
+                now_unix,
+            )
+            .map_err(|_| {
+                AifmStoreError::Unavailable("append resume refusal audit failed".into())
+            })?;
+            tx.commit()
+                .map_err(|_| AifmStoreError::Unavailable("commit resume refusal failed".into()))?;
+            self.record_audit_high_water(audit_seq);
+            return Err(AifmStoreError::Conflict(
+                "approval request, canonical digest, or checkpoint mismatch".into(),
+            ));
+        }
+
+        // 6. Verify non-expiration.
+        if checkpoint
+            .approval_expires_at
+            .is_some_and(|exp| now_unix >= exp)
+            || now_unix >= req.expires_at
+        {
+            let audit_seq = append_audit_event_tx(
+                &tx,
+                &self.redactor,
+                installation_id,
+                tenant_id,
+                actor_id,
+                "mission.resume.refused.expired",
+                &json!({
+                    "suspended_operation_id": suspended_operation_id,
+                    "resume_operation_id": req.resume_operation_id,
+                    "mission_id": op1.mission_id,
+                }),
+                now_unix,
+            )
+            .map_err(|_| AifmStoreError::Unavailable("append resume expiry audit failed".into()))?;
+            tx.commit()
+                .map_err(|_| AifmStoreError::Unavailable("commit resume expiry failed".into()))?;
+            self.record_audit_high_water(audit_seq);
+            return Err(AifmStoreError::Conflict(
+                "approval window or resume deadline expired".into(),
+            ));
+        }
+
+        // 7. Distinct attempt_id required for Pod 2.
+        if req.resume_attempt_id == op1.request.mission.attempt_id {
+            return Err(AifmStoreError::Conflict(
+                "resume_attempt_id must be distinct from Pod 1 attempt_id".into(),
+            ));
+        }
+        let attempt_exists: Option<String> = tx
+            .query_row(
+                "SELECT operation_id FROM mission_operations
+                 WHERE mission_id = ?1 AND attempt_id = ?2",
+                params![
+                    op1.mission_id.to_string(),
+                    req.resume_attempt_id.to_string()
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| AifmStoreError::Unavailable("query resume attempt failed".into()))?;
+        if attempt_exists.is_some() {
+            return Err(AifmStoreError::Conflict(
+                "resume_attempt_id already reserved for this mission".into(),
+            ));
+        }
+
+        // 8. Acquire fresh quota slot for Pod 2.
+        let active_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM mission_operations
+                 WHERE installation_id = ?1 AND tenant_id = ?2 AND quota_held = 1",
+                params![installation_id.to_string(), tenant_id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|_| AifmStoreError::Unavailable("query active mission quota failed".into()))?;
+        if active_count >= i64::from(max_active_missions) {
+            let audit_seq = append_audit_event_tx(
+                &tx,
+                &self.redactor,
+                installation_id,
+                tenant_id,
+                actor_id,
+                "mission.resume.refused.quota",
+                &json!({
+                    "suspended_operation_id": suspended_operation_id,
+                    "resume_operation_id": req.resume_operation_id,
+                    "mission_id": op1.mission_id,
+                    "active_missions": active_count,
+                    "max_active_missions": max_active_missions,
+                }),
+                now_unix,
+            )
+            .map_err(|_| AifmStoreError::Unavailable("append resume quota audit failed".into()))?;
+            tx.commit()
+                .map_err(|_| AifmStoreError::Unavailable("commit resume quota failed".into()))?;
+            self.record_audit_high_water(audit_seq);
+            return Err(AifmStoreError::QuotaExceeded);
+        }
+
+        // 9. Build Pod 2 MissionOperationRequestV1 derived from op1 with incremented
+        // generation, fresh attempt_id, updated policy_digest and expires_at.
+        let next_generation = op1
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| AifmStoreError::Unavailable("generation overflow".into()))?;
+        let mut op2_req = op1.request.clone();
+        op2_req.operation_id = req.resume_operation_id;
+        op2_req.expected_policy_generation = req.expected_policy_generation;
+        op2_req.mission.attempt_id = req.resume_attempt_id;
+        op2_req.mission.generation = next_generation;
+        op2_req.mission.policy_digest = req.policy_digest.clone();
+        op2_req.mission.expires_at = req.expires_at;
+
+        let admission_id = Uuid::new_v4();
+        let op2_req_json = serde_json::to_string(&op2_req).map_err(|_| {
+            AifmStoreError::Unavailable("serialize resume op2 request failed".into())
+        })?;
+        let checkpoint_json = serde_json::to_string(&checkpoint)
+            .map_err(|_| AifmStoreError::Unavailable("serialize checkpoint failed".into()))?;
+        let prev_pod_uid = checkpoint.pod1_uid.clone().or_else(|| op1.pod_uid.clone());
+
+        let audit_seq = append_audit_event_tx(
+            &tx,
+            &self.redactor,
+            installation_id,
+            tenant_id,
+            actor_id,
+            "mission.resume.reserved",
+            &json!({
+                "suspended_operation_id": suspended_operation_id,
+                "resume_operation_id": req.resume_operation_id,
+                "mission_id": op1.mission_id,
+                "resume_attempt_id": req.resume_attempt_id,
+                "admission_id": admission_id,
+                "generation": next_generation,
+                "job_name": job_name,
+                "approval_request_id": req.approval_request_id,
+                "approval_digest": req.approval_digest,
+                "approval_id": req.approval_id,
+                "approver_id": req.approver_id,
+                "checkpoint_sha256": req.checkpoint_sha256,
+                "checkpoint_generation": req.checkpoint_generation,
+                "previous_pod_uid": prev_pod_uid,
+                "execution_mode": "resume",
+            }),
+            now_unix,
+        )
+        .map_err(|_| AifmStoreError::Unavailable("append resume audit failed".into()))?;
+
+        // Close op1 durably as resumed (at-most-once link to op2).
+        tx.execute(
+            "UPDATE mission_operations
+             SET terminal = 1,
+                 terminal_reason = 'resumed_for_approval',
+                 resume_operation_id = ?1,
+                 observed_at = ?2,
+                 audit_seq = MAX(audit_seq, ?3)
+             WHERE operation_id = ?4",
+            params![
+                req.resume_operation_id.to_string(),
+                now_unix,
+                audit_seq,
+                suspended_operation_id.to_string(),
+            ],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("close suspended op1 on resume failed".into()))?;
+
+        // Reserve fresh op2 with quota_held = 1 and previous_pod_uid binding.
+        tx.execute(
+            "INSERT INTO mission_operations (
+                operation_id, installation_id, tenant_id, mission_id, attempt_id, admission_id,
+                request_sha256, request_json, state, accepted, generation,
+                policy_generation, cluster_id, namespace, job_name,
+                last_request_id, last_request_action,
+                quota_held, audit_seq, created_at, observed_at, expires_at,
+                approval_checkpoint_json, resumed_from_operation_id, previous_pod_uid, execution_mode
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, 'accepted', 0, ?9,
+                ?10, ?11, ?12, ?13,
+                ?14, 'resume',
+                1, ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21, 'resume'
+            )",
+            params![
+                req.resume_operation_id.to_string(),
+                installation_id.to_string(),
+                tenant_id.to_string(),
+                op1.mission_id.to_string(),
+                req.resume_attempt_id.to_string(),
+                admission_id.to_string(),
+                resume_request_sha256,
+                op2_req_json,
+                next_generation as i64,
+                policy_generation as i64,
+                cluster_id,
+                namespace,
+                job_name,
+                req.resume_operation_id.to_string(),
+                audit_seq,
+                now_unix,
+                now_unix,
+                req.expires_at,
+                checkpoint_json,
+                suspended_operation_id.to_string(),
+                prev_pod_uid,
+            ],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("insert resumed mission operation failed".into()))?;
+
+        let op2 =
+            load_operation_tx(&tx, &req.resume_operation_id.to_string())?.ok_or_else(|| {
+                AifmStoreError::Unavailable("reload resumed mission operation failed".into())
+            })?;
+        tx.commit()
+            .map_err(|_| AifmStoreError::Unavailable("commit mission resume failed".into()))?;
+        self.record_audit_high_water(audit_seq);
+        Ok(ReserveMissionOutcome::Reserved(op2))
+    }
+
+    /// Durably record a kill-switch revocation for `mission_id` and return all
+    /// live operations for that mission requiring immediate Kubernetes deletion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_kill_switch_revocation_for_mission(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        mission_id: Uuid,
+        revocation_id: &str,
+        actor_id: &str,
+        reason: &str,
+        now_unix: i64,
+    ) -> Result<Vec<MissionOperationRow>, AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AifmStoreError::Unavailable("begin kill-switch tx failed".into()))?;
+
+        let safe_reason = self.redactor.text(reason);
+        let safe_actor = self.redactor.text(actor_id);
+        let safe_rev_id = self.redactor.text(revocation_id);
+
+        let audit_seq = append_audit_event_tx(
+            &tx,
+            &self.redactor,
+            installation_id,
+            tenant_id,
+            &safe_actor,
+            "mission.kill_switch.revoked",
+            &json!({
+                "mission_id": mission_id,
+                "revocation_id": safe_rev_id,
+                "reason": safe_reason,
+            }),
+            now_unix,
+        )
+        .map_err(|_| AifmStoreError::Unavailable("append kill-switch audit failed".into()))?;
+
+        tx.execute(
+            "INSERT OR REPLACE INTO revoked_missions (
+                mission_id, installation_id, tenant_id, revocation_id,
+                actor_id, reason, revoked_at, audit_seq
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                mission_id.to_string(),
+                installation_id.to_string(),
+                tenant_id.to_string(),
+                safe_rev_id,
+                safe_actor,
+                safe_reason,
+                now_unix,
+                audit_seq,
+            ],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("upsert revoked_missions failed".into()))?;
+
+        let op_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT operation_id FROM mission_operations
+                     WHERE mission_id = ?1 AND installation_id = ?2 AND tenant_id = ?3
+                       AND (terminal = 0 OR quota_held = 1)",
+                )
+                .map_err(|_| {
+                    AifmStoreError::Unavailable("prepare kill-switch ops failed".into())
+                })?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        mission_id.to_string(),
+                        installation_id.to_string(),
+                        tenant_id.to_string(),
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(|_| AifmStoreError::Unavailable("query kill-switch ops failed".into()))?;
+            let mut ids = Vec::new();
+            for item in rows {
+                ids.push(item.map_err(|_| {
+                    AifmStoreError::Unavailable("read kill-switch op id failed".into())
+                })?);
+            }
+            ids
+        };
+
+        tx.execute(
+            "UPDATE mission_admissions
+             SET active = 0,
+                 revoked_at = COALESCE(revoked_at, ?1),
+                 revocation_reason = COALESCE(revocation_reason, ?2)
+             WHERE mission_id = ?3 AND active = 1",
+            params![now_unix, safe_reason, mission_id.to_string()],
+        )
+        .map_err(|_| {
+            AifmStoreError::Unavailable("revoke admissions on kill-switch failed".into())
+        })?;
+
+        let mut affected = Vec::new();
+        for op_id in op_ids {
+            let Some(existing) = load_operation_tx(&tx, &op_id)? else {
+                continue;
+            };
+            if existing.state == MissionOperationStateV1::SuspendedForApproval
+                && existing.resources_absent
+                && existing.cleanup_confirmed
+            {
+                // Pod 1 was already destroyed; finalize immediately as Cancelled + revoked.
+                tx.execute(
+                    "UPDATE mission_operations
+                     SET state = 'cancelled',
+                         accepted = 0,
+                         cancel_requested = 1,
+                         terminal = 1,
+                         terminal_reason = 'revoked_by_kill_switch',
+                         revocation_reason = COALESCE(revocation_reason, ?1),
+                         revoked_at = COALESCE(revoked_at, ?2),
+                         quota_held = 0,
+                         observed_at = ?3,
+                         audit_seq = MAX(audit_seq, ?4)
+                     WHERE operation_id = ?5",
+                    params![safe_reason, now_unix, now_unix, audit_seq, op_id],
+                )
+                .map_err(|_| {
+                    AifmStoreError::Unavailable("cancel suspended op on kill-switch failed".into())
+                })?;
+            } else {
+                tx.execute(
+                    "UPDATE mission_operations
+                     SET accepted = 0,
+                         cancel_requested = 1,
+                         remove_requested = 1,
+                         revocation_reason = COALESCE(revocation_reason, ?1),
+                         revoked_at = COALESCE(revoked_at, ?2),
+                         observed_at = ?3,
+                         audit_seq = MAX(audit_seq, ?4)
+                     WHERE operation_id = ?5",
+                    params![safe_reason, now_unix, now_unix, audit_seq, op_id],
+                )
+                .map_err(|_| {
+                    AifmStoreError::Unavailable("mark active op on kill-switch failed".into())
+                })?;
+                if let Some(updated) = load_operation_tx(&tx, &op_id)? {
+                    affected.push(updated);
+                }
+            }
+        }
+
+        tx.commit()
+            .map_err(|_| AifmStoreError::Unavailable("commit kill-switch failed".into()))?;
+        self.record_audit_high_water(audit_seq);
+        Ok(affected)
+    }
+
+    /// Durably revoke EVERY active/suspended mission for `(installation_id, tenant_id)`
+    /// (e.g. on a tenant-scoped kill-switch revocation).
+    pub fn record_kill_switch_revocation_all_active(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        revocation_id: &str,
+        actor_id: &str,
+        reason: &str,
+        now_unix: i64,
+    ) -> Result<Vec<MissionOperationRow>, AifmStoreError> {
+        let mission_ids: Vec<Uuid> = {
+            let conn = self
+                .db
+                .lock()
+                .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT mission_id FROM mission_operations
+                     WHERE installation_id = ?1 AND tenant_id = ?2
+                       AND (terminal = 0 OR quota_held = 1)",
+                )
+                .map_err(|_| {
+                    AifmStoreError::Unavailable("prepare active missions query failed".into())
+                })?;
+            let rows = stmt
+                .query_map(
+                    params![installation_id.to_string(), tenant_id.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|_| AifmStoreError::Unavailable("query active missions failed".into()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let raw = row.map_err(|_| {
+                    AifmStoreError::Unavailable("read active mission id failed".into())
+                })?;
+                if let Ok(mid) = Uuid::parse_str(&raw) {
+                    out.push(mid);
+                }
+            }
+            out
+        };
+
+        let mut all_affected = Vec::new();
+        for mid in mission_ids {
+            let mut affected = self.record_kill_switch_revocation_for_mission(
+                installation_id,
+                tenant_id,
+                mid,
+                revocation_id,
+                actor_id,
+                reason,
+                now_unix,
+            )?;
+            all_affected.append(&mut affected);
+        }
+        Ok(all_affected)
+    }
+
+    /// Look up mission IDs matching a `mission_id`, `operation_id`, or `pod_uid`.
+    pub fn find_mission_ids_for_identifier(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        identifier: &str,
+    ) -> Result<Vec<Uuid>, AifmStoreError> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT mission_id FROM mission_operations
+                 WHERE installation_id = ?1 AND tenant_id = ?2
+                   AND (mission_id = ?3 OR operation_id = ?3 OR pod_uid = ?3 OR job_name = ?3)",
+            )
+            .map_err(|_| AifmStoreError::Unavailable("prepare identifier lookup failed".into()))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    installation_id.to_string(),
+                    tenant_id.to_string(),
+                    identifier
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|_| AifmStoreError::Unavailable("query identifier lookup failed".into()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let raw = row
+                .map_err(|_| AifmStoreError::Unavailable("read identifier match failed".into()))?;
+            if let Ok(mid) = Uuid::parse_str(&raw) {
+                out.push(mid);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn is_mission_revoked(&self, mission_id: Uuid) -> Result<bool, AifmStoreError> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revoked_missions WHERE mission_id = ?1)",
+            params![mission_id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(|_| AifmStoreError::Unavailable("query revoked_missions failed".into()))
     }
 
     pub fn mark_delete_accepted(
@@ -1785,7 +2734,9 @@ fn load_operation_conn(
                     identity_json, last_request_id, last_request_action,
                     cancel_requested, remove_requested, delete_accepted, terminal, terminal_reason,
                     resources_absent, cleanup_confirmed, revocation_reason, revoked_at,
-                    quota_held, created_at, observed_at, expires_at
+                    quota_held, created_at, observed_at, expires_at,
+                    approval_checkpoint_json, resumed_from_operation_id, previous_pod_uid,
+                    resume_operation_id, execution_mode
              FROM mission_operations WHERE operation_id = ?1",
             params![operation_id],
             |row| {
@@ -1831,13 +2782,20 @@ fn load_operation_conn(
                         row.get::<_, i64>(33)?,
                         row.get::<_, i64>(34)?,
                     ),
+                    (
+                        row.get::<_, Option<String>>(35)?,
+                        row.get::<_, Option<String>>(36)?,
+                        row.get::<_, Option<String>>(37)?,
+                        row.get::<_, Option<String>>(38)?,
+                        row.get::<_, Option<String>>(39)?,
+                    ),
                 ))
             },
         )
         .optional()
         .map_err(|_| AifmStoreError::Unavailable("read mission_operations failed".into()))?;
 
-    let Some((a, b, c)) = raw else {
+    let Some((a, b, c, d)) = raw else {
         return Ok(None);
     };
     let parse_uuid = |s: &str| {
@@ -1852,6 +2810,15 @@ fn load_operation_conn(
             .map(serde_json::from_str)
             .transpose()
             .map_err(|_| AifmStoreError::Unavailable("corrupt identity_json in store".into()))?;
+    let approval_checkpoint: Option<MissionApprovalCheckpointV1> =
+        d.0.as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| {
+                AifmStoreError::Unavailable("corrupt approval_checkpoint_json in store".into())
+            })?;
+    let resumed_from_operation_id = d.1.as_deref().map(parse_uuid).transpose()?;
+    let resume_operation_id = d.3.as_deref().map(parse_uuid).transpose()?;
 
     Ok(Some(MissionOperationRow {
         operation_id: parse_uuid(&a.0)?,
@@ -1889,6 +2856,11 @@ fn load_operation_conn(
         created_at: c.10,
         observed_at: c.11,
         expires_at: c.12,
+        approval_checkpoint,
+        resumed_from_operation_id,
+        previous_pod_uid: d.2,
+        resume_operation_id,
+        execution_mode: d.4,
     }))
 }
 
@@ -1935,6 +2907,31 @@ fn migrate_companion_columns_tx(tx: &Transaction<'_>) -> Result<()> {
             "ALTER TABLE mission_operations ADD COLUMN audit_seq INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
+    for col in [
+        "approval_checkpoint_json",
+        "resumed_from_operation_id",
+        "previous_pod_uid",
+        "resume_operation_id",
+        "execution_mode",
+    ] {
+        if !table_has_column(tx, "mission_operations", col)? {
+            tx.execute_batch(&format!(
+                "ALTER TABLE mission_operations ADD COLUMN {col} TEXT;"
+            ))?;
+        }
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS revoked_missions (
+            mission_id TEXT PRIMARY KEY,
+            installation_id TEXT NOT NULL,
+            tenant_id TEXT NOT NULL,
+            revocation_id TEXT NOT NULL,
+            actor_id TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            revoked_at INTEGER NOT NULL,
+            audit_seq INTEGER NOT NULL DEFAULT 0
+        );",
+    )?;
     migrate_mission_attempts_tx(tx)
 }
 
@@ -2176,6 +3173,22 @@ fn verify_audit_chain_conn(conn: &Connection) -> Result<u64> {
         meta_head_seq >= max_mission_seq,
         "audit head ({meta_head_seq}) precedes mission_operations audit_seq ({max_mission_seq})"
     );
+    let has_revoked_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='revoked_missions')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_revoked_table {
+        let max_rev_seq: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(audit_seq), 0) FROM revoked_missions",
+            [],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            meta_head_seq >= max_rev_seq,
+            "audit head ({meta_head_seq}) precedes revoked_missions audit_seq ({max_rev_seq})"
+        );
+    }
 
     Ok(count)
 }
