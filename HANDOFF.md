@@ -1,0 +1,95 @@
+# HANDOFF — `ai-guard`
+
+> **Statut honnête** : Version produit `0.0.1` (`v0.0.1`, aucun tag publié, non déclaré « production-ready »). Document vivant maintenu selon la règle globale [`AGENTS.md`](AGENTS.md#règle-globale--handoff--traçabilité-obligatoire) et `.claude/rules/handoff-traceability.md` (règle locale ignorée par `.gitignore`).
+
+## 1. Identité d'exécution
+
+- **Date / heure ISO-8601 (démarrage → clôture)** : `2026-12-07T21:02:23+01:00` → `2026-12-07T21:58:00+01:00`
+- **Auteur** : Agent Neon (`ai-guard`, périmètre exclusif `ai-guard` + écriture partagée strictement additive et cloisonnée sur le seul client `ai-guard-web` du realm `ai-guard` dans `ovtp-ops`)
+- **Branche active** : `feat/neon-stack-persistent-unleash` (issue de `feat/audit-wave-tests`)
+- **SHA Git de départ** : `e2f278be` (`dev`, `origin/dev`, `main` et `origin/main` inchangés sur `ef82b3cd9cc6ce02b28ca721325efdf6754ca53c`)
+- **SHA Git applicatif (code, Dockerfiles, Compose, tests E2E)** : `a493eebe375cb0e6defdad9e316fab662f607420` (suivi du commit de clôture `HANDOFF.md` + `WORK_TRACKING.md`)
+- **Source externe `Unleash` (GitHub)** : `https://github.com/Needdoliprane/unleash.git` @ `ea71f5531bbbba56dbd8bbb09aad6e123d1c8625` (`refs/heads/dev`, vérifié via `git ls-remote`, zéro chemin local codé en dur ; mode air-gap optionnel par `UNLEASH_ARCHIVE_URL` + `UNLEASH_ARCHIVE_SHA256`)
+- **Keycloak mutualisé (`ovtp-ops`)** :
+  - Issuer unique : `https://sso.ovpt.test:18440/realms/ai-guard`
+  - Clients : `ai-guard-api` (bearer-only, rôle `admin-ai-guard`), `ai-guard-web` (public PKCE `S256`), `ai-guard-cli` (public PKCE `S256`)
+  - Réseau externe Docker : `ovtp-identity` · volume CA publique `:ro` : `ovtp_ops_public_ca` (SHA-256 `5499c42cc16ba17bf4759ef0b1846df6880ad7f10893e93c4b9083bdf2d18cf5`)
+- **Images OCI construites localement (Linux ARM64)** :
+  - `agentsandbox-control:neon` = `sha256:8b51cc677c13b9a9b6f396682db849b93b021f586e32f85803db1de98cd80051`
+  - `agentsandbox-unleash-worker:ea71f553` = `sha256:dd7e4cb0442bb91b164d407dda2589de5b320b5fcfb90efd314fc0e9f8df97c4`
+
+## 2. Journal chronologique des actions & décisions
+
+1. **2026-12-07T21:03+01:00 — Phase 0 (Gouvernance & Prévol)** :
+   - Prévol Docker Desktop `29.9.3 aarch64`, validation initiale `ovtp-ops/scripts/verify.py` (**PASS 10/10** sur les 4 realms `ai-guard`, `unleash`, `aifm`, `hector`) et résolution `git ls-remote https://github.com/Needdoliprane/unleash.git refs/heads/dev` (`ea71f5531bbbba56dbd8bbb09aad6e123d1c8625`).
+   - Création de la branche `feat/neon-stack-persistent-unleash` depuis `e2f278be`.
+   - Ancrage permanent de la règle « Handoff & Traçabilité obligatoire » dans [`AGENTS.md`](AGENTS.md), [`CLAUDE.md`](CLAUDE.md) et `.claude/rules/handoff-traceability.md` ; création de [`HANDOFF.md`](HANDOFF.md) et mise à jour de [`docs/progress.md`](docs/progress.md).
+
+2. **2026-12-07T21:11+01:00 — Phase B (Sessions longues en conteneur persistant)** :
+   - Implémentation complète 100% Rust dans [`src/persistent_session/`](src/persistent_session/) (`mod.rs`, `store.rs`, `runtime.rs`, `cli.rs`), câblée dans [`src/lib.rs`](src/lib.rs) et [`src/main.rs`](src/main.rs) (`agentsandbox persistent-session {create,list,inspect,exec,detach,attach,checkpoint,destroy,reap}`).
+   - Invariants appliqués en code et vérifiés sur Docker réel :
+     - **Isolation stricte** : `1 conteneur = 1 tenant + 1 propriétaire`, volume workspace dédié `aig-ps-vol-<tenant>-<session>`, contrôle croisé tenant/propriétaire fail-closed.
+     - **Durcissement conteneur** : `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--user 1000:1000`, tmpfs `/tmp` `nosuid,nodev,noexec`, limites CPU / RAM / PIDs, scrubbing **Zero-Secret** des variables d'environnement (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `AWS_SECRET_ACCESS_KEY`, etc. refusés fail-closed).
+     - **Cycle de vie durable** : registre SQLite WAL dédié (`persistent_sessions.sqlite`), reprise multi-étapes (`/workspace` persistant), `detach`/`attach`, snapshot `.tar.gz` avec empreinte `sha256`, TTL absolu + timeout d'inactivité (`reap`), quota par tenant.
+     - **Kill-switch temps réel** : branchement sur `KillSwitchCoordinator::subscribe()` (révocation GuardPort `/v1/revocations` -> destruction `docker rm -f` immédiate du conteneur persistant + trace durable).
+   - Documentation d'architecture et d'exploitation dans [`docs/engineering/PERSISTENT_SESSIONS.md`](docs/engineering/PERSISTENT_SESSIONS.md) et suite [`tests/persistent_session_unleash_e2e.rs`](tests/persistent_session_unleash_e2e.rs).
+
+3. **2026-12-07T21:18+01:00 — Phase C (Intégration portable d'Unleash depuis GitHub)** :
+   - Création de [`images/unleash-worker.Dockerfile`](images/unleash-worker.Dockerfile) : récupère directement `https://github.com/Needdoliprane/unleash.git` au SHA 40 caractères épinglé `ea71f5531bbbba56dbd8bbb09aad6e123d1c8625` (avec contrôle strict `git rev-parse HEAD == UNLEASH_GIT_SHA`, ou mode air-gap optionnel `UNLEASH_ARCHIVE_URL` + `UNLEASH_ARCHIVE_SHA256`), zéro chemin local codé en dur.
+   - Création de [`images/unleash-guard-runner/`](images/unleash-guard-runner/) (`#![forbid(unsafe_code)]`), client headless Rust lié directement aux crates GitHub `unleash-guard-adapter` (`HttpGuardAdapter`), `unleash-action-broker` et `unleash-domain` (car `unleashd` Linux exige D-Bus SecretService en mode desktop), compilé aux côtés des binaires `unleash`, `unleashd` et `unleash-process-host` dans l'image durcie non-root `1000:1000` `agentsandbox-unleash-worker:ea71f553`.
+
+4. **2026-12-07T21:24+01:00 — Phase A (Stack `ai-guard` & migration OIDC `ovtp-ops`)** :
+   - Construction de `agentsandbox-control:neon` (`images/control.Dockerfile` : build `front/` sous Node 24 + binaire Rust `--release --locked`).
+   - Validation `front/` `npm test` sous image épinglée `node:24-bookworm-slim` : **473 PASS / 0 FAIL / 7 SKIP** (Node hôte v22 incompatible avec `--test-isolation=none`).
+   - Création de [`deploy/docker/compose.ovtp-sso.yaml`](deploy/docker/compose.ovtp-sso.yaml) (stack complète `setup` + `gateway` sur `ovtp-identity` + `ovtp_ops_public_ca:ro` + `dashboard` + `ingress`, sous-réseaux IPAM dédiés `10.240.30.0/28` et `10.240.30.16/28` pour éviter toute saturation du pool bridge Docker) et du gabarit non-secret [`docs/setup/sso/examples/ovtp-ops-manifest.template.json`](docs/setup/sso/examples/ovtp-ops-manifest.template.json).
+   - **Arbitrage strict `OidcTransportModeV1::HttpsOnly`** : `ai-guard` impose un `web_origin` HTTPS (`https://127.0.0.1:4000`) et le cookie `__Host-aiguard_oidc; Secure; HttpOnly; SameSite=Lax`. Conformément aux règles de gouvernance `ovtp-ops/README.md` §3, ajout strictement additif et idempotent dans `ovtp-ops` (`scripts/sync-realm-ai-guard.py` + parité `scripts/provision.py` sur le **seul** client `ai-guard-web` du realm `ai-guard`, 0 impact sur `unleash`, `aifm`, `hector`, la CA et `ovtp_ops_pg_data`, journalisé dans `ovtp-ops/HANDOFF.md` §5).
+
+5. **2026-12-07T21:41+01:00 — Phase D (Campagne E2E complète sans mocks & non-régression)** :
+   - Création et exécution de [`tests/neon_full_stack_e2e.rs`](tests/neon_full_stack_e2e.rs) (2 suites complètes sans mocks) :
+     1. `e2e_ovtp_ops_oidc_real_stack_web_cli_rbac_cross_realm_refresh_logout` : `setup prepare` + Compose complet (`gateway` + `dashboard` + `ingress`), `GET /auth/oidc/cli-profile`, `GET /`, non-régression Mode 1 (`404` sans `Allow` sur `/v1/health`), login Web Authorization Code + PKCE `S256` réel (`admin-ai-guard`, `user-1`, `user-2`) avec cookie `__Host-aiguard_oidc; Secure`, RBAC réel (`admin-ai-guard` contexte `administration` -> `200 OK` sur `/api/v1/human/admin/configuration` ; `user-1`/`user-2` -> zéro contexte `administration` et `403 Forbidden`), rotation Web refresh token (`generation` 1 → 2), rejet cross-realm (`unleash` -> `401 Unauthorized`), login CLI PKCE `S256` (`ai-guard-cli`) + `/auth/oidc/native-intent` + `/auth/oidc/admit` (`201 Created`) + `/api/v1/human/identity` (`200 OK`), logout avec révocation immédiate (`401` post-logout) et re-vérification `ovtp-ops/scripts/verify.py`.
+     2. `e2e_unleash_github_persistent_container_vs_live_ai_guard_mtls_guardport_v1_1` : gateway réel `agentsandbox-control:neon` (`--guard-v1-config`, TLS 1.3 + mTLS strict, HMAC RFC 8785 JCS) + conteneur persistant durci `agentsandbox-unleash-worker:ea71f553` (réseau `--internal` `10.240.30.32/28`), `probe` mTLS réel (`unleash.guard.v1.1`), `allow` + persistance `/workspace` inter-`exec`, `deny` (`path:/etc/shadow`) + lecture signée `GET /v1/audit/{ref}`, boucle `approval_v1` Phase 1 (`require_approval`) → Phase 2 (`allow` + écriture unique) → rejeu falsifié refusé fail-closed (`409 APPROVAL_STATE_CONFLICT`), oracle négatif Egress Control (`https://1.1.1.1` bloqué), puis `POST /v1/revocations` réel déclenchant la destruction instantanée du conteneur persistant via `KillSwitchCoordinator`.
+   - Exécution complète de `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (défaut et `--no-default-features`), et de toute la batterie de non-régression (Modes 1/2/3/4, Wave 1/2, release guard).
+
+## 3. Preuves vérifiées (`PASS` / limites ouvertes)
+
+| Contrôle | Commande exacte | Statut | Résultat exact |
+|---|---|---|---|
+| Synchronisation additive `ovtp-ops` (`ai-guard-web` seul) | `python3 -B -m py_compile <ovtp-ops>/scripts/{provision,sync-realm-ai-guard}.py && python3 -B <ovtp-ops>/scripts/sync-realm-ai-guard.py` (×2) | **PASS** | `[UPDATED]` puis `[OK] already synchronized (idempotent)` |
+| Validation globale `ovtp-ops` | `docker compose -f <ovtp-ops>/compose.yaml config --quiet && python3 -B <ovtp-ops>/scripts/verify.py` | **PASS** | `10/10` checks PASS (4 realms verts, mTLS PG, isolation RS256) |
+| Build image Unleash GitHub | `docker build -f images/unleash-worker.Dockerfile -t agentsandbox-unleash-worker:ea71f553 .` | **PASS** | `ea71f5531bbbba56dbd8bbb09aad6e123d1c8625` vérifié, digest `sha256:dd7e4cb0...` |
+| Build image contrôle `ai-guard` | `docker build -f images/control.Dockerfile -t agentsandbox-control:neon .` | **PASS** | Node 24 `front/` + Rust `--release --locked`, digest `sha256:8b51cc67...` |
+| Validation Compose OIDC `ovtp-ops` | `docker compose -f deploy/docker/compose.ovtp-sso.yaml config --quiet` | **PASS** | Schéma Compose valide |
+| Tests frontend `front/` (Node 24 épinglé) | `tar -cf - front \| docker run --rm -i node:24-bookworm-slim@sha256:dc26ae92... sh -c "... npm test"` | **PASS** | `473 passed; 0 failed; 7 skipped` (5,5 s) |
+| Session persistante unit + Docker E2E | `cargo test --lib -- persistent_session::` & `cargo test --test persistent_session_unleash_e2e -- --include-ignored` | **PASS** | `1/1` lib + `3/3` intégration/Docker réel (1,87 s) |
+| E2E complet sans mocks (`ovtp-ops` + Unleash GitHub + GuardPort v1.1 mTLS) | `cargo test --locked --offline --test neon_full_stack_e2e -- --include-ignored --test-threads=1` | **PASS** | `2 passed; 0 failed` (29,69 s) + rejeu portable `1/1` (20,20 s) |
+| Formatage & Clippy strict | `cargo fmt --all -- --check` + `cargo clippy --locked --offline --all-targets -- -D warnings` (défaut & `--no-default-features`) | **PASS** | `0 warning`, `0 error` |
+| Non-régression Rust (Modes 1/2/3/4, Wave 1/2, release guard) | `cargo test --locked --offline --test {aifm_023_integration,audit_wave_adversarial_resilience,guard_v1_integration,mandate_lot2_approval_killswitch,mandate_lot3_cloud_warmpool_egress,mandate_lot4_hector_local_pro,persistent_session_unleash_e2e,release_workflow_guard}` | **PASS** | `30 + 16 + 36 + 7 + 13 + 13 + 2 (+1 Docker) + 19 = 136 passed; 0 failed` |
+
+### Limites ouvertes (non clôturées par ce lot)
+- Aucun tag publié (`v0.0.1`), produit non déclaré « production-ready ».
+- Qualification Kubernetes réelle (`G11`), charge 100 workers actifs (`G10`), matrice fournisseurs OAuth manuels (`G07`), et rejeu CI Linux `x86_64` restent ouverts selon [`docs/engineering/PRODUCTION_READINESS.md`](docs/engineering/PRODUCTION_READINESS.md).
+- Sur macOS, ajouter `127.0.0.1 sso.ovpt.test` dans `/etc/hosts` (action manuelle opérateur unique) pour tester directement dans un navigateur macOS sans résolution programmatique.
+
+## 4. État des tâches
+
+### Terminées et prouvées
+- **Phase 0** : règle globale Handoff & Traçabilité ancrée (`AGENTS.md`, `CLAUDE.md`, `.claude/rules/handoff-traceability.md`, `HANDOFF.md`, `docs/progress.md`).
+- **Phase A** : stack complète `ai-guard` (`agentsandbox-control:neon`) raccordée au Keycloak mutualisé `ovtp-ops` (`compose.ovtp-sso.yaml`, `ovtp-ops-manifest.template.json`, `sync-realm-ai-guard.py` idempotent, Mode 1 & Mode 3 non-régressés).
+- **Phase B** : sessions longues en conteneur persistant (`src/persistent_session/`, CLI `persistent-session`, `PERSISTENT_SESSIONS.md`, durcissement Docker réel, isolation tenant/propriétaire, checkpoint SHA-256, quotas, kill-switch live).
+- **Phase C** : image `agentsandbox-unleash-worker:ea71f553` construite de façon autonome et portable depuis GitHub (`ea71f5531bbbba56dbd8bbb09aad6e123d1c8625`) + `unleash-guard-runner` headless Rust `#![forbid(unsafe_code)]`.
+- **Phase D** : campagne E2E sans mocks (`neon_full_stack_e2e` 2/2 PASS + `persistent_session_unleash_e2e` 3/3 PASS) + non-régression Rust (136/136 PASS) + `front/` (473/473 PASS) + Clippy strict (défaut et `--no-default-features`).
+
+### En cours
+- Aucune tâche en cours sur `feat/neon-stack-persistent-unleash` (prêt pour revue et intégration vers `dev`).
+
+### Restantes / Prochaines étapes recommandées
+- Revue indépendante et merge `feat/neon-stack-persistent-unleash` → `dev` (après feu vert mainteneur), puis rejeu CI Linux `x86_64` / ARM64.
+- Banc croisé sans mocks `ovpt-aifm` (`C12`/`C15`) + `ai-guard` + `Unleash` sur `ovtp-identity`.
+
+## 5. Ressources actives
+
+- **Conteneurs / volumes / réseaux E2E éphémères** : **0 résidu** (`NO_STRAY_CONTAINERS`, `NO_STRAY_VOLUMES`, `NO_STRAY_NETWORKS` vérifiés après tests ; cache Cargo SSD temporaire supprimé).
+- **Images OCI conservées volontairement pour exécution locale immédiate** :
+  - `agentsandbox-control:neon` (`sha256:8b51cc677c13b9a9b6f396682db849b93b021f586e32f85803db1de98cd80051`)
+  - `agentsandbox-unleash-worker:ea71f553` (`sha256:dd7e4cb0442bb91b164d407dda2589de5b320b5fcfb90efd314fc0e9f8df97c4`)
+- **Infrastructure externe préexistante (intacte)** : pile Keycloak mutualisée `ovtp-ops` (`ovtp-ops-keycloak-1`, `ovtp-ops-postgres-1`, `ovtp-ops-sso-proxy-1` sur `127.0.0.1:18440`, `ovtp-ops-sso-admin-1` sur `127.0.0.1:18441`, réseau `ovtp-identity`, volume CA `ovtp_ops_public_ca`).
