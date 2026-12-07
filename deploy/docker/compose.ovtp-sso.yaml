@@ -1,0 +1,185 @@
+# Hardened ai-guard stack wired to the mutualized OVPT Keycloak (`ovtp-ops`).
+#
+# - Zero embedded Keycloak (uses external Docker network `ovtp-identity` and
+#   external read-only public CA volume `ovtp_ops_public_ca`, zero SMB host binds).
+# - Strict issuer parity: https://sso.ovpt.test:18440/realms/ai-guard
+# - Prepare once via `--profile sso-prepare` from stdin manifest (version 2 with
+#   `transport.kind = https_only` and `ca_bundle_pem` loaded from `ovtp_ops_public_ca`).
+# - Optional GuardPort v1/v1.1 TLS 1.3 + mTLS listener via `--profile guardport`
+#   or dedicated `guardport-gateway` service sharing the same control image.
+
+name: ai-guard-ovtp
+services:
+  setup:
+    profiles: [sso-prepare]
+    image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:neon}
+    pull_policy: never
+    command: ["setup", "prepare", "--input", "-", "--output-dir", "/data/installation"]
+    stdin_open: true
+    tty: false
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 384m
+    cpus: "1.0"
+    tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777"]
+    volumes:
+      - installation_data:/data
+    network_mode: none
+    restart: "no"
+    logging:
+      driver: local
+      options: {max-size: "10m", max-file: "3"}
+
+  gateway:
+    image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:neon}
+    pull_policy: never
+    command:
+      - "gateway"
+      - "--listen"
+      - "0.0.0.0:8787"
+      - "--control-listen"
+      - "0.0.0.0:8788"
+      - "--container-listen"
+      - "--human-source-mode"
+      - "owned_sources"
+      - "--tenants-file"
+      - "/data/installation/tenants.json"
+      - "--human-sources-manifest"
+      - "/data/installation/closure/manifest.json"
+      - "--human-control-config-revision"
+      - "1"
+      - "--human-oidc-mapping-revision"
+      - "1"
+      - "--oidc-config"
+      - "/data/installation/oidc.json"
+      - "--policy"
+      - "/app/policies/default.json"
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 384m
+    cpus: "1.0"
+    tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777"]
+    volumes:
+      - installation_data:/data
+      - ovtp_ops_public_ca:/run/ovtp-ca:ro
+    networks: [control, ovtp_identity]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "agentsandbox", "healthcheck", "--url", "http://127.0.0.1:8787/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    logging:
+      driver: local
+      options: {max-size: "10m", max-file: "3"}
+
+  dashboard:
+    image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:neon}
+    pull_policy: never
+    command:
+      - "dashboard"
+      - "--listen"
+      - "0.0.0.0:4000"
+      - "--container-listen"
+      - "--upstream"
+      - "http://gateway:8787"
+      - "--human-source-mode"
+      - "owned_sources"
+      - "--shared-tenants"
+      - "--oidc-web-origin"
+      - "${AI_GUARD_WEB_ORIGIN:-https://127.0.0.1:4000}"
+      - "--front-dir"
+      - "/app/front"
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 192m
+    cpus: "0.5"
+    tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777"]
+    networks: [control]
+    depends_on:
+      gateway:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "agentsandbox", "healthcheck", "--url", "http://127.0.0.1:4000/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    logging:
+      driver: local
+      options: {max-size: "10m", max-file: "3"}
+
+  ingress:
+    image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:neon}
+    pull_policy: never
+    command:
+      - "ingress"
+      - "--gateway-listen"
+      - "0.0.0.0:8787"
+      - "--dashboard-listen"
+      - "0.0.0.0:4000"
+      - "--container-listen"
+      - "--gateway-upstream"
+      - "http://gateway:8787"
+      - "--control-upstream"
+      - "http://gateway:8788"
+      - "--dashboard-upstream"
+      - "http://dashboard:4000"
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 192m
+    cpus: "0.5"
+    tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777"]
+    ports:
+      - "127.0.0.1:${AI_GUARD_GATEWAY_PORT:-8787}:8787"
+      - "127.0.0.1:${AI_GUARD_DASHBOARD_PORT:-4000}:4000"
+    networks: [control, publication]
+    depends_on:
+      gateway:
+        condition: service_healthy
+      dashboard:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "agentsandbox", "healthcheck", "--url", "http://127.0.0.1:8787/healthz", "--url", "http://127.0.0.1:4000/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    logging:
+      driver: local
+      options: {max-size: "10m", max-file: "3"}
+
+networks:
+  control:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${AI_GUARD_CONTROL_SUBNET:-10.240.30.0/28}
+  ovtp_identity:
+    external: true
+    name: ${OVTP_IDENTITY_NETWORK:-ovtp-identity}
+  publication:
+    ipam:
+      config:
+        - subnet: ${AI_GUARD_PUBLICATION_SUBNET:-10.240.30.16/28}
+
+volumes:
+  installation_data:
+  ovtp_ops_public_ca:
+    external: true
+    name: ${OVTP_PUBLIC_CA_VOLUME:-ovtp_ops_public_ca}

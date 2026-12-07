@@ -33,6 +33,7 @@ pub mod model_tls;
 pub mod mysql_storage;
 pub mod oidc;
 pub mod operations;
+pub mod persistent_session;
 pub mod policy;
 pub mod provider;
 pub mod provider_activity;

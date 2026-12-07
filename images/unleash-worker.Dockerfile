@@ -1,0 +1,94 @@
+# Portable, reproducible multi-stage Unleash worker/runtime image fetched
+# directly from GitHub by pinned commit SHA (zero hardcoded local paths).
+#
+# Nominal build (default — fetches pinned SHA directly from GitHub):
+#   docker build -f images/unleash-worker.Dockerfile \
+#     -t agentsandbox-unleash-worker:ea71f553 .
+#
+# Air-gap / offline override (verified by mandatory SHA-256 checksum):
+#   docker build -f images/unleash-worker.Dockerfile \
+#     --build-arg UNLEASH_ARCHIVE_URL=https://mirror.internal/unleash-ea71f553.tar.gz \
+#     --build-arg UNLEASH_ARCHIVE_SHA256=<64-hex-sha256> \
+#     -t agentsandbox-unleash-worker:ea71f553 .
+
+FROM rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS unleash-fetch
+ARG UNLEASH_GIT_REPO="https://github.com/Needdoliprane/unleash.git"
+ARG UNLEASH_GIT_REF="ea71f5531bbbba56dbd8bbb09aad6e123d1c8625"
+ARG UNLEASH_ARCHIVE_URL=""
+ARG UNLEASH_ARCHIVE_SHA256=""
+
+WORKDIR /src
+RUN set -eux; \
+    mkdir -p /src/unleash; \
+    if [ -n "$UNLEASH_ARCHIVE_URL" ]; then \
+      test -n "$UNLEASH_ARCHIVE_SHA256" || { echo "UNLEASH_ARCHIVE_SHA256 is required with UNLEASH_ARCHIVE_URL" >&2; exit 1; }; \
+      printf '%s' "$UNLEASH_ARCHIVE_SHA256" | grep -Eq '^[0-9a-f]{64}$'; \
+      curl -fsSL --proto '=https' --tlsv1.2 "$UNLEASH_ARCHIVE_URL" -o /tmp/unleash.tar.gz; \
+      printf '%s  /tmp/unleash.tar.gz\n' "$UNLEASH_ARCHIVE_SHA256" | sha256sum -c -; \
+      tar -xzf /tmp/unleash.tar.gz --strip-components=1 -C /src/unleash; \
+      rm -f /tmp/unleash.tar.gz; \
+      printf '%s\n' "archive-sha256:${UNLEASH_ARCHIVE_SHA256}" > /src/UNLEASH_BUILD_REVISION; \
+    else \
+      printf '%s' "$UNLEASH_GIT_REF" | grep -Eq '^[0-9a-f]{40}$' || { echo "UNLEASH_GIT_REF must be a full 40-char pinned commit SHA" >&2; exit 1; }; \
+      git -C /src/unleash init -q; \
+      git -C /src/unleash remote add origin "$UNLEASH_GIT_REPO"; \
+      git -C /src/unleash fetch --depth 1 origin "$UNLEASH_GIT_REF"; \
+      git -C /src/unleash checkout --detach -q FETCH_HEAD; \
+      ACTUAL_SHA="$(git -C /src/unleash rev-parse HEAD)"; \
+      test "$ACTUAL_SHA" = "$UNLEASH_GIT_REF" || { echo "SHA mismatch: expected $UNLEASH_GIT_REF got $ACTUAL_SHA" >&2; exit 1; }; \
+      rm -rf /src/unleash/.git; \
+      printf '%s\n' "$ACTUAL_SHA" > /src/UNLEASH_BUILD_REVISION; \
+    fi
+
+FROM rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS unleash-build
+ARG CARGO_BUILD_JOBS=2
+ARG CARGO_PROFILE_RELEASE_LTO=off
+ENV CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO}
+
+COPY --from=unleash-fetch /src/unleash /src/unleash
+COPY --from=unleash-fetch /src/UNLEASH_BUILD_REVISION /src/UNLEASH_BUILD_REVISION
+
+WORKDIR /src/unleash
+RUN cargo build --jobs "$CARGO_BUILD_JOBS" --release --locked \
+      --bin unleash \
+      --bin unleashd \
+      --bin unleash-process-host
+
+# Build the headless GuardPort v1.1 runner directly against the GitHub-fetched
+# unleash-guard-adapter and unleash-action-broker crates (same Cargo.lock versions).
+COPY images/unleash-guard-runner /src/unleash-guard-runner
+WORKDIR /src/unleash-guard-runner
+RUN cargo build --jobs "$CARGO_BUILD_JOBS" --release
+
+FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+ARG UNLEASH_GIT_REPO="https://github.com/Needdoliprane/unleash.git"
+ARG UNLEASH_GIT_REF="ea71f5531bbbba56dbd8bbb09aad6e123d1c8625"
+
+LABEL ai-guard.image.recipe="images/unleash-worker.Dockerfile" \
+      ai-guard.unleash.git-repo="${UNLEASH_GIT_REPO}" \
+      ai-guard.unleash.git-ref="${UNLEASH_GIT_REF}" \
+      org.opencontainers.image.source="${UNLEASH_GIT_REPO}" \
+      org.opencontainers.image.revision="${UNLEASH_GIT_REF}"
+
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends ca-certificates libgcc-s1 tar gzip coreutils \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 1000 agent \
+    && useradd --uid 1000 --gid 1000 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin agent \
+    && mkdir -p /workspace /run/guard-creds /run/ai-guard-ca /usr/share/unleash /usr/share/licenses/ai-guard \
+    && chown 1000:1000 /workspace \
+    && chmod 0755 /workspace /run/guard-creds /run/ai-guard-ca /usr/share/unleash
+
+COPY --from=unleash-build --chown=0:0 --chmod=0555 /src/unleash/target/release/unleash /usr/local/bin/unleash
+COPY --from=unleash-build --chown=0:0 --chmod=0555 /src/unleash/target/release/unleashd /usr/local/bin/unleashd
+COPY --from=unleash-build --chown=0:0 --chmod=0555 /src/unleash/target/release/unleash-process-host /usr/local/bin/unleash-process-host
+COPY --from=unleash-build --chown=0:0 --chmod=0555 /src/unleash-guard-runner/target/release/unleash-guard-runner /usr/local/bin/unleash-guard-runner
+COPY --from=unleash-build --chown=0:0 --chmod=0444 /src/UNLEASH_BUILD_REVISION /usr/share/unleash/BUILD-REVISION
+COPY --chown=0:0 --chmod=0444 LICENSE NOTICE /usr/share/licenses/ai-guard/
+
+ENV HOME=/tmp \
+    LANG=C.UTF-8 \
+    PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+WORKDIR /workspace
+USER 1000:1000
+CMD ["sleep", "infinity"]

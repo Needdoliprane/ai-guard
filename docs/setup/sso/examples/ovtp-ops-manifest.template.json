@@ -1,0 +1,111 @@
+{
+  "version": 2,
+  "gateway": {
+    "version": 1,
+    "provider": {
+      "version": 1,
+      "issuer": "https://sso.ovpt.test:18440/realms/ai-guard",
+      "web_client_id": "ai-guard-web",
+      "cli_client_id": "ai-guard-cli",
+      "api_audience": "ai-guard-api",
+      "authorization_endpoint": "https://sso.ovpt.test:18440/realms/ai-guard/protocol/openid-connect/auth",
+      "token_endpoint": "https://sso.ovpt.test:18440/realms/ai-guard/protocol/openid-connect/token",
+      "jwks_uri": "https://sso.ovpt.test:18440/realms/ai-guard/protocol/openid-connect/certs",
+      "web_redirect_uri": "https://127.0.0.1:4000/auth/oidc/callback",
+      "cli_callback_path": "/oidc/callback",
+      "end_session_endpoint": "https://sso.ovpt.test:18440/realms/ai-guard/protocol/openid-connect/logout",
+      "web_post_logout_redirect_uri": "https://127.0.0.1/oidc/logout-complete/web",
+      "cli_post_logout_redirect_uri": "https://127.0.0.1/oidc/logout-complete/cli",
+      "transport": {
+        "kind": "https_only"
+      }
+    },
+    "provider_label": "OVPT Keycloak (ai-guard)",
+    "web_origin": "https://127.0.0.1:4000",
+    "mapping": {
+      "revision": "ovtp-ai-guard-policy-1",
+      "default_capabilities": ["read_metadata", "read_content", "export"],
+      "rules": [
+        {
+          "claim_path": ["resource_access", "ai-guard-api", "roles"],
+          "equals": "admin-ai-guard",
+          "capabilities": ["read_tenant_metadata", "read_configuration", "read_memberships"]
+        }
+      ]
+    }
+  },
+  "authentication_policy": {
+    "max_records": 100000,
+    "max_serialized_bytes": 33554432,
+    "approved_clients": [
+      {
+        "issuer": "https://sso.ovpt.test:18440/realms/ai-guard",
+        "client_id": "ai-guard-web"
+      },
+      {
+        "issuer": "https://sso.ovpt.test:18440/realms/ai-guard",
+        "client_id": "ai-guard-cli"
+      }
+    ]
+  },
+  "capacity_plan": {
+    "version": 1,
+    "unscoped": { "max_records": 500, "max_serialized_bytes": 1048576 },
+    "tenants": [
+      {
+        "tenant_id": "ai-guard-ovtp",
+        "capacity": { "max_records": 80000, "max_serialized_bytes": 25165824 }
+      }
+    ]
+  },
+  "ca_bundle_pem": "REPLACE_WITH_PUBLIC_CA_PEM_FROM_OVTP_OPS",
+  "tenants": [
+    {
+      "tenant_id": "ai-guard-ovtp",
+      "organization_id": "ovpt",
+      "worker_quota": {
+        "version": 1,
+        "max_active_workers": 4,
+        "max_cpu_millis": 6000,
+        "max_memory_bytes": 3221225472,
+        "max_timeout_seconds": 3600
+      },
+      "identities": [
+        {
+          "principal": {
+            "kind": "human_oidc",
+            "issuer": "https://sso.ovpt.test:18440/realms/ai-guard",
+            "subject": "REPLACE_WITH_ADMIN_AI_GUARD_SUB_UUID"
+          },
+          "display_name": "admin-ai-guard — OVPT",
+          "capabilities": [
+            "read_metadata",
+            "read_content",
+            "export",
+            "read_tenant_metadata",
+            "read_configuration",
+            "read_memberships"
+          ]
+        },
+        {
+          "principal": {
+            "kind": "human_oidc",
+            "issuer": "https://sso.ovpt.test:18440/realms/ai-guard",
+            "subject": "REPLACE_WITH_USER_1_SUB_UUID"
+          },
+          "display_name": "user-1 — OVPT",
+          "capabilities": ["read_metadata", "read_content", "export"]
+        },
+        {
+          "principal": {
+            "kind": "human_oidc",
+            "issuer": "https://sso.ovpt.test:18440/realms/ai-guard",
+            "subject": "REPLACE_WITH_USER_2_SUB_UUID"
+          },
+          "display_name": "user-2 — OVPT",
+          "capabilities": ["read_metadata", "read_content", "export"]
+        }
+      ]
+    }
+  ]
+}

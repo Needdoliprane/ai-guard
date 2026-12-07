@@ -213,6 +213,22 @@ npm run build
 - PKI du NAS possible, non supposée : aucun endpoint, compte, rôle, moteur, certificat ni accès confirmé. Avant toute opération réelle, demander informations et autorisation au mainteneur selon [INFRASTRUCTURE_PKI][pki], sans inventer de valeur.
 - Licence Apache-2.0 (`LICENSE`), copyright 2026 `Needdoliprane` (`NOTICE`). Signalement privé par GitHub Security Advisories ([SECURITY.md](SECURITY.md), [SECURITY.fr.md](SECURITY.fr.md)), décidé le [21 novembre][d21] ; le canal est testé de la réception à la réponse avant publication, selon RELEASE_CHECKLIST. Ne jamais inventer propriétaire, contact, dépôt distant, certificat ni autorisation.
 
+## Règle globale : Handoff & Traçabilité obligatoire
+
+**OBLIGATION PERMANENTE POUR TOUS LES AGENTS ET SOUS-AGENTS** (ancrée également dans `CLAUDE.md` et `.claude/rules/handoff-traceability.md`) :
+
+Tout agent ou sous-agent intervenant sur ce dépôt **doit maintenir et livrer un handoff complet et auditable** dans [`HANDOFF.md`](HANDOFF.md) (à la racine du dépôt) et synchronisé avec [`docs/progress.md`](docs/progress.md) et [`docs/engineering/WORK_TRACKING.md`](docs/engineering/WORK_TRACKING.md), permettant une reprise immédiate sans perte de contexte. Chaque mise à jour de `HANDOFF.md` comporte obligatoirement :
+
+1. **Identité d'exécution** : date/heure ISO-8601, branche active, SHA Git de départ et SHA Git final, SHA exact de toute dépendance externe épinglée (notamment `Unleash` récupéré depuis GitHub), état `git status` exact.
+2. **Journal chronologique des actions** : chaque décision d'architecture prise, chaque fichier créé, modifié ou supprimé avec sa justification précise.
+3. **Preuves vérifiées** : commandes exactes exécutées, statut factuel (`PASS`, `FAIL`, `BLOCKED`, `NOT_RUN`), compteurs exacts et artefacts de preuve. Ne jamais déclarer un test vert sans l'avoir réellement exécuté.
+4. **État des tâches** clairement séparé :
+   - **Terminées et prouvées** ;
+   - **En cours** (point exact d'avancement, fichier/ligne, prochain pas immédiat) ;
+   - **Restantes / Bloquées** (cause précise, prérequis, arbitrage attendu).
+5. **Ressources actives** : conteneurs, volumes, réseaux Docker/Podman, ports exposés et images construites (avec mention explicite de leur nettoyage ou préservation).
+6. **Hygiène stricte** : aucun secret en clair (`*.key`, jetons, mots de passe, `.env`) ni aucun chemin personnel local ne doit jamais figurer dans `HANDOFF.md`, `docs/progress.md`, les logs ou les commits.
+
 ## Définition de terminé et bilan
 
 - Terminé : comportement implémenté, erreurs et états incomplets gérés, parcours utilisable sur données réelles, tests pertinents exécutés, documentation à jour, revue traitée, résultat inscrit au registre. Les critères de [qualité](#qualité-du-produit-et-interface) en font partie avec les invariants.
