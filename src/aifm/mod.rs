@@ -7,6 +7,7 @@ pub mod auth;
 pub mod model;
 pub mod service;
 pub mod store;
+pub mod warm_pool;
 
 pub use auth::{
     AifmAuthError, AifmAuthenticator, AifmMachineCredentialConfig, AifmMachineIdentity,
@@ -29,3 +30,12 @@ pub use service::{
     AifmService, AifmServiceError, AifmServiceRuntimeOptions, KillSwitchMissionReport, SystemClock,
 };
 pub use store::{AifmStore, AifmStoreError};
+pub use warm_pool::{
+    AttemptBindingV1, CloudMissionKindV1, IsolationProfileV1, KernelIsolationKindV1,
+    PodClaimReceiptV1, PodResourceAllocationV1, PodUidV1, QualifiedRuntimeClassV1,
+    TenantQuotaConfigV1, TenantQuotaUsageV1, TerminationReasonV1, VirginNetworkModeV1,
+    VirginPodCandidateV1, VirginityViolationV1, WARM_POOL_CONFIG_SCHEMA_V1, WarmPodStateV1,
+    WarmPoolAuditEventV1, WarmPoolAuditKindV1, WarmPoolConfigV1, WarmPoolError, WarmPoolManager,
+    verify_kernel_isolation_runtime_class, verify_runtime_class_for_profile,
+    verify_runtime_class_observation, verify_virgin_pod,
+};
