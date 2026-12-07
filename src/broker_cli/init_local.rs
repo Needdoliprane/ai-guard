@@ -19,7 +19,7 @@ use agentsandbox::{
         session_control::{ProvisionSessionLaunchTargetV1, SessionLaunchTargetRecordV1},
         session_execution::{SessionExecutionTargetV1, SessionLaunchTemplateV1},
     },
-    control_fs::absolute_path,
+    control_fs::{PrivateFile, absolute_path},
     human_authority::broker_identity::{
         BrokerEnrollmentRequestV1, BrokerIdentityBackupV1, BrokerIdentityMaintenance,
         BrokerSelectionV1,
@@ -129,6 +129,13 @@ struct LocalBrokerSummary {
     control_namespace_uuid: String,
     broker_id: String,
     gateway: String,
+    image: String,
+    image_id: String,
+    env_file: PathBuf,
+    codex_model: String,
+    claude_model: String,
+    timeout_seconds: u32,
+    allow_rootful_runtime: bool,
     tenants_file: PathBuf,
     human_sources_manifest: PathBuf,
     human_control_config_revision: u64,
@@ -140,6 +147,148 @@ struct LocalBrokerSummary {
     codex_target_id: String,
     claude_target_id: String,
     proxy_port: u16,
+}
+
+fn validate_image_id(image_id: &str) -> Result<()> {
+    let hex = image_id
+        .strip_prefix("sha256:")
+        .context("image_id must have sha256:<64hex> format")?;
+    ensure!(
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "image_id must be sha256 followed by 64 lowercase hex characters"
+    );
+    Ok(())
+}
+
+fn validate_gateway_origin(gateway: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(gateway)
+        .with_context(|| format!("invalid gateway origin: {gateway:?}"))?;
+    ensure!(
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.host_str().is_some()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+            && (parsed.path().is_empty() || parsed.path() == "/"),
+        "gateway must be a clean http(s) origin without credentials, path, or query"
+    );
+    if parsed.scheme() == "http" {
+        let host = parsed.host_str().unwrap_or_default();
+        ensure!(
+            matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1"),
+            "plaintext http gateway origin must be loopback"
+        );
+    }
+    Ok(())
+}
+
+fn validate_private_env_file(raw: &Path) -> Result<PathBuf> {
+    let resolved = fs::canonicalize(raw)
+        .with_context(|| format!("providers env file is missing: {}", raw.display()))?;
+    ensure!(
+        resolved.is_file(),
+        "providers env file is missing: {}",
+        resolved.display()
+    );
+    let _checked = PrivateFile::open(&resolved, 64 * 1024).map_err(|_| {
+        anyhow::anyhow!(
+            "providers env file must be a private 0600 regular file owned by the current user: {}",
+            resolved.display()
+        )
+    })?;
+    Ok(resolved)
+}
+
+fn runtime_label(runtime: RuntimeKind) -> &'static str {
+    match runtime {
+        RuntimeKind::Docker => "docker",
+        RuntimeKind::Podman => "podman",
+    }
+}
+
+fn verify_preserved_matches(
+    summary: &LocalBrokerSummary,
+    args: &InitLocalArgs,
+    env_file: &Path,
+) -> Result<()> {
+    let requested_runtime = runtime_label(args.runtime);
+    ensure!(
+        summary.runtime == requested_runtime,
+        "existing local broker pins runtime={} (requested {requested_runtime}); use a fresh directory",
+        summary.runtime
+    );
+    ensure!(
+        summary.gateway == args.gateway,
+        "existing local broker pins gateway={} (requested {}); match GATEWAY_PORT or use a fresh directory",
+        summary.gateway,
+        args.gateway
+    );
+    ensure!(
+        summary.tenant_id == args.tenant_id,
+        "existing local broker pins tenant_id={} (requested {}); use a fresh directory",
+        summary.tenant_id,
+        args.tenant_id
+    );
+    ensure!(
+        summary.image == args.image,
+        "existing local broker pins image={} (requested {}); use a fresh directory",
+        summary.image,
+        args.image
+    );
+    ensure!(
+        summary.image_id == args.image_id,
+        "existing local broker pins image_id={} (requested {}); worker image changed — use a fresh directory",
+        summary.image_id,
+        args.image_id
+    );
+    ensure!(
+        summary.env_file == env_file,
+        "existing local broker pins env_file={} (requested {}); use a fresh directory",
+        summary.env_file.display(),
+        env_file.display()
+    );
+    ensure!(
+        summary.proxy_port == args.proxy_port,
+        "existing local broker pins proxy_port={} (requested {}); use a fresh directory",
+        summary.proxy_port,
+        args.proxy_port
+    );
+    ensure!(
+        summary.codex_model == args.codex_model,
+        "existing local broker pins codex_model={} (requested {}); use a fresh directory",
+        summary.codex_model,
+        args.codex_model
+    );
+    ensure!(
+        summary.claude_model == args.claude_model,
+        "existing local broker pins claude_model={} (requested {}); use a fresh directory",
+        summary.claude_model,
+        args.claude_model
+    );
+    ensure!(
+        summary.timeout_seconds == args.timeout_seconds,
+        "existing local broker pins timeout_seconds={} (requested {}); use a fresh directory",
+        summary.timeout_seconds,
+        args.timeout_seconds
+    );
+    ensure!(
+        summary.allow_rootful_runtime == args.allow_rootful_runtime,
+        "existing local broker pins allow_rootful_runtime={} (requested {}); use a fresh directory",
+        summary.allow_rootful_runtime,
+        args.allow_rootful_runtime
+    );
+    if let Some(custom) = &args.source_dir {
+        let resolved = fs::canonicalize(custom)
+            .with_context(|| format!("source_dir does not exist: {}", custom.display()))?;
+        ensure!(
+            summary.source_dir == resolved,
+            "existing local broker pins source_dir={} (requested {}); use a fresh directory",
+            summary.source_dir.display(),
+            resolved.display()
+        );
+    }
+    Ok(())
 }
 
 fn ensure_private_dir(path: &Path) -> Result<()> {
@@ -162,6 +311,14 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
 
 fn backup_sqlite(store: &Path, target: &Path) -> Result<BrokerIdentityBackupV1> {
     ensure!(!target.exists(), "backup file already exists");
+    // Create the backup target with 0600 permissions before SQLite opens it.
+    let pre = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(target)
+        .with_context(|| format!("create private backup file {}", target.display()))?;
+    drop(pre);
     {
         let from = rusqlite::Connection::open_with_flags(
             store,
@@ -290,29 +447,95 @@ fn build_provider_target(spec: ProviderTargetSpec<'_>) -> Result<ProvisionSessio
     })
 }
 
-pub(super) fn execute(args: InitLocalArgs) -> Result<()> {
+fn prevalidate_inputs(args: &InitLocalArgs) -> Result<(PathBuf, EgressLaunchV1)> {
+    validate_image_id(&args.image_id)?;
+    validate_gateway_origin(&args.gateway)?;
+    ensure!(
+        args.runtime_endpoint.starts_with("unix://") && args.runtime_endpoint.len() > 7,
+        "runtime_endpoint must be a unix:// socket URI"
+    );
+    ensure!(!args.image.trim().is_empty(), "image must not be empty");
+    ensure!(
+        !args.tenant_id.trim().is_empty(),
+        "tenant_id must not be empty"
+    );
+    ensure!(
+        !args.operator_name.trim().is_empty() && !args.operator_organization.trim().is_empty(),
+        "operator_name and operator_organization must not be empty"
+    );
+    let env_file = validate_private_env_file(&args.env_file)?;
+    let egress = EgressLaunchV1::broker_proxy(args.proxy_port)?;
+    for (client, profile_id, model, prompt) in [
+        (
+            ClientKind::Codex,
+            "codex-api",
+            args.codex_model.as_str(),
+            args.codex_prompt.as_str(),
+        ),
+        (
+            ClientKind::ClaudeCode,
+            "claude-api",
+            args.claude_model.as_str(),
+            args.claude_prompt.as_str(),
+        ),
+    ] {
+        let probe = ProviderResolutionV1 {
+            version: 1,
+            client,
+            auth_mode: AuthMode::Api,
+            transport: ClientTransport::Batch,
+            profile_id: profile_id.into(),
+            profile_revision: 1,
+            model: Some(model.into()),
+            credential_binding_id: Uuid::new_v4(),
+            credential_names: vec![BOOTSTRAP_ENV.into()],
+            invocation_preset_version: 1,
+            provenance: ProviderChoiceProvenanceV1 {
+                client: ChoiceSource::Cli,
+                auth_mode: ChoiceSource::Cli,
+                profile: ChoiceSource::Profile,
+                model: ChoiceSource::Cli,
+            },
+        };
+        probe.validate()?;
+        let _argv = bootstrap_argv(&probe, Some(prompt))?;
+    }
+    if let Some(custom) = &args.source_dir {
+        let resolved = fs::canonicalize(custom)
+            .with_context(|| format!("source_dir does not exist: {}", custom.display()))?;
+        ensure!(resolved.is_dir(), "source_dir must be a directory");
+    }
+    Ok((env_file, egress))
+}
+
+fn execute_inner(args: InitLocalArgs) -> Result<LocalBrokerSummary> {
+    let (env_file, egress) = prevalidate_inputs(&args)?;
+
+    if args.dir.exists() {
+        let existing_root = fs::canonicalize(&args.dir)?;
+        let summary_path = existing_root.join(SUMMARY_FILE);
+        if summary_path.exists() {
+            let mut summary: LocalBrokerSummary = serde_json::from_slice(&fs::read(&summary_path)?)
+                .context("existing local-broker-summary.json is invalid")?;
+            verify_preserved_matches(&summary, &args, &env_file)?;
+            summary.state = "preserved".into();
+            return Ok(summary);
+        }
+        for marker in ["native", "broker-config", "broker-plan", "backup-init"] {
+            ensure!(
+                !existing_root.join(marker).exists(),
+                "incomplete local broker directory {} (missing {SUMMARY_FILE}, found {marker}); use a fresh directory",
+                existing_root.display()
+            );
+        }
+    }
+
     ensure_private_dir(&args.dir)?;
     let root = fs::canonicalize(&args.dir)?;
     let summary_path = root.join(SUMMARY_FILE);
-    if summary_path.exists() {
-        let mut summary: LocalBrokerSummary = serde_json::from_slice(&fs::read(&summary_path)?)
-            .context("existing local-broker-summary.json is invalid")?;
-        summary.state = "preserved".into();
-        println!("{}", serde_json::to_string(&summary)?);
-        return Ok(());
-    }
-
-    let env_file = fs::canonicalize(&args.env_file)
-        .with_context(|| format!("providers env file is missing: {}", args.env_file.display()))?;
-    ensure!(
-        env_file.is_file(),
-        "providers env file is missing: {}",
-        env_file.display()
-    );
     let runtime_program = fs::canonicalize(&args.runtime_program).unwrap_or_else(|_| {
         absolute_path(&args.runtime_program).unwrap_or_else(|_| args.runtime_program.clone())
     });
-    let egress = EgressLaunchV1::broker_proxy(args.proxy_port)?;
 
     let native_dir = root.join("native");
     let broker_root = root.join("broker-root");
@@ -321,6 +544,19 @@ pub(super) fn execute(args: InitLocalArgs) -> Result<()> {
     let exports_root = root.join("exports");
     let backup_dir = root.join("backup-init");
     let run_dir = root.join("run");
+
+    // Validate custom source_dir is disjoint from the broker control/export root
+    // before creating any subdirs under root, and pin source_roots strictly to
+    // the exact chosen project directory (never widening to its parent).
+    if let Some(custom) = &args.source_dir {
+        let resolved = fs::canonicalize(custom)
+            .with_context(|| format!("source_dir does not exist: {}", custom.display()))?;
+        ensure!(
+            !resolved.starts_with(&root) && !root.starts_with(&resolved),
+            "source_dir must be disjoint from the broker installation directory"
+        );
+    }
+
     for d in [
         &broker_root,
         &broker_cfg_dir,
@@ -336,16 +572,7 @@ pub(super) fn execute(args: InitLocalArgs) -> Result<()> {
         Some(custom) => {
             let resolved = fs::canonicalize(custom)
                 .with_context(|| format!("source_dir does not exist: {}", custom.display()))?;
-            ensure!(resolved.is_dir(), "source_dir must be a directory");
-            let parent = resolved
-                .parent()
-                .context("source_dir must have a parent directory")?
-                .to_path_buf();
-            ensure!(
-                !parent.starts_with(&exports_root) && !exports_root.starts_with(&parent),
-                "source_dir parent and exports_dir must be disjoint"
-            );
-            (parent, resolved)
+            (resolved.clone(), resolved)
         }
         None => {
             let sources_root = root.join("sources");
@@ -463,7 +690,7 @@ pub(super) fn execute(args: InitLocalArgs) -> Result<()> {
                 auth_mode: AuthMode::Api,
                 model: None,
                 credential: CredentialSourceV1::ApiEnvFile {
-                    path: env_file,
+                    path: env_file.clone(),
                     key: Some("ANTHROPIC_API_KEY".into()),
                 },
             },
@@ -611,6 +838,13 @@ pub(super) fn execute(args: InitLocalArgs) -> Result<()> {
         control_namespace_uuid,
         broker_id: broker_id.to_string(),
         gateway: args.gateway,
+        image: args.image,
+        image_id: args.image_id,
+        env_file,
+        codex_model: args.codex_model,
+        claude_model: args.claude_model,
+        timeout_seconds: args.timeout_seconds,
+        allow_rootful_runtime: args.allow_rootful_runtime,
         tenants_file: installation.registry,
         human_sources_manifest: installation.manifest,
         human_control_config_revision: installation.control_revision,
@@ -624,6 +858,182 @@ pub(super) fn execute(args: InitLocalArgs) -> Result<()> {
         proxy_port: args.proxy_port,
     };
     write_private_file(&summary_path, &serde_json::to_vec_pretty(&summary)?)?;
+    Ok(summary)
+}
+
+pub(super) fn execute(args: InitLocalArgs) -> Result<()> {
+    let summary = execute_inner(args)?;
     println!("{}", serde_json::to_string(&summary)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_args(dir: PathBuf, env_file: PathBuf) -> InitLocalArgs {
+        InitLocalArgs {
+            dir,
+            runtime: RuntimeKind::Docker,
+            runtime_program: PathBuf::from("/usr/bin/false"),
+            runtime_endpoint: "unix:///var/run/docker.sock".into(),
+            image: "agentsandbox-worker:local".into(),
+            image_id: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .into(),
+            gateway: "http://127.0.0.1:18787".into(),
+            tenant_id: "tenant-local".into(),
+            operator_name: "Local Admin".into(),
+            operator_organization: "Local Org".into(),
+            env_file,
+            source_dir: None,
+            proxy_port: 3128,
+            codex_model: "gpt-6-luna".into(),
+            claude_model: "claude-haiku-5-5".into(),
+            codex_prompt: "Reply OK.".into(),
+            claude_prompt: "Reply OK.".into(),
+            timeout_seconds: 180,
+            allow_rootful_runtime: true,
+        }
+    }
+
+    #[test]
+    fn refuses_non_private_env_file_and_invalid_image_id_before_creating_state() {
+        let tmp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+
+        let bad_env = root.join("world-readable.env");
+        fs::write(&bad_env, b"OPENAI_API_KEY=sk-synthetic-test\n").unwrap();
+        fs::set_permissions(&bad_env, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let dir_1 = root.join("install-bad-env");
+        let err = execute_inner(sample_args(dir_1.clone(), bad_env.clone()))
+            .err()
+            .expect("0644 env file must be refused");
+        assert!(
+            err.to_string().contains("0600"),
+            "unexpected error for 0644 env file: {err:#}"
+        );
+        assert!(
+            !dir_1.exists(),
+            "refused 0644 env file must not create any installation directory"
+        );
+
+        let good_env = root.join("private.env");
+        write_private_file(&good_env, b"OPENAI_API_KEY=sk-synthetic-test\n").unwrap();
+        let dir_2 = root.join("install-bad-image-id");
+        let mut bad_img = sample_args(dir_2.clone(), good_env);
+        bad_img.image_id = "not-a-sha256".into();
+        assert!(execute_inner(bad_img).is_err());
+        assert!(
+            !dir_2.exists(),
+            "invalid image_id must fail before creating any installation directory"
+        );
+    }
+
+    #[test]
+    fn initializes_preserves_exact_match_and_refuses_pinned_parameter_drift() {
+        let tmp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let env_file = root.join("private.env");
+        write_private_file(
+            &env_file,
+            b"OPENAI_API_KEY=sk-synthetic-test\nANTHROPIC_API_KEY=sk-ant-synthetic-test\n",
+        )
+        .unwrap();
+        let other_env = root.join("other.env");
+        write_private_file(
+            &other_env,
+            b"OPENAI_API_KEY=sk-synthetic-other\nANTHROPIC_API_KEY=sk-ant-synthetic-other\n",
+        )
+        .unwrap();
+
+        let dir = root.join("install");
+        let first = execute_inner(sample_args(dir.clone(), env_file.clone())).unwrap();
+        assert_eq!(first.state, "initialized");
+        assert_eq!(
+            fs::metadata(dir.join("backup-init/tenant.sqlite"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Identical re-run preserves cleanly.
+        let second = execute_inner(sample_args(dir.clone(), env_file.clone())).unwrap();
+        assert_eq!(second.state, "preserved");
+        assert_eq!(second.broker_id, first.broker_id);
+
+        // Drifted parameters MUST fail closed rather than silently returning preserved.
+        type DriftCase = (&'static str, Box<dyn Fn(&mut InitLocalArgs)>);
+        let drifts: Vec<DriftCase> = vec![
+            (
+                "image_id",
+                Box::new(|a| {
+                    a.image_id =
+                        "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                            .into();
+                }),
+            ),
+            (
+                "gateway",
+                Box::new(|a| a.gateway = "http://127.0.0.1:19999".into()),
+            ),
+            ("runtime", Box::new(|a| a.runtime = RuntimeKind::Podman)),
+            ("proxy_port", Box::new(|a| a.proxy_port = 3129)),
+            (
+                "codex_model",
+                Box::new(|a| a.codex_model = "gpt-5-other".into()),
+            ),
+            (
+                "env_file",
+                Box::new(move |a| a.env_file = other_env.clone()),
+            ),
+        ];
+        for (field, mutate) in drifts {
+            let mut args = sample_args(dir.clone(), env_file.clone());
+            mutate(&mut args);
+            let err = execute_inner(args)
+                .err()
+                .unwrap_or_else(|| panic!("drift in {field} must fail closed"));
+            assert!(
+                err.to_string().contains(field),
+                "drift error for {field} should name the drifted field, got: {err:#}"
+            );
+        }
+
+        // Incomplete directory without summary fails closed cleanly.
+        let partial = root.join("partial");
+        ensure_private_dir(&partial.join("native")).unwrap();
+        let err = execute_inner(sample_args(partial, env_file.clone()))
+            .err()
+            .expect("incomplete dir without summary must fail closed");
+        assert!(
+            err.to_string()
+                .contains("incomplete local broker directory")
+        );
+
+        // Custom sibling source_dir (like $HOME/my project next to $HOME/.ai-guard-dev)
+        // must succeed AND pin source_roots strictly to the exact project directory.
+        let sibling_src = root.join("my project with spaces");
+        ensure_private_dir(&sibling_src).unwrap();
+        let sibling_install = root.join("sibling-install/broker-docker");
+        let mut custom_args = sample_args(sibling_install, env_file);
+        custom_args.source_dir = Some(sibling_src.clone());
+        let custom_summary = execute_inner(custom_args).unwrap();
+        assert_eq!(custom_summary.source_dir, sibling_src);
+        let reg: Value =
+            serde_json::from_slice(&fs::read(&custom_summary.registry_file).unwrap()).unwrap();
+        assert_eq!(
+            reg["profiles"][0]["source_roots"],
+            json!([sibling_src]),
+            "custom source_dir must pin source_roots strictly to itself, never its parent"
+        );
+    }
 }

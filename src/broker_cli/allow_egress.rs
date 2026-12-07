@@ -40,8 +40,8 @@ pub(super) struct AllowEgressArgs {
     /// Validity window in seconds from now (default: 86400 for tenant, 3600 for session).
     #[arg(long)]
     ttl_seconds: Option<u64>,
-    /// Maximum DNS resolution IPs allowed per destination (1..=32, default: 16).
-    #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u8).range(1..=32))]
+    /// Maximum DNS resolution IPs allowed per destination (1..=16, default: 16).
+    #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u8).range(1..=16))]
     max_resolution_ips: u8,
 }
 
@@ -56,16 +56,37 @@ fn parse_destination(raw: &str) -> Result<Authority> {
         .map_err(|_| anyhow!("invalid egress destination authority {raw:?}"))
 }
 
-pub(super) async fn execute(args: AllowEgressArgs) -> Result<()> {
+fn build_policy_input(
+    raw_allow: &[String],
+    ttl_seconds: u64,
+    max_resolution_ips: u8,
+) -> Result<(Vec<Authority>, EgressPolicyInputV1)> {
     ensure!(
-        !args.allow.is_empty() && args.allow.len() <= 128,
+        !raw_allow.is_empty() && raw_allow.len() <= 128,
         "allow list must contain between 1 and 128 destinations"
     );
-    let destinations: Vec<Authority> = args
-        .allow
+    ensure!(
+        (60..=86_400 * 30).contains(&ttl_seconds),
+        "ttl_seconds must be between 60 and 2592000"
+    );
+    let destinations: Vec<Authority> = raw_allow
         .iter()
         .map(|entry| parse_destination(entry))
         .collect::<Result<_>>()?;
+    let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis())
+        .context("system clock precedes Unix epoch")?;
+    let not_before_ms = now_ms.saturating_sub(5_000);
+    let expires_at_ms = now_ms
+        .checked_add(ttl_seconds.saturating_mul(1_000))
+        .context("egress policy expiry overflow")?;
+    let limits = PolicyLimits::new(destinations.len(), usize::from(max_resolution_ips))
+        .map_err(|_| anyhow!("invalid egress policy limits"))?;
+    let policy = EgressPolicyInputV1::new(not_before_ms, expires_at_ms, &destinations, limits)
+        .map_err(|e| anyhow!("invalid egress policy input: {e}"))?;
+    Ok((destinations, policy))
+}
+
+pub(super) async fn execute(args: AllowEgressArgs) -> Result<()> {
     let selector = match &args.session {
         Some(session_id) => EgressPolicySelectorV1::session(session_id)
             .map_err(|_| anyhow!("invalid session UUID for egress policy"))?,
@@ -75,10 +96,9 @@ pub(super) async fn execute(args: AllowEgressArgs) -> Result<()> {
         EgressPolicySelectorV1::Tenant => 86_400,
         EgressPolicySelectorV1::Session(_) => 3_600,
     });
-    ensure!(
-        (60..=86_400 * 30).contains(&ttl_seconds),
-        "ttl_seconds must be between 60 and 2592000"
-    );
+    // Validate destinations, duplicates, TTL, and limits offline before network I/O.
+    let (destinations, policy) =
+        build_policy_input(&args.allow, ttl_seconds, args.max_resolution_ips)?;
 
     let token_path =
         absolute_path(&args.token_file).map_err(|_| anyhow!("egress_policy_unsafe_token"))?;
@@ -153,17 +173,6 @@ pub(super) async fn execute(args: AllowEgressArgs) -> Result<()> {
         }
     };
 
-    let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis())
-        .context("system clock precedes Unix epoch")?;
-    let not_before_ms = now_ms.saturating_sub(5_000);
-    let expires_at_ms = now_ms
-        .checked_add(ttl_seconds.saturating_mul(1_000))
-        .context("egress policy expiry overflow")?;
-    let limits = PolicyLimits::new(destinations.len(), usize::from(args.max_resolution_ips))
-        .map_err(|_| anyhow!("invalid egress policy limits"))?;
-    let policy = EgressPolicyInputV1::new(not_before_ms, expires_at_ms, &destinations, limits)
-        .map_err(|e| anyhow!("invalid egress policy input: {e}"))?;
-
     let request = EgressReplacePolicyRequestV1::new(
         Uuid::new_v4(),
         inspection.scope().clone(),
@@ -215,4 +224,82 @@ pub(super) async fn execute(args: AllowEgressArgs) -> Result<()> {
     );
     std::io::stdout().lock().write_all(&bytes)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AllowEgressArgs,
+    }
+
+    #[test]
+    fn cli_max_resolution_ips_matches_core_limit_1_to_16() {
+        let ok = Wrapper::try_parse_from([
+            "test",
+            "--gateway",
+            "http://127.0.0.1:8787",
+            "--token-file",
+            "/tmp/token",
+            "--allow",
+            "api.openai.com:443",
+            "--max-resolution-ips",
+            "16",
+        ]);
+        assert!(ok.is_ok(), "16 must be accepted");
+
+        for bad in ["0", "17", "32"] {
+            let err = Wrapper::try_parse_from([
+                "test",
+                "--gateway",
+                "http://127.0.0.1:8787",
+                "--token-file",
+                "/tmp/token",
+                "--allow",
+                "api.openai.com:443",
+                "--max-resolution-ips",
+                bad,
+            ]);
+            assert!(err.is_err(), "--max-resolution-ips {bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn build_policy_input_validates_multiple_destinations_and_rejects_duplicates_and_bad_hosts() {
+        let (dests, _policy) = build_policy_input(
+            &["api.openai.com:443".into(), "api.anthropic.com:443".into()],
+            3600,
+            16,
+        )
+        .unwrap();
+        assert_eq!(dests.len(), 2);
+
+        // Duplicate destination rejected offline (case-insensitive canonical match).
+        assert!(
+            build_policy_input(
+                &["api.openai.com:443".into(), "API.OPENAI.COM:443".into()],
+                3600,
+                16,
+            )
+            .is_err()
+        );
+
+        // Bad destinations: IP literal, missing port, leading space, wildcard.
+        for bad in [
+            "1.1.1.1:443",
+            "api.openai.com",
+            " api.openai.com:443",
+            "*.openai.com:443",
+            "api.openai.com:0",
+        ] {
+            assert!(
+                build_policy_input(&[bad.into()], 3600, 16).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
 }

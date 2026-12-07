@@ -721,7 +721,7 @@ async fn run_mediated_egress_scenario(spec: ScenarioSpec<'_>) -> Result<()> {
         };
 
         let job_deadline = tokio::time::Instant::now()
-            + Duration::from_secs(if spec.expect_allowed { 480 } else { 240 });
+            + Duration::from_secs(if spec.expect_allowed { 480 } else { 360 });
         let mut last_state = String::new();
         loop {
             let st = run_cli_ok(
@@ -944,10 +944,28 @@ async fn run_mediated_egress_scenario(spec: ScenarioSpec<'_>) -> Result<()> {
         );
 
         // Confirm quota is released (0 active workers holding quota).
+        // Refresh the administration context ID first because CONTEXT_TTL is 300s
+        // and container + scan phases can legitimately exceed 300s on debug builds.
+        let fresh_id: Value = client
+            .get(format!("{}/api/v1/human/identity", gw.origin))
+            .bearer_auth(&operator_bearer)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let fresh_admin_ctx = fresh_id["contexts"]
+            .as_array()
+            .context("refreshed contexts")?
+            .iter()
+            .find(|c| c["mode"] == "administration")
+            .and_then(|c| c["id"].as_str())
+            .context("refreshed admin context")?
+            .to_owned();
         let workers_page: Value = client
             .get(format!("{}/api/v1/human/workers", gw.origin))
             .bearer_auth(&operator_bearer)
-            .header("x-aiguard-context", &admin_ctx)
+            .header("x-aiguard-context", &fresh_admin_ctx)
             .send()
             .await?
             .error_for_status()?
@@ -1081,6 +1099,11 @@ async fn owned_broker_cli_refuses_bridge_manual_credential_and_relay() -> Result
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()?;
     let root = tmp.path().canonicalize()?;
+    let sources_root = root.join("sources");
+    let source_dir = sources_root.join("project");
+    fs::create_dir_all(&source_dir)?;
+    fs::set_permissions(&sources_root, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&source_dir, fs::Permissions::from_mode(0o700))?;
     let target = Uuid::new_v4();
     let base = json!({
         "version": 2,
@@ -1102,7 +1125,7 @@ async fn owned_broker_cli_refuses_bridge_manual_credential_and_relay() -> Result
             "runner_token_file": null,
             "launch_sources": [{
                 "launch_target_id": target,
-                "source": root.join("sources/project")
+                "source": source_dir
             }],
             "runtime": "docker",
             "runtime_program": "/usr/bin/false",
@@ -1116,7 +1139,7 @@ async fn owned_broker_cli_refuses_bridge_manual_credential_and_relay() -> Result
             "managed_clients": true,
             "providers_file": root.join("providers.json"),
             "manual_credential_file": null,
-            "source_roots": [root.join("sources")],
+            "source_roots": [sources_root],
             "export_roots": [root.join("exports")],
             "prearmed_start_profile": {"version": 1, "mode": "docker_minimal"},
             "presence_file": root.join("presence.json"),
@@ -1124,6 +1147,31 @@ async fn owned_broker_cli_refuses_bridge_manual_credential_and_relay() -> Result
         }],
         "additional_control_secret_files": []
     });
+
+    // Baseline valid owned managed-provider + mediated-egress registry MUST succeed first.
+    let valid_path = root.join("registry-valid.json");
+    write_private_file(&valid_path, &serde_json::to_vec(&base)?)?;
+    let valid_reply = run_cli_ok(
+        &root,
+        &[
+            "broker".into(),
+            "source-identity".into(),
+            "--broker-config".into(),
+            valid_path.display().to_string(),
+            "--profile".into(),
+            "local".into(),
+            "--launch-target-id".into(),
+            target.to_string(),
+        ],
+        "valid-owned-managed-egress-baseline",
+    )
+    .await?;
+    ensure!(
+        valid_reply["source_identity_hash"]
+            .as_str()
+            .is_some_and(|h| h.len() == 64),
+        "baseline valid registry must return 64-hex source_identity_hash: {valid_reply}"
+    );
 
     for (name, mutate) in [
         (
@@ -1142,8 +1190,7 @@ async fn owned_broker_cli_refuses_bridge_manual_credential_and_relay() -> Result
             Box::new(|v: &mut Value| {
                 v["profiles"][0]["relay"] = json!({
                     "version": 1,
-                    "state_parent": root.join("relay"),
-                    "max_channels": 1
+                    "workload_operations": [root.join("relay/op.json")]
                 });
             }),
         ),
@@ -1167,9 +1214,11 @@ async fn owned_broker_cli_refuses_bridge_manual_credential_and_relay() -> Result
             name,
         )
         .await?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
         ensure!(
-            !out.status.success(),
-            "owned_execution must refuse {name} fail-closed"
+            !out.status.success() && !stderr.contains("invalid private broker configuration"),
+            "owned_execution must refuse {name} at policy check (not JSON deserialization): status={} stderr={stderr}",
+            out.status
         );
     }
     Ok(())

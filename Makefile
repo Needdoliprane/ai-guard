@@ -710,21 +710,34 @@ broker-docker-local: check-docker build-front
 	[ -n "$$img_id" ] || { printf '[ERREUR] Image worker %s absente sous Docker — lancez d’abord `make build-images-docker ALLOW_ROOTFUL=1`.\n' "$(BROKER_IMAGE)" >&2; exit 1; }; \
 	case "$$img_id" in sha256:*) ;; *) img_id="sha256:$$img_id" ;; esac; \
 	docker_bin=$$(command -v docker); \
-	docker_ep=$$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || echo 'unix:///var/run/docker.sock'); \
+	docker_ep=$${DOCKER_HOST:-$$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || echo 'unix:///var/run/docker.sock')}; \
 	mkdir -m 0700 -p "$(AIGUARD_CONFIG)" "$(CFG_BROKER_DOCKER)" "$(CFG_BROKER_DOCKER)/run"; \
 	dir=$$(cd "$(CFG_BROKER_DOCKER)" && pwd -P); \
+	stop_svcs() { \
+	  for svc in broker dashboard gateway; do \
+	    pidf="$$dir/run/$$svc.pid"; \
+	    if [ -f "$$pidf" ]; then \
+	      pid=$$(cat "$$pidf"); \
+	      if [ -n "$$pid" ] && kill -0 "$$pid" 2>/dev/null; then \
+	        if [ "$$svc" = "broker" ]; then kill -INT "$$pid" 2>/dev/null || true; else kill "$$pid" 2>/dev/null || true; fi; \
+	        i=0; while kill -0 "$$pid" 2>/dev/null && [ "$$i" -lt 10 ]; do sleep 1; i=$$((i + 1)); done; \
+	        if kill -0 "$$pid" 2>/dev/null; then \
+	          kill "$$pid" 2>/dev/null || true; \
+	          i=0; while kill -0 "$$pid" 2>/dev/null && [ "$$i" -lt 5 ]; do sleep 1; i=$$((i + 1)); done; \
+	        fi; \
+	      fi; \
+	      if [ -z "$$pid" ] || ! kill -0 "$$pid" 2>/dev/null; then rm -f "$$pidf"; fi; \
+	    fi; \
+	  done; \
+	}; \
 	for svc in broker dashboard gateway; do \
 	  pidf="$$dir/run/$$svc.pid"; \
 	  if [ -f "$$pidf" ] && kill -0 "$$(cat "$$pidf")" 2>/dev/null; then \
 	    printf '[up] %s broker-docker déjà actif (PID %s), arrêt propre...\n' "$$svc" "$$(cat "$$pidf")"; \
-	    kill -INT "$$(cat "$$pidf")" 2>/dev/null || kill "$$(cat "$$pidf")" 2>/dev/null || true; sleep 1; \
 	  fi; \
-	  rm -f "$$pidf"; \
 	done; \
-	src_args=""; \
-	if [ -n "$(BROKER_SOURCE_DIR)" ]; then src_args="--source-dir $(BROKER_SOURCE_DIR)"; fi; \
-	printf '[init] Provisioning owned broker Docker dans %s (agentsandbox broker init-local)...\n' "$$dir"; \
-	"$(AIGUARD_BIN)" broker init-local \
+	stop_svcs; \
+	set -- \
 	  --dir "$$dir" \
 	  --runtime docker \
 	  --runtime-program "$$docker_bin" \
@@ -739,11 +752,16 @@ broker-docker-local: check-docker build-front
 	  --proxy-port "$(BROKER_PROXY_PORT)" \
 	  --codex-model "$(BROKER_CODEX_MODEL)" \
 	  --claude-model "$(BROKER_CLAUDE_MODEL)" \
-	  --timeout-seconds "$(BROKER_TIMEOUT_SECONDS)" \
-	  $$src_args $(ROOTFUL_FLAG) >"$$dir/run/init-summary.json"; \
-	role="g-$$(date +%H%M%S)"; \
-	printf '%s\n' "$$role" >"$$dir/run/enforcer.role"; \
+	  --timeout-seconds "$(BROKER_TIMEOUT_SECONDS)"; \
+	if [ -n "$(BROKER_SOURCE_DIR)" ]; then set -- "$$@" --source-dir "$(BROKER_SOURCE_DIR)"; fi; \
+	if [ "$(ALLOW_ROOTFUL)" = "1" ]; then set -- "$$@" --allow-rootful-runtime; fi; \
+	printf '[init] Provisioning owned broker Docker dans %s (agentsandbox broker init-local)...\n' "$$dir"; \
+	"$(AIGUARD_BIN)" broker init-local "$$@" >"$$dir/run/init-summary.json"; \
+	role=$$(printf 'g-%04x%02x' $$(( $$(date +%s) % 65536 )) $$(( $$$$ % 256 ))); \
+	started=0; \
+	trap 'if [ "$$started" -eq 1 ]; then stop_svcs; fi' EXIT; \
 	printf '[up] Démarrage gateway (127.0.0.1:%s) + dashboard (127.0.0.1:%s) + broker serve owned (Full3 %s)...\n' "$(GATEWAY_PORT)" "$(DASHBOARD_PORT)" "$$role"; \
+	started=1; \
 	nohup "$(AIGUARD_BIN)" gateway \
 	  --listen "127.0.0.1:$(GATEWAY_PORT)" \
 	  --human-source-mode owned_sources \
@@ -766,11 +784,14 @@ broker-docker-local: check-docker build-front
 	done; \
 	set --; \
 	raw="$(BROKER_EGRESS_ALLOW)"; \
-	old_ifs=$$IFS; IFS=,; \
+	old_ifs=$$IFS; set -f; IFS=,; \
 	for dest in $$raw; do \
+	  while [ "$${dest#[ 	]}" != "$$dest" ]; do dest=$${dest#[ 	]}; done; \
+	  while [ "$${dest%[ 	]}" != "$$dest" ]; do dest=$${dest%[ 	]}; done; \
 	  [ -n "$$dest" ] && set -- "$$@" --allow "$$dest"; \
 	done; \
-	IFS=$$old_ifs; \
+	IFS=$$old_ifs; set +f; \
+	[ "$$#" -gt 0 ] || { printf '[ERREUR] BROKER_EGRESS_ALLOW vide : fournissez au moins une destination host:port.\n' >&2; exit 1; }; \
 	printf '[egress] Installation du plafond tenant E1 (%s)...\n' "$(BROKER_EGRESS_ALLOW)"; \
 	"$(AIGUARD_BIN)" broker allow-egress \
 	  --gateway "http://127.0.0.1:$(GATEWAY_PORT)" \
@@ -782,6 +803,8 @@ broker-docker-local: check-docker build-front
 	  >"$$dir/run/broker.log" 2>&1 </dev/null & echo $$! >"$$dir/run/broker.pid"; \
 	sleep 2; \
 	kill -0 "$$(cat "$$dir/run/broker.pid")" 2>/dev/null || { printf '[ERREUR] broker serve s’est arrêté au démarrage — consultez %s/run/broker.log\n' "$$dir" >&2; cat "$$dir/run/broker.log" >&2; exit 1; }; \
+	printf '%s\n' "$$role" >"$$dir/run/enforcer.role"; \
+	started=0; \
 	printf '\n================================================================================\n'; \
 	printf '  [OK] BROKER OWNED DOCKER démarré (network=none + broker_proxy_v1 + observe)\n'; \
 	printf '================================================================================\n'; \
@@ -814,18 +837,31 @@ broker-podman-local: check-podman build-front
 	if [ -z "$$podman_ep" ]; then podman_ep="unix:///run/user/$$(id -u)/podman/podman.sock"; fi; \
 	mkdir -m 0700 -p "$(AIGUARD_CONFIG)" "$(CFG_BROKER_PODMAN)" "$(CFG_BROKER_PODMAN)/run"; \
 	dir=$$(cd "$(CFG_BROKER_PODMAN)" && pwd -P); \
+	stop_svcs() { \
+	  for svc in broker dashboard gateway; do \
+	    pidf="$$dir/run/$$svc.pid"; \
+	    if [ -f "$$pidf" ]; then \
+	      pid=$$(cat "$$pidf"); \
+	      if [ -n "$$pid" ] && kill -0 "$$pid" 2>/dev/null; then \
+	        if [ "$$svc" = "broker" ]; then kill -INT "$$pid" 2>/dev/null || true; else kill "$$pid" 2>/dev/null || true; fi; \
+	        i=0; while kill -0 "$$pid" 2>/dev/null && [ "$$i" -lt 10 ]; do sleep 1; i=$$((i + 1)); done; \
+	        if kill -0 "$$pid" 2>/dev/null; then \
+	          kill "$$pid" 2>/dev/null || true; \
+	          i=0; while kill -0 "$$pid" 2>/dev/null && [ "$$i" -lt 5 ]; do sleep 1; i=$$((i + 1)); done; \
+	        fi; \
+	      fi; \
+	      if [ -z "$$pid" ] || ! kill -0 "$$pid" 2>/dev/null; then rm -f "$$pidf"; fi; \
+	    fi; \
+	  done; \
+	}; \
 	for svc in broker dashboard gateway; do \
 	  pidf="$$dir/run/$$svc.pid"; \
 	  if [ -f "$$pidf" ] && kill -0 "$$(cat "$$pidf")" 2>/dev/null; then \
 	    printf '[up] %s broker-podman déjà actif (PID %s), arrêt propre...\n' "$$svc" "$$(cat "$$pidf")"; \
-	    kill -INT "$$(cat "$$pidf")" 2>/dev/null || kill "$$(cat "$$pidf")" 2>/dev/null || true; sleep 1; \
 	  fi; \
-	  rm -f "$$pidf"; \
 	done; \
-	src_args=""; \
-	if [ -n "$(BROKER_SOURCE_DIR)" ]; then src_args="--source-dir $(BROKER_SOURCE_DIR)"; fi; \
-	printf '[init] Provisioning owned broker Podman rootless dans %s (agentsandbox broker init-local)...\n' "$$dir"; \
-	"$(AIGUARD_BIN)" broker init-local \
+	stop_svcs; \
+	set -- \
 	  --dir "$$dir" \
 	  --runtime podman \
 	  --runtime-program "$(PODMAN_BIN)" \
@@ -840,11 +876,16 @@ broker-podman-local: check-podman build-front
 	  --proxy-port "$(BROKER_PROXY_PORT)" \
 	  --codex-model "$(BROKER_CODEX_MODEL)" \
 	  --claude-model "$(BROKER_CLAUDE_MODEL)" \
-	  --timeout-seconds "$(BROKER_TIMEOUT_SECONDS)" \
-	  $$src_args $(ROOTFUL_FLAG) >"$$dir/run/init-summary.json"; \
-	role="g-$$(date +%H%M%S)"; \
-	printf '%s\n' "$$role" >"$$dir/run/enforcer.role"; \
+	  --timeout-seconds "$(BROKER_TIMEOUT_SECONDS)"; \
+	if [ -n "$(BROKER_SOURCE_DIR)" ]; then set -- "$$@" --source-dir "$(BROKER_SOURCE_DIR)"; fi; \
+	if [ "$(ALLOW_ROOTFUL)" = "1" ]; then set -- "$$@" --allow-rootful-runtime; fi; \
+	printf '[init] Provisioning owned broker Podman rootless dans %s (agentsandbox broker init-local)...\n' "$$dir"; \
+	"$(AIGUARD_BIN)" broker init-local "$$@" >"$$dir/run/init-summary.json"; \
+	role=$$(printf 'g-%04x%02x' $$(( $$(date +%s) % 65536 )) $$(( $$$$ % 256 ))); \
+	started=0; \
+	trap 'if [ "$$started" -eq 1 ]; then stop_svcs; fi' EXIT; \
 	printf '[up] Démarrage gateway (127.0.0.1:%s) + dashboard (127.0.0.1:%s) + broker serve owned Podman (Full3 %s)...\n' "$(GATEWAY_PORT)" "$(DASHBOARD_PORT)" "$$role"; \
+	started=1; \
 	nohup "$(AIGUARD_BIN)" gateway \
 	  --listen "127.0.0.1:$(GATEWAY_PORT)" \
 	  --human-source-mode owned_sources \
@@ -867,11 +908,14 @@ broker-podman-local: check-podman build-front
 	done; \
 	set --; \
 	raw="$(BROKER_EGRESS_ALLOW)"; \
-	old_ifs=$$IFS; IFS=,; \
+	old_ifs=$$IFS; set -f; IFS=,; \
 	for dest in $$raw; do \
+	  while [ "$${dest#[ 	]}" != "$$dest" ]; do dest=$${dest#[ 	]}; done; \
+	  while [ "$${dest%[ 	]}" != "$$dest" ]; do dest=$${dest%[ 	]}; done; \
 	  [ -n "$$dest" ] && set -- "$$@" --allow "$$dest"; \
 	done; \
-	IFS=$$old_ifs; \
+	IFS=$$old_ifs; set +f; \
+	[ "$$#" -gt 0 ] || { printf '[ERREUR] BROKER_EGRESS_ALLOW vide : fournissez au moins une destination host:port.\n' >&2; exit 1; }; \
 	printf '[egress] Installation du plafond tenant E1 (%s)...\n' "$(BROKER_EGRESS_ALLOW)"; \
 	"$(AIGUARD_BIN)" broker allow-egress \
 	  --gateway "http://127.0.0.1:$(GATEWAY_PORT)" \
@@ -883,6 +927,8 @@ broker-podman-local: check-podman build-front
 	  >"$$dir/run/broker.log" 2>&1 </dev/null & echo $$! >"$$dir/run/broker.pid"; \
 	sleep 2; \
 	kill -0 "$$(cat "$$dir/run/broker.pid")" 2>/dev/null || { printf '[ERREUR] broker serve Podman s’est arrêté au démarrage — consultez %s/run/broker.log\n' "$$dir" >&2; cat "$$dir/run/broker.log" >&2; exit 1; }; \
+	printf '%s\n' "$$role" >"$$dir/run/enforcer.role"; \
+	started=0; \
 	printf '\n================================================================================\n'; \
 	printf '  [OK] BROKER OWNED PODMAN ROOTLESS démarré (network=none + broker_proxy_v1 + observe)\n'; \
 	printf '================================================================================\n'; \
@@ -926,11 +972,14 @@ broker-allow-session-egress: build-cli
 	cred="$$cred_dir/$$(basename "$$cred")"; \
 	set --; \
 	raw="$(ALLOW)"; \
-	old_ifs=$$IFS; IFS=,; \
+	old_ifs=$$IFS; set -f; IFS=,; \
 	for dest in $$raw; do \
+	  while [ "$${dest#[ 	]}" != "$$dest" ]; do dest=$${dest#[ 	]}; done; \
+	  while [ "$${dest%[ 	]}" != "$$dest" ]; do dest=$${dest%[ 	]}; done; \
 	  [ -n "$$dest" ] && set -- "$$@" --allow "$$dest"; \
 	done; \
-	IFS=$$old_ifs; \
+	IFS=$$old_ifs; set +f; \
+	[ "$$#" -gt 0 ] || { printf '[ERREUR] ALLOW vide : fournissez au moins une destination host:port.\n' >&2; exit 1; }; \
 	"$(AIGUARD_BIN)" broker allow-egress \
 	  --gateway "http://127.0.0.1:$(GATEWAY_PORT)" \
 	  --token-file "$$cred" \
@@ -1837,13 +1886,22 @@ down-broker-docker-local:
 	  pidf="$(CFG_BROKER_DOCKER)/run/$$svc.pid"; \
 	  if [ -f "$$pidf" ]; then \
 	    pid=$$(cat "$$pidf"); \
-	    if kill -0 "$$pid" 2>/dev/null; then \
+	    if [ -n "$$pid" ] && kill -0 "$$pid" 2>/dev/null; then \
 	      if [ "$$svc" = "broker" ]; then kill -INT "$$pid" 2>/dev/null || true; else kill "$$pid" 2>/dev/null || true; fi; \
 	      i=0; while kill -0 "$$pid" 2>/dev/null && [ "$$i" -lt 10 ]; do sleep 1; i=$$((i + 1)); done; \
-	      if kill -0 "$$pid" 2>/dev/null; then kill "$$pid" 2>/dev/null || true; fi; \
-	      printf '[down] %s broker-docker arrêté (PID %s)\n' "$$svc" "$$pid"; \
+	      if kill -0 "$$pid" 2>/dev/null; then \
+	        kill "$$pid" 2>/dev/null || true; \
+	        i=0; while kill -0 "$$pid" 2>/dev/null && [ "$$i" -lt 5 ]; do sleep 1; i=$$((i + 1)); done; \
+	      fi; \
+	      if kill -0 "$$pid" 2>/dev/null; then \
+	        printf '[WARN] %s broker-docker (PID %s) toujours actif — fichier PID conservé\n' "$$svc" "$$pid" >&2; \
+	      else \
+	        printf '[down] %s broker-docker arrêté (PID %s)\n' "$$svc" "$$pid"; \
+	        rm -f "$$pidf"; \
+	      fi; \
+	    else \
+	      rm -f "$$pidf"; \
 	    fi; \
-	    rm -f "$$pidf"; \
 	  fi; \
 	done; \
 	printf '[down] Base SQLite et exports conservés dans %s\n' "$(CFG_BROKER_DOCKER)"
@@ -1854,13 +1912,22 @@ down-broker-podman-local:
 	  pidf="$(CFG_BROKER_PODMAN)/run/$$svc.pid"; \
 	  if [ -f "$$pidf" ]; then \
 	    pid=$$(cat "$$pidf"); \
-	    if kill -0 "$$pid" 2>/dev/null; then \
+	    if [ -n "$$pid" ] && kill -0 "$$pid" 2>/dev/null; then \
 	      if [ "$$svc" = "broker" ]; then kill -INT "$$pid" 2>/dev/null || true; else kill "$$pid" 2>/dev/null || true; fi; \
 	      i=0; while kill -0 "$$pid" 2>/dev/null && [ "$$i" -lt 10 ]; do sleep 1; i=$$((i + 1)); done; \
-	      if kill -0 "$$pid" 2>/dev/null; then kill "$$pid" 2>/dev/null || true; fi; \
-	      printf '[down] %s broker-podman arrêté (PID %s)\n' "$$svc" "$$pid"; \
+	      if kill -0 "$$pid" 2>/dev/null; then \
+	        kill "$$pid" 2>/dev/null || true; \
+	        i=0; while kill -0 "$$pid" 2>/dev/null && [ "$$i" -lt 5 ]; do sleep 1; i=$$((i + 1)); done; \
+	      fi; \
+	      if kill -0 "$$pid" 2>/dev/null; then \
+	        printf '[WARN] %s broker-podman (PID %s) toujours actif — fichier PID conservé\n' "$$svc" "$$pid" >&2; \
+	      else \
+	        printf '[down] %s broker-podman arrêté (PID %s)\n' "$$svc" "$$pid"; \
+	        rm -f "$$pidf"; \
+	      fi; \
+	    else \
+	      rm -f "$$pidf"; \
 	    fi; \
-	    rm -f "$$pidf"; \
 	  fi; \
 	done; \
 	printf '[down] Base SQLite et exports conservés dans %s\n' "$(CFG_BROKER_PODMAN)"

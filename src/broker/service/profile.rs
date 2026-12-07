@@ -1501,8 +1501,7 @@ mod tests {
             ("relay-refused", |w, base| {
                 w["profiles"][0]["relay"] = json!({
                     "version": 1,
-                    "state_parent": base.join("relay-parent"),
-                    "max_channels": 1
+                    "workload_operations": [base.join("relay-op.json")]
                 });
             }),
             ("managed-without-egress-refused", |w, _| {
@@ -1518,9 +1517,13 @@ mod tests {
         for (name, mutate) in refused_variants {
             let mut wire = owned.clone();
             mutate(&mut wire, &base);
+            let err = load(&wire)
+                .err()
+                .unwrap_or_else(|| panic!("{name}: invalid owned profile must be refused"));
             assert!(
-                load(&wire).is_err(),
-                "{name}: invalid owned managed-provider/egress profile must be refused"
+                !err.to_string()
+                    .contains("invalid private broker configuration"),
+                "{name}: failed at JSON schema deserialization instead of owned policy check: {err:#}"
             );
         }
     }
