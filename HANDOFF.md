@@ -88,8 +88,15 @@
 
 ## 5. Ressources actives
 
-- **Conteneurs / volumes / réseaux E2E éphémères** : **0 résidu** (`NO_STRAY_CONTAINERS`, `NO_STRAY_VOLUMES`, `NO_STRAY_NETWORKS` vérifiés après tests ; cache Cargo SSD temporaire supprimé).
-- **Images OCI conservées volontairement pour exécution locale immédiate** :
-  - `agentsandbox-control:neon` (`sha256:8b51cc677c13b9a9b6f396682db849b93b021f586e32f85803db1de98cd80051`)
-  - `agentsandbox-unleash-worker:ea71f553` (`sha256:dd7e4cb0442bb91b164d407dda2589de5b320b5fcfb90efd314fc0e9f8df97c4`)
-- **Infrastructure externe préexistante (intacte)** : pile Keycloak mutualisée `ovtp-ops` (`ovtp-ops-keycloak-1`, `ovtp-ops-postgres-1`, `ovtp-ops-sso-proxy-1` sur `127.0.0.1:18440`, `ovtp-ops-sso-admin-1` sur `127.0.0.1:18441`, réseau `ovtp-identity`, volume CA `ovtp_ops_public_ca`).
+- **Stack live #1 (`ai-guard-live` — Docker Compose, Keycloak `ovtp-ops` SSO + Jev Réel)** :
+  - Dashboard HTTPS TLS : `https://127.0.0.1:18444` (`ai-guard-live-tls-proxy-1`, Nginx durci non-root `101:101`)
+  - Gateway API loopback : `http://127.0.0.1:18787` (`ai-guard-live-gateway-1` sur `ovtp-identity` + `ovtp_ops_public_ca:ro` + `jev_egress`, moteur `engine=jev_typesafe` / `jev-latest`, clé Jev isolée dans `ai-guard-live_jev_secret_vol`)
+  - Override Compose versionné : [`deploy/docker/compose.ovtp-sso-tls-jev.yaml`](deploy/docker/compose.ovtp-sso-tls-jev.yaml)
+  - Broker hôte owned associé (`registry.json` `0600` + `worker-providers.env` OpenAI/Anthropic sans Jev)
+- **Stack live #2 (`ai-guard-broker-live` — Broker Owned E1 Egress P1/G05 + OpenAI Codex `gpt-6-luna` + Claude Code `claude-haiku-5-5` + Jev Réel)** :
+  - Dashboard UI : `http://127.0.0.1:14001` · Gateway API : `http://127.0.0.1:18797` · Proxy Egress P1/G05 : `127.0.0.1:18889`
+  - Preuve E2E réelle exécutée : session Codex OpenAI `a675e26f-d67e-80f7-8f17-cc9c6868159a` (`worker_id=7df49f8e-c258-46e6-b821-484665e63277`, `network=none`, `exit_code=0`, `quota_held=false`, `cleanup_removed=true`, `199` événements d'audit dont `egress.connect.permit=1`, `egress.connection=1`, `security.decision=1`, `jev_typesafe` actif)
+- **Images OCI conservées volontairement** :
+  - `agentsandbox-control:neon` (`sha256:6c89bb2fbf4d3d68c288145bf8baa486770145...`)
+  - `agentsandbox-worker:local` (`sha256:4b4fad54fff7e8cbd9dad828f63e611ff7ffd4d97fbe4faa32ce53048a3c051b`, `codex-cli 0.174.0` + `2.1.337 (Claude Code)`)
+- **Infrastructure externe préexistante (intacte)** : pile Keycloak mutualisée `ovtp-ops` (`ovtp-ops-keycloak-1`, `ovtp-ops-postgres-1`, `ovtp-ops-sso-proxy-1` sur `127.0.0.1:18440`, `ovtp-ops-sso-admin-1` sur `127.0.0.1:18441`, réseau `ovtp-identity`, volume CA `ovtp_ops_public_ca`, `verify.py` **PASS 10/10**).
