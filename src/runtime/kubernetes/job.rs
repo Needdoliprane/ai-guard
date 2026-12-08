@@ -15,10 +15,12 @@
 use super::{
     KubernetesAuthorityV1, KubernetesCredentials, KubernetesError, KubernetesResult,
     runtime_class::{
-        RuntimeClassObservation, verify_deny_all_egress_network_policy, verify_runtime_class,
+        RuntimeClassObservation, is_qualified_kernel_isolation_handler,
+        verify_deny_all_egress_network_policy, verify_runtime_class,
+        verify_worker_v2_egress_network_policy,
     },
     transport::Transport,
-    valid_dns_label, valid_immutable_image, valid_uid,
+    valid_dns_label, valid_dns_subdomain, valid_immutable_image, valid_uid,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -69,6 +71,22 @@ pub enum MissionResourceProfileV1 {
     ReadinessProbe,
     /// Bounded AIFM bootstrap + Unleash profile (`bootstrap-abc-v1`).
     BootstrapAbcV1,
+    /// Canonical `worker-missions.v2` profile (`workflow_run`, `automation_replay`,
+    /// `commit_review` v2): mandatory gVisor/Kata kernel isolation, default-deny
+    /// egress except pinned mTLS AIFM C12, short-lived projected Pod bearer token
+    /// and worker mTLS identity mounted read-only in the main `worker` container
+    /// (zero LLM/OAuth secrets).
+    WorkerV2,
+    /// Canonical `worker-missions.v2` isolated code diagnostic profile
+    /// (`code_diagnostic_j05`): J05 resource envelope + mandatory gVisor/Kata +
+    /// default-deny egress except pinned mTLS AIFM C12 + projected token & mTLS
+    /// identity mounted read-only in the main `worker` container.
+    WorkerV2J05,
+    /// Canonical `worker-missions.v2` web research profile (`web_research` /
+    /// `unleash-browser`): mandatory gVisor/Kata + default-deny egress except
+    /// pinned mTLS AIFM C12 and mediated anti-SSRF connect-permits + projected
+    /// token & mTLS identity mounted read-only in the main `worker` container.
+    WorkerV2Web,
 }
 
 impl MissionResourceProfileV1 {
@@ -78,6 +96,9 @@ impl MissionResourceProfileV1 {
             "j05" => Some(Self::J05),
             "readiness-probe" => Some(Self::ReadinessProbe),
             "bootstrap-abc-v1" => Some(Self::BootstrapAbcV1),
+            "worker-v2" => Some(Self::WorkerV2),
+            "worker-v2-j05" => Some(Self::WorkerV2J05),
+            "worker-v2-web" => Some(Self::WorkerV2Web),
             _ => None,
         }
     }
@@ -87,28 +108,37 @@ impl MissionResourceProfileV1 {
             Self::J05 => "j05",
             Self::ReadinessProbe => "readiness-probe",
             Self::BootstrapAbcV1 => "bootstrap-abc-v1",
+            Self::WorkerV2 => "worker-v2",
+            Self::WorkerV2J05 => "worker-v2-j05",
+            Self::WorkerV2Web => "worker-v2-web",
         }
     }
 
     pub fn cpu_limit(self) -> &'static str {
         match self {
-            Self::J05 | Self::ReadinessProbe | Self::BootstrapAbcV1 => "2",
+            Self::J05
+            | Self::ReadinessProbe
+            | Self::BootstrapAbcV1
+            | Self::WorkerV2
+            | Self::WorkerV2J05
+            | Self::WorkerV2Web => "2",
         }
     }
 
     pub fn memory_limit(self) -> &'static str {
         match self {
-            Self::J05 => "4096Mi",
+            Self::J05 | Self::WorkerV2J05 | Self::WorkerV2Web => "4096Mi",
             Self::ReadinessProbe => "1024Mi",
-            Self::BootstrapAbcV1 => "2048Mi",
+            Self::BootstrapAbcV1 | Self::WorkerV2 => "2048Mi",
         }
     }
 
     pub fn ephemeral_storage_limit(self) -> &'static str {
         match self {
-            Self::J05 => "10240Mi",
+            Self::J05 | Self::WorkerV2J05 => "10240Mi",
             Self::ReadinessProbe => "1024Mi",
             Self::BootstrapAbcV1 => "2048Mi",
+            Self::WorkerV2 | Self::WorkerV2Web => "4096Mi",
         }
     }
 
@@ -122,22 +152,56 @@ impl MissionResourceProfileV1 {
 
     pub fn active_deadline_seconds(self) -> u32 {
         match self {
-            Self::J05 => 300,
+            Self::J05 | Self::BootstrapAbcV1 | Self::WorkerV2J05 => 300,
             Self::ReadinessProbe => 120,
-            Self::BootstrapAbcV1 => 300,
+            Self::WorkerV2 | Self::WorkerV2Web => 600,
         }
+    }
+
+    pub fn is_worker_v2(self) -> bool {
+        matches!(self, Self::WorkerV2 | Self::WorkerV2J05 | Self::WorkerV2Web)
     }
 
     pub fn requires_gvisor_runtime_class(self) -> bool {
         matches!(self, Self::J05)
     }
 
+    /// True for profiles that require a verified kernel-isolation RuntimeClass:
+    /// `j05` (gVisor) and `worker-v2*` (`gVisor` or `Kata Containers`).
+    pub fn requires_kernel_isolation_runtime_class(self) -> bool {
+        matches!(
+            self,
+            Self::J05 | Self::WorkerV2 | Self::WorkerV2J05 | Self::WorkerV2Web
+        )
+    }
+
     pub fn requires_deny_all_egress_network_policy(self) -> bool {
         matches!(self, Self::J05)
     }
 
+    pub fn requires_worker_v2_egress_network_policy(self) -> bool {
+        self.is_worker_v2()
+    }
+
     pub fn requires_bootstrap_projected_token(self) -> bool {
         matches!(self, Self::BootstrapAbcV1)
+    }
+
+    pub fn requires_worker_projected_token(self) -> bool {
+        self.is_worker_v2()
+    }
+
+    pub fn requires_worker_mtls_identity(self) -> bool {
+        self.is_worker_v2()
+    }
+
+    /// Closed egress-mode label value emitted on `worker-v2*` Jobs/Pods.
+    pub fn worker_v2_egress_mode(self) -> Option<&'static str> {
+        match self {
+            Self::WorkerV2 | Self::WorkerV2J05 => Some("c12-only"),
+            Self::WorkerV2Web => Some("c12-and-web-permits"),
+            Self::J05 | Self::ReadinessProbe | Self::BootstrapAbcV1 => None,
+        }
     }
 }
 
@@ -181,6 +245,91 @@ impl ProjectedTokenSpec {
         {
             return Err(KubernetesJobError::InvalidSpec(
                 "invalid projected ServiceAccount token configuration".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_forbidden_k8s_api_audience_str(audience: &str) -> bool {
+        let trimmed = audience.trim().to_ascii_lowercase();
+        let no_trailing_slash = trimmed.trim_end_matches('/');
+        let normalized = no_trailing_slash
+            .strip_suffix(":443")
+            .or_else(|| no_trailing_slash.strip_suffix(":6443"))
+            .unwrap_or(no_trailing_slash);
+        matches!(
+            normalized,
+            "https://kubernetes.default"
+                | "https://kubernetes.default.svc"
+                | "https://kubernetes.default.svc.cluster.local"
+                | "kubernetes.default"
+                | "kubernetes.default.svc"
+                | "kubernetes.default.svc.cluster.local"
+                | "kube-apiserver"
+                | "api"
+        )
+    }
+
+    fn is_forbidden_k8s_api_audience(&self) -> bool {
+        Self::is_forbidden_k8s_api_audience_str(&self.audience)
+    }
+}
+
+fn canonical_isolated_mount_path(path: &str) -> Option<&str> {
+    if !path.starts_with('/')
+        || path.len() > 256
+        || path.contains('\0')
+        || path.contains("//")
+        || path.chars().any(|c| c.is_control() || c.is_whitespace())
+        || path.split('/').any(|seg| seg == ".." || seg == ".")
+    {
+        return None;
+    }
+    let normalized = path.trim_end_matches('/');
+    if normalized.is_empty() {
+        return None;
+    }
+    for reserved in ["/tmp", "/home/agent", "/workspace"] {
+        if normalized == reserved
+            || normalized
+                .strip_prefix(reserved)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return None;
+        }
+    }
+    Some(normalized)
+}
+
+fn mount_paths_overlap(a: &str, b: &str) -> bool {
+    a == b
+        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Bounded read-only worker mTLS identity Secret mount for `worker-v2*`
+/// profiles. Projects ONLY the closed key triple (`tls.crt`, `tls.key`,
+/// `ca.crt`) with mode `0400` (`defaultMode: 256`, `optional: false`) so no
+/// unrelated Secret keys or LLM/OAuth credentials can ever be exposed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerMtlsIdentitySpec {
+    pub volume_name: String,
+    pub secret_name: String,
+    pub mount_path: String,
+}
+
+impl WorkerMtlsIdentitySpec {
+    pub fn validate(&self) -> Result<(), KubernetesJobError> {
+        if !valid_dns_label(&self.volume_name)
+            || !valid_dns_subdomain(&self.secret_name)
+            || canonical_isolated_mount_path(&self.mount_path).is_none()
+            || matches!(
+                self.volume_name.as_str(),
+                "tmp" | "home-agent" | "workspace"
+            )
+        {
+            return Err(KubernetesJobError::InvalidSpec(
+                "invalid worker mTLS identity volume configuration".into(),
             ));
         }
         Ok(())
@@ -249,6 +398,7 @@ pub struct JobLaunchSpec {
     pub runtime_class_name: Option<String>,
     pub runtime_class_handler: Option<String>,
     pub projected_token: Option<ProjectedTokenSpec>,
+    pub worker_mtls_identity: Option<WorkerMtlsIdentitySpec>,
     pub active_deadline_seconds: u32,
     pub resume_context: Option<JobResumeContextV1>,
 }
@@ -294,21 +444,88 @@ impl JobLaunchSpec {
                 "invalid runtime_class_name".into(),
             ));
         }
-        if self.profile.requires_gvisor_runtime_class()
-            && (self.runtime_class_name.is_none() || self.runtime_class_handler.is_none())
-        {
-            return Err(KubernetesJobError::SandboxNotQualified(
-                "profile requires a configured gVisor RuntimeClass".into(),
-            ));
+        if self.profile.requires_kernel_isolation_runtime_class() {
+            match (&self.runtime_class_name, &self.runtime_class_handler) {
+                (Some(_), Some(handler)) => {
+                    if self.profile.is_worker_v2()
+                        && !is_qualified_kernel_isolation_handler(handler)
+                    {
+                        return Err(KubernetesJobError::SandboxNotQualified(
+                            "worker-v2 profile requires a qualified gVisor or Kata RuntimeClass handler"
+                                .into(),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(KubernetesJobError::SandboxNotQualified(
+                        "profile requires a configured kernel-isolation RuntimeClass".into(),
+                    ));
+                }
+            }
         }
-        if !self.profile.requires_bootstrap_projected_token() && self.projected_token.is_some() {
+        let allows_projected_token = self.profile.requires_bootstrap_projected_token()
+            || self.profile.requires_worker_projected_token();
+        if !allows_projected_token && self.projected_token.is_some() {
             return Err(KubernetesJobError::InvalidSpec(
                 "profile does not allow projected ServiceAccount token or bootstrap initContainer"
                     .into(),
             ));
         }
+        if self.profile.requires_worker_projected_token() && self.projected_token.is_none() {
+            return Err(KubernetesJobError::InvalidSpec(
+                "worker-v2 profile requires a short-lived projected ServiceAccount token".into(),
+            ));
+        }
+        let mut normalized_token_mount: Option<&str> = None;
         if let Some(token) = &self.projected_token {
             token.validate()?;
+            if self.profile.requires_worker_projected_token() {
+                let Some(norm_mount) = canonical_isolated_mount_path(&token.mount_path) else {
+                    return Err(KubernetesJobError::InvalidSpec(
+                        "worker-v2 projected token must target an AIFM audience and isolated mount path"
+                            .into(),
+                    ));
+                };
+                if token.is_forbidden_k8s_api_audience()
+                    || matches!(
+                        token.volume_name.as_str(),
+                        "tmp" | "home-agent" | "workspace"
+                    )
+                {
+                    return Err(KubernetesJobError::InvalidSpec(
+                        "worker-v2 projected token must target an AIFM audience and isolated mount path"
+                            .into(),
+                    ));
+                }
+                normalized_token_mount = Some(norm_mount);
+            }
+        }
+        if !self.profile.requires_worker_mtls_identity() && self.worker_mtls_identity.is_some() {
+            return Err(KubernetesJobError::InvalidSpec(
+                "profile does not allow mounting worker mTLS identity Secret".into(),
+            ));
+        }
+        if self.profile.requires_worker_mtls_identity() {
+            let Some(mtls) = &self.worker_mtls_identity else {
+                return Err(KubernetesJobError::SandboxNotQualified(
+                    "worker-v2 profile requires a configured worker mTLS identity Secret".into(),
+                ));
+            };
+            mtls.validate()?;
+            let norm_mtls = canonical_isolated_mount_path(&mtls.mount_path).ok_or_else(|| {
+                KubernetesJobError::InvalidSpec(
+                    "invalid worker mTLS identity volume configuration".into(),
+                )
+            })?;
+            if let Some(token) = &self.projected_token
+                && (mtls.volume_name == token.volume_name
+                    || normalized_token_mount
+                        .is_some_and(|norm_token| mount_paths_overlap(norm_mtls, norm_token)))
+            {
+                return Err(KubernetesJobError::InvalidSpec(
+                    "worker mTLS identity volume/mount collides with projected token".into(),
+                ));
+            }
         }
         if let Some(resume) = &self.resume_context {
             resume.validate()?;
@@ -334,8 +551,13 @@ impl JobLaunchSpec {
             }),
         ];
 
-        // The business code container NEVER mounts the projected ServiceAccount token volume.
-        let worker_mounts = vec![
+        // Business code mounts. For `bootstrap-abc-v1`, the projected ServiceAccount
+        // token is isolated strictly in the `bootstrap` initContainer and NEVER
+        // mounted in `worker`. For `worker-v2*` profiles, the short-lived AIFM
+        // projected token (auto-rotated by kubelet) and closed mTLS identity
+        // Secret (`tls.crt`, `tls.key`, `ca.crt` only) are mounted read-only
+        // into `worker` so every C12 POST dynamically re-reads `bearer_token_path`.
+        let mut worker_mounts = vec![
             json!({ "name": "tmp", "mountPath": "/tmp" }),
             json!({ "name": "home-agent", "mountPath": "/home/agent" }),
             json!({ "name": "workspace", "mountPath": "/workspace" }),
@@ -369,7 +591,6 @@ impl JobLaunchSpec {
                 "value": resume.checkpoint_generation.to_string()
             }));
         }
-        let mission_env = Value::Array(mission_env_items);
 
         let container_security_context = json!({
             "runAsNonRoot": true,
@@ -394,7 +615,8 @@ impl JobLaunchSpec {
             }
         });
 
-        let bootstrap_init = if let Some(token) = &self.projected_token {
+        let mut bootstrap_init = None;
+        if let Some(token) = &self.projected_token {
             volumes.push(json!({
                 "name": token.volume_name,
                 "projected": {
@@ -410,29 +632,85 @@ impl JobLaunchSpec {
                     ]
                 }
             }));
-            let bootstrap_mounts = vec![
-                json!({ "name": "tmp", "mountPath": "/tmp" }),
-                json!({ "name": "workspace", "mountPath": "/workspace" }),
-                json!({
+            if self.profile.requires_bootstrap_projected_token() {
+                let bootstrap_mounts = vec![
+                    json!({ "name": "tmp", "mountPath": "/tmp" }),
+                    json!({ "name": "workspace", "mountPath": "/workspace" }),
+                    json!({
+                        "name": token.volume_name,
+                        "mountPath": token.mount_path,
+                        "readOnly": true
+                    }),
+                ];
+                bootstrap_init = Some(json!([
+                    {
+                        "name": "bootstrap",
+                        "image": self.image,
+                        "imagePullPolicy": "IfNotPresent",
+                        "env": Value::Array(mission_env_items.clone()),
+                        "securityContext": container_security_context,
+                        "resources": resources,
+                        "volumeMounts": bootstrap_mounts
+                    }
+                ]));
+            } else if self.profile.requires_worker_projected_token() {
+                worker_mounts.push(json!({
                     "name": token.volume_name,
                     "mountPath": token.mount_path,
                     "readOnly": true
-                }),
-            ];
-            Some(json!([
-                {
-                    "name": "bootstrap",
-                    "image": self.image,
-                    "imagePullPolicy": "IfNotPresent",
-                    "env": mission_env,
-                    "securityContext": container_security_context,
-                    "resources": resources,
-                    "volumeMounts": bootstrap_mounts
+                }));
+                let token_dir = token.mount_path.trim_end_matches('/');
+                mission_env_items.push(json!({
+                    "name": "AIGUARD_BEARER_TOKEN_PATH",
+                    "value": format!("{token_dir}/{}", token.path)
+                }));
+            }
+        }
+
+        if let Some(mtls) = &self.worker_mtls_identity
+            && self.profile.requires_worker_mtls_identity()
+        {
+            volumes.push(json!({
+                "name": mtls.volume_name,
+                "secret": {
+                    "secretName": mtls.secret_name,
+                    "defaultMode": 256,
+                    "optional": false,
+                    "items": [
+                        { "key": "tls.crt", "path": "tls.crt" },
+                        { "key": "tls.key", "path": "tls.key" },
+                        { "key": "ca.crt", "path": "ca.crt" }
+                    ]
                 }
-            ]))
-        } else {
-            None
-        };
+            }));
+            worker_mounts.push(json!({
+                "name": mtls.volume_name,
+                "mountPath": mtls.mount_path,
+                "readOnly": true
+            }));
+            let mtls_dir = mtls.mount_path.trim_end_matches('/');
+            mission_env_items.push(json!({
+                "name": "AIGUARD_WORKER_MTLS_CERT_PATH",
+                "value": format!("{mtls_dir}/tls.crt")
+            }));
+            mission_env_items.push(json!({
+                "name": "AIGUARD_WORKER_MTLS_KEY_PATH",
+                "value": format!("{mtls_dir}/tls.key")
+            }));
+            mission_env_items.push(json!({
+                "name": "AIGUARD_WORKER_MTLS_CA_PATH",
+                "value": format!("{mtls_dir}/ca.crt")
+            }));
+        }
+
+        if let Some(egress_mode) = self.profile.worker_v2_egress_mode() {
+            mission_env_items.push(json!({
+                "name": "AIGUARD_WORKER_EGRESS_MODE",
+                "value": egress_mode
+            }));
+        }
+
+        let mission_env = Value::Array(mission_env_items);
 
         let mut pod_spec = json!({
             "restartPolicy": "Never",
@@ -524,6 +802,10 @@ impl JobLaunchSpec {
             ),
         ]);
         let mut annotations = serde_json::Map::new();
+        if let Some(egress_mode) = self.profile.worker_v2_egress_mode() {
+            job_labels.insert("ai-guard.ovpt.io/egress-mode".into(), json!(egress_mode));
+            pod_labels.insert("ai-guard.ovpt.io/egress-mode".into(), json!(egress_mode));
+        }
         if let Some(resume) = &self.resume_context {
             job_labels.insert(
                 "ai-guard.ovpt.io/resumed-from-operation-id".into(),
@@ -720,17 +1002,23 @@ impl MissionRuntimeBackend for KubernetesJobBackend {
         expected_handler: Option<&'a str>,
     ) -> BackendFuture<'a, Option<RuntimeClassObservation>> {
         Box::pin(async move {
-            let observed_rc = if profile.requires_gvisor_runtime_class() {
+            let observed_rc = if profile.requires_kernel_isolation_runtime_class() {
                 let rc_name = runtime_class_name.ok_or_else(|| {
                     KubernetesJobError::SandboxNotQualified(
-                        "gVisor RuntimeClass is required for J05".into(),
+                        "kernel-isolation RuntimeClass is required for this profile".into(),
                     )
                 })?;
                 let handler = expected_handler.ok_or_else(|| {
                     KubernetesJobError::SandboxNotQualified(
-                        "expected RuntimeClass handler is required for J05".into(),
+                        "expected RuntimeClass handler is required for this profile".into(),
                     )
                 })?;
+                if profile.is_worker_v2() && !is_qualified_kernel_isolation_handler(handler) {
+                    return Err(KubernetesJobError::SandboxNotQualified(
+                        "worker-v2 profile requires a qualified gVisor or Kata RuntimeClass handler"
+                            .into(),
+                    ));
+                }
                 Some(verify_runtime_class(&self.transport, rc_name, handler).await?)
             } else if let (Some(rc_name), Some(handler)) = (runtime_class_name, expected_handler) {
                 Some(verify_runtime_class(&self.transport, rc_name, handler).await?)
@@ -740,6 +1028,17 @@ impl MissionRuntimeBackend for KubernetesJobBackend {
             if profile.requires_deny_all_egress_network_policy() {
                 verify_deny_all_egress_network_policy(&self.transport, self.binding.namespace())
                     .await?;
+            }
+            if profile.requires_worker_v2_egress_network_policy()
+                && let Some(egress_mode) = profile.worker_v2_egress_mode()
+            {
+                verify_worker_v2_egress_network_policy(
+                    &self.transport,
+                    self.binding.namespace(),
+                    profile.canonical_name(),
+                    egress_mode,
+                )
+                .await?;
             }
             Ok(observed_rc)
         })
@@ -1124,12 +1423,29 @@ mod tests {
             MissionResourceProfileV1::from_profile_name("bootstrap-abc-v1"),
             Some(MissionResourceProfileV1::BootstrapAbcV1)
         );
+        assert_eq!(
+            MissionResourceProfileV1::from_profile_name("worker-v2"),
+            Some(MissionResourceProfileV1::WorkerV2)
+        );
+        assert_eq!(
+            MissionResourceProfileV1::from_profile_name("worker-v2-j05"),
+            Some(MissionResourceProfileV1::WorkerV2J05)
+        );
+        assert_eq!(
+            MissionResourceProfileV1::from_profile_name("worker-v2-web"),
+            Some(MissionResourceProfileV1::WorkerV2Web)
+        );
         for alias in [
             "j05-v1",
             "j05-gvisor-v1",
             "readiness",
             "readiness-v1",
             "bootstrap-v1",
+            "worker",
+            "worker-v1",
+            "worker_v2",
+            "worker-v2-browser",
+            "worker-v2-cloud",
         ] {
             assert_eq!(MissionResourceProfileV1::from_profile_name(alias), None);
         }
@@ -1156,6 +1472,7 @@ mod tests {
             runtime_class_name: Some("gvisor".into()),
             runtime_class_handler: Some("runsc".into()),
             projected_token: None,
+            worker_mtls_identity: None,
             active_deadline_seconds: 300,
             resume_context: None,
         };
@@ -1305,6 +1622,7 @@ mod tests {
                 audience: "aifm-c12".into(),
                 expiration_seconds: 600,
             }),
+            worker_mtls_identity: None,
             resume_context: Some(JobResumeContextV1 {
                 resumed_from_operation_id: resumed_from,
                 previous_pod_uid: Some("00000001-abcd-4abc-8123-000000000001".into()),
@@ -1375,5 +1693,316 @@ mod tests {
             spec.render_job_manifest(),
             Err(KubernetesJobError::InvalidSpec(_))
         ));
+    }
+
+    #[test]
+    fn worker_v2_profiles_mount_projected_token_and_mtls_in_main_worker_and_enforce_kernel_isolation()
+     {
+        for (profile, rc_name, rc_handler, expected_egress_mode, expected_mem) in [
+            (
+                MissionResourceProfileV1::WorkerV2,
+                "gvisor",
+                "runsc",
+                "c12-only",
+                "2048Mi",
+            ),
+            (
+                MissionResourceProfileV1::WorkerV2J05,
+                "kata-containers",
+                "kata-qemu",
+                "c12-only",
+                "4096Mi",
+            ),
+            (
+                MissionResourceProfileV1::WorkerV2Web,
+                "gvisor",
+                "gvisor",
+                "c12-and-web-permits",
+                "4096Mi",
+            ),
+        ] {
+            let spec = JobLaunchSpec {
+                cluster_id: "cluster-recette".into(),
+                namespace: "aifm-recette".into(),
+                job_name: "aig-m-abcdef0123456789abcdef01".into(),
+                mission_id: Uuid::new_v4(),
+                attempt_id: Uuid::new_v4(),
+                operation_id: Uuid::new_v4(),
+                generation: 1,
+                installation_id: Uuid::new_v4(),
+                tenant_id: Uuid::new_v4(),
+                image: "registry.internal/aifm/unleash-worker@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".into(),
+                service_account_name: "unleash-worker".into(),
+                profile,
+                runtime_class_name: Some(rc_name.into()),
+                runtime_class_handler: Some(rc_handler.into()),
+                projected_token: Some(ProjectedTokenSpec {
+                    volume_name: "identite-aifm".into(),
+                    mount_path: "/run/aifm/identity".into(),
+                    path: "token".into(),
+                    audience: "aifm-c12".into(),
+                    expiration_seconds: 600,
+                }),
+                worker_mtls_identity: Some(WorkerMtlsIdentitySpec {
+                    volume_name: "identite-mtls-worker".into(),
+                    secret_name: "unleash-worker-mtls".into(),
+                    mount_path: "/run/aifm/mtls".into(),
+                }),
+                active_deadline_seconds: profile.active_deadline_seconds(),
+                resume_context: None,
+            };
+
+            let manifest = spec
+                .render_job_manifest()
+                .expect("worker-v2 profile manifest must render");
+            assert_eq!(
+                manifest["metadata"]["labels"]["ai-guard.ovpt.io/profile"],
+                profile.canonical_name()
+            );
+            assert_eq!(
+                manifest["metadata"]["labels"]["ai-guard.ovpt.io/egress-mode"],
+                expected_egress_mode
+            );
+            let pod_spec = &manifest["spec"]["template"]["spec"];
+            assert_eq!(pod_spec["automountServiceAccountToken"], false);
+            assert_eq!(pod_spec["runtimeClassName"], rc_name);
+            assert!(
+                pod_spec.get("initContainers").is_none(),
+                "worker-v2 must not inject bootstrap initContainer"
+            );
+
+            // Projected token & closed mTLS Secret (tls.crt/tls.key/ca.crt only, mode 0400)
+            // are both mounted read-only directly into the main worker container.
+            let worker = &pod_spec["containers"][0];
+            assert_eq!(worker["name"], "worker");
+            assert_eq!(worker["resources"]["limits"]["memory"], expected_mem);
+            assert_eq!(worker["securityContext"]["readOnlyRootFilesystem"], true);
+            assert_eq!(worker["securityContext"]["allowPrivilegeEscalation"], false);
+            let mounts = worker["volumeMounts"].as_array().unwrap();
+            assert!(mounts.iter().any(|m| {
+                m["name"] == "identite-aifm"
+                    && m["mountPath"] == "/run/aifm/identity"
+                    && m["readOnly"] == true
+            }));
+            assert!(mounts.iter().any(|m| {
+                m["name"] == "identite-mtls-worker"
+                    && m["mountPath"] == "/run/aifm/mtls"
+                    && m["readOnly"] == true
+            }));
+
+            let volumes = pod_spec["volumes"].as_array().unwrap();
+            let mtls_vol = volumes
+                .iter()
+                .find(|v| v["name"] == "identite-mtls-worker")
+                .expect("worker mTLS Secret volume present");
+            assert_eq!(mtls_vol["secret"]["secretName"], "unleash-worker-mtls");
+            assert_eq!(mtls_vol["secret"]["defaultMode"], 256);
+            assert_eq!(mtls_vol["secret"]["optional"], false);
+            assert_eq!(mtls_vol["secret"]["items"].as_array().unwrap().len(), 3);
+
+            let env = worker["env"].as_array().unwrap();
+            assert!(env.iter().any(|e| {
+                e["name"] == "AIGUARD_BEARER_TOKEN_PATH" && e["value"] == "/run/aifm/identity/token"
+            }));
+            assert!(env.iter().any(|e| {
+                e["name"] == "AIGUARD_WORKER_MTLS_CERT_PATH"
+                    && e["value"] == "/run/aifm/mtls/tls.crt"
+            }));
+            assert!(env.iter().any(|e| {
+                e["name"] == "AIGUARD_WORKER_MTLS_KEY_PATH"
+                    && e["value"] == "/run/aifm/mtls/tls.key"
+            }));
+            assert!(env.iter().any(|e| {
+                e["name"] == "AIGUARD_WORKER_MTLS_CA_PATH" && e["value"] == "/run/aifm/mtls/ca.crt"
+            }));
+            assert!(env.iter().any(|e| {
+                e["name"] == "AIGUARD_WORKER_EGRESS_MODE" && e["value"] == expected_egress_mode
+            }));
+            // Zero LLM/OAuth secret env vars — cross-check directly with `verify_worker_zero_llm_secrets`.
+            let env_keys: Vec<&str> = env
+                .iter()
+                .map(|item| item["name"].as_str().unwrap())
+                .collect();
+            assert!(
+                crate::egress::browser_profile::verify_worker_zero_llm_secrets(&env_keys).is_ok(),
+                "worker-v2 env vars must pass Worker Zero-Secret screening: {env_keys:?}"
+            );
+
+            // Pod 2 resume on worker-v2* preserves both projected token + mTLS mounts AND
+            // emits JobResumeContextV1 labels/annotations/env with zero secrets.
+            let mut resume_spec = spec.clone();
+            let resumed_from = Uuid::new_v4();
+            let ckpt_sha = format!("sha256:{}", "d".repeat(64));
+            resume_spec.generation = 2;
+            resume_spec.resume_context = Some(JobResumeContextV1 {
+                resumed_from_operation_id: resumed_from,
+                approval_request_id: "appr_v1_worker_v2_resume".into(),
+                checkpoint_sha256: ckpt_sha.clone(),
+                checkpoint_generation: 1,
+                previous_pod_uid: Some("00000001-abcd-4abc-8123-000000000001".into()),
+            });
+            let resume_manifest = resume_spec
+                .render_job_manifest()
+                .expect("worker-v2 resume manifest must render");
+            assert_eq!(
+                resume_manifest["metadata"]["labels"]["ai-guard.ovpt.io/execution-mode"],
+                "resume"
+            );
+            assert_eq!(
+                resume_manifest["metadata"]["labels"]["ai-guard.ovpt.io/egress-mode"],
+                expected_egress_mode
+            );
+            let resume_env = resume_manifest["spec"]["template"]["spec"]["containers"][0]["env"]
+                .as_array()
+                .unwrap();
+            let resume_env_keys: Vec<&str> = resume_env
+                .iter()
+                .map(|item| item["name"].as_str().unwrap())
+                .collect();
+            assert!(
+                crate::egress::browser_profile::verify_worker_zero_llm_secrets(&resume_env_keys)
+                    .is_ok(),
+                "worker-v2 resume env vars must pass Worker Zero-Secret screening: {resume_env_keys:?}"
+            );
+            assert!(resume_env.iter().any(|e| {
+                e["name"] == "AIGUARD_BEARER_TOKEN_PATH" && e["value"] == "/run/aifm/identity/token"
+            }));
+            assert!(
+                resume_env.iter().any(|e| {
+                    e["name"] == "AIGUARD_CHECKPOINT_SHA256" && e["value"] == ckpt_sha
+                })
+            );
+
+            // Dotted RFC 1123 DNS subdomain Kubernetes Secret name is accepted.
+            let mut dotted_secret_spec = spec.clone();
+            dotted_secret_spec
+                .worker_mtls_identity
+                .as_mut()
+                .unwrap()
+                .secret_name = "unleash.worker.mtls".into();
+            assert!(dotted_secret_spec.render_job_manifest().is_ok());
+
+            // Malformed Secret names fail closed.
+            for bad_secret in ["unleash..mtls", ".unleash", "unleash.", "UPPER", "../etc"] {
+                let mut bad_secret_spec = spec.clone();
+                bad_secret_spec
+                    .worker_mtls_identity
+                    .as_mut()
+                    .unwrap()
+                    .secret_name = bad_secret.into();
+                assert!(
+                    matches!(
+                        bad_secret_spec.render_job_manifest(),
+                        Err(KubernetesJobError::InvalidSpec(_))
+                    ),
+                    "bad secret name '{bad_secret}' must fail closed"
+                );
+            }
+
+            // Reject runc handler on worker-v2* fail-closed.
+            let mut runc_spec = spec.clone();
+            runc_spec.runtime_class_handler = Some("runc".into());
+            assert!(matches!(
+                runc_spec.render_job_manifest(),
+                Err(KubernetesJobError::SandboxNotQualified(_))
+            ));
+
+            // Reject missing worker mTLS Secret fail-closed.
+            let mut no_mtls_spec = spec.clone();
+            no_mtls_spec.worker_mtls_identity = None;
+            assert!(matches!(
+                no_mtls_spec.render_job_manifest(),
+                Err(KubernetesJobError::SandboxNotQualified(_))
+            ));
+
+            // Reject missing projected token fail-closed.
+            let mut no_token_spec = spec.clone();
+            no_token_spec.projected_token = None;
+            assert!(matches!(
+                no_token_spec.render_job_manifest(),
+                Err(KubernetesJobError::InvalidSpec(_))
+            ));
+
+            // Reject Kubernetes API server audiences (including trailing slash / explicit port) on worker-v2*.
+            for k8s_aud in [
+                "https://kubernetes.default.svc",
+                "https://kubernetes.default.svc/",
+                "https://kubernetes.default.svc:443",
+                "https://kubernetes.default.svc.cluster.local:443/",
+                "kubernetes.default",
+            ] {
+                let mut k8s_aud_spec = spec.clone();
+                k8s_aud_spec.projected_token.as_mut().unwrap().audience = k8s_aud.into();
+                assert!(
+                    matches!(
+                        k8s_aud_spec.render_job_manifest(),
+                        Err(KubernetesJobError::InvalidSpec(_))
+                    ),
+                    "k8s API audience '{k8s_aud}' must fail closed"
+                );
+            }
+
+            // Reject trailing-slash, nested, or workspace/tmp-resident credential mount paths.
+            for bad_mtls_path in [
+                "/tmp/",
+                "/tmp/mtls",
+                "/workspace/mtls",
+                "/home/agent/mtls",
+                "/run/aifm/identity/",
+                "/run/aifm/identity/mtls",
+                "/run/aifm",
+            ] {
+                let mut nested_spec = spec.clone();
+                nested_spec
+                    .worker_mtls_identity
+                    .as_mut()
+                    .unwrap()
+                    .mount_path = bad_mtls_path.into();
+                assert!(
+                    matches!(
+                        nested_spec.render_job_manifest(),
+                        Err(KubernetesJobError::InvalidSpec(_))
+                    ),
+                    "overlapping or reserved mTLS mount path '{bad_mtls_path}' must fail closed"
+                );
+            }
+        }
+
+        // Legacy AIFM-023 profiles (j05, readiness-probe, bootstrap-abc-v1) MUST reject
+        // worker_mtls_identity if someone tries to attach one.
+        for aifm023_profile in [
+            MissionResourceProfileV1::J05,
+            MissionResourceProfileV1::ReadinessProbe,
+            MissionResourceProfileV1::BootstrapAbcV1,
+        ] {
+            let bad_spec = JobLaunchSpec {
+                cluster_id: "cluster-recette".into(),
+                namespace: "aifm-recette".into(),
+                job_name: "aig-m-abcdef0123456789abcdef01".into(),
+                mission_id: Uuid::new_v4(),
+                attempt_id: Uuid::new_v4(),
+                operation_id: Uuid::new_v4(),
+                generation: 1,
+                installation_id: Uuid::new_v4(),
+                tenant_id: Uuid::new_v4(),
+                image: "registry.internal/aifm/worker@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".into(),
+                service_account_name: "unleash-worker".into(),
+                profile: aifm023_profile,
+                runtime_class_name: Some("gvisor".into()),
+                runtime_class_handler: Some("runsc".into()),
+                projected_token: None,
+                worker_mtls_identity: Some(WorkerMtlsIdentitySpec {
+                    volume_name: "identite-mtls-worker".into(),
+                    secret_name: "unleash-worker-mtls".into(),
+                    mount_path: "/run/aifm/mtls".into(),
+                }),
+                active_deadline_seconds: 120,
+                resume_context: None,
+            };
+            assert!(matches!(
+                bad_spec.render_job_manifest(),
+                Err(KubernetesJobError::InvalidSpec(_))
+            ));
+        }
     }
 }

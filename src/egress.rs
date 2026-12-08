@@ -21,7 +21,7 @@ pub use browser_profile::{
     BrowserEgressDenyReasonV1, BrowserEgressOutcomeV1, BrowserEgressProfileError,
     BrowserEgressProfileV1, BrowserEgressRouteV1, C12ChannelV1, C12RelayRequestV1,
     DurableConnectPermitV1, EgressMissionKindV1, IpCidrV1, PinnedC12EndpointV1, SsrfBlockReasonV1,
-    validate_external_hostname_anti_ssrf, validate_resolved_ip_anti_ssrf,
+    parse_aifm_sha256_digest, validate_external_hostname_anti_ssrf, validate_resolved_ip_anti_ssrf,
     validate_resolved_ips_anti_ssrf, verify_worker_zero_llm_secrets,
 };
 pub use policy::{EgressPolicyV1, ValidatedResolution};

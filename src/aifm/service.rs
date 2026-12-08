@@ -42,8 +42,8 @@ use crate::{
         DeleteJobOutcome, JobLaunchSpec, JobResumeContextV1, KubernetesAuthorityV1,
         KubernetesCredentials, KubernetesError, KubernetesJobBackend, KubernetesJobError,
         MissionRequestPurpose, MissionResourceProfileV1, MissionRuntimeBackend, ObservedJob,
-        ObservedJobPod, ProjectedTokenSpec, RuntimeClassObservation, deterministic_job_name,
-        valid_immutable_image,
+        ObservedJobPod, ProjectedTokenSpec, RuntimeClassObservation, WorkerMtlsIdentitySpec,
+        deterministic_job_name, valid_dns_subdomain, valid_immutable_image,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -117,6 +117,8 @@ pub struct AifmKubernetesConfigV1 {
     pub gvisor_runtime_class_name: Option<String>,
     #[serde(default)]
     pub gvisor_runtime_class_handler: Option<String>,
+    #[serde(default)]
+    pub worker_mtls_secret_name: Option<String>,
     pub allowed_images: Vec<AifmAllowedImageV1>,
 }
 
@@ -188,6 +190,12 @@ impl AifmConfigV1 {
                 && self.kubernetes.projected_token_audience.len() <= 128,
             "invalid projected_token_audience"
         );
+        if let Some(secret_name) = &self.kubernetes.worker_mtls_secret_name {
+            ensure!(
+                valid_dns_subdomain(secret_name),
+                "invalid worker_mtls_secret_name (must be an RFC 1123 DNS subdomain)"
+            );
+        }
         ensure!(
             !self.kubernetes.allowed_images.is_empty()
                 && self.kubernetes.allowed_images.len() <= 64,
@@ -346,6 +354,7 @@ pub struct AifmServiceRuntimeOptions {
     pub projected_token_expiration_seconds: u32,
     pub gvisor_runtime_class_name: Option<String>,
     pub gvisor_runtime_class_handler: Option<String>,
+    pub worker_mtls_secret_name: Option<String>,
     pub allowed_images: Vec<AifmAllowedImageV1>,
 }
 
@@ -366,6 +375,7 @@ pub struct AifmService {
     projected_token_expiration_seconds: u32,
     gvisor_runtime_class_name: Option<String>,
     gvisor_runtime_class_handler: Option<String>,
+    worker_mtls_secret_name: Option<String>,
     allowed_images: HashMap<String, String>,
     activation_lock: Mutex<()>,
     auth_audit_rate: Mutex<(i64, u32)>,
@@ -420,6 +430,7 @@ impl AifmService {
                 .projected_token_expiration_seconds,
             gvisor_runtime_class_name: config.kubernetes.gvisor_runtime_class_name.clone(),
             gvisor_runtime_class_handler: config.kubernetes.gvisor_runtime_class_handler.clone(),
+            worker_mtls_secret_name: config.kubernetes.worker_mtls_secret_name.clone(),
             allowed_images: config.kubernetes.allowed_images.clone(),
         };
         let (service, policy_handle, redactor) = Self::new(
@@ -464,6 +475,12 @@ impl AifmService {
             !options.allowed_images.is_empty(),
             "at least one allowed immutable image is required"
         );
+        if let Some(secret_name) = &options.worker_mtls_secret_name {
+            ensure!(
+                valid_dns_subdomain(secret_name),
+                "invalid worker_mtls_secret_name (must be an RFC 1123 DNS subdomain)"
+            );
+        }
         let mut allowed_images = HashMap::with_capacity(options.allowed_images.len());
         for entry in options.allowed_images {
             ensure!(
@@ -619,6 +636,7 @@ impl AifmService {
             projected_token_expiration_seconds: options.projected_token_expiration_seconds,
             gvisor_runtime_class_name: options.gvisor_runtime_class_name,
             gvisor_runtime_class_handler: options.gvisor_runtime_class_handler,
+            worker_mtls_secret_name: options.worker_mtls_secret_name,
             allowed_images,
             activation_lock: Mutex::new(()),
             auth_audit_rate: Mutex::new((now.saturating_sub(60), 0)),
@@ -1211,6 +1229,38 @@ impl AifmService {
         profile_name: &str,
         identity: &AifmMachineIdentity,
     ) -> std::result::Result<Option<RuntimeClassObservation>, AifmServiceError> {
+        if profile.requires_worker_mtls_identity() && self.worker_mtls_secret_name.is_none() {
+            let _ = self.store.record_refusal(
+                self.installation_id,
+                self.tenant_id,
+                &identity.credential_id,
+                "mission.refused.sandbox_not_qualified",
+                &json!({
+                    "operation_id": operation_id,
+                    "profile": profile_name,
+                    "reason": "missing_worker_mtls_secret_name",
+                }),
+                self.clock.now_unix(),
+            );
+            return Err(AifmServiceError::new(AifmErrorCodeV1::SandboxNotQualified));
+        }
+        if profile.requires_worker_projected_token()
+            && ProjectedTokenSpec::is_forbidden_k8s_api_audience_str(&self.projected_token_audience)
+        {
+            let _ = self.store.record_refusal(
+                self.installation_id,
+                self.tenant_id,
+                &identity.credential_id,
+                "mission.refused.sandbox_not_qualified",
+                &json!({
+                    "operation_id": operation_id,
+                    "profile": profile_name,
+                    "reason": "forbidden_projected_token_audience",
+                }),
+                self.clock.now_unix(),
+            );
+            return Err(AifmServiceError::new(AifmErrorCodeV1::SandboxNotQualified));
+        }
         self.backend
             .check_sandbox_qualified(
                 profile,
@@ -1364,17 +1414,32 @@ impl AifmService {
         identity: &AifmMachineIdentity,
     ) -> std::result::Result<(StatusCode, MissionObservationV1), AifmServiceError> {
         self.invalidate_k8s_read_cache(&reserved.job_name);
-        // 11-011: Only project a bootstrap SA token when the profile requires bootstrap-abc-v1.
-        let projected_token =
-            profile
-                .requires_bootstrap_projected_token()
-                .then(|| ProjectedTokenSpec {
-                    volume_name: "identite-aifm".into(),
-                    mount_path: "/run/aifm/identity".into(),
-                    path: "token".into(),
-                    audience: self.projected_token_audience.clone(),
-                    expiration_seconds: self.projected_token_expiration_seconds,
-                });
+        // 11-011 & worker-v2: Project a short-lived AIFM ServiceAccount token
+        // ONLY for `bootstrap-abc-v1` (initContainer only) and `worker-v2*`
+        // (read-only mount in main `worker` container for dynamic per-POST re-read).
+        let projected_token = (profile.requires_bootstrap_projected_token()
+            || profile.requires_worker_projected_token())
+        .then(|| ProjectedTokenSpec {
+            volume_name: "identite-aifm".into(),
+            mount_path: "/run/aifm/identity".into(),
+            path: "token".into(),
+            audience: self.projected_token_audience.clone(),
+            expiration_seconds: self.projected_token_expiration_seconds,
+        });
+
+        let worker_mtls_identity = if profile.requires_worker_mtls_identity() {
+            let secret_name = self
+                .worker_mtls_secret_name
+                .clone()
+                .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::SandboxNotQualified))?;
+            Some(WorkerMtlsIdentitySpec {
+                volume_name: "identite-mtls-worker".into(),
+                secret_name,
+                mount_path: "/run/aifm/mtls".into(),
+            })
+        } else {
+            None
+        };
 
         let resume_context = match (
             &reserved.resumed_from_operation_id,
@@ -1409,6 +1474,7 @@ impl AifmService {
             runtime_class_name: verified_rc.as_ref().map(|rc| rc.name.clone()),
             runtime_class_handler: verified_rc.as_ref().map(|rc| rc.handler.clone()),
             projected_token,
+            worker_mtls_identity,
             active_deadline_seconds: profile.active_deadline_seconds(),
             resume_context,
         };

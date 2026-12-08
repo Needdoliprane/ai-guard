@@ -226,7 +226,7 @@ impl MissionRuntimeBackend for FaultyK8sBackend {
         expected_handler: Option<&'a str>,
     ) -> BackendFuture<'a, Option<RuntimeClassObservation>> {
         Box::pin(async move {
-            if profile.requires_gvisor_runtime_class() {
+            if profile.requires_kernel_isolation_runtime_class() {
                 Ok(Some(RuntimeClassObservation {
                     name: runtime_class_name.unwrap_or("gvisor").to_owned(),
                     handler: expected_handler.unwrap_or("runsc").to_owned(),
@@ -443,6 +443,7 @@ impl RestartableLot2Harness {
                 projected_token_expiration_seconds: 600,
                 gvisor_runtime_class_name: Some("gvisor".into()),
                 gvisor_runtime_class_handler: Some("runsc".into()),
+                worker_mtls_secret_name: None,
                 allowed_images: vec![AifmAllowedImageV1 {
                     image_digest: IMAGE_DIGEST.into(),
                     image_ref: IMAGE_REF.into(),
@@ -3216,4 +3217,194 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
         Some(BrowserEgressDenyReasonV1::PermitRevoked)
     );
     assert_eq!(d7.audit_record.reason_code, "kill_switch_revoked");
+}
+
+#[tokio::test]
+async fn wave2_http_egress_sha256_prefix_and_10_c12_channels_strict_contract() {
+    let h = RestartableLot2Harness::create(4, default_guard_rules());
+    let mission_id = Uuid::new_v4();
+    let attempt_id = Uuid::new_v4();
+    let now_ms = BASE_NOW * 1_000;
+    let public_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+    let c12_ip = IpAddr::V4(Ipv4Addr::new(10, 96, 12, 10));
+
+    let raw_ca = DigestV1::of(b"aifm-c12-root-ca-http-sha256");
+    let raw_res = egress_resolution_digest_v1(&[public_ip]).unwrap();
+    let browser_uri = format!(
+        "/api/v1/installations/{}/egress/browser-evaluate",
+        h.installation_id
+    );
+    let c12_uri = format!(
+        "/api/v1/installations/{}/egress/c12-evaluate",
+        h.installation_id
+    );
+
+    let profile_json = json!({
+        "schema_version": BROWSER_EGRESS_PROFILE_SCHEMA_V1,
+        "tenant_id": h.tenant_a_uuid,
+        "mission_id": mission_id,
+        "attempt_id": attempt_id,
+        "mission_kind": "web_research",
+        "c12_control_endpoint": {
+            "host": "aifm-c12.aifm-system.svc.cluster.local",
+            "port": 8443,
+            "require_mtls": true,
+            "pinned_ca_sha256": format!("sha256:{}", raw_ca.as_str()),
+            "allowed_channels": [
+                "bootstrap",
+                "llm_relay_c14",
+                "artifacts_c07",
+                "events",
+                "checkpoint",
+                "resume_context",
+                "tool_proxy_execute",
+                "shard_context",
+                "item_commit",
+                "batch_report"
+            ],
+            "zero_llm_keys_in_worker": true,
+            "pinned_ips": ["10.96.12.10"]
+        },
+        "allow_http_port_80": false,
+        "max_resolution_ips": 8,
+        "denied_extra_cidrs": []
+    });
+
+    // 1. POST /egress/browser-evaluate accepts `sha256:<64hex>` resolution_digest verbatim.
+    let (st_ok, val_ok) = h
+        .send(
+            Method::POST,
+            &browser_uri,
+            AIFM_READ_TOKEN,
+            &[],
+            Some(json!({
+                "profile": profile_json,
+                "target_url": "https://docs.example.com/spec",
+                "resolved_ips": [public_ip.to_string()],
+                "permits": [{
+                    "permit_id": IdV1::random(),
+                    "tenant_id": h.tenant_a_uuid,
+                    "mission_id": mission_id,
+                    "attempt_id": attempt_id,
+                    "host": "docs.example.com",
+                    "port": 443,
+                    "not_before_ms": now_ms - 5_000,
+                    "expires_at_ms": now_ms + 60_000,
+                    "revoked": false,
+                    "audit_seq": 10,
+                    "audit_hash": format!("sha256:{}", "e".repeat(64)),
+                    "resolution_digest": format!("sha256:{}", raw_res.as_str())
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(st_ok, StatusCode::OK, "browser-evaluate sha256: {val_ok}");
+    let d_ok: BrowserEgressDecisionV1 = serde_json::from_value(val_ok).unwrap();
+    assert!(d_ok.allowed);
+
+    // 2. Malformed uppercase or double-prefixed digest returns 400 INVALID_REQUEST.
+    for bad_digest in [
+        format!("SHA256:{}", raw_res.as_str()),
+        format!("sha256:sha256:{}", raw_res.as_str()),
+        format!("sha256:{}", raw_res.as_str().to_uppercase()),
+    ] {
+        let (st_bad, err_bad) = h
+            .send(
+                Method::POST,
+                &browser_uri,
+                AIFM_READ_TOKEN,
+                &[],
+                Some(json!({
+                    "profile": profile_json,
+                    "target_url": "https://docs.example.com/spec",
+                    "resolved_ips": [public_ip.to_string()],
+                    "permits": [{
+                        "permit_id": IdV1::random(),
+                        "tenant_id": h.tenant_a_uuid,
+                        "mission_id": mission_id,
+                        "attempt_id": attempt_id,
+                        "host": "docs.example.com",
+                        "port": 443,
+                        "not_before_ms": now_ms - 5_000,
+                        "expires_at_ms": now_ms + 60_000,
+                        "revoked": false,
+                        "audit_seq": 10,
+                        "audit_hash": format!("sha256:{}", "e".repeat(64)),
+                        "resolution_digest": bad_digest
+                    }]
+                })),
+            )
+            .await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST, "expected 400: {err_bad}");
+        assert_eq!(err_bad["code"], "INVALID_REQUEST");
+    }
+
+    // 3. POST /egress/c12-evaluate accepts tool_proxy_execute + 3 ADR 0012 routes with
+    //    `sha256:<64hex>` CA pin and blocks percent-encoded traversal.
+    for (channel, path) in [
+        (
+            "tool_proxy_execute",
+            "/internal/v1/worker-missions/tool-proxy/execute",
+        ),
+        (
+            "shard_context",
+            "/internal/v1/worker-missions/shard-context",
+        ),
+        ("item_commit", "/internal/v1/worker-missions/item-commit"),
+        ("batch_report", "/internal/v1/worker-missions/batch-report"),
+    ] {
+        let (st_c12, val_c12) = h
+            .send(
+                Method::POST,
+                &c12_uri,
+                AIFM_READ_TOKEN,
+                &[],
+                Some(json!({
+                    "profile": profile_json,
+                    "request": {
+                        "host": "aifm-c12.aifm-system.svc.cluster.local",
+                        "port": 8443,
+                        "channel": channel,
+                        "using_mtls": true,
+                        "presented_ca_sha256": format!("sha256:{}", raw_ca.as_str())
+                    },
+                    "request_path": path,
+                    "resolved_ips": [c12_ip.to_string()],
+                    "worker_env_keys": []
+                })),
+            )
+            .await;
+        assert_eq!(st_c12, StatusCode::OK, "c12 {channel} failed: {val_c12}");
+        let dec: BrowserEgressDecisionV1 = serde_json::from_value(val_c12).unwrap();
+        assert!(dec.allowed, "c12 channel {channel} must be allowed");
+
+        let (st_trav, val_trav) = h
+            .send(
+                Method::POST,
+                &c12_uri,
+                AIFM_READ_TOKEN,
+                &[],
+                Some(json!({
+                    "profile": profile_json,
+                    "request": {
+                        "host": "aifm-c12.aifm-system.svc.cluster.local",
+                        "port": 8443,
+                        "channel": channel,
+                        "using_mtls": true,
+                        "presented_ca_sha256": raw_ca.as_str()
+                    },
+                    "request_path": format!("{path}/%2e%2e/admin"),
+                    "resolved_ips": [c12_ip.to_string()],
+                    "worker_env_keys": []
+                })),
+            )
+            .await;
+        assert_eq!(st_trav, StatusCode::OK);
+        let dec_trav: BrowserEgressDecisionV1 = serde_json::from_value(val_trav).unwrap();
+        assert!(!dec_trav.allowed);
+        assert_eq!(
+            dec_trav.deny_reason,
+            Some(BrowserEgressDenyReasonV1::C12ChannelNotAllowed)
+        );
+    }
 }

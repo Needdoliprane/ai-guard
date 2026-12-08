@@ -16,14 +16,16 @@
 
 use agentsandbox::{
     aifm::{
-        AIFM_ERROR_V1, AifmAllowedImageV1, AifmClock, AifmMachineCredentialConfig, AifmMachineRole,
-        AifmService, AifmServiceRuntimeOptions, AifmStore, MISSION_ADMISSION_V1,
+        AIFM_ERROR_V1, AifmAllowedImageV1, AifmClock, AifmConfigV1, AifmMachineCredentialConfig,
+        AifmMachineRole, AifmService, AifmServiceRuntimeOptions, AifmStore, MISSION_ADMISSION_V1,
         MISSION_CANCEL_REQUEST_V1, MISSION_OPERATION_REQUEST_V1, MISSION_REMOVE_REQUEST_V1,
-        MissionAdmissionViewV1, MissionAssignmentV1, MissionMutationRequestV1,
-        MissionObservationV1, MissionOperationRequestV1, MissionOperationStateV1,
-        POLICY_ACTIVATION_REQUEST_V1, POLICY_REVISION_REQUEST_V1, PolicyActivationObservationV1,
-        PolicyActivationRequestV1, PolicyObservationV1, PolicyRevisionObservationV1,
-        PutPolicyRevisionRequestV1, WorkloadIdentityV1,
+        MISSION_RESUME_REQUEST_V1, MISSION_SUSPEND_FOR_APPROVAL_REQUEST_V1, MissionAdmissionViewV1,
+        MissionAssignmentV1, MissionMutationRequestV1, MissionObservationV1,
+        MissionOperationRequestV1, MissionOperationStateV1, MissionResumeRequestV1,
+        MissionSuspendForApprovalRequestV1, POLICY_ACTIVATION_REQUEST_V1,
+        POLICY_REVISION_REQUEST_V1, PolicyActivationObservationV1, PolicyActivationRequestV1,
+        PolicyObservationV1, PolicyRevisionObservationV1, PutPolicyRevisionRequestV1,
+        WorkloadIdentityV1,
     },
     api::{GatewayState, gateway_router},
     audit::{AuditCapacityPolicyV1, Store, WorkloadAuditPolicyV1},
@@ -1621,6 +1623,25 @@ struct TestHarness {
 
 impl TestHarness {
     async fn new(max_active_missions: u32, with_gvisor_rc: bool) -> Self {
+        Self::new_configured(
+            max_active_missions,
+            if with_gvisor_rc {
+                Some(("gvisor", "runsc"))
+            } else {
+                None
+            },
+            Some(("gvisor", "runsc")),
+            None,
+        )
+        .await
+    }
+
+    async fn new_configured(
+        max_active_missions: u32,
+        cluster_runtime_class: Option<(&str, &str)>,
+        configured_runtime_class: Option<(&str, &str)>,
+        worker_mtls_secret_name: Option<&str>,
+    ) -> Self {
         let root = canonical_private_tempdir("aifm023-harness-");
         let state_dir = root.path().join("aifm-state");
         let store_path = root.path().join("tenant-a.sqlite");
@@ -1651,8 +1672,8 @@ impl TestHarness {
 
         let pki = TestPki::create().await;
         let k8s = MockK8sServer::start(&pki).await;
-        if with_gvisor_rc {
-            k8s.set_runtime_class("gvisor", "runsc");
+        if let Some((rc_name, rc_handler)) = cluster_runtime_class {
+            k8s.set_runtime_class(rc_name, rc_handler);
         }
         let clock = ManualClock::new(BASE_NOW);
 
@@ -1693,8 +1714,9 @@ impl TestHarness {
             workload_issuer: WORKLOAD_ISSUER.into(),
             projected_token_audience: PROJECTED_AUDIENCE.into(),
             projected_token_expiration_seconds: 600,
-            gvisor_runtime_class_name: Some("gvisor".into()),
-            gvisor_runtime_class_handler: Some("runsc".into()),
+            gvisor_runtime_class_name: configured_runtime_class.map(|(n, _)| n.to_owned()),
+            gvisor_runtime_class_handler: configured_runtime_class.map(|(_, h)| h.to_owned()),
+            worker_mtls_secret_name: worker_mtls_secret_name.map(ToOwned::to_owned),
             allowed_images: vec![AifmAllowedImageV1 {
                 image_digest: IMAGE_DIGEST.into(),
                 image_ref: IMAGE_REF.into(),
@@ -2395,6 +2417,7 @@ async fn case_02_policy_drift_divergence_stale_cas_and_restart() {
             projected_token_expiration_seconds: 600,
             gvisor_runtime_class_name: Some("gvisor".into()),
             gvisor_runtime_class_handler: Some("runsc".into()),
+            worker_mtls_secret_name: None,
             allowed_images: vec![AifmAllowedImageV1 {
                 image_digest: IMAGE_DIGEST.into(),
                 image_ref: IMAGE_REF.into(),
@@ -4363,6 +4386,7 @@ fn restart_harness_service(
             projected_token_expiration_seconds: 600,
             gvisor_runtime_class_name: Some("gvisor".into()),
             gvisor_runtime_class_handler: Some("runsc".into()),
+            worker_mtls_secret_name: None,
             allowed_images: vec![AifmAllowedImageV1 {
                 image_digest: IMAGE_DIGEST.into(),
                 image_ref: IMAGE_REF.into(),
@@ -6014,6 +6038,7 @@ async fn reg_11_016_config_scope_mismatch_inline_token_and_profile_aliases_rejec
             projected_token_expiration_seconds: 600,
             gvisor_runtime_class_name: Some("gvisor".into()),
             gvisor_runtime_class_handler: Some("runsc".into()),
+            worker_mtls_secret_name: None,
             allowed_images: vec![AifmAllowedImageV1 {
                 image_digest: IMAGE_DIGEST.into(),
                 image_ref: IMAGE_REF.into(),
@@ -6562,4 +6587,704 @@ async fn reg_sec02_owned_mode1_rejects_unredacted_aifm_attachment_and_screens_ai
             "Mode 2 AIFM bearer token must never persist in Mode 1 SQLite store"
         );
     }
+}
+
+#[tokio::test]
+async fn worker_v2_profiles_real_tls_k8s_preflight_manifest_mounts_and_aifm023_non_regression() {
+    // 1. Fail-closed when worker_mtls_secret_name is not configured (0 Job created).
+    let h_no_mtls = TestHarness::new(4, true).await;
+    let obs_no_mtls = h_no_mtls.observe_policy().await;
+    let submit_no_mtls = format!(
+        "/api/v1/installations/{}/mission-operations",
+        h_no_mtls.installation_id
+    );
+    let req_no_mtls = h_no_mtls.mission_request(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        &obs_no_mtls.content_sha256,
+        obs_no_mtls.policy_generation,
+        "worker-v2",
+        BASE_NOW + 600,
+    );
+    let (st_no_mtls, err_no_mtls) = h_no_mtls
+        .call(
+            Method::POST,
+            &submit_no_mtls,
+            Some(&h_no_mtls.operator_token),
+            Some(serde_json::to_value(&req_no_mtls).unwrap()),
+        )
+        .await;
+    assert_eq!(st_no_mtls, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err_no_mtls["code"], "SANDBOX_NOT_QUALIFIED");
+    assert_eq!(h_no_mtls.k8s.job_create_calls(), 0);
+
+    // 2. Fail-closed when configured RuntimeClass handler is unconfined `runc` (0 Job created).
+    let h_runc = TestHarness::new_configured(
+        4,
+        Some(("default-runc", "runc")),
+        Some(("default-runc", "runc")),
+        Some("unleash-worker-mtls"),
+    )
+    .await;
+    let obs_runc = h_runc.observe_policy().await;
+    let submit_runc = format!(
+        "/api/v1/installations/{}/mission-operations",
+        h_runc.installation_id
+    );
+    let req_runc = h_runc.mission_request(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        &obs_runc.content_sha256,
+        obs_runc.policy_generation,
+        "worker-v2-j05",
+        BASE_NOW + 600,
+    );
+    let (st_runc, err_runc) = h_runc
+        .call(
+            Method::POST,
+            &submit_runc,
+            Some(&h_runc.operator_token),
+            Some(serde_json::to_value(&req_runc).unwrap()),
+        )
+        .await;
+    assert_eq!(st_runc, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err_runc["code"], "SANDBOX_NOT_QUALIFIED");
+    assert_eq!(h_runc.k8s.job_create_calls(), 0);
+
+    // 3. Qualified Kata (`kata-qemu`) + worker_mtls_secret_name + bounded C12 NetworkPolicy:
+    //    test worker-v2, worker-v2-j05, worker-v2-web AND non-regression of bootstrap-abc-v1 + j05.
+    let h = TestHarness::new_configured(
+        8,
+        Some(("kata-containers", "kata-qemu")),
+        Some(("kata-containers", "kata-qemu")),
+        Some("unleash-worker-mtls"),
+    )
+    .await;
+    let policy_obs = h.observe_policy().await;
+    let submit_uri = format!(
+        "/api/v1/installations/{}/mission-operations",
+        h.installation_id
+    );
+
+    // 3a. Missing NetworkPolicy blocks worker-v2 fail-closed (0 Job created).
+    h.k8s.clear_network_policies();
+    let req_no_np = h.mission_request(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        &policy_obs.content_sha256,
+        policy_obs.policy_generation,
+        "worker-v2",
+        BASE_NOW + 600,
+    );
+    let (st_no_np, err_no_np) = h
+        .call(
+            Method::POST,
+            &submit_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&req_no_np).unwrap()),
+        )
+        .await;
+    assert_eq!(st_no_np, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err_no_np["code"], "SANDBOX_NOT_QUALIFIED");
+    assert_eq!(h.k8s.job_create_calls(), 0);
+
+    // 3b. Additive wildcard 0.0.0.0/0 policy alongside deny-all blocks worker-v2 fail-closed.
+    h.k8s.set_network_policies(vec![
+        default_deny_all_egress_network_policy(),
+        json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": { "name": "bad-wildcard", "namespace": K8S_NAMESPACE },
+            "spec": {
+                "podSelector": {},
+                "policyTypes": ["Egress"],
+                "egress": [{
+                    "to": [{ "ipBlock": { "cidr": "0.0.0.0/0" } }],
+                    "ports": [{ "protocol": "TCP", "port": 443 }]
+                }]
+            }
+        }),
+    ]);
+    let req_wild = h.mission_request(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        &policy_obs.content_sha256,
+        policy_obs.policy_generation,
+        "worker-v2-web",
+        BASE_NOW + 600,
+    );
+    let (st_wild, err_wild) = h
+        .call(
+            Method::POST,
+            &submit_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&req_wild).unwrap()),
+        )
+        .await;
+    assert_eq!(st_wild, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err_wild["code"], "SANDBOX_NOT_QUALIFIED");
+    assert_eq!(h.k8s.job_create_calls(), 0);
+
+    // 3c. Install baseline deny-all + narrow pinned AIFM C12 mTLS allow policy -> all 3 worker-v2*
+    //     profiles succeed over real TLS KubernetesJobBackend!
+    h.k8s.set_network_policies(vec![
+        default_deny_all_egress_network_policy(),
+        json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": { "name": "allow-aifm-c12-mtls", "namespace": K8S_NAMESPACE },
+            "spec": {
+                "podSelector": { "matchLabels": { "app.kubernetes.io/managed-by": "ai-guard" } },
+                "policyTypes": ["Egress"],
+                "egress": [{
+                    "to": [{
+                        "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "aifm-system" } },
+                        "podSelector": { "matchLabels": { "app": "aifm-c12" } }
+                    }],
+                    "ports": [{ "protocol": "TCP", "port": 8443 }]
+                }]
+            }
+        }),
+    ]);
+
+    for (profile_name, expected_egress_mode, expected_mem) in [
+        ("worker-v2", "c12-only", "2048Mi"),
+        ("worker-v2-j05", "c12-only", "4096Mi"),
+        ("worker-v2-web", "c12-and-web-permits", "4096Mi"),
+    ] {
+        let req = h.mission_request(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            &policy_obs.content_sha256,
+            policy_obs.policy_generation,
+            profile_name,
+            BASE_NOW + 600,
+        );
+        let (st, val) = h
+            .call(
+                Method::POST,
+                &submit_uri,
+                Some(&h.operator_token),
+                Some(serde_json::to_value(&req).unwrap()),
+            )
+            .await;
+        assert_eq!(
+            st,
+            StatusCode::ACCEPTED,
+            "profile {profile_name} failed: {val}"
+        );
+        let job_name = val["job_name"].as_str().unwrap();
+        let manifest = h
+            .k8s
+            .get_job_manifest(job_name)
+            .expect("created worker-v2 Job manifest");
+        assert_eq!(
+            manifest["metadata"]["labels"]["ai-guard.ovpt.io/profile"],
+            profile_name
+        );
+        assert_eq!(
+            manifest["metadata"]["labels"]["ai-guard.ovpt.io/egress-mode"],
+            expected_egress_mode
+        );
+        let pod_spec = &manifest["spec"]["template"]["spec"];
+        assert_eq!(pod_spec["automountServiceAccountToken"], false);
+        assert_eq!(pod_spec["runtimeClassName"], "kata-containers");
+        assert!(pod_spec.get("initContainers").is_none());
+        let worker = &pod_spec["containers"][0];
+        assert_eq!(worker["resources"]["limits"]["memory"], expected_mem);
+        let mounts = worker["volumeMounts"].as_array().unwrap();
+        assert!(mounts.iter().any(|m| {
+            m["name"] == "identite-aifm"
+                && m["mountPath"] == "/run/aifm/identity"
+                && m["readOnly"] == true
+        }));
+        assert!(mounts.iter().any(|m| {
+            m["name"] == "identite-mtls-worker"
+                && m["mountPath"] == "/run/aifm/mtls"
+                && m["readOnly"] == true
+        }));
+        let env = worker["env"].as_array().unwrap();
+        assert!(env.iter().any(|e| {
+            e["name"] == "AIGUARD_BEARER_TOKEN_PATH" && e["value"] == "/run/aifm/identity/token"
+        }));
+        assert!(env.iter().any(|e| {
+            e["name"] == "AIGUARD_WORKER_EGRESS_MODE" && e["value"] == expected_egress_mode
+        }));
+    }
+
+    // 3d. Non-regression on the SAME gateway (with worker_mtls_secret_name configured):
+    //     bootstrap-abc-v1 isolates projected token to bootstrap initContainer & omits mTLS Secret;
+    //     j05 omits BOTH projected token and mTLS Secret.
+    let req_bs = h.mission_request(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        &policy_obs.content_sha256,
+        policy_obs.policy_generation,
+        "bootstrap-abc-v1",
+        BASE_NOW + 600,
+    );
+    let (st_bs, val_bs) = h
+        .call(
+            Method::POST,
+            &submit_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&req_bs).unwrap()),
+        )
+        .await;
+    assert_eq!(st_bs, StatusCode::ACCEPTED);
+    let bs_manifest = h
+        .k8s
+        .get_job_manifest(val_bs["job_name"].as_str().unwrap())
+        .unwrap();
+    let bs_pod = &bs_manifest["spec"]["template"]["spec"];
+    assert!(
+        bs_pod["initContainers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "identite-aifm")
+    );
+    let bs_worker_mounts = bs_pod["containers"][0]["volumeMounts"].as_array().unwrap();
+    assert!(
+        !bs_worker_mounts
+            .iter()
+            .any(|m| m["name"] == "identite-aifm" || m["name"] == "identite-mtls-worker")
+    );
+
+    let req_j05 = h.mission_request(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        &policy_obs.content_sha256,
+        policy_obs.policy_generation,
+        "j05",
+        BASE_NOW + 600,
+    );
+    let (st_j05, val_j05) = h
+        .call(
+            Method::POST,
+            &submit_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&req_j05).unwrap()),
+        )
+        .await;
+    assert_eq!(st_j05, StatusCode::ACCEPTED);
+    let j05_manifest = h
+        .k8s
+        .get_job_manifest(val_j05["job_name"].as_str().unwrap())
+        .unwrap();
+    let j05_pod = &j05_manifest["spec"]["template"]["spec"];
+    assert!(j05_pod.get("initContainers").is_none());
+    let j05_worker_mounts = j05_pod["containers"][0]["volumeMounts"].as_array().unwrap();
+    assert!(
+        !j05_worker_mounts
+            .iter()
+            .any(|m| m["name"] == "identite-aifm" || m["name"] == "identite-mtls-worker")
+    );
+}
+
+#[test]
+fn example_aifm_config_validates_directly_and_accepts_dotted_mtls_secret_name() {
+    let raw = include_str!("../docs/examples/aifm-config.example.json");
+    let mut cfg: AifmConfigV1 =
+        serde_json::from_str(raw).expect("docs/examples/aifm-config.example.json must deserialize");
+    cfg.validate()
+        .expect("docs/examples/aifm-config.example.json must pass AifmConfigV1::validate");
+
+    // Dotted RFC 1123 DNS subdomain Secret names are valid in Kubernetes.
+    cfg.kubernetes.worker_mtls_secret_name = Some("unleash.worker.mtls".into());
+    cfg.validate()
+        .expect("dotted worker_mtls_secret_name must pass validation");
+
+    // Invalid Secret names fail closed.
+    for bad in [
+        "",
+        "UPPER",
+        "unleash..mtls",
+        ".leading",
+        "trailing.",
+        "../etc",
+    ] {
+        cfg.kubernetes.worker_mtls_secret_name = Some(bad.into());
+        assert!(
+            cfg.validate().is_err(),
+            "bad worker_mtls_secret_name '{bad}' must fail AifmConfigV1::validate"
+        );
+    }
+}
+
+#[tokio::test]
+async fn worker_v2_real_tls_suspend_resume_pod2_and_forbidden_audience_preflight() {
+    // 1. Forbidden Kubernetes API audience is rejected pre-reservation on worker-v2
+    //    (503 SANDBOX_NOT_QUALIFIED, 0 Job created, 0 operation row stored).
+    {
+        let root = canonical_private_tempdir("aifm023-bad-aud-");
+        let state_dir = root.path().join("aifm-state");
+        let watched_policy_file = root.path().join("policy.json");
+        let aifm_seed_policy = Policy::default_aifm();
+        let policy_bytes = serde_json::to_vec_pretty(&aifm_seed_policy).unwrap();
+        private_write(&watched_policy_file, &policy_bytes);
+
+        let tenant_id = Uuid::parse_str("00000001-abcd-4abc-8123-000000000001").unwrap();
+        let installation_id = Uuid::parse_str("00000004-abcd-4abc-8123-000000000001").unwrap();
+        let op_token = "aifm023-op-badaud-0000000000000000000001".to_owned();
+        let op_token_file = root.path().join("op.token");
+        private_write(&op_token_file, format!("{op_token}\n").as_bytes());
+
+        let pki = TestPki::create().await;
+        let k8s = MockK8sServer::start(&pki).await;
+        k8s.set_runtime_class("gvisor", "runsc");
+        let clock = ManualClock::new(BASE_NOW);
+        let credentials = vec![AifmMachineCredentialConfig {
+            credential_id: "cred-op".into(),
+            principal_id: Uuid::parse_str("00000012-abcd-4abc-8123-000000000001").unwrap(),
+            tenant_id,
+            installation_id,
+            role: AifmMachineRole::MissionOperator,
+            token_file: op_token_file,
+        }];
+        let options = AifmServiceRuntimeOptions {
+            tenant_id,
+            installation_id,
+            max_active_missions: 2,
+            policy_freshness_window_seconds: 30,
+            watched_policy_file: Some(watched_policy_file),
+            worker_service_account: WORKER_SA.into(),
+            workload_issuer: WORKLOAD_ISSUER.into(),
+            projected_token_audience: "https://kubernetes.default.svc:443".into(),
+            projected_token_expiration_seconds: 600,
+            gvisor_runtime_class_name: Some("gvisor".into()),
+            gvisor_runtime_class_handler: Some("runsc".into()),
+            worker_mtls_secret_name: Some("unleash.worker.mtls".into()),
+            allowed_images: vec![AifmAllowedImageV1 {
+                image_digest: IMAGE_DIGEST.into(),
+                image_ref: IMAGE_REF.into(),
+            }],
+        };
+        let (service, _, redactor) = AifmService::new(
+            &state_dir,
+            options,
+            &credentials,
+            aifm_seed_policy,
+            &policy_bytes,
+            k8s.backend(&pki),
+            Arc::clone(&clock) as Arc<dyn AifmClock>,
+            &Redactor::new(vec![]),
+        )
+        .expect("construct service");
+        let store = Arc::new(
+            Store::open(
+                &root.path().join("mode1.sqlite"),
+                Redactor::new(vec![]),
+                1000,
+            )
+            .unwrap(),
+        );
+        let router = gateway_router(
+            GatewayState::new(
+                store,
+                "runner-standalone-token-00000000000001".into(),
+                "viewer-standalone-token-000000000001".into(),
+                Policy::default(),
+                None,
+                Redactor::new(vec![]),
+            )
+            .with_aifm(Arc::clone(&service), redactor)
+            .unwrap(),
+        );
+        let policy_sha = canonical_policy_sha256(&policy_bytes);
+        let op_id = Uuid::new_v4();
+        let req = MissionOperationRequestV1 {
+            schema_version: MISSION_OPERATION_REQUEST_V1.into(),
+            operation_id: op_id,
+            mission: MissionAssignmentV1 {
+                mission_id: Uuid::new_v4(),
+                tenant_id,
+                project_id: Uuid::new_v4(),
+                run_id: Uuid::new_v4(),
+                attempt_id: Uuid::new_v4(),
+                generation: 1,
+                workflow: "workflow_run".into(),
+                revision: 1,
+                installation_id,
+                policy_digest: policy_sha,
+                image_digest: IMAGE_DIGEST.into(),
+                expires_at: BASE_NOW + 600,
+            },
+            workflow_digest: ABC_V7_SHA256.into(),
+            expected_policy_generation: 1,
+            profile: "worker-v2".into(),
+            source_commit: SOURCE_COMMIT.into(),
+        };
+        let http_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!(
+                "/api/v1/installations/{installation_id}/mission-operations"
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {op_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&req).unwrap()))
+            .unwrap();
+        let resp = router.oneshot(http_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let err: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(err["code"], "SANDBOX_NOT_QUALIFIED");
+        assert_eq!(k8s.job_create_calls(), 0);
+        assert!(
+            service
+                .store()
+                .get_operation(installation_id, tenant_id, op_id)
+                .unwrap()
+                .is_none(),
+            "forbidden audience preflight must refuse BEFORE persisting a mission row"
+        );
+    }
+
+    // 2. Full real-TLS HTTP worker-v2 suspend-for-approval -> Pod 1 destruction + quota release
+    //    -> Pod 2 resume with JobResumeContextV1 + dotted Secret mount + distinct Pod 2 UID
+    //    -> forced pod_uid_reused_across_resume auto-cleanup.
+    let h = TestHarness::new_configured(
+        1,
+        Some(("gvisor", "runsc")),
+        Some(("gvisor", "runsc")),
+        Some("unleash.worker.mtls"),
+    )
+    .await;
+    let policy_obs = h.observe_policy().await;
+    let submit_uri = format!(
+        "/api/v1/installations/{}/mission-operations",
+        h.installation_id
+    );
+
+    let mission_id = Uuid::new_v4();
+    let attempt1_id = Uuid::new_v4();
+    let op1_id = Uuid::new_v4();
+    let req1 = h.mission_request(
+        op1_id,
+        mission_id,
+        attempt1_id,
+        &policy_obs.content_sha256,
+        policy_obs.policy_generation,
+        "worker-v2",
+        BASE_NOW + 600,
+    );
+    let (st1, obs1) = h
+        .call(
+            Method::POST,
+            &submit_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&req1).unwrap()),
+        )
+        .await;
+    assert_eq!(st1, StatusCode::ACCEPTED, "worker-v2 op1 failed: {obs1}");
+    let job1_name = obs1["job_name"].as_str().unwrap().to_owned();
+    let job1_uid = obs1["job_uid"].as_str().unwrap().to_owned();
+
+    // Enroll Pod 1 and observe it over GET /mission-operations/{op1}.
+    let pod1_uid = Uuid::new_v4().to_string();
+    h.k8s.add_pod(MockK8sPod {
+        name: format!("{job1_name}-pod1"),
+        namespace: K8S_NAMESPACE.into(),
+        uid: pod1_uid.clone(),
+        owner_job_name: job1_name.clone(),
+        owner_job_uid: job1_uid.clone(),
+        owner_controller: true,
+        service_account: WORKER_SA.into(),
+        image: IMAGE_REF.into(),
+        phase: "Running".into(),
+        reason: None,
+        oom_killed: false,
+        exit_code: None,
+        started_at: Some("2026-12-08T20:00:00Z".into()),
+    });
+    h.clock.advance(5);
+    let op1_uri = format!(
+        "/api/v1/installations/{}/mission-operations/{op1_id}",
+        h.installation_id
+    );
+    let (st_get1, get1) = h
+        .call(Method::GET, &op1_uri, Some(&h.read_token), None)
+        .await;
+    assert_eq!(st_get1, StatusCode::OK);
+    assert_eq!(get1["state"], "pod_observed");
+    assert_eq!(get1["pod_uid"], pod1_uid);
+
+    // Quota max_active_missions=1 is held while Pod 1 is active.
+    let quota_req = h.mission_request(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        &policy_obs.content_sha256,
+        policy_obs.policy_generation,
+        "worker-v2",
+        BASE_NOW + 600,
+    );
+    let (st_q, err_q) = h
+        .call(
+            Method::POST,
+            &submit_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&quota_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_q, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(err_q["code"], "QUOTA_EXCEEDED");
+
+    // Suspend for approval -> Job 1 & Pod 1 destroyed immediately, quota freed!
+    let approval_req_id = "appr_v1_0123456789abcdef0123456789abcdef";
+    let approval_digest = format!("sha256:{}", "a".repeat(64));
+    let ckpt_sha = format!("sha256:{}", "c".repeat(64));
+    let suspend_req = MissionSuspendForApprovalRequestV1 {
+        schema_version: MISSION_SUSPEND_FOR_APPROVAL_REQUEST_V1.into(),
+        request_id: Uuid::new_v4(),
+        expected_generation: 1,
+        job_uid: Some(job1_uid),
+        pod_uid: Some(pod1_uid.clone()),
+        approval_request_id: approval_req_id.into(),
+        approval_digest: approval_digest.clone(),
+        checkpoint_sha256: ckpt_sha.clone(),
+        checkpoint_generation: 1,
+        approval_expires_at: Some(BASE_NOW + 300),
+        reason: Some("require_approval".into()),
+    };
+    let suspend_uri = format!(
+        "/api/v1/installations/{}/mission-operations/{op1_id}/suspend-for-approval",
+        h.installation_id
+    );
+    let (st_susp, obs_susp) = h
+        .call(
+            Method::POST,
+            &suspend_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&suspend_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_susp, StatusCode::OK, "suspend failed: {obs_susp}");
+    assert_eq!(obs_susp["state"], "suspended_for_approval");
+    assert_eq!(obs_susp["cleanup_confirmed"], true);
+    assert_eq!(obs_susp["resources_absent"], true);
+    assert_eq!(h.k8s.remaining_pod_count(), 0);
+
+    // Resume onto brand-new Pod 2 using the freed quota slot!
+    let op2_id = Uuid::new_v4();
+    let attempt2_id = Uuid::new_v4();
+    let resume_req = MissionResumeRequestV1 {
+        schema_version: MISSION_RESUME_REQUEST_V1.into(),
+        resume_operation_id: op2_id,
+        resume_attempt_id: attempt2_id,
+        expected_generation: 1,
+        expected_policy_generation: policy_obs.policy_generation,
+        policy_digest: policy_obs.content_sha256.clone(),
+        approval_request_id: approval_req_id.into(),
+        approval_digest,
+        approval_id: "appr_res_0001".into(),
+        approver_id: "human-approver-1".into(),
+        approved_at: BASE_NOW + 10,
+        checkpoint_sha256: ckpt_sha.clone(),
+        checkpoint_generation: 1,
+        expires_at: BASE_NOW + 600,
+    };
+    let resume_uri = format!(
+        "/api/v1/installations/{}/mission-operations/{op1_id}/resume",
+        h.installation_id
+    );
+    let (st_res, obs_res) = h
+        .call(
+            Method::POST,
+            &resume_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&resume_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_res, StatusCode::ACCEPTED, "resume failed: {obs_res}");
+    let job2_name = obs_res["job_name"].as_str().unwrap().to_owned();
+    let job2_uid = obs_res["job_uid"].as_str().unwrap().to_owned();
+    assert_eq!(obs_res["previous_pod_uid"], pod1_uid);
+
+    // Inspect Job 2 manifest: carries BOTH worker-v2 projected token + dotted mTLS Secret AND
+    // JobResumeContextV1 labels/annotations/env vars with zero secrets.
+    let job2_manifest = h.k8s.get_job_manifest(&job2_name).unwrap();
+    assert_eq!(
+        job2_manifest["metadata"]["labels"]["ai-guard.ovpt.io/profile"],
+        "worker-v2"
+    );
+    assert_eq!(
+        job2_manifest["metadata"]["labels"]["ai-guard.ovpt.io/execution-mode"],
+        "resume"
+    );
+    assert_eq!(
+        job2_manifest["metadata"]["labels"]["ai-guard.ovpt.io/resumed-from-operation-id"],
+        op1_id.to_string()
+    );
+    assert_eq!(
+        job2_manifest["metadata"]["annotations"]["ai-guard.ovpt.io/checkpoint-sha256"],
+        ckpt_sha
+    );
+    let pod2_spec = &job2_manifest["spec"]["template"]["spec"];
+    assert!(pod2_spec.get("initContainers").is_none());
+    let mtls_vol = pod2_spec["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "identite-mtls-worker")
+        .expect("worker mTLS Secret volume present on Pod 2");
+    assert_eq!(mtls_vol["secret"]["secretName"], "unleash.worker.mtls");
+    let worker2_env = pod2_spec["containers"][0]["env"].as_array().unwrap();
+    assert!(worker2_env.iter().any(|e| {
+        e["name"] == "AIGUARD_BEARER_TOKEN_PATH" && e["value"] == "/run/aifm/identity/token"
+    }));
+    assert!(
+        worker2_env
+            .iter()
+            .any(|e| e["name"] == "AIGUARD_EXECUTION_MODE" && e["value"] == "resume")
+    );
+    assert!(
+        worker2_env
+            .iter()
+            .any(|e| e["name"] == "AIGUARD_CHECKPOINT_SHA256" && e["value"] == ckpt_sha)
+    );
+
+    // Force reuse of pod1_uid on Job 2 -> must auto-fail closed and auto-cleanup Job 2!
+    h.k8s.add_pod(MockK8sPod {
+        name: format!("{job2_name}-reused-pod"),
+        namespace: K8S_NAMESPACE.into(),
+        uid: pod1_uid.clone(),
+        owner_job_name: job2_name.clone(),
+        owner_job_uid: job2_uid,
+        owner_controller: true,
+        service_account: WORKER_SA.into(),
+        image: IMAGE_REF.into(),
+        phase: "Running".into(),
+        reason: None,
+        oom_killed: false,
+        exit_code: None,
+        started_at: Some("2026-12-08T20:01:00Z".into()),
+    });
+    h.clock.advance(5);
+    let op2_uri = format!(
+        "/api/v1/installations/{}/mission-operations/{op2_id}",
+        h.installation_id
+    );
+    let (st_reuse, obs_reuse) = h
+        .call(Method::GET, &op2_uri, Some(&h.read_token), None)
+        .await;
+    assert_eq!(st_reuse, StatusCode::OK);
+    assert_eq!(obs_reuse["state"], "failed");
+    assert_eq!(obs_reuse["accepted"], false);
+    assert_eq!(
+        obs_reuse["revocation_reason"],
+        "pod_uid_reused_across_resume"
+    );
+    assert_eq!(obs_reuse["cleanup_confirmed"], true);
+    assert_eq!(obs_reuse["resources_absent"], true);
+    assert_eq!(h.k8s.remaining_pod_count(), 0);
 }

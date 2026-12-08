@@ -52,7 +52,8 @@ mod transport;
 pub use job::{
     BackendFuture, DeleteJobOutcome, JobLaunchSpec, JobResumeContextV1, KubernetesJobBackend,
     KubernetesJobError, MissionRequestPurpose, MissionResourceProfileV1, MissionRuntimeBackend,
-    ObservedJob, ObservedJobPod, ProjectedTokenSpec, deterministic_job_name,
+    ObservedJob, ObservedJobPod, ProjectedTokenSpec, WorkerMtlsIdentitySpec,
+    deterministic_job_name,
 };
 pub use observation::{
     KubernetesConfiguredLimitsV1, KubernetesPodHandle, KubernetesPodObservationV1,
@@ -254,7 +255,7 @@ pub(crate) fn valid_immutable_image(image: &str) -> bool {
 pub(super) fn valid_uid(value: &str) -> bool {
     Uuid::parse_str(value).is_ok_and(|uid| !uid.is_nil() && uid.to_string() == value)
 }
-pub(super) fn valid_dns_label(value: &str) -> bool {
+pub(crate) fn valid_dns_label(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 63
         && (value.as_bytes()[0].is_ascii_lowercase() || value.as_bytes()[0].is_ascii_digit())
@@ -265,6 +266,9 @@ pub(super) fn valid_dns_label(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+pub(crate) fn valid_dns_subdomain(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 253 && value.split('.').all(valid_dns_label)
 }
 
 /// Retained static credential capabilities. No kubeconfig, exec plugin,

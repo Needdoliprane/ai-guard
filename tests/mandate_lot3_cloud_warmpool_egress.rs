@@ -23,8 +23,8 @@ use agentsandbox::{
             BROWSER_EGRESS_PROFILE_SCHEMA_V1, BrowserEgressDenyReasonV1, BrowserEgressOutcomeV1,
             BrowserEgressProfileError, BrowserEgressProfileV1, BrowserEgressRouteV1, C12ChannelV1,
             C12RelayRequestV1, DurableConnectPermitV1, EgressMissionKindV1, IpCidrV1,
-            PinnedC12EndpointV1, SsrfBlockReasonV1, validate_resolved_ip_anti_ssrf,
-            verify_worker_zero_llm_secrets,
+            PinnedC12EndpointV1, SsrfBlockReasonV1, parse_aifm_sha256_digest,
+            validate_resolved_ip_anti_ssrf, verify_worker_zero_llm_secrets,
         },
         ids::{DigestV1, IdV1},
     },
@@ -1357,4 +1357,233 @@ fn browser_egress_errors_and_audit_records_never_leak_secrets_or_query_tokens() 
     assert!(!serialized_2.contains(secret_token));
     assert!(!serialized_2.contains("confidential"));
     assert_eq!(d2.audit_record.target_host_redacted, "docs.example.org");
+}
+
+#[test]
+fn c12_channels_cover_tool_proxy_and_adr0012_routes_with_strict_path_bounds() {
+    let tenant_id = Uuid::new_v4();
+    let mission_id = Uuid::new_v4();
+    let attempt_id = Uuid::new_v4();
+    let mut profile = sample_browser_profile(
+        tenant_id,
+        mission_id,
+        attempt_id,
+        EgressMissionKindV1::AutomationReplay,
+    );
+    profile.c12_control_endpoint.allowed_channels = vec![
+        C12ChannelV1::Bootstrap,
+        C12ChannelV1::LlmRelayC14,
+        C12ChannelV1::ArtifactsC07,
+        C12ChannelV1::Events,
+        C12ChannelV1::Checkpoint,
+        C12ChannelV1::ResumeContext,
+        C12ChannelV1::ToolProxyExecute,
+        C12ChannelV1::ShardContext,
+        C12ChannelV1::ItemCommit,
+        C12ChannelV1::BatchReport,
+    ];
+    profile.validate().expect("all 10 C12 channels valid");
+    let ca_pin = profile.c12_control_endpoint.pinned_ca_sha256.clone();
+    let c12_ip: IpAddr = "10.96.12.10".parse().unwrap();
+
+    for (channel, wire_name, expected_path) in [
+        (
+            C12ChannelV1::ToolProxyExecute,
+            "\"tool_proxy_execute\"",
+            "/internal/v1/worker-missions/tool-proxy/execute",
+        ),
+        (
+            C12ChannelV1::ShardContext,
+            "\"shard_context\"",
+            "/internal/v1/worker-missions/shard-context",
+        ),
+        (
+            C12ChannelV1::ItemCommit,
+            "\"item_commit\"",
+            "/internal/v1/worker-missions/item-commit",
+        ),
+        (
+            C12ChannelV1::BatchReport,
+            "\"batch_report\"",
+            "/internal/v1/worker-missions/batch-report",
+        ),
+    ] {
+        assert_eq!(serde_json::to_string(&channel).unwrap(), wire_name);
+        assert_eq!(
+            serde_json::from_str::<C12ChannelV1>(wire_name).unwrap(),
+            channel
+        );
+        assert_eq!(channel.path_prefix(), expected_path);
+
+        let req = C12RelayRequestV1 {
+            host: "aifm-c12.aifm-system.svc.cluster.local".into(),
+            port: 8443,
+            channel,
+            using_mtls: true,
+            presented_ca_sha256: Some(ca_pin.clone()),
+        };
+
+        let ok = profile
+            .evaluate_c12_request_with_path(&req, expected_path, &[c12_ip], &[])
+            .unwrap();
+        assert!(ok.allowed, "exact canonical path {expected_path} must pass");
+        assert_eq!(
+            ok.route,
+            Some(BrowserEgressRouteV1::C12ControlMtls { channel })
+        );
+
+        // Traversal, percent-encoded / double-encoded traversal, path params, empty segments,
+        // whitespace, sibling prefix, and query/fragment must fail closed.
+        for bad_path in [
+            format!("{expected_path}/../admin"),
+            format!("{expected_path}/./secret"),
+            format!("{expected_path}/..;/admin"),
+            format!("{expected_path}/%2e%2e/admin"),
+            format!("{expected_path}/%252e%252e/admin"),
+            format!("{expected_path}/%00"),
+            format!("{expected_path}/%2Fadmin"),
+            format!("{expected_path}/%5Cadmin"),
+            format!("{expected_path}//admin"),
+            format!("{expected_path};param=1"),
+            format!("{expected_path}/foo bar"),
+            format!("{expected_path}/"),
+            format!("{expected_path}2"),
+            format!("{expected_path}?token=abc"),
+            format!("{expected_path}#frag"),
+            "/internal/v1/worker-missions/fetch".to_owned(),
+        ] {
+            let denied = profile
+                .evaluate_c12_request_with_path(&req, &bad_path, &[c12_ip], &[])
+                .unwrap();
+            assert!(!denied.allowed, "bad path {bad_path} must be denied");
+            assert_eq!(
+                denied.deny_reason,
+                Some(BrowserEgressDenyReasonV1::C12ChannelNotAllowed)
+            );
+        }
+    }
+}
+
+#[test]
+fn browser_and_c12_egress_normalize_sha256_prefixed_and_raw_digests_strictly() {
+    let tenant_id = Uuid::new_v4();
+    let mission_id = Uuid::new_v4();
+    let attempt_id = Uuid::new_v4();
+    let now_ms = 1_700_000_000_000i64;
+    let public_ip: IpAddr = "93.184.216.34".parse().unwrap();
+    let c12_ip: IpAddr = "10.96.12.10".parse().unwrap();
+
+    let raw_ca = DigestV1::of(b"aifm-c12-root-ca-fixture");
+    let prefixed_ca = format!("sha256:{}", raw_ca.as_str());
+    assert_eq!(parse_aifm_sha256_digest(&prefixed_ca).unwrap(), raw_ca);
+    assert_eq!(parse_aifm_sha256_digest(raw_ca.as_str()).unwrap(), raw_ca);
+
+    for invalid in [
+        "",
+        "sha256:",
+        &format!("SHA256:{}", raw_ca.as_str()),
+        &format!("sha256:{}", raw_ca.as_str().to_uppercase()),
+        &format!("sha256:sha256:{}", raw_ca.as_str()),
+        &format!("md5:{}", raw_ca.as_str()),
+        &format!(" sha256:{}", raw_ca.as_str()),
+        &format!("sha256:{} ", raw_ca.as_str()),
+        &format!("sha256:{}", &raw_ca.as_str()[..63]),
+    ] {
+        assert!(
+            parse_aifm_sha256_digest(invalid).is_err(),
+            "malformed digest '{invalid}' must fail closed"
+        );
+    }
+
+    // Wire deserialization: profile carries `sha256:<64hex>` CA pin, C12 request carries raw `<64hex>`
+    // (and vice versa), and permit carries `sha256:<64hex>` resolution_digest matching
+    // `egress_resolution_digest_v1`.
+    let raw_res = egress_resolution_digest_v1(&[public_ip]).unwrap();
+    let prefixed_res = format!("sha256:{}", raw_res.as_str());
+
+    let profile_json = serde_json::json!({
+        "schema_version": BROWSER_EGRESS_PROFILE_SCHEMA_V1,
+        "tenant_id": tenant_id,
+        "mission_id": mission_id,
+        "attempt_id": attempt_id,
+        "mission_kind": "web_research",
+        "c12_control_endpoint": {
+            "host": "aifm-c12.aifm-system.svc.cluster.local",
+            "port": 8443,
+            "require_mtls": true,
+            "pinned_ca_sha256": prefixed_ca,
+            "allowed_channels": ["llm_relay_c14", "tool_proxy_execute"],
+            "zero_llm_keys_in_worker": true,
+            "pinned_ips": ["10.96.12.10"]
+        },
+        "allow_http_port_80": false,
+        "max_resolution_ips": 8,
+        "denied_extra_cidrs": []
+    });
+    let profile: BrowserEgressProfileV1 = serde_json::from_value(profile_json).unwrap();
+    assert_eq!(profile.c12_control_endpoint.pinned_ca_sha256, raw_ca);
+
+    let c12_req_raw: C12RelayRequestV1 = serde_json::from_value(serde_json::json!({
+        "host": "aifm-c12.aifm-system.svc.cluster.local",
+        "port": 8443,
+        "channel": "tool_proxy_execute",
+        "using_mtls": true,
+        "presented_ca_sha256": raw_ca.as_str()
+    }))
+    .unwrap();
+    let c12_dec = profile
+        .evaluate_c12_request_with_path(
+            &c12_req_raw,
+            "/internal/v1/worker-missions/tool-proxy/execute",
+            &[c12_ip],
+            &[],
+        )
+        .unwrap();
+    assert!(c12_dec.allowed);
+
+    let c12_req_prefixed: C12RelayRequestV1 = serde_json::from_value(serde_json::json!({
+        "host": "aifm-c12.aifm-system.svc.cluster.local",
+        "port": 8443,
+        "channel": "llm_relay_c14",
+        "using_mtls": true,
+        "presented_ca_sha256": format!("sha256:{}", raw_ca.as_str())
+    }))
+    .unwrap();
+    assert!(
+        profile
+            .evaluate_c12_request_with_path(
+                &c12_req_prefixed,
+                "/internal/v1/worker-missions/llm-relay",
+                &[c12_ip],
+                &[],
+            )
+            .unwrap()
+            .allowed
+    );
+
+    let permit: DurableConnectPermitV1 = serde_json::from_value(serde_json::json!({
+        "permit_id": IdV1::random(),
+        "tenant_id": tenant_id,
+        "mission_id": mission_id,
+        "attempt_id": attempt_id,
+        "host": "docs.example.org",
+        "port": 443,
+        "not_before_ms": now_ms - 1_000,
+        "expires_at_ms": now_ms + 60_000,
+        "revoked": false,
+        "audit_seq": 7,
+        "audit_hash": format!("sha256:{}", "e".repeat(64)),
+        "resolution_digest": prefixed_res
+    }))
+    .unwrap();
+    assert_eq!(permit.resolution_digest, Some(raw_res));
+    let web_dec = profile
+        .evaluate_web_request(
+            "https://docs.example.org/spec",
+            &[public_ip],
+            &[permit],
+            now_ms,
+        )
+        .unwrap();
+    assert!(web_dec.allowed);
 }

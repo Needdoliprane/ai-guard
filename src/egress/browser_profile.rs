@@ -23,10 +23,10 @@ use crate::{
     control::egress_decision::egress_resolution_digest_v1,
     egress::{
         Authority, EgressTransport, PolicyLimits, ValidatedResolution,
-        ids::{DigestV1, IdV1},
+        ids::{DigestV1, IdError, IdV1},
     },
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use std::{
     collections::HashSet,
     fmt,
@@ -106,7 +106,38 @@ impl EgressMissionKindV1 {
     }
 }
 
-/// Closed set of bounded `AIFM C12` control channels exposed over mTLS.
+/// Parse a canonical SHA-256 digest accepted on Mode 2 AIFM egress endpoints
+/// (`POST /egress/browser-evaluate` and `POST /egress/c12-evaluate`):
+/// - Accepts `sha256:<64 lowercase hex>` (canonical `ovpt-aifm` `Sha256Digest` /
+///   `worker-missions-v2.openapi.yaml` / `egress_control.py` format).
+/// - Accepts `<64 lowercase hex>` (canonical `ai-guard` `DigestV1` format).
+/// - Normalizes both to the exact same byte-identical `DigestV1`.
+/// - Fails closed on uppercase hex, uppercase prefix, double prefix, unknown
+///   prefix, wrong length, or whitespace.
+pub fn parse_aifm_sha256_digest(raw: &str) -> Result<DigestV1, IdError> {
+    let hex_part = raw.strip_prefix("sha256:").unwrap_or(raw);
+    DigestV1::parse(hex_part)
+}
+
+fn deserialize_aifm_sha256_digest<'de, D>(deserializer: D) -> Result<DigestV1, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    parse_aifm_sha256_digest(&raw).map_err(de::Error::custom)
+}
+
+fn deserialize_opt_aifm_sha256_digest<'de, D>(deserializer: D) -> Result<Option<DigestV1>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    raw.map(|s| parse_aifm_sha256_digest(&s).map_err(de::Error::custom))
+        .transpose()
+}
+
+/// Closed set of bounded `AIFM C12` control channels exposed over mTLS
+/// (`worker-missions-v2.openapi.yaml` + `ADR 0012`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum C12ChannelV1 {
@@ -116,6 +147,10 @@ pub enum C12ChannelV1 {
     Events,
     Checkpoint,
     ResumeContext,
+    ToolProxyExecute,
+    ShardContext,
+    ItemCommit,
+    BatchReport,
 }
 
 impl C12ChannelV1 {
@@ -127,18 +162,24 @@ impl C12ChannelV1 {
             Self::Events => "/internal/v1/worker-missions/events",
             Self::Checkpoint => "/internal/v1/worker-missions/checkpoint",
             Self::ResumeContext => "/internal/v1/worker-missions/resume-context",
+            Self::ToolProxyExecute => "/internal/v1/worker-missions/tool-proxy/execute",
+            Self::ShardContext => "/internal/v1/worker-missions/shard-context",
+            Self::ItemCommit => "/internal/v1/worker-missions/item-commit",
+            Self::BatchReport => "/internal/v1/worker-missions/batch-report",
         }
     }
 }
 
 /// Pinned mTLS `AIFM C12` control endpoint (serving bootstrap, `C14` LLM relay,
-/// `C07` artifacts, events, and checkpoints with zero LLM secrets in worker).
+/// `C07` artifacts, events, checkpoints, resume-context, tool-proxy, and
+/// `ADR 0012` shard/batch channels with zero LLM secrets in worker).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PinnedC12EndpointV1 {
     pub host: String,
     pub port: u16,
     pub require_mtls: bool,
+    #[serde(deserialize_with = "deserialize_aifm_sha256_digest")]
     pub pinned_ca_sha256: DigestV1,
     pub allowed_channels: Vec<C12ChannelV1>,
     pub zero_llm_keys_in_worker: bool,
@@ -465,15 +506,22 @@ impl BrowserEgressProfileV1 {
         }
         let prefix = request.channel.path_prefix();
         let path_ok = !request_path.is_empty()
-            && !request_path.chars().any(char::is_control)
+            && request_path.len() <= 512
+            && request_path.is_ascii()
+            && !request_path
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
             && !request_path.contains('\\')
             && !request_path.contains('?')
             && !request_path.contains('#')
-            && !request_path.split('/').any(|seg| seg == "..")
+            && !request_path.contains('%')
+            && !request_path.contains(';')
+            && !request_path.contains("//")
+            && !request_path.split('/').any(|seg| seg == ".." || seg == ".")
             && (request_path == prefix
                 || request_path
                     .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.starts_with('/')));
+                    .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1));
         if !path_ok {
             return Ok(self.deny(
                 decision.audit_record.target_host_redacted,
@@ -756,6 +804,7 @@ pub struct C12RelayRequestV1 {
     pub port: u16,
     pub channel: C12ChannelV1,
     pub using_mtls: bool,
+    #[serde(default, deserialize_with = "deserialize_opt_aifm_sha256_digest")]
     pub presented_ca_sha256: Option<DigestV1>,
 }
 
@@ -778,7 +827,11 @@ pub struct DurableConnectPermitV1 {
     pub revoked_at_ms: Option<i64>,
     pub audit_seq: i64,
     pub audit_hash: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_aifm_sha256_digest"
+    )]
     pub resolution_digest: Option<DigestV1>,
 }
 

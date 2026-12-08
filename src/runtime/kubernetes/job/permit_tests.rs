@@ -132,6 +132,7 @@ async fn submission_and_exact_replay_reconcile_while_only_observation_pool_is_cl
         projected_token_expiration_seconds: 600,
         gvisor_runtime_class_name: Some("gvisor".into()),
         gvisor_runtime_class_handler: Some("runsc".into()),
+        worker_mtls_secret_name: None,
         allowed_images: vec![AifmAllowedImageV1 {
             image_digest: image_digest.clone(),
             image_ref: format!("registry.example.invalid/workload@{image_digest}"),

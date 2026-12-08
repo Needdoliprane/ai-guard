@@ -382,6 +382,7 @@ impl Lot2Harness {
                 projected_token_expiration_seconds: 600,
                 gvisor_runtime_class_name: Some("gvisor".into()),
                 gvisor_runtime_class_handler: Some("runsc".into()),
+                worker_mtls_secret_name: None,
                 allowed_images: vec![AifmAllowedImageV1 {
                     image_digest: IMAGE_DIGEST.into(),
                     image_ref: IMAGE_REF.into(),

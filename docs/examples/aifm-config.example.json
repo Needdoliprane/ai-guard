@@ -51,6 +51,7 @@
     "projected_token_expiration_seconds": 600,
     "gvisor_runtime_class_name": "gvisor",
     "gvisor_runtime_class_handler": "runsc",
+    "worker_mtls_secret_name": "unleash-worker-mtls",
     "allowed_images": [
       {
         "image_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",

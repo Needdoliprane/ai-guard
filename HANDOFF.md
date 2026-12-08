@@ -100,3 +100,36 @@
   - `agentsandbox-control:neon` (`sha256:6c89bb2fbf4d3d68c288145bf8baa486770145...`)
   - `agentsandbox-worker:local` (`sha256:4b4fad54fff7e8cbd9dad828f63e611ff7ffd4d97fbe4faa32ce53048a3c051b`, `codex-cli 0.174.0` + `2.1.337 (Claude Code)`)
 - **Infrastructure externe préexistante (intacte)** : pile Keycloak mutualisée `ovtp-ops` (`ovtp-ops-keycloak-1`, `ovtp-ops-postgres-1`, `ovtp-ops-sso-proxy-1` sur `127.0.0.1:18440`, `ovtp-ops-sso-admin-1` sur `127.0.0.1:18441`, réseau `ovtp-identity`, volume CA `ovtp_ops_public_ca`, `verify.py` **PASS 10/10**).
+
+---
+
+## 6. Complément amont ADR 0011 / `worker-missions.v2` (`2026-12-08`)
+
+- **Date / heure ISO-8601** : `2026-12-08T19:59:04+01:00` → `2026-12-08T21:24:00+01:00`
+- **Branche active / SHA de départ** : `feat/neon-stack-persistent-unleash` @ `f243289e` (descendante de `feat/audit-wave-tests` @ `e2f278be` ; `dev`, `origin/dev`, `main` et `origin/main` laissées intactes sur `ef82b3cd9cc6ce02b28ca721325efdf6754ca53c` pour promotion coordonnée après revue)
+- **Version produit** : `0.0.1` (`v0.0.1`, aucun tag créé, non déclaré « production-ready »)
+
+### Modifications réalisées
+1. **Profils Kubernetes `worker-v2*` (`src/runtime/kubernetes/job.rs`, `src/runtime/kubernetes/runtime_class.rs`, `src/runtime/kubernetes.rs`, `src/aifm/service.rs`)** :
+   - Ajout des 3 profils canoniques `worker-v2`, `worker-v2-j05` et `worker-v2-web` dans `MissionResourceProfileV1` (zéro alias non documenté ; `j05`, `readiness-probe` et `bootstrap-abc-v1` strictement préservés inchangés).
+   - Montage en lecture seule (`0400`) dans le conteneur principal `worker` (zéro `initContainer` bootstrap, `automountServiceAccountToken: false`, zéro secret LLM/OAuth) du jeton ServiceAccount court projeté (`/run/aifm/identity/token`, rotation kubelet, audience AIFM hors API Kubernetes avec refus pré-réservation y compris variantes `/`/`:443`/`:6443`, `AIGUARD_BEARER_TOKEN_PATH`) et du Secret mTLS fermé `WorkerMtlsIdentitySpec` (`/run/aifm/mtls/{tls.crt,tls.key,ca.crt}` seuls, `optional: false`, `kubernetes.worker_mtls_secret_name` validé sous-domaine DNS RFC-1123 `1..=253`, chemins de montage isolés sans chevauchement ni sous-arborescence `/tmp`/`/workspace`/`/home/agent`).
+   - Prévol fail-closed (`503 SANDBOX_NOT_QUALIFIED`, 0 Job) imposant une `RuntimeClass` `gVisor`/`Kata` allowlistée (`runsc`/`gvisor`/`kata`/`kata-*` ; `runc` refusé), `worker_mtls_secret_name` configuré et une `NetworkPolicy` `Egress` `deny-all` ou C12 fermée sans règle wildcard (évaluation complète des `matchExpressions` négatifs `DoesNotExist`/`NotIn`, labels dynamiques `worker-v2*`, `policyTypes` omis avec `spec.egress`, chevauchements CIDR IPv4/IPv6 supernets & métadonnées `0.0.0.0/1`/`128.0.0.0/1`/`169.252.0.0/14`/`2000::/3`/`fd00:0ec2::0254/128`/`::ffff:0:0/96`, `namespaceSelector`/`podSelector` nuls ou négatifs, `endPort` wildcard et clés `peer` inconnues).
+2. **Complétude des 10 canaux `C12ChannelV1` (`src/egress/browser_profile.rs`)** :
+   - Ajout de `tool_proxy_execute` (`/internal/v1/worker-missions/tool-proxy/execute`) et des 3 routes ADR 0012 `shard_context` (`/internal/v1/worker-missions/shard-context`), `item_commit` (`/internal/v1/worker-missions/item-commit`) et `batch_report` (`/internal/v1/worker-missions/batch-report`), avec durcissement strict anti-traversée (refus `.`, `..`, `%`, `;`, `//`, espaces, `\`, `?`, `#`, non-ASCII).
+3. **Normalisation SHA-256 sur `egress/{browser-evaluate,c12-evaluate}` (`src/egress/browser_profile.rs`, `src/egress.rs`)** :
+   - Ajout de `parse_aifm_sha256_digest` (câblé par désérialisation serde sur `pinned_ca_sha256`, `presented_ca_sha256` et `resolution_digest`) acceptant à la fois `sha256:<64 hex minuscules>` (`ovpt-aifm` / `worker-missions.v2`) et `<64 hex minuscules>` (`DigestV1`), normalisés octet pour octet vers `DigestV1` (rejet `400 INVALID_REQUEST` sur majuscules, double préfixe, préfixe inconnu ou longueur invalide ; `broker_proxy_v1` `src/egress/ids.rs` conservé strictement à `<64 hex>`).
+4. **Documentation & exemple synchronisés EN/FR** :
+   - [`docs/aifm-integration.md`](docs/aifm-integration.md), [`docs/aifm-integration.fr.md`](docs/aifm-integration.fr.md), [`docs/examples/aifm-config.example.json`](docs/examples/aifm-config.example.json) (validé directement par test via `AifmConfigV1::validate()`), [`docs/engineering/AIFM_031_HANDOFF.md`](docs/engineering/AIFM_031_HANDOFF.md), [`docs/engineering/WORK_TRACKING.md`](docs/engineering/WORK_TRACKING.md).
+
+### Preuves vérifiées (`2026-12-08`)
+| Contrôle | Commande exacte | Statut | Résultat exact |
+|---|---|---|---|
+| Formatage Rust | `cargo fmt --all -- --check` | **PASS** | `exit 0` |
+| Tests unitaires K8s, Egress & AIFM | `CARGO_INCREMENTAL=0 cargo test --locked --offline --lib -- runtime::kubernetes::job:: runtime::kubernetes::runtime_class:: egress::ids:: aifm::` | **PASS** | `15 passed; 0 failed` |
+| Suites d'intégration AIFM-023, Lots 2–4, GuardPort v1, Audit Wave | `CARGO_INCREMENTAL=0 cargo test --locked --offline --test aifm_023_integration --test mandate_lot2_approval_killswitch --test mandate_lot3_cloud_warmpool_egress --test mandate_lot4_hector_local_pro --test audit_wave_adversarial_resilience --test guard_v1_integration` | **PASS** | `33 + 7 + 15 + 13 + 17 + 36 = 121 passed; 0 failed` |
+| Clippy strict (lib, bins & 6 suites d'intégration) | `CARGO_INCREMENTAL=0 cargo clippy --locked --offline --lib --bins --test aifm_023_integration --test mandate_lot2_approval_killswitch --test mandate_lot3_cloud_warmpool_egress --test mandate_lot4_hector_local_pro --test audit_wave_adversarial_resilience --test guard_v1_integration -- -D warnings` | **PASS** | `0 warning`, `0 error` |
+
+### Restantes / Hors périmètre de ce sous-lot
+- Promotion `feat/neon-stack-persistent-unleash` (ou `feat/audit-wave-tests` + ce delta) vers `dev` / `main`, push distant et rebuild/attestation d'image OCI Linux ARM64/x86_64 : à arbitrer et exécuter par le coordinateur/mainteneur après revue (aucune pile live `ovtp-ops` / `ai-guard-live` / `ai-guard-broker-live` perturbée).
+- Rejeu du banc croisé live sans mocks (`ovpt-aifm` + nouvelle image `agentsandbox-control` incluant `worker-v2*` et les 10 canaux C12) : `NOT_RUN` sur ce delta.
+- Contrôleur cluster-side de pré-alimentation automatique des Pods vierges Warm-Pool et qualification Kubernetes/CNI réelle (`G11`) : restent ouverts côté cluster réel.
