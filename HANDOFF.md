@@ -103,11 +103,13 @@
 
 ---
 
-## 6. Complément amont ADR 0011 / `worker-missions.v2` (`2026-12-08`)
+## 6. Complément amont ADR 0011 / `worker-missions.v2`, promotion locale `main` & qualification live (`2026-12-08`)
 
-- **Date / heure ISO-8601** : `2026-12-08T19:59:04+01:00` → `2026-12-08T21:24:00+01:00`
-- **Branche active / SHA de départ** : `feat/neon-stack-persistent-unleash` @ `f243289e` (descendante de `feat/audit-wave-tests` @ `e2f278be` ; `dev`, `origin/dev`, `main` et `origin/main` laissées intactes sur `ef82b3cd9cc6ce02b28ca721325efdf6754ca53c` pour promotion coordonnée après revue)
+- **Date / heure ISO-8601** : `2026-12-08T19:59:04+01:00` → `2026-12-08T22:10:00+01:00`
+- **Branches alignées & SHA promu** : `main`, `dev` et `feat/neon-stack-persistent-unleash` alignées en fast-forward linéaire sur le commit code **`12eb4dd85a376a9b68cc82ac8aaa711ea763596b`** (suivi du commit documentaire de clôture ; inclut `feat/audit-wave-tests@e2f278be` + Neon `f243289e` + delta `worker-v2*`/10 canaux C12/normalisation `sha256:` ; `origin/main` et `origin/dev` laissés intacts en attente d'arbitrage push mainteneur)
 - **Version produit** : `0.0.1` (`v0.0.1`, aucun tag créé, non déclaré « production-ready »)
+- **Image OCI Linux ARM64 reconstruite depuis `main@12eb4dd8`** (`images/control.Dockerfile`, `AI_GUARD_VERSION=0.0.1`, `AI_GUARD_BUILD_REVISION=12eb4dd85a376a9b68cc82ac8aaa711ea763596b`) :
+  - `agentsandbox-control:12eb4dd8-arm64` & `agentsandbox-control:local` = **`sha256:ee6de63ea11da50ea5fcef913dca54cb6990c74aa86b979ad775ce123a08141c`** (`278MB`, Linux ARM64 ; build Linux `x86_64` non cross-compilé sur cet hôte ARM64, à produire sur runner CI Linux `x86_64`)
 
 ### Modifications réalisées
 1. **Profils Kubernetes `worker-v2*` (`src/runtime/kubernetes/job.rs`, `src/runtime/kubernetes/runtime_class.rs`, `src/runtime/kubernetes.rs`, `src/aifm/service.rs`)** :
@@ -121,15 +123,18 @@
 4. **Documentation & exemple synchronisés EN/FR** :
    - [`docs/aifm-integration.md`](docs/aifm-integration.md), [`docs/aifm-integration.fr.md`](docs/aifm-integration.fr.md), [`docs/examples/aifm-config.example.json`](docs/examples/aifm-config.example.json) (validé directement par test via `AifmConfigV1::validate()`), [`docs/engineering/AIFM_031_HANDOFF.md`](docs/engineering/AIFM_031_HANDOFF.md), [`docs/engineering/WORK_TRACKING.md`](docs/engineering/WORK_TRACKING.md).
 
-### Preuves vérifiées (`2026-12-08`)
-| Contrôle | Commande exacte | Statut | Résultat exact |
+### Preuves vérifiées (`2026-12-08` sur `main@12eb4dd8` & `agentsandbox-control:12eb4dd8-arm64`)
+| Contrôle | Commande / banc exécuté | Statut | Résultat exact |
 |---|---|---|---|
-| Formatage Rust | `cargo fmt --all -- --check` | **PASS** | `exit 0` |
-| Tests unitaires K8s, Egress & AIFM | `CARGO_INCREMENTAL=0 cargo test --locked --offline --lib -- runtime::kubernetes::job:: runtime::kubernetes::runtime_class:: egress::ids:: aifm::` | **PASS** | `15 passed; 0 failed` |
-| Suites d'intégration AIFM-023, Lots 2–4, GuardPort v1, Audit Wave | `CARGO_INCREMENTAL=0 cargo test --locked --offline --test aifm_023_integration --test mandate_lot2_approval_killswitch --test mandate_lot3_cloud_warmpool_egress --test mandate_lot4_hector_local_pro --test audit_wave_adversarial_resilience --test guard_v1_integration` | **PASS** | `33 + 7 + 15 + 13 + 17 + 36 = 121 passed; 0 failed` |
-| Clippy strict (lib, bins & 6 suites d'intégration) | `CARGO_INCREMENTAL=0 cargo clippy --locked --offline --lib --bins --test aifm_023_integration --test mandate_lot2_approval_killswitch --test mandate_lot3_cloud_warmpool_egress --test mandate_lot4_hector_local_pro --test audit_wave_adversarial_resilience --test guard_v1_integration -- -D warnings` | **PASS** | `0 warning`, `0 error` |
+| Formatage & Clippy strict (toutes cibles, défaut & `--no-default-features`) | `cargo fmt --all -- --check` + `cargo clippy --locked --offline --all-targets -- -D warnings` (défaut & `--no-default-features`) | **PASS** | `0 warning`, `0 error` |
+| Tests unitaires & 8 suites d'intégration Rust | `aifm_023_integration` (`33`), `audit_wave_adversarial_resilience` (`17`), `guard_v1_integration` (`36`), `mandate_lot2_approval_killswitch` (`7`), `mandate_lot3_cloud_warmpool_egress` (`15`), `mandate_lot4_hector_local_pro` (`13`), `persistent_session_unleash_e2e` (`2` + `1` Docker ignoré hors flag), `release_workflow_guard` (`19`) | **PASS** | `142 passed; 0 failed` (`+ 15/15` lib unit) |
+| Build OCI Linux ARM64 depuis `main@12eb4dd8` | `docker build --platform linux/arm64 -f images/control.Dockerfile -t agentsandbox-control:12eb4dd8-arm64 -t agentsandbox-control:local .` | **PASS** | `sha256:ee6de63ea11da50ea5fcef913dca54cb6990c74aa86b979ad775ce123a08141c` (`278MB`) |
+| Banc live croisé `ovpt-aifm` Wave 4C (`--network none`, `ovpt-aifm` en lecture seule) | `test_aifm032_live_aiguard_e2f278be.py` contre `agentsandbox-control:12eb4dd8-arm64` + `PG 17` (`FORCE RLS`) + cold restart `docker rm -f` | **PASS** | **`10/10 PASS — 0 skip`** (`3/3` C12→C21 + `5/5` Lot 3/resume/quota/kill-switch + `2/2` cold restart) |
+| Banc live croisé `ovpt-aifm` `AIFM-031` (`--network none`, `ovpt-aifm` en lecture seule) | `test_aifm031_real_aiguard_bench.py` contre `agentsandbox-control:12eb4dd8-arm64` (Mode 2+3 mTLS + Mode 1 Standalone) + `PG 17` + cold restart `docker rm -f` | **PASS** | **`8/8 PASS — 0 skip`** (`6/6` unifié + `2/2` cold restart SQLite) |
+| Banc live triple-pile (`--network none`, `ovpt-aifm` en lecture seule) | `test_aifm031_triple_stack_live.py` contre `agentsandbox-control:12eb4dd8-arm64` + vrais binaires `Unleash@ea71f553` + `NATS 2.10` mTLS SPIFFE + `PG 17` + `AIFM C12/C14/C15` | **PASS** | **`5/5 PASS — 0 skip`** |
+| Sonde live dédiée `12eb4dd8` sur conteneur mTLS (`--network none`) | Profils K8s `worker-v2` / `worker-v2-j05` / `worker-v2-web` + fail-closed `runc` (`503 SANDBOX_NOT_QUALIFIED`, `0 Job`) + `10/10` canaux `C12ChannelV1` + refus traversée `../admin` + normalisation verbatim `sha256:<64hex>` / `<64hex>` + refus `400` digests malformés | **PASS** | **100% PASS** (tous conteneurs/volumes temporaires nettoyés ; piles live `ovtp-ops`/`ai-guard-live` intactes) |
 
-### Restantes / Hors périmètre de ce sous-lot
-- Promotion `feat/neon-stack-persistent-unleash` (ou `feat/audit-wave-tests` + ce delta) vers `dev` / `main`, push distant et rebuild/attestation d'image OCI Linux ARM64/x86_64 : à arbitrer et exécuter par le coordinateur/mainteneur après revue (aucune pile live `ovtp-ops` / `ai-guard-live` / `ai-guard-broker-live` perturbée).
-- Rejeu du banc croisé live sans mocks (`ovpt-aifm` + nouvelle image `agentsandbox-control` incluant `worker-v2*` et les 10 canaux C12) : `NOT_RUN` sur ce delta.
-- Contrôleur cluster-side de pré-alimentation automatique des Pods vierges Warm-Pool et qualification Kubernetes/CNI réelle (`G11`) : restent ouverts côté cluster réel.
+### Restantes / Limites ouvertes
+- Push vers `origin/main` / `origin/dev` : laissé à l'arbitrage explicite du mainteneur (aucun tag créé, version maintenue à `0.0.1`).
+- Build et qualification Linux `x86_64` : non cross-compilé sur cet hôte ARM64 (à exécuter sur runner CI Linux `x86_64`).
+- Contrôleur cluster-side de pré-alimentation automatique des Pods vierges Warm-Pool et qualification Kubernetes/CNI réelle (`G11` / `G05`) : restent ouverts côté cluster réel (les bancs Docker `--network none` utilisent une frontière API Kubernetes TLS locale épinglée).
