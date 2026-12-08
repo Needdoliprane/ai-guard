@@ -252,16 +252,19 @@ impl ProjectedTokenSpec {
 
     pub(crate) fn is_forbidden_k8s_api_audience_str(audience: &str) -> bool {
         let trimmed = audience.trim().to_ascii_lowercase();
-        let no_trailing_slash = trimmed.trim_end_matches('/');
-        let normalized = no_trailing_slash
-            .strip_suffix(":443")
-            .or_else(|| no_trailing_slash.strip_suffix(":6443"))
-            .unwrap_or(no_trailing_slash);
+        let without_scheme = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+            .unwrap_or(&trimmed);
+        let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
+        let host = match authority.rsplit_once(':') {
+            Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+            _ => authority,
+        };
+        let canonical = host.trim_end_matches('.');
         matches!(
-            normalized,
-            "https://kubernetes.default"
-                | "https://kubernetes.default.svc"
-                | "https://kubernetes.default.svc.cluster.local"
+            canonical,
+            "kubernetes"
                 | "kubernetes.default"
                 | "kubernetes.default.svc"
                 | "kubernetes.default.svc.cluster.local"
@@ -1923,12 +1926,19 @@ mod tests {
                 Err(KubernetesJobError::InvalidSpec(_))
             ));
 
-            // Reject Kubernetes API server audiences (including trailing slash / explicit port) on worker-v2*.
+            // Reject Kubernetes API server audiences (including trailing slash, FQDN dot,
+            // custom ports, http scheme, or path suffix) on worker-v2*.
             for k8s_aud in [
                 "https://kubernetes.default.svc",
                 "https://kubernetes.default.svc/",
                 "https://kubernetes.default.svc:443",
                 "https://kubernetes.default.svc.cluster.local:443/",
+                "https://kubernetes.default.svc.cluster.local.",
+                "https://kubernetes.default.svc.cluster.local.:6443/",
+                "https://kubernetes.default.svc:8443",
+                "http://kubernetes.default.svc",
+                "https://kubernetes.default.svc/api",
+                "https://kubernetes",
                 "kubernetes.default",
             ] {
                 let mut k8s_aud_spec = spec.clone();

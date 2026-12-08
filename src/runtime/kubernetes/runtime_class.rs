@@ -319,7 +319,13 @@ fn worker_v2_pod_label<'a>(
         "ai-guard.ovpt.io/profile" => WorkerV2PodLabel::Exact(profile_name),
         "ai-guard.ovpt.io/egress-mode" => WorkerV2PodLabel::Exact(egress_mode),
         "ai-guard.ovpt.io/execution-mode" => WorkerV2PodLabel::OneOf(&["initial", "resume"]),
-        "job-name" | "ai-guard.ovpt.io/mission-id" => WorkerV2PodLabel::DynamicPresent,
+        // Include built-in labels automatically injected onto every `batch/v1` Job Pod
+        // by the Kubernetes Job controller so wildcard policies targeting them fail closed.
+        "job-name"
+        | "batch.kubernetes.io/job-name"
+        | "controller-uid"
+        | "batch.kubernetes.io/controller-uid"
+        | "ai-guard.ovpt.io/mission-id" => WorkerV2PodLabel::DynamicPresent,
         "ai-guard.ovpt.io/resumed-from-operation-id" => WorkerV2PodLabel::DynamicOptional,
         _ => WorkerV2PodLabel::Absent,
     }
@@ -532,9 +538,11 @@ fn cidr_is_wildcard_or_forbidden(raw: &str) -> bool {
             if prefix_len < 32 {
                 return true;
             }
-            const FORBIDDEN_V6: [(Ipv6Addr, u8); 5] = [
+            const FORBIDDEN_V6: [(Ipv6Addr, u8); 7] = [
                 (Ipv6Addr::UNSPECIFIED, 96),
                 (Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96),
+                (Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0), 96),
+                (Ipv6Addr::new(0x0064, 0xff9b, 1, 0, 0, 0, 0, 0), 48),
                 (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
                 (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
                 (Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254), 128),
@@ -565,15 +573,17 @@ fn selector_has_positive_constraint(selector: &Value) -> bool {
             let Some(eobj) = expr.as_object() else {
                 return false;
             };
-            let key_ok = eobj
+            let Some(key) = eobj
                 .get("key")
                 .and_then(Value::as_str)
-                .is_some_and(|k| !k.is_empty());
-            if !key_ok {
+                .filter(|k| !k.is_empty())
+            else {
                 return false;
-            }
+            };
             match eobj.get("operator").and_then(Value::as_str) {
-                Some("Exists") => true,
+                // Every Kubernetes >=1.21 namespace carries `kubernetes.io/metadata.name`,
+                // so `Exists` on that key is a cluster-wide wildcard equivalent to `{}`.
+                Some("Exists") => key != "kubernetes.io/metadata.name",
                 Some("In") => eobj
                     .get("values")
                     .and_then(Value::as_array)
@@ -704,9 +714,9 @@ fn network_policy_has_wildcard_egress(egress: Option<&Value>) -> bool {
             let pod_is_specific = peer_obj
                 .get("podSelector")
                 .is_some_and(selector_has_positive_constraint);
-            if (ns_is_wildcard && !pod_is_specific)
-                || (pod_present && !pod_is_specific && (!ns_present || ns_is_wildcard))
-            {
+            // Any unconstrained `namespaceSelector` (even paired with a `podSelector`)
+            // crosses tenant namespace boundaries in Kubernetes and must fail closed.
+            if ns_is_wildcard || (pod_present && !pod_is_specific && !ns_present) {
                 return true;
             }
         }
@@ -907,11 +917,16 @@ mod tests {
             json!({ "to": [{ "ipBlock": { "cidr": "fd00:0ec2::0254/128" } }], "ports": [{ "protocol": "TCP", "port": 80 }] }),
             json!({ "to": [{ "ipBlock": { "cidr": "fd00:ec2::/32" } }], "ports": [{ "protocol": "TCP", "port": 80 }] }),
             json!({ "to": [{ "ipBlock": { "cidr": "::ffff:169.254.169.254/128" } }], "ports": [{ "protocol": "TCP", "port": 80 }] }),
+            json!({ "to": [{ "ipBlock": { "cidr": "64:ff9b::/96" } }], "ports": [{ "protocol": "TCP", "port": 80 }] }),
+            json!({ "to": [{ "ipBlock": { "cidr": "64:ff9b::a9fe:a9fe/128" } }], "ports": [{ "protocol": "TCP", "port": 80 }] }),
+            json!({ "to": [{ "ipBlock": { "cidr": "64:ff9b:1::/48" } }], "ports": [{ "protocol": "TCP", "port": 443 }] }),
             json!({ "to": [{ "ipBlock": { "cidr": "10.96.12.10/32" } }] }),
             json!({ "to": [{ "ipBlock": { "cidr": "10.96.12.10/32" } }], "ports": [{ "protocol": "TCP", "port": 1, "endPort": 65535 }] }),
             json!({ "to": [{ "ipBlock": { "cidr": "10.96.12.10/32" } }], "ports": [{ "protocol": "TCP", "port": 0 }] }),
             json!({ "ports": [{ "protocol": "TCP", "port": 8443 }] }),
             json!({ "to": [{ "namespaceSelector": {} }], "ports": [{ "protocol": "TCP", "port": 8443 }] }),
+            json!({ "to": [{ "namespaceSelector": {}, "podSelector": { "matchLabels": { "app": "aifm-c12" } } }], "ports": [{ "protocol": "TCP", "port": 8443 }] }),
+            json!({ "to": [{ "namespaceSelector": { "matchExpressions": [{ "key": "kubernetes.io/metadata.name", "operator": "Exists" }] } }], "ports": [{ "protocol": "TCP", "port": 8443 }] }),
             json!({ "to": [{ "namespaceSelector": null }], "ports": [{ "protocol": "TCP", "port": 8443 }] }),
             json!({ "to": [{ "namespaceSelector": { "matchExpressions": [{ "key": "env", "operator": "DoesNotExist" }] } }], "ports": [{ "protocol": "TCP", "port": 8443 }] }),
             json!({ "to": [{ "podSelector": {} }], "ports": [{ "protocol": "TCP", "port": 8443 }] }),
@@ -978,6 +993,30 @@ mod tests {
                 "metadata": { "name": "bypass-omitted-policy-types", "namespace": "aifm-recette" },
                 "spec": {
                     "podSelector": {},
+                    "egress": [{}]
+                }
+            }),
+            json!({
+                "metadata": { "name": "bypass-k8s-batch-job-name", "namespace": "aifm-recette" },
+                "spec": {
+                    "podSelector": { "matchExpressions": [{ "key": "batch.kubernetes.io/job-name", "operator": "Exists" }] },
+                    "policyTypes": ["Egress"],
+                    "egress": [{}]
+                }
+            }),
+            json!({
+                "metadata": { "name": "bypass-k8s-batch-controller-uid", "namespace": "aifm-recette" },
+                "spec": {
+                    "podSelector": { "matchExpressions": [{ "key": "batch.kubernetes.io/controller-uid", "operator": "Exists" }] },
+                    "policyTypes": ["Egress"],
+                    "egress": [{}]
+                }
+            }),
+            json!({
+                "metadata": { "name": "bypass-k8s-legacy-controller-uid", "namespace": "aifm-recette" },
+                "spec": {
+                    "podSelector": { "matchExpressions": [{ "key": "controller-uid", "operator": "Exists" }] },
+                    "policyTypes": ["Egress"],
                     "egress": [{}]
                 }
             }),
