@@ -10,6 +10,7 @@
     "empty-and-contradictory-egress-rule",
     "browser-back-forward-navigation",
     "f5-reload-mid-wizard",
+    "expired-or-invalid-token-rejection",
     "session-signout-and-in-memory-token-purge"
   ],
   "controls": [

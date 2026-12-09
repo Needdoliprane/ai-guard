@@ -57,6 +57,7 @@ import {
   parsePersistentSessionExecResult,
   parsePersistentSessionList,
   parsePersistentSessionRecord,
+  parsePersistentSessionRevocationOutcome,
   persistentSessionCreateBody,
   persistentSessionExecBody,
   persistentSessionUrls,
@@ -64,6 +65,7 @@ import {
   type PersistentSessionCreateInputV1,
   type PersistentSessionExecResultV1,
   type PersistentSessionRecordV1,
+  type PersistentSessionRevocationOutcomeV1,
 } from "./persistent-sessions-model.ts";
 
 export class HumanSuperseded extends Error { constructor() { super("Lecture abandonnée après changement de contexte."); } }
@@ -243,14 +245,15 @@ export class HumanApiClient {
       if (!this.#operatorReadAllowed || stream) throw new HumanApiError(429, "audit_read_budget_exhausted", "Lecture automatique suspendue : budget durable de lecture atteint. Contactez l’opérateur.", "contact_operator");
       this.#operatorReadAllowed = false; snapshot.operatorRetry = true;
     }
+    const hasNonEmptyBody = body !== undefined && body.length > 0;
     const headers: Record<string, string> = { Authorization: `Bearer ${this.#token}`, Accept: stream ? "text/event-stream" : "application/json",
-      ...(body !== undefined ? { "Content-Type": "application/json" } : {}) };
+      ...(hasNonEmptyBody ? { "Content-Type": "application/json" } : {}) };
     if (snapshot.context) headers["X-AiGuard-Context"] = snapshot.context.id;
     const signals = [this.#lifetime.signal, this.#scope.signal];
     if (signal) signals.push(signal);
     if (!stream) signals.push(AbortSignal.timeout(15000));
     const fetcher = this.#fetcher;
-    const response = await fetcher(path, { method: body === undefined ? "GET" : "POST", headers, ...(body !== undefined ? { body } : {}),
+    const response = await fetcher(path, { method: body === undefined ? "GET" : "POST", headers, ...(hasNonEmptyBody ? { body } : {}),
       credentials: "omit", cache: "no-store", redirect: "error", signal: AbortSignal.any(signals) });
     if (!this.#token || this.#lifetime.signal.aborted) {
       void response.body?.cancel().catch(() => {}); throw new HumanSuperseded();
@@ -701,27 +704,27 @@ export class HumanApiClient {
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
     return this.#finishRead(parsePersistentSessionExecResult(body.value), snapshot, signal);
   }
-  /** Create a verified workspace checkpoint inside a persistent session. */
+  /** Create a verified workspace checkpoint inside a persistent session (empty POST body per Rust contract). */
   async checkpointPersistentSession(
     sessionId: string,
     signal?: AbortSignal,
   ): Promise<PersistentSessionCheckpointReceiptV1> {
     const snapshot = this.#snapshot(true);
-    const response = await this.#request(persistentSessionUrls.action(sessionId, "checkpoint"), snapshot, signal, false, "{}");
+    const response = await this.#request(persistentSessionUrls.action(sessionId, "checkpoint"), snapshot, signal, false, "");
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
     return this.#finishRead(parsePersistentSessionCheckpoint(body.value), snapshot, signal);
   }
-  /** Detach a persistent session cleanly while keeping its confined container alive. */
+  /** Detach a persistent session cleanly while keeping its confined container alive (empty POST body per Rust contract). */
   async detachPersistentSession(sessionId: string, signal?: AbortSignal): Promise<PersistentSessionRecordV1> {
     const snapshot = this.#snapshot(true);
-    const response = await this.#request(persistentSessionUrls.action(sessionId, "detach"), snapshot, signal, false, "{}");
+    const response = await this.#request(persistentSessionUrls.action(sessionId, "detach"), snapshot, signal, false, "");
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
     return this.#finishRead(parsePersistentSessionRecord(body.value), snapshot, signal);
   }
-  /** Re-attach a detached persistent session. */
+  /** Re-attach a detached persistent session (empty POST body per Rust contract). */
   async attachPersistentSession(sessionId: string, signal?: AbortSignal): Promise<PersistentSessionRecordV1> {
     const snapshot = this.#snapshot(true);
-    const response = await this.#request(persistentSessionUrls.action(sessionId, "attach"), snapshot, signal, false, "{}");
+    const response = await this.#request(persistentSessionUrls.action(sessionId, "attach"), snapshot, signal, false, "");
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
     return this.#finishRead(parsePersistentSessionRecord(body.value), snapshot, signal);
   }
@@ -737,19 +740,19 @@ export class HumanApiClient {
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
     return this.#finishRead(parsePersistentSessionRecord(body.value), snapshot, signal);
   }
-  /** Emergency stop & immediate revocation of a persistent session (durable audit before teardown). */
+  /** Emergency stop & immediate revocation of a persistent session (preserves `audit: "durable" | "unavailable"` status). */
   async revokePersistentSession(
     sessionId: string,
     reason: string,
     removeWorkspaceVolume = true,
     signal?: AbortSignal,
-  ): Promise<unknown> {
+  ): Promise<PersistentSessionRevocationOutcomeV1> {
     const snapshot = this.#snapshot(true);
     const cleanReason = reason.trim() || "Emergency stop requested from dashboard";
     const text = JSON.stringify({ reason: cleanReason, remove_workspace_volume: removeWorkspaceVolume });
     const response = await this.#request(persistentSessionUrls.action(sessionId, "revoke"), snapshot, signal, false, text);
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
-    return this.#finishRead(body.value, snapshot, signal);
+    return this.#finishRead(parsePersistentSessionRevocationOutcome(body.value), snapshot, signal);
   }
   /** Newest authorized events first. The first page carries the sealed `live_cursor` from which `listen` continues without replay. */
   async recentEvents(selection: HumanSelection, signal?: AbortSignal): Promise<HumanRecentEventPage> {

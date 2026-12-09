@@ -7,12 +7,13 @@ import {
   attachPageWatchdog,
   loginViaOidc,
   maybeSaveEvidenceScreenshot,
+  saveSanitizedFailureDiagnostics,
 } from "./helpers/live-stack.ts";
 
 test.describe("Non-Admin RBAC Isolation (user-1) & Clumsy-User Resilience", () => {
   test("user-1 strictly hides all global admin menus, tabs, and write controls with zero 403 screens", async ({
     browser,
-  }) => {
+  }, testInfo) => {
     const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
     const watchdog = await attachPageWatchdog(page);
@@ -43,14 +44,17 @@ test.describe("Non-Admin RBAC Isolation (user-1) & Clumsy-User Resilience", () =
       await expect(page.getByTestId("login-sso-btn")).toBeVisible();
 
       await watchdog.assertClean();
+    } catch (err) {
+      await saveSanitizedFailureDiagnostics(page, testInfo, watchdog, err);
+      throw err;
     } finally {
       await context.close();
     }
   });
 
-  test("clumsy-user edge cases: rapid double-click, invalid/contradictory rule, Back/Forward, F5 mid-wizard, and clean sign-out", async ({
+  test("clumsy-user edge cases: rapid double-click, invalid/contradictory rule, Back/Forward, F5 mid-wizard, expired credential rejection, and clean sign-out", async ({
     browser,
-  }) => {
+  }, testInfo) => {
     const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
     const watchdog = await attachPageWatchdog(page);
@@ -107,7 +111,29 @@ test.describe("Non-Admin RBAC Isolation (user-1) & Clumsy-User Resilience", () =
       await page.getByTestId("header-signout-btn").click();
       await expect(page.getByTestId("login-sso-btn")).toBeVisible({ timeout: 15_000 });
 
+      // 6. Expired / invalid credential handling: real 401 from /api/v1/human/identity shows clean alert,
+      // clears token input immediately, keeps localStorage+sessionStorage === 0, and emits 0 uncaught errors.
+      const localToggle = page.getByTestId("login-local-toggle");
+      if (await localToggle.isVisible().catch(() => false)) {
+        await localToggle.click();
+      }
+      const tokenInput = page.getByTestId("login-token-input");
+      await expect(tokenInput).toBeVisible();
+      await tokenInput.fill("expired-session-token-e2e-probe");
+      watchdog.allowNextUnauthorized("/api/v1/human/identity");
+      const unauthPromise = page.waitForResponse(
+        (res) => res.url().endsWith("/api/v1/human/identity") && res.status() === 401,
+      );
+      await page.getByTestId("login-token-submit").click();
+      const unauthRes = await unauthPromise;
+      expect(unauthRes.status()).toBe(401);
+      await expect(page.locator('[role="alert"]')).toBeVisible({ timeout: 10_000 });
+      await expect(tokenInput).toHaveValue("");
+
       await watchdog.assertClean();
+    } catch (err) {
+      await saveSanitizedFailureDiagnostics(page, testInfo, watchdog, err);
+      throw err;
     } finally {
       await context.close();
     }

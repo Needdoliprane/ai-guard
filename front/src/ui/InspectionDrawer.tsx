@@ -4,6 +4,7 @@ import { NativeDialog } from "./Dialog.tsx";
 import { Badge, type BadgeTone } from "./Badge.tsx";
 import { CopyIdButton, TechDetailsInline, type TechDetailEntry } from "./TechDetailsDrawer.tsx";
 import { RelativeTime } from "./RelativeTime.tsx";
+import { stripBidiControls } from "../human-display.ts";
 import { useI18n } from "../i18n/index.tsx";
 
 export interface InspectionTimelineStep {
@@ -60,8 +61,8 @@ export function InspectionDrawer({
       open={open}
       onClose={onClose}
       variant="drawer"
-      title={title}
-      subtitle={subtitle}
+      title={stripBidiControls(title)}
+      subtitle={subtitle ? stripBidiControls(subtitle) : undefined}
       dataTestId={dataTestId}
     >
       <div className="space-y-5">
@@ -73,11 +74,11 @@ export function InspectionDrawer({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <Badge tone={summary.decisionTone} dot>
-                {summary.decisionLabel}
+                {stripBidiControls(summary.decisionLabel)}
               </Badge>
               {summary.extraBadges?.map((b, i) => (
                 <Badge key={`${b.label}-${i}`} tone={b.tone ?? "neutral"}>
-                  {b.label}
+                  {stripBidiControls(b.label)}
                 </Badge>
               ))}
             </div>
@@ -91,19 +92,21 @@ export function InspectionDrawer({
               <dt className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
                 {t("whoLabel")}
               </dt>
-              <dd className="mt-1 font-semibold text-[var(--ink)] break-words">{summary.who}</dd>
+              <dd className="mt-1 font-semibold text-[var(--ink)] break-words">{stripBidiControls(summary.who)}</dd>
             </div>
             <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/50 p-3">
               <dt className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
                 {t("whatLabel")}
               </dt>
-              <dd className="mt-1 font-semibold text-[var(--ink)] break-words">{summary.what}</dd>
+              <dd className="mt-1 font-semibold text-[var(--ink)] break-words">{stripBidiControls(summary.what)}</dd>
             </div>
             <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/50 p-3 sm:col-span-2">
               <dt className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
                 {t("reasonLabel")}
               </dt>
-              <dd className="mt-1 text-[var(--ink-secondary)] leading-relaxed break-words">{summary.reason}</dd>
+              <dd className="mt-1 text-[var(--ink-secondary)] leading-relaxed break-words">
+                {stripBidiControls(summary.reason)}
+              </dd>
             </div>
           </dl>
 
@@ -125,10 +128,12 @@ export function InspectionDrawer({
               {timeline.map((step, i) => (
                 <li key={`${step.label}-${i}`} className="relative space-y-0.5 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-semibold text-[var(--ink)]">{step.label}</span>
+                    <span className="font-semibold text-[var(--ink)]">{stripBidiControls(step.label)}</span>
                     {step.at ? <RelativeTime iso={step.at} className="text-[var(--ink-muted)]" /> : null}
                   </div>
-                  {step.detail ? <p className="text-[var(--ink-secondary)]">{step.detail}</p> : null}
+                  {step.detail ? (
+                    <p className="text-[var(--ink-secondary)]">{stripBidiControls(step.detail)}</p>
+                  ) : null}
                 </li>
               ))}
             </ol>

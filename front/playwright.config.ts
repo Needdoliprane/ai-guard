@@ -57,8 +57,12 @@ export default defineConfig({
     ignoreHTTPSErrors: true,
     acceptDownloads: true,
     viewport: { width: 1440, height: 900 },
-    trace: "retain-on-failure",
-    screenshot: "only-on-failure",
+    // Strictly disabled: raw Playwright trace.zip and unredacted failure screenshots
+    // can record #password input, OIDC authorization codes, Authorization headers, or
+    // Set-Cookie values. Every spec writes sanitized failure diagnostics via
+    // saveSanitizedFailureDiagnostics() in e2e/helpers/live-stack.ts instead.
+    trace: "off",
+    screenshot: "off",
     video: "off",
     launchOptions: {
       ...(executablePath ? { executablePath } : {}),

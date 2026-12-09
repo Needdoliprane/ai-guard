@@ -8,6 +8,7 @@ import {
   humanApprovalActionLabel,
   humanApprovalStatus,
   humanGuardScopeLabel,
+  stripBidiControls,
 } from "../human-display.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card } from "../ui/Card.tsx";
@@ -173,7 +174,9 @@ export function ApprovalsView({
                       </Badge>
                       <h2 className="text-base font-semibold text-[var(--ink)]">{actionLabel}</h2>
                     </div>
-                    <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">{item.action_summary}</p>
+                    <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">
+                      {stripBidiControls(item.action_summary)}
+                    </p>
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--ink-muted)]">
                       <span className="inline-flex items-center gap-1.5">
                         <User className="h-3.5 w-3.5" aria-hidden="true" />
@@ -268,7 +271,9 @@ export function ApprovalsView({
                       <tr key={item.approval_id}>
                         <td data-label={t("actions")}>
                           <p className="font-medium text-[var(--ink)]">{actionLabel}</p>
-                          <p className="text-xs text-[var(--ink-muted)] truncate max-w-md">{item.action_summary}</p>
+                          <p className="text-xs text-[var(--ink-muted)] truncate max-w-md">
+                            {stripBidiControls(item.action_summary)}
+                          </p>
                         </td>
                         <td data-label={t("requester")}>{requesterLabel}</td>
                         <td data-label={t("status")}>

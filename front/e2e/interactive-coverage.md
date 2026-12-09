@@ -16,7 +16,8 @@ Cible par défaut : `https://127.0.0.1:18444` (`AI_GUARD_BASE_URL` configurable)
 - `localStorage.length === 0` et `sessionStorage.length === 0` (jeton bearer strictement en mémoire)
 - `0` jargon interne banni en façade (`owned_sources`, `JCS`, `HMAC`, `GuardPort`, `approval_v1`, `connect-permits`, `Mode 2`, `mtls_allowed_identities`, `bearer-only`, `kill-switch`, `Tenant ceiling`)
 - `0` débordement horizontal en Desktop (`1440×900`) et Mobile (`390×844`)
-- Scénarios « utilisateur maladroit » : double-clic rapide, règle réseau vide/contradictoire, navigation Back/Forward, `F5` en plein wizard et déconnexion propre
+- Scénarios « utilisateur maladroit » : double-clic rapide, règle réseau vide/contradictoire, navigation Back/Forward, `F5` en plein wizard, jeton expiré/invalide (`401` propre + vidage immédiat du champ) et déconnexion propre
+- Diagnostics d'échec strictement assainis (`trace: "off"`, zéro capture de `#password`, `Authorization`, `Cookie` ou code OIDC)
 
 ## Inventaire exhaustif des contrôles interactifs (`local_compose` & mode étendu)
 

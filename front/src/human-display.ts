@@ -67,6 +67,14 @@ export function formatRevision(revision: string | number | bigint, locale: Local
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEX_HASH_PATTERN = /^(?:sha256:)?[0-9a-f]{24,64}$/i;
 const OPAQUE_TOKEN_PATTERN = /^(?:ctx|req|op|evt|wrk|brk|ses|tok|aigh\d)[_-][0-9a-f]{8,}$/i;
+// Trojan Source / Unicode bidirectional override & directional isolate control characters (RT-05).
+const BIDI_CONTROL_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+
+/** Removes Unicode bidi override / isolate control characters to prevent visual spoofing of audit/approval copy. */
+export function stripBidiControls(raw: string | null | undefined): string {
+  if (!raw) return "";
+  return raw.replace(BIDI_CONTROL_RE, "");
+}
 
 export function isOpaqueMachineId(value: string | null | undefined): boolean {
   if (!value) return true;
@@ -109,14 +117,16 @@ export function humanPrincipalName(
   principal: Principal,
   options: { displayName?: string | null; isSelf?: boolean; locale: Locale },
 ): string {
-  if (options.displayName && !isOpaqueMachineId(options.displayName)) {
-    return options.displayName;
+  const cleanName = stripBidiControls(options.displayName);
+  if (cleanName && !isOpaqueMachineId(cleanName)) {
+    return cleanName;
   }
   if (options.isSelf) {
     return options.locale === "fr" ? "Vous" : "You";
   }
   if (principal.kind === "human_oidc") {
-    if (!isOpaqueMachineId(principal.subject)) return principal.subject;
+    const cleanSub = stripBidiControls(principal.subject);
+    if (!isOpaqueMachineId(cleanSub)) return cleanSub;
     return options.locale === "fr" ? "Utilisateur SSO" : "SSO User";
   }
   return options.locale === "fr" ? "Opérateur local" : "Local operator";
@@ -144,11 +154,13 @@ export function humanResourceLabel(
   index: number,
   locale: Locale,
 ): string {
-  if (item.display_name && !isOpaqueMachineId(item.display_name)) {
-    return item.display_name;
+  const cleanName = stripBidiControls(item.display_name);
+  if (cleanName && !isOpaqueMachineId(cleanName)) {
+    return cleanName;
   }
-  if (!isOpaqueMachineId(item.resource.resource_id)) {
-    return item.resource.resource_id;
+  const cleanId = stripBidiControls(item.resource.resource_id);
+  if (!isOpaqueMachineId(cleanId)) {
+    return cleanId;
   }
   return `${RESOURCE_SINGULAR[locale][item.resource.kind]} #${index + 1}`;
 }

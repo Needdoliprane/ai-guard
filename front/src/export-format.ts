@@ -1,7 +1,14 @@
 // Pure, zero-secret, formula-injection-safe CSV and Markdown exporters for Audit Journal events.
 // Pure: no DOM, no network, no clock.
 import type { HumanEvent } from "./human-model.ts";
-import { humanEventKind, humanEventSource, humanGuardScopeLabel, humanResourceLabel, type Locale } from "./human-display.ts";
+import {
+  humanEventKind,
+  humanEventSource,
+  humanGuardScopeLabel,
+  humanResourceLabel,
+  stripBidiControls,
+  type Locale,
+} from "./human-display.ts";
 
 // Neutralizes spreadsheet formula injection (OWASP CSV Injection: =, +, -, @, TAB, CR — even after whitespace).
 const FORMULA_PREFIX_RE = /^[\t\r\n ]*[=+\-@\t\r]/;
@@ -10,7 +17,7 @@ const SECRET_LINE_RE = /(?:bearer\s+[A-Za-z0-9._~+/=-]{8,}|sk-[A-Za-z0-9_-]{12,}
 
 function scrubText(raw: string | null | undefined): string {
   if (!raw) return "";
-  return raw
+  return stripBidiControls(raw)
     .replace(CONTROL_CHARS_RE, " ")
     .replace(SECRET_LINE_RE, "[REDACTED]")
     .trim();

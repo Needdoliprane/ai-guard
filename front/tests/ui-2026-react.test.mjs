@@ -134,8 +134,19 @@ test("le registre E2E interactive-coverage.json est synchronisé avec les specs 
     .map((f) => readFileSync(join(srcRoot, f), "utf8"))
     .join("\n");
 
+  const helperCode = readFileSync(join(frontRoot, "e2e", "helpers", "live-stack.ts"), "utf8");
+  const playwrightCfg = readFileSync(join(frontRoot, "playwright.config.ts"), "utf8");
+  assert.match(playwrightCfg, /\btrace:\s*"off"/, "playwright.config.ts doit désactiver trace.zip brut (zéro secret)");
+  assert.match(playwrightCfg, /\bscreenshot:\s*"off"/, "playwright.config.ts doit passer par les diagnostics assainis");
+
+  const specCache = new Map();
   for (const ctrl of registry.controls) {
-    assert.ok(existsSync(join(frontRoot, ctrl.spec)), `spec ${ctrl.spec} référencée par ${ctrl.id} existe`);
+    const specAbs = join(frontRoot, ctrl.spec);
+    assert.ok(existsSync(specAbs), `spec ${ctrl.spec} référencée par ${ctrl.id} existe`);
+    if (!specCache.has(ctrl.spec)) {
+      specCache.set(ctrl.spec, readFileSync(specAbs, "utf8"));
+    }
+    const specText = specCache.get(ctrl.spec);
     const match = /\[data-testid="([^"]+)"\]/.exec(ctrl.selector);
     if (match?.[1]) {
       const testId = match[1];
@@ -145,6 +156,14 @@ test("le registre E2E interactive-coverage.json est synchronisé avec les specs 
       assert.ok(
         foundExact || foundDynamic,
         `sélecteur ${ctrl.selector} (${ctrl.id}) introuvable dans front/src/`,
+      );
+      const exercisedInSpec =
+        specText.includes(testId) ||
+        helperCode.includes(testId) ||
+        (testId.startsWith("context-enter-") && helperCode.includes("context-enter-${preferredMode}"));
+      assert.ok(
+        exercisedInSpec,
+        `sélecteur ${ctrl.selector} (${ctrl.id}) déclaré dans ${ctrl.spec} mais non référencé dans cette spec ni dans live-stack.ts`,
       );
     }
   }

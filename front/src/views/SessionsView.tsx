@@ -347,12 +347,20 @@ export function SessionsView({
     if (!psRevokeTarget || psBusyId) return;
     setPsBusyId(psRevokeTarget.session_id);
     try {
-      await api.revokePersistentSession(
+      const outcome = await api.revokePersistentSession(
         psRevokeTarget.session_id,
         psRevokeReason.trim() || (locale === "fr" ? "Arrêt d’urgence opérateur" : "Operator emergency stop"),
         true,
       );
-      toast.success(t("stopSent"));
+      if (outcome.audit === "unavailable") {
+        toast.info(
+          locale === "fr"
+            ? "Arrêt d’urgence exécuté immédiatement · audit de clôture temporairement indisponible (rattrapage en attente)."
+            : "Emergency stop executed immediately · closure audit temporarily unavailable (queued for catch-up).",
+        );
+      } else {
+        toast.success(t("stopSent"));
+      }
       setPsRevokeTarget(null);
       setPsRevokeReason("");
       await loadTargetsAndSessions();

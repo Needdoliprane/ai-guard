@@ -106,6 +106,13 @@ export interface PersistentSessionCheckpointReceiptV1 {
   size_bytes: number;
 }
 
+export type AuditWriteStatusV1 = "durable" | "unavailable";
+
+export interface PersistentSessionRevocationOutcomeV1 {
+  record: PersistentSessionRecordV1;
+  audit: AuditWriteStatusV1;
+}
+
 export const DEFAULT_PERSISTENT_HARDENING: Readonly<PersistentContainerHardeningV1> = Object.freeze({
   user_uid: 1000,
   user_gid: 1000,
@@ -364,5 +371,14 @@ export function parsePersistentSessionCheckpoint(value: unknown): PersistentSess
     created_at_ms: value.created_at_ms as number,
     sha256: value.sha256 as string,
     size_bytes: value.size_bytes as number,
+  };
+}
+
+export function parsePersistentSessionRevocationOutcome(value: unknown): PersistentSessionRevocationOutcomeV1 {
+  closed(value, ["record", "audit"]);
+  requireContract(value.audit === "durable" || value.audit === "unavailable");
+  return {
+    record: parsePersistentSessionRecord(value.record),
+    audit: value.audit as AuditWriteStatusV1,
   };
 }

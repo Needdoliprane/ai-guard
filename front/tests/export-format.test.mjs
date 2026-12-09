@@ -6,8 +6,9 @@ import {
   sanitizeCsvCell,
   sanitizeMarkdownCell,
 } from "../src/export-format.ts";
+import { stripBidiControls } from "../src/human-display.ts";
 
-test("sanitizeCsvCell neutralise toutes les injections de formules tableur (=, +, -, @, TAB, CR, espaces)", () => {
+test("sanitizeCsvCell et stripBidiControls neutralisent injections tableur et contrôles Unicode bidi (RT-05)", () => {
   assert.equal(sanitizeCsvCell("=CMD|' /C calc'!A0"), "\"'=CMD|' /C calc'!A0\"");
   assert.equal(sanitizeCsvCell("+1+1"), "\"'+1+1\"");
   assert.equal(sanitizeCsvCell("-2+3"), "\"'-2+3\"");
@@ -15,11 +16,14 @@ test("sanitizeCsvCell neutralise toutes les injections de formules tableur (=, +
   assert.equal(sanitizeCsvCell("  =HYPERLINK(\"evil\")"), "\"'=HYPERLINK(\"\"evil\"\")\"");
   assert.equal(sanitizeCsvCell("Normal, \"quoted\" text"), "\"Normal, \"\"quoted\"\" text\"");
   assert.equal(sanitizeCsvCell("Bearer superSecretToken123456"), "\"[REDACTED]\"");
+  assert.equal(sanitizeCsvCell("valid\u202Egpj.exe\u202C"), "\"validgpj.exe\"");
+  assert.equal(stripBidiControls("ok\u202Eevil\u2066iso\u2069\u200F"), "okeviliso");
 });
 
-test("sanitizeMarkdownCell neutralise pipes, backticks, chevrons HTML et secrets", () => {
+test("sanitizeMarkdownCell neutralise pipes, backticks, chevrons HTML, bidi et secrets", () => {
   assert.equal(sanitizeMarkdownCell("<script>alert(1)</script>|`x`"), "&lt;script&gt;alert(1)&lt;/script&gt;\\|\\`x\\`");
   assert.equal(sanitizeMarkdownCell("token sk-1234567890abcdef"), "token [REDACTED]");
+  assert.equal(sanitizeMarkdownCell("reason \u202Espoof\u202C"), "reason spoof");
 });
 
 test("formatAuditEventsCsv et formatAuditEventsMarkdown produisent des exports propres FR/EN sans jargon", () => {

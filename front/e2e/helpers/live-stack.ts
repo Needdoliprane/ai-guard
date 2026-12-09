@@ -1,5 +1,5 @@
-import { expect, type Page, type Response } from "@playwright/test";
-import { mkdirSync } from "node:fs";
+import { expect, type Page, type Response, type TestInfo } from "@playwright/test";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export const LIVE_BASE_URL = process.env.AI_GUARD_BASE_URL || "https://127.0.0.1:18444";
@@ -23,18 +23,41 @@ export const BANNED_FACADE_PATTERNS: readonly RegExp[] = [
   /\bPlafond du tenant\b/i,
 ];
 
+/**
+ * Scrubs bearer tokens, JWTs, OIDC codes, passwords, cookies, and API keys before
+ * persisting any diagnostic text on disk (zero secret leakage in failure artifacts).
+ */
+export function redactSecrets(raw: string): string {
+  let out = raw;
+  out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]");
+  out = out.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_JWT]");
+  out = out.replace(/((?:Set-)?Cookie\s*[:=]\s*)[^\r\n;]+/gi, "$1[REDACTED]");
+  out = out.replace(/(Authorization\s*[:=]\s*)[^\r\n]+/gi, "$1[REDACTED]");
+  out = out.replace(/([?&](?:code|state|session_state|id_token|access_token|refresh_token|password|token)=)[^&\s#]+/gi, "$1[REDACTED]");
+  out = out.replace(/\b(password|token|secret)\s*[:=]\s*[^\s,;]+/gi, "$1=[REDACTED]");
+  out = out.replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[po]_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{12,})\b/g, "[REDACTED_KEY]");
+  for (const cred of [ADMIN_PASS, STANDARD_PASS]) {
+    if (cred && cred.length >= 6 && cred !== ADMIN_USER && cred !== STANDARD_USER) {
+      out = out.split(cred).join("[REDACTED_CRED]");
+    }
+  }
+  return out;
+}
+
 export interface PageWatchdog {
   consoleErrors: string[];
   pageErrors: string[];
   cspViolations: string[];
   unexpectedHttpErrors: { status: number; url: string }[];
   api2xxPaths: string[];
+  /** Whitelists a single intentional 401 probe (e.g. expired/invalid local token resilience test). */
+  allowNextUnauthorized: (pathPrefix: string) => void;
   assertClean: () => Promise<void>;
 }
 
 /**
  * Attaches strict zero-regression assertions to a real Playwright page:
- * - 0 console.error messages
+ * - 0 console.error messages (except single explicitly whitelisted intentional 401 probe)
  * - 0 uncaught pageerror exceptions
  * - 0 CSP securitypolicyviolation events
  * - 0 unexpected HTTP 404/5xx errors
@@ -46,6 +69,8 @@ export async function attachPageWatchdog(page: Page): Promise<PageWatchdog> {
   const cspViolations: string[] = [];
   const unexpectedHttpErrors: { status: number; url: string }[] = [];
   const api2xxPaths: string[] = [];
+  const allowed401Paths: string[] = [];
+  let allowed401ConsoleCount = 0;
 
   await page.addInitScript(() => {
     const win = window as unknown as { __agCspViolations?: string[] };
@@ -57,12 +82,17 @@ export async function attachPageWatchdog(page: Page): Promise<PageWatchdog> {
 
   page.on("console", (msg) => {
     if (msg.type() === "error") {
-      consoleErrors.push(msg.text());
+      const text = redactSecrets(msg.text());
+      if (allowed401ConsoleCount > 0 && /status of 401\b/i.test(text)) {
+        allowed401ConsoleCount -= 1;
+        return;
+      }
+      consoleErrors.push(text);
     }
   });
 
   page.on("pageerror", (err) => {
-    pageErrors.push(String(err));
+    pageErrors.push(redactSecrets(String(err)));
   });
 
   page.on("response", (res: Response) => {
@@ -71,6 +101,13 @@ export async function attachPageWatchdog(page: Page): Promise<PageWatchdog> {
     const parsed = safeUrlPath(url);
     if (status >= 200 && status < 300 && parsed.startsWith("/api/")) {
       api2xxPaths.push(parsed);
+    }
+    if (status === 401) {
+      const idx = allowed401Paths.findIndex((prefix) => parsed.startsWith(prefix));
+      if (idx !== -1) {
+        allowed401Paths.splice(idx, 1);
+        return;
+      }
     }
     if (status === 404 || status >= 500) {
       // Ignore favicon 404 on IdP login page if Keycloak doesn't serve one
@@ -85,6 +122,10 @@ export async function attachPageWatchdog(page: Page): Promise<PageWatchdog> {
     cspViolations,
     unexpectedHttpErrors,
     api2xxPaths,
+    allowNextUnauthorized: (pathPrefix: string) => {
+      allowed401Paths.push(pathPrefix);
+      allowed401ConsoleCount += 1;
+    },
     assertClean: async () => {
       const runtime = await page.evaluate(() => {
         const win = window as unknown as { __agCspViolations?: string[] };
@@ -109,6 +150,64 @@ export async function attachPageWatchdog(page: Page): Promise<PageWatchdog> {
       }
     },
   };
+}
+
+/**
+ * Writes strictly sanitized diagnostics on test failure (zero headers, zero cookies,
+ * zero tokens/passwords, zero raw trace.zip) so CI/local triage never leaks credentials.
+ */
+export async function saveSanitizedFailureDiagnostics(
+  page: Page,
+  testInfo: TestInfo,
+  watchdog: PageWatchdog,
+  caughtError?: unknown,
+): Promise<void> {
+  if (caughtError === undefined && testInfo.status === testInfo.expectedStatus) return;
+  const dir = join("test-results", "e2e-artifacts");
+  mkdirSync(dir, { recursive: true });
+  const slug = testInfo.title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 64);
+
+  const currentPath = safeUrlPath(page.url());
+  const rawError =
+    caughtError instanceof Error
+      ? caughtError.message
+      : caughtError !== undefined
+        ? String(caughtError)
+        : String(testInfo.error?.message ?? "");
+  const report = {
+    title: testInfo.title,
+    status: caughtError !== undefined ? "failed" : testInfo.status,
+    expectedStatus: testInfo.expectedStatus,
+    currentPath,
+    api2xxPaths: Array.from(new Set(watchdog.api2xxPaths)),
+    unexpectedHttpErrors: watchdog.unexpectedHttpErrors,
+    consoleErrors: watchdog.consoleErrors.map(redactSecrets),
+    pageErrors: watchdog.pageErrors.map(redactSecrets),
+    cspViolations: watchdog.cspViolations,
+    errorSummary: redactSecrets(rawError),
+  };
+
+  writeFileSync(join(dir, `sanitized-${slug || "failure"}.json`), JSON.stringify(report, null, 2), "utf8");
+
+  // Save a failure screenshot ONLY when off the Keycloak IdP login page and after clearing password/token inputs
+  if (!page.isClosed() && !currentPath.includes("/realms/")) {
+    try {
+      await page.evaluate(() => {
+        for (const el of Array.from(
+          document.querySelectorAll('input[type="password"], [data-testid="login-token-input"]'),
+        )) {
+          if (el instanceof HTMLInputElement) el.value = "";
+        }
+      });
+      await page.screenshot({ path: join(dir, `sanitized-${slug || "failure"}.png`), fullPage: false });
+    } catch {
+      // Best-effort diagnostic screenshot; never mask the original test failure.
+    }
+  }
 }
 
 function safeUrlPath(raw: string): string {

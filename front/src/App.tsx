@@ -424,11 +424,12 @@ function WorkspaceApp() {
   }, [locale, toast]);
 
   const deploymentMode: DeploymentMode = runtimeCaps?.deployment_mode ?? "local_compose";
+  // Keep sleek 5-tab + compact "Administration" dropdown in local_compose even when multi_tenant_enabled is true;
+  // expand the top nav bar only for enterprise / kubernetes deployments.
   const isExtendedMode =
     deploymentMode === "enterprise" ||
     deploymentMode === "kubernetes" ||
-    Boolean(runtimeCaps?.features.kubernetes_enabled) ||
-    Boolean(runtimeCaps?.features.multi_tenant_enabled);
+    Boolean(runtimeCaps?.features.kubernetes_enabled);
 
   // Adaptive RBAC Navigation driven STRICTLY by Rust's `context.operations` + `capabilities.deployment_mode`!
   const { primaryNavItems, adminNavItems, allNavItems } = useMemo(() => {
@@ -714,6 +715,7 @@ function WorkspaceApp() {
                   <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
                   <DropdownMenu.Item
                     onSelect={() => navigateView("contexts")}
+                    data-testid="header-open-contexts"
                     className="flex cursor-pointer items-center gap-2 rounded-lg px-3 py-2 text-xs text-[var(--ink-secondary)] outline-none data-[highlighted]:bg-[var(--surface-hover)]"
                   >
                     {t("navContexts")}
