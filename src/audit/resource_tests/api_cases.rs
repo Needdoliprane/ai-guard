@@ -45,7 +45,6 @@ async fn request(
         .uri(path)
         .header("authorization", format!("Bearer {credential}"))
         .header("content-type", "application/json")
-        .header("x-tenant-id", "tenant-a")
         .body(Body::from(body.to_owned()))
         .unwrap();
     let response = tokio::time::timeout(

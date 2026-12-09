@@ -176,8 +176,8 @@ async fn request_body(
                     format!("Bearer {}", token.to_string().repeat(48)),
                 )
                 .header("content-type", "application/json")
-                // A free tenant hint must never choose A for B's credential.
-                .header("x-tenant-id", "tenant-a")
+                // Forbidden tenant headers (x-tenant-id) are rejected fail-closed (400);
+                // keep the positive collision-isolation path free of spoofed identity headers.
                 .body(body)
                 .unwrap(),
         )
