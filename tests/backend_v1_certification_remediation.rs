@@ -22,7 +22,10 @@ use agentsandbox::{
         AifmAllowedImageV1, AifmClock, AifmMachineCredentialConfig, AifmMachineRole, AifmService,
         AifmServiceRuntimeOptions,
     },
-    api::{GatewayState, TenantGateway, dashboard_router_with_human_mode, gateway_router},
+    api::{
+        GatewayPersistentRevocationSource, GatewayState, TenantGateway,
+        dashboard_router_with_human_mode, gateway_router,
+    },
     audit::{AuditCapacityPolicyV1, FreshTenantProfile, Store, WorkloadAuditPolicyV1},
     control::Source16EgressLimitsV1,
     control_fs::{Directory, PrivateFile},
@@ -1425,4 +1428,618 @@ async fn ui_2026_gaps_1_through_4_end_to_end_via_dashboard_proxy() {
         assert_eq!(entry["status"], "approved");
         assert_eq!(entry["can_decide"], false);
     }
+}
+
+#[derive(Default)]
+struct InMemoryPersistentRuntime {
+    running: std::sync::Mutex<BTreeMap<String, bool>>,
+    removed: std::sync::Mutex<Vec<String>>,
+}
+
+impl agentsandbox::persistent_session::PersistentContainerRuntime for InMemoryPersistentRuntime {
+    fn create_volume(
+        &self,
+        _volume_name: &str,
+        _labels: &BTreeMap<String, String>,
+    ) -> Result<(), agentsandbox::persistent_session::PersistentSessionError> {
+        Ok(())
+    }
+
+    fn start_container(
+        &self,
+        container_name: &str,
+        _volume_name: &str,
+        _req: &agentsandbox::persistent_session::PersistentSessionCreateRequestV1,
+        _labels: &BTreeMap<String, String>,
+    ) -> Result<(), agentsandbox::persistent_session::PersistentSessionError> {
+        self.running
+            .lock()
+            .unwrap()
+            .insert(container_name.to_owned(), true);
+        Ok(())
+    }
+
+    fn verify_internal_network(
+        &self,
+        _network_name: &str,
+    ) -> Result<(), agentsandbox::persistent_session::PersistentSessionError> {
+        Ok(())
+    }
+
+    fn exec_in_container(
+        &self,
+        container_name: &str,
+        _user_uid: u32,
+        _user_gid: u32,
+        argv: &[String],
+        _workdir: &str,
+        _timeout_secs: u64,
+    ) -> Result<
+        agentsandbox::persistent_session::runtime::RawExecOutput,
+        agentsandbox::persistent_session::PersistentSessionError,
+    > {
+        if !self.is_container_running(container_name)? {
+            return Err(
+                agentsandbox::persistent_session::PersistentSessionError::Runtime("stopped".into()),
+            );
+        }
+        Ok(agentsandbox::persistent_session::runtime::RawExecOutput {
+            exit_code: 0,
+            stdout: format!("exec:{} secret={RUNNER_TOKEN}", argv.join(" ")),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        })
+    }
+
+    fn snapshot_workspace(
+        &self,
+        _container_name: &str,
+        _user_uid: u32,
+        _user_gid: u32,
+        output_path: &Path,
+    ) -> Result<(String, u64), agentsandbox::persistent_session::PersistentSessionError> {
+        fs::write(output_path, b"snapshot").unwrap();
+        Ok((
+            "sha256:1111111111111111111111111111111111111111111111111111111111111111".into(),
+            8,
+        ))
+    }
+
+    fn is_container_running(
+        &self,
+        container_name: &str,
+    ) -> Result<bool, agentsandbox::persistent_session::PersistentSessionError> {
+        Ok(*self
+            .running
+            .lock()
+            .unwrap()
+            .get(container_name)
+            .unwrap_or(&false))
+    }
+
+    fn container_exists(
+        &self,
+        container_name: &str,
+    ) -> Result<bool, agentsandbox::persistent_session::PersistentSessionError> {
+        self.is_container_running(container_name)
+    }
+
+    fn force_remove_container(
+        &self,
+        container_name: &str,
+    ) -> Result<(), agentsandbox::persistent_session::PersistentSessionError> {
+        self.running
+            .lock()
+            .unwrap()
+            .insert(container_name.to_owned(), false);
+        self.removed.lock().unwrap().push(container_name.to_owned());
+        Ok(())
+    }
+
+    fn remove_volume(
+        &self,
+        _volume_name: &str,
+    ) -> Result<(), agentsandbox::persistent_session::PersistentSessionError> {
+        Ok(())
+    }
+}
+
+/// Phase 3B End-to-End Bridge:
+/// 1. Disabled gateway returns opaque 404 (no `Allow`) across all 7 HTTP methods on
+///    `/api/v1/human/persistent-sessions*`.
+/// 2. Enabled `owned_sources` gateway (`with_persistent_sessions` + `GatewayPersistentRevocationSource`
+///    + `spawn_reconciling_kill_switch_watcher`) + `dashboard_proxy` enforces:
+///    - Auth `401`, forbidden `x-tenant-id` header `400`, missing capability `403` pre-body;
+///    - Full HTTP lifecycle (`create` -> `list` -> `status` -> `exec` with secret redaction ->
+///      `checkpoint` omitting host `archive_path` -> `detach` -> `attach`);
+///    - Live `POST /v1/revocations` (`mission:{id}`) automatically destroys the running container
+///      via `spawn_reconciling_kill_switch_watcher` (zero manual `revoke_session` call!), leaving
+///      late `exec` refused `403 session_revoked`;
+///    - Cold-restart durable GuardPort SQLite revocation blocks fresh `create` fail-closed (`403`).
+#[tokio::test]
+async fn phase3b_persistent_sessions_http_routes_and_live_kill_switch_bridge() {
+    use agentsandbox::persistent_session::{
+        KillSwitchWatcherConfig, PersistentContainerRuntime as _, PersistentSessionManager,
+        PersistentSessionManagerConfig,
+    };
+
+    let dir = private_tempdir();
+    let tenant_id = "tenant-ps-bridge";
+    let init_dir = dir.path().join("install");
+    let init = initialize_fresh_owned_sqlite_with_profile(
+        &init_dir,
+        tenant_id,
+        10_000,
+        FreshTenantProfile::Store15,
+        Some(InitialOwnedOperator {
+            name: "Session Op",
+            organization: "org-ps",
+            capabilities: BTreeSet::from([
+                HumanCapabilityV1::ReadMetadata,
+                HumanCapabilityV1::LaunchSession,
+                HumanCapabilityV1::SendSessionMessage,
+                HumanCapabilityV1::StopSession,
+            ]),
+        }),
+        |registry, _rev| Ok(registry.digest().to_owned()),
+    )
+    .unwrap();
+    let op_token = fs::read_to_string(
+        &init
+            .initial_operator
+            .as_ref()
+            .expect("operator credential")
+            .credential_file,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    // Read-only installation (lacks LaunchSession/SendSessionMessage/StopSession)
+    let ro_dir = dir.path().join("install-ro");
+    let ro_init = initialize_fresh_owned_sqlite_with_profile(
+        &ro_dir,
+        tenant_id,
+        10_000,
+        FreshTenantProfile::Store15,
+        Some(InitialOwnedOperator {
+            name: "Viewer Only",
+            organization: "org-ps",
+            capabilities: BTreeSet::from([HumanCapabilityV1::ReadMetadata]),
+        }),
+        |registry, _rev| Ok(registry.digest().to_owned()),
+    )
+    .unwrap();
+    let ro_token = fs::read_to_string(
+        &ro_init
+            .initial_operator
+            .as_ref()
+            .expect("ro operator credential")
+            .credential_file,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    let mut guard_cfg = GuardV1Config::default();
+    guard_cfg.tenants.insert(
+        tenant_id.into(),
+        GuardV1TenantConfig {
+            hmac_key: Some(HMAC_KEY.to_vec()),
+            runner_token: Some(RUNNER_TOKEN.into()),
+            viewer_token: Some(VIEWER_TOKEN.into()),
+            mtls_allowed_identities: Vec::new(),
+            rules: GuardV1PolicyRules {
+                policy_revision: 1,
+                profile: GuardProfileMode::Strict,
+                allowed_workspace_roots: vec!["/workspace".into()],
+                ..GuardV1PolicyRules::default()
+            },
+        },
+    );
+    let guard_redactor = Redactor::new(guard_cfg.redaction_secrets());
+    let capacity = AuditCapacityPolicyV1::resolved(10_000);
+
+    let open_bundle = |manifest_path: &Path, registry_path: &Path| {
+        let m_dir = Directory::open_existing(manifest_path.parent().unwrap()).unwrap();
+        let r_dir = Directory::open_existing(registry_path.parent().unwrap()).unwrap();
+        let manifest = m_dir
+            .read_private_file(
+                manifest_path.file_name().unwrap().to_str().unwrap(),
+                262_144,
+            )
+            .unwrap();
+        let closure: HumanAuthorityClosureV1 = serde_json::from_slice(manifest.bytes()).unwrap();
+        let registry = r_dir
+            .read_private_file(
+                registry_path.file_name().unwrap().to_str().unwrap(),
+                262_144,
+            )
+            .unwrap();
+        let mut opts = BTreeMap::new();
+        for desc in &closure.sources {
+            opts.insert(
+                desc.source_id,
+                HumanOwnedSourceOptions::TenantStore {
+                    redactor: guard_redactor.clone(),
+                    max_events: 10_000,
+                    capacity: capacity.clone(),
+                    workload: WorkloadAuditPolicyV1::resolved(10_000, &capacity),
+                    retention: Default::default(),
+                },
+            );
+        }
+        HumanOwnedStartupBundle::open_native_sqlite(HumanOwnedStartupRequest {
+            manifest,
+            configuration: HumanSourcesConfigurationV1::new(
+                closure.sources.clone(),
+                closure.configuration.clone(),
+                vec![(HumanConfigurationFileKindV1::ControlConfiguration, registry)],
+            )
+            .unwrap(),
+            sources: opts,
+        })
+        .unwrap()
+    };
+
+    // 1. Disabled gateway: opaque 404 (no `Allow`) across all 7 HTTP methods.
+    {
+        let disabled_state = GatewayState::for_owned_human_sources(
+            open_bundle(&ro_init.manifest, &ro_init.registry),
+            Policy::default(),
+            None,
+            guard_redactor.clone(),
+        )
+        .unwrap();
+        let disabled_app = gateway_router(disabled_state);
+        for path in [
+            "/api/v1/human/persistent-sessions",
+            "/api/v1/human/persistent-sessions/11111111-1111-4111-8111-111111111111",
+        ] {
+            for method in [
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::DELETE,
+                Method::PATCH,
+                Method::HEAD,
+                Method::OPTIONS,
+            ] {
+                let resp = disabled_app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method.clone())
+                            .uri(path)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::NOT_FOUND,
+                    "disabled {method} {path} must return opaque 404"
+                );
+                assert!(
+                    resp.headers().get(header::ALLOW).is_none(),
+                    "disabled {method} {path} must not leak Allow header"
+                );
+                let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+                assert!(body.is_empty());
+            }
+        }
+    }
+
+    // 2. Enabled gateway with `GatewayPersistentRevocationSource` + `spawn_reconciling_kill_switch_watcher`
+    let rt = Arc::new(InMemoryPersistentRuntime::default());
+    let ps_state_dir = dir.path().join("ps-state");
+    fs::create_dir(&ps_state_dir).unwrap();
+    fs::set_permissions(&ps_state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let state = GatewayState::for_owned_human_sources(
+        open_bundle(&init.manifest, &init.registry),
+        Policy::default(),
+        None,
+        guard_redactor.clone(),
+    )
+    .unwrap()
+    .with_guard_v1(guard_cfg.clone())
+    .unwrap();
+    let rev_source = Arc::new(GatewayPersistentRevocationSource::new(state.clone()));
+    let mgr = Arc::new(
+        PersistentSessionManager::open_with_config(
+            &ps_state_dir,
+            Arc::clone(&rt) as _,
+            PersistentSessionManagerConfig {
+                kill_switch: Some(Arc::clone(state.kill_switch())),
+                revocation_source: Some(Arc::clone(&rev_source) as _),
+                ..PersistentSessionManagerConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let watcher = mgr.spawn_reconciling_kill_switch_watcher(
+        state.kill_switch(),
+        rev_source,
+        KillSwitchWatcherConfig {
+            remove_workspace_volume: true,
+            reconcile_interval: Duration::from_millis(100),
+            max_removal_retries: 3,
+            retry_backoff: Duration::from_millis(20),
+        },
+    );
+    let state = state.with_persistent_sessions(Arc::clone(&mgr));
+    let (gw_addr, _gw_stop) = start_server(gateway_router(state)).await;
+
+    let front_dir = private_tempdir();
+    fs::write(front_dir.path().join("index.html"), "<html></html>").unwrap();
+    let dash_app = dashboard_router_with_human_mode(
+        &format!("http://{gw_addr}"),
+        None,
+        front_dir.path().to_path_buf(),
+        None,
+        true,
+    )
+    .unwrap();
+    let (dash_addr, _dash_stop) = start_server(dash_app).await;
+    let gw_url = format!("http://{gw_addr}");
+    let dash_url = format!("http://{dash_addr}");
+    let client = reqwest::Client::new();
+
+    // Authenticate operator & grab personal context
+    let id_resp: Value = client
+        .get(format!("{dash_url}/api/v1/human/identity"))
+        .bearer_auth(&op_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ctx_id = id_resp["contexts"][0]["id"].as_str().unwrap().to_owned();
+
+    // Unauthenticated -> 401; Forbidden identity header -> 400 (both gateway & dashboard)
+    assert_eq!(
+        client
+            .post(format!("{dash_url}/api/v1/human/persistent-sessions"))
+            .json(&json!({"image_ref": "agentsandbox-unleash-worker:local"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(format!("{dash_url}/api/v1/human/persistent-sessions"))
+            .bearer_auth(&op_token)
+            .header("x-aiguard-context", &ctx_id)
+            .header("x-tenant-id", "evil-tenant")
+            .json(&json!({"image_ref": "agentsandbox-unleash-worker:local"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Read-only operator on a second enabled gateway -> 403 pre-body on create
+    {
+        let ro_ps_dir = dir.path().join("ps-state-ro");
+        fs::create_dir(&ro_ps_dir).unwrap();
+        fs::set_permissions(&ro_ps_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let ro_state = GatewayState::for_owned_human_sources(
+            open_bundle(&ro_init.manifest, &ro_init.registry),
+            Policy::default(),
+            None,
+            guard_redactor.clone(),
+        )
+        .unwrap();
+        let ro_mgr = Arc::new(
+            PersistentSessionManager::open_with_config(
+                &ro_ps_dir,
+                Arc::new(InMemoryPersistentRuntime::default()),
+                PersistentSessionManagerConfig::default(),
+            )
+            .unwrap(),
+        );
+        let ro_state = ro_state.with_persistent_sessions(ro_mgr);
+        let (ro_addr, _ro_stop) = start_server(gateway_router(ro_state)).await;
+        let ro_id: Value = client
+            .get(format!("http://{ro_addr}/api/v1/human/identity"))
+            .bearer_auth(&ro_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ro_ctx = ro_id["contexts"][0]["id"].as_str().unwrap().to_owned();
+        let ro_create = client
+            .post(format!("http://{ro_addr}/api/v1/human/persistent-sessions"))
+            .bearer_auth(&ro_token)
+            .header("x-aiguard-context", &ro_ctx)
+            .json(&json!({"image_ref": "agentsandbox-unleash-worker:local"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ro_create.status(), StatusCode::FORBIDDEN);
+    }
+
+    // Create persistent session through `dashboard_proxy` (201 Created)
+    let mission_id = Uuid::new_v4();
+    let create_resp = client
+        .post(format!("{dash_url}/api/v1/human/persistent-sessions"))
+        .bearer_auth(&op_token)
+        .header("x-aiguard-context", &ctx_id)
+        .json(&json!({
+            "mission_id": mission_id.to_string(),
+            "image_ref": "agentsandbox-unleash-worker:local"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let created: Value = create_resp.json().await.unwrap();
+    let session_id = created["session_id"].as_str().unwrap().to_owned();
+    let container_name = created["container_name"].as_str().unwrap().to_owned();
+    assert_eq!(created["tenant_id"], tenant_id);
+    assert!(rt.is_container_running(&container_name).unwrap());
+
+    // List & status via `dashboard_proxy`
+    let list_val: Value = client
+        .get(format!("{dash_url}/api/v1/human/persistent-sessions"))
+        .bearer_auth(&op_token)
+        .header("x-aiguard-context", &ctx_id)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_val["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(list_val["sessions"][0]["session_id"], session_id);
+
+    let st_val: Value = client
+        .get(format!(
+            "{dash_url}/api/v1/human/persistent-sessions/{session_id}"
+        ))
+        .bearer_auth(&op_token)
+        .header("x-aiguard-context", &ctx_id)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_val["state"], "running");
+
+    // Exec redacts control secrets in stdout!
+    let exec_val: Value = client
+        .post(format!(
+            "{dash_url}/api/v1/human/persistent-sessions/{session_id}/exec"
+        ))
+        .bearer_auth(&op_token)
+        .header("x-aiguard-context", &ctx_id)
+        .json(&json!({"argv": ["echo", "hello"]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(exec_val["exit_code"], 0);
+    let stdout = exec_val["stdout"].as_str().unwrap();
+    assert!(
+        !stdout.contains(RUNNER_TOKEN),
+        "control secret must be redacted from persistent session exec stdout: {stdout}"
+    );
+
+    // Checkpoint omits internal host `archive_path`!
+    let ckpt_val: Value = client
+        .post(format!(
+            "{dash_url}/api/v1/human/persistent-sessions/{session_id}/checkpoint"
+        ))
+        .bearer_auth(&op_token)
+        .header("x-aiguard-context", &ctx_id)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ckpt_val.get("archive_path").is_none());
+    assert!(ckpt_val["sha256"].as_str().unwrap().starts_with("sha256:"));
+
+    // Detach -> Attach
+    let det_val: Value = client
+        .post(format!(
+            "{dash_url}/api/v1/human/persistent-sessions/{session_id}/detach"
+        ))
+        .bearer_auth(&op_token)
+        .header("x-aiguard-context", &ctx_id)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(det_val["state"], "detached");
+
+    let att_val: Value = client
+        .post(format!(
+            "{dash_url}/api/v1/human/persistent-sessions/{session_id}/attach"
+        ))
+        .bearer_auth(&op_token)
+        .header("x-aiguard-context", &ctx_id)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(att_val["state"], "running");
+
+    // Live GuardPort `POST /v1/revocations` for `mission:{mission_id}` -> watcher AUTOMATICALLY
+    // kills & removes the running container (ZERO manual `revoke_session` call)!
+    let rev_resp = client
+        .post(format!("{gw_url}/v1/revocations"))
+        .bearer_auth(RUNNER_TOKEN)
+        .header("x-unleash-guard-contract", CONTRACT_V1_1)
+        .json(&json!({
+            "schema_version": CONTRACT_V1_1,
+            "request_id": format!("req-{}", Uuid::new_v4()),
+            "revocation_id": format!("rev-bridge-{}", Uuid::new_v4().simple()),
+            "subject_kind": "mission",
+            "subject_key": format!("mission:{mission_id}"),
+            "scope": "global",
+            "reason": "phase3b_live_kill_switch",
+            "revision": 1,
+            "actor_id": "user:secops"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev_resp.status(), StatusCode::OK);
+
+    for _ in 0..50 {
+        if !rt.is_container_running(&container_name).unwrap() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !rt.is_container_running(&container_name).unwrap(),
+        "live POST /v1/revocations must destroy persistent container automatically"
+    );
+
+    // Late exec & fresh create on the same revoked mission fail closed (`403 session_revoked`)!
+    let late_exec = client
+        .post(format!(
+            "{dash_url}/api/v1/human/persistent-sessions/{session_id}/exec"
+        ))
+        .bearer_auth(&op_token)
+        .header("x-aiguard-context", &ctx_id)
+        .json(&json!({"argv": ["id"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(late_exec.status(), StatusCode::FORBIDDEN);
+
+    let create_revoked_mission = client
+        .post(format!("{dash_url}/api/v1/human/persistent-sessions"))
+        .bearer_auth(&op_token)
+        .header("x-aiguard-context", &ctx_id)
+        .json(&json!({
+            "mission_id": mission_id.to_string(),
+            "image_ref": "agentsandbox-unleash-worker:local"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_revoked_mission.status(), StatusCode::FORBIDDEN);
+
+    watcher.abort();
 }

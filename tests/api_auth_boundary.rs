@@ -368,10 +368,25 @@ async fn health_stays_public_and_authenticated_identity_selects_tenant_and_role_
     ];
     let mut failures = Vec::new();
     for (path, token, expected_tenant, expected_role) in cases {
-        let request = Request::builder()
+        // P1-2: Forbidden identity override header `x-tenant-id` MUST fail closed with 400.
+        let forbidden = Request::builder()
             .uri(path)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header("x-tenant-id", "tenant-b")
+            .body(Body::empty())
+            .unwrap();
+        let forbidden_resp = fixture.router.clone().oneshot(forbidden).await.unwrap();
+        if forbidden_resp.status() != StatusCode::BAD_REQUEST {
+            failures.push(format!(
+                "{path} with x-tenant-id: expected 400, got {}",
+                forbidden_resp.status()
+            ));
+        }
+
+        // Without forbidden headers, query `?tenant_id=...` is ignored and tenant/role come strictly from the token.
+        let request = Request::builder()
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .body(Body::empty())
             .unwrap();
         let response = fixture.router.clone().oneshot(request).await.unwrap();
@@ -435,7 +450,22 @@ async fn start_gateway_child(directory: &tempfile::TempDir) -> GatewayChild {
         .as_u64()
         .unwrap()
         .to_string();
-    let policy = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/default.json");
+    let policy = directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("default-policy.json");
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/default.json"),
+        &policy,
+    )
+    .expect("copy default policy into local tempdir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o600))
+            .expect("set private permissions on local policy");
+    }
     let mut child = Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
         .env_clear()
         .args([

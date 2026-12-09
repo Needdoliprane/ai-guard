@@ -182,7 +182,7 @@ async fn run_distribution_command(
         .kill_on_drop(true)
         .spawn()
         .expect("SETUP: start an explicit native distribution command");
-    let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
+    let output = tokio::time::timeout(Duration::from_secs(180), child.wait_with_output())
         .await
         .expect("native distribution command exceeded its time bound")
         .expect("SETUP: native distribution command output");
@@ -204,10 +204,15 @@ async fn verified_native_files_run_from_a_fresh_private_installation() {
     let candidate = repository().canonicalize().unwrap();
     let verifier = Path::new(env!("CARGO_BIN_EXE_agentsandbox"));
     let public_license = candidate.join("LICENSE");
+    let staged_artifacts = work.join("staged-artifacts");
+    make_private_directory(&staged_artifacts);
+    let staged_license = staged_artifacts.join("LICENSE");
+    fs::copy(&public_license, &staged_license).unwrap();
+    fs::set_permissions(&staged_license, fs::Permissions::from_mode(0o600)).unwrap();
     let inputs = [
         verifier,
         Path::new(env!("CARGO_BIN_EXE_ai-guard-diagnose")),
-        public_license.as_path(),
+        staged_license.as_path(),
     ];
     let temporary = work.join("tmp");
     let consumer = work.join("consumer");

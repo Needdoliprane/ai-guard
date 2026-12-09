@@ -109,6 +109,7 @@ struct Gateway {
     child: Child,
     url: String,
     stopped: bool,
+    _policy_dir: tempfile::TempDir,
 }
 
 impl Gateway {
@@ -161,11 +162,25 @@ fn start_gateway(site: &Site) -> Gateway {
 }
 
 fn start_gateway_command(mut command: Command) -> Gateway {
-    let policy = Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/default.json");
+    let base = std::fs::canonicalize(std::env::temp_dir()).expect("canonical temp dir");
+    let policy_dir = tempfile::Builder::new()
+        .prefix("aig-ckpt-policy-")
+        .tempdir_in(base)
+        .expect("create private policy tempdir");
+    std::fs::set_permissions(policy_dir.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("set private permissions on policy tempdir");
+    let policy = policy_dir.path().join("default-policy.json");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/default.json"),
+        &policy,
+    )
+    .expect("copy default policy into local tempdir");
+    std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o600))
+        .expect("set private permissions on local policy");
     let child = command
         .args(["--listen", "127.0.0.1:0"])
         .arg("--policy")
-        .arg(policy)
+        .arg(&policy)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -176,6 +191,7 @@ fn start_gateway_command(mut command: Command) -> Gateway {
         child,
         url: String::new(),
         stopped: false,
+        _policy_dir: policy_dir,
     };
     // The first line of standard error announces the bound address; the rest
     // is drained so that the child never blocks on a full pipe.

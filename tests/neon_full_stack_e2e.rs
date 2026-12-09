@@ -17,19 +17,24 @@
 
 #![cfg(unix)]
 
+use agentsandbox::guard_v1::kill_switch::{
+    KillSwitchCoordinator, KillSwitchRecord, KillSwitchScope,
+};
 use agentsandbox::persistent_session::{
-    CliContainerRuntime, ContainerEngineKind, PersistentContainerHardeningV1,
-    PersistentContainerRuntime, PersistentEgressModeV1, PersistentSessionCreateRequestV1,
-    PersistentSessionManager, PersistentSessionQuotaV1, PersistentSessionStateV1,
+    CliContainerRuntime, ContainerEngineKind, KillSwitchWatcherConfig,
+    PersistentContainerHardeningV1, PersistentContainerRuntime, PersistentEgressModeV1,
+    PersistentRevocationSource, PersistentSessionCreateRequestV1, PersistentSessionError,
+    PersistentSessionManager, PersistentSessionPolicyV1, PersistentSessionQuotaV1,
+    PersistentSessionStateV1,
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Stdio},
@@ -39,8 +44,82 @@ use std::{
 use tempfile::TempDir;
 use uuid::Uuid;
 
-const UNLEASH_IMAGE: &str = "agentsandbox-unleash-worker:ea71f553";
-const CONTROL_IMAGE: &str = "agentsandbox-control:neon";
+fn unleash_image() -> String {
+    std::env::var("AI_GUARD_UNLEASH_IMAGE")
+        .unwrap_or_else(|_| "agentsandbox-unleash-worker:local".to_owned())
+}
+
+fn control_image() -> String {
+    std::env::var("AI_GUARD_CONTROL_IMAGE")
+        .unwrap_or_else(|_| "agentsandbox-control:local".to_owned())
+}
+
+fn free_loopback_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .expect("bind ephemeral loopback port")
+        .local_addr()
+        .expect("ephemeral local addr")
+        .port()
+}
+
+struct LiveGatewayRevocationSource {
+    handle: tokio::runtime::Handle,
+    client: reqwest::Client,
+    endpoint: String,
+    bearer: String,
+    tenant_id: String,
+    mission_id: Uuid,
+    revocation_id: String,
+}
+
+impl PersistentRevocationSource for LiveGatewayRevocationSource {
+    fn list_active_revocations(&self) -> Result<Vec<KillSwitchRecord>, PersistentSessionError> {
+        let url = format!("{}/v1/revocations/{}", self.endpoint, self.revocation_id);
+        let client = self.client.clone();
+        let bearer = self.bearer.clone();
+        let (status, body) = self.handle.block_on(async move {
+            let resp = client
+                .get(&url)
+                .bearer_auth(&bearer)
+                .header("x-unleash-guard-contract", "unleash.guard.v1.1")
+                .send()
+                .await
+                .map_err(|err| PersistentSessionError::Store(format!("poll revocation: {err}")))?;
+            let status = resp.status();
+            if status.as_u16() == 404 {
+                return Ok((status, Value::Null));
+            }
+            if !status.is_success() {
+                return Err(PersistentSessionError::Store(format!(
+                    "unexpected revocation poll status: {status}"
+                )));
+            }
+            let body: Value = resp
+                .json()
+                .await
+                .map_err(|err| PersistentSessionError::Store(format!("parse revocation: {err}")))?;
+            Ok((status, body))
+        })?;
+        if status.as_u16() == 404 {
+            return Ok(Vec::new());
+        }
+        let actor_id = body["actor_id"]
+            .as_str()
+            .unwrap_or("user:secops")
+            .to_owned();
+        let reason = body["reason"].as_str().unwrap_or("revoked").to_owned();
+        Ok(vec![KillSwitchRecord {
+            revocation_id: self.revocation_id.clone(),
+            scope: KillSwitchScope::Mission {
+                tenant_id: self.tenant_id.clone(),
+                mission_id: self.mission_id,
+            },
+            reason,
+            actor_id,
+            revoked_at_ms: now_ms(),
+        }])
+    }
+}
 
 fn private_tempdir(prefix: &str) -> TempDir {
     tempfile::Builder::new()
@@ -75,6 +154,7 @@ fn copy_dir_to_docker_volume(src_dir: &Path, volume_name: &str) {
         .spawn()
         .expect("spawn tar");
     let tar_stdout = tar.stdout.take().unwrap();
+    let unleash_img = unleash_image();
     let loader = Command::new("docker")
         .args([
             "run",
@@ -87,7 +167,7 @@ fn copy_dir_to_docker_volume(src_dir: &Path, volume_name: &str) {
             &format!("type=volume,source={volume_name},target=/dst"),
             "--entrypoint",
             "sh",
-            UNLEASH_IMAGE,
+            &unleash_img,
             "-c",
             "tar -xf - -C /dst",
         ])
@@ -373,7 +453,9 @@ async fn e2e_unleash_github_persistent_container_vs_live_ai_guard_mtls_guardport
         ],
     );
 
-    // 5. Initialize fresh native Store15 inside `gw_data_vol` using `agentsandbox-control:neon`.
+    let control_img = control_image();
+    let unleash_img = unleash_image();
+    // 5. Initialize fresh native Store15 inside `gw_data_vol`.
     run_ok("docker", &["volume", "create", &gw_data_vol]);
     run_ok(
         "docker",
@@ -385,7 +467,7 @@ async fn e2e_unleash_github_persistent_container_vs_live_ai_guard_mtls_guardport
             "1000:1000",
             "--mount",
             &format!("type=volume,source={gw_data_vol},target=/data"),
-            CONTROL_IMAGE,
+            &control_img,
             "human-sources",
             "initialize-native",
             "--output-dir",
@@ -416,13 +498,14 @@ async fn e2e_unleash_github_persistent_container_vs_live_ai_guard_mtls_guardport
             &format!("type=volume,source={worker_creds_vol},target=/wcreds"),
             "--entrypoint",
             "sh",
-            UNLEASH_IMAGE,
+            &unleash_img,
             "-c",
             "chown -R 1000:1000 /etc/aig /wcreds && chmod 0700 /etc/aig /wcreds && chmod 0600 /etc/aig/* /wcreds/*",
         ],
     );
 
-    // 6. Start real `agentsandbox-control:neon` gateway on `--internal` network with TLS 1.3 + strict mTLS!
+    // 6. Start real `agentsandbox-control:local` gateway with loopback mTLS port + `--internal` network!
+    let host_gp_port = free_loopback_port();
     run_ok(
         "docker",
         &[
@@ -430,8 +513,8 @@ async fn e2e_unleash_github_persistent_container_vs_live_ai_guard_mtls_guardport
             "-d",
             "--name",
             &gw_container,
-            "--network",
-            &net_name,
+            "-p",
+            &format!("127.0.0.1:{host_gp_port}:8443"),
             "--user",
             "1000:1000",
             "--read-only",
@@ -443,7 +526,7 @@ async fn e2e_unleash_github_persistent_container_vs_live_ai_guard_mtls_guardport
             &format!("type=volume,source={gw_data_vol},target=/data"),
             "--mount",
             &format!("type=volume,source={gw_cfg_vol},target=/etc/aig,readonly"),
-            CONTROL_IMAGE,
+            &control_img,
             "gateway",
             "--listen",
             "0.0.0.0:8443",
@@ -470,16 +553,69 @@ async fn e2e_unleash_github_persistent_container_vs_live_ai_guard_mtls_guardport
             "/etc/aig/ca.crt",
         ],
     );
+    run_ok(
+        "docker",
+        &[
+            "network",
+            "connect",
+            "--alias",
+            &gw_container,
+            &net_name,
+            &gw_container,
+        ],
+    );
 
-    // 7. Create a REAL hardened persistent container session running GitHub Unleash (`ea71f553`)!
+    // 7. Create a REAL hardened persistent container session running GitHub Unleash with strict operator allowlists
+    //    and wire the live `spawn_reconciling_kill_switch_watcher` to the gateway's revocation endpoint!
     let rt = Arc::new(CliContainerRuntime::new(ContainerEngineKind::Docker));
-    let mgr = PersistentSessionManager::open(
-        &dir.path().join("ps-state"),
-        Arc::clone(&rt) as _,
-        PersistentSessionQuotaV1::default(),
-    )
-    .unwrap();
+    let ps_policy = PersistentSessionPolicyV1 {
+        allowed_guard_creds_volumes: BTreeSet::from([worker_creds_vol.clone()]),
+        allowed_public_ca_volumes: BTreeSet::new(),
+        allowed_internal_networks: BTreeSet::from([net_name.clone()]),
+        allowed_egress_proxy_urls: BTreeSet::new(),
+    };
+    let mgr = Arc::new(
+        PersistentSessionManager::open(
+            &dir.path().join("ps-state"),
+            Arc::clone(&rt) as _,
+            PersistentSessionQuotaV1::default(),
+        )
+        .unwrap()
+        .with_policy(ps_policy)
+        .unwrap(),
+    );
     let mission_id = Uuid::new_v4();
+    let mission_rev_id = format!("rev-neon-mission-{}", Uuid::new_v4().simple());
+    let ca_cert =
+        reqwest::Certificate::from_pem(&fs::read(pki_dir.join("ca.crt")).unwrap()).unwrap();
+    let client_id =
+        reqwest::Identity::from_pem(&fs::read(pki_dir.join("client.pem")).unwrap()).unwrap();
+    let mtls_client = reqwest::Client::builder()
+        .add_root_certificate(ca_cert.clone())
+        .identity(client_id.clone())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let ks_coord = Arc::new(KillSwitchCoordinator::new());
+    let rev_source = Arc::new(LiveGatewayRevocationSource {
+        handle: tokio::runtime::Handle::current(),
+        client: mtls_client,
+        endpoint: format!("https://127.0.0.1:{host_gp_port}"),
+        bearer: runner_tok.to_owned(),
+        tenant_id: tenant_id.to_owned(),
+        mission_id,
+        revocation_id: mission_rev_id.clone(),
+    });
+    let watcher = mgr.spawn_reconciling_kill_switch_watcher(
+        &ks_coord,
+        rev_source,
+        KillSwitchWatcherConfig {
+            remove_workspace_volume: true,
+            reconcile_interval: Duration::from_millis(150),
+            max_removal_retries: 3,
+            retry_backoff: Duration::from_millis(50),
+        },
+    );
     let now = now_ms();
     let rec = mgr
         .create_session(
@@ -487,7 +623,7 @@ async fn e2e_unleash_github_persistent_container_vs_live_ai_guard_mtls_guardport
                 tenant_id: tenant_id.into(),
                 owner_principal_id: "user:neon-op".into(),
                 mission_id: Some(mission_id),
-                image_ref: UNLEASH_IMAGE.into(),
+                image_ref: unleash_img,
                 hardening: PersistentContainerHardeningV1::default(),
                 egress: PersistentEgressModeV1::ControlledInternal {
                     network_name: net_name.clone(),
@@ -880,19 +1016,49 @@ async fn e2e_unleash_github_persistent_container_vs_live_ai_guard_mtls_guardport
         "revoked subject must be denied immediately: {v_late}"
     );
 
-    // Destroy persistent container via kill-switch revoke & verify cleanup!
-    let revoked_rec = mgr
-        .revoke_session(
-            rec.session_id,
-            Some(tenant_id),
-            "user:secops",
-            "guardport_revocation",
-            true,
-            now_ms(),
-        )
+    // Post `POST /v1/revocations` targeting `mission:{mission_id}` -> REAL `spawn_reconciling_kill_switch_watcher`
+    // MUST automatically kill & destroy the running persistent container (zero manual `mgr.revoke_session()` call)!
+    let mtls_async = reqwest::Client::builder()
+        .add_root_certificate(ca_cert)
+        .identity(client_id)
+        .timeout(Duration::from_secs(5))
+        .build()
         .unwrap();
-    assert_eq!(revoked_rec.state, PersistentSessionStateV1::Revoked);
-    assert!(!rt.is_container_running(&rec.container_name).unwrap());
+    let rev_mission_resp = mtls_async
+        .post(format!("https://127.0.0.1:{host_gp_port}/v1/revocations"))
+        .bearer_auth(runner_tok)
+        .header("x-unleash-guard-contract", "unleash.guard.v1.1")
+        .json(&json!({
+            "schema_version": "unleash.guard.v1.1",
+            "request_id": format!("req-{}", Uuid::new_v4()),
+            "revocation_id": mission_rev_id,
+            "subject_kind": "mission",
+            "subject_key": format!("mission:{mission_id}"),
+            "scope": "global",
+            "reason": "guardport_automatic_watcher_kill_switch",
+            "revision": 2,
+            "actor_id": "user:secops"
+        }))
+        .send()
+        .await
+        .expect("post mission revocation");
+    assert_eq!(rev_mission_resp.status().as_u16(), 200);
+
+    for _ in 0..80 {
+        if !rt.is_container_running(&rec.container_name).unwrap() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    watcher.abort();
+    assert!(
+        !rt.is_container_running(&rec.container_name).unwrap(),
+        "spawn_reconciling_kill_switch_watcher must automatically destroy container on POST /v1/revocations"
+    );
+    let final_rec = mgr
+        .get_session_status(rec.session_id, tenant_id, "user:neon-op", now_ms())
+        .unwrap();
+    assert_eq!(final_rec.state, PersistentSessionStateV1::Revoked);
     assert!(mgr.store().verify_audit_chain().unwrap() >= 6);
 
     // Clean up ephemeral E2E gateway, network, and volumes.
@@ -1011,7 +1177,7 @@ async fn e2e_ovtp_ops_oidc_real_stack_web_cli_rbac_cross_realm_refresh_logout() 
             "-T",
             "setup",
         ])
-        .env("AI_GUARD_CONTROL_IMAGE", CONTROL_IMAGE)
+        .env("AI_GUARD_CONTROL_IMAGE", control_image())
         .env("AI_GUARD_GATEWAY_PORT", gw_port.to_string())
         .env("AI_GUARD_DASHBOARD_PORT", dash_port.to_string())
         .stdin(Stdio::piped())
@@ -1045,7 +1211,7 @@ async fn e2e_ovtp_ops_oidc_real_stack_web_cli_rbac_cross_realm_refresh_logout() 
             "-d",
             "--wait",
         ])
-        .env("AI_GUARD_CONTROL_IMAGE", CONTROL_IMAGE)
+        .env("AI_GUARD_CONTROL_IMAGE", control_image())
         .env("AI_GUARD_GATEWAY_PORT", gw_port.to_string())
         .env("AI_GUARD_DASHBOARD_PORT", dash_port.to_string())
         .output()

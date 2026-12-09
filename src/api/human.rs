@@ -20,6 +20,7 @@ mod brokers_owned;
 pub(super) mod event_read_test_hook;
 pub(super) mod guard_telemetry;
 pub(super) mod owned_session_actions;
+pub(super) mod persistent_sessions;
 mod recent;
 mod session_targets;
 mod summary;
@@ -788,7 +789,7 @@ const EGRESS_POLICY_INSPECT_ROUTE: &str = "/egress/policies/inspect";
 const EGRESS_POLICY_REPLACE_ROUTE: &str = "/egress/policies/replace";
 const EGRESS_POLICY_REVOKE_ROUTE: &str = "/egress/policies/revoke";
 
-pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 32] = [
+pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 41] = [
     (axum::http::Method::GET, IDENTITY_ROUTE),
     (axum::http::Method::GET, RESOURCES_ROUTE),
     (axum::http::Method::GET, EVENTS_ROUTE),
@@ -821,6 +822,42 @@ pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 32] = [
     (axum::http::Method::POST, EGRESS_POLICY_INSPECT_ROUTE),
     (axum::http::Method::POST, EGRESS_POLICY_REPLACE_ROUTE),
     (axum::http::Method::POST, EGRESS_POLICY_REVOKE_ROUTE),
+    (
+        axum::http::Method::GET,
+        persistent_sessions::PERSISTENT_SESSIONS_ROUTE,
+    ),
+    (
+        axum::http::Method::POST,
+        persistent_sessions::PERSISTENT_SESSIONS_ROUTE,
+    ),
+    (
+        axum::http::Method::GET,
+        persistent_sessions::PERSISTENT_SESSION_ITEM_ROUTE,
+    ),
+    (
+        axum::http::Method::POST,
+        persistent_sessions::PERSISTENT_SESSION_EXEC_ROUTE,
+    ),
+    (
+        axum::http::Method::POST,
+        persistent_sessions::PERSISTENT_SESSION_CHECKPOINT_ROUTE,
+    ),
+    (
+        axum::http::Method::POST,
+        persistent_sessions::PERSISTENT_SESSION_DETACH_ROUTE,
+    ),
+    (
+        axum::http::Method::POST,
+        persistent_sessions::PERSISTENT_SESSION_ATTACH_ROUTE,
+    ),
+    (
+        axum::http::Method::POST,
+        persistent_sessions::PERSISTENT_SESSION_STOP_ROUTE,
+    ),
+    (
+        axum::http::Method::POST,
+        persistent_sessions::PERSISTENT_SESSION_REVOKE_ROUTE,
+    ),
 ];
 fn owned_oidc_route(method: &axum::http::Method, matched: &str) -> bool {
     matched.strip_prefix(super::API_PREFIX).is_some_and(|path| {

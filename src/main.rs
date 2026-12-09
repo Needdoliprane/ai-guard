@@ -18,7 +18,6 @@ use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, parser::Val
 use futures_util::FutureExt;
 #[cfg(not(unix))]
 use std::io::Read;
-#[cfg(test)]
 use std::sync::Arc;
 use std::{
     future::Future,
@@ -218,6 +217,28 @@ struct GatewayArgs {
     /// Optional URL path prefix (e.g. `/tenant-a`) mounted in addition to `/v1/*`.
     #[arg(long, requires = "guard_v1_config")]
     guard_v1_prefix: Option<String>,
+    /// Optional private `0700` state directory enabling managed persistent container sessions
+    /// and automatic live kill-switch container destruction on `POST /v1/revocations`.
+    #[arg(long, env = "AI_GUARD_PERSISTENT_SESSIONS_DIR")]
+    persistent_sessions_dir: Option<PathBuf>,
+    /// Container engine for managed persistent sessions (`docker` or `podman`).
+    #[arg(long, default_value = "docker", requires = "persistent_sessions_dir")]
+    persistent_sessions_engine: String,
+    /// Operator allowlist of read-only GuardPort credential volumes mountable by persistent sessions.
+    #[arg(long, requires = "persistent_sessions_dir")]
+    persistent_sessions_allow_guard_creds_volume: Vec<String>,
+    /// Operator allowlist of read-only public CA volumes mountable by persistent sessions.
+    #[arg(long, requires = "persistent_sessions_dir")]
+    persistent_sessions_allow_public_ca_volume: Vec<String>,
+    /// Operator allowlist of isolated `--internal` container networks usable by persistent sessions.
+    #[arg(long, requires = "persistent_sessions_dir")]
+    persistent_sessions_allow_internal_network: Vec<String>,
+    /// Operator allowlist of Egress Control Plane proxy URLs usable by persistent sessions.
+    #[arg(long, requires = "persistent_sessions_dir")]
+    persistent_sessions_allow_egress_proxy_url: Vec<String>,
+    /// Also delete a persistent session's `/workspace` volume when destroyed by a live kill-switch.
+    #[arg(long, default_value_t = false, requires = "persistent_sessions_dir")]
+    persistent_sessions_remove_workspace_on_kill: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -740,6 +761,70 @@ async fn serve_prepared_owned_human_gateway(
     if let Some(cfg) = guard_v1_config {
         state = state.with_guard_v1(cfg)?;
     }
+    let persistent_sessions_watcher = if let Some(ps_dir) = &args.persistent_sessions_dir {
+        let engine = match args.persistent_sessions_engine.as_str() {
+            "docker" => agentsandbox::persistent_session::ContainerEngineKind::Docker,
+            "podman" => agentsandbox::persistent_session::ContainerEngineKind::Podman,
+            other => anyhow::bail!(
+                "unsupported --persistent-sessions-engine `{other}` (expected `docker` or `podman`)"
+            ),
+        };
+        let ps_policy = agentsandbox::persistent_session::PersistentSessionPolicyV1 {
+            allowed_guard_creds_volumes: args
+                .persistent_sessions_allow_guard_creds_volume
+                .iter()
+                .cloned()
+                .collect(),
+            allowed_public_ca_volumes: args
+                .persistent_sessions_allow_public_ca_volume
+                .iter()
+                .cloned()
+                .collect(),
+            allowed_internal_networks: args
+                .persistent_sessions_allow_internal_network
+                .iter()
+                .cloned()
+                .collect(),
+            allowed_egress_proxy_urls: args
+                .persistent_sessions_allow_egress_proxy_url
+                .iter()
+                .cloned()
+                .collect(),
+        };
+        ps_policy
+            .validate()
+            .map_err(|err| anyhow::anyhow!("invalid persistent session policy: {err}"))?;
+        let revocation_source =
+            Arc::new(api::GatewayPersistentRevocationSource::new(state.clone()));
+        let runtime = Arc::new(agentsandbox::persistent_session::CliContainerRuntime::new(
+            engine,
+        ));
+        let ps_cfg = agentsandbox::persistent_session::PersistentSessionManagerConfig {
+            policy: ps_policy,
+            kill_switch: Some(Arc::clone(state.kill_switch())),
+            revocation_source: Some(Arc::clone(&revocation_source) as _),
+            ..agentsandbox::persistent_session::PersistentSessionManagerConfig::default()
+        };
+        let manager = Arc::new(
+            agentsandbox::persistent_session::PersistentSessionManager::open_with_config(
+                ps_dir, runtime, ps_cfg,
+            )
+            .map_err(|err| anyhow::anyhow!("failed to open persistent session manager: {err}"))?,
+        );
+        let watcher = manager.spawn_reconciling_kill_switch_watcher(
+            state.kill_switch(),
+            revocation_source,
+            agentsandbox::persistent_session::KillSwitchWatcherConfig {
+                remove_workspace_volume: args.persistent_sessions_remove_workspace_on_kill,
+                ..agentsandbox::persistent_session::KillSwitchWatcherConfig::default()
+            },
+        );
+        state = state.with_persistent_sessions(manager);
+        Some(watcher)
+    } else {
+        None
+    };
+    let persistent_sessions_enabled = persistent_sessions_watcher.is_some();
     let tls_banner = public_tls.as_ref().map(|id| {
         if id.requires_client_auth() {
             "TLS 1.2+/1.3 + strict mTLS"
@@ -776,7 +861,7 @@ async fn serve_prepared_owned_human_gateway(
         .control_listen
         .map(|address| (address, api::gateway_control_router(state.clone())));
     let router = api::gateway_router(state);
-    server.serve_with_tls((args.listen,router),control,public_tls,shutdown_signal()?,move |listen,_|{
+    let serve_result = server.serve_with_tls((args.listen,router),control,public_tls,shutdown_signal()?,move |listen,_|{
         eprintln!(
             "Gateway {} — owned human sources active (native Store15/16); legacy routes closed",
             listen
@@ -786,6 +871,11 @@ async fn serve_prepared_owned_human_gateway(
         }
         if guard_v1_enabled {
             eprintln!("Unleash GuardPort v1/v1.1 facade enabled (/v1/*)");
+        }
+        if persistent_sessions_enabled {
+            eprintln!(
+                "Managed persistent sessions enabled (/api/v1/human/persistent-sessions*, live kill-switch watcher active)"
+            );
         }
         if let Some((tenant_id, installation_id)) = aifm_banner {
             eprintln!(
@@ -798,7 +888,11 @@ async fn serve_prepared_owned_human_gateway(
             );
         }
         Ok(())
-    }).await
+    }).await;
+    if let Some(watcher) = persistent_sessions_watcher {
+        watcher.abort();
+    }
+    serve_result
 }
 
 impl GatewaySessionPolicies {

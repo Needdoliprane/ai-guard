@@ -590,12 +590,22 @@ fn npm_lock_of_the_repository_maps_each_integrity_to_sha512_hex() {
     let entries = value["packages"].as_object().expect("packages");
     let installed: BTreeMap<&str, &serde_json::Value> = entries
         .iter()
-        .filter_map(|(key, entry)| key.strip_prefix("node_modules/").map(|name| (name, entry)))
+        .filter_map(|(key, entry)| {
+            if entry["inBundle"].as_bool() == Some(true) {
+                None
+            } else {
+                key.strip_prefix("node_modules/").map(|name| (name, entry))
+            }
+        })
         .collect();
+    let bundled_count = entries
+        .values()
+        .filter(|entry| entry["inBundle"].as_bool() == Some(true))
+        .count();
     assert_eq!(
-        installed.len() + 1,
+        installed.len() + bundled_count + 1,
         entries.len(),
-        "only the root is not installed"
+        "only the root and verified inBundle children are outside top-level installed entries"
     );
     assert_eq!(lock.packages.len(), installed.len());
     let flag = |entry: &serde_json::Value, key: &str| entry[key].as_bool() == Some(true);
@@ -612,8 +622,9 @@ fn npm_lock_of_the_repository_maps_each_integrity_to_sha512_hex() {
             .expect("base64");
         assert_eq!(package.sha512_hex, hex::encode(decoded));
         assert_eq!(package.sha512_hex.len(), 128);
-        assert_eq!(package.dev, flag(entry, "dev"));
-        assert_eq!(package.optional, flag(entry, "optional"));
+        let dev_optional = flag(entry, "devOptional");
+        assert_eq!(package.dev, flag(entry, "dev") || dev_optional);
+        assert_eq!(package.optional, flag(entry, "optional") || dev_optional);
         assert_eq!(package.install_script, flag(entry, "hasInstallScript"));
         assert_eq!(package.license.as_deref(), entry["license"].as_str());
         let mut expected: BTreeSet<&str> = BTreeSet::new();
@@ -740,6 +751,18 @@ fn npm_lock_refusals_cover_unknown_keys_nested_layouts_and_unsafe_urls() {
     root_peer["peerDependencies"] = json!({ "leaf": "^1" });
     let mut root_peer_meta = npm_root();
     root_peer_meta["peerDependenciesMeta"] = json!({ "leaf": { "optional": true } });
+    let dev_opt_lock = npm_lock::parse(
+        &npm_case(npm_top(packages(with("devOptional", json!(true))))),
+        NPM_CASE_MANIFEST,
+    )
+    .expect("devOptional maps to dev=true, optional=true");
+    assert!(dev_opt_lock.packages[0].dev);
+    assert!(dev_opt_lock.packages[0].optional);
+    let unbundled_child = json!({
+        "": npm_root(),
+        "node_modules/leaf": npm_leaf(),
+        "node_modules/leaf/node_modules/undeclared": { "version": "1.0.0", "inBundle": true }
+    });
     let cases: [(Vec<u8>, &[u8], &str); 23] = [
         (
             npm_case(npm_top(
@@ -763,9 +786,9 @@ fn npm_lock_refusals_cover_unknown_keys_nested_layouts_and_unsafe_urls() {
             "the root entry declares optionalDependencies or peerDependencies",
         ),
         (
-            npm_case(npm_top(packages(with("devOptional", json!(true))))),
+            npm_case(npm_top(unbundled_child)),
             NPM_CASE_MANIFEST,
-            "is marked devOptional",
+            "is not declared in bundleDependencies",
         ),
         (
             // A wrongly typed field: serde_json would quote the value found.
@@ -1333,7 +1356,7 @@ fn licence_expression_form_only_for_well_formed_expressions() {
         .as_object()
         .expect("packages")
         .iter()
-        .filter(|(key, _)| !key.is_empty())
+        .filter(|(key, entry)| !key.is_empty() && entry["inBundle"].as_bool() != Some(true))
         .filter_map(|(_, entry)| entry["license"].as_str())
         .collect();
     assert!(!licences.is_empty());

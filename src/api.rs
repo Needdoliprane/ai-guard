@@ -318,6 +318,7 @@ pub struct GatewayState {
     owned_human: Option<Arc<human_sources::OwnedHumanGateway>>,
     aifm: Option<Arc<crate::aifm::AifmService>>,
     guard_v1: Arc<guard_v1::GuardV1Runtime>,
+    persistent_sessions: Option<Arc<crate::persistent_session::PersistentSessionHttpService>>,
 }
 impl GatewayState {
     #[cfg(test)]
@@ -414,6 +415,25 @@ impl GatewayState {
         Ok(self)
     }
 
+    /// Attach a managed persistent container session service (`--persistent-sessions-dir`).
+    /// When omitted, `/api/v1/human/persistent-sessions*` stays unmounted and returns opaque `404`.
+    pub fn with_persistent_sessions(
+        mut self,
+        manager: Arc<crate::persistent_session::PersistentSessionManager>,
+    ) -> Self {
+        self.persistent_sessions = Some(Arc::new(
+            crate::persistent_session::PersistentSessionHttpService::new(manager),
+        ));
+        self
+    }
+
+    /// Access the managed persistent session HTTP service when configured.
+    pub fn persistent_sessions(
+        &self,
+    ) -> Option<&Arc<crate::persistent_session::PersistentSessionHttpService>> {
+        self.persistent_sessions.as_ref()
+    }
+
     /// Access the live kill-switch coordinator shared across GuardPort, AIFM Mode 2,
     /// Persistent Sessions, and Egress `connect-permits`.
     pub fn kill_switch(&self) -> &Arc<crate::guard_v1::kill_switch::KillSwitchCoordinator> {
@@ -427,6 +447,12 @@ impl GatewayState {
     pub fn list_active_kill_switch_records(
         &self,
     ) -> anyhow::Result<Vec<crate::guard_v1::kill_switch::KillSwitchRecord>> {
+        let _usage = match &self.owned_human {
+            Some(owned) => Some(owned.admit().map_err(|(status, _)| {
+                anyhow::anyhow!("owned human source unavailable during revocation read ({status})")
+            })?),
+            None => None,
+        };
         let mut by_id: std::collections::HashMap<
             String,
             crate::guard_v1::kill_switch::KillSwitchRecord,
@@ -748,6 +774,7 @@ impl GatewayState {
                     owned_human: None,
                     aifm: None,
                     guard_v1: Arc::new(guard_v1::GuardV1Runtime::default()),
+                    persistent_sessions: None,
                 };
             }
         };
@@ -787,6 +814,7 @@ impl GatewayState {
             owned_human: None,
             aifm: None,
             guard_v1: Arc::new(guard_v1::GuardV1Runtime::default()),
+            persistent_sessions: None,
         }
     }
     pub fn for_tenants(
@@ -902,6 +930,7 @@ impl GatewayState {
             owned_human: None,
             aifm: None,
             guard_v1: Arc::new(guard_v1::GuardV1Runtime::default()),
+            persistent_sessions: None,
         })
     }
     fn control_binding(
@@ -1200,6 +1229,35 @@ async fn security_headers_inner(
     apply_security_headers(next.run(request).await)
 }
 
+/// [`crate::persistent_session::PersistentRevocationSource`] backed by a live [`GatewayState`],
+/// merging in-memory [`crate::guard_v1::kill_switch::KillSwitchCoordinator`] state with durable
+/// GuardPort SQLite revocation tables across every configured tenant.
+#[derive(Clone)]
+pub struct GatewayPersistentRevocationSource {
+    state: GatewayState,
+}
+
+impl GatewayPersistentRevocationSource {
+    pub fn new(state: GatewayState) -> Self {
+        Self { state }
+    }
+}
+
+impl crate::persistent_session::PersistentRevocationSource for GatewayPersistentRevocationSource {
+    fn list_active_revocations(
+        &self,
+    ) -> Result<
+        Vec<crate::guard_v1::kill_switch::KillSwitchRecord>,
+        crate::persistent_session::PersistentSessionError,
+    > {
+        self.state.list_active_kill_switch_records().map_err(|err| {
+            crate::persistent_session::PersistentSessionError::Store(format!(
+                "gateway revocation source unavailable: {err}"
+            ))
+        })
+    }
+}
+
 /// Public API with the shared control routes under `/control`. This nest and
 /// the dedicated listener use the same tenant-owned admission capacity.
 pub fn gateway_router(state: GatewayState) -> Router {
@@ -1250,6 +1308,9 @@ fn gateway_base_router(state: GatewayState) -> Router {
     // Mode 1 Standalone returns uniform opaque 404 across all HTTP methods.
     if state.aifm.is_some() {
         v1_routes = v1_routes.merge(aifm::routes());
+    }
+    if state.persistent_sessions.is_some() {
+        v1_routes = v1_routes.merge(human::persistent_sessions::routes());
     }
     let mut router = Router::new()
         .route("/healthz", get(gateway_health))
@@ -2256,6 +2317,20 @@ fn dashboard_router_with_bounds(
             .route(EGRESS_POLICY_INSPECT_PATH, post(dashboard_proxy))
             .route(EGRESS_POLICY_REPLACE_PATH, post(dashboard_proxy))
             .route(EGRESS_POLICY_REVOKE_PATH, post(dashboard_proxy))
+            .route(
+                HUMAN_PERSISTENT_SESSIONS_PATH,
+                get(dashboard_proxy).post(dashboard_proxy),
+            )
+            .route(HUMAN_PERSISTENT_SESSION_ITEM_ROUTE, get(dashboard_proxy))
+            .route(HUMAN_PERSISTENT_SESSION_EXEC_ROUTE, post(dashboard_proxy))
+            .route(
+                HUMAN_PERSISTENT_SESSION_CHECKPOINT_ROUTE,
+                post(dashboard_proxy),
+            )
+            .route(HUMAN_PERSISTENT_SESSION_DETACH_ROUTE, post(dashboard_proxy))
+            .route(HUMAN_PERSISTENT_SESSION_ATTACH_ROUTE, post(dashboard_proxy))
+            .route(HUMAN_PERSISTENT_SESSION_STOP_ROUTE, post(dashboard_proxy))
+            .route(HUMAN_PERSISTENT_SESSION_REVOKE_ROUTE, post(dashboard_proxy))
     } else {
         router
     };
@@ -2557,6 +2632,51 @@ const HUMAN_SESSION_STOP_ROUTE: &str = "/api/v1/human/owned/sessions/{session_id
 const EGRESS_POLICY_INSPECT_PATH: &str = "/api/v1/egress/policies/inspect";
 const EGRESS_POLICY_REPLACE_PATH: &str = "/api/v1/egress/policies/replace";
 const EGRESS_POLICY_REVOKE_PATH: &str = "/api/v1/egress/policies/revoke";
+const HUMAN_PERSISTENT_SESSIONS_PATH: &str = "/api/v1/human/persistent-sessions";
+const HUMAN_PERSISTENT_SESSION_ITEM_ROUTE: &str = "/api/v1/human/persistent-sessions/{session_id}";
+const HUMAN_PERSISTENT_SESSION_EXEC_ROUTE: &str =
+    "/api/v1/human/persistent-sessions/{session_id}/exec";
+const HUMAN_PERSISTENT_SESSION_CHECKPOINT_ROUTE: &str =
+    "/api/v1/human/persistent-sessions/{session_id}/checkpoint";
+const HUMAN_PERSISTENT_SESSION_DETACH_ROUTE: &str =
+    "/api/v1/human/persistent-sessions/{session_id}/detach";
+const HUMAN_PERSISTENT_SESSION_ATTACH_ROUTE: &str =
+    "/api/v1/human/persistent-sessions/{session_id}/attach";
+const HUMAN_PERSISTENT_SESSION_STOP_ROUTE: &str =
+    "/api/v1/human/persistent-sessions/{session_id}/stop";
+const HUMAN_PERSISTENT_SESSION_REVOKE_ROUTE: &str =
+    "/api/v1/human/persistent-sessions/{session_id}/revoke";
+
+#[derive(Clone, Copy)]
+enum DashboardPersistentSessionChange {
+    Create,
+    Exec,
+    Checkpoint,
+    Detach,
+    Attach,
+    Stop,
+    Revoke,
+}
+
+impl DashboardPersistentSessionChange {
+    fn from_path(path: &str) -> Option<Self> {
+        if path == HUMAN_PERSISTENT_SESSIONS_PATH {
+            return Some(Self::Create);
+        }
+        let rest = path.strip_prefix("/api/v1/human/persistent-sessions/")?;
+        let (id, action) = rest.split_once('/')?;
+        human::persistent_sessions::valid_persistent_session_id(id)?;
+        match action {
+            "exec" => Some(Self::Exec),
+            "checkpoint" => Some(Self::Checkpoint),
+            "detach" => Some(Self::Detach),
+            "attach" => Some(Self::Attach),
+            "stop" => Some(Self::Stop),
+            "revoke" => Some(Self::Revoke),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum DashboardSessionChange {
@@ -2613,6 +2733,7 @@ enum DashboardHumanChange<'a> {
     Session(DashboardSessionChange),
     ApprovalDecide,
     EgressPolicy,
+    PersistentSession(DashboardPersistentSessionChange),
 }
 
 async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> ApiResult<Response> {
@@ -2654,6 +2775,11 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
                 return Err(human::guard_telemetry::invalid_approval_decide_request());
             }
             DashboardHumanChange::ApprovalDecide
+        } else if let Some(ps_change) = DashboardPersistentSessionChange::from_path(path) {
+            if request.uri().query().is_some() {
+                return Err(human::persistent_sessions::invalid_persistent_session_request());
+            }
+            DashboardHumanChange::PersistentSession(ps_change)
         } else if matches!(
             path,
             EGRESS_POLICY_INSPECT_PATH | EGRESS_POLICY_REPLACE_PATH | EGRESS_POLICY_REVOKE_PATH
@@ -2697,6 +2823,7 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
             "/api/v1/human/admin/integrity",
             "/api/v1/human/admin/quota",
             "/api/v1/human/admin/usage",
+            HUMAN_PERSISTENT_SESSIONS_PATH,
         ]
         .contains(&path);
         let allowed = request.method() == "GET"
@@ -2708,6 +2835,9 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
                 || path == "/api/v1/human/stream" && human::owned_stream_query(request.uri())
                 || versioned_human
                     && human_dashboard_message_receipt(&canonical_path)
+                    && request.uri().query().is_none()
+                || versioned_human
+                    && human_dashboard_persistent_session_item(&canonical_path)
                     && request.uri().query().is_none()
                 || owned_session_read && request.uri().query().is_none());
         if !allowed {
@@ -2796,7 +2926,8 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
         Some(
             DashboardHumanChange::Session(_)
             | DashboardHumanChange::ApprovalDecide
-            | DashboardHumanChange::EgressPolicy,
+            | DashboardHumanChange::EgressPolicy
+            | DashboardHumanChange::PersistentSession(_),
         ) => {
             // The exact admitted path; a query was refused before admission.
             url.set_path(path);
@@ -2891,6 +3022,75 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
                 )
                 .await?
             }
+            DashboardHumanChange::PersistentSession(ps_change) => match ps_change {
+                DashboardPersistentSessionChange::Create
+                | DashboardPersistentSessionChange::Exec => {
+                    dashboard_json_change_body(
+                        request,
+                        human::persistent_sessions::PERSISTENT_SESSION_BODY_MAX_BYTES,
+                        human::persistent_sessions::invalid_persistent_session_request,
+                    )
+                    .await?
+                }
+                DashboardPersistentSessionChange::Revoke => {
+                    dashboard_json_change_body(
+                        request,
+                        human::persistent_sessions::PERSISTENT_SESSION_CONTROL_BODY_MAX_BYTES,
+                        human::persistent_sessions::invalid_persistent_session_request,
+                    )
+                    .await?
+                }
+                DashboardPersistentSessionChange::Stop => {
+                    let has_ct = request.headers().contains_key(header::CONTENT_TYPE);
+                    if has_ct {
+                        dashboard_json_change_body(
+                            request,
+                            human::persistent_sessions::PERSISTENT_SESSION_CONTROL_BODY_MAX_BYTES,
+                            human::persistent_sessions::invalid_persistent_session_request,
+                        )
+                        .await?
+                    } else {
+                        let raw = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            axum::body::to_bytes(
+                                request.into_body(),
+                                human::persistent_sessions::PERSISTENT_SESSION_CONTROL_BODY_MAX_BYTES,
+                            ),
+                        )
+                        .await
+                        .map_err(|_| human::persistent_sessions::invalid_persistent_session_request())?
+                        .map_err(|_| human::persistent_sessions::invalid_persistent_session_request())?;
+                        if !raw.is_empty() {
+                            return Err(
+                                human::persistent_sessions::invalid_persistent_session_request(),
+                            );
+                        }
+                        (axum::body::Bytes::from_static(b"{}"), json)
+                    }
+                }
+                DashboardPersistentSessionChange::Checkpoint
+                | DashboardPersistentSessionChange::Detach
+                | DashboardPersistentSessionChange::Attach => {
+                    let raw = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        axum::body::to_bytes(
+                            request.into_body(),
+                            human::persistent_sessions::PERSISTENT_SESSION_CONTROL_BODY_MAX_BYTES,
+                        ),
+                    )
+                    .await
+                    .map_err(|_| human::persistent_sessions::invalid_persistent_session_request())?
+                    .map_err(|_| {
+                        human::persistent_sessions::invalid_persistent_session_request()
+                    })?;
+                    if !raw.iter().all(u8::is_ascii_whitespace) {
+                        return Err(
+                            human::persistent_sessions::invalid_persistent_session_request(),
+                        );
+                    }
+                    (axum::body::Bytes::new(), json)
+                }
+            },
         };
         // Forward the exact change and its operation ID. The gateway rechecks
         // the bearer, selected context, stored subject and current authority.
@@ -2991,6 +3191,12 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
             v.clone(),
         );
     }
+    if let Some(v) = headers.get("x-aiguard-audit") {
+        response.headers_mut().insert(
+            header::HeaderName::from_static("x-aiguard-audit"),
+            v.clone(),
+        );
+    }
     Ok(response)
 }
 
@@ -3062,6 +3268,7 @@ fn human_dashboard_path(path: &str) -> bool {
         "/api/human/guard/telemetry",
         "/api/human/approvals",
         "/api/human/egress/policies",
+        "/api/human/persistent-sessions",
         "/api/human/export",
         "/api/human/stream",
     ]
@@ -3070,6 +3277,12 @@ fn human_dashboard_path(path: &str) -> bool {
         || human_dashboard_message_receipt(path)
         || human_dashboard_session_preparation(path)
         || human_dashboard_session_conversation(path)
+        || human_dashboard_persistent_session_item(path)
+}
+
+fn human_dashboard_persistent_session_item(path: &str) -> bool {
+    path.strip_prefix("/api/human/persistent-sessions/")
+        .is_some_and(|id| human::persistent_sessions::valid_persistent_session_id(id).is_some())
 }
 
 fn human_dashboard_event_detail(path: &str) -> bool {

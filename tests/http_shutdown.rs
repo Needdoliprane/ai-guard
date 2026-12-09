@@ -3,7 +3,9 @@
 mod support;
 
 use serde_json::Value;
-use std::{net::SocketAddr, path::Path, process::Stdio, time::Duration};
+use std::{
+    net::SocketAddr, os::unix::fs::PermissionsExt as _, path::Path, process::Stdio, time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
@@ -88,7 +90,14 @@ async fn start_gateway(dir: &tempfile::TempDir) -> (Service, String) {
         .unwrap()
         .trim()
         .to_owned();
-    let policy = Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/default.json");
+    let policy = dir.path().join("default-policy.json");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/default.json"),
+        &policy,
+    )
+    .expect("copy default policy into local tempdir");
+    std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o600))
+        .expect("set private permissions on local policy");
     let mut child = child_command();
     child
         .args([

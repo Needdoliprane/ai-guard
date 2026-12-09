@@ -89,7 +89,9 @@ struct PeerMeta {
 }
 
 /// Every key the lock format of npm writes for a flat entry and that format 1
-/// knows. `link`, `inBundle`, `extraneous` and any other key are refused.
+/// knows. `link`, `extraneous` and any other key are refused. `inBundle` is
+/// admitted ONLY for nested entries bundled inside a SHA-512 verified parent
+/// package that explicitly lists them in `bundleDependencies`.
 /// Keys whose field starts with `_` are admitted and not recorded.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -101,8 +103,7 @@ struct Entry {
     license: Option<String>,
     dev: Option<bool>,
     optional: Option<bool>,
-    /// Admitted only when absent or `false`: format 1 records an entry as dev,
-    /// optional, both or neither, and does not interpret this marking.
+    /// npm lockfile v3 shorthand meaning both `dev: true` and `optional: true`.
     dev_optional: Option<bool>,
     #[serde(rename = "peer")]
     _peer: Option<bool>,
@@ -117,6 +118,11 @@ struct Entry {
     _funding: Option<serde::de::IgnoredAny>,
     #[serde(rename = "deprecated")]
     _deprecated: Option<String>,
+    /// Upstream package workspace metadata copied by npm into registry entries
+    /// (refused on the root `""` entry and on top-level `LockFile`).
+    workspaces: Option<serde::de::IgnoredAny>,
+    bundle_dependencies: Option<Vec<String>>,
+    in_bundle: Option<bool>,
     has_install_script: Option<bool>,
     dependencies: Option<UniqueMap<String>>,
     optional_dependencies: Option<UniqueMap<String>>,
@@ -277,6 +283,7 @@ pub(super) fn parse(lock: &[u8], manifest: &[u8]) -> Result<PackageLock, LockRef
     }
     let mut root = None;
     let mut entries: Vec<(String, Entry)> = Vec::new();
+    let mut bundled_by_parent: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (key, entry) in file.packages.0 {
         if key.is_empty() {
             root = Some(entry);
@@ -288,7 +295,33 @@ pub(super) fn parse(lock: &[u8], manifest: &[u8]) -> Result<PackageLock, LockRef
                  workspace layouts are outside format 1"
             )));
         };
-        if name.contains("/node_modules/") || !valid_name(name) {
+        if let Some((parent, bundled)) = name.split_once("/node_modules/") {
+            if entry.in_bundle == Some(true)
+                && !parent.contains("/node_modules/")
+                && !bundled.contains("/node_modules/")
+                && valid_name(parent)
+                && valid_name(bundled)
+                && entry.resolved.is_none()
+                && entry.integrity.is_none()
+                && entry.name.as_deref().is_none_or(|named| named == bundled)
+            {
+                bundled_by_parent
+                    .entry(parent.to_owned())
+                    .or_default()
+                    .insert(bundled.to_owned());
+                continue;
+            }
+            return Err(refused(format!(
+                "package key {key:?} is nested or names no valid package; format 1 reads a \
+                 flat lock only"
+            )));
+        }
+        if entry.in_bundle == Some(true) {
+            return Err(refused(format!(
+                "package key {key:?} is marked inBundle outside a parent tarball"
+            )));
+        }
+        if !valid_name(name) {
             return Err(refused(format!(
                 "package key {key:?} is nested or names no valid package; format 1 reads a \
                  flat lock only"
@@ -304,6 +337,14 @@ pub(super) fn parse(lock: &[u8], manifest: &[u8]) -> Result<PackageLock, LockRef
     let Some(root) = root else {
         return Err(refused("the lock has no root package entry \"\""));
     };
+    if root.workspaces.is_some()
+        || root.bundle_dependencies.is_some()
+        || root.in_bundle == Some(true)
+    {
+        return Err(refused(
+            "the root entry declares workspaces or bundled entries; workspace layouts are outside format 1",
+        ));
+    }
     if root.name.as_deref() != Some(file.name.as_str())
         || root.version.as_deref() != Some(file.version.as_str())
     {
@@ -326,6 +367,29 @@ pub(super) fn parse(lock: &[u8], manifest: &[u8]) -> Result<PackageLock, LockRef
         .enumerate()
         .map(|(position, (name, _))| (name.clone(), position))
         .collect();
+    // Every `inBundle: true` child MUST belong to an existing SHA-512-verified flat parent
+    // that explicitly declares it in `bundleDependencies`.
+    for (parent, bundled_children) in &bundled_by_parent {
+        let Some(&parent_pos) = index.get(parent) else {
+            return Err(refused(format!(
+                "bundled child entries under {parent} have no flat parent entry"
+            )));
+        };
+        let declared: BTreeSet<&str> = entries[parent_pos]
+            .1
+            .bundle_dependencies
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        for child in bundled_children {
+            if !declared.contains(child.as_str()) {
+                return Err(refused(format!(
+                    "bundled child {child} under {parent} is not declared in bundleDependencies"
+                )));
+            }
+        }
+    }
     let resolve = |owner: &str, names: &[&str]| -> Result<Vec<usize>, LockRefusal> {
         let mut resolved = BTreeSet::new();
         for name in names {
@@ -361,18 +425,20 @@ pub(super) fn parse(lock: &[u8], manifest: &[u8]) -> Result<PackageLock, LockRef
                 "the integrity of {name} is not exactly one sha512-<base64> hash of 64 bytes"
             )));
         };
-        if entry.dev_optional == Some(true) {
-            return Err(refused(format!(
-                "package {name} is marked devOptional; format 1 records an entry as dev, \
-                 optional, both or neither and does not interpret this marking"
-            )));
-        }
+        let bundled_here = bundled_by_parent.get(name.as_str());
         let mut names: Vec<&str> = Vec::new();
         for map in [&entry.dependencies, &entry.optional_dependencies]
             .into_iter()
             .flatten()
         {
-            names.extend(map.0.iter().map(|(dependency, _)| dependency.as_str()));
+            for (dependency, _) in &map.0 {
+                if bundled_here.is_some_and(|set| set.contains(dependency.as_str()))
+                    && !index.contains_key(dependency.as_str())
+                {
+                    continue;
+                }
+                names.push(dependency.as_str());
+            }
         }
         let optional_peers: BTreeSet<&str> = entry
             .peer_dependencies_meta
@@ -394,14 +460,15 @@ pub(super) fn parse(lock: &[u8], manifest: &[u8]) -> Result<PackageLock, LockRef
                 )));
             }
         }
+        let dev_optional = entry.dev_optional == Some(true);
         packages.push(NpmPackage {
             name: name.clone(),
             version,
             resolved,
             sha512_hex: digest,
             license: entry.license.clone(),
-            dev: entry.dev == Some(true),
-            optional: entry.optional == Some(true),
+            dev: entry.dev == Some(true) || dev_optional,
+            optional: entry.optional == Some(true) || dev_optional,
             os: entry.os.clone().unwrap_or_default(),
             cpu: entry.cpu.clone().unwrap_or_default(),
             libc: entry.libc.clone().unwrap_or_default(),
