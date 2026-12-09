@@ -371,6 +371,19 @@ async fn wave2_capabilities_status_modes_and_rbac_scoping() {
             .any(|i| i["image"] == "registry.internal/custom-worker:1.2"
                 && i["source"] == "configured")
     );
+    assert!(
+        admin_caps["catalog"]["action_kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k["id"] == "network_connect"
+                && k["aliases"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a == "network_egress")),
+        "DEFECT-B5: catalog primary id must be network_connect with network_egress alias"
+    );
     assert_eq!(
         admin_caps["catalog"]["tenants"].as_array().unwrap().len(),
         1
@@ -778,13 +791,64 @@ async fn wave2_policy_simulator_actions_egress_preview_ssrf_and_kill_switch() {
             .any(|c| c["code"] == "EXCEEDS_TENANT_CEILING")
     );
 
+    // DEFECT-B3: Non-admin (personal_ctx) cannot probe arbitrary subject_key kill-switches (403)
+    // and never observes privileged kill-switch reasons on tenant emergency stops.
+    stack.state.kill_switch().activate(KillSwitchRecord {
+        revocation_id: "rev-wave2-subject-secret".into(),
+        scope: KillSwitchScope::Subject {
+            tenant_id: stack.tenant_id.clone(),
+            subject_kind: "agent".into(),
+            subject_key: "agent:other-secret-worker".into(),
+        },
+        reason: "secret-incident-subject-99".into(),
+        actor_id: "operator".into(),
+        revoked_at_ms: now as i64,
+    });
+    assert_eq!(
+        http.post(&sim_url)
+            .bearer_auth(&stack.admin_token)
+            .header("x-aiguard-context", &stack.personal_ctx)
+            .json(&json!({
+                "version": 1,
+                "kind": "action",
+                "action_kind": "file_read",
+                "target": "/workspace/README.md",
+                "subject_key": "agent:other-secret-worker"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    // Non-admin simulating own action without subject_key is unaffected by other subject's revocation
+    let personal_unaffected: Value = http
+        .post(&sim_url)
+        .bearer_auth(&stack.admin_token)
+        .header("x-aiguard-context", &stack.personal_ctx)
+        .json(&json!({"version":1,"kind":"action","action_kind":"file_read","target":"/workspace/README.md"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(personal_unaffected["verdict"], "allow");
+    assert!(
+        !personal_unaffected
+            .to_string()
+            .contains("secret-incident-subject-99")
+    );
+
     // Activate live kill-switch on tenant -> even local file_read is immediately DENIED
     stack.state.kill_switch().activate(KillSwitchRecord {
         revocation_id: "rev-wave2-test".into(),
         scope: KillSwitchScope::Tenant {
             tenant_id: stack.tenant_id.clone(),
         },
-        reason: "emergency stop test".into(),
+        reason: "emergency stop secret ticket 777".into(),
         actor_id: "operator".into(),
         revoked_at_ms: now as i64,
     });
@@ -803,6 +867,35 @@ async fn wave2_policy_simulator_actions_egress_preview_ssrf_and_kill_switch() {
         .unwrap();
     assert_eq!(ks_deny["verdict"], "deny");
     assert_eq!(ks_deny["reason_code"], "KILL_SWITCH_ACTIVE");
+    assert!(
+        ks_deny["summary_en"]
+            .as_str()
+            .unwrap()
+            .contains("emergency stop secret ticket 777")
+    );
+
+    // Non-admin still gets KILL_SWITCH_ACTIVE deny on tenant stop, WITHOUT privileged reason leak!
+    let personal_ks_deny: Value = http
+        .post(&sim_url)
+        .bearer_auth(&stack.admin_token)
+        .header("x-aiguard-context", &stack.personal_ctx)
+        .json(&json!({"version":1,"kind":"action","action_kind":"file_read","target":"/workspace/README.md"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(personal_ks_deny["verdict"], "deny");
+    assert_eq!(personal_ks_deny["reason_code"], "KILL_SWITCH_ACTIVE");
+    assert!(
+        !personal_ks_deny
+            .to_string()
+            .contains("emergency stop secret ticket 777"),
+        "non-admin simulate must never leak privileged kill-switch reason"
+    );
 }
 
 #[tokio::test]
@@ -986,26 +1079,27 @@ async fn wave2_policy_explain_zero_secret_deterministic_fallback_and_ai_revalida
                     );
                 }
                 let content = if n == 0 {
-                    // Hallucinated unsafe proposal with metadata IP & wildcard
+                    // Hallucinated unsafe proposal with metadata IP, wildcard, raw port 0 / empty host / bad protocol / bad TTL (DEFECT-B2)
                     json!({
                         "explanation_fr": "Explication IA locale.",
                         "explanation_en": "Local AI explanation.",
                         "proposed_destinations": [
                             {"host": "169.254.169.254", "port": 80, "protocol": "http"},
-                            {"host": "*.github.com", "port": 443, "protocol": "https"}
+                            {"host": "*.github.com", "port": 443, "protocol": "https"},
+                            {"host": "", "port": 0, "protocol": "ftp"}
                         ],
-                        "recommended_ttl_hours": 24
+                        "recommended_ttl_hours": 0
                     })
                     .to_string()
                 } else {
-                    // Clean safe proposal
+                    // Clean safe proposal replacing api.github.com with CRATES.IO using raw connect_tcp_opaque (DEFECT-B1 & B2)
                     json!({
-                        "explanation_fr": "Ajoutez api.github.com uniquement.",
-                        "explanation_en": "Add api.github.com only.",
+                        "explanation_fr": "Remplacez par crates.io uniquement.",
+                        "explanation_en": "Replace with crates.io only.",
                         "proposed_destinations": [
-                            {"host": "api.github.com", "port": 443, "protocol": "https"}
+                            {"host": "CRATES.IO", "port": 443, "protocol": "connect_tcp_opaque"}
                         ],
-                        "recommended_ttl_hours": 24
+                        "recommended_ttl_hours": 48
                     })
                     .to_string()
                 };
@@ -1082,8 +1176,36 @@ async fn wave2_policy_explain_zero_secret_deterministic_fallback_and_ai_revalida
         .collect();
     assert!(err_codes.contains(&"SSRF_FORBIDDEN_HOST"));
     assert!(err_codes.contains(&"WILDCARD_FORBIDDEN"));
+    assert!(err_codes.contains(&"INVALID_PORT"));
+    assert!(err_codes.contains(&"INVALID_PROTOCOL"));
+    assert!(err_codes.contains(&"INVALID_HOST"));
+    assert!(err_codes.contains(&"INVALID_TTL"));
+    // DEFECT-B1 & DEFECT-B2: Invalid AI proposals emit empty proposed_destinations/patch and drop invalid TTL=0
+    assert_eq!(
+        hallucinated["proposed_destinations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        hallucinated["proposed_patch"]["remove_hosts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        hallucinated["proposed_patch"]["add_destinations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(hallucinated["proposed_patch"]["recommended_ttl_hours"].is_null());
 
-    // Second call: AI proposes clean api.github.com:443 -> server re-validation passes!
+    // Second call: AI proposes CRATES.IO:443 (connect_tcp_opaque, 48h) replacing api.github.com:443 ->
+    // normalized to lowercase https AND proposed_patch matches the exact AI diff (DEFECT-B1 & B2)!
     let clean_ai: Value = http
         .post(format!("{}/api/v1/human/policy/explain", ai_stack.dash_url))
         .bearer_auth(&ai_stack.admin_token)
@@ -1092,7 +1214,7 @@ async fn wave2_policy_explain_zero_secret_deterministic_fallback_and_ai_revalida
             "version": 1,
             "mode": "egress_policy",
             "selector": "tenant",
-            "destinations": [{ "host": "https://api.github.com", "port": 443, "protocol": "https" }]
+            "destinations": [{ "host": "api.github.com", "port": 443, "protocol": "https" }]
         }))
         .send()
         .await
@@ -1105,7 +1227,101 @@ async fn wave2_policy_explain_zero_secret_deterministic_fallback_and_ai_revalida
     assert_eq!(clean_ai["source"], "ai_assistant");
     assert_eq!(clean_ai["auto_applied"], false);
     assert_eq!(clean_ai["server_validation"]["valid"], true);
+    assert_eq!(
+        clean_ai["proposed_destinations"],
+        json!([{"host": "crates.io", "port": 443, "protocol": "https"}])
+    );
+    assert_eq!(
+        clean_ai["proposed_patch"]["remove_hosts"],
+        json!(["api.github.com"])
+    );
+    assert_eq!(
+        clean_ai["proposed_patch"]["add_destinations"],
+        json!([{"host": "crates.io", "port": 443, "protocol": "https"}])
+    );
+    assert_eq!(clean_ai["proposed_patch"]["recommended_ttl_hours"], 48);
     assert_eq!(ai_hits.load(Ordering::SeqCst), 2);
+
+    // DEFECT-B4: Gateway enforces auth (401) + context (403) BEFORE query rejection (400);
+    // selector="tenant" with session_id -> 400; whitespace-only error_code never emits "".
+    for ep in [
+        "/api/v1/human/policy/simulate",
+        "/api/v1/human/policy/explain",
+    ] {
+        assert_eq!(
+            http.post(format!("{}{ep}?foo=bar", ai_stack.gw_url))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated query on {ep} must return 401 before 400"
+        );
+        assert_eq!(
+            http.post(format!("{}{ep}?foo=bar", ai_stack.gw_url))
+                .bearer_auth(&ai_stack.admin_token)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN,
+            "missing context with query on {ep} must return 403 before 400"
+        );
+        assert_eq!(
+            http.post(format!("{}{ep}?foo=bar", ai_stack.gw_url))
+                .bearer_auth(&ai_stack.admin_token)
+                .header("x-aiguard-context", &ai_stack.admin_ctx)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "authenticated query with valid context on {ep} must return 400"
+        );
+    }
+    assert_eq!(
+        http.post(format!("{}/api/v1/human/policy/explain", stack.dash_url))
+            .bearer_auth(&stack.admin_token)
+            .header("x-aiguard-context", &stack.admin_ctx)
+            .json(&json!({
+                "version": 1,
+                "mode": "egress_policy",
+                "selector": "tenant",
+                "session_id": Uuid::new_v4().to_string(),
+                "destinations": []
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    for (mode, expected_code) in [
+        ("action_denial", "POLICY_DENY"),
+        ("general_error", "GENERAL_POLICY_ERROR"),
+    ] {
+        let ws_code_resp: Value = http
+            .post(format!("{}/api/v1/human/policy/explain", stack.dash_url))
+            .bearer_auth(&stack.admin_token)
+            .header("x-aiguard-context", &stack.admin_ctx)
+            .json(&json!({
+                "version": 1,
+                "mode": mode,
+                "error_code": "   "
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ws_code_resp["root_causes"][0]["code"], expected_code);
+    }
 
     // Third call: AI upstream returns HTTP 500 -> graceful honest deterministic fallback!
     let fallback_ai: Value = http

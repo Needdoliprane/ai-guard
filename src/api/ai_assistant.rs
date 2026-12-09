@@ -407,14 +407,11 @@ impl AiAssistantClient {
             check_no_sensitive_text(&dest.protocol, redactor)
                 .map_err(|_| AiAssistantError::InvalidResponse)?;
         }
-        let recommended_ttl_hours = parsed
-            .recommended_ttl_hours
-            .filter(|hours| (1..=8_760).contains(hours));
         Ok(AiAssistantProposal {
             explanation_fr: exp_fr,
             explanation_en: exp_en,
             proposed_destinations: parsed.proposed_destinations,
-            recommended_ttl_hours,
+            recommended_ttl_hours: parsed.recommended_ttl_hours,
         })
     }
 }

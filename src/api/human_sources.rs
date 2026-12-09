@@ -1129,26 +1129,16 @@ impl OwnedHumanGateway {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn human_policy_context_snapshot(
         &self,
         index: usize,
         store: &Store,
         scope: &AuthorizedScopeV1,
-        session_id: Option<&str>,
-        require_tenant_admin_egress: bool,
-        include_active_sessions: bool,
+        query: crate::audit::human::policy_tools::PolicyContextSnapshotQuery<'_>,
         redactor: &Redactor,
     ) -> ApiResult<crate::audit::human::policy_tools::PolicyToolStoreContextV1> {
         self.read(index, store, |access| {
-            store.modern_human_policy_context_snapshot(
-                access,
-                scope,
-                session_id,
-                require_tenant_admin_egress,
-                include_active_sessions,
-                redactor,
-            )
+            store.modern_human_policy_context_snapshot(access, scope, query, redactor)
         })
     }
 
@@ -2849,9 +2839,12 @@ pub(super) async fn route_gate(
                         | HUMAN_SESSION_STOP_PATH
                         | HUMAN_SESSION_MESSAGE_SEND_PATH
                         | HUMAN_APPROVAL_DECIDE_PATH
-                        | HUMAN_POLICY_SIMULATE_PATH
-                        | HUMAN_POLICY_EXPLAIN_PATH
                 )
+            )
+        || request.method() == "POST"
+            && matches!(
+                template,
+                Some(HUMAN_POLICY_SIMULATE_PATH | HUMAN_POLICY_EXPLAIN_PATH)
             )
         || request.method() == "GET"
             && request.uri().query().is_none()

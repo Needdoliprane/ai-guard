@@ -158,6 +158,14 @@ fn session_permitted_for_scope(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PolicyContextSnapshotQuery<'a> {
+    pub session_id: Option<&'a str>,
+    pub require_tenant_admin_egress: bool,
+    pub include_active_sessions: bool,
+    pub require_admin_subject_lookup: bool,
+}
+
 impl Store {
     pub(crate) fn modern_human_capabilities_snapshot(
         &self,
@@ -197,11 +205,15 @@ impl Store {
         &self,
         access: &HumanSourceAccess<'_>,
         scope: &AuthorizedScopeV1,
-        session_id: Option<&str>,
-        require_tenant_admin_egress: bool,
-        include_active_sessions: bool,
+        query: PolicyContextSnapshotQuery<'_>,
         redactor: &Redactor,
     ) -> anyhow::Result<PolicyToolStoreContextV1> {
+        let PolicyContextSnapshotQuery {
+            session_id,
+            require_tenant_admin_egress,
+            include_active_sessions,
+            require_admin_subject_lookup,
+        } = query;
         self.with_modern_read(access, |tx| {
             identity::require_human_read(tx)?;
             let current = identity::revalidate_scope_checked(tx, scope, &self.tenant_id)?;
@@ -213,6 +225,9 @@ impl Store {
                     || current.has_capability(HumanCapabilityV1::ReadTenantMetadata));
 
             if require_tenant_admin_egress && !admin_egress_read {
+                return Err(IdentityFailureV1::PermissionDenied.into());
+            }
+            if require_admin_subject_lookup && !is_admin {
                 return Err(IdentityFailureV1::PermissionDenied.into());
             }
 
@@ -262,61 +277,88 @@ impl Store {
 
             let mut durable_kill_switches = Vec::new();
             if table_exists(tx, "guard_v1_revocations")? {
-                let mut stmt = tx.prepare(
-                    "SELECT revocation_id, subject_kind, subject_key, scope, project_id,
-                            reason, actor_id, revoked_at_ms
-                       FROM guard_v1_revocations
-                      ORDER BY revoked_at_ms DESC
-                      LIMIT 256",
-                )?;
-                let mut rows = stmt.query([])?;
-                while let Some(row) = rows.next()? {
-                    let revocation_id: String = row.get(0)?;
-                    let subject_kind: String = row.get(1)?;
-                    let subject_key: String = row.get(2)?;
-                    let scope_raw: String = row.get(3)?;
-                    let project_id: Option<String> = row.get(4)?;
-                    let reason: String = row.get(5)?;
-                    let actor_id: String = row.get(6)?;
-                    let revoked_at_ms: i64 = row.get(7)?;
-                    let ks_scope = if scope_raw == "project"
-                        && let Some(pid) = project_id
-                    {
-                        crate::guard_v1::kill_switch::KillSwitchScope::ProjectSubject {
-                            tenant_id: self.tenant_id.clone(),
-                            project_id: pid,
-                            subject_kind,
-                            subject_key,
-                        }
-                    } else if subject_kind == "tenant"
-                        && subject_key == format!("tenant:{}", self.tenant_id)
-                    {
-                        crate::guard_v1::kill_switch::KillSwitchScope::Tenant {
-                            tenant_id: self.tenant_id.clone(),
-                        }
-                    } else if subject_kind == "mission"
-                        && let Some(mid) = subject_key
-                            .strip_prefix("mission:")
-                            .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
-                    {
-                        crate::guard_v1::kill_switch::KillSwitchScope::Mission {
-                            tenant_id: self.tenant_id.clone(),
-                            mission_id: mid,
-                        }
-                    } else {
-                        crate::guard_v1::kill_switch::KillSwitchScope::Subject {
-                            tenant_id: self.tenant_id.clone(),
-                            subject_kind,
-                            subject_key,
-                        }
-                    };
-                    durable_kill_switches.push(KillSwitchRecord {
-                        revocation_id,
-                        scope: ks_scope,
-                        reason,
-                        actor_id,
-                        revoked_at_ms,
-                    });
+                if is_admin {
+                    let mut stmt = tx.prepare(
+                        "SELECT revocation_id, subject_kind, subject_key, scope, project_id,
+                                reason, actor_id, revoked_at_ms
+                           FROM guard_v1_revocations
+                          ORDER BY revoked_at_ms DESC
+                          LIMIT 256",
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        let revocation_id: String = row.get(0)?;
+                        let subject_kind: String = row.get(1)?;
+                        let subject_key: String = row.get(2)?;
+                        let scope_raw: String = row.get(3)?;
+                        let project_id: Option<String> = row.get(4)?;
+                        let reason: String = row.get(5)?;
+                        let actor_id: String = row.get(6)?;
+                        let revoked_at_ms: i64 = row.get(7)?;
+                        let ks_scope = if scope_raw == "project"
+                            && let Some(pid) = project_id
+                        {
+                            crate::guard_v1::kill_switch::KillSwitchScope::ProjectSubject {
+                                tenant_id: self.tenant_id.clone(),
+                                project_id: pid,
+                                subject_kind,
+                                subject_key,
+                            }
+                        } else if subject_kind == "tenant"
+                            && subject_key == format!("tenant:{}", self.tenant_id)
+                        {
+                            crate::guard_v1::kill_switch::KillSwitchScope::Tenant {
+                                tenant_id: self.tenant_id.clone(),
+                            }
+                        } else if subject_kind == "mission"
+                            && let Some(mid) = subject_key
+                                .strip_prefix("mission:")
+                                .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+                        {
+                            crate::guard_v1::kill_switch::KillSwitchScope::Mission {
+                                tenant_id: self.tenant_id.clone(),
+                                mission_id: mid,
+                            }
+                        } else {
+                            crate::guard_v1::kill_switch::KillSwitchScope::Subject {
+                                tenant_id: self.tenant_id.clone(),
+                                subject_kind,
+                                subject_key,
+                            }
+                        };
+                        durable_kill_switches.push(KillSwitchRecord {
+                            revocation_id,
+                            scope: ks_scope,
+                            reason,
+                            actor_id,
+                            revoked_at_ms,
+                        });
+                    }
+                } else {
+                    // Non-admin callers only observe tenant-wide emergency stops (never other
+                    // subjects' revocations or privileged operator reasons).
+                    let tenant_subject_key = format!("tenant:{}", self.tenant_id);
+                    let mut stmt = tx.prepare(
+                        "SELECT revocation_id, revoked_at_ms
+                           FROM guard_v1_revocations
+                          WHERE subject_kind = 'tenant' AND subject_key = ?1
+                          ORDER BY revoked_at_ms DESC
+                          LIMIT 16",
+                    )?;
+                    let mut rows = stmt.query([&tenant_subject_key])?;
+                    while let Some(row) = rows.next()? {
+                        let revocation_id: String = row.get(0)?;
+                        let revoked_at_ms: i64 = row.get(1)?;
+                        durable_kill_switches.push(KillSwitchRecord {
+                            revocation_id,
+                            scope: crate::guard_v1::kill_switch::KillSwitchScope::Tenant {
+                                tenant_id: self.tenant_id.clone(),
+                            },
+                            reason: String::new(),
+                            actor_id: String::new(),
+                            revoked_at_ms,
+                        });
+                    }
                 }
             }
 

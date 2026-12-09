@@ -16,7 +16,9 @@
 use super::*;
 use crate::{
     api::ai_assistant::AiProposedDestination,
-    audit::human::policy_tools::{PolicyToolStoreContextV1, StoredEgressPolicySnapshotV1},
+    audit::human::policy_tools::{
+        PolicyContextSnapshotQuery, PolicyToolStoreContextV1, StoredEgressPolicySnapshotV1,
+    },
     build_identity::DeploymentMode,
     egress::{Authority, AuthorityError, EgressTransport},
     guard_v1::{
@@ -754,8 +756,8 @@ fn build_action_kinds() -> Vec<CatalogActionKindV1> {
             example_target: "cargo test",
         },
         CatalogActionKindV1 {
-            id: "network_egress",
-            aliases: vec!["network_connect"],
+            id: "network_connect",
+            aliases: vec!["network_egress"],
             label_fr: "Connexion réseau sortante",
             label_en: "Outbound network connection",
             target_kind: "host_port",
@@ -1471,6 +1473,7 @@ fn matches_kill_switch(
     tenant_id: &str,
     session_id: Option<&str>,
     subject_key: Option<&str>,
+    is_admin: bool,
 ) -> bool {
     match &record.scope {
         KillSwitchScope::Tenant { tenant_id: t } => t == tenant_id,
@@ -1488,12 +1491,13 @@ fn matches_kill_switch(
             tenant_id: t,
             subject_key: sk,
             ..
-        } => t == tenant_id && subject_key.is_some_and(|req_sk| req_sk == sk),
+        } => is_admin && t == tenant_id && subject_key.is_some_and(|req_sk| req_sk == sk),
         KillSwitchScope::Mission {
             tenant_id: t,
             mission_id,
         } => {
-            t == tenant_id
+            is_admin
+                && t == tenant_id
                 && subject_key.is_some_and(|req_sk| req_sk == format!("mission:{mission_id}"))
         }
     }
@@ -1553,7 +1557,7 @@ fn evaluate_action_dry_run(
     }
     if let Some(active_ks) = all_kill_switches
         .into_iter()
-        .find(|ks| matches_kill_switch(ks, tenant_id, session_id, subject_key))
+        .find(|ks| matches_kill_switch(ks, tenant_id, session_id, subject_key, store_ctx.is_admin))
     {
         checks.push(PolicySimulationCheckV1 {
             layer: "kill_switch",
@@ -1562,17 +1566,29 @@ fn evaluate_action_dry_run(
             message_fr: "Un arrêt d'urgence actif bloque immédiatement cette action.".into(),
             message_en: "An active emergency stop immediately blocks this action.".into(),
         });
+        let (summary_fr, summary_en) = if store_ctx.is_admin && !active_ks.reason.trim().is_empty()
+        {
+            (
+                format!(
+                    "Action refusée : un arrêt d'urgence actif bloque le périmètre ({}).",
+                    active_ks.reason
+                ),
+                format!(
+                    "Action denied: an active emergency stop blocks this scope ({}).",
+                    active_ks.reason
+                ),
+            )
+        } else {
+            (
+                "Action refusée : un arrêt d'urgence actif bloque ce périmètre.".into(),
+                "Action denied: an active emergency stop blocks this scope.".into(),
+            )
+        };
         return Some(ActionSimulationOutput {
             verdict: "deny",
             reason_code: "KILL_SWITCH_ACTIVE".into(),
-            summary_fr: format!(
-                "Action refusée : un arrêt d'urgence actif bloque le périmètre ({}).",
-                active_ks.reason
-            ),
-            summary_en: format!(
-                "Action denied: an active emergency stop blocks this scope ({}).",
-                active_ks.reason
-            ),
+            summary_fr,
+            summary_en,
             checks,
             conflicts,
             normalized_destinations,
@@ -2089,33 +2105,38 @@ pub(super) async fn simulate(
     request: Request,
 ) -> ApiResult<Json<PolicySimulateResponseV1>> {
     let (mut parts, body) = request.into_parts();
-    if parts.uri.query().is_some() {
-        return Err(invalid_policy_tool_request());
-    }
     let proof = VerifiedHuman::from_request_parts(&mut parts, &state).await?;
     let headers = parts.headers.clone();
 
     // Pre-body authorization check: missing/revoked context fails closed before polling body.
     let preflight_redactor = preflight_human_context(&state, &proof, &headers).await?;
+    if parts.uri.query().is_some() {
+        return Err(invalid_policy_tool_request());
+    }
 
     let raw_value = read_bounded_json_value(parts, body).await?;
     let parsed = parse_simulate_request(raw_value)?;
 
     // Zero-secret scan on all user-supplied text fields.
-    let (session_id, require_tenant_admin_egress, include_active_sessions) = match &parsed {
+    let (
+        session_id,
+        require_tenant_admin_egress,
+        include_active_sessions,
+        require_admin_subject_lookup,
+    ) = match &parsed {
         ParsedSimulateRequestV1::Action(req) => {
             check_secret_free_str(&req.action_kind, &preflight_redactor)?;
             check_secret_free_str(&req.target, &preflight_redactor)?;
             check_secret_free_opt(req.verb.as_deref(), &preflight_redactor)?;
             check_secret_free_opt(req.subject_key.as_deref(), &preflight_redactor)?;
             let sid = validate_optional_session_id(req.session_id.as_deref())?;
-            (sid, false, false)
+            (sid, false, false, req.subject_key.is_some())
         }
         ParsedSimulateRequestV1::EgressPreview(req) => {
             check_secret_free_destinations(&req.destinations, &preflight_redactor)?;
             let sid = validate_optional_session_id(req.session_id.as_deref())?;
             let is_tenant = req.selector == "tenant";
-            (sid, is_tenant, is_tenant)
+            (sid, is_tenant, is_tenant, false)
         }
     };
 
@@ -2132,9 +2153,12 @@ pub(super) async fn simulate(
             index,
             store,
             &scope,
-            session_id.as_deref(),
-            require_tenant_admin_egress,
-            include_active_sessions,
+            PolicyContextSnapshotQuery {
+                session_id: session_id.as_deref(),
+                require_tenant_admin_egress,
+                include_active_sessions,
+                require_admin_subject_lookup,
+            },
             &proof.redactor,
         )?;
 
@@ -2264,11 +2288,7 @@ struct DeterministicAnalysis {
     explanation_en: String,
     root_causes: Vec<ExplainRootCauseV1>,
     proposed_destinations: Vec<PolicyDestinationDtoV1>,
-    remove_hosts: Vec<String>,
-    add_destinations: Vec<PolicyDestinationDtoV1>,
     recommended_ttl_hours: Option<u32>,
-    patch_summary_fr: String,
-    patch_summary_en: String,
 }
 
 fn deterministic_explain(
@@ -2284,8 +2304,6 @@ fn deterministic_explain(
 ) -> DeterministicAnalysis {
     let mut root_causes = Vec::new();
     let mut proposed_destinations = Vec::new();
-    let mut remove_hosts = Vec::new();
-    let mut add_destinations = Vec::new();
     let mut seen: BTreeSet<(String, u16)> = BTreeSet::new();
 
     match req.mode.as_str() {
@@ -2314,7 +2332,7 @@ fn deterministic_explain(
             // drop SSRF/private/wildcard/IP literals and duplicates, fix port 0 -> 443.
             for dest in input_dests.iter().take(MAX_POLICY_DESTINATIONS) {
                 let raw_host = dest.host.trim();
-                let (candidate_host, extracted_port, had_scheme) = extract_host_and_port_candidate(
+                let (candidate_host, extracted_port, _) = extract_host_and_port_candidate(
                     raw_host,
                     if dest.port == 0 { 443 } else { dest.port },
                 );
@@ -2324,9 +2342,6 @@ fn deterministic_explain(
                     || is_ssrf_sensitive_host(bare)
                     || bare.parse::<IpAddr>().is_ok()
                 {
-                    if !raw_host.is_empty() && !remove_hosts.iter().any(|h| h == raw_host) {
-                        remove_hosts.push(raw_host.to_owned());
-                    }
                     continue;
                 }
                 let port = if dest.port == 0 {
@@ -2342,26 +2357,15 @@ fn deterministic_explain(
                             tp.is_active_at(now_ms) && tp.allows(authority.name(), authority.port())
                         });
                     if !allowed_by_ceiling {
-                        if !remove_hosts.iter().any(|h| h == raw_host) {
-                            remove_hosts.push(raw_host.to_owned());
-                        }
                         continue;
                     }
                     if seen.insert((authority.name().to_owned(), authority.port())) {
-                        let clean = PolicyDestinationDtoV1 {
+                        proposed_destinations.push(PolicyDestinationDtoV1 {
                             host: authority.name().to_owned(),
                             port: authority.port(),
                             protocol: protocol_for_port(authority.port()).to_owned(),
-                        };
-                        if had_scheme || dest.port == 0 {
-                            add_destinations.push(clean.clone());
-                        }
-                        proposed_destinations.push(clean);
-                    } else if !remove_hosts.iter().any(|h| h == raw_host) {
-                        remove_hosts.push(raw_host.to_owned());
+                        });
                     }
-                } else if !raw_host.is_empty() && !remove_hosts.iter().any(|h| h == raw_host) {
-                    remove_hosts.push(raw_host.to_owned());
                 }
             }
 
@@ -2391,42 +2395,21 @@ fn deterministic_explain(
                     ),
                 )
             };
-            let patch_summary_fr = if remove_hosts.is_empty() && add_destinations.is_empty() {
-                "Aucune modification de destination nécessaire.".into()
-            } else {
-                format!(
-                    "Retirer {} entrée(s) invalide(s) et conserver {} destination(s) publique(s) validée(s).",
-                    remove_hosts.len(),
-                    proposed_destinations.len()
-                )
-            };
-            let patch_summary_en = if remove_hosts.is_empty() && add_destinations.is_empty() {
-                "No destination modifications required.".into()
-            } else {
-                format!(
-                    "Remove {} invalid entr(ies) and keep {} verified public destination(s).",
-                    remove_hosts.len(),
-                    proposed_destinations.len()
-                )
-            };
             DeterministicAnalysis {
                 explanation_fr,
                 explanation_en,
                 root_causes,
                 proposed_destinations,
-                remove_hosts,
-                add_destinations,
                 recommended_ttl_hours: recommended_ttl,
-                patch_summary_fr,
-                patch_summary_en,
             }
         }
         "action_denial" => {
             let code = req
                 .error_code
                 .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or("POLICY_DENY")
-                .trim()
                 .to_owned();
             let target = req.target.as_deref().unwrap_or("").trim();
             let action_kind = req.action_kind.as_deref().unwrap_or("");
@@ -2532,46 +2515,31 @@ fn deterministic_explain(
                         }
                     }
                     if seen.insert((candidate.host.clone(), candidate.port)) {
-                        add_destinations.push(candidate.clone());
                         proposed_destinations.push(candidate);
                     }
                 }
             }
 
-            let patch_summary_fr = if add_destinations.is_empty() {
-                "Aucune modification de politique proposée : ce blocage doit être conservé.".into()
+            let recommended_ttl_hours = if proposed_destinations.is_empty() {
+                None
             } else {
-                format!(
-                    "Ajouter explicitement {}:{} (TTL recommandé 24 h) si cette destination est approuvée.",
-                    add_destinations[0].host, add_destinations[0].port
-                )
-            };
-            let patch_summary_en = if add_destinations.is_empty() {
-                "No policy patch proposed: this block should remain enforced.".into()
-            } else {
-                format!(
-                    "Explicitly add {}:{} (recommended 24h TTL) if this destination is approved.",
-                    add_destinations[0].host, add_destinations[0].port
-                )
+                Some(24)
             };
             DeterministicAnalysis {
                 explanation_fr,
                 explanation_en,
                 root_causes,
                 proposed_destinations,
-                remove_hosts,
-                add_destinations,
-                recommended_ttl_hours: Some(24),
-                patch_summary_fr,
-                patch_summary_en,
+                recommended_ttl_hours,
             }
         }
         _ => {
             let code = req
                 .error_code
                 .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or("GENERAL_POLICY_ERROR")
-                .trim()
                 .to_owned();
             root_causes.push(ExplainRootCauseV1 {
                 code,
@@ -2583,11 +2551,7 @@ fn deterministic_explain(
                 explanation_en: "Review the highlighted fields, ensure exact DNS hostnames (without URL schemes or wildcards), and verify your active context permissions.".into(),
                 root_causes,
                 proposed_destinations,
-                remove_hosts,
-                add_destinations,
                 recommended_ttl_hours: None,
-                patch_summary_fr: "Aucune modification automatique proposée.".into(),
-                patch_summary_en: "No automatic policy change proposed.".into(),
             }
         }
     }
@@ -2597,19 +2561,129 @@ fn deterministic_explain(
 // Handler 3 — POST /api/v1/human/policy/explain (Opt-In, Zero-Secret, Re-Validated)
 // ============================================================================
 
+const MAX_EXPLAIN_RECOMMENDED_TTL_HOURS: u32 = 720;
+
+fn build_proposed_patch_from_diff(
+    mode: &str,
+    baseline: &[PolicyDestinationDtoV1],
+    final_destinations: &[PolicyDestinationDtoV1],
+    recommended_ttl_hours: Option<u32>,
+    server_valid: bool,
+) -> ExplainProposedPatchV1 {
+    if !server_valid {
+        return ExplainProposedPatchV1 {
+            remove_hosts: Vec::new(),
+            add_destinations: Vec::new(),
+            recommended_ttl_hours,
+            summary_fr: "Proposition rejetée par la validation serveur : aucune modification ne peut être appliquée.".into(),
+            summary_en: "Proposal rejected by server-side validation: no changes can be applied.".into(),
+        };
+    }
+
+    let final_set: BTreeSet<(String, u16)> = final_destinations
+        .iter()
+        .map(|d| (d.host.clone(), d.port))
+        .collect();
+    let mut valid_baseline_kept: BTreeSet<(String, u16)> = BTreeSet::new();
+    let mut remove_hosts: Vec<String> = Vec::new();
+
+    for orig in baseline.iter().take(MAX_POLICY_DESTINATIONS) {
+        let raw_host = orig.host.trim();
+        let exact_valid_kept = !raw_host.is_empty()
+            && orig.port != 0
+            && !raw_host.contains("://")
+            && !raw_host.contains('/')
+            && !raw_host.contains('?')
+            && !raw_host.contains('*')
+            && !is_ssrf_sensitive_host(raw_host.trim_matches(['[', ']']))
+            && raw_host.trim_matches(['[', ']']).parse::<IpAddr>().is_err()
+            && Authority::new(raw_host, orig.port, EgressTransport::ConnectTcpOpaque)
+                .ok()
+                .is_some_and(|auth| {
+                    let key = (auth.name().to_owned(), auth.port());
+                    final_set.contains(&key) && valid_baseline_kept.insert(key)
+                });
+        if !exact_valid_kept
+            && !raw_host.is_empty()
+            && raw_host.len() <= 253
+            && !remove_hosts.iter().any(|h| h == raw_host)
+        {
+            remove_hosts.push(raw_host.to_owned());
+        }
+    }
+
+    let mut add_destinations: Vec<PolicyDestinationDtoV1> = Vec::new();
+    for dest in final_destinations {
+        if !valid_baseline_kept.contains(&(dest.host.clone(), dest.port)) {
+            add_destinations.push(dest.clone());
+        }
+    }
+
+    let (summary_fr, summary_en) = if remove_hosts.is_empty() && add_destinations.is_empty() {
+        match mode {
+            "action_denial" => (
+                "Aucune modification de politique proposée : ce blocage doit être conservé.".into(),
+                "No policy patch proposed: this block should remain enforced.".into(),
+            ),
+            "general_error" => (
+                "Aucune modification automatique proposée.".into(),
+                "No automatic policy change proposed.".into(),
+            ),
+            _ => (
+                "Aucune modification de destination nécessaire.".into(),
+                "No destination modifications required.".into(),
+            ),
+        }
+    } else if remove_hosts.is_empty() && add_destinations.len() == 1 {
+        (
+            format!(
+                "Ajouter explicitement {}:{} (revalidé côté serveur) si cette destination est approuvée.",
+                add_destinations[0].host, add_destinations[0].port
+            ),
+            format!(
+                "Explicitly add {}:{} (server-validated) if this destination is approved.",
+                add_destinations[0].host, add_destinations[0].port
+            ),
+        )
+    } else {
+        (
+            format!(
+                "Retirer {} entrée(s) et appliquer {} destination(s) ajoutée(s) ({} destination(s) validée(s) au total).",
+                remove_hosts.len(),
+                add_destinations.len(),
+                final_destinations.len()
+            ),
+            format!(
+                "Remove {} entr(ies) and add {} destination(s) ({} verified destination(s) total).",
+                remove_hosts.len(),
+                add_destinations.len(),
+                final_destinations.len()
+            ),
+        )
+    };
+
+    ExplainProposedPatchV1 {
+        remove_hosts,
+        add_destinations,
+        recommended_ttl_hours,
+        summary_fr,
+        summary_en,
+    }
+}
+
 pub(super) async fn explain(
     State(state): State<GatewayState>,
     request: Request,
 ) -> ApiResult<Json<PolicyExplainResponseV1>> {
     let (mut parts, body) = request.into_parts();
-    if parts.uri.query().is_some() {
-        return Err(invalid_policy_tool_request());
-    }
     let proof = VerifiedHuman::from_request_parts(&mut parts, &state).await?;
     let headers = parts.headers.clone();
 
-    // Pre-body authorization check before polling the body.
+    // Pre-body authorization check before polling the body or rejecting malformed queries.
     let preflight_redactor = preflight_human_context(&state, &proof, &headers).await?;
+    if parts.uri.query().is_some() {
+        return Err(invalid_policy_tool_request());
+    }
 
     let raw_value = read_bounded_json_value(parts, body).await?;
     let req: PolicyExplainRequestV1 =
@@ -2647,7 +2721,10 @@ pub(super) async fn explain(
 
     let selector = req.selector.as_deref().unwrap_or("tenant").to_owned();
     let session_id = validate_optional_session_id(req.session_id.as_deref())?;
-    if selector == "session" && session_id.is_none() && req.mode == "egress_policy" {
+    if req.mode == "egress_policy"
+        && ((selector == "session" && session_id.is_none())
+            || (selector == "tenant" && session_id.is_some()))
+    {
         return Err(invalid_policy_tool_request());
     }
 
@@ -2680,9 +2757,12 @@ pub(super) async fn explain(
                 index,
                 store,
                 &scope,
-                sid_for_read.as_deref(),
-                require_tenant_admin_egress,
-                include_active_sessions,
+                PolicyContextSnapshotQuery {
+                    session_id: sid_for_read.as_deref(),
+                    require_tenant_admin_egress,
+                    include_active_sessions,
+                    require_admin_subject_lookup: false,
+                },
                 &proof.redactor,
             )?;
             let redactor = store.redactor_union(&proof.redactor);
@@ -2712,8 +2792,8 @@ pub(super) async fn explain(
     let mut provider_label: Option<String> = None;
     let mut explanation_fr = det.explanation_fr;
     let mut explanation_en = det.explanation_en;
-    let mut proposed_destinations = det.proposed_destinations;
-    let mut recommended_ttl_hours = det.recommended_ttl_hours;
+    let mut candidate_destinations = det.proposed_destinations;
+    let mut candidate_ttl_hours = det.recommended_ttl_hours;
     let mut extra_warnings: Vec<PolicyConflictV1> = Vec::new();
 
     // Step 3: If an opt-in AI assistant is explicitly configured, invoke it with
@@ -2740,7 +2820,7 @@ pub(super) async fn explain(
                 provider_label = Some(assistant.provider_label());
                 explanation_fr = ai_proposal.explanation_fr;
                 explanation_en = ai_proposal.explanation_en;
-                proposed_destinations = ai_proposal
+                candidate_destinations = ai_proposal
                     .proposed_destinations
                     .into_iter()
                     .map(|d: AiProposedDestination| PolicyDestinationDtoV1 {
@@ -2750,7 +2830,7 @@ pub(super) async fn explain(
                     })
                     .collect();
                 if let Some(ttl) = ai_proposal.recommended_ttl_hours {
-                    recommended_ttl_hours = Some(ttl);
+                    candidate_ttl_hours = Some(ttl);
                 }
             }
             Err(_) => {
@@ -2771,11 +2851,15 @@ pub(super) async fn explain(
     // (whether produced by AI assistant or deterministic analyzer!).
     let mut errors = Vec::new();
     let mut warnings = extra_warnings;
-    if req.mode == "egress_policy" || !proposed_destinations.is_empty() {
+    let mut validated_normalized: Vec<PolicyDestinationDtoV1> = Vec::new();
+    if req.mode == "egress_policy"
+        || !candidate_destinations.is_empty()
+        || candidate_ttl_hours.is_some()
+    {
         let revalidation = validate_egress_preview(EgressPreviewInput {
             selector: &selector,
-            destinations: &proposed_destinations,
-            ttl_hours: recommended_ttl_hours,
+            destinations: &candidate_destinations,
+            ttl_hours: candidate_ttl_hours,
             not_before_ms: None,
             expires_at_ms: None,
             now_ms,
@@ -2788,12 +2872,57 @@ pub(super) async fn explain(
                 ConflictSeverityV1::Warning => warnings.push(conflict),
             }
         }
+        validated_normalized = revalidation.normalized_destinations;
     }
+    let server_valid = errors.is_empty();
     let server_validation = ServerValidationReportV1 {
-        valid: errors.is_empty(),
+        valid: server_valid,
         errors,
         warnings,
     };
+
+    // Never forward raw/unnormalized AI destinations (empty host, port 0, unknown protocol)
+    // or out-of-range TTLs into the closed wire DTO; emit only validated normalized entries.
+    let final_proposed_destinations = if server_valid {
+        validated_normalized
+    } else {
+        Vec::new()
+    };
+    let final_recommended_ttl_hours =
+        candidate_ttl_hours.filter(|hours| (1..=MAX_EXPLAIN_RECOMMENDED_TTL_HOURS).contains(hours));
+
+    let baseline_destinations: Vec<PolicyDestinationDtoV1> = match req.mode.as_str() {
+        "egress_policy" => req.destinations.clone().unwrap_or_default(),
+        "action_denial"
+            if !final_proposed_destinations.is_empty()
+                && store_ctx.is_admin
+                && selector == "tenant" =>
+        {
+            store_ctx
+                .tenant_policy
+                .as_ref()
+                .filter(|tp| tp.is_active_at(now_ms))
+                .map(|tp| {
+                    tp.destinations
+                        .iter()
+                        .map(|d| PolicyDestinationDtoV1 {
+                            host: d.host.to_ascii_lowercase(),
+                            port: d.port,
+                            protocol: protocol_for_port(d.port).to_owned(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+    let proposed_patch = build_proposed_patch_from_diff(
+        &req.mode,
+        &baseline_destinations,
+        &final_proposed_destinations,
+        final_recommended_ttl_hours,
+        server_valid,
+    );
 
     // Step 5: Post-call reauthentication & context version verification before publishing.
     let selected_after = headers.clone();
@@ -2823,14 +2952,8 @@ pub(super) async fn explain(
         explanation_fr,
         explanation_en,
         root_causes: det.root_causes,
-        proposed_destinations,
-        proposed_patch: ExplainProposedPatchV1 {
-            remove_hosts: det.remove_hosts,
-            add_destinations: det.add_destinations,
-            recommended_ttl_hours,
-            summary_fr: det.patch_summary_fr,
-            summary_en: det.patch_summary_en,
-        },
+        proposed_destinations: final_proposed_destinations,
+        proposed_patch,
         server_validation,
         read_receipt: store_ctx.read_receipt,
     };
