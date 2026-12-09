@@ -244,6 +244,39 @@ jobs:
           cp -R dist/. "$package/"
           install -m 0644 ../LICENSE ../NOTICE "$package/"
           install -m 0644 node_modules/vite/LICENSE.md "$package/licenses/vite-LICENSE.md"
+          {
+            printf 'ai-guard frontend bundled runtime third-party notices\n\n'
+            jq -r '.packages | to_entries[] | select(.key | startswith("node_modules/")) | select((.value.dev // false) == false) | [.key, (.value.version // "unknown"), (.value.license // "UNKNOWN")] | @tsv' package-lock.json |
+              LC_ALL=C sort |
+              while IFS=$'\t' read -r pkg_dir pkg_ver pkg_lic; do
+                [[ -d "$pkg_dir" ]] || continue
+                pkg_name="${pkg_dir#node_modules/}"
+                printf '========================================================================\n'
+                printf 'Package: %s@%s\nLicense: %s\n\n' "$pkg_name" "$pkg_ver" "$pkg_lic"
+                found_license=0
+                for candidate in "$pkg_dir"/LICENSE "$pkg_dir"/LICENSE.md "$pkg_dir"/LICENSE.txt "$pkg_dir"/LICENSE-MIT "$pkg_dir"/LICENSE-APACHE "$pkg_dir"/LICENCE "$pkg_dir"/LICENCE.md "$pkg_dir"/license "$pkg_dir"/license.md "$pkg_dir"/license.txt; do
+                  if [[ -f "$candidate" && ! -L "$candidate" ]]; then
+                    cat "$candidate"
+                    printf '\n\n'
+                    found_license=1
+                    break
+                  fi
+                done
+                if [[ "$found_license" -eq 0 ]]; then
+                  printf '(No upstream LICENSE file shipped in package archive; declared SPDX: %s)\n\n' "$pkg_lic"
+                fi
+                for notice_file in "$pkg_dir"/NOTICE "$pkg_dir"/NOTICE.md "$pkg_dir"/NOTICE.txt; do
+                  if [[ -f "$notice_file" && ! -L "$notice_file" ]]; then
+                    printf -- '--- NOTICE ---\n'
+                    cat "$notice_file"
+                    printf '\n\n'
+                    break
+                  fi
+                done
+              done
+          } > "$package/licenses/FRONTEND-THIRD-PARTY-NOTICES.txt"
+          chmod 0644 "$package/licenses/FRONTEND-THIRD-PARTY-NOTICES.txt"
+          test -s "$package/licenses/FRONTEND-THIRD-PARTY-NOTICES.txt"
           printf 'tag=%s\ncommit=%s\nrun=%s\nrepository=%s\n' \
             "$RELEASE_TAG" "$RELEASE_SHA" "$GITHUB_RUN_ID" "$GITHUB_REPOSITORY" > "$package/BUILD-INFO"
           COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP/package" -czf "$RUNNER_TEMP/release-assets/$name.tar.gz" "$name"

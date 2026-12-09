@@ -310,9 +310,7 @@ impl PersistentRevocationSource for GuardPortSqliteRevocationSource {
                     tenant_id: tenant_id.clone(),
                 }
             } else if subject_kind == "mission" {
-                let raw = subject_key
-                    .strip_prefix("mission:")
-                    .unwrap_or(&subject_key);
+                let raw = subject_key.strip_prefix("mission:").unwrap_or(&subject_key);
                 if let Ok(mission_id) = Uuid::parse_str(raw) {
                     KillSwitchScope::Mission {
                         tenant_id: tenant_id.clone(),

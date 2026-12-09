@@ -609,6 +609,7 @@ fn copy_public_build_source(destination: &Path) {
         "src/bin",
         "front",
         "front/src",
+        "front/src/styles",
         "front/public",
         "policies",
     ] {
@@ -631,8 +632,8 @@ fn copy_public_build_source(destination: &Path) {
         "front/tsconfig.json",
         "front/vite.config.ts",
         "front/index.html",
-        "front/src/main.ts",
-        "front/src/style.css",
+        "front/src/main.tsx",
+        "front/src/styles/app.css",
         "front/public/favicon.svg",
         "front/public/favicon.ico",
         "front/public/apple-touch-icon.png",

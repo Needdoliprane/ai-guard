@@ -7,6 +7,13 @@ metadata:
     app.kubernetes.io/name: ai-guard
     app.kubernetes.io/component: gateway
 spec:
+  # Explicit non-NFS block StorageClass (NEVER omit storageClassName: omitting it
+  # falls back to cluster-default StorageClasses such as truenas-nfs-{dev,qa}
+  # (NFS magic 0x6969), which src/control_fs.rs refuses fail-closed).
+  # Override per cluster in overlays/{dev,qa}/gateway-pvc-patch.yaml with a
+  # validated POSIX-ACL block CSI StorageClass (ext4/xfs/btrfs).
+  storageClassName: ai-guard-block-rwo
+  volumeMode: Filesystem
   accessModes:
     - ReadWriteOnce
   resources:

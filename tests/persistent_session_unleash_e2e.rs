@@ -953,7 +953,10 @@ fn cli_runtime_streaming_snapshot_bounds_timeout_internal_network_and_verified_r
         err.to_string().contains("byte limit"),
         "expected byte limit error, got: {err}"
     );
-    assert!(!out_flood.exists(), "oversized snapshot must leave no output file");
+    assert!(
+        !out_flood.exists(),
+        "oversized snapshot must leave no output file"
+    );
     assert!(
         fs::read_dir(dir.path())
             .unwrap()
@@ -980,7 +983,10 @@ fn cli_runtime_streaming_snapshot_bounds_timeout_internal_network_and_verified_r
         err.to_string().contains("timed out"),
         "expected timeout error, got: {err}"
     );
-    assert!(!out_hang.exists(), "timed-out snapshot must leave no output file");
+    assert!(
+        !out_hang.exists(),
+        "timed-out snapshot must leave no output file"
+    );
     assert!(
         fs::read_dir(dir.path())
             .unwrap()
@@ -998,11 +1004,12 @@ fn cli_runtime_streaming_snapshot_bounds_timeout_internal_network_and_verified_r
     let rt_ok = CliContainerRuntime::with_program(ok_stub)
         .with_snapshot_limits(64 * 1024, Duration::from_secs(5));
     let out_ok = dir.path().join("ok.tar.gz");
-    let (sha, size) = rt_ok
-        .snapshot_workspace("c1", 2001, 2002, &out_ok)
-        .unwrap();
+    let (sha, size) = rt_ok.snapshot_workspace("c1", 2001, 2002, &out_ok).unwrap();
     assert_eq!(size, 19);
-    let expected = format!("sha256:{}", hex::encode(Sha256::digest(b"hello-workspace-tar")));
+    let expected = format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(b"hello-workspace-tar"))
+    );
     assert_eq!(sha, expected);
     assert_eq!(
         fs::metadata(&out_ok).unwrap().permissions().mode() & 0o777,
@@ -1242,7 +1249,10 @@ fn http_service_adapter_and_ovtp_ops_manifest_template_validation() {
         actor_id: "user:secops".into(),
         revoked_at_ms: now + 370,
     };
-    assert_eq!(mgr.handle_kill_switch_record(&scope_ks, false).unwrap(), Vec::<Uuid>::new());
+    assert_eq!(
+        mgr.handle_kill_switch_record(&scope_ks, false).unwrap(),
+        Vec::<Uuid>::new()
+    );
     assert!(
         mgr.pending_audit_debt_len() >= 2,
         "both session revocation debt and empty-candidate scope debt must be queued"
@@ -1261,9 +1271,7 @@ fn http_service_adapter_and_ovtp_ops_manifest_template_validation() {
         Err(PersistentSessionError::SessionRevoked(_))
     ));
     outage_conn
-        .execute_batch(
-            "DROP TRIGGER test_outage_http_audit; DROP TRIGGER test_outage_http_rev;",
-        )
+        .execute_batch("DROP TRIGGER test_outage_http_audit; DROP TRIGGER test_outage_http_rev;")
         .unwrap();
     let drained = mgr.drain_audit_catchup().unwrap();
     assert_eq!(drained, 2);
@@ -1345,7 +1353,8 @@ fn http_service_adapter_and_ovtp_ops_manifest_template_validation() {
     );
 
     // Validate checked-in Day-0 `ovtp-ops-manifest.template.json` against Rust OIDC gateway rules!
-    let raw = fs::read_to_string("docs/setup/sso/examples/ovtp-ops-manifest.template.json").unwrap();
+    let raw =
+        fs::read_to_string("docs/setup/sso/examples/ovtp-ops-manifest.template.json").unwrap();
     let manifest: Value = serde_json::from_str(&raw).unwrap();
     let gw_cfg: OidcGatewayConfigV1 =
         serde_json::from_value(manifest["gateway"].clone()).expect("valid gateway config JSON");
@@ -1515,7 +1524,11 @@ async fn e2e_real_docker_persistent_session_lifecycle_isolation_and_kill_switch(
             rec.session_id,
             &tenant_a,
             "user:alice",
-            &["test".into(), "-f".into(), "/usr/share/licenses/unleash/LICENSE".into()],
+            &[
+                "test".into(),
+                "-f".into(),
+                "/usr/share/licenses/unleash/LICENSE".into(),
+            ],
             "/workspace",
             15,
             now + 150,
@@ -1617,7 +1630,11 @@ async fn e2e_real_docker_persistent_session_lifecycle_isolation_and_kill_switch(
     assert!(ckpt.size_bytes > 0);
     assert!(Path::new(&ckpt.archive_path).is_file());
     assert_eq!(
-        fs::metadata(&ckpt.archive_path).unwrap().permissions().mode() & 0o777,
+        fs::metadata(&ckpt.archive_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
         0o600
     );
 

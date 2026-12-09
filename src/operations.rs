@@ -1547,6 +1547,7 @@ fn preflight_build_inputs(source: &Path) -> Result<()> {
         "src/bin",
         "front",
         "front/src",
+        "front/src/styles",
         "front/public",
         "policies",
     ];
@@ -1567,8 +1568,8 @@ fn preflight_build_inputs(source: &Path) -> Result<()> {
         "front/tsconfig.json",
         "front/vite.config.ts",
         "front/index.html",
-        "front/src/main.ts",
-        "front/src/style.css",
+        "front/src/main.tsx",
+        "front/src/styles/app.css",
         "front/public/favicon.svg",
         "front/public/favicon.ico",
         "front/public/apple-touch-icon.png",

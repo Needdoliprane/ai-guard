@@ -128,8 +128,7 @@ impl CliContainerRuntime {
     /// Override snapshot byte cap and wall-clock timeout (clamped to never exceed production bounds).
     pub fn with_snapshot_limits(mut self, max_bytes: u64, timeout: Duration) -> Self {
         self.max_snapshot_bytes = max_bytes.clamp(1, MAX_SNAPSHOT_BYTES);
-        self.snapshot_timeout =
-            timeout.clamp(Duration::from_millis(100), Duration::from_secs(120));
+        self.snapshot_timeout = timeout.clamp(Duration::from_millis(100), Duration::from_secs(120));
         self
     }
 
@@ -246,11 +245,7 @@ impl CliContainerRuntime {
     }
 
     /// Build the exact structured snapshot `exec ... tar` argv honoring configured `user_uid:user_gid`.
-    pub fn build_snapshot_args(
-        container_name: &str,
-        user_uid: u32,
-        user_gid: u32,
-    ) -> Vec<String> {
+    pub fn build_snapshot_args(container_name: &str, user_uid: u32, user_gid: u32) -> Vec<String> {
         vec![
             "exec".to_owned(),
             "-u".to_owned(),
@@ -473,9 +468,9 @@ impl PersistentContainerRuntime for CliContainerRuntime {
             }
         };
 
-        let stdout_result = stdout_handle
-            .join()
-            .map_err(|_| PersistentSessionError::Runtime("snapshot reader thread panicked".into()))?;
+        let stdout_result = stdout_handle.join().map_err(|_| {
+            PersistentSessionError::Runtime("snapshot reader thread panicked".into())
+        })?;
         let (stderr_text, _) = stderr_handle
             .join()
             .unwrap_or_else(|_| (String::new(), false));
