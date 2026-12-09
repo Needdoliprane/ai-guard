@@ -1044,12 +1044,22 @@ async fn e2e_unleash_github_persistent_container_vs_live_ai_guard_mtls_guardport
         .expect("post mission revocation");
     assert_eq!(rev_mission_resp.status().as_u16(), 200);
 
-    for _ in 0..80 {
-        if !rt.is_container_running(&rec.container_name).unwrap() {
+    let ks_started = std::time::Instant::now();
+    for _ in 0..100 {
+        let running = rt.is_container_running(&rec.container_name).unwrap();
+        let state = mgr
+            .get_session_status(rec.session_id, tenant_id, "user:neon-op", now_ms())
+            .unwrap()
+            .state;
+        if !running && state == PersistentSessionStateV1::Revoked {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let ks_elapsed_ms = ks_started.elapsed().as_millis();
+    eprintln!(
+        "[neon_e2e] automatic kill-switch container+volume+sqlite revocation elapsed={ks_elapsed_ms}ms"
+    );
     watcher.abort();
     assert!(
         !rt.is_container_running(&rec.container_name).unwrap(),
@@ -1228,7 +1238,10 @@ async fn e2e_ovtp_ops_oidc_real_stack_web_cli_rbac_cross_realm_refresh_logout() 
     let dash_base = format!("http://127.0.0.1:{dash_port}");
     // Canonical HTTPS web origin registered in `ovtp-ops` `ai-guard-web` client
     // and in `ovtp-ops-manifest.template.json` (`OidcTransportModeV1::HttpsOnly`).
-    let web_origin = "https://127.0.0.1:4000".to_owned();
+    let web_origin = manifest["gateway"]["web_origin"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     // Strict TLS 1.3 client with ovtp-ops public CA and deterministic SNI resolution
     // `sso.ovpt.test -> 127.0.0.1:18440` (no /etc/hosts modification required).
@@ -1544,14 +1557,14 @@ async fn e2e_ovtp_ops_oidc_real_stack_web_cli_rbac_cross_realm_refresh_logout() 
 
     // 7. Cross-realm negative oracle: cryptographically valid RS256-signed JWT
     //    claiming `ovtp-ops` `unleash` realm MUST be rejected fail-closed (`401 Unauthorized`)!
-    let xrealm_key_pem = run_ok("openssl", &["genrsa", "2048"]);
+    let xrealm_key_pem = run_ok("openssl", &["genrsa", "-traditional", "2048"]);
     let xrealm_der_b64: String = xrealm_key_pem
         .lines()
         .filter(|line| !line.starts_with("-----"))
         .collect();
     let xrealm_key_der = base64::engine::general_purpose::STANDARD
         .decode(xrealm_der_b64)
-        .expect("decode RSA DER from openssl genrsa PEM");
+        .expect("decode PKCS#1 RSA DER from openssl genrsa -traditional");
     let mut xrealm_header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
     xrealm_header.kid = Some("unleash-realm-key-1".into());
     let xrealm_claims = json!({
