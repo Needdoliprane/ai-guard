@@ -13,6 +13,22 @@ import { exactTargetRevision, parseSessionLaunchReceipt, parseSessionPrepareRece
 import { parseSessionConversation, parseSessionMessageReceipt, sessionMessageAvailable, sessionMessageBody, sessionMessageUrls,
   type SessionConversationViewV1, type SessionMessageReceipt, type SessionMessageRequest } from "./session-message-model.ts";
 import { parseSessionStopReceipt, sessionStopBody, sessionStopUrl, type SessionStopReceipt } from "./session-stop-model.ts";
+import {
+  approvalDecisionBody,
+  approvalUrls,
+  egressUrls,
+  guardTelemetryUrl,
+  parseApprovalDecisionReceipt,
+  parseEgressPolicies,
+  parseGuardTelemetry,
+  parsePendingApprovals,
+  type ApprovalDecisionAction,
+  type ApprovalDecisionReceipt,
+  type EgressPolicyPage,
+  type GuardTelemetry,
+  type GuardTelemetryWindow,
+  type PendingApprovalPage,
+} from "./guard-telemetry-model.ts";
 
 export class HumanSuperseded extends Error { constructor() { super("Lecture abandonnée après changement de contexte."); } }
 export class HumanApiError extends Error {
@@ -159,7 +175,12 @@ export class HumanApiClient {
       !(body !== undefined && /^\/api\/v1\/human\/owned\/sessions\/messages$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/owned\/sessions\/preparations\/[0-9a-f-]{36}$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/owned\/sessions\/[0-9a-f-]{36}\/conversation$/.test(path)) &&
-      !(body === undefined && /^\/api\/v1\/human\/owned\/sessions\/messages\/[0-9a-f-]{36}$/.test(path))) throw new HumanContractError();
+      !(body === undefined && /^\/api\/v1\/human\/owned\/sessions\/messages\/[0-9a-f-]{36}$/.test(path)) &&
+      !(body === undefined && /^\/api\/v1\/human\/guard\/telemetry\?window=(?:1h|6h|24h|7d)$/.test(path)) &&
+      !(body === undefined && /^\/api\/v1\/human\/approvals$/.test(path)) &&
+      !(body !== undefined && /^\/api\/v1\/human\/approvals\/[A-Za-z0-9._-]{1,128}\/decide$/.test(path)) &&
+      !(body === undefined && /^\/api\/v1\/human\/egress\/policies$/.test(path)) &&
+      !(body !== undefined && /^\/api\/v1\/egress\/policies\/(?:inspect|replace|revoke)$/.test(path))) throw new HumanContractError();
     // The durable read budget bounds reads; a change is not a read and keeps its own refusals.
     if (this.#readBudgetStopped && body === undefined) {
       if (!this.#operatorReadAllowed || stream) throw new HumanApiError(429, "audit_read_budget_exhausted", "Lecture automatique suspendue : budget durable de lecture atteint. Contactez l’opérateur.", "contact_operator");
@@ -492,6 +513,52 @@ export class HumanApiClient {
     const response = await this.#request(trendsUrl(window), snapshot, signal);
     const body = await this.#json(response, snapshot, 32 * 1024);
     return this.#finishRead(this.#validatePage(parseJournalTrends(body.value, window), snapshot), snapshot, signal);
+  }
+  /** GuardPort v1.1 telemetry (verdicts, /v1/evaluate latency trend, kill-switches, egress blocks). */
+  async guardTelemetry(window: GuardTelemetryWindow, signal?: AbortSignal): Promise<GuardTelemetry> {
+    const snapshot = this.#snapshot(true);
+    const response = await this.#request(guardTelemetryUrl(window), snapshot, signal);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parseGuardTelemetry(body.value, window), snapshot, signal);
+  }
+  /** Pending human approvals (require_approval / LaunchApprove) authorized for this context. */
+  async pendingApprovals(signal?: AbortSignal): Promise<PendingApprovalPage> {
+    const snapshot = this.#snapshot(true);
+    const response = await this.#request(approvalUrls.list(), snapshot, signal);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parsePendingApprovals(body.value), snapshot, signal);
+  }
+  /** Commit an explicit approve/deny decision with mandatory durable audit before effect. */
+  async decideApproval(
+    approvalId: string,
+    request: { operation_id: string; decision: ApprovalDecisionAction; reason?: string },
+    signal?: AbortSignal,
+  ): Promise<ApprovalDecisionReceipt> {
+    const snapshot = this.#snapshot(true);
+    const text = approvalDecisionBody(request);
+    const response = await this.#request(approvalUrls.decide(approvalId), snapshot, signal, false, text);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parseApprovalDecisionReceipt(body.value, approvalId), snapshot, signal);
+  }
+  /** Tenant-scoped egress policies authorized for this context. */
+  async egressPolicies(signal?: AbortSignal): Promise<EgressPolicyPage> {
+    const snapshot = this.#snapshot(true);
+    const response = await this.#request(egressUrls.list(), snapshot, signal);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parseEgressPolicies(body.value), snapshot, signal);
+  }
+  /** Replace or revoke an egress policy via the nominative E1 control route. */
+  async mutateEgressPolicy(
+    action: "replace" | "revoke",
+    payload: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const snapshot = this.#snapshot(true);
+    const text = JSON.stringify(payload);
+    const path = action === "replace" ? egressUrls.replace() : egressUrls.revoke();
+    const response = await this.#request(path, snapshot, signal, false, text);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(body.value, snapshot, signal);
   }
   /** Newest authorized events first. The first page carries the sealed `live_cursor` from which `listen` continues without replay. */
   async recentEvents(selection: HumanSelection, signal?: AbortSignal): Promise<HumanRecentEventPage> {

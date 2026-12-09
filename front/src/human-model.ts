@@ -29,7 +29,7 @@ export type HumanOperationAccess =
 export type Principal = { kind: "human_local"; installation_id: string; account_id: string } |
   { kind: "human_oidc"; issuer: string; subject: string };
 export interface HumanContext {
-  id: string; tenant_id: string; organization_scope: string; mode: "personal" | "administration";
+  id: string; tenant_id: string; tenant_display_name?: string; organization_scope: string; mode: "personal" | "administration";
   /** Server fact, displayed only. No right is derived from it: rights come from `operations`. */
   capabilities: Capability[]; membership_revision: string; authorization_version: string; expires_at: string;
   operations: HumanOperationAccess[];
@@ -50,6 +50,7 @@ export interface HumanReadProfiles {
 export interface ResourceRef { kind: ResourceKind; resource_id: string }
 export interface HumanResource {
   resource: ResourceRef; owner: Principal; revision: string;
+  display_name?: string; owner_display_name?: string;
   permissions: { metadata: boolean; content: boolean; export: boolean };
 }
 export interface ReadReceipt { request_id: string; audit_event_id: string; received_at: string }
@@ -60,7 +61,8 @@ export interface HumanPage<T> {
 export interface HumanEvent {
   metadata: { id: string; timestamp: string; received_at: string; kind: string; source: string;
     provenance: "observed" | "declared" | "inferred"; coverage: "native" | "observed" | "generic" | "partial";
-    resource: ResourceRef; decision: "allow" | "deny" | "review" | null };
+    resource: ResourceRef; decision: "allow" | "deny" | "review" | null;
+    actor_display_name?: string; resource_display_name?: string };
   content: { command: unknown; decision: unknown; result: unknown; data: unknown } | null;
 }
 export interface HumanEventPage extends HumanPage<HumanEvent> {
@@ -181,7 +183,10 @@ export function parseHumanIdentity(value: unknown): HumanIdentity {
       item.capabilities.every((capability) => (CAPABILITIES as readonly string[]).includes(String(capability))));
     seen.add(item.id);
     const mode = item.mode as HumanContext["mode"];
-    return { id: item.id, tenant_id: item.tenant_id, organization_scope: item.organization_scope,
+    requireContract(item.tenant_display_name === undefined || boundedText(item.tenant_display_name, 160));
+    return { id: item.id, tenant_id: item.tenant_id,
+      ...(typeof item.tenant_display_name === "string" ? { tenant_display_name: item.tenant_display_name } : {}),
+      organization_scope: item.organization_scope,
       mode, membership_revision: item.membership_revision,
       authorization_version: item.authorization_version, expires_at: item.expires_at, capabilities: item.capabilities as Capability[],
       operations: operations(item.operations, mode) };
@@ -214,8 +219,12 @@ export type ResourcePage = HumanPage<HumanResource> & { evaluated_at?: string; c
 export function parseResourcePage(value: unknown, searching = false): ResourcePage {
   const result = page(value, (item) => {
     requireContract(object(item) && revision(item.revision) && object(item.permissions) &&
+      (item.display_name === undefined || boundedText(item.display_name, 160)) &&
+      (item.owner_display_name === undefined || boundedText(item.owner_display_name, 160)) &&
       [item.permissions.metadata, item.permissions.content, item.permissions.export].every((permission) => typeof permission === "boolean"));
     return { resource: resource(item.resource), owner: principal(item.owner), revision: item.revision,
+      ...(typeof item.display_name === "string" ? { display_name: item.display_name } : {}),
+      ...(typeof item.owner_display_name === "string" ? { owner_display_name: item.owner_display_name } : {}),
       permissions: { metadata: item.permissions.metadata as boolean, content: item.permissions.content as boolean, export: item.permissions.export as boolean } };
   });
   if (!searching) return result;
@@ -237,9 +246,11 @@ function boundedJson(value: unknown) {
 export function parseHumanEvent(value: unknown, view: HumanView): HumanEvent {
   requireContract(object(value) && object(value.metadata));
   const metadata = value.metadata;
-  requireContract(Object.keys(metadata).every((key) => ["id", "timestamp", "received_at", "kind", "source", "provenance", "coverage", "resource", "decision"].includes(key)) &&
+  requireContract(Object.keys(metadata).every((key) => ["id", "timestamp", "received_at", "kind", "source", "provenance", "coverage", "resource", "decision", "actor_display_name", "resource_display_name"].includes(key)) &&
     uuid(metadata.id) && timestamp(metadata.timestamp) && timestamp(metadata.received_at) && boundedText(metadata.kind, 256) &&
     !metadata.kind.startsWith("control.identity.") && boundedText(metadata.source, 1024) &&
+    (metadata.actor_display_name === undefined || boundedText(metadata.actor_display_name, 160)) &&
+    (metadata.resource_display_name === undefined || boundedText(metadata.resource_display_name, 160)) &&
     ["observed", "declared", "inferred"].includes(String(metadata.provenance)) &&
     ["native", "observed", "generic", "partial"].includes(String(metadata.coverage)) &&
     (metadata.decision === null || ["allow", "deny", "review"].includes(String(metadata.decision))));
@@ -249,7 +260,9 @@ export function parseHumanEvent(value: unknown, view: HumanView): HumanEvent {
   if (content !== null) boundedJson(content);
   return { metadata: { id: metadata.id, timestamp: metadata.timestamp, received_at: metadata.received_at,
     kind: metadata.kind, source: metadata.source, provenance: metadata.provenance as HumanEvent["metadata"]["provenance"],
-    coverage: metadata.coverage as HumanEvent["metadata"]["coverage"], resource: resource(metadata.resource), decision: metadata.decision as HumanEvent["metadata"]["decision"] },
+    coverage: metadata.coverage as HumanEvent["metadata"]["coverage"], resource: resource(metadata.resource), decision: metadata.decision as HumanEvent["metadata"]["decision"],
+    ...(typeof metadata.actor_display_name === "string" ? { actor_display_name: metadata.actor_display_name } : {}),
+    ...(typeof metadata.resource_display_name === "string" ? { resource_display_name: metadata.resource_display_name } : {}) },
     content: content === null ? null : { command: (content as Record<string, unknown>).command,
       decision: (content as Record<string, unknown>).decision, result: (content as Record<string, unknown>).result, data: (content as Record<string, unknown>).data } };
 }
