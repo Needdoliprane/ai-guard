@@ -248,7 +248,9 @@ impl PersistentSessionHttpService {
     /// Immediately revoke a persistent session within `caller.tenant_id`.
     /// Tenant administrators (`can_revoke_tenant_sessions`) may revoke any session in their
     /// own tenant; non-admin owners with `can_stop_session` may revoke only their own session.
-    /// Cross-tenant lookups always return uniform [`PersistentSessionError::NotFound`].
+    /// Both paths honor the revocation-under-audit-outage invariant (never blocked by SQLite
+    /// outage when session metadata is present in `active_cache`), and cross-tenant lookups
+    /// always return uniform [`PersistentSessionError::NotFound`].
     pub fn revoke(
         &self,
         caller: &AuthenticatedPersistentCallerV1,
@@ -256,29 +258,31 @@ impl PersistentSessionHttpService {
         req: HttpRevokePersistentSessionRequestV1,
         now_ms: i64,
     ) -> Result<PersistentSessionRevocationOutcomeV1, PersistentSessionError> {
-        if !caller.can_revoke_tenant_sessions {
-            if !caller.can_stop_session {
-                return Err(PersistentSessionError::PermissionDenied(
-                    "missing stop_session or tenant revocation capability".into(),
-                ));
-            }
-            // Non-admin callers may only revoke sessions they own (uniform NotFound on cross-tenant).
-            let _ = self.manager.get_session_status(
-                session_id,
-                &caller.tenant_id,
-                &caller.principal_id,
-                now_ms,
-            )?;
-        }
         let reason = req.reason.trim();
         if reason.is_empty() || reason.len() > 256 {
             return Err(PersistentSessionError::InvalidConfig(
                 "revocation reason must be 1..=256 characters".into(),
             ));
         }
-        self.manager.revoke_session_with_audit_status(
+        if caller.can_revoke_tenant_sessions {
+            return self.manager.revoke_session_with_audit_status(
+                session_id,
+                Some(&caller.tenant_id),
+                &caller.principal_id,
+                reason,
+                req.remove_workspace_volume,
+                now_ms,
+            );
+        }
+        if !caller.can_stop_session {
+            return Err(PersistentSessionError::PermissionDenied(
+                "missing stop_session or tenant revocation capability".into(),
+            ));
+        }
+        self.manager.revoke_owned_session_with_audit_status(
             session_id,
-            Some(&caller.tenant_id),
+            &caller.tenant_id,
+            &caller.principal_id,
             &caller.principal_id,
             reason,
             req.remove_workspace_volume,

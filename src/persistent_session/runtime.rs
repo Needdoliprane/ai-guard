@@ -370,17 +370,24 @@ impl PersistentContainerRuntime for CliContainerRuntime {
         let tmp_path = parent_dir.join(tmp_name);
 
         let args = Self::build_snapshot_args(container_name, user_uid, user_gid);
-        let mut child = Command::new(&self.program)
-            .args(&args)
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Put snapshot process in its own process group so timeout/cap kill terminates
+            // both the CLI process and any grandchild holding stdout/stderr open.
+            cmd.process_group(0);
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| PersistentSessionError::Runtime(format!("spawn tar snapshot: {e}")))?;
 
         let Some(stdout_pipe) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_child_process_group(&mut child);
             return Err(PersistentSessionError::Runtime(
                 "failed to capture snapshot stdout pipe".into(),
             ));
@@ -431,8 +438,9 @@ impl PersistentContainerRuntime for CliContainerRuntime {
         let deadline = Instant::now() + timeout;
         let status = loop {
             if exceeded.load(Ordering::SeqCst) {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_process_group(&mut child);
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
                 let _ = std::fs::remove_file(&tmp_path);
                 return Err(PersistentSessionError::Runtime(format!(
                     "workspace snapshot exceeds {max_bytes} byte limit"
@@ -442,8 +450,9 @@ impl PersistentContainerRuntime for CliContainerRuntime {
                 Ok(Some(st)) => break st,
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        kill_child_process_group(&mut child);
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
                         let _ = std::fs::remove_file(&tmp_path);
                         return Err(PersistentSessionError::Runtime(format!(
                             "workspace snapshot timed out after {}ms",
@@ -453,8 +462,9 @@ impl PersistentContainerRuntime for CliContainerRuntime {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_child_process_group(&mut child);
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
                     let _ = std::fs::remove_file(&tmp_path);
                     return Err(PersistentSessionError::Runtime(format!(
                         "snapshot wait error: {e}"
@@ -512,7 +522,7 @@ impl PersistentContainerRuntime for CliContainerRuntime {
         ];
         let out = run_bounded(&self.program, &args, Duration::from_secs(15))?;
         if out.exit_code != 0 {
-            if is_not_found_stderr(&out.stderr) {
+            if is_container_not_found_stderr(&out.stderr) {
                 return Ok(false);
             }
             return Err(PersistentSessionError::Runtime(format!(
@@ -535,7 +545,7 @@ impl PersistentContainerRuntime for CliContainerRuntime {
         if out.exit_code == 0 {
             return Ok(true);
         }
-        if is_not_found_stderr(&out.stderr) {
+        if is_container_not_found_stderr(&out.stderr) {
             return Ok(false);
         }
         Err(PersistentSessionError::Runtime(format!(
@@ -548,7 +558,7 @@ impl PersistentContainerRuntime for CliContainerRuntime {
     fn force_remove_container(&self, container_name: &str) -> Result<(), PersistentSessionError> {
         let args = vec!["rm".to_owned(), "-f".to_owned(), container_name.to_owned()];
         let out = run_bounded(&self.program, &args, Duration::from_secs(30))?;
-        if out.exit_code != 0 && !is_not_found_stderr(&out.stderr) {
+        if out.exit_code != 0 && !is_container_not_found_stderr(&out.stderr) {
             return Err(PersistentSessionError::Runtime(format!(
                 "force remove container `{container_name}` failed (rc={}): {}",
                 out.exit_code,
@@ -572,7 +582,7 @@ impl PersistentContainerRuntime for CliContainerRuntime {
             volume_name.to_owned(),
         ];
         let out = run_bounded(&self.program, &args, Duration::from_secs(30))?;
-        if out.exit_code != 0 && !is_not_found_stderr(&out.stderr) {
+        if out.exit_code != 0 && !is_volume_not_found_stderr(&out.stderr) {
             return Err(PersistentSessionError::Runtime(format!(
                 "remove volume `{volume_name}` failed (rc={}): {}",
                 out.exit_code,
@@ -583,13 +593,37 @@ impl PersistentContainerRuntime for CliContainerRuntime {
     }
 }
 
-fn is_not_found_stderr(stderr: &str) -> bool {
+fn is_container_not_found_stderr(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("no such container")
         || lower.contains("no such object")
-        || lower.contains("no such volume")
         || lower.contains("no container with name or id")
-        || lower.contains("not found")
+        || lower.contains("container not found")
+        || lower.contains("no container found")
+}
+
+fn is_volume_not_found_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no such volume")
+        || lower.contains("no volume with name")
+        || lower.contains("volume not found")
+}
+
+fn kill_child_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        if let Ok(pgid) = i32::try_from(child.id())
+            && pgid > 0
+        {
+            // SAFETY: child was spawned with `process_group(0)`, so `-pgid` targets only
+            // this snapshot child and its descendants, never the parent control plane.
+            unsafe {
+                let _ = libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(unix)]
@@ -616,15 +650,19 @@ fn run_bounded(
     args: &[String],
     timeout: Duration,
 ) -> Result<RawExecOutput, PersistentSessionError> {
-    let mut child = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            PersistentSessionError::Runtime(format!("spawn {}: {e}", program.display()))
-        })?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|e| {
+        PersistentSessionError::Runtime(format!("spawn {}: {e}", program.display()))
+    })?;
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -637,8 +675,9 @@ fn run_bounded(
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_child_process_group(&mut child);
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
                     return Err(PersistentSessionError::Runtime(format!(
                         "command timed out after {}s",
                         timeout.as_secs()
@@ -647,7 +686,9 @@ fn run_bounded(
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(e) => {
-                let _ = child.kill();
+                kill_child_process_group(&mut child);
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
                 return Err(PersistentSessionError::Runtime(format!("wait error: {e}")));
             }
         }

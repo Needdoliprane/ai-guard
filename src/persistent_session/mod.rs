@@ -345,9 +345,9 @@ pub struct RevocationAuditDebtV1 {
     pub kill_switch_record: Option<KillSwitchRecord>,
 }
 
-/// Operator-configured allowlists for volumes and internal networks.
-/// Defaults to empty sets (strict fail-closed: zero external volumes or networks allowed
-/// unless explicitly allowlisted by the operator).
+/// Operator-configured allowlists for volumes, internal networks, and egress proxy URLs.
+/// Defaults to empty sets (strict fail-closed: zero external volumes, networks, or egress
+/// proxy URLs allowed unless explicitly allowlisted by the operator).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersistentSessionPolicyV1 {
@@ -357,6 +357,8 @@ pub struct PersistentSessionPolicyV1 {
     pub allowed_public_ca_volumes: BTreeSet<String>,
     #[serde(default)]
     pub allowed_internal_networks: BTreeSet<String>,
+    #[serde(default)]
+    pub allowed_egress_proxy_urls: BTreeSet<String>,
 }
 
 impl PersistentSessionPolicyV1 {
@@ -369,6 +371,9 @@ impl PersistentSessionPolicyV1 {
         }
         for net in &self.allowed_internal_networks {
             validate_controlled_network_name(net)?;
+        }
+        for proxy in &self.allowed_egress_proxy_urls {
+            validate_egress_proxy_url(proxy)?;
         }
         Ok(())
     }
@@ -482,18 +487,7 @@ impl PersistentEgressModeV1 {
                     validate_mountable_volume_name("public_ca_volume", vol)?;
                 }
                 if let Some(proxy) = egress_proxy_url {
-                    let p = proxy.trim();
-                    if !(p.starts_with("http://") || p.starts_with("https://"))
-                        || p.len() > 256
-                        || p.contains('@')
-                        || p.bytes()
-                            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-                    {
-                        return Err(PersistentSessionError::InvalidConfig(
-                            "invalid egress_proxy_url (must be clean http/https URL without credentials)"
-                                .into(),
-                        ));
-                    }
+                    validate_egress_proxy_url(proxy)?;
                 }
                 Ok(())
             }
@@ -761,8 +755,13 @@ pub struct PersistentSessionManager {
     active_cache: Mutex<BTreeMap<Uuid, PersistentSessionRecordV1>>,
     /// In-memory revocation fence so revoked sessions remain blocked even during SQLite outage.
     revoked_fence: Mutex<BTreeSet<Uuid>>,
+    /// In-memory scope revocation fence (tenant/mission/subject/egress) so revocations arriving
+    /// during SQLite outage (including when 0 active sessions exist) remain enforced fail-closed.
+    revoked_records: Mutex<Vec<KillSwitchRecord>>,
     /// Queued durable revocation closure debt to drain once SQLite recovers.
     audit_debt: Mutex<Vec<RevocationAuditDebtV1>>,
+    /// Queued durable scope revocation records that failed SQLite persistence during outage.
+    scope_revocation_debt: Mutex<Vec<KillSwitchRecord>>,
 }
 
 impl PersistentSessionManager {
@@ -812,7 +811,9 @@ impl PersistentSessionManager {
             removal_retry_backoff: config.removal_retry_backoff,
             active_cache: Mutex::new(active_cache),
             revoked_fence: Mutex::new(BTreeSet::new()),
+            revoked_records: Mutex::new(Vec::new()),
             audit_debt: Mutex::new(Vec::new()),
+            scope_revocation_debt: Mutex::new(Vec::new()),
         })
     }
 
@@ -851,30 +852,59 @@ impl PersistentSessionManager {
         &self.policy
     }
 
-    /// Number of queued revocation closure events waiting for SQLite audit recovery.
+    /// Number of queued revocation closure & scope-persistence events waiting for SQLite recovery.
     pub fn pending_audit_debt_len(&self) -> usize {
-        self.audit_debt
+        let session_debt = self
+            .audit_debt
             .lock()
             .map(|guard| guard.len())
-            .unwrap_or(0)
+            .unwrap_or(0);
+        let scope_debt = self
+            .scope_revocation_debt
+            .lock()
+            .map(|guard| guard.len())
+            .unwrap_or(0);
+        session_debt.saturating_add(scope_debt)
     }
 
-    /// Drain queued revocation closure events into per-tenant SQLite stores once audit
-    /// storage recovers.
+    /// Drain queued revocation closure events and scope revocations into per-tenant SQLite
+    /// stores once audit storage recovers (race-free pop + re-append of failed items).
     pub fn drain_audit_catchup(&self) -> Result<usize, PersistentSessionError> {
-        let pending: Vec<RevocationAuditDebtV1> = {
-            let guard = self
+        let pending_sessions: Vec<RevocationAuditDebtV1> = {
+            let mut guard = self
                 .audit_debt
                 .lock()
                 .map_err(|_| PersistentSessionError::Store("audit_debt lock poisoned".into()))?;
-            guard.clone()
+            std::mem::take(&mut *guard)
         };
-        if pending.is_empty() {
+        let pending_scopes: Vec<KillSwitchRecord> = {
+            let mut guard = self.scope_revocation_debt.lock().map_err(|_| {
+                PersistentSessionError::Store("scope_revocation_debt lock poisoned".into())
+            })?;
+            std::mem::take(&mut *guard)
+        };
+        if pending_sessions.is_empty() && pending_scopes.is_empty() {
             return Ok(0);
         }
+
         let mut drained = 0usize;
-        let mut remaining = Vec::new();
-        for item in pending {
+
+        let mut remaining_scopes = Vec::new();
+        for ks_rec in pending_scopes {
+            if self.store.record_durable_revocation(&ks_rec).is_ok() {
+                drained = drained.saturating_add(1);
+            } else {
+                remaining_scopes.push(ks_rec);
+            }
+        }
+        if !remaining_scopes.is_empty()
+            && let Ok(mut guard) = self.scope_revocation_debt.lock()
+        {
+            guard.extend(remaining_scopes);
+        }
+
+        let mut remaining_sessions = Vec::new();
+        for item in pending_sessions {
             let mut failed = false;
             if let Some(ks_rec) = &item.kill_switch_record
                 && self.store.record_durable_revocation(ks_rec).is_err()
@@ -899,13 +929,15 @@ impl PersistentSessionManager {
                 }
             }
             if failed {
-                remaining.push(item);
+                remaining_sessions.push(item);
             } else {
                 drained = drained.saturating_add(1);
             }
         }
-        if let Ok(mut guard) = self.audit_debt.lock() {
-            *guard = remaining;
+        if !remaining_sessions.is_empty()
+            && let Ok(mut guard) = self.audit_debt.lock()
+        {
+            guard.extend(remaining_sessions);
         }
         Ok(drained)
     }
@@ -1398,6 +1430,35 @@ impl PersistentSessionManager {
         self.revoke_session_inner(
             session_id,
             expected_tenant_id,
+            None,
+            actor_id,
+            reason,
+            remove_workspace_volume,
+            now_ms,
+            None,
+        )
+    }
+
+    /// Owner-scoped revocation honoring revocation-under-audit-outage: verifies BOTH
+    /// `expected_tenant_id` (uniform `NotFound` cross-tenant) AND `expected_owner_principal_id`
+    /// (`CrossOwnerAccessDenied` within the same tenant) against SQLite OR `active_cache`
+    /// so non-admin owners can still immediately destroy their own container even when
+    /// SQLite audit is unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn revoke_owned_session_with_audit_status(
+        &self,
+        session_id: Uuid,
+        expected_tenant_id: &str,
+        expected_owner_principal_id: &str,
+        actor_id: &str,
+        reason: &str,
+        remove_workspace_volume: bool,
+        now_ms: i64,
+    ) -> Result<PersistentSessionRevocationOutcomeV1, PersistentSessionError> {
+        self.revoke_session_inner(
+            session_id,
+            Some(expected_tenant_id),
+            Some(expected_owner_principal_id),
             actor_id,
             reason,
             remove_workspace_volume,
@@ -1411,6 +1472,7 @@ impl PersistentSessionManager {
         &self,
         session_id: Uuid,
         expected_tenant_id: Option<&str>,
+        expected_owner_principal_id: Option<&str>,
         actor_id: &str,
         reason: &str,
         remove_workspace_volume: bool,
@@ -1460,6 +1522,23 @@ impl PersistentSessionManager {
                 }
             },
         };
+
+        if let Some(expected_owner) = expected_owner_principal_id {
+            validate_identifier("owner_principal_id", expected_owner, 192)?;
+            if rec.owner_principal_id != expected_owner {
+                // Best-effort audit of cross-owner attempt in the tenant's own store;
+                // never mask CrossOwnerAccessDenied with a store error.
+                let _ = self.store.append_audit(
+                    Some(session_id),
+                    &rec.tenant_id,
+                    actor_id,
+                    "access_denied",
+                    "cross_owner:revoke",
+                    now_ms,
+                );
+                return Err(PersistentSessionError::CrossOwnerAccessDenied { session_id });
+            }
+        }
 
         // 2. Fence session immediately in memory BEFORE container kill so no concurrent
         //    exec/attach can slip in even during audit outage or container removal retries.
@@ -1562,9 +1641,31 @@ impl PersistentSessionManager {
         let now_ms = record.revoked_at_ms.max(1);
         let tenant_id = record.scope.tenant_id();
 
-        // Persist revocation scope best-effort (even if no active session exists yet, so
-        // future `create_session` calls fail closed; never blocks container teardown on outage).
-        let _ = self.store.record_durable_revocation(record);
+        // Always fence the revocation scope in memory first so even if SQLite is unavailable
+        // and 0 active sessions exist right now, future `create`/`exec`/`attach` calls fail closed!
+        if let Ok(mut fenced) = self.revoked_records.lock()
+            && !fenced
+                .iter()
+                .any(|existing| existing.revocation_id == record.revocation_id)
+        {
+            fenced.push(record.clone());
+        }
+
+        // Persist revocation scope durably; on SQLite outage, queue durable catch-up debt
+        // (never silently dropping a scope revocation when candidates is empty).
+        if let Err(err) = self.store.record_durable_revocation(record) {
+            eprintln!(
+                "persistent_session: durable revocation persist failed for `{}` (queued for catch-up): {err}",
+                record.revocation_id
+            );
+            if let Ok(mut debt) = self.scope_revocation_debt.lock()
+                && !debt
+                    .iter()
+                    .any(|existing| existing.revocation_id == record.revocation_id)
+            {
+                debt.push(record.clone());
+            }
+        }
 
         // Collect active sessions from store (falling back to in-memory cache on audit outage!).
         let active_for_tenant = match self.store.list_active_for_tenant(tenant_id) {
@@ -1594,6 +1695,7 @@ impl PersistentSessionManager {
             match self.revoke_session_inner(
                 session.session_id,
                 Some(&session.tenant_id),
+                None,
                 &record.actor_id,
                 &reason,
                 remove_workspace_volume,
@@ -1887,7 +1989,7 @@ impl PersistentSessionManager {
         if let PersistentEgressModeV1::ControlledInternal {
             network_name,
             public_ca_volume,
-            ..
+            egress_proxy_url,
         } = &req.egress
         {
             if !self.policy.allowed_internal_networks.contains(network_name) {
@@ -1900,6 +2002,13 @@ impl PersistentSessionManager {
             {
                 return Err(PersistentSessionError::InvalidConfig(format!(
                     "public_ca_volume `{ca_vol}` is not in operator allowlist"
+                )));
+            }
+            if let Some(proxy_url) = egress_proxy_url
+                && !self.policy.allowed_egress_proxy_urls.contains(proxy_url)
+            {
+                return Err(PersistentSessionError::InvalidConfig(format!(
+                    "egress_proxy_url `{proxy_url}` is not in operator allowlist"
                 )));
             }
         }
@@ -1946,7 +2055,7 @@ impl PersistentSessionManager {
     ) -> Result<(), PersistentSessionError> {
         let err_id = session_id.unwrap_or_else(Uuid::nil);
 
-        // 1. In-memory outage fence (fail-closed if lock poisoned).
+        // 1. In-memory outage fences (session-level AND scope-level; fail-closed if lock poisoned).
         if let Some(sid) = session_id {
             let fence = self
                 .revoked_fence
@@ -1954,6 +2063,24 @@ impl PersistentSessionManager {
                 .map_err(|_| PersistentSessionError::SessionRevoked(err_id))?;
             if fence.contains(&sid) {
                 return Err(PersistentSessionError::SessionRevoked(sid));
+            }
+        }
+        {
+            let fenced_records = self
+                .revoked_records
+                .lock()
+                .map_err(|_| PersistentSessionError::SessionRevoked(err_id))?;
+            if fenced_records.iter().any(|rec| {
+                kill_switch_record_matches_target(
+                    rec,
+                    tenant_id,
+                    owner_principal_id,
+                    mission_id,
+                    session_id,
+                    container_name,
+                )
+            }) {
+                return Err(PersistentSessionError::SessionRevoked(err_id));
             }
         }
 
@@ -2374,19 +2501,60 @@ pub(crate) fn short_sha256_hex(input: &[u8]) -> String {
     hex::encode(&digest[..6])
 }
 
+/// Validate an explicit Egress HTTP/HTTPS proxy URL (clean URL without embedded credentials).
+pub fn validate_egress_proxy_url(proxy: &str) -> Result<(), PersistentSessionError> {
+    let p = proxy.trim();
+    if p != proxy
+        || !(p.starts_with("http://") || p.starts_with("https://"))
+        || p.len() > 256
+        || p.contains('@')
+        || p.bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(PersistentSessionError::InvalidConfig(
+            "invalid egress_proxy_url (must be clean http/https URL without credentials)".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), PersistentSessionError> {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    // SAFETY: libc::geteuid() has no preconditions and is always safe to call.
+    let euid = unsafe { libc::geteuid() };
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(PersistentSessionError::Store(format!(
+                "private directory `{}` must be a regular directory (not a symlink)",
+                path.display()
+            )));
+        }
+        if meta.uid() != euid {
+            return Err(PersistentSessionError::Store(format!(
+                "private directory `{}` is owned by uid {}, refusing access as uid {euid}",
+                path.display(),
+                meta.uid()
+            )));
+        }
+    }
+    std::fs::create_dir_all(path)
+        .map_err(|e| PersistentSessionError::Store(format!("create_dir_all: {e}")))?;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| PersistentSessionError::Store(format!("stat private dir: {e}")))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
         return Err(PersistentSessionError::Store(format!(
             "private directory `{}` must not be a symlink",
             path.display()
         )));
     }
-    std::fs::create_dir_all(path)
-        .map_err(|e| PersistentSessionError::Store(format!("create_dir_all: {e}")))?;
+    if meta.uid() != euid {
+        return Err(PersistentSessionError::Store(format!(
+            "private directory `{}` is owned by uid {}, refusing access as uid {euid}",
+            path.display(),
+            meta.uid()
+        )));
+    }
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
         .map_err(|e| PersistentSessionError::Store(format!("chmod 0700: {e}")))?;
     Ok(())

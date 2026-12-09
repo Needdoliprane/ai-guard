@@ -58,6 +58,9 @@ pub struct PersistentSessionArgs {
     /// Explicitly allowlisted read-only public CA certificate volume(s).
     #[arg(long = "allow-public-ca-volume")]
     pub allow_public_ca_volumes: Vec<String>,
+    /// Explicitly allowlisted Egress Control Plane proxy URL(s).
+    #[arg(long = "allow-egress-proxy-url")]
+    pub allow_egress_proxy_urls: Vec<String>,
     /// Container engine to drive (`docker` or `podman`).
     #[arg(long, value_enum, default_value_t = CliEngine::Docker)]
     pub engine: CliEngine,
@@ -407,6 +410,7 @@ pub fn run_persistent_session_cli(args: PersistentSessionArgs) -> Result<()> {
         allowed_internal_networks: args.allow_internal_networks.into_iter().collect(),
         allowed_guard_creds_volumes: args.allow_guard_creds_volumes.into_iter().collect(),
         allowed_public_ca_volumes: args.allow_public_ca_volumes.into_iter().collect(),
+        allowed_egress_proxy_urls: args.allow_egress_proxy_urls.into_iter().collect(),
     };
     let tenant_hint = match &args.command {
         PersistentSessionCommand::Create { tenant_id, .. }
@@ -577,6 +581,7 @@ mod tests {
             allow_internal_networks: Vec::new(),
             allow_guard_creds_volumes: Vec::new(),
             allow_public_ca_volumes: Vec::new(),
+            allow_egress_proxy_urls: Vec::new(),
             engine: CliEngine::Docker,
             max_active_sessions: 4,
             max_total_memory_mb: 2048,
@@ -604,6 +609,7 @@ mod tests {
             allow_internal_networks: Vec::new(),
             allow_guard_creds_volumes: Vec::new(),
             allow_public_ca_volumes: Vec::new(),
+            allow_egress_proxy_urls: Vec::new(),
             engine: CliEngine::Docker,
             max_active_sessions: 4,
             max_total_memory_mb: 2048,

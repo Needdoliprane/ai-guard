@@ -1159,6 +1159,15 @@ fn prepare_private_sqlite_file(
                 db_path.display()
             )));
         }
+        // SAFETY: libc::geteuid() has no preconditions and is always safe to call.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(PersistentSessionError::Store(format!(
+                "tenant sqlite path `{}` is owned by uid {}, refusing open as uid {euid}",
+                db_path.display(),
+                meta.uid()
+            )));
+        }
         let mode = meta.mode() & 0o777;
         if mode & 0o077 != 0 {
             return Err(PersistentSessionError::Store(format!(

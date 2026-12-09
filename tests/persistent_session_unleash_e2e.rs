@@ -35,7 +35,8 @@ use agentsandbox::{
         PersistentContainerHardeningV1, PersistentContainerRuntime, PersistentEgressModeV1,
         PersistentRevocationSource, PersistentSessionCreateRequestV1, PersistentSessionError,
         PersistentSessionHttpService, PersistentSessionManager, PersistentSessionManagerConfig,
-        PersistentSessionQuotaV1, PersistentSessionStateV1, runtime::RawExecOutput,
+        PersistentSessionPolicyV1, PersistentSessionQuotaV1, PersistentSessionStateV1,
+        runtime::RawExecOutput,
     },
     policy::{self, Policy},
     redaction::Redactor,
@@ -953,6 +954,13 @@ fn cli_runtime_streaming_snapshot_bounds_timeout_internal_network_and_verified_r
         "expected byte limit error, got: {err}"
     );
     assert!(!out_flood.exists(), "oversized snapshot must leave no output file");
+    assert!(
+        fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".ckpt-tmp-")),
+        "oversized snapshot must leave zero orphaned .ckpt-tmp-* files"
+    );
 
     // 2. Hang / FIFO timeout DoS protection: stub sleeps 10s -> killed within ~300ms!
     let hang_stub = write_executable_script(dir.path(), "docker-hang", "#!/bin/sh\nsleep 10\n");
@@ -973,6 +981,13 @@ fn cli_runtime_streaming_snapshot_bounds_timeout_internal_network_and_verified_r
         "expected timeout error, got: {err}"
     );
     assert!(!out_hang.exists(), "timed-out snapshot must leave no output file");
+    assert!(
+        fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".ckpt-tmp-")),
+        "timed-out snapshot must leave zero orphaned .ckpt-tmp-* files"
+    );
 
     // 3. Clean snapshot creates output atomically with exact 0600 permissions & valid SHA-256!
     let ok_stub = write_executable_script(
@@ -1021,6 +1036,28 @@ fn cli_runtime_streaming_snapshot_bounds_timeout_internal_network_and_verified_r
     );
     let rt_rm_ok = CliContainerRuntime::with_program(rm_verified_stub);
     assert!(rt_rm_ok.force_remove_container("c-ok").is_ok());
+
+    // 6. Generic daemon/context/socket "not found" errors MUST NOT fool `container_exists` or `force_remove_container`!
+    for bogus_err in [
+        "Error: context default not found",
+        "Error: socket /var/run/docker.sock not found",
+        "executable file not found in $PATH",
+    ] {
+        let bogus_stub = write_executable_script(
+            dir.path(),
+            "docker-bogus-err",
+            &format!("#!/bin/sh\necho '{bogus_err}' >&2\nexit 1\n"),
+        );
+        let rt_bogus = CliContainerRuntime::with_program(bogus_stub);
+        assert!(
+            rt_bogus.container_exists("c-live").is_err(),
+            "container_exists must fail closed on `{bogus_err}`"
+        );
+        assert!(
+            rt_bogus.force_remove_container("c-live").is_err(),
+            "force_remove_container must fail closed on `{bogus_err}`"
+        );
+    }
 }
 
 #[test]
@@ -1128,6 +1165,184 @@ fn http_service_adapter_and_ovtp_ops_manifest_template_validation() {
         )
         .unwrap();
     assert_eq!(stopped.state, PersistentSessionStateV1::Stopped);
+
+    // Non-admin owner revocation under SQLite outage (including unreadable tenant DB)
+    // MUST still succeed via `active_cache` + `audit: unavailable`, while a different
+    // non-admin user in the SAME tenant still gets `403 CrossOwnerAccessDenied`!
+    let created2 = svc
+        .create(
+            &alice,
+            serde_json::from_value(json!({ "image_ref": "agentsandbox-worker:local" })).unwrap(),
+            now + 300,
+        )
+        .unwrap();
+    let eve_same_tenant = AuthenticatedPersistentCallerV1 {
+        tenant_id: "tenant-a".into(),
+        principal_id: "user:eve".into(),
+        can_launch_session: true,
+        can_exec_session: true,
+        can_stop_session: true,
+        can_revoke_tenant_sessions: false,
+    };
+    let db_a = mgr.store().tenant_db_path("tenant-a");
+    let outage_conn = rusqlite::Connection::open(&db_a).unwrap();
+    outage_conn
+        .execute_batch(
+            "CREATE TRIGGER test_outage_http_audit
+             BEFORE INSERT ON persistent_session_audit
+             BEGIN SELECT RAISE(ABORT, 'audit_down'); END;
+             CREATE TRIGGER test_outage_http_rev
+             BEFORE INSERT ON persistent_session_revocations
+             BEGIN SELECT RAISE(ABORT, 'rev_down'); END;",
+        )
+        .unwrap();
+
+    // Same-tenant non-owner Eve is refused WITHOUT killing Alice's container.
+    let eve_err = svc
+        .revoke(
+            &eve_same_tenant,
+            created2.session_id,
+            HttpRevokePersistentSessionRequestV1 {
+                reason: "hijack".into(),
+                remove_workspace_volume: false,
+            },
+            now + 350,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        eve_err,
+        PersistentSessionError::CrossOwnerAccessDenied { .. }
+    ));
+    assert!(rt.is_container_running(&created2.container_name).unwrap());
+
+    // Non-admin owner Alice revokes her own session under outage -> container killed + audit: unavailable!
+    let owner_rev = svc
+        .revoke(
+            &alice,
+            created2.session_id,
+            HttpRevokePersistentSessionRequestV1 {
+                reason: "owner_emergency".into(),
+                remove_workspace_volume: false,
+            },
+            now + 360,
+        )
+        .expect("non-admin owner revoke must succeed under SQLite outage");
+    assert_eq!(owner_rev.audit, AuditWriteStatusV1::Unavailable);
+    assert!(!rt.is_container_running(&created2.container_name).unwrap());
+
+    // Empty-candidates scope revocation under SQLite outage MUST still fence in memory AND queue catch-up debt!
+    let empty_mission = Uuid::new_v4();
+    let scope_ks = KillSwitchRecord {
+        revocation_id: "rev-empty-outage-001".into(),
+        scope: KillSwitchScope::Mission {
+            tenant_id: "tenant-a".into(),
+            mission_id: empty_mission,
+        },
+        reason: "preemptive_block".into(),
+        actor_id: "user:secops".into(),
+        revoked_at_ms: now + 370,
+    };
+    assert_eq!(mgr.handle_kill_switch_record(&scope_ks, false).unwrap(), Vec::<Uuid>::new());
+    assert!(
+        mgr.pending_audit_debt_len() >= 2,
+        "both session revocation debt and empty-candidate scope debt must be queued"
+    );
+    // Subsequent create_session for `empty_mission` MUST fail closed via in-memory `revoked_records` fence!
+    assert!(matches!(
+        svc.create(
+            &alice,
+            serde_json::from_value(json!({
+                "mission_id": empty_mission.to_string(),
+                "image_ref": "agentsandbox-worker:local"
+            }))
+            .unwrap(),
+            now + 380,
+        ),
+        Err(PersistentSessionError::SessionRevoked(_))
+    ));
+    outage_conn
+        .execute_batch(
+            "DROP TRIGGER test_outage_http_audit; DROP TRIGGER test_outage_http_rev;",
+        )
+        .unwrap();
+    let drained = mgr.drain_audit_catchup().unwrap();
+    assert_eq!(drained, 2);
+    assert_eq!(mgr.pending_audit_debt_len(), 0);
+    assert!(
+        mgr.store()
+            .list_durable_revocations_for_tenant("tenant-a")
+            .unwrap()
+            .iter()
+            .any(|r| r.revocation_id == "rev-empty-outage-001")
+    );
+
+    // `egress_proxy_url` allowlist enforcement: unallowlisted proxy URL is rejected even when network IS allowlisted!
+    let dir_proxy = private_tempdir("ps-proxy-allow-");
+    let rt_proxy = Arc::new(RecordingFakeRuntime::default());
+    rt_proxy
+        .internal_networks
+        .lock()
+        .unwrap()
+        .insert("internal-egress".into());
+    let mut proxy_policy = PersistentSessionPolicyV1::default();
+    proxy_policy
+        .allowed_internal_networks
+        .insert("internal-egress".into());
+    proxy_policy
+        .allowed_egress_proxy_urls
+        .insert("http://egress-proxy:3128".into());
+    let mgr_proxy = PersistentSessionManager::open(
+        dir_proxy.path(),
+        Arc::clone(&rt_proxy) as _,
+        PersistentSessionQuotaV1::default(),
+    )
+    .unwrap()
+    .with_policy(proxy_policy)
+    .unwrap();
+    let bad_proxy_req = PersistentSessionCreateRequestV1 {
+        tenant_id: "tenant-a".into(),
+        owner_principal_id: "user:alice".into(),
+        mission_id: None,
+        image_ref: "agentsandbox-worker:local".into(),
+        hardening: PersistentContainerHardeningV1::default(),
+        egress: PersistentEgressModeV1::ControlledInternal {
+            network_name: "internal-egress".into(),
+            public_ca_volume: None,
+            egress_proxy_url: Some("http://evil-proxy:9999".into()),
+        },
+        absolute_ttl_secs: 600,
+        idle_timeout_secs: 300,
+        env: BTreeMap::new(),
+        guard_creds_volume: None,
+    };
+    assert!(matches!(
+        mgr_proxy.create_session(bad_proxy_req, now),
+        Err(PersistentSessionError::InvalidConfig(_))
+    ));
+    let good_proxy_req = PersistentSessionCreateRequestV1 {
+        tenant_id: "tenant-a".into(),
+        owner_principal_id: "user:alice".into(),
+        mission_id: None,
+        image_ref: "agentsandbox-worker:local".into(),
+        hardening: PersistentContainerHardeningV1::default(),
+        egress: PersistentEgressModeV1::ControlledInternal {
+            network_name: "internal-egress".into(),
+            public_ca_volume: None,
+            egress_proxy_url: Some("http://egress-proxy:3128".into()),
+        },
+        absolute_ttl_secs: 600,
+        idle_timeout_secs: 300,
+        env: BTreeMap::new(),
+        guard_creds_volume: None,
+    };
+    assert!(mgr_proxy.create_session(good_proxy_req, now + 10).is_ok());
+
+    // Verify `nginx-tls.conf` SSE location covers `/api/v1/human/stream`.
+    let nginx_conf = fs::read_to_string("deploy/docker/nginx-tls.conf").unwrap();
+    assert!(
+        nginx_conf.contains("human/stream"),
+        "nginx-tls.conf SSE block must match /api/v1/human/stream"
+    );
 
     // Validate checked-in Day-0 `ovtp-ops-manifest.template.json` against Rust OIDC gateway rules!
     let raw = fs::read_to_string("docs/setup/sso/examples/ovtp-ops-manifest.template.json").unwrap();
