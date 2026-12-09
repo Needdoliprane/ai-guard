@@ -57,7 +57,11 @@ pub(super) async fn integrity(
     proof: VerifiedHuman,
     State(state): State<GatewayState>,
     headers: HeaderMap,
+    request_uri: axum::http::Uri,
 ) -> ApiResult<Json<crate::audit::retention::OwnedAuditIntegrity>> {
+    if request_uri.query().is_some() {
+        return Err(invalid_request());
+    }
     let selected = headers.clone();
     run_human(&state, &proof, Some(&selected), move |state, proof| {
         let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
@@ -85,7 +89,11 @@ pub(super) async fn quota(
     proof: VerifiedHuman,
     State(state): State<GatewayState>,
     headers: HeaderMap,
+    request_uri: axum::http::Uri,
 ) -> ApiResult<Json<HumanQuotaV1>> {
+    if request_uri.query().is_some() {
+        return Err(invalid_request());
+    }
     let selected = headers.clone();
     run_human(&state, &proof, Some(&selected), move |state, proof| {
         let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
@@ -253,7 +261,11 @@ pub(super) async fn configuration(
     proof: VerifiedHuman,
     State(state): State<GatewayState>,
     headers: HeaderMap,
+    request_uri: axum::http::Uri,
 ) -> ApiResult<Json<HumanConfigurationV1>> {
+    if request_uri.query().is_some() {
+        return Err(invalid_request());
+    }
     let selected = headers.clone();
     run_human(&state, &proof, Some(&selected), move |state, proof| {
         let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
@@ -505,14 +517,28 @@ pub(super) async fn grant(
     headers: HeaderMap,
     query: Result<Query<GrantQuery>, axum::extract::rejection::QueryRejection>,
 ) -> ApiResult<Json<HumanGrantV1>> {
-    let Query(query) = query.map_err(|_| invalid_request())?;
-    let resource = ResourceRefV1 {
-        kind: query.resource_kind,
-        resource_id: query.resource_id,
-    };
+    // RT-04: Enforce selected context and ManageGrants+ReadMemberships RBAC BEFORE
+    // validating query parameters so unauthorized callers receive 403, never 400.
+    let parsed_query = query.ok().map(|Query(q)| q);
     let selected = headers.clone();
     run_human(&state, &proof, Some(&selected), move |state, proof| {
         let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
+        if scope.mode() != ContextModeV1::Administration
+            || !scope.has_capability(HumanCapabilityV1::ManageGrants)
+            || !scope.has_capability(HumanCapabilityV1::ReadMemberships)
+        {
+            return Err(failure(
+                StatusCode::FORBIDDEN,
+                "permission_denied",
+                "This context does not permit reading resource grants.",
+                "review_permissions",
+            ));
+        }
+        let query = parsed_query.ok_or_else(invalid_request)?;
+        let resource = ResourceRefV1 {
+            kind: query.resource_kind,
+            resource_id: query.resource_id,
+        };
         let frame =
             crate::audit::HumanGrantFrameV1::new(&context.id, &context.authorization_version)
                 .map_err(store_failure)?;

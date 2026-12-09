@@ -68,6 +68,8 @@ services:
       - "/data/installation/oidc.json"
       - "--policy"
       - "/app/policies/default.json"
+    environment:
+      AI_GUARD_DEPLOYMENT_MODE: ${AI_GUARD_DEPLOYMENT_MODE:-local_compose}
     user: "1000:1000"
     read_only: true
     cap_drop: [ALL]
@@ -108,6 +110,8 @@ services:
       - "${AI_GUARD_WEB_ORIGIN:-https://127.0.0.1:18444}"
       - "--front-dir"
       - "/app/front"
+    environment:
+      AI_GUARD_DEPLOYMENT_MODE: ${AI_GUARD_DEPLOYMENT_MODE:-local_compose}
     user: "1000:1000"
     read_only: true
     cap_drop: [ALL]

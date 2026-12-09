@@ -212,7 +212,11 @@ pub(super) async fn approval_decide(
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 None
-            } else if trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+            } else if trimmed.len() > 512
+                || trimmed
+                    .chars()
+                    .any(|c| c.is_control() || crate::guard_v1::wire::is_forbidden_bidi_char(c))
+            {
                 return Err(invalid_approval_decide_request());
             } else {
                 Some(trimmed.to_owned())

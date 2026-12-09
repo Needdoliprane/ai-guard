@@ -531,6 +531,8 @@ async fn modern_route_matrix_closes_before_body_extractors_and_store() {
                             | HUMAN_SESSION_STOP_PATH
                             | HUMAN_SESSION_MESSAGE_SEND_PATH
                             | HUMAN_APPROVAL_DECIDE_PATH
+                            | HUMAN_POLICY_SIMULATE_PATH
+                            | HUMAN_POLICY_EXPLAIN_PATH
                     )
                 || *method == "GET"
                     && matches!(

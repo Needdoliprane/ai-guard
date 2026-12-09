@@ -49,6 +49,48 @@ impl JevBackend {
         };
         (engine, source)
     }
+
+    /// Configured local model identifier when `local-openai` is selected (never URL or secret).
+    pub(crate) fn local_model_name(&self) -> Option<&str> {
+        match &self.engine {
+            Engine::LocalOpenAI(client) => Some(client.model.as_str()),
+            Engine::TypeSafe(_) | Engine::RustRules(_) => None,
+        }
+    }
+
+    /// Pure synchronous dry-run check against the built-in/private exact argv catalogue
+    /// when `rust-rules` is configured. Returns `None` for remote/model engines (never
+    /// performs outbound network I/O during dry-run policy simulation).
+    pub(crate) fn evaluate_rust_rules_dry_run(
+        &self,
+        argv: &[String],
+    ) -> Option<Result<(Outcome, &'static str), JevError>> {
+        let Engine::RustRules(catalogue) = &self.engine else {
+            return None;
+        };
+        if argv.is_empty() {
+            return Some(Ok((Outcome::Review, "outside_incomplete_exact_catalogue")));
+        }
+        let req = DecisionRequest {
+            request_id: uuid::Uuid::nil().to_string(),
+            profile: "dry_run".into(),
+            command: crate::model::CommandSpec {
+                argv: argv.to_vec(),
+                cwd: "/workspace".into(),
+            },
+            project_id: None,
+            sandbox_id: None,
+            agent_id: None,
+            session_id: None,
+            correlation_id: None,
+            trace_id: None,
+            human_approved: false,
+            approval_hash: None,
+            execution_mode: None,
+            provider_resolution: None,
+        };
+        Some(catalogue.evaluate(&req))
+    }
     pub fn typesafe(client: JevClient, source: SelectionSource) -> Self {
         Self {
             engine: Engine::TypeSafe(client),

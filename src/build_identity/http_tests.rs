@@ -53,7 +53,11 @@ async fn owned_build_status_is_public_without_store_work_and_is_not_health() {
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(
         body_json(response).await,
-        serde_json::to_value(BuildStatusV1::current(Component::Gateway)).unwrap()
+        serde_json::to_value(
+            BuildStatusV1::current(Component::Gateway)
+                .with_deployment_mode(crate::build_identity::DeploymentMode::Enterprise)
+        )
+        .unwrap()
     );
     for observation in &observations {
         assert!(observation.try_recv().is_err());
@@ -181,7 +185,11 @@ async fn dashboard_local_status_does_not_contact_the_gateway() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         body_json(response).await,
-        serde_json::to_value(BuildStatusV1::current(Component::Dashboard)).unwrap()
+        serde_json::to_value(
+            BuildStatusV1::current(Component::Dashboard)
+                .with_deployment_mode(crate::build_identity::DeploymentMode::LocalCompose)
+        )
+        .unwrap()
     );
     assert!(server.requests.try_recv().is_err());
     let health = router

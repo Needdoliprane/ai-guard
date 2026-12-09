@@ -344,9 +344,23 @@ async fn local_human_authentication_survives_neighbor_lock_but_denies_own_store_
             "forbidden header {forbidden_header} must be rejected 400"
         );
     }
+    // RT-02: Unexpected query-string tenant override parameters are rejected fail-closed 400.
+    let spoofed_query = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/human/identity?tenant_id=tenant-a")
+                .header("authorization", format!("Bearer {human_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spoofed_query.status(), StatusCode::BAD_REQUEST);
+
     let human_request = || {
         Request::builder()
-            .uri("/api/v1/human/identity?tenant_id=tenant-a")
+            .uri("/api/v1/human/identity")
             .header("authorization", format!("Bearer {human_token}"))
             .body(Body::empty())
             .unwrap()

@@ -43,7 +43,7 @@ impl JevTrust {
         }
         Ok(builder)
     }
-    pub(super) fn is_explicit(&self) -> bool {
+    pub(crate) fn is_explicit(&self) -> bool {
         self.0.is_some()
     }
     pub(super) fn configuration(&self) -> Value {

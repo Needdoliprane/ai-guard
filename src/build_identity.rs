@@ -119,6 +119,34 @@ fn valid_revision(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeploymentMode {
+    #[default]
+    LocalCompose,
+    Enterprise,
+    Kubernetes,
+}
+
+impl DeploymentMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalCompose => "local_compose",
+            Self::Enterprise => "enterprise",
+            Self::Kubernetes => "kubernetes",
+        }
+    }
+
+    pub fn from_str_checked(raw: &str) -> Option<Self> {
+        match raw {
+            "local_compose" => Some(Self::LocalCompose),
+            "enterprise" => Some(Self::Enterprise),
+            "kubernetes" => Some(Self::Kubernetes),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BuildStatusV1 {
     schema_version: u32,
@@ -126,6 +154,8 @@ pub struct BuildStatusV1 {
     version: String,
     component: Component,
     build: BuildMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deployment_mode: Option<DeploymentMode>,
 }
 
 // This wrapper deliberately uses deserialize_any: a missing field is an error,
@@ -174,6 +204,8 @@ struct RawBuildStatus {
     version: String,
     component: Component,
     build: RawBuildMetadata,
+    #[serde(default)]
+    deployment_mode: Option<DeploymentMode>,
 }
 
 impl BuildStatusV1 {
@@ -188,7 +220,17 @@ impl BuildStatusV1 {
                 option_env!("AI_GUARD_BUILD_ID"),
                 option_env!("AI_GUARD_BUILD_REVISION"),
             ),
+            deployment_mode: None,
         }
+    }
+
+    pub fn with_deployment_mode(mut self, mode: DeploymentMode) -> Self {
+        self.deployment_mode = Some(mode);
+        self
+    }
+
+    pub fn deployment_mode(&self) -> Option<DeploymentMode> {
+        self.deployment_mode
     }
 
     /// Decode bounded public identity, preserving a valid different version.
@@ -205,6 +247,9 @@ impl BuildStatusV1 {
             || !shape
                 .get("component")
                 .is_some_and(serde_json::Value::is_string)
+            || shape
+                .get("deployment_mode")
+                .is_some_and(|value| !value.is_string())
         {
             return Err(BuildIdentityError::InvalidStatus);
         }
@@ -238,6 +283,7 @@ impl BuildStatusV1 {
                 id: raw.build.id.0,
                 revision: raw.build.revision.0,
             },
+            deployment_mode: raw.deployment_mode,
         })
     }
 }
