@@ -54,7 +54,7 @@ export function CommandPaletteModal({
   const activeOptionId = filtered[activeIndex] ? `palette-opt-${filtered[activeIndex].id}` : undefined;
 
   return (
-    <NativeDialog open={open} onClose={onClose} title={t("searchShortcut")} className="max-w-lg">
+    <NativeDialog open={open} onClose={onClose} title={t("searchShortcut")} className="max-w-lg" dataTestId="command-palette-modal">
       <div className="space-y-3">
         <div className="relative">
           <Search
@@ -66,6 +66,7 @@ export function CommandPaletteModal({
             autoFocus
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            data-testid="palette-search-input"
             onKeyDown={(e) => {
               if (e.key === "ArrowDown") {
                 e.preventDefault();
@@ -95,6 +96,7 @@ export function CommandPaletteModal({
                   type="button"
                   onClick={() => runSelected(item)}
                   onMouseEnter={() => setActiveIndex(idx)}
+                  data-testid={`palette-action-${item.id}`}
                   className={cn(
                     "flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition-colors cursor-pointer",
                     idx === activeIndex

@@ -4,6 +4,7 @@ import { Bar, BarChart, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from 
 import type { HumanApiClient } from "../human-api.ts";
 import { HumanSuperseded } from "../human-api.ts";
 import type { HumanAuditIntegrity, HumanConfiguration } from "../admin-model.ts";
+import type { HumanCapabilitiesV1 } from "../capabilities-model.ts";
 import { formatCount, humanConfigKey, humanConfigValue } from "../human-display.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card, CardHeader } from "../ui/Card.tsx";
@@ -49,9 +50,11 @@ const AXIS_LABELS: Record<"fr" | "en", Record<string, string>> = {
 
 export function ConfigurationView({
   api,
+  capabilities,
   refreshSignal,
 }: {
   api: HumanApiClient;
+  capabilities?: HumanCapabilitiesV1 | null;
   refreshSignal: number;
 }) {
   const { t, locale } = useI18n();
@@ -113,11 +116,16 @@ export function ConfigurationView({
 
   const { primaryEntries, diagnosticEntries, axes } = useMemo(() => {
     const entries = config?.entries ?? [];
-    const primary = entries.filter((e) => !INTERNAL_DIAGNOSTIC_KEYS.has(e.key));
-    const diag = entries.filter((e) => INTERNAL_DIAGNOSTIC_KEYS.has(e.key));
+    const k8sEnabled = capabilities?.features.kubernetes_enabled ?? false;
+    const contextual = entries.filter((e) => {
+      if (!k8sEnabled && e.key === "kubernetes_held_create") return false;
+      return true;
+    });
+    const primary = contextual.filter((e) => !INTERNAL_DIAGNOSTIC_KEYS.has(e.key));
+    const diag = contextual.filter((e) => INTERNAL_DIAGNOSTIC_KEYS.has(e.key));
     const distinctAxes = Array.from(new Set(primary.map((e) => e.axis)));
     return { primaryEntries: primary, diagnosticEntries: diag, axes: distinctAxes };
-  }, [config]);
+  }, [capabilities, config]);
 
   const visibleEntries = useMemo(
     () => (axisFilter === "all" ? primaryEntries : primaryEntries.filter((e) => e.axis === axisFilter)),
@@ -133,7 +141,7 @@ export function ConfigurationView({
   }, [integrity, t]);
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6" data-testid="config-view">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[var(--ink)]">{t("configTitle")}</h1>
@@ -170,7 +178,13 @@ export function ConfigurationView({
           subtitle={t("integritySub")}
           icon={<ShieldCheck className="h-4 w-4" />}
           action={
-            <Button variant="primary" size="sm" loading={verifying} onClick={() => void handleVerifyIntegrity()}>
+            <Button
+              variant="primary"
+              size="sm"
+              loading={verifying}
+              data-testid="config-verify-integrity-btn"
+              onClick={() => void handleVerifyIntegrity()}
+            >
               <ShieldCheck className="h-4 w-4" aria-hidden="true" />
               <span>{verifying ? t("verifying") : t("verifyIntegrity")}</span>
             </Button>
@@ -186,7 +200,7 @@ export function ConfigurationView({
         ) : null}
 
         {integrity ? (
-          <div className="px-5 pb-5 space-y-4">
+          <div className="px-5 pb-5 space-y-4" data-testid="config-integrity-result">
             <div
               className={cn(
                 "flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3",

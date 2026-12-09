@@ -70,7 +70,7 @@ export function UsageView({
   }, [load, refreshSignal]);
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6" data-testid="usage-view">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[var(--ink)]">{t("usageTitle")}</h1>

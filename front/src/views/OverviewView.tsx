@@ -9,6 +9,7 @@ import {
   Gauge,
   GlobeLock,
   Layers,
+  Play,
   ShieldCheck,
   Users,
 } from "lucide-react";
@@ -32,6 +33,7 @@ import { VerdictDistributionChart } from "../components/charts/VerdictDistributi
 import { ActivityLatencyChart, type ActivityLatencyPoint } from "../components/charts/ActivityLatencyChart.tsx";
 import { QuotaGaugeChart } from "../components/charts/QuotaGaugeChart.tsx";
 import { EgressKillSwitchPanel } from "../components/charts/EgressKillSwitchPanel.tsx";
+import { OnboardingGuide } from "../components/OnboardingGuide.tsx";
 import { cn } from "../ui/cn.ts";
 
 export type OverviewPeriod = "1h" | "24h" | "7d" | "30d";
@@ -77,6 +79,12 @@ export function OverviewView({
   api,
   context,
   refreshSignal,
+  systemHealthy = true,
+  onboardingDismissed = false,
+  onDismissOnboarding,
+  onOpenSimulator,
+  onOpenHealth,
+  onOpenEgressWizard,
   onNavigate,
   onAccessDoubt,
   onPendingApprovalsCount,
@@ -84,6 +92,12 @@ export function OverviewView({
   api: HumanApiClient;
   context: HumanContext;
   refreshSignal: number;
+  systemHealthy?: boolean;
+  onboardingDismissed?: boolean;
+  onDismissOnboarding?: () => void;
+  onOpenSimulator?: () => void;
+  onOpenHealth?: () => void;
+  onOpenEgressWizard?: () => void;
   onNavigate: (view: string) => void;
   onAccessDoubt: () => void;
   onPendingApprovalsCount?: (count: number) => void;
@@ -274,8 +288,20 @@ export function OverviewView({
           </p>
         </div>
 
-        {/* Single unified toolbar: Period pills + Auto-refresh cadence */}
+        {/* Single unified toolbar: 1-Click Action Simulator CTA + Period pills + Auto-refresh cadence */}
         <div className="flex flex-wrap items-center gap-2">
+          {onOpenSimulator ? (
+            <Button
+              variant="accent"
+              size="sm"
+              onClick={onOpenSimulator}
+              data-testid="open-action-simulator"
+            >
+              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t("simulateActionCta")}</span>
+            </Button>
+          ) : null}
+
           <div
             role="group"
             aria-label={t("periodLabel")}
@@ -286,6 +312,7 @@ export function OverviewView({
                 key={win}
                 type="button"
                 aria-pressed={period === win}
+                data-testid={`overview-period-${win}`}
                 onClick={() => setPeriod(win)}
                 className={cn(
                   "rounded-lg px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer",
@@ -313,6 +340,20 @@ export function OverviewView({
           />
         </div>
       </div>
+
+      {/* First-Run Onboarding Guide (shown cleanly on fresh/empty workspaces, dismissible) */}
+      {!onboardingDismissed && !loading && totalVerdicts === 0 && onDismissOnboarding && onOpenHealth && onOpenSimulator && onOpenEgressWizard ? (
+        <OnboardingGuide
+          systemHealthy={systemHealthy}
+          hasEgressRules={(telemetry?.egress.active_grants ?? 0) > 0}
+          canManageEgress={can(context, "egress_grant_approve")}
+          onOpenHealth={onOpenHealth}
+          onOpenEgressWizard={onOpenEgressWizard}
+          onOpenSimulator={onOpenSimulator}
+          onOpenSessions={() => onNavigate("sessions")}
+          onDismiss={onDismissOnboarding}
+        />
+      ) : null}
 
       {/* Freshness / Authority / Provenance Status Strip (zero raw UUIDs!) */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-xs">
@@ -384,7 +425,7 @@ export function OverviewView({
       {loading && !summary ? (
         <KpiGridSkeleton count={4} />
       ) : (
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <div data-testid="overview-kpi-grid" className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
           {(() => {
             const cards: ReactNode[] = [];
             cards.push(
@@ -442,8 +483,8 @@ export function OverviewView({
                   label={t("egressBlocked")}
                   value={telemetry.egress.blocked_count.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")}
                   sublabel={formatCount(telemetry.kill_switches.active_count, locale, {
-                    fr: ["kill-switch actif", "kill-switches actifs"],
-                    en: ["active kill-switch", "active kill-switches"],
+                    fr: ["arrêt d’urgence actif", "arrêts d’urgence actifs"],
+                    en: ["active emergency stop", "active emergency stops"],
                   })}
                   icon={<GlobeLock className="h-4 w-4" />}
                   tone={telemetry.egress.blocked_count > 0 || telemetry.kill_switches.active_count > 0 ? "rose" : "neutral"}

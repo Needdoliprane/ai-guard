@@ -115,7 +115,7 @@ export function LoginView({
         <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-4 sm:px-6">
           <BrandMark />
           <div className="flex items-center gap-2">
-            <Button variant="ghost" size="sm" onClick={toggleLocale} aria-label={t("switchLanguage")}>
+            <Button variant="ghost" size="sm" onClick={toggleLocale} aria-label={t("switchLanguage")} data-testid="login-lang-toggle">
               <Globe className="h-4 w-4" aria-hidden="true" />
               <span className="uppercase">{locale}</span>
             </Button>
@@ -124,6 +124,7 @@ export function LoginView({
               size="icon"
               onClick={onToggleTheme}
               aria-label={dark ? t("lightTheme") : t("darkTheme")}
+              data-testid="login-theme-toggle"
             >
               {dark ? <Sun className="h-4 w-4" aria-hidden="true" /> : <Moon className="h-4 w-4" aria-hidden="true" />}
             </Button>
@@ -152,8 +153,8 @@ export function LoginView({
             {/* Clean 2026 visual trust chain */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2">
               {[
-                { step: "01", title: locale === "fr" ? "Identité" : "Identity", sub: "OIDC · PKCE" },
-                { step: "02", title: locale === "fr" ? "Contrôle" : "Policy", sub: "GuardPort v1.1" },
+                { step: "01", title: locale === "fr" ? "Identité" : "Identity", sub: "SSO · PKCE" },
+                { step: "02", title: locale === "fr" ? "Contrôle" : "Policy", sub: locale === "fr" ? "Temps réel" : "Real-time" },
                 { step: "03", title: "Sandbox", sub: locale === "fr" ? "Confiné" : "Confined" },
                 { step: "04", title: "Audit", sub: locale === "fr" ? "Chaîné" : "Hash-chained" },
               ].map((item) => (
@@ -208,6 +209,7 @@ export function LoginView({
                     loading={ssoBusy}
                     disabled={localBusy}
                     onClick={() => void handleSsoClick()}
+                    data-testid="login-sso-btn"
                     className="w-full justify-center login-sso-connect"
                   >
                     <Lock className="h-4 w-4" aria-hidden="true" />
@@ -237,6 +239,7 @@ export function LoginView({
                     type="button"
                     onClick={() => setShowLocalForm((v) => !v)}
                     aria-expanded={showLocalForm}
+                    data-testid="login-local-toggle"
                     className="flex w-full items-center justify-between text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink)] cursor-pointer"
                   >
                     <span className="inline-flex items-center gap-2">
@@ -266,6 +269,7 @@ export function LoginView({
                         required
                         autoComplete="off"
                         spellCheck={false}
+                        data-testid="login-token-input"
                         placeholder={t("localTokenPlaceholder")}
                         className="h-10 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg)] pl-3.5 pr-10 text-sm text-[var(--ink)] placeholder:text-[var(--ink-muted)]"
                       />
@@ -292,6 +296,7 @@ export function LoginView({
                     size="lg"
                     loading={localBusy}
                     disabled={ssoBusy || !token.trim()}
+                    data-testid="login-token-submit"
                     className="w-full"
                   >
                     <span>{localBusy ? t("connecting") : t("openSpace")}</span>

@@ -17,9 +17,13 @@ test("strict service decoder preserves different valid versions and rejects fiel
     assert.throws(() => parseBuildStatus(status("dashboard", version), "dashboard"));
   for (const bad of [null, [], { ...status(), schema_version: 2 }, { ...status(), product: "other" },
     { ...status(), component: "gateway" }, { ...status(), tenant_id: "private" },
+    { ...status(), deployment_mode: "invalid_mode" }, { ...status(), deployment_mode: 123 },
     { ...status(), build: {} }, { ...status(), build: { id: null, revision: null, path: "private" } },
     { ...status(), version: 1 }, { ...status(), build: null }])
     assert.throws(() => parseBuildStatus(bad, "dashboard"));
+  for (const mode of ["local_compose", "enterprise", "kubernetes"]) {
+    assert.equal(parseBuildStatus({ ...status("gateway"), deployment_mode: mode }, "gateway").deployment_mode, mode);
+  }
 });
 
 test("raw status JSON refuses duplicate root and build keys, including escaped equivalents", async () => {

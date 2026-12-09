@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CheckCircle2, Clock, ShieldAlert, ShieldCheck, User, XCircle } from "lucide-react";
+import { CheckCircle2, Clock, Eye, ShieldAlert, ShieldCheck, User, XCircle } from "lucide-react";
 import type { HumanApiClient } from "../human-api.ts";
 import { HumanApiError, HumanSuperseded } from "../human-api.ts";
 import type { PendingApprovalItem } from "../guard-telemetry-model.ts";
@@ -11,14 +11,21 @@ import {
 } from "../human-display.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card } from "../ui/Card.tsx";
-import { Badge } from "../ui/Badge.tsx";
+import { Badge, type BadgeTone } from "../ui/Badge.tsx";
 import { Button } from "../ui/Button.tsx";
 import { ConfirmDialog } from "../ui/Dialog.tsx";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { TableSkeleton } from "../ui/Skeleton.tsx";
 import { RelativeTime } from "../ui/RelativeTime.tsx";
-import { TechDetailsButton, TechDetailsInline } from "../ui/TechDetailsDrawer.tsx";
+import { InspectionDrawer } from "../ui/InspectionDrawer.tsx";
 import { useToast } from "../ui/Toast.tsx";
+
+function statusTone(status: PendingApprovalItem["status"]): BadgeTone {
+  if (status === "approved") return "emerald";
+  if (status === "denied") return "rose";
+  if (status === "pending") return "amber";
+  return "neutral";
+}
 
 export function ApprovalsView({
   api,
@@ -36,6 +43,7 @@ export function ApprovalsView({
   const [endpointPending, setEndpointPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dialog, setDialog] = useState<{ item: PendingApprovalItem; decision: "approve" | "deny" } | null>(null);
+  const [inspectItem, setInspectItem] = useState<PendingApprovalItem | null>(null);
   const [reason, setReason] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
@@ -56,6 +64,7 @@ export function ApprovalsView({
       // Clear any previously displayed items/dialogs on error or 403 refusal (AGENTS.md invariant).
       setItems([]);
       setDialog(null);
+      setInspectItem(null);
       setReason("");
       onCountChange?.(0);
       if (err instanceof HumanApiError && err.status === 404) {
@@ -97,7 +106,7 @@ export function ApprovalsView({
   const historyItems = items.filter((i) => i.status !== "pending");
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6" data-testid="approvals-view">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[var(--ink)]">
@@ -105,9 +114,9 @@ export function ApprovalsView({
           </h1>
           <p className="mt-1 text-sm text-[var(--ink-secondary)]">{t("approvalsSub")}</p>
         </div>
-        <Badge tone={pendingItems.length > 0 ? "amber" : "emerald"} dot>
+        <Badge tone={pendingItems.length > 0 ? "amber" : "emerald"} dot data-testid="approvals-pending-badge">
           {formatCount(pendingItems.length, locale, {
-            fr: ["approbation en attente", "approbations en attente"],
+            fr: ["validation en attente", "validations en attente"],
             en: ["pending approval", "pending approvals"],
           })}
         </Badge>
@@ -154,20 +163,8 @@ export function ApprovalsView({
             const actionLabel = humanApprovalActionLabel(item.action_label, locale);
             const requesterLabel = humanGuardScopeLabel(item.requester_display_name, locale);
             const scopeLabel = humanGuardScopeLabel(item.target_scope_label, locale);
-            const techEntries = [
-              { label: "Approval ID", value: item.approval_id },
-              { label: "Evaluation ID", value: item.evaluation_id },
-              { label: "Target Scope (raw)", value: item.target_scope_label },
-              ...(item.requester_display_name !== item.target_scope_label
-                ? [{ label: "Requester (raw)", value: item.requester_display_name }]
-                : []),
-              { label: "Policy Version", value: item.policy_version },
-              { label: "Reason Code", value: item.reason_code },
-              { label: "Intent Digest (SHA-256)", value: item.intent_digest },
-              { label: "Audit Hash", value: item.audit_hash },
-            ];
             return (
-              <Card key={item.approval_id} className="p-5 space-y-4">
+              <Card key={item.approval_id} data-testid="approval-pending-card" className="p-5 space-y-4">
                 <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
                   <div className="space-y-2 min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
@@ -199,13 +196,23 @@ export function ApprovalsView({
                     </div>
                   </div>
 
-                  {/* Server-side RBAC gated action buttons */}
-                  <div className="flex items-center gap-2 shrink-0">
+                  {/* Server-side RBAC gated action buttons + Structured Inspection */}
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      data-testid="approval-inspect-btn"
+                      onClick={() => setInspectItem(item)}
+                    >
+                      <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{t("inspect")}</span>
+                    </Button>
                     {item.can_decide ? (
                       <>
                         <Button
                           variant="secondary"
                           size="sm"
+                          data-testid="approval-deny-btn"
                           onClick={() => {
                             setReason("");
                             setDialog({ item, decision: "deny" });
@@ -217,6 +224,7 @@ export function ApprovalsView({
                         <Button
                           variant="accent"
                           size="sm"
+                          data-testid="approval-approve-btn"
                           onClick={() => {
                             setReason("");
                             setDialog({ item, decision: "approve" });
@@ -231,8 +239,6 @@ export function ApprovalsView({
                     )}
                   </div>
                 </div>
-
-                <TechDetailsInline entries={techEntries} />
               </Card>
             );
           })}
@@ -258,18 +264,6 @@ export function ApprovalsView({
                   {historyItems.map((item) => {
                     const actionLabel = humanApprovalActionLabel(item.action_label, locale);
                     const requesterLabel = humanGuardScopeLabel(item.requester_display_name, locale);
-                    const techEntries = [
-                      { label: "Approval ID", value: item.approval_id },
-                      { label: "Evaluation ID", value: item.evaluation_id },
-                      { label: "Target Scope (raw)", value: item.target_scope_label },
-                      ...(item.requester_display_name !== item.target_scope_label
-                        ? [{ label: "Requester (raw)", value: item.requester_display_name }]
-                        : []),
-                      { label: "Policy Version", value: item.policy_version },
-                      { label: "Reason Code", value: item.reason_code },
-                      { label: "Intent Digest (SHA-256)", value: item.intent_digest },
-                      { label: "Audit Hash", value: item.audit_hash },
-                    ];
                     return (
                       <tr key={item.approval_id}>
                         <td data-label={t("actions")}>
@@ -278,17 +272,7 @@ export function ApprovalsView({
                         </td>
                         <td data-label={t("requester")}>{requesterLabel}</td>
                         <td data-label={t("status")}>
-                          <Badge
-                            tone={
-                              item.status === "approved"
-                                ? "emerald"
-                                : item.status === "denied"
-                                  ? "rose"
-                                  : item.status === "pending"
-                                    ? "amber"
-                                    : "neutral"
-                            }
-                          >
+                          <Badge tone={statusTone(item.status)}>
                             {humanApprovalStatus(item.status, locale)}
                           </Badge>
                         </td>
@@ -296,12 +280,14 @@ export function ApprovalsView({
                           <RelativeTime iso={item.requested_at} className="text-xs text-[var(--ink-muted)]" />
                         </td>
                         <td data-label={t("detailsColumn")} className="text-right">
-                          <TechDetailsButton
-                            title={t("techDetails")}
-                            subtitle={actionLabel}
-                            label={t("techDetailsShort")}
-                            entries={techEntries}
-                          />
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            data-testid="approval-history-inspect-btn"
+                            onClick={() => setInspectItem(item)}
+                          >
+                            {t("inspect")}
+                          </Button>
                         </td>
                       </tr>
                     );
@@ -313,11 +299,72 @@ export function ApprovalsView({
         </section>
       ) : null}
 
+      {/* Structured Inspection Drawer (Zero raw JSON / UUID on facade) */}
+      <InspectionDrawer
+        open={inspectItem !== null}
+        onClose={() => setInspectItem(null)}
+        title={inspectItem ? humanApprovalActionLabel(inspectItem.action_label, locale) : t("approvalsTitle")}
+        subtitle={inspectItem ? humanGuardScopeLabel(inspectItem.target_scope_label, locale) : undefined}
+        dataTestId="approval-inspection-drawer"
+        summary={
+          inspectItem
+            ? {
+                who: humanGuardScopeLabel(inspectItem.requester_display_name, locale),
+                what: inspectItem.action_summary,
+                decisionLabel: humanApprovalStatus(inspectItem.status, locale),
+                decisionTone: statusTone(inspectItem.status),
+                reason: inspectItem.reason_message,
+                timestampIso: inspectItem.requested_at,
+                primaryRefId: inspectItem.approval_id,
+                extraBadges: [
+                  {
+                    label: humanGuardScopeLabel(inspectItem.target_scope_label, locale),
+                    tone: "neutral",
+                  },
+                ],
+              }
+            : { who: "", what: "", decisionLabel: "", decisionTone: "neutral", reason: "" }
+        }
+        timeline={
+          inspectItem
+            ? [
+                {
+                  label: locale === "fr" ? "Demande soumise au contrôle" : "Request submitted to control plane",
+                  at: inspectItem.requested_at,
+                  detail: inspectItem.action_summary,
+                },
+                ...(inspectItem.expires_at
+                  ? [
+                      {
+                        label: locale === "fr" ? "Échéance de validation" : "Approval deadline",
+                        at: inspectItem.expires_at,
+                      },
+                    ]
+                  : []),
+              ]
+            : undefined
+        }
+        techEntries={
+          inspectItem
+            ? [
+                { label: "Approval ID", value: inspectItem.approval_id },
+                { label: "Evaluation ID", value: inspectItem.evaluation_id },
+                { label: "Policy Version", value: inspectItem.policy_version },
+                { label: "Reason Code", value: inspectItem.reason_code },
+                { label: "Intent Digest (SHA-256)", value: inspectItem.intent_digest },
+                { label: "Audit Hash (SHA-256)", value: inspectItem.audit_hash },
+              ]
+            : []
+        }
+        rawJson={inspectItem ?? undefined}
+      />
+
       <ConfirmDialog
         open={dialog !== null}
         onClose={() => setDialog(null)}
         onConfirm={() => void handleConfirmDecision()}
         loading={submitting}
+        dataTestId="approval-confirm-dialog"
         title={dialog?.decision === "approve" ? t("confirmApproveTitle") : t("confirmDenyTitle")}
         body={dialog?.decision === "approve" ? t("confirmApproveBody") : t("confirmDenyBody")}
         confirmLabel={dialog?.decision === "approve" ? t("approve") : t("denyAction")}
@@ -333,6 +380,7 @@ export function ApprovalsView({
             maxLength={512}
             value={reason}
             onChange={(e) => setReason(e.target.value)}
+            data-testid="approval-reason-input"
             placeholder={t("decisionReasonPlaceholder")}
             className="h-9 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg)] px-3 text-sm text-[var(--ink)]"
           />

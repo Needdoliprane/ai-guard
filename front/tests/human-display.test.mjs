@@ -106,8 +106,10 @@ test("humanResourceLabel, humanWorkerLabel et humanBrokerLabel masquent les UUID
 });
 
 test("humanEventKind, humanConfigKey, formatRelativeTime et formatDurationSeconds traduisent proprement en FR et EN", () => {
-  assert.equal(humanEventKind("control.guard_v1.evaluate", "fr"), "Évaluation GuardPort");
-  assert.equal(humanEventKind("control.guard_v1.evaluate", "en"), "GuardPort evaluation");
+  assert.equal(humanEventKind("control.guard_v1.evaluate", "fr"), "Évaluation de sécurité");
+  assert.equal(humanEventKind("control.guard_v1.evaluate", "en"), "Security evaluation");
+  assert.equal(humanEventKind("control.guard_v1.revocation", "fr"), "Arrêt d’urgence / Révocation");
+  assert.equal(humanEventKind("control.guard_v1.revocation", "en"), "Emergency stop / Revocation");
   assert.equal(humanConfigKey("identity", "oidc", "fr"), "Authentification SSO (OIDC)");
   assert.equal(humanConfigKey("storage", "backend", "en"), "Storage engine");
   assert.equal(humanConfigValue("enabled", "fr"), "Activé");
@@ -133,8 +135,8 @@ test("humanGuardScopeLabel et humanApprovalActionLabel humanisent les chaînes t
 
   assert.equal(humanGuardScopeLabel(`project:${rawUuid}|scope_rev:1|policy_rev:3`, "fr"), "Projet");
   assert.equal(humanGuardScopeLabel(`project:${rawUuid}|scope_rev:1|policy_rev:3`, "en"), "Project");
-  assert.equal(humanGuardScopeLabel("Tenant scope", "fr"), "Périmètre du tenant");
-  assert.equal(humanGuardScopeLabel("Tenant scope", "en"), "Tenant scope");
+  assert.equal(humanGuardScopeLabel("Tenant scope", "fr"), "Périmètre organisation");
+  assert.equal(humanGuardScopeLabel("Tenant scope", "en"), "Organization scope");
   assert.equal(humanGuardScopeLabel("System", "fr"), "Système");
   assert.equal(humanGuardScopeLabel("System", "en"), "System");
   assert.equal(humanGuardScopeLabel("user:alice", "fr"), "alice");
@@ -146,7 +148,7 @@ test("humanGuardScopeLabel et humanApprovalActionLabel humanisent les chaînes t
   assert.equal(humanApprovalActionLabel("Action project", "en"), "Project action");
   assert.equal(humanApprovalActionLabel("Action global|scope_rev", "fr"), "Action globale");
   assert.equal(humanApprovalActionLabel("Action global|scope_rev", "en"), "Global action");
-  assert.equal(humanApprovalActionLabel("High-impact action approval", "fr"), "Approbation d’action sensible");
+  assert.equal(humanApprovalActionLabel("High-impact action approval", "fr"), "Validation d’action sensible");
   assert.equal(humanApprovalActionLabel("Exécution git push", "fr"), "Exécution git push");
 });
 
@@ -205,14 +207,14 @@ test("isPlural, pluralize et formatCount appliquent exactement la grammaire sing
 test("humanEgressOwnerLabel, formatRevision et humanEgressStatus traduisent proprement les politiques réseau", () => {
   assert.equal(
     `${humanEgressOwnerLabel("Tenant ceiling", "fr")} · ${formatRevision("1", "fr")}`,
-    "Plafond du tenant · rév. 1",
+    "Plafond organisation · rév. 1",
   );
   assert.equal(
     `${humanEgressOwnerLabel("Tenant ceiling", "en")} · ${formatRevision("1", "en")}`,
-    "Tenant ceiling · rev 1",
+    "Organization ceiling · rev 1",
   );
   assert.equal(humanEgressOwnerLabel("Session owner", "fr"), "Propriétaire de la session");
-  assert.equal(humanEgressOwnerLabel("Tenant operator", "fr"), "Opérateur du tenant");
+  assert.equal(humanEgressOwnerLabel("Tenant operator", "fr"), "Opérateur de l’organisation");
   assert.equal(humanEgressStatus("active", "fr"), "Active");
   assert.equal(humanEgressStatus("revoked", "fr"), "Révoquée");
   assert.equal(humanEgressStatus("expired", "fr"), "Expirée");
@@ -238,7 +240,8 @@ test("états workers, brokers, attention, sessions, unités et build identity so
   assert.equal(humanContentProblem("too_long", "en"), "The instruction exceeds 8,192 UTF-8 bytes; shorten it before sending.");
   assert.equal(humanCapabilityLabel("approve_egress", "fr"), "Approbation des sorties réseau");
   assert.equal(humanCapabilityLabel("approve_egress", "en"), "Approve network egress");
-  assert.equal(humanEventSource("guard_v1", "fr"), "GuardPort v1.1");
+  assert.equal(humanEventSource("guard_v1", "fr"), "Contrôle de politique");
+  assert.equal(humanEventSource("guard_v1", "en"), "Policy guard");
   assert.equal(humanProviderLogoutStatus("not_attempted", "fr"), "déconnexion fournisseur non tentée");
   assert.equal(humanProviderLogoutStatus("not_attempted", "en"), "provider logout not attempted");
 

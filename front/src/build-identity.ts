@@ -2,10 +2,12 @@
 export interface BuildMetadata { id: string | null; revision: string | null }
 export interface FrontendIdentity { version: string; build: BuildMetadata }
 export type ServiceComponent = "dashboard" | "gateway";
+export type StatusDeploymentMode = "local_compose" | "enterprise" | "kubernetes";
 export interface BuildStatus extends FrontendIdentity {
   schema_version: 1;
   product: "ai-guard";
   component: ServiceComponent;
+  deployment_mode?: StatusDeploymentMode;
 }
 export type IdentityReading = { kind: "loading" } | { kind: "available"; identity: BuildStatus } |
   { kind: "unavailable"; reason: "unsupported" | "invalid" | "timeout" | "network" | "http" };
@@ -25,10 +27,15 @@ function version(value: unknown): value is string {
   const match = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(value);
   return match !== null && (!match[4] || match[4].split(".").every((part) => !/^[0-9]+$/.test(part) || part === "0" || !part.startsWith("0")));
 }
-function record(value: unknown, keys: string[]): Record<string, unknown> {
+const DEPLOYMENT_MODES: readonly StatusDeploymentMode[] = ["local_compose", "enterprise", "kubernetes"];
+function record(value: unknown, keys: string[], optionalKeys: string[] = []): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid build identity");
   const object = value as Record<string, unknown>;
-  if (Object.keys(object).length !== keys.length || !keys.every((key) => Object.hasOwn(object, key))) throw new Error("Invalid build identity");
+  const allowed = new Set([...keys, ...optionalKeys]);
+  const actualKeys = Object.keys(object);
+  if (!keys.every((key) => Object.hasOwn(object, key)) || !actualKeys.every((key) => allowed.has(key))) {
+    throw new Error("Invalid build identity");
+  }
   return object;
 }
 export function frontendIdentity(value: string, id?: unknown, rev?: unknown, expectedVersion?: string): FrontendIdentity {
@@ -37,12 +44,25 @@ export function frontendIdentity(value: string, id?: unknown, rev?: unknown, exp
   return { version: value, build: { id: buildId(id) ? id : null, revision: revision(rev) ? rev : null } };
 }
 export function parseBuildStatus(value: unknown, component: ServiceComponent): BuildStatus {
-  const dto = record(value, ["schema_version", "product", "version", "component", "build"]);
+  const dto = record(value, ["schema_version", "product", "version", "component", "build"], ["deployment_mode"]);
   const build = record(dto.build, ["id", "revision"]);
   if (dto.schema_version !== 1 || dto.product !== "ai-guard" || dto.component !== component || !version(dto.version) ||
       !(build.id === null || buildId(build.id)) || !(build.revision === null || revision(build.revision))) throw new Error("Invalid build identity");
-  return { schema_version: 1, product: "ai-guard", version: dto.version, component,
-    build: { id: build.id, revision: build.revision } };
+  let deploymentMode: StatusDeploymentMode | undefined;
+  if (dto.deployment_mode !== undefined) {
+    if (typeof dto.deployment_mode !== "string" || !DEPLOYMENT_MODES.includes(dto.deployment_mode as StatusDeploymentMode)) {
+      throw new Error("Invalid build identity");
+    }
+    deploymentMode = dto.deployment_mode as StatusDeploymentMode;
+  }
+  return {
+    schema_version: 1,
+    product: "ai-guard",
+    version: dto.version,
+    component,
+    build: { id: build.id, revision: build.revision },
+    ...(deploymentMode !== undefined ? { deployment_mode: deploymentMode } : {}),
+  };
 }
 
 /** Called after the transport bounds. Validate grammar, then inspect original keys before trusting the result. */

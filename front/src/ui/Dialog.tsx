@@ -13,6 +13,7 @@ export interface NativeDialogProps {
   children: ReactNode;
   footer?: ReactNode;
   className?: string;
+  dataTestId?: string;
 }
 
 /**
@@ -29,6 +30,7 @@ export function NativeDialog({
   children,
   footer,
   className,
+  dataTestId,
 }: NativeDialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -93,6 +95,7 @@ export function NativeDialog({
     <dialog
       ref={ref}
       aria-labelledby={titleId}
+      data-testid={dataTestId}
       className={cn(variantClass, className)}
       {...({ closedby: "any" } as Record<string, string>)}
     >
@@ -160,6 +163,7 @@ export function ConfirmDialog({
   confirmLabel,
   confirmVariant = "primary",
   loading = false,
+  dataTestId,
   children,
 }: {
   open: boolean;
@@ -170,6 +174,7 @@ export function ConfirmDialog({
   confirmLabel: string;
   confirmVariant?: "primary" | "accent" | "danger";
   loading?: boolean;
+  dataTestId?: string;
   children?: ReactNode;
 }) {
   const { t } = useI18n();
@@ -178,13 +183,25 @@ export function ConfirmDialog({
       open={open}
       onClose={onClose}
       title={title}
+      dataTestId={dataTestId}
       footer={
         <>
           {/* Autofocus on the safe action (Cancel) per Modern Web Guidance */}
-          <Button variant="secondary" onClick={onClose} autoFocus disabled={loading}>
+          <Button
+            variant="secondary"
+            onClick={onClose}
+            autoFocus
+            disabled={loading}
+            data-testid={dataTestId ? `${dataTestId}-cancel` : undefined}
+          >
             {t("cancel")}
           </Button>
-          <Button variant={confirmVariant} onClick={onConfirm} loading={loading}>
+          <Button
+            variant={confirmVariant}
+            onClick={onConfirm}
+            loading={loading}
+            data-testid={dataTestId ? `${dataTestId}-confirm` : undefined}
+          >
             {confirmLabel}
           </Button>
         </>

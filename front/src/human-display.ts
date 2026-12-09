@@ -184,15 +184,15 @@ export function humanBrokerLabel(
 
 const EVENT_KIND_MAP: Record<Locale, Record<string, string>> = {
   fr: {
-    "control.guard_v1.evaluate": "Évaluation GuardPort",
-    "control.guard_v1.revocation": "Kill-switch / Révocation",
-    "control.guard_v1.genesis": "Initialisation GuardPort",
-    "control.egress.policy.replace": "Politique réseau mise à jour",
-    "control.egress.policy.revoke": "Politique réseau révoquée",
+    "control.guard_v1.evaluate": "Évaluation de sécurité",
+    "control.guard_v1.revocation": "Arrêt d’urgence / Révocation",
+    "control.guard_v1.genesis": "Initialisation du contrôle",
+    "control.egress.policy.replace": "Règle d’accès réseau mise à jour",
+    "control.egress.policy.revoke": "Règle d’accès réseau révoquée",
     "control.egress.attempt": "Tentative de sortie réseau",
     "control.session.prepare": "Préparation de session",
     "control.session.launch": "Lancement de session",
-    "control.session.stop": "Arrêt de session (STOP)",
+    "control.session.stop": "Arrêt d’urgence de session",
     "control.session.message": "Consigne de session",
     "control.worker.reserve": "Réservation de worker",
     "control.worker.start": "Démarrage de worker",
@@ -201,15 +201,15 @@ const EVENT_KIND_MAP: Record<Locale, Record<string, string>> = {
     "tool.call": "Appel d’outil",
   },
   en: {
-    "control.guard_v1.evaluate": "GuardPort evaluation",
-    "control.guard_v1.revocation": "Kill-switch / Revocation",
-    "control.guard_v1.genesis": "GuardPort genesis",
-    "control.egress.policy.replace": "Egress policy updated",
-    "control.egress.policy.revoke": "Egress policy revoked",
-    "control.egress.attempt": "Egress connection attempt",
+    "control.guard_v1.evaluate": "Security evaluation",
+    "control.guard_v1.revocation": "Emergency stop / Revocation",
+    "control.guard_v1.genesis": "Control initialization",
+    "control.egress.policy.replace": "Network access rule updated",
+    "control.egress.policy.revoke": "Network access rule revoked",
+    "control.egress.attempt": "Outbound network attempt",
     "control.session.prepare": "Session prepared",
     "control.session.launch": "Session launched",
-    "control.session.stop": "Session stopped (STOP)",
+    "control.session.stop": "Session emergency stop",
     "control.session.message": "Session instruction",
     "control.worker.reserve": "Worker reserved",
     "control.worker.start": "Worker started",
@@ -293,7 +293,7 @@ const CONFIG_KEY_LABELS: Record<Locale, Record<string, string>> = {
 
 const CONFIG_VALUE_LABELS: Record<Locale, Record<string, string>> = {
   fr: {
-    owned_sources: "Sources possédées (V1 natif)",
+    owned_sources: "Registre natif (V1)",
     enabled: "Activé",
     disabled: "Désactivé",
     native_intent_only: "OIDC natif (PKCE S256)",
@@ -330,7 +330,7 @@ const CONFIG_VALUE_LABELS: Record<Locale, Record<string, string>> = {
     mediated: "Médié par le contrôle",
   },
   en: {
-    owned_sources: "Owned sources (V1 native)",
+    owned_sources: "Native registry (V1)",
     enabled: "Enabled",
     disabled: "Disabled",
     native_intent_only: "Native OIDC (PKCE S256)",
@@ -437,22 +437,22 @@ const GUARD_SCOPE_PREFIX_LABELS: Record<Locale, Record<string, string>> = {
  */
 export function humanGuardScopeLabel(raw: string | null | undefined, locale: Locale): string {
   if (!raw) {
-    return locale === "fr" ? "Périmètre du tenant" : "Tenant scope";
+    return locale === "fr" ? "Périmètre organisation" : "Organization scope";
   }
   const trimmed = raw.trim();
   if (!trimmed) {
-    return locale === "fr" ? "Périmètre du tenant" : "Tenant scope";
+    return locale === "fr" ? "Périmètre organisation" : "Organization scope";
   }
 
   const lower = trimmed.toLowerCase();
   if (lower === "tenant scope") {
-    return locale === "fr" ? "Périmètre du tenant" : "Tenant scope";
+    return locale === "fr" ? "Périmètre organisation" : "Organization scope";
   }
   if (lower === "system") {
     return locale === "fr" ? "Système" : "System";
   }
 
-  // Strip pipe-delimited GuardPort metadata segments (e.g., `|scope_rev:1|policy_rev:12`).
+  // Strip pipe-delimited technical metadata segments (e.g., `|scope_rev:1|policy_rev:12`).
   const hasGuardPipe = /\|(?:scope_rev|policy_rev|rev|epoch|env):/i.test(trimmed) || trimmed.includes("|");
   const primary = hasGuardPipe ? (trimmed.split("|")[0] ?? "").trim() : trimmed;
   const primaryLower = primary.toLowerCase();
@@ -474,7 +474,7 @@ export function humanGuardScopeLabel(raw: string | null | undefined, locale: Loc
     const prefixLabel = GUARD_SCOPE_PREFIX_LABELS[locale][kind];
     if (prefixLabel) {
       if (!rest || isOpaqueMachineId(rest)) {
-        if (kind === "tenant") return locale === "fr" ? "Périmètre du tenant" : "Tenant scope";
+        if (kind === "tenant") return locale === "fr" ? "Périmètre organisation" : "Organization scope";
         return prefixLabel;
       }
       return `${prefixLabel} ${rest}`;
@@ -487,11 +487,11 @@ export function humanGuardScopeLabel(raw: string | null | undefined, locale: Loc
   return primary;
 }
 
-/** Humanizes GuardPort approval action titles generated from scope prefixes or reason codes. */
+/** Humanizes approval action titles generated from scope prefixes or reason codes. */
 export function humanApprovalActionLabel(raw: string, locale: Locale): string {
   const trimmed = raw.trim();
   if (!trimmed) {
-    return locale === "fr" ? "Approbation d’action" : "Action approval";
+    return locale === "fr" ? "Validation d’action" : "Action approval";
   }
   const lower = trimmed.toLowerCase();
   if (lower === "action project") {
@@ -501,13 +501,13 @@ export function humanApprovalActionLabel(raw: string, locale: Locale): string {
     return locale === "fr" ? "Action globale" : "Global action";
   }
   if (lower === "action tenant") {
-    return locale === "fr" ? "Action sur tenant" : "Tenant action";
+    return locale === "fr" ? "Action sur l’organisation" : "Organization action";
   }
   if (lower === "high-impact action approval") {
-    return locale === "fr" ? "Approbation d’action sensible" : "High-impact action approval";
+    return locale === "fr" ? "Validation d’action sensible" : "High-impact action approval";
   }
   if (lower === "action approval") {
-    return locale === "fr" ? "Approbation d’action" : "Action approval";
+    return locale === "fr" ? "Validation d’action" : "Action approval";
   }
   if (/\|(?:scope_rev|policy_rev):/i.test(trimmed)) {
     return humanGuardScopeLabel(trimmed.replace(/^action\s+/i, ""), locale);
@@ -520,13 +520,13 @@ export function humanEgressOwnerLabel(owner: string, locale: Locale): string {
   const trimmed = owner.trim();
   const lower = trimmed.toLowerCase();
   if (lower === "tenant ceiling") {
-    return locale === "fr" ? "Plafond du tenant" : "Tenant ceiling";
+    return locale === "fr" ? "Plafond organisation" : "Organization ceiling";
   }
   if (lower === "session owner") {
     return locale === "fr" ? "Propriétaire de la session" : "Session owner";
   }
   if (lower === "tenant operator") {
-    return locale === "fr" ? "Opérateur du tenant" : "Tenant operator";
+    return locale === "fr" ? "Opérateur de l’organisation" : "Organization operator";
   }
   return humanGuardScopeLabel(trimmed, locale);
 }
@@ -735,7 +735,7 @@ const EVENT_SOURCE_LABELS: Record<Locale, Record<string, string>> = {
     gateway: "Passerelle",
     control: "Plan de contrôle",
     broker: "Broker",
-    guard_v1: "GuardPort v1.1",
+    guard_v1: "Contrôle de politique",
     human_api: "API nominative",
     worker: "Worker",
   },
@@ -743,7 +743,7 @@ const EVENT_SOURCE_LABELS: Record<Locale, Record<string, string>> = {
     gateway: "Gateway",
     control: "Control plane",
     broker: "Broker",
-    guard_v1: "GuardPort v1.1",
+    guard_v1: "Policy guard",
     human_api: "Nominative API",
     worker: "Worker",
   },
@@ -834,4 +834,78 @@ export function formatDurationSeconds(seconds: number, locale: Locale): string {
   }
   if (min > 0) return locale === "fr" ? `${min} min ${rem} s` : `${min}m ${rem}s`;
   return locale === "fr" ? `${rem} s` : `${rem}s`;
+}
+
+export function humanDeploymentModeLabel(mode: "local_compose" | "enterprise" | "kubernetes", locale: Locale): string {
+  if (mode === "local_compose") return "Local Docker";
+  if (mode === "kubernetes") return "Kubernetes";
+  return locale === "fr" ? "Entreprise" : "Enterprise";
+}
+
+export function humanSimulationLayerLabel(layer: string, locale: Locale): string {
+  const map: Record<Locale, Record<string, string>> = {
+    fr: {
+      kill_switch: "Arrêt d’urgence",
+      ssrf: "Protection réseau interne",
+      guard_policy: "Politique de sécurité",
+      egress_tenant: "Plafond organisation",
+      egress_session: "Règle de session",
+      jev_engine: "Moteur de décision",
+      schema: "Validation des champs",
+    },
+    en: {
+      kill_switch: "Emergency stop",
+      ssrf: "Internal network protection",
+      guard_policy: "Security policy",
+      egress_tenant: "Organization ceiling",
+      egress_session: "Session rule",
+      jev_engine: "Decision engine",
+      schema: "Field validation",
+    },
+  };
+  return map[locale][layer] ?? layer.replace(/_/g, " ");
+}
+
+export function humanPersistentSessionState(state: string, locale: Locale): string {
+  const map: Record<Locale, Record<string, string>> = {
+    fr: {
+      starting: "Démarrage",
+      running: "Active",
+      detached: "Détachée",
+      stopping: "Arrêt en cours",
+      stopped: "Arrêtée",
+      revoked: "Arrêt d’urgence",
+      expired: "Expirée",
+      failed: "En erreur",
+    },
+    en: {
+      starting: "Starting",
+      running: "Active",
+      detached: "Detached",
+      stopping: "Stopping",
+      stopped: "Stopped",
+      revoked: "Emergency stopped",
+      expired: "Expired",
+      failed: "Failed",
+    },
+  };
+  return map[locale][state] ?? state.replace(/_/g, " ");
+}
+
+export function humanHostCategoryLabel(category: string, locale: Locale): string {
+  const map: Record<Locale, Record<string, string>> = {
+    fr: {
+      code: "Code",
+      packages: "Packages",
+      containers: "Conteneurs",
+      ai: "IA",
+    },
+    en: {
+      code: "Code",
+      packages: "Packages",
+      containers: "Containers",
+      ai: "AI",
+    },
+  };
+  return map[locale][category] ?? category;
 }

@@ -109,7 +109,7 @@ export function UsersView({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6" data-testid="users-view">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[var(--ink)]">{t("usersTitle")}</h1>
@@ -127,6 +127,7 @@ export function UsersView({
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
+              data-testid="users-search-input"
               placeholder={t("filterPlaceholder")}
               aria-label={t("filterPlaceholder")}
               className="h-9 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] pl-9 pr-3 text-sm text-[var(--ink)] placeholder:text-[var(--ink-muted)]"
@@ -151,6 +152,7 @@ export function UsersView({
                 key={k}
                 type="button"
                 aria-pressed={statusFilter === k}
+                data-testid={`users-filter-${k}`}
                 onClick={() => setStatusFilter(k)}
                 className={cn(
                   "rounded-lg px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors",
@@ -263,6 +265,7 @@ export function UsersView({
                             <Button
                               variant="secondary"
                               size="sm"
+                              data-testid="users-edit-btn"
                               onClick={() => setEditing({ member, draft: membershipDraft(member) })}
                             >
                               {t("editMembership")}
