@@ -1,0 +1,101 @@
+name: Publish control OCI image to GHCR (linux/amd64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_prefix:
+        description: Immutable tag prefix (never latest)
+        required: false
+        default: sha
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish-control-amd64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify host architecture and derive immutable tag
+        id: meta
+        env:
+          TAG_PREFIX: ${{ inputs.tag_prefix }}
+        run: |
+          set -euo pipefail
+          test "$(uname -s)/$(uname -m)" = Linux/x86_64
+          prefix="${TAG_PREFIX:-sha}"
+          if [[ "$prefix" == "latest" ]] || [[ ! "$prefix" =~ ^[a-z0-9][a-z0-9._-]{0,31}$ ]]; then
+            echo "Invalid tag_prefix: $prefix" >&2
+            exit 1
+          fi
+          version=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
+          short_sha=$(printf '%s' "$GITHUB_SHA" | cut -c1-12)
+          repo_lc=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          image_repo="ghcr.io/${repo_lc}-control"
+          image_tag="${prefix}-${short_sha}"
+          {
+            printf 'version=%s\n' "$version"
+            printf 'short_sha=%s\n' "$short_sha"
+            printf 'image_repo=%s\n' "$image_repo"
+            printf 'image_tag=%s\n' "$image_tag"
+            printf 'image_ref=%s:%s\n' "$image_repo" "$image_tag"
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build and push linux/amd64 control image
+        id: build
+        env:
+          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
+          IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker build \
+            --platform linux/amd64 \
+            --file images/control.Dockerfile \
+            --build-arg "AI_GUARD_VERSION=${VERSION}" \
+            --build-arg "AI_GUARD_BUILD_REVISION=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${VERSION}" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            --tag "${IMAGE_REF}" \
+            .
+          docker push "${IMAGE_REF}"
+          repo_digest=$(docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE_REF}")
+          image_id=$(docker image inspect --format '{{.Id}}' "${IMAGE_REF}")
+          mkdir -p "$RUNNER_TEMP/receipt"
+          {
+            printf 'revision=%s\n' "$GITHUB_SHA"
+            printf 'version=%s\n' "$VERSION"
+            printf 'platform=linux/amd64\n'
+            printf 'image_ref=%s\n' "$IMAGE_REF"
+            printf 'repo_digest=%s\n' "$repo_digest"
+            printf 'image_id=%s\n' "$image_id"
+          } >"$RUNNER_TEMP/receipt/ghcr-control-amd64.txt"
+          cat "$RUNNER_TEMP/receipt/ghcr-control-amd64.txt"
+          {
+            echo "### Published linux/amd64 control image"
+            echo '```'
+            cat "$RUNNER_TEMP/receipt/ghcr-control-amd64.txt"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload GHCR receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ghcr-control-amd64-receipt
+          path: ${{ runner.temp }}/receipt/ghcr-control-amd64.txt
+          retention-days: 14

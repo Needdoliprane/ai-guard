@@ -162,3 +162,21 @@
   - 4 déploiements `1/1 Running` (`0` restart) : `gateway` (`JEV_BACKEND=typesafe`, `jev-latest`, `hostAliases: sso.ovpt.test`), `dashboard`, `ingress` (`LoadBalancer 18789`), `tls-proxy` (`LoadBalancer 18445`, TLS 1.2/1.3).
   - Ajout strictement additif et idempotent de `https://127.0.0.1:18445` sur le seul client `ai-guard-web` dans `ovtp-ops` (`verify.py` **10/10 PASS**, 4 realms verts, journalisé dans `ovtp-ops/HANDOFF.md` §5).
   - **Recette E2E live Kubernetes (8/8 PASS)** : UI TLS `https://127.0.0.1:18445/` `200`, `/auth/oidc/cli-profile` `enabled=true`, `/api/v1/human/identity` sans jeton `401`, Mode 2/3 désactivés `404` opaque sans `Allow`, login Web OIDC Authorization Code + PKCE `S256` réel (`admin-ai-guard`, `user-1`, `user-2`, cookie `__Host-aiguard_oidc; Secure`), `admin/configuration` confirmant `engine=jev_typesafe` / `oidc_transport=https_only` / `product_version=0.0.1` / `store_format=15`, `user-1` & `user-2` `403 Forbidden` sur admin, logout + révocation immédiate (`401` post-logout).
+
+---
+
+## 8. Déploiement Homelab K8s DEV & QA (`Talos v1.14.7` / `K8s v1.37.4`, `2026-12-09`)
+
+- **Démarrage session** : `2026-12-09T15:15:00+01:00`
+- **Autorisation mainteneur** : déploiement **DEV** (`ai-guard.dev.k8s.home.arpa`) puis promotion **QA** (`ai-guard.qa.k8s.home.arpa`) validée par Louis (`go pour lé deploiement dev et qualif`), publication OCI `linux/amd64` sur GHCR, Mode 1 Standalone (`OIDC ovtp-ops` + `Jev Réel`) + surfaces Mode 2 AIFM / Mode 3 GuardPort v1.1 préparées.
+- **Pré-vérification CI `ci.yaml`** (`48205496424` sur `main@4f2a8b76`) : **100 % PASS** (`dependency-audit`, `rust-check`, `frontend-check`).
+
+### Tableau d'avancement continu (Homelab DEV & QA)
+
+| Étape | Statut | Horodatage | Cible & Preuves |
+|---|---|---|---|
+| 8.1 Publication image OCI `linux/amd64` sur GHCR | **EN COURS** | `2026-12-09T15:17:00+01:00` | Création workflow `.github/workflows/publish-oci-control.yaml` (`workflow_dispatch`, `ubuntu-24.04` `x86_64`, tag immuable `sha-<12hex>`, zéro `:latest`) et déclenchement sur `main`. |
+| 8.2 Sonde NFS TrueNAS (`truenas-nfs-dev`) & manifests Kustomize `deploy/kubernetes/homelab/` | À FAIRE | — | Vérification permissions NFS sous PSA `restricted` + manifests déclaratifs (`base`, `overlays/dev`, `overlays/qa`, préparation Mode 2 AIFM / Mode 3 GuardPort v1.1). |
+| 8.3 Déploiement & E2E complet sur K8s DEV (`ai-guard.dev.k8s.home.arpa`) | À FAIRE | — | `gateway` + `dashboard` + `ingress` + Traefik TLS `homelab-ca` + OIDC `sso.dev.k8s.home.arpa` + Jev Réel + E2E live sans mocks. |
+| 8.4 Promotion par digest `@sha256:...` & E2E complet sur K8s QA (`ai-guard.qa.k8s.home.arpa`) | À FAIRE | — | `--dry-run=server` (validation `qa-immutable-images`), secrets/PVC/Keycloak QA strictement indépendants de DEV, E2E live sans mocks. |
+| 8.5 Clôture documentaire & vérification non-régression | À FAIRE | — | Mise à jour `HANDOFF.md`, `AIFM_031_HANDOFF.md`, contrôle zéro fuite de secret, push `dev` & `main`. |
