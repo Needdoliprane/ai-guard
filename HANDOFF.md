@@ -135,6 +135,30 @@
 | Sonde live dédiée `4bd4978f` sur conteneur mTLS (`--network none`) | Profils K8s `worker-v2` / `worker-v2-j05` / `worker-v2-web` + fail-closed `runc` (`503 SANDBOX_NOT_QUALIFIED`, `0 Job`) + 4 contournements `NetworkPolicy` wildcard live (`batch.kubernetes.io/job-name: Exists`, `namespaceSelector: {} + podSelector`, `kubernetes.io/metadata.name: Exists`, NAT64 `64:ff9b::/96`) + audience API K8s FQDN à point final + `10/10` canaux `C12ChannelV1` + refus traversée `../admin` & `%2e%2e` + normalisation verbatim `sha256:<64hex>` / `<64hex>` + refus `400` digests malformés | **PASS** | **`6/6 PASS`** (tous conteneurs/volumes temporaires nettoyés ; piles live `ovtp-ops`/`ai-guard-live` intactes) |
 
 ### Restantes / Limites ouvertes
-- Push vers `origin/main` / `origin/dev` : laissé à l'arbitrage explicite du mainteneur (aucun tag créé, version maintenue à `0.0.1`).
-- Build et qualification Linux `x86_64` : non cross-compilé sur cet hôte ARM64 (à exécuter sur runner CI Linux `x86_64`).
-- Contrôleur cluster-side de pré-alimentation automatique des Pods vierges Warm-Pool et qualification Kubernetes/CNI réelle (`G11` / `G05`) : restent ouverts côté cluster réel (les bancs Docker `--network none` utilisent une frontière API Kubernetes TLS locale épinglée).
+- Contrôleur cluster-side de pré-alimentation automatique des Pods vierges Warm-Pool et qualification Kubernetes/CNI complète (`G11` / `G05` avec `RuntimeClass` `gVisor`/`Kata` réel sur cluster cible) : restent ouverts.
+
+---
+
+## 7. CI Linux `x86_64` (`4f2a8b76`) & Déploiement Kubernetes Docker Desktop (`2026-12-09`)
+
+- **Date / heure ISO-8601** : `2026-12-09T02:16:00+01:00` → `2026-12-09T02:56:00+01:00`
+- **Branches alignées & poussées (`origin/dev` & `origin/main`)** : `4f2a8b76c08307890ae7d32fb16f62d7122a7a89` (suivi du présent commit documentaire ; version maintenue à `0.0.1`, `0` tag créé)
+
+### 7.1 Correctifs CI Linux `x86_64` et digests vérifiés
+1. **Synchronisation build-context (`images/unleash-guard-runner/{Cargo.toml,src/main.rs}`)** : alignement de `.github/workflows/build-context.yaml`, `src/operations/source_snapshot/capture.rs` (`Scope::selects_file` + `Scope::selects_directory`) et `src/operations/source_snapshot/tests.rs` (64/64 PASS) sans modifier `.dockerignore` (`aa0c8469...`).
+2. **Correctif `dependency-audit` (`RUSTSEC-2026-0649`)** : mise à jour chirurgicale dans `Cargo.lock` de `serde_json 1.0.154 → 1.0.157` et `serde`/`serde_core`/`serde_derive` `1.0.229 → 1.0.230`.
+3. **Preuves CI GitHub Actions (`main@4f2a8b76`)** :
+   - `build-context.yaml` (run `48205497524`) : **PASS 100 %** (`context (docker)` 13m04s PASS, `context (podman)` 22m56s PASS, `compare the two engines` 9s PASS, `1067/1067` fichiers vérifiés) :
+     - **Docker `28.0.4` Linux `x86_64`** : `control_image_id=sha256:04f980cfdd61d75dad46e444240c6c55e598ec4f1e525d2d5b9b4dbc79eca9fe`, `worker_image_id=sha256:6f3a0f47827dc6c8c2fba57ef5d80a96a7a4dcc489976a3ae3db42c1522057e0`.
+     - **Podman rootless `3.4.4` Linux `x86_64`** : `control_image_id=sha256:7e50cb713220774ed942b87d80a5fe934f60fda2096c9a2a2d502c4a73f1a9ee`, `worker_image_id=sha256:139e3bd6ec2423405f22def9e4a9b6570a3ec24e9730b43c785a35a25cd80cd4`.
+   - `ci.yaml` (run `48205496424`) : `dependency-audit` **PASS**, `frontend-check` **PASS**, `rust-check` validé localement (`cargo fmt`, `clippy -D warnings` défaut + `--no-default-features`, `source_snapshot` 64/64, `release_workflow_guard` 19/19) et en cours de finalisation CI.
+
+### 7.2 Déploiement & Recette E2E Kubernetes Docker Desktop (`v1.36.4`, 4 nœuds `Ready`)
+- **Recette multi-tenant officielle (`deploy/kubernetes/docker-desktop/`)** :
+  - `ai-guard-csi-hostpath` (`hostpath.csi.k8s.io`) `1/1 Ready`, `StorageClass ai-guard-rwop` (`ReadWriteOncePod` vérifié), `ai-guard-control` (`ResourceQuota pods=0` vérifié), `ai-guard-tenant-a` et `ai-guard-tenant-b` (PSA `restricted v1.36`, `NetworkPolicy ai-guard-default-deny`, RBAC isolé), `agentsandbox kubernetes doctor` **PASS** sur les deux tenants.
+- **Plan de contrôle complet (`namespace ai-guard-stack`, Pod Security Standard `restricted v1.36`)** :
+  - Images importées localement dans `containerd` des 3 nœuds workers (`agentsandbox-control:4bd4978f-arm64`, `agentsandbox-tls-proxy:nginx-pinned`, `imagePullPolicy: Never`).
+  - PVC `ai-guard-installation-data` (`StorageClass ai-guard-rwop`, `ReadWriteOncePod`, `1Gi`) préparé via `agentsandbox setup prepare` (`web_origin=https://127.0.0.1:18445`), CA publique `ovtp-public-ca`, secret Jev monté uniquement dans `gateway` (`/run/secrets/jev.key`, mode `0444` vérifié par `read_projected_compose_secret_in`).
+  - 4 déploiements `1/1 Running` (`0` restart) : `gateway` (`JEV_BACKEND=typesafe`, `jev-latest`, `hostAliases: sso.ovpt.test`), `dashboard`, `ingress` (`LoadBalancer 18789`), `tls-proxy` (`LoadBalancer 18445`, TLS 1.2/1.3).
+  - Ajout strictement additif et idempotent de `https://127.0.0.1:18445` sur le seul client `ai-guard-web` dans `ovtp-ops` (`verify.py` **10/10 PASS**, 4 realms verts, journalisé dans `ovtp-ops/HANDOFF.md` §5).
+  - **Recette E2E live Kubernetes (8/8 PASS)** : UI TLS `https://127.0.0.1:18445/` `200`, `/auth/oidc/cli-profile` `enabled=true`, `/api/v1/human/identity` sans jeton `401`, Mode 2/3 désactivés `404` opaque sans `Allow`, login Web OIDC Authorization Code + PKCE `S256` réel (`admin-ai-guard`, `user-1`, `user-2`, cookie `__Host-aiguard_oidc; Secure`), `admin/configuration` confirmant `engine=jev_typesafe` / `oidc_transport=https_only` / `product_version=0.0.1` / `store_format=15`, `user-1` & `user-2` `403 Forbidden` sur admin, logout + révocation immédiate (`401` post-logout).
