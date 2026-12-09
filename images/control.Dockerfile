@@ -4,7 +4,7 @@
 FROM node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 AS front-build
 WORKDIR /build/front
 COPY front/package.json front/package-lock.json ./
-RUN npm ci
+RUN npm ci --no-audit --no-fund
 COPY front/ ./
 ARG AI_GUARD_VERSION=""
 ARG AI_GUARD_BUILD_ID=""

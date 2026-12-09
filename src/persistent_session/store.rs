@@ -1,113 +1,519 @@
-//! Durable SQLite registry & hash-chained audit trail for persistent sessions.
+//! Per-tenant durable SQLite registries & hash-chained audit trails for persistent sessions.
+//!
+//! Security invariants:
+//! - **Zero multi-tenant DB fusion**: every tenant owns an isolated SQLite file under
+//!   `<state_dir>/tenants/tenant-<sha256_32hex>.sqlite` with its own independent SHA-256
+//!   audit chain and bound `tenant_meta` identity.
+//! - **Atomic private creation (`0o600`)**: files are pre-created with `O_NOFOLLOW | O_CLOEXEC`
+//!   and mode `0o600` before SQLite opens them (zero umask TOCTOU), and existing files are
+//!   verified to be regular, single-link, owner-matched, and mode `0o600`.
+//! - **SQLite hardening**: `PRAGMA trusted_schema = OFF`, `WAL`, `synchronous = FULL`,
+//!   `foreign_keys = ON`, `PRAGMA integrity_check` on every open, and full audit hash chain
+//!   verification on open.
+//! - **No legacy adoption**: a legacy fused `<state_dir>/persistent_sessions.sqlite` file
+//!   is refused fail-closed.
 
 use super::{
     PersistentContainerHardeningV1, PersistentEgressModeV1, PersistentSessionAuditEventV1,
     PersistentSessionCheckpointV1, PersistentSessionError, PersistentSessionQuotaV1,
-    PersistentSessionRecordV1, PersistentSessionStateV1,
+    PersistentSessionRecordV1, PersistentSessionStateV1, ensure_private_dir, validate_identifier,
 };
+use crate::guard_v1::kill_switch::{KillSwitchRecord, KillSwitchScope};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
-use std::path::Path;
-use std::sync::Mutex;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use uuid::Uuid;
 
 const AUDIT_CHAIN_DOMAIN: &str = "ai-guard:persistent-session-audit:v1\0";
 const GENESIS_PREV_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+const LEGACY_FUSED_DB_FILENAME: &str = "persistent_sessions.sqlite";
 
+/// Multi-tenant router managing one isolated SQLite store per tenant under `<state_dir>/tenants/`.
 pub struct PersistentSessionStore {
+    tenants_dir: PathBuf,
+    /// Open per-tenant stores keyed by `tenant_id`.
+    tenant_stores: Mutex<BTreeMap<String, Arc<TenantPersistentSessionStore>>>,
+}
+
+struct TenantPersistentSessionStore {
+    tenant_id: String,
+    db_path: PathBuf,
     conn: Mutex<Connection>,
 }
 
 impl PersistentSessionStore {
-    pub fn open(db_path: &Path) -> Result<Self, PersistentSessionError> {
-        #[cfg(unix)]
-        {
-            if let Ok(meta) = std::fs::symlink_metadata(db_path)
-                && meta.file_type().is_symlink()
-            {
-                return Err(PersistentSessionError::Store(
-                    "persistent_sessions.sqlite must not be a symlink".into(),
-                ));
-            }
+    /// Open (or initialize) the per-tenant persistent-session store root under `state_dir`.
+    ///
+    /// Refuses fail-closed if a legacy fused `persistent_sessions.sqlite` exists,
+    /// and verifies `PRAGMA integrity_check` + SHA-256 audit chains for every existing
+    /// per-tenant database under `<state_dir>/tenants/`.
+    pub fn open(state_dir: &Path) -> Result<Self, PersistentSessionError> {
+        ensure_private_dir(state_dir)?;
+        let legacy_path = state_dir.join(LEGACY_FUSED_DB_FILENAME);
+        if std::fs::symlink_metadata(&legacy_path).is_ok() {
+            return Err(PersistentSessionError::Store(format!(
+                "legacy fused persistent session store `{}` is forbidden in V1; initialize a clean per-tenant store directory",
+                legacy_path.display()
+            )));
         }
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(db_path, flags)
-            .map_err(|e| PersistentSessionError::Store(format!("open sqlite: {e}")))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
-        }
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(|e| PersistentSessionError::Store(format!("WAL pragma: {e}")))?;
-        conn.pragma_update(None, "synchronous", "FULL")
-            .map_err(|e| PersistentSessionError::Store(format!("synchronous pragma: {e}")))?;
-        conn.pragma_update(None, "foreign_keys", "ON")
-            .map_err(|e| PersistentSessionError::Store(format!("foreign_keys pragma: {e}")))?;
-
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS persistent_sessions (
-                session_id TEXT PRIMARY KEY NOT NULL,
-                tenant_id TEXT NOT NULL,
-                owner_principal_id TEXT NOT NULL,
-                mission_id TEXT,
-                image_ref TEXT NOT NULL,
-                container_name TEXT NOT NULL UNIQUE,
-                workspace_volume TEXT NOT NULL UNIQUE,
-                state TEXT NOT NULL,
-                hardening_json TEXT NOT NULL,
-                egress_json TEXT NOT NULL,
-                memory_mb INTEGER NOT NULL,
-                cpus_millicores INTEGER NOT NULL,
-                created_at_ms INTEGER NOT NULL,
-                last_activity_at_ms INTEGER NOT NULL,
-                expires_at_ms INTEGER NOT NULL,
-                idle_timeout_secs INTEGER NOT NULL,
-                exec_count INTEGER NOT NULL DEFAULT 0,
-                checkpoint_count INTEGER NOT NULL DEFAULT 0,
-                termination_reason TEXT,
-                terminated_at_ms INTEGER
-            );
-            CREATE INDEX IF NOT EXISTS idx_ps_tenant_state
-                ON persistent_sessions(tenant_id, state);
-            CREATE TABLE IF NOT EXISTS persistent_session_checkpoints (
-                checkpoint_id TEXT PRIMARY KEY NOT NULL,
-                session_id TEXT NOT NULL REFERENCES persistent_sessions(session_id),
-                tenant_id TEXT NOT NULL,
-                generation INTEGER NOT NULL,
-                archive_path TEXT NOT NULL,
-                sha256 TEXT NOT NULL,
-                size_bytes INTEGER NOT NULL,
-                created_at_ms INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS persistent_session_audit (
-                seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT,
-                tenant_id TEXT NOT NULL,
-                actor_id TEXT NOT NULL,
-                event_kind TEXT NOT NULL,
-                detail TEXT NOT NULL,
-                created_at_ms INTEGER NOT NULL,
-                prev_hash TEXT NOT NULL,
-                hash TEXT NOT NULL
-            );",
-        )
-        .map_err(|e| PersistentSessionError::Store(format!("init schema: {e}")))?;
+        let tenants_dir = state_dir.join("tenants");
+        ensure_private_dir(&tenants_dir)?;
+        let tenants_dir = std::fs::canonicalize(&tenants_dir).map_err(|e| {
+            PersistentSessionError::Store(format!("canonicalize tenants dir: {e}"))
+        })?;
 
         let store = Self {
-            conn: Mutex::new(conn),
+            tenants_dir,
+            tenant_stores: Mutex::new(BTreeMap::new()),
         };
-        store.verify_audit_chain()?;
+        store.discover_and_verify_existing_tenants()?;
         Ok(store)
     }
 
+    /// Deterministic isolated SQLite file path for a single tenant.
+    pub fn tenant_db_path(&self, tenant_id: &str) -> PathBuf {
+        let digest = hex::encode(Sha256::digest(tenant_id.as_bytes()));
+        self.tenants_dir.join(format!("tenant-{}.sqlite", &digest[..32]))
+    }
+
+    /// Number of currently discovered/initialized per-tenant databases.
+    pub fn tenant_count(&self) -> Result<usize, PersistentSessionError> {
+        let guard = self
+            .tenant_stores
+            .lock()
+            .map_err(|_| PersistentSessionError::Store("tenant store map lock poisoned".into()))?;
+        Ok(guard.len())
+    }
+
+    fn discover_and_verify_existing_tenants(&self) -> Result<(), PersistentSessionError> {
+        let entries = std::fs::read_dir(&self.tenants_dir)
+            .map_err(|e| PersistentSessionError::Store(format!("read tenants dir: {e}")))?;
+        let mut discovered = BTreeMap::new();
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| PersistentSessionError::Store(format!("read tenant entry: {e}")))?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("tenant-") || !name.ends_with(".sqlite") {
+                continue;
+            }
+            let tenant_store = TenantPersistentSessionStore::open_existing(&path)?;
+            let expected_path = self.tenant_db_path(&tenant_store.tenant_id);
+            if expected_path != path {
+                return Err(PersistentSessionError::Store(format!(
+                    "tenant store filename `{name}` does not match bound tenant_id `{}`",
+                    tenant_store.tenant_id
+                )));
+            }
+            discovered.insert(tenant_store.tenant_id.clone(), Arc::new(tenant_store));
+        }
+        let mut guard = self
+            .tenant_stores
+            .lock()
+            .map_err(|_| PersistentSessionError::Store("tenant store map lock poisoned".into()))?;
+        *guard = discovered;
+        Ok(())
+    }
+
+    fn open_or_create_tenant(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Arc<TenantPersistentSessionStore>, PersistentSessionError> {
+        validate_identifier("tenant_id", tenant_id, 128)?;
+        let mut guard = self
+            .tenant_stores
+            .lock()
+            .map_err(|_| PersistentSessionError::Store("tenant store map lock poisoned".into()))?;
+        if let Some(existing) = guard.get(tenant_id) {
+            return Ok(Arc::clone(existing));
+        }
+        let db_path = self.tenant_db_path(tenant_id);
+        let opened = Arc::new(TenantPersistentSessionStore::open_or_create(
+            &db_path, tenant_id,
+        )?);
+        guard.insert(tenant_id.to_owned(), Arc::clone(&opened));
+        Ok(opened)
+    }
+
+    fn open_existing_tenant(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Option<Arc<TenantPersistentSessionStore>>, PersistentSessionError> {
+        validate_identifier("tenant_id", tenant_id, 128)?;
+        let mut guard = self
+            .tenant_stores
+            .lock()
+            .map_err(|_| PersistentSessionError::Store("tenant store map lock poisoned".into()))?;
+        if let Some(existing) = guard.get(tenant_id) {
+            return Ok(Some(Arc::clone(existing)));
+        }
+        let db_path = self.tenant_db_path(tenant_id);
+        if std::fs::symlink_metadata(&db_path).is_err() {
+            return Ok(None);
+        }
+        let opened = Arc::new(TenantPersistentSessionStore::open_existing(&db_path)?);
+        if opened.tenant_id != tenant_id {
+            return Err(PersistentSessionError::Store(format!(
+                "tenant store `{}` bound to unexpected tenant",
+                db_path.display()
+            )));
+        }
+        guard.insert(tenant_id.to_owned(), Arc::clone(&opened));
+        Ok(Some(opened))
+    }
+
+    fn all_tenant_stores(
+        &self,
+    ) -> Result<Vec<Arc<TenantPersistentSessionStore>>, PersistentSessionError> {
+        // Re-scan directory to pick up any tenant stores created by another trusted process.
+        let entries = std::fs::read_dir(&self.tenants_dir)
+            .map_err(|e| PersistentSessionError::Store(format!("read tenants dir: {e}")))?;
+        let mut guard = self
+            .tenant_stores
+            .lock()
+            .map_err(|_| PersistentSessionError::Store("tenant store map lock poisoned".into()))?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| PersistentSessionError::Store(format!("read tenant entry: {e}")))?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("tenant-") || !name.ends_with(".sqlite") {
+                continue;
+            }
+            if guard.values().any(|s| s.db_path == path) {
+                continue;
+            }
+            let opened = Arc::new(TenantPersistentSessionStore::open_existing(&path)?);
+            let expected_path = self.tenant_db_path(&opened.tenant_id);
+            if expected_path != path {
+                return Err(PersistentSessionError::Store(format!(
+                    "tenant store filename `{name}` does not match bound tenant_id `{}`",
+                    opened.tenant_id
+                )));
+            }
+            guard.insert(opened.tenant_id.clone(), opened);
+        }
+        Ok(guard.values().cloned().collect())
+    }
+
+    /// Atomically check tenant quota, insert the session record, and append a durable
+    /// `create_requested` audit event BEFORE any container or volume is created.
     pub fn reserve_and_insert(
         &self,
         rec: &PersistentSessionRecordV1,
         quota: PersistentSessionQuotaV1,
     ) -> Result<(), PersistentSessionError> {
+        let tenant_store = self.open_or_create_tenant(&rec.tenant_id)?;
+        tenant_store.reserve_and_insert(rec, quota)
+    }
+
+    /// Fetch a session strictly from `tenant_id`'s isolated SQLite database.
+    /// Returns `Ok(None)` if the tenant DB does not exist or the session is absent.
+    pub fn get_session_for_tenant(
+        &self,
+        tenant_id: &str,
+        session_id: Uuid,
+    ) -> Result<Option<PersistentSessionRecordV1>, PersistentSessionError> {
+        let Some(tenant_store) = self.open_existing_tenant(tenant_id)? else {
+            return Ok(None);
+        };
+        tenant_store.get_session(session_id)
+    }
+
+    /// Internal lookup across tenant stores (used only by trusted-control system revocations
+    /// when `expected_tenant_id` is `None`).
+    pub(crate) fn find_session_across_tenants(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Option<PersistentSessionRecordV1>, PersistentSessionError> {
+        for tenant_store in self.all_tenant_stores()? {
+            if let Some(rec) = tenant_store.get_session(session_id)? {
+                return Ok(Some(rec));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn list_sessions_for_tenant(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<PersistentSessionRecordV1>, PersistentSessionError> {
+        let Some(tenant_store) = self.open_existing_tenant(tenant_id)? else {
+            return Ok(Vec::new());
+        };
+        tenant_store.list_sessions()
+    }
+
+    pub fn list_active_for_tenant(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<PersistentSessionRecordV1>, PersistentSessionError> {
+        let Some(tenant_store) = self.open_existing_tenant(tenant_id)? else {
+            return Ok(Vec::new());
+        };
+        tenant_store.list_active()
+    }
+
+    pub fn list_all_active(
+        &self,
+    ) -> Result<Vec<PersistentSessionRecordV1>, PersistentSessionError> {
+        let mut all = Vec::new();
+        for tenant_store in self.all_tenant_stores()? {
+            all.extend(tenant_store.list_active()?);
+        }
+        Ok(all)
+    }
+
+    /// Audit-BEFORE-effect for `exec`: reserves next `exec_seq` and writes a durable
+    /// `exec_requested` audit entry BEFORE invoking the container runtime.
+    pub fn record_exec_requested(
+        &self,
+        tenant_id: &str,
+        session_id: Uuid,
+        actor_id: &str,
+        program: &str,
+        workdir: &str,
+        now_ms: i64,
+    ) -> Result<u64, PersistentSessionError> {
+        let tenant_store = self
+            .open_existing_tenant(tenant_id)?
+            .ok_or(PersistentSessionError::NotFound(session_id))?;
+        tenant_store.record_exec_requested(session_id, actor_id, program, workdir, now_ms)
+    }
+
+    /// Record durable completion of an already-audited `exec`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_exec_completed(
+        &self,
+        tenant_id: &str,
+        session_id: Uuid,
+        actor_id: &str,
+        exec_seq: u64,
+        program: &str,
+        exit_code: i32,
+        duration_ms: u64,
+        now_ms: i64,
+    ) -> Result<(), PersistentSessionError> {
+        let tenant_store = self
+            .open_existing_tenant(tenant_id)?
+            .ok_or(PersistentSessionError::NotFound(session_id))?;
+        tenant_store.record_exec_completed(
+            session_id,
+            actor_id,
+            exec_seq,
+            program,
+            exit_code,
+            duration_ms,
+            now_ms,
+        )
+    }
+
+    /// Audit-BEFORE-effect for `checkpoint`: writes a durable `checkpoint_requested` event
+    /// BEFORE reading `/workspace` or creating the snapshot archive.
+    pub fn record_checkpoint_requested(
+        &self,
+        tenant_id: &str,
+        session_id: Uuid,
+        actor_id: &str,
+        generation: u64,
+        now_ms: i64,
+    ) -> Result<(), PersistentSessionError> {
+        let tenant_store = self
+            .open_existing_tenant(tenant_id)?
+            .ok_or(PersistentSessionError::NotFound(session_id))?;
+        tenant_store.record_checkpoint_requested(session_id, actor_id, generation, now_ms)
+    }
+
+    pub fn record_checkpoint_completed(
+        &self,
+        ckpt: &PersistentSessionCheckpointV1,
+        actor_id: &str,
+    ) -> Result<(), PersistentSessionError> {
+        let tenant_store = self
+            .open_existing_tenant(&ckpt.tenant_id)?
+            .ok_or(PersistentSessionError::NotFound(ckpt.session_id))?;
+        tenant_store.record_checkpoint_completed(ckpt, actor_id)
+    }
+
+    pub fn transition_active_state(
+        &self,
+        tenant_id: &str,
+        session_id: Uuid,
+        new_state: PersistentSessionStateV1,
+        actor_id: &str,
+        event_kind: &str,
+        now_ms: i64,
+    ) -> Result<(), PersistentSessionError> {
+        let tenant_store = self
+            .open_existing_tenant(tenant_id)?
+            .ok_or(PersistentSessionError::NotFound(session_id))?;
+        tenant_store.transition_active_state(session_id, new_state, actor_id, event_kind, now_ms)
+    }
+
+    pub fn mark_terminated(
+        &self,
+        tenant_id: &str,
+        session_id: Uuid,
+        terminal_state: PersistentSessionStateV1,
+        reason: &str,
+        actor_id: &str,
+        now_ms: i64,
+    ) -> Result<(), PersistentSessionError> {
+        let tenant_store = self
+            .open_existing_tenant(tenant_id)?
+            .ok_or(PersistentSessionError::NotFound(session_id))?;
+        tenant_store.mark_terminated(session_id, terminal_state, reason, actor_id, now_ms)
+    }
+
+    pub fn append_audit(
+        &self,
+        session_id: Option<Uuid>,
+        tenant_id: &str,
+        actor_id: &str,
+        event_kind: &str,
+        detail: &str,
+        now_ms: i64,
+    ) -> Result<(), PersistentSessionError> {
+        let tenant_store = self.open_or_create_tenant(tenant_id)?;
+        tenant_store.append_audit(session_id, actor_id, event_kind, detail, now_ms)
+    }
+
+    /// Persist a durable revocation record in the target tenant's isolated SQLite store so
+    /// cold restarts and local trusted-control CLI operations enforce it fail-closed.
+    pub fn record_durable_revocation(
+        &self,
+        record: &KillSwitchRecord,
+    ) -> Result<(), PersistentSessionError> {
+        let tenant_id = record.scope.tenant_id();
+        let tenant_store = self.open_or_create_tenant(tenant_id)?;
+        tenant_store.record_durable_revocation(record)
+    }
+
+    /// List durable revocations recorded in `tenant_id`'s isolated SQLite store.
+    pub fn list_durable_revocations_for_tenant(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<KillSwitchRecord>, PersistentSessionError> {
+        let Some(tenant_store) = self.open_existing_tenant(tenant_id)? else {
+            return Ok(Vec::new());
+        };
+        tenant_store.list_durable_revocations()
+    }
+
+    /// List durable revocations across all discovered tenant stores.
+    pub fn list_all_durable_revocations(
+        &self,
+    ) -> Result<Vec<KillSwitchRecord>, PersistentSessionError> {
+        let mut out = Vec::new();
+        for tenant_store in self.all_tenant_stores()? {
+            out.extend(tenant_store.list_durable_revocations()?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_audit_events_for_tenant(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<PersistentSessionAuditEventV1>, PersistentSessionError> {
+        let Some(tenant_store) = self.open_existing_tenant(tenant_id)? else {
+            return Ok(Vec::new());
+        };
+        tenant_store.list_audit_events()
+    }
+
+    /// Verify SQLite structural integrity (`PRAGMA integrity_check`) and the entire
+    /// SHA-256 audit chain for a single tenant's isolated store.
+    pub fn verify_audit_chain_for_tenant(
+        &self,
+        tenant_id: &str,
+    ) -> Result<usize, PersistentSessionError> {
+        let Some(tenant_store) = self.open_existing_tenant(tenant_id)? else {
+            return Ok(0);
+        };
+        tenant_store.verify_integrity_and_audit_chain()
+    }
+
+    /// Verify SQLite structural integrity (`PRAGMA integrity_check`) and the entire
+    /// SHA-256 audit hash chain across every discovered per-tenant store.
+    pub fn verify_audit_chain(&self) -> Result<usize, PersistentSessionError> {
+        let mut total = 0usize;
+        for tenant_store in self.all_tenant_stores()? {
+            total = total.saturating_add(tenant_store.verify_integrity_and_audit_chain()?);
+        }
+        Ok(total)
+    }
+}
+
+impl TenantPersistentSessionStore {
+    fn open_or_create(db_path: &Path, tenant_id: &str) -> Result<Self, PersistentSessionError> {
+        prepare_private_sqlite_file(db_path, true)?;
+        let conn = open_hardened_connection(db_path)?;
+        init_schema(&conn)?;
+
+        let bound_tenant = read_or_bind_tenant_meta(&conn, tenant_id)?;
+        if bound_tenant != tenant_id {
+            return Err(PersistentSessionError::Store(format!(
+                "tenant store `{}` is bound to `{bound_tenant}`, refusing open for `{tenant_id}`",
+                db_path.display()
+            )));
+        }
+
+        let store = Self {
+            tenant_id: bound_tenant,
+            db_path: db_path.to_path_buf(),
+            conn: Mutex::new(conn),
+        };
+        store.verify_integrity_and_audit_chain()?;
+        Ok(store)
+    }
+
+    fn open_existing(db_path: &Path) -> Result<Self, PersistentSessionError> {
+        prepare_private_sqlite_file(db_path, false)?;
+        let conn = open_hardened_connection(db_path)?;
+        init_schema(&conn)?;
+
+        let bound_tenant: String = conn
+            .query_row(
+                "SELECT value FROM tenant_meta WHERE key = 'tenant_id'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| PersistentSessionError::Store(format!("read tenant_meta: {e}")))?
+            .ok_or_else(|| {
+                PersistentSessionError::Store(format!(
+                    "existing tenant store `{}` missing bound tenant_meta.tenant_id",
+                    db_path.display()
+                ))
+            })?;
+        validate_identifier("tenant_id", &bound_tenant, 128)?;
+
+        let store = Self {
+            tenant_id: bound_tenant,
+            db_path: db_path.to_path_buf(),
+            conn: Mutex::new(conn),
+        };
+        store.verify_integrity_and_audit_chain()?;
+        Ok(store)
+    }
+
+    fn reserve_and_insert(
+        &self,
+        rec: &PersistentSessionRecordV1,
+        quota: PersistentSessionQuotaV1,
+    ) -> Result<(), PersistentSessionError> {
+        if rec.tenant_id != self.tenant_id {
+            return Err(PersistentSessionError::Store(
+                "tenant mismatch on reserve_and_insert".into(),
+            ));
+        }
         let mut conn = self
             .conn
             .lock()
@@ -121,7 +527,7 @@ impl PersistentSessionStore {
                 "SELECT COUNT(*), COALESCE(SUM(memory_mb), 0), COALESCE(SUM(cpus_millicores), 0)
                  FROM persistent_sessions
                  WHERE tenant_id = ?1 AND state IN ('running', 'detached')",
-                params![&rec.tenant_id],
+                params![&self.tenant_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .map_err(|e| PersistentSessionError::Store(format!("quota query: {e}")))?;
@@ -129,13 +535,13 @@ impl PersistentSessionStore {
         if active_count as u64 >= u64::from(quota.max_active_sessions) {
             return Err(PersistentSessionError::QuotaExceeded(format!(
                 "max_active_sessions ({}) reached for tenant `{}`",
-                quota.max_active_sessions, rec.tenant_id
+                quota.max_active_sessions, self.tenant_id
             )));
         }
         if (used_mem as u64).saturating_add(rec.hardening.memory_mb) > quota.max_total_memory_mb {
             return Err(PersistentSessionError::QuotaExceeded(format!(
                 "max_total_memory_mb ({}) exceeded for tenant `{}`",
-                quota.max_total_memory_mb, rec.tenant_id
+                quota.max_total_memory_mb, self.tenant_id
             )));
         }
         if (used_cpus as u64).saturating_add(u64::from(rec.hardening.cpus_millicores))
@@ -143,7 +549,7 @@ impl PersistentSessionStore {
         {
             return Err(PersistentSessionError::QuotaExceeded(format!(
                 "max_total_cpus_millicores ({}) exceeded for tenant `{}`",
-                quota.max_total_cpus_millicores, rec.tenant_id
+                quota.max_total_cpus_millicores, self.tenant_id
             )));
         }
 
@@ -183,9 +589,9 @@ impl PersistentSessionStore {
         append_audit_in_tx(
             &tx,
             Some(rec.session_id),
-            &rec.tenant_id,
+            &self.tenant_id,
             &rec.owner_principal_id,
-            "created",
+            "create_requested",
             &format!(
                 "container={} volume={}",
                 rec.container_name, rec.workspace_volume
@@ -197,7 +603,7 @@ impl PersistentSessionStore {
         Ok(())
     }
 
-    pub fn get_session(
+    fn get_session(
         &self,
         session_id: Uuid,
     ) -> Result<Option<PersistentSessionRecordV1>, PersistentSessionError> {
@@ -210,8 +616,8 @@ impl PersistentSessionStore {
                     container_name, workspace_volume, state, hardening_json, egress_json,
                     created_at_ms, last_activity_at_ms, expires_at_ms, idle_timeout_secs,
                     exec_count, checkpoint_count, termination_reason, terminated_at_ms
-             FROM persistent_sessions WHERE session_id = ?1",
-            params![session_id.to_string()],
+             FROM persistent_sessions WHERE session_id = ?1 AND tenant_id = ?2",
+            params![session_id.to_string(), &self.tenant_id],
             row_to_record,
         )
         .optional()
@@ -219,10 +625,7 @@ impl PersistentSessionStore {
         .transpose()
     }
 
-    pub fn list_sessions_for_tenant(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Vec<PersistentSessionRecordV1>, PersistentSessionError> {
+    fn list_sessions(&self) -> Result<Vec<PersistentSessionRecordV1>, PersistentSessionError> {
         let conn = self
             .conn
             .lock()
@@ -237,7 +640,7 @@ impl PersistentSessionStore {
             )
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
         let rows = stmt
-            .query_map(params![tenant_id], row_to_record)
+            .query_map(params![&self.tenant_id], row_to_record)
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
         let mut out = Vec::new();
         for item in rows {
@@ -246,10 +649,7 @@ impl PersistentSessionStore {
         Ok(out)
     }
 
-    pub fn list_active_for_tenant(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Vec<PersistentSessionRecordV1>, PersistentSessionError> {
+    fn list_active(&self) -> Result<Vec<PersistentSessionRecordV1>, PersistentSessionError> {
         let conn = self
             .conn
             .lock()
@@ -265,7 +665,7 @@ impl PersistentSessionStore {
             )
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
         let rows = stmt
-            .query_map(params![tenant_id], row_to_record)
+            .query_map(params![&self.tenant_id], row_to_record)
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
         let mut out = Vec::new();
         for item in rows {
@@ -274,39 +674,12 @@ impl PersistentSessionStore {
         Ok(out)
     }
 
-    pub fn list_all_active(
-        &self,
-    ) -> Result<Vec<PersistentSessionRecordV1>, PersistentSessionError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| PersistentSessionError::Store("lock poisoned".into()))?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT session_id, tenant_id, owner_principal_id, mission_id, image_ref,
-                        container_name, workspace_volume, state, hardening_json, egress_json,
-                        created_at_ms, last_activity_at_ms, expires_at_ms, idle_timeout_secs,
-                        exec_count, checkpoint_count, termination_reason, terminated_at_ms
-                 FROM persistent_sessions
-                 WHERE state IN ('running', 'detached')",
-            )
-            .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
-        let rows = stmt
-            .query_map([], row_to_record)
-            .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item.map_err(|e| PersistentSessionError::Store(e.to_string()))??);
-        }
-        Ok(out)
-    }
-
-    pub fn record_exec(
+    fn record_exec_requested(
         &self,
         session_id: Uuid,
         actor_id: &str,
         program: &str,
-        exit_code: i32,
+        workdir: &str,
         now_ms: i64,
     ) -> Result<u64, PersistentSessionError> {
         let mut conn = self
@@ -316,29 +689,30 @@ impl PersistentSessionStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
-        let (tenant_id, prev_count): (String, i64) = tx
+        let prev_count: i64 = tx
             .query_row(
-                "SELECT tenant_id, exec_count FROM persistent_sessions WHERE session_id = ?1",
-                params![session_id.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT exec_count FROM persistent_sessions WHERE session_id = ?1 AND tenant_id = ?2",
+                params![session_id.to_string(), &self.tenant_id],
+                |r| r.get(0),
             )
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
         let next_count = prev_count.saturating_add(1);
         tx.execute(
             "UPDATE persistent_sessions
              SET exec_count = ?1, last_activity_at_ms = ?2
-             WHERE session_id = ?3",
-            params![next_count, now_ms, session_id.to_string()],
+             WHERE session_id = ?3 AND tenant_id = ?4",
+            params![next_count, now_ms, session_id.to_string(), &self.tenant_id],
         )
         .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
         let safe_prog: String = program.chars().take(64).collect();
+        let safe_workdir: String = workdir.chars().take(128).collect();
         append_audit_in_tx(
             &tx,
             Some(session_id),
-            &tenant_id,
+            &self.tenant_id,
             actor_id,
-            "exec",
-            &format!("seq={next_count} program={safe_prog} exit_code={exit_code}"),
+            "exec_requested",
+            &format!("seq={next_count} program={safe_prog} workdir={safe_workdir}"),
             now_ms,
         )?;
         tx.commit()
@@ -346,7 +720,77 @@ impl PersistentSessionStore {
         Ok(next_count as u64)
     }
 
-    pub fn record_checkpoint(
+    #[allow(clippy::too_many_arguments)]
+    fn record_exec_completed(
+        &self,
+        session_id: Uuid,
+        actor_id: &str,
+        exec_seq: u64,
+        program: &str,
+        exit_code: i32,
+        duration_ms: u64,
+        now_ms: i64,
+    ) -> Result<(), PersistentSessionError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| PersistentSessionError::Store("lock poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
+        tx.execute(
+            "UPDATE persistent_sessions
+             SET last_activity_at_ms = ?1
+             WHERE session_id = ?2 AND tenant_id = ?3",
+            params![now_ms, session_id.to_string(), &self.tenant_id],
+        )
+        .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
+        let safe_prog: String = program.chars().take(64).collect();
+        append_audit_in_tx(
+            &tx,
+            Some(session_id),
+            &self.tenant_id,
+            actor_id,
+            "exec_completed",
+            &format!(
+                "seq={exec_seq} program={safe_prog} exit_code={exit_code} duration_ms={duration_ms}"
+            ),
+            now_ms,
+        )?;
+        tx.commit()
+            .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
+        Ok(())
+    }
+
+    fn record_checkpoint_requested(
+        &self,
+        session_id: Uuid,
+        actor_id: &str,
+        generation: u64,
+        now_ms: i64,
+    ) -> Result<(), PersistentSessionError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| PersistentSessionError::Store("lock poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
+        append_audit_in_tx(
+            &tx,
+            Some(session_id),
+            &self.tenant_id,
+            actor_id,
+            "checkpoint_requested",
+            &format!("gen={generation}"),
+            now_ms,
+        )?;
+        tx.commit()
+            .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
+        Ok(())
+    }
+
+    fn record_checkpoint_completed(
         &self,
         ckpt: &PersistentSessionCheckpointV1,
         actor_id: &str,
@@ -365,7 +809,7 @@ impl PersistentSessionStore {
             params![
                 ckpt.checkpoint_id.to_string(),
                 ckpt.session_id.to_string(),
-                &ckpt.tenant_id,
+                &self.tenant_id,
                 ckpt.generation as i64,
                 &ckpt.archive_path,
                 &ckpt.sha256,
@@ -377,20 +821,21 @@ impl PersistentSessionStore {
         tx.execute(
             "UPDATE persistent_sessions
              SET checkpoint_count = ?1, last_activity_at_ms = ?2
-             WHERE session_id = ?3",
+             WHERE session_id = ?3 AND tenant_id = ?4",
             params![
                 ckpt.generation as i64,
                 ckpt.created_at_ms,
                 ckpt.session_id.to_string(),
+                &self.tenant_id,
             ],
         )
         .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
         append_audit_in_tx(
             &tx,
             Some(ckpt.session_id),
-            &ckpt.tenant_id,
+            &self.tenant_id,
             actor_id,
-            "checkpoint",
+            "checkpoint_completed",
             &format!(
                 "gen={} sha256={} bytes={}",
                 ckpt.generation, ckpt.sha256, ckpt.size_bytes
@@ -402,7 +847,7 @@ impl PersistentSessionStore {
         Ok(())
     }
 
-    pub fn transition_active_state(
+    fn transition_active_state(
         &self,
         session_id: Uuid,
         new_state: PersistentSessionStateV1,
@@ -417,24 +862,22 @@ impl PersistentSessionStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
-        let tenant_id: String = tx
-            .query_row(
-                "SELECT tenant_id FROM persistent_sessions WHERE session_id = ?1",
-                params![session_id.to_string()],
-                |r| r.get(0),
-            )
-            .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
         tx.execute(
             "UPDATE persistent_sessions
              SET state = ?1, last_activity_at_ms = ?2
-             WHERE session_id = ?3 AND state IN ('running', 'detached')",
-            params![new_state.as_str(), now_ms, session_id.to_string()],
+             WHERE session_id = ?3 AND tenant_id = ?4 AND state IN ('running', 'detached')",
+            params![
+                new_state.as_str(),
+                now_ms,
+                session_id.to_string(),
+                &self.tenant_id
+            ],
         )
         .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
         append_audit_in_tx(
             &tx,
             Some(session_id),
-            &tenant_id,
+            &self.tenant_id,
             actor_id,
             event_kind,
             new_state.as_str(),
@@ -445,7 +888,7 @@ impl PersistentSessionStore {
         Ok(())
     }
 
-    pub fn mark_terminated(
+    fn mark_terminated(
         &self,
         session_id: Uuid,
         terminal_state: PersistentSessionStateV1,
@@ -460,30 +903,24 @@ impl PersistentSessionStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
-        let tenant_id: String = tx
-            .query_row(
-                "SELECT tenant_id FROM persistent_sessions WHERE session_id = ?1",
-                params![session_id.to_string()],
-                |r| r.get(0),
-            )
-            .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
         let safe_reason: String = reason.chars().take(256).collect();
         tx.execute(
             "UPDATE persistent_sessions
              SET state = ?1, termination_reason = ?2, terminated_at_ms = ?3
-             WHERE session_id = ?4",
+             WHERE session_id = ?4 AND tenant_id = ?5",
             params![
                 terminal_state.as_str(),
                 &safe_reason,
                 now_ms,
                 session_id.to_string(),
+                &self.tenant_id,
             ],
         )
         .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
         append_audit_in_tx(
             &tx,
             Some(session_id),
-            &tenant_id,
+            &self.tenant_id,
             actor_id,
             terminal_state.as_str(),
             &safe_reason,
@@ -494,10 +931,9 @@ impl PersistentSessionStore {
         Ok(())
     }
 
-    pub fn append_audit(
+    fn append_audit(
         &self,
         session_id: Option<Uuid>,
-        tenant_id: &str,
         actor_id: &str,
         event_kind: &str,
         detail: &str,
@@ -511,17 +947,100 @@ impl PersistentSessionStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
         append_audit_in_tx(
-            &tx, session_id, tenant_id, actor_id, event_kind, detail, now_ms,
+            &tx,
+            session_id,
+            &self.tenant_id,
+            actor_id,
+            event_kind,
+            detail,
+            now_ms,
         )?;
         tx.commit()
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
         Ok(())
     }
 
-    pub fn list_audit_events_for_tenant(
+    fn record_durable_revocation(
         &self,
-        tenant_id: &str,
-    ) -> Result<Vec<PersistentSessionAuditEventV1>, PersistentSessionError> {
+        record: &KillSwitchRecord,
+    ) -> Result<(), PersistentSessionError> {
+        let (scope_kind, scope_a, scope_b, scope_c) = encode_scope(&record.scope);
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| PersistentSessionError::Store("lock poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO persistent_session_revocations (
+                revocation_id, tenant_id, scope_kind, scope_a, scope_b, scope_c,
+                reason, actor_id, revoked_at_ms
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                &record.revocation_id,
+                &self.tenant_id,
+                scope_kind,
+                scope_a,
+                scope_b,
+                scope_c,
+                &record.reason,
+                &record.actor_id,
+                record.revoked_at_ms,
+            ],
+        )
+        .map_err(|e| PersistentSessionError::Store(format!("insert revocation: {e}")))?;
+        tx.commit()
+            .map_err(|e| PersistentSessionError::Store(format!("commit revocation: {e}")))?;
+        Ok(())
+    }
+
+    fn list_durable_revocations(&self) -> Result<Vec<KillSwitchRecord>, PersistentSessionError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| PersistentSessionError::Store("lock poisoned".into()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT revocation_id, tenant_id, scope_kind, scope_a, scope_b, scope_c,
+                        reason, actor_id, revoked_at_ms
+                 FROM persistent_session_revocations
+                 WHERE tenant_id = ?1
+                 ORDER BY revoked_at_ms ASC",
+            )
+            .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![&self.tenant_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, i64>(8)?,
+                ))
+            })
+            .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (revocation_id, tenant_id, scope_kind, a, b, c, reason, actor_id, revoked_at_ms) =
+                row.map_err(|e| PersistentSessionError::Store(e.to_string()))?;
+            let scope = decode_scope(&tenant_id, &scope_kind, &a, &b, &c)?;
+            out.push(KillSwitchRecord {
+                revocation_id,
+                scope,
+                reason,
+                actor_id,
+                revoked_at_ms,
+            });
+        }
+        Ok(out)
+    }
+
+    fn list_audit_events(&self) -> Result<Vec<PersistentSessionAuditEventV1>, PersistentSessionError> {
         let conn = self
             .conn
             .lock()
@@ -533,7 +1052,7 @@ impl PersistentSessionStore {
             )
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
         let rows = stmt
-            .query_map(params![tenant_id], |r| {
+            .query_map(params![&self.tenant_id], |r| {
                 let sid_raw: Option<String> = r.get(1)?;
                 let session_id = sid_raw.and_then(|s| Uuid::parse_str(&s).ok());
                 Ok(PersistentSessionAuditEventV1 {
@@ -556,12 +1075,12 @@ impl PersistentSessionStore {
         Ok(out)
     }
 
-    /// Cryptographically verify the entire persistent-session audit hash chain.
-    pub fn verify_audit_chain(&self) -> Result<usize, PersistentSessionError> {
+    fn verify_integrity_and_audit_chain(&self) -> Result<usize, PersistentSessionError> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| PersistentSessionError::Store("lock poisoned".into()))?;
+        run_sqlite_integrity_check(&conn)?;
         let mut stmt = conn
             .prepare(
                 "SELECT seq, session_id, tenant_id, actor_id, event_kind, detail, created_at_ms, prev_hash, hash
@@ -588,6 +1107,12 @@ impl PersistentSessionStore {
         for row in rows {
             let (seq, sid, tenant_id, actor_id, event_kind, detail, ts, prev_hash, hash) =
                 row.map_err(|e| PersistentSessionError::Store(e.to_string()))?;
+            if tenant_id != self.tenant_id {
+                return Err(PersistentSessionError::Store(format!(
+                    "foreign tenant `{tenant_id}` found inside isolated store for `{}` at seq {seq}",
+                    self.tenant_id
+                )));
+            }
             if prev_hash != expected_prev {
                 return Err(PersistentSessionError::Store(format!(
                     "audit chain broken at seq {seq}: prev_hash mismatch"
@@ -611,6 +1136,295 @@ impl PersistentSessionStore {
             count += 1;
         }
         Ok(count)
+    }
+}
+
+#[cfg(unix)]
+fn prepare_private_sqlite_file(
+    db_path: &Path,
+    allow_create: bool,
+) -> Result<(), PersistentSessionError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    if let Ok(meta) = std::fs::symlink_metadata(db_path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(PersistentSessionError::Store(format!(
+                "tenant sqlite path `{}` must be a regular file (not a symlink)",
+                db_path.display()
+            )));
+        }
+        if meta.nlink() != 1 {
+            return Err(PersistentSessionError::Store(format!(
+                "tenant sqlite path `{}` must not be hard-linked",
+                db_path.display()
+            )));
+        }
+        let mode = meta.mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(PersistentSessionError::Store(format!(
+                "tenant sqlite path `{}` has overly permissive mode {:04o} (expected 0600)",
+                db_path.display(),
+                mode
+            )));
+        }
+    } else if allow_create {
+        // Atomically create the SQLite file with strict mode 0600 and O_NOFOLLOW before
+        // rusqlite opens it (eliminating any 0644 -> chmod TOCTOU window).
+        let _file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(db_path)
+            .map_err(|e| {
+                PersistentSessionError::Store(format!(
+                    "atomic 0600 create `{}`: {e}",
+                    db_path.display()
+                ))
+            })?;
+    } else {
+        return Err(PersistentSessionError::Store(format!(
+            "tenant sqlite store `{}` does not exist",
+            db_path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn prepare_private_sqlite_file(
+    db_path: &Path,
+    allow_create: bool,
+) -> Result<(), PersistentSessionError> {
+    if !allow_create && !db_path.is_file() {
+        return Err(PersistentSessionError::Store(format!(
+            "tenant sqlite store `{}` does not exist",
+            db_path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn open_hardened_connection(db_path: &Path) -> Result<Connection, PersistentSessionError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(db_path, flags)
+        .map_err(|e| PersistentSessionError::Store(format!("open sqlite: {e}")))?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| PersistentSessionError::Store(format!("busy_timeout: {e}")))?;
+    // Enforce trusted_schema = OFF FIRST before any DDL or query runs.
+    conn.execute_batch(
+        "PRAGMA trusted_schema = OFF;
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = FULL;
+         PRAGMA foreign_keys = ON;",
+    )
+    .map_err(|e| PersistentSessionError::Store(format!("sqlite hardening pragmas: {e}")))?;
+    run_sqlite_integrity_check(&conn)?;
+    Ok(conn)
+}
+
+fn run_sqlite_integrity_check(conn: &Connection) -> Result<(), PersistentSessionError> {
+    let mut stmt = conn
+        .prepare("PRAGMA integrity_check")
+        .map_err(|e| PersistentSessionError::Store(format!("prepare integrity_check: {e}")))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| PersistentSessionError::Store(format!("query integrity_check: {e}")))?;
+    let mut messages = Vec::new();
+    for item in rows {
+        messages.push(
+            item.map_err(|e| PersistentSessionError::Store(format!("read integrity_check: {e}")))?,
+        );
+    }
+    if messages.len() != 1 || messages[0] != "ok" {
+        return Err(PersistentSessionError::Store(format!(
+            "sqlite PRAGMA integrity_check failed: {}",
+            messages.join("; ")
+        )));
+    }
+    Ok(())
+}
+
+fn init_schema(conn: &Connection) -> Result<(), PersistentSessionError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS tenant_meta (
+            key TEXT PRIMARY KEY NOT NULL,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS persistent_sessions (
+            session_id TEXT PRIMARY KEY NOT NULL,
+            tenant_id TEXT NOT NULL,
+            owner_principal_id TEXT NOT NULL,
+            mission_id TEXT,
+            image_ref TEXT NOT NULL,
+            container_name TEXT NOT NULL UNIQUE,
+            workspace_volume TEXT NOT NULL UNIQUE,
+            state TEXT NOT NULL,
+            hardening_json TEXT NOT NULL,
+            egress_json TEXT NOT NULL,
+            memory_mb INTEGER NOT NULL,
+            cpus_millicores INTEGER NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            last_activity_at_ms INTEGER NOT NULL,
+            expires_at_ms INTEGER NOT NULL,
+            idle_timeout_secs INTEGER NOT NULL,
+            exec_count INTEGER NOT NULL DEFAULT 0,
+            checkpoint_count INTEGER NOT NULL DEFAULT 0,
+            termination_reason TEXT,
+            terminated_at_ms INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_ps_tenant_state
+            ON persistent_sessions(tenant_id, state);
+        CREATE TABLE IF NOT EXISTS persistent_session_checkpoints (
+            checkpoint_id TEXT PRIMARY KEY NOT NULL,
+            session_id TEXT NOT NULL REFERENCES persistent_sessions(session_id),
+            tenant_id TEXT NOT NULL,
+            generation INTEGER NOT NULL,
+            archive_path TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS persistent_session_audit (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT,
+            tenant_id TEXT NOT NULL,
+            actor_id TEXT NOT NULL,
+            event_kind TEXT NOT NULL,
+            detail TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            prev_hash TEXT NOT NULL,
+            hash TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS persistent_session_revocations (
+            revocation_id TEXT PRIMARY KEY NOT NULL,
+            tenant_id TEXT NOT NULL,
+            scope_kind TEXT NOT NULL,
+            scope_a TEXT NOT NULL,
+            scope_b TEXT NOT NULL,
+            scope_c TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            actor_id TEXT NOT NULL,
+            revoked_at_ms INTEGER NOT NULL
+        );",
+    )
+    .map_err(|e| PersistentSessionError::Store(format!("init schema: {e}")))?;
+    Ok(())
+}
+
+fn read_or_bind_tenant_meta(
+    conn: &Connection,
+    tenant_id: &str,
+) -> Result<String, PersistentSessionError> {
+    if let Some(existing) = conn
+        .query_row(
+            "SELECT value FROM tenant_meta WHERE key = 'tenant_id'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| PersistentSessionError::Store(format!("read tenant_meta: {e}")))?
+    {
+        return Ok(existing);
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO tenant_meta (key, value) VALUES ('tenant_id', ?1)",
+        params![tenant_id],
+    )
+    .map_err(|e| PersistentSessionError::Store(format!("bind tenant_meta: {e}")))?;
+    conn.query_row(
+        "SELECT value FROM tenant_meta WHERE key = 'tenant_id'",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .map_err(|e| PersistentSessionError::Store(format!("re-read tenant_meta: {e}")))
+}
+
+fn encode_scope(scope: &KillSwitchScope) -> (&'static str, String, String, String) {
+    match scope {
+        KillSwitchScope::Tenant { .. } => ("tenant", String::new(), String::new(), String::new()),
+        KillSwitchScope::Mission { mission_id, .. } => (
+            "mission",
+            mission_id.to_string(),
+            String::new(),
+            String::new(),
+        ),
+        KillSwitchScope::Subject {
+            subject_kind,
+            subject_key,
+            ..
+        } => (
+            "subject",
+            subject_kind.clone(),
+            subject_key.clone(),
+            String::new(),
+        ),
+        KillSwitchScope::ProjectSubject {
+            project_id,
+            subject_kind,
+            subject_key,
+            ..
+        } => (
+            "project_subject",
+            project_id.clone(),
+            subject_kind.clone(),
+            subject_key.clone(),
+        ),
+        KillSwitchScope::WorkerEgress {
+            session_id,
+            worker_id,
+            ..
+        } => (
+            "worker_egress",
+            session_id.clone(),
+            worker_id.clone(),
+            String::new(),
+        ),
+    }
+}
+
+fn decode_scope(
+    tenant_id: &str,
+    scope_kind: &str,
+    a: &str,
+    b: &str,
+    c: &str,
+) -> Result<KillSwitchScope, PersistentSessionError> {
+    match scope_kind {
+        "tenant" => Ok(KillSwitchScope::Tenant {
+            tenant_id: tenant_id.to_owned(),
+        }),
+        "mission" => {
+            let mission_id = Uuid::parse_str(a).map_err(|e| {
+                PersistentSessionError::Store(format!("corrupt revocation mission_id: {e}"))
+            })?;
+            Ok(KillSwitchScope::Mission {
+                tenant_id: tenant_id.to_owned(),
+                mission_id,
+            })
+        }
+        "subject" => Ok(KillSwitchScope::Subject {
+            tenant_id: tenant_id.to_owned(),
+            subject_kind: a.to_owned(),
+            subject_key: b.to_owned(),
+        }),
+        "project_subject" => Ok(KillSwitchScope::ProjectSubject {
+            tenant_id: tenant_id.to_owned(),
+            project_id: a.to_owned(),
+            subject_kind: b.to_owned(),
+            subject_key: c.to_owned(),
+        }),
+        "worker_egress" => Ok(KillSwitchScope::WorkerEgress {
+            tenant_id: tenant_id.to_owned(),
+            session_id: a.to_owned(),
+            worker_id: b.to_owned(),
+        }),
+        other => Err(PersistentSessionError::Store(format!(
+            "unknown revocation scope_kind `{other}`"
+        ))),
     }
 }
 

@@ -9,7 +9,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -232,13 +232,9 @@ async fn run(cli: Cli) -> Result<serde_json::Value, String> {
             if is_allow
                 && let (Some(target), Some(content)) = (write_workspace_file, write_content)
             {
-                if !target.starts_with("/workspace") {
-                    return Err("write_workspace_file must reside under /workspace".into());
-                }
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                fs::write(&target, content.as_bytes()).map_err(|e| e.to_string())?;
+                let safe_target =
+                    resolve_safe_workspace_target(Path::new("/workspace"), &target)?;
+                fs::write(&safe_target, content.as_bytes()).map_err(|e| e.to_string())?;
                 workspace_written = true;
             }
             Ok(json!({
@@ -272,5 +268,134 @@ async fn run(cli: Cli) -> Result<serde_json::Value, String> {
             serde_json::to_value(&receipt).map_err(|e| e.to_string())
         }
         Command::EgressProbe { .. } => unreachable!(),
+    }
+}
+
+/// Validate and prepare a target file path strictly inside `workspace_root`, rejecting
+/// relative paths, lexical traversal (`..`), sibling-prefix escapes (`/workspace2/...`),
+/// and symlink escapes anywhere along the directory or file path.
+fn resolve_safe_workspace_target(workspace_root: &Path, target: &Path) -> Result<PathBuf, String> {
+    if !target.is_absolute() {
+        return Err("write_workspace_file must be an absolute path under /workspace".into());
+    }
+    for comp in target.components() {
+        match comp {
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(
+                    "write_workspace_file must not contain parent traversal (`..`) or path prefixes"
+                        .into(),
+                );
+            }
+            Component::RootDir | Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+    let rel = target
+        .strip_prefix(workspace_root)
+        .map_err(|_| "write_workspace_file must reside under /workspace".to_owned())?;
+    let mut normal_parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => normal_parts.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("write_workspace_file contains forbidden path component".into());
+            }
+        }
+    }
+    if normal_parts.is_empty() {
+        return Err("write_workspace_file must name a file inside /workspace".into());
+    }
+
+    let canonical_root = fs::canonicalize(workspace_root)
+        .map_err(|e| format!("canonicalize workspace root failed: {e}"))?;
+    let (file_name, dir_parts) = normal_parts
+        .split_last()
+        .ok_or_else(|| "write_workspace_file missing filename".to_owned())?;
+
+    let mut current = canonical_root.clone();
+    for dir_part in dir_parts {
+        current.push(dir_part);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err("write_workspace_file refuses symlinked parent directory".into());
+                }
+                if !meta.file_type().is_dir() {
+                    return Err("write_workspace_file parent component is not a directory".into());
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&current)
+                    .map_err(|e| format!("create workspace subdir failed: {e}"))?;
+            }
+            Err(err) => {
+                return Err(format!("inspect workspace subdir failed: {err}"));
+            }
+        }
+    }
+
+    let canonical_parent = fs::canonicalize(&current)
+        .map_err(|e| format!("canonicalize target parent failed: {e}"))?;
+    if !canonical_parent.starts_with(&canonical_root) {
+        return Err("write_workspace_file parent escaped /workspace".into());
+    }
+
+    let final_path = canonical_parent.join(file_name);
+    if let Ok(meta) = fs::symlink_metadata(&final_path)
+        && (meta.file_type().is_symlink() || meta.file_type().is_dir())
+    {
+        return Err("write_workspace_file refuses symlink or directory target".into());
+    }
+    Ok(final_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_target_allows_clean_nested_file_and_rejects_traversal_and_symlinks() {
+        let base = std::env::temp_dir().join(format!("ugr-path-test-{}", Uuid::new_v4()));
+        let ws = base.join("workspace");
+        let outside = base.join("outside");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // Valid nested file under workspace succeeds.
+        let ok_target = ws.join("sub/dir/state.txt");
+        let resolved = resolve_safe_workspace_target(&ws, &ok_target).unwrap();
+        assert!(resolved.starts_with(fs::canonicalize(&ws).unwrap()));
+
+        // Lexical parent traversal (`..`) rejected fail-closed.
+        let trav = ws.join("..").join("outside").join("pwn.txt");
+        assert!(resolve_safe_workspace_target(&ws, &trav).is_err());
+
+        let deep_trav = ws.join("sub").join("..").join("..").join("outside").join("pwn.txt");
+        assert!(resolve_safe_workspace_target(&ws, &deep_trav).is_err());
+
+        // Relative path rejected fail-closed.
+        assert!(resolve_safe_workspace_target(&ws, Path::new("relative.txt")).is_err());
+
+        // Sibling prefix (`/workspace2/...`) rejected fail-closed.
+        let sibling = base.join("workspace2").join("pwn.txt");
+        assert!(resolve_safe_workspace_target(&ws, &sibling).is_err());
+
+        // Exact workspace root rejected fail-closed.
+        assert!(resolve_safe_workspace_target(&ws, &ws).is_err());
+
+        // Symlinked directory escaping workspace rejected fail-closed.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, ws.join("escape_link")).unwrap();
+            let via_link = ws.join("escape_link").join("pwn.txt");
+            assert!(resolve_safe_workspace_target(&ws, &via_link).is_err());
+
+            let out_file = outside.join("target.txt");
+            fs::write(&out_file, b"secret").unwrap();
+            std::os::unix::fs::symlink(&out_file, ws.join("file_link.txt")).unwrap();
+            assert!(resolve_safe_workspace_target(&ws, &ws.join("file_link.txt")).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

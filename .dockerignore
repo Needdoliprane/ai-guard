@@ -83,6 +83,7 @@ mounted-secrets
 # Documentation, configuration, deployment, tests and tooling are not inputs.
 *.md
 Makefile
+deny.toml
 config
 deploy
 docs

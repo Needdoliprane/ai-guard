@@ -1,39 +1,55 @@
 //! Long-lived persistent container session manager (`ai-guard`).
 //!
 //! Provides dedicated, single-tenant, single-owner long-lived worker containers
-//! backed by a dedicated named workspace volume, durable SQLite state + chained
-//! audit trail, per-tenant resource quotas, workspace checkpoints, idle/TTL
-//! expiration, and instant live Kill-Switch destruction wired to
+//! backed by a dedicated named workspace volume, **per-tenant isolated SQLite
+//! stores** (`<state_dir>/tenants/tenant-<sha256>.sqlite`, `0o600`, `PRAGMA
+//! trusted_schema = OFF`, `PRAGMA integrity_check`), audit-before-effect,
+//! per-tenant resource quotas, bounded streaming workspace checkpoints, idle/TTL
+//! expiration, and resilient reconciling live Kill-Switch destruction wired to
 //! [`crate::guard_v1::kill_switch::KillSwitchCoordinator`].
 //!
 //! Security invariants (fail-closed, non-negotiable):
-//! - **1 persistent container = 1 tenant + 1 owner principal**: cross-tenant or
-//!   cross-owner access is refused and durably audited.
-//! - **Zero-Secret**: no LLM API keys, OAuth tokens, CA private keys, or control
-//!   secrets may be injected into the persistent container environment.
-//! - **Hardened container**: non-root (`uid != 0`), `read_only_root_fs = true`,
-//!   `cap_drop = ["ALL"]`, `no_new_privileges = true`, bounded CPU/RAM/PIDs,
-//!   no host bind mounts or container engine sockets, network `--network=none`
-//!   by default (or explicitly controlled internal egress/GuardPort network).
-//! - **Instant kill-switch**: subscribing to `KillSwitchCoordinator` immediately
-//!   terminates and removes live containers upon tenant/mission/session revocation.
+//! - **Per-tenant DB isolation**: zero multi-tenant DB fusion; cross-tenant lookups
+//!   return uniform `NotFound` with zero victim audit chain pollution.
+//! - **Audit-before-effect**: durable `*_requested` audit events are persisted
+//!   before container start/exec/checkpoint/stop/reap; failure blocks the action.
+//!   **Only exception**: revocation / kill-switch always terminates the container
+//!   immediately even under audit outage, keeping an in-memory revocation fence
+//!   and queuing durable catch-up audit debt (`audit: unavailable`).
+//! - **Zero-Secret strict env allowlist**: only explicitly safe non-secret keys
+//!   are allowed, combined with a dynamic-loader/runtime/secret denylist and
+//!   secret-shaped value scanner (`sk-`, `eyJ`, `ghp_`, `gho_`, `AIza`, `AKIA`,
+//!   `-----BEGIN `, etc.).
+//! - **Hardened container**: `--pull=never`, non-root (`uid != 0`), `read_only_root_fs`,
+//!   `cap_drop=ALL`, `no-new-privileges`, bounded CPU/RAM/PIDs, operator-allowlisted
+//!   volumes/networks, verified `docker network inspect Internal == true`, and
+//!   verified container destruction (`docker rm -f` + `docker inspect`).
 
 pub mod cli;
 pub mod runtime;
+pub mod service;
 pub mod store;
 
 pub use cli::{PersistentSessionArgs, run_persistent_session_cli};
-pub use runtime::{CliContainerRuntime, ContainerEngineKind, PersistentContainerRuntime};
+pub use runtime::{
+    CliContainerRuntime, ContainerEngineKind, MAX_SNAPSHOT_BYTES, PersistentContainerRuntime,
+};
+pub use service::{
+    AuthenticatedPersistentCallerV1, HttpCreatePersistentSessionRequestV1,
+    HttpExecPersistentSessionRequestV1, HttpRevokePersistentSessionRequestV1,
+    HttpStopPersistentSessionRequestV1, PersistentSessionHttpService,
+};
 pub use store::PersistentSessionStore;
 
 use crate::egress::browser_profile::verify_worker_zero_llm_secrets;
 use crate::guard_v1::kill_switch::{KillSwitchCoordinator, KillSwitchRecord, KillSwitchScope};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use uuid::Uuid;
 
 pub const PERSISTENT_SESSION_SCHEMA_V1: &str = "ai-guard.persistent-session.v1";
@@ -47,25 +63,158 @@ pub const MAX_TTL_SECS: u64 = 7 * 24 * 3600;
 pub const MIN_IDLE_TIMEOUT_SECS: u64 = 30;
 pub const MAX_IDLE_TIMEOUT_SECS: u64 = 24 * 3600;
 
+/// Strict allowlist of non-secret environment variable names permitted inside persistent
+/// worker containers (exact matches, ASCII uppercase).
+const ALLOWED_EXACT_ENV_KEYS: &[&str] = &[
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TERM",
+    "COLORTERM",
+    "NO_COLOR",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+    "UNLEASH_LOG",
+    "UNLEASH_MODE",
+    "UNLEASH_PROFILE",
+];
+
+/// Safe non-secret key prefixes (still screened against all secret/runtime denylists and value patterns).
+const ALLOWED_ENV_KEY_PREFIXES: &[&str] = &["AIGUARD_", "AI_GUARD_"];
+
+/// Exact dangerous dynamic-loader, interpreter, shell, or credential env keys (always forbidden).
+const FORBIDDEN_EXACT_ENV_KEYS: &[&str] = &[
+    "ENV",
+    "BASH_ENV",
+    "ZDOTDIR",
+    "FPATH",
+    "CDPATH",
+    "IFS",
+    "PROMPT_COMMAND",
+    "SHELLOPTS",
+    "PS4",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+    "NODE_OPTIONS",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_PATH",
+    "PERL5OPT",
+    "PERL5LIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "CLASSPATH",
+    "RUSTC_WRAPPER",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "KUBECONFIG",
+    "DATABASE_URL",
+    "PGPASSWORD",
+    "PGPASSFILE",
+    "MYSQL_PWD",
+    "REDIS_PASSWORD",
+    "REDIS_URL",
+    "MONGO_URI",
+    "GITLAB_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "NPM_TOKEN",
+    "PYPI_TOKEN",
+    "CARGO_REGISTRY_TOKEN",
+    "JWT",
+    "AUTHORIZATION",
+    "COOKIE",
+    "DOCKER_HOST",
+    "DOCKER_CONFIG",
+    "CONTAINER_HOST",
+    "PODMAN_HOST",
+];
+
+/// Forbidden dynamic-loader / runtime key prefixes.
+const FORBIDDEN_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_"];
+
 /// Forbidden environment key fragments in addition to `verify_worker_zero_llm_secrets`.
 const EXTRA_FORBIDDEN_ENV_FRAGMENTS: &[&str] = &[
-    "CLIENT_SECRET",
-    "CA_PRIVATE_KEY",
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "PASSWD",
+    "PGPASS",
     "PRIVATE_KEY",
-    "OIDC_TOKEN",
-    "REFRESH_TOKEN",
-    "ACCESS_TOKEN",
-    "ID_TOKEN",
-    "SESSION_SECRET",
-    "HMAC_KEY",
-    "RUNNER_TOKEN",
-    "VIEWER_TOKEN",
-    "ADMIN_PASSWORD",
-    "POSTGRES_PASSWORD",
-    "MYSQL_PASSWORD",
-    "DB_PASSWORD",
+    "CA_KEY",
+    "API_KEY",
+    "APIKEY",
+    "HMAC",
+    "SIGNING_KEY",
+    "MASTER_KEY",
+    "ENCRYPTION_KEY",
+    "AUTHORIZATION",
+    "COOKIE",
+    "JWT",
+    "BEARER",
+    "CREDENTIAL",
+    "DATABASE_URL",
+    "CONNECTION_STRING",
     "DOCKER_HOST",
     "CONTAINER_HOST",
+    "KUBECONFIG",
+    "SSH_AUTH_SOCK",
+];
+
+/// Secret-shaped value prefixes/markers forbidden under ANY env key (even allowlisted keys).
+const FORBIDDEN_VALUE_PATTERNS: &[&str] = &[
+    "-----BEGIN ",
+    "sk-",
+    "sk_live_",
+    "sk_test_",
+    "eyJ",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "AIza",
+    "AKIA",
+    "ASIA",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "npm_",
+];
+
+/// Forbidden fragments in any operator-mounted volume name (`guard_creds_volume` / `public_ca_volume`).
+const FORBIDDEN_VOLUME_FRAGMENTS: &[&str] = &[
+    "secret",
+    "jev",
+    "audit",
+    "installation",
+    "sqlite",
+    "private",
+    "ca-key",
+    "ca_key",
+    "signing",
+    "broker-state",
+    "broker_state",
+    "control-data",
+    "control_data",
+    "keychain",
+    "oauth",
+    "tls-proxy",
+    "tls_proxy",
 ];
 
 #[derive(Debug)]
@@ -73,12 +222,10 @@ pub enum PersistentSessionError {
     InvalidConfig(String),
     ForbiddenSecretEnv(String),
     NotFound(Uuid),
-    CrossTenantAccessDenied {
-        session_id: Uuid,
-    },
     CrossOwnerAccessDenied {
         session_id: Uuid,
     },
+    PermissionDenied(String),
     QuotaExceeded(String),
     InvalidState {
         from: &'static str,
@@ -99,16 +246,14 @@ impl fmt::Display for PersistentSessionError {
             Self::ForbiddenSecretEnv(key) => {
                 write!(
                     f,
-                    "zero-secret violation: forbidden environment key `{key}`"
+                    "zero-secret violation: forbidden or non-allowlisted environment key `{key}`"
                 )
             }
             Self::NotFound(id) => write!(f, "persistent session `{id}` not found"),
-            Self::CrossTenantAccessDenied { session_id } => {
-                write!(f, "cross-tenant access denied for session `{session_id}`")
-            }
             Self::CrossOwnerAccessDenied { session_id } => {
                 write!(f, "cross-owner access denied for session `{session_id}`")
             }
+            Self::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
             Self::QuotaExceeded(msg) => write!(f, "tenant quota exceeded: {msg}"),
             Self::InvalidState { from, operation } => {
                 write!(
@@ -173,6 +318,135 @@ impl PersistentSessionStateV1 {
     }
 }
 
+/// Audit persistence outcome for revocation actions (revocation is never blocked by audit outage).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditWriteStatusV1 {
+    Durable,
+    Unavailable,
+}
+
+/// Outcome returned by [`PersistentSessionManager::revoke_session_with_audit_status`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistentSessionRevocationOutcomeV1 {
+    pub record: PersistentSessionRecordV1,
+    pub audit: AuditWriteStatusV1,
+}
+
+/// Queued durable revocation closure waiting to be flushed once SQLite recovers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevocationAuditDebtV1 {
+    pub session_id: Uuid,
+    pub tenant_id: String,
+    pub actor_id: String,
+    pub reason: String,
+    pub revoked_at_ms: i64,
+    pub kill_switch_record: Option<KillSwitchRecord>,
+}
+
+/// Operator-configured allowlists for volumes and internal networks.
+/// Defaults to empty sets (strict fail-closed: zero external volumes or networks allowed
+/// unless explicitly allowlisted by the operator).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistentSessionPolicyV1 {
+    #[serde(default)]
+    pub allowed_guard_creds_volumes: BTreeSet<String>,
+    #[serde(default)]
+    pub allowed_public_ca_volumes: BTreeSet<String>,
+    #[serde(default)]
+    pub allowed_internal_networks: BTreeSet<String>,
+}
+
+impl PersistentSessionPolicyV1 {
+    pub fn validate(&self) -> Result<(), PersistentSessionError> {
+        for vol in &self.allowed_guard_creds_volumes {
+            validate_mountable_volume_name("allowed_guard_creds_volumes", vol)?;
+        }
+        for vol in &self.allowed_public_ca_volumes {
+            validate_mountable_volume_name("allowed_public_ca_volumes", vol)?;
+        }
+        for net in &self.allowed_internal_networks {
+            validate_controlled_network_name(net)?;
+        }
+        Ok(())
+    }
+}
+
+/// Durable revocation source consulted fail-closed on `create`/`exec`/`attach` and
+/// reconciled on watcher startup, broadcast `Lagged`, and periodic ticks.
+pub trait PersistentRevocationSource: Send + Sync {
+    /// Return all currently active durable revocations across tenants.
+    /// Returning `Err` causes callers to fail closed (never silently assuming unrevoked).
+    fn list_active_revocations(&self) -> Result<Vec<KillSwitchRecord>, PersistentSessionError>;
+
+    /// Point revocation check before `create`, `exec`, or `attach`.
+    fn check_revocation(
+        &self,
+        tenant_id: &str,
+        owner_principal_id: &str,
+        mission_id: Option<Uuid>,
+        session_id: Option<Uuid>,
+        container_name: Option<&str>,
+    ) -> Result<Option<KillSwitchRecord>, PersistentSessionError> {
+        let records = self.list_active_revocations()?;
+        Ok(records.into_iter().find(|rec| {
+            kill_switch_record_matches_target(
+                rec,
+                tenant_id,
+                owner_principal_id,
+                mission_id,
+                session_id,
+                container_name,
+            )
+        }))
+    }
+}
+
+/// Configuration for [`PersistentSessionManager::open_with_config`].
+pub struct PersistentSessionManagerConfig {
+    pub default_quota: PersistentSessionQuotaV1,
+    pub policy: PersistentSessionPolicyV1,
+    pub kill_switch: Option<Arc<KillSwitchCoordinator>>,
+    pub revocation_source: Option<Arc<dyn PersistentRevocationSource>>,
+    pub max_removal_retries: u32,
+    pub removal_retry_backoff: Duration,
+}
+
+impl Default for PersistentSessionManagerConfig {
+    fn default() -> Self {
+        Self {
+            default_quota: PersistentSessionQuotaV1::default(),
+            policy: PersistentSessionPolicyV1::default(),
+            kill_switch: None,
+            revocation_source: None,
+            max_removal_retries: 3,
+            removal_retry_backoff: Duration::from_millis(100),
+        }
+    }
+}
+
+/// Configuration for [`PersistentSessionManager::spawn_reconciling_kill_switch_watcher`].
+#[derive(Clone, Debug)]
+pub struct KillSwitchWatcherConfig {
+    pub remove_workspace_volume: bool,
+    pub reconcile_interval: Duration,
+    pub max_removal_retries: u32,
+    pub retry_backoff: Duration,
+}
+
+impl Default for KillSwitchWatcherConfig {
+    fn default() -> Self {
+        Self {
+            remove_workspace_volume: true,
+            reconcile_interval: Duration::from_secs(5),
+            max_removal_retries: 3,
+            retry_backoff: Duration::from_millis(100),
+        }
+    }
+}
+
 /// Network / egress policy for a persistent container session.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
@@ -180,12 +454,12 @@ pub enum PersistentEgressModeV1 {
     /// Completely disconnected (`--network=none`). Default fail-closed posture.
     #[default]
     None,
-    /// Attached strictly to an isolated internal Docker/Podman network (e.g.
-    /// GuardPort / Egress Control Plane internal bridge) with no direct raw internet.
+    /// Attached strictly to an operator-allowlisted isolated internal Docker/Podman
+    /// network (`docker network inspect Internal == true`) with no direct raw internet.
     ControlledInternal {
-        /// Existing isolated Docker/Podman network name (must not be `host` or default `bridge`).
+        /// Existing isolated Docker/Podman internal network name.
         network_name: String,
-        /// Optional read-only Docker volume carrying ONLY public CA certificates (e.g. `ca.crt`).
+        /// Optional read-only Docker volume carrying ONLY public CA certificates (must be allowlisted).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         public_ca_volume: Option<String>,
         /// Optional explicit Egress HTTP proxy URL enforced inside the container.
@@ -203,33 +477,9 @@ impl PersistentEgressModeV1 {
                 public_ca_volume,
                 egress_proxy_url,
             } => {
-                let net = network_name.trim();
-                if net.is_empty()
-                    || net.len() > 128
-                    || matches!(
-                        net.to_ascii_lowercase().as_str(),
-                        "host" | "bridge" | "default" | "container" | "slirp4netns" | "pasta"
-                    )
-                    || !net
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
-                {
-                    return Err(PersistentSessionError::InvalidConfig(format!(
-                        "forbidden or invalid controlled network name `{network_name}`"
-                    )));
-                }
+                validate_controlled_network_name(network_name)?;
                 if let Some(vol) = public_ca_volume {
-                    let v = vol.trim();
-                    if v.is_empty()
-                        || v.len() > 128
-                        || !v.bytes().all(|b| {
-                            b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'
-                        })
-                    {
-                        return Err(PersistentSessionError::InvalidConfig(format!(
-                            "invalid public_ca_volume `{vol}`"
-                        )));
-                    }
+                    validate_mountable_volume_name("public_ca_volume", vol)?;
                 }
                 if let Some(proxy) = egress_proxy_url {
                     let p = proxy.trim();
@@ -364,20 +614,20 @@ pub struct PersistentSessionCreateRequestV1 {
     pub absolute_ttl_secs: u64,
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
-    /// Non-secret environment variables (strictly screened by Zero-Secret filter).
+    /// Non-secret environment variables (strictly screened by Zero-Secret allowlist + scanner).
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// Optional read-only container volume carrying short-lived GuardPort mTLS material
-    /// (never a CA private key or LLM provider key).
+    /// (must be explicitly operator-allowlisted; never a workspace or control secret volume).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard_creds_volume: Option<String>,
 }
 
-const fn default_ttl_secs() -> u64 {
+pub(crate) const fn default_ttl_secs() -> u64 {
     3_600
 }
 
-const fn default_idle_timeout_secs() -> u64 {
+pub(crate) const fn default_idle_timeout_secs() -> u64 {
     900
 }
 
@@ -412,17 +662,7 @@ impl PersistentSessionCreateRequestV1 {
             ));
         }
         if let Some(vol) = &self.guard_creds_volume {
-            let v = vol.trim();
-            if v.is_empty()
-                || v.len() > 128
-                || !v
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
-            {
-                return Err(PersistentSessionError::InvalidConfig(format!(
-                    "invalid guard_creds_volume `{vol}`"
-                )));
-            }
+            validate_mountable_volume_name("guard_creds_volume", vol)?;
         }
         validate_zero_secret_env(&self.env)?;
         Ok(())
@@ -504,35 +744,170 @@ pub struct ReapSummaryV1 {
     pub expired_sessions: Vec<Uuid>,
 }
 
-/// Coordinator combining durable SQLite state, container runtime, quotas, and kill-switch.
+/// Coordinator combining per-tenant SQLite stores, hardened container runtime, quotas,
+/// operator allowlists, audit-before-effect, and reconciling live kill-switch.
 pub struct PersistentSessionManager {
     store: PersistentSessionStore,
     runtime: Arc<dyn PersistentContainerRuntime>,
     checkpoint_dir: PathBuf,
     default_quota: PersistentSessionQuotaV1,
+    policy: PersistentSessionPolicyV1,
+    kill_switch: Option<Arc<KillSwitchCoordinator>>,
+    revocation_source: Option<Arc<dyn PersistentRevocationSource>>,
+    max_removal_retries: u32,
+    removal_retry_backoff: Duration,
+    /// In-memory cache of active session metadata so revocation can still destroy containers
+    /// immediately even if SQLite becomes unavailable at revocation time.
+    active_cache: Mutex<BTreeMap<Uuid, PersistentSessionRecordV1>>,
+    /// In-memory revocation fence so revoked sessions remain blocked even during SQLite outage.
+    revoked_fence: Mutex<BTreeSet<Uuid>>,
+    /// Queued durable revocation closure debt to drain once SQLite recovers.
+    audit_debt: Mutex<Vec<RevocationAuditDebtV1>>,
 }
 
 impl PersistentSessionManager {
+    /// Open with default fail-closed allowlist policy (no external volumes or internal
+    /// networks mounted unless configured via [`Self::open_with_config`] or builder methods).
     pub fn open(
         state_dir: &Path,
         runtime: Arc<dyn PersistentContainerRuntime>,
         default_quota: PersistentSessionQuotaV1,
     ) -> Result<Self, PersistentSessionError> {
+        Self::open_with_config(
+            state_dir,
+            runtime,
+            PersistentSessionManagerConfig {
+                default_quota,
+                ..PersistentSessionManagerConfig::default()
+            },
+        )
+    }
+
+    /// Open with full operator configuration (quotas, volume/network allowlists, live
+    /// `KillSwitchCoordinator`, and durable `PersistentRevocationSource`).
+    pub fn open_with_config(
+        state_dir: &Path,
+        runtime: Arc<dyn PersistentContainerRuntime>,
+        config: PersistentSessionManagerConfig,
+    ) -> Result<Self, PersistentSessionError> {
+        config.policy.validate()?;
         ensure_private_dir(state_dir)?;
         let checkpoint_dir = state_dir.join("checkpoints");
         ensure_private_dir(&checkpoint_dir)?;
-        let db_path = state_dir.join("persistent_sessions.sqlite");
-        let store = PersistentSessionStore::open(&db_path)?;
+        let store = PersistentSessionStore::open(state_dir)?;
+        let existing_active = store.list_all_active()?;
+        let mut active_cache = BTreeMap::new();
+        for rec in existing_active {
+            active_cache.insert(rec.session_id, rec);
+        }
         Ok(Self {
             store,
             runtime,
             checkpoint_dir,
-            default_quota,
+            default_quota: config.default_quota,
+            policy: config.policy,
+            kill_switch: config.kill_switch,
+            revocation_source: config.revocation_source,
+            max_removal_retries: config.max_removal_retries.max(1),
+            removal_retry_backoff: config.removal_retry_backoff,
+            active_cache: Mutex::new(active_cache),
+            revoked_fence: Mutex::new(BTreeSet::new()),
+            audit_debt: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Attach an operator volume/network allowlist policy (validated fail-closed).
+    pub fn with_policy(
+        mut self,
+        policy: PersistentSessionPolicyV1,
+    ) -> Result<Self, PersistentSessionError> {
+        policy.validate()?;
+        self.policy = policy;
+        Ok(self)
+    }
+
+    /// Attach a live [`KillSwitchCoordinator`] consulted fail-closed before every
+    /// `create`, `exec`, and `attach`.
+    pub fn with_kill_switch(mut self, kill_switch: Arc<KillSwitchCoordinator>) -> Self {
+        self.kill_switch = Some(kill_switch);
+        self
+    }
+
+    /// Attach a durable [`PersistentRevocationSource`] consulted fail-closed before every
+    /// `create`, `exec`, and `attach`.
+    pub fn with_revocation_source(
+        mut self,
+        source: Arc<dyn PersistentRevocationSource>,
+    ) -> Self {
+        self.revocation_source = Some(source);
+        self
     }
 
     pub fn store(&self) -> &PersistentSessionStore {
         &self.store
+    }
+
+    pub fn policy(&self) -> &PersistentSessionPolicyV1 {
+        &self.policy
+    }
+
+    /// Number of queued revocation closure events waiting for SQLite audit recovery.
+    pub fn pending_audit_debt_len(&self) -> usize {
+        self.audit_debt
+            .lock()
+            .map(|guard| guard.len())
+            .unwrap_or(0)
+    }
+
+    /// Drain queued revocation closure events into per-tenant SQLite stores once audit
+    /// storage recovers.
+    pub fn drain_audit_catchup(&self) -> Result<usize, PersistentSessionError> {
+        let pending: Vec<RevocationAuditDebtV1> = {
+            let guard = self
+                .audit_debt
+                .lock()
+                .map_err(|_| PersistentSessionError::Store("audit_debt lock poisoned".into()))?;
+            guard.clone()
+        };
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let mut drained = 0usize;
+        let mut remaining = Vec::new();
+        for item in pending {
+            let mut failed = false;
+            if let Some(ks_rec) = &item.kill_switch_record
+                && self.store.record_durable_revocation(ks_rec).is_err()
+            {
+                failed = true;
+            }
+            if !failed {
+                let catchup_reason = format!("audit_catchup:{}", item.reason);
+                if self
+                    .store
+                    .mark_terminated(
+                        &item.tenant_id,
+                        item.session_id,
+                        PersistentSessionStateV1::Revoked,
+                        &catchup_reason,
+                        &item.actor_id,
+                        item.revoked_at_ms,
+                    )
+                    .is_err()
+                {
+                    failed = true;
+                }
+            }
+            if failed {
+                remaining.push(item);
+            } else {
+                drained = drained.saturating_add(1);
+            }
+        }
+        if let Ok(mut guard) = self.audit_debt.lock() {
+            *guard = remaining;
+        }
+        Ok(drained)
     }
 
     /// Create and start a new hardened persistent container session bound exclusively
@@ -543,6 +918,20 @@ impl PersistentSessionManager {
         now_ms: i64,
     ) -> Result<PersistentSessionRecordV1, PersistentSessionError> {
         req.validate()?;
+        self.enforce_policy_allowlists(&req)?;
+        self.check_revocations_fail_closed(
+            &req.tenant_id,
+            &req.owner_principal_id,
+            req.mission_id,
+            None,
+            None,
+        )?;
+
+        if let PersistentEgressModeV1::ControlledInternal { network_name, .. } = &req.egress {
+            // Verify dynamically with the container engine that the network is ACTUALLY Internal == true.
+            self.runtime.verify_internal_network(network_name)?;
+        }
+
         let session_id = Uuid::new_v4();
         let tenant_tag = short_sha256_hex(req.tenant_id.as_bytes());
         let short_sid = &session_id.simple().to_string()[..16];
@@ -572,8 +961,8 @@ impl PersistentSessionManager {
             terminated_at_ms: None,
         };
 
-        // 1. Atomically reserve quota and persist session record BEFORE runtime side effects
-        //    (audit-before-effect invariant).
+        // 1. Audit-BEFORE-effect: atomically reserve quota and persist `create_requested`
+        //    in the tenant's isolated SQLite store BEFORE creating volume or container.
         self.store.reserve_and_insert(&record, self.default_quota)?;
 
         // 2. Create dedicated workspace volume & start hardened persistent container.
@@ -586,13 +975,18 @@ impl PersistentSessionManager {
             ("ai-guard.tenant_hash".to_owned(), tenant_tag),
         ]);
         if let Err(err) = self.runtime.create_volume(&workspace_volume, &labels) {
-            let _ = self.store.mark_terminated(
+            if let Err(audit_err) = self.store.mark_terminated(
+                &req.tenant_id,
                 session_id,
                 PersistentSessionStateV1::Stopped,
                 "volume_create_failed",
                 &req.owner_principal_id,
                 now_ms,
-            );
+            ) {
+                eprintln!(
+                    "persistent_session: failed to record volume_create_failed for {session_id}: {audit_err}"
+                );
+            }
             return Err(err);
         }
         if let Err(err) =
@@ -601,21 +995,45 @@ impl PersistentSessionManager {
         {
             let _ = self.runtime.force_remove_container(&container_name);
             let _ = self.runtime.remove_volume(&workspace_volume);
-            let _ = self.store.mark_terminated(
+            if let Err(audit_err) = self.store.mark_terminated(
+                &req.tenant_id,
                 session_id,
                 PersistentSessionStateV1::Stopped,
                 "container_start_failed",
                 &req.owner_principal_id,
                 now_ms,
-            );
+            ) {
+                eprintln!(
+                    "persistent_session: failed to record container_start_failed for {session_id}: {audit_err}"
+                );
+            }
             return Err(err);
         }
 
+        // 3. Record durable `started` event; if audit write fails, destroy the newly started
+        //    container fail-closed so no unaudited container survives.
+        if let Err(audit_err) = self.store.append_audit(
+            Some(session_id),
+            &req.tenant_id,
+            &req.owner_principal_id,
+            "started",
+            &format!("container={container_name} volume={workspace_volume}"),
+            now_ms,
+        ) {
+            let _ = self.runtime.force_remove_container(&container_name);
+            let _ = self.runtime.remove_volume(&workspace_volume);
+            return Err(audit_err);
+        }
+
+        if let Ok(mut cache) = self.active_cache.lock() {
+            cache.insert(session_id, record.clone());
+        }
         Ok(record)
     }
 
     /// Execute a structured command (`argv`, never a host shell) inside an active
-    /// persistent container, enforcing tenant & owner isolation and TTL/idle checks.
+    /// persistent container, enforcing tenant & owner isolation, revocations, TTL/idle,
+    /// and audit-before-effect.
     #[allow(clippy::too_many_arguments)]
     pub fn exec_in_session(
         &self,
@@ -652,19 +1070,35 @@ impl PersistentSessionManager {
             });
         }
 
+        // Audit-BEFORE-effect: durably record `exec_requested` BEFORE touching the container.
+        let exec_seq = self.store.record_exec_requested(
+            &rec.tenant_id,
+            session_id,
+            caller_principal_id,
+            &argv[0],
+            workdir,
+            now_ms,
+        )?;
+
         let started = std::time::Instant::now();
         let output = self.runtime.exec_in_container(
             &rec.container_name,
+            rec.hardening.user_uid,
+            rec.hardening.user_gid,
             argv,
             workdir,
             timeout_secs.clamp(1, 600),
         )?;
         let duration_ms = started.elapsed().as_millis() as u64;
-        let exec_seq = self.store.record_exec(
+
+        self.store.record_exec_completed(
+            &rec.tenant_id,
             session_id,
             caller_principal_id,
+            exec_seq,
             &argv[0],
             output.exit_code,
+            duration_ms,
             now_ms,
         )?;
         Ok(PersistentSessionExecResultV1 {
@@ -679,8 +1113,8 @@ impl PersistentSessionManager {
         })
     }
 
-    /// Snapshot `/workspace` of a persistent session into a private `0600` `.tar.gz`
-    /// archive and record its SHA-256 digest in SQLite.
+    /// Snapshot `/workspace` of a persistent session into a per-tenant private `0600` `.tar.gz`
+    /// archive (streaming bounded <= 64 MiB + timeout) and record its SHA-256 digest in SQLite.
     pub fn checkpoint_session(
         &self,
         session_id: Uuid,
@@ -705,12 +1139,29 @@ impl PersistentSessionManager {
 
         let checkpoint_id = Uuid::new_v4();
         let generation = rec.checkpoint_count.saturating_add(1);
-        let archive_path = self
+
+        // Audit-BEFORE-effect: persist durable `checkpoint_requested` BEFORE reading `/workspace`.
+        self.store.record_checkpoint_requested(
+            &rec.tenant_id,
+            session_id,
+            caller_principal_id,
+            generation,
+            now_ms,
+        )?;
+
+        let tenant_ckpt_dir = self
             .checkpoint_dir
-            .join(format!("ckpt-{}-{generation}.tar.gz", session_id.simple()));
-        let (sha256, size_bytes) = self
-            .runtime
-            .snapshot_workspace(&rec.container_name, &archive_path)?;
+            .join(format!("tenant-{}", short_sha256_hex(rec.tenant_id.as_bytes())));
+        ensure_private_dir(&tenant_ckpt_dir)?;
+        let archive_path =
+            tenant_ckpt_dir.join(format!("ckpt-{}-{generation}.tar.gz", session_id.simple()));
+
+        let (sha256, size_bytes) = self.runtime.snapshot_workspace(
+            &rec.container_name,
+            rec.hardening.user_uid,
+            rec.hardening.user_gid,
+            &archive_path,
+        )?;
 
         let ckpt = PersistentSessionCheckpointV1 {
             checkpoint_id,
@@ -722,7 +1173,13 @@ impl PersistentSessionManager {
             size_bytes,
             created_at_ms: now_ms,
         };
-        self.store.record_checkpoint(&ckpt, caller_principal_id)?;
+        if let Err(err) = self
+            .store
+            .record_checkpoint_completed(&ckpt, caller_principal_id)
+        {
+            let _ = std::fs::remove_file(&archive_path);
+            return Err(err);
+        }
         Ok(ckpt)
     }
 
@@ -749,19 +1206,25 @@ impl PersistentSessionManager {
             });
         }
         self.store.transition_active_state(
+            &rec.tenant_id,
             session_id,
             PersistentSessionStateV1::Detached,
             caller_principal_id,
             "detached",
             now_ms,
         )?;
-        self.store
-            .get_session(session_id)?
-            .ok_or(PersistentSessionError::NotFound(session_id))
+        let updated = self
+            .store
+            .get_session_for_tenant(&rec.tenant_id, session_id)?
+            .ok_or(PersistentSessionError::NotFound(session_id))?;
+        if let Ok(mut cache) = self.active_cache.lock() {
+            cache.insert(session_id, updated.clone());
+        }
+        Ok(updated)
     }
 
     /// Re-attach to a `Detached` (or `Running`) persistent session after verifying
-    /// tenant ownership, owner principal, non-revocation, non-expiration, and live container.
+    /// tenant ownership, owner principal, fail-closed revocations, non-expiration, and live container.
     pub fn attach_session(
         &self,
         session_id: Uuid,
@@ -785,30 +1248,40 @@ impl PersistentSessionManager {
         }
         if !self.runtime.is_container_running(&rec.container_name)? {
             self.store.mark_terminated(
+                &rec.tenant_id,
                 session_id,
                 PersistentSessionStateV1::Stopped,
                 "container_exited_unexpectedly",
                 caller_principal_id,
                 now_ms,
             )?;
+            if let Ok(mut cache) = self.active_cache.lock() {
+                cache.remove(&session_id);
+            }
             return Err(PersistentSessionError::Runtime(format!(
                 "container `{}` is no longer running",
                 rec.container_name
             )));
         }
         self.store.transition_active_state(
+            &rec.tenant_id,
             session_id,
             PersistentSessionStateV1::Running,
             caller_principal_id,
             "attached",
             now_ms,
         )?;
-        self.store
-            .get_session(session_id)?
-            .ok_or(PersistentSessionError::NotFound(session_id))
+        let updated = self
+            .store
+            .get_session_for_tenant(&rec.tenant_id, session_id)?
+            .ok_or(PersistentSessionError::NotFound(session_id))?;
+        if let Ok(mut cache) = self.active_cache.lock() {
+            cache.insert(session_id, updated.clone());
+        }
+        Ok(updated)
     }
 
-    /// Inspect a session's status (enforcing tenant & owner isolation).
+    /// Inspect a session's status (enforcing tenant & owner isolation; uniform `NotFound` cross-tenant).
     pub fn get_session_status(
         &self,
         session_id: Uuid,
@@ -834,7 +1307,7 @@ impl PersistentSessionManager {
         self.store.list_sessions_for_tenant(caller_tenant_id)
     }
 
-    /// Gracefully stop and remove a persistent container (and optionally remove its workspace volume).
+    /// Gracefully stop and remove a persistent container (audit-before-effect + verified removal).
     pub fn stop_session(
         &self,
         session_id: Uuid,
@@ -850,12 +1323,24 @@ impl PersistentSessionManager {
             "stop",
             now_ms,
         )?;
-        let _ = self.runtime.force_remove_container(&rec.container_name);
+
+        // Audit-BEFORE-effect: record `stop_requested` durably BEFORE touching container/volume.
+        self.store.append_audit(
+            Some(session_id),
+            &rec.tenant_id,
+            caller_principal_id,
+            "stop_requested",
+            &format!("remove_volume={remove_workspace_volume}"),
+            now_ms,
+        )?;
+
+        self.remove_container_verified(&rec.container_name)?;
         if remove_workspace_volume {
-            let _ = self.runtime.remove_volume(&rec.workspace_volume);
+            self.runtime.remove_volume(&rec.workspace_volume)?;
         }
         if rec.state.is_active() {
             self.store.mark_terminated(
+                &rec.tenant_id,
                 session_id,
                 PersistentSessionStateV1::Stopped,
                 "operator_stopped",
@@ -863,13 +1348,16 @@ impl PersistentSessionManager {
                 now_ms,
             )?;
         }
+        if let Ok(mut cache) = self.active_cache.lock() {
+            cache.remove(&session_id);
+        }
         self.store
-            .get_session(session_id)?
+            .get_session_for_tenant(&rec.tenant_id, session_id)?
             .ok_or(PersistentSessionError::NotFound(session_id))
     }
 
-    /// Instant kill-switch revocation of a single session: marks `Revoked` in SQLite
-    /// and immediately destroys the live container (and optionally workspace volume).
+    /// Instant kill-switch revocation of a single session (convenience wrapper returning the
+    /// updated record; see [`Self::revoke_session_with_audit_status`] for explicit audit status).
     pub fn revoke_session(
         &self,
         session_id: Uuid,
@@ -879,144 +1367,463 @@ impl PersistentSessionManager {
         remove_workspace_volume: bool,
         now_ms: i64,
     ) -> Result<PersistentSessionRecordV1, PersistentSessionError> {
-        let rec = self
-            .store
-            .get_session(session_id)?
-            .ok_or(PersistentSessionError::NotFound(session_id))?;
-        if let Some(tid) = expected_tenant_id
-            && rec.tenant_id != tid
+        self.revoke_session_with_audit_status(
+            session_id,
+            expected_tenant_id,
+            actor_id,
+            reason,
+            remove_workspace_volume,
+            now_ms,
+        )
+        .map(|outcome| outcome.record)
+    }
+
+    /// Instant kill-switch revocation of a single session honoring BOTH security invariants:
+    /// 1. **Revocation under audit outage**: even if SQLite audit is unavailable, the session is
+    ///    immediately fenced in memory, the container is destroyed and verified absent, catch-up
+    ///    audit debt is queued, and [`AuditWriteStatusV1::Unavailable`] is returned.
+    /// 2. **Verified destruction**: `docker rm -f` exit status AND `docker inspect` non-existence
+    ///    MUST succeed before marking `Revoked` in SQLite (returns `Err` on failure so watchers retry).
+    /// 3. **Uniform `NotFound` cross-tenant**: when `expected_tenant_id` is `Some(tid)`, only
+    ///    `tid`'s isolated store is consulted — zero cross-tenant oracle or victim pollution.
+    pub fn revoke_session_with_audit_status(
+        &self,
+        session_id: Uuid,
+        expected_tenant_id: Option<&str>,
+        actor_id: &str,
+        reason: &str,
+        remove_workspace_volume: bool,
+        now_ms: i64,
+    ) -> Result<PersistentSessionRevocationOutcomeV1, PersistentSessionError> {
+        self.revoke_session_inner(
+            session_id,
+            expected_tenant_id,
+            actor_id,
+            reason,
+            remove_workspace_volume,
+            now_ms,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn revoke_session_inner(
+        &self,
+        session_id: Uuid,
+        expected_tenant_id: Option<&str>,
+        actor_id: &str,
+        reason: &str,
+        remove_workspace_volume: bool,
+        now_ms: i64,
+        ks_record: Option<&KillSwitchRecord>,
+    ) -> Result<PersistentSessionRevocationOutcomeV1, PersistentSessionError> {
+        let mut audit_unavailable = false;
+
+        // 1. Locate session strictly within expected_tenant_id (uniform NotFound cross-tenant),
+        //    falling back to in-memory active_cache if SQLite is currently unavailable!
+        let rec = match expected_tenant_id {
+            Some(tid) => {
+                validate_identifier("tenant_id", tid, 128)?;
+                match self.store.get_session_for_tenant(tid, session_id) {
+                    Ok(Some(r)) => r,
+                    Ok(None) => return Err(PersistentSessionError::NotFound(session_id)),
+                    Err(_) => {
+                        audit_unavailable = true;
+                        let cached = self
+                            .active_cache
+                            .lock()
+                            .ok()
+                            .and_then(|c| c.get(&session_id).cloned())
+                            .filter(|r| r.tenant_id == tid);
+                        cached.ok_or(PersistentSessionError::NotFound(session_id))?
+                    }
+                }
+            }
+            None => match self.store.find_session_across_tenants(session_id) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    let cached = self
+                        .active_cache
+                        .lock()
+                        .ok()
+                        .and_then(|c| c.get(&session_id).cloned());
+                    cached.ok_or(PersistentSessionError::NotFound(session_id))?
+                }
+                Err(_) => {
+                    audit_unavailable = true;
+                    let cached = self
+                        .active_cache
+                        .lock()
+                        .ok()
+                        .and_then(|c| c.get(&session_id).cloned());
+                    cached.ok_or(PersistentSessionError::NotFound(session_id))?
+                }
+            },
+        };
+
+        // 2. Fence session immediately in memory BEFORE container kill so no concurrent
+        //    exec/attach can slip in even during audit outage or container removal retries.
+        if let Ok(mut fence) = self.revoked_fence.lock() {
+            fence.insert(session_id);
+        }
+
+        // 3. Best-effort pre-kill `revoke_requested` audit (NEVER blocks container destruction!).
+        if !audit_unavailable
+            && self
+                .store
+                .append_audit(
+                    Some(session_id),
+                    &rec.tenant_id,
+                    actor_id,
+                    "revoke_requested",
+                    reason,
+                    now_ms,
+                )
+                .is_err()
         {
-            self.store.append_audit(
-                Some(session_id),
-                tid,
+            audit_unavailable = true;
+        }
+
+        // 4. Immediately destroy container and verify absence via `docker inspect` BEFORE
+        //    marking `Revoked` in SQLite! If container still exists after retries, return Err.
+        self.remove_container_verified(&rec.container_name)?;
+
+        if remove_workspace_volume {
+            self.runtime.remove_volume(&rec.workspace_volume)?;
+        }
+
+        if let Ok(mut cache) = self.active_cache.lock() {
+            cache.remove(&session_id);
+        }
+
+        // 5. Persist durable `Revoked` state & revocation scope. If audit is unavailable,
+        //    queue durable catch-up debt and return `audit: unavailable` (never failing revocation).
+        let mut final_rec = rec.clone();
+        final_rec.state = PersistentSessionStateV1::Revoked;
+        final_rec.termination_reason = Some(reason.chars().take(256).collect());
+        final_rec.terminated_at_ms = Some(now_ms);
+
+        let persist_res = (|| -> Result<PersistentSessionRecordV1, PersistentSessionError> {
+            if let Some(ks) = ks_record {
+                self.store.record_durable_revocation(ks)?;
+            }
+            self.store.mark_terminated(
+                &rec.tenant_id,
+                session_id,
+                PersistentSessionStateV1::Revoked,
+                reason,
                 actor_id,
-                "access_denied",
-                "cross_tenant_revoke_refused",
                 now_ms,
             )?;
-            return Err(PersistentSessionError::CrossTenantAccessDenied { session_id });
+            self.store
+                .get_session_for_tenant(&rec.tenant_id, session_id)?
+                .ok_or(PersistentSessionError::NotFound(session_id))
+        })();
+
+        match persist_res {
+            Ok(stored_rec) => {
+                let _ = self.drain_audit_catchup();
+                Ok(PersistentSessionRevocationOutcomeV1 {
+                    record: stored_rec,
+                    audit: if audit_unavailable {
+                        AuditWriteStatusV1::Unavailable
+                    } else {
+                        AuditWriteStatusV1::Durable
+                    },
+                })
+            }
+            Err(_) => {
+                if let Ok(mut debt) = self.audit_debt.lock() {
+                    debt.push(RevocationAuditDebtV1 {
+                        session_id,
+                        tenant_id: rec.tenant_id.clone(),
+                        actor_id: actor_id.to_owned(),
+                        reason: reason.to_owned(),
+                        revoked_at_ms: now_ms,
+                        kill_switch_record: ks_record.cloned(),
+                    });
+                }
+                Ok(PersistentSessionRevocationOutcomeV1 {
+                    record: final_rec,
+                    audit: AuditWriteStatusV1::Unavailable,
+                })
+            }
         }
-        // Mark revoked durably FIRST (so even concurrent execs see revoked immediately),
-        // then forcibly destroy container & optional workspace.
-        self.store.mark_terminated(
-            session_id,
-            PersistentSessionStateV1::Revoked,
-            reason,
-            actor_id,
-            now_ms,
-        )?;
-        let _ = self.runtime.force_remove_container(&rec.container_name);
-        if remove_workspace_volume {
-            let _ = self.runtime.remove_volume(&rec.workspace_volume);
-        }
-        self.store
-            .get_session(session_id)?
-            .ok_or(PersistentSessionError::NotFound(session_id))
     }
 
     /// React synchronously to a live [`KillSwitchRecord`] from GuardPort `/v1/revocations`
-    /// or AIFM cancel, immediately destroying every matching active persistent container.
+    /// or AIFM cancel, immediately destroying every matching active persistent container
+    /// (verifying `docker rm -f` + `docker inspect` absence).
     pub fn handle_kill_switch_record(
         &self,
         record: &KillSwitchRecord,
         remove_workspace_volume: bool,
     ) -> Result<Vec<Uuid>, PersistentSessionError> {
         let now_ms = record.revoked_at_ms.max(1);
-        let candidates: Vec<PersistentSessionRecordV1> = match &record.scope {
-            KillSwitchScope::Tenant { tenant_id } => {
-                self.store.list_active_for_tenant(tenant_id)?
-            }
-            KillSwitchScope::Mission {
-                tenant_id,
-                mission_id,
-            } => self
-                .store
-                .list_active_for_tenant(tenant_id)?
-                .into_iter()
-                .filter(|s| s.mission_id == Some(*mission_id))
-                .collect(),
-            KillSwitchScope::WorkerEgress {
-                tenant_id,
-                session_id,
-                worker_id,
-            } => self
-                .store
-                .list_active_for_tenant(tenant_id)?
-                .into_iter()
-                .filter(|s| {
-                    s.session_id.to_string() == *session_id || s.container_name == *worker_id
+        let tenant_id = record.scope.tenant_id();
+
+        // Persist revocation scope best-effort (even if no active session exists yet, so
+        // future `create_session` calls fail closed; never blocks container teardown on outage).
+        let _ = self.store.record_durable_revocation(record);
+
+        // Collect active sessions from store (falling back to in-memory cache on audit outage!).
+        let active_for_tenant = match self.store.list_active_for_tenant(tenant_id) {
+            Ok(list) => list,
+            Err(_) => self
+                .active_cache
+                .lock()
+                .map(|cache| {
+                    cache
+                        .values()
+                        .filter(|s| s.tenant_id == tenant_id && s.state.is_active())
+                        .cloned()
+                        .collect()
                 })
-                .collect(),
-            KillSwitchScope::Subject {
-                tenant_id,
-                subject_kind,
-                subject_key,
-                ..
-            } => self
-                .store
-                .list_active_for_tenant(tenant_id)?
-                .into_iter()
-                .filter(|s| match subject_kind.as_str() {
-                    "principal" => {
-                        s.owner_principal_id == *subject_key
-                            || format!("principal:{}", s.owner_principal_id) == *subject_key
-                    }
-                    "mission" => s.mission_id.is_some_and(|mid| {
-                        mid.to_string() == *subject_key || format!("mission:{mid}") == *subject_key
-                    }),
-                    "control_plane" => true,
-                    _ => {
-                        s.session_id.to_string() == *subject_key || s.container_name == *subject_key
-                    }
-                })
-                .collect(),
-            KillSwitchScope::ProjectSubject { .. } => Vec::new(),
+                .unwrap_or_default(),
         };
 
+        let candidates: Vec<PersistentSessionRecordV1> = active_for_tenant
+            .into_iter()
+            .filter(|s| kill_switch_record_matches_session(record, s))
+            .collect();
+
         let mut revoked_ids = Vec::with_capacity(candidates.len());
+        let mut first_err: Option<PersistentSessionError> = None;
         let reason = format!("kill_switch:{}:{}", record.revocation_id, record.reason);
         for session in candidates {
-            self.revoke_session(
+            match self.revoke_session_inner(
                 session.session_id,
                 Some(&session.tenant_id),
                 &record.actor_id,
                 &reason,
                 remove_workspace_volume,
                 now_ms,
-            )?;
-            revoked_ids.push(session.session_id);
+                Some(record),
+            ) {
+                Ok(_) => revoked_ids.push(session.session_id),
+                Err(err) => {
+                    eprintln!(
+                        "persistent_session: kill-switch failed to destroy session {}: {err}",
+                        session.session_id
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(revoked_ids)
     }
 
-    /// Spawn a background Tokio task subscribing to [`KillSwitchCoordinator::subscribe`]
-    /// so every live GuardPort `/v1/revocations` immediately kills matching persistent containers.
-    pub fn spawn_kill_switch_watcher(
+    /// Reconcile all active persistent sessions against a durable [`PersistentRevocationSource`]
+    /// (used on startup for cold-restart safety, on broadcast `Lagged`, and on periodic ticks).
+    pub fn reconcile_against_revocation_source(
+        &self,
+        revocation_source: &dyn PersistentRevocationSource,
+        remove_workspace_volume: bool,
+    ) -> Result<Vec<Uuid>, PersistentSessionError> {
+        let _ = self.drain_audit_catchup();
+        let mut records = revocation_source.list_active_revocations()?;
+        if let Ok(local_records) = self.store.list_all_durable_revocations() {
+            records.extend(local_records);
+        }
+        let mut killed = Vec::new();
+        let mut first_err: Option<PersistentSessionError> = None;
+        for record in &records {
+            match self.handle_kill_switch_record(record, remove_workspace_volume) {
+                Ok(ids) => killed.extend(ids),
+                Err(err) => {
+                    eprintln!(
+                        "persistent_session: reconciliation failed for revocation `{}`: {err}",
+                        record.revocation_id
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(killed)
+    }
+
+    /// Spawn a resilient background Tokio task wired to [`KillSwitchCoordinator::subscribe`]
+    /// AND a durable [`PersistentRevocationSource`]:
+    /// 1. Subscribes FIRST, then immediately reconciles all active sessions against durable
+    ///    revocations on startup (cold-restart safety, zero gap).
+    /// 2. Never swallows errors with `let _ =`: logs & retries failures with bounded backoff
+    ///    and re-attempts on periodic reconciliation ticks.
+    /// 3. On `RecvError::Lagged(_)`, immediately performs full reconciliation against the
+    ///    durable revocation source so no revocation is ever dropped.
+    /// 4. Periodically drains any queued `audit: unavailable` catch-up debt.
+    pub fn spawn_reconciling_kill_switch_watcher(
         self: &Arc<Self>,
         kill_switch: &Arc<KillSwitchCoordinator>,
-        remove_workspace_volume: bool,
+        revocation_source: Arc<dyn PersistentRevocationSource>,
+        config: KillSwitchWatcherConfig,
     ) -> tokio::task::JoinHandle<()> {
         let manager = Arc::clone(self);
+        // Subscribe BEFORE startup reconciliation so no revocation occurring during startup is missed.
         let mut rx = kill_switch.subscribe();
         tokio::spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok((record, _)) => {
-                        let mgr = Arc::clone(&manager);
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = mgr.handle_kill_switch_record(&record, remove_workspace_volume);
-                        })
-                        .await;
+            let mut pending_retries: Vec<KillSwitchRecord> = Vec::new();
+
+            // 1. Immediate cold-restart startup reconciliation.
+            {
+                let mgr = Arc::clone(&manager);
+                let src = Arc::clone(&revocation_source);
+                let remove_vol = config.remove_workspace_volume;
+                match tokio::task::spawn_blocking(move || {
+                    mgr.reconcile_against_revocation_source(src.as_ref(), remove_vol)
+                })
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        eprintln!(
+                            "persistent_session: startup kill-switch reconciliation error (will retry): {err}"
+                        );
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(join_err) => {
+                        eprintln!(
+                            "persistent_session: startup reconciliation task panicked: {join_err}"
+                        );
+                    }
+                }
+            }
+
+            let mut ticker = tokio::time::interval(config.reconcile_interval.max(Duration::from_millis(50)));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Consume the immediate first tick since startup reconciliation just ran.
+            ticker.tick().await;
+
+            loop {
+                tokio::select! {
+                    recv_res = rx.recv() => {
+                        match recv_res {
+                            Ok((record, _)) => {
+                                let mgr = Arc::clone(&manager);
+                                let rec_clone = record.clone();
+                                let remove_vol = config.remove_workspace_volume;
+                                let max_retries = config.max_removal_retries.max(1);
+                                let backoff = config.retry_backoff;
+                                let outcome = tokio::task::spawn_blocking(move || {
+                                    let mut last_err = None;
+                                    for attempt in 0..max_retries {
+                                        match mgr.handle_kill_switch_record(&rec_clone, remove_vol) {
+                                            Ok(ids) => return Ok(ids),
+                                            Err(err) => {
+                                                last_err = Some(err);
+                                                if attempt + 1 < max_retries {
+                                                    std::thread::sleep(backoff);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(last_err.unwrap_or_else(|| {
+                                        PersistentSessionError::Runtime("unknown kill-switch failure".into())
+                                    }))
+                                })
+                                .await;
+                                match outcome {
+                                    Ok(Ok(_)) => {}
+                                    Ok(Err(err)) => {
+                                        eprintln!(
+                                            "persistent_session: kill-switch `{}` failed after retries (queued for reconcile): {err}",
+                                            record.revocation_id
+                                        );
+                                        pending_retries.push(record);
+                                    }
+                                    Err(join_err) => {
+                                        eprintln!(
+                                            "persistent_session: kill-switch handler task panicked: {join_err}"
+                                        );
+                                        pending_retries.push(record);
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                eprintln!(
+                                    "persistent_session: kill-switch broadcast lagged by {skipped} events; forcing immediate durable reconciliation"
+                                );
+                                let mgr = Arc::clone(&manager);
+                                let src = Arc::clone(&revocation_source);
+                                let remove_vol = config.remove_workspace_volume;
+                                match tokio::task::spawn_blocking(move || {
+                                    mgr.reconcile_against_revocation_source(src.as_ref(), remove_vol)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(_)) => {}
+                                    Ok(Err(err)) => {
+                                        eprintln!(
+                                            "persistent_session: lag-triggered reconciliation error (will retry): {err}"
+                                        );
+                                    }
+                                    Err(join_err) => {
+                                        eprintln!(
+                                            "persistent_session: lag-triggered reconciliation task panicked: {join_err}"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                let mgr = Arc::clone(&manager);
+                                let src = Arc::clone(&revocation_source);
+                                let remove_vol = config.remove_workspace_volume;
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = mgr.reconcile_against_revocation_source(src.as_ref(), remove_vol);
+                                    let _ = mgr.drain_audit_catchup();
+                                })
+                                .await;
+                                break;
+                            }
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let retries = std::mem::take(&mut pending_retries);
+                        let mgr = Arc::clone(&manager);
+                        let src = Arc::clone(&revocation_source);
+                        let remove_vol = config.remove_workspace_volume;
+                        let still_failed = tokio::task::spawn_blocking(move || {
+                            let mut failed = Vec::new();
+                            for rec in retries {
+                                if let Err(err) = mgr.handle_kill_switch_record(&rec, remove_vol) {
+                                    eprintln!(
+                                        "persistent_session: retry failed for `{}`: {err}",
+                                        rec.revocation_id
+                                    );
+                                    failed.push(rec);
+                                }
+                            }
+                            if let Err(err) = mgr.reconcile_against_revocation_source(src.as_ref(), remove_vol) {
+                                eprintln!(
+                                    "persistent_session: periodic kill-switch reconciliation error: {err}"
+                                );
+                            }
+                            if let Err(err) = mgr.drain_audit_catchup() {
+                                eprintln!(
+                                    "persistent_session: audit catch-up drain error: {err}"
+                                );
+                            }
+                            failed
+                        })
+                        .await
+                        .unwrap_or_default();
+                        pending_retries.extend(still_failed);
+                    }
                 }
             }
         })
     }
 
     /// Reap all active sessions whose absolute TTL or idle timeout has elapsed,
-    /// forcibly destroying their containers and releasing tenant quota.
+    /// auditing before effect and verifying container destruction before marking `Expired`.
     pub fn reap_expired(
         &self,
         now_ms: i64,
@@ -1036,16 +1843,29 @@ impl PersistentSessionManager {
                 None
             };
             if let Some(reason) = reason {
+                // Audit-BEFORE-effect: record `expire_requested` BEFORE container teardown.
+                self.store.append_audit(
+                    Some(rec.session_id),
+                    &rec.tenant_id,
+                    "system:reaper",
+                    "expire_requested",
+                    reason,
+                    now_ms,
+                )?;
+                self.remove_container_verified(&rec.container_name)?;
+                if remove_workspace_volume {
+                    self.runtime.remove_volume(&rec.workspace_volume)?;
+                }
                 self.store.mark_terminated(
+                    &rec.tenant_id,
                     rec.session_id,
                     PersistentSessionStateV1::Expired,
                     reason,
                     "system:reaper",
                     now_ms,
                 )?;
-                let _ = self.runtime.force_remove_container(&rec.container_name);
-                if remove_workspace_volume {
-                    let _ = self.runtime.remove_volume(&rec.workspace_volume);
+                if let Ok(mut cache) = self.active_cache.lock() {
+                    cache.remove(&rec.session_id);
                 }
                 summary.expired_sessions.push(rec.session_id);
             }
@@ -1053,6 +1873,163 @@ impl PersistentSessionManager {
         Ok(summary)
     }
 
+    fn enforce_policy_allowlists(
+        &self,
+        req: &PersistentSessionCreateRequestV1,
+    ) -> Result<(), PersistentSessionError> {
+        if let Some(creds_vol) = &req.guard_creds_volume
+            && !self.policy.allowed_guard_creds_volumes.contains(creds_vol)
+        {
+            return Err(PersistentSessionError::InvalidConfig(format!(
+                "guard_creds_volume `{creds_vol}` is not in operator allowlist"
+            )));
+        }
+        if let PersistentEgressModeV1::ControlledInternal {
+            network_name,
+            public_ca_volume,
+            ..
+        } = &req.egress
+        {
+            if !self.policy.allowed_internal_networks.contains(network_name) {
+                return Err(PersistentSessionError::InvalidConfig(format!(
+                    "controlled internal network `{network_name}` is not in operator allowlist"
+                )));
+            }
+            if let Some(ca_vol) = public_ca_volume
+                && !self.policy.allowed_public_ca_volumes.contains(ca_vol)
+            {
+                return Err(PersistentSessionError::InvalidConfig(format!(
+                    "public_ca_volume `{ca_vol}` is not in operator allowlist"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_container_verified(&self, container_name: &str) -> Result<(), PersistentSessionError> {
+        let mut last_err = None;
+        for attempt in 0..self.max_removal_retries {
+            match self.runtime.force_remove_container(container_name) {
+                Ok(()) => match self.runtime.container_exists(container_name) {
+                    Ok(false) => return Ok(()),
+                    Ok(true) => {
+                        last_err = Some(PersistentSessionError::Runtime(format!(
+                            "container `{container_name}` still exists after force_remove_container"
+                        )));
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                    }
+                },
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+            if attempt + 1 < self.max_removal_retries {
+                std::thread::sleep(self.removal_retry_backoff);
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            PersistentSessionError::Runtime(format!(
+                "failed to verify container removal for `{container_name}`"
+            ))
+        }))
+    }
+
+    fn check_revocations_fail_closed(
+        &self,
+        tenant_id: &str,
+        owner_principal_id: &str,
+        mission_id: Option<Uuid>,
+        session_id: Option<Uuid>,
+        container_name: Option<&str>,
+    ) -> Result<(), PersistentSessionError> {
+        let err_id = session_id.unwrap_or_else(Uuid::nil);
+
+        // 1. In-memory outage fence (fail-closed if lock poisoned).
+        if let Some(sid) = session_id {
+            let fence = self
+                .revoked_fence
+                .lock()
+                .map_err(|_| PersistentSessionError::SessionRevoked(err_id))?;
+            if fence.contains(&sid) {
+                return Err(PersistentSessionError::SessionRevoked(sid));
+            }
+        }
+
+        // 2. Live KillSwitchCoordinator (if attached).
+        if let Some(ks) = &self.kill_switch {
+            if ks.is_tenant_revoked(tenant_id).is_some() {
+                return Err(PersistentSessionError::SessionRevoked(err_id));
+            }
+            if let Some(mid) = mission_id
+                && ks.is_mission_revoked(tenant_id, mid).is_some()
+            {
+                return Err(PersistentSessionError::SessionRevoked(err_id));
+            }
+            let mut subject_keys = vec![
+                owner_principal_id.to_owned(),
+                format!("principal:{owner_principal_id}"),
+            ];
+            if let Some(mid) = mission_id {
+                subject_keys.push(mid.to_string());
+                subject_keys.push(format!("mission:{mid}"));
+            }
+            if let Some(sid) = session_id {
+                subject_keys.push(sid.to_string());
+                subject_keys.push(format!("session:{sid}"));
+            }
+            if let Some(cname) = container_name {
+                subject_keys.push(cname.to_owned());
+            }
+            if ks.is_subject_revoked(tenant_id, &subject_keys).is_some() {
+                return Err(PersistentSessionError::SessionRevoked(err_id));
+            }
+            if let (Some(sid), Some(cname)) = (session_id, container_name)
+                && ks.is_egress_revoked(tenant_id, &sid.to_string(), cname, None)
+            {
+                return Err(PersistentSessionError::SessionRevoked(sid));
+            }
+        }
+
+        // 3. Per-tenant durable revocation ledger inside SQLite (fail-closed on store error!).
+        let local_revs = self.store.list_durable_revocations_for_tenant(tenant_id)?;
+        if local_revs.iter().any(|rec| {
+            kill_switch_record_matches_target(
+                rec,
+                tenant_id,
+                owner_principal_id,
+                mission_id,
+                session_id,
+                container_name,
+            )
+        }) {
+            return Err(PersistentSessionError::SessionRevoked(err_id));
+        }
+
+        // 4. External durable revocation source (if attached; fail-closed on source error!).
+        if let Some(source) = &self.revocation_source
+            && source
+                .check_revocation(
+                    tenant_id,
+                    owner_principal_id,
+                    mission_id,
+                    session_id,
+                    container_name,
+                )?
+                .is_some()
+        {
+            return Err(PersistentSessionError::SessionRevoked(err_id));
+        }
+
+        Ok(())
+    }
+
+    /// Strict per-tenant lookup + owner authorization:
+    /// - Queries ONLY `caller_tenant_id`'s isolated SQLite database.
+    /// - Cross-tenant UUID lookups always return uniform [`PersistentSessionError::NotFound`]
+    ///   with zero victim audit chain pollution.
+    /// - Cross-owner access within the SAME tenant is refused and audited in that tenant's DB.
     fn authorize_owner_access(
         &self,
         session_id: Uuid,
@@ -1061,21 +2038,12 @@ impl PersistentSessionManager {
         operation: &str,
         now_ms: i64,
     ) -> Result<PersistentSessionRecordV1, PersistentSessionError> {
+        validate_identifier("tenant_id", caller_tenant_id, 128)?;
+        validate_identifier("owner_principal_id", caller_principal_id, 192)?;
         let rec = self
             .store
-            .get_session(session_id)?
+            .get_session_for_tenant(caller_tenant_id, session_id)?
             .ok_or(PersistentSessionError::NotFound(session_id))?;
-        if rec.tenant_id != caller_tenant_id {
-            self.store.append_audit(
-                Some(session_id),
-                &rec.tenant_id,
-                caller_principal_id,
-                "access_denied",
-                &format!("cross_tenant:{operation}"),
-                now_ms,
-            )?;
-            return Err(PersistentSessionError::CrossTenantAccessDenied { session_id });
-        }
         if rec.owner_principal_id != caller_principal_id {
             self.store.append_audit(
                 Some(session_id),
@@ -1099,6 +2067,14 @@ impl PersistentSessionManager {
         if rec.state == PersistentSessionStateV1::Revoked {
             return Err(PersistentSessionError::SessionRevoked(rec.session_id));
         }
+        // Fail-closed live + durable revocation check before every exec/attach/checkpoint/detach.
+        self.check_revocations_fail_closed(
+            &rec.tenant_id,
+            &rec.owner_principal_id,
+            rec.mission_id,
+            Some(rec.session_id),
+            Some(&rec.container_name),
+        )?;
         if rec.state == PersistentSessionStateV1::Expired {
             return Err(PersistentSessionError::SessionExpired(rec.session_id));
         }
@@ -1111,20 +2087,182 @@ impl PersistentSessionManager {
             } else {
                 "idle_timeout_expired"
             };
+            self.store.append_audit(
+                Some(rec.session_id),
+                &rec.tenant_id,
+                actor_id,
+                "expire_requested",
+                reason,
+                now_ms,
+            )?;
+            self.remove_container_verified(&rec.container_name)?;
             self.store.mark_terminated(
+                &rec.tenant_id,
                 rec.session_id,
                 PersistentSessionStateV1::Expired,
                 reason,
                 actor_id,
                 now_ms,
             )?;
-            let _ = self.runtime.force_remove_container(&rec.container_name);
+            if let Ok(mut cache) = self.active_cache.lock() {
+                cache.remove(&rec.session_id);
+            }
             return Err(PersistentSessionError::SessionExpired(rec.session_id));
         }
         Ok(())
     }
 }
 
+/// Deterministic match of a [`KillSwitchRecord`] against an existing persistent session.
+pub fn kill_switch_record_matches_session(
+    record: &KillSwitchRecord,
+    session: &PersistentSessionRecordV1,
+) -> bool {
+    kill_switch_record_matches_target(
+        record,
+        &session.tenant_id,
+        &session.owner_principal_id,
+        session.mission_id,
+        Some(session.session_id),
+        Some(&session.container_name),
+    )
+}
+
+/// Deterministic match of a [`KillSwitchRecord`] against a target `(tenant, owner, mission, session, container)`.
+pub fn kill_switch_record_matches_target(
+    record: &KillSwitchRecord,
+    tenant_id: &str,
+    owner_principal_id: &str,
+    mission_id: Option<Uuid>,
+    session_id: Option<Uuid>,
+    container_name: Option<&str>,
+) -> bool {
+    match &record.scope {
+        KillSwitchScope::Tenant {
+            tenant_id: rev_tenant,
+        } => rev_tenant == tenant_id,
+        KillSwitchScope::Mission {
+            tenant_id: rev_tenant,
+            mission_id: rev_mission,
+        } => rev_tenant == tenant_id && mission_id == Some(*rev_mission),
+        KillSwitchScope::WorkerEgress {
+            tenant_id: rev_tenant,
+            session_id: rev_sid,
+            worker_id: rev_wid,
+        } => {
+            if rev_tenant != tenant_id {
+                return false;
+            }
+            session_id.is_some_and(|s| s.to_string() == *rev_sid)
+                || container_name.is_some_and(|c| c == rev_wid)
+        }
+        KillSwitchScope::Subject {
+            tenant_id: rev_tenant,
+            subject_kind,
+            subject_key,
+        } => {
+            if rev_tenant != tenant_id {
+                return false;
+            }
+            match subject_kind.as_str() {
+                "principal" => {
+                    owner_principal_id == subject_key
+                        || format!("principal:{owner_principal_id}") == *subject_key
+                }
+                "mission" => mission_id.is_some_and(|mid| {
+                    mid.to_string() == *subject_key || format!("mission:{mid}") == *subject_key
+                }),
+                "tenant" => {
+                    tenant_id == subject_key || format!("tenant:{tenant_id}") == *subject_key
+                }
+                "control_plane" => true,
+                _ => {
+                    session_id.is_some_and(|s| {
+                        s.to_string() == *subject_key || format!("session:{s}") == *subject_key
+                    }) || container_name.is_some_and(|c| c == subject_key)
+                }
+            }
+        }
+        KillSwitchScope::ProjectSubject { .. } => false,
+    }
+}
+
+/// Validate that a volume name is syntactically clean AND never references a persistent
+/// workspace (`aig-ps-*`) or control/secret/audit/database volume.
+pub fn validate_mountable_volume_name(
+    field: &str,
+    vol: &str,
+) -> Result<(), PersistentSessionError> {
+    let v = vol.trim();
+    if v.is_empty()
+        || v != vol
+        || v.len() > 128
+        || v.starts_with('-')
+        || !v
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    {
+        return Err(PersistentSessionError::InvalidConfig(format!(
+            "invalid {field} `{vol}`"
+        )));
+    }
+    let lower = v.to_ascii_lowercase();
+    if lower.starts_with("aig-ps-") {
+        return Err(PersistentSessionError::InvalidConfig(format!(
+            "{field} `{vol}` cannot mount a persistent session workspace volume (`aig-ps-*`)"
+        )));
+    }
+    for forbidden in FORBIDDEN_VOLUME_FRAGMENTS {
+        if lower.contains(forbidden) {
+            return Err(PersistentSessionError::InvalidConfig(format!(
+                "{field} `{vol}` is forbidden (matches sensitive volume pattern `{forbidden}`)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate controlled internal network name syntax & static blocklist.
+pub fn validate_controlled_network_name(network_name: &str) -> Result<(), PersistentSessionError> {
+    let net = network_name.trim();
+    let lower = net.to_ascii_lowercase();
+    if net.is_empty()
+        || net != network_name
+        || net.len() > 128
+        || net.starts_with('-')
+        || lower.starts_with("container:")
+        || matches!(
+            lower.as_str(),
+            "host"
+                | "bridge"
+                | "default"
+                | "container"
+                | "slirp4netns"
+                | "pasta"
+                | "ovtp-identity"
+                | "jev_egress"
+        )
+        || !net
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    {
+        return Err(PersistentSessionError::InvalidConfig(format!(
+            "forbidden or invalid controlled network name `{network_name}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Strict Zero-Secret & injection-resistant environment filter:
+/// 1. Validates syntax and bounds (`<= 64` entries, `<= 4096` bytes/value, no NUL).
+/// 2. Enforces `verify_worker_zero_llm_secrets`.
+/// 3. Blocks dynamic-loader (`LD_*`, `DYLD_*`), runtime injection (`PYTHONPATH`, `NODE_OPTIONS`,
+///    `BASH_ENV`, `ENV`, etc.), and secret/credential keys (`DATABASE_URL`, `PGPASSWORD`,
+///    `REDIS_PASSWORD`, `KUBECONFIG`, `SSH_AUTH_SOCK`, `GITLAB_TOKEN`, `NPM_TOKEN`, `JWT`,
+///    `AUTHORIZATION`, `COOKIE`, etc.).
+/// 4. Scans ALL values for secret-shaped patterns (`sk-`, `eyJ`, `ghp_`, `gho_`, `AIza`, `AKIA`,
+///    `-----BEGIN `, embedded URL credentials, `Bearer `, `Basic `).
+/// 5. Enforces a strict key allowlist (`ALLOWED_EXACT_ENV_KEYS` / `ALLOWED_ENV_KEY_PREFIXES`).
 pub fn validate_zero_secret_env(
     env: &BTreeMap<String, String>,
 ) -> Result<(), PersistentSessionError> {
@@ -1142,7 +2280,9 @@ pub fn validate_zero_secret_env(
     for (key, value) in env {
         let trimmed = key.trim();
         if trimmed.is_empty()
+            || trimmed != key
             || trimmed.len() > 128
+            || trimmed.as_bytes()[0].is_ascii_digit()
             || !trimmed
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -1151,25 +2291,65 @@ pub fn validate_zero_secret_env(
                 "invalid environment variable key `{key}`"
             )));
         }
-        let upper = trimmed.to_ascii_uppercase();
-        for forbidden in EXTRA_FORBIDDEN_ENV_FRAGMENTS {
-            if upper.contains(forbidden) {
-                return Err(PersistentSessionError::ForbiddenSecretEnv(key.clone()));
-            }
-        }
-        if value.contains("-----BEGIN") && value.contains("PRIVATE KEY") {
-            return Err(PersistentSessionError::ForbiddenSecretEnv(key.clone()));
-        }
         if value.len() > 4_096 || value.bytes().any(|b| b == 0) {
             return Err(PersistentSessionError::InvalidConfig(format!(
                 "invalid environment variable value for `{key}`"
             )));
         }
+        let upper = trimmed.to_ascii_uppercase();
+        if FORBIDDEN_EXACT_ENV_KEYS.contains(&upper.as_str())
+            || FORBIDDEN_ENV_PREFIXES
+                .iter()
+                .any(|prefix| upper.starts_with(prefix))
+            || EXTRA_FORBIDDEN_ENV_FRAGMENTS
+                .iter()
+                .any(|fragment| upper.contains(fragment))
+        {
+            return Err(PersistentSessionError::ForbiddenSecretEnv(key.clone()));
+        }
+        if value_looks_like_secret(value) {
+            return Err(PersistentSessionError::ForbiddenSecretEnv(key.clone()));
+        }
+        // Strict allowlist enforcement (defense-in-depth): reject any unapproved key.
+        let allowlisted = ALLOWED_EXACT_ENV_KEYS.contains(&upper.as_str())
+            || ALLOWED_ENV_KEY_PREFIXES
+                .iter()
+                .any(|prefix| upper.starts_with(prefix));
+        if !allowlisted {
+            return Err(PersistentSessionError::ForbiddenSecretEnv(key.clone()));
+        }
     }
     Ok(())
 }
 
-fn validate_identifier(
+fn value_looks_like_secret(value: &str) -> bool {
+    if FORBIDDEN_VALUE_PATTERNS
+        .iter()
+        .any(|pattern| value.contains(pattern))
+    {
+        return true;
+    }
+    let lower = value.to_ascii_lowercase();
+    if lower.starts_with("bearer ")
+        || lower.starts_with("basic ")
+        || lower.contains("authorization:")
+    {
+        return true;
+    }
+    // Reject embedded URL credentials (`scheme://user:pass@host`).
+    if let Some(after_scheme) = value.split_once("://").map(|(_, rest)| rest) {
+        let authority = after_scheme
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        if authority.contains('@') {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn validate_identifier(
     field: &str,
     raw: &str,
     max_len: usize,
@@ -1197,6 +2377,14 @@ pub(crate) fn short_sha256_hex(input: &[u8]) -> String {
 #[cfg(unix)]
 pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), PersistentSessionError> {
     use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(PersistentSessionError::Store(format!(
+            "private directory `{}` must not be a symlink",
+            path.display()
+        )));
+    }
     std::fs::create_dir_all(path)
         .map_err(|e| PersistentSessionError::Store(format!("create_dir_all: {e}")))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
@@ -1221,6 +2409,10 @@ mod tests {
         running: Mutex<BTreeMap<String, Vec<String>>>,
         volumes: Mutex<BTreeMap<String, BTreeMap<String, Vec<u8>>>>,
         removed_containers: Mutex<Vec<String>>,
+        exec_uids: Mutex<Vec<(u32, u32)>>,
+        snapshot_uids: Mutex<Vec<(u32, u32)>>,
+        internal_networks: Mutex<BTreeSet<String>>,
+        fail_remove: Mutex<bool>,
     }
 
     impl PersistentContainerRuntime for FakeContainerRuntime {
@@ -1235,6 +2427,16 @@ mod tests {
                 .entry(volume_name.to_owned())
                 .or_default();
             Ok(())
+        }
+
+        fn verify_internal_network(&self, network_name: &str) -> Result<(), PersistentSessionError> {
+            if self.internal_networks.lock().unwrap().contains(network_name) {
+                Ok(())
+            } else {
+                Err(PersistentSessionError::InvalidConfig(format!(
+                    "network `{network_name}` is not internal"
+                )))
+            }
         }
 
         fn start_container(
@@ -1254,10 +2456,13 @@ mod tests {
         fn exec_in_container(
             &self,
             container_name: &str,
+            user_uid: u32,
+            user_gid: u32,
             argv: &[String],
             _workdir: &str,
             _timeout_secs: u64,
         ) -> Result<runtime::RawExecOutput, PersistentSessionError> {
+            self.exec_uids.lock().unwrap().push((user_uid, user_gid));
             let guard = self.running.lock().unwrap();
             if !guard.contains_key(container_name) {
                 return Err(PersistentSessionError::Runtime(
@@ -1276,8 +2481,11 @@ mod tests {
         fn snapshot_workspace(
             &self,
             container_name: &str,
+            user_uid: u32,
+            user_gid: u32,
             output_path: &Path,
         ) -> Result<(String, u64), PersistentSessionError> {
+            self.snapshot_uids.lock().unwrap().push((user_uid, user_gid));
             let bytes = format!("tar-snapshot:{container_name}").into_bytes();
             std::fs::write(output_path, &bytes)
                 .map_err(|e| PersistentSessionError::Runtime(e.to_string()))?;
@@ -1292,10 +2500,19 @@ mod tests {
             Ok(self.running.lock().unwrap().contains_key(container_name))
         }
 
+        fn container_exists(&self, container_name: &str) -> Result<bool, PersistentSessionError> {
+            Ok(self.running.lock().unwrap().contains_key(container_name))
+        }
+
         fn force_remove_container(
             &self,
             container_name: &str,
         ) -> Result<(), PersistentSessionError> {
+            if *self.fail_remove.lock().unwrap() {
+                return Err(PersistentSessionError::Runtime(
+                    "simulated removal failure".into(),
+                ));
+            }
             self.running.lock().unwrap().remove(container_name);
             self.removed_containers
                 .lock()
@@ -1330,7 +2547,7 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_isolation_quota_checkpoint_reopen_and_kill_switch() {
+    fn lifecycle_per_tenant_isolation_quota_checkpoint_reopen_and_kill_switch() {
         let dir = tempfile::tempdir().unwrap();
         let rt = Arc::new(FakeContainerRuntime::default());
         let quota = PersistentSessionQuotaV1 {
@@ -1358,10 +2575,11 @@ mod tests {
             Err(PersistentSessionError::InvalidConfig(_))
         ));
 
-        // 2. Create session for tenant-a / user:alice.
-        let rec = mgr
-            .create_session(base_req("tenant-a", "user:alice", Some(mission_id)), now)
-            .unwrap();
+        // 2. Create session for tenant-a / user:alice with custom non-root uid/gid 2001:2002.
+        let mut req_a = base_req("tenant-a", "user:alice", Some(mission_id));
+        req_a.hardening.user_uid = 2001;
+        req_a.hardening.user_gid = 2002;
+        let rec = mgr.create_session(req_a, now).unwrap();
         assert_eq!(rec.state, PersistentSessionStateV1::Running);
 
         // 3. Tenant quota (max 1 active) blocks second session for tenant-a, allows tenant-b!
@@ -1374,7 +2592,27 @@ mod tests {
             .unwrap();
         assert_eq!(rec_b.tenant_id, "tenant-b");
 
-        // 4. Multi-step exec + checkpoint + detach + re-attach.
+        // Verify physical per-tenant DB isolation (separate 0600 files, zero fused DB).
+        assert!(!dir.path().join("persistent_sessions.sqlite").exists());
+        let db_a = mgr.store().tenant_db_path("tenant-a");
+        let db_b = mgr.store().tenant_db_path("tenant-b");
+        assert_ne!(db_a, db_b);
+        assert!(db_a.is_file());
+        assert!(db_b.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&db_a).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(&db_b).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // 4. Multi-step exec + checkpoint honor configured 2001:2002 UID/GID.
         let e1 = mgr
             .exec_in_session(
                 rec.session_id,
@@ -1387,22 +2625,41 @@ mod tests {
             )
             .unwrap();
         assert_eq!(e1.exec_seq, 1);
+        assert_eq!(*rt.exec_uids.lock().unwrap(), vec![(2001, 2002)]);
+
         let ckpt = mgr
             .checkpoint_session(rec.session_id, "tenant-a", "user:alice", now + 2_000)
             .unwrap();
         assert_eq!(ckpt.generation, 1);
         assert!(ckpt.sha256.starts_with("sha256:"));
+        assert_eq!(*rt.snapshot_uids.lock().unwrap(), vec![(2001, 2002)]);
 
         let detached = mgr
             .detach_session(rec.session_id, "tenant-a", "user:alice", now + 3_000)
             .unwrap();
         assert_eq!(detached.state, PersistentSessionStateV1::Detached);
 
-        // Cross-tenant & cross-owner attach/exec strictly refused!
+        // Cross-tenant attach returns UNIFORM NotFound and leaves victim tenant-a audit chain untouched!
+        let audit_len_before = mgr
+            .store()
+            .list_audit_events_for_tenant("tenant-a")
+            .unwrap()
+            .len();
         assert!(matches!(
             mgr.attach_session(rec.session_id, "tenant-b", "user:bob", now + 3_500),
-            Err(PersistentSessionError::CrossTenantAccessDenied { .. })
+            Err(PersistentSessionError::NotFound(_))
         ));
+        let audit_len_after = mgr
+            .store()
+            .list_audit_events_for_tenant("tenant-a")
+            .unwrap()
+            .len();
+        assert_eq!(
+            audit_len_before, audit_len_after,
+            "cross-tenant probe must NOT pollute victim audit chain"
+        );
+
+        // Cross-owner within same tenant is still refused & audited in tenant-a.
         assert!(matches!(
             mgr.attach_session(rec.session_id, "tenant-a", "user:eve", now + 3_500),
             Err(PersistentSessionError::CrossOwnerAccessDenied { .. })
@@ -1430,7 +2687,7 @@ mod tests {
         assert!(!rt.is_container_running(&rec.container_name).unwrap());
         assert!(rt.is_container_running(&rec_b.container_name).unwrap());
 
-        // Subsequent exec on revoked session fails closed.
+        // Subsequent exec on revoked session AND new create for revoked mission fail closed!
         assert!(matches!(
             mgr.exec_in_session(
                 rec.session_id,
@@ -1441,6 +2698,10 @@ mod tests {
                 10,
                 now + 6_000,
             ),
+            Err(PersistentSessionError::SessionRevoked(_))
+        ));
+        assert!(matches!(
+            mgr.create_session(base_req("tenant-a", "user:alice", Some(mission_id)), now + 6_500),
             Err(PersistentSessionError::SessionRevoked(_))
         ));
 
@@ -1454,8 +2715,139 @@ mod tests {
         let reopened = PersistentSessionManager::open(dir.path(), rt, quota).unwrap();
         let chain_len = reopened.store().verify_audit_chain().unwrap();
         assert!(
-            chain_len >= 9,
-            "expected full chained audit trail, got {chain_len}"
+            chain_len >= 12,
+            "expected full audit-before-effect chained trail across both tenants, got {chain_len}"
         );
+    }
+
+    #[test]
+    fn refuses_legacy_fused_sqlite_file_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("persistent_sessions.sqlite"), b"legacy").unwrap();
+        let rt = Arc::new(FakeContainerRuntime::default());
+        let err = PersistentSessionManager::open(dir.path(), rt, PersistentSessionQuotaV1::default())
+            .err()
+            .expect("legacy fused store must be rejected");
+        assert!(err.to_string().contains("legacy fused"));
+    }
+
+    #[test]
+    fn container_removal_failure_does_not_mark_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Arc::new(FakeContainerRuntime::default());
+        let mgr = PersistentSessionManager::open_with_config(
+            dir.path(),
+            Arc::clone(&rt) as _,
+            PersistentSessionManagerConfig {
+                max_removal_retries: 2,
+                removal_retry_backoff: Duration::from_millis(5),
+                ..PersistentSessionManagerConfig::default()
+            },
+        )
+        .unwrap();
+        let now = 1_700_000_000_000i64;
+        let rec = mgr
+            .create_session(base_req("tenant-a", "user:alice", None), now)
+            .unwrap();
+
+        *rt.fail_remove.lock().unwrap() = true;
+        let err = mgr
+            .revoke_session(rec.session_id, Some("tenant-a"), "user:secops", "test", false, now + 10)
+            .unwrap_err();
+        assert!(matches!(err, PersistentSessionError::Runtime(_)));
+
+        // Record in SQLite MUST NOT be marked Revoked while container still exists!
+        let stored = mgr
+            .store()
+            .get_session_for_tenant("tenant-a", rec.session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.state, PersistentSessionStateV1::Running);
+
+        // Yet in-memory revocation fence blocks any exec fail-closed immediately!
+        assert!(matches!(
+            mgr.exec_in_session(
+                rec.session_id,
+                "tenant-a",
+                "user:alice",
+                &["id".into()],
+                "/workspace",
+                5,
+                now + 20,
+            ),
+            Err(PersistentSessionError::SessionRevoked(_))
+        ));
+
+        // Once runtime recovers, retry succeeds and transitions to Revoked.
+        *rt.fail_remove.lock().unwrap() = false;
+        let revoked = mgr
+            .revoke_session(rec.session_id, Some("tenant-a"), "user:secops", "test", false, now + 30)
+            .unwrap();
+        assert_eq!(revoked.state, PersistentSessionStateV1::Revoked);
+    }
+
+    #[test]
+    fn volume_and_network_allowlist_and_internal_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Arc::new(FakeContainerRuntime::default());
+        let mgr = PersistentSessionManager::open(
+            dir.path(),
+            Arc::clone(&rt) as _,
+            PersistentSessionQuotaV1::default(),
+        )
+        .unwrap();
+        let now = 1_700_000_000_000i64;
+
+        // Mounting another tenant's workspace or gateway secret volume is refused!
+        for bad_vol in [
+            "aig-ps-abcdef-1234-work",
+            "ai-guard-live_jev_secret_vol",
+            "installation_data",
+            "audit_ledger_vol",
+        ] {
+            let mut req = base_req("tenant-a", "user:alice", None);
+            req.guard_creds_volume = Some(bad_vol.into());
+            assert!(
+                matches!(mgr.create_session(req, now), Err(PersistentSessionError::InvalidConfig(_))),
+                "bad volume `{bad_vol}` must be rejected"
+            );
+        }
+
+        // Even a clean volume name fails if not operator-allowlisted!
+        let mut unallowlisted = base_req("tenant-a", "user:alice", None);
+        unallowlisted.guard_creds_volume = Some("worker-mtls-creds-a".into());
+        assert!(matches!(
+            mgr.create_session(unallowlisted, now),
+            Err(PersistentSessionError::InvalidConfig(_))
+        ));
+
+        // Allowlisted network that fails `docker network inspect Internal == true` fails closed!
+        let mut policy = PersistentSessionPolicyV1::default();
+        policy
+            .allowed_internal_networks
+            .insert("egress-internal-net".into());
+        policy
+            .allowed_guard_creds_volumes
+            .insert("worker-mtls-creds-a".into());
+        let mgr_allow = mgr.with_policy(policy).unwrap();
+        let mut req_net = base_req("tenant-a", "user:alice", None);
+        req_net.guard_creds_volume = Some("worker-mtls-creds-a".into());
+        req_net.egress = PersistentEgressModeV1::ControlledInternal {
+            network_name: "egress-internal-net".into(),
+            public_ca_volume: None,
+            egress_proxy_url: None,
+        };
+        assert!(matches!(
+            mgr_allow.create_session(req_net.clone(), now),
+            Err(PersistentSessionError::InvalidConfig(_))
+        ));
+
+        // Once engine reports Internal == true, creation succeeds.
+        rt.internal_networks
+            .lock()
+            .unwrap()
+            .insert("egress-internal-net".into());
+        let created = mgr_allow.create_session(req_net, now).unwrap();
+        assert_eq!(created.state, PersistentSessionStateV1::Running);
     }
 }

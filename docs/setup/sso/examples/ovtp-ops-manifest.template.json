@@ -11,7 +11,7 @@
       "authorization_endpoint": "https://sso.ovpt.test:18440/realms/ai-guard/protocol/openid-connect/auth",
       "token_endpoint": "https://sso.ovpt.test:18440/realms/ai-guard/protocol/openid-connect/token",
       "jwks_uri": "https://sso.ovpt.test:18440/realms/ai-guard/protocol/openid-connect/certs",
-      "web_redirect_uri": "https://127.0.0.1:4000/auth/oidc/callback",
+      "web_redirect_uri": "https://127.0.0.1:18444/auth/oidc/callback",
       "cli_callback_path": "/oidc/callback",
       "end_session_endpoint": "https://sso.ovpt.test:18440/realms/ai-guard/protocol/openid-connect/logout",
       "web_post_logout_redirect_uri": "https://127.0.0.1/oidc/logout-complete/web",
@@ -21,15 +21,33 @@
       }
     },
     "provider_label": "OVPT Keycloak (ai-guard)",
-    "web_origin": "https://127.0.0.1:4000",
+    "web_origin": "https://127.0.0.1:18444",
     "mapping": {
       "revision": "ovtp-ai-guard-policy-1",
-      "default_capabilities": ["read_metadata", "read_content", "export"],
+      "default_capabilities": [
+        "read_metadata",
+        "read_content",
+        "export",
+        "launch_session",
+        "send_session_message",
+        "stop_session"
+      ],
       "rules": [
         {
           "claim_path": ["resource_access", "ai-guard-api", "roles"],
           "equals": "admin-ai-guard",
-          "capabilities": ["read_tenant_metadata", "read_configuration", "read_memberships"]
+          "capabilities": [
+            "read_tenant_metadata",
+            "read_configuration",
+            "read_memberships",
+            "manage_memberships",
+            "manage_grants",
+            "read_broker_registry",
+            "read_worker_registry",
+            "approve_launch",
+            "approve_egress",
+            "settle_execution"
+          ]
         }
       ]
     }
@@ -82,9 +100,19 @@
             "read_metadata",
             "read_content",
             "export",
+            "launch_session",
+            "send_session_message",
+            "stop_session",
+            "approve_launch",
             "read_tenant_metadata",
             "read_configuration",
-            "read_memberships"
+            "read_memberships",
+            "manage_memberships",
+            "manage_grants",
+            "read_broker_registry",
+            "read_worker_registry",
+            "approve_egress",
+            "settle_execution"
           ]
         },
         {
@@ -94,7 +122,14 @@
             "subject": "REPLACE_WITH_USER_1_SUB_UUID"
           },
           "display_name": "user-1 — OVPT",
-          "capabilities": ["read_metadata", "read_content", "export"]
+          "capabilities": [
+            "read_metadata",
+            "read_content",
+            "export",
+            "launch_session",
+            "send_session_message",
+            "stop_session"
+          ]
         },
         {
           "principal": {
@@ -103,7 +138,14 @@
             "subject": "REPLACE_WITH_USER_2_SUB_UUID"
           },
           "display_name": "user-2 — OVPT",
-          "capabilities": ["read_metadata", "read_content", "export"]
+          "capabilities": [
+            "read_metadata",
+            "read_content",
+            "export",
+            "launch_session",
+            "send_session_message",
+            "stop_session"
+          ]
         }
       ]
     }

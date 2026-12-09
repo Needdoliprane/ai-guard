@@ -3,16 +3,23 @@
 # - Zero embedded Keycloak (uses external Docker network `ovtp-identity` and
 #   external read-only public CA volume `ovtp_ops_public_ca`, zero SMB host binds).
 # - Strict issuer parity: https://sso.ovpt.test:18440/realms/ai-guard
-# - Prepare once via `--profile sso-prepare` from stdin manifest (version 2 with
-#   `transport.kind = https_only` and `ca_bundle_pem` loaded from `ovtp_ops_public_ca`).
-# - Optional GuardPort v1/v1.1 TLS 1.3 + mTLS listener via `--profile guardport`
-#   or dedicated `guardport-gateway` service sharing the same control image.
+# - Default image: `agentsandbox-control:local` (built via `make build` or
+#   `agentsandbox build`; override with `AI_GUARD_CONTROL_IMAGE`).
+# - Step 1 (one-time bootstrap): run `--profile sso-prepare` with a version-2 setup
+#   manifest (`docs/setup/sso/examples/ovtp-ops-manifest.template.json` populated with
+#   real Keycloak subject UUIDs and `ovtp_ops_public_ca` PEM):
+#     docker compose -f deploy/docker/compose.ovtp-sso.yaml --profile sso-prepare \
+#       run --rm -T setup < /path/to/manifest.json
+# - Step 2 (start with HTTPS TLS termination on https://127.0.0.1:18444 for strict
+#   `OidcTransportModeV1::HttpsOnly` browser login — see `compose.ovtp-sso-tls-jev.yaml`):
+#     docker compose -f deploy/docker/compose.ovtp-sso.yaml \
+#       -f deploy/docker/compose.ovtp-sso-tls-jev.yaml up -d --wait
 
 name: ai-guard-ovtp
 services:
   setup:
     profiles: [sso-prepare]
-    image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:neon}
+    image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
     pull_policy: never
     command: ["setup", "prepare", "--input", "-", "--output-dir", "/data/installation"]
     stdin_open: true
@@ -34,7 +41,7 @@ services:
       options: {max-size: "10m", max-file: "3"}
 
   gateway:
-    image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:neon}
+    image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
     pull_policy: never
     command:
       - "gateway"
@@ -81,7 +88,7 @@ services:
       options: {max-size: "10m", max-file: "3"}
 
   dashboard:
-    image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:neon}
+    image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
     pull_policy: never
     command:
       - "dashboard"
@@ -94,7 +101,7 @@ services:
       - "owned_sources"
       - "--shared-tenants"
       - "--oidc-web-origin"
-      - "${AI_GUARD_WEB_ORIGIN:-https://127.0.0.1:4000}"
+      - "${AI_GUARD_WEB_ORIGIN:-https://127.0.0.1:18444}"
       - "--front-dir"
       - "/app/front"
     user: "1000:1000"
@@ -121,7 +128,7 @@ services:
       options: {max-size: "10m", max-file: "3"}
 
   ingress:
-    image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:neon}
+    image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
     pull_policy: never
     command:
       - "ingress"

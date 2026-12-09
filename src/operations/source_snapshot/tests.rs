@@ -43,7 +43,7 @@ const DOCKERIGNORE: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "
 const COMPOSE_FILE: &str = "deploy/docker/compose.yaml";
 
 /// Build inputs of the synthetic source.
-const INPUTS: [&str; 28] = [
+const INPUTS: [&str; 29] = [
     ".dockerignore",
     "Cargo.toml",
     "Cargo.lock",
@@ -53,6 +53,7 @@ const INPUTS: [&str; 28] = [
     "images/control.Dockerfile",
     "images/worker.Dockerfile",
     "images/unleash-guard-runner/Cargo.toml",
+    "images/unleash-guard-runner/Cargo.lock",
     "images/unleash-guard-runner/src/main.rs",
     "src/main.rs",
     "src/lib.rs",
@@ -74,8 +75,9 @@ const INPUTS: [&str; 28] = [
     "policies/extra.json",
 ];
 /// Files of the synthetic source that the build allowlist does not admit.
-const OTHERS: [&str; 10] = [
+const OTHERS: [&str; 11] = [
     "notes.txt",
+    "deny.toml",
     "src/data.bin",
     "src/x/notes.md",
     "policies/nested/deep.json",
