@@ -281,6 +281,15 @@ impl Scope {
                                 && (named(3, "managed-settings.v1.json")
                                     || named(3, "managed-settings.v1-onfailure.json"))
                                 || named(2, "codex") && named(3, "requirements.toml"))
+                        || length == 3
+                            && named(0, "images")
+                            && named(1, "unleash-guard-runner")
+                            && named(2, "Cargo.toml")
+                        || length == 4
+                            && named(0, "images")
+                            && named(1, "unleash-guard-runner")
+                            && named(2, "src")
+                            && named(3, "main.rs")
                 }
             },
         }
@@ -305,11 +314,14 @@ impl Scope {
                         || named(0, "schema")
                         || named(0, "front") && named(1, "src")
                         || length == 2 && named(0, "front") && named(1, "public")
-                        || length == 2 && named(0, "images") && named(1, "provider-activity")
+                        || length == 2
+                            && named(0, "images")
+                            && (named(1, "provider-activity") || named(1, "unleash-guard-runner"))
                         || length == 3
                             && named(0, "images")
-                            && named(1, "provider-activity")
-                            && (named(2, "claude-code") || named(2, "codex"))
+                            && (named(1, "provider-activity")
+                                && (named(2, "claude-code") || named(2, "codex"))
+                                || named(1, "unleash-guard-runner") && named(2, "src"))
                 }
             },
         }

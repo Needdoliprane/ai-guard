@@ -73,7 +73,7 @@ jobs:
           # The tracked files the Dockerfiles read. Mirrors Scope::selects_file of the CLI
           # (src/operations/source_snapshot/capture.rs); .dockerignore itself is left out of
           # every list because engines differ on whether they hand it to COPY.
-          git ls-files -z | grep -zE '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|LICENSE|NOTICE)$|^src/.*\.rs$|^schema/.*\.sql$|^policies/[^/]*\.json$|^front/(package\.json|package-lock\.json|tsconfig\.json|vite\.config\.ts|index\.html)$|^front/src/.*\.(ts|css)$|^front/public/(favicon\.svg|favicon\.ico|apple-touch-icon\.png)$|^images/[^/]*\.Dockerfile$|^images/provider-activity/claude-code/managed-settings\.v1(-onfailure)?\.json$|^images/provider-activity/codex/requirements\.toml$' |
+          git ls-files -z | grep -zE '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|LICENSE|NOTICE)$|^src/.*\.rs$|^schema/.*\.sql$|^policies/[^/]*\.json$|^front/(package\.json|package-lock\.json|tsconfig\.json|vite\.config\.ts|index\.html)$|^front/src/.*\.(ts|css)$|^front/public/(favicon\.svg|favicon\.ico|apple-touch-icon\.png)$|^images/[^/]*\.Dockerfile$|^images/provider-activity/claude-code/managed-settings\.v1(-onfailure)?\.json$|^images/provider-activity/codex/requirements\.toml$|^images/unleash-guard-runner/(Cargo\.toml|src/main\.rs)$' |
             LC_ALL=C sort -z | xargs -0 sha256sum >"$RUNNER_TEMP/manifest.expected"
           test -s "$RUNNER_TEMP/manifest.expected"
           printf 'expected_files=%s\n' "$(wc -l <"$RUNNER_TEMP/manifest.expected" | tr -d ' ')" >>"$receipt"

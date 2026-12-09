@@ -43,7 +43,7 @@ const DOCKERIGNORE: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "
 const COMPOSE_FILE: &str = "deploy/docker/compose.yaml";
 
 /// Build inputs of the synthetic source.
-const INPUTS: [&str; 26] = [
+const INPUTS: [&str; 28] = [
     ".dockerignore",
     "Cargo.toml",
     "Cargo.lock",
@@ -52,6 +52,8 @@ const INPUTS: [&str; 26] = [
     "NOTICE",
     "images/control.Dockerfile",
     "images/worker.Dockerfile",
+    "images/unleash-guard-runner/Cargo.toml",
+    "images/unleash-guard-runner/src/main.rs",
     "src/main.rs",
     "src/lib.rs",
     "src/bin/ai-guard-provider.rs",
