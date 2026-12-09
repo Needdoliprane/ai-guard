@@ -239,6 +239,8 @@ async fn phase_two_respects_the_original_approval_window() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(first["decision"], "require_approval");
     request["request_id"] = json!(Uuid::new_v4().to_string());
+    let canonical_digest =
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let attrs = request["attributes"].as_object_mut().unwrap();
     attrs.insert("evaluation_id".into(), json!(Uuid::new_v4().to_string()));
     attrs.insert(
@@ -248,25 +250,57 @@ async fn phase_two_respects_the_original_approval_window() {
     attrs.insert("approval_id".into(), json!("approval-1"));
     attrs.insert("approval_decision".into(), json!("approved"));
     attrs.insert("approval_actor_id".into(), json!("operator"));
-    attrs.insert("approval_digest".into(), json!("approved-digest"));
+    // Non-canonical forged digest must fail closed with APPROVAL_DIGEST_MISMATCH.
+    attrs.insert("approval_digest".into(), json!("not-a-canonical-digest"));
+    let (status, bad_digest) = post_value(&app, "/v1/evaluate", &request, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bad_digest["decision"], "deny");
+    assert_eq!(bad_digest["reason_code"], "APPROVAL_DIGEST_MISMATCH");
+
+    // Valid canonical sha256 digest succeeds once and consumes the approval at-most-once.
+    request["request_id"] = json!(Uuid::new_v4().to_string());
+    let attrs = request["attributes"].as_object_mut().unwrap();
+    attrs.insert("evaluation_id".into(), json!(Uuid::new_v4().to_string()));
+    attrs.insert("approval_digest".into(), json!(canonical_digest));
     let (status, resolved) = post_value(&app, "/v1/evaluate", &request, &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(resolved["decision"], "allow");
     assert_eq!(resolved["expires_at_ms"], first["expires_at_ms"]);
 
-    // The structured profile describes the same ordinary action and subject.
-    // Its separate resolution also stays inside the first approval window.
-    let mut extended = extended_request(&request);
-    extended["authorization_evaluation_id"] = json!(Uuid::new_v4().to_string());
-    extended["approval_resolution"] = json!({
+    // Unmodified replay with a fresh evaluation_id against the already-consumed
+    // Phase 1 approval MUST fail closed with APPROVAL_ALREADY_CONSUMED (even under none_accepted).
+    let mut replay_extended = extended_request(&request);
+    replay_extended["authorization_evaluation_id"] = json!(Uuid::new_v4().to_string());
+    replay_extended["approval_resolution"] = json!({
         "approval_id": "approval-2", "previous_evaluation_id": first["evaluation_id"],
         "decision":"approved", "actor_id":"operator", "decided_at_ms":now_ms(),
-        "approval_digest":"approved-digest"
+        "approval_digest": canonical_digest
+    });
+    let (status, replay_denied) = post_value(&app, "/v1/evaluate", &replay_extended, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay_denied["decision"], "deny");
+    assert_eq!(replay_denied["reason_code"], "APPROVAL_ALREADY_CONSUMED");
+
+    // A fresh Phase 1 evaluation resolved via the structured v1.1 envelope succeeds once
+    // and stays inside its original approval window.
+    let mut fresh_p1 = write_request();
+    fresh_p1["action_kind"] = json!("git_remote");
+    fresh_p1["attributes"]["verb"] = json!("git.push");
+    fresh_p1["attributes"]["resource_ref_0"] = json!("git:repo:feat/documentation");
+    let (status, fresh_first) = post_value(&app, "/v1/evaluate", &fresh_p1, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fresh_first["decision"], "require_approval");
+    let mut extended = extended_request(&fresh_p1);
+    extended["authorization_evaluation_id"] = json!(Uuid::new_v4().to_string());
+    extended["approval_resolution"] = json!({
+        "approval_id": "approval-3", "previous_evaluation_id": fresh_first["evaluation_id"],
+        "decision":"approved", "actor_id":"operator", "decided_at_ms":now_ms(),
+        "approval_digest": canonical_digest
     });
     let (status, second) = post_value(&app, "/v1/evaluate", &extended, &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(second["decision"], "allow");
-    assert_eq!(second["expires_at_ms"], first["expires_at_ms"]);
+    assert_eq!(second["expires_at_ms"], fresh_first["expires_at_ms"]);
 
     for (field, value) in [
         ("action_id", "another-action"),

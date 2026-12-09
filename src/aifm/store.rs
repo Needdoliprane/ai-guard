@@ -191,6 +191,26 @@ CREATE TABLE aifm_audit_events (
     prev_hash TEXT NOT NULL,
     hash TEXT NOT NULL
 );
+
+CREATE TABLE browser_egress_permits (
+    permit_id TEXT PRIMARY KEY,
+    installation_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    mission_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    not_before_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0,
+    revoked_at_ms INTEGER,
+    audit_seq INTEGER NOT NULL,
+    audit_hash TEXT NOT NULL,
+    resolution_digest TEXT
+);
+
+CREATE INDEX idx_browser_egress_permits_mission
+    ON browser_egress_permits (installation_id, tenant_id, mission_id, attempt_id);
 "#;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3065,6 +3085,326 @@ impl AifmStore {
         .map_err(|_| AifmStoreError::Unavailable("query revoked_missions failed".into()))
     }
 
+    /// Returns `true` if the mission has been cancelled/removed/revoked mission-wide,
+    /// OR if the specific `attempt_id` is in a terminal/failed state or expired.
+    pub fn is_mission_operation_inactive(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        mission_id: Uuid,
+        attempt_id: Uuid,
+        now_unix: i64,
+    ) -> Result<bool, AifmStoreError> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM mission_operations
+                WHERE installation_id = ?1
+                  AND tenant_id = ?2
+                  AND mission_id = ?3
+                  AND (cancel_requested = 1
+                       OR remove_requested = 1
+                       OR revoked_at IS NOT NULL
+                       OR (attempt_id = ?4
+                           AND (state IN ('cancelled', 'removed', 'refused', 'failed')
+                                OR expires_at <= ?5)))
+            )",
+            params![
+                installation_id.to_string(),
+                tenant_id.to_string(),
+                mission_id.to_string(),
+                attempt_id.to_string(),
+                now_unix,
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|_| AifmStoreError::Unavailable("query mission_operations status failed".into()))
+    }
+
+    /// Durably record an authorized browser egress `connect-permit` in SQLite +
+    /// `aifm_audit_events` BEFORE it can be honored by `evaluate_browser_egress`.
+    pub fn record_browser_egress_permit(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        actor_id: &str,
+        permit: &crate::egress::DurableConnectPermitV1,
+        now_unix: i64,
+    ) -> Result<crate::egress::DurableConnectPermitV1, AifmStoreError> {
+        if permit.tenant_id != tenant_id {
+            return Err(AifmStoreError::Conflict(
+                "permit tenant_id does not match installation tenant".into(),
+            ));
+        }
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AifmStoreError::Unavailable("begin permit tx failed".into()))?;
+        // Refuse duplicate permit_id fail-closed so a revoked or other-mission permit
+        // can NEVER be silently overwritten or un-revoked.
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM browser_egress_permits WHERE permit_id = ?1)",
+                params![permit.permit_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|_| {
+                AifmStoreError::Unavailable("query existing browser_egress_permits failed".into())
+            })?;
+        if exists {
+            return Err(AifmStoreError::Conflict(
+                "browser egress permit_id already exists and cannot be overwritten or un-revoked"
+                    .into(),
+            ));
+        }
+        let audit_seq = append_audit_event_tx(
+            &tx,
+            &self.redactor,
+            installation_id,
+            tenant_id,
+            actor_id,
+            "egress.browser.permit_issued",
+            &json!({
+                "permit_id": permit.permit_id.as_str(),
+                "mission_id": permit.mission_id,
+                "attempt_id": permit.attempt_id,
+                "host": permit.host,
+                "port": permit.port,
+                "not_before_ms": permit.not_before_ms,
+                "expires_at_ms": permit.expires_at_ms,
+                "resolution_digest": permit.resolution_digest.as_ref().map(|d| format!("sha256:{}", d.as_str())),
+            }),
+            now_unix,
+        )
+        .map_err(|_| AifmStoreError::Unavailable("append permit audit failed".into()))?;
+        let raw_hash: String = tx
+            .query_row(
+                "SELECT hash FROM aifm_audit_events WHERE seq = ?1",
+                params![audit_seq],
+                |row| row.get(0),
+            )
+            .map_err(|_| AifmStoreError::Unavailable("read permit audit hash failed".into()))?;
+        let audit_hash = format!("sha256:{raw_hash}");
+        let mut stored = permit.clone();
+        stored.audit_seq = audit_seq;
+        stored.audit_hash = audit_hash.clone();
+        stored.revoked = false;
+        stored.revoked_at_ms = None;
+        tx.execute(
+            "INSERT INTO browser_egress_permits (
+                permit_id, installation_id, tenant_id, mission_id, attempt_id,
+                host, port, not_before_ms, expires_at_ms, revoked, revoked_at_ms,
+                audit_seq, audit_hash, resolution_digest
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, NULL, ?10, ?11, ?12)",
+            params![
+                stored.permit_id.as_str(),
+                installation_id.to_string(),
+                tenant_id.to_string(),
+                stored.mission_id.to_string(),
+                stored.attempt_id.to_string(),
+                stored.host.to_ascii_lowercase(),
+                i64::from(stored.port),
+                stored.not_before_ms,
+                stored.expires_at_ms,
+                stored.audit_seq,
+                stored.audit_hash,
+                stored
+                    .resolution_digest
+                    .as_ref()
+                    .map(|d| d.as_str().to_owned()),
+            ],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("insert browser_egress_permits failed".into()))?;
+        tx.commit().map_err(|_| {
+            AifmStoreError::Unavailable("commit browser_egress_permits failed".into())
+        })?;
+        self.record_audit_high_water(audit_seq);
+        Ok(stored)
+    }
+
+    /// Durably revoke an issued browser egress `connect-permit`.
+    pub fn revoke_browser_egress_permit(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        actor_id: &str,
+        permit_id: &str,
+        now_unix: i64,
+    ) -> Result<(), AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AifmStoreError::Unavailable("begin revoke permit tx failed".into()))?;
+        let audit_seq = append_audit_event_tx(
+            &tx,
+            &self.redactor,
+            installation_id,
+            tenant_id,
+            actor_id,
+            "egress.browser.permit_revoked",
+            &json!({ "permit_id": permit_id }),
+            now_unix,
+        )
+        .map_err(|_| AifmStoreError::Unavailable("append permit revocation audit failed".into()))?;
+        tx.execute(
+            "UPDATE browser_egress_permits
+             SET revoked = 1, revoked_at_ms = ?1
+             WHERE permit_id = ?2 AND installation_id = ?3 AND tenant_id = ?4",
+            params![
+                now_unix.saturating_mul(1_000),
+                permit_id,
+                installation_id.to_string(),
+                tenant_id.to_string(),
+            ],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("update browser_egress_permits failed".into()))?;
+        tx.commit()
+            .map_err(|_| AifmStoreError::Unavailable("commit permit revocation failed".into()))?;
+        self.record_audit_high_water(audit_seq);
+        Ok(())
+    }
+
+    /// Filter caller-supplied browser egress permits against the durable SQLite
+    /// `browser_egress_permits` table so forged, altered, or server-revoked permits
+    /// are NEVER trusted from the HTTP request body.
+    pub fn verify_browser_egress_permits(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        mission_id: Uuid,
+        attempt_id: Uuid,
+        candidates: &[crate::egress::DurableConnectPermitV1],
+    ) -> Result<Vec<crate::egress::DurableConnectPermitV1>, AifmStoreError> {
+        struct StoredBrowserPermitRow {
+            mission_id: String,
+            attempt_id: String,
+            host: String,
+            port: i64,
+            not_before_ms: i64,
+            expires_at_ms: i64,
+            revoked: i64,
+            revoked_at_ms: Option<i64>,
+            audit_seq: i64,
+            audit_hash: String,
+            resolution_digest: Option<String>,
+        }
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let mut verified = Vec::new();
+        for cand in candidates {
+            let row = conn
+                .query_row(
+                    "SELECT mission_id, attempt_id, host, port, not_before_ms, expires_at_ms,
+                            revoked, revoked_at_ms, audit_seq, audit_hash, resolution_digest
+                     FROM browser_egress_permits
+                     WHERE permit_id = ?1 AND installation_id = ?2 AND tenant_id = ?3",
+                    params![
+                        cand.permit_id.as_str(),
+                        installation_id.to_string(),
+                        tenant_id.to_string(),
+                    ],
+                    |row| {
+                        Ok(StoredBrowserPermitRow {
+                            mission_id: row.get(0)?,
+                            attempt_id: row.get(1)?,
+                            host: row.get(2)?,
+                            port: row.get(3)?,
+                            not_before_ms: row.get(4)?,
+                            expires_at_ms: row.get(5)?,
+                            revoked: row.get(6)?,
+                            revoked_at_ms: row.get(7)?,
+                            audit_seq: row.get(8)?,
+                            audit_hash: row.get(9)?,
+                            resolution_digest: row.get(10)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|_| {
+                    AifmStoreError::Unavailable("query browser_egress_permits failed".into())
+                })?;
+            let Some(stored) = row else {
+                // Unknown/unregistered body-supplied permit is ignored fail-closed.
+                continue;
+            };
+            let cand_res = cand.resolution_digest.as_ref().map(|d| d.as_str());
+            if stored.mission_id != mission_id.to_string()
+                || stored.attempt_id != attempt_id.to_string()
+                || cand.tenant_id != tenant_id
+                || cand.mission_id != mission_id
+                || cand.attempt_id != attempt_id
+                || !stored.host.eq_ignore_ascii_case(&cand.host)
+                || stored.port != i64::from(cand.port)
+                || stored.not_before_ms != cand.not_before_ms
+                || stored.expires_at_ms != cand.expires_at_ms
+                || stored.audit_seq != cand.audit_seq
+                || stored.audit_hash != cand.audit_hash
+                || stored.resolution_digest.as_deref() != cand_res
+            {
+                continue;
+            }
+            let mut trusted = cand.clone();
+            if stored.revoked != 0 {
+                trusted.revoked = true;
+                trusted.revoked_at_ms = stored.revoked_at_ms;
+            }
+            verified.push(trusted);
+        }
+        Ok(verified)
+    }
+
+    /// Persist a durable egress evaluation audit record in `aifm_audit_events`
+    /// BEFORE returning any decision on `/egress/{browser,c12}-evaluate`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_egress_evaluation(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        actor_id: &str,
+        kind: &str,
+        decision: &crate::egress::BrowserEgressDecisionV1,
+        now_unix: i64,
+    ) -> Result<i64, AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AifmStoreError::Unavailable("begin egress audit tx failed".into()))?;
+        let audit_seq = append_audit_event_tx(
+            &tx,
+            &self.redactor,
+            installation_id,
+            tenant_id,
+            actor_id,
+            kind,
+            &json!({
+                "allowed": decision.allowed,
+                "deny_reason": decision.deny_reason,
+                "audit_record": decision.audit_record,
+                "pinned_ip_count": decision.pinned_resolved_ips.len(),
+            }),
+            now_unix,
+        )
+        .map_err(|_| AifmStoreError::Unavailable("append egress audit failed".into()))?;
+        tx.commit()
+            .map_err(|_| AifmStoreError::Unavailable("commit egress audit failed".into()))?;
+        self.record_audit_high_water(audit_seq);
+        Ok(audit_seq)
+    }
+
     pub fn mark_delete_accepted(
         &self,
         operation_id: Uuid,
@@ -3430,7 +3770,25 @@ fn migrate_companion_columns_tx(tx: &Transaction<'_>) -> Result<()> {
             reason TEXT NOT NULL,
             revoked_at INTEGER NOT NULL,
             audit_seq INTEGER NOT NULL DEFAULT 0
-        );",
+        );
+        CREATE TABLE IF NOT EXISTS browser_egress_permits (
+            permit_id TEXT PRIMARY KEY,
+            installation_id TEXT NOT NULL,
+            tenant_id TEXT NOT NULL,
+            mission_id TEXT NOT NULL,
+            attempt_id TEXT NOT NULL,
+            host TEXT NOT NULL,
+            port INTEGER NOT NULL,
+            not_before_ms INTEGER NOT NULL,
+            expires_at_ms INTEGER NOT NULL,
+            revoked INTEGER NOT NULL DEFAULT 0,
+            revoked_at_ms INTEGER,
+            audit_seq INTEGER NOT NULL,
+            audit_hash TEXT NOT NULL,
+            resolution_digest TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_browser_egress_permits_mission
+            ON browser_egress_permits(installation_id, tenant_id, mission_id, attempt_id);",
     )?;
     migrate_mission_attempts_tx(tx)
 }

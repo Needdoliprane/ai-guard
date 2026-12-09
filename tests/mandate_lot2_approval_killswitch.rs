@@ -396,6 +396,7 @@ impl Lot2Harness {
                     installation_id,
                     role: AifmMachineRole::MissionOperator,
                     token_file: op_tok_path,
+                    mtls_allowed_identities: Vec::new(),
                 },
                 AifmMachineCredentialConfig {
                     credential_id: "aifm-read".into(),
@@ -404,6 +405,7 @@ impl Lot2Harness {
                     installation_id,
                     role: AifmMachineRole::Read,
                     token_file: read_tok_path,
+                    mtls_allowed_identities: Vec::new(),
                 },
             ],
             initial_policy,

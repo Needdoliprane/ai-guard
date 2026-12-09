@@ -631,6 +631,36 @@ impl KillSwitchCoordinator {
             .collect()
     }
 
+    /// Snapshot every active kill-switch record currently enforced in memory
+    /// across all scopes (optionally filtered to a single tenant).
+    pub fn active_records(&self, tenant_filter: Option<&str>) -> Vec<KillSwitchRecord> {
+        let state = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut by_id: HashMap<String, KillSwitchRecord> = HashMap::new();
+        for rec in state
+            .revoked_tenants
+            .values()
+            .chain(state.revoked_missions.values())
+            .chain(state.revoked_subjects.values())
+            .chain(state.revoked_project_subjects.values())
+            .chain(state.revoked_egress_sessions.values())
+            .chain(state.revoked_egress_workers.values())
+            .chain(state.revoked_egress_attempts.values())
+        {
+            if tenant_filter.is_none_or(|t| rec.scope.tenant_id() == t) {
+                by_id
+                    .entry(rec.revocation_id.clone())
+                    .or_insert_with(|| rec.clone());
+            }
+        }
+        let mut records: Vec<KillSwitchRecord> = by_id.into_values().collect();
+        records.sort_by(|a, b| {
+            b.revoked_at_ms
+                .cmp(&a.revoked_at_ms)
+                .then_with(|| a.revocation_id.cmp(&b.revocation_id))
+        });
+        records
+    }
+
     fn lookup_egress_revocation_locked(
         state: &KillSwitchState,
         tenant_id: &str,

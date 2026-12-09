@@ -420,7 +420,7 @@ async fn authenticated_tenant_b_cannot_select_tenant_a_by_body_or_header() {
     ])
     .unwrap();
     let heads = (case.store.head().unwrap(), store.head().unwrap());
-    let response = gateway_router(state)
+    let header_response = gateway_router(state.clone())
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -433,7 +433,20 @@ async fn authenticated_tenant_b_cannot_select_tenant_a_by_body_or_header() {
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(header_response.status(), StatusCode::BAD_REQUEST);
+    let body_response = gateway_router(state)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(BASE)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&case.intent).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(body_response.status(), StatusCode::FORBIDDEN);
     assert_eq!((case.store.head().unwrap(), store.head().unwrap()), heads);
     assert_eq!(
         store

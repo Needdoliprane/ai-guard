@@ -457,6 +457,7 @@ impl RestartableLot2Harness {
                     installation_id,
                     role: AifmMachineRole::MissionOperator,
                     token_file: op_tok_path.to_path_buf(),
+                    mtls_allowed_identities: Vec::new(),
                 },
                 AifmMachineCredentialConfig {
                     credential_id: "aifm-read".into(),
@@ -465,6 +466,7 @@ impl RestartableLot2Harness {
                     installation_id,
                     role: AifmMachineRole::Read,
                     token_file: read_tok_path.to_path_buf(),
+                    mtls_allowed_identities: Vec::new(),
                 },
             ],
             initial_policy,
@@ -3008,12 +3010,101 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
         h.installation_id
     );
 
-    // 1. Valid web_research request allowed + returns pinned public IPs.
-    let (st1, val1) = h
+    // 0a. Read role is forbidden on both egress evaluation endpoints (MissionOperator required).
+    let (st_rbac_b, _) = h
         .send(
             Method::POST,
             &browser_uri,
             AIFM_READ_TOKEN,
+            &[],
+            Some(
+                serde_json::to_value(BrowserEgressEvaluateRequestV1 {
+                    profile: profile.clone(),
+                    target_url: "https://docs.example.com/guide".into(),
+                    resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+                    permits: vec![permit.clone()],
+                    redirect_from_url: None,
+                    redirect_hop_index: None,
+                    max_redirect_hops: None,
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(st_rbac_b, StatusCode::FORBIDDEN);
+
+    let (st_rbac_c12, _) = h
+        .send(
+            Method::POST,
+            &c12_uri,
+            AIFM_READ_TOKEN,
+            &[],
+            Some(
+                serde_json::to_value(C12EgressEvaluateRequestV1 {
+                    profile: profile.clone(),
+                    request: C12RelayRequestV1 {
+                        channel: C12ChannelV1::LlmRelayC14,
+                        host: profile.c12_control_endpoint.host.clone(),
+                        port: 8443,
+                        using_mtls: true,
+                        presented_ca_sha256: Some(
+                            profile.c12_control_endpoint.pinned_ca_sha256.clone(),
+                        ),
+                    },
+                    request_path: "/internal/v1/worker-missions/llm-relay/completions".into(),
+                    resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(10, 96, 12, 10))],
+                    worker_env_keys: vec!["AIGUARD_MISSION_ID".into()],
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(st_rbac_c12, StatusCode::FORBIDDEN);
+
+    // 0b. Body-forged permit NOT registered in durable SQLite store is denied fail-closed.
+    let (st_forged, val_forged) = h
+        .send(
+            Method::POST,
+            &browser_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(
+                serde_json::to_value(BrowserEgressEvaluateRequestV1 {
+                    profile: profile.clone(),
+                    target_url: "https://docs.example.com/guide".into(),
+                    resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+                    permits: vec![permit.clone()],
+                    redirect_from_url: None,
+                    redirect_hop_index: None,
+                    max_redirect_hops: None,
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(st_forged, StatusCode::OK, "forged permit: {val_forged}");
+    let d_forged: BrowserEgressDecisionV1 = serde_json::from_value(val_forged).unwrap();
+    assert!(!d_forged.allowed, "unregistered body permit must be denied");
+
+    // Register the permit durably in AIFM's SQLite store before requesting allow.
+    // The store mints the authoritative `audit_seq` and `audit_hash`.
+    let permit = h
+        .aifm
+        .record_browser_egress_permit("operator:test", &permit)
+        .unwrap();
+    // Re-recording the same `permit_id` MUST fail closed with Conflict (no overwrite / un-revoke).
+    let dup_err = h
+        .aifm
+        .record_browser_egress_permit("operator:test", &permit)
+        .unwrap_err();
+    assert_eq!(dup_err.code, agentsandbox::aifm::AifmErrorCodeV1::Conflict);
+
+    // 1. Valid web_research request allowed + returns pinned public IPs + writes durable audit.
+    let (st1, val1) = h
+        .send(
+            Method::POST,
+            &browser_uri,
+            AIFM_OP_TOKEN,
             &[],
             Some(
                 serde_json::to_value(BrowserEgressEvaluateRequestV1 {
@@ -3039,7 +3130,7 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
         .send(
             Method::POST,
             &browser_uri,
-            AIFM_READ_TOKEN,
+            AIFM_OP_TOKEN,
             &[],
             Some(
                 serde_json::to_value(BrowserEgressEvaluateRequestV1 {
@@ -3070,7 +3161,7 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
         .send(
             Method::POST,
             &browser_uri,
-            AIFM_READ_TOKEN,
+            AIFM_OP_TOKEN,
             &[],
             Some(
                 serde_json::to_value(BrowserEgressEvaluateRequestV1 {
@@ -3100,7 +3191,7 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
         .send(
             Method::POST,
             &c12_uri,
-            AIFM_READ_TOKEN,
+            AIFM_OP_TOKEN,
             &[],
             Some(
                 serde_json::to_value(C12EgressEvaluateRequestV1 {
@@ -3122,7 +3213,7 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
         .send(
             Method::POST,
             &c12_uri,
-            AIFM_READ_TOKEN,
+            AIFM_OP_TOKEN,
             &[],
             Some(
                 serde_json::to_value(C12EgressEvaluateRequestV1 {
@@ -3166,7 +3257,7 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
         .send(
             Method::POST,
             &browser_uri,
-            AIFM_READ_TOKEN,
+            AIFM_OP_TOKEN,
             &[],
             Some(
                 serde_json::to_value(BrowserEgressEvaluateRequestV1 {
@@ -3195,7 +3286,7 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
         .send(
             Method::POST,
             &c12_uri,
-            AIFM_READ_TOKEN,
+            AIFM_OP_TOKEN,
             &[],
             Some(
                 serde_json::to_value(C12EgressEvaluateRequestV1 {
@@ -3260,7 +3351,13 @@ async fn wave2_http_egress_sha256_prefix_and_10_c12_channels_strict_contract() {
                 "tool_proxy_execute",
                 "shard_context",
                 "item_commit",
-                "batch_report"
+                "batch_report",
+                "acknowledge",
+                "acknowledgement",
+                "claim_start",
+                "review_context",
+                "review_report",
+                "review_report_read"
             ],
             "zero_llm_keys_in_worker": true,
             "pinned_ips": ["10.96.12.10"]
@@ -3270,19 +3367,42 @@ async fn wave2_http_egress_sha256_prefix_and_10_c12_channels_strict_contract() {
         "denied_extra_cidrs": []
     });
 
-    // 1. POST /egress/browser-evaluate accepts `sha256:<64hex>` resolution_digest verbatim.
+    // 1. POST /egress/browser-evaluate accepts `sha256:<64hex>` resolution_digest verbatim
+    //    when the permit is durably recorded in AIFM's SQLite store.
+    let permit_id = IdV1::random();
+    let stored_permit = h
+        .aifm
+        .record_browser_egress_permit(
+            "operator:test",
+            &DurableConnectPermitV1 {
+                permit_id: permit_id.clone(),
+                tenant_id: h.tenant_a_uuid,
+                mission_id,
+                attempt_id,
+                host: "docs.example.com".into(),
+                port: 443,
+                not_before_ms: now_ms - 5_000,
+                expires_at_ms: now_ms + 60_000,
+                revoked: false,
+                revoked_at_ms: None,
+                audit_seq: 10,
+                audit_hash: DigestV1::of(b"durable-audit-entry-10").as_str().to_owned(),
+                resolution_digest: Some(raw_res.clone()),
+            },
+        )
+        .unwrap();
     let (st_ok, val_ok) = h
         .send(
             Method::POST,
             &browser_uri,
-            AIFM_READ_TOKEN,
+            AIFM_OP_TOKEN,
             &[],
             Some(json!({
                 "profile": profile_json,
                 "target_url": "https://docs.example.com/spec",
                 "resolved_ips": [public_ip.to_string()],
                 "permits": [{
-                    "permit_id": IdV1::random(),
+                    "permit_id": permit_id,
                     "tenant_id": h.tenant_a_uuid,
                     "mission_id": mission_id,
                     "attempt_id": attempt_id,
@@ -3291,8 +3411,8 @@ async fn wave2_http_egress_sha256_prefix_and_10_c12_channels_strict_contract() {
                     "not_before_ms": now_ms - 5_000,
                     "expires_at_ms": now_ms + 60_000,
                     "revoked": false,
-                    "audit_seq": 10,
-                    "audit_hash": format!("sha256:{}", "e".repeat(64)),
+                    "audit_seq": stored_permit.audit_seq,
+                    "audit_hash": stored_permit.audit_hash,
                     "resolution_digest": format!("sha256:{}", raw_res.as_str())
                 }]
             })),
@@ -3312,7 +3432,7 @@ async fn wave2_http_egress_sha256_prefix_and_10_c12_channels_strict_contract() {
             .send(
                 Method::POST,
                 &browser_uri,
-                AIFM_READ_TOKEN,
+                AIFM_OP_TOKEN,
                 &[],
                 Some(json!({
                     "profile": profile_json,
@@ -3339,8 +3459,8 @@ async fn wave2_http_egress_sha256_prefix_and_10_c12_channels_strict_contract() {
         assert_eq!(err_bad["code"], "INVALID_REQUEST");
     }
 
-    // 3. POST /egress/c12-evaluate accepts tool_proxy_execute + 3 ADR 0012 routes with
-    //    `sha256:<64hex>` CA pin and blocks percent-encoded traversal.
+    // 3. POST /egress/c12-evaluate accepts tool_proxy_execute, 3 ADR 0012 routes, and the 6
+    //    lifecycle/review C12 channels with `sha256:<64hex>` CA pin and blocks traversal.
     for (channel, path) in [
         (
             "tool_proxy_execute",
@@ -3352,12 +3472,30 @@ async fn wave2_http_egress_sha256_prefix_and_10_c12_channels_strict_contract() {
         ),
         ("item_commit", "/internal/v1/worker-missions/item-commit"),
         ("batch_report", "/internal/v1/worker-missions/batch-report"),
+        ("acknowledge", "/internal/v1/worker-missions/acknowledge"),
+        (
+            "acknowledgement",
+            "/internal/v1/worker-missions/acknowledgement",
+        ),
+        ("claim_start", "/internal/v1/worker-missions/claim-start"),
+        (
+            "review_context",
+            "/internal/v1/worker-missions/review-context",
+        ),
+        (
+            "review_report",
+            "/internal/v1/worker-missions/review-report",
+        ),
+        (
+            "review_report_read",
+            "/internal/v1/worker-missions/review-report/read",
+        ),
     ] {
         let (st_c12, val_c12) = h
             .send(
                 Method::POST,
                 &c12_uri,
-                AIFM_READ_TOKEN,
+                AIFM_OP_TOKEN,
                 &[],
                 Some(json!({
                     "profile": profile_json,
@@ -3382,7 +3520,7 @@ async fn wave2_http_egress_sha256_prefix_and_10_c12_channels_strict_contract() {
             .send(
                 Method::POST,
                 &c12_uri,
-                AIFM_READ_TOKEN,
+                AIFM_OP_TOKEN,
                 &[],
                 Some(json!({
                     "profile": profile_json,

@@ -25,6 +25,27 @@ pub(crate) use source_authority::AuthenticationSourceAccess;
 pub(crate) use source_authority::AuthenticationSourceFailure;
 pub(crate) use source_authority_migration::AuthenticationReviewStartup;
 
+/// True only when an owned authentication read failed due to transient in-process
+/// mutex contention (`self.state.try_lock() == WouldBlock`), never for external
+/// SQLite `SQLITE_BUSY`/`SQLITE_LOCKED` locks, clock drift, or integrity faults.
+pub(crate) fn is_in_process_busy(error: &anyhow::Error) -> bool {
+    let sqlite_busy = error.chain().any(|cause| {
+        cause.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
+            matches!(
+                e,
+                rusqlite::Error::SqliteFailure(code, _)
+                    if matches!(
+                        code.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    )
+            )
+        })
+    });
+    !sqlite_busy
+        && error.downcast_ref::<source_authority::AuthenticationSourceFailure>()
+            == Some(&source_authority::AuthenticationSourceFailure::Busy)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OidcSessionKindV1 {
@@ -919,6 +940,9 @@ impl AuthenticationAudit {
     ) -> anyhow::Result<bool> {
         self.inner
             .read_projection_access(Some(access), |r| Ok(r.fingerprint_seen(fingerprint)))
+    }
+    pub(crate) fn is_state_busy(&self) -> bool {
+        self.inner.is_state_busy()
     }
     pub(crate) fn verify_owned(
         &self,

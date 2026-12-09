@@ -319,6 +319,9 @@ impl Execution<'_> {
                     anyhow::Error::new(diagnostics::ReservationRefusal(refusal))
                         .context(diagnostics::ReservationMode::from_replay_only(replay_only))
                 })?;
+            #[cfg(not(test))]
+            self.generation_current()?;
+            #[cfg(test)]
             if let Err(error) = self.generation_current() {
                 if let ExecutionEnforcerV1::Legacy(client) = enforcer
                     && let Err(cancel) = client
@@ -336,6 +339,9 @@ impl Execution<'_> {
                 .begin_prospective_arm_exchange(&target, self.context.cancel_generation())
                 .await
                 .context(diagnostics::RegistrationStage::BeginExchange)?;
+            #[cfg(not(test))]
+            self.generation_current()?;
+            #[cfg(test)]
             if let Err(error) = self.generation_current() {
                 if let ExecutionEnforcerV1::Legacy(client) = enforcer
                     && let Err(cancel) = client

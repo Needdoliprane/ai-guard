@@ -253,7 +253,7 @@ fn permission(
         O::EgressGrantApprove | O::EgressGrantRevoke => {
             admin(administration, context, &[C::ApproveEgress], elsewhere)
         }
-        O::LaunchApprove => personal(administration, context, &[C::ApproveLaunch], elsewhere),
+        O::LaunchApprove => admin(administration, context, &[C::ApproveLaunch], elsewhere),
         O::SessionLaunchPrepare | O::SessionLaunch => {
             personal(administration, context, &[C::LaunchSession], elsewhere)
         }
@@ -322,9 +322,13 @@ const fn served(operation: HumanOperationV1, owned_profile: bool) -> bool {
             O::JournalTrendsRead
                 | O::MembershipsManage
                 | O::GrantsManage
+                | O::LaunchApprove
                 | O::SessionLaunchPrepare
                 | O::SessionLaunch
                 | O::SessionMessageSend
+                | O::EgressPoliciesRead
+                | O::EgressGrantApprove
+                | O::EgressGrantRevoke
         ))
 }
 

@@ -49,6 +49,7 @@ dependencies = [
  "tower-http",
  "uuid",
  "walkdir",
+ "zeroize",
 ]
 
 [[package]]

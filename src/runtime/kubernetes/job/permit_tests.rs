@@ -41,6 +41,7 @@ fn machine(
             installation_id,
             role,
             token_file: token_file(root, name),
+            mtls_allowed_identities: Vec::new(),
         },
         AifmMachineIdentity {
             credential_id: name.into(),
@@ -48,6 +49,7 @@ fn machine(
             tenant_id,
             installation_id,
             role,
+            mtls_allowed_identities: Vec::new(),
         },
     )
 }

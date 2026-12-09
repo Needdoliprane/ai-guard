@@ -171,14 +171,14 @@ impl ValidatedResolution {
 /// Reviewed by Root on 2026-11-12 UTC. Globally reachable special exceptions
 /// are still denied. A future runtime must ALSO deny its own host/control/
 /// metadata/tenant addresses, including public ones, before issuing a permit.
-fn public_candidate(address: IpAddr) -> bool {
+pub(crate) fn public_candidate(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => public_v4_candidate(address),
         IpAddr::V6(address) => public_v6_candidate(address),
     }
 }
 
-fn public_v4_candidate(address: Ipv4Addr) -> bool {
+pub(crate) fn public_v4_candidate(address: Ipv4Addr) -> bool {
     let [a, b, c, _] = address.octets();
     // 0/8, RFC1918, shared space, loopback, link-local, multicast, reserved.
     if a == 0
@@ -206,7 +206,7 @@ fn public_v4_candidate(address: Ipv4Addr) -> bool {
     !(a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)) || (a == 203 && b == 0 && c == 113))
 }
 
-fn public_v6_candidate(address: Ipv6Addr) -> bool {
+pub(crate) fn public_v6_candidate(address: Ipv6Addr) -> bool {
     let [a, b, c, _, _, _, _, _] = address.segments();
     // Admit only the current global-unicast envelope 2000::/3. This rejects
     // mapped IPv4, NAT64/translation, ULA, loopback, link-local and multicast.

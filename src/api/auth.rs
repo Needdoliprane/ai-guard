@@ -167,10 +167,14 @@ impl FromRequestParts<GatewayState> for ReadIdentity {
     type Rejection = (StatusCode, Json<Value>);
 
     async fn from_request_parts(parts: &mut Parts, state: &GatewayState) -> ApiResult<Self> {
-        state
-            .authorize(&parts.headers, false)
-            .await
-            .map(|(tenant, role)| Self(tenant, role))
+        let (tenant, role) = state.authorize(&parts.headers, false).await?;
+        if super::has_forbidden_identity_header(&parts.headers) {
+            return Err(super::error(
+                StatusCode::BAD_REQUEST,
+                "En-tête d'identité ou de rôle interdit : le tenant provient uniquement du jeton authentifié.",
+            ));
+        }
+        Ok(Self(tenant, role))
     }
 }
 
@@ -181,9 +185,13 @@ impl FromRequestParts<GatewayState> for RunnerIdentity {
     type Rejection = (StatusCode, Json<Value>);
 
     async fn from_request_parts(parts: &mut Parts, state: &GatewayState) -> ApiResult<Self> {
-        state
-            .authorize(&parts.headers, true)
-            .await
-            .map(|(tenant, _)| Self(tenant))
+        let (tenant, _) = state.authorize(&parts.headers, true).await?;
+        if super::has_forbidden_identity_header(&parts.headers) {
+            return Err(super::error(
+                StatusCode::BAD_REQUEST,
+                "En-tête d'identité ou de rôle interdit : le tenant provient uniquement du jeton authentifié.",
+            ));
+        }
+        Ok(Self(tenant))
     }
 }

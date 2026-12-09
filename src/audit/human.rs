@@ -2,6 +2,7 @@
 use super::*;
 use crate::identity::*;
 use rusqlite::named_params;
+pub(crate) mod guard_telemetry;
 mod recent;
 pub(crate) mod trends;
 
@@ -103,6 +104,35 @@ fn require_metadata(scope: &AuthorizedScopeV1) -> anyhow::Result<()> {
             && scope.has_capability(HumanCapabilityV1::ReadTenantMetadata));
     anyhow::ensure!(metadata, IdentityFailureV1::PermissionDenied);
     Ok(())
+}
+
+pub(super) fn event_actor_display_name(tx: &Connection, event: &Event) -> Option<String> {
+    if let Some(principal_val) = event
+        .data
+        .get("principal")
+        .or_else(|| event.data.get("actor"))
+        && let Ok(principal) = serde_json::from_value::<PrincipalRefV1>(principal_val.clone())
+        && let Ok(key) = principal.key()
+        && let Ok(Some(account)) = identity::json_row::<HumanAccountV1>(
+            tx,
+            "SELECT payload_json FROM identity_accounts WHERE principal_key=?1",
+            &key,
+        )
+    {
+        return Some(account.display_name);
+    }
+    if let Some(raw) = event
+        .data
+        .get("actor_display_name")
+        .or_else(|| event.data.get("actor_id"))
+        .and_then(|v| v.as_str())
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && trimmed.len() <= 128 && !trimmed.chars().any(char::is_control) {
+            return Some(trimmed.strip_prefix("user:").unwrap_or(trimmed).to_owned());
+        }
+    }
+    None
 }
 
 fn require_view(scope: &AuthorizedScopeV1, filter: &HumanEventFilterV1) -> anyhow::Result<()> {
@@ -513,11 +543,27 @@ impl Store {
                     break;
                 }
                 let grant: ResourceGrantV1 = serde_json::from_str(&payload)?;
+                let owner_display_name = grant
+                    .owner
+                    .key()
+                    .ok()
+                    .and_then(|owner_key| {
+                        identity::json_row::<HumanAccountV1>(
+                            tx,
+                            "SELECT payload_json FROM identity_accounts WHERE principal_key=?1",
+                            &owner_key,
+                        )
+                        .ok()
+                        .flatten()
+                    })
+                    .map(|account| account.display_name);
                 let item = mask(
                     transient,
                     &HumanResourceItemV1 {
+                        display_name: Some(format_resource_display_name(&grant.resource)),
                         resource: grant.resource.clone(),
                         owner: grant.owner.clone(),
+                        owner_display_name,
                         revision: grant.revision.to_string(),
                         permissions: HumanResourcePermissionsV1 {
                             metadata: current
@@ -728,6 +774,12 @@ impl Store {
                 }
                 let event: Event = serde_json::from_str(&payload)?;
                 let resource_kind: ResourceKindV1 = serde_json::from_value(json!(kind))?;
+                let resource = ResourceRefV1 {
+                    kind: resource_kind,
+                    resource_id,
+                };
+                let resource_display_name = Some(format_resource_display_name(&resource));
+                let actor_display_name = event_actor_display_name(tx, &event);
                 let mut item = HumanEventItemV1 {
                     metadata: HumanEventMetadataV1 {
                         id: event.id,
@@ -737,10 +789,9 @@ impl Store {
                         source: safe_source(&event.source),
                         provenance: event.provenance,
                         coverage: event.coverage,
-                        resource: ResourceRefV1 {
-                            kind: resource_kind,
-                            resource_id,
-                        },
+                        resource,
+                        actor_display_name,
+                        resource_display_name,
                         decision: event.decision.as_ref().map(|d| d.outcome.clone()),
                     },
                     content: None,

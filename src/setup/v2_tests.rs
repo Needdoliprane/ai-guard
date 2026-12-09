@@ -81,7 +81,7 @@ fn invalid_v2_funding_or_scope_fails_before_any_artifact() {
             let mut common = legacy();
             common.authentication_policy = input.authentication_policy.clone();
             assert!(
-                common.validate_common("test").is_ok(),
+                common.validate_common().is_ok(),
                 "the policy/common genesis preflight must pass before testing V4 partition funding"
             );
         }

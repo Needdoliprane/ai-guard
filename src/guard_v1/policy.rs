@@ -254,6 +254,21 @@ pub struct GuardV1TenantConfig {
     pub rules: GuardV1PolicyRules,
 }
 
+impl Drop for GuardV1TenantConfig {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        if let Some(key) = &mut self.hmac_key {
+            key.zeroize();
+        }
+        if let Some(tok) = &mut self.runner_token {
+            tok.zeroize();
+        }
+        if let Some(tok) = &mut self.viewer_token {
+            tok.zeroize();
+        }
+    }
+}
+
 impl GuardV1TenantConfig {
     pub fn validate(&self) -> Result<()> {
         if let Some(key) = &self.hmac_key {
@@ -333,15 +348,33 @@ impl GuardV1Config {
         Ok(())
     }
 
-    /// Collect all configured HMAC keys and machine tokens for redaction.
+    /// Collect all configured HMAC keys (raw UTF-8, hex, and base64 forms) and
+    /// machine tokens for redaction.
     pub fn redaction_secrets(&self) -> Vec<String> {
+        use base64::Engine as _;
         let mut secrets = Vec::new();
         let mut push_tenant = |cfg: &GuardV1TenantConfig| {
             if let Some(bytes) = &cfg.hmac_key
-                && let Ok(text) = std::str::from_utf8(bytes)
-                && text.len() >= 4
+                && !bytes.is_empty()
             {
-                secrets.push(text.to_owned());
+                if let Ok(text) = std::str::from_utf8(bytes)
+                    && text.len() >= 4
+                {
+                    secrets.push(text.to_owned());
+                }
+                let hex_lower = hex::encode(bytes);
+                if hex_lower.len() >= 8 {
+                    secrets.push(hex_lower.to_ascii_uppercase());
+                    secrets.push(hex_lower);
+                }
+                let b64_std = base64::engine::general_purpose::STANDARD.encode(bytes);
+                if b64_std.len() >= 4 {
+                    secrets.push(b64_std);
+                }
+                let b64_url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+                if b64_url.len() >= 4 {
+                    secrets.push(b64_url);
+                }
             }
             if let Some(t) = &cfg.runner_token {
                 secrets.push(t.clone());
@@ -1659,8 +1692,10 @@ fn checked_network_hosts(
     Ok(hosts)
 }
 
-/// Anti-SSRF host classification: blocks cloud metadata, RFC1918, link-local, loopback
-/// unless explicitly listed in `allowed_egress_hosts`.
+/// Anti-SSRF host classification: blocks cloud metadata, RFC1918, link-local, loopback,
+/// and all non-global / special-purpose IPv4 & IPv6 envelopes (including NAT64, IPv4-compatible,
+/// IPv4-translated, 6to4, Teredo, Site-Local, documentation, and ULA) using the strict IANA
+/// `2000::/3` public-candidate allowlist unless explicitly listed in `allowed_egress_hosts`.
 pub fn is_ssrf_sensitive_host(host: &str) -> bool {
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
     if lower == "localhost"
@@ -1672,30 +1707,7 @@ pub fn is_ssrf_sensitive_host(host: &str) -> bool {
         return true;
     }
     if let Ok(ip) = lower.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => {
-                let o = v4.octets();
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.is_multicast()
-                    || (o[0] == 100 && (64..=127).contains(&o[1]))
-                    || o[0] == 0
-            }
-            IpAddr::V6(v6) => {
-                let segs = v6.segments();
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || (segs[0] & 0xfe00) == 0xfc00
-                    || (segs[0] & 0xffc0) == 0xfe80
-                    || v6
-                        .to_ipv4_mapped()
-                        .is_some_and(|v4| is_ssrf_sensitive_host(&v4.to_string()))
-            }
-        };
+        return !crate::egress::policy::public_candidate(ip);
     }
     false
 }
@@ -1774,11 +1786,8 @@ fn evaluate_model_dispatch(
                     "policy",
                 );
             };
-            // Unleash's DataLocality::LocalOnly is emitted as local_only. Older labels use local.
-            if rules.model_local_only
-                && !locality.eq_ignore_ascii_case("local_only")
-                && !locality.eq_ignore_ascii_case("local")
-            {
+            // Unleash's DataLocality::LocalOnly is emitted strictly as `local_only`.
+            if rules.model_local_only && !locality.eq_ignore_ascii_case("local_only") {
                 return StaticEvaluationOutcome::deny(
                     "POLICY_DENY_RESOURCE",
                     "Repli modèle cloud interdit par la politique model_local_only.",
@@ -2010,7 +2019,8 @@ mod tests {
                 "model:local-server:sample:v2:local_only",
                 WireGuardDecision::Allow,
             ),
-            ("model:local-server:sample:local", WireGuardDecision::Allow),
+            // Legacy `"local"` alias is refused fail-closed in V1.
+            ("model:local-server:sample:local", WireGuardDecision::Deny),
             (
                 "model:local-server:sample:approved_remote",
                 WireGuardDecision::Deny,
@@ -2209,8 +2219,46 @@ mod tests {
         assert!(is_ssrf_sensitive_host("100.127.255.255"));
         assert!(is_ssrf_sensitive_host("fe80::1"));
         assert!(is_ssrf_sensitive_host("::ffff:127.0.0.1"));
+        // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+        assert!(is_ssrf_sensitive_host("64:ff9b::169.254.169.254"));
+        assert!(is_ssrf_sensitive_host("64:ff9b::127.0.0.1"));
+        assert!(is_ssrf_sensitive_host("64:ff9b:1::10.0.0.1"));
+        // IPv4-compatible (::/96) and IPv4-translated (::ffff:0:0:0/96)
+        assert!(is_ssrf_sensitive_host("::127.0.0.1"));
+        assert!(is_ssrf_sensitive_host("::169.254.169.254"));
+        assert!(is_ssrf_sensitive_host("::ffff:0:127.0.0.1"));
+        // 6to4 (2002::/16), Teredo (2001::/32), Documentation (2001:db8::/32), Site-Local (fec0::/10)
+        assert!(is_ssrf_sensitive_host("2002:7f00:1::1"));
+        assert!(is_ssrf_sensitive_host("2002:a9fe:a9fe::1"));
+        assert!(is_ssrf_sensitive_host(
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2"
+        ));
+        assert!(is_ssrf_sensitive_host("2001:db8::1"));
+        assert!(is_ssrf_sensitive_host("fec0::1"));
+        assert!(is_ssrf_sensitive_host("fc00::1"));
+        assert!(is_ssrf_sensitive_host("fd12:3456:789a::1"));
+        // Real global unicast IPv4 / IPv6 and public DNS names remain allowed
         assert!(!is_ssrf_sensitive_host("100.128.0.0"));
         assert!(!is_ssrf_sensitive_host("api.github.com"));
         assert!(!is_ssrf_sensitive_host("8.8.8.8"));
+        assert!(!is_ssrf_sensitive_host("2606:4700:4700::1111"));
+    }
+
+    #[test]
+    fn binary_hmac_key_registers_hex_and_base64_in_redactor() {
+        use base64::Engine as _;
+        let raw = vec![
+            0xff, 0x00, 0xab, 0xcd, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22,
+            0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01,
+            0x02, 0x03, 0x04, 0x05,
+        ];
+        let cfg = GuardV1Config::default()
+            .with_default_hmac_key(raw.clone())
+            .unwrap();
+        let secrets = cfg.redaction_secrets();
+        assert!(secrets.contains(&hex::encode(&raw)));
+        assert!(secrets.contains(&hex::encode(&raw).to_ascii_uppercase()));
+        assert!(secrets.contains(&base64::engine::general_purpose::STANDARD.encode(&raw)));
+        assert!(secrets.contains(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw)));
     }
 }

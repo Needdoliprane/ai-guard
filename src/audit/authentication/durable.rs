@@ -564,6 +564,13 @@ impl DurableAuthenticationAudit {
     fn read_projection<T>(&self, read: impl FnOnce(&format::Replay) -> Result<T>) -> Result<T> {
         self.read_projection_access(None, read)
     }
+    pub(super) fn is_state_busy(&self) -> bool {
+        matches!(
+            self.state.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
     pub(super) fn read_projection_access<T>(
         &self,
         access: Option<&AuthenticationSourceAccess<'_>>,
@@ -574,9 +581,15 @@ impl DurableAuthenticationAudit {
             access.check(false)?;
         }
         let mut state = if access.is_some() {
-            self.state
-                .try_lock()
-                .map_err(|_| source_authority::AuthenticationSourceFailure::Busy)?
+            match self.state.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(source_authority::AuthenticationSourceFailure::Busy.into());
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    anyhow::bail!("authentication audit lock poisoned");
+                }
+            }
         } else {
             self.state
                 .lock()

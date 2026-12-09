@@ -15,7 +15,6 @@ use sha2::{Digest, Sha256};
 pub enum SelectionSource {
     Cli,
     Environment,
-    Legacy,
     Programmatic,
 }
 #[derive(Clone)]
@@ -46,7 +45,6 @@ impl JevBackend {
         let source = match self.source {
             SelectionSource::Cli => "cli",
             SelectionSource::Environment => "environment",
-            SelectionSource::Legacy => "legacy",
             SelectionSource::Programmatic => "programmatic",
         };
         (engine, source)

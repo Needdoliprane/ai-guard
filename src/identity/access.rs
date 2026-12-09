@@ -15,6 +15,8 @@ pub enum HumanReadViewV1 {
 pub struct HumanContextV1 {
     pub id: String,
     pub tenant_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_display_name: Option<String>,
     pub organization_scope: String,
     pub mode: ContextModeV1,
     pub capabilities: Vec<HumanCapabilityV1>,
@@ -106,7 +108,11 @@ pub struct HumanResourcePermissionsV1 {
 #[serde(deny_unknown_fields)]
 pub struct HumanResourceItemV1 {
     pub resource: ResourceRefV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub owner: PrincipalRefV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_display_name: Option<String>,
     pub revision: String,
     pub permissions: HumanResourcePermissionsV1,
 }
@@ -121,7 +127,53 @@ pub struct HumanEventMetadataV1 {
     pub provenance: String,
     pub coverage: String,
     pub resource: ResourceRefV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_display_name: Option<String>,
     pub decision: Option<crate::model::Outcome>,
+}
+
+/// Produce a bounded human-friendly display label for a tenant identifier.
+pub(crate) fn format_tenant_display_name(tenant_id: &str) -> String {
+    let words: Vec<String> = tenant_id
+        .split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect();
+    if words.is_empty() {
+        tenant_id.to_owned()
+    } else {
+        words.join(" ")
+    }
+}
+
+/// Produce a bounded human-friendly display label for a resource reference,
+/// shortening raw UUID suffixes so UI rows stay human-readable while full
+/// identifiers remain in the structured `resource` field.
+pub(crate) fn format_resource_display_name(resource: &ResourceRefV1) -> String {
+    let prefix = match resource.kind {
+        ResourceKindV1::Session => "Session",
+        ResourceKindV1::Agent => "Agent",
+        ResourceKindV1::Sandbox => "Sandbox",
+        ResourceKindV1::Project => "Project",
+    };
+    let id = resource.resource_id.trim();
+    if uuid::Uuid::parse_str(id).is_ok() {
+        let short: String = id.chars().take(8).collect();
+        format!("{prefix} {short}")
+    } else if id.len() > 36 {
+        let short: String = id.chars().take(32).collect();
+        format!("{prefix} {short}")
+    } else {
+        format!("{prefix} {id}")
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

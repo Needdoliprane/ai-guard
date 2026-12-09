@@ -685,9 +685,19 @@ impl Projection {
                 break;
             }
             inspected += 1;
+            let owner_display_name = grant
+                .owner
+                .key()
+                .ok()
+                .and_then(|owner_key| self.accounts.get(&owner_key))
+                .map(|(account, _)| account.display_name.clone());
             let item = crate::identity::HumanResourceItemV1 {
+                display_name: Some(crate::identity::format_resource_display_name(
+                    &grant.resource,
+                )),
                 resource: grant.resource.clone(),
                 owner: grant.owner.clone(),
+                owner_display_name,
                 revision: grant.revision.to_string(),
                 permissions: crate::identity::HumanResourcePermissionsV1 {
                     metadata: current.permits_resource(grant, ResourcePermissionV1::Metadata),

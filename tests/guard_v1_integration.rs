@@ -629,10 +629,19 @@ async fn aig_v1_03_all_ten_effect_classes_and_local_read() {
             "model_dispatch",
             "model.invoke",
             "strict",
-            vec!["model:ollama:qwen2.5:local"],
+            vec!["model:ollama:qwen2.5:local_only"],
             vec![],
             WireGuardDecision::Allow,
             "POLICY_ALLOW",
+        ),
+        (
+            "model_dispatch",
+            "model.invoke",
+            "strict",
+            vec!["model:ollama:qwen2.5:local"],
+            vec![],
+            WireGuardDecision::Deny,
+            "POLICY_DENY_RESOURCE",
         ),
         (
             "model_dispatch",
@@ -1856,16 +1865,20 @@ async fn aig_v1_11_rbac_runner_vs_viewer_and_multi_tenant_isolation() {
         "tenant-a".into(),
         GuardV1TenantConfig {
             hmac_key: Some(HMAC_KEY_A.to_vec()),
+            runner_token: None,
+            viewer_token: None,
+            mtls_allowed_identities: Vec::new(),
             rules: default_test_rules(),
-            ..Default::default()
         },
     );
     cfg.tenants.insert(
         "tenant-b".into(),
         GuardV1TenantConfig {
             hmac_key: Some(HMAC_KEY_B.to_vec()),
+            runner_token: None,
+            viewer_token: None,
+            mtls_allowed_identities: Vec::new(),
             rules: default_test_rules(),
-            ..Default::default()
         },
     );
     let state = GatewayState::for_tenants_with_backend(

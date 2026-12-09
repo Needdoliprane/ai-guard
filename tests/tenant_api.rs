@@ -37,7 +37,6 @@ fn request(method: &str, path: &str, token: &str, body: Value) -> Request<Body> 
         .uri(path)
         .header("authorization", format!("Bearer {}", token.repeat(48)))
         .header("content-type", "application/json")
-        .header("x-tenant-id", "tenant-b")
         .body(Body::from(body.to_string()))
         .unwrap()
 }
@@ -319,11 +318,36 @@ async fn local_human_authentication_survives_neighbor_lock_but_denies_own_store_
         GatewayState::for_tenants(vec![a, b], Policy::default(), None, Redactor::new(vec![]))
             .unwrap(),
     );
+    // Any request carrying forbidden tenant/role override headers must fail closed with 400.
+    for forbidden_header in [
+        "tenant",
+        "tenant_id",
+        "x-tenant-id",
+        "credential_role",
+        "x-credential-role",
+    ] {
+        let spoofed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/human/identity")
+                    .header("authorization", format!("Bearer {human_token}"))
+                    .header(forbidden_header, "tenant-a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            spoofed.status(),
+            StatusCode::BAD_REQUEST,
+            "forbidden header {forbidden_header} must be rejected 400"
+        );
+    }
     let human_request = || {
         Request::builder()
             .uri("/api/v1/human/identity?tenant_id=tenant-a")
             .header("authorization", format!("Bearer {human_token}"))
-            .header("x-tenant-id", "tenant-a")
             .body(Body::empty())
             .unwrap()
     };

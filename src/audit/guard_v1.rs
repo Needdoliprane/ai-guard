@@ -14,6 +14,7 @@ pub(crate) const GENESIS_KIND: &str = "control.guard_v1.genesis";
 pub(crate) const EVALUATE_KIND: &str = "control.guard_v1.evaluate";
 pub(crate) const REVOCATION_KIND: &str = "control.guard_v1.revocation";
 pub(crate) const REQUEST_ALIAS_KIND: &str = "control.guard_v1.request_alias";
+pub(crate) const APPROVAL_DECISION_KIND: &str = "control.guard_v1.approval_decision";
 
 #[cfg(test)]
 mod tests;
@@ -183,6 +184,13 @@ pub(crate) fn validate_replay_event(db: &Connection, stored: &StoredEvent) -> an
                 );
                 projection["consumed_approval_evaluation_id"] = json!(consumed_prev);
             }
+            if let Some(duration_us) = stored.event.data.get("duration_us") {
+                let parsed = duration_us
+                    .as_u64()
+                    .filter(|v| *v <= crate::guard_v1::jcs::MAX_SAFE_INTEGER)
+                    .context("invalid GuardPort duration_us telemetry field")?;
+                projection["duration_us"] = json!(parsed);
+            }
             anyhow::ensure!(
                 stored.event.data == projection,
                 "guard_v1 evaluation projection differs from its event"
@@ -284,6 +292,40 @@ pub(crate) fn validate_replay_event(db: &Connection, stored: &StoredEvent) -> an
             );
             Ok(())
         }
+        APPROVAL_DECISION_KIND => {
+            let record: HumanApprovalDecisionRecord =
+                serde_json::from_value(stored.event.data.clone())
+                    .context("invalid GuardPort human approval decision event data")?;
+            anyhow::ensure!(
+                stored.event.data == serde_json::to_value(&record)?
+                    && matches!(record.decision.as_str(), "approve" | "deny")
+                    && !record.approval_id.trim().is_empty()
+                    && !record.evaluation_id.trim().is_empty()
+                    && !record.operation_id.trim().is_empty()
+                    && !record.actor_display_name.trim().is_empty(),
+                "guard_v1 human approval decision contains invalid fields"
+            );
+            let eval = db.query_row(
+                &format!("{EVAL_SELECT} WHERE evaluation_id=?1"),
+                [&record.evaluation_id],
+                read_eval_row,
+            )?;
+            anyhow::ensure!(
+                eval.decision == WireGuardDecision::RequireApproval && stored.seq > eval.audit_seq,
+                "guard_v1 human approval decision target is not an earlier require_approval evaluation"
+            );
+            let prior_op: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE kind=?1 AND seq<?2
+                    AND json_extract(payload,'$.data.operation_id')=?3)",
+                params![APPROVAL_DECISION_KIND, stored.seq, &record.operation_id],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                !prior_op,
+                "duplicate guard_v1 human approval decision operation_id"
+            );
+            Ok(())
+        }
         _ => anyhow::bail!("unknown control.guard_v1 event kind"),
     }
 }
@@ -373,6 +415,31 @@ pub struct NewGuardEvaluation<'a> {
     pub project_id: Option<&'a str>,
     pub agent_id: Option<&'a str>,
     pub observed_at_ms: i64,
+    pub duration_us: Option<u64>,
+}
+
+/// Durable human operator decision recorded for a GuardPort `require_approval`
+/// evaluation (`POST /api/v1/human/approvals/{approval_id}/decide`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanApprovalDecisionRecord {
+    pub operation_id: String,
+    pub approval_id: String,
+    pub evaluation_id: String,
+    pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub actor_principal: crate::identity::PrincipalRefV1,
+    pub actor_display_name: String,
+    pub decided_at: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct StoredHumanApprovalDecision {
+    pub record: HumanApprovalDecisionRecord,
+    pub audit_event_id: String,
+    pub audit_seq: i64,
+    pub audit_hash: String,
 }
 
 // Projections contain the same values the audit commits. Refuse an admission
@@ -996,6 +1063,10 @@ impl Store {
         {
             event.data["consumed_approval_evaluation_id"] = json!(prev_eval_id);
         }
+        if let Some(duration_us) = new_eval.duration_us {
+            event.data["duration_us"] =
+                json!(duration_us.min(crate::guard_v1::jcs::MAX_SAFE_INTEGER));
+        }
         let (event, payload) = prepare_guard_event(&self.redactor, event)?;
         let stored = self.append_in_transaction(&tx, event, payload)?;
 
@@ -1429,5 +1500,228 @@ impl Store {
         let ok = Self::check_integrity(&tx).is_ok_and(|integrity| integrity.valid);
         let _ = tx.rollback();
         ok
+    }
+
+    /// Look up the earliest durable human approval decision recorded for `evaluation_id`
+    /// (`POST /api/v1/human/approvals/{approval_id}/decide`).
+    pub(crate) fn guard_v1_lookup_human_approval_decision(
+        &self,
+        access: Option<&HumanSourceAccess<'_>>,
+        evaluation_id: &str,
+    ) -> anyhow::Result<Option<StoredHumanApprovalDecision>> {
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
+        let tx = self.begin_guard_tx(&mut db, access)?;
+        let out = if enabled(&tx)? {
+            tx.query_row(
+                "SELECT seq,hash,payload FROM events
+                 WHERE kind=?1
+                   AND json_extract(payload,'$.data.evaluation_id')=?2
+                 ORDER BY seq ASC LIMIT 1",
+                params![APPROVAL_DECISION_KIND, evaluation_id],
+                |row| {
+                    let seq: i64 = row.get(0)?;
+                    let hash: String = row.get(1)?;
+                    let payload: String = row.get(2)?;
+                    Ok((seq, hash, payload))
+                },
+            )
+            .optional()?
+            .map(|(audit_seq, audit_hash, payload)| -> anyhow::Result<_> {
+                let event: Event = serde_json::from_str(&payload)?;
+                let record: HumanApprovalDecisionRecord = serde_json::from_value(event.data)?;
+                Ok(StoredHumanApprovalDecision {
+                    record,
+                    audit_event_id: event.id.to_string(),
+                    audit_seq,
+                    audit_hash,
+                })
+            })
+            .transpose()?
+        } else {
+            None
+        };
+        tx.rollback()?;
+        Ok(out)
+    }
+
+    /// Durably record an operator's 1-click decision (`approve` / `deny`) on a GuardPort
+    /// `require_approval` item BEFORE returning 200 OK. Idempotent on `operation_id`;
+    /// returns `Err(IdentityFailureV1::NotFound)` if unknown and `Err(IdentityFailureV1::Conflict)`
+    /// on divergent replay, already decided differently, already consumed, or expired.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn guard_v1_record_human_approval_decision(
+        &self,
+        access: Option<&HumanSourceAccess<'_>>,
+        scope: &crate::identity::AuthorizedScopeV1,
+        approval_id: &str,
+        operation_id: &str,
+        decision: &str,
+        reason: Option<&str>,
+        actor_display_name: &str,
+        now_ms: i64,
+        before_commit: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<StoredHumanApprovalDecision> {
+        use crate::identity::{ContextModeV1, HumanCapabilityV1, IdentityFailureV1};
+        anyhow::ensure!(
+            matches!(decision, "approve" | "deny"),
+            IdentityFailureV1::InvalidRequest
+        );
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
+        let tx = self.begin_guard_tx(&mut db, access)?;
+        let current =
+            crate::audit::identity::revalidate_scope_checked(&tx, scope, &self.tenant_id)?;
+        if current.mode() != ContextModeV1::Administration
+            || !current.has_capability(HumanCapabilityV1::ApproveLaunch)
+        {
+            tx.rollback()?;
+            return Err(IdentityFailureV1::PermissionDenied.into());
+        }
+        let actor_principal = current.principal();
+        if !enabled(&tx)? {
+            tx.rollback()?;
+            return Err(IdentityFailureV1::NotFound.into());
+        }
+        // Check idempotent replay by operation_id first.
+        if let Some((audit_seq, audit_hash, payload)) = tx
+            .query_row(
+                "SELECT seq,hash,payload FROM events
+                 WHERE kind=?1
+                   AND json_extract(payload,'$.data.operation_id')=?2
+                 ORDER BY seq ASC LIMIT 1",
+                params![APPROVAL_DECISION_KIND, operation_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        {
+            let event: Event = serde_json::from_str(&payload)?;
+            let existing: HumanApprovalDecisionRecord = serde_json::from_value(event.data)?;
+            tx.rollback()?;
+            if existing.approval_id == approval_id
+                && existing.decision == decision
+                && existing.reason.as_deref() == reason
+                && &existing.actor_principal == actor_principal
+            {
+                return Ok(StoredHumanApprovalDecision {
+                    record: existing,
+                    audit_event_id: event.id.to_string(),
+                    audit_seq,
+                    audit_hash,
+                });
+            }
+            return Err(IdentityFailureV1::Conflict.into());
+        }
+
+        // Resolve target evaluation by evaluation_id or embedded approval_request_id.
+        let target: Option<StoredGuardEvaluation> = tx
+            .query_row(
+                &format!("{EVAL_SELECT} WHERE evaluation_id=?1"),
+                [approval_id],
+                read_eval_row,
+            )
+            .optional()?;
+        let target = match target {
+            Some(row) => Some(row),
+            None => {
+                let mut stmt = tx.prepare(&format!(
+                    "{EVAL_SELECT} WHERE decision='require_approval' ORDER BY audit_seq DESC"
+                ))?;
+                let mut matched = None;
+                for row in stmt.query_map([], read_eval_row)? {
+                    let row = row?;
+                    if let Ok(val) = serde_json::from_str::<Value>(&row.response_json)
+                        && val
+                            .get("constraints")
+                            .and_then(Value::as_array)
+                            .is_some_and(|arr| {
+                                arr.iter().any(|c| {
+                                    c.get("constraint_id").and_then(Value::as_str)
+                                        == Some(approval_id)
+                                })
+                            })
+                    {
+                        matched = Some(row);
+                        break;
+                    }
+                }
+                matched
+            }
+        };
+        let Some(eval) = target else {
+            tx.rollback()?;
+            return Err(IdentityFailureV1::NotFound.into());
+        };
+        if eval.decision != WireGuardDecision::RequireApproval {
+            tx.rollback()?;
+            return Err(IdentityFailureV1::Conflict.into());
+        }
+        // Check if already decided by a different operation.
+        let existing_decision: Option<String> = tx
+            .query_row(
+                "SELECT json_extract(payload,'$.data.decision') FROM events
+                 WHERE kind=?1 AND json_extract(payload,'$.data.evaluation_id')=?2
+                 ORDER BY seq ASC LIMIT 1",
+                params![APPROVAL_DECISION_KIND, &eval.evaluation_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing_decision.is_some() {
+            tx.rollback()?;
+            return Err(IdentityFailureV1::Conflict.into());
+        }
+        // Check if already consumed by a Phase 2 Allow.
+        let consumed: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM events
+                WHERE kind=?1
+                  AND json_extract(payload,'$.data.decision')='allow'
+                  AND json_extract(payload,'$.data.consumed_approval_evaluation_id')=?2
+            )",
+            params![EVALUATE_KIND, &eval.evaluation_id],
+            |row| row.get(0),
+        )?;
+        if consumed || eval.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
+            tx.rollback()?;
+            return Err(IdentityFailureV1::Conflict.into());
+        }
+
+        let decided_at = chrono::Utc::now().to_rfc3339();
+        let record = HumanApprovalDecisionRecord {
+            operation_id: operation_id.to_owned(),
+            approval_id: approval_id.to_owned(),
+            evaluation_id: eval.evaluation_id.clone(),
+            decision: decision.to_owned(),
+            reason: reason.map(str::to_owned),
+            actor_principal: actor_principal.clone(),
+            actor_display_name: actor_display_name.to_owned(),
+            decided_at,
+        };
+        let mut event = Event::new(APPROVAL_DECISION_KIND);
+        event.source = "ai-guard-gateway".into();
+        event.provenance = "observed".into();
+        event.coverage = "native".into();
+        event.correlation_id = Some(event_correlation(&eval.evaluation_id));
+        event.data = serde_json::to_value(&record)?;
+        let audit_event_id = event.id.to_string();
+        let (event, payload) = prepare_guard_event(&self.redactor, event)?;
+        let stored = self.append_in_transaction(&tx, event, payload)?;
+        self.commit_checked_guarded(tx, |_| before_commit())?;
+        Ok(StoredHumanApprovalDecision {
+            record,
+            audit_event_id,
+            audit_seq: stored.seq,
+            audit_hash: stored.hash,
+        })
     }
 }

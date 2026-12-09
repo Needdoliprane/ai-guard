@@ -104,6 +104,7 @@ pub enum GuardErrorCodeV1 {
     RevisionConflict,
     ApprovalStateConflict,
     PayloadTooLarge,
+    RequestTimeout,
     UnsupportedMediaType,
     RateLimited,
     InternalError,
@@ -669,6 +670,12 @@ pub struct GuardRevocationResponseV1 {
     pub revision: u64,
     pub revoked_at_ms: i64,
     pub audit_ref: String,
+    /// Explicitly `"unavailable"` ONLY when durable audit storage was unavailable
+    /// while the revocation was activated in-memory and queued for catch-up
+    /// (`AGENTS.md` revocation-under-audit-outage invariant). Omitted when audit
+    /// committed durably to preserve strict Unleash closed wire compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_sha256: Option<String>,
 }
@@ -688,6 +695,8 @@ struct CanonicalRevocationPayload<'a> {
     revision: u64,
     revoked_at_ms: i64,
     audit_ref: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audit: Option<&'a str>,
 }
 
 impl GuardRevocationResponseV1 {
@@ -706,6 +715,7 @@ impl GuardRevocationResponseV1 {
             revision: self.revision,
             revoked_at_ms: self.revoked_at_ms,
             audit_ref: &self.audit_ref,
+            audit: self.audit.as_deref(),
         })
     }
 

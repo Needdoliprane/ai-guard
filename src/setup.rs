@@ -178,7 +178,7 @@ impl SetupManifest {
             self.version == 2 && self.capacity_plan.is_some(),
             "legacy version 1 setup manifests are removed in V1; use version 2 with an explicit capacity_plan"
         );
-        self.common.validate_common("prepare without infrastructure registry capabilities, then apply a trusted control membership mutation")?;
+        self.common.validate_common()?;
         if let Some(plan) = &self.capacity_plan {
             let configured: BTreeSet<_> = self
                 .tenants
@@ -226,7 +226,7 @@ pub struct SetupIdentityV1 {
 }
 
 impl SetupManifestV1 {
-    fn validate_common(&self, registry_capability_diagnostic: &str) -> Result<()> {
+    fn validate_common(&self) -> Result<()> {
         ensure!(self.version == 1, "unsupported setup manifest version");
         ensure!(
             !self.tenants.is_empty(),
@@ -279,12 +279,6 @@ impl SetupManifestV1 {
                     "duplicate setup principal within a tenant"
                 );
                 let capabilities: BTreeSet<_> = identity.capabilities.iter().copied().collect();
-                ensure!(
-                    !capabilities.contains(&crate::identity::HumanCapabilityV1::ReadBrokerRegistry)
-                        && !capabilities
-                            .contains(&crate::identity::HumanCapabilityV1::ReadWorkerRegistry),
-                    "{registry_capability_diagnostic}"
-                );
                 ensure!(
                     capabilities.len() == identity.capabilities.len(),
                     "duplicate setup capability"

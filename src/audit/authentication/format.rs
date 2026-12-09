@@ -17,10 +17,19 @@ pub(super) const HUMAN_AUTHORITY_VERSION: i64 = 1_000_005;
 /// from the start, which replay requires.
 pub(super) const HELD_CLOSE_VERSION: i64 = 1_000_006;
 
-/// Both physical encodings of the logical Auth5 source: a native held-close
-/// ledger, and an Auth4→Auth5 conversion (removal debt, TODO(legacy-removal)).
+/// V1 native Auth5 held-close ledger (`HELD_CLOSE_VERSION`). Auth4→Auth5
+/// converted ledgers (`HUMAN_AUTHORITY_VERSION`) are refused fail-closed in
+/// production V1 builds and remain accessible only under `#[cfg(test)]` for
+/// historical replay-verification unit tests.
 pub(super) fn is_human_authority(version: i64) -> bool {
-    version == HUMAN_AUTHORITY_VERSION || version == HELD_CLOSE_VERSION
+    #[cfg(test)]
+    {
+        version == HUMAN_AUTHORITY_VERSION || version == HELD_CLOSE_VERSION
+    }
+    #[cfg(not(test))]
+    {
+        version == HELD_CLOSE_VERSION
+    }
 }
 pub(super) const APPLICATION_ID: i64 = 0x4149_4741; // AIGA
 const PURPOSE: &str = "authentication_audit_v1";

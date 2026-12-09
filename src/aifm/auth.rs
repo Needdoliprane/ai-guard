@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, fmt, path::PathBuf};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 const MAX_AIFM_TOKEN_BYTES: usize = 4096;
 const MIN_AIFM_TOKEN_BYTES: usize = 16;
@@ -62,6 +63,11 @@ pub struct AifmMachineCredentialConfig {
     pub installation_id: Uuid,
     pub role: AifmMachineRole,
     pub token_file: PathBuf,
+    /// Optional allowed client certificate identities (`spiffe://...`, `uri:...`,
+    /// `dns:...`, `cn:...`, or `sha256:<64hex>`) enforced against `PeerClientCert`
+    /// on mTLS listeners.
+    #[serde(default)]
+    pub mtls_allowed_identities: Vec<String>,
 }
 
 impl fmt::Debug for AifmMachineCredentialConfig {
@@ -73,6 +79,7 @@ impl fmt::Debug for AifmMachineCredentialConfig {
             .field("installation_id", &self.installation_id)
             .field("role", &self.role)
             .field("token_file", &self.token_file)
+            .field("mtls_allowed_identities", &self.mtls_allowed_identities)
             .finish_non_exhaustive()
     }
 }
@@ -84,6 +91,7 @@ pub struct AifmMachineIdentity {
     pub tenant_id: Uuid,
     pub installation_id: Uuid,
     pub role: AifmMachineRole,
+    pub mtls_allowed_identities: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,13 +100,13 @@ pub enum AifmAuthError {
 }
 
 struct StoredCredential {
-    digest: [u8; 32],
+    digest: Zeroizing<[u8; 32]>,
     identity: AifmMachineIdentity,
 }
 
 pub struct AifmAuthenticator {
     entries: Vec<StoredCredential>,
-    tokens_for_redaction: Vec<String>,
+    tokens_for_redaction: Vec<Zeroizing<String>>,
 }
 
 impl fmt::Debug for AifmAuthenticator {
@@ -171,7 +179,16 @@ impl AifmAuthenticator {
                 );
             }
 
-            let token = resolve_token(config)?;
+            for allowed in &config.mtls_allowed_identities {
+                ensure!(
+                    !allowed.trim().is_empty()
+                        && allowed.len() <= 512
+                        && !allowed.chars().any(char::is_control),
+                    "invalid AIFM mTLS allowed identity"
+                );
+            }
+
+            let token = Zeroizing::new(resolve_token(config)?);
             ensure!(
                 valid_bearer_token(&token),
                 "AIFM bearer token must be {MIN_AIFM_TOKEN_BYTES}..={MAX_AIFM_TOKEN_BYTES} printable ASCII characters without whitespace"
@@ -184,13 +201,14 @@ impl AifmAuthenticator {
 
             tokens_for_redaction.push(token);
             entries.push(StoredCredential {
-                digest,
+                digest: Zeroizing::new(digest),
                 identity: AifmMachineIdentity {
                     credential_id: config.credential_id.clone(),
                     principal_id: config.principal_id,
                     tenant_id: config.tenant_id,
                     installation_id: config.installation_id,
                     role: config.role,
+                    mtls_allowed_identities: config.mtls_allowed_identities.clone(),
                 },
             });
         }
@@ -208,7 +226,11 @@ impl AifmAuthenticator {
     }
 
     pub fn extend_redactor(&self, base: &Redactor) -> Redactor {
-        base.with_secrets(self.tokens_for_redaction.iter().cloned())
+        base.with_secrets(
+            self.tokens_for_redaction
+                .iter()
+                .map(|s| s.as_str().to_owned()),
+        )
     }
 
     pub fn authenticate_headers(
@@ -310,6 +332,7 @@ mod tests {
                 installation_id,
                 role: AifmMachineRole::MissionOperator,
                 token_file: token_file.clone(),
+                mtls_allowed_identities: Vec::new(),
             }],
             tenant_id,
             installation_id,
@@ -353,6 +376,7 @@ mod tests {
                     installation_id,
                     role: AifmMachineRole::Read,
                     token_file,
+                    mtls_allowed_identities: Vec::new(),
                 }],
                 tenant_id,
                 installation_id,

@@ -179,13 +179,24 @@ async fn owned_gateway_refuses_legacy_mode_and_isolates_tenant_across_sigkill_re
         .unwrap();
 
     // Identity resolves strictly from the authenticated nominative credential;
-    // spoofed query parameters and headers never change the tenant scope.
+    // forbidden tenant/role override headers are rejected fail-closed with 400.
+    let spoofed_header_resp = http
+        .get(format!("{}/api/v1/human/identity", gw_a.base))
+        .header("x-tenant-id", "tenant-b")
+        .bearer_auth(&tenant_a.operator_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        spoofed_header_resp.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "x-tenant-id header must be rejected fail-closed 400"
+    );
     let id_a: Value = http
         .get(format!(
             "{}/api/v1/human/identity?tenant_id=tenant-b",
             gw_a.base
         ))
-        .header("x-tenant-id", "tenant-b")
         .bearer_auth(&tenant_a.operator_token)
         .send()
         .await

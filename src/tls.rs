@@ -171,18 +171,39 @@ impl PeerClientCert {
     }
 
     pub fn matches_allowed(&self, allowed: &str) -> bool {
-        if let Some(hex_part) = allowed.strip_prefix("sha256:") {
-            return self
-                .sha256_prefixed
-                .strip_prefix("sha256:")
-                .is_some_and(|actual| actual.eq_ignore_ascii_case(hex_part));
+        if allowed.is_empty() {
+            return false;
         }
+        if let Some(hex_part) = allowed.strip_prefix("sha256:") {
+            return !hex_part.is_empty()
+                && self
+                    .sha256_prefixed
+                    .strip_prefix("sha256:")
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(hex_part));
+        }
+        if let Some(uri) = allowed.strip_prefix("uri:") {
+            return !uri.is_empty() && self.san_uris.iter().any(|candidate| candidate == uri);
+        }
+        if let Some(dns) = allowed.strip_prefix("dns:") {
+            return !dns.is_empty()
+                && self
+                    .san_dns
+                    .iter()
+                    .any(|candidate| candidate.eq_ignore_ascii_case(dns));
+        }
+        if let Some(cn) = allowed.strip_prefix("cn:") {
+            return !cn.is_empty() && self.common_names.iter().any(|candidate| candidate == cn);
+        }
+        if allowed.starts_with("spiffe://") || allowed.contains("://") {
+            return self.san_uris.iter().any(|candidate| candidate == allowed);
+        }
+        // Unprefixed legacy-free hostname/CN allowlist entry: matches SAN DNS
+        // or Subject CN only (never SAN URIs, preventing CN/URI type confusion).
         self.common_names.iter().any(|cn| cn == allowed)
             || self
                 .san_dns
                 .iter()
                 .any(|dns| dns.eq_ignore_ascii_case(allowed))
-            || self.san_uris.iter().any(|uri| uri == allowed)
     }
 }
 
