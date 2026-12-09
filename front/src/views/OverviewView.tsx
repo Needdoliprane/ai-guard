@@ -16,10 +16,10 @@ import type { HumanApiClient } from "../human-api.ts";
 import { HumanApiError, HumanSuperseded } from "../human-api.ts";
 import type { HumanContext } from "../human-model.ts";
 import { can } from "../access-model.ts";
-import { grouped, type HumanSummary, type SummaryWindow } from "../summary-model.ts";
+import { type HumanSummary, type SummaryWindow } from "../summary-model.ts";
 import type { JournalTrends, TrendWindow } from "../journal-trends-model.ts";
 import type { GuardTelemetry, GuardTelemetryWindow } from "../guard-telemetry-model.ts";
-import { humanTenantName } from "../human-display.ts";
+import { formatCount, formatGroupedInteger, humanAttentionKind, humanTenantName } from "../human-display.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card, CardHeader, KpiCard } from "../ui/Card.tsx";
 import { Badge } from "../ui/Badge.tsx";
@@ -394,8 +394,8 @@ export function OverviewView({
                 value={totalVerdicts.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")}
                 sublabel={
                   verdictData.deny > 0
-                    ? `${verdictData.allow.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")} ${t("allow").toLowerCase()} · ${verdictData.deny.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")} ${t("deny").toLowerCase()}`
-                    : `${verdictData.allow.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")} ${t("allow").toLowerCase()}`
+                    ? `${formatCount(verdictData.allow, locale, { fr: ["autorisé", "autorisés"], en: ["allowed", "allowed"] })} · ${formatCount(verdictData.deny, locale, { fr: ["refusé", "refusés"], en: ["denied", "denied"] })}`
+                    : formatCount(verdictData.allow, locale, { fr: ["autorisé", "autorisés"], en: ["allowed", "allowed"] })
                 }
                 icon={<ShieldCheck className="h-4 w-4" />}
                 tone={verdictData.deny > 0 ? "amber" : "emerald"}
@@ -403,6 +403,10 @@ export function OverviewView({
               />,
             );
             if (telemetry?.latency_ms.p95 != null) {
+              const samplesText = formatCount(telemetry.latency_ms.samples, locale, {
+                fr: ["mesure", "mesures"],
+                en: ["sample", "samples"],
+              });
               cards.push(
                 <KpiCard
                   key="latency"
@@ -410,8 +414,8 @@ export function OverviewView({
                   value={`${telemetry.latency_ms.p95.toFixed(1)} ms`}
                   sublabel={
                     telemetry.latency_ms.p50 != null
-                      ? `p50 ${telemetry.latency_ms.p50.toFixed(1)} ms · ${telemetry.latency_ms.samples.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")} ${locale === "fr" ? "mesures" : "samples"}`
-                      : `${telemetry.latency_ms.samples.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")} ${locale === "fr" ? "mesures" : "samples"}`
+                      ? `p50 ${telemetry.latency_ms.p50.toFixed(1)} ms · ${samplesText}`
+                      : samplesText
                   }
                   icon={<Gauge className="h-4 w-4" />}
                   tone={telemetry.latency_ms.p95 > 250 ? "amber" : "emerald"}
@@ -437,7 +441,10 @@ export function OverviewView({
                   key="egress"
                   label={t("egressBlocked")}
                   value={telemetry.egress.blocked_count.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")}
-                  sublabel={`${telemetry.kill_switches.active_count} ${t("activeKillSwitches").toLowerCase()}`}
+                  sublabel={formatCount(telemetry.kill_switches.active_count, locale, {
+                    fr: ["kill-switch actif", "kill-switches actifs"],
+                    en: ["active kill-switch", "active kill-switches"],
+                  })}
                   icon={<GlobeLock className="h-4 w-4" />}
                   tone={telemetry.egress.blocked_count > 0 || telemetry.kill_switches.active_count > 0 ? "rose" : "neutral"}
                   onClick={can(context, "egress_policies_read") ? () => onNavigate("egress") : undefined}
@@ -449,11 +456,17 @@ export function OverviewView({
                 <KpiCard
                   key="workers"
                   label={t("workers")}
-                  value={grouped(activeWorkersCount.toString())}
+                  value={formatGroupedInteger(activeWorkersCount.toString(), locale)}
                   sublabel={
                     activeBrokersCount !== null
-                      ? `${grouped(activeBrokersCount.toString())} ${t("brokers").toLowerCase()}`
-                      : `${grouped(workersSec.quota_held)} quota`
+                      ? formatCount(activeBrokersCount, locale, {
+                          fr: ["broker actif", "brokers actifs"],
+                          en: ["active broker", "active brokers"],
+                        })
+                      : formatCount(BigInt(workersSec.quota_held), locale, {
+                          fr: ["réservation active", "réservations actives"],
+                          en: ["active reservation", "active reservations"],
+                        })
                   }
                   icon={<Cpu className="h-4 w-4" />}
                   onClick={() => onNavigate("supervision")}
@@ -465,8 +478,11 @@ export function OverviewView({
                 <KpiCard
                   key="users"
                   label={t("usersActive")}
-                  value={grouped(membershipsSec.by_state.active ?? "0")}
-                  sublabel={`${grouped(membershipsSec.by_state.inactive ?? "0")} ${t("inactive").toLowerCase()}`}
+                  value={formatGroupedInteger(membershipsSec.by_state.active ?? "0", locale)}
+                  sublabel={formatCount(BigInt(membershipsSec.by_state.inactive ?? "0"), locale, {
+                    fr: ["inactif", "inactifs"],
+                    en: ["inactive", "inactive"],
+                  })}
                   icon={<Users className="h-4 w-4" />}
                   onClick={() => onNavigate("memberships")}
                 />,
@@ -477,8 +493,14 @@ export function OverviewView({
                 <KpiCard
                   key="resources"
                   label={t("sessionsAndResources")}
-                  value={grouped(totalResources.toString())}
-                  sublabel={`${grouped(resourcesSec.by_kind.session ?? "0")} sessions · ${grouped(resourcesSec.by_kind.agent ?? "0")} agents`}
+                  value={formatGroupedInteger(totalResources.toString(), locale)}
+                  sublabel={`${formatCount(BigInt(resourcesSec.by_kind.session ?? "0"), locale, {
+                    fr: ["session", "sessions"],
+                    en: ["session", "sessions"],
+                  })} · ${formatCount(BigInt(resourcesSec.by_kind.agent ?? "0"), locale, {
+                    fr: ["agent", "agents"],
+                    en: ["agent", "agents"],
+                  })}`}
                   icon={<Layers className="h-4 w-4" />}
                   onClick={() => onNavigate(context.mode === "personal" ? "sessions" : "supervision")}
                 />,
@@ -597,7 +619,7 @@ export function OverviewView({
                       className="flex items-center justify-between gap-3 px-4 py-3 text-xs"
                     >
                       <div className="min-w-0">
-                        <p className="font-medium text-[var(--ink)]">{item.kind.replace(/_/g, " ")}</p>
+                        <p className="font-medium text-[var(--ink)]">{humanAttentionKind(item.kind, locale)}</p>
                         <p className="text-[var(--ink-muted)]">
                           {item.subject_kind === "worker" ? "Worker" : "Broker"} #{i + 1}
                         </p>

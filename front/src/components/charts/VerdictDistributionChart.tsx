@@ -14,7 +14,8 @@ export const VerdictDistributionChart = memo(function VerdictDistributionChart({
 }: {
   data: VerdictData;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const numTag = locale === "fr" ? "fr-FR" : "en-US";
   const total = data.allow + data.deny + data.requireApproval + (data.review ?? 0);
 
   const slices = [
@@ -60,7 +61,7 @@ export const VerdictDistributionChart = memo(function VerdictDistributionChart({
                     <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--surface-raised)] px-3 py-2 text-xs shadow-[var(--shadow-md)]">
                       <p className="font-semibold text-[var(--ink)]">{row.name}</p>
                       <p className="mt-0.5 text-[var(--ink-secondary)] tabular-nums">
-                        {val.toLocaleString()} ({pct}%)
+                        {val.toLocaleString(numTag)} ({pct}%)
                       </p>
                     </div>
                   );
@@ -71,10 +72,10 @@ export const VerdictDistributionChart = memo(function VerdictDistributionChart({
         </ResponsiveContainer>
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center">
           <span className="text-2xl font-semibold tracking-tight text-[var(--ink)] tabular-nums">
-            {total.toLocaleString()}
+            {total.toLocaleString(numTag)}
           </span>
           <span className="text-[11px] font-medium text-[var(--ink-muted)]">
-            {total === 0 ? "0" : "total"}
+            {total === 0 ? t("verdictEmptyLabel") : t("verdictTotalLabel")}
           </span>
         </div>
       </div>
@@ -93,7 +94,7 @@ export const VerdictDistributionChart = memo(function VerdictDistributionChart({
                 <span className="truncate">{s.name}</span>
               </span>
               <span className="flex items-baseline gap-2 shrink-0 tabular-nums">
-                <strong className="font-semibold text-[var(--ink)]">{s.value.toLocaleString()}</strong>
+                <strong className="font-semibold text-[var(--ink)]">{s.value.toLocaleString(numTag)}</strong>
                 <span className="w-9 text-right text-xs text-[var(--ink-muted)]">{total > 0 ? `${pct}%` : "—"}</span>
               </span>
             </li>

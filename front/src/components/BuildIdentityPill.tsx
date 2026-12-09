@@ -26,7 +26,7 @@ function dotTone(frontend: FrontendIdentity, reading: IdentityReading): "match" 
 }
 
 export function BuildIdentityPill() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const storeRef = useRef<BuildIdentityStore | null>(null);
   const [state, setState] = useState<ServiceIdentities>({
     dashboard: { kind: "loading" },
@@ -45,8 +45,8 @@ export function BuildIdentityPill() {
     };
   }, []);
 
-  const summary = identitySummary(FRONTEND_IDENTITY, state);
-  const rows = identityRows(FRONTEND_IDENTITY, state);
+  const summary = identitySummary(FRONTEND_IDENTITY, state, locale);
+  const rows = identityRows(FRONTEND_IDENTITY, state, locale);
   const dots: ("match" | "mismatch" | "unknown")[] = [
     "match",
     dotTone(FRONTEND_IDENTITY, state.dashboard),

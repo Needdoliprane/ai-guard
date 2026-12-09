@@ -33,7 +33,7 @@ export function CopyIdButton({
       toast.success(t("copied"));
       setTimeout(() => setCopied(false), 1800);
     } catch {
-      toast.error("Copy unavailable");
+      toast.error(t("copyUnavailable"));
     }
   };
 
@@ -118,7 +118,9 @@ export function TechDetailsButton({
                       {entry.value}
                     </dd>
                   </div>
-                  {entry.copyable !== false ? <CopyIdButton value={entry.value} compact /> : null}
+                  {entry.copyable !== false ? (
+                    <CopyIdButton value={entry.value} label={`${t("copyId")} : ${entry.label}`} compact />
+                  ) : null}
                 </div>
               ))}
             </dl>
@@ -186,7 +188,9 @@ export function TechDetailsInline({
                 </p>
                 <p className="mt-0.5 text-xs font-mono text-[var(--ink)] break-all">{entry.value}</p>
               </div>
-              {entry.copyable !== false ? <CopyIdButton value={entry.value} compact /> : null}
+              {entry.copyable !== false ? (
+                <CopyIdButton value={entry.value} label={`${t("copyId")} : ${entry.label}`} compact />
+              ) : null}
             </div>
           ))}
           {rawJson !== undefined ? (

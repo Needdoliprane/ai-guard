@@ -21,7 +21,6 @@ import {
   type SessionPrepareReceipt,
 } from "../session-launch-model.ts";
 import {
-  DELIVERY_STEP_TEXT,
   SESSION_MESSAGE_CONTENT_BYTES,
   isNonNilCanonicalUuid,
   messageContentProblem,
@@ -30,7 +29,14 @@ import {
   type SessionMessageReceipt,
 } from "../session-message-model.ts";
 import { sessionStopAvailable } from "../delegation-model.ts";
-import { humanPrincipalName, humanResourceLabel } from "../human-display.ts";
+import {
+  formatRevision,
+  humanContentProblem,
+  humanConversationStatus,
+  humanDeliveryStep,
+  humanPrincipalName,
+  humanResourceLabel,
+} from "../human-display.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card, CardHeader } from "../ui/Card.tsx";
 import { Badge } from "../ui/Badge.tsx";
@@ -226,7 +232,7 @@ export function SessionsView({
     if (!conversation || conversation.status !== "active" || sendingMsg) return;
     const problem = messageContentProblem(draft);
     if (problem) {
-      toast.error(problem);
+      toast.error(humanContentProblem(problem, locale));
       return;
     }
     setSendingMsg(true);
@@ -351,7 +357,7 @@ export function SessionsView({
                   options={targets.map((tg, i) => ({
                     value: tg.launch_target_id,
                     label: tg.display_name || `${locale === "fr" ? "Cible autorisée" : "Authorized target"} #${i + 1}`,
-                    hint: `rev ${tg.revision}${tg.conversation ? " · Conversation v2" : ""}`,
+                    hint: `${formatRevision(tg.revision, locale)}${tg.conversation ? " · Conversation v2" : ""}`,
                   }))}
                 />
               </div>
@@ -392,7 +398,8 @@ export function SessionsView({
                       type="text"
                       value={manualTargetId}
                       onChange={(e) => setManualTargetId(e.target.value)}
-                      placeholder="Target UUID"
+                      placeholder={t("targetUuidPlaceholder")}
+                      aria-label={t("targetUuidPlaceholder")}
                       className="sm:col-span-2 h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] px-3 text-xs font-mono text-[var(--ink)]"
                     />
                     <input
@@ -400,7 +407,8 @@ export function SessionsView({
                       inputMode="numeric"
                       value={manualRevision}
                       onChange={(e) => setManualRevision(e.target.value)}
-                      placeholder="Rev."
+                      placeholder={t("revisionPlaceholder")}
+                      aria-label={t("revisionLabel")}
                       className="h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] px-3 text-xs font-mono text-[var(--ink)]"
                     />
                   </div>
@@ -424,8 +432,8 @@ export function SessionsView({
                   <RelativeTime iso={prepareReceipt.expires_at} className="text-[var(--ink-muted)]" />
                 </div>
                 <p className="text-[var(--ink-secondary)]">
-                  {selectedTarget?.display_name ?? (locale === "fr" ? "Cible vérifiée" : "Verified target")} · rev{" "}
-                  {String(prepareReceipt.target_revision)}
+                  {selectedTarget?.display_name ?? (locale === "fr" ? "Cible vérifiée" : "Verified target")} ·{" "}
+                  {formatRevision(prepareReceipt.target_revision, locale)}
                   {prepareReceipt.conversation ? ` · ${prepareReceipt.conversation.protocol}` : ""}
                 </p>
                 <TechDetailsInline
@@ -564,7 +572,7 @@ export function SessionsView({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <Badge tone={conversation?.status === "active" ? "emerald" : "neutral"} dot>
-                        {conversation ? conversation.status : convLoading ? t("loading") : "v2"}
+                        {conversation ? humanConversationStatus(conversation.status, locale) : convLoading ? t("loading") : "v2"}
                       </Badge>
                       {conversation?.provider ? (
                         <span className="text-xs text-[var(--ink-secondary)]">
@@ -595,7 +603,7 @@ export function SessionsView({
                           )}
                         >
                           <span className="block text-[10px] opacity-70">{i + 1}</span>
-                          <span className="block truncate">{DELIVERY_STEP_TEXT[stage]}</span>
+                          <span className="block truncate">{humanDeliveryStep(stage, locale)}</span>
                         </li>
                       );
                     })}
@@ -614,6 +622,7 @@ export function SessionsView({
                       value={draft}
                       onChange={(e) => setDraft(e.target.value)}
                       placeholder={t("instructionPlaceholder")}
+                      aria-label={t("instructionPlaceholder")}
                       className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg)] p-3 text-sm text-[var(--ink)] placeholder:text-[var(--ink-muted)] resize-y"
                     />
                     <div className="flex items-center justify-between gap-3">
@@ -625,7 +634,9 @@ export function SessionsView({
                             : "text-[var(--ink-muted)]",
                         )}
                       >
-                        {draftBytes.toLocaleString()} / {SESSION_MESSAGE_CONTENT_BYTES.toLocaleString()} B UTF-8
+                        {draftBytes.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")} /{" "}
+                        {SESSION_MESSAGE_CONTENT_BYTES.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")}{" "}
+                        {locale === "fr" ? "o" : "B"} UTF-8
                       </span>
                       <Button
                         variant="accent"

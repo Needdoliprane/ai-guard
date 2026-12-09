@@ -1,6 +1,7 @@
 import { memo } from "react";
 import { PolarAngleAxis, RadialBar, RadialBarChart, ResponsiveContainer } from "recharts";
-import { gibibytes, grouped, type SummaryQuota } from "../../summary-model.ts";
+import type { SummaryQuota } from "../../summary-model.ts";
+import { formatGibibytes, formatGroupedInteger } from "../../human-display.ts";
 import { useI18n } from "../../i18n/index.tsx";
 import { cn } from "../../ui/cn.ts";
 
@@ -13,7 +14,7 @@ function exactPct(held: bigint, max: bigint): { pct: number; level: "normal" | "
 }
 
 export const QuotaGaugeChart = memo(function QuotaGaugeChart({ quota }: { quota: SummaryQuota }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
 
   const metrics = [
     {
@@ -21,24 +22,24 @@ export const QuotaGaugeChart = memo(function QuotaGaugeChart({ quota }: { quota:
       label: t("workers"),
       held: BigInt(quota.held_workers),
       max: BigInt(quota.max_active_workers),
-      heldText: grouped(quota.held_workers),
-      maxText: grouped(quota.max_active_workers),
+      heldText: formatGroupedInteger(quota.held_workers, locale),
+      maxText: formatGroupedInteger(quota.max_active_workers, locale),
     },
     {
       key: "cpu",
       label: t("cpu"),
       held: BigInt(quota.held_cpu_millis),
       max: BigInt(quota.max_cpu_millis),
-      heldText: `${grouped(quota.held_cpu_millis)} mCPU`,
-      maxText: `${grouped(quota.max_cpu_millis)} mCPU`,
+      heldText: `${formatGroupedInteger(quota.held_cpu_millis, locale)} mCPU`,
+      maxText: `${formatGroupedInteger(quota.max_cpu_millis, locale)} mCPU`,
     },
     {
       key: "memory",
       label: t("memory"),
       held: BigInt(quota.held_memory_bytes),
       max: BigInt(quota.max_memory_bytes),
-      heldText: gibibytes(quota.held_memory_bytes),
-      maxText: gibibytes(quota.max_memory_bytes),
+      heldText: formatGibibytes(quota.held_memory_bytes, locale),
+      maxText: formatGibibytes(quota.max_memory_bytes, locale),
     },
   ];
 

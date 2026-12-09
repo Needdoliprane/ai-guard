@@ -3,6 +3,12 @@ import { CheckCircle2, Clock, ShieldAlert, ShieldCheck, User, XCircle } from "lu
 import type { HumanApiClient } from "../human-api.ts";
 import { HumanApiError, HumanSuperseded } from "../human-api.ts";
 import type { PendingApprovalItem } from "../guard-telemetry-model.ts";
+import {
+  formatCount,
+  humanApprovalActionLabel,
+  humanApprovalStatus,
+  humanGuardScopeLabel,
+} from "../human-display.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card } from "../ui/Card.tsx";
 import { Badge } from "../ui/Badge.tsx";
@@ -11,7 +17,7 @@ import { ConfirmDialog } from "../ui/Dialog.tsx";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { TableSkeleton } from "../ui/Skeleton.tsx";
 import { RelativeTime } from "../ui/RelativeTime.tsx";
-import { TechDetailsInline } from "../ui/TechDetailsDrawer.tsx";
+import { TechDetailsButton, TechDetailsInline } from "../ui/TechDetailsDrawer.tsx";
 import { useToast } from "../ui/Toast.tsx";
 
 export function ApprovalsView({
@@ -100,14 +106,10 @@ export function ApprovalsView({
           <p className="mt-1 text-sm text-[var(--ink-secondary)]">{t("approvalsSub")}</p>
         </div>
         <Badge tone={pendingItems.length > 0 ? "amber" : "emerald"} dot>
-          {pendingItems.length}{" "}
-          {locale === "fr"
-            ? pendingItems.length <= 1
-              ? "approbation en attente"
-              : "approbations en attente"
-            : pendingItems.length === 1
-              ? "pending approval"
-              : "pending approvals"}
+          {formatCount(pendingItems.length, locale, {
+            fr: ["approbation en attente", "approbations en attente"],
+            en: ["pending approval", "pending approvals"],
+          })}
         </Badge>
       </div>
 
@@ -148,127 +150,167 @@ export function ApprovalsView({
 
       {!loading && pendingItems.length > 0 ? (
         <div className="space-y-4">
-          {pendingItems.map((item) => (
-            <Card key={item.approval_id} className="p-5 space-y-4">
-              <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-                <div className="space-y-2 min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Badge tone="amber" dot>
-                      {t("requireApproval")}
-                    </Badge>
-                    <h2 className="text-base font-semibold text-[var(--ink)]">{item.action_label}</h2>
-                  </div>
-                  <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">{item.action_summary}</p>
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--ink-muted)]">
-                    <span className="inline-flex items-center gap-1.5">
-                      <User className="h-3.5 w-3.5" aria-hidden="true" />
-                      <strong className="text-[var(--ink-secondary)] font-medium">{item.requester_display_name}</strong>
-                    </span>
-                    <span>
-                      {t("scope")}: {item.target_scope_label}
-                    </span>
-                    <span className="inline-flex items-center gap-1">
-                      <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-                      <RelativeTime iso={item.requested_at} />
-                    </span>
-                    {item.expires_at ? (
-                      <span>
-                        {t("expiresAt")}: <RelativeTime iso={item.expires_at} />
+          {pendingItems.map((item) => {
+            const actionLabel = humanApprovalActionLabel(item.action_label, locale);
+            const requesterLabel = humanGuardScopeLabel(item.requester_display_name, locale);
+            const scopeLabel = humanGuardScopeLabel(item.target_scope_label, locale);
+            const techEntries = [
+              { label: "Approval ID", value: item.approval_id },
+              { label: "Evaluation ID", value: item.evaluation_id },
+              { label: "Target Scope (raw)", value: item.target_scope_label },
+              ...(item.requester_display_name !== item.target_scope_label
+                ? [{ label: "Requester (raw)", value: item.requester_display_name }]
+                : []),
+              { label: "Policy Version", value: item.policy_version },
+              { label: "Reason Code", value: item.reason_code },
+              { label: "Intent Digest (SHA-256)", value: item.intent_digest },
+              { label: "Audit Hash", value: item.audit_hash },
+            ];
+            return (
+              <Card key={item.approval_id} className="p-5 space-y-4">
+                <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="space-y-2 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge tone="amber" dot>
+                        {humanApprovalStatus(item.status, locale)}
+                      </Badge>
+                      <h2 className="text-base font-semibold text-[var(--ink)]">{actionLabel}</h2>
+                    </div>
+                    <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">{item.action_summary}</p>
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--ink-muted)]">
+                      <span className="inline-flex items-center gap-1.5">
+                        <User className="h-3.5 w-3.5" aria-hidden="true" />
+                        <strong className="text-[var(--ink-secondary)] font-medium">{requesterLabel}</strong>
                       </span>
-                    ) : null}
+                      {scopeLabel !== requesterLabel ? (
+                        <span>
+                          {t("scope")}: {scopeLabel}
+                        </span>
+                      ) : null}
+                      <span className="inline-flex items-center gap-1">
+                        <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+                        <RelativeTime iso={item.requested_at} />
+                      </span>
+                      {item.expires_at ? (
+                        <span>
+                          {t("expiresAt")}: <RelativeTime iso={item.expires_at} />
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {/* Server-side RBAC gated action buttons */}
+                  <div className="flex items-center gap-2 shrink-0">
+                    {item.can_decide ? (
+                      <>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => {
+                            setReason("");
+                            setDialog({ item, decision: "deny" });
+                          }}
+                        >
+                          <XCircle className="h-4 w-4 text-[var(--rose-solid)]" aria-hidden="true" />
+                          <span>{t("denyAction")}</span>
+                        </Button>
+                        <Button
+                          variant="accent"
+                          size="sm"
+                          onClick={() => {
+                            setReason("");
+                            setDialog({ item, decision: "approve" });
+                          }}
+                        >
+                          <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                          <span>{t("approve")}</span>
+                        </Button>
+                      </>
+                    ) : (
+                      <Badge tone="neutral">{t("readOnlyApproval")}</Badge>
+                    )}
                   </div>
                 </div>
 
-                {/* Server-side RBAC gated action buttons */}
-                <div className="flex items-center gap-2 shrink-0">
-                  {item.can_decide ? (
-                    <>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => {
-                          setReason("");
-                          setDialog({ item, decision: "deny" });
-                        }}
-                      >
-                        <XCircle className="h-4 w-4 text-[var(--rose-solid)]" aria-hidden="true" />
-                        <span>{t("denyAction")}</span>
-                      </Button>
-                      <Button
-                        variant="accent"
-                        size="sm"
-                        onClick={() => {
-                          setReason("");
-                          setDialog({ item, decision: "approve" });
-                        }}
-                      >
-                        <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                        <span>{t("approve")}</span>
-                      </Button>
-                    </>
-                  ) : (
-                    <Badge tone="neutral">{t("readOnlyApproval")}</Badge>
-                  )}
-                </div>
-              </div>
-
-              <TechDetailsInline
-                entries={[
-                  { label: "Approval ID", value: item.approval_id },
-                  { label: "Evaluation ID", value: item.evaluation_id },
-                  { label: "Policy Version", value: item.policy_version },
-                  { label: "Reason Code", value: item.reason_code },
-                  { label: "Intent Digest (SHA-256)", value: item.intent_digest },
-                  { label: "Audit Hash", value: item.audit_hash },
-                ]}
-              />
-            </Card>
-          ))}
+                <TechDetailsInline entries={techEntries} />
+              </Card>
+            );
+          })}
         </div>
       ) : null}
 
       {!loading && historyItems.length > 0 ? (
-        <Card className="overflow-hidden">
-          <div className="ag-table-wrap" tabIndex={0} role="region" aria-label={t("approvalsTitle")}>
-            <table className="ag-table ag-table-stack">
-              <thead>
-                <tr>
-                  <th>{t("actions")}</th>
-                  <th>{t("requester")}</th>
-                  <th>{t("status")}</th>
-                  <th>{t("date")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {historyItems.map((item) => (
-                  <tr key={item.approval_id}>
-                    <td data-label={t("actions")}>
-                      <p className="font-medium text-[var(--ink)]">{item.action_label}</p>
-                      <p className="text-xs text-[var(--ink-muted)] truncate max-w-md">{item.action_summary}</p>
-                    </td>
-                    <td data-label={t("requester")}>{item.requester_display_name}</td>
-                    <td data-label={t("status")}>
-                      <Badge
-                        tone={
-                          item.status === "approved"
-                            ? "emerald"
-                            : item.status === "denied"
-                              ? "rose"
-                              : "neutral"
-                        }
-                      >
-                        {item.status}
-                      </Badge>
-                    </td>
-                    <td data-label={t("date")}>
-                      <RelativeTime iso={item.requested_at} className="text-xs text-[var(--ink-muted)]" />
-                    </td>
+        <section className="space-y-3" aria-label={t("decisionHistory")}>
+          <h2 className="text-sm font-semibold text-[var(--ink-secondary)]">{t("decisionHistory")}</h2>
+          <Card className="overflow-hidden">
+            <div className="ag-table-wrap" tabIndex={0} role="region" aria-label={t("decisionHistory")}>
+              <table className="ag-table ag-table-stack">
+                <thead>
+                  <tr>
+                    <th>{t("actions")}</th>
+                    <th>{t("requester")}</th>
+                    <th>{t("status")}</th>
+                    <th>{t("date")}</th>
+                    <th className="text-right">{t("detailsColumn")}</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </Card>
+                </thead>
+                <tbody>
+                  {historyItems.map((item) => {
+                    const actionLabel = humanApprovalActionLabel(item.action_label, locale);
+                    const requesterLabel = humanGuardScopeLabel(item.requester_display_name, locale);
+                    const techEntries = [
+                      { label: "Approval ID", value: item.approval_id },
+                      { label: "Evaluation ID", value: item.evaluation_id },
+                      { label: "Target Scope (raw)", value: item.target_scope_label },
+                      ...(item.requester_display_name !== item.target_scope_label
+                        ? [{ label: "Requester (raw)", value: item.requester_display_name }]
+                        : []),
+                      { label: "Policy Version", value: item.policy_version },
+                      { label: "Reason Code", value: item.reason_code },
+                      { label: "Intent Digest (SHA-256)", value: item.intent_digest },
+                      { label: "Audit Hash", value: item.audit_hash },
+                    ];
+                    return (
+                      <tr key={item.approval_id}>
+                        <td data-label={t("actions")}>
+                          <p className="font-medium text-[var(--ink)]">{actionLabel}</p>
+                          <p className="text-xs text-[var(--ink-muted)] truncate max-w-md">{item.action_summary}</p>
+                        </td>
+                        <td data-label={t("requester")}>{requesterLabel}</td>
+                        <td data-label={t("status")}>
+                          <Badge
+                            tone={
+                              item.status === "approved"
+                                ? "emerald"
+                                : item.status === "denied"
+                                  ? "rose"
+                                  : item.status === "pending"
+                                    ? "amber"
+                                    : "neutral"
+                            }
+                          >
+                            {humanApprovalStatus(item.status, locale)}
+                          </Badge>
+                        </td>
+                        <td data-label={t("date")}>
+                          <RelativeTime iso={item.requested_at} className="text-xs text-[var(--ink-muted)]" />
+                        </td>
+                        <td data-label={t("detailsColumn")} className="text-right">
+                          <TechDetailsButton
+                            title={t("techDetails")}
+                            subtitle={actionLabel}
+                            label={t("techDetailsShort")}
+                            entries={techEntries}
+                          />
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        </section>
       ) : null}
 
       <ConfirmDialog

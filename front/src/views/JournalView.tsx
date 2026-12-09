@@ -5,7 +5,7 @@ import { HumanSuperseded } from "../human-api.ts";
 import type { HumanContext, HumanEvent } from "../human-model.ts";
 import { can } from "../access-model.ts";
 import type { JournalTrends, TrendWindow } from "../journal-trends-model.ts";
-import { humanEventKind, humanResourceLabel } from "../human-display.ts";
+import { humanEventKind, humanEventSource, humanGuardScopeLabel, humanResourceLabel } from "../human-display.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card, CardHeader } from "../ui/Card.tsx";
 import { Badge, type BadgeTone } from "../ui/Badge.tsx";
@@ -165,11 +165,18 @@ export function JournalView({
 
   const trendPoints = useMemo<ActivityLatencyPoint[]>(() => {
     if (!trends) return [];
-    const fmt = new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", {
-      hour: "2-digit",
-      minute: "2-digit",
-      timeZone: "UTC",
-    });
+    const fmt =
+      trendWindow === "7d"
+        ? new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", {
+            day: "2-digit",
+            month: "short",
+            timeZone: "UTC",
+          })
+        : new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", {
+            hour: "2-digit",
+            minute: "2-digit",
+            timeZone: "UTC",
+          });
     return trends.buckets.map((b) => ({
       label: fmt.format(new Date(b.start_at)),
       rangeLabel: `${fmt.format(new Date(b.start_at))} – ${fmt.format(new Date(b.end_at))} UTC`,
@@ -179,7 +186,7 @@ export function JournalView({
       unspecified: b.counts?.unspecified ?? 0,
       indeterminate: b.counts === null,
     }));
-  }, [locale, trends]);
+  }, [locale, trendWindow, trends]);
 
   return (
     <div className="space-y-6">
@@ -318,8 +325,8 @@ export function JournalView({
               <thead>
                 <tr>
                   <th>{t("date")}</th>
-                  <th>Événement</th>
-                  <th>{t("resources")}</th>
+                  <th>{t("eventColumn")}</th>
+                  <th>{t("resourceColumn")}</th>
                   <th>{t("provenance")}</th>
                   <th>Verdict</th>
                   <th className="text-right">{t("actions")}</th>
@@ -337,13 +344,15 @@ export function JournalView({
                       <td data-label={t("date")}>
                         <RelativeTime iso={ev.metadata.received_at} className="text-xs text-[var(--ink-muted)]" />
                       </td>
-                      <td data-label="Événement">
+                      <td data-label={t("eventColumn")}>
                         <p className="font-medium text-[var(--ink)]">{humanEventKind(ev.metadata.kind, locale)}</p>
                         {ev.metadata.actor_display_name ? (
-                          <p className="text-xs text-[var(--ink-muted)]">{ev.metadata.actor_display_name}</p>
+                          <p className="text-xs text-[var(--ink-muted)]">
+                            {humanGuardScopeLabel(ev.metadata.actor_display_name, locale)}
+                          </p>
                         ) : null}
                       </td>
-                      <td data-label={t("resources")} className="text-sm text-[var(--ink-secondary)]">
+                      <td data-label={t("resourceColumn")} className="text-sm text-[var(--ink-secondary)]">
                         {resLabel}
                       </td>
                       <td data-label={t("provenance")}>
@@ -358,9 +367,9 @@ export function JournalView({
                       <td data-label="Verdict">
                         <Badge tone={decisionTone(ev.metadata.decision)} dot>
                           {ev.metadata.decision === "allow"
-                            ? t("allow")
+                            ? t("verdictAllowSingle")
                             : ev.metadata.decision === "deny"
-                              ? t("deny")
+                              ? t("verdictDenySingle")
                               : ev.metadata.decision === "review"
                                 ? t("review")
                                 : t("unspecified")}
@@ -407,17 +416,31 @@ export function JournalView({
                 <p className="text-[var(--ink-muted)]">Verdict</p>
                 <p className="mt-1">
                   <Badge tone={decisionTone(selectedEvent.metadata.decision)} dot>
-                    {selectedEvent.metadata.decision ?? t("unspecified")}
+                    {selectedEvent.metadata.decision === "allow"
+                      ? t("verdictAllowSingle")
+                      : selectedEvent.metadata.decision === "deny"
+                        ? t("verdictDenySingle")
+                        : selectedEvent.metadata.decision === "review"
+                          ? t("review")
+                          : t("unspecified")}
                   </Badge>
                 </p>
               </div>
               <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
                 <p className="text-[var(--ink-muted)]">{t("provenance")}</p>
-                <p className="mt-1 font-semibold text-[var(--ink)]">{selectedEvent.metadata.provenance}</p>
+                <p className="mt-1 font-semibold text-[var(--ink)]">
+                  {selectedEvent.metadata.provenance === "observed"
+                    ? t("observed")
+                    : selectedEvent.metadata.provenance === "declared"
+                      ? t("declared")
+                      : t("inferred")}
+                </p>
               </div>
               <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
                 <p className="text-[var(--ink-muted)]">Source</p>
-                <p className="mt-1 font-semibold text-[var(--ink)]">{selectedEvent.metadata.source}</p>
+                <p className="mt-1 font-semibold text-[var(--ink)]">
+                  {humanEventSource(selectedEvent.metadata.source, locale)}
+                </p>
               </div>
             </div>
 
@@ -425,6 +448,7 @@ export function JournalView({
               entries={[
                 { label: "Event UUID", value: selectedEvent.metadata.id },
                 { label: "Technical Kind", value: selectedEvent.metadata.kind },
+                { label: "Technical Source", value: selectedEvent.metadata.source },
                 { label: "Resource Kind", value: selectedEvent.metadata.resource.kind },
                 { label: "Resource ID", value: selectedEvent.metadata.resource.resource_id },
                 { label: "Received At (UTC)", value: selectedEvent.metadata.received_at },

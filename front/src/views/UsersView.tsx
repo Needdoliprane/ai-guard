@@ -5,7 +5,6 @@ import { HumanSuperseded } from "../human-api.ts";
 import type { HumanContext } from "../human-model.ts";
 import type { Membership } from "../admin-model.ts";
 import {
-  CAPABILITY_LABELS,
   capabilityChoices,
   delegationOffers,
   membershipDraft,
@@ -13,7 +12,7 @@ import {
   toggleCapability,
   type MembershipDraft,
 } from "../delegation-model.ts";
-import { humanPrincipalAuthBadge } from "../human-display.ts";
+import { formatCount, humanCapabilityLabel, humanPrincipalAuthBadge, pluralize } from "../human-display.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card } from "../ui/Card.tsx";
 import { Badge } from "../ui/Badge.tsx";
@@ -138,8 +137,14 @@ export function UsersView({
             {(
               [
                 ["all", `${t("allCategories")} (${items.length})`],
-                ["active", `${t("active")} (${activeCount})`],
-                ["inactive", `${t("inactive")} (${items.length - activeCount})`],
+                [
+                  "active",
+                  `${pluralize(activeCount, locale, { fr: ["Actif", "Actifs"], en: ["Active", "Active"] })} (${activeCount})`,
+                ],
+                [
+                  "inactive",
+                  `${pluralize(items.length - activeCount, locale, { fr: ["Inactif", "Inactifs"], en: ["Inactive", "Inactive"] })} (${items.length - activeCount})`,
+                ],
               ] as const
             ).map(([k, label]) => (
               <button
@@ -174,16 +179,16 @@ export function UsersView({
           </Button>
         </div>
       ) : filtered.length === 0 ? (
-        <EmptyState icon={<Users className="h-6 w-6" />} title={t("usersTitle")} description="—" />
+        <EmptyState icon={<Users className="h-6 w-6" />} title={t("noUsersTitle")} description={t("noUsersDesc")} />
       ) : (
         <Card className="overflow-hidden">
           <div className="ag-table-wrap" tabIndex={0} role="region" aria-label={t("usersTitle")}>
             <table className="ag-table ag-table-stack">
               <thead>
                 <tr>
-                  <th>Utilisateur</th>
+                  <th>{t("userColumn")}</th>
                   <th>{t("status")}</th>
-                  <th>Droits</th>
+                  <th>{t("permissionsColumn")}</th>
                   <th className="text-right">{t("actions")}</th>
                 </tr>
               </thead>
@@ -211,7 +216,7 @@ export function UsersView({
                   return (
                     <tr key={member.membership_id}>
                       {/* Human display name ONLY — ZERO raw OIDC UUID under the name! */}
-                      <td data-label="Utilisateur">
+                      <td data-label={t("userColumn")}>
                         <div className="flex items-center gap-3">
                           <span
                             aria-hidden="true"
@@ -236,11 +241,14 @@ export function UsersView({
                           {member.active ? t("active") : t("inactive")}
                         </Badge>
                       </td>
-                      <td data-label="Droits">
+                      <td data-label={t("permissionsColumn")}>
                         <Badge tone="neutral">
                           <Shield className="h-3 w-3" aria-hidden="true" />
                           <span>
-                            {member.capabilities.length} {t("capabilitiesCount")}
+                            {formatCount(member.capabilities.length, locale, {
+                              fr: ["capacité", "capacités"],
+                              en: ["capability", "capabilities"],
+                            })}
                           </span>
                         </Badge>
                       </td>
@@ -319,7 +327,7 @@ export function UsersView({
                         disabled ? "opacity-50" : "cursor-pointer hover:bg-[var(--surface-hover)]",
                       )}
                     >
-                      <span className="text-[var(--ink)]">{CAPABILITY_LABELS[choice.capability]}</span>
+                      <span className="text-[var(--ink)]">{humanCapabilityLabel(choice.capability, locale)}</span>
                       <input
                         type="checkbox"
                         checked={checked}

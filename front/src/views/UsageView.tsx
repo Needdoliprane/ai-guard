@@ -5,8 +5,12 @@ import { HumanSuperseded } from "../human-api.ts";
 import type { HumanContext } from "../human-model.ts";
 import type { Allocation, HumanQuota } from "../admin-model.ts";
 import { can } from "../access-model.ts";
-import { grouped, perSecond } from "../summary-model.ts";
-import { humanRuntimeLabel } from "../human-display.ts";
+import {
+  formatDurationSeconds,
+  formatGibSeconds,
+  formatPerSecond,
+  humanRuntimeLabel,
+} from "../human-display.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card, CardHeader } from "../ui/Card.tsx";
 import { Badge } from "../ui/Badge.tsx";
@@ -16,11 +20,6 @@ import { TableSkeleton } from "../ui/Skeleton.tsx";
 import { RelativeTime } from "../ui/RelativeTime.tsx";
 import { TechDetailsButton } from "../ui/TechDetailsDrawer.tsx";
 import { QuotaGaugeChart } from "../components/charts/QuotaGaugeChart.tsx";
-
-function gibSeconds(byteNs: string): string {
-  const gibS = (BigInt(byteNs) * 10n) / ((1n << 30n) * 1_000_000_000n);
-  return `${grouped((gibS / 10n).toString())},${(gibS % 10n).toString()} Gio·s`;
-}
 
 export function UsageView({
   api,
@@ -98,7 +97,7 @@ export function UsageView({
         <Card>
           <CardHeader
             title={t("quotasTitle")}
-            subtitle={`Max timeout ${quota.max_timeout_seconds}s`}
+            subtitle={`${t("maxTimeoutLabel")} : ${formatDurationSeconds(Number(quota.max_timeout_seconds), locale)}`}
             icon={<Gauge className="h-4 w-4" />}
             action={
               <TechDetailsButton
@@ -131,9 +130,9 @@ export function UsageView({
                   <tr>
                     <th>Worker</th>
                     <th>Runtime</th>
-                    <th>Durée</th>
-                    <th>CPU</th>
-                    <th>Mémoire</th>
+                    <th>{t("durationColumn")}</th>
+                    <th>{t("cpu")}</th>
+                    <th>{t("memory")}</th>
                     <th>{t("date")}</th>
                     <th className="text-right">{t("actions")}</th>
                   </tr>
@@ -147,14 +146,14 @@ export function UsageView({
                       <td data-label="Runtime">
                         <Badge tone="neutral">{humanRuntimeLabel(alloc.source.runtime_kind)}</Badge>
                       </td>
-                      <td data-label="Durée" className="tabular-nums text-xs">
-                        {perSecond(alloc.duration_ns)} s
+                      <td data-label={t("durationColumn")} className="tabular-nums text-xs">
+                        {formatPerSecond(alloc.duration_ns, locale)} s
                       </td>
-                      <td data-label="CPU" className="tabular-nums text-xs">
-                        {perSecond(alloc.cpu_millicore_nanoseconds)} mCPU·s
+                      <td data-label={t("cpu")} className="tabular-nums text-xs">
+                        {formatPerSecond(alloc.cpu_millicore_nanoseconds, locale)} mCPU·s
                       </td>
-                      <td data-label="Mémoire" className="tabular-nums text-xs">
-                        {gibSeconds(alloc.memory_byte_nanoseconds)}
+                      <td data-label={t("memory")} className="tabular-nums text-xs">
+                        {formatGibSeconds(alloc.memory_byte_nanoseconds, locale)}
                       </td>
                       <td data-label={t("date")}>
                         <RelativeTime iso={alloc.finished_at} className="text-xs text-[var(--ink-muted)]" />

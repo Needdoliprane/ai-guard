@@ -25,7 +25,13 @@ import { translateControlMessage } from "./human-messages.ts";
 import { adminDestinationState, can } from "./access-model.ts";
 import { sessionLaunchAvailable } from "./session-launch-model.ts";
 import { sessionMessageAvailable } from "./session-message-model.ts";
-import { formatDurationSeconds, humanTenantName } from "./human-display.ts";
+import {
+  formatCount,
+  formatDurationSeconds,
+  humanProviderLogoutStatus,
+  humanTenantName,
+  type Locale,
+} from "./human-display.ts";
 import { I18nProvider, useI18n } from "./i18n/index.tsx";
 import { ToastProvider, useToast } from "./ui/Toast.tsx";
 import { TooltipProvider, DropdownMenu } from "./ui/RadixPrimitives.tsx";
@@ -67,14 +73,22 @@ interface NavItem {
   badge?: number;
 }
 
-function errorMessage(error: unknown): string {
-  if (error instanceof HumanApiError) return translateControlMessage(error.message, error.code);
+function errorMessage(error: unknown, locale: Locale): string {
+  if (error instanceof HumanApiError) {
+    return locale === "fr" ? translateControlMessage(error.message, error.code) : error.message;
+  }
   if (error instanceof HumanContractError || error instanceof OidcSessionError) return error.message;
-  return "Connexion au contrôle impossible. Vérifiez le service puis réessayez.";
+  return locale === "fr"
+    ? "Connexion au contrôle impossible. Vérifiez le service puis réessayez."
+    : "Unable to reach the control plane. Check the service and try again.";
 }
 
 function WorkspaceApp() {
   const { t, locale, toggleLocale } = useI18n();
+  const localeRef = useRef<Locale>(locale);
+  useEffect(() => {
+    localeRef.current = locale;
+  }, [locale]);
   const toast = useToast();
 
   // Theme with system-preference change listener per Modern Web Guidance
@@ -162,9 +176,9 @@ function WorkspaceApp() {
           if (oidcRef.current) {
             const session = oidcRef.current;
             oidcRef.current = null;
-            session.close(errorMessage(err));
+            session.close(errorMessage(err, localeRef.current));
           }
-          teardownSession(errorMessage(err), "error");
+          teardownSession(errorMessage(err, localeRef.current), "error");
         },
         onContextInvalidated: (err, freshIdentity) => {
           if (apiRef.current !== client) return;
@@ -173,10 +187,10 @@ function WorkspaceApp() {
           setPendingApprovals(0);
           setPaletteOpen(false);
           if (freshIdentity) setIdentity(freshIdentity);
-          toast.info(errorMessage(err));
+          toast.info(errorMessage(err, localeRef.current));
         },
         onReadBudgetExhausted: (err) => {
-          toast.error(errorMessage(err));
+          toast.error(errorMessage(err, localeRef.current));
         },
       });
       apiRef.current = client;
@@ -221,7 +235,7 @@ function WorkspaceApp() {
           const isRenewal = hasConnectedOnce;
           hasConnectedOnce = true;
           void connectWithToken(token, { isRenewal }).catch((cause) => {
-            session.close(errorMessage(cause));
+            session.close(errorMessage(cause, localeRef.current));
           });
         }
       },
@@ -262,14 +276,15 @@ function WorkspaceApp() {
       try {
         const res = await oidc.logout();
         const clean = res.provider_logout === "accepted" && res.audit === "recorded";
+        const providerDetail = humanProviderLogoutStatus(res.provider_logout, locale);
         const msg =
           locale === "fr"
             ? clean
               ? "Session fermée et auditée auprès du fournisseur."
-              : `Session locale fermée (${res.provider_logout}${res.audit === "unavailable" ? " · audit indisponible" : ""}).`
+              : `Session locale fermée (${providerDetail}${res.audit === "unavailable" ? " · audit indisponible" : ""}).`
             : clean
               ? "Signed out cleanly and recorded in audit."
-              : `Local session closed (${res.provider_logout}${res.audit === "unavailable" ? " · audit unavailable" : ""}).`;
+              : `Local session closed (${providerDetail}${res.audit === "unavailable" ? " · audit unavailable" : ""}).`;
         setLoginNotice({ text: msg, tone: clean ? "info" : "error" });
       } catch {
         setLoginNotice({
@@ -296,7 +311,7 @@ function WorkspaceApp() {
       setContext(selected);
       setView(can(selected, "summary_read") ? "overview" : "supervision");
     } catch (err) {
-      toast.error(errorMessage(err));
+      toast.error(errorMessage(err, locale));
     }
   };
 
@@ -308,11 +323,11 @@ function WorkspaceApp() {
       const id = await api.identity();
       setIdentity(id);
     } catch (err) {
-      toast.error(errorMessage(err));
+      toast.error(errorMessage(err, locale));
     } finally {
       setIdentityLoading(false);
     }
-  }, [toast]);
+  }, [locale, toast]);
 
   // Strict RBAC Navigation driven ONLY by Rust's `context.operations` catalogue
   const navItems = useMemo<NavItem[]>(() => {
@@ -562,7 +577,7 @@ function WorkspaceApp() {
         {/* Obsidian Primary Navigation Bar (Desktop) */}
         {context && navItems.length > 0 ? (
           <nav
-            aria-label="Navigation principale"
+            aria-label={t("mainNavigation")}
             className="hidden lg:block bg-[var(--nav-bg)] text-[var(--nav-ink)] border-t border-[var(--nav-border)]"
           >
             <div className="mx-auto flex h-12 max-w-7xl items-center justify-between gap-4 px-6">
@@ -586,6 +601,10 @@ function WorkspaceApp() {
                       <span>{item.label}</span>
                       {item.badge ? (
                         <span
+                          aria-label={formatCount(item.badge, locale, {
+                            fr: ["approbation en attente", "approbations en attente"],
+                            en: ["pending approval", "pending approvals"],
+                          })}
                           className={cn(
                             "rounded-full px-1.5 py-0.2 text-[10px] font-bold tabular-nums",
                             active
@@ -646,7 +665,13 @@ function WorkspaceApp() {
                   <span>{item.label}</span>
                 </span>
                 {item.badge ? (
-                  <span className="rounded-full bg-[var(--amber-solid)] px-2 py-0.5 text-[11px] font-bold text-white tabular-nums">
+                  <span
+                    aria-label={formatCount(item.badge, locale, {
+                      fr: ["approbation en attente", "approbations en attente"],
+                      en: ["pending approval", "pending approvals"],
+                    })}
+                    className="rounded-full bg-[var(--amber-solid)] px-2 py-0.5 text-[11px] font-bold text-white tabular-nums"
+                  >
                     {item.badge}
                   </span>
                 ) : null}
