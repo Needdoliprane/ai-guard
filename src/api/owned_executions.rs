@@ -735,7 +735,11 @@ async fn operate(
             let worker_id = target.worker_id().ok_or(Code::InvalidRequest)?.to_string();
             let request: EgressRenewRequestV1 =
                 serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
-            if request.binding.worker_id != worker_id || !work.screens(&request) {
+            if request.version != 1
+                || request.decisions.len() > 16
+                || request.binding.worker_id != worker_id
+                || !work.screens(&request)
+            {
                 return Err(Code::InvalidRequest);
             }
             if work.state().kill_switch().is_egress_revoked(
@@ -744,9 +748,15 @@ async fn operate(
                 &request.binding.worker_id,
                 Some(&request.binding.attempt_id),
             ) {
+                let mut seen = HashSet::new();
+                let revoked_ids = request
+                    .decisions
+                    .into_iter()
+                    .filter(|id| seen.insert(id.clone()))
+                    .collect();
                 let revoked = crate::control::egress_decision::EgressRenewResponseV1 {
                     version: 1,
-                    revoked: request.decisions,
+                    revoked: revoked_ids,
                     expired: Vec::new(),
                 };
                 return published(route, &revoked);

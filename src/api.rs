@@ -715,7 +715,10 @@ impl GatewayState {
         Ok(self)
     }
 
+    /// Non-production test harness constructor (legacy shared runner/viewer tokens).
+    /// Production V1 gateways exclusively use [`Self::for_owned_human_sources`].
     /// Invalid identity configuration denies every authenticated route.
+    #[doc(hidden)]
     pub fn new(
         store: Arc<Store>,
         runner_token: String,
@@ -733,6 +736,8 @@ impl GatewayState {
             redactor,
         )
     }
+    /// Non-production test harness constructor (legacy shared runner/viewer tokens).
+    #[doc(hidden)]
     pub fn new_with_backend(
         store: Arc<Store>,
         runner_token: String,
@@ -817,6 +822,8 @@ impl GatewayState {
             persistent_sessions: None,
         }
     }
+    /// Non-production test harness constructor (legacy shared runner/viewer tokens).
+    #[doc(hidden)]
     pub fn for_tenants(
         tenants: Vec<TenantGateway>,
         policy: Policy,
@@ -830,6 +837,8 @@ impl GatewayState {
             redactor,
         )
     }
+    /// Non-production test harness constructor (legacy shared runner/viewer tokens).
+    #[doc(hidden)]
     pub fn for_tenants_with_backend(
         tenants: Vec<TenantGateway>,
         policy: Policy,
@@ -851,7 +860,8 @@ impl GatewayState {
             redactor,
         )
     }
-    /// Tenants on any configured backend. The identity still selects the tenant.
+    /// Non-production test harness constructor (tenants on any configured backend).
+    #[doc(hidden)]
     pub fn for_tenant_stores_with_backend(
         tenants: Vec<TenantGateway<TenantStore>>,
         policy: Policy,
@@ -938,6 +948,9 @@ impl GatewayState {
         headers: &HeaderMap,
         write: bool,
     ) -> ApiResult<(TenantState, auth::CredentialBinding)> {
+        if self.owned_human.is_some() {
+            return Err(human_sources::unavailable());
+        }
         if !self.valid_credentials {
             return Err(error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1269,41 +1282,81 @@ pub fn gateway_control_router(state: GatewayState) -> Router {
     control_transport::router(state)
 }
 
+async fn owned_legacy_route_refused() -> Response {
+    human_sources::unavailable().into_response()
+}
+
 fn gateway_base_router(state: GatewayState) -> Router {
-    let routes = Router::new()
-        .route("/events", get(list_events).post(ingest))
-        .route("/decide", post(decide))
-        .route("/identity", get(identity))
-        .route("/overview", get(overview))
-        .route("/agents", get(agents))
-        .route("/sandboxes", get(sandboxes))
-        .route("/stream", get(stream))
-        .route("/export", get(export))
-        .route("/integrity", get(integrity))
-        .route("/workers", get(workers))
-        .route("/workers/reservations", post(reserve_worker))
-        .route("/workers/operations/{id}", get(worker_operation))
-        .route("/workers/{id}", get(worker))
-        .route("/workers/{id}/transitions", post(transition_worker))
-        .route("/quota", get(worker_quota))
-        .route("/usage", get(worker_usage));
-    let mut v1_routes = routes
-        .clone()
-        .route("/control/events", post(ingest_control_event))
-        .route("/events/batch", post(ingest_batch))
-        .merge(supervision::routes())
-        .merge(egress_policy::router())
-        .merge(egress::routes())
-        .merge(workload::routes())
-        .merge(relay::routes())
-        .merge(relay_admission::routes())
-        .merge(brokers::routes())
-        .merge(owned_brokers::routes())
-        .merge(owned_executions::routes())
-        .merge(owned_conversations::routes())
-        .merge(kubernetes::routes())
-        .merge(kubernetes_sessions::routes())
-        .merge(human::routes());
+    let routes = if state.owned_human.is_some() {
+        // Production V1 owned-source gateways never wire legacy shared-credential
+        // handlers (`/decide`, `/events`, `/identity`, etc.): every withdrawn
+        // legacy route returns a closed fail-closed 503 without touching body or Store.
+        Router::new()
+            .route(
+                "/events",
+                get(owned_legacy_route_refused).post(owned_legacy_route_refused),
+            )
+            .route("/decide", post(owned_legacy_route_refused))
+            .route("/identity", get(owned_legacy_route_refused))
+            .route("/overview", get(owned_legacy_route_refused))
+            .route("/agents", get(owned_legacy_route_refused))
+            .route("/sandboxes", get(owned_legacy_route_refused))
+            .route("/stream", get(owned_legacy_route_refused))
+            .route("/export", get(owned_legacy_route_refused))
+            .route("/integrity", get(owned_legacy_route_refused))
+            .route("/workers", get(owned_legacy_route_refused))
+            .route("/workers/reservations", post(owned_legacy_route_refused))
+            .route("/workers/operations/{id}", get(owned_legacy_route_refused))
+            .route("/workers/{id}", get(owned_legacy_route_refused))
+            .route(
+                "/workers/{id}/transitions",
+                post(owned_legacy_route_refused),
+            )
+            .route("/quota", get(owned_legacy_route_refused))
+            .route("/usage", get(owned_legacy_route_refused))
+    } else {
+        Router::new()
+            .route("/events", get(list_events).post(ingest))
+            .route("/decide", post(decide))
+            .route("/identity", get(identity))
+            .route("/overview", get(overview))
+            .route("/agents", get(agents))
+            .route("/sandboxes", get(sandboxes))
+            .route("/stream", get(stream))
+            .route("/export", get(export))
+            .route("/integrity", get(integrity))
+            .route("/workers", get(workers))
+            .route("/workers/reservations", post(reserve_worker))
+            .route("/workers/operations/{id}", get(worker_operation))
+            .route("/workers/{id}", get(worker))
+            .route("/workers/{id}/transitions", post(transition_worker))
+            .route("/quota", get(worker_quota))
+            .route("/usage", get(worker_usage))
+    };
+    let mut v1_routes = if state.owned_human.is_some() {
+        routes
+            .clone()
+            .route("/control/events", post(owned_legacy_route_refused))
+            .route("/events/batch", post(owned_legacy_route_refused))
+    } else {
+        routes
+            .clone()
+            .route("/control/events", post(ingest_control_event))
+            .route("/events/batch", post(ingest_batch))
+    }
+    .merge(supervision::routes())
+    .merge(egress_policy::router())
+    .merge(egress::routes())
+    .merge(workload::routes())
+    .merge(relay::routes())
+    .merge(relay_admission::routes())
+    .merge(brokers::routes())
+    .merge(owned_brokers::routes())
+    .merge(owned_executions::routes())
+    .merge(owned_conversations::routes())
+    .merge(kubernetes::routes())
+    .merge(kubernetes_sessions::routes())
+    .merge(human::routes());
     // 11-014: Only mount Mode 2 AIFM-023 routes when explicitly enabled so
     // Mode 1 Standalone returns uniform opaque 404 across all HTTP methods.
     if state.aifm.is_some() {

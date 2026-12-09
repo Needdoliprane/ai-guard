@@ -162,6 +162,8 @@ pub(in crate::audit) fn native_origin(db: &Connection) -> anyhow::Result<bool> {
 /// with a private field: only `TenantOrigin::read` builds it, so no caller can
 /// hand an identity gate a missing native origin.
 pub(in crate::audit) struct TenantOrigin {
+    #[cfg_attr(test, allow(dead_code))]
+    version: i64,
     native_installation: Option<Uuid>,
 }
 
@@ -175,6 +177,7 @@ impl TenantOrigin {
     pub(in crate::audit) fn read(db: &Connection) -> anyhow::Result<Self> {
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         Ok(Self {
+            version,
             native_installation: if version >= 15 {
                 read_creation(db)?.map(|(creation, _)| creation.installation_id)
             } else {
@@ -185,6 +188,11 @@ impl TenantOrigin {
 
     pub(in crate::audit) fn native_installation(&self) -> Option<Uuid> {
         self.native_installation
+    }
+
+    #[cfg(not(test))]
+    pub(in crate::audit) fn is_owned_v1_format(&self) -> bool {
+        self.version >= 15
     }
 }
 

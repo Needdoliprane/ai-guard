@@ -91,45 +91,30 @@ impl<'a> ChainVerifierV1<'a> {
             return Err(JournalError::Corrupt);
         }
         self.control.record(bytes)?;
-        let previous = self.chain.last().cloned();
+        let previous = self.chain.last();
         let operation_id = self.intent.operation_id();
         let raw: Value = parse(bytes)?;
-        macro_rules! decode {
-            ($record:ty, $variant:ident, $domain:literal) => {{
-                let checkpoint: $record = parse(bytes)?;
-                if checkpoint.operation_id != operation_id
-                    || checkpoint.intent_hash != self.intent_hash
-                    || checkpoint.revision != revision
-                    || checkpoint.previous != previous
-                    || canonical(&checkpoint)? != bytes
-                {
-                    return Err(JournalError::Corrupt);
-                }
-                (LoadedCheckpoint::$variant(checkpoint.payload), $domain)
-            }};
-        }
         let (next_payload, domain) = match raw.get("version").and_then(Value::as_u64) {
-            Some(1) => {
-                let raw_payload = canonical(raw.get("payload").ok_or(JournalError::Corrupt)?)?;
-                let checkpoint: Checkpoint = parse(bytes)?;
-                CheckpointPayloadV1::from_bytes(&raw_payload)?;
-                if checkpoint.operation_id != operation_id
-                    || checkpoint.intent_hash != self.intent_hash
-                    || checkpoint.revision != revision
-                    || checkpoint.previous != previous
-                    || canonical(&checkpoint)? != bytes
-                {
-                    return Err(JournalError::Corrupt);
-                }
-                (
-                    LoadedCheckpoint::V1(checkpoint.payload),
-                    "ai-guard:broker-checkpoint:v1",
-                )
+            Some(1) => decode_checkpoint_v1(
+                bytes,
+                &raw,
+                operation_id,
+                &self.intent_hash,
+                revision,
+                previous,
+            )?,
+            Some(2) => {
+                decode_checkpoint_v2(bytes, operation_id, &self.intent_hash, revision, previous)?
             }
-            Some(2) => decode!(SupervisedCheckpoint, V2, "ai-guard:broker-checkpoint:v2"),
-            Some(3) => decode!(LifecycleCheckpoint, V3, "ai-guard:broker-checkpoint:v3"),
-            Some(4) => decode!(OutboxCheckpoint, V4, "ai-guard:broker-checkpoint:v4"),
-            Some(5) => decode!(RetirementCheckpoint, V5, "ai-guard:broker-checkpoint:v5"),
+            Some(3) => {
+                decode_checkpoint_v3(bytes, operation_id, &self.intent_hash, revision, previous)?
+            }
+            Some(4) => {
+                decode_checkpoint_v4(bytes, operation_id, &self.intent_hash, revision, previous)?
+            }
+            Some(5) => {
+                decode_checkpoint_v5(bytes, operation_id, &self.intent_hash, revision, previous)?
+            }
             _ => return Err(JournalError::UnsupportedVersion),
         };
         context_checkpoint_with_launch(
@@ -219,6 +204,81 @@ impl<'a> ChainVerifierV1<'a> {
         })
     }
 }
+
+#[inline(never)]
+fn decode_checkpoint_v1(
+    bytes: &[u8],
+    raw: &Value,
+    operation_id: Uuid,
+    intent_hash: &str,
+    revision: u64,
+    previous: Option<&RevisionRefV1>,
+) -> JournalResult<(LoadedCheckpoint, &'static str)> {
+    let raw_payload = canonical(raw.get("payload").ok_or(JournalError::Corrupt)?)?;
+    let checkpoint: Checkpoint = parse(bytes)?;
+    CheckpointPayloadV1::from_bytes(&raw_payload)?;
+    if checkpoint.operation_id != operation_id
+        || checkpoint.intent_hash != intent_hash
+        || checkpoint.revision != revision
+        || checkpoint.previous.as_ref() != previous
+        || canonical(&checkpoint)? != bytes
+    {
+        return Err(JournalError::Corrupt);
+    }
+    Ok((
+        LoadedCheckpoint::V1(checkpoint.payload),
+        "ai-guard:broker-checkpoint:v1",
+    ))
+}
+
+macro_rules! decode_checkpoint_fn {
+    ($fn_name:ident, $record:ty, $variant:ident, $domain:literal) => {
+        #[inline(never)]
+        fn $fn_name(
+            bytes: &[u8],
+            operation_id: Uuid,
+            intent_hash: &str,
+            revision: u64,
+            previous: Option<&RevisionRefV1>,
+        ) -> JournalResult<(LoadedCheckpoint, &'static str)> {
+            let checkpoint: $record = parse(bytes)?;
+            if checkpoint.operation_id != operation_id
+                || checkpoint.intent_hash != intent_hash
+                || checkpoint.revision != revision
+                || checkpoint.previous.as_ref() != previous
+                || canonical(&checkpoint)? != bytes
+            {
+                return Err(JournalError::Corrupt);
+            }
+            Ok((LoadedCheckpoint::$variant(checkpoint.payload), $domain))
+        }
+    };
+}
+
+decode_checkpoint_fn!(
+    decode_checkpoint_v2,
+    SupervisedCheckpoint,
+    V2,
+    "ai-guard:broker-checkpoint:v2"
+);
+decode_checkpoint_fn!(
+    decode_checkpoint_v3,
+    LifecycleCheckpoint,
+    V3,
+    "ai-guard:broker-checkpoint:v3"
+);
+decode_checkpoint_fn!(
+    decode_checkpoint_v4,
+    OutboxCheckpoint,
+    V4,
+    "ai-guard:broker-checkpoint:v4"
+);
+decode_checkpoint_fn!(
+    decode_checkpoint_v5,
+    RetirementCheckpoint,
+    V5,
+    "ai-guard:broker-checkpoint:v5"
+);
 
 pub(super) fn context_checkpoint_with_launch(
     scope: &JournalScopeV1,

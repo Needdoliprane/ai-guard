@@ -318,7 +318,7 @@ fn live_fixture_with_gateway_inner(
         .unwrap();
         assert!(runner.broker_context().worker.is_none());
         assert!(runner.broker_context().owned.is_none());
-        LoadedCheckpoint::V1(runner)
+        LoadedCheckpoint::v1(runner)
     };
     let correct = payload(&managed);
     confirmed::context_checkpoint_with_launch(
@@ -333,7 +333,7 @@ fn live_fixture_with_gateway_inner(
     assert_eq!(
         confirmed::check_transition(
             &correct,
-            &LoadedCheckpoint::V1(CheckpointPayloadV1::initial(&intent).unwrap()),
+            &LoadedCheckpoint::v1(CheckpointPayloadV1::initial(&intent).unwrap()),
             false,
             None
         ),
@@ -483,7 +483,7 @@ fn live_fixture_with_gateway_inner(
             )
             .unwrap();
             assert!(runner.broker_context().owned.is_none());
-            LoadedCheckpoint::V2(
+            LoadedCheckpoint::v2(
                 BrokerCheckpointV2::new(
                     runner,
                     SupervisionCheckpointV1::new(namespace, helpers, operations).unwrap(),

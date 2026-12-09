@@ -1139,7 +1139,7 @@ impl RetirementEntryV1 {
 #[serde(deny_unknown_fields)]
 pub(crate) struct BrokerCheckpointV5 {
     version: u32,
-    outbox: BrokerCheckpointV4,
+    outbox: Box<BrokerCheckpointV4>,
     full3_registrations: Vec<Full3RegistrationBindingV1>,
     retirements: Vec<RetirementEntryV1>,
 }
@@ -1149,7 +1149,7 @@ impl<'de> Deserialize<'de> for BrokerCheckpointV5 {
         #[serde(deny_unknown_fields)]
         struct Wire {
             version: u32,
-            outbox: BrokerCheckpointV4,
+            outbox: Box<BrokerCheckpointV4>,
             full3_registrations: Vec<Full3RegistrationBindingV1>,
             retirements: Vec<RetirementEntryV1>,
         }
@@ -1159,13 +1159,20 @@ impl<'de> Deserialize<'de> for BrokerCheckpointV5 {
         if ignored || w.version != 5 {
             return Err(D::Error::custom("invalid private retirement checkpoint"));
         }
-        Self::new(w.outbox, w.full3_registrations, w.retirements)
+        Self::new_boxed(w.outbox, w.full3_registrations, w.retirements)
             .map_err(|_| D::Error::custom("invalid private retirement checkpoint"))
     }
 }
 impl BrokerCheckpointV5 {
     pub(crate) fn new(
         outbox: BrokerCheckpointV4,
+        full3_registrations: Vec<Full3RegistrationBindingV1>,
+        retirements: Vec<RetirementEntryV1>,
+    ) -> JournalResult<Self> {
+        Self::new_boxed(Box::new(outbox), full3_registrations, retirements)
+    }
+    fn new_boxed(
+        outbox: Box<BrokerCheckpointV4>,
         full3_registrations: Vec<Full3RegistrationBindingV1>,
         retirements: Vec<RetirementEntryV1>,
     ) -> JournalResult<Self> {

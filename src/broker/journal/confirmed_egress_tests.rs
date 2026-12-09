@@ -158,8 +158,8 @@ fn opening_key_roundtrips_and_evolves_only_after_its_exact_running_ack() {
     );
     let verify = |previous: BrokerCheckpointV3, next: BrokerCheckpointV3| {
         check_transition(
-            &LoadedCheckpoint::V3(previous),
-            &LoadedCheckpoint::V3(next),
+            &LoadedCheckpoint::v3(previous),
+            &LoadedCheckpoint::v3(next),
             false,
             None,
         )
@@ -228,7 +228,7 @@ fn opening_key_roundtrips_and_evolves_only_after_its_exact_running_ack() {
         serde_json::from_value(released["broker"]["runner"]["egress_release"].clone()).unwrap();
     let verify_intent = |checkpoint| {
         super::super::egress_release_fence::require_release_intent(
-            &LoadedCheckpoint::V3(checkpoint),
+            &LoadedCheckpoint::v3(checkpoint),
             &expected,
         )
     };

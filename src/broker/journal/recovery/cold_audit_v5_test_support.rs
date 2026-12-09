@@ -58,7 +58,7 @@ pub(in crate::broker) fn assert_real_v5_bound(
             .intent_hash()
             .map_err(|_| JournalError::Corrupt)?,
         &expected,
-        &LoadedCheckpoint::V5(maximum),
+        &LoadedCheckpoint::v5(maximum),
     )?;
     assert_eq!(head.revision(), u64::MAX);
     assert_eq!(

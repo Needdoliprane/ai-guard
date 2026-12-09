@@ -26,6 +26,9 @@ FROM node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00
 ARG CODEX_VERSION=""
 ARG CLAUDE_CODE_VERSION=""
 ARG CLAUDE_ACTIVITY_PROFILE=""
+ENV NPM_CONFIG_UPDATE_NOTIFIER=false \
+    NPM_CONFIG_AUDIT=false \
+    NPM_CONFIG_FUND=false
 COPY --from=provider-build /build/target/release/ai-guard-provider /usr/local/bin/ai-guard-provider
 RUN mkdir -p /opt/ai-guard-providers/bin /opt/ai-guard-providers/lib \
     && if [ -n "$CLAUDE_CODE_VERSION" ]; then \
@@ -34,10 +37,10 @@ RUN mkdir -p /opt/ai-guard-providers/bin /opt/ai-guard-providers/lib \
     fi \
     && if [ -n "$CODEX_VERSION" ]; then \
       printf '%s' "$CODEX_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$' \
-      && npm install --global --prefix /opt/ai-guard-providers --ignore-scripts --no-audit --no-fund "@openai/codex@$CODEX_VERSION"; \
+      && npm install --global --prefix /opt/ai-guard-providers --ignore-scripts --omit=dev --no-audit --no-fund "@openai/codex@$CODEX_VERSION"; \
     fi \
     && if [ -n "$CLAUDE_CODE_VERSION" ]; then \
-      npm install --global --prefix /opt/ai-guard-providers --ignore-scripts --no-audit --no-fund "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"; \
+      npm install --global --prefix /opt/ai-guard-providers --ignore-scripts --omit=dev --no-audit --no-fund "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"; \
     fi \
     && npm cache clean --force
 
@@ -51,8 +54,9 @@ ARG CLAUDE_ACTIVITY_PROFILE=""
 LABEL ai-guard.image.recipe="images/worker.Dockerfile" \
     ai-guard.provider.codex.requested-version="${CODEX_VERSION}" \
     ai-guard.provider.claude-code.requested-version="${CLAUDE_CODE_VERSION}"
-RUN apt-get update \
-    && apt-get install --yes --no-install-recommends bash git python3 python3-pip python3-venv curl ca-certificates build-essential pkg-config tar coreutils findutils \
+RUN DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends bash git python3 python3-pip python3-venv curl ca-certificates build-essential pkg-config tar coreutils findutils \
+    && apt-get clean \
     && rm -rf /var/lib/apt/lists/* \
     && usermod --login agent --home /home/agent node \
     && groupmod --new-name agent node \

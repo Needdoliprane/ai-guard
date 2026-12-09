@@ -68,6 +68,7 @@ struct Gateway {
     connect_permits: Mutex<Vec<EgressConnectPermitRequestV1>>,
     observations: Mutex<Vec<EgressObservationV1>>,
     revoke: Mutex<Vec<IdV1>>,
+    renew_refused: AtomicBool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -289,6 +290,12 @@ impl EgressControl for Gateway {
             if let Some(renewal) = &self.renewal {
                 renewal.requested.notify_one();
                 renewal.release.notified().await;
+            }
+            if self.renew_refused.load(Ordering::SeqCst) {
+                if let Some(renewal) = &self.renewal {
+                    renewal.answered.notify_one();
+                }
+                return Err(ControlError::Refused);
             }
             let revoke = self.revoke.lock().unwrap().clone();
             let answer = EgressRenewResponseV1 {
@@ -1456,6 +1463,8 @@ fn fixture_owner<W>(
         observations_unconfirmed: 0,
         retirement_unconfirmed: false,
         renewing: false,
+        recheck_revocation: false,
+        revocation_signalled: false,
     };
     (owner, incoming, stop, native_stop)
 }
@@ -3001,4 +3010,438 @@ async fn egress_broker_revocation_closes_the_live_upstream_socket_within_the_ren
         "the closure is observed with its revocation cause"
     );
     harness.stop.stop();
+}
+
+async fn start_channel_with_times(
+    control: Arc<dyn EgressControl>,
+    binding: EgressBindingV1,
+    upstream_port: u16,
+    times: ChannelTimes,
+) -> (
+    u16,
+    tokio::task::JoinHandle<ChannelTermination>,
+    tokio::task::JoinHandle<Result<(), channel_helper::CommonEgressHelperError>>,
+    ChannelStop,
+) {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let helper_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let (broker_end, helper_end) = tokio::io::duplex(256 * 1024);
+    let (helper_input, helper_output) = tokio::io::split(helper_end);
+    let helper = tokio::spawn(channel_helper::serve(
+        LoopbackConfig::new(helper_port).unwrap(),
+        helper_input,
+        helper_output,
+    ));
+    let lookups = Arc::new(NoLookup(AtomicUsize::new(0)));
+    let resolver = fixture_resolver(upstream_port, lookups);
+    let (stop, stopped) = ChannelStop::new();
+    let owner = tokio::spawn(run(broker_end, binding, control, resolver, times, stopped));
+    (helper_port, owner, helper, stop)
+}
+
+#[tokio::test]
+async fn egress_broker_refused_renewal_immediately_tears_down_active_tcp_tunnel() {
+    let upstream = upstream().await;
+    let control = gateway(true);
+    let times = ChannelTimes {
+        lease: Duration::from_secs(30),
+        renew_every: Duration::from_millis(100),
+        open_budget: Duration::from_secs(5),
+        connect_attempt: Duration::from_secs(2),
+    };
+    let (helper_port, owner, _helper, stop) =
+        start_channel_with_times(control.clone(), fixture_binding(), upstream.port, times).await;
+    let (mut client, response) =
+        connect(helper_port, &format!("{FIXTURE}:{}", upstream.port)).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    // Confirm the active TCP tunnel carries bidirectional traffic.
+    client.write_all(b"ping").await.unwrap();
+    let mut echoed = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut echoed))
+        .await
+        .expect("echo before refusal")
+        .unwrap();
+    assert_eq!(&echoed, b"ping");
+
+    // Authoritative 4xx refusal on renewal must tear down the live tunnel
+    // immediately rather than coasting until the 30 s lease expires.
+    let started = Instant::now();
+    control.renew_refused.store(true, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(3), upstream.closed.notified())
+        .await
+        .expect("refused renewal must close the active upstream socket promptly");
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut rest)).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "teardown took {:?}, expected well before 30 s lease",
+        started.elapsed()
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut recorded = false;
+    while !recorded && Instant::now() < deadline {
+        recorded = control.observations.lock().unwrap().iter().any(|o| {
+            matches!(
+                o,
+                EgressObservationV1::Closed {
+                    reason: EgressCloseReasonV1::Revoked,
+                    ..
+                }
+            )
+        });
+        if !recorded {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    assert!(
+        recorded,
+        "refused renewal closure must be audited as EgressCloseReasonV1::Revoked"
+    );
+    stop.stop();
+    let _ = tokio::time::timeout(Duration::from_secs(5), owner).await;
+}
+
+/// Bridges loopback upstream fixture opening/observation with the REAL HTTP
+/// gateway `/api/v1/egress/renewals` endpoint and optional live
+/// `KillSwitchCoordinator` push subscription.
+struct HybridKillSwitchControl {
+    fixture: Arc<Gateway>,
+    live_http: Arc<crate::runner::egress_control::GatewayEgressControl>,
+}
+
+impl EgressControl for HybridKillSwitchControl {
+    fn open_channel(
+        &self,
+        request: EgressChannelOpeningRequestV1,
+    ) -> ControlFuture<'_, EgressChannelOpeningReceiptV1> {
+        self.fixture.open_channel(request)
+    }
+
+    fn decide(&self, request: EgressDecideRequestV1) -> ControlFuture<'_, EgressDecisionV1> {
+        self.fixture.decide(request)
+    }
+
+    fn issue_connect_permit(
+        &self,
+        request: EgressConnectPermitRequestV1,
+    ) -> ControlFuture<'_, EgressConnectPermitReceiptV1> {
+        self.fixture.issue_connect_permit(request)
+    }
+
+    fn observe(&self, request: EgressObserveRequestV1) -> ControlFuture<'_, ()> {
+        self.fixture.observe(request)
+    }
+
+    fn renew(&self, request: EgressRenewRequestV1) -> ControlFuture<'_, EgressRenewResponseV1> {
+        self.live_http.renew(request)
+    }
+
+    fn watch_revocation(&self, binding: &EgressBindingV1) -> ControlFuture<'_, ()> {
+        self.live_http.watch_revocation(binding)
+    }
+}
+
+#[tokio::test]
+async fn egress_broker_kill_switch_revocation_tears_down_active_tcp_tunnel_promptly_and_isolates_tenants()
+ {
+    use crate::{
+        api::{GatewayState, TenantGateway, gateway_router},
+        audit::Store,
+        guard_v1::{
+            CONTRACT_V1_1,
+            policy::{GuardV1Config, GuardV1PolicyRules, GuardV1TenantConfig},
+        },
+        policy::Policy,
+        redaction::Redactor,
+        runner::{AuditClient, egress_control::GatewayEgressControl},
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use uuid::Uuid;
+
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let store_a = Arc::new(
+        Store::open_for_tenant(
+            &dir.path().join("tenant-a.sqlite"),
+            "tenant-a",
+            Redactor::new(vec![]),
+            10_000,
+        )
+        .unwrap(),
+    );
+    let store_b = Arc::new(
+        Store::open_for_tenant(
+            &dir.path().join("tenant-b.sqlite"),
+            "tenant-b",
+            Redactor::new(vec![]),
+            10_000,
+        )
+        .unwrap(),
+    );
+    let runner_a = format!("runner-a-{}", IdV1::random().as_str());
+    let viewer_a = format!("viewer-a-{}", IdV1::random().as_str());
+    let runner_b = format!("runner-b-{}", IdV1::random().as_str());
+    let viewer_b = format!("viewer-b-{}", IdV1::random().as_str());
+
+    let mut guard_cfg = GuardV1Config::default();
+    for tenant in ["tenant-a", "tenant-b"] {
+        guard_cfg.tenants.insert(
+            tenant.into(),
+            GuardV1TenantConfig {
+                hmac_key: Some(
+                    format!("{tenant}-egress-kill-switch-hmac-key-0123456").into_bytes(),
+                ),
+                runner_token: None,
+                viewer_token: None,
+                mtls_allowed_identities: Vec::new(),
+                rules: GuardV1PolicyRules::default(),
+            },
+        );
+    }
+    let state = GatewayState::for_tenants(
+        vec![
+            TenantGateway {
+                tenant_id: "tenant-a".into(),
+                store: store_a,
+                runner_token: runner_a.clone(),
+                viewer_token: viewer_a,
+            },
+            TenantGateway {
+                tenant_id: "tenant-b".into(),
+                store: store_b,
+                runner_token: runner_b.clone(),
+                viewer_token: viewer_b,
+            },
+        ],
+        Policy::default(),
+        None,
+        Redactor::new(vec![]),
+    )
+    .unwrap()
+    .with_guard_v1(guard_cfg)
+    .unwrap();
+    let kill_switch = Arc::clone(state.kill_switch());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let router = gateway_router(state);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    // Case 1 (push watch): 30 s lease AND 30 s renew_every — only the live
+    // KillSwitchCoordinator watch + immediate gateway renewal can close Tenant A's
+    // active TCP tunnel promptly after `POST /v1/revocations`, while Tenant B stays open.
+    let mission_a = Uuid::new_v4();
+    let mission_b = Uuid::new_v4();
+    let binding_a = EgressBindingV1 {
+        session_id: mission_a.to_string(),
+        worker_id: format!("worker-a-{mission_a}"),
+        attempt_id: Uuid::new_v4().to_string(),
+        channel_id: IdV1::random(),
+        epoch: 1,
+        context_digest: DigestV1::of(b"tenant-a active tunnel"),
+    };
+    let binding_b = EgressBindingV1 {
+        session_id: mission_b.to_string(),
+        worker_id: format!("worker-b-{mission_b}"),
+        attempt_id: Uuid::new_v4().to_string(),
+        channel_id: IdV1::random(),
+        epoch: 1,
+        context_digest: DigestV1::of(b"tenant-b active tunnel"),
+    };
+
+    let upstream_a = upstream().await;
+    let upstream_b = upstream().await;
+    let fixture_a = gateway(true);
+    let fixture_b = gateway(true);
+    let control_a = Arc::new(HybridKillSwitchControl {
+        fixture: fixture_a.clone(),
+        live_http: Arc::new(
+            GatewayEgressControl::new(AuditClient::new(&origin, &runner_a).unwrap())
+                .with_kill_switch("tenant-a", Arc::clone(&kill_switch)),
+        ),
+    });
+    let control_b = Arc::new(HybridKillSwitchControl {
+        fixture: fixture_b.clone(),
+        live_http: Arc::new(
+            GatewayEgressControl::new(AuditClient::new(&origin, &runner_b).unwrap())
+                .with_kill_switch("tenant-b", Arc::clone(&kill_switch)),
+        ),
+    });
+    let long_times = ChannelTimes {
+        lease: Duration::from_secs(30),
+        renew_every: Duration::from_secs(30),
+        open_budget: Duration::from_secs(5),
+        connect_attempt: Duration::from_secs(2),
+    };
+    let (port_a, owner_a, _helper_a, stop_a) =
+        start_channel_with_times(control_a, binding_a, upstream_a.port, long_times).await;
+    let (port_b, owner_b, _helper_b, stop_b) =
+        start_channel_with_times(control_b, binding_b, upstream_b.port, long_times).await;
+
+    let (mut client_a, resp_a) = connect(port_a, &format!("{FIXTURE}:{}", upstream_a.port)).await;
+    assert!(resp_a.starts_with("HTTP/1.1 200"), "{resp_a}");
+    let (mut client_b, resp_b) = connect(port_b, &format!("{FIXTURE}:{}", upstream_b.port)).await;
+    assert!(resp_b.starts_with("HTTP/1.1 200"), "{resp_b}");
+
+    // Confirm both active TCP tunnels forward live bytes before revocation.
+    client_a.write_all(b"live-a").await.unwrap();
+    let mut buf_a = [0u8; 6];
+    tokio::time::timeout(Duration::from_secs(2), client_a.read_exact(&mut buf_a))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf_a, b"live-a");
+
+    client_b.write_all(b"live-b").await.unwrap();
+    let mut buf_b = [0u8; 6];
+    tokio::time::timeout(Duration::from_secs(2), client_b.read_exact(&mut buf_b))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf_b, b"live-b");
+
+    // Fire real HTTP `POST /v1/revocations` for Tenant A's mission.
+    let http = reqwest::Client::new();
+    let started = Instant::now();
+    let rev_resp = http
+        .post(format!("{origin}/v1/revocations"))
+        .bearer_auth(&runner_a)
+        .header("x-unleash-guard-contract", CONTRACT_V1_1)
+        .json(&serde_json::json!({
+            "schema_version": CONTRACT_V1_1,
+            "request_id": format!("req-{}", Uuid::new_v4()),
+            "revocation_id": format!("rev-egress-{}", Uuid::new_v4().simple()),
+            "subject_kind": "mission",
+            "subject_key": format!("mission:{mission_a}"),
+            "scope": "global",
+            "reason": "p2_active_tunnel_kill_switch",
+            "revision": 1,
+            "actor_id": "user:secops"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev_resp.status(), reqwest::StatusCode::OK);
+
+    // Tenant A's active TCP tunnel must close immediately (far below 30 s lease & 30 s renew).
+    tokio::time::timeout(Duration::from_secs(3), upstream_a.closed.notified())
+        .await
+        .expect("POST /v1/revocations must promptly tear down Tenant A's active TCP tunnel");
+    let mut rest_a = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), client_a.read_to_end(&mut rest_a)).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "push revocation teardown took {:?}, expected prompt teardown",
+        started.elapsed()
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut observed_revoked = false;
+    while !observed_revoked && Instant::now() < deadline {
+        observed_revoked = fixture_a.observations.lock().unwrap().iter().any(|o| {
+            matches!(
+                o,
+                EgressObservationV1::Closed {
+                    reason: EgressCloseReasonV1::Revoked,
+                    ..
+                }
+            )
+        });
+        if !observed_revoked {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    assert!(
+        observed_revoked,
+        "Tenant A tunnel teardown must be observed with EgressCloseReasonV1::Revoked"
+    );
+
+    // Tenant B's active TCP tunnel MUST remain completely unaffected.
+    client_b.write_all(b"keep-b").await.unwrap();
+    let mut buf_b2 = [0u8; 6];
+    tokio::time::timeout(Duration::from_secs(2), client_b.read_exact(&mut buf_b2))
+        .await
+        .expect("Tenant B active tunnel must stay open after Tenant A revocation")
+        .unwrap();
+    assert_eq!(&buf_b2, b"keep-b");
+
+    // Case 2 (separate-process periodic renewal without push): revoke Tenant B
+    // via tenant-wide `POST /v1/revocations` and confirm a channel with NO
+    // in-process KillSwitchCoordinator closes promptly on its periodic renewal
+    // well before the 30 s lease expires.
+    let upstream_b2 = upstream().await;
+    let fixture_b2 = gateway(true);
+    let binding_b2 = EgressBindingV1 {
+        session_id: Uuid::new_v4().to_string(),
+        worker_id: format!("worker-b2-{}", Uuid::new_v4()),
+        attempt_id: Uuid::new_v4().to_string(),
+        channel_id: IdV1::random(),
+        epoch: 1,
+        context_digest: DigestV1::of(b"tenant-b periodic tunnel"),
+    };
+    let control_b2 = Arc::new(HybridKillSwitchControl {
+        fixture: fixture_b2.clone(),
+        live_http: Arc::new(GatewayEgressControl::new(
+            AuditClient::new(&origin, &runner_b).unwrap(),
+        )),
+    });
+    let poll_times = ChannelTimes {
+        lease: Duration::from_secs(30),
+        renew_every: Duration::from_millis(150),
+        open_budget: Duration::from_secs(5),
+        connect_attempt: Duration::from_secs(2),
+    };
+    let (port_b2, owner_b2, _helper_b2, stop_b2) =
+        start_channel_with_times(control_b2, binding_b2, upstream_b2.port, poll_times).await;
+    let (mut client_b2, resp_b2) =
+        connect(port_b2, &format!("{FIXTURE}:{}", upstream_b2.port)).await;
+    assert!(resp_b2.starts_with("HTTP/1.1 200"), "{resp_b2}");
+    client_b2.write_all(b"poll-b").await.unwrap();
+    let mut buf_b2_echo = [0u8; 6];
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        client_b2.read_exact(&mut buf_b2_echo),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(&buf_b2_echo, b"poll-b");
+
+    let started_b2 = Instant::now();
+    let rev_b_resp = http
+        .post(format!("{origin}/v1/revocations"))
+        .bearer_auth(&runner_b)
+        .header("x-unleash-guard-contract", CONTRACT_V1_1)
+        .json(&serde_json::json!({
+            "schema_version": CONTRACT_V1_1,
+            "request_id": format!("req-{}", Uuid::new_v4()),
+            "revocation_id": format!("rev-tenant-b-{}", Uuid::new_v4().simple()),
+            "subject_kind": "tenant",
+            "subject_key": "tenant:tenant-b",
+            "scope": "global",
+            "reason": "p2_tenant_kill_switch",
+            "revision": 1,
+            "actor_id": "user:secops"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev_b_resp.status(), reqwest::StatusCode::OK);
+
+    tokio::time::timeout(Duration::from_secs(3), upstream_b2.closed.notified())
+        .await
+        .expect("tenant-wide POST /v1/revocations must tear down separate-process active tunnel");
+    assert!(started_b2.elapsed() < Duration::from_secs(3));
+
+    stop_a.stop();
+    stop_b.stop();
+    stop_b2.stop();
+    let _ = tokio::time::timeout(Duration::from_secs(5), owner_a).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), owner_b).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), owner_b2).await;
+    server.abort();
 }

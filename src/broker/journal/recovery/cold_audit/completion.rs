@@ -196,8 +196,8 @@ fn complete_with_mode(
         .collect::<JournalResult<Vec<_>>>()?;
     let outbox = BrokerCheckpointV4::new(outbox.lifecycle().clone(), events)?;
     let next = match metadata.checkpoint.retirement() {
-        Some(retirement) => LoadedCheckpoint::V5(retirement.with_outbox(outbox)?),
-        None => LoadedCheckpoint::V4(outbox),
+        Some(retirement) => LoadedCheckpoint::v5(retirement.with_outbox(outbox)?),
+        None => LoadedCheckpoint::v4(outbox),
     };
     confirmed::context_checkpoint_with_launch(
         &journal.core.scope,

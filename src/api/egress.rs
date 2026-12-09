@@ -183,15 +183,24 @@ async fn renew(
     RunnerIdentity(tenant): RunnerIdentity,
     Json(request): Json<EgressRenewRequestV1>,
 ) -> ApiResult<Json<EgressRenewResponseV1>> {
+    if request.version != 1 || request.decisions.len() > 16 {
+        return Err(invalid_request(StatusCode::BAD_REQUEST));
+    }
     if state.kill_switch().is_egress_revoked(
         &tenant.tenant_id,
         &request.binding.session_id,
         &request.binding.worker_id,
         Some(&request.binding.attempt_id),
     ) {
+        let mut seen = HashSet::new();
+        let revoked = request
+            .decisions
+            .into_iter()
+            .filter(|id| seen.insert(id.clone()))
+            .collect();
         return Ok(Json(EgressRenewResponseV1 {
             version: 1,
-            revoked: request.decisions,
+            revoked,
             expired: Vec::new(),
         }));
     }

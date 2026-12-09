@@ -11,24 +11,83 @@ use crate::{
     broker::egress_owner::channel::{ControlError, ControlFuture, EgressControl},
     broker_registry::owned_execution::OwnedBrokerExecutionOperationV1 as Member,
     control::egress_decision::{
-        EgressChannelOpeningReceiptV1, EgressChannelOpeningRequestV1, EgressConnectPermitReceiptV1,
-        EgressConnectPermitRequestV1, EgressDecideRequestV1, EgressDecisionV1,
-        EgressObserveRequestV1, EgressReceiptV1, EgressRenewRequestV1, EgressRenewResponseV1,
+        EgressBindingV1, EgressChannelOpeningReceiptV1, EgressChannelOpeningRequestV1,
+        EgressConnectPermitReceiptV1, EgressConnectPermitRequestV1, EgressDecideRequestV1,
+        EgressDecisionV1, EgressObserveRequestV1, EgressReceiptV1, EgressRenewRequestV1,
+        EgressRenewResponseV1,
     },
     egress::ids::DigestV1,
+    guard_v1::kill_switch::KillSwitchCoordinator,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::sync::Arc;
 
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
+#[derive(Clone)]
+struct KillSwitchWatch {
+    tenant_id: String,
+    coordinator: Arc<KillSwitchCoordinator>,
+}
+
+impl KillSwitchWatch {
+    fn watch(&self, binding: &EgressBindingV1) -> ControlFuture<'_, ()> {
+        let tenant_id = self.tenant_id.clone();
+        let coordinator = Arc::clone(&self.coordinator);
+        let session_id = binding.session_id.clone();
+        let worker_id = binding.worker_id.clone();
+        let attempt_id = binding.attempt_id.clone();
+        Box::pin(async move {
+            let mut rx = coordinator.subscribe();
+            if coordinator.is_egress_revoked(&tenant_id, &session_id, &worker_id, Some(&attempt_id))
+            {
+                return Ok(());
+            }
+            loop {
+                match rx.recv().await {
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if coordinator.is_egress_revoked(
+                            &tenant_id,
+                            &session_id,
+                            &worker_id,
+                            Some(&attempt_id),
+                        ) {
+                            return Ok(());
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return Err(ControlError::Unavailable);
+                    }
+                }
+            }
+        })
+    }
+}
+
 pub(crate) struct GatewayEgressControl {
     client: AuditClient,
+    kill_switch: Option<KillSwitchWatch>,
 }
 
 impl GatewayEgressControl {
     pub(crate) fn new(client: AuditClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            kill_switch: None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_kill_switch(
+        mut self,
+        tenant_id: impl Into<String>,
+        coordinator: Arc<KillSwitchCoordinator>,
+    ) -> Self {
+        self.kill_switch = Some(KillSwitchWatch {
+            tenant_id: tenant_id.into(),
+            coordinator,
+        });
+        self
     }
 
     async fn post<B: Serialize + Sync, R>(
@@ -134,17 +193,40 @@ impl EgressControl for GatewayEgressControl {
                 .await
         })
     }
+    fn watch_revocation(&self, binding: &EgressBindingV1) -> ControlFuture<'_, ()> {
+        match &self.kill_switch {
+            Some(watch) => watch.watch(binding),
+            None => Box::pin(std::future::pending()),
+        }
+    }
 }
 
 /// Native owned broker adapter for the egress channel over
 /// `broker_execution_owned_v1`, carrying only the broker's enrolled binding.
 pub(crate) struct OwnedEgressControl {
     client: Arc<OwnedExecutionClient>,
+    kill_switch: Option<KillSwitchWatch>,
 }
 
 impl OwnedEgressControl {
     pub(crate) fn new(client: Arc<OwnedExecutionClient>) -> Self {
-        Self { client }
+        Self {
+            client,
+            kill_switch: None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_kill_switch(
+        mut self,
+        tenant_id: impl Into<String>,
+        coordinator: Arc<KillSwitchCoordinator>,
+    ) -> Self {
+        self.kill_switch = Some(KillSwitchWatch {
+            tenant_id: tenant_id.into(),
+            coordinator,
+        });
+        self
     }
 
     fn map_error(error: anyhow::Error) -> ControlError {
@@ -231,6 +313,13 @@ impl EgressControl for OwnedEgressControl {
                 .await
                 .map_err(Self::map_error)
         })
+    }
+
+    fn watch_revocation(&self, binding: &EgressBindingV1) -> ControlFuture<'_, ()> {
+        match &self.kill_switch {
+            Some(watch) => watch.watch(binding),
+            None => Box::pin(std::future::pending()),
+        }
     }
 }
 

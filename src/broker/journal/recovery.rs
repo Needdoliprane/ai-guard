@@ -922,16 +922,16 @@ impl StopJournal {
         )?;
         let lifecycle = BrokerCheckpointV3::new(broker, commands)?;
         let next = if let Some(cp) = metadata.checkpoint.retirement() {
-            LoadedCheckpoint::V5(cp.with_outbox(BrokerCheckpointV4::new(
+            LoadedCheckpoint::v5(cp.with_outbox(BrokerCheckpointV4::new(
                 lifecycle,
                 cp.outbox().events().to_vec(),
             )?)?)
         } else {
             match metadata.checkpoint.outbox() {
                 Some(cp) => {
-                    LoadedCheckpoint::V4(BrokerCheckpointV4::new(lifecycle, cp.events().to_vec())?)
+                    LoadedCheckpoint::v4(BrokerCheckpointV4::new(lifecycle, cp.events().to_vec())?)
                 }
-                None => LoadedCheckpoint::V3(lifecycle),
+                None => LoadedCheckpoint::v3(lifecycle),
             }
         };
         // The only mutable field is the appended Cancel. Canonical inner data
@@ -1041,7 +1041,7 @@ impl StopJournal {
         }
         let publication =
             retirement::PublicationBudget::retirement_final(operation, current, &next, verified)?;
-        let next = LoadedCheckpoint::V5(next);
+        let next = LoadedCheckpoint::v5(next);
         confirmed::context_checkpoint_with_launch(
             &self.core.scope,
             &self.core.control,
@@ -1173,7 +1173,7 @@ impl StopJournal {
         if canonical(current)? != canonical(&next)? {
             let publication =
                 retirement::PublicationBudget::retirement_ack(operation, current, &next, &ids)?;
-            let next = LoadedCheckpoint::V5(next);
+            let next = LoadedCheckpoint::v5(next);
             confirmed::context_checkpoint_with_launch(
                 &self.core.scope,
                 &self.core.control,
