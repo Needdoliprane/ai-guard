@@ -50,7 +50,7 @@ Chaque credential déclaré dans `--aifm-config` doit correspondre exactement au
 |---|---|---|
 | `read` (`Read`) | `GET /policy-revisions/{revision}`, `GET /policy-activations/{operation_id}`, `GET /policy-observation`, `GET /mission-operations/{operation_id}`, `GET /missions/{mission_id}/admission`, `GET /warm-pool/status` | Aucune écriture/activation de politique ; aucune soumission, annulation, suspension, reprise, suppression de mission ; aucune opération de mutation warm-pool ni évaluation egress |
 | `policy_admin` (`PolicyAdmin`) | `PUT /policy-revisions/{revision}`, `GET /policy-revisions/{revision}`, `POST /policy-activations`, `GET /policy-activations/{operation_id}`, `GET /policy-observation` | Aucune lecture/admission/soumission/annulation/suppression de mission ; aucun accès warm-pool ni évaluation egress ; **ne modifie jamais `--policy` humain** |
-| `mission_operator` (`MissionOperator`) | `GET /policy-observation`, `POST /mission-operations`, `GET /mission-operations/{operation_id}`, `GET /missions/{mission_id}/admission`, `POST /mission-operations/{operation_id}/cancel`, `POST /mission-operations/{operation_id}/remove`, `POST /mission-operations/{operation_id}/suspend`, `POST /mission-operations/{operation_id}/resume`, `GET /warm-pool/status`, `POST /warm-pool/pods`, `POST /warm-pool/pods/{pod_uid}/assign`, `POST /warm-pool/pods/{pod_uid}/terminate`, `POST /egress/browser-evaluate`, `POST /egress/c12-evaluate` | Aucune lecture/écriture de révision ni d'activation de politique |
+| `mission_operator` (`MissionOperator`) | `GET /policy-observation`, `POST /mission-operations`, `GET /mission-operations/{operation_id}`, `GET /missions/{mission_id}/admission`, `POST /mission-operations/{operation_id}/cancel`, `POST /mission-operations/{operation_id}/remove`, `POST /mission-operations/{operation_id}/suspend-for-approval`, `POST /mission-operations/{operation_id}/resume`, `GET /warm-pool/status`, `POST /warm-pool/virgin-pods`, `POST /warm-pool/claim`, `POST /warm-pool/pods/{pod_uid}/terminate`, `POST /egress/browser-evaluate`, `POST /egress/c12-evaluate` | Aucune lecture/écriture de révision ni d'activation de politique |
 
 ### Règles de frontière de confiance
 
@@ -77,12 +77,12 @@ Les **18** routes ci-dessous (**10** socles `AIFM-023` + **8** extensions `ADR 0
 | 8 | `GET /missions/{mission_id}/admission` | `read`, `mission_operator` | (aucun) -> `ai-guard.mission-admission.v1` | `200`, `400`, `403`, `404`, `503` |
 | 9 | `POST /mission-operations/{operation_id}/cancel` | `mission_operator` | `ai-guard.mission-cancel-request.v1` -> `ai-guard.mission-observation.v1` | `202`, `200` (rejeu), `400`, `403`, `404`, `409`, `503` |
 | 10 | `POST /mission-operations/{operation_id}/remove` | `mission_operator` | `ai-guard.mission-remove-request.v1` -> `ai-guard.mission-observation.v1` | `202`, `200` (rejeu), `400`, `403`, `404`, `409`, `503` |
-| 11 | `POST /mission-operations/{operation_id}/suspend` | `mission_operator` | `ai-guard.mission-suspend-request.v1` -> `ai-guard.mission-observation.v1` | `202`, `200` (rejeu), `400`, `403`, `404`, `409`, `503` |
+| 11 | `POST /mission-operations/{operation_id}/suspend-for-approval` | `mission_operator` | `ai-guard.mission-suspend-for-approval-request.v1` -> `ai-guard.mission-observation.v1` | `202`, `200` (rejeu), `400`, `403`, `404`, `409`, `503` |
 | 12 | `POST /mission-operations/{operation_id}/resume` | `mission_operator` | `ai-guard.mission-resume-request.v1` -> `ai-guard.mission-observation.v1` | `202`, `200` (rejeu), `400`, `403`, `404`, `409`, `503` |
 | 13 | `GET /warm-pool/status` | `read`, `mission_operator` | (aucun) -> `WarmPoolStatusSnapshotV1` | `200`, `400`, `403`, `503` |
-| 14 | `POST /warm-pool/pods` | `mission_operator` | `WarmPoolRegisterRequestV1` -> `WarmPoolPodReceiptV1` | `201`, `200` (rejeu), `400`, `403`, `409`, `429`, `503` |
-| 15 | `POST /warm-pool/pods/{pod_uid}/assign` | `mission_operator` | `WarmPoolAssignRequestV1` -> `WarmPoolAssignReceiptV1` | `200`, `400`, `403`, `404`, `409`, `503` |
-| 16 | `POST /warm-pool/pods/{pod_uid}/terminate` | `mission_operator` | `WarmPoolTerminateRequestV1` -> `WarmPoolTerminateReceiptV1` | `200`, `400`, `403`, `404`, `409`, `503` |
+| 14 | `POST /warm-pool/virgin-pods` | `mission_operator` | `VirginPodCandidateV1` -> `{ pod_uid, state }` | `201`, `400`, `403`, `409`, `429`, `503` |
+| 15 | `POST /warm-pool/claim` | `mission_operator` | `AttemptBindingV1` -> `WarmPoolClaimReceiptV1` | `200`, `400`, `403`, `404`, `409`, `503` |
+| 16 | `POST /warm-pool/pods/{pod_uid}/terminate` | `mission_operator` | `WarmPoolTerminateRequestV1` -> `{ pod_uid, state, destroyed_confirmed }` | `200`, `400`, `403`, `404`, `409`, `503` |
 | 17 | `POST /egress/browser-evaluate` | `mission_operator` | `BrowserEgressEvaluateRequestV1` -> `BrowserEgressDecisionV1` | `200`, `400`, `403`, `503` |
 | 18 | `POST /egress/c12-evaluate` | `mission_operator` | `C12EgressEvaluateRequestV1` -> `BrowserEgressDecisionV1` | `200`, `400`, `403`, `503` |
 
