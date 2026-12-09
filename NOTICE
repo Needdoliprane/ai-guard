@@ -18,5 +18,6 @@ Third-party components: each native release archive ships a
 THIRD-PARTY-NOTICES file generated from Cargo.lock with the license texts
 of the distributed crates, including the reviewed upstream texts listed in
 .github/third-party-license-expressions.txt. The frontend archive ships the
-Vite license under licenses/vite-LICENSE.md. See examples/third_party_notices.rs
-for the generator and its release guard.
+Vite license under licenses/vite-LICENSE.md and the bundled runtime package
+license notices under licenses/FRONTEND-THIRD-PARTY-NOTICES.txt. See
+examples/third_party_notices.rs for the native generator and its release guard.

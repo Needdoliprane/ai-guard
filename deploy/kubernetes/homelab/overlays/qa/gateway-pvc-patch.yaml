@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gateway-data
+  namespace: ai-guard
+spec:
+  # QA block CSI StorageClass contract (ext4/xfs/btrfs POSIX-ACL, ReadWriteOnce).
+  # NEVER omit storageClassName and NEVER point to truenas-nfs-qa (NFS 0x6969 is
+  # refused fail-closed by src/control_fs.rs). Update to the validated QA block
+  # StorageClass (e.g. from `kubectl --context qa get storageclass`) before apply.
+  storageClassName: ai-guard-block-rwo

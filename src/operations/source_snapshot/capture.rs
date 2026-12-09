@@ -264,7 +264,7 @@ impl Scope {
                         || length >= 3
                             && named(0, "front")
                             && named(1, "src")
-                            && (ends(".ts") || ends(".css"))
+                            && (ends(".ts") || ends(".tsx") || ends(".css"))
                         || length == 3
                             && named(0, "front")
                             && named(1, "public")

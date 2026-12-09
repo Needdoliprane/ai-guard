@@ -111,7 +111,11 @@ fn verify_members(archive: &Path, root: &str, target: &str, native_bins: &str) -
             MAX_METADATA_DECOMPRESSED_BYTES
         }
         "frontend" => {
-            required.extend(["index.html", "licenses/vite-LICENSE.md"]);
+            required.extend([
+                "index.html",
+                "licenses/vite-LICENSE.md",
+                "licenses/FRONTEND-THIRD-PARTY-NOTICES.txt",
+            ]);
             MAX_FRONTEND_DECOMPRESSED_BYTES
         }
         "x86_64-unknown-linux-gnu"

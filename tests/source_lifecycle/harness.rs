@@ -438,18 +438,19 @@ pub const REQUIRED: [&str; 22] = [
     "front/tsconfig.json",
     "front/vite.config.ts",
     "front/index.html",
-    "front/src/main.ts",
-    "front/src/style.css",
+    "front/src/main.tsx",
+    "front/src/styles/app.css",
     "front/public/favicon.svg",
     "front/public/favicon.ico",
     "front/public/apple-touch-icon.png",
     "policies/default.json",
 ];
 /// Further files the build allowlist (`.dockerignore`) admits.
-pub const ADMITTED: [&str; 6] = [
+pub const ADMITTED: [&str; 7] = [
     "src/bin/ai-guard-relay.rs",
     "src/nested/secrets/extra.rs",
     "front/src/views/extra.ts",
+    "front/src/views/extra.tsx",
     "front/src/theme/extra.css",
     "policies/extra.json",
     "images/extra.Dockerfile",

@@ -326,11 +326,16 @@ fn frontend(with_vite: bool) -> Vec<Member<'static>> {
             mode: 0o644,
         });
     }
+    members.push(Member {
+        path: "licenses/FRONTEND-THIRD-PARTY-NOTICES.txt",
+        content: "ai-guard frontend bundled runtime third-party notices\n",
+        mode: 0o644,
+    });
     members
 }
 
 #[test]
-fn frontend_archive_keeps_its_vite_attribution_requirement() {
+fn frontend_archive_keeps_its_vite_and_runtime_notices_requirements() {
     let dir = tempfile::tempdir().unwrap();
     let root = format!("ai-guard-{TAG}-frontend");
     let green = archive(&dir.path().join("green"), &root, &frontend(true));
@@ -340,6 +345,14 @@ fn frontend_archive_keeps_its_vite_attribution_requirement() {
     assert!(
         !ok && output.contains("vite-LICENSE.md"),
         "missing Vite licence accepted: {output}"
+    );
+    let mut without_notices = frontend(true);
+    without_notices.retain(|m| m.path != "licenses/FRONTEND-THIRD-PARTY-NOTICES.txt");
+    let red_notices = archive(&dir.path().join("red-notices"), &root, &without_notices);
+    let (ok, output) = check(&red_notices, &root, "frontend");
+    assert!(
+        !ok && output.contains("FRONTEND-THIRD-PARTY-NOTICES.txt"),
+        "missing frontend third-party notices accepted: {output}"
     );
 }
 

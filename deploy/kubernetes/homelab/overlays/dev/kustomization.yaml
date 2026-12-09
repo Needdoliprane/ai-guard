@@ -5,6 +5,8 @@ resources:
   - ../../base
 components:
   - ../../components/interconnect-aifm-guardport
+patches:
+  - path: gateway-pvc-patch.yaml
 images:
   - name: ghcr.io/needdoliprane/ai-guard-control
     newName: ghcr.io/needdoliprane/ai-guard-control

@@ -8,6 +8,7 @@ components:
 patches:
   - path: dashboard-patch.yaml
   - path: ingress-patch.yaml
+  - path: gateway-pvc-patch.yaml
 images:
   - name: ghcr.io/needdoliprane/ai-guard-control
     newName: ghcr.io/needdoliprane/ai-guard-control

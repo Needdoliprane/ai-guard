@@ -162,12 +162,8 @@ impl PersistentSessionHttpService {
                 "missing session execution capability for checkpoint".into(),
             ));
         }
-        self.manager.checkpoint_session(
-            session_id,
-            &caller.tenant_id,
-            &caller.principal_id,
-            now_ms,
-        )
+        self.manager
+            .checkpoint_session(session_id, &caller.tenant_id, &caller.principal_id, now_ms)
     }
 
     pub fn detach(
@@ -201,12 +197,8 @@ impl PersistentSessionHttpService {
         session_id: Uuid,
         now_ms: i64,
     ) -> Result<PersistentSessionRecordV1, PersistentSessionError> {
-        self.manager.get_session_status(
-            session_id,
-            &caller.tenant_id,
-            &caller.principal_id,
-            now_ms,
-        )
+        self.manager
+            .get_session_status(session_id, &caller.tenant_id, &caller.principal_id, now_ms)
     }
 
     pub fn list(
@@ -305,12 +297,8 @@ impl PersistentSessionHttpService {
             PersistentSessionError::QuotaExceeded(_) => {
                 (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
             }
-            PersistentSessionError::InvalidState { .. } => {
-                (StatusCode::CONFLICT, "invalid_state")
-            }
-            PersistentSessionError::SessionRevoked(_) => {
-                (StatusCode::FORBIDDEN, "session_revoked")
-            }
+            PersistentSessionError::InvalidState { .. } => (StatusCode::CONFLICT, "invalid_state"),
+            PersistentSessionError::SessionRevoked(_) => (StatusCode::FORBIDDEN, "session_revoked"),
             PersistentSessionError::SessionExpired(_) => (StatusCode::GONE, "session_expired"),
             PersistentSessionError::Runtime(_) => (StatusCode::BAD_GATEWAY, "runtime_error"),
             PersistentSessionError::Store(_) => {

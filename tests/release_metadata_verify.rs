@@ -572,7 +572,7 @@ fn one_changed_byte_in_a_bound_input_is_refused_with_its_category() {
     );
 
     let required = source_copy(&published, "required");
-    fs::remove_file(required.join("front/src/style.css")).expect("SETUP");
+    fs::remove_file(required.join("front/src/styles/app.css")).expect("SETUP");
     let outcome = scenario.verify(&required, &published.manifest, &all);
     assert_unverified(&outcome, "--source", "a removed required file");
 

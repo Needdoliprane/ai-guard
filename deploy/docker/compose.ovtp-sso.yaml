@@ -10,10 +10,14 @@
 #   real Keycloak subject UUIDs and `ovtp_ops_public_ca` PEM):
 #     docker compose -f deploy/docker/compose.ovtp-sso.yaml --profile sso-prepare \
 #       run --rm -T setup < /path/to/manifest.json
-# - Step 2 (start with HTTPS TLS termination on https://127.0.0.1:18444 for strict
-#   `OidcTransportModeV1::HttpsOnly` browser login — see `compose.ovtp-sso-tls-jev.yaml`):
+# - Step 2a (start with HTTPS TLS termination on https://127.0.0.1:18444 + deterministic
+#   `rust-rules` engine, zero TypeSafe API key or internet egress — `compose.ovtp-sso-tls.yaml`):
 #     docker compose -f deploy/docker/compose.ovtp-sso.yaml \
-#       -f deploy/docker/compose.ovtp-sso-tls-jev.yaml up -d --wait
+#       -f deploy/docker/compose.ovtp-sso-tls.yaml -p ai-guard-live up -d --wait
+# - Step 2b (start with HTTPS TLS termination + real TypeSafe Jev `jev-latest` —
+#   requires `jev_secret_vol`, see `compose.ovtp-sso-tls-jev.yaml`):
+#     docker compose -f deploy/docker/compose.ovtp-sso.yaml \
+#       -f deploy/docker/compose.ovtp-sso-tls-jev.yaml -p ai-guard-live up -d --wait
 
 name: ai-guard-ovtp
 services:

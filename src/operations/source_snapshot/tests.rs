@@ -43,7 +43,7 @@ const DOCKERIGNORE: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "
 const COMPOSE_FILE: &str = "deploy/docker/compose.yaml";
 
 /// Build inputs of the synthetic source.
-const INPUTS: [&str; 29] = [
+const INPUTS: [&str; 30] = [
     ".dockerignore",
     "Cargo.toml",
     "Cargo.lock",
@@ -64,9 +64,10 @@ const INPUTS: [&str; 29] = [
     "front/tsconfig.json",
     "front/vite.config.ts",
     "front/index.html",
-    "front/src/main.ts",
-    "front/src/style.css",
+    "front/src/main.tsx",
+    "front/src/styles/app.css",
     "front/src/views/extra.ts",
+    "front/src/views/extra.tsx",
     "front/src/theme/extra.css",
     "front/public/favicon.svg",
     "front/public/favicon.ico",

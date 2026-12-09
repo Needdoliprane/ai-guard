@@ -836,10 +836,7 @@ impl PersistentSessionManager {
 
     /// Attach a durable [`PersistentRevocationSource`] consulted fail-closed before every
     /// `create`, `exec`, and `attach`.
-    pub fn with_revocation_source(
-        mut self,
-        source: Arc<dyn PersistentRevocationSource>,
-    ) -> Self {
+    pub fn with_revocation_source(mut self, source: Arc<dyn PersistentRevocationSource>) -> Self {
         self.revocation_source = Some(source);
         self
     }
@@ -854,11 +851,7 @@ impl PersistentSessionManager {
 
     /// Number of queued revocation closure & scope-persistence events waiting for SQLite recovery.
     pub fn pending_audit_debt_len(&self) -> usize {
-        let session_debt = self
-            .audit_debt
-            .lock()
-            .map(|guard| guard.len())
-            .unwrap_or(0);
+        let session_debt = self.audit_debt.lock().map(|guard| guard.len()).unwrap_or(0);
         let scope_debt = self
             .scope_revocation_debt
             .lock()
@@ -1181,9 +1174,10 @@ impl PersistentSessionManager {
             now_ms,
         )?;
 
-        let tenant_ckpt_dir = self
-            .checkpoint_dir
-            .join(format!("tenant-{}", short_sha256_hex(rec.tenant_id.as_bytes())));
+        let tenant_ckpt_dir = self.checkpoint_dir.join(format!(
+            "tenant-{}",
+            short_sha256_hex(rec.tenant_id.as_bytes())
+        ));
         ensure_private_dir(&tenant_ckpt_dir)?;
         let archive_path =
             tenant_ckpt_dir.join(format!("ckpt-{}-{generation}.tar.gz", session_id.simple()));
@@ -1799,7 +1793,8 @@ impl PersistentSessionManager {
                 }
             }
 
-            let mut ticker = tokio::time::interval(config.reconcile_interval.max(Duration::from_millis(50)));
+            let mut ticker =
+                tokio::time::interval(config.reconcile_interval.max(Duration::from_millis(50)));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Consume the immediate first tick since startup reconciliation just ran.
             ticker.tick().await;
@@ -2015,7 +2010,10 @@ impl PersistentSessionManager {
         Ok(())
     }
 
-    fn remove_container_verified(&self, container_name: &str) -> Result<(), PersistentSessionError> {
+    fn remove_container_verified(
+        &self,
+        container_name: &str,
+    ) -> Result<(), PersistentSessionError> {
         let mut last_err = None;
         for attempt in 0..self.max_removal_retries {
             match self.runtime.force_remove_container(container_name) {
@@ -2597,8 +2595,16 @@ mod tests {
             Ok(())
         }
 
-        fn verify_internal_network(&self, network_name: &str) -> Result<(), PersistentSessionError> {
-            if self.internal_networks.lock().unwrap().contains(network_name) {
+        fn verify_internal_network(
+            &self,
+            network_name: &str,
+        ) -> Result<(), PersistentSessionError> {
+            if self
+                .internal_networks
+                .lock()
+                .unwrap()
+                .contains(network_name)
+            {
                 Ok(())
             } else {
                 Err(PersistentSessionError::InvalidConfig(format!(
@@ -2653,7 +2659,10 @@ mod tests {
             user_gid: u32,
             output_path: &Path,
         ) -> Result<(String, u64), PersistentSessionError> {
-            self.snapshot_uids.lock().unwrap().push((user_uid, user_gid));
+            self.snapshot_uids
+                .lock()
+                .unwrap()
+                .push((user_uid, user_gid));
             let bytes = format!("tar-snapshot:{container_name}").into_bytes();
             std::fs::write(output_path, &bytes)
                 .map_err(|e| PersistentSessionError::Runtime(e.to_string()))?;
@@ -2869,7 +2878,10 @@ mod tests {
             Err(PersistentSessionError::SessionRevoked(_))
         ));
         assert!(matches!(
-            mgr.create_session(base_req("tenant-a", "user:alice", Some(mission_id)), now + 6_500),
+            mgr.create_session(
+                base_req("tenant-a", "user:alice", Some(mission_id)),
+                now + 6_500
+            ),
             Err(PersistentSessionError::SessionRevoked(_))
         ));
 
@@ -2893,9 +2905,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("persistent_sessions.sqlite"), b"legacy").unwrap();
         let rt = Arc::new(FakeContainerRuntime::default());
-        let err = PersistentSessionManager::open(dir.path(), rt, PersistentSessionQuotaV1::default())
-            .err()
-            .expect("legacy fused store must be rejected");
+        let err =
+            PersistentSessionManager::open(dir.path(), rt, PersistentSessionQuotaV1::default())
+                .err()
+                .expect("legacy fused store must be rejected");
         assert!(err.to_string().contains("legacy fused"));
     }
 
@@ -2920,7 +2933,14 @@ mod tests {
 
         *rt.fail_remove.lock().unwrap() = true;
         let err = mgr
-            .revoke_session(rec.session_id, Some("tenant-a"), "user:secops", "test", false, now + 10)
+            .revoke_session(
+                rec.session_id,
+                Some("tenant-a"),
+                "user:secops",
+                "test",
+                false,
+                now + 10,
+            )
             .unwrap_err();
         assert!(matches!(err, PersistentSessionError::Runtime(_)));
 
@@ -2949,7 +2969,14 @@ mod tests {
         // Once runtime recovers, retry succeeds and transitions to Revoked.
         *rt.fail_remove.lock().unwrap() = false;
         let revoked = mgr
-            .revoke_session(rec.session_id, Some("tenant-a"), "user:secops", "test", false, now + 30)
+            .revoke_session(
+                rec.session_id,
+                Some("tenant-a"),
+                "user:secops",
+                "test",
+                false,
+                now + 30,
+            )
             .unwrap();
         assert_eq!(revoked.state, PersistentSessionStateV1::Revoked);
     }
@@ -2976,7 +3003,10 @@ mod tests {
             let mut req = base_req("tenant-a", "user:alice", None);
             req.guard_creds_volume = Some(bad_vol.into());
             assert!(
-                matches!(mgr.create_session(req, now), Err(PersistentSessionError::InvalidConfig(_))),
+                matches!(
+                    mgr.create_session(req, now),
+                    Err(PersistentSessionError::InvalidConfig(_))
+                ),
                 "bad volume `{bad_vol}` must be rejected"
             );
         }

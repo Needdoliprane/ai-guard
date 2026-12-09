@@ -61,9 +61,8 @@ impl PersistentSessionStore {
         }
         let tenants_dir = state_dir.join("tenants");
         ensure_private_dir(&tenants_dir)?;
-        let tenants_dir = std::fs::canonicalize(&tenants_dir).map_err(|e| {
-            PersistentSessionError::Store(format!("canonicalize tenants dir: {e}"))
-        })?;
+        let tenants_dir = std::fs::canonicalize(&tenants_dir)
+            .map_err(|e| PersistentSessionError::Store(format!("canonicalize tenants dir: {e}")))?;
 
         let store = Self {
             tenants_dir,
@@ -76,7 +75,8 @@ impl PersistentSessionStore {
     /// Deterministic isolated SQLite file path for a single tenant.
     pub fn tenant_db_path(&self, tenant_id: &str) -> PathBuf {
         let digest = hex::encode(Sha256::digest(tenant_id.as_bytes()));
-        self.tenants_dir.join(format!("tenant-{}.sqlite", &digest[..32]))
+        self.tenants_dir
+            .join(format!("tenant-{}.sqlite", &digest[..32]))
     }
 
     /// Number of currently discovered/initialized per-tenant databases.
@@ -1040,7 +1040,9 @@ impl TenantPersistentSessionStore {
         Ok(out)
     }
 
-    fn list_audit_events(&self) -> Result<Vec<PersistentSessionAuditEventV1>, PersistentSessionError> {
+    fn list_audit_events(
+        &self,
+    ) -> Result<Vec<PersistentSessionAuditEventV1>, PersistentSessionError> {
         let conn = self
             .conn
             .lock()
