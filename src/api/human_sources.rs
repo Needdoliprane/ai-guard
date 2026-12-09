@@ -1117,6 +1117,41 @@ impl OwnedHumanGateway {
         })
     }
 
+    pub(super) fn human_capabilities_snapshot(
+        &self,
+        index: usize,
+        store: &Store,
+        scope: &AuthorizedScopeV1,
+        redactor: &Redactor,
+    ) -> ApiResult<crate::audit::human::policy_tools::CapabilitiesStoreSnapshotV1> {
+        self.read(index, store, |access| {
+            store.modern_human_capabilities_snapshot(access, scope, redactor)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn human_policy_context_snapshot(
+        &self,
+        index: usize,
+        store: &Store,
+        scope: &AuthorizedScopeV1,
+        session_id: Option<&str>,
+        require_tenant_admin_egress: bool,
+        include_active_sessions: bool,
+        redactor: &Redactor,
+    ) -> ApiResult<crate::audit::human::policy_tools::PolicyToolStoreContextV1> {
+        self.read(index, store, |access| {
+            store.modern_human_policy_context_snapshot(
+                access,
+                scope,
+                session_id,
+                require_tenant_admin_egress,
+                include_active_sessions,
+                redactor,
+            )
+        })
+    }
+
     pub(super) fn profile_snapshot_display_name(
         &self,
         index: usize,
@@ -2265,6 +2300,9 @@ impl GatewayState {
             aifm: None,
             guard_v1: Arc::new(guard_v1::GuardV1Runtime::default()),
             persistent_sessions: None,
+            explicit_deployment_mode: None,
+            ai_assistant: None,
+            configured_worker_images: Arc::new(Vec::new()),
         })
     }
 }
@@ -2308,6 +2346,9 @@ pub(super) const HUMAN_GUARD_TELEMETRY_PATH: &str = "/api/v1/human/guard/telemet
 pub(super) const HUMAN_APPROVALS_PATH: &str = "/api/v1/human/approvals";
 pub(super) const HUMAN_APPROVAL_DECIDE_PATH: &str = "/api/v1/human/approvals/{approval_id}/decide";
 pub(super) const HUMAN_EGRESS_POLICIES_PATH: &str = "/api/v1/human/egress/policies";
+pub(super) const HUMAN_CAPABILITIES_PATH: &str = "/api/v1/human/capabilities";
+pub(super) const HUMAN_POLICY_SIMULATE_PATH: &str = "/api/v1/human/policy/simulate";
+pub(super) const HUMAN_POLICY_EXPLAIN_PATH: &str = "/api/v1/human/policy/explain";
 
 pub(super) fn membership_change_id<'a>(
     uri: &'a axum::http::Uri,
@@ -2330,6 +2371,7 @@ const OWNED_HUMAN_GET_PATHS: &[&str] = &[
     "/api/v1/human/admin/quota",
     "/api/v1/human/admin/usage",
     HUMAN_APPROVALS_PATH,
+    HUMAN_CAPABILITIES_PATH,
     HUMAN_EGRESS_POLICIES_PATH,
     "/api/v1/human/events",
     "/api/v1/human/events/recent",
@@ -2458,7 +2500,10 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     (HUMAN_APPROVALS_PATH, &["GET", "HEAD"]),
     (HUMAN_APPROVAL_DECIDE_PATH, &["POST"]),
     ("/api/v1/human/brokers", &["GET", "HEAD"]),
+    (HUMAN_CAPABILITIES_PATH, &["GET", "HEAD"]),
     (HUMAN_EGRESS_POLICIES_PATH, &["GET", "HEAD"]),
+    (HUMAN_POLICY_SIMULATE_PATH, &["POST"]),
+    (HUMAN_POLICY_EXPLAIN_PATH, &["POST"]),
     ("/api/v1/human/events", &["GET", "HEAD"]),
     ("/api/v1/human/events/recent", &["GET", "HEAD"]),
     (HUMAN_GUARD_TELEMETRY_PATH, &["GET", "HEAD"]),
@@ -2804,6 +2849,8 @@ pub(super) async fn route_gate(
                         | HUMAN_SESSION_STOP_PATH
                         | HUMAN_SESSION_MESSAGE_SEND_PATH
                         | HUMAN_APPROVAL_DECIDE_PATH
+                        | HUMAN_POLICY_SIMULATE_PATH
+                        | HUMAN_POLICY_EXPLAIN_PATH
                 )
             )
         || request.method() == "GET"

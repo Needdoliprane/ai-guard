@@ -137,6 +137,40 @@ fn decoder_requires_every_field_and_rejects_unknown_fields_at_each_level() {
 }
 
 #[test]
+fn deployment_mode_is_optional_validated_and_preserved() {
+    let base: serde_json::Value = serde_json::from_str(GATEWAY_STATUS).unwrap();
+    assert_eq!(
+        BuildStatusV1::from_json(&encoded(&base), Component::Gateway)
+            .unwrap()
+            .deployment_mode(),
+        None
+    );
+    for (raw, expected) in [
+        ("local_compose", DeploymentMode::LocalCompose),
+        ("enterprise", DeploymentMode::Enterprise),
+        ("kubernetes", DeploymentMode::Kubernetes),
+    ] {
+        let mut value = base.clone();
+        value["deployment_mode"] = raw.into();
+        let parsed = BuildStatusV1::from_json(&encoded(&value), Component::Gateway).unwrap();
+        assert_eq!(parsed.deployment_mode(), Some(expected));
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["deployment_mode"],
+            raw
+        );
+    }
+    for invalid in [
+        serde_json::Value::Null,
+        serde_json::json!("unknown_mode"),
+        serde_json::json!(42),
+    ] {
+        let mut value = base.clone();
+        value["deployment_mode"] = invalid;
+        assert!(BuildStatusV1::from_json(&encoded(&value), Component::Gateway).is_err());
+    }
+}
+
+#[test]
 fn decoder_requires_objects_instead_of_sequence_shaped_structs() {
     for input in [
         r#"[1,"ai-guard","0.0.1","gateway",{"id":null,"revision":null}]"#,

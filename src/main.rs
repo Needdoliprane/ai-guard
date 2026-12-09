@@ -239,6 +239,45 @@ struct GatewayArgs {
     /// Also delete a persistent session's `/workspace` volume when destroyed by a live kill-switch.
     #[arg(long, default_value_t = false, requires = "persistent_sessions_dir")]
     persistent_sessions_remove_workspace_on_kill: bool,
+    /// Adaptive deployment profile advertised by `/api/v1/status` and `/api/v1/human/capabilities`.
+    /// Defaults automatically from active configuration (`kubernetes`, `enterprise`, or `local_compose`).
+    #[arg(long, env = "AI_GUARD_DEPLOYMENT_MODE", value_parser = ["local_compose", "enterprise", "kubernetes"])]
+    deployment_mode: Option<String>,
+    /// Optional opt-in local/internal OpenAI-compatible AI policy explanation endpoint.
+    #[arg(long, env = "AI_GUARD_AI_ASSISTANT_URL")]
+    ai_assistant_url: Option<String>,
+    /// Model identifier for the optional AI policy assistant (requires `--ai-assistant-url`).
+    #[arg(
+        long,
+        env = "AI_GUARD_AI_ASSISTANT_MODEL",
+        requires = "ai_assistant_url"
+    )]
+    ai_assistant_model: Option<String>,
+    /// Optional private 0600 API key file for the AI policy assistant (requires `--ai-assistant-url`).
+    #[arg(
+        long,
+        env = "AI_GUARD_AI_ASSISTANT_KEY_FILE",
+        requires = "ai_assistant_url"
+    )]
+    ai_assistant_key_file: Option<PathBuf>,
+    /// Optional explicit public CA bundle PEM for the AI policy assistant HTTPS endpoint.
+    #[arg(
+        long,
+        env = "AI_GUARD_AI_ASSISTANT_CA_FILE",
+        requires = "ai_assistant_url"
+    )]
+    ai_assistant_ca_file: Option<PathBuf>,
+    /// Explicitly allow plain HTTP to loopback ONLY (`127.0.0.1`/`[::1]`/`localhost`) for local AI assistant.
+    #[arg(
+        long,
+        env = "AI_GUARD_AI_ASSISTANT_ALLOW_LOCAL_HTTP",
+        default_value_t = false,
+        requires = "ai_assistant_url"
+    )]
+    ai_assistant_allow_local_http: bool,
+    /// Optional operator-configured worker images advertised in `/api/v1/human/capabilities`.
+    #[arg(long, env = "AI_GUARD_WORKER_IMAGES", value_delimiter = ',')]
+    worker_images: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -363,6 +402,17 @@ struct DashboardArgs {
     /// Enable only the fixed authentication proxy for this exact public origin.
     #[arg(long)]
     oidc_web_origin: Option<String>,
+    /// Adaptive deployment profile advertised by dashboard `/api/v1/status`.
+    #[arg(long, env = "AI_GUARD_DEPLOYMENT_MODE", default_value = "local_compose", value_parser = ["local_compose", "enterprise", "kubernetes"])]
+    deployment_mode: String,
+    /// Enable dashboard proxying of `/api/v1/human/persistent-sessions*` when the gateway has
+    /// `--persistent-sessions-dir` configured. Disabled routes stay opaque `404`.
+    #[arg(
+        long,
+        env = "AI_GUARD_PERSISTENT_SESSIONS_ENABLED",
+        default_value_t = false
+    )]
+    persistent_sessions_enabled: bool,
 }
 
 #[derive(Args)]
@@ -691,6 +741,40 @@ async fn serve_owned_human_gateway(
         Some((_, _, aifm_redactor)) => redactor.union(aifm_redactor),
         None => redactor,
     };
+    let ai_assistant = match args.ai_assistant_url.as_deref() {
+        Some(endpoint) => {
+            let model = args
+                .ai_assistant_model
+                .clone()
+                .context("--ai-assistant-model is required with --ai-assistant-url")?;
+            let api_key = args
+                .ai_assistant_key_file
+                .as_deref()
+                .map(|path| read_gateway_secret_file(path, args.container_listen))
+                .transpose()?;
+            let trust = args
+                .ai_assistant_ca_file
+                .as_deref()
+                .map(JevTrust::from_ca_file)
+                .transpose()?
+                .unwrap_or_default();
+            let client =
+                api::ai_assistant::AiAssistantClient::new(api::ai_assistant::AiAssistantConfig {
+                    endpoint: endpoint.to_owned(),
+                    model,
+                    api_key,
+                    allow_local_http: args.ai_assistant_allow_local_http,
+                    trust,
+                    timeout_seconds: api::ai_assistant::DEFAULT_AI_ASSISTANT_TIMEOUT_SECONDS,
+                })?;
+            Some(client)
+        }
+        None => None,
+    };
+    let redactor = match &ai_assistant {
+        Some(client) => redactor.union(&Redactor::new(client.redaction_secrets())),
+        None => redactor,
+    };
     let public_tls = match (&args.tls_cert, &args.tls_key) {
         (Some(cert), Some(key)) => Some(
             agentsandbox::tls::ServerIdentity::from_files_with_client_ca(
@@ -726,6 +810,7 @@ async fn serve_owned_human_gateway(
         redactor,
         aifm_attachment,
         guard_v1_config,
+        ai_assistant,
         public_tls,
     )
     .await
@@ -741,6 +826,7 @@ async fn serve_prepared_owned_human_gateway(
     redactor: Redactor,
     aifm_attachment: Option<AifmAttachment>,
     guard_v1_config: Option<agentsandbox::guard_v1::policy::GuardV1Config>,
+    ai_assistant: Option<api::ai_assistant::AiAssistantClient>,
     public_tls: Option<agentsandbox::tls::ServerIdentity>,
 ) -> Result<()> {
     let policies = GatewaySessionPolicies::from_tenants(&tenants);
@@ -750,6 +836,17 @@ async fn serve_prepared_owned_human_gateway(
         .map(|tenant| tenant.tenant_id.clone())
         .collect::<Vec<_>>();
     let mut state = GatewayState::for_owned_human_sources(prepared.bundle, policy, jev, redactor)?;
+    if let Some(raw_mode) = args.deployment_mode.as_deref() {
+        let mode = agentsandbox::build_identity::DeploymentMode::from_str_checked(raw_mode)
+            .context("unsupported --deployment-mode value")?;
+        state = state.with_deployment_mode(mode);
+    }
+    if !args.worker_images.is_empty() {
+        state = state.with_worker_images(args.worker_images.clone());
+    }
+    if let Some(assistant) = ai_assistant {
+        state = state.with_ai_assistant(assistant)?;
+    }
     let aifm_banner = if let Some((aifm_service, _live_policy, aifm_redactor)) = aifm_attachment {
         let banner = (aifm_service.tenant_id(), aifm_service.installation_id());
         state = state.with_aifm(aifm_service, aifm_redactor)?;
@@ -1110,12 +1207,18 @@ async fn run(matches: clap::ArgMatches) -> Result<()> {
                 args.front_dir.join("index.html").is_file(),
                 "Front absent : exécuter npm ci && npm run build dans front/"
             );
-            let router = api::dashboard_router_with_human_mode(
+            let deployment_mode = agentsandbox::build_identity::DeploymentMode::from_str_checked(
+                &args.deployment_mode,
+            )
+            .context("unsupported --deployment-mode value")?;
+            let router = api::dashboard_router_with_options(
                 &args.upstream,
                 None,
                 args.front_dir,
                 args.oidc_web_origin,
                 true,
+                deployment_mode,
+                args.persistent_sessions_enabled,
             )?;
             let shutdown = shutdown_signal()?;
             let listener = tokio::net::TcpListener::bind(args.listen).await?;

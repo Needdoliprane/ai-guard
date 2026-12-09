@@ -875,6 +875,18 @@ pub enum WireValidationError {
     InvalidDeadline(&'static str),
 }
 
+/// Unicode bidirectional formatting controls (Trojan Source / visual audit spoofing):
+/// - `U+061C` (Arabic Letter Mark)
+/// - `U+200E..=U+200F` (LRM, RLM)
+/// - `U+202A..=U+202E` (LRE, RLE, PDF, LRO, RLO)
+/// - `U+2066..=U+2069` (LRI, RLI, FSI, PDI)
+pub fn is_forbidden_bidi_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 pub fn validate_non_empty_wire_field(
     value: &str,
     max_len: usize,
@@ -889,9 +901,12 @@ pub fn validate_non_empty_wire_field(
             "wire field exceeds maximum byte length",
         ));
     }
-    if value.chars().any(char::is_control) {
+    if value
+        .chars()
+        .any(|c| c.is_control() || is_forbidden_bidi_char(c))
+    {
         return Err(WireValidationError::InvalidRequest(
-            "control characters are forbidden in wire fields",
+            "control or bidi formatting characters are forbidden in wire fields",
         ));
     }
     Ok(())
@@ -1111,9 +1126,12 @@ fn check_no_sensitive_text_inner(value: &str, depth: usize) -> Result<(), WireVa
             "field value exceeds maximum allowed byte length",
         ));
     }
-    if value.chars().any(|c| c.is_control() && c != '\t') {
+    if value
+        .chars()
+        .any(|c| (c.is_control() && c != '\t') || is_forbidden_bidi_char(c))
+    {
         return Err(WireValidationError::InvalidRequest(
-            "forbidden control character detected",
+            "forbidden control or bidi character detected",
         ));
     }
     if has_embedded_url_userinfo(value) {
@@ -1217,10 +1235,12 @@ pub fn validate_attributes(
         }
         if key.trim().is_empty()
             || key.len() > MAX_ATTRIBUTE_KEY_LEN
-            || key.chars().any(char::is_control)
+            || key
+                .chars()
+                .any(|c| c.is_control() || is_forbidden_bidi_char(c))
         {
             return Err(WireValidationError::InvalidRequest(
-                "attribute key is empty, too long, or contains control characters",
+                "attribute key is empty, too long, or contains control/bidi characters",
             ));
         }
         if is_forbidden_attribute_key(key) {
@@ -1290,7 +1310,13 @@ pub fn sanitize_response_text(raw: &str, redactor: &crate::redaction::Redactor) 
     let masked = redactor.text(raw);
     let cleaned: String = masked
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || is_forbidden_bidi_char(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     if cleaned.len() <= MAX_WIRE_STR_LEN {
         return cleaned;

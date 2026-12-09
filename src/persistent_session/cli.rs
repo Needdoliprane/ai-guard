@@ -103,11 +103,11 @@ pub enum PersistentSessionCommand {
         /// Optional isolated internal Docker/Podman network (omitted => `--network=none`).
         #[arg(long)]
         network: Option<String>,
-        /// Optional read-only public CA volume name mounted at `/run/ai-guard-ca`.
-        #[arg(long)]
+        /// Optional read-only public CA volume name mounted at `/run/ai-guard-ca` (requires `--network`).
+        #[arg(long, requires = "network")]
         public_ca_volume: Option<String>,
-        /// Optional Egress Control Plane proxy URL.
-        #[arg(long)]
+        /// Optional Egress Control Plane proxy URL (requires `--network`).
+        #[arg(long, requires = "network")]
         egress_proxy_url: Option<String>,
         /// Optional read-only GuardPort client credential volume mounted at `/run/guard-creds`.
         #[arg(long)]
@@ -464,7 +464,13 @@ pub fn run_persistent_session_cli(args: PersistentSessionArgs) -> Result<()> {
                     public_ca_volume,
                     egress_proxy_url,
                 },
-                None => PersistentEgressModeV1::None,
+                None => {
+                    anyhow::ensure!(
+                        public_ca_volume.is_none() && egress_proxy_url.is_none(),
+                        "--public-ca-volume and --egress-proxy-url require --network"
+                    );
+                    PersistentEgressModeV1::None
+                }
             };
             let req = PersistentSessionCreateRequestV1 {
                 tenant_id,
@@ -633,5 +639,100 @@ mod tests {
         let missing_db = dir.path().join("nonexistent-guard.sqlite");
         let src = GuardPortSqliteRevocationSource::new(missing_db, Some("tenant-a".into()));
         assert!(src.list_active_revocations().is_err());
+    }
+
+    #[test]
+    fn cli_rejects_public_ca_volume_or_egress_proxy_without_network() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            args: PersistentSessionArgs,
+        }
+
+        // Clap parser rejects --public-ca-volume without --network (RT-06).
+        let ca_only = TestCli::try_parse_from([
+            "agentsandbox",
+            "--state-dir",
+            "/tmp/ps-test",
+            "--trusted-control-local",
+            "create",
+            "--tenant-id",
+            "tenant-a",
+            "--owner",
+            "local:alice",
+            "--image",
+            "agentsandbox-unleash-worker:307c3350",
+            "--public-ca-volume",
+            "ai-guard-live_jev_secret_vol",
+        ]);
+        assert!(
+            ca_only.is_err(),
+            "--public-ca-volume without --network must fail closed in clap"
+        );
+
+        // Clap parser rejects --egress-proxy-url without --network (RT-06).
+        let proxy_only = TestCli::try_parse_from([
+            "agentsandbox",
+            "--state-dir",
+            "/tmp/ps-test",
+            "--trusted-control-local",
+            "create",
+            "--tenant-id",
+            "tenant-a",
+            "--owner",
+            "local:alice",
+            "--image",
+            "agentsandbox-unleash-worker:307c3350",
+            "--egress-proxy-url",
+            "http://egress:3128",
+        ]);
+        assert!(
+            proxy_only.is_err(),
+            "--egress-proxy-url without --network must fail closed in clap"
+        );
+
+        // Programmatic runner also fails closed if invoked directly without clap.
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let args = PersistentSessionArgs {
+            state_dir: dir.path().to_path_buf(),
+            trusted_control_local: true,
+            revocation_store_sqlite: None,
+            allow_internal_networks: Vec::new(),
+            allow_guard_creds_volumes: Vec::new(),
+            allow_public_ca_volumes: Vec::new(),
+            allow_egress_proxy_urls: Vec::new(),
+            engine: CliEngine::Docker,
+            max_active_sessions: 4,
+            max_total_memory_mb: 2048,
+            command: PersistentSessionCommand::Create {
+                tenant_id: "tenant-a".into(),
+                owner: "local:alice".into(),
+                mission_id: None,
+                image: "agentsandbox-unleash-worker:307c3350".into(),
+                user_uid: 1000,
+                user_gid: 1000,
+                memory_mb: 512,
+                cpus_millicores: 1000,
+                pids_limit: 128,
+                ttl_secs: 3600,
+                idle_timeout_secs: 900,
+                network: None,
+                public_ca_volume: Some("ai-guard-live_jev_secret_vol".into()),
+                egress_proxy_url: None,
+                guard_creds_volume: None,
+            },
+        };
+        let err = run_persistent_session_cli(args).unwrap_err();
+        assert!(
+            err.to_string().contains("require --network"),
+            "programmatic call must fail closed: {err}"
+        );
     }
 }

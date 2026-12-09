@@ -54,6 +54,7 @@ pub(super) fn has_forbidden_identity_header(headers: &HeaderMap) -> bool {
         .any(|name| headers.contains_key(*name))
 }
 
+pub mod ai_assistant;
 mod aifm;
 #[cfg(test)]
 mod audit_capacity_tests;
@@ -319,6 +320,9 @@ pub struct GatewayState {
     aifm: Option<Arc<crate::aifm::AifmService>>,
     guard_v1: Arc<guard_v1::GuardV1Runtime>,
     persistent_sessions: Option<Arc<crate::persistent_session::PersistentSessionHttpService>>,
+    explicit_deployment_mode: Option<crate::build_identity::DeploymentMode>,
+    ai_assistant: Option<Arc<ai_assistant::AiAssistantClient>>,
+    configured_worker_images: Arc<Vec<String>>,
 }
 impl GatewayState {
     #[cfg(test)]
@@ -550,6 +554,76 @@ impl GatewayState {
         self.guard_v1 = Arc::new(runtime);
         Ok(self)
     }
+
+    /// Explicitly pin the adaptive deployment profile (`local_compose`, `enterprise`, `kubernetes`).
+    pub fn with_deployment_mode(mut self, mode: crate::build_identity::DeploymentMode) -> Self {
+        self.explicit_deployment_mode = Some(mode);
+        self
+    }
+
+    /// Derive the effective deployment mode from explicit config or real active runtime features.
+    pub fn effective_deployment_mode(&self) -> crate::build_identity::DeploymentMode {
+        if let Some(mode) = self.explicit_deployment_mode {
+            return mode;
+        }
+        if self.kubernetes_enabled() {
+            crate::build_identity::DeploymentMode::Kubernetes
+        } else if self.tenants.len() > 1 || self.aifm.is_some() {
+            crate::build_identity::DeploymentMode::Enterprise
+        } else {
+            crate::build_identity::DeploymentMode::LocalCompose
+        }
+    }
+
+    /// True iff any registered tenant has an active Kubernetes admission/session policy.
+    pub fn kubernetes_enabled(&self) -> bool {
+        self.tenants.iter().any(|tenant| {
+            tenant.held_create_policy.is_some()
+                || tenant.session_reservation_policy.is_some()
+                || tenant.session_recovery_policy.is_some()
+                || tenant.session_control_recovery_policy.is_some()
+                || tenant.session_effect_policy.is_some()
+        })
+    }
+
+    /// Attach an opt-in AI policy explanation assistant (`--ai-assistant-url`).
+    /// Merges any configured API key into the gateway redactor and verifies owned coverage.
+    pub fn with_ai_assistant(
+        mut self,
+        client: ai_assistant::AiAssistantClient,
+    ) -> anyhow::Result<Self> {
+        let secrets = client.redaction_secrets();
+        if !secrets.is_empty() {
+            let merged = self.redactor.union(&Redactor::new(secrets));
+            if self.owned_human.is_some() {
+                anyhow::ensure!(
+                    self.tenants
+                        .iter()
+                        .all(|tenant| tenant.store.owned_redaction_covers(&merged)),
+                    "owned source redaction must cover AI assistant secrets before attachment"
+                );
+            } else {
+                let tenants = Arc::make_mut(&mut self.tenants);
+                for tenant in tenants.iter_mut() {
+                    tenant.store = tenant.store.clone().bind_redaction(&merged)?;
+                }
+            }
+            self.redactor = Arc::new(merged);
+        }
+        self.ai_assistant = Some(Arc::new(client));
+        Ok(self)
+    }
+
+    /// Configure operator-advertised worker image references for the human catalog.
+    pub fn with_worker_images(mut self, images: Vec<String>) -> Self {
+        let cleaned = images
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+            .collect();
+        self.configured_worker_images = Arc::new(cleaned);
+        self
+    }
     /// Quotas come only from trusted server configuration, never request data.
     pub fn with_worker_quotas(
         mut self,
@@ -780,6 +854,9 @@ impl GatewayState {
                     aifm: None,
                     guard_v1: Arc::new(guard_v1::GuardV1Runtime::default()),
                     persistent_sessions: None,
+                    explicit_deployment_mode: None,
+                    ai_assistant: None,
+                    configured_worker_images: Arc::new(Vec::new()),
                 };
             }
         };
@@ -820,6 +897,9 @@ impl GatewayState {
             aifm: None,
             guard_v1: Arc::new(guard_v1::GuardV1Runtime::default()),
             persistent_sessions: None,
+            explicit_deployment_mode: None,
+            ai_assistant: None,
+            configured_worker_images: Arc::new(Vec::new()),
         }
     }
     /// Non-production test harness constructor (legacy shared runner/viewer tokens).
@@ -941,6 +1021,9 @@ impl GatewayState {
             aifm: None,
             guard_v1: Arc::new(guard_v1::GuardV1Runtime::default()),
             persistent_sessions: None,
+            explicit_deployment_mode: None,
+            ai_assistant: None,
+            configured_worker_images: Arc::new(Vec::new()),
         })
     }
     fn control_binding(
@@ -1390,10 +1473,13 @@ fn gateway_base_router(state: GatewayState) -> Router {
         .with_state(state)
 }
 
-async fn gateway_build_status() -> Json<crate::build_identity::BuildStatusV1> {
-    Json(crate::build_identity::BuildStatusV1::current(
-        crate::build_identity::Component::Gateway,
-    ))
+async fn gateway_build_status(
+    State(state): State<GatewayState>,
+) -> Json<crate::build_identity::BuildStatusV1> {
+    Json(
+        crate::build_identity::BuildStatusV1::current(crate::build_identity::Component::Gateway)
+            .with_deployment_mode(state.effective_deployment_mode()),
+    )
 }
 
 /// Mount point of the versioned gateway API, shared by the human route checks.
@@ -2224,6 +2310,8 @@ struct DashboardState {
     client: reqwest::Client,
     oidc_web_origin: Option<String>,
     owned_sources: bool,
+    deployment_mode: crate::build_identity::DeploymentMode,
+    persistent_sessions_enabled: bool,
     proxy: DashboardProxyBounds,
 }
 pub fn dashboard_router(
@@ -2266,22 +2354,49 @@ pub fn dashboard_router_with_human_mode(
     oidc_web_origin: Option<String>,
     owned_sources: bool,
 ) -> anyhow::Result<Router> {
+    dashboard_router_with_options(
+        upstream,
+        viewer_token,
+        front,
+        oidc_web_origin,
+        owned_sources,
+        crate::build_identity::DeploymentMode::LocalCompose,
+        owned_sources,
+    )
+}
+
+/// Trusted presentation configuration with explicit adaptive deployment mode
+/// and explicit persistent-session proxy toggle (disabled routes stay opaque 404).
+pub fn dashboard_router_with_options(
+    upstream: &str,
+    viewer_token: Option<String>,
+    front: PathBuf,
+    oidc_web_origin: Option<String>,
+    owned_sources: bool,
+    deployment_mode: crate::build_identity::DeploymentMode,
+    persistent_sessions_enabled: bool,
+) -> anyhow::Result<Router> {
     dashboard_router_with_bounds(
         upstream,
         viewer_token,
         front,
         oidc_web_origin,
         owned_sources,
+        deployment_mode,
+        persistent_sessions_enabled,
         DashboardProxyBounds::default(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dashboard_router_with_bounds(
     upstream: &str,
     viewer_token: Option<String>,
     front: PathBuf,
     oidc_web_origin: Option<String>,
     owned_sources: bool,
+    deployment_mode: crate::build_identity::DeploymentMode,
+    persistent_sessions_enabled: bool,
     proxy: DashboardProxyBounds,
 ) -> anyhow::Result<Router> {
     anyhow::ensure!(
@@ -2321,6 +2436,8 @@ fn dashboard_router_with_bounds(
         viewer_token,
         oidc_web_origin,
         owned_sources,
+        deployment_mode,
+        persistent_sessions_enabled: owned_sources && persistent_sessions_enabled,
         proxy,
         client: reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(3))
@@ -2348,9 +2465,9 @@ fn dashboard_router_with_bounds(
             "/api/v1/installations/{*path}",
             axum::routing::any(opaque_machine_not_found),
         )
-        .route("/api/{*path}", get(dashboard_proxy));
+        .route("/api/{*path}", axum::routing::any(dashboard_api_get_only));
     let router = if owned_sources {
-        router
+        let owned_router = router
             .route(
                 human_sources::HUMAN_MEMBERSHIP_CHANGE_PATH,
                 post(dashboard_proxy),
@@ -2371,19 +2488,32 @@ fn dashboard_router_with_bounds(
             .route(EGRESS_POLICY_REPLACE_PATH, post(dashboard_proxy))
             .route(EGRESS_POLICY_REVOKE_PATH, post(dashboard_proxy))
             .route(
-                HUMAN_PERSISTENT_SESSIONS_PATH,
-                get(dashboard_proxy).post(dashboard_proxy),
-            )
-            .route(HUMAN_PERSISTENT_SESSION_ITEM_ROUTE, get(dashboard_proxy))
-            .route(HUMAN_PERSISTENT_SESSION_EXEC_ROUTE, post(dashboard_proxy))
-            .route(
-                HUMAN_PERSISTENT_SESSION_CHECKPOINT_ROUTE,
+                human_sources::HUMAN_POLICY_SIMULATE_PATH,
                 post(dashboard_proxy),
             )
-            .route(HUMAN_PERSISTENT_SESSION_DETACH_ROUTE, post(dashboard_proxy))
-            .route(HUMAN_PERSISTENT_SESSION_ATTACH_ROUTE, post(dashboard_proxy))
-            .route(HUMAN_PERSISTENT_SESSION_STOP_ROUTE, post(dashboard_proxy))
-            .route(HUMAN_PERSISTENT_SESSION_REVOKE_ROUTE, post(dashboard_proxy))
+            .route(
+                human_sources::HUMAN_POLICY_EXPLAIN_PATH,
+                post(dashboard_proxy),
+            );
+        if persistent_sessions_enabled {
+            owned_router
+                .route(
+                    HUMAN_PERSISTENT_SESSIONS_PATH,
+                    get(dashboard_proxy).post(dashboard_proxy),
+                )
+                .route(HUMAN_PERSISTENT_SESSION_ITEM_ROUTE, get(dashboard_proxy))
+                .route(HUMAN_PERSISTENT_SESSION_EXEC_ROUTE, post(dashboard_proxy))
+                .route(
+                    HUMAN_PERSISTENT_SESSION_CHECKPOINT_ROUTE,
+                    post(dashboard_proxy),
+                )
+                .route(HUMAN_PERSISTENT_SESSION_DETACH_ROUTE, post(dashboard_proxy))
+                .route(HUMAN_PERSISTENT_SESSION_ATTACH_ROUTE, post(dashboard_proxy))
+                .route(HUMAN_PERSISTENT_SESSION_STOP_ROUTE, post(dashboard_proxy))
+                .route(HUMAN_PERSISTENT_SESSION_REVOKE_ROUTE, post(dashboard_proxy))
+        } else {
+            owned_router
+        }
     } else {
         router
     };
@@ -2409,10 +2539,30 @@ async fn opaque_machine_not_found() -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
-async fn dashboard_build_status() -> Json<crate::build_identity::BuildStatusV1> {
-    Json(crate::build_identity::BuildStatusV1::current(
-        crate::build_identity::Component::Dashboard,
-    ))
+async fn dashboard_api_get_only(
+    state: State<DashboardState>,
+    request: Request,
+) -> ApiResult<Response> {
+    if !matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
+        return Ok((
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, HeaderValue::from_static("GET,HEAD"))],
+        )
+            .into_response());
+    }
+    dashboard_proxy(state, request).await
+}
+
+async fn dashboard_build_status(
+    State(state): State<DashboardState>,
+) -> Json<crate::build_identity::BuildStatusV1> {
+    Json(
+        crate::build_identity::BuildStatusV1::current(crate::build_identity::Component::Dashboard)
+            .with_deployment_mode(state.deployment_mode),
+    )
 }
 
 /// This request has one configured destination and carries no caller identity.
@@ -2471,14 +2621,33 @@ async fn dashboard_security_headers(
     next: Next,
 ) -> Response {
     // Machine API namespaces (/v1/* GuardPort and /api/v1/installations/* AIFM)
-    // are never served by the dashboard listener: return uniform opaque empty
-    // 404 across all HTTP methods with no Allow header and full security headers.
+    // and disabled persistent-session routes are never served by the dashboard listener:
+    // collapse repeated slashes and lowercase ASCII so `//v1/*`, `/V1/*`, and
+    // `/api/v1/Installations/*` return uniform opaque empty 404 across all HTTP methods
+    // with no Allow header and full security headers (RT-01).
     let path = request.uri().path();
+    let mut normalized = String::with_capacity(path.len());
+    let mut prev_slash = false;
+    for ch in path.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                normalized.push('/');
+                prev_slash = true;
+            }
+        } else {
+            normalized.push(ch.to_ascii_lowercase());
+            prev_slash = false;
+        }
+    }
     let within = |namespace: &str| {
-        path.strip_prefix(namespace)
+        normalized
+            .strip_prefix(namespace)
             .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
     };
-    if within("/v1") || within("/api/v1/installations") {
+    if within("/v1")
+        || within("/api/v1/installations")
+        || (!state.persistent_sessions_enabled && within("/api/v1/human/persistent-sessions"))
+    {
         return apply_security_headers(StatusCode::NOT_FOUND.into_response());
     }
     let callback = state.oidc_web_origin.is_some()
@@ -2519,6 +2688,9 @@ async fn dashboard_oidc_proxy(
     State(state): State<DashboardState>,
     request: Request,
 ) -> ApiResult<Response> {
+    if has_forbidden_identity_header(request.headers()) {
+        return Err(oidc::invalid_request());
+    }
     if state.owned_sources && state.oidc_web_origin.is_none() {
         let allowed = request.method() == "GET"
             && ["/auth/oidc/status", "/auth/oidc/cli-profile"].contains(&request.uri().path());
@@ -2786,6 +2958,8 @@ enum DashboardHumanChange<'a> {
     Session(DashboardSessionChange),
     ApprovalDecide,
     EgressPolicy,
+    PolicySimulate,
+    PolicyExplain,
     PersistentSession(DashboardPersistentSessionChange),
 }
 
@@ -2833,6 +3007,16 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
                 return Err(human::persistent_sessions::invalid_persistent_session_request());
             }
             DashboardHumanChange::PersistentSession(ps_change)
+        } else if path == human_sources::HUMAN_POLICY_SIMULATE_PATH {
+            if request.uri().query().is_some() {
+                return Err(human::policy_tools::invalid_policy_tool_request());
+            }
+            DashboardHumanChange::PolicySimulate
+        } else if path == human_sources::HUMAN_POLICY_EXPLAIN_PATH {
+            if request.uri().query().is_some() {
+                return Err(human::policy_tools::invalid_policy_tool_request());
+            }
+            DashboardHumanChange::PolicyExplain
         } else if matches!(
             path,
             EGRESS_POLICY_INSPECT_PATH | EGRESS_POLICY_REPLACE_PATH | EGRESS_POLICY_REVOKE_PATH
@@ -2865,6 +3049,7 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
             "/api/v1/human/journal/trends",
             human_sources::HUMAN_GUARD_TELEMETRY_PATH,
             human_sources::HUMAN_APPROVALS_PATH,
+            human_sources::HUMAN_CAPABILITIES_PATH,
             human_sources::HUMAN_EGRESS_POLICIES_PATH,
             "/api/v1/human/owned/brokers",
             human_sources::HUMAN_SESSION_TARGETS_PATH,
@@ -2980,6 +3165,8 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
             DashboardHumanChange::Session(_)
             | DashboardHumanChange::ApprovalDecide
             | DashboardHumanChange::EgressPolicy
+            | DashboardHumanChange::PolicySimulate
+            | DashboardHumanChange::PolicyExplain
             | DashboardHumanChange::PersistentSession(_),
         ) => {
             // The exact admitted path; a query was refused before admission.
@@ -3074,6 +3261,9 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
                     },
                 )
                 .await?
+            }
+            DashboardHumanChange::PolicySimulate | DashboardHumanChange::PolicyExplain => {
+                dashboard_policy_tool_body(request).await?
             }
             DashboardHumanChange::PersistentSession(ps_change) => match ps_change {
                 DashboardPersistentSessionChange::Create
@@ -3299,6 +3489,59 @@ async fn dashboard_json_change_body(
     Ok((body, content_type))
 }
 
+async fn dashboard_policy_tool_body(
+    request: Request,
+) -> ApiResult<(axum::body::Bytes, header::HeaderValue)> {
+    let (parts, body) = request.into_parts();
+    if parts.headers.get_all(header::CONTENT_TYPE).iter().count() != 1 {
+        return Err(human::policy_tools::invalid_policy_tool_request());
+    }
+    let content_type = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .cloned()
+        .ok_or_else(human::policy_tools::invalid_policy_tool_request)?;
+    let media = content_type
+        .to_str()
+        .ok()
+        .and_then(|v| v.split(';').next())
+        .map(str::trim)
+        .unwrap_or("");
+    if !media.eq_ignore_ascii_case("application/json") {
+        return Err(human::policy_tools::invalid_policy_tool_request());
+    }
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(10),
+        axum::body::to_bytes(body, human::policy_tools::POLICY_TOOL_BODY_MAX_BYTES),
+    )
+    .await
+    .map_err(|_| {
+        human::failure(
+            StatusCode::REQUEST_TIMEOUT,
+            "request_timeout",
+            "Request body timed out.",
+            "retry",
+        )
+    })?
+    .map_err(|_| {
+        human::failure(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "Request body exceeds the 64 KiB limit.",
+            "retry",
+        )
+    })?;
+    if bytes
+        .iter()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace())
+        != Some(b'{')
+    {
+        return Err(human::policy_tools::invalid_policy_tool_request());
+    }
+    Ok((bytes, content_type))
+}
+
 fn human_dashboard_path(path: &str) -> bool {
     [
         "/api/human/identity",
@@ -3320,6 +3563,7 @@ fn human_dashboard_path(path: &str) -> bool {
         "/api/human/journal/trends",
         "/api/human/guard/telemetry",
         "/api/human/approvals",
+        "/api/human/capabilities",
         "/api/human/egress/policies",
         "/api/human/persistent-sessions",
         "/api/human/export",
@@ -4024,6 +4268,8 @@ mod dashboard_proxy_bounds_tests {
             Some("viewer-token".into()),
             front.path().to_path_buf(),
             None,
+            false,
+            crate::build_identity::DeploymentMode::LocalCompose,
             false,
             DashboardProxyBounds {
                 unary_timeout: Duration::from_millis(150),

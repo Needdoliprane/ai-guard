@@ -751,6 +751,14 @@ pub(super) fn routes() -> Router<GatewayState> {
         .route("/admit", post(admit))
         .route("/rotate", post(rotate))
         .route("/logout", post(logout))
+        .route_layer(middleware::from_fn(reject_forbidden_oidc_headers))
+}
+
+async fn reject_forbidden_oidc_headers(request: Request, next: Next) -> Response {
+    if super::has_forbidden_identity_header(request.headers()) {
+        return invalid_request().into_response();
+    }
+    next.run(request).await
 }
 async fn status(State(state): State<GatewayState>, headers: HeaderMap) -> ApiResult<Response> {
     state

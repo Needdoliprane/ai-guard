@@ -288,6 +288,13 @@ impl GuardV1Runtime {
         self.explicit_enabled
     }
 
+    pub(super) fn rules_for_tenant(
+        &self,
+        tenant_id: &str,
+    ) -> crate::guard_v1::policy::GuardV1PolicyRules {
+        self.config.for_tenant(tenant_id).rules.clone()
+    }
+
     pub(super) fn path_prefix(&self) -> Option<&str> {
         self.config.path_prefix.as_deref()
     }

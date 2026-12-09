@@ -21,6 +21,7 @@ pub(super) mod event_read_test_hook;
 pub(super) mod guard_telemetry;
 pub(super) mod owned_session_actions;
 pub(super) mod persistent_sessions;
+pub(super) mod policy_tools;
 mod recent;
 mod session_targets;
 mod summary;
@@ -789,7 +790,7 @@ const EGRESS_POLICY_INSPECT_ROUTE: &str = "/egress/policies/inspect";
 const EGRESS_POLICY_REPLACE_ROUTE: &str = "/egress/policies/replace";
 const EGRESS_POLICY_REVOKE_ROUTE: &str = "/egress/policies/revoke";
 
-pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 41] = [
+pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 44] = [
     (axum::http::Method::GET, IDENTITY_ROUTE),
     (axum::http::Method::GET, RESOURCES_ROUTE),
     (axum::http::Method::GET, EVENTS_ROUTE),
@@ -822,6 +823,12 @@ pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 41] = [
     (axum::http::Method::POST, EGRESS_POLICY_INSPECT_ROUTE),
     (axum::http::Method::POST, EGRESS_POLICY_REPLACE_ROUTE),
     (axum::http::Method::POST, EGRESS_POLICY_REVOKE_ROUTE),
+    (axum::http::Method::GET, policy_tools::CAPABILITIES_ROUTE),
+    (
+        axum::http::Method::POST,
+        policy_tools::POLICY_SIMULATE_ROUTE,
+    ),
+    (axum::http::Method::POST, policy_tools::POLICY_EXPLAIN_ROUTE),
     (
         axum::http::Method::GET,
         persistent_sessions::PERSISTENT_SESSIONS_ROUTE,
@@ -2089,6 +2096,22 @@ pub(super) fn routes() -> Router<GatewayState> {
             EGRESS_POLICIES_ROUTE,
             get(guard_telemetry::egress_policies_list),
         )
+        .route(
+            policy_tools::CAPABILITIES_ROUTE,
+            get(policy_tools::capabilities),
+        )
+        .route(
+            policy_tools::POLICY_SIMULATE_ROUTE,
+            post(policy_tools::simulate).layer(axum::extract::DefaultBodyLimit::max(
+                policy_tools::POLICY_TOOL_BODY_MAX_BYTES,
+            )),
+        )
+        .route(
+            policy_tools::POLICY_EXPLAIN_ROUTE,
+            post(policy_tools::explain).layer(axum::extract::DefaultBodyLimit::max(
+                policy_tools::POLICY_TOOL_BODY_MAX_BYTES,
+            )),
+        )
         .route("/human/events/{id}", get(event))
         .route("/human/export", get(export))
         .route("/human/stream", get(stream))
@@ -2096,7 +2119,11 @@ pub(super) fn routes() -> Router<GatewayState> {
 async fn identity(
     proof: VerifiedHuman,
     State(state): State<GatewayState>,
+    request_uri: axum::http::Uri,
 ) -> ApiResult<Json<HumanIdentityV1>> {
+    if request_uri.query().is_some() {
+        return Err(invalid_request());
+    }
     run_human(&state, &proof, None, |state, proof| {
         identity_sync(proof, State(state))
     })
