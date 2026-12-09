@@ -5,7 +5,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 const MAX_SCAN_POSITIONS: i64 = 4096;
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 pub(crate) enum TrendWindow {
     #[serde(rename = "1h")]
     Hour,

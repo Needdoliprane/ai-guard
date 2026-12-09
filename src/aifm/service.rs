@@ -2324,19 +2324,37 @@ impl AifmService {
         let Some(wp) = self.warm_pool.get() else {
             return;
         };
-        let now_ms = self.clock.now_unix().saturating_mul(1_000).max(1);
+        let now_unix = self.clock.now_unix();
+        let now_ms = now_unix.saturating_mul(1_000).max(1);
         let my_tenant = self.tenant_id.to_string();
-        match &record.scope {
+        let res = match &record.scope {
             KillSwitchScope::Tenant { tenant_id } if *tenant_id == my_tenant => {
-                let _ = wp.terminate_pods_for_tenant(self.tenant_id, now_ms);
+                wp.terminate_pods_for_tenant(self.tenant_id, now_ms)
             }
             KillSwitchScope::Mission {
                 tenant_id,
                 mission_id,
             } if *tenant_id == my_tenant => {
-                let _ = wp.terminate_pods_for_mission(self.tenant_id, *mission_id, now_ms);
+                wp.terminate_pods_for_mission(self.tenant_id, *mission_id, now_ms)
             }
-            _ => {}
+            _ => return,
+        };
+        if let Err(err) = res {
+            eprintln!(
+                "warm-pool pod termination failed on live kill-switch callback for tenant={} revocation_id={}",
+                self.tenant_id, record.revocation_id
+            );
+            let _ = self.store.record_refusal(
+                self.installation_id,
+                self.tenant_id,
+                &record.actor_id,
+                "warm_pool.termination_failed",
+                &json!({
+                    "revocation_id": record.revocation_id,
+                    "error": err.to_string(),
+                }),
+                now_unix,
+            );
         }
     }
 
@@ -2350,11 +2368,30 @@ impl AifmService {
         reason: &str,
     ) -> std::result::Result<KillSwitchMissionReport, AifmServiceError> {
         let now = self.clock.now_unix();
-        if let Some(wp) = self.warm_pool.get() {
-            let _ = wp.terminate_pods_for_mission(
+        let mut warm_pool_term_failed = false;
+        if let Some(wp) = self.warm_pool.get()
+            && let Err(err) = wp.terminate_pods_for_mission(
                 self.tenant_id,
                 mission_id,
                 now.saturating_mul(1_000).max(1),
+            )
+        {
+            warm_pool_term_failed = true;
+            eprintln!(
+                "warm-pool pod termination failed during mission kill-switch for tenant={} mission_id={} revocation_id={}",
+                self.tenant_id, mission_id, revocation_id
+            );
+            let _ = self.store.record_refusal(
+                self.installation_id,
+                self.tenant_id,
+                actor_id,
+                "warm_pool.termination_failed",
+                &json!({
+                    "mission_id": mission_id,
+                    "revocation_id": revocation_id,
+                    "error": err.to_string(),
+                }),
+                now,
             );
         }
         let affected = self.store.record_kill_switch_revocation_for_mission(
@@ -2366,8 +2403,13 @@ impl AifmService {
             reason,
             now,
         )?;
-        self.kill_switch_delete_operations(vec![mission_id], affected, actor_id)
-            .await
+        let mut report = self
+            .kill_switch_delete_operations(vec![mission_id], affected, actor_id)
+            .await?;
+        if warm_pool_term_failed {
+            report.cleanup_confirmed = false;
+        }
+        Ok(report)
     }
 
     /// Real kill-switch handler for a tenant-scoped revocation: durably revokes
@@ -2380,8 +2422,27 @@ impl AifmService {
         reason: &str,
     ) -> std::result::Result<KillSwitchMissionReport, AifmServiceError> {
         let now = self.clock.now_unix();
-        if let Some(wp) = self.warm_pool.get() {
-            let _ = wp.terminate_pods_for_tenant(self.tenant_id, now.saturating_mul(1_000).max(1));
+        let mut warm_pool_term_failed = false;
+        if let Some(wp) = self.warm_pool.get()
+            && let Err(err) =
+                wp.terminate_pods_for_tenant(self.tenant_id, now.saturating_mul(1_000).max(1))
+        {
+            warm_pool_term_failed = true;
+            eprintln!(
+                "warm-pool pod termination failed during tenant kill-switch for tenant={} revocation_id={}",
+                self.tenant_id, revocation_id
+            );
+            let _ = self.store.record_refusal(
+                self.installation_id,
+                self.tenant_id,
+                actor_id,
+                "warm_pool.termination_failed",
+                &json!({
+                    "revocation_id": revocation_id,
+                    "error": err.to_string(),
+                }),
+                now,
+            );
         }
         let affected = self.store.record_kill_switch_revocation_all_active(
             self.installation_id,
@@ -2394,8 +2455,13 @@ impl AifmService {
         let mut mission_ids: Vec<Uuid> = affected.iter().map(|r| r.mission_id).collect();
         mission_ids.sort();
         mission_ids.dedup();
-        self.kill_switch_delete_operations(mission_ids, affected, actor_id)
-            .await
+        let mut report = self
+            .kill_switch_delete_operations(mission_ids, affected, actor_id)
+            .await?;
+        if warm_pool_term_failed {
+            report.cleanup_confirmed = false;
+        }
+        Ok(report)
     }
 
     /// Resolve a `mission_id`, `operation_id`, `pod_uid`, or `job_name` identifier
@@ -2561,13 +2627,16 @@ impl AifmService {
         Ok(report)
     }
 
-    /// Lot 3 Mode 2 runtime: live warm-pool observability snapshot (`Read` role).
+    /// Lot 3 Mode 2 runtime: live warm-pool observability snapshot (`Read` or `MissionOperator`).
     pub fn warm_pool_status(
         &self,
         identity: &AifmMachineIdentity,
         path_installation_id: Uuid,
     ) -> std::result::Result<WarmPoolStatusSnapshotV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_read_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
         let wp = self
             .warm_pool
             .get()
@@ -2675,9 +2744,48 @@ impl AifmService {
         Ok(())
     }
 
+    /// Durably register an authorized browser egress `connect-permit` in the
+    /// Mode 2 companion SQLite store so `evaluate_browser_egress` verifies permits
+    /// server-side rather than blindly trusting request-body permits.
+    pub fn record_browser_egress_permit(
+        &self,
+        actor_id: &str,
+        permit: &DurableConnectPermitV1,
+    ) -> std::result::Result<DurableConnectPermitV1, AifmServiceError> {
+        let now_unix = self.clock.now_unix();
+        self.store
+            .record_browser_egress_permit(
+                self.installation_id,
+                self.tenant_id,
+                actor_id,
+                permit,
+                now_unix,
+            )
+            .map_err(AifmServiceError::from)
+    }
+
+    /// Durably revoke an issued browser egress `connect-permit` in SQLite.
+    pub fn revoke_browser_egress_permit(
+        &self,
+        actor_id: &str,
+        permit_id: &str,
+    ) -> std::result::Result<(), AifmServiceError> {
+        let now_unix = self.clock.now_unix();
+        self.store
+            .revoke_browser_egress_permit(
+                self.installation_id,
+                self.tenant_id,
+                actor_id,
+                permit_id,
+                now_unix,
+            )
+            .map_err(AifmServiceError::from)
+    }
+
     /// Lot 3 Mode 2 runtime: evaluate an `unleash-browser` external web/redirect egress
-    /// request against `BrowserEgressProfileV1`, live `KillSwitchCoordinator`, durable
-    /// `connect-permits`, and strict dual-layer anti-SSRF.
+    /// request against `BrowserEgressProfileV1`, live `KillSwitchCoordinator`, server-side
+    /// verified SQLite `connect-permits`, and strict dual-layer anti-SSRF, persisting a
+    /// durable audit event in `aifm_audit_events` BEFORE returning the decision.
     pub fn evaluate_browser_egress(
         &self,
         identity: &AifmMachineIdentity,
@@ -2686,20 +2794,30 @@ impl AifmService {
         kill_switch: &KillSwitchCoordinator,
     ) -> std::result::Result<BrowserEgressDecisionV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_operate_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
         if req.profile.tenant_id != self.tenant_id {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
-        let now_ms = self.clock.now_unix().saturating_mul(1_000).max(1);
+        let now_unix = self.clock.now_unix();
+        let now_ms = now_unix.saturating_mul(1_000).max(1);
         let tenant_str = self.tenant_id.to_string();
-        // Fail closed immediately if tenant or mission is revoked in durable store or live kill-switch.
-        if self.store.is_tenant_revoked(self.tenant_id)?
+        // Fail closed immediately if tenant or mission is revoked or cancelled in durable store or live kill-switch.
+        let decision = if self.store.is_tenant_revoked(self.tenant_id)?
             || self.store.is_mission_revoked(req.profile.mission_id)?
+            || self.store.is_mission_operation_inactive(
+                self.installation_id,
+                self.tenant_id,
+                req.profile.mission_id,
+                now_unix,
+            )?
             || kill_switch.is_tenant_revoked(&tenant_str).is_some()
             || kill_switch
                 .is_mission_revoked(&tenant_str, req.profile.mission_id)
                 .is_some()
         {
-            return Ok(BrowserEgressDecisionV1 {
+            BrowserEgressDecisionV1 {
                 allowed: false,
                 route: None,
                 deny_reason: Some(BrowserEgressDenyReasonV1::PermitRevoked),
@@ -2716,36 +2834,61 @@ impl AifmService {
                     permit_id: None,
                     resolved_ip_count: req.resolved_ips.len(),
                 },
-            });
-        }
-        let decision = match (
-            req.redirect_from_url.as_deref(),
-            req.redirect_hop_index,
-            req.max_redirect_hops,
-        ) {
-            (Some(from_url), Some(hop_idx), Some(max_hops)) => req
-                .profile
-                .evaluate_redirect_hop(
-                    from_url,
-                    &req.target_url,
-                    hop_idx,
-                    max_hops,
-                    &req.resolved_ips,
-                    &req.permits,
-                    now_ms,
-                )
-                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?,
-            (None, None, None) => req
-                .profile
-                .evaluate_web_request(&req.target_url, &req.resolved_ips, &req.permits, now_ms)
-                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?,
-            _ => return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest)),
+            }
+        } else {
+            // Verify caller-supplied permits strictly against the durable SQLite store
+            // so forged or server-revoked permits in the HTTP body can never authorize egress.
+            let verified_permits = self.store.verify_browser_egress_permits(
+                self.installation_id,
+                self.tenant_id,
+                req.profile.mission_id,
+                req.profile.attempt_id,
+                &req.permits,
+            )?;
+            match (
+                req.redirect_from_url.as_deref(),
+                req.redirect_hop_index,
+                req.max_redirect_hops,
+            ) {
+                (Some(from_url), Some(hop_idx), Some(max_hops)) => req
+                    .profile
+                    .evaluate_redirect_hop(
+                        from_url,
+                        &req.target_url,
+                        hop_idx,
+                        max_hops,
+                        &req.resolved_ips,
+                        &verified_permits,
+                        now_ms,
+                    )
+                    .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?,
+                (None, None, None) => req
+                    .profile
+                    .evaluate_web_request(
+                        &req.target_url,
+                        &req.resolved_ips,
+                        &verified_permits,
+                        now_ms,
+                    )
+                    .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?,
+                _ => return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest)),
+            }
         };
+        // Audit-before-effect invariant: durable audit commit MUST succeed before returning.
+        self.store.record_egress_evaluation(
+            self.installation_id,
+            self.tenant_id,
+            &identity.credential_id,
+            "egress.browser.evaluated",
+            &decision,
+            now_unix,
+        )?;
         Ok(decision)
     }
 
     /// Lot 3 Mode 2 runtime: evaluate a pinned mTLS `AIFM C12/C14` relay request
-    /// (channel path prefix, CA pin, anti-SSRF, Worker Zero-Secret, and live kill-switch).
+    /// (channel path prefix, CA pin, anti-SSRF, Worker Zero-Secret, and live kill-switch),
+    /// persisting a durable audit event in `aifm_audit_events` BEFORE returning.
     pub fn evaluate_c12_egress(
         &self,
         identity: &AifmMachineIdentity,
@@ -2754,18 +2897,28 @@ impl AifmService {
         kill_switch: &KillSwitchCoordinator,
     ) -> std::result::Result<BrowserEgressDecisionV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_operate_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
         if req.profile.tenant_id != self.tenant_id {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
+        let now_unix = self.clock.now_unix();
         let tenant_str = self.tenant_id.to_string();
-        if self.store.is_tenant_revoked(self.tenant_id)?
+        let decision = if self.store.is_tenant_revoked(self.tenant_id)?
             || self.store.is_mission_revoked(req.profile.mission_id)?
+            || self.store.is_mission_operation_inactive(
+                self.installation_id,
+                self.tenant_id,
+                req.profile.mission_id,
+                now_unix,
+            )?
             || kill_switch.is_tenant_revoked(&tenant_str).is_some()
             || kill_switch
                 .is_mission_revoked(&tenant_str, req.profile.mission_id)
                 .is_some()
         {
-            return Ok(BrowserEgressDecisionV1 {
+            BrowserEgressDecisionV1 {
                 allowed: false,
                 route: None,
                 deny_reason: Some(BrowserEgressDenyReasonV1::PermitRevoked),
@@ -2782,17 +2935,28 @@ impl AifmService {
                     permit_id: None,
                     resolved_ip_count: req.resolved_ips.len(),
                 },
-            });
-        }
-        let env_refs: Vec<&str> = req.worker_env_keys.iter().map(String::as_str).collect();
-        req.profile
-            .evaluate_c12_request_with_path(
-                &req.request,
-                &req.request_path,
-                &req.resolved_ips,
-                &env_refs,
-            )
-            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))
+            }
+        } else {
+            let env_refs: Vec<&str> = req.worker_env_keys.iter().map(String::as_str).collect();
+            req.profile
+                .evaluate_c12_request_with_path(
+                    &req.request,
+                    &req.request_path,
+                    &req.resolved_ips,
+                    &env_refs,
+                )
+                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?
+        };
+        // Audit-before-effect invariant: durable audit commit MUST succeed before returning.
+        self.store.record_egress_evaluation(
+            self.installation_id,
+            self.tenant_id,
+            &identity.credential_id,
+            "egress.c12.evaluated",
+            &decision,
+            now_unix,
+        )?;
+        Ok(decision)
     }
 
     pub async fn reconcile_operation_row(

@@ -208,12 +208,39 @@ impl FromRequestParts<GatewayState> for AifmAuthenticated {
                 return Err(err_code(AifmErrorCodeV1::Unauthorized));
             }
         };
+        // Enforce per-credential mTLS client certificate identity pinning when configured.
+        if !identity.mtls_allowed_identities.is_empty() {
+            let peer_cert = parts.extensions.get::<crate::tls::PeerClientCert>();
+            let mtls_ok = peer_cert.is_some_and(|cert| {
+                identity
+                    .mtls_allowed_identities
+                    .iter()
+                    .any(|allowed| cert.matches_allowed(allowed))
+            });
+            if !mtls_ok {
+                let audit_service = Arc::clone(&service);
+                let actor = identity.credential_id.clone();
+                let method = parts.method.as_str().to_owned();
+                let path = parts.uri.path().to_owned();
+                let _ = tokio::task::spawn_blocking(move || {
+                    audit_service.record_auth_refusal(
+                        "auth.refused.mtls_identity_mismatch",
+                        &actor,
+                        &method,
+                        &path,
+                        "mtls_client_cert_missing_or_unauthorized",
+                    );
+                })
+                .await;
+                return Err(err_code(AifmErrorCodeV1::Forbidden));
+            }
+        }
         // 12B-002: Cap concurrent in-flight requests per authenticated credential.
         let Some(permit) = service.try_acquire_credential_slot(&identity.credential_id) else {
             return Err(err_code(AifmErrorCodeV1::TooManyRequests));
         };
-        // 11-009: Reject unexpected query strings with 400 INVALID_REQUEST.
-        if parts.uri.query().is_some() {
+        // 11-009: Reject forbidden identity/role override headers and unexpected query strings with 400 INVALID_REQUEST.
+        if super::has_forbidden_identity_header(&parts.headers) || parts.uri.query().is_some() {
             return Err(err_code(AifmErrorCodeV1::InvalidRequest));
         }
         Ok(Self {
@@ -846,6 +873,17 @@ async fn get_warm_pool_status(
     } = auth;
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     verify_scope_async(&service, &identity, installation_id).await?;
+    if !identity.role.can_read_mission() {
+        audit_forbidden_role(
+            &service,
+            &identity,
+            "GET",
+            AIFM_WARM_POOL_STATUS_PATH,
+            "role_forbidden",
+        )
+        .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
     let snapshot =
         tokio::task::spawn_blocking(move || service.warm_pool_status(&identity, installation_id))
             .await
@@ -1014,6 +1052,17 @@ async fn evaluate_browser_egress(
     } = auth;
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     verify_scope_async(&service, &identity, installation_id).await?;
+    if !identity.role.can_operate_mission() {
+        audit_forbidden_role(
+            &service,
+            &identity,
+            "POST",
+            AIFM_EGRESS_BROWSER_EVALUATE_PATH,
+            "role_forbidden",
+        )
+        .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
     let req: BrowserEgressEvaluateRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
     let ks = Arc::clone(state.kill_switch());
@@ -1040,6 +1089,17 @@ async fn evaluate_c12_egress(
     } = auth;
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     verify_scope_async(&service, &identity, installation_id).await?;
+    if !identity.role.can_operate_mission() {
+        audit_forbidden_role(
+            &service,
+            &identity,
+            "POST",
+            AIFM_EGRESS_C12_EVALUATE_PATH,
+            "role_forbidden",
+        )
+        .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
     let req: C12EgressEvaluateRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
     let ks = Arc::clone(state.kill_switch());

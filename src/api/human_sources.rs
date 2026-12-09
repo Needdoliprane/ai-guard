@@ -189,6 +189,11 @@ pub(super) fn writer_epoch(
     })
 }
 
+pub(super) enum AuthReadError {
+    InProcessBusy,
+    Api((StatusCode, Json<Value>)),
+}
+
 /// The owner lock stayed busy: a transient refusal. A writer retries the same
 /// operation identifier; a reader reads again. Never a fault to escalate.
 pub(super) fn busy() -> (StatusCode, Json<Value>) {
@@ -370,24 +375,96 @@ impl OwnedHumanGateway {
         &self,
         operation: impl FnOnce() -> ApiResult<T>,
     ) -> ApiResult<T> {
-        self.with_authentication_read(|_| operation())
+        let mut operation = Some(operation);
+        self.with_authentication_read_inner(true, |_| {
+            operation
+                .take()
+                .ok_or_else(|| AuthReadError::Api(unavailable()))?()
+            .map_err(AuthReadError::Api)
+        })
     }
 
-    pub(super) fn with_authentication_read<T>(
+    pub(super) fn with_authentication_read_retryable<T>(
         &self,
-        operation: impl FnOnce(&AuthenticationSourceAccess<'_>) -> ApiResult<T>,
+        operation: impl FnMut(&AuthenticationSourceAccess<'_>) -> Result<T, AuthReadError>,
     ) -> ApiResult<T> {
-        self.check()?;
-        let (audit, source) = self.authentication.as_ref().ok_or_else(unavailable)?;
-        let epoch = self.owner.try_read_epoch().map_err(|_| unavailable())?;
-        let access = AuthenticationSourceAccess::read(&epoch, source).map_err(|_| unavailable())?;
-        audit
-            .verify_owned(&access)
-            .map_err(|_| oidc::audit_unavailable())?;
-        let value = operation(&access)?;
-        epoch.check().map_err(|_| unavailable())?;
-        self.check()?;
-        Ok(value)
+        self.with_authentication_read_inner(false, operation)
+    }
+
+    fn with_authentication_read_inner<T>(
+        &self,
+        preverify: bool,
+        mut operation: impl FnMut(&AuthenticationSourceAccess<'_>) -> Result<T, AuthReadError>,
+    ) -> ApiResult<T> {
+        let deadline = std::time::Instant::now() + READ_CONTENTION_WAIT;
+        loop {
+            self.check()?;
+            let (audit, source) = self.authentication.as_ref().ok_or_else(unavailable)?;
+            if audit.is_state_busy()
+                && !self.owner.has_writer_waiting()
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(
+                    WRITER_GATE_POLL
+                        .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                );
+                continue;
+            }
+            let epoch = match self.owner.try_read_epoch() {
+                Ok(epoch) => epoch,
+                Err(HumanAuthorityFailure::GateBusy)
+                    if !self.owner.has_writer_waiting() && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(
+                        WRITER_GATE_POLL
+                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                    );
+                    continue;
+                }
+                Err(_) => return Err(unavailable()),
+            };
+            let access =
+                AuthenticationSourceAccess::read(&epoch, source).map_err(|_| unavailable())?;
+            if preverify {
+                match audit.verify_owned(&access) {
+                    Ok(_) => {}
+                    Err(error)
+                        if crate::audit::authentication::is_in_process_busy(&error)
+                            && !self.owner.has_writer_waiting()
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        let _ = access;
+                        drop(epoch);
+                        std::thread::sleep(
+                            WRITER_GATE_POLL
+                                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                        );
+                        continue;
+                    }
+                    Err(_) => return Err(oidc::audit_unavailable()),
+                }
+            }
+            match operation(&access) {
+                Ok(value) => {
+                    epoch.check().map_err(|_| unavailable())?;
+                    self.check()?;
+                    return Ok(value);
+                }
+                Err(AuthReadError::InProcessBusy)
+                    if !self.owner.has_writer_waiting() && std::time::Instant::now() < deadline =>
+                {
+                    let _ = access;
+                    drop(epoch);
+                    std::thread::sleep(
+                        WRITER_GATE_POLL
+                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                    );
+                    continue;
+                }
+                Err(AuthReadError::InProcessBusy) => return Err(oidc::audit_unavailable()),
+                Err(AuthReadError::Api(error)) => return Err(error),
+            }
+        }
     }
     #[cfg(test)]
     pub(super) fn inspect_authentication_for_test<T>(
@@ -1000,6 +1077,86 @@ impl OwnedHumanGateway {
         self.read(index, store, |access| {
             store.modern_human_resources(access, scope, after, window, redactor)
         })
+    }
+
+    pub(super) fn guard_telemetry(
+        &self,
+        index: usize,
+        store: &Store,
+        scope: &AuthorizedScopeV1,
+        window: crate::audit::human::trends::TrendWindow,
+        live_kill_switches: &[crate::guard_v1::kill_switch::KillSwitchRecord],
+        redactor: &Redactor,
+    ) -> ApiResult<crate::audit::human::guard_telemetry::GuardTelemetryResponseV1> {
+        self.read(index, store, |access| {
+            store.modern_guard_telemetry(access, scope, window, live_kill_switches, redactor)
+        })
+    }
+
+    pub(super) fn human_approvals(
+        &self,
+        index: usize,
+        store: &Store,
+        scope: &AuthorizedScopeV1,
+        redactor: &Redactor,
+    ) -> ApiResult<crate::audit::human::guard_telemetry::HumanApprovalsResponseV1> {
+        self.read(index, store, |access| {
+            store.modern_human_approvals(access, scope, redactor)
+        })
+    }
+
+    pub(super) fn human_egress_policies(
+        &self,
+        index: usize,
+        store: &Store,
+        scope: &AuthorizedScopeV1,
+        redactor: &Redactor,
+    ) -> ApiResult<crate::audit::human::guard_telemetry::HumanEgressPoliciesResponseV1> {
+        self.read(index, store, |access| {
+            store.modern_human_egress_policies(access, scope, redactor)
+        })
+    }
+
+    pub(super) fn profile_snapshot_display_name(
+        &self,
+        index: usize,
+        store: &Store,
+        principal: &PrincipalRefV1,
+        redactor: &Redactor,
+    ) -> Option<String> {
+        self.read_for_writer(index, store, |access| {
+            store.human_profile_scoped(access, principal, redactor)
+        })
+        .ok()
+        .and_then(|snap| snap.account.map(|a| a.display_name))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_human_approval_decision(
+        &self,
+        index: usize,
+        store: &Store,
+        approval_id: &str,
+        operation_id: &str,
+        decision: &str,
+        reason: Option<&str>,
+        actor_principal: &PrincipalRefV1,
+        actor_display_name: &str,
+        now_ms: i64,
+    ) -> ApiResult<crate::audit::guard_v1::StoredHumanApprovalDecision> {
+        self.with_guard_store_access(index, store, |access| {
+            store.guard_v1_record_human_approval_decision(
+                Some(access),
+                approval_id,
+                operation_id,
+                decision,
+                reason,
+                actor_principal,
+                actor_display_name,
+                now_ms,
+            )
+        })
+        .map_err(human::store_failure)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1785,56 +1942,67 @@ impl OwnedHumanGateway {
     }
 
     /// Acquire a borrowed `HumanSourceAccess` on an owned tenant SQLite store for
-    /// GuardPort v1 read or write transactions.
+    /// GuardPort v1 Business read or write transactions.
+    ///
+    /// Serializes per-tenant GuardPort traffic through the Store's FIFO turnstile
+    /// outside any `HumanSourcesReadEpoch`, uses a shared read epoch (valid for
+    /// `StoreOperationClass::Business`, never starving identity-authority writers
+    /// or cross-tenant traffic), and retries transient in-process `GateBusy` /
+    /// `Store.db` contention within `READ_CONTENTION_WAIT` while keeping owner,
+    /// storage-binding, integrity, and external SQLite errors strictly fail-closed.
     pub(super) fn with_guard_store_access<T>(
         &self,
         index: usize,
-        write: bool,
+        store: &Store,
         work: impl FnOnce(&HumanSourceAccess<'_>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        let deadline = std::time::Instant::now() + READ_CONTENTION_WAIT;
         self.check()
             .map_err(|_| anyhow::anyhow!("owned human gateway unavailable"))?;
         let source = self
             .sources
             .get(index)
             .ok_or_else(|| anyhow::anyhow!("owned human source index out of range"))?;
-        if write {
-            let epoch = writer_epoch(&self.owner).map_err(|error| {
-                if matches!(
-                    error,
-                    HumanAuthorityFailure::OwnerInvalid
-                        | HumanAuthorityFailure::StorageBindingMismatch
-                        | HumanAuthorityFailure::ConfigurationMismatch
-                ) {
-                    self.coverage.store(INVALID, Ordering::Release);
-                }
-                anyhow::anyhow!("owned guard_v1 write epoch unavailable")
-            })?;
-            let access = HumanSourceAccess::write(&epoch, source)?;
-            let out = work(&access)?;
-            epoch.validate_source(source)?;
+        let _turn = store
+            .acquire_owned_broker_turn(deadline, || !self.healthy())
+            .ok_or_else(|| anyhow::anyhow!("owned guard_v1 store turnstile busy"))?;
+        let epoch = loop {
             self.check()
-                .map_err(|_| anyhow::anyhow!("owned human gateway retired"))?;
-            Ok(out)
-        } else {
-            let epoch = self.owner.try_read_epoch().map_err(|error| {
-                if matches!(
-                    error,
-                    HumanAuthorityFailure::OwnerInvalid
-                        | HumanAuthorityFailure::StorageBindingMismatch
-                        | HumanAuthorityFailure::ConfigurationMismatch
-                ) {
-                    self.coverage.store(INVALID, Ordering::Release);
+                .map_err(|_| anyhow::anyhow!("owned human gateway unavailable"))?;
+            if store.is_db_busy() && std::time::Instant::now() < deadline {
+                std::thread::sleep(
+                    WRITER_GATE_POLL
+                        .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                );
+                continue;
+            }
+            match self.owner.try_read_epoch() {
+                Ok(epoch) => break epoch,
+                Err(HumanAuthorityFailure::GateBusy) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(
+                        WRITER_GATE_POLL
+                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                    );
                 }
-                anyhow::anyhow!("owned guard_v1 read epoch unavailable")
-            })?;
-            let access = HumanSourceAccess::read(&epoch, source)?;
-            let out = work(&access)?;
-            epoch.check()?;
-            self.check()
-                .map_err(|_| anyhow::anyhow!("owned human gateway retired"))?;
-            Ok(out)
-        }
+                Err(error) => {
+                    if matches!(
+                        error,
+                        HumanAuthorityFailure::OwnerInvalid
+                            | HumanAuthorityFailure::StorageBindingMismatch
+                            | HumanAuthorityFailure::ConfigurationMismatch
+                    ) {
+                        self.coverage.store(INVALID, Ordering::Release);
+                    }
+                    return Err(anyhow::anyhow!("owned guard_v1 epoch unavailable"));
+                }
+            }
+        };
+        let access = HumanSourceAccess::read(&epoch, source)?;
+        let out = work(&access)?;
+        epoch.check()?;
+        self.check()
+            .map_err(|_| anyhow::anyhow!("owned human gateway retired"))?;
+        Ok(out)
     }
 }
 
@@ -2133,6 +2301,10 @@ pub(super) const HUMAN_OWNED_MEMBERSHIP_CHANGE_PATH: &str =
     "/api/v1/human/owned/admin/memberships/{membership_id}";
 pub(super) const HUMAN_OWNED_WORKER_SETTLE_PATH: &str =
     "/api/v1/human/owned/admin/workers/{id}/settle";
+pub(super) const HUMAN_GUARD_TELEMETRY_PATH: &str = "/api/v1/human/guard/telemetry";
+pub(super) const HUMAN_APPROVALS_PATH: &str = "/api/v1/human/approvals";
+pub(super) const HUMAN_APPROVAL_DECIDE_PATH: &str = "/api/v1/human/approvals/{approval_id}/decide";
+pub(super) const HUMAN_EGRESS_POLICIES_PATH: &str = "/api/v1/human/egress/policies";
 
 pub(super) fn membership_change_id<'a>(
     uri: &'a axum::http::Uri,
@@ -2154,9 +2326,12 @@ const OWNED_HUMAN_GET_PATHS: &[&str] = &[
     "/api/v1/human/admin/memberships",
     "/api/v1/human/admin/quota",
     "/api/v1/human/admin/usage",
+    HUMAN_APPROVALS_PATH,
+    HUMAN_EGRESS_POLICIES_PATH,
     "/api/v1/human/events",
     "/api/v1/human/events/recent",
     "/api/v1/human/export",
+    HUMAN_GUARD_TELEMETRY_PATH,
     "/api/v1/human/journal/trends",
     "/api/v1/human/identity",
     "/api/v1/human/owned/brokers",
@@ -2277,9 +2452,13 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     (HUMAN_MEMBERSHIP_CHANGE_PATH, &["POST"]),
     ("/api/v1/human/admin/quota", &["GET", "HEAD"]),
     ("/api/v1/human/admin/usage", &["GET", "HEAD"]),
+    (HUMAN_APPROVALS_PATH, &["GET", "HEAD"]),
+    (HUMAN_APPROVAL_DECIDE_PATH, &["POST"]),
     ("/api/v1/human/brokers", &["GET", "HEAD"]),
+    (HUMAN_EGRESS_POLICIES_PATH, &["GET", "HEAD"]),
     ("/api/v1/human/events", &["GET", "HEAD"]),
     ("/api/v1/human/events/recent", &["GET", "HEAD"]),
+    (HUMAN_GUARD_TELEMETRY_PATH, &["GET", "HEAD"]),
     ("/api/v1/human/journal/trends", &["GET", "HEAD"]),
     (HUMAN_EVENT_DETAIL_PATH, &["GET", "HEAD"]),
     ("/api/v1/human/export", &["GET", "HEAD"]),
@@ -2615,6 +2794,7 @@ pub(super) async fn route_gate(
                         | HUMAN_SESSION_LAUNCH_PATH
                         | HUMAN_SESSION_STOP_PATH
                         | HUMAN_SESSION_MESSAGE_SEND_PATH
+                        | HUMAN_APPROVAL_DECIDE_PATH
                 )
             )
         || request.method() == "GET"

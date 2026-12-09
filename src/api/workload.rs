@@ -366,6 +366,13 @@ impl FromRequestParts<GatewayState> for VerifiedWorker {
     type Rejection = (StatusCode, Json<Value>);
     async fn from_request_parts(parts: &mut Parts, state: &GatewayState) -> ApiResult<Self> {
         let proof = Proof::extract(parts, state).await?;
+        if super::has_forbidden_identity_header(&parts.headers) {
+            return Err(response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Forbidden tenant or role override header.",
+            ));
+        }
         if !matches!(&proof.identity, AuthenticatedWorkload::Worker(_)) {
             return Err(forbidden());
         }
@@ -376,6 +383,13 @@ impl FromRequestParts<GatewayState> for VerifiedBroker {
     type Rejection = (StatusCode, Json<Value>);
     async fn from_request_parts(parts: &mut Parts, state: &GatewayState) -> ApiResult<Self> {
         let proof = Proof::extract(parts, state).await?;
+        if super::has_forbidden_identity_header(&parts.headers) {
+            return Err(response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Forbidden tenant or role override header.",
+            ));
+        }
         if !matches!(&proof.identity, AuthenticatedWorkload::Broker(_)) {
             return Err(forbidden());
         }

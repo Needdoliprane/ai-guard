@@ -64,6 +64,7 @@ impl LocalProBackendV1 {
 pub enum LocalInferenceRuntimeV1 {
     Ollama,
     LlamaCpp,
+    LmStudio,
 }
 
 impl LocalInferenceRuntimeV1 {
@@ -71,6 +72,7 @@ impl LocalInferenceRuntimeV1 {
         match self {
             Self::Ollama => "ollama",
             Self::LlamaCpp => "llama_cpp",
+            Self::LmStudio => "lm_studio",
         }
     }
 }

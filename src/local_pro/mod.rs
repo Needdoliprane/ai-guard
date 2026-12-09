@@ -53,6 +53,9 @@ pub enum LocalProCommand {
         /// Path to the closed `HectorLocalProConfigV1` JSON configuration file.
         #[arg(long, value_name = "FILE")]
         config: PathBuf,
+        /// Fail closed (non-zero exit) when the selected confinement backend is not available on this host.
+        #[arg(long)]
+        require_available: bool,
     },
     /// Output the exact confined execution plan (Seatbelt SBPL / bwrap argv / container args) without mutating anything.
     Plan {
@@ -113,30 +116,119 @@ pub fn build_validation_verdict(validated: &ValidatedLocalProConfig) -> Validati
     }
 }
 
+/// Structured secret-free JSON error envelope emitted on `agentsandbox local-pro` failures.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalProErrorEnvelopeV1 {
+    pub schema_version: u32,
+    pub profile: String,
+    pub valid: bool,
+    pub error_code: String,
+    pub message: String,
+}
+
+impl LocalProErrorEnvelopeV1 {
+    pub fn new(error_code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            schema_version: HECTOR_LOCAL_PRO_SCHEMA_VERSION,
+            profile: "hector_local_pro_v1".to_owned(),
+            valid: false,
+            error_code: error_code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+fn emit_structured_error(error_code: &str, err: &anyhow::Error) {
+    let envelope = LocalProErrorEnvelopeV1::new(error_code, format!("{err:#}"));
+    if let Ok(json) = serde_json::to_string_pretty(&envelope) {
+        eprintln!("{json}");
+    }
+}
+
 /// Execute `agentsandbox local-pro {validate,plan,run}`.
 pub async fn execute(args: LocalProArgs) -> Result<()> {
     match args.command {
-        LocalProCommand::Validate { config } => {
-            let loaded = load_config_file(&config)?;
-            let validated = loaded.validate()?;
+        LocalProCommand::Validate {
+            config,
+            require_available,
+        } => {
+            let loaded = match load_config_file(&config) {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    emit_structured_error("config_load_failed", &err);
+                    return Err(err);
+                }
+            };
+            let validated = match loaded.validate() {
+                Ok(validated) => validated,
+                Err(err) => {
+                    emit_structured_error("config_validation_failed", &err);
+                    return Err(err);
+                }
+            };
             let verdict = build_validation_verdict(&validated);
             let json =
                 serde_json::to_string_pretty(&verdict).context("serialize validation verdict")?;
             println!("{json}");
+            if require_available && !verdict.backend_availability.available {
+                let err = anyhow::anyhow!(
+                    "confinement backend '{}' is unavailable on this host: {}",
+                    verdict.backend_availability.backend.as_str(),
+                    verdict.backend_availability.detail
+                );
+                emit_structured_error("backend_unavailable", &err);
+                return Err(err);
+            }
             Ok(())
         }
         LocalProCommand::Plan { config, command } => {
-            let loaded = load_config_file(&config)?;
-            let validated = loaded.validate()?;
-            let plan = plan_confined_execution(&validated, &command)?;
+            let loaded = match load_config_file(&config) {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    emit_structured_error("config_load_failed", &err);
+                    return Err(err);
+                }
+            };
+            let validated = match loaded.validate() {
+                Ok(validated) => validated,
+                Err(err) => {
+                    emit_structured_error("config_validation_failed", &err);
+                    return Err(err);
+                }
+            };
+            let plan = match plan_confined_execution(&validated, &command) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    emit_structured_error("plan_failed", &err);
+                    return Err(err);
+                }
+            };
             let json = serde_json::to_string_pretty(&plan).context("serialize confinement plan")?;
             println!("{json}");
             Ok(())
         }
         LocalProCommand::Run { config, command } => {
-            let loaded = load_config_file(&config)?;
-            let validated = loaded.validate()?;
-            let outcome = run_confined_execution(&validated, &command).await?;
+            let loaded = match load_config_file(&config) {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    emit_structured_error("config_load_failed", &err);
+                    return Err(err);
+                }
+            };
+            let validated = match loaded.validate() {
+                Ok(validated) => validated,
+                Err(err) => {
+                    emit_structured_error("config_validation_failed", &err);
+                    return Err(err);
+                }
+            };
+            let outcome = match run_confined_execution(&validated, &command).await {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    emit_structured_error("execution_failed", &err);
+                    return Err(err);
+                }
+            };
             let json = serde_json::to_string_pretty(&outcome)
                 .context("serialize confined execution outcome")?;
             println!("{json}");

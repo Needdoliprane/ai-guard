@@ -142,6 +142,12 @@ where
 #[serde(rename_all = "snake_case")]
 pub enum C12ChannelV1 {
     Bootstrap,
+    Acknowledge,
+    Acknowledgement,
+    ClaimStart,
+    ReviewContext,
+    ReviewReport,
+    ReviewReportRead,
     LlmRelayC14,
     ArtifactsC07,
     Events,
@@ -157,6 +163,12 @@ impl C12ChannelV1 {
     pub fn path_prefix(self) -> &'static str {
         match self {
             Self::Bootstrap => "/internal/v1/worker-missions/fetch",
+            Self::Acknowledge => "/internal/v1/worker-missions/acknowledge",
+            Self::Acknowledgement => "/internal/v1/worker-missions/acknowledgement",
+            Self::ClaimStart => "/internal/v1/worker-missions/claim-start",
+            Self::ReviewContext => "/internal/v1/worker-missions/review-context",
+            Self::ReviewReport => "/internal/v1/worker-missions/review-report",
+            Self::ReviewReportRead => "/internal/v1/worker-missions/review-report/read",
             Self::LlmRelayC14 => "/internal/v1/worker-missions/llm-relay",
             Self::ArtifactsC07 => "/internal/v1/worker-missions/artifacts",
             Self::Events => "/internal/v1/worker-missions/events",
@@ -505,7 +517,13 @@ impl BrowserEgressProfileV1 {
             return Ok(decision);
         }
         let prefix = request.channel.path_prefix();
-        let path_ok = !request_path.is_empty()
+        let review_read_overlap = request.channel == C12ChannelV1::ReviewReport
+            && (request_path == C12ChannelV1::ReviewReportRead.path_prefix()
+                || request_path
+                    .strip_prefix(C12ChannelV1::ReviewReportRead.path_prefix())
+                    .is_some_and(|rest| rest.starts_with('/')));
+        let path_ok = !review_read_overlap
+            && !request_path.is_empty()
             && request_path.len() <= 512
             && request_path.is_ascii()
             && !request_path

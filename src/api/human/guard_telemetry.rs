@@ -1,0 +1,315 @@
+//! Human API routes for UI 2026 Gaps 1–3:
+//! - `GET /api/v1/human/guard/telemetry?window=1h|6h|24h|7d`
+//! - `GET /api/v1/human/approvals`
+//! - `POST /api/v1/human/approvals/{approval_id}/decide`
+//! - `GET /api/v1/human/egress/policies`
+
+use super::*;
+use crate::audit::human::{
+    guard_telemetry::{
+        GuardTelemetryResponseV1, HumanApprovalsResponseV1, HumanEgressPoliciesResponseV1,
+    },
+    trends::TrendWindow,
+};
+use chrono::Utc;
+
+pub(crate) const APPROVAL_DECIDE_BODY_MAX_BYTES: usize = 8 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GuardTelemetryQuery {
+    #[serde(default)]
+    window: Option<TrendWindow>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HumanApprovalDecideRequestV1 {
+    version: u8,
+    operation_id: String,
+    decision: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct HumanApprovalDecideResponseV1 {
+    version: u8,
+    approval_id: String,
+    decision: String,
+    decided_at: String,
+    audit_event_id: String,
+    audit_hash: String,
+}
+
+pub(in crate::api) fn valid_approval_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && !raw.contains("..")
+        && !raw.contains('/')
+        && !raw.contains('\\')
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+pub(in crate::api) fn invalid_approval_decide_request() -> (StatusCode, Json<Value>) {
+    failure(
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        "Check the approval decision fields, then try again.",
+        "retry",
+    )
+}
+
+pub(super) async fn guard_telemetry(
+    proof: VerifiedHuman,
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    query: Result<Query<GuardTelemetryQuery>, QueryRejection>,
+) -> ApiResult<Json<GuardTelemetryResponseV1>> {
+    let Query(query) = query.map_err(|_| invalid_request())?;
+    let window = query.window.unwrap_or(TrendWindow::Day);
+    let selected = headers.clone();
+    run_human(&state, &proof, Some(&selected), move |state, proof| {
+        let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
+        let owned = state
+            .owned_human
+            .as_ref()
+            .ok_or_else(human_sources::unavailable)?;
+        let index = owned_context_source(&state, &proof, &tenant)?;
+        let store = tenant.store.sqlite_api()?;
+        let live_ks = state
+            .guard_v1
+            .kill_switch()
+            .active_records(Some(&tenant.tenant_id));
+        let body =
+            owned.guard_telemetry(index, store, &scope, window, &live_ks, &proof.redactor)?;
+        reauthenticate(&state, &proof)?;
+        let (current, _, _) = selected_context(&state, &proof, &headers)?;
+        if current.id != context.id
+            || current.authorization_version != context.authorization_version
+        {
+            return Err(context_failure("context_revoked"));
+        }
+        let value = serde_json::to_value(&body).map_err(|_| invalid_request())?;
+        if store.redactor_union(&proof.redactor).value(&value) != value {
+            return Err(store_failure(anyhow::anyhow!(
+                "guard telemetry requires redaction"
+            )));
+        }
+        current.ensure_valid().map_err(state_failure)?;
+        Ok(Json(body))
+    })
+    .await
+}
+
+pub(super) async fn approvals_list(
+    proof: VerifiedHuman,
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    request_uri: axum::http::Uri,
+) -> ApiResult<Json<HumanApprovalsResponseV1>> {
+    if request_uri.query().is_some() {
+        return Err(invalid_request());
+    }
+    let selected = headers.clone();
+    run_human(&state, &proof, Some(&selected), move |state, proof| {
+        let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
+        let owned = state
+            .owned_human
+            .as_ref()
+            .ok_or_else(human_sources::unavailable)?;
+        let index = owned_context_source(&state, &proof, &tenant)?;
+        let store = tenant.store.sqlite_api()?;
+        let body = owned.human_approvals(index, store, &scope, &proof.redactor)?;
+        reauthenticate(&state, &proof)?;
+        let (current, _, _) = selected_context(&state, &proof, &headers)?;
+        if current.id != context.id
+            || current.authorization_version != context.authorization_version
+        {
+            return Err(context_failure("context_revoked"));
+        }
+        let value = serde_json::to_value(&body).map_err(|_| invalid_request())?;
+        if store.redactor_union(&proof.redactor).value(&value) != value {
+            return Err(store_failure(anyhow::anyhow!(
+                "human approvals require redaction"
+            )));
+        }
+        current.ensure_valid().map_err(state_failure)?;
+        Ok(Json(body))
+    })
+    .await
+}
+
+pub(super) async fn approval_decide(
+    State(state): State<GatewayState>,
+    request: Request,
+) -> ApiResult<Json<HumanApprovalDecideResponseV1>> {
+    let (mut parts, body) = request.into_parts();
+    if parts.uri.query().is_some() {
+        return Err(invalid_approval_decide_request());
+    }
+    let proof = VerifiedHuman::from_request_parts_for_writer(&mut parts, &state).await?;
+    let path: Result<Path<String>, _> = Path::from_request_parts(&mut parts, &state).await;
+    let headers = parts.headers.clone();
+
+    // Pre-body authorization check: unauthenticated (401) and unauthorized (403)
+    // callers fail closed before reading/deserializing the request body.
+    let preflight_selected = headers.clone();
+    let preflight_headers = headers.clone();
+    run_human_writer(
+        &state,
+        &proof,
+        Some(&preflight_selected),
+        move |state, proof| {
+            let (_, tenant, scope) =
+                selected_context_for_writer(&state, &proof, &preflight_headers)?;
+            if !scope.has_capability(HumanCapabilityV1::ApproveLaunch) {
+                return Err(failure(
+                    StatusCode::FORBIDDEN,
+                    "permission_denied",
+                    "This context does not hold ApproveLaunch.",
+                    "review_permissions",
+                ));
+            }
+            let _ = tenant.store.sqlite_api()?;
+            let owned = state
+                .owned_human
+                .as_ref()
+                .ok_or_else(human_sources::unavailable)?;
+            let source = owned_context_source(&state, &proof, &tenant)?;
+            owned.verify_writer_generation(source, tenant.store.sqlite_api()?)?;
+            Ok(())
+        },
+    )
+    .await?;
+
+    let Path(approval_id) = path.map_err(|_| invalid_approval_decide_request())?;
+    if !valid_approval_id(&approval_id) {
+        return Err(invalid_approval_decide_request());
+    }
+
+    let (_, req) = delegated_change_body::<HumanApprovalDecideRequestV1>(
+        Request::from_parts(parts, body),
+        APPROVAL_DECIDE_BODY_MAX_BYTES,
+        invalid_approval_decide_request,
+    )
+    .await?;
+
+    if req.version != 1
+        || crate::control::session_control::canonical_uuid(&req.operation_id)
+            .ok()
+            .is_none_or(|id| id.is_nil())
+        || !matches!(req.decision.as_str(), "approve" | "deny")
+    {
+        return Err(invalid_approval_decide_request());
+    }
+    let clean_reason = match req.reason {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+                return Err(invalid_approval_decide_request());
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        None => None,
+    };
+
+    let selected = headers.clone();
+    run_human_writer(&state, &proof, Some(&selected), move |state, proof| {
+        let (context, tenant, scope) = selected_context_for_writer(&state, &proof, &headers)?;
+        if !scope.has_capability(HumanCapabilityV1::ApproveLaunch) {
+            return Err(failure(
+                StatusCode::FORBIDDEN,
+                "permission_denied",
+                "This context does not hold ApproveLaunch.",
+                "review_permissions",
+            ));
+        }
+        let store = tenant.store.sqlite_api()?;
+        let owned = state
+            .owned_human
+            .as_ref()
+            .ok_or_else(human_sources::unavailable)?;
+        let index = owned_context_source(&state, &proof, &tenant)?;
+        let actor_display_name = owned
+            .profile_snapshot_display_name(index, store, scope.principal(), &proof.redactor)
+            .unwrap_or_else(|| "Operator".to_owned());
+        let now_ms = Utc::now().timestamp_millis();
+        let redacted_reason = clean_reason
+            .as_deref()
+            .map(|r| store.redactor_union(&proof.redactor).text(r));
+        let stored = owned.record_human_approval_decision(
+            index,
+            store,
+            &approval_id,
+            &req.operation_id,
+            &req.decision,
+            redacted_reason.as_deref(),
+            scope.principal(),
+            &actor_display_name,
+            now_ms,
+        )?;
+        reauthenticate_for_writer(&state, &proof)?;
+        context.ensure_valid().map_err(state_failure)?;
+        let response = HumanApprovalDecideResponseV1 {
+            version: 1,
+            approval_id: stored.record.approval_id,
+            decision: stored.record.decision,
+            decided_at: stored.record.decided_at,
+            audit_event_id: stored.audit_event_id,
+            audit_hash: stored.audit_hash,
+        };
+        let value =
+            serde_json::to_value(&response).map_err(|_| invalid_approval_decide_request())?;
+        if store.redactor_union(&proof.redactor).value(&value) != value {
+            return Err(store_failure(anyhow::anyhow!(
+                "approval decision receipt requires redaction"
+            )));
+        }
+        Ok(Json(response))
+    })
+    .await
+}
+
+pub(super) async fn egress_policies_list(
+    proof: VerifiedHuman,
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    request_uri: axum::http::Uri,
+) -> ApiResult<Json<HumanEgressPoliciesResponseV1>> {
+    if request_uri.query().is_some() {
+        return Err(invalid_request());
+    }
+    let selected = headers.clone();
+    run_human(&state, &proof, Some(&selected), move |state, proof| {
+        let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
+        let owned = state
+            .owned_human
+            .as_ref()
+            .ok_or_else(human_sources::unavailable)?;
+        let index = owned_context_source(&state, &proof, &tenant)?;
+        let store = tenant.store.sqlite_api()?;
+        let body = owned.human_egress_policies(index, store, &scope, &proof.redactor)?;
+        reauthenticate(&state, &proof)?;
+        let (current, _, _) = selected_context(&state, &proof, &headers)?;
+        if current.id != context.id
+            || current.authorization_version != context.authorization_version
+        {
+            return Err(context_failure("context_revoked"));
+        }
+        let value = serde_json::to_value(&body).map_err(|_| invalid_request())?;
+        if store.redactor_union(&proof.redactor).value(&value) != value {
+            return Err(store_failure(anyhow::anyhow!(
+                "human egress policies require redaction"
+            )));
+        }
+        current.ensure_valid().map_err(state_failure)?;
+        Ok(Json(body))
+    })
+    .await
+}

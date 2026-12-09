@@ -3355,6 +3355,8 @@ impl MysqlAuditStore {
                             break;
                         }
                         let event = stored.event;
+                        let resource_display_name =
+                            Some(crate::identity::format_resource_display_name(&resource));
                         let item = HumanEventItemV1 {
                             metadata: HumanEventMetadataV1 {
                                 id: event.id,
@@ -3365,6 +3367,8 @@ impl MysqlAuditStore {
                                 provenance: event.provenance,
                                 coverage: event.coverage,
                                 resource,
+                                actor_display_name: None,
+                                resource_display_name,
                                 decision: event.decision.as_ref().map(|d| d.outcome.clone()),
                             },
                             content: None,
@@ -3426,6 +3430,8 @@ impl MysqlAuditStore {
                                 break 'scan;
                             }
                             let event = stored.event;
+                            let resource_display_name =
+                                Some(crate::identity::format_resource_display_name(&resource));
                             let item = HumanEventItemV1 {
                                 metadata: HumanEventMetadataV1 {
                                     id: event.id,
@@ -3436,6 +3442,8 @@ impl MysqlAuditStore {
                                     provenance: event.provenance,
                                     coverage: event.coverage,
                                     resource,
+                                    actor_display_name: None,
+                                    resource_display_name,
                                     decision: event.decision.as_ref().map(|d| d.outcome.clone()),
                                 },
                                 content: None,

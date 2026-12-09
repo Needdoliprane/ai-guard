@@ -166,6 +166,12 @@ impl Store {
                 }
                 let event: Event = serde_json::from_str(&payload)?;
                 let resource_kind: ResourceKindV1 = serde_json::from_value(json!(kind))?;
+                let resource = ResourceRefV1 {
+                    kind: resource_kind,
+                    resource_id,
+                };
+                let resource_display_name = Some(format_resource_display_name(&resource));
+                let actor_display_name = event_actor_display_name(tx, &event);
                 let mut item = HumanEventItemV1 {
                     metadata: HumanEventMetadataV1 {
                         id: event.id,
@@ -175,10 +181,9 @@ impl Store {
                         source: safe_source(&event.source),
                         provenance: event.provenance,
                         coverage: event.coverage,
-                        resource: ResourceRefV1 {
-                            kind: resource_kind,
-                            resource_id,
-                        },
+                        resource,
+                        actor_display_name,
+                        resource_display_name,
                         decision: event
                             .decision
                             .as_ref()

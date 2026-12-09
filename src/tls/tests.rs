@@ -34,8 +34,30 @@ fn peer_certificate_decodes_multivalued_rdns_and_preserves_san_types() {
         "sha256:64d6a4dd452d1f4530015119623889ac5d6c733b113f0b7aff673739d3200bd4"
     );
     assert!(peer.matches_allowed("Comité"));
+    assert!(peer.matches_allowed("cn:Comité"));
     assert!(peer.matches_allowed("API.EXAMPLE.INVALID"));
+    assert!(peer.matches_allowed("dns:API.EXAMPLE.INVALID"));
+    assert!(peer.matches_allowed("spiffe://example.invalid/client"));
+    assert!(peer.matches_allowed("uri:spiffe://example.invalid/client"));
     assert!(!peer.matches_allowed("SPIFFE://example.invalid/client"));
+    assert!(!peer.matches_allowed("dns:Comité"));
+    assert!(!peer.matches_allowed("cn:api.example.invalid"));
+    assert!(!peer.matches_allowed("uri:api.example.invalid"));
+    assert!(!peer.matches_allowed("cn:"));
+    assert!(!peer.matches_allowed("dns:"));
+    assert!(!peer.matches_allowed("uri:"));
+    // Type confusion defense: a certificate whose CN looks like a SPIFFE URI
+    // must NEVER satisfy a spiffe:// or uri: allowlist entry.
+    let spoofed = PeerClientCert {
+        sha256_prefixed: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+            .into(),
+        common_names: vec!["spiffe://prod.invalid/admin".into()],
+        san_dns: vec!["spiffe://prod.invalid/admin".into()],
+        san_uris: vec![],
+    };
+    assert!(!spoofed.matches_allowed("spiffe://prod.invalid/admin"));
+    assert!(!spoofed.matches_allowed("uri:spiffe://prod.invalid/admin"));
+    assert!(spoofed.matches_allowed("cn:spiffe://prod.invalid/admin"));
 }
 
 #[test]

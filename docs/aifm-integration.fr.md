@@ -27,7 +27,7 @@ ai-guard fonctionne selon **deux modes explicites** portés par le **même binai
 | Stockage | `owned_sources` V1 : SQLite Store15/16 ou MySQL owned 14/15 (**100 % inchangé**, aucun DDL modifié) | Store SQLite compagnon Mode 2 dédié (`<state_dir>/aifm_control.sqlite`) ; Store15/16 reste strictement intact |
 | Autorité de politique | `--policy` opérateur utilisé par les lancements humains `owned_sources` | `LivePolicyHandle` isolé appartenant exclusivement à `AifmService` ; **ne remplace ni n'altère jamais `--policy` humain** |
 | Identité | Identité humaine locale nominative hors ligne ou SSO OIDC public PKCE S256 ; binding broker owned | Credentials machine dédiés liés au couple servi `(tenant_id, installation_id)` avec rôles fermés `read`, `policy_admin`, `mission_operator` |
-| Surface HTTP | API owned V1 et dashboard 360° ; tout appel sous `/api/v1/installations/...` reçoit un **`404` uniforme opaque sur toutes les méthodes HTTP sans en-tête `Allow`** | Expose les **10** routes de contrôle machine sous `/api/v1/installations/{installation_id}/...` sans alias `/api/...` |
+| Surface HTTP | API owned V1 et dashboard 360° ; tout appel sous `/api/v1/installations/...` reçoit un **`404` uniforme opaque sur toutes les méthodes HTTP sans en-tête `Allow`** | Expose les **18** routes (**17** modèles de chemins) de contrôle machine sous `/api/v1/installations/{installation_id}/...` (10 socles `AIFM-023` + 8 extensions `ADR 0011` suspend/resume, warm-pool et évaluation egress) sans alias `/api/...` |
 | Runtime d'exécution | Broker local Docker ou Podman rootless (`docker_minimal` / `podman_minimal`) | Backend Kubernetes `batch/v1` Job + `core/v1` Pod + prévol `RuntimeClass` gVisor et `NetworkPolicy` `j05` |
 
 ### Invariants communs, non-régression Mode 1 et découplage strict des politiques
@@ -48,22 +48,22 @@ Chaque credential déclaré dans `--aifm-config` doit correspondre exactement au
 
 | Rôle (`role` dans la config) | Routes autorisées sous `/api/v1/installations/{installation_id}` | Interdictions explicites |
 |---|---|---|
-| `read` (`Read`) | `GET /policy-revisions/{revision}`, `GET /policy-activations/{operation_id}`, `GET /policy-observation`, `GET /mission-operations/{operation_id}`, `GET /missions/{mission_id}/admission` | Aucune écriture/activation de politique ; aucune soumission, annulation ni suppression de mission |
-| `policy_admin` (`PolicyAdmin`) | `PUT /policy-revisions/{revision}`, `GET /policy-revisions/{revision}`, `POST /policy-activations`, `GET /policy-activations/{operation_id}`, `GET /policy-observation` | Aucune lecture/admission/soumission/annulation/suppression de mission ; **ne modifie jamais `--policy` humain** |
-| `mission_operator` (`MissionOperator`) | `GET /policy-observation`, `POST /mission-operations`, `GET /mission-operations/{operation_id}`, `GET /missions/{mission_id}/admission`, `POST /mission-operations/{operation_id}/cancel`, `POST /mission-operations/{operation_id}/remove` | Aucune lecture/écriture de révision ni d'activation de politique |
+| `read` (`Read`) | `GET /policy-revisions/{revision}`, `GET /policy-activations/{operation_id}`, `GET /policy-observation`, `GET /mission-operations/{operation_id}`, `GET /missions/{mission_id}/admission`, `GET /warm-pool/status` | Aucune écriture/activation de politique ; aucune soumission, annulation, suspension, reprise, suppression de mission ; aucune opération de mutation warm-pool ni évaluation egress |
+| `policy_admin` (`PolicyAdmin`) | `PUT /policy-revisions/{revision}`, `GET /policy-revisions/{revision}`, `POST /policy-activations`, `GET /policy-activations/{operation_id}`, `GET /policy-observation` | Aucune lecture/admission/soumission/annulation/suppression de mission ; aucun accès warm-pool ni évaluation egress ; **ne modifie jamais `--policy` humain** |
+| `mission_operator` (`MissionOperator`) | `GET /policy-observation`, `POST /mission-operations`, `GET /mission-operations/{operation_id}`, `GET /missions/{mission_id}/admission`, `POST /mission-operations/{operation_id}/cancel`, `POST /mission-operations/{operation_id}/remove`, `POST /mission-operations/{operation_id}/suspend`, `POST /mission-operations/{operation_id}/resume`, `GET /warm-pool/status`, `POST /warm-pool/pods`, `POST /warm-pool/pods/{pod_uid}/assign`, `POST /warm-pool/pods/{pod_uid}/terminate`, `POST /egress/browser-evaluate`, `POST /egress/c12-evaluate` | Aucune lecture/écriture de révision ni d'activation de politique |
 
 ### Règles de frontière de confiance
 
-1. **Authentification avant parsing** : sur les 10 routes Mode 2, l'extraction du Bearer et la comparaison SHA-256 en temps constant s'exécutent **avant** la validation des paramètres de chemin et avant la lecture/désérialisation du corps. Tout en-tête `Authorization` absent, malformé, inconnu ou dupliqué renvoie `401 UNAUTHORIZED`.
-2. **Périmètre et rôles imposés côté serveur** : `(tenant_id, installation_id, principal_id, role)` proviennent exclusivement du credential authentifié côté Rust. Tout accès inter-tenant ou sur un mauvais `{installation_id}`, tout rôle insuffisant, toute divergence `administrator_id != principal_id`, toute mission expirée, toute image non approuvée ou toute violation du plafond de privilèges renvoie **`403 FORBIDDEN`**.
-3. **Audit plafonné des refus (`11-008`)** : les refus `401 UNAUTHORIZED` et `403 FORBIDDEN` sur les routes Mode 2 sont enregistrés durablement dans `aifm_audit_events` (expurgés par `Redactor`) sous un plafond de débit borné afin qu'une rafale de sondes ne puisse pas saturer le disque ou SQLite.
-4. **Étanchéité vis-à-vis des workers** : aucun credential machine Mode 2 (`read`, `policy_admin`, `mission_operator`), aucun credential d'accès à l'API Kubernetes et aucun secret de contrôle ai-guard n'est jamais injecté dans un Pod worker (ni par variable d'environnement, ni par argument, ni par Secret/ConfigMap monté). Chaque jeton Bearer configuré est enregistré dans le `Redactor` du gateway.
-5. **Absence d'escalade** : un credential machine Mode 2 n'accorde aucun accès aux routes humaines `/api/v1/human/*`, au dashboard 360° ni aux routes broker Standalone. Réciproquement, une identité humaine locale/OIDC n'accorde aucun accès aux 10 routes machine Mode 2.
+1. **Authentification avant parsing** : sur l'ensemble des 18 routes Mode 2, l'extraction du Bearer, la comparaison SHA-256 en temps constant et le contrôle optionnel d'épinglage d'identité client mTLS (`mtls_allowed_identities`, validé contre `PeerClientCert` avec préfixes typés `spiffe://`/`uri:`/`dns:`/`cn:`/`sha256:`) s'exécutent **avant** la validation des paramètres de chemin et avant la lecture/désérialisation du corps. Tout en-tête `Authorization` absent, malformé, inconnu ou dupliqué renvoie `401 UNAUTHORIZED` ; tout certificat client absent ou non autorisé par `mtls_allowed_identities` renvoie `403 FORBIDDEN`.
+2. **Périmètre et rôles imposés côté serveur** : `(tenant_id, installation_id, principal_id, role)` proviennent exclusivement du credential authentifié côté Rust. Tout en-tête de surcharge interdit (`tenant`, `tenant_id`, `x-tenant-id`, `credential_role`, `x-credential-role`) est rejeté (`400 INVALID_REQUEST`). Tout accès inter-tenant ou sur un mauvais `{installation_id}`, tout rôle insuffisant, toute divergence `administrator_id != principal_id`, toute mission expirée, toute image non approuvée ou toute violation du plafond de privilèges renvoie **`403 FORBIDDEN`**.
+3. **Audit plafonné des refus (`11-008`) et audit durable avant effet** : les refus `401 UNAUTHORIZED` et `403 FORBIDDEN` ainsi que toute évaluation egress (`browser-evaluate`, `c12-evaluate`) sont enregistrés durablement dans `aifm_audit_events` (expurgés par `Redactor`) avant le retour de la réponse ; les permis browser-egress fournis dans le corps de requête sont vérifiés contre le store SQLite durable `browser_egress_permits` (aucun permis forgé dans le corps n'est accepté).
+4. **Étanchéité vis-à-vis des workers** : aucun credential machine Mode 2 (`read`, `policy_admin`, `mission_operator`), aucun credential d'accès à l'API Kubernetes et aucun secret de contrôle ai-guard n'est jamais injecté dans un Pod worker (ni par variable d'environnement, ni par argument, ni par Secret/ConfigMap monté). Chaque jeton Bearer configuré est enregistré dans le `Redactor` du gateway et effacé de la mémoire (`zeroize`).
+5. **Absence d'escalade** : un credential machine Mode 2 n'accorde aucun accès aux routes humaines `/api/v1/human/*`, au dashboard 360° ni aux routes broker Standalone. Réciproquement, une identité humaine locale/OIDC n'accorde aucun accès aux 18 routes machine Mode 2.
 6. **Cadrage HTTP/JSON fermé** : chaque route Mode 2 refuse toute chaîne de requête inattendue (`400 INVALID_REQUEST`), impose `Content-Type: application/json` sur les mutations, rejette les clés JSON dupliquées à toute profondeur, borne la profondeur JSON (`32`), impose des DTO fermés `#[serde(deny_unknown_fields)]`, borne le délai de lecture du corps (`408 REQUEST_TIMEOUT` en cas de corps lent), borne la taille / `Content-Length` (`413 PAYLOAD_TOO_LARGE` au-delà de `64 Kio` sur les routes de contrôle ou `2 Mio` sur `PUT /policy-revisions/{revision}`), et applique une limite de concurrence par credential (`429 TOO_MANY_REQUESTS`).
 
-## Surface HTTP Mode 2 — les 10 routes servies
+## Surface HTTP Mode 2 — les 18 routes servies (17 modèles de chemins)
 
-Les **10** routes ci-dessous sont exposées exclusivement sous `/api/v1/installations/{installation_id}` lorsque le gateway démarre avec `--aifm-config <path>`. Aucun alias `/api/...` n'est exposé et aucune chaîne de requête n'est admise sur aucune des 10 routes.
+Les **18** routes ci-dessous (**10** socles `AIFM-023` + **8** extensions `ADR 0011` suspend/resume, warm-pool et évaluation egress, avec les **16** canaux C12 officiels de `c12-orchestrator`) sont exposées exclusivement sous `/api/v1/installations/{installation_id}` lorsque le gateway démarre avec `--aifm-config <path>`. Aucun alias `/api/...` n'est exposé et aucune chaîne de requête n'est admise sur aucune des 18 routes.
 
 | # | Méthode et route sous `/api/v1/installations/{installation_id}` | Rôles admis | Schéma requête / réponse | Statuts HTTP clés |
 |---|---|---|---|---|
@@ -77,6 +77,14 @@ Les **10** routes ci-dessous sont exposées exclusivement sous `/api/v1/installa
 | 8 | `GET /missions/{mission_id}/admission` | `read`, `mission_operator` | (aucun) -> `ai-guard.mission-admission.v1` | `200`, `400`, `403`, `404`, `503` |
 | 9 | `POST /mission-operations/{operation_id}/cancel` | `mission_operator` | `ai-guard.mission-cancel-request.v1` -> `ai-guard.mission-observation.v1` | `202`, `200` (rejeu), `400`, `403`, `404`, `409`, `503` |
 | 10 | `POST /mission-operations/{operation_id}/remove` | `mission_operator` | `ai-guard.mission-remove-request.v1` -> `ai-guard.mission-observation.v1` | `202`, `200` (rejeu), `400`, `403`, `404`, `409`, `503` |
+| 11 | `POST /mission-operations/{operation_id}/suspend` | `mission_operator` | `ai-guard.mission-suspend-request.v1` -> `ai-guard.mission-observation.v1` | `202`, `200` (rejeu), `400`, `403`, `404`, `409`, `503` |
+| 12 | `POST /mission-operations/{operation_id}/resume` | `mission_operator` | `ai-guard.mission-resume-request.v1` -> `ai-guard.mission-observation.v1` | `202`, `200` (rejeu), `400`, `403`, `404`, `409`, `503` |
+| 13 | `GET /warm-pool/status` | `read`, `mission_operator` | (aucun) -> `WarmPoolStatusSnapshotV1` | `200`, `400`, `403`, `503` |
+| 14 | `POST /warm-pool/pods` | `mission_operator` | `WarmPoolRegisterRequestV1` -> `WarmPoolPodReceiptV1` | `201`, `200` (rejeu), `400`, `403`, `409`, `429`, `503` |
+| 15 | `POST /warm-pool/pods/{pod_uid}/assign` | `mission_operator` | `WarmPoolAssignRequestV1` -> `WarmPoolAssignReceiptV1` | `200`, `400`, `403`, `404`, `409`, `503` |
+| 16 | `POST /warm-pool/pods/{pod_uid}/terminate` | `mission_operator` | `WarmPoolTerminateRequestV1` -> `WarmPoolTerminateReceiptV1` | `200`, `400`, `403`, `404`, `409`, `503` |
+| 17 | `POST /egress/browser-evaluate` | `mission_operator` | `BrowserEgressEvaluateRequestV1` -> `BrowserEgressDecisionV1` | `200`, `400`, `403`, `503` |
+| 18 | `POST /egress/c12-evaluate` | `mission_operator` | `C12EgressEvaluateRequestV1` -> `BrowserEgressDecisionV1` | `200`, `400`, `403`, `503` |
 
 ### 1. `PUT /api/v1/installations/{installation_id}/policy-revisions/{revision}`
 
@@ -170,7 +178,7 @@ Les **10** routes ci-dessous sont exposées exclusivement sous `/api/v1/installa
   - `mission` : objet complet `MissionAssignmentV1`
   - `identity` : `WorkloadIdentityV1` vérifiée (`issuer`, `subject`, `tenant_id`, `installation_id`, `instance_id = pod_uid observé`), ou `null` avant observation du Pod
   - `observed_at` (Unix `i64`), `revocation_reason` (nullable), `revoked_at` (Unix `i64` nullable)
-- Le gateway revérifie l’expiration de la mission après réconciliation Kubernetes. Dans OVPT AIFM `17300b33`, `GuardClient.observe_admission` attend `ai-guard.mission-observation.v1` sur cette route. Il renvoie `GuardUnavailable` même pour un Pod admis dont l’observation est à jour. C12 doit reconnaître le schéma d’admission sur cet endpoint pour exploiter le résultat.
+- Le gateway revérifie l'expiration de la mission après réconciliation Kubernetes et renvoie le schéma fermé `ai-guard.mission-admission.v1` attendu par `GuardClient.observe_admission` dans OVPT AIFM C12.
 
 ### 9. `POST /api/v1/installations/{installation_id}/mission-operations/{operation_id}/cancel`
 
@@ -284,6 +292,7 @@ Le Mode 2 s'active exclusivement par `--aifm-config <path>`, désignant un **fic
 | `installation_id` | UUID canonique non nul | **Doit égaler `installation_id` de premier niveau** (refusé au démarrage sinon) |
 | `role` | `"read"` \| `"policy_admin"` \| `"mission_operator"` | Rôle RBAC machine fermé |
 | `token_file` | chemin (fichier régulier privé `0600`) | Secret Bearer lu strictement depuis un fichier (`16..=4096` octets ASCII imprimables, distincts entre entrées). **Un `token` inline n'est jamais accepté dans les fichiers de configuration.** |
+| `mtls_allowed_identities` | tableau optionnel de chaînes (défaut `[]`) | Identités client mTLS autorisées pour ce credential (préfixes typés `spiffe://`/`uri:`, `dns:`, `cn:`, `sha256:`). Si non vide, tout appel sans certificat client mTLS correspondant est refusé (`403 FORBIDDEN`). |
 
 ### `kubernetes` (`AifmKubernetesConfigV1`) et `kubernetes.authority` (`KubernetesAuthorityV1`)
 

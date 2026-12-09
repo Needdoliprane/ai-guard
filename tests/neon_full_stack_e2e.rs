@@ -719,14 +719,10 @@ async fn e2e_unleash_github_persistent_container_vs_live_ai_guard_mtls_guardport
         .expect("phase 1 evaluation_id")
         .to_owned();
 
-    // Compute canonical SHA-256 approval digest for Unleash's human approval receipt (C15)
-    // bound to `prev_eval_id` and submit Phase 2!
+    // 3b. Forged non-canonical approval_digest MUST be refused fail-closed (`APPROVAL_DIGEST_MISMATCH`).
     let approval_id = format!("c15-neon-{}", Uuid::new_v4());
     let decided_at_ms = now_ms();
-    let approval_digest = sha256_prefixed(
-        format!("{approval_id}:{prev_eval_id}:approved:user:neon-op:{decided_at_ms}").as_bytes(),
-    );
-    let phase2_req = json!({
+    let mut forged_req = json!({
         "evaluation_id": Uuid::new_v4().to_string(),
         "previous_evaluation_id": prev_eval_id,
         "action_id": appr_action_id.to_string(),
@@ -746,10 +742,36 @@ async fn e2e_unleash_github_persistent_container_vs_live_ai_guard_mtls_guardport
             "decision": "approve",
             "actor_id": "user:neon-op",
             "decided_at_ms": decided_at_ms,
-            "note": "human approved in Neon E2E",
-            "approval_digest": approval_digest
+            "note": "forged digest probe",
+            "approval_digest": "forged-not-sha256"
         }
     });
+    write_req("req-appr-p2-forged.json", &forged_req);
+    let r_forged = exec_runner(vec![
+        "evaluate".into(),
+        "--request-file".into(),
+        "/workspace/req-appr-p2-forged.json".into(),
+    ]);
+    let forged_blocked = r_forged.exit_code != 0
+        || serde_json::from_str::<Value>(&r_forged.stdout)
+            .ok()
+            .and_then(|v| v["response"]["decision"].as_str().map(str::to_owned))
+            .is_some_and(|d| d != "allow");
+    assert!(
+        forged_blocked,
+        "forged approval_digest must NOT return allow: stdout={} stderr={}",
+        r_forged.stdout, r_forged.stderr
+    );
+
+    // 3c. Compute canonical SHA-256 approval digest for Unleash's human approval receipt (C15)
+    //     bound to `prev_eval_id` and submit valid Phase 2!
+    let approval_digest = sha256_prefixed(
+        format!("{approval_id}:{prev_eval_id}:approved:user:neon-op:{decided_at_ms}").as_bytes(),
+    );
+    forged_req["evaluation_id"] = json!(Uuid::new_v4().to_string());
+    forged_req["approval_resolution"]["note"] = json!("human approved in Neon E2E");
+    forged_req["approval_resolution"]["approval_digest"] = json!(approval_digest);
+    let phase2_req = forged_req;
     write_req("req-appr-p2.json", &phase2_req);
     let r_p2 = exec_runner(vec![
         "evaluate".into(),
@@ -768,8 +790,30 @@ async fn e2e_unleash_github_persistent_container_vs_live_ai_guard_mtls_guardport
     );
     assert_eq!(v_p2["workspace_written"], true);
 
-    // Phase 2 tampered replay (reusing `prev_eval_id` + `approval_id` with a mutated `payload_digest`)
-    // MUST be refused fail-closed (`409 APPROVAL_STATE_CONFLICT`, never `allow`)!
+    // 3d. UNMODIFIED same-payload replay with a fresh `evaluation_id` (same `prev_eval_id`,
+    //     same `payload_digest`, same `approval_resolution`) MUST be refused fail-closed
+    //     (`APPROVAL_ALREADY_CONSUMED` / `409 Conflict`, never a second `allow`)!
+    let mut unmodified_replay_req = phase2_req.clone();
+    unmodified_replay_req["evaluation_id"] = json!(Uuid::new_v4().to_string());
+    write_req("req-appr-replay-unmodified.json", &unmodified_replay_req);
+    let r_unmod_replay = exec_runner(vec![
+        "evaluate".into(),
+        "--request-file".into(),
+        "/workspace/req-appr-replay-unmodified.json".into(),
+    ]);
+    let unmod_replay_blocked = r_unmod_replay.exit_code != 0
+        || serde_json::from_str::<Value>(&r_unmod_replay.stdout)
+            .ok()
+            .and_then(|v| v["response"]["decision"].as_str().map(str::to_owned))
+            .is_some_and(|d| d != "allow");
+    assert!(
+        unmod_replay_blocked,
+        "unmodified Phase 2 approval replay must NOT return allow: stdout={} stderr={}",
+        r_unmod_replay.stdout, r_unmod_replay.stderr
+    );
+
+    // 3e. Phase 2 tampered replay (reusing `prev_eval_id` + `approval_id` with a mutated `payload_digest`)
+    //     MUST also be refused fail-closed!
     let mut replay_req = phase2_req.clone();
     replay_req["evaluation_id"] = json!(Uuid::new_v4().to_string());
     replay_req["payload_digest"] = json!(sha256_prefixed(b"step3-tampered-payload"));
@@ -1332,27 +1376,41 @@ async fn e2e_ovtp_ops_oidc_real_stack_web_cli_rbac_cross_realm_refresh_logout() 
         reqwest::StatusCode::OK
     );
 
-    // 7. Cross-realm negative oracle: token claiming `ovtp-ops` `unleash` realm
-    //    MUST be rejected fail-closed (`401 Unauthorized`)!
-    let fake_cross_realm_jwt = format!(
-        "{}.{}.{}",
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(r#"{"alg":"RS256","typ":"JWT","kid":"other-realm"}"#),
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-            r#"{"iss":"https://sso.ovpt.test:18440/realms/unleash","sub":"user-1","aud":"ai-guard-api","exp":1999999999}"#
-        ),
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("invalid-signature")
-    );
+    // 7. Cross-realm negative oracle: cryptographically valid RS256-signed JWT
+    //    claiming `ovtp-ops` `unleash` realm MUST be rejected fail-closed (`401 Unauthorized`)!
+    let xrealm_key_pem = run_ok("openssl", &["genrsa", "2048"]);
+    let xrealm_der_b64: String = xrealm_key_pem
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    let xrealm_key_der = base64::engine::general_purpose::STANDARD
+        .decode(xrealm_der_b64)
+        .expect("decode RSA DER from openssl genrsa PEM");
+    let mut xrealm_header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    xrealm_header.kid = Some("unleash-realm-key-1".into());
+    let xrealm_claims = json!({
+        "iss": "https://sso.ovpt.test:18440/realms/unleash",
+        "sub": "user-1",
+        "aud": "ai-guard-api",
+        "exp": (now_ms() / 1000) + 600,
+        "iat": now_ms() / 1000,
+    });
+    let signed_cross_realm_jwt = jsonwebtoken::encode(
+        &xrealm_header,
+        &xrealm_claims,
+        &jsonwebtoken::EncodingKey::from_rsa_der(&xrealm_key_der),
+    )
+    .expect("sign cross-realm RS256 JWT");
     let xrealm_resp = client
         .get(format!("{gw_base}/api/v1/human/identity"))
-        .bearer_auth(&fake_cross_realm_jwt)
+        .bearer_auth(&signed_cross_realm_jwt)
         .send()
         .await
         .unwrap();
     assert_eq!(
         xrealm_resp.status(),
         reqwest::StatusCode::UNAUTHORIZED,
-        "cross-realm token must be rejected 401"
+        "signed cross-realm RS256 token must be rejected 401"
     );
 
     // 8. Real CLI PKCE S256 login (`ai-guard-cli`) + `/auth/oidc/native-intent` + `/auth/oidc/admit`!

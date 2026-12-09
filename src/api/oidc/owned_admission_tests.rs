@@ -3633,3 +3633,38 @@ async fn admitted_oidc_bearer_serves_summary_and_session_stop_and_closes_on_logo
     assert_eq!(tenant_a_audit(&fixture.root)?, audited);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_oidc_reads_succeed_without_spurious_audit_unavailable() -> anyhow::Result<()> {
+    let fixture = LaunchFixture::new().await?;
+    let (bearer, context) = fixture
+        .admit("launcher", &["launcher"], "concurrency")
+        .await?;
+
+    // 4 simultaneous OIDC requests (within LaunchFixture's read concurrency budget;
+    // previously failed 3/4 with 503 audit_unavailable on main@96343e62).
+    let mut handles = Vec::new();
+    for idx in 0..4usize {
+        let router = fixture.public.clone();
+        let token = bearer.clone();
+        let ctx = context.clone();
+        let path = if idx % 2 == 0 {
+            "/api/v1/human/identity"
+        } else {
+            "/api/v1/human/resources"
+        };
+        handles.push(tokio::spawn(async move {
+            call_with_context(&router, path, Some(&token), None, Some(&ctx)).await
+        }));
+    }
+
+    for (idx, handle) in handles.into_iter().enumerate() {
+        let (status, body) = handle.await??;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "parallel OIDC read #{idx} must succeed without 503 audit_unavailable: {body}"
+        );
+    }
+    Ok(())
+}

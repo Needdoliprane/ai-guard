@@ -471,17 +471,28 @@ fn resume_confirms_exact_durable_receipts_and_closure_idempotently() {
 }
 
 #[test]
-fn broker_registry_membership_is_refused_before_any_setup_publication() {
+fn native_v2_setup_admits_full_admin_and_registry_capabilities() {
     let parent = support::private_tempdir();
     let root = parent.path().join("installation");
     let mut input = manifest();
-    input["tenants"][0]["identities"][0]["capabilities"] = json!(["read_broker_registry"]);
-    let refused = prepare(&input, &root);
-    assert!(!refused.status.success());
-    let diagnostic = String::from_utf8_lossy(&refused.stderr);
-    assert!(diagnostic.contains("prepare without infrastructure registry capabilities"));
-    assert!(diagnostic.contains("then apply a trusted control membership mutation"));
-    assert_no_setup_files(parent.path(), &root);
+    input["tenants"][0]["identities"][0]["capabilities"] = json!([
+        "read_metadata",
+        "read_content",
+        "read_tenant_metadata",
+        "read_worker_registry",
+        "read_broker_registry",
+        "read_memberships",
+        "read_configuration",
+        "approve_launch",
+        "approve_egress",
+        "launch_session",
+        "send_session_message",
+        "stop_session",
+        "manage_memberships",
+        "manage_grants"
+    ]);
+    success(&prepare(&input, &root));
+    assert!(root.join("closure/manifest.json").exists());
 }
 
 #[test]

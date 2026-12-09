@@ -503,7 +503,9 @@ impl OidcGateway {
         if owned.credential_collision(&digest) {
             return Err(credential_invalid());
         }
-        owned.with_authentication_read(|source| self.authenticate_digest(digest, Some(source)))
+        owned.with_authentication_read_retryable(|source| {
+            self.authenticate_digest_retryable(digest, Some(source))
+        })
     }
 
     fn authenticate_digest(
@@ -511,24 +513,54 @@ impl OidcGateway {
         digest: [u8; 32],
         source: Option<&crate::audit::authentication::AuthenticationSourceAccess<'_>>,
     ) -> ApiResult<OidcHumanProof> {
-        let mut registry = self.registry.lock().map_err(|_| audit_unavailable())?;
+        match self.authenticate_digest_retryable(digest, source) {
+            Ok(proof) => Ok(proof),
+            Err(human_sources::AuthReadError::InProcessBusy) => Err(audit_unavailable()),
+            Err(human_sources::AuthReadError::Api(err)) => Err(err),
+        }
+    }
+
+    fn authenticate_digest_retryable(
+        &self,
+        digest: [u8; 32],
+        source: Option<&crate::audit::authentication::AuthenticationSourceAccess<'_>>,
+    ) -> Result<OidcHumanProof, human_sources::AuthReadError> {
+        let (binding, proof) = {
+            let registry = self
+                .registry
+                .lock()
+                .map_err(|_| human_sources::AuthReadError::Api(audit_unavailable()))?;
+            let session = registry
+                .sessions
+                .values()
+                .find(|session| session.proof.digest == digest)
+                .ok_or_else(|| human_sources::AuthReadError::Api(credential_invalid()))?;
+            if !session_fresh(session)
+                || session.proof.mapping_revision != self.config.mapping.revision
+                || session.rotating
+            {
+                return Err(human_sources::AuthReadError::Api(credential_invalid()));
+            }
+            (session.binding.clone(), session.proof.clone())
+        };
+        self.active_binding_at_retryable(&binding, source)?;
+        let mut registry = self
+            .registry
+            .lock()
+            .map_err(|_| human_sources::AuthReadError::Api(audit_unavailable()))?;
         let session = registry
             .sessions
             .values_mut()
             .find(|session| session.proof.digest == digest)
-            .ok_or_else(credential_invalid)?;
-        if !session_fresh(session) {
-            return Err(credential_invalid());
-        }
-        self.active_binding_at(&session.binding, source)?;
-        if session.proof.mapping_revision != self.config.mapping.revision {
-            return Err(credential_invalid());
-        }
-        if session.rotating {
-            return Err(credential_invalid());
+            .ok_or_else(|| human_sources::AuthReadError::Api(credential_invalid()))?;
+        if !session_fresh(session)
+            || session.proof.mapping_revision != self.config.mapping.revision
+            || session.rotating
+        {
+            return Err(human_sources::AuthReadError::Api(credential_invalid()));
         }
         session.used = Instant::now();
-        Ok(session.proof.clone())
+        Ok(proof)
     }
     pub(super) fn reauthenticate(&self, proof: &OidcHumanProof) -> ApiResult<()> {
         match self.reauthenticate_at(proof, None) {
@@ -546,7 +578,9 @@ impl OidcGateway {
         proof: &OidcHumanProof,
         owned: &human_sources::OwnedHumanGateway,
     ) -> ApiResult<()> {
-        owned.with_authentication_read(|source| self.reauthenticate_at(proof, Some(source)))
+        owned.with_authentication_read_retryable(|source| {
+            self.reauthenticate_at_retryable(proof, Some(source))
+        })
     }
 
     fn reauthenticate_at(
@@ -554,42 +588,70 @@ impl OidcGateway {
         proof: &OidcHumanProof,
         source: Option<&crate::audit::authentication::AuthenticationSourceAccess<'_>>,
     ) -> ApiResult<()> {
-        let registry = self.registry.lock().map_err(|_| audit_unavailable())?;
-        let session = registry
-            .sessions
-            .get(&proof.authentication_id)
-            .ok_or_else(credential_invalid)?;
-        if session.proof.digest != proof.digest
-            || session.proof.generation != proof.generation
-            || session.proof.principal != proof.principal
-            || session.proof.mapping_revision != proof.mapping_revision
-            || (source.is_some() && proof.mapping_revision != self.config.mapping.revision)
-            || session.proof.ceiling != proof.ceiling
-            || session.rotating
-            || !session_fresh(session)
-        {
-            return Err(credential_invalid());
+        match self.reauthenticate_at_retryable(proof, source) {
+            Ok(()) => Ok(()),
+            Err(human_sources::AuthReadError::InProcessBusy) => Err(audit_unavailable()),
+            Err(human_sources::AuthReadError::Api(err)) => Err(err),
         }
-        self.active_binding_at(&session.binding, source)?;
+    }
+
+    fn reauthenticate_at_retryable(
+        &self,
+        proof: &OidcHumanProof,
+        source: Option<&crate::audit::authentication::AuthenticationSourceAccess<'_>>,
+    ) -> Result<(), human_sources::AuthReadError> {
+        let binding = {
+            let registry = self
+                .registry
+                .lock()
+                .map_err(|_| human_sources::AuthReadError::Api(audit_unavailable()))?;
+            let session = registry
+                .sessions
+                .get(&proof.authentication_id)
+                .ok_or_else(|| human_sources::AuthReadError::Api(credential_invalid()))?;
+            if session.proof.digest != proof.digest
+                || session.proof.generation != proof.generation
+                || session.proof.principal != proof.principal
+                || session.proof.mapping_revision != proof.mapping_revision
+                || (source.is_some() && proof.mapping_revision != self.config.mapping.revision)
+                || session.proof.ceiling != proof.ceiling
+                || session.rotating
+                || !session_fresh(session)
+            {
+                return Err(human_sources::AuthReadError::Api(credential_invalid()));
+            }
+            session.binding.clone()
+        };
+        self.active_binding_at_retryable(&binding, source)?;
         Ok(())
     }
     fn active_binding(&self, binding: &SessionBinding) -> ApiResult<()> {
-        self.active_binding_at(binding, None)
+        match self.active_binding_at_retryable(binding, None) {
+            Ok(()) => Ok(()),
+            Err(human_sources::AuthReadError::InProcessBusy) => Err(audit_unavailable()),
+            Err(human_sources::AuthReadError::Api(err)) => Err(err),
+        }
     }
 
-    fn active_binding_at(
+    fn active_binding_at_retryable(
         &self,
         binding: &SessionBinding,
         source: Option<&crate::audit::authentication::AuthenticationSourceAccess<'_>>,
-    ) -> ApiResult<()> {
+    ) -> Result<(), human_sources::AuthReadError> {
         let current = match source {
             Some(source) => self.audit.session_current_owned(source, binding.session_id),
             None => self.audit.session_current(binding.session_id),
         }
-        .map_err(audit_failure)?
-        .ok_or_else(credential_invalid)?;
+        .map_err(|err| {
+            if crate::audit::authentication::is_in_process_busy(&err) {
+                human_sources::AuthReadError::InProcessBusy
+            } else {
+                human_sources::AuthReadError::Api(audit_failure(err))
+            }
+        })?
+        .ok_or_else(|| human_sources::AuthReadError::Api(credential_invalid()))?;
         if current.binding != *binding || current.state != SessionState::Active {
-            return Err(credential_invalid());
+            return Err(human_sources::AuthReadError::Api(credential_invalid()));
         }
         Ok(())
     }

@@ -18,6 +18,7 @@ mod brokers;
 mod brokers_owned;
 #[cfg(test)]
 pub(super) mod event_read_test_hook;
+pub(super) mod guard_telemetry;
 pub(super) mod owned_session_actions;
 mod recent;
 mod session_targets;
@@ -707,7 +708,7 @@ impl VerifiedHuman {
         let authenticate = move |state: GatewayState| {
             authenticate_request(&state, &headers, bearer, work.wait_for_busy())
         };
-        if matches!(work, HumanWork::Stop) {
+        let proof = if matches!(work, HumanWork::Stop) {
             let owned = state
                 .owned_human
                 .as_ref()
@@ -715,12 +716,17 @@ impl VerifiedHuman {
             let shared = Arc::clone(&state.io);
             let usage = owned.admit()?;
             let state = state.scoped(Arc::default());
-            return store_io::run_retaining(shared, None, work.lane(), false, usage, move || {
+            store_io::run_retaining(shared, None, work.lane(), false, usage, move || {
                 authenticate(state)
             })
-            .await;
+            .await?
+        } else {
+            state.blocking_identity(authenticate).await?
+        };
+        if super::has_forbidden_identity_header(&parts.headers) {
+            return Err(invalid_request());
         }
-        state.blocking_identity(authenticate).await
+        Ok(proof)
     }
 }
 struct VerifiedWriterHuman(VerifiedHuman);
@@ -774,7 +780,15 @@ const ADMIN_INTEGRITY_ROUTE: &str = "/human/admin/integrity";
 /// tenant source, then still require the current membership, the mapped claim
 /// ceiling and, for session effects, the target/session ACL and pre-commit
 /// session revalidation. HEAD and local-only admin mutations stay refused.
-pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 25] = [
+const GUARD_TELEMETRY_ROUTE: &str = "/human/guard/telemetry";
+const APPROVALS_ROUTE: &str = "/human/approvals";
+const APPROVAL_DECIDE_ROUTE: &str = "/human/approvals/{approval_id}/decide";
+const EGRESS_POLICIES_ROUTE: &str = "/human/egress/policies";
+const EGRESS_POLICY_INSPECT_ROUTE: &str = "/egress/policies/inspect";
+const EGRESS_POLICY_REPLACE_ROUTE: &str = "/egress/policies/replace";
+const EGRESS_POLICY_REVOKE_ROUTE: &str = "/egress/policies/revoke";
+
+pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 32] = [
     (axum::http::Method::GET, IDENTITY_ROUTE),
     (axum::http::Method::GET, RESOURCES_ROUTE),
     (axum::http::Method::GET, EVENTS_ROUTE),
@@ -800,6 +814,13 @@ pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 25] = [
     (axum::http::Method::GET, SESSION_MESSAGE_RECEIPT_ROUTE),
     (axum::http::Method::GET, SESSION_CONVERSATION_ROUTE),
     (axum::http::Method::POST, SESSION_STOP_ROUTE),
+    (axum::http::Method::GET, GUARD_TELEMETRY_ROUTE),
+    (axum::http::Method::GET, APPROVALS_ROUTE),
+    (axum::http::Method::POST, APPROVAL_DECIDE_ROUTE),
+    (axum::http::Method::GET, EGRESS_POLICIES_ROUTE),
+    (axum::http::Method::POST, EGRESS_POLICY_INSPECT_ROUTE),
+    (axum::http::Method::POST, EGRESS_POLICY_REPLACE_ROUTE),
+    (axum::http::Method::POST, EGRESS_POLICY_REVOKE_ROUTE),
 ];
 fn owned_oidc_route(method: &axum::http::Method, matched: &str) -> bool {
     matched.strip_prefix(super::API_PREFIX).is_some_and(|path| {
@@ -2019,6 +2040,18 @@ pub(super) fn routes() -> Router<GatewayState> {
         .route("/human/events", get(events))
         .route("/human/events/recent", get(recent::recent))
         .route(JOURNAL_TRENDS_ROUTE, get(trends::trends))
+        .route(GUARD_TELEMETRY_ROUTE, get(guard_telemetry::guard_telemetry))
+        .route(APPROVALS_ROUTE, get(guard_telemetry::approvals_list))
+        .route(
+            APPROVAL_DECIDE_ROUTE,
+            post(guard_telemetry::approval_decide).layer(axum::extract::DefaultBodyLimit::max(
+                guard_telemetry::APPROVAL_DECIDE_BODY_MAX_BYTES,
+            )),
+        )
+        .route(
+            EGRESS_POLICIES_ROUTE,
+            get(guard_telemetry::egress_policies_list),
+        )
         .route("/human/events/{id}", get(event))
         .route("/human/export", get(export))
         .route("/human/stream", get(stream))
@@ -2257,9 +2290,13 @@ fn identity_sync(
                                 | HumanOperationV1::UsageRead
                                 | HumanOperationV1::MembershipsRead
                                 | HumanOperationV1::ConfigurationRead
+                                | HumanOperationV1::LaunchApprove
                                 | HumanOperationV1::SessionLaunchPrepare
                                 | HumanOperationV1::SessionLaunch
                                 | HumanOperationV1::SessionMessageSend
+                                | HumanOperationV1::EgressPoliciesRead
+                                | HumanOperationV1::EgressGrantApprove
+                                | HumanOperationV1::EgressGrantRevoke
                         ) && entry.availability == OperationAvailabilityV1::Available
                         {
                             entry.availability = OperationAvailabilityV1::ProfileUnavailable;
@@ -2269,6 +2306,7 @@ fn identity_sync(
                 contexts.push(HumanContextV1 {
                     id: context.id.clone(),
                     tenant_id: tenant.tenant_id.clone(),
+                    tenant_display_name: Some(format_tenant_display_name(&tenant.tenant_id)),
                     organization_scope: member.organization_scope.clone(),
                     mode,
                     capabilities,

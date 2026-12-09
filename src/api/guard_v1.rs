@@ -89,6 +89,20 @@ pub(super) fn is_guard_v1_template(template: &str, prefix: Option<&str>) -> bool
     false
 }
 
+/// Durable revocation write queued for catch-up when `POST /v1/revocations`
+/// (or AIFM revocation mirror) activates the in-memory `KillSwitchCoordinator`
+/// during a SQLite/audit outage (`AGENTS.md` revocation-under-audit-outage invariant).
+#[derive(Clone, Debug)]
+struct PendingRevocationDebt {
+    tenant_index: usize,
+    tenant_id: String,
+    req: GuardRevocationRequestV1,
+    request_hash: String,
+    revoked_at_ms: i64,
+}
+
+const MAX_PENDING_REVOCATION_DEBT: usize = 1024;
+
 /// Runtime state for `/v1/*` GuardPort endpoints inside `GatewayState`.
 #[derive(Default)]
 pub(super) struct GuardV1Runtime {
@@ -98,6 +112,7 @@ pub(super) struct GuardV1Runtime {
     rates: Mutex<HashMap<String, (Instant, u32)>>,
     kill_switch: Arc<KillSwitchCoordinator>,
     consumed_approvals: Mutex<HashMap<(String, String), String>>,
+    pending_revocation_debt: Mutex<Vec<PendingRevocationDebt>>,
 }
 
 impl GuardV1Runtime {
@@ -158,7 +173,52 @@ impl GuardV1Runtime {
             rates: Mutex::new(HashMap::new()),
             kill_switch,
             consumed_approvals: Mutex::new(HashMap::new()),
+            pending_revocation_debt: Mutex::new(Vec::new()),
         })
+    }
+
+    fn enqueue_revocation_debt(&self, debt: PendingRevocationDebt) {
+        if let Ok(mut guard) = self.pending_revocation_debt.lock() {
+            if guard.iter().any(|existing| {
+                existing.tenant_id == debt.tenant_id
+                    && existing.req.revocation_id == debt.req.revocation_id
+            }) {
+                return;
+            }
+            if guard.len() >= MAX_PENDING_REVOCATION_DEBT {
+                guard.remove(0);
+            }
+            guard.push(debt);
+        }
+    }
+
+    fn take_revocation_debt_for_tenant(&self, tenant_id: &str) -> Vec<PendingRevocationDebt> {
+        let Ok(mut guard) = self.pending_revocation_debt.lock() else {
+            return Vec::new();
+        };
+        let mut taken = Vec::new();
+        let mut remaining = Vec::with_capacity(guard.len());
+        for item in guard.drain(..) {
+            if item.tenant_id == tenant_id {
+                taken.push(item);
+            } else {
+                remaining.push(item);
+            }
+        }
+        *guard = remaining;
+        taken
+    }
+
+    fn find_pending_revocation(
+        &self,
+        tenant_id: &str,
+        revocation_id: &str,
+    ) -> Option<StoredGuardRevocation> {
+        let guard = self.pending_revocation_debt.lock().ok()?;
+        guard
+            .iter()
+            .find(|item| item.tenant_id == tenant_id && item.req.revocation_id == revocation_id)
+            .map(synthetic_revocation_from_debt)
     }
 
     pub(super) fn kill_switch(&self) -> &Arc<KillSwitchCoordinator> {
@@ -297,6 +357,16 @@ impl FromRequestParts<GatewayState> for GuardCallContext {
             is_write,
         )
         .map_err(|response| *response)?;
+        if super::has_forbidden_identity_header(&parts.headers) {
+            return Err(map_validation_error(
+                WireValidationError::InvalidRequest(
+                    "En-tête d'identité ou de rôle interdit : le tenant provient uniquement du jeton authentifié.",
+                ),
+                ctx.contract,
+                ctx.request_id_header.as_deref(),
+                None,
+            ));
+        }
         if parts.uri.query().is_some() {
             return Err(map_validation_error(
                 WireValidationError::InvalidRequest(
@@ -829,32 +899,49 @@ async fn read_strict_json_value(
     request_id_header: Option<&str>,
     redactor: &crate::redaction::Redactor,
 ) -> Result<Value, Box<Response>> {
-    let bytes = to_bytes(body, MAX_GUARD_REQUEST_BYTES)
-        .await
-        .map_err(|error| {
-            if std::error::Error::source(&error)
-                .is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>())
-            {
-                return error_box(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    GuardErrorCodeV1::PayloadTooLarge,
-                    "Corps de requête supérieur à la limite de 256 KiB.",
-                    false,
-                    None,
-                    contract,
-                    request_id_header,
-                    None,
-                    None,
-                    None,
-                );
-            }
-            Box::new(map_validation_error(
-                WireValidationError::InvalidRequest("Lecture du corps JSON interrompue."),
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(10),
+        to_bytes(body, MAX_GUARD_REQUEST_BYTES),
+    )
+    .await
+    .map_err(|_| {
+        error_box(
+            StatusCode::REQUEST_TIMEOUT,
+            GuardErrorCodeV1::RequestTimeout,
+            "Délai maximal de lecture du corps JSON dépassé (10s).",
+            true,
+            None,
+            contract,
+            request_id_header,
+            None,
+            None,
+            None,
+        )
+    })?
+    .map_err(|error| {
+        if std::error::Error::source(&error)
+            .is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>())
+        {
+            return error_box(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                GuardErrorCodeV1::PayloadTooLarge,
+                "Corps de requête supérieur à la limite de 256 KiB.",
+                false,
+                None,
                 contract,
                 request_id_header,
                 None,
-            ))
-        })?;
+                None,
+                None,
+            );
+        }
+        Box::new(map_validation_error(
+            WireValidationError::InvalidRequest("Lecture du corps JSON interrompue."),
+            contract,
+            request_id_header,
+            None,
+        ))
+    })?;
     if std::str::from_utf8(&bytes).is_err() {
         return Err(error_box(
             StatusCode::BAD_REQUEST,
@@ -991,7 +1078,7 @@ fn map_validation_error(
 async fn run_guard_store<T, F>(
     state: &GatewayState,
     ctx: &GuardCallContext,
-    write: bool,
+    _write: bool,
     op: F,
 ) -> Result<T, Box<Response>>
 where
@@ -1042,7 +1129,7 @@ where
     tokio::task::spawn_blocking(move || {
         let _usage = usage;
         if let Some(owned) = &owned {
-            owned.with_guard_store_access(tenant_index, write, |access| op(&store, Some(access)))
+            owned.with_guard_store_access(tenant_index, &store, |access| op(&store, Some(access)))
         } else {
             op(&store, None)
         }
@@ -1551,29 +1638,13 @@ async fn evaluate(
         }
     };
 
-    // 1. Pre-check dual idempotency on (request_id) and (evaluation_id) BEFORE Jev/policy work.
-    let req_id_check = input.request_id.clone();
-    let eval_id_check = input.authorization_evaluation_id.clone();
-    let req_hash_check = input.canonical_request_hash.clone();
+    // 1. Pre-check dual idempotency on (request_id) and (evaluation_id) BEFORE Jev/Phase-2 work.
+    //    For deterministic single-phase evaluations that do not need Jev or Phase-2 approval
+    //    lookup, `guard_v1_record_evaluation` performs the exact same idempotency, secondary-alias,
+    //    conflict, and revocation checks atomically inside its single checked transaction — cutting
+    //    SQLite turnstile round-trips in half under high concurrency.
     let mut subject_keys = input.subject_keys_for_revocation();
     subject_keys.push(format!("tenant:{}", ctx.tenant.tenant_id));
-    let subjects_check = subject_keys.clone();
-    let project_check = input.project_id.clone();
-    let precheck = match run_guard_store(&state, &ctx, false, move |store, access| {
-        store.guard_v1_check_evaluation_idempotency(
-            access,
-            &req_id_check,
-            &eval_id_check,
-            &req_hash_check,
-            &subjects_check,
-            project_check.as_deref(),
-        )
-    })
-    .await
-    {
-        Ok(check) => check,
-        Err(resp) => return *resp,
-    };
     let live_revoked = state.kill_switch().is_subject_revoked_in_project(
         &ctx.tenant.tenant_id,
         &subject_keys,
@@ -1595,6 +1666,38 @@ async fn evaluate(
         audit_seq: 0,
         audit_hash: String::new(),
     });
+    let active_policy = state.policy.load_full();
+    let needs_precheck = input.approval_resolution.is_some()
+        || live_revoked.is_some()
+        || (state.jev.is_some()
+            && evaluate_static(&input, rules, &active_policy.policy, now_unix_ms()).consult_jev);
+    let precheck = if needs_precheck {
+        let req_id_check = input.request_id.clone();
+        let eval_id_check = input.authorization_evaluation_id.clone();
+        let req_hash_check = input.canonical_request_hash.clone();
+        let subjects_check = subject_keys.clone();
+        let project_check = input.project_id.clone();
+        match run_guard_store(&state, &ctx, false, move |store, access| {
+            store.guard_v1_check_evaluation_idempotency(
+                access,
+                &req_id_check,
+                &eval_id_check,
+                &req_hash_check,
+                &subjects_check,
+                project_check.as_deref(),
+            )
+        })
+        .await
+        {
+            Ok(check) => check,
+            Err(resp) => return *resp,
+        }
+    } else {
+        crate::audit::guard_v1::GuardEvaluationSnapshot {
+            idempotency: GuardIdempotencyCheck::New,
+            revocation: None,
+        }
+    };
     let effective_precheck_rev = precheck.revocation.as_ref().or(synthetic_live_rev.as_ref());
 
     match precheck.idempotency {
@@ -1705,7 +1808,6 @@ async fn evaluate(
         .unwrap_or(rules.default_server_budget_ms);
     let server_deadline = started_at + Duration::from_millis(budget_ms);
     let action_cutoff_ms = input.action_deadline_ms.saturating_sub(100);
-    let active_policy = state.policy.load_full();
     let context_hash = || {
         crate::guard_v1::approval::context_hash(&input, rules, &active_policy).map_err(|_| {
             error_box(
@@ -1743,14 +1845,20 @@ async fn evaluate(
     } else if let Some(approval) = &input.approval_resolution {
         // 3. Phase 2 human approval resolution check.
         let prev_id = approval.previous_evaluation_id.clone();
-        let prior = match run_guard_store(&state, &ctx, false, move |store, access| {
-            store.guard_v1_get_evaluation(access, &prev_id)
-        })
-        .await
-        {
-            Ok(p) => p,
-            Err(resp) => return *resp,
-        };
+        let (prior, human_decision) =
+            match run_guard_store(&state, &ctx, false, move |store, access| {
+                let prior = store.guard_v1_get_evaluation(access, &prev_id)?;
+                let decision = store.guard_v1_lookup_human_approval_decision(access, &prev_id)?;
+                Ok((prior, decision))
+            })
+            .await
+            {
+                Ok(p) => p,
+                Err(resp) => return *resp,
+            };
+        let human_denied = human_decision
+            .as_ref()
+            .is_some_and(|d| d.record.decision == "deny");
         match prior {
             None => {
                 if ctx.mapping_profile == MappingProfile::ApprovalV1 {
@@ -1842,7 +1950,7 @@ async fn evaluate(
                         }],
                         None,
                     )
-                } else if approval.decision == "denied" {
+                } else if approval.decision == "denied" || human_denied {
                     let msg = sanitize_response_text(
                         &format!("Action refusée par l'approbateur ({}).", approval.actor_id),
                         &state.redactor,
@@ -2024,7 +2132,13 @@ async fn evaluate(
                 }
                 let now_ms = now_unix_ms();
                 let current = evaluate_static(&input, rules, &active_policy.policy, now_ms);
-                if prior.expires_at_ms.is_none_or(|exp| exp <= now_ms) {
+                let digest_syntax_ok = approval
+                    .approval_digest
+                    .strip_prefix("sha256:")
+                    .is_some_and(|hex_part| crate::control::hash(hex_part).is_ok());
+                if prior.expires_at_ms.is_none_or(|exp| exp <= now_ms)
+                    || input.action_deadline_ms <= now_ms
+                {
                     let msg = "La fenêtre d'approbation phase 1 a expiré.".to_owned();
                     (
                         WireGuardDecision::Deny,
@@ -2037,7 +2151,7 @@ async fn evaluate(
                         }],
                         None,
                     )
-                } else if approval.decision == "denied" {
+                } else if approval.decision == "denied" || human_denied {
                     let msg = sanitize_response_text(
                         &format!("Action refusée par l'approbateur ({}).", approval.actor_id),
                         &state.redactor,
@@ -2066,6 +2180,21 @@ async fn evaluate(
                         reasons,
                         None,
                     )
+                } else if !digest_syntax_ok {
+                    let msg =
+                        "Empreinte approval_digest invalide ou non canonique (sha256:<64hex> requis)."
+                            .to_owned();
+                    (
+                        WireGuardDecision::Deny,
+                        "APPROVAL_DIGEST_MISMATCH".to_owned(),
+                        msg.clone(),
+                        vec![ReasonEntryV1_1 {
+                            code: "APPROVAL_DIGEST_MISMATCH".to_owned(),
+                            message: msg,
+                            source: "approval".to_owned(),
+                        }],
+                        None,
+                    )
                 } else {
                     let binding = match context_hash() {
                         Ok(hash) => hash,
@@ -2088,47 +2217,79 @@ async fn evaluate(
                             None,
                         );
                     }
-                    // A resolution consumes the remaining validity of the original request.
-                    let approval_deadline = input
-                        .action_deadline_ms
-                        .min(prior.expires_at_ms.unwrap_or(now_ms));
-                    match compute_allow_expiry(
-                        now_ms,
-                        approval_deadline,
-                        rules.default_allow_ttl_ms,
+                    // Unconditional atomic durable at-most-once consumption across ALL Phase 2
+                    // approval paths (including `none_accepted` used by real Unleash).
+                    match state.guard_v1.try_consume_approval(
+                        &ctx.tenant.tenant_id,
+                        &approval.previous_evaluation_id,
+                        &input.authorization_evaluation_id,
                     ) {
-                        Some(exp) => {
-                            let msg = sanitize_response_text(
-                                &format!(
-                                    "Approbation opérateur validée ({}, réf. {}).",
-                                    approval.actor_id, approval.approval_id
-                                ),
-                                &state.redactor,
-                            );
-                            (
-                                WireGuardDecision::Allow,
-                                "APPROVAL_GRANTED".to_owned(),
-                                msg.clone(),
-                                vec![ReasonEntryV1_1 {
-                                    code: "APPROVAL_GRANTED".to_owned(),
-                                    message: msg,
-                                    source: "approval".to_owned(),
-                                }],
-                                Some(exp),
-                            )
+                        Ok(newly_claimed) => {
+                            if newly_claimed {
+                                consumed_approval_claim =
+                                    Some(approval.previous_evaluation_id.clone());
+                            }
+                            durable_consumed_approval_prev_id =
+                                Some(approval.previous_evaluation_id.clone());
+                            // A resolution consumes the remaining validity of the original request.
+                            let approval_deadline = input
+                                .action_deadline_ms
+                                .min(prior.expires_at_ms.unwrap_or(now_ms));
+                            match compute_allow_expiry(
+                                now_ms,
+                                approval_deadline,
+                                rules.default_allow_ttl_ms,
+                            ) {
+                                Some(exp) => {
+                                    let msg = sanitize_response_text(
+                                        &format!(
+                                            "Approbation opérateur validée ({}, réf. {}).",
+                                            approval.actor_id, approval.approval_id
+                                        ),
+                                        &state.redactor,
+                                    );
+                                    (
+                                        WireGuardDecision::Allow,
+                                        "APPROVAL_GRANTED".to_owned(),
+                                        msg.clone(),
+                                        vec![ReasonEntryV1_1 {
+                                            code: "APPROVAL_GRANTED".to_owned(),
+                                            message: msg,
+                                            source: "approval".to_owned(),
+                                        }],
+                                        Some(exp),
+                                    )
+                                }
+                                None => {
+                                    let msg =
+                                        "Échéance de l'action dépassée lors de la validation phase 2."
+                                            .to_owned();
+                                    (
+                                        WireGuardDecision::Deny,
+                                        "DEADLINE_EXPIRED".to_owned(),
+                                        msg.clone(),
+                                        vec![ReasonEntryV1_1 {
+                                            code: "DEADLINE_EXPIRED".to_owned(),
+                                            message: msg,
+                                            source: "deadline".to_owned(),
+                                        }],
+                                        None,
+                                    )
+                                }
+                            }
                         }
-                        None => {
+                        Err(_) => {
                             let msg =
-                                "Échéance de l'action dépassée lors de la validation phase 2."
+                                "Cette demande d'approbation a déjà été consommée (at-most-once)."
                                     .to_owned();
                             (
                                 WireGuardDecision::Deny,
-                                "DEADLINE_EXPIRED".to_owned(),
+                                "APPROVAL_ALREADY_CONSUMED".to_owned(),
                                 msg.clone(),
                                 vec![ReasonEntryV1_1 {
-                                    code: "DEADLINE_EXPIRED".to_owned(),
+                                    code: "APPROVAL_ALREADY_CONSUMED".to_owned(),
                                     message: msg,
-                                    source: "deadline".to_owned(),
+                                    source: "approval".to_owned(),
                                 }],
                                 None,
                             )
@@ -2351,6 +2512,7 @@ async fn evaluate(
         Vec::new()
     };
     let live_policy = state.policy.clone();
+    let eval_duration_us = u64::try_from(ctx.started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
     let committed = match run_guard_store(&state, &ctx, true, move |store, access| {
         store.guard_v1_record_evaluation(
             access,
@@ -2373,6 +2535,7 @@ async fn evaluate(
                 project_id: input.project_id.as_deref(),
                 agent_id: input.agent_id.as_deref(),
                 observed_at_ms,
+                duration_us: Some(eval_duration_us),
             },
             |effective| {
                 let effective_constraints = if effective.decision == WireGuardDecision::Deny {
@@ -2542,6 +2705,76 @@ fn serialize_evaluation(
     }
 }
 
+fn synthetic_revocation_from_debt(debt: &PendingRevocationDebt) -> StoredGuardRevocation {
+    StoredGuardRevocation {
+        revocation_id: debt.req.revocation_id.clone(),
+        request_id: debt.req.request_id.clone(),
+        remote_ref: bounded_revocation_ref(format!("aig-rev-{}", debt.req.revocation_id)),
+        request_hash: debt.request_hash.clone(),
+        subject_kind: debt.req.subject_kind.clone(),
+        subject_key: debt.req.subject_key.clone(),
+        scope: debt.req.scope.clone(),
+        project_id: debt.req.project_id.clone(),
+        reason: debt.req.reason.clone(),
+        revision: debt.req.revision,
+        actor_id: debt.req.actor_id.clone(),
+        revoked_at_ms: debt.revoked_at_ms,
+        audit_seq: 0,
+        audit_hash: String::new(),
+    }
+}
+
+async fn flush_pending_revocation_debt(state: &GatewayState, tenant_id: &str) {
+    let pending = state.guard_v1.take_revocation_debt_for_tenant(tenant_id);
+    if pending.is_empty() {
+        return;
+    }
+    for debt in pending {
+        let Some(tenant) = state.tenants.get(debt.tenant_index).cloned() else {
+            continue;
+        };
+        let Ok(store) = tenant.store.sqlite().cloned() else {
+            state.guard_v1.enqueue_revocation_debt(debt);
+            continue;
+        };
+        let owned = state.owned_human.clone();
+        let debt_for_task = debt.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            if let Some(owned) = &owned {
+                let _usage = owned
+                    .admit()
+                    .map_err(|_| anyhow::anyhow!("owned gateway admission unavailable"))?;
+                owned.with_guard_store_access(debt_for_task.tenant_index, &store, |access| {
+                    store.guard_v1_record_revocation(
+                        Some(access),
+                        &debt_for_task.req,
+                        &debt_for_task.request_hash,
+                        debt_for_task.revoked_at_ms,
+                    )
+                })
+            } else {
+                store.guard_v1_record_revocation(
+                    None,
+                    &debt_for_task.req,
+                    &debt_for_task.request_hash,
+                    debt_for_task.revoked_at_ms,
+                )
+            }
+        })
+        .await;
+        match res {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => {
+                eprintln!(
+                    "guard_v1 revocation catch-up audit write still unavailable for tenant={} revocation_id={}; re-queued",
+                    debt.tenant_id, debt.req.revocation_id
+                );
+                state.guard_v1.enqueue_revocation_debt(debt);
+            }
+        }
+    }
+}
+
 fn build_revocation_response(
     row: &StoredGuardRevocation,
     tenant_id: &str,
@@ -2549,6 +2782,7 @@ fn build_revocation_response(
     contract: ContractVersion,
     hmac_key: Option<&[u8]>,
     request_id_header: Option<&str>,
+    audit_unavailable: bool,
 ) -> Response {
     let mut resp = GuardRevocationResponseV1 {
         schema_version: CONTRACT_V1.to_owned(),
@@ -2563,7 +2797,12 @@ fn build_revocation_response(
         reason: row.reason.clone(),
         revision: row.revision,
         revoked_at_ms: row.revoked_at_ms,
-        audit_ref: format!("audit:{tenant_id}:seq:{}", row.audit_seq),
+        audit_ref: if audit_unavailable {
+            "audit:unavailable".to_owned()
+        } else {
+            format!("audit:{tenant_id}:seq:{}", row.audit_seq)
+        },
+        audit: audit_unavailable.then(|| "unavailable".to_owned()),
         signature_sha256: None,
     };
     if let Some(key) = hmac_key
@@ -2582,7 +2821,14 @@ fn build_revocation_response(
             None,
         );
     }
-    ok_json_response(&resp, contract, request_id_header)
+    let mut response = ok_json_response(&resp, contract, request_id_header);
+    if audit_unavailable {
+        response.headers_mut().insert(
+            HeaderName::from_static("x-aiguard-audit"),
+            HeaderValue::from_static("unavailable"),
+        );
+    }
+    response
 }
 
 async fn create_revocation(
@@ -2726,18 +2972,46 @@ async fn create_revocation(
     };
 
     let revoked_at_ms = now_unix_ms();
-    let committed = match run_guard_store(&state, &ctx, true, move |store, access| {
-        store.guard_v1_record_revocation(access, &req, &request_hash, revoked_at_ms)
+    let req_for_store = req.clone();
+    let hash_for_store = request_hash.clone();
+    let committed = run_guard_store(&state, &ctx, true, move |store, access| {
+        store.guard_v1_record_revocation(access, &req_for_store, &hash_for_store, revoked_at_ms)
     })
-    .await
-    {
+    .await;
+
+    let committed = match committed {
         Ok(res) => res,
-        Err(resp) => return *resp,
+        Err(_) => {
+            // AGENTS.md §Invariants de sûreté: an action that withdraws access
+            // (revocation / kill-switch) is NEVER blocked by an unavailable audit store.
+            // Activate KillSwitchCoordinator immediately, enqueue durable catch-up debt,
+            // and return 200 OK with explicit `audit: "unavailable"`.
+            let debt = PendingRevocationDebt {
+                tenant_index: ctx.tenant_index,
+                tenant_id: ctx.tenant.tenant_id.clone(),
+                req,
+                request_hash,
+                revoked_at_ms,
+            };
+            let synthetic = synthetic_revocation_from_debt(&debt);
+            activate_kill_switch_from_revocation(&state, &ctx.tenant.tenant_id, &synthetic).await;
+            state.guard_v1.enqueue_revocation_debt(debt);
+            return build_revocation_response(
+                &synthetic,
+                &ctx.tenant.tenant_id,
+                &body_req_id,
+                ctx.contract,
+                tenant_cfg.hmac_key.as_deref(),
+                ctx.request_id_header.as_deref(),
+                true,
+            );
+        }
     };
 
     match committed {
         GuardIdempotencyCheck::Replay(row) => {
             activate_kill_switch_from_revocation(&state, &ctx.tenant.tenant_id, &row).await;
+            flush_pending_revocation_debt(&state, &ctx.tenant.tenant_id).await;
             build_revocation_response(
                 &row,
                 &ctx.tenant.tenant_id,
@@ -2745,6 +3019,7 @@ async fn create_revocation(
                 ctx.contract,
                 tenant_cfg.hmac_key.as_deref(),
                 ctx.request_id_header.as_deref(),
+                false,
             )
         }
         GuardIdempotencyCheck::Conflict {
@@ -2777,15 +3052,12 @@ async fn create_revocation(
     }
 }
 
-/// Rehydrate a single durably committed GuardPort revocation into the live
-/// kill-switch coordinator (used both on live `/v1/revocations` and on cold
-/// gateway startup). Respects `scope == "project"` strictly so project-scoped
-/// revocations never escalate into tenant-wide kill-switches.
-pub(super) fn hydrate_kill_switch_from_revocation(
-    kill_switch: &KillSwitchCoordinator,
+/// Convert a durably stored GuardPort revocation row into its exact tenant-scoped
+/// `KillSwitchRecord` (respecting `scope == "project"` strictly).
+pub(super) fn stored_revocation_to_kill_switch_record(
     tenant_id: &str,
     row: &StoredGuardRevocation,
-) {
+) -> KillSwitchRecord {
     let scope = if row.scope == "project"
         && let Some(project_id) = row.project_id.as_deref()
     {
@@ -2825,13 +3097,25 @@ pub(super) fn hydrate_kill_switch_from_revocation(
         }
     };
 
-    kill_switch.activate(KillSwitchRecord {
+    KillSwitchRecord {
         revocation_id: row.revocation_id.clone(),
         scope,
         reason: row.reason.clone(),
         actor_id: row.actor_id.clone(),
         revoked_at_ms: row.revoked_at_ms,
-    });
+    }
+}
+
+/// Rehydrate a single durably committed GuardPort revocation into the live
+/// kill-switch coordinator (used both on live `/v1/revocations` and on cold
+/// gateway startup). Respects `scope == "project"` strictly so project-scoped
+/// revocations never escalate into tenant-wide kill-switches.
+pub(super) fn hydrate_kill_switch_from_revocation(
+    kill_switch: &KillSwitchCoordinator,
+    tenant_id: &str,
+    row: &StoredGuardRevocation,
+) {
+    kill_switch.activate(stored_revocation_to_kill_switch_record(tenant_id, row));
 }
 
 /// Propagate a committed GuardPort revocation into the live kill-switch coordinator,
@@ -2970,19 +3254,37 @@ pub(super) async fn record_durable_mission_revocation(
         return;
     };
     let revoked_at_ms = now_unix_ms();
+    let debt = PendingRevocationDebt {
+        tenant_index,
+        tenant_id: tenant_id.to_owned(),
+        req: req.clone(),
+        request_hash: request_hash.clone(),
+        revoked_at_ms,
+    };
     let owned = state.owned_human.clone();
-    let usage = owned.as_ref().and_then(|gw| gw.admit().ok());
-    let _ = tokio::task::spawn_blocking(move || {
-        let _usage = usage;
+    let write_res = tokio::task::spawn_blocking(move || {
         if let Some(owned) = &owned {
-            let _ = owned.with_guard_store_access(tenant_index, true, |access| {
+            let _usage = owned
+                .admit()
+                .map_err(|_| anyhow::anyhow!("owned gateway admission unavailable"))?;
+            owned.with_guard_store_access(tenant_index, &store, |access| {
                 store.guard_v1_record_revocation(Some(access), &req, &request_hash, revoked_at_ms)
-            });
+            })
         } else {
-            let _ = store.guard_v1_record_revocation(None, &req, &request_hash, revoked_at_ms);
+            store.guard_v1_record_revocation(None, &req, &request_hash, revoked_at_ms)
         }
     })
     .await;
+    match write_res {
+        Ok(Ok(_)) => {}
+        Ok(Err(_)) | Err(_) => {
+            eprintln!(
+                "failed to durably mirror AIFM mission revocation to GuardPort SQLite for tenant={} mission_id={}; queued for catch-up",
+                tenant_id, mission_id
+            );
+            state.guard_v1.enqueue_revocation_debt(debt);
+        }
+    }
 }
 
 async fn get_revocation(
@@ -3009,32 +3311,49 @@ async fn get_revocation(
         );
     };
 
+    flush_pending_revocation_debt(&state, &ctx.tenant.tenant_id).await;
     let lookup_id = revocation_id.clone();
-    let found = match run_guard_store(&state, &ctx, false, move |store, access| {
+    let found = run_guard_store(&state, &ctx, false, move |store, access| {
         store.guard_v1_get_revocation(access, &lookup_id)
     })
-    .await
-    {
-        Ok(r) => r,
-        Err(resp) => return *resp,
-    };
-
-    let Some(row) = found else {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            GuardErrorCodeV1::NotFound,
-            "Révocation introuvable pour ce tenant.",
-            false,
-            None,
-            ctx.contract,
-            ctx.request_id_header.as_deref(),
-            None,
-            None,
-            None,
-        );
-    };
+    .await;
 
     let tenant_cfg = state.guard_v1.config.for_tenant(&ctx.tenant.tenant_id);
+    let (row, audit_unavailable) = match found {
+        Ok(Some(row)) => (row, false),
+        Ok(None) => {
+            if let Some(pending) = state
+                .guard_v1
+                .find_pending_revocation(&ctx.tenant.tenant_id, &revocation_id)
+            {
+                (pending, true)
+            } else {
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    GuardErrorCodeV1::NotFound,
+                    "Révocation introuvable pour ce tenant.",
+                    false,
+                    None,
+                    ctx.contract,
+                    ctx.request_id_header.as_deref(),
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
+        Err(resp) => {
+            if let Some(pending) = state
+                .guard_v1
+                .find_pending_revocation(&ctx.tenant.tenant_id, &revocation_id)
+            {
+                (pending, true)
+            } else {
+                return *resp;
+            }
+        }
+    };
+
     build_revocation_response(
         &row,
         &ctx.tenant.tenant_id,
@@ -3042,6 +3361,7 @@ async fn get_revocation(
         ctx.contract,
         tenant_cfg.hmac_key.as_deref(),
         ctx.request_id_header.as_deref(),
+        audit_unavailable,
     )
 }
 
@@ -3291,6 +3611,7 @@ mod historical_receipt_tests {
                     ContractVersion::V1,
                     key,
                     Some(&row.request_id),
+                    false,
                 );
                 let status = response.status();
                 let bytes = to_bytes(response.into_body(), MAX_GUARD_RESPONSE_BYTES)

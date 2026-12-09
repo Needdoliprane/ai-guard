@@ -11,7 +11,7 @@ pub mod channel_helper;
 pub mod channel_protocol;
 pub mod frontend;
 pub mod ids;
-mod policy;
+pub(crate) mod policy;
 pub mod protocol;
 pub mod proxy_env;
 mod types;

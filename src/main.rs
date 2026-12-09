@@ -248,7 +248,11 @@ fn select_jev(args: &GatewayArgs, environment: Option<&str>) -> Result<SelectedJ
         Some(("rust-rules", source)) => SelectedJev::RustRules(source),
         Some(("local-openai", source)) => SelectedJev::Local(source),
         Some(_) => anyhow::bail!("Invalid Jev backend selection"),
-        None if args.jev_url.is_some() => SelectedJev::TypeSafe(SelectionSource::Legacy),
+        None if args.jev_url.is_some() => {
+            anyhow::bail!(
+                "Implicit legacy Jev selection via --jev-url is removed in V1; pass --jev-backend typesafe explicitly"
+            )
+        }
         None => SelectedJev::Disabled,
     };
     let valid = match selected {
@@ -773,7 +777,10 @@ async fn serve_prepared_owned_human_gateway(
         .map(|address| (address, api::gateway_control_router(state.clone())));
     let router = api::gateway_router(state);
     server.serve_with_tls((args.listen,router),control,public_tls,shutdown_signal()?,move |listen,_|{
-        eprintln!("Gateway {} — owned human sources; identity/resources adopted; remaining modern routes closed",listen);
+        eprintln!(
+            "Gateway {} — owned human sources active (native Store15/16); legacy routes closed",
+            listen
+        );
         if let Some(transport) = tls_banner {
             eprintln!("Gateway public listener transport: {transport}");
         }
@@ -1671,7 +1678,7 @@ mod tests {
         ] {
             assert!(select_jev(&gateway_arguments(&arguments), None).is_err());
         }
-        let legacy = gateway_arguments(&[
+        let implicit_legacy = gateway_arguments(&[
             "--jev-url",
             "https://example.invalid/v1/systemone",
             "--jev-model",
@@ -1679,10 +1686,10 @@ mod tests {
             "--jev-key-file",
             "/nonexistent-fixture/key",
         ]);
-        assert!(matches!(
-            select_jev(&legacy, None),
-            Ok(SelectedJev::TypeSafe(SelectionSource::Legacy))
-        ));
+        assert!(
+            select_jev(&implicit_legacy, None).is_err(),
+            "implicit legacy --jev-url without --jev-backend typesafe must fail closed in V1"
+        );
     }
 
     #[test]

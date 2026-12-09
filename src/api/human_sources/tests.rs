@@ -530,6 +530,7 @@ async fn modern_route_matrix_closes_before_body_extractors_and_store() {
                             | HUMAN_SESSION_LAUNCH_PATH
                             | HUMAN_SESSION_STOP_PATH
                             | HUMAN_SESSION_MESSAGE_SEND_PATH
+                            | HUMAN_APPROVAL_DECIDE_PATH
                     )
                 || *method == "GET"
                     && matches!(
@@ -577,7 +578,8 @@ async fn modern_route_matrix_closes_before_body_extractors_and_store() {
                 .replace("{session_id}", "915e4e07-26a2-4d71-a45f-3b602a8dcf93")
                 .replace("{installation_id}", "915e4e07-26a2-4d71-a45f-3b602a8dcf93")
                 .replace("{revision}", "1")
-                .replace("{mission_id}", "915e4e07-26a2-4d71-a45f-3b602a8dcf93");
+                .replace("{mission_id}", "915e4e07-26a2-4d71-a45f-3b602a8dcf93")
+                .replace("{approval_id}", "eval-synthetic");
             let request = axum::http::Request::builder()
                 .method(*method)
                 .uri(&path)

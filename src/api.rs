@@ -40,6 +40,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) const FORBIDDEN_IDENTITY_OVERRIDE_HEADERS: [&str; 5] = [
+    "tenant",
+    "tenant_id",
+    "x-tenant-id",
+    "credential_role",
+    "x-credential-role",
+];
+
+pub(super) fn has_forbidden_identity_header(headers: &HeaderMap) -> bool {
+    FORBIDDEN_IDENTITY_OVERRIDE_HEADERS
+        .iter()
+        .any(|name| headers.contains_key(*name))
+}
+
 mod aifm;
 #[cfg(test)]
 mod audit_capacity_tests;
@@ -401,9 +415,52 @@ impl GatewayState {
     }
 
     /// Access the live kill-switch coordinator shared across GuardPort, AIFM Mode 2,
-    /// and Egress `connect-permits`.
+    /// Persistent Sessions, and Egress `connect-permits`.
     pub fn kill_switch(&self) -> &Arc<crate::guard_v1::kill_switch::KillSwitchCoordinator> {
         self.guard_v1.kill_switch()
+    }
+
+    /// Return every active kill-switch record currently enforced across all tenants,
+    /// merging the in-memory `KillSwitchCoordinator` with durable GuardPort SQLite
+    /// revocation tables so cold-restart reconciliation and `PersistentRevocationSource`
+    /// adapters never miss a persisted revocation.
+    pub fn list_active_kill_switch_records(
+        &self,
+    ) -> anyhow::Result<Vec<crate::guard_v1::kill_switch::KillSwitchRecord>> {
+        let mut by_id: std::collections::HashMap<
+            String,
+            crate::guard_v1::kill_switch::KillSwitchRecord,
+        > = self
+            .guard_v1
+            .kill_switch()
+            .active_records(None)
+            .into_iter()
+            .map(|r| (r.revocation_id.clone(), r))
+            .collect();
+        for (idx, tenant) in self.tenants.iter().enumerate() {
+            let Ok(store) = tenant.store.sqlite() else {
+                continue;
+            };
+            let rows = if let Some(owned) = &self.owned_human {
+                owned.with_guard_store_access(idx, store, |access| {
+                    store.guard_v1_list_revocations(Some(access))
+                })?
+            } else {
+                store.guard_v1_list_revocations(None)?
+            };
+            for row in rows {
+                let record =
+                    guard_v1::stored_revocation_to_kill_switch_record(&tenant.tenant_id, &row);
+                by_id.entry(record.revocation_id.clone()).or_insert(record);
+            }
+        }
+        let mut records: Vec<_> = by_id.into_values().collect();
+        records.sort_by(|a, b| {
+            b.revoked_at_ms
+                .cmp(&a.revoked_at_ms)
+                .then_with(|| a.revocation_id.cmp(&b.revocation_id))
+        });
+        Ok(records)
     }
 
     /// Attach explicit Unleash GuardPort v1 / v1.1 (`EXT-GUARD`) configuration.
@@ -427,7 +484,7 @@ impl GatewayState {
                             "owned human source unavailable during GuardPort hydration ({status})"
                         )
                     })?;
-                    owned.with_guard_store_access(tenant_index, false, |access| {
+                    owned.with_guard_store_access(tenant_index, store, |access| {
                         let revs = store.guard_v1_list_revocations(Some(access))?;
                         let cons = store.guard_v1_list_consumed_approvals(Some(access))?;
                         Ok((revs, cons))
@@ -2167,6 +2224,16 @@ fn dashboard_router_with_bounds(
             "/api/v1/gateway/status",
             get(dashboard_gateway_build_status),
         )
+        .route("/v1", axum::routing::any(opaque_machine_not_found))
+        .route("/v1/{*path}", axum::routing::any(opaque_machine_not_found))
+        .route(
+            "/api/v1/installations",
+            axum::routing::any(opaque_machine_not_found),
+        )
+        .route(
+            "/api/v1/installations/{*path}",
+            axum::routing::any(opaque_machine_not_found),
+        )
         .route("/api/{*path}", get(dashboard_proxy));
     let router = if owned_sources {
         router
@@ -2182,6 +2249,13 @@ fn dashboard_router_with_bounds(
             .route(HUMAN_SESSION_LAUNCH_PATH, post(dashboard_proxy))
             .route(HUMAN_SESSION_MESSAGE_PATH, post(dashboard_proxy))
             .route(HUMAN_SESSION_STOP_ROUTE, post(dashboard_proxy))
+            .route(
+                human_sources::HUMAN_APPROVAL_DECIDE_PATH,
+                post(dashboard_proxy),
+            )
+            .route(EGRESS_POLICY_INSPECT_PATH, post(dashboard_proxy))
+            .route(EGRESS_POLICY_REPLACE_PATH, post(dashboard_proxy))
+            .route(EGRESS_POLICY_REVOKE_PATH, post(dashboard_proxy))
     } else {
         router
     };
@@ -2203,6 +2277,10 @@ fn dashboard_router_with_bounds(
         ))
         .with_state(s))
 }
+async fn opaque_machine_not_found() -> Response {
+    StatusCode::NOT_FOUND.into_response()
+}
+
 async fn dashboard_build_status() -> Json<crate::build_identity::BuildStatusV1> {
     Json(crate::build_identity::BuildStatusV1::current(
         crate::build_identity::Component::Dashboard,
@@ -2264,6 +2342,17 @@ async fn dashboard_security_headers(
     request: Request,
     next: Next,
 ) -> Response {
+    // Machine API namespaces (/v1/* GuardPort and /api/v1/installations/* AIFM)
+    // are never served by the dashboard listener: return uniform opaque empty
+    // 404 across all HTTP methods with no Allow header and full security headers.
+    let path = request.uri().path();
+    let within = |namespace: &str| {
+        path.strip_prefix(namespace)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+    };
+    if within("/v1") || within("/api/v1/installations") {
+        return apply_security_headers(StatusCode::NOT_FOUND.into_response());
+    }
     let callback = state.oidc_web_origin.is_some()
         && request.method() == "GET"
         && request.uri().path() == "/auth/oidc/callback";
@@ -2465,6 +2554,9 @@ const HUMAN_SESSION_PREPARE_PATH: &str = "/api/v1/human/owned/sessions/prepare";
 const HUMAN_SESSION_LAUNCH_PATH: &str = "/api/v1/human/owned/sessions/launch";
 const HUMAN_SESSION_MESSAGE_PATH: &str = "/api/v1/human/owned/sessions/messages";
 const HUMAN_SESSION_STOP_ROUTE: &str = "/api/v1/human/owned/sessions/{session_id}/stop";
+const EGRESS_POLICY_INSPECT_PATH: &str = "/api/v1/egress/policies/inspect";
+const EGRESS_POLICY_REPLACE_PATH: &str = "/api/v1/egress/policies/replace";
+const EGRESS_POLICY_REVOKE_PATH: &str = "/api/v1/egress/policies/revoke";
 
 #[derive(Clone, Copy)]
 enum DashboardSessionChange {
@@ -2519,6 +2611,8 @@ enum DashboardHumanChange<'a> {
     Membership(&'a str),
     Grant,
     Session(DashboardSessionChange),
+    ApprovalDecide,
+    EgressPolicy,
 }
 
 async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> ApiResult<Response> {
@@ -2548,6 +2642,25 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
                 return Err(session.invalid());
             }
             DashboardHumanChange::Session(session)
+        } else if path
+            .strip_prefix("/api/v1/human/approvals/")
+            .and_then(|tail| tail.strip_suffix("/decide"))
+            .is_some_and(human::guard_telemetry::valid_approval_id)
+        {
+            if request.uri().query().is_some() {
+                return Err(human::guard_telemetry::invalid_approval_decide_request());
+            }
+            DashboardHumanChange::ApprovalDecide
+        } else if matches!(
+            path,
+            EGRESS_POLICY_INSPECT_PATH | EGRESS_POLICY_REPLACE_PATH | EGRESS_POLICY_REVOKE_PATH
+        ) {
+            if request.uri().query().is_some() {
+                return Err(egress_policy::failure(
+                    crate::control::egress_policy::EgressPolicyAdminErrorV1::InvalidRequest,
+                ));
+            }
+            DashboardHumanChange::EgressPolicy
         } else {
             let membership_id = human_sources::membership_change_id(
                 request.uri(),
@@ -2568,6 +2681,9 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
             "/api/v1/human/events/recent",
             "/api/v1/human/export",
             "/api/v1/human/journal/trends",
+            human_sources::HUMAN_GUARD_TELEMETRY_PATH,
+            human_sources::HUMAN_APPROVALS_PATH,
+            human_sources::HUMAN_EGRESS_POLICIES_PATH,
             "/api/v1/human/owned/brokers",
             human_sources::HUMAN_SESSION_TARGETS_PATH,
             "/api/v1/human/workers",
@@ -2674,7 +2790,11 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
         Some(DashboardHumanChange::Grant) => {
             url.set_path(human_sources::HUMAN_OWNED_GRANT_CHANGE_PATH)
         }
-        Some(DashboardHumanChange::Session(_)) => {
+        Some(
+            DashboardHumanChange::Session(_)
+            | DashboardHumanChange::ApprovalDecide
+            | DashboardHumanChange::EgressPolicy,
+        ) => {
             // The exact admitted path; a query was refused before admission.
             url.set_path(path);
         }
@@ -2747,6 +2867,26 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
             DashboardHumanChange::Grant => (human::grant_change_body(request).await?.0, json),
             DashboardHumanChange::Session(session) => {
                 dashboard_session_change_body(request, session).await?
+            }
+            DashboardHumanChange::ApprovalDecide => {
+                dashboard_json_change_body(
+                    request,
+                    human::guard_telemetry::APPROVAL_DECIDE_BODY_MAX_BYTES,
+                    human::guard_telemetry::invalid_approval_decide_request,
+                )
+                .await?
+            }
+            DashboardHumanChange::EgressPolicy => {
+                dashboard_json_change_body(
+                    request,
+                    crate::control::egress_policy::REQUEST_BYTES,
+                    || {
+                        egress_policy::failure(
+                            crate::control::egress_policy::EgressPolicyAdminErrorV1::InvalidRequest,
+                        )
+                    },
+                )
+                .await?
             }
         };
         // Forward the exact change and its operation ID. The gateway rechecks
@@ -2880,16 +3020,20 @@ async fn dashboard_session_change_body(
     request: Request,
     session: DashboardSessionChange,
 ) -> ApiResult<(axum::body::Bytes, header::HeaderValue)> {
+    dashboard_json_change_body(request, session.max_body_bytes(), || session.invalid()).await
+}
+
+async fn dashboard_json_change_body(
+    request: Request,
+    max_body_bytes: usize,
+    invalid: impl Fn() -> (StatusCode, Json<Value>),
+) -> ApiResult<(axum::body::Bytes, header::HeaderValue)> {
     let content_type = request
         .headers()
         .get(header::CONTENT_TYPE)
         .cloned()
-        .ok_or_else(|| session.invalid())?;
-    let (body, _) =
-        human::delegated_change_body::<Value>(request, session.max_body_bytes(), || {
-            session.invalid()
-        })
-        .await?;
+        .ok_or_else(&invalid)?;
+    let (body, _) = human::delegated_change_body::<Value>(request, max_body_bytes, invalid).await?;
     Ok((body, content_type))
 }
 
@@ -2912,6 +3056,9 @@ fn human_dashboard_path(path: &str) -> bool {
         "/api/human/events",
         "/api/human/events/recent",
         "/api/human/journal/trends",
+        "/api/human/guard/telemetry",
+        "/api/human/approvals",
+        "/api/human/egress/policies",
         "/api/human/export",
         "/api/human/stream",
     ]

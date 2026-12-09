@@ -1685,6 +1685,7 @@ impl TestHarness {
                 installation_id,
                 role: AifmMachineRole::Read,
                 token_file: read_token_file.clone(),
+                mtls_allowed_identities: Vec::new(),
             },
             AifmMachineCredentialConfig {
                 credential_id: "cred-policy-admin".into(),
@@ -1693,6 +1694,7 @@ impl TestHarness {
                 installation_id,
                 role: AifmMachineRole::PolicyAdmin,
                 token_file: admin_token_file.clone(),
+                mtls_allowed_identities: Vec::new(),
             },
             AifmMachineCredentialConfig {
                 credential_id: "cred-mission-op".into(),
@@ -1701,6 +1703,7 @@ impl TestHarness {
                 installation_id,
                 role: AifmMachineRole::MissionOperator,
                 token_file: operator_token_file.clone(),
+                mtls_allowed_identities: Vec::new(),
             },
         ];
 
@@ -2430,6 +2433,7 @@ async fn case_02_policy_drift_divergence_stale_cas_and_restart() {
             installation_id: h.installation_id,
             role: AifmMachineRole::Read,
             token_file: h.read_token_file.clone(),
+            mtls_allowed_identities: Vec::new(),
         }],
         Policy::default_aifm(),
         &serde_json::to_vec(&Policy::default_aifm()).unwrap(),
@@ -4400,6 +4404,7 @@ fn restart_harness_service(
                 installation_id: h.installation_id,
                 role: AifmMachineRole::Read,
                 token_file: h.read_token_file.clone(),
+                mtls_allowed_identities: Vec::new(),
             },
             AifmMachineCredentialConfig {
                 credential_id: "cred-policy-admin".into(),
@@ -4408,6 +4413,7 @@ fn restart_harness_service(
                 installation_id: h.installation_id,
                 role: AifmMachineRole::PolicyAdmin,
                 token_file: h.admin_token_file.clone(),
+                mtls_allowed_identities: Vec::new(),
             },
             AifmMachineCredentialConfig {
                 credential_id: "cred-mission-op".into(),
@@ -4416,6 +4422,7 @@ fn restart_harness_service(
                 installation_id: h.installation_id,
                 role: AifmMachineRole::MissionOperator,
                 token_file: h.operator_token_file.clone(),
+                mtls_allowed_identities: Vec::new(),
             },
         ],
         policy,
@@ -6023,6 +6030,7 @@ async fn reg_11_016_config_scope_mismatch_inline_token_and_profile_aliases_rejec
         installation_id: Uuid::new_v4(), // does not match options.installation_id!
         role: AifmMachineRole::Read,
         token_file: h.read_token_file.clone(),
+        mtls_allowed_identities: Vec::new(),
     }];
     let scope_err = AifmService::new(
         &wrong_scope_dir.path().join("state"),
@@ -6948,6 +6956,7 @@ async fn worker_v2_real_tls_suspend_resume_pod2_and_forbidden_audience_preflight
             installation_id,
             role: AifmMachineRole::MissionOperator,
             token_file: op_token_file,
+            mtls_allowed_identities: Vec::new(),
         }];
         let options = AifmServiceRuntimeOptions {
             tenant_id,
