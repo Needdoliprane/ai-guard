@@ -1,0 +1,114 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ingress
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: ingress
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ingress
+  template:
+    metadata:
+      labels:
+        app: ingress
+        app.kubernetes.io/name: ai-guard
+        app.kubernetes.io/component: ingress
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ingress
+          image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
+          imagePullPolicy: IfNotPresent
+          args:
+            - "ingress"
+            - "--gateway-listen"
+            - "0.0.0.0:8787"
+            - "--dashboard-listen"
+            - "0.0.0.0:4000"
+            - "--container-listen"
+            - "--gateway-upstream"
+            - "http://gateway:8787"
+            - "--control-upstream"
+            - "http://gateway:8788"
+            - "--dashboard-upstream"
+            - "http://dashboard:4000"
+          ports:
+            - name: gateway
+              containerPort: 8787
+              protocol: TCP
+            - name: dashboard
+              containerPort: 4000
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "500m"
+              memory: "192Mi"
+          readinessProbe:
+            exec:
+              command:
+                - "agentsandbox"
+                - "healthcheck"
+                - "--url"
+                - "http://127.0.0.1:8787/healthz"
+                - "--url"
+                - "http://127.0.0.1:4000/healthz"
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command:
+                - "agentsandbox"
+                - "healthcheck"
+                - "--url"
+                - "http://127.0.0.1:8787/healthz"
+                - "--url"
+                - "http://127.0.0.1:4000/healthz"
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ingress
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: ingress
+spec:
+  type: ClusterIP
+  selector:
+    app: ingress
+  ports:
+    - name: gateway
+      port: 8787
+      targetPort: gateway
+    - name: dashboard
+      port: 4000
+      targetPort: dashboard

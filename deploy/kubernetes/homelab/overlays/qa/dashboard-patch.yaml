@@ -1,0 +1,24 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dashboard
+  namespace: ai-guard
+spec:
+  template:
+    spec:
+      containers:
+        - name: dashboard
+          args:
+            - "dashboard"
+            - "--listen"
+            - "0.0.0.0:4000"
+            - "--container-listen"
+            - "--upstream"
+            - "http://gateway:8787"
+            - "--human-source-mode"
+            - "owned_sources"
+            - "--shared-tenants"
+            - "--oidc-web-origin"
+            - "https://ai-guard.qa.k8s.home.arpa"
+            - "--front-dir"
+            - "/app/front"

@@ -1,0 +1,22 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: ai-guard-mtls-server
+  namespace: ai-guard
+spec:
+  secretName: ai-guard-mtls-server-tls
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  usages:
+    - server auth
+    - digital signature
+  dnsNames:
+    - gateway-mtls.ai-guard.svc.cluster.local
+    - gateway-mtls.ai-guard.svc
+    - gateway-mtls
+  issuerRef:
+    name: homelab-ca
+    kind: ClusterIssuer

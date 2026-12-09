@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ai-guard
+resources:
+  - ../../base
+components:
+  - ../../components/interconnect-aifm-guardport
+patches:
+  - path: dashboard-patch.yaml
+  - path: ingress-patch.yaml
+images:
+  - name: ghcr.io/needdoliprane/ai-guard-control
+    newName: ghcr.io/needdoliprane/ai-guard-control
+    newTag: sha-57ef6bf3bafc
+    digest: sha256:3a5d470c8d332220cae85e81e54b82ebd3de6bfb313baa788db9fca4b81d2f34

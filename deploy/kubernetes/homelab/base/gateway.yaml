@@ -1,0 +1,199 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: gateway
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: gateway
+  template:
+    metadata:
+      labels:
+        app: gateway
+        app.kubernetes.io/name: ai-guard
+        app.kubernetes.io/component: gateway
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: mkprivate
+          image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
+          imagePullPolicy: IfNotPresent
+          command:
+            - "/bin/sh"
+            - "-c"
+            - "umask 077 && mkdir -p /vol/private && chmod 0700 /vol/private"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "500m"
+              memory: "128Mi"
+          volumeMounts:
+            - name: data
+              mountPath: /vol
+        - name: setup-prepare
+          image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
+          imagePullPolicy: IfNotPresent
+          command:
+            - "/bin/sh"
+            - "-c"
+            - "umask 077 && rm -rf /data/installation && exec agentsandbox setup prepare --input - --output-dir /data/installation < /run/setup/manifest.json"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "1000m"
+              memory: "384Mi"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+              subPath: private
+            - name: setup-manifest
+              mountPath: /run/setup
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      containers:
+        - name: gateway
+          image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
+          imagePullPolicy: IfNotPresent
+          args:
+            - "gateway"
+            - "--listen"
+            - "0.0.0.0:8787"
+            - "--control-listen"
+            - "0.0.0.0:8788"
+            - "--container-listen"
+            - "--human-source-mode"
+            - "owned_sources"
+            - "--tenants-file"
+            - "/data/installation/tenants.json"
+            - "--human-sources-manifest"
+            - "/data/installation/closure/manifest.json"
+            - "--human-control-config-revision"
+            - "1"
+            - "--human-oidc-mapping-revision"
+            - "1"
+            - "--oidc-config"
+            - "/data/installation/oidc.json"
+            - "--policy"
+            - "/app/policies/default.json"
+          env:
+            - name: JEV_BACKEND
+              value: "typesafe"
+            - name: JEV_URL
+              value: "https://api.typesafe.ai/v1/systemone"
+            - name: JEV_MODEL
+              value: "jev-latest"
+            - name: JEV_API_KEY_FILE
+              value: "/run/secrets/jev.key"
+          ports:
+            - name: http
+              containerPort: 8787
+              protocol: TCP
+            - name: control
+              containerPort: 8788
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "1000m"
+              memory: "384Mi"
+          readinessProbe:
+            exec:
+              command: ["agentsandbox", "healthcheck", "--url", "http://127.0.0.1:8787/healthz"]
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["agentsandbox", "healthcheck", "--url", "http://127.0.0.1:8787/healthz"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /data
+              subPath: private
+            - name: ovtp-ca
+              mountPath: /run/ovtp-ca
+              readOnly: true
+            - name: jev-secret
+              mountPath: /run/secrets/jev.key
+              subPath: jev.key
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          emptyDir:
+            sizeLimit: 512Mi
+        - name: setup-manifest
+          secret:
+            secretName: ai-guard-setup-manifest
+            defaultMode: 292
+        - name: ovtp-ca
+          configMap:
+            name: ovtp-identity-config
+            items:
+              - key: ca.crt
+                path: ca.crt
+        - name: jev-secret
+          secret:
+            secretName: ai-guard-jev-secret
+            defaultMode: 292
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: gateway
+spec:
+  type: ClusterIP
+  selector:
+    app: gateway
+  ports:
+    - name: http
+      port: 8787
+      targetPort: http
+    - name: control
+      port: 8788
+      targetPort: control

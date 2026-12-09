@@ -1,0 +1,24 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ai-guard-dashboard
+  namespace: ai-guard
+  annotations:
+    cert-manager.io/cluster-issuer: homelab-ca
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts:
+        - ai-guard.dev.k8s.home.arpa
+      secretName: ai-guard-dashboard-tls
+  rules:
+    - host: ai-guard.dev.k8s.home.arpa
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ingress
+                port:
+                  name: dashboard
