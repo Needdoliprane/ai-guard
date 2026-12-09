@@ -485,6 +485,19 @@ async fn owned_dashboard_relays_the_delegated_membership_change_and_gateway_rece
     };
     let with_context =
         |target: &str| request(target).header("x-aiguard-context", OWNED_PROXY_CONTEXT);
+    let rejected = dashboard
+        .clone()
+        .oneshot(
+            with_context(&path)
+                .header("x-tenant-id", "unrelated")
+                .body(Body::from(body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(reached.load(Ordering::SeqCst), 0);
+
     for (expected_status, submitted) in [
         (StatusCode::OK, &body),
         (StatusCode::CONFLICT, &conflicting),
@@ -494,7 +507,6 @@ async fn owned_dashboard_relays_the_delegated_membership_change_and_gateway_rece
             .oneshot(
                 with_context(&path)
                     .header("cookie", "unrelated=synthetic")
-                    .header("x-tenant-id", "unrelated")
                     .body(Body::from(submitted.clone()))
                     .unwrap(),
             )
@@ -845,6 +857,20 @@ async fn owned_dashboard_relays_the_session_journey_changes_and_keeps_neighbors_
     .unwrap();
     for (path, change, _, content_type) in &cases {
         let body = format!(" \n{}", serde_json::to_string(change).unwrap()).into_bytes();
+        let rejected = dashboard
+            .clone()
+            .oneshot(
+                axum::http::Request::post(*path)
+                    .header("authorization", format!("Bearer {OWNED_PROXY_BEARER}"))
+                    .header("x-aiguard-context", OWNED_PROXY_CONTEXT)
+                    .header("content-type", *content_type)
+                    .header("x-tenant-id", "unrelated")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST, "{path}");
         let response = dashboard
             .clone()
             .oneshot(
@@ -853,7 +879,6 @@ async fn owned_dashboard_relays_the_session_journey_changes_and_keeps_neighbors_
                     .header("x-aiguard-context", OWNED_PROXY_CONTEXT)
                     .header("content-type", *content_type)
                     .header("cookie", "unrelated=synthetic")
-                    .header("x-tenant-id", "unrelated")
                     .body(Body::from(body))
                     .unwrap(),
             )

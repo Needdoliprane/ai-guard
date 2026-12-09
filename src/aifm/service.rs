@@ -2810,6 +2810,7 @@ impl AifmService {
                 self.installation_id,
                 self.tenant_id,
                 req.profile.mission_id,
+                req.profile.attempt_id,
                 now_unix,
             )?
             || kill_switch.is_tenant_revoked(&tenant_str).is_some()
@@ -2911,6 +2912,7 @@ impl AifmService {
                 self.installation_id,
                 self.tenant_id,
                 req.profile.mission_id,
+                req.profile.attempt_id,
                 now_unix,
             )?
             || kill_switch.is_tenant_revoked(&tenant_str).is_some()

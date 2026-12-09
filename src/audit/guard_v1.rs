@@ -1555,15 +1555,16 @@ impl Store {
     pub(crate) fn guard_v1_record_human_approval_decision(
         &self,
         access: Option<&HumanSourceAccess<'_>>,
+        scope: &crate::identity::AuthorizedScopeV1,
         approval_id: &str,
         operation_id: &str,
         decision: &str,
         reason: Option<&str>,
-        actor_principal: &crate::identity::PrincipalRefV1,
         actor_display_name: &str,
         now_ms: i64,
+        before_commit: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<StoredHumanApprovalDecision> {
-        use crate::identity::IdentityFailureV1;
+        use crate::identity::{ContextModeV1, HumanCapabilityV1, IdentityFailureV1};
         anyhow::ensure!(
             matches!(decision, "approve" | "deny"),
             IdentityFailureV1::InvalidRequest
@@ -1573,6 +1574,15 @@ impl Store {
             .lock()
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
         let tx = self.begin_guard_tx(&mut db, access)?;
+        let current =
+            crate::audit::identity::revalidate_scope_checked(&tx, scope, &self.tenant_id)?;
+        if current.mode() != ContextModeV1::Administration
+            || !current.has_capability(HumanCapabilityV1::ApproveLaunch)
+        {
+            tx.rollback()?;
+            return Err(IdentityFailureV1::PermissionDenied.into());
+        }
+        let actor_principal = current.principal();
         if !enabled(&tx)? {
             tx.rollback()?;
             return Err(IdentityFailureV1::NotFound.into());
@@ -1706,7 +1716,7 @@ impl Store {
         let audit_event_id = event.id.to_string();
         let (event, payload) = prepare_guard_event(&self.redactor, event)?;
         let stored = self.append_in_transaction(&tx, event, payload)?;
-        self.commit_checked(tx)?;
+        self.commit_checked_guarded(tx, |_| before_commit())?;
         Ok(StoredHumanApprovalDecision {
             record,
             audit_event_id,

@@ -321,38 +321,35 @@ async fn p1_1_guard_revocation_succeeds_under_sqlite_outage_and_catches_up_durab
         "KillSwitchCoordinator must enforce revocation immediately during audit outage"
     );
 
-    // Release SQLite EXCLUSIVE lock -> catch-up debt MUST flush durably!
+    // Release SQLite EXCLUSIVE lock -> normal `/v1/evaluate` traffic MUST flush catch-up debt durably!
     blocker.execute_batch("ROLLBACK").unwrap();
     drop(blocker);
 
-    // Trigger a fresh revocation to ensure debt flush completes cleanly, then verify durable SQLite row.
-    let flush_rev = Request::builder()
+    let post_eval = Request::builder()
         .method(Method::POST)
-        .uri("/v1/revocations")
+        .uri("/v1/evaluate")
         .header(header::AUTHORIZATION, format!("Bearer {RUNNER_TOKEN}"))
         .header(header::CONTENT_TYPE, "application/json")
         .header("x-unleash-guard-contract", CONTRACT_V1_1)
         .body(Body::from(
-            json!({
-                "schema_version": CONTRACT_V1_1,
-                "request_id": Uuid::new_v4().to_string(),
-                "revocation_id": format!("rev-after-{}", Uuid::new_v4()),
-                "subject_kind": "agent",
-                "subject_key": "agent:agent-other",
-                "scope": "global",
-                "reason": "post_recovery",
-                "revision": 2,
-                "actor_id": "user:secops"
-            })
+            eval_v1_1_body(
+                &Uuid::new_v4().to_string(),
+                &Uuid::new_v4().to_string(),
+                "local_read",
+                "workspace.read",
+                &["path:/workspace/after-recovery.rs"],
+                now_ms() + 60_000,
+                None,
+            )
             .to_string(),
         ))
         .unwrap();
     assert_eq!(
-        app.clone().oneshot(flush_rev).await.unwrap().status(),
+        app.clone().oneshot(post_eval).await.unwrap().status(),
         StatusCode::OK
     );
 
-    // Query SQLite directly to verify the outage revocation was durably caught up!
+    // Query SQLite directly to verify the outage revocation was durably caught up by /v1/evaluate!
     let verify_conn = Connection::open(&db_path).unwrap();
     let (subject_key, audit_seq): (String, i64) = verify_conn
         .query_row(
@@ -1003,6 +1000,47 @@ async fn ui_2026_gaps_1_through_4_end_to_end_via_dashboard_proxy() {
     );
     assert!(tele["read_receipt"]["audit_event_id"].is_string());
 
+    // Dashboard proxy MUST reject forbidden tenant/role override headers upfront with 400 Bad Request!
+    for hdr in [
+        "tenant",
+        "tenant_id",
+        "x-tenant-id",
+        "credential_role",
+        "x-credential-role",
+    ] {
+        let bad = client
+            .get(format!("{dash_url}/api/v1/human/identity"))
+            .bearer_auth(&operator_token)
+            .header(hdr, "spoofed-value")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            bad.status(),
+            StatusCode::BAD_REQUEST,
+            "dashboard_proxy must reject forbidden header {hdr} with 400"
+        );
+    }
+
+    // Personal-mode user (Bob Reader, ReadMetadata only) MUST NOT see tenant-wide GuardPort
+    // evaluations, kill switches, or approvals (zero cross-user/cross-org leakage)!
+    let tele_user1: Value = client
+        .get(format!(
+            "{ro_dash_url}/api/v1/human/guard/telemetry?window=24h"
+        ))
+        .bearer_auth(&user1_token)
+        .header("x-aiguard-context", &user1_ctx_id)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tele_user1["verdicts"]["allow"], 0);
+    assert_eq!(tele_user1["verdicts"]["deny"], 0);
+    assert_eq!(tele_user1["verdicts"]["require_approval"], 0);
+    assert_eq!(tele_user1["kill_switches"]["total_count"], 0);
+
     // Gap 2: GET /api/v1/human/approvals + POST /api/v1/human/approvals/{id}/decide via dashboard_proxy!
     let appr_admin: Value = client
         .get(format!("{dash_url}/api/v1/human/approvals"))
@@ -1028,7 +1066,36 @@ async fn ui_2026_gaps_1_through_4_end_to_end_via_dashboard_proxy() {
         .json()
         .await
         .unwrap();
-    assert_eq!(appr_user1["items"][0]["can_decide"], false);
+    assert!(
+        appr_user1["items"].as_array().unwrap().is_empty(),
+        "personal-mode user must not see tenant-wide GuardPort approvals: {appr_user1}"
+    );
+
+    // Admin's personal context MUST also be forbidden from deciding approvals (Administration mode required)!
+    let admin_personal_ctx_id = admin_id["contexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["mode"] == "personal")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let personal_decide = client
+        .post(format!(
+            "{dash_url}/api/v1/human/approvals/{appr_eval_id}/decide"
+        ))
+        .bearer_auth(&operator_token)
+        .header("x-aiguard-context", &admin_personal_ctx_id)
+        .json(&json!({
+            "version": 1,
+            "operation_id": Uuid::new_v4().to_string(),
+            "decision": "approve"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(personal_decide.status(), StatusCode::FORBIDDEN);
 
     // user-1 is FORBIDDEN (403) from deciding approvals!
     let op_id = Uuid::new_v4().to_string();
@@ -1336,5 +1403,26 @@ async fn ui_2026_gaps_1_through_4_end_to_end_via_dashboard_proxy() {
             "unmodified replay must deny profile={profile_hdr:?}: {r3}"
         );
         assert_eq!(r3["reason_code"], "APPROVAL_ALREADY_CONSUMED");
+
+        // Verify GET /api/v1/human/approvals marks the Phase-2-consumed item `approved`
+        // (`control.guard_v1.evaluate` + `decision = 'allow'` query works end-to-end)!
+        let appr_consumed: Value = client
+            .get(format!("{dash_url}/api/v1/human/approvals"))
+            .bearer_auth(&operator_token)
+            .header("x-aiguard-context", &admin_ctx_id)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let entry = appr_consumed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["evaluation_id"] == p1_eval_id)
+            .expect("consumed phase 1 approval listed");
+        assert_eq!(entry["status"], "approved");
+        assert_eq!(entry["can_decide"], false);
     }
 }

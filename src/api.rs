@@ -2616,6 +2616,9 @@ enum DashboardHumanChange<'a> {
 }
 
 async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> ApiResult<Response> {
+    if has_forbidden_identity_header(request.headers()) {
+        return Err(human::invalid_request());
+    }
     let path = request.uri().path();
     let canonical_path = path
         .strip_prefix("/api/v1/")

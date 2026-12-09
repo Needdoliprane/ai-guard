@@ -204,7 +204,15 @@ pub(super) fn resolve_owned_source(
                 Err(E::Unavailable)
             }
         }
-        HumanProofSource::Oidc(_) => Err(E::Unavailable),
+        HumanProofSource::Oidc(_) => {
+            let mut matched = owned.sources.iter().enumerate().filter_map(|(idx, token)| {
+                (token.descriptor().tenant_id.as_deref() == Some(tenant_id)).then_some(idx)
+            });
+            match (matched.next(), matched.next()) {
+                (Some(idx), None) => Ok(idx),
+                _ => Err(E::Unavailable),
+            }
+        }
     }
 }
 

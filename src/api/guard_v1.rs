@@ -192,6 +192,12 @@ impl GuardV1Runtime {
         }
     }
 
+    fn has_pending_revocation_debt(&self, tenant_id: &str) -> bool {
+        self.pending_revocation_debt
+            .lock()
+            .is_ok_and(|guard| guard.iter().any(|item| item.tenant_id == tenant_id))
+    }
+
     fn take_revocation_debt_for_tenant(&self, tenant_id: &str) -> Vec<PendingRevocationDebt> {
         let Ok(mut guard) = self.pending_revocation_debt.lock() else {
             return Vec::new();
@@ -1221,6 +1227,12 @@ async fn health(State(state): State<GatewayState>, ctx: GuardCallContext) -> Res
     let tenant_cfg = state.guard_v1.config.for_tenant(&ctx.tenant.tenant_id);
     let rules = &tenant_cfg.rules;
     let status = if store_ok {
+        if state
+            .guard_v1
+            .has_pending_revocation_debt(&ctx.tenant.tenant_id)
+        {
+            flush_pending_revocation_debt(&state, &ctx.tenant.tenant_id).await;
+        }
         WireHealthStatus::Healthy
     } else {
         WireHealthStatus::Unavailable
@@ -1637,6 +1649,13 @@ async fn evaluate(
             }
         }
     };
+
+    if state
+        .guard_v1
+        .has_pending_revocation_debt(&ctx.tenant.tenant_id)
+    {
+        flush_pending_revocation_debt(&state, &ctx.tenant.tenant_id).await;
+    }
 
     // 1. Pre-check dual idempotency on (request_id) and (evaluation_id) BEFORE Jev/Phase-2 work.
     //    For deterministic single-phase evaluations that do not need Jev or Phase-2 approval

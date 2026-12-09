@@ -3668,3 +3668,185 @@ async fn concurrent_oidc_reads_succeed_without_spurious_audit_unavailable() -> a
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn oidc_admin_can_inspect_replace_and_revoke_egress_policies() -> anyhow::Result<()> {
+    let files = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+    let root = files.path().join("native-oidc-egress");
+    let config: Value = serde_json::from_str(include_str!(
+        "../../../docs/setup/sso/examples/gateway.https.json"
+    ))?;
+    let mut provider = config["gateway"].clone();
+    provider["provider"]["api_audience"] = json!("guard-api");
+    provider["mapping"]["default_capabilities"] = json!([]);
+    provider["mapping"]["rules"] = json!([
+        {
+            "claim_path": ["roles"],
+            "equals": "egress_admin",
+            "capabilities": ["read_metadata", "read_tenant_metadata", "approve_egress", "approve_launch"]
+        }
+    ]);
+    let issuer = provider["provider"]["issuer"].as_str().unwrap().to_owned();
+    let client = provider["provider"]["cli_client_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let manifest = json!({
+        "version": 2,
+        "gateway": provider,
+        "authentication_policy": config["authentication_audit"]["policy"],
+        "capacity_plan": {
+            "version": 1,
+            "unscoped": {"max_records": 500, "max_serialized_bytes": 1048576},
+            "tenants": [{
+                "tenant_id": "tenant-a",
+                "capacity": {"max_records": 8000, "max_serialized_bytes": 2097152}
+            }]
+        },
+        "ca_bundle_pem": include_str!("../../../tests/diagnose_support/fixtures/public-test-root.pem"),
+        "tenants": [{
+            "tenant_id": "tenant-a",
+            "organization_id": "org-a",
+            "identities": [{
+                "principal": {"kind": "human_oidc", "issuer": issuer, "subject": "oidc-egress-admin"},
+                "display_name": "OIDC Egress Admin",
+                "capabilities": ["read_metadata", "read_tenant_metadata", "approve_egress", "approve_launch"]
+            }]
+        }]
+    });
+    crate::setup::prepare_owned_gateway_fixture(&root, manifest)?;
+    let state = crate::setup::open_owned_gateway_fixture(&root)?;
+    state
+        .oidc
+        .as_ref()
+        .unwrap()
+        .provider
+        .cache_test_signing_keys(&controlled::public_jwks())?;
+    let public = crate::api::gateway_router(state.clone());
+    let native = Router::new()
+        .nest("/auth/oidc", crate::api::oidc::routes())
+        .with_state(state);
+
+    let bearer = controlled::signed_token(
+        &issuer,
+        &client,
+        "oidc-egress-admin",
+        None,
+        &["egress_admin"],
+        "oidc-egress-admin-session",
+        300,
+    );
+    admit_native_session(&public, &native, &bearer).await?;
+    let (id_status, id_body) = call(&public, "/api/v1/human/identity", Some(&bearer), None).await?;
+    assert_eq!(id_status, StatusCode::OK, "{id_body}");
+    let contexts = id_body["contexts"].as_array().unwrap();
+    let admin_ctx = contexts
+        .iter()
+        .find(|c| c["mode"] == "administration")
+        .expect("OIDC admin context")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let personal_ctx = contexts
+        .iter()
+        .find(|c| c["mode"] == "personal")
+        .expect("OIDC personal context")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Personal context is forbidden from mutating egress policies.
+    let (p_status, _) = call_with_context(
+        &public,
+        "/api/v1/egress/policies/inspect",
+        Some(&bearer),
+        Some(json!({"version": 1, "selector": {"kind": "tenant"}})),
+        Some(&personal_ctx),
+    )
+    .await?;
+    assert_eq!(p_status, StatusCode::FORBIDDEN);
+
+    // Administration context with OIDC bearer succeeds on inspect -> replace -> list -> revoke!
+    let (ins_status, ins_body) = call_with_context(
+        &public,
+        "/api/v1/egress/policies/inspect",
+        Some(&bearer),
+        Some(json!({"version": 1, "selector": {"kind": "tenant"}})),
+        Some(&admin_ctx),
+    )
+    .await?;
+    assert_eq!(
+        ins_status,
+        StatusCode::OK,
+        "OIDC inspect failed: {ins_body}"
+    );
+    let scope = ins_body["scope"].clone();
+
+    let expires_ms = u64::try_from(chrono::Utc::now().timestamp_millis() + 3_600_000).unwrap();
+    let (rep_status, rep_body) = call_with_context(
+        &public,
+        "/api/v1/egress/policies/replace",
+        Some(&bearer),
+        Some(json!({
+            "version": 1,
+            "expected_scope": scope,
+            "operation_id": Uuid::new_v4().to_string(),
+            "selector": {"kind": "tenant"},
+            "expected_revision": 0,
+            "expected_epoch": 0,
+            "policy": {
+                "not_before_ms": 0,
+                "expires_at_ms": expires_ms,
+                "destinations": [{
+                    "name": "api.github.com",
+                    "port": 443,
+                    "transport": "connect_tcp_opaque"
+                }],
+                "max_destinations": 8,
+                "max_resolution_ips": 8
+            },
+            "tenant_ceiling": null
+        })),
+        Some(&admin_ctx),
+    )
+    .await?;
+    assert_eq!(
+        rep_status,
+        StatusCode::OK,
+        "OIDC replace failed: {rep_body}"
+    );
+    assert_eq!(rep_body["state"], "active");
+
+    let (list_status, list_body) = call_with_context(
+        &public,
+        "/api/v1/human/egress/policies",
+        Some(&bearer),
+        None,
+        Some(&admin_ctx),
+    )
+    .await?;
+    assert_eq!(list_status, StatusCode::OK, "{list_body}");
+    assert_eq!(list_body["items"][0]["status"], "active");
+    assert_eq!(list_body["items"][0]["can_manage"], true);
+
+    let (rev_status, rev_body) = call_with_context(
+        &public,
+        "/api/v1/egress/policies/revoke",
+        Some(&bearer),
+        Some(json!({
+            "version": 1,
+            "expected_scope": ins_body["scope"],
+            "operation_id": Uuid::new_v4().to_string(),
+            "selector": {"kind": "tenant"},
+            "expected_revision": rep_body["revision"],
+            "expected_epoch": rep_body["after_epoch"]
+        })),
+        Some(&admin_ctx),
+    )
+    .await?;
+    assert_eq!(rev_status, StatusCode::OK, "OIDC revoke failed: {rev_body}");
+    assert_eq!(rev_body["state"], "revoke_requested");
+    Ok(())
+}

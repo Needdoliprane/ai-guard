@@ -3092,6 +3092,12 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
         .aifm
         .record_browser_egress_permit("operator:test", &permit)
         .unwrap();
+    // Re-recording the same `permit_id` MUST fail closed with Conflict (no overwrite / un-revoke).
+    let dup_err = h
+        .aifm
+        .record_browser_egress_permit("operator:test", &permit)
+        .unwrap_err();
+    assert_eq!(dup_err.code, agentsandbox::aifm::AifmErrorCodeV1::Conflict);
 
     // 1. Valid web_research request allowed + returns pinned public IPs + writes durable audit.
     let (st1, val1) = h

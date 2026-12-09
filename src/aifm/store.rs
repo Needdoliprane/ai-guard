@@ -3085,13 +3085,14 @@ impl AifmStore {
         .map_err(|_| AifmStoreError::Unavailable("query revoked_missions failed".into()))
     }
 
-    /// Returns `true` if any durably stored `mission_operations` row for this
-    /// mission has already been cancelled, removed, revoked, or marked terminal.
+    /// Returns `true` if the mission has been cancelled/removed/revoked mission-wide,
+    /// OR if the specific `attempt_id` is in a terminal/failed state or expired.
     pub fn is_mission_operation_inactive(
         &self,
         installation_id: Uuid,
         tenant_id: Uuid,
         mission_id: Uuid,
+        attempt_id: Uuid,
         now_unix: i64,
     ) -> Result<bool, AifmStoreError> {
         let conn = self
@@ -3107,13 +3108,15 @@ impl AifmStore {
                   AND (cancel_requested = 1
                        OR remove_requested = 1
                        OR revoked_at IS NOT NULL
-                       OR state IN ('cancelled', 'removed', 'refused', 'failed')
-                       OR expires_at <= ?4)
+                       OR (attempt_id = ?4
+                           AND (state IN ('cancelled', 'removed', 'refused', 'failed')
+                                OR expires_at <= ?5)))
             )",
             params![
                 installation_id.to_string(),
                 tenant_id.to_string(),
                 mission_id.to_string(),
+                attempt_id.to_string(),
                 now_unix,
             ],
             |row| row.get(0),
@@ -3143,6 +3146,23 @@ impl AifmStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| AifmStoreError::Unavailable("begin permit tx failed".into()))?;
+        // Refuse duplicate permit_id fail-closed so a revoked or other-mission permit
+        // can NEVER be silently overwritten or un-revoked.
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM browser_egress_permits WHERE permit_id = ?1)",
+                params![permit.permit_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|_| {
+                AifmStoreError::Unavailable("query existing browser_egress_permits failed".into())
+            })?;
+        if exists {
+            return Err(AifmStoreError::Conflict(
+                "browser egress permit_id already exists and cannot be overwritten or un-revoked"
+                    .into(),
+            ));
+        }
         let audit_seq = append_audit_event_tx(
             &tx,
             &self.redactor,
@@ -3177,7 +3197,7 @@ impl AifmStore {
         stored.revoked = false;
         stored.revoked_at_ms = None;
         tx.execute(
-            "INSERT OR REPLACE INTO browser_egress_permits (
+            "INSERT INTO browser_egress_permits (
                 permit_id, installation_id, tenant_id, mission_id, attempt_id,
                 host, port, not_before_ms, expires_at_ms, revoked, revoked_at_ms,
                 audit_seq, audit_hash, resolution_digest
@@ -3756,12 +3776,19 @@ fn migrate_companion_columns_tx(tx: &Transaction<'_>) -> Result<()> {
             installation_id TEXT NOT NULL,
             tenant_id TEXT NOT NULL,
             mission_id TEXT NOT NULL,
-            domain_pattern TEXT NOT NULL,
+            attempt_id TEXT NOT NULL,
+            host TEXT NOT NULL,
+            port INTEGER NOT NULL,
+            not_before_ms INTEGER NOT NULL,
             expires_at_ms INTEGER NOT NULL,
             revoked INTEGER NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL,
-            audit_seq INTEGER NOT NULL DEFAULT 0
-        );",
+            revoked_at_ms INTEGER,
+            audit_seq INTEGER NOT NULL,
+            audit_hash TEXT NOT NULL,
+            resolution_digest TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_browser_egress_permits_mission
+            ON browser_egress_permits(installation_id, tenant_id, mission_id, attempt_id);",
     )?;
     migrate_mission_attempts_tx(tx)
 }

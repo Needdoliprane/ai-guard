@@ -207,12 +207,20 @@ fn percentile_ms(samples_us: &mut [u64], pct: f64) -> Option<f64> {
     Some((ms * 10.0).round() / 10.0)
 }
 
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        raw.to_owned()
+    } else {
+        raw.chars().take(max_chars).collect()
+    }
+}
+
 fn friendly_actor_label(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "System".into();
     }
-    trimmed.strip_prefix("user:").unwrap_or(trimmed).to_owned()
+    truncate_chars(trimmed.strip_prefix("user:").unwrap_or(trimmed), 160)
 }
 
 fn friendly_subject_label(subject_kind: &str, subject_key: &str) -> String {
@@ -222,7 +230,7 @@ fn friendly_subject_label(subject_kind: &str, subject_key: &str) -> String {
         .unwrap_or(subject_key);
     let short = if uuid::Uuid::parse_str(stripped).is_ok() {
         stripped.chars().take(8).collect::<String>()
-    } else if stripped.len() > 36 {
+    } else if stripped.chars().count() > 36 {
         stripped.chars().take(32).collect::<String>()
     } else {
         stripped.to_owned()
@@ -235,7 +243,7 @@ fn friendly_subject_label(subject_kind: &str, subject_key: &str) -> String {
         "tenant" => "Tenant",
         other => other,
     };
-    format!("{kind_title} {short}")
+    truncate_chars(&format!("{kind_title} {short}"), 160)
 }
 
 fn friendly_scope_label(target_scope: &str) -> String {
@@ -243,11 +251,7 @@ fn friendly_scope_label(target_scope: &str) -> String {
     if trimmed.is_empty() {
         return "Tenant scope".into();
     }
-    if trimmed.len() <= 64 {
-        trimmed.to_owned()
-    } else {
-        trimmed.chars().take(64).collect()
-    }
+    truncate_chars(trimmed, 64)
 }
 
 fn friendly_action_label(reason_code: &str, target_scope: &str) -> String {
@@ -257,14 +261,47 @@ fn friendly_action_label(reason_code: &str, target_scope: &str) -> String {
             .next()
             .unwrap_or(target_scope)
             .trim();
-        if !base.is_empty() && base.len() <= 48 {
-            return format!("Action {base}");
+        if !base.is_empty() && base.chars().count() <= 48 {
+            return truncate_chars(&format!("Action {base}"), 160);
         }
     }
-    match reason_code {
+    let fallback = match reason_code {
         "APPROVAL_REQUIRED" | "POLICY_APPROVAL_REQUIRED" => "High-impact action approval".into(),
         other if !other.trim().is_empty() => other.replace('_', " ").to_ascii_lowercase(),
         _ => "Action approval".into(),
+    };
+    truncate_chars(&fallback, 160)
+}
+
+fn session_permitted_for_scope(
+    tx: &Connection,
+    current: &AuthorizedScopeV1,
+    admin_org_view: bool,
+    session_id: Option<&str>,
+) -> anyhow::Result<bool> {
+    let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) else {
+        return Ok(admin_org_view);
+    };
+    let resource = ResourceRefV1 {
+        kind: ResourceKindV1::Session,
+        resource_id: sid.to_owned(),
+    };
+    let Ok(resource_key) = resource.key() else {
+        return Ok(false);
+    };
+    let grant: Option<ResourceGrantV1> = identity::json_row(
+        tx,
+        "SELECT payload_json FROM identity_resources WHERE resource_key=?1",
+        &resource_key,
+    )?;
+    match &grant {
+        Some(grant) => {
+            if grant.organization_scope != current.organization_scope() {
+                return Ok(false);
+            }
+            Ok(admin_org_view || current.permits_resource(grant, ResourcePermissionV1::Metadata))
+        }
+        None => Ok(admin_org_view),
     }
 }
 
@@ -291,6 +328,10 @@ impl Store {
             require_metadata(&current)?;
 
             let evaluated_at = Utc::now();
+            let is_admin = current.mode() == ContextModeV1::Administration;
+            let admin_org_view = is_admin
+                && (current.has_capability(HumanCapabilityV1::ReadTenantMetadata)
+                    || current.has_capability(HumanCapabilityV1::ApproveEgress));
             let (bucket_count, bucket_width) = window_layout(window);
             let window_start = evaluated_at - bucket_width * bucket_count;
             let window_start_ms = window_start.timestamp_millis();
@@ -327,7 +368,7 @@ impl Store {
             };
             let mut all_durations_us: Vec<u64> = Vec::new();
 
-            if table_exists(tx, "guard_v1_evaluations")? {
+            if admin_org_view && table_exists(tx, "guard_v1_evaluations")? {
                 let mut stmt = tx.prepare(
                     "SELECT g.decision, g.observed_at_ms, json_extract(e.payload,'$.data.duration_us')
                        FROM guard_v1_evaluations g
@@ -373,9 +414,9 @@ impl Store {
             }
 
             // Kill switches: merge durable `guard_v1_revocations` + live in-memory records
-            // for this tenant (including any revocation currently queued during audit outage).
+            // strictly for administration contexts holding ReadTenantMetadata or ApproveEgress.
             let mut ks_by_id: BTreeMap<String, (i64, GuardKillSwitchItemV1)> = BTreeMap::new();
-            if table_exists(tx, "guard_v1_revocations")? {
+            if admin_org_view && table_exists(tx, "guard_v1_revocations")? {
                 let mut stmt = tx.prepare(
                     "SELECT revocation_id, subject_kind, subject_key, scope, project_id,
                             reason, actor_id, revoked_at_ms
@@ -401,24 +442,30 @@ impl Store {
                     // GuardPort revocations persisted in `guard_v1_revocations` are monotonic
                     // and permanently enforced on every `/v1/evaluate` call, including across restarts.
                     let active = true;
+                    let bounded_rev_id = truncate_chars(&rev_id, 128);
+                    let bounded_subject_kind = truncate_chars(&subject_kind, 32);
+                    let bounded_subject_key = truncate_chars(&subject_key, 256);
                     ks_by_id.insert(
-                        rev_id.clone(),
+                        bounded_rev_id.clone(),
                         (
                             revoked_at_ms,
                             GuardKillSwitchItemV1 {
-                                revocation_id: rev_id,
-                                subject_label: friendly_subject_label(&subject_kind, &subject_key),
-                                subject_kind,
-                                subject_key,
+                                revocation_id: bounded_rev_id,
+                                subject_label: friendly_subject_label(
+                                    &bounded_subject_kind,
+                                    &bounded_subject_key,
+                                ),
+                                subject_kind: bounded_subject_kind,
+                                subject_key: bounded_subject_key,
                                 scope: normalized_scope,
                                 project_label: project_id.map(|p| {
                                     if uuid::Uuid::parse_str(&p).is_ok() {
                                         format!("Project {}", &p[..8])
                                     } else {
-                                        p
+                                        truncate_chars(&p, 160)
                                     }
                                 }),
-                                reason,
+                                reason: truncate_chars(&reason, 512),
                                 actor_display_name: friendly_actor_label(&actor_id),
                                 revoked_at: format_rfc3339_ms(revoked_at_ms),
                                 active,
@@ -427,78 +474,89 @@ impl Store {
                     );
                 }
             }
-            for live in live_kill_switches {
-                if live.scope.tenant_id() != self.tenant_id {
-                    continue;
-                }
-                if let Some((_, item)) = ks_by_id.get_mut(&live.revocation_id) {
-                    item.active = true;
-                    continue;
-                }
-                let (subject_kind, subject_key, scope_str, project_label) = match &live.scope {
-                    KillSwitchScope::Tenant { tenant_id } => {
-                        ("tenant".to_owned(), tenant_id.clone(), "global".to_owned(), None)
+            if admin_org_view {
+                for live in live_kill_switches {
+                    if live.scope.tenant_id() != self.tenant_id {
+                        continue;
                     }
-                    KillSwitchScope::Mission { mission_id, .. } => (
-                        "mission".to_owned(),
-                        format!("mission:{mission_id}"),
-                        "global".to_owned(),
-                        None,
-                    ),
-                    KillSwitchScope::Subject {
-                        subject_kind,
-                        subject_key,
-                        ..
-                    } => (
-                        subject_kind.clone(),
-                        subject_key.clone(),
-                        "global".to_owned(),
-                        None,
-                    ),
-                    KillSwitchScope::ProjectSubject {
-                        project_id,
-                        subject_kind,
-                        subject_key,
-                        ..
-                    } => (
-                        subject_kind.clone(),
-                        subject_key.clone(),
-                        "project".to_owned(),
-                        Some(if uuid::Uuid::parse_str(project_id).is_ok() {
-                            format!("Project {}", &project_id[..8])
-                        } else {
-                            project_id.clone()
-                        }),
-                    ),
-                    KillSwitchScope::WorkerEgress {
-                        session_id,
-                        worker_id,
-                        ..
-                    } => (
-                        "session".to_owned(),
-                        format!("session:{session_id}:worker:{worker_id}"),
-                        "global".to_owned(),
-                        None,
-                    ),
-                };
-                ks_by_id.insert(
-                    live.revocation_id.clone(),
-                    (
-                        live.revoked_at_ms,
-                        GuardKillSwitchItemV1 {
-                            revocation_id: live.revocation_id.clone(),
-                            subject_label: friendly_subject_label(&subject_kind, &subject_key),
+                    let bounded_live_id = truncate_chars(&live.revocation_id, 128);
+                    if let Some((_, item)) = ks_by_id.get_mut(&bounded_live_id) {
+                        item.active = true;
+                        continue;
+                    }
+                    let (subject_kind, subject_key, scope_str, project_label) = match &live.scope {
+                        KillSwitchScope::Tenant { tenant_id } => (
+                            "tenant".to_owned(),
+                            tenant_id.clone(),
+                            "global".to_owned(),
+                            None,
+                        ),
+                        KillSwitchScope::Mission { mission_id, .. } => (
+                            "mission".to_owned(),
+                            format!("mission:{mission_id}"),
+                            "global".to_owned(),
+                            None,
+                        ),
+                        KillSwitchScope::Subject {
                             subject_kind,
                             subject_key,
-                            scope: scope_str,
-                            project_label,
-                            reason: live.reason.clone(),
-                            actor_display_name: friendly_actor_label(&live.actor_id),
-                            revoked_at: format_rfc3339_ms(live.revoked_at_ms),
-                            active: true,
-                        },
-                    ),
-                );
+                            ..
+                        } => (
+                            subject_kind.clone(),
+                            subject_key.clone(),
+                            "global".to_owned(),
+                            None,
+                        ),
+                        KillSwitchScope::ProjectSubject {
+                            project_id,
+                            subject_kind,
+                            subject_key,
+                            ..
+                        } => (
+                            subject_kind.clone(),
+                            subject_key.clone(),
+                            "project".to_owned(),
+                            Some(if uuid::Uuid::parse_str(project_id).is_ok() {
+                                format!("Project {}", &project_id[..8])
+                            } else {
+                                truncate_chars(project_id, 160)
+                            }),
+                        ),
+                        KillSwitchScope::WorkerEgress {
+                            session_id,
+                            worker_id,
+                            ..
+                        } => (
+                            "session".to_owned(),
+                            format!("session:{session_id}:worker:{worker_id}"),
+                            "global".to_owned(),
+                            None,
+                        ),
+                    };
+                    let bounded_subject_kind = truncate_chars(&subject_kind, 32);
+                    let bounded_subject_key = truncate_chars(&subject_key, 256);
+                    ks_by_id.insert(
+                        bounded_live_id.clone(),
+                        (
+                            live.revoked_at_ms,
+                            GuardKillSwitchItemV1 {
+                                revocation_id: bounded_live_id,
+                                subject_label: friendly_subject_label(
+                                    &bounded_subject_kind,
+                                    &bounded_subject_key,
+                                ),
+                                subject_kind: bounded_subject_kind,
+                                subject_key: bounded_subject_key,
+                                scope: scope_str,
+                                project_label,
+                                reason: truncate_chars(&live.reason, 512),
+                                actor_display_name: friendly_actor_label(&live.actor_id),
+                                revoked_at: format_rfc3339_ms(live.revoked_at_ms),
+                                active: true,
+                            },
+                        ),
+                    );
+                }
             }
             let mut ks_vec: Vec<(i64, GuardKillSwitchItemV1)> = ks_by_id.into_values().collect();
             ks_vec.sort_by(|a, b| {
@@ -513,7 +571,8 @@ impl Store {
                 .map(|(_, item)| item)
                 .collect();
 
-            // Egress telemetry from `events` (`egress.decision`, `egress.grant.issued/revoked`).
+            // Egress telemetry from `events` (`egress.decision`, `egress.grant.issued/revoked`),
+            // strictly scoped by organization and per-session resource ACLs.
             let mut egress_blocked: u64 = 0;
             let mut egress_allowed: u64 = 0;
             let mut recent_blocks: Vec<GuardEgressBlockItemV1> = Vec::new();
@@ -535,6 +594,17 @@ impl Store {
                     let Ok(event) = serde_json::from_str::<Event>(&payload) else {
                         continue;
                     };
+                    let session_id = event.session_id.clone().or_else(|| {
+                        event
+                            .data
+                            .pointer("/request/binding/session_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned)
+                    });
+                    if !session_permitted_for_scope(tx, &current, admin_org_view, session_id.as_deref())?
+                    {
+                        continue;
+                    }
                     let outcome = event
                         .data
                         .pointer("/decision/outcome")
@@ -552,37 +622,37 @@ impl Store {
                             }
                         }
                         if recent_blocks.len() < MAX_RECENT_EGRESS_BLOCKS {
-                            let destination = event
-                                .data
-                                .pointer("/request/authority")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("unknown")
-                                .to_owned();
-                            let reason = event
-                                .data
-                                .pointer("/decision/reason")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("policy_denied")
-                                .to_owned();
-                            let session_id = event.session_id.clone().or_else(|| {
+                            let destination = truncate_chars(
                                 event
                                     .data
-                                    .pointer("/request/binding/session_id")
+                                    .pointer("/request/authority")
                                     .and_then(|v| v.as_str())
-                                    .map(str::to_owned)
-                            });
+                                    .unwrap_or("unknown"),
+                                256,
+                            );
+                            let reason = truncate_chars(
+                                event
+                                    .data
+                                    .pointer("/decision/reason")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("policy_denied"),
+                                256,
+                            );
                             let session_label = match &session_id {
-                                Some(sid) => format_resource_display_name(&ResourceRefV1 {
-                                    kind: ResourceKindV1::Session,
-                                    resource_id: sid.clone(),
-                                }),
+                                Some(sid) => truncate_chars(
+                                    &format_resource_display_name(&ResourceRefV1 {
+                                        kind: ResourceKindV1::Session,
+                                        resource_id: sid.clone(),
+                                    }),
+                                    160,
+                                ),
                                 None => "Unbound session".into(),
                             };
                             recent_blocks.push(GuardEgressBlockItemV1 {
-                                id: event.id,
+                                id: truncate_chars(&event.id, 128),
                                 destination,
                                 session_label,
-                                session_id,
+                                session_id: session_id.map(|s| truncate_chars(&s, 128)),
                                 reason,
                                 observed_at: received_at,
                             });
@@ -611,19 +681,47 @@ impl Store {
                     let Ok(event) = serde_json::from_str::<Event>(&payload) else {
                         continue;
                     };
-                    if let Some(gid) = event.data.get("grant_id").and_then(|v| v.as_str()) {
-                        if kind == crate::audit::egress_decisions::GRANT_ISSUED_KIND {
-                            let expired = event
-                                .data
-                                .get("expires_at_ms")
-                                .and_then(|v| v.as_i64())
-                                .is_some_and(|exp| exp <= now_ms);
-                            if !expired {
-                                active_grant_ids.insert(gid.to_owned());
-                            }
-                        } else {
-                            active_grant_ids.remove(gid);
+                    if kind == crate::audit::egress_decisions::GRANT_ISSUED_KIND {
+                        let gid = event
+                            .data
+                            .pointer("/grant/grant_id")
+                            .or_else(|| event.data.get("grant_id"))
+                            .and_then(|v| v.as_str());
+                        let Some(gid) = gid else {
+                            continue;
+                        };
+                        let grant_session_id = event
+                            .data
+                            .pointer("/grant/binding/session_id")
+                            .and_then(|v| v.as_str())
+                            .or(event.session_id.as_deref());
+                        if !session_permitted_for_scope(tx, &current, admin_org_view, grant_session_id)?
+                        {
+                            continue;
                         }
+                        let not_before = event
+                            .data
+                            .pointer("/grant/not_before_ms")
+                            .or_else(|| event.data.get("not_before_ms"))
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let expires_at = event
+                            .data
+                            .pointer("/grant/expires_at_ms")
+                            .or_else(|| event.data.get("expires_at_ms"))
+                            .and_then(|v| v.as_i64());
+                        let active_window =
+                            not_before <= now_ms && expires_at.is_none_or(|exp| exp > now_ms);
+                        if active_window {
+                            active_grant_ids.insert(gid.to_owned());
+                        }
+                    } else if let Some(gid) = event
+                        .data
+                        .get("grant_id")
+                        .or_else(|| event.data.pointer("/grant/grant_id"))
+                        .and_then(|v| v.as_str())
+                    {
+                        active_grant_ids.remove(gid);
                     }
                 }
             }
@@ -699,18 +797,22 @@ impl Store {
 
             let evaluated_at = Utc::now();
             let now_ms = evaluated_at.timestamp_millis();
-            let can_decide = current.has_capability(HumanCapabilityV1::ApproveLaunch);
+            let is_admin = current.mode() == ContextModeV1::Administration;
+            let admin_approvals = is_admin
+                && (current.has_capability(HumanCapabilityV1::ReadTenantMetadata)
+                    || current.has_capability(HumanCapabilityV1::ApproveLaunch));
+            let can_decide = is_admin && current.has_capability(HumanCapabilityV1::ApproveLaunch);
 
             let mut human_decisions: HashMap<String, String> = HashMap::new();
             let mut consumed_prev: HashSet<String> = HashSet::new();
             let mut items: Vec<HumanApprovalItemV1> = Vec::new();
 
-            if table_exists(tx, "guard_v1_evaluations")? {
+            if admin_approvals && table_exists(tx, "guard_v1_evaluations")? {
                 {
                     let mut stmt = tx.prepare(
-                        "SELECT payload FROM events WHERE kind = 'control.guard_v1.approval_decision' ORDER BY seq ASC",
+                        "SELECT payload FROM events WHERE kind = ?1 ORDER BY seq ASC",
                     )?;
-                    let mut rows = stmt.query([])?;
+                    let mut rows = stmt.query([crate::audit::guard_v1::APPROVAL_DECISION_KIND])?;
                     while let Some(row) = rows.next()? {
                         let payload: String = row.get(0)?;
                         if let Ok(event) = serde_json::from_str::<Event>(&payload)
@@ -729,10 +831,11 @@ impl Store {
                     let mut stmt = tx.prepare(
                         "SELECT json_extract(payload,'$.data.consumed_approval_evaluation_id')
                            FROM events
-                          WHERE kind = 'control.guard_v1.evaluation'
+                          WHERE kind = ?1
+                            AND json_extract(payload,'$.data.decision') = 'allow'
                             AND json_extract(payload,'$.data.consumed_approval_evaluation_id') IS NOT NULL",
                     )?;
-                    let mut rows = stmt.query([])?;
+                    let mut rows = stmt.query([crate::audit::guard_v1::EVALUATE_KIND])?;
                     while let Some(row) = rows.next()? {
                         if let Ok(Some(prev_id)) = row.get::<_, Option<String>>(0) {
                             consumed_prev.insert(prev_id);
@@ -757,7 +860,7 @@ impl Store {
                     let policy_version: String = row.get(4)?;
                     let target_scope: String = row.get(5)?;
                     let intent_digest: String = row.get(6)?;
-                    let expires_at_ms: i64 = row.get(7)?;
+                    let expires_at_ms: Option<i64> = row.get(7)?;
                     let observed_at_ms: i64 = row.get(8)?;
                     let audit_hash: String = row.get(9)?;
 
@@ -765,39 +868,47 @@ impl Store {
                         Some("approve") => "approved",
                         Some("deny") => "denied",
                         _ if consumed_prev.contains(&evaluation_id) => "approved",
-                        _ if expires_at_ms <= now_ms => "expired",
+                        _ if expires_at_ms.is_some_and(|exp| exp <= now_ms) => "expired",
                         _ => "pending",
                     }
                     .to_owned();
 
                     let action_label = friendly_action_label(&reason_code, &target_scope);
-                    let action_summary = if !reason_message.trim().is_empty() {
-                        reason_message.clone()
+                    let action_summary = truncate_chars(
+                        if !reason_message.trim().is_empty() {
+                            &reason_message
+                        } else {
+                            ""
+                        },
+                        512,
+                    );
+                    let action_summary = if action_summary.is_empty() {
+                        truncate_chars(
+                            &format!("Action {action_id} requires operator approval"),
+                            512,
+                        )
                     } else {
-                        format!("Action {action_id} requires operator approval")
+                        action_summary
                     };
                     let requester_display_name =
-                        friendly_scope_label(&target_scope);
+                        truncate_chars(&friendly_scope_label(&target_scope), 160);
+                    let bounded_eval_id = truncate_chars(&evaluation_id, 128);
 
                     items.push(HumanApprovalItemV1 {
-                        approval_id: evaluation_id.clone(),
-                        evaluation_id,
+                        approval_id: bounded_eval_id.clone(),
+                        evaluation_id: bounded_eval_id,
                         action_label,
                         action_summary,
                         requester_display_name,
-                        target_scope_label: friendly_scope_label(&target_scope),
-                        reason_code,
-                        reason_message,
-                        policy_version,
+                        target_scope_label: truncate_chars(&friendly_scope_label(&target_scope), 160),
+                        reason_code: truncate_chars(&reason_code, 128),
+                        reason_message: truncate_chars(&reason_message, 1024),
+                        policy_version: truncate_chars(&policy_version, 64),
                         status: status.clone(),
                         requested_at: format_rfc3339_ms(observed_at_ms),
-                        expires_at: if expires_at_ms > 0 {
-                            Some(format_rfc3339_ms(expires_at_ms))
-                        } else {
-                            None
-                        },
-                        intent_digest,
-                        audit_hash,
+                        expires_at: expires_at_ms.filter(|v| *v > 0).map(format_rfc3339_ms),
+                        intent_digest: truncate_chars(&intent_digest, 128),
+                        audit_hash: truncate_chars(&audit_hash, 128),
                         can_decide: can_decide && status == "pending",
                     });
                 }

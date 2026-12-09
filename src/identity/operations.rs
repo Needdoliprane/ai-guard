@@ -253,17 +253,7 @@ fn permission(
         O::EgressGrantApprove | O::EgressGrantRevoke => {
             admin(administration, context, &[C::ApproveEgress], elsewhere)
         }
-        O::LaunchApprove => {
-            if has(C::ApproveLaunch) {
-                granted(if administration {
-                    S::Tenant
-                } else {
-                    S::OwnAndShared
-                })
-            } else {
-                refused(P::NotGranted)
-            }
-        }
+        O::LaunchApprove => admin(administration, context, &[C::ApproveLaunch], elsewhere),
         O::SessionLaunchPrepare | O::SessionLaunch => {
             personal(administration, context, &[C::LaunchSession], elsewhere)
         }

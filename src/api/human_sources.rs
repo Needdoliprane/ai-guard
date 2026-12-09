@@ -1136,24 +1136,26 @@ impl OwnedHumanGateway {
         &self,
         index: usize,
         store: &Store,
+        scope: &AuthorizedScopeV1,
         approval_id: &str,
         operation_id: &str,
         decision: &str,
         reason: Option<&str>,
-        actor_principal: &PrincipalRefV1,
         actor_display_name: &str,
         now_ms: i64,
+        before_commit: impl FnOnce() -> anyhow::Result<()>,
     ) -> ApiResult<crate::audit::guard_v1::StoredHumanApprovalDecision> {
         self.with_guard_store_access(index, store, |access| {
             store.guard_v1_record_human_approval_decision(
                 Some(access),
+                scope,
                 approval_id,
                 operation_id,
                 decision,
                 reason,
-                actor_principal,
                 actor_display_name,
                 now_ms,
+                before_commit,
             )
         })
         .map_err(human::store_failure)

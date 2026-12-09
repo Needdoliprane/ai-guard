@@ -428,7 +428,7 @@ fn context_failure(code: &str) -> (StatusCode, Json<Value>) {
         "select_context",
     )
 }
-fn invalid_request() -> (StatusCode, Json<Value>) {
+pub(super) fn invalid_request() -> (StatusCode, Json<Value>) {
     failure(
         StatusCode::BAD_REQUEST,
         "invalid_request",

@@ -165,11 +165,13 @@ pub(super) async fn approval_decide(
         move |state, proof| {
             let (_, tenant, scope) =
                 selected_context_for_writer(&state, &proof, &preflight_headers)?;
-            if !scope.has_capability(HumanCapabilityV1::ApproveLaunch) {
+            if scope.mode() != crate::identity::ContextModeV1::Administration
+                || !scope.has_capability(HumanCapabilityV1::ApproveLaunch)
+            {
                 return Err(failure(
                     StatusCode::FORBIDDEN,
                     "permission_denied",
-                    "This context does not hold ApproveLaunch.",
+                    "This administration context does not hold ApproveLaunch.",
                     "review_permissions",
                 ));
             }
@@ -222,11 +224,13 @@ pub(super) async fn approval_decide(
     let selected = headers.clone();
     run_human_writer(&state, &proof, Some(&selected), move |state, proof| {
         let (context, tenant, scope) = selected_context_for_writer(&state, &proof, &headers)?;
-        if !scope.has_capability(HumanCapabilityV1::ApproveLaunch) {
+        if scope.mode() != crate::identity::ContextModeV1::Administration
+            || !scope.has_capability(HumanCapabilityV1::ApproveLaunch)
+        {
             return Err(failure(
                 StatusCode::FORBIDDEN,
                 "permission_denied",
-                "This context does not hold ApproveLaunch.",
+                "This administration context does not hold ApproveLaunch.",
                 "review_permissions",
             ));
         }
@@ -246,13 +250,14 @@ pub(super) async fn approval_decide(
         let stored = owned.record_human_approval_decision(
             index,
             store,
+            &scope,
             &approval_id,
             &req.operation_id,
             &req.decision,
             redacted_reason.as_deref(),
-            scope.principal(),
             &actor_display_name,
             now_ms,
+            || session_still_authorized(&state, &proof, &context),
         )?;
         reauthenticate_for_writer(&state, &proof)?;
         context.ensure_valid().map_err(state_failure)?;
