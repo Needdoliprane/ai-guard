@@ -2,7 +2,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Globe, GlobeLock, Plus, ShieldOff, Trash2 } from "lucide-react";
 import type { HumanApiClient } from "../human-api.ts";
 import { HumanApiError, HumanSuperseded } from "../human-api.ts";
-import type { EgressPolicyItem } from "../guard-telemetry-model.ts";
+import type { HumanContext } from "../human-model.ts";
+import { can } from "../access-model.ts";
+import {
+  egressSelectorFromSessionId,
+  type EgressPolicyDestinationInputV1,
+  type EgressPolicyItem,
+  type EgressPolicySelectorV1,
+} from "../guard-telemetry-model.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card } from "../ui/Card.tsx";
 import { Badge } from "../ui/Badge.tsx";
@@ -15,15 +22,27 @@ import { RadixSelect } from "../ui/RadixPrimitives.tsx";
 import { TechDetailsInline } from "../ui/TechDetailsDrawer.tsx";
 import { useToast } from "../ui/Toast.tsx";
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TTL_OPTIONS_MS: Record<string, number> = {
+  "1h": 3_600_000,
+  "24h": 86_400_000,
+  "7d": 7 * 86_400_000,
+};
+
 export function EgressView({
   api,
+  context,
   refreshSignal,
 }: {
   api: HumanApiClient;
+  context: HumanContext;
   refreshSignal: number;
 }) {
   const { t, locale } = useI18n();
   const toast = useToast();
+  const canApproveEgress = can(context, "egress_grant_approve");
+  const canRevokeEgress = can(context, "egress_grant_revoke");
+
   const [items, setItems] = useState<EgressPolicyItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [endpointPending, setEndpointPending] = useState(false);
@@ -31,12 +50,13 @@ export function EgressView({
   const [revokeTarget, setRevokeTarget] = useState<EgressPolicyItem | null>(null);
   const [mutating, setMutating] = useState(false);
 
-  // Add/Replace Rule Dialog
+  // Add/Replace Rule Dialog (real E1 inspect -> replace workflow)
   const [addOpen, setAddOpen] = useState(false);
+  const [targetScope, setTargetScope] = useState<"tenant" | "session">("tenant");
   const [sessionId, setSessionId] = useState("");
   const [host, setHost] = useState("");
   const [port, setPort] = useState("443");
-  const [protocol, setProtocol] = useState<"https" | "http" | "tcp">("https");
+  const [ttlWindow, setTtlWindow] = useState<"1h" | "24h" | "7d">("24h");
   const abortRef = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
@@ -51,9 +71,12 @@ export function EgressView({
       setItems(page.items);
     } catch (err) {
       if (controller.signal.aborted || err instanceof HumanSuperseded) return;
-      if (err instanceof HumanApiError && (err.status === 404 || err.status === 503)) {
+      // Clear displayed policies and open dialogs immediately on error or 403 refusal (AGENTS.md).
+      setItems([]);
+      setRevokeTarget(null);
+      setAddOpen(false);
+      if (err instanceof HumanApiError && err.status === 404) {
         setEndpointPending(true);
-        setItems([]);
       } else {
         setError(err instanceof Error ? err.message : t("unavailable"));
       }
@@ -67,17 +90,28 @@ export function EgressView({
     return () => abortRef.current?.abort();
   }, [load, refreshSignal]);
 
-  const canManageAny = items.some((i) => i.can_manage);
-
   const handleRevoke = async () => {
-    if (!revokeTarget || mutating) return;
+    if (!revokeTarget || mutating || !canRevokeEgress) return;
     setMutating(true);
     try {
-      await api.mutateEgressPolicy("revoke", {
-        version: 1,
+      const selector = egressSelectorFromSessionId(revokeTarget.session_id);
+      const inspection = await api.inspectEgressPolicy(selector);
+      if (inspection.head.presence !== "present") {
+        toast.info(
+          locale === "fr"
+            ? "Aucune politique active à révoquer sur ce périmètre."
+            : "No active policy remains to revoke on this scope.",
+        );
+        setRevokeTarget(null);
+        await load();
+        return;
+      }
+      await api.revokeEgressPolicy({
         operation_id: crypto.randomUUID(),
-        session_id: revokeTarget.session_id,
-        expected_revision: revokeTarget.revision,
+        expected_scope: inspection.scope,
+        selector,
+        expected_revision: inspection.head.revision,
+        expected_epoch: inspection.head.epoch,
       });
       toast.success(locale === "fr" ? "Politique egress révoquée et auditée." : "Egress policy revoked and audited.");
       setRevokeTarget(null);
@@ -90,20 +124,77 @@ export function EgressView({
   };
 
   const handleReplace = async () => {
-    const cleanHost = host.trim();
+    if (!canApproveEgress || mutating) return;
+    const cleanHost = host.trim().toLowerCase();
     const cleanPort = Number(port);
-    if (!sessionId.trim() || !cleanHost || !Number.isInteger(cleanPort) || cleanPort < 1 || cleanPort > 65535) {
-      toast.error(locale === "fr" ? "Vérifiez la session, le domaine et le port." : "Check session, host, and port.");
+    const cleanSession = sessionId.trim();
+    if (!cleanHost || cleanHost.includes("/") || cleanHost.includes(" ") || !Number.isInteger(cleanPort) || cleanPort < 1 || cleanPort > 65535) {
+      toast.error(locale === "fr" ? "Vérifiez le domaine et le port (1–65535)." : "Check destination host and port (1–65535).");
       return;
     }
+    if (targetScope === "session" && (!UUID_RE.test(cleanSession) || cleanSession === "00000000-0000-0000-0000-000000000000")) {
+      toast.error(locale === "fr" ? "Identifiant de session UUID valide requis." : "A valid session UUID is required.");
+      return;
+    }
+
+    const selector: EgressPolicySelectorV1 =
+      targetScope === "tenant" ? { kind: "tenant" } : { kind: "session", session_id: cleanSession };
+
     setMutating(true);
     try {
-      await api.mutateEgressPolicy("replace", {
-        version: 1,
+      const inspection = await api.inspectEgressPolicy(selector);
+      let tenantCeiling: { revision: number; epoch: number; digest: string } | null = null;
+      if (selector.kind === "session") {
+        if (inspection.tenant_ceiling.status !== "active") {
+          toast.error(
+            locale === "fr"
+              ? "Définissez d’abord une politique plafond au niveau du tenant avant d’autoriser une session."
+              : "Configure an active tenant ceiling policy before adding a session policy.",
+          );
+          return;
+        }
+        tenantCeiling = {
+          revision: inspection.tenant_ceiling.revision,
+          epoch: inspection.tenant_ceiling.epoch,
+          digest: inspection.tenant_ceiling.digest,
+        };
+      }
+
+      const existingMatch = items.find((p) =>
+        selector.kind === "tenant"
+          ? p.session_id === "tenant" && p.status === "active"
+          : p.session_id === selector.session_id && p.status === "active",
+      );
+
+      const destMap = new Map<string, EgressPolicyDestinationInputV1>();
+      for (const d of existingMatch?.destinations ?? []) {
+        const key = `${d.host.trim().toLowerCase()}:${d.port}`;
+        destMap.set(key, { name: d.host.trim().toLowerCase(), port: d.port, transport: "connect_tcp_opaque" });
+      }
+      destMap.set(`${cleanHost}:${cleanPort}`, { name: cleanHost, port: cleanPort, transport: "connect_tcp_opaque" });
+      const destinations = Array.from(destMap.values());
+
+      const nowMs = Date.now();
+      const ttlMs = TTL_OPTIONS_MS[ttlWindow] ?? 86_400_000;
+      const expectedRevision = inspection.head.presence === "present" ? inspection.head.revision : 0;
+      const expectedEpoch = inspection.head.presence === "present" ? inspection.head.epoch : 0;
+
+      await api.replaceEgressPolicy({
         operation_id: crypto.randomUUID(),
-        session_id: sessionId.trim(),
-        destinations: [{ host: cleanHost, port: cleanPort, protocol }],
+        expected_scope: inspection.scope,
+        selector,
+        expected_revision: expectedRevision,
+        expected_epoch: expectedEpoch,
+        policy: {
+          not_before_ms: nowMs,
+          expires_at_ms: nowMs + ttlMs,
+          destinations,
+          max_destinations: Math.max(16, destinations.length),
+          max_resolution_ips: 8,
+        },
+        tenant_ceiling: tenantCeiling,
       });
+
       toast.success(locale === "fr" ? "Règle réseau enregistrée dans l’audit." : "Egress rule committed to audit.");
       setAddOpen(false);
       setHost("");
@@ -128,7 +219,7 @@ export function EgressView({
           <p className="mt-1 text-sm text-[var(--ink-secondary)]">{t("egressSub")}</p>
         </div>
 
-        {!endpointPending && (canManageAny || items.length === 0) ? (
+        {!endpointPending && canApproveEgress ? (
           <Button variant="primary" size="sm" onClick={() => setAddOpen(true)}>
             <Plus className="h-4 w-4" aria-hidden="true" />
             <span>{t("addRule")}</span>
@@ -152,8 +243,14 @@ export function EgressView({
       ) : null}
 
       {!loading && error ? (
-        <div role="alert" className="rounded-2xl border border-[var(--rose-border)] bg-[var(--rose-bg)] px-5 py-4 text-sm text-[var(--rose-ink)]">
-          {error}
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--rose-border)] bg-[var(--rose-bg)] px-5 py-4 text-sm text-[var(--rose-ink)]"
+        >
+          <span>{error}</span>
+          <Button variant="secondary" size="sm" onClick={() => void load()}>
+            {t("retry")}
+          </Button>
         </div>
       ) : null}
 
@@ -208,7 +305,7 @@ export function EgressView({
                   </p>
                 </div>
 
-                {policy.can_manage && policy.status === "active" ? (
+                {canRevokeEgress && policy.can_manage && policy.status === "active" ? (
                   <Button variant="secondary" size="sm" onClick={() => setRevokeTarget(policy)}>
                     <Trash2 className="h-3.5 w-3.5 text-[var(--rose-solid)]" aria-hidden="true" />
                     <span>{t("revokePolicy")}</span>
@@ -280,18 +377,35 @@ export function EgressView({
       >
         <div className="space-y-4">
           <div className="space-y-1.5">
-            <label htmlFor="egress-session" className="block text-xs font-semibold text-[var(--ink)]">
-              {t("sessionIdLabel")}
-            </label>
-            <input
-              id="egress-session"
-              type="text"
-              value={sessionId}
-              onChange={(e) => setSessionId(e.target.value)}
-              placeholder="UUID"
-              className="h-9 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg)] px-3 text-sm font-mono text-[var(--ink)]"
+            <span className="block text-xs font-semibold text-[var(--ink)]">{t("scope")}</span>
+            <RadixSelect
+              value={targetScope}
+              onValueChange={(v) => setTargetScope(v as "tenant" | "session")}
+              placeholder={locale === "fr" ? "Plafond du tenant" : "Tenant ceiling"}
+              ariaLabel={t("scope")}
+              className="w-full"
+              options={[
+                { value: "tenant", label: locale === "fr" ? "Plafond du tenant (global)" : "Tenant ceiling (global)" },
+                { value: "session", label: locale === "fr" ? "Session spécifique" : "Specific session" },
+              ]}
             />
           </div>
+
+          {targetScope === "session" ? (
+            <div className="space-y-1.5">
+              <label htmlFor="egress-session" className="block text-xs font-semibold text-[var(--ink)]">
+                {t("sessionIdLabel")}
+              </label>
+              <input
+                id="egress-session"
+                type="text"
+                value={sessionId}
+                onChange={(e) => setSessionId(e.target.value)}
+                placeholder="UUID"
+                className="h-9 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg)] px-3 text-sm font-mono text-[var(--ink)]"
+              />
+            </div>
+          ) : null}
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="sm:col-span-2 space-y-1.5">
@@ -324,20 +438,26 @@ export function EgressView({
           </div>
 
           <div className="space-y-1.5">
-            <span className="block text-xs font-semibold text-[var(--ink)]">{t("protocolLabel")}</span>
+            <span className="block text-xs font-semibold text-[var(--ink)]">{t("expiresAt")}</span>
             <RadixSelect
-              value={protocol}
-              onValueChange={(v) => setProtocol(v as "https" | "http" | "tcp")}
-              placeholder="HTTPS"
-              ariaLabel={t("protocolLabel")}
+              value={ttlWindow}
+              onValueChange={(v) => setTtlWindow(v as "1h" | "24h" | "7d")}
+              placeholder="24h"
+              ariaLabel={t("expiresAt")}
               className="w-full"
               options={[
-                { value: "https", label: "HTTPS (TLS)" },
-                { value: "http", label: "HTTP" },
-                { value: "tcp", label: "TCP" },
+                { value: "1h", label: locale === "fr" ? "Temporaire · 1 heure" : "Temporary · 1 hour" },
+                { value: "24h", label: locale === "fr" ? "Temporaire · 24 heures" : "Temporary · 24 hours" },
+                { value: "7d", label: locale === "fr" ? "Temporaire · 7 jours" : "Temporary · 7 days" },
               ]}
             />
           </div>
+
+          <p className="text-[11px] text-[var(--ink-muted)]">
+            {locale === "fr"
+              ? "Transport E1 : tunnel TLS/TCP CONNECT opaque vérifié hors du worker, révocable à tout moment."
+              : "E1 transport: opaque TLS/TCP CONNECT mediated outside the worker, revocable at any time."}
+          </p>
         </div>
       </NativeDialog>
     </div>

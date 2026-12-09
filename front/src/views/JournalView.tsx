@@ -41,6 +41,7 @@ export function JournalView({
   const [events, setEvents] = useState<HumanEvent[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [liveStatus, setLiveStatus] = useState<"connecting" | "live" | "retrying" | "off">("off");
   const [search, setSearch] = useState("");
@@ -61,8 +62,10 @@ export function JournalView({
       try {
         const res = await api.journalTrends(win);
         setTrends(res);
-      } catch {
-        // non-blocking
+      } catch (err) {
+        if (!(err instanceof HumanSuperseded)) {
+          setTrends(null);
+        }
       } finally {
         setTrendsLoading(false);
       }
@@ -76,6 +79,7 @@ export function JournalView({
     const controller = new AbortController();
     abortRef.current = controller;
     setLoading(true);
+    setError(null);
 
     try {
       const page = await api.recentEvents({ view: "metadata", limit: 100 }, controller.signal);
@@ -110,10 +114,16 @@ export function JournalView({
       }
     } catch (err) {
       if (!controller.signal.aborted && !(err instanceof HumanSuperseded)) {
+        // Retire displayed events, details, and stream state immediately on refusal or outage.
+        setEvents([]);
+        setNextCursor(null);
+        setSelectedEvent(null);
+        setLiveStatus("off");
+        setError(err instanceof Error ? err.message : t("unavailable"));
         setLoading(false);
       }
     }
-  }, [api, canStream]);
+  }, [api, canStream, t]);
 
   useEffect(() => {
     void openJournal();
@@ -197,6 +207,18 @@ export function JournalView({
           <p className="mt-1 text-sm text-[var(--ink-secondary)]">{t("journalSub")}</p>
         </div>
       </div>
+
+      {!loading && error ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--rose-border)] bg-[var(--rose-bg)] px-5 py-4 text-sm text-[var(--rose-ink)]"
+        >
+          <span>{error}</span>
+          <Button variant="secondary" size="sm" onClick={() => void openJournal()}>
+            {t("retry")}
+          </Button>
+        </div>
+      ) : null}
 
       {/* Trends Chart Card */}
       {canTrends ? (

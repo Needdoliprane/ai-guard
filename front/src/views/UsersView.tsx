@@ -43,6 +43,7 @@ export function UsersView({
 
   const [items, setItems] = useState<Membership[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | "active" | "inactive">("all");
   const [editing, setEditing] = useState<{ member: Membership; draft: MembershipDraft } | null>(null);
@@ -54,17 +55,20 @@ export function UsersView({
     const controller = new AbortController();
     abortRef.current = controller;
     setLoading(true);
+    setError(null);
     try {
       const page = await api.memberships(null, controller.signal);
       if (!controller.signal.aborted) setItems(page.items);
     } catch (err) {
       if (!(err instanceof HumanSuperseded) && !controller.signal.aborted) {
         setItems([]);
+        setEditing(null);
+        setError(err instanceof Error ? err.message : t("unavailable"));
       }
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, [api]);
+  }, [api, t]);
 
   useEffect(() => {
     void load();
@@ -159,6 +163,16 @@ export function UsersView({
 
       {loading ? (
         <TableSkeleton rows={4} />
+      ) : error ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--rose-border)] bg-[var(--rose-bg)] px-5 py-4 text-sm text-[var(--rose-ink)]"
+        >
+          <span>{error}</span>
+          <Button variant="secondary" size="sm" onClick={() => void load()}>
+            {t("retry")}
+          </Button>
+        </div>
       ) : filtered.length === 0 ? (
         <EmptyState icon={<Users className="h-6 w-6" />} title={t("usersTitle")} description="—" />
       ) : (

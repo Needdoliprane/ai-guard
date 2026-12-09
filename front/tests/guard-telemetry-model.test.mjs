@@ -5,10 +5,16 @@ import { HumanContractError } from "../src/human-model.ts";
 import {
   approvalDecisionBody,
   approvalUrls,
+  egressInspectBody,
+  egressReplaceBody,
+  egressRevokeBody,
+  egressSelectorFromSessionId,
   egressUrls,
   guardTelemetryUrl,
   parseApprovalDecisionReceipt,
   parseEgressPolicies,
+  parseEgressPolicyInspection,
+  parseEgressPolicyReceipt,
   parseGuardTelemetry,
   parsePendingApprovals,
 } from "../src/guard-telemetry-model.ts";
@@ -241,4 +247,198 @@ test("HumanApiClient appelle guardTelemetry, pendingApprovals, decideApproval et
       ["GET", "/api/v1/human/egress/policies", "ctx-admin"],
     ],
   );
+});
+
+const egressInspectionWire = (selector = { kind: "tenant" }) => ({
+  version: 1,
+  schema_version: 16,
+  scope: { tenant_id: "tenant-a", control_namespace_uuid: uuid },
+  selector,
+  head: { presence: "present", revision: 2, epoch: 2, state: "active" },
+  tenant_ceiling:
+    selector.kind === "tenant"
+      ? { status: "not_applicable" }
+      : { status: "active", revision: 2, epoch: 2, digest: sha },
+  session_resource: selector.kind === "tenant" ? "not_applicable" : "active",
+  observed_at: nowIso,
+  coverage: "policy_registry_metadata",
+  historical: true,
+});
+
+const egressReceiptWire = (action, opId, selector = { kind: "tenant" }) => ({
+  version: 1,
+  operation_id: opId,
+  action,
+  selector,
+  revision: 3,
+  policy_digest: sha,
+  before_epoch: 2,
+  after_epoch: 3,
+  state: action === "replace" ? "active" : "revoke_requested",
+  event_id: secondUuid,
+  event_seq: 99,
+  event_hash: sha,
+  received_at: nowIso,
+});
+
+test("E1 egress inspect/replace/revoke : contrats fermés exacts et validation fail-closed", () => {
+  assert.deepEqual(egressSelectorFromSessionId("tenant"), { kind: "tenant" });
+  assert.deepEqual(egressSelectorFromSessionId(secondUuid), { kind: "session", session_id: secondUuid });
+  assert.throws(() => egressSelectorFromSessionId("not-a-uuid"), HumanContractError);
+
+  assert.deepEqual(JSON.parse(egressInspectBody({ kind: "tenant" })), {
+    version: 1,
+    selector: { kind: "tenant" },
+  });
+
+  const insp = parseEgressPolicyInspection(egressInspectionWire({ kind: "session", session_id: secondUuid }));
+  assert.equal(insp.tenant_ceiling.status, "active");
+  assert.throws(() => parseEgressPolicyInspection({ ...egressInspectionWire(), extra: 1 }), HumanContractError);
+
+  const replaceJson = JSON.parse(
+    egressReplaceBody({
+      operation_id: uuid,
+      expected_scope: { tenant_id: "tenant-a", control_namespace_uuid: uuid },
+      selector: { kind: "tenant" },
+      expected_revision: 0,
+      expected_epoch: 0,
+      policy: {
+        not_before_ms: 1_700_000_000_000,
+        expires_at_ms: 1_700_003_600_000,
+        destinations: [{ name: "API.OpenAI.com", port: 443, transport: "connect_tcp_opaque" }],
+        max_destinations: 16,
+        max_resolution_ips: 8,
+      },
+      tenant_ceiling: null,
+    }),
+  );
+  assert.equal(replaceJson.policy.destinations[0].name, "api.openai.com");
+  assert.equal(replaceJson.tenant_ceiling, null);
+
+  // Session selector requires active tenant_ceiling.
+  assert.throws(
+    () =>
+      egressReplaceBody({
+        operation_id: uuid,
+        expected_scope: { tenant_id: "tenant-a", control_namespace_uuid: uuid },
+        selector: { kind: "session", session_id: secondUuid },
+        expected_revision: 0,
+        expected_epoch: 0,
+        policy: {
+          not_before_ms: 1_700_000_000_000,
+          expires_at_ms: 1_700_003_600_000,
+          destinations: [{ name: "api.openai.com", port: 443, transport: "connect_tcp_opaque" }],
+          max_destinations: 16,
+          max_resolution_ips: 8,
+        },
+        tenant_ceiling: null,
+      }),
+    HumanContractError,
+  );
+
+  const revokeJson = JSON.parse(
+    egressRevokeBody({
+      operation_id: uuid,
+      expected_scope: { tenant_id: "tenant-a", control_namespace_uuid: uuid },
+      selector: { kind: "tenant" },
+      expected_revision: 2,
+      expected_epoch: 2,
+    }),
+  );
+  assert.equal(revokeJson.expected_revision, 2);
+  assert.equal(revokeJson.expected_epoch, 2);
+
+  const rec = parseEgressPolicyReceipt(egressReceiptWire("replace", uuid), "replace", uuid);
+  assert.equal(rec.revision, 3);
+  assert.throws(() => parseEgressPolicyReceipt(egressReceiptWire("revoke", uuid), "replace", uuid), HumanContractError);
+  assert.throws(() => parseEgressPolicyReceipt(egressReceiptWire("replace", secondUuid), "replace", uuid), HumanContractError);
+});
+
+test("HumanApiClient : E1 inspect/replace/revoke typés et retrait immédiat sur HTTP 403", async (t) => {
+  const adminCtx = {
+    ...context("ctx-egress", "administration"),
+    operations: catalogue({
+      summary_read: tenantScope,
+      launch_approve: tenantScope,
+      egress_policies_read: tenantScope,
+      egress_grant_approve: tenantScope,
+      egress_grant_revoke: tenantScope,
+    }),
+  };
+  let force403 = false;
+  let invalidated = 0;
+  let cancelledBodies = 0;
+  const api = new HumanApiClient(
+    "bearer-e1-egress-1234567890",
+    {
+      onAuthentication: assert.fail,
+      onContextInvalidated() {
+        invalidated++;
+      },
+    },
+    async (path) => {
+      if (path === "/api/v1/human/identity") return Response.json({ ...identity(), contexts: [adminCtx] });
+      if (force403) {
+        const body = new ReadableStream({
+          pull: () => new Promise(() => {}),
+          cancel: () => {
+            cancelledBodies++;
+            return Promise.resolve();
+          },
+        });
+        return new Response(body, { status: 403 });
+      }
+      if (path === "/api/v1/egress/policies/inspect") return Response.json(egressInspectionWire());
+      if (path === "/api/v1/egress/policies/replace") return Response.json(egressReceiptWire("replace", uuid));
+      if (path === "/api/v1/egress/policies/revoke") return Response.json(egressReceiptWire("revoke", uuid));
+      return new Response("not found", { status: 404 });
+    },
+  );
+  t.after(() => api.close());
+
+  await api.identity();
+  api.selectContext("ctx-egress");
+  const insp = await api.inspectEgressPolicy({ kind: "tenant" });
+  assert.equal(insp.scope.tenant_id, "tenant-a");
+
+  const rep = await api.replaceEgressPolicy({
+    operation_id: uuid,
+    expected_scope: insp.scope,
+    selector: { kind: "tenant" },
+    expected_revision: 2,
+    expected_epoch: 2,
+    policy: {
+      not_before_ms: 1_700_000_000_000,
+      expires_at_ms: 1_700_003_600_000,
+      destinations: [{ name: "api.anthropic.com", port: 443, transport: "connect_tcp_opaque" }],
+      max_destinations: 16,
+      max_resolution_ips: 8,
+    },
+    tenant_ceiling: null,
+  });
+  assert.equal(rep.state, "active");
+
+  const rev = await api.revokeEgressPolicy({
+    operation_id: uuid,
+    expected_scope: insp.scope,
+    selector: { kind: "tenant" },
+    expected_revision: 2,
+    expected_epoch: 2,
+  });
+  assert.equal(rev.state, "revoke_requested");
+
+  // Verify HTTP 403 immediately retires context without reading body on telemetry/approvals/egress reads.
+  force403 = true;
+  for (const call of [
+    () => api.guardTelemetry("24h"),
+    () => api.pendingApprovals(),
+    () => api.egressPolicies(),
+  ]) {
+    await api.identity();
+    api.selectContext("ctx-egress");
+    await assert.rejects(call, (e) => e.status === 403);
+    assert.equal(api.context, null);
+  }
+  assert.equal(invalidated, 3);
+  assert.equal(cancelledBodies, 3);
 });

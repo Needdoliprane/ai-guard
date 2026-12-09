@@ -273,8 +273,11 @@ function WorkspaceApp() {
         setLoginNotice({ text: msg, tone: clean ? "info" : "error" });
       } catch {
         setLoginNotice({
-          text: locale === "fr" ? "Session locale fermée." : "Local session closed.",
-          tone: "info",
+          text:
+            locale === "fr"
+              ? "Session locale fermée. Fermeture fournisseur et audit de clôture non confirmés."
+              : "Local session closed. Provider logout and audit status could not be confirmed.",
+          tone: "error",
         });
       }
     } else {
@@ -712,7 +715,7 @@ function WorkspaceApp() {
         ) : view === "sessions" ? (
           <SessionsView api={api} context={context} principal={identity.principal} refreshSignal={refreshSignal} />
         ) : view === "egress" ? (
-          <EgressView api={api} refreshSignal={refreshSignal} />
+          <EgressView api={api} context={context} refreshSignal={refreshSignal} />
         ) : view === "supervision" ? (
           <SupervisionView api={api} context={context} principal={identity.principal} refreshSignal={refreshSignal} />
         ) : view === "journal" ? (

@@ -47,9 +47,13 @@ export function ApprovalsView({
       onCountChange?.(page.items.filter((i) => i.status === "pending").length);
     } catch (err) {
       if (controller.signal.aborted || err instanceof HumanSuperseded) return;
-      if (err instanceof HumanApiError && (err.status === 404 || err.status === 503)) {
+      // Clear any previously displayed items/dialogs on error or 403 refusal (AGENTS.md invariant).
+      setItems([]);
+      setDialog(null);
+      setReason("");
+      onCountChange?.(0);
+      if (err instanceof HumanApiError && err.status === 404) {
         setEndpointPending(true);
-        setItems([]);
       } else {
         setError(err instanceof Error ? err.message : t("unavailable"));
       }

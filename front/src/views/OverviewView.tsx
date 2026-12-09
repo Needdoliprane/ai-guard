@@ -101,6 +101,7 @@ export function OverviewView({
 
   const canSummary = can(context, "summary_read");
   const canTrends = can(context, "journal_trends_read");
+  const canApprovals = can(context, "launch_approve");
   const isAdmin = context.mode === "administration";
 
   const loadData = useCallback(async () => {
@@ -114,8 +115,8 @@ export function OverviewView({
     const [summaryRes, trendsRes, telemetryRes, approvalsRes] = await Promise.allSettled([
       canSummary ? api.summary(PERIOD_TO_SUMMARY[period], controller.signal) : Promise.resolve(null),
       canTrends ? api.journalTrends(PERIOD_TO_TREND[period], controller.signal) : Promise.resolve(null),
-      api.guardTelemetry(PERIOD_TO_GUARD[period], controller.signal),
-      api.pendingApprovals(controller.signal),
+      canSummary ? api.guardTelemetry(PERIOD_TO_GUARD[period], controller.signal) : Promise.resolve(null),
+      canApprovals ? api.pendingApprovals(controller.signal) : Promise.resolve(null),
     ]);
 
     if (controller.signal.aborted) return;
@@ -125,6 +126,10 @@ export function OverviewView({
     } else if (!(summaryRes.reason instanceof HumanSuperseded)) {
       if (summaryRes.reason instanceof HumanApiError && summaryRes.reason.status === 403) {
         setSummary(null);
+        setTrends(null);
+        setTelemetry(null);
+        setPendingCount(null);
+        onPendingApprovalsCount?.(0);
         onAccessDoubt();
         setLoading(false);
         return;
@@ -134,23 +139,32 @@ export function OverviewView({
 
     if (trendsRes.status === "fulfilled") {
       setTrends(trendsRes.value);
+    } else if (!(trendsRes.reason instanceof HumanSuperseded)) {
+      setTrends(null);
     }
 
     if (telemetryRes.status === "fulfilled") {
       setTelemetry(telemetryRes.value);
-    } else {
-      // Optional endpoint: if 404/503 not yet enabled, stay honestly null without faking data
+    } else if (!(telemetryRes.reason instanceof HumanSuperseded)) {
       setTelemetry(null);
     }
 
     if (approvalsRes.status === "fulfilled") {
-      const pending = approvalsRes.value.items.filter((i) => i.status === "pending").length;
-      setPendingCount(pending);
-      onPendingApprovalsCount?.(pending);
+      if (approvalsRes.value) {
+        const pending = approvalsRes.value.items.filter((i) => i.status === "pending").length;
+        setPendingCount(pending);
+        onPendingApprovalsCount?.(pending);
+      } else {
+        setPendingCount(null);
+        onPendingApprovalsCount?.(0);
+      }
+    } else if (!(approvalsRes.reason instanceof HumanSuperseded)) {
+      setPendingCount(null);
+      onPendingApprovalsCount?.(0);
     }
 
     setLoading(false);
-  }, [api, canSummary, canTrends, onAccessDoubt, onPendingApprovalsCount, period, summary, t]);
+  }, [api, canApprovals, canSummary, canTrends, onAccessDoubt, onPendingApprovalsCount, period, summary, t]);
 
   useEffect(() => {
     void loadData();

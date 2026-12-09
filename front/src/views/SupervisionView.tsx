@@ -67,6 +67,7 @@ export function SupervisionView({
   const [brokers, setBrokers] = useState<HumanBroker[]>([]);
   const [resources, setResources] = useState<HumanResource[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [detail, setDetail] = useState<DetailItem | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -79,20 +80,35 @@ export function SupervisionView({
     const controller = new AbortController();
     abortRef.current = controller;
     setLoading(true);
+    setError(null);
     const [wRes, bRes, rRes] = await Promise.allSettled([
       canWorkers ? api.workers(null, controller.signal, 100) : Promise.resolve(null),
       canBrokers ? api.brokers(null, controller.signal, 100) : Promise.resolve(null),
       canResources ? api.resources(null, controller.signal, 100) : Promise.resolve(null),
     ]);
     if (controller.signal.aborted) return;
+    let firstErr: string | null = null;
     if (wRes.status === "fulfilled" && wRes.value) setWorkers(wRes.value.items);
-    else if (wRes.status === "rejected" && !(wRes.reason instanceof HumanSuperseded)) setWorkers([]);
+    else if (wRes.status === "rejected" && !(wRes.reason instanceof HumanSuperseded)) {
+      setWorkers([]);
+      setDetail(null);
+      firstErr ??= wRes.reason instanceof Error ? wRes.reason.message : t("unavailable");
+    }
     if (bRes.status === "fulfilled" && bRes.value) setBrokers(bRes.value.items);
-    else if (bRes.status === "rejected" && !(bRes.reason instanceof HumanSuperseded)) setBrokers([]);
+    else if (bRes.status === "rejected" && !(bRes.reason instanceof HumanSuperseded)) {
+      setBrokers([]);
+      setDetail(null);
+      firstErr ??= bRes.reason instanceof Error ? bRes.reason.message : t("unavailable");
+    }
     if (rRes.status === "fulfilled" && rRes.value) setResources(rRes.value.items);
-    else if (rRes.status === "rejected" && !(rRes.reason instanceof HumanSuperseded)) setResources([]);
+    else if (rRes.status === "rejected" && !(rRes.reason instanceof HumanSuperseded)) {
+      setResources([]);
+      setDetail(null);
+      firstErr ??= rRes.reason instanceof Error ? rRes.reason.message : t("unavailable");
+    }
+    setError(firstErr);
     setLoading(false);
-  }, [api, canBrokers, canResources, canWorkers]);
+  }, [api, canBrokers, canResources, canWorkers, t]);
 
   useEffect(() => {
     void load();
@@ -159,6 +175,18 @@ export function SupervisionView({
           />
         </div>
       </div>
+
+      {!loading && error ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--rose-border)] bg-[var(--rose-bg)] px-5 py-4 text-sm text-[var(--rose-ink)]"
+        >
+          <span>{error}</span>
+          <Button variant="secondary" size="sm" onClick={() => void load()}>
+            {t("retry")}
+          </Button>
+        </div>
+      ) : null}
 
       <Tabs.Root value={tab} onValueChange={setTab} className="space-y-4">
         <Tabs.List className="inline-flex flex-wrap gap-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-xs)]">

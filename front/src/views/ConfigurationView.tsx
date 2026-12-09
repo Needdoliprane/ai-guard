@@ -58,6 +58,7 @@ export function ConfigurationView({
   const toast = useToast();
   const [config, setConfig] = useState<HumanConfiguration | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [axisFilter, setAxisFilter] = useState<string>("all");
   const [showAdvanced, setShowAdvanced] = useState(false);
 
@@ -72,17 +73,20 @@ export function ConfigurationView({
     const controller = new AbortController();
     abortRef.current = controller;
     setLoading(true);
+    setError(null);
     try {
       const res = await api.configuration(controller.signal);
       if (!controller.signal.aborted) setConfig(res);
     } catch (err) {
       if (!(err instanceof HumanSuperseded) && !controller.signal.aborted) {
         setConfig(null);
+        setIntegrity(null);
+        setError(err instanceof Error ? err.message : t("unavailable"));
       }
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, [api]);
+  }, [api, t]);
 
   useEffect(() => {
     void load();
@@ -146,6 +150,18 @@ export function ConfigurationView({
           />
         ) : null}
       </div>
+
+      {!loading && error ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--rose-border)] bg-[var(--rose-bg)] px-5 py-4 text-sm text-[var(--rose-ink)]"
+        >
+          <span>{error}</span>
+          <Button variant="secondary" size="sm" onClick={() => void load()}>
+            {t("retry")}
+          </Button>
+        </div>
+      ) : null}
 
       {/* Hero On-Demand Audit Integrity Card */}
       <Card>

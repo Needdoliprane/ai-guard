@@ -445,6 +445,371 @@ export const egressUrls = {
   inspect: () => "/api/v1/egress/policies/inspect",
 };
 
+const hex64 = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+const nonNilUuid = (value: unknown): value is string =>
+  uuid(value) && value !== "00000000-0000-0000-0000-000000000000";
+
+export type EgressPolicySelectorV1 = { kind: "tenant" } | { kind: "session"; session_id: string };
+
+export interface EgressPolicyExpectedScopeV1 {
+  tenant_id: string;
+  control_namespace_uuid: string;
+}
+
+export type EgressPolicyHeadV1 =
+  | { presence: "absent" }
+  | { presence: "present"; revision: number; epoch: number; state: "active" | "revoke_requested" };
+
+export type EgressPolicyTenantCeilingStatusV1 =
+  | { status: "not_applicable" }
+  | { status: "absent" }
+  | { status: "inactive"; revision: number; epoch: number }
+  | { status: "active"; revision: number; epoch: number; digest: string };
+
+export interface EgressPolicyInspectionV1 {
+  version: 1;
+  schema_version: 15 | 16;
+  scope: EgressPolicyExpectedScopeV1;
+  selector: EgressPolicySelectorV1;
+  head: EgressPolicyHeadV1;
+  tenant_ceiling: EgressPolicyTenantCeilingStatusV1;
+  session_resource: "not_applicable" | "active" | "inactive" | "absent";
+  observed_at: string;
+  coverage: "policy_registry_metadata";
+  historical: true;
+}
+
+export interface EgressPolicyDestinationInputV1 {
+  name: string;
+  port: number;
+  transport: "connect_tcp_opaque";
+}
+
+export interface EgressPolicyInputV1 {
+  not_before_ms: number;
+  expires_at_ms: number;
+  destinations: EgressPolicyDestinationInputV1[];
+  max_destinations: number;
+  max_resolution_ips: number;
+}
+
+export interface EgressPolicyTenantCeilingRefV1 {
+  revision: number;
+  epoch: number;
+  digest: string;
+}
+
+export interface EgressReplacePolicyRequestV1 {
+  operation_id: string;
+  expected_scope: EgressPolicyExpectedScopeV1;
+  selector: EgressPolicySelectorV1;
+  expected_revision: number;
+  expected_epoch: number;
+  policy: EgressPolicyInputV1;
+  tenant_ceiling: EgressPolicyTenantCeilingRefV1 | null;
+}
+
+export interface EgressRevokePolicyRequestV1 {
+  operation_id: string;
+  expected_scope: EgressPolicyExpectedScopeV1;
+  selector: EgressPolicySelectorV1;
+  expected_revision: number;
+  expected_epoch: number;
+}
+
+export interface EgressPolicyReceiptV1 {
+  version: 1;
+  operation_id: string;
+  action: "replace" | "revoke";
+  selector: EgressPolicySelectorV1;
+  revision: number;
+  policy_digest: string;
+  before_epoch: number;
+  after_epoch: number;
+  state: "active" | "revoke_requested";
+  event_id: string;
+  event_seq: number;
+  event_hash: string;
+  received_at: string;
+}
+
+function parseEgressSelector(value: unknown): EgressPolicySelectorV1 {
+  requireContract(object(value) && typeof value.kind === "string");
+  if (value.kind === "tenant") {
+    closed(value, ["kind"]);
+    return { kind: "tenant" };
+  }
+  if (value.kind === "session") {
+    closed(value, ["kind", "session_id"]);
+    requireContract(nonNilUuid(value.session_id));
+    return { kind: "session", session_id: value.session_id };
+  }
+  throw new HumanContractError();
+}
+
+export function egressSelectorFromSessionId(sessionId: string): EgressPolicySelectorV1 {
+  if (sessionId === "tenant") return { kind: "tenant" };
+  requireContract(nonNilUuid(sessionId));
+  return { kind: "session", session_id: sessionId };
+}
+
+export function egressInspectBody(selector: EgressPolicySelectorV1): string {
+  const valid = parseEgressSelector(selector);
+  return JSON.stringify({ version: 1, selector: valid });
+}
+
+export function parseEgressPolicyInspection(value: unknown): EgressPolicyInspectionV1 {
+  closed(value, [
+    "version",
+    "schema_version",
+    "scope",
+    "selector",
+    "head",
+    "tenant_ceiling",
+    "session_resource",
+    "observed_at",
+    "coverage",
+    "historical",
+  ]);
+  requireContract(
+    value.version === 1 &&
+      (value.schema_version === 15 || value.schema_version === 16) &&
+      ["not_applicable", "active", "inactive", "absent"].includes(String(value.session_resource)) &&
+      instant(value.observed_at) &&
+      value.coverage === "policy_registry_metadata" &&
+      value.historical === true,
+  );
+  closed(value.scope, ["tenant_id", "control_namespace_uuid"]);
+  requireContract(boundedText(value.scope.tenant_id, 128) && nonNilUuid(value.scope.control_namespace_uuid));
+  const selector = parseEgressSelector(value.selector);
+
+  requireContract(object(value.head) && typeof value.head.presence === "string");
+  let head: EgressPolicyHeadV1;
+  if (value.head.presence === "absent") {
+    closed(value.head, ["presence"]);
+    head = { presence: "absent" };
+  } else if (value.head.presence === "present") {
+    closed(value.head, ["presence", "revision", "epoch", "state"]);
+    requireContract(
+      nonNegInt(value.head.revision) &&
+        value.head.revision >= 1 &&
+        nonNegInt(value.head.epoch) &&
+        value.head.epoch >= 1 &&
+        (value.head.state === "active" || value.head.state === "revoke_requested"),
+    );
+    head = {
+      presence: "present",
+      revision: value.head.revision as number,
+      epoch: value.head.epoch as number,
+      state: value.head.state as "active" | "revoke_requested",
+    };
+  } else {
+    throw new HumanContractError();
+  }
+
+  requireContract(object(value.tenant_ceiling) && typeof value.tenant_ceiling.status === "string");
+  let tenantCeiling: EgressPolicyTenantCeilingStatusV1;
+  const status = value.tenant_ceiling.status;
+  if (status === "not_applicable" || status === "absent") {
+    closed(value.tenant_ceiling, ["status"]);
+    tenantCeiling = { status };
+  } else if (status === "inactive") {
+    closed(value.tenant_ceiling, ["status", "revision", "epoch"]);
+    requireContract(nonNegInt(value.tenant_ceiling.revision) && nonNegInt(value.tenant_ceiling.epoch));
+    tenantCeiling = {
+      status: "inactive",
+      revision: value.tenant_ceiling.revision as number,
+      epoch: value.tenant_ceiling.epoch as number,
+    };
+  } else if (status === "active") {
+    closed(value.tenant_ceiling, ["status", "revision", "epoch", "digest"]);
+    requireContract(
+      nonNegInt(value.tenant_ceiling.revision) &&
+        value.tenant_ceiling.revision >= 1 &&
+        nonNegInt(value.tenant_ceiling.epoch) &&
+        value.tenant_ceiling.epoch >= 1 &&
+        hex64(value.tenant_ceiling.digest),
+    );
+    tenantCeiling = {
+      status: "active",
+      revision: value.tenant_ceiling.revision as number,
+      epoch: value.tenant_ceiling.epoch as number,
+      digest: value.tenant_ceiling.digest as string,
+    };
+  } else {
+    throw new HumanContractError();
+  }
+
+  return {
+    version: 1,
+    schema_version: value.schema_version as 15 | 16,
+    scope: {
+      tenant_id: value.scope.tenant_id as string,
+      control_namespace_uuid: value.scope.control_namespace_uuid as string,
+    },
+    selector,
+    head,
+    tenant_ceiling: tenantCeiling,
+    session_resource: value.session_resource as "not_applicable" | "active" | "inactive" | "absent",
+    observed_at: value.observed_at as string,
+    coverage: "policy_registry_metadata",
+    historical: true,
+  };
+}
+
+export function egressReplaceBody(req: EgressReplacePolicyRequestV1): string {
+  requireContract(
+    nonNilUuid(req.operation_id) &&
+      boundedText(req.expected_scope.tenant_id, 128) &&
+      nonNilUuid(req.expected_scope.control_namespace_uuid) &&
+      nonNegInt(req.expected_revision) &&
+      nonNegInt(req.expected_epoch) &&
+      (req.expected_revision === 0) === (req.expected_epoch === 0) &&
+      nonNegInt(req.policy.not_before_ms) &&
+      nonNegInt(req.policy.expires_at_ms) &&
+      req.policy.expires_at_ms > req.policy.not_before_ms &&
+      Array.isArray(req.policy.destinations) &&
+      req.policy.destinations.length >= 1 &&
+      req.policy.destinations.length <= 128 &&
+      nonNegInt(req.policy.max_destinations) &&
+      req.policy.max_destinations >= 1 &&
+      req.policy.max_destinations <= 128 &&
+      nonNegInt(req.policy.max_resolution_ips) &&
+      req.policy.max_resolution_ips >= 1 &&
+      req.policy.max_resolution_ips <= 32,
+  );
+  const selector = parseEgressSelector(req.selector);
+  const destinations = req.policy.destinations.map((d) => {
+    const name = d.name.trim().toLowerCase();
+    requireContract(
+      boundedText(name, 253) &&
+        !name.includes("/") &&
+        !name.includes(":") &&
+        !name.includes(" ") &&
+        nonNegInt(d.port) &&
+        d.port >= 1 &&
+        d.port <= 65535 &&
+        d.transport === "connect_tcp_opaque",
+    );
+    return { name, port: d.port, transport: "connect_tcp_opaque" as const };
+  });
+  if (selector.kind === "tenant") {
+    requireContract(req.tenant_ceiling === null);
+  } else {
+    requireContract(
+      req.tenant_ceiling !== null &&
+        nonNegInt(req.tenant_ceiling.revision) &&
+        req.tenant_ceiling.revision >= 1 &&
+        nonNegInt(req.tenant_ceiling.epoch) &&
+        req.tenant_ceiling.epoch >= 1 &&
+        hex64(req.tenant_ceiling.digest),
+    );
+  }
+  return JSON.stringify({
+    version: 1,
+    expected_scope: {
+      tenant_id: req.expected_scope.tenant_id,
+      control_namespace_uuid: req.expected_scope.control_namespace_uuid,
+    },
+    operation_id: req.operation_id,
+    selector,
+    expected_revision: req.expected_revision,
+    expected_epoch: req.expected_epoch,
+    policy: {
+      not_before_ms: req.policy.not_before_ms,
+      expires_at_ms: req.policy.expires_at_ms,
+      destinations,
+      max_destinations: req.policy.max_destinations,
+      max_resolution_ips: req.policy.max_resolution_ips,
+    },
+    tenant_ceiling:
+      selector.kind === "tenant"
+        ? null
+        : {
+            revision: req.tenant_ceiling!.revision,
+            epoch: req.tenant_ceiling!.epoch,
+            digest: req.tenant_ceiling!.digest,
+          },
+  });
+}
+
+export function egressRevokeBody(req: EgressRevokePolicyRequestV1): string {
+  requireContract(
+    nonNilUuid(req.operation_id) &&
+      boundedText(req.expected_scope.tenant_id, 128) &&
+      nonNilUuid(req.expected_scope.control_namespace_uuid) &&
+      nonNegInt(req.expected_revision) &&
+      req.expected_revision >= 1 &&
+      nonNegInt(req.expected_epoch) &&
+      req.expected_epoch >= 1,
+  );
+  const selector = parseEgressSelector(req.selector);
+  return JSON.stringify({
+    version: 1,
+    expected_scope: {
+      tenant_id: req.expected_scope.tenant_id,
+      control_namespace_uuid: req.expected_scope.control_namespace_uuid,
+    },
+    operation_id: req.operation_id,
+    selector,
+    expected_revision: req.expected_revision,
+    expected_epoch: req.expected_epoch,
+  });
+}
+
+export function parseEgressPolicyReceipt(
+  value: unknown,
+  expectedAction: "replace" | "revoke",
+  expectedOperationId: string,
+): EgressPolicyReceiptV1 {
+  closed(value, [
+    "version",
+    "operation_id",
+    "action",
+    "selector",
+    "revision",
+    "policy_digest",
+    "before_epoch",
+    "after_epoch",
+    "state",
+    "event_id",
+    "event_seq",
+    "event_hash",
+    "received_at",
+  ]);
+  requireContract(
+    value.version === 1 &&
+      value.operation_id === expectedOperationId &&
+      value.action === expectedAction &&
+      nonNegInt(value.revision) &&
+      value.revision >= 1 &&
+      hex64(value.policy_digest) &&
+      nonNegInt(value.before_epoch) &&
+      nonNegInt(value.after_epoch) &&
+      (value.state === "active" || value.state === "revoke_requested") &&
+      nonNilUuid(value.event_id) &&
+      nonNegInt(value.event_seq) &&
+      value.event_seq >= 1 &&
+      hex64(value.event_hash) &&
+      instant(value.received_at),
+  );
+  return {
+    version: 1,
+    operation_id: value.operation_id as string,
+    action: value.action as "replace" | "revoke",
+    selector: parseEgressSelector(value.selector),
+    revision: value.revision as number,
+    policy_digest: value.policy_digest as string,
+    before_epoch: value.before_epoch as number,
+    after_epoch: value.after_epoch as number,
+    state: value.state as "active" | "revoke_requested",
+    event_id: value.event_id as string,
+    event_seq: value.event_seq as number,
+    event_hash: value.event_hash as string,
+    received_at: value.received_at as string,
+  };
+}
+
 export function parseEgressPolicies(value: unknown): EgressPolicyPage {
   closed(value, ["version", "evaluated_at", "items", "read_receipt"]);
   requireContract(value.version === 1 && instant(value.evaluated_at) && Array.isArray(value.items) && value.items.length <= 200);

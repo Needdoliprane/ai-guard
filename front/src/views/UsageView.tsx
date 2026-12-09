@@ -10,6 +10,7 @@ import { humanRuntimeLabel } from "../human-display.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card, CardHeader } from "../ui/Card.tsx";
 import { Badge } from "../ui/Badge.tsx";
+import { Button } from "../ui/Button.tsx";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { TableSkeleton } from "../ui/Skeleton.tsx";
 import { RelativeTime } from "../ui/RelativeTime.tsx";
@@ -35,6 +36,7 @@ export function UsageView({
   const [quota, setQuota] = useState<HumanQuota | null>(null);
   const [allocations, setAllocations] = useState<Allocation[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
@@ -42,17 +44,26 @@ export function UsageView({
     const controller = new AbortController();
     abortRef.current = controller;
     setLoading(true);
+    setError(null);
     const [qRes, uRes] = await Promise.allSettled([
       api.quota(controller.signal),
       canUsage ? api.usage(null, controller.signal, 50) : Promise.resolve(null),
     ]);
     if (controller.signal.aborted) return;
+    let firstErr: string | null = null;
     if (qRes.status === "fulfilled") setQuota(qRes.value);
-    else if (!(qRes.reason instanceof HumanSuperseded)) setQuota(null);
+    else if (!(qRes.reason instanceof HumanSuperseded)) {
+      setQuota(null);
+      firstErr = qRes.reason instanceof Error ? qRes.reason.message : t("unavailable");
+    }
     if (uRes.status === "fulfilled" && uRes.value) setAllocations(uRes.value.items);
-    else if (!(uRes.status === "rejected" && uRes.reason instanceof HumanSuperseded)) setAllocations([]);
+    else if (uRes.status === "rejected" && !(uRes.reason instanceof HumanSuperseded)) {
+      setAllocations([]);
+      firstErr ??= uRes.reason instanceof Error ? uRes.reason.message : t("unavailable");
+    }
+    setError(firstErr);
     setLoading(false);
-  }, [api, canUsage]);
+  }, [api, canUsage, t]);
 
   useEffect(() => {
     void load();
@@ -70,6 +81,18 @@ export function UsageView({
       </div>
 
       {loading ? <TableSkeleton rows={3} /> : null}
+
+      {!loading && error ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--rose-border)] bg-[var(--rose-bg)] px-5 py-4 text-sm text-[var(--rose-ink)]"
+        >
+          <span>{error}</span>
+          <Button variant="secondary" size="sm" onClick={() => void load()}>
+            {t("retry")}
+          </Button>
+        </div>
+      ) : null}
 
       {!loading && quota ? (
         <Card>
