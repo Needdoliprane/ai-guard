@@ -1,0 +1,109 @@
+import { memo } from "react";
+import { PolarAngleAxis, RadialBar, RadialBarChart, ResponsiveContainer } from "recharts";
+import { gibibytes, grouped, type SummaryQuota } from "../../summary-model.ts";
+import { useI18n } from "../../i18n/index.tsx";
+import { cn } from "../../ui/cn.ts";
+
+function exactPct(held: bigint, max: bigint): { pct: number; level: "normal" | "warn" | "danger" | "zero" } {
+  if (max <= 0n) return { pct: 0, level: held > 0n ? "danger" : "zero" };
+  const raw = Number((held * 1000n) / max) / 10;
+  const pct = Math.min(100, Math.max(0, raw));
+  const level = held > max || raw >= 90 ? "danger" : raw >= 70 ? "warn" : "normal";
+  return { pct, level };
+}
+
+export const QuotaGaugeChart = memo(function QuotaGaugeChart({ quota }: { quota: SummaryQuota }) {
+  const { t } = useI18n();
+
+  const metrics = [
+    {
+      key: "workers",
+      label: t("workers"),
+      held: BigInt(quota.held_workers),
+      max: BigInt(quota.max_active_workers),
+      heldText: grouped(quota.held_workers),
+      maxText: grouped(quota.max_active_workers),
+    },
+    {
+      key: "cpu",
+      label: t("cpu"),
+      held: BigInt(quota.held_cpu_millis),
+      max: BigInt(quota.max_cpu_millis),
+      heldText: `${grouped(quota.held_cpu_millis)} mCPU`,
+      maxText: `${grouped(quota.max_cpu_millis)} mCPU`,
+    },
+    {
+      key: "memory",
+      label: t("memory"),
+      held: BigInt(quota.held_memory_bytes),
+      max: BigInt(quota.max_memory_bytes),
+      heldText: gibibytes(quota.held_memory_bytes),
+      maxText: gibibytes(quota.max_memory_bytes),
+    },
+  ];
+
+  return (
+    <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+      {metrics.map((m) => {
+        const { pct, level } = exactPct(m.held, m.max);
+        const fill =
+          level === "danger"
+            ? "var(--rose-solid)"
+            : level === "warn"
+              ? "var(--amber-solid)"
+              : level === "zero"
+                ? "var(--border-strong)"
+                : "var(--emerald-solid)";
+        const barData = [{ name: m.label, value: pct, fill }];
+
+        return (
+          <div
+            key={m.key}
+            className="flex flex-col items-center rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/50 p-3.5 text-center"
+          >
+            <div className="relative h-28 w-28" role="img" aria-label={`${m.label}: ${m.heldText} / ${m.maxText} (${Math.round(pct)}%)`}>
+              <ResponsiveContainer width="100%" height="100%">
+                <RadialBarChart
+                  cx="50%"
+                  cy="50%"
+                  innerRadius="72%"
+                  outerRadius="100%"
+                  barSize={8}
+                  data={barData}
+                  startAngle={210}
+                  endAngle={-30}
+                >
+                  <PolarAngleAxis type="number" domain={[0, 100]} angleAxisId={0} tick={false} />
+                  <RadialBar
+                    background={{ fill: "var(--border)" }}
+                    dataKey="value"
+                    cornerRadius={6}
+                    isAnimationActive={false}
+                  />
+                </RadialBarChart>
+              </ResponsiveContainer>
+              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center pt-1">
+                <span
+                  className={cn(
+                    "text-lg font-semibold tabular-nums",
+                    level === "danger"
+                      ? "text-[var(--rose-ink)]"
+                      : level === "warn"
+                        ? "text-[var(--amber-ink)]"
+                        : "text-[var(--ink)]",
+                  )}
+                >
+                  {m.max > 0n ? `${Math.round(pct)}%` : "—"}
+                </span>
+              </div>
+            </div>
+            <p className="mt-1 text-xs font-semibold text-[var(--ink)]">{m.label}</p>
+            <p className="mt-0.5 text-[11px] text-[var(--ink-muted)] tabular-nums">
+              {m.heldText} / {m.maxText}
+            </p>
+          </div>
+        );
+      })}
+    </div>
+  );
+});

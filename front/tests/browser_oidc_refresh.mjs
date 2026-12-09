@@ -21,6 +21,11 @@ const resources = "/api/v1/human/resources";
 const events = "/api/v1/human/events";
 const eventsRecent = "/api/v1/human/events/recent";
 const stream = "/api/v1/human/stream";
+const summary = "/api/v1/human/summary";
+const guardTelemetry = "/api/v1/human/guard/telemetry";
+const approvals = "/api/v1/human/approvals";
+const egressPolicies = "/api/v1/human/egress/policies";
+const journalTrends = "/api/v1/human/journal/trends";
 const authorization = "/realm/authorize";
 const redirectStatuses = new Set([301, 302, 303, 307, 308]);
 const publicErrorCodes = new Set(["origin_denied", "oidc_not_configured", "identity_unavailable",
@@ -75,7 +80,7 @@ export function requestAllowed(raw, method, config) {
   if (url.origin !== config.dashboard.origin) return false;
   if (method === "POST") return !url.search && ["/auth/oidc/start", tokens, refresh].includes(url.pathname);
   if (method !== "GET") return false;
-  if ([callback, resources, events, eventsRecent, stream].includes(url.pathname)) return true;
+  if ([callback, resources, events, eventsRecent, stream, summary, guardTelemetry, approvals, egressPolicies, journalTrends].includes(url.pathname)) return true;
   if (url.pathname === "/favicon.svg") return ["", "?v=ovpt-20261030"].includes(url.search);
   return !url.search && (["/", complete, oidcStatus, identity, "/favicon.ico", "/apple-touch-icon.png", "/api/v1/status", "/api/v1/gateway/status"].includes(url.pathname) ||
     /^\/assets\/[\w.-]+$/.test(url.pathname));
@@ -197,10 +202,10 @@ async function run(browser, config, result) {
     const traffic = dashboardTraffic(page, config);
     const heading = (name) => page.getByRole("heading", { name, exact: true });
     const button = (name) => page.getByRole("button", { name, exact: true });
-    const scope = (name) => page.locator(".authenticated-scope").and(page.getByText(name, { exact: true }));
-    const resource = (id) => page.locator(".human-resource-row").getByText(id, { exact: true });
-    const admin = button("Ouvrir administration · " + tenant);
-    const personal = button("Ouvrir personnel · " + tenant);
+    const scope = (name) => page.locator("header").getByText(name);
+    const resource = (id) => page.locator("main").getByText(id, { exact: true });
+    const admin = page.getByRole("button", { name: /^Ouvrir administration ·/ });
+    const personal = page.getByRole("button", { name: /^Ouvrir personnel ·/ });
     const signIn = button("Se connecter avec " + providerLabel);
     const clearedStorage = () => page.evaluate(() => localStorage.length === 0 && sessionStorage.length === 0);
 
@@ -223,8 +228,8 @@ async function run(browser, config, result) {
     requireEvidence(initial.status() === 200, "Première identité OIDC refusée.");
     requireEvidence(identityProjection(await initial.json(), config.issuer, true), "Permissions initiales inattendues.");
     await page.waitForURL(config.dashboard.href);
-    await heading("Choisir un contexte.").waitFor();
-    await scope(displayName).waitFor();
+    await heading("Choisissez votre espace").waitFor();
+    await scope(displayName).first().waitFor();
     await admin.waitFor();
     await personal.waitFor();
     requireEvidence(JSON.stringify(traffic.responses) === JSON.stringify([
@@ -234,14 +239,19 @@ async function run(browser, config, result) {
     captureAllowed = true;
 
     result.stage = "admin_read";
-    const [adminRead] = await Promise.all([traffic.waitFor(resources), admin.click()]);
+    await admin.click();
+    const [adminRead] = await Promise.all([
+      traffic.waitFor(resources),
+      page.locator("nav").get_by_role("button", { name: "Supervision", exact: true }).first().click(),
+    ]);
     requireEvidence(adminRead.status() === 200 && resourceProjection(await adminRead.json(), true),
       "Le contrôle ne fournit pas les deux ressources à l’administration initiale.");
-    await heading("Ressources autorisées.").waitFor();
-    await scope(`${displayName} · Administration · ${tenant}`).waitFor();
     await resource(adminResource).waitFor();
     await resource(personalResource).waitFor();
-    const [adminEvents] = await Promise.all([traffic.waitFor(eventsRecent), button("Journal").click()]);
+    const [adminEvents] = await Promise.all([
+      traffic.waitFor(eventsRecent),
+      page.locator("nav").get_by_role("button", { name: "Journal d’audit", exact: true }).first().click(),
+    ]);
     requireEvidence(adminEvents.status() === 200, "Le contrôle ne fournit pas le journal initial à l’administration.");
     await page.getByText("Direct connecté", { exact: true }).waitFor();
 
@@ -265,23 +275,24 @@ async function run(browser, config, result) {
 
     result.stage = "admin_purged";
     requireEvidence(identityProjection(await updated.json(), config.issuer, false), "Le contrôle propose encore un droit inattendu après renouvellement.");
-    await heading("Choisir un contexte.").waitFor();
-    await scope(displayName).waitFor();
+    await heading("Choisissez votre espace").waitFor();
+    await scope(displayName).first().waitFor();
     await personal.waitFor();
     await resource(adminResource).waitFor({ state: "detached" });
-    requireEvidence(await admin.count() === 0 && await heading("Administration · " + tenant).count() === 0 &&
-      await page.getByRole("button", { name: /^(Reprendre |Superviser administration)/ }).count() === 0 &&
-      await page.locator(".human-resource-panel, dialog").count() === 0,
+    requireEvidence(await admin.count() === 0 && await heading("Vue 360°").count() === 0 &&
+      await page.locator("dialog[open]").count() === 0,
     "Le contexte d’administration, un accès de reprise ou ses données restent dans le DOM.");
     requireEvidence(traffic.noReadsAfterRenewal(), "Une lecture a été lancée avant le choix du nouveau contexte.");
     requireEvidence(await clearedStorage(), "Une donnée SSO subsiste dans le stockage Web après renouvellement.");
 
     result.stage = "personal_read";
-    const [personalRead] = await Promise.all([traffic.waitFor(resources), personal.click()]);
+    await personal.click();
+    const [personalRead] = await Promise.all([
+      traffic.waitFor(resources),
+      page.locator("nav").get_by_role("button", { name: "Supervision", exact: true }).first().click(),
+    ]);
     requireEvidence(personalRead.status() === 200 && resourceProjection(await personalRead.json(), false),
       "La lecture personnelle n’a pas conservé uniquement sa ressource autorisée.");
-    await heading("Ressources autorisées.").waitFor();
-    await scope(`${displayName} · Personnel · ${tenant}`).waitFor();
     await resource(personalResource).waitFor();
     requireEvidence(await resource(adminResource).count() === 0 &&
       traffic.responses.filter(({ path }) => path === refresh).length === 1 &&

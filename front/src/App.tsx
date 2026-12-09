@@ -1,0 +1,760 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  Activity,
+  CheckSquare,
+  ChevronDown,
+  FileText,
+  Gauge,
+  Globe,
+  GlobeLock,
+  LayoutDashboard,
+  LogOut,
+  Menu,
+  Moon,
+  RefreshCw,
+  Search,
+  Settings,
+  Sun,
+  Terminal,
+  Users,
+} from "lucide-react";
+import { HumanApiClient, HumanApiError } from "./human-api.ts";
+import { HumanContractError, type HumanContext, type HumanIdentity } from "./human-model.ts";
+import { OidcSession, OidcSessionError } from "./oidc-session.ts";
+import { translateControlMessage } from "./human-messages.ts";
+import { adminDestinationState, can } from "./access-model.ts";
+import { sessionLaunchAvailable } from "./session-launch-model.ts";
+import { sessionMessageAvailable } from "./session-message-model.ts";
+import { formatDurationSeconds, humanTenantName } from "./human-display.ts";
+import { I18nProvider, useI18n } from "./i18n/index.tsx";
+import { ToastProvider, useToast } from "./ui/Toast.tsx";
+import { TooltipProvider, DropdownMenu } from "./ui/RadixPrimitives.tsx";
+import { Button } from "./ui/Button.tsx";
+import { Badge } from "./ui/Badge.tsx";
+import { NativeDialog } from "./ui/Dialog.tsx";
+import { BrandMark } from "./components/BrandMark.tsx";
+import { BuildIdentityPill } from "./components/BuildIdentityPill.tsx";
+import { CommandPaletteModal, type PaletteAction } from "./components/CommandPaletteModal.tsx";
+import { LoginView } from "./views/LoginView.tsx";
+import { ContextsView } from "./views/ContextsView.tsx";
+import { OverviewView } from "./views/OverviewView.tsx";
+import { ApprovalsView } from "./views/ApprovalsView.tsx";
+import { SessionsView } from "./views/SessionsView.tsx";
+import { EgressView } from "./views/EgressView.tsx";
+import { SupervisionView } from "./views/SupervisionView.tsx";
+import { JournalView } from "./views/JournalView.tsx";
+import { UsersView } from "./views/UsersView.tsx";
+import { UsageView } from "./views/UsageView.tsx";
+import { ConfigurationView } from "./views/ConfigurationView.tsx";
+import { cn } from "./ui/cn.ts";
+
+type ViewId =
+  | "contexts"
+  | "overview"
+  | "approvals"
+  | "sessions"
+  | "egress"
+  | "supervision"
+  | "journal"
+  | "memberships"
+  | "usage"
+  | "configuration";
+
+interface NavItem {
+  id: ViewId;
+  label: string;
+  icon: ReactNode;
+  badge?: number;
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof HumanApiError) return translateControlMessage(error.message, error.code);
+  if (error instanceof HumanContractError || error instanceof OidcSessionError) return error.message;
+  return "Connexion au contrôle impossible. Vérifiez le service puis réessayez.";
+}
+
+function WorkspaceApp() {
+  const { t, locale, toggleLocale } = useI18n();
+  const toast = useToast();
+
+  // Theme with system-preference change listener per Modern Web Guidance
+  const [dark, setDark] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.matchMedia("(prefers-color-scheme: dark)").matches : false,
+  );
+  useEffect(() => {
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+  }, [dark]);
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const listener = (e: MediaQueryListEvent) => setDark(e.matches);
+    mq.addEventListener("change", listener);
+    return () => mq.removeEventListener("change", listener);
+  }, []);
+
+  // Auth & API client state — bearer kept STRICTLY in memory (never localStorage/sessionStorage!)
+  const apiRef = useRef<HumanApiClient | null>(null);
+  const oidcRef = useRef<OidcSession | null>(null);
+
+  const [identity, setIdentity] = useState<HumanIdentity | null>(null);
+  const [context, setContext] = useState<HumanContext | null>(null);
+  const [view, setView] = useState<ViewId>("contexts");
+  const [loginNotice, setLoginNotice] = useState<{ text: string; tone: "error" | "info" } | null>(null);
+  const [identityLoading, setIdentityLoading] = useState(false);
+  const [refreshSignal, setRefreshSignal] = useState(0);
+  const [pendingApprovals, setPendingApprovals] = useState<number>(0);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 5000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Global Cmd+K / Ctrl+K shortcut for Quick Command Palette
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && identity) {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [identity]);
+
+  const teardownSession = useCallback((notice?: string, tone: "error" | "info" = "error") => {
+    apiRef.current?.close();
+    apiRef.current = null;
+    setIdentity(null);
+    setContext(null);
+    setView("contexts");
+    setPendingApprovals(0);
+    setPaletteOpen(false);
+    setMobileMenuOpen(false);
+    if (notice) setLoginNotice({ text: notice, tone });
+  }, []);
+
+  // Ensure SSE streams & OIDC timers close cleanly when unloading the page
+  useEffect(() => {
+    const onUnload = () => {
+      apiRef.current?.close();
+      oidcRef.current?.close();
+    };
+    window.addEventListener("beforeunload", onUnload);
+    return () => window.removeEventListener("beforeunload", onUnload);
+  }, []);
+
+  const connectWithToken = useCallback(
+    async (bearer: string, options?: { isRenewal?: boolean }) => {
+      const isRenewal = options?.isRenewal === true;
+      // Immediately close any prior client/SSE stream and purge active context BEFORE reading fresh identity.
+      apiRef.current?.close();
+      setContext(null);
+      setView("contexts");
+      setPendingApprovals(0);
+      setPaletteOpen(false);
+      setMobileMenuOpen(false);
+
+      const client = new HumanApiClient(bearer, {
+        onAuthentication: (err) => {
+          if (apiRef.current !== client) return;
+          if (oidcRef.current) {
+            const session = oidcRef.current;
+            oidcRef.current = null;
+            session.close(errorMessage(err));
+          }
+          teardownSession(errorMessage(err), "error");
+        },
+        onContextInvalidated: (err, freshIdentity) => {
+          if (apiRef.current !== client) return;
+          setContext(null);
+          setView("contexts");
+          setPendingApprovals(0);
+          setPaletteOpen(false);
+          if (freshIdentity) setIdentity(freshIdentity);
+          toast.info(errorMessage(err));
+        },
+        onReadBudgetExhausted: (err) => {
+          toast.error(errorMessage(err));
+        },
+      });
+      apiRef.current = client;
+      setIdentityLoading(true);
+      try {
+        const id = await client.identity();
+        if (apiRef.current !== client) return;
+        setIdentity(id);
+        setLoginNotice(null);
+        // Security invariant (docs/sso.md): after an OIDC token renewal/rotation,
+        // NEVER trigger automatic data reads before explicit human context confirmation.
+        if (!isRenewal && id.contexts.length === 1) {
+          const only = id.contexts[0]!;
+          const selected = client.selectContext(only.id);
+          setContext(selected);
+          setView(can(selected, "summary_read") ? "overview" : "supervision");
+        } else {
+          setContext(null);
+          setView("contexts");
+        }
+      } catch (err) {
+        if (apiRef.current === client) {
+          client.close();
+          apiRef.current = null;
+        }
+        throw err;
+      } finally {
+        setIdentityLoading(false);
+      }
+    },
+    [teardownSession, toast],
+  );
+
+  // OIDC callback completion (/auth/oidc/complete)
+  useEffect(() => {
+    if (window.location.pathname !== "/auth/oidc/complete") return;
+    let hasConnectedOnce = false;
+    const session = new OidcSession(fetch, {
+      onChange: () => {
+        const token = session.accessToken;
+        if (token && oidcRef.current === session) {
+          const isRenewal = hasConnectedOnce;
+          hasConnectedOnce = true;
+          void connectWithToken(token, { isRenewal }).catch((cause) => {
+            session.close(errorMessage(cause));
+          });
+        }
+      },
+      onClose: (msg) => {
+        if (oidcRef.current !== session) return;
+        oidcRef.current = null;
+        if (window.location.pathname === "/auth/oidc/complete") {
+          window.history.replaceState(null, "", "/");
+        }
+        teardownSession(msg, "error");
+      },
+    });
+    oidcRef.current = session;
+    void session
+      .redeem()
+      .then(() => {
+        if (window.location.pathname === "/auth/oidc/complete") {
+          window.history.replaceState(null, "", "/");
+        }
+      })
+      .catch(() => {
+        // onClose already handles redirect cleanup and notice
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleSignOut = async () => {
+    const oidc = oidcRef.current;
+    oidcRef.current = null;
+    apiRef.current?.close();
+    apiRef.current = null;
+    setIdentity(null);
+    setContext(null);
+    setView("contexts");
+    setPendingApprovals(0);
+
+    if (oidc) {
+      try {
+        const res = await oidc.logout();
+        const clean = res.provider_logout === "accepted" && res.audit === "recorded";
+        const msg =
+          locale === "fr"
+            ? clean
+              ? "Session fermée et auditée auprès du fournisseur."
+              : `Session locale fermée (${res.provider_logout}${res.audit === "unavailable" ? " · audit indisponible" : ""}).`
+            : clean
+              ? "Signed out cleanly and recorded in audit."
+              : `Local session closed (${res.provider_logout}${res.audit === "unavailable" ? " · audit unavailable" : ""}).`;
+        setLoginNotice({ text: msg, tone: clean ? "info" : "error" });
+      } catch {
+        setLoginNotice({
+          text:
+            locale === "fr"
+              ? "Session locale fermée. Fermeture fournisseur et audit de clôture non confirmés."
+              : "Local session closed. Provider logout and audit status could not be confirmed.",
+          tone: "error",
+        });
+      }
+    } else {
+      setLoginNotice({
+        text: locale === "fr" ? "Session locale fermée." : "Local session closed.",
+        tone: "info",
+      });
+    }
+  };
+
+  const handleSelectContext = (next: HumanContext) => {
+    const api = apiRef.current;
+    if (!api) return;
+    try {
+      const selected = api.selectContext(next.id);
+      setContext(selected);
+      setView(can(selected, "summary_read") ? "overview" : "supervision");
+    } catch (err) {
+      toast.error(errorMessage(err));
+    }
+  };
+
+  const refreshIdentity = useCallback(async () => {
+    const api = apiRef.current;
+    if (!api) return;
+    setIdentityLoading(true);
+    try {
+      const id = await api.identity();
+      setIdentity(id);
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      setIdentityLoading(false);
+    }
+  }, [toast]);
+
+  // Strict RBAC Navigation driven ONLY by Rust's `context.operations` catalogue
+  const navItems = useMemo<NavItem[]>(() => {
+    if (!context) return [];
+    const items: NavItem[] = [];
+    const isAdmin = context.mode === "administration";
+
+    if (can(context, "summary_read")) {
+      items.push({
+        id: "overview",
+        label: isAdmin ? t("navOverviewAdmin") : t("navOverviewPersonal"),
+        icon: <LayoutDashboard className="h-4 w-4" aria-hidden="true" />,
+      });
+    }
+
+    // Approvals (offered when launch_approve or admin/personal metadata available)
+    if (can(context, "launch_approve") || isAdmin) {
+      items.push({
+        id: "approvals",
+        label: t("navApprovals"),
+        icon: <CheckSquare className="h-4 w-4" aria-hidden="true" />,
+        badge: pendingApprovals > 0 ? pendingApprovals : undefined,
+      });
+    }
+
+    if (sessionLaunchAvailable(context) || sessionMessageAvailable(context)) {
+      items.push({
+        id: "sessions",
+        label: t("navSessions"),
+        icon: <Terminal className="h-4 w-4" aria-hidden="true" />,
+      });
+    }
+
+    if (can(context, "egress_policies_read") || can(context, "egress_grant_approve") || isAdmin) {
+      items.push({
+        id: "egress",
+        label: t("navEgress"),
+        icon: <GlobeLock className="h-4 w-4" aria-hidden="true" />,
+      });
+    }
+
+    if (can(context, "workers_read") || can(context, "brokers_read") || can(context, "resources_read")) {
+      items.push({
+        id: "supervision",
+        label: t("navSupervision"),
+        icon: <Activity className="h-4 w-4" aria-hidden="true" />,
+      });
+    }
+
+    if (can(context, "events_read_metadata")) {
+      items.push({
+        id: "journal",
+        label: t("navJournal"),
+        icon: <FileText className="h-4 w-4" aria-hidden="true" />,
+      });
+    }
+
+    if (adminDestinationState(context, "memberships") === "view") {
+      items.push({
+        id: "memberships",
+        label: t("navUsers"),
+        icon: <Users className="h-4 w-4" aria-hidden="true" />,
+      });
+    }
+
+    if (adminDestinationState(context, "usage") === "view") {
+      items.push({
+        id: "usage",
+        label: t("navUsage"),
+        icon: <Gauge className="h-4 w-4" aria-hidden="true" />,
+      });
+    }
+
+    if (adminDestinationState(context, "configuration") === "view") {
+      items.push({
+        id: "configuration",
+        label: t("navConfig"),
+        icon: <Settings className="h-4 w-4" aria-hidden="true" />,
+      });
+    }
+
+    return items;
+  }, [context, pendingApprovals, t]);
+
+  const paletteActions = useMemo<PaletteAction[]>(() => {
+    const list: PaletteAction[] = navItems.map((item) => ({
+      id: `nav-${item.id}`,
+      label: item.label,
+      group: locale === "fr" ? "Navigation" : "Navigate",
+      icon: item.icon,
+      onSelect: () => setView(item.id),
+    }));
+    if (identity && identity.contexts.length > 1) {
+      list.push({
+        id: "switch-ctx",
+        label: t("navContexts"),
+        group: locale === "fr" ? "Espaces" : "Workspaces",
+        onSelect: () => setView("contexts"),
+      });
+    }
+    list.push({
+      id: "toggle-theme",
+      label: dark ? t("lightTheme") : t("darkTheme"),
+      group: locale === "fr" ? "Préférences" : "Preferences",
+      onSelect: () => setDark((d) => !d),
+    });
+    list.push({
+      id: "toggle-lang",
+      label: t("switchLanguage"),
+      group: locale === "fr" ? "Préférences" : "Preferences",
+      onSelect: toggleLocale,
+    });
+    return list;
+  }, [dark, identity, locale, navItems, t, toggleLocale]);
+
+  // Unauthenticated view
+  if (!identity || !apiRef.current) {
+    return (
+      <LoginView
+        notice={loginNotice?.text}
+        noticeTone={loginNotice?.tone ?? "error"}
+        dark={dark}
+        onToggleTheme={() => setDark((d) => !d)}
+        onLocalLogin={connectWithToken}
+      />
+    );
+  }
+
+  const api = apiRef.current;
+  const ttlSec = context ? Math.max(0, Math.floor((Date.parse(context.expires_at) - now) / 1000)) : 0;
+
+  return (
+    <div className="min-h-dvh flex flex-col bg-[var(--bg)] text-[var(--ink)]">
+      {/* Top Bar */}
+      <header className="sticky top-0 z-30 border-b border-[var(--border)] bg-[var(--bg)]/90 backdrop-blur-md">
+        <div className="mx-auto flex h-15 max-w-7xl items-center justify-between gap-3 px-4 sm:px-6">
+          <div className="flex items-center gap-3 min-w-0">
+            {context ? (
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(true)}
+                aria-label={t("menuOpen")}
+                className="flex lg:hidden h-9 w-9 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] cursor-pointer"
+              >
+                <Menu className="h-4 w-4" aria-hidden="true" />
+              </button>
+            ) : null}
+            <BrandMark compact />
+
+            {/* Clean Human Identity & Context Switcher Dropdown (modal={false} for strict CSP) */}
+            <DropdownMenu.Root modal={false}>
+              <DropdownMenu.Trigger asChild>
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 sm:px-3 py-1.5 text-xs font-medium text-[var(--ink)] shadow-[var(--shadow-xs)] hover:border-[var(--border-strong)] cursor-pointer max-w-[165px] sm:max-w-xs min-w-0"
+                >
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "h-2 w-2 rounded-full shrink-0",
+                      context ? (ttlSec < 45 ? "bg-[var(--amber-solid)]" : "bg-[var(--emerald-solid)]") : "bg-[var(--ink-muted)]",
+                    )}
+                  />
+                  <span className="truncate font-semibold">{identity.display_name}</span>
+                  {context ? (
+                    <span className="hidden sm:inline text-[var(--ink-muted)] truncate">
+                      · {context.mode === "administration" ? t("adminMode") : t("personalMode")}
+                    </span>
+                  ) : null}
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
+                </button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content
+                  align="start"
+                  sideOffset={6}
+                  className="z-50 min-w-[240px] rounded-xl border border-[var(--border-strong)] bg-[var(--surface-raised)] p-1.5 shadow-[var(--shadow-md)]"
+                >
+                  <div className="px-3 py-2 border-b border-[var(--border)] mb-1">
+                    <p className="text-xs font-semibold text-[var(--ink)]">{identity.display_name}</p>
+                    {context ? (
+                      <p className="text-[11px] text-[var(--ink-muted)] tabular-nums">
+                        {humanTenantName(context, locale)} · {formatDurationSeconds(ttlSec, locale)}
+                      </p>
+                    ) : null}
+                  </div>
+                  {identity.contexts.map((ctx) => (
+                    <DropdownMenu.Item
+                      key={ctx.id}
+                      onSelect={() => handleSelectContext(ctx)}
+                      className="flex cursor-pointer items-center justify-between gap-3 rounded-lg px-3 py-2 text-xs text-[var(--ink)] outline-none data-[highlighted]:bg-[var(--surface-hover)]"
+                    >
+                      <span className="font-medium truncate">
+                        {humanTenantName(ctx, locale)} · {ctx.mode === "administration" ? t("adminMode") : t("personalMode")}
+                      </span>
+                      {context?.id === ctx.id ? <Badge tone="accent">{t("activeWorkspace")}</Badge> : null}
+                    </DropdownMenu.Item>
+                  ))}
+                  <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
+                  <DropdownMenu.Item
+                    onSelect={() => setView("contexts")}
+                    className="flex cursor-pointer items-center gap-2 rounded-lg px-3 py-2 text-xs text-[var(--ink-secondary)] outline-none data-[highlighted]:bg-[var(--surface-hover)]"
+                  >
+                    {t("navContexts")}
+                  </DropdownMenu.Item>
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
+          </div>
+
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setPaletteOpen(true)}
+              aria-label={t("searchShortcut")}
+              className="hidden md:inline-flex h-9 items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 text-xs text-[var(--ink-muted)] hover:border-[var(--border-strong)] hover:text-[var(--ink)] cursor-pointer"
+            >
+              <Search className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t("searchShortcut")}</span>
+              <kbd className="rounded border border-[var(--border)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-sans">
+                ⌘K
+              </kbd>
+            </button>
+
+            <Button variant="ghost" size="sm" onClick={toggleLocale} aria-label={t("switchLanguage")} className="hidden sm:inline-flex px-2">
+              <Globe className="h-4 w-4" aria-hidden="true" />
+              <span className="uppercase">{locale}</span>
+            </Button>
+
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={() => setDark((d) => !d)}
+              aria-label={dark ? t("lightTheme") : t("darkTheme")}
+              className="hidden sm:inline-flex"
+            >
+              {dark ? <Sun className="h-4 w-4" aria-hidden="true" /> : <Moon className="h-4 w-4" aria-hidden="true" />}
+            </Button>
+
+            <Button variant="secondary" size="sm" onClick={() => void handleSignOut()} aria-label={t("signOut")}>
+              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">{t("signOut")}</span>
+            </Button>
+          </div>
+        </div>
+
+        {/* Obsidian Primary Navigation Bar (Desktop) */}
+        {context && navItems.length > 0 ? (
+          <nav
+            aria-label="Navigation principale"
+            className="hidden lg:block bg-[var(--nav-bg)] text-[var(--nav-ink)] border-t border-[var(--nav-border)]"
+          >
+            <div className="mx-auto flex h-12 max-w-7xl items-center justify-between gap-4 px-6">
+              <div className="flex items-center gap-1 overflow-x-auto">
+                {navItems.map((item) => {
+                  const active = view === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      aria-current={active ? "page" : undefined}
+                      onClick={() => setView(item.id)}
+                      className={cn(
+                        "inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer",
+                        active
+                          ? "bg-[var(--accent)] text-[var(--accent-ink)] font-semibold"
+                          : "text-[var(--nav-muted)] hover:bg-[var(--nav-surface)] hover:text-[var(--nav-ink)]",
+                      )}
+                    >
+                      {item.icon}
+                      <span>{item.label}</span>
+                      {item.badge ? (
+                        <span
+                          className={cn(
+                            "rounded-full px-1.5 py-0.2 text-[10px] font-bold tabular-nums",
+                            active
+                              ? "bg-[var(--accent-ink)] text-[var(--accent)]"
+                              : "bg-[var(--amber-solid)] text-white",
+                          )}
+                        >
+                          {item.badge}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setRefreshSignal((n) => n + 1)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--nav-border)] px-3 py-1.5 text-xs font-medium text-[var(--nav-ink)] hover:bg-[var(--nav-surface)] cursor-pointer shrink-0"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t("refresh")}</span>
+              </button>
+            </div>
+          </nav>
+        ) : null}
+      </header>
+
+      {/* Mobile Slide-Out Navigation Drawer (replaces legacy <select> + arrow!) */}
+      <NativeDialog
+        open={mobileMenuOpen}
+        onClose={() => setMobileMenuOpen(false)}
+        variant="drawer-left"
+        title="ai-guard"
+        subtitle={context ? humanTenantName(context, locale) : undefined}
+      >
+        <div className="space-y-1.5">
+          {navItems.map((item) => {
+            const active = view === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                aria-current={active ? "page" : undefined}
+                onClick={() => {
+                  setView(item.id);
+                  setMobileMenuOpen(false);
+                }}
+                className={cn(
+                  "flex w-full items-center justify-between gap-2.5 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-colors cursor-pointer",
+                  active
+                    ? "bg-[var(--accent)] text-[var(--accent-ink)] font-semibold"
+                    : "text-[var(--nav-muted)] hover:bg-[var(--nav-surface)] hover:text-[var(--nav-ink)]",
+                )}
+              >
+                <span className="flex items-center gap-2.5">
+                  {item.icon}
+                  <span>{item.label}</span>
+                </span>
+                {item.badge ? (
+                  <span className="rounded-full bg-[var(--amber-solid)] px-2 py-0.5 text-[11px] font-bold text-white tabular-nums">
+                    {item.badge}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+          <div className="pt-3 mt-3 border-t border-[var(--nav-border)] space-y-1">
+            <button
+              type="button"
+              onClick={() => {
+                setRefreshSignal((n) => n + 1);
+                setMobileMenuOpen(false);
+              }}
+              className="flex w-full items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-sm font-medium text-[var(--nav-muted)] hover:bg-[var(--nav-surface)] hover:text-[var(--nav-ink)] cursor-pointer"
+            >
+              <RefreshCw className="h-4 w-4" aria-hidden="true" />
+              <span>{t("refresh")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                toggleLocale();
+                setMobileMenuOpen(false);
+              }}
+              className="flex w-full items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-sm font-medium text-[var(--nav-muted)] hover:bg-[var(--nav-surface)] hover:text-[var(--nav-ink)] cursor-pointer"
+            >
+              <Globe className="h-4 w-4" aria-hidden="true" />
+              <span>{t("switchLanguage")} ({locale.toUpperCase()})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDark((d) => !d);
+                setMobileMenuOpen(false);
+              }}
+              className="flex w-full items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-sm font-medium text-[var(--nav-muted)] hover:bg-[var(--nav-surface)] hover:text-[var(--nav-ink)] cursor-pointer"
+            >
+              {dark ? <Sun className="h-4 w-4" aria-hidden="true" /> : <Moon className="h-4 w-4" aria-hidden="true" />}
+              <span>{dark ? t("lightTheme") : t("darkTheme")}</span>
+            </button>
+          </div>
+        </div>
+      </NativeDialog>
+
+      {/* Main Content Area */}
+      <main className="flex-1 mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 sm:py-8">
+        {!context || view === "contexts" ? (
+          <ContextsView
+            identity={identity}
+            activeContextId={context?.id ?? null}
+            loading={identityLoading}
+            onSelect={handleSelectContext}
+            onRefreshIdentity={() => void refreshIdentity()}
+          />
+        ) : view === "overview" ? (
+          <OverviewView
+            api={api}
+            context={context}
+            refreshSignal={refreshSignal}
+            onNavigate={(v) => setView(v as ViewId)}
+            onAccessDoubt={() => void refreshIdentity()}
+            onPendingApprovalsCount={setPendingApprovals}
+          />
+        ) : view === "approvals" ? (
+          <ApprovalsView api={api} refreshSignal={refreshSignal} onCountChange={setPendingApprovals} />
+        ) : view === "sessions" ? (
+          <SessionsView api={api} context={context} principal={identity.principal} refreshSignal={refreshSignal} />
+        ) : view === "egress" ? (
+          <EgressView api={api} context={context} refreshSignal={refreshSignal} />
+        ) : view === "supervision" ? (
+          <SupervisionView api={api} context={context} principal={identity.principal} refreshSignal={refreshSignal} />
+        ) : view === "journal" ? (
+          <JournalView api={api} context={context} refreshSignal={refreshSignal} />
+        ) : view === "memberships" ? (
+          <UsersView
+            api={api}
+            context={context}
+            refreshSignal={refreshSignal}
+            onContextChanged={() => void refreshIdentity()}
+          />
+        ) : view === "usage" ? (
+          <UsageView api={api} context={context} refreshSignal={refreshSignal} />
+        ) : view === "configuration" ? (
+          <ConfigurationView api={api} refreshSignal={refreshSignal} />
+        ) : null}
+      </main>
+
+      {/* Subtle Footer */}
+      <footer className="border-t border-[var(--border)] bg-[var(--bg)]">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-4 sm:px-6">
+          <BuildIdentityPill />
+          <span className="text-xs text-[var(--ink-muted)]">OVPT · ai-guard</span>
+        </div>
+      </footer>
+
+      <CommandPaletteModal open={paletteOpen} onClose={() => setPaletteOpen(false)} actions={paletteActions} />
+    </div>
+  );
+}
+
+export function App() {
+  return (
+    <I18nProvider initialLocale="fr">
+      <TooltipProvider>
+        <ToastProvider>
+          <WorkspaceApp />
+        </ToastProvider>
+      </TooltipProvider>
+    </I18nProvider>
+  );
+}

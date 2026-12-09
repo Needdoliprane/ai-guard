@@ -1,0 +1,315 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+:root {
+  color-scheme: light;
+  --bg: #fafaf8;
+  --bg-subtle: #f3f3ef;
+  --surface: #ffffff;
+  --surface-raised: #ffffff;
+  --surface-hover: #f5f5f1;
+  --ink: #101010;
+  --ink-secondary: #52524e;
+  --ink-muted: #71716b;
+  --border: #e5e5df;
+  --border-strong: #cfcfc8;
+  --nav-bg: #161714;
+  --nav-surface: #22241f;
+  --nav-ink: #fafaf8;
+  --nav-muted: #a9aba1;
+  --nav-border: #2e302a;
+  --accent: #e2f471;
+  --accent-hover: #ecfa8e;
+  --accent-ink: #161a06;
+  --primary: #111111;
+  --primary-hover: #282924;
+  --primary-ink: #fafaf8;
+  --focus-ring: #5555ff;
+
+  --emerald-bg: #ecfdf5;
+  --emerald-ink: #065f46;
+  --emerald-border: #a7f3d0;
+  --emerald-solid: #10b981;
+
+  --rose-bg: #fff1f2;
+  --rose-ink: #9f1239;
+  --rose-border: #fecdd3;
+  --rose-solid: #e11d48;
+
+  --amber-bg: #fffbeb;
+  --amber-ink: #92400e;
+  --amber-border: #fde68a;
+  --amber-solid: #d97706;
+
+  --indigo-bg: #eef2ff;
+  --indigo-ink: #3730a3;
+  --indigo-border: #c7d2fe;
+  --indigo-solid: #4f46e5;
+
+  --shadow-xs: 0 1px 2px rgba(16, 16, 16, 0.04);
+  --shadow-sm: 0 1px 3px rgba(16, 16, 16, 0.06), 0 1px 2px rgba(16, 16, 16, 0.03);
+  --shadow-md: 0 10px 30px -10px rgba(16, 16, 16, 0.12), 0 2px 6px rgba(16, 16, 16, 0.04);
+  --shadow-lg: 0 24px 60px -12px rgba(16, 16, 16, 0.22);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b0b0b;
+  --bg-subtle: #121212;
+  --surface: #141414;
+  --surface-raised: #1b1b1b;
+  --surface-hover: #212121;
+  --ink: #f2f1e9;
+  --ink-secondary: #b9b8b0;
+  --ink-muted: #8b8a83;
+  --border: #262626;
+  --border-strong: #3a3a3a;
+  --nav-bg: #111111;
+  --nav-surface: #1d1d1d;
+  --nav-ink: #f2f1e9;
+  --nav-muted: #9b9a93;
+  --nav-border: #242424;
+  --accent: #e2f471;
+  --accent-hover: #ecfa8e;
+  --accent-ink: #141705;
+  --primary: #f2f1e9;
+  --primary-hover: #ffffff;
+  --primary-ink: #111111;
+  --focus-ring: #a6a6ff;
+
+  --emerald-bg: #052e20;
+  --emerald-ink: #6ee7b7;
+  --emerald-border: #065f46;
+  --emerald-solid: #34d399;
+
+  --rose-bg: #350b16;
+  --rose-ink: #fda4af;
+  --rose-border: #881337;
+  --rose-solid: #fb7185;
+
+  --amber-bg: #331e05;
+  --amber-ink: #fcd34d;
+  --amber-border: #78350f;
+  --amber-solid: #f59e0b;
+
+  --indigo-bg: #171b3d;
+  --indigo-ink: #a5b4fc;
+  --indigo-border: #312e81;
+  --indigo-solid: #818cf8;
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.03);
+  --shadow-md: 0 14px 36px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --shadow-lg: 0 28px 72px rgba(0, 0, 0, 0.78);
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background-color: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
+}
+
+/* Focus rings visible & WCAG 2.2 AA compliant */
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Native <dialog> styling per Modern Web Guidance (zero inline style injection) */
+dialog.ag-dialog {
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--surface-raised);
+  color: var(--ink);
+  box-shadow: var(--shadow-lg);
+  max-width: min(560px, calc(100vw - 24px));
+  width: 100%;
+  max-height: calc(100dvh - 32px);
+  overflow: hidden;
+}
+
+dialog.ag-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.ag-drawer {
+  margin: 0 0 0 auto;
+  padding: 0;
+  border: none;
+  border-left: 1px solid var(--border-strong);
+  border-radius: 16px 0 0 16px;
+  background: var(--surface-raised);
+  color: var(--ink);
+  box-shadow: var(--shadow-lg);
+  max-width: min(520px, 95vw);
+  width: 100%;
+  height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden;
+}
+
+dialog.ag-drawer[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.ag-drawer-left {
+  margin: 0 auto 0 0;
+  border-left: none;
+  border-right: 1px solid var(--nav-border);
+  border-radius: 0 16px 16px 0;
+  background: var(--nav-bg);
+  color: var(--nav-ink);
+  max-width: min(300px, 86vw);
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  background: rgba(10, 10, 10, 0.56);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Responsive data tables with container queries per Modern Web Guidance */
+.ag-table-wrap {
+  width: 100%;
+  max-inline-size: 100%;
+  overflow-x: auto;
+  container-type: inline-size;
+}
+
+.ag-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  text-align: left;
+  font-size: 0.875rem;
+}
+
+.ag-table thead th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background: var(--bg-subtle);
+  color: var(--ink-muted);
+  font-weight: 600;
+  font-size: 0.75rem;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  padding: 0.75rem 1rem;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.ag-table tbody td {
+  padding: 0.875rem 1rem;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+
+.ag-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.ag-table tbody tr:hover td {
+  background: var(--surface-hover);
+}
+
+@container (max-width: 620px) {
+  .ag-table-stack thead {
+    display: none;
+  }
+  .ag-table-stack,
+  .ag-table-stack tbody,
+  .ag-table-stack tr,
+  .ag-table-stack td {
+    display: block;
+    width: 100%;
+  }
+  .ag-table-stack tr {
+    padding: 0.875rem 1rem;
+    border-bottom: 1px solid var(--border);
+  }
+  .ag-table-stack tbody td {
+    padding: 0.25rem 0;
+    border-bottom: none;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+  .ag-table-stack tbody td::before {
+    content: attr(data-label);
+    font-size: 0.72rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: var(--ink-muted);
+    flex-shrink: 0;
+  }
+}
+
+/* Recharts theme integration via CSS variables (no inline style tags needed) */
+.recharts-cartesian-axis-tick-value {
+  fill: var(--ink-muted);
+  font-size: 11px;
+}
+
+.recharts-cartesian-grid line {
+  stroke: var(--border);
+}
+
+/* Pulse animation respectful of prefers-reduced-motion */
+@keyframes ag-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+
+.ag-pulse {
+  animation: ag-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+@keyframes ag-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.ag-skeleton {
+  background: linear-gradient(90deg, var(--bg-subtle) 25%, var(--border) 50%, var(--bg-subtle) 75%);
+  background-size: 200% 100%;
+  animation: ag-shimmer 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ag-pulse,
+  .ag-skeleton {
+    animation: none;
+  }
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

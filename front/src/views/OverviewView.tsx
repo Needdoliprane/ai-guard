@@ -1,0 +1,621 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  ArrowUpRight,
+  CheckCircle2,
+  Clock,
+  Cpu,
+  Gauge,
+  GlobeLock,
+  Layers,
+  ShieldCheck,
+  Users,
+} from "lucide-react";
+import type { HumanApiClient } from "../human-api.ts";
+import { HumanApiError, HumanSuperseded } from "../human-api.ts";
+import type { HumanContext } from "../human-model.ts";
+import { can } from "../access-model.ts";
+import { grouped, type HumanSummary, type SummaryWindow } from "../summary-model.ts";
+import type { JournalTrends, TrendWindow } from "../journal-trends-model.ts";
+import type { GuardTelemetry, GuardTelemetryWindow } from "../guard-telemetry-model.ts";
+import { humanTenantName } from "../human-display.ts";
+import { useI18n } from "../i18n/index.tsx";
+import { Card, CardHeader, KpiCard } from "../ui/Card.tsx";
+import { Badge } from "../ui/Badge.tsx";
+import { Button } from "../ui/Button.tsx";
+import { KpiGridSkeleton, Skeleton } from "../ui/Skeleton.tsx";
+import { RelativeTime } from "../ui/RelativeTime.tsx";
+import { TechDetailsButton } from "../ui/TechDetailsDrawer.tsx";
+import { RadixSelect } from "../ui/RadixPrimitives.tsx";
+import { VerdictDistributionChart } from "../components/charts/VerdictDistributionChart.tsx";
+import { ActivityLatencyChart, type ActivityLatencyPoint } from "../components/charts/ActivityLatencyChart.tsx";
+import { QuotaGaugeChart } from "../components/charts/QuotaGaugeChart.tsx";
+import { EgressKillSwitchPanel } from "../components/charts/EgressKillSwitchPanel.tsx";
+import { cn } from "../ui/cn.ts";
+
+export type OverviewPeriod = "1h" | "24h" | "7d" | "30d";
+
+const PERIOD_TO_SUMMARY: Record<OverviewPeriod, SummaryWindow> = {
+  "1h": "24h",
+  "24h": "24h",
+  "7d": "7d",
+  "30d": "30d",
+};
+
+const PERIOD_TO_TREND: Record<OverviewPeriod, TrendWindow> = {
+  "1h": "1h",
+  "24h": "24h",
+  "7d": "7d",
+  "30d": "7d",
+};
+
+const PERIOD_TO_GUARD: Record<OverviewPeriod, GuardTelemetryWindow> = {
+  "1h": "1h",
+  "24h": "24h",
+  "7d": "7d",
+  "30d": "7d",
+};
+
+function formatBucketTick(iso: string, period: OverviewPeriod, locale: "fr" | "en"): string {
+  const d = new Date(iso);
+  if (period === "7d" || period === "30d") {
+    return new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", {
+      day: "2-digit",
+      month: "short",
+      timeZone: "UTC",
+    }).format(d);
+  }
+  return new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", {
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZone: "UTC",
+  }).format(d);
+}
+
+export function OverviewView({
+  api,
+  context,
+  refreshSignal,
+  onNavigate,
+  onAccessDoubt,
+  onPendingApprovalsCount,
+}: {
+  api: HumanApiClient;
+  context: HumanContext;
+  refreshSignal: number;
+  onNavigate: (view: string) => void;
+  onAccessDoubt: () => void;
+  onPendingApprovalsCount?: (count: number) => void;
+}) {
+  const { t, locale } = useI18n();
+  const [period, setPeriod] = useState<OverviewPeriod>("24h");
+  const [cadenceMs, setCadenceMs] = useState<number>(120000);
+  const [summary, setSummary] = useState<HumanSummary | null>(null);
+  const [trends, setTrends] = useState<JournalTrends | null>(null);
+  const [telemetry, setTelemetry] = useState<GuardTelemetry | null>(null);
+  const [pendingCount, setPendingCount] = useState<number | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const canSummary = can(context, "summary_read");
+  const canTrends = can(context, "journal_trends_read");
+  const canApprovals = can(context, "launch_approve");
+  const isAdmin = context.mode === "administration";
+
+  const loadData = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setError(null);
+    if (!summary) setLoading(true);
+
+    // Parallel fetches — eliminates request waterfalls (react-best-practices: async-parallel)
+    const [summaryRes, trendsRes, telemetryRes, approvalsRes] = await Promise.allSettled([
+      canSummary ? api.summary(PERIOD_TO_SUMMARY[period], controller.signal) : Promise.resolve(null),
+      canTrends ? api.journalTrends(PERIOD_TO_TREND[period], controller.signal) : Promise.resolve(null),
+      canSummary ? api.guardTelemetry(PERIOD_TO_GUARD[period], controller.signal) : Promise.resolve(null),
+      canApprovals ? api.pendingApprovals(controller.signal) : Promise.resolve(null),
+    ]);
+
+    if (controller.signal.aborted) return;
+
+    if (summaryRes.status === "fulfilled") {
+      setSummary(summaryRes.value);
+    } else if (!(summaryRes.reason instanceof HumanSuperseded)) {
+      if (summaryRes.reason instanceof HumanApiError && summaryRes.reason.status === 403) {
+        setSummary(null);
+        setTrends(null);
+        setTelemetry(null);
+        setPendingCount(null);
+        onPendingApprovalsCount?.(0);
+        onAccessDoubt();
+        setLoading(false);
+        return;
+      }
+      setError(summaryRes.reason instanceof Error ? summaryRes.reason.message : t("unavailable"));
+    }
+
+    if (trendsRes.status === "fulfilled") {
+      setTrends(trendsRes.value);
+    } else if (!(trendsRes.reason instanceof HumanSuperseded)) {
+      setTrends(null);
+    }
+
+    if (telemetryRes.status === "fulfilled") {
+      setTelemetry(telemetryRes.value);
+    } else if (!(telemetryRes.reason instanceof HumanSuperseded)) {
+      setTelemetry(null);
+    }
+
+    if (approvalsRes.status === "fulfilled") {
+      if (approvalsRes.value) {
+        const pending = approvalsRes.value.items.filter((i) => i.status === "pending").length;
+        setPendingCount(pending);
+        onPendingApprovalsCount?.(pending);
+      } else {
+        setPendingCount(null);
+        onPendingApprovalsCount?.(0);
+      }
+    } else if (!(approvalsRes.reason instanceof HumanSuperseded)) {
+      setPendingCount(null);
+      onPendingApprovalsCount?.(0);
+    }
+
+    setLoading(false);
+  }, [api, canApprovals, canSummary, canTrends, onAccessDoubt, onPendingApprovalsCount, period, summary, t]);
+
+  useEffect(() => {
+    void loadData();
+    return () => abortRef.current?.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [context.id, period, refreshSignal]);
+
+  useEffect(() => {
+    if (cadenceMs <= 0 || api.readBudgetStopped) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") void loadData();
+    }, cadenceMs);
+    return () => clearInterval(timer);
+  }, [cadenceMs, api.readBudgetStopped, loadData]);
+
+  // Derive verdict breakdown (prefer GuardPort v1.1 real telemetry if served, else audited summary decisions)
+  const verdictData = useMemo(() => {
+    if (telemetry) {
+      return {
+        allow: telemetry.verdicts.allow,
+        deny: telemetry.verdicts.deny,
+        requireApproval: telemetry.verdicts.require_approval,
+      };
+    }
+    const sec = summary?.sections.decisions;
+    if (sec?.status === "ready") {
+      return {
+        allow: Number(sec.data.by_outcome.allow ?? "0"),
+        deny: Number(sec.data.by_outcome.deny ?? "0"),
+        requireApproval: 0,
+        review: Number(sec.data.by_outcome.review ?? "0"),
+      };
+    }
+    return { allow: 0, deny: 0, requireApproval: 0 };
+  }, [summary, telemetry]);
+
+  const totalVerdicts = verdictData.allow + verdictData.deny + verdictData.requireApproval + (verdictData.review ?? 0);
+
+  // Build trend points for Recharts ComposedChart
+  const activityPoints = useMemo<ActivityLatencyPoint[]>(() => {
+    if (telemetry && telemetry.buckets.length > 0) {
+      return telemetry.buckets.map((b) => ({
+        label: formatBucketTick(b.start_at, period, locale),
+        rangeLabel: `${formatBucketTick(b.start_at, period, locale)} – ${formatBucketTick(b.end_at, period, locale)} UTC`,
+        allow: b.allow,
+        deny: b.deny,
+        review: b.require_approval,
+        p50Ms: b.p50_ms,
+        p95Ms: b.p95_ms,
+      }));
+    }
+    if (trends && trends.buckets.length > 0) {
+      return trends.buckets.map((b) => ({
+        label: formatBucketTick(b.start_at, period, locale),
+        rangeLabel: `${formatBucketTick(b.start_at, period, locale)} – ${formatBucketTick(b.end_at, period, locale)} UTC`,
+        allow: b.counts?.allow ?? 0,
+        deny: b.counts?.deny ?? 0,
+        review: b.counts?.review ?? 0,
+        unspecified: b.counts?.unspecified ?? 0,
+        indeterminate: b.counts === null,
+      }));
+    }
+    return [];
+  }, [locale, period, telemetry, trends]);
+
+  // Authorized summary sections only — zero gray "Non accordé" overload!
+  const workersSec = summary?.sections.workers.status === "ready" ? summary.sections.workers.data : null;
+  const brokersSec = summary?.sections.brokers.status === "ready" ? summary.sections.brokers.data : null;
+  const quotaSec = summary?.sections.quota.status === "ready" ? summary.sections.quota.data : null;
+  const resourcesSec = summary?.sections.resources.status === "ready" ? summary.sections.resources.data : null;
+  const membershipsSec = summary?.sections.memberships.status === "ready" ? summary.sections.memberships.data : null;
+  const attentionSec = summary?.sections.attention.status === "ready" ? summary.sections.attention.data : null;
+
+  const totalResources = useMemo(() => {
+    if (!resourcesSec) return null;
+    return Object.values(resourcesSec.by_kind).reduce((acc, v) => acc + BigInt(v), 0n);
+  }, [resourcesSec]);
+
+  const activeWorkersCount = useMemo(() => {
+    if (!workersSec) return null;
+    return ["reserved", "preparing", "created", "start_issued", "running", "stopping"].reduce(
+      (acc, k) => acc + BigInt(workersSec.by_state[k] ?? "0"),
+      0n,
+    );
+  }, [workersSec]);
+
+  const activeBrokersCount = useMemo(() => {
+    if (!brokersSec) return null;
+    return BigInt(brokersSec.by_state.current ?? "0");
+  }, [brokersSec]);
+
+  const tenantLabel = humanTenantName(context, locale);
+
+  return (
+    <div className="space-y-6">
+      {/* Page Header */}
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[var(--ink)]">
+              {isAdmin ? t("overviewAdminTitle") : t("overviewPersonalTitle")}
+            </h1>
+            <Badge tone={isAdmin ? "indigo" : "neutral"}>{tenantLabel}</Badge>
+          </div>
+          <p className="mt-1 text-sm text-[var(--ink-secondary)]">
+            {isAdmin ? t("overviewAdminSub") : t("overviewPersonalSub")}
+          </p>
+        </div>
+
+        {/* Single unified toolbar: Period pills + Auto-refresh cadence */}
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="group"
+            aria-label={t("periodLabel")}
+            className="inline-flex rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-xs)]"
+          >
+            {(["1h", "24h", "7d", "30d"] as const).map((win) => (
+              <button
+                key={win}
+                type="button"
+                aria-pressed={period === win}
+                onClick={() => setPeriod(win)}
+                className={cn(
+                  "rounded-lg px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer",
+                  period === win
+                    ? "bg-[var(--primary)] text-[var(--primary-ink)]"
+                    : "text-[var(--ink-secondary)] hover:text-[var(--ink)]",
+                )}
+              >
+                {win === "7d" && locale === "fr" ? "7j" : win === "30d" && locale === "fr" ? "30j" : win}
+              </button>
+            ))}
+          </div>
+
+          <RadixSelect
+            value={String(cadenceMs)}
+            onValueChange={(v) => setCadenceMs(Number(v))}
+            ariaLabel={t("autoRefresh")}
+            placeholder={t("autoRefresh")}
+            className="h-9 text-xs"
+            options={[
+              { value: "30000", label: `${t("autoRefresh")} · ${t("every30s")}` },
+              { value: "120000", label: `${t("autoRefresh")} · ${t("every2m")}` },
+              { value: "0", label: t("manual") },
+            ]}
+          />
+        </div>
+      </div>
+
+      {/* Freshness / Authority / Provenance Status Strip (zero raw UUIDs!) */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-xs">
+        <div className="flex flex-wrap items-center gap-3">
+          {summary ? (
+            <Badge tone={error ? "amber" : "emerald"} dot>
+              {error ? t("staleWarning") : t("snapshotVerified")}
+            </Badge>
+          ) : null}
+          {summary ? (
+            <span className="inline-flex items-center gap-1.5 text-[var(--ink-muted)]">
+              <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+              <RelativeTime iso={summary.evaluated_at} />
+            </span>
+          ) : null}
+          {workersSec?.runtime_inventory === "unknown" ? (
+            <span className="hidden md:inline text-[var(--ink-muted)]">· {t("runtimeInventoryUnknown")}</span>
+          ) : null}
+        </div>
+
+        <div className="flex items-center gap-2">
+          {summary ? (
+            <TechDetailsButton
+              label={t("techDetailsShort")}
+              entries={[
+                { label: "Tenant ID", value: context.tenant_id },
+                { label: "Organization Scope", value: context.organization_scope },
+                { label: "Read Receipt Request ID", value: summary.read_receipt.request_id },
+                { label: "Audit Event ID", value: summary.read_receipt.audit_event_id },
+                { label: "Authorization Version", value: summary.authorization_version },
+                ...(telemetry
+                  ? [{ label: "Telemetry Receipt ID", value: telemetry.read_receipt.request_id }]
+                  : []),
+              ]}
+            />
+          ) : null}
+        </div>
+      </div>
+
+      {error && !summary ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--rose-border)] bg-[var(--rose-bg)] px-5 py-4 text-sm text-[var(--rose-ink)]"
+        >
+          <span>{error}</span>
+          <Button variant="secondary" size="sm" onClick={() => void loadData()}>
+            {t("retry")}
+          </Button>
+        </div>
+      ) : null}
+
+      {api.readBudgetStopped ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--amber-border)] bg-[var(--amber-bg)] px-5 py-3 text-xs text-[var(--amber-ink)]">
+          <span>{t("budgetStopped")}</span>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              api.allowReadAfterOperatorAction();
+              void loadData();
+            }}
+          >
+            {t("operatorRetry")}
+          </Button>
+        </div>
+      ) : null}
+
+      {/* Smart KPI Row — Disciplined 4-card max symmetrical row (zero orphan gaps!) */}
+      {loading && !summary ? (
+        <KpiGridSkeleton count={4} />
+      ) : (
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          {(() => {
+            const cards: ReactNode[] = [];
+            cards.push(
+              <KpiCard
+                key="decisions"
+                label={t("decisionsTotal")}
+                value={totalVerdicts.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")}
+                sublabel={
+                  verdictData.deny > 0
+                    ? `${verdictData.allow.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")} ${t("allow").toLowerCase()} · ${verdictData.deny.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")} ${t("deny").toLowerCase()}`
+                    : `${verdictData.allow.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")} ${t("allow").toLowerCase()}`
+                }
+                icon={<ShieldCheck className="h-4 w-4" />}
+                tone={verdictData.deny > 0 ? "amber" : "emerald"}
+                onClick={() => onNavigate("journal")}
+              />,
+            );
+            if (telemetry?.latency_ms.p95 != null) {
+              cards.push(
+                <KpiCard
+                  key="latency"
+                  label={t("latencyP95")}
+                  value={`${telemetry.latency_ms.p95.toFixed(1)} ms`}
+                  sublabel={
+                    telemetry.latency_ms.p50 != null
+                      ? `p50 ${telemetry.latency_ms.p50.toFixed(1)} ms · ${telemetry.latency_ms.samples.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")} ${locale === "fr" ? "mesures" : "samples"}`
+                      : `${telemetry.latency_ms.samples.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")} ${locale === "fr" ? "mesures" : "samples"}`
+                  }
+                  icon={<Gauge className="h-4 w-4" />}
+                  tone={telemetry.latency_ms.p95 > 250 ? "amber" : "emerald"}
+                />,
+              );
+            }
+            if (can(context, "launch_approve") && pendingCount !== null) {
+              cards.push(
+                <KpiCard
+                  key="approvals"
+                  label={t("pendingApprovals")}
+                  value={pendingCount.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")}
+                  sublabel={pendingCount > 0 ? t("requireApproval") : t("noApprovalsTitle")}
+                  icon={<AlertTriangle className="h-4 w-4" />}
+                  tone={pendingCount > 0 ? "amber" : "emerald"}
+                  onClick={() => onNavigate("approvals")}
+                />,
+              );
+            }
+            if (telemetry) {
+              cards.push(
+                <KpiCard
+                  key="egress"
+                  label={t("egressBlocked")}
+                  value={telemetry.egress.blocked_count.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")}
+                  sublabel={`${telemetry.kill_switches.active_count} ${t("activeKillSwitches").toLowerCase()}`}
+                  icon={<GlobeLock className="h-4 w-4" />}
+                  tone={telemetry.egress.blocked_count > 0 || telemetry.kill_switches.active_count > 0 ? "rose" : "neutral"}
+                  onClick={can(context, "egress_policies_read") ? () => onNavigate("egress") : undefined}
+                />,
+              );
+            }
+            if (cards.length < 4 && workersSec && activeWorkersCount !== null) {
+              cards.push(
+                <KpiCard
+                  key="workers"
+                  label={t("workers")}
+                  value={grouped(activeWorkersCount.toString())}
+                  sublabel={
+                    activeBrokersCount !== null
+                      ? `${grouped(activeBrokersCount.toString())} ${t("brokers").toLowerCase()}`
+                      : `${grouped(workersSec.quota_held)} quota`
+                  }
+                  icon={<Cpu className="h-4 w-4" />}
+                  onClick={() => onNavigate("supervision")}
+                />,
+              );
+            }
+            if (cards.length < 4 && membershipsSec) {
+              cards.push(
+                <KpiCard
+                  key="users"
+                  label={t("usersActive")}
+                  value={grouped(membershipsSec.by_state.active ?? "0")}
+                  sublabel={`${grouped(membershipsSec.by_state.inactive ?? "0")} ${t("inactive").toLowerCase()}`}
+                  icon={<Users className="h-4 w-4" />}
+                  onClick={() => onNavigate("memberships")}
+                />,
+              );
+            }
+            if (cards.length < 4 && resourcesSec && totalResources !== null) {
+              cards.push(
+                <KpiCard
+                  key="resources"
+                  label={t("sessionsAndResources")}
+                  value={grouped(totalResources.toString())}
+                  sublabel={`${grouped(resourcesSec.by_kind.session ?? "0")} sessions · ${grouped(resourcesSec.by_kind.agent ?? "0")} agents`}
+                  icon={<Layers className="h-4 w-4" />}
+                  onClick={() => onNavigate(context.mode === "personal" ? "sessions" : "supervision")}
+                />,
+              );
+            }
+            return cards.slice(0, 4);
+          })()}
+        </div>
+      )}
+
+      {/* Charts Row: Verdict Distribution + Activity & Latency Trend */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        <Card className="lg:col-span-5 flex flex-col">
+          <CardHeader
+            title={t("verdictDistribution")}
+            subtitle={t("verdictDistributionSub")}
+            icon={<ShieldCheck className="h-4 w-4" />}
+            action={
+              <Button variant="ghost" size="sm" onClick={() => onNavigate("journal")}>
+                <span>{t("openView")}</span>
+                <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </Button>
+            }
+          />
+          <div className="px-5 pb-5 flex-1 flex items-center">
+            {loading && !summary ? (
+              <Skeleton className="h-44 w-full" />
+            ) : (
+              <div className="w-full">
+                <VerdictDistributionChart data={verdictData} />
+              </div>
+            )}
+          </div>
+        </Card>
+
+        <Card className="lg:col-span-7 flex flex-col">
+          <CardHeader
+            title={telemetry ? t("activityLatencyTitle") : t("activityOnlyTitle")}
+            subtitle={telemetry ? t("activityLatencySub") : t("activityOnlySub")}
+            icon={<Activity className="h-4 w-4" />}
+          />
+          <div className="px-5 pb-5 flex-1">
+            {loading && activityPoints.length === 0 ? (
+              <Skeleton className="h-56 w-full" />
+            ) : activityPoints.length > 0 ? (
+              <ActivityLatencyChart points={activityPoints} showLatency={telemetry !== null} />
+            ) : (
+              <div className="flex h-56 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border)] bg-[var(--bg-subtle)]/40 text-center px-4">
+                <Activity className="h-6 w-6 text-[var(--ink-muted)]" aria-hidden="true" />
+                <p className="mt-2 text-xs text-[var(--ink-muted)]">{t("noEventsTitle")}</p>
+              </div>
+            )}
+          </div>
+        </Card>
+      </div>
+
+      {/* Conditional Secondary Dataviz Row: Quotas Gauges + Egress/Kill-Switch + Attention */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        {quotaSec ? (
+          <Card className={cn(telemetry ? "lg:col-span-6" : "lg:col-span-7")}>
+            <CardHeader
+              title={t("quotasTitle")}
+              subtitle={t("quotasSub")}
+              icon={<Gauge className="h-4 w-4" />}
+              action={<Badge tone="neutral">{t("notBillable")}</Badge>}
+            />
+            <div className="px-5 pb-5">
+              <QuotaGaugeChart quota={quotaSec} />
+            </div>
+          </Card>
+        ) : null}
+
+        {telemetry ? (
+          <Card className={cn(quotaSec ? "lg:col-span-6" : attentionSec ? "lg:col-span-7" : "lg:col-span-12")}>
+            <CardHeader
+              title={t("egressKillSwitchTitle")}
+              subtitle={t("egressKillSwitchSub")}
+              icon={<GlobeLock className="h-4 w-4" />}
+              action={
+                can(context, "egress_policies_read") ? (
+                  <Button variant="ghost" size="sm" onClick={() => onNavigate("egress")}>
+                    <span>{t("openView")}</span>
+                    <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </Button>
+                ) : undefined
+              }
+            />
+            <div className="px-5 pb-5">
+              <EgressKillSwitchPanel telemetry={telemetry} />
+            </div>
+          </Card>
+        ) : null}
+
+        {attentionSec ? (
+          <Card className={cn(quotaSec && telemetry ? "lg:col-span-12" : quotaSec || telemetry ? "lg:col-span-5" : "lg:col-span-12")}>
+            <CardHeader
+              title={t("attentionTitle")}
+              icon={<AlertTriangle className="h-4 w-4" />}
+              action={
+                <Badge tone={attentionSec.items.length > 0 ? "amber" : "emerald"}>
+                  {attentionSec.items.length}
+                </Badge>
+              }
+            />
+            <div className="px-5 pb-5">
+              {attentionSec.items.length === 0 ? (
+                <div className="flex items-center gap-3 rounded-xl border border-[var(--emerald-border)] bg-[var(--emerald-bg)]/60 px-4 py-3 text-xs text-[var(--emerald-ink)]">
+                  <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>{t("attentionEmpty")}</span>
+                </div>
+              ) : (
+                <ul className="divide-y divide-[var(--border)] rounded-xl border border-[var(--border)]">
+                  {attentionSec.items.slice(0, 6).map((item, i) => (
+                    <li
+                      key={`${item.kind}-${item.subject_id}-${i}`}
+                      className="flex items-center justify-between gap-3 px-4 py-3 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-medium text-[var(--ink)]">{item.kind.replace(/_/g, " ")}</p>
+                        <p className="text-[var(--ink-muted)]">
+                          {item.subject_kind === "worker" ? "Worker" : "Broker"} #{i + 1}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <RelativeTime iso={item.at} className="text-[var(--ink-muted)]" />
+                        <Button variant="ghost" size="sm" onClick={() => onNavigate("supervision")}>
+                          {t("inspect")}
+                        </Button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </Card>
+        ) : null}
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,674 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  CheckCircle2,
+  ChevronDown,
+  MessageSquare,
+  OctagonX,
+  Play,
+  RefreshCw,
+  Send,
+  Sparkles,
+  Terminal,
+} from "lucide-react";
+import type { HumanApiClient } from "../human-api.ts";
+import { HumanSuperseded } from "../human-api.ts";
+import type { HumanContext, HumanResource, Principal } from "../human-model.ts";
+import {
+  SESSION_PREPARE_TTL_MS,
+  sessionLaunchOffers,
+  type SessionLaunchReceipt,
+  type SessionLaunchTarget,
+  type SessionPrepareReceipt,
+} from "../session-launch-model.ts";
+import {
+  DELIVERY_STEP_TEXT,
+  SESSION_MESSAGE_CONTENT_BYTES,
+  isNonNilCanonicalUuid,
+  messageContentProblem,
+  sessionMessageAvailable,
+  type SessionConversationViewV1,
+  type SessionMessageReceipt,
+} from "../session-message-model.ts";
+import { sessionStopAvailable } from "../delegation-model.ts";
+import { humanPrincipalName, humanResourceLabel } from "../human-display.ts";
+import { useI18n } from "../i18n/index.tsx";
+import { Card, CardHeader } from "../ui/Card.tsx";
+import { Badge } from "../ui/Badge.tsx";
+import { Button } from "../ui/Button.tsx";
+import { ConfirmDialog } from "../ui/Dialog.tsx";
+import { EmptyState } from "../ui/EmptyState.tsx";
+import { RadixSelect, ToggleSwitch } from "../ui/RadixPrimitives.tsx";
+import { RelativeTime } from "../ui/RelativeTime.tsx";
+import { TechDetailsInline } from "../ui/TechDetailsDrawer.tsx";
+import { useToast } from "../ui/Toast.tsx";
+import { cn } from "../ui/cn.ts";
+
+const CONVERSATION_STAGES = [
+  "queued",
+  "emission_authorized",
+  "transmitted",
+  "acknowledged",
+  "turn_result",
+] as const;
+
+export function SessionsView({
+  api,
+  context,
+  principal,
+  refreshSignal,
+}: {
+  api: HumanApiClient;
+  context: HumanContext;
+  principal: Principal;
+  refreshSignal: number;
+}) {
+  const { t, locale } = useI18n();
+  const toast = useToast();
+  const offers = sessionLaunchOffers(context);
+  const canMessage = sessionMessageAvailable(context);
+
+  // Targets & Launch Journey state
+  const [targets, setTargets] = useState<SessionLaunchTarget[]>([]);
+  const [targetsLoading, setTargetsLoading] = useState(false);
+  const [selectedTargetId, setSelectedTargetId] = useState("");
+  const [useConversation, setUseConversation] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [manualTargetId, setManualTargetId] = useState("");
+  const [manualRevision, setManualRevision] = useState("");
+  const [prepareReceipt, setPrepareReceipt] = useState<SessionPrepareReceipt | null>(null);
+  const [launchReceipt, setLaunchReceipt] = useState<SessionLaunchReceipt | null>(null);
+  const [launchBusy, setLaunchBusy] = useState(false);
+  const [launchError, setLaunchError] = useState<string | null>(null);
+
+  // Active sessions & Conversation state
+  const [sessions, setSessions] = useState<HumanResource[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(true);
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [conversation, setConversation] = useState<SessionConversationViewV1 | null>(null);
+  const [convLoading, setConvLoading] = useState(false);
+  const [convError, setConvError] = useState<string | null>(null);
+  const [draft, setDraft] = useState("");
+  const [sendingMsg, setSendingMsg] = useState(false);
+  const [lastReceipt, setLastReceipt] = useState<SessionMessageReceipt | null>(null);
+
+  // STOP confirmation dialog
+  const [stopTarget, setStopTarget] = useState<{ sessionId: string; label: string } | null>(null);
+  const [stopping, setStopping] = useState(false);
+
+  const abortRef = useRef<AbortController | null>(null);
+
+  const selectedTarget = useMemo(
+    () => targets.find((tg) => tg.launch_target_id === selectedTargetId) ?? null,
+    [selectedTargetId, targets],
+  );
+
+  const loadTargetsAndSessions = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setSessionsLoading(true);
+    if (offers.prepare && context.mode === "personal") setTargetsLoading(true);
+
+    const [targetsRes, resourcesRes] = await Promise.allSettled([
+      offers.prepare && context.mode === "personal"
+        ? api.sessionTargets(null, controller.signal)
+        : Promise.resolve(null),
+      api.resources(null, controller.signal, 50),
+    ]);
+
+    if (controller.signal.aborted) return;
+
+    if (targetsRes.status === "fulfilled" && targetsRes.value) {
+      setTargets(targetsRes.value.items);
+    }
+    if (resourcesRes.status === "fulfilled" && resourcesRes.value) {
+      const onlySessions = resourcesRes.value.items.filter((r) => r.resource.kind === "session");
+      setSessions(onlySessions);
+      setSelectedSessionId((prev) =>
+        prev && onlySessions.some((s) => s.resource.resource_id === prev)
+          ? prev
+          : onlySessions[0]?.resource.resource_id ?? prev,
+      );
+    }
+    setTargetsLoading(false);
+    setSessionsLoading(false);
+  }, [api, context.mode, offers.prepare]);
+
+  useEffect(() => {
+    void loadTargetsAndSessions();
+    return () => abortRef.current?.abort();
+  }, [loadTargetsAndSessions, refreshSignal]);
+
+  const loadConversation = useCallback(
+    async (sessionId: string) => {
+      if (!canMessage || !isNonNilCanonicalUuid(sessionId)) {
+        setConversation(null);
+        return;
+      }
+      setConvLoading(true);
+      setConvError(null);
+      try {
+        const view = await api.sessionConversation(sessionId);
+        setConversation(view);
+      } catch (err) {
+        if (err instanceof HumanSuperseded) return;
+        setConversation(null);
+        setConvError(err instanceof Error ? err.message : t("unavailable"));
+      } finally {
+        setConvLoading(false);
+      }
+    },
+    [api, canMessage, t],
+  );
+
+  useEffect(() => {
+    if (selectedSessionId) void loadConversation(selectedSessionId);
+    else setConversation(null);
+  }, [loadConversation, selectedSessionId]);
+
+  const handlePrepare = async () => {
+    const targetId = showAdvanced && manualTargetId.trim() ? manualTargetId.trim() : selectedTargetId;
+    const revStr =
+      showAdvanced && manualRevision.trim()
+        ? manualRevision.trim()
+        : selectedTarget?.revision ?? "";
+    if (!targetId || !revStr || launchBusy) return;
+    setLaunchBusy(true);
+    setLaunchError(null);
+    try {
+      const expiresAt = new Date(Date.now() + SESSION_PREPARE_TTL_MS).toISOString();
+      const receipt = await api.sessionPrepare({
+        version: 1,
+        operation_id: crypto.randomUUID(),
+        launch_target_id: targetId,
+        expected_target_revision: BigInt(revStr),
+        expires_at: expiresAt,
+        ...(useConversation && selectedTarget?.conversation ? { conversation: selectedTarget.conversation } : {}),
+      });
+      setPrepareReceipt(receipt);
+      toast.success(locale === "fr" ? "Préparation validée par le contrôle." : "Session preparation validated.");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t("unavailable");
+      setLaunchError(msg);
+      toast.error(msg);
+    } finally {
+      setLaunchBusy(false);
+    }
+  };
+
+  const handleLaunch = async () => {
+    if (!prepareReceipt || launchBusy) return;
+    setLaunchBusy(true);
+    setLaunchError(null);
+    try {
+      const receipt = await api.sessionLaunch({
+        version: 1,
+        operation_id: crypto.randomUUID(),
+        preparation_operation_id: prepareReceipt.operation_id,
+        launch_target_id: prepareReceipt.launch_target_id,
+        expected_target_revision: prepareReceipt.target_revision,
+        preparation_input_hash: prepareReceipt.input_hash,
+      });
+      setLaunchReceipt(receipt);
+      setSelectedSessionId(receipt.session_id);
+      toast.success(locale === "fr" ? "Session lancée et auditée." : "Session launched and audited.");
+      void loadTargetsAndSessions();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t("unavailable");
+      setLaunchError(msg);
+      toast.error(msg);
+    } finally {
+      setLaunchBusy(false);
+    }
+  };
+
+  const handleSendMessage = async () => {
+    if (!conversation || conversation.status !== "active" || sendingMsg) return;
+    const problem = messageContentProblem(draft);
+    if (problem) {
+      toast.error(problem);
+      return;
+    }
+    setSendingMsg(true);
+    try {
+      const receipt = await api.sessionMessageSend({
+        version: 1,
+        operation_id: crypto.randomUUID(),
+        session_id: conversation.session_id,
+        expected_input_epoch: conversation.input_epoch,
+        content: draft,
+      });
+      setLastReceipt(receipt);
+      setDraft("");
+      toast.success(locale === "fr" ? "Consigne enregistrée dans l’audit." : "Instruction recorded in audit.");
+      void loadConversation(conversation.session_id);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t("unavailable"));
+    } finally {
+      setSendingMsg(false);
+    }
+  };
+
+  const handleConfirmStop = async () => {
+    if (!stopTarget || stopping) return;
+    setStopping(true);
+    try {
+      await api.sessionStop(stopTarget.sessionId, crypto.randomUUID());
+      toast.success(t("stopSent"));
+      setStopTarget(null);
+      void loadTargetsAndSessions();
+      if (selectedSessionId === stopTarget.sessionId) void loadConversation(stopTarget.sessionId);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t("unavailable"));
+    } finally {
+      setStopping(false);
+    }
+  };
+
+  const activeStep = launchReceipt ? 2 : prepareReceipt ? 1 : 0;
+  const draftBytes = useMemo(() => new TextEncoder().encode(draft).length, [draft]);
+  const selectedSessionResource = useMemo(
+    () => sessions.find((s) => s.resource.resource_id === selectedSessionId) ?? null,
+    [selectedSessionId, sessions],
+  );
+  const canStopSelected =
+    selectedSessionResource !== null && sessionStopAvailable(context, selectedSessionResource, principal);
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[var(--ink)]">{t("sessionsTitle")}</h1>
+        <p className="mt-1 text-sm text-[var(--ink-secondary)]">{t("sessionsSub")}</p>
+      </div>
+
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+        {/* Left Column: Create New Session */}
+        <Card className="xl:col-span-5 flex flex-col">
+          <CardHeader
+            title={t("newSession")}
+            icon={<Sparkles className="h-4 w-4" />}
+            action={
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => void loadTargetsAndSessions()}
+                loading={targetsLoading}
+                aria-label={t("refresh")}
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              </Button>
+            }
+          />
+          <div className="px-5 pb-5 space-y-5 flex-1">
+            {/* Stepper */}
+            <ol className="grid grid-cols-3 gap-2" aria-label={t("newSession")}>
+              {[t("stepTarget"), t("stepPrepare"), t("stepLaunch")].map((stepLabel, idx) => {
+                const done = idx < activeStep || launchReceipt !== null;
+                const current = idx === activeStep && !launchReceipt;
+                return (
+                  <li
+                    key={stepLabel}
+                    aria-current={current ? "step" : undefined}
+                    className={cn(
+                      "rounded-xl border px-3 py-2 text-xs font-medium text-center transition-colors",
+                      current
+                        ? "border-transparent bg-[var(--accent)] text-[var(--accent-ink)] font-semibold"
+                        : done
+                          ? "border-[var(--emerald-border)] bg-[var(--emerald-bg)] text-[var(--emerald-ink)]"
+                          : "border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--ink-muted)]",
+                    )}
+                  >
+                    {stepLabel}
+                  </li>
+                );
+              })}
+            </ol>
+
+            {/* Target Picker */}
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <span className="block text-xs font-semibold text-[var(--ink)]">{t("chooseTarget")}</span>
+                <RadixSelect
+                  value={selectedTargetId}
+                  onValueChange={(val) => {
+                    setSelectedTargetId(val);
+                    setPrepareReceipt(null);
+                    setLaunchReceipt(null);
+                    setLaunchError(null);
+                  }}
+                  disabled={launchBusy || prepareReceipt !== null || targets.length === 0}
+                  placeholder={
+                    targetsLoading
+                      ? t("loading")
+                      : targets.length === 0
+                        ? locale === "fr"
+                          ? "Aucune cible disponible"
+                          : "No target available"
+                        : t("selectTargetPlaceholder")
+                  }
+                  ariaLabel={t("chooseTarget")}
+                  className="w-full"
+                  options={targets.map((tg, i) => ({
+                    value: tg.launch_target_id,
+                    label: tg.display_name || `${locale === "fr" ? "Cible autorisée" : "Authorized target"} #${i + 1}`,
+                    hint: `rev ${tg.revision}${tg.conversation ? " · Conversation v2" : ""}`,
+                  }))}
+                />
+              </div>
+
+              {selectedTarget?.conversation ? (
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/60 px-3.5 py-2.5">
+                  <div>
+                    <label htmlFor="conv-v2-switch" className="text-xs font-medium text-[var(--ink)] cursor-pointer">
+                      {t("enableConversation")}
+                    </label>
+                    <p className="text-[11px] text-[var(--ink-muted)]">
+                      {selectedTarget.conversation.profile} · {selectedTarget.conversation.protocol}
+                    </p>
+                  </div>
+                  <ToggleSwitch
+                    id="conv-v2-switch"
+                    checked={useConversation}
+                    onCheckedChange={setUseConversation}
+                    disabled={launchBusy || prepareReceipt !== null}
+                  />
+                </div>
+              ) : null}
+
+              {/* Advanced Manual Entry collapsed by default */}
+              <div className="border-t border-[var(--border)] pt-3">
+                <button
+                  type="button"
+                  onClick={() => setShowAdvanced((v) => !v)}
+                  aria-expanded={showAdvanced}
+                  className="flex w-full items-center justify-between text-xs font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
+                >
+                  <span>{t("advancedManualTarget")}</span>
+                  <ChevronDown className={cn("h-4 w-4 transition-transform", showAdvanced && "rotate-180")} aria-hidden="true" />
+                </button>
+                {showAdvanced ? (
+                  <div className="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      value={manualTargetId}
+                      onChange={(e) => setManualTargetId(e.target.value)}
+                      placeholder="Target UUID"
+                      className="sm:col-span-2 h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] px-3 text-xs font-mono text-[var(--ink)]"
+                    />
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={manualRevision}
+                      onChange={(e) => setManualRevision(e.target.value)}
+                      placeholder="Rev."
+                      className="h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] px-3 text-xs font-mono text-[var(--ink)]"
+                    />
+                  </div>
+                ) : null}
+              </div>
+            </div>
+
+            {launchError ? (
+              <div role="alert" className="rounded-xl border border-[var(--rose-border)] bg-[var(--rose-bg)] px-3.5 py-2.5 text-xs text-[var(--rose-ink)]">
+                {launchError}
+              </div>
+            ) : null}
+
+            {/* Prepared Receipt Confirmation Summary */}
+            {prepareReceipt && !launchReceipt ? (
+              <div className="rounded-xl border border-[var(--emerald-border)] bg-[var(--emerald-bg)]/50 p-4 space-y-2.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <Badge tone="emerald" dot>
+                    {locale === "fr" ? "Préparation prête" : "Preparation ready"}
+                  </Badge>
+                  <RelativeTime iso={prepareReceipt.expires_at} className="text-[var(--ink-muted)]" />
+                </div>
+                <p className="text-[var(--ink-secondary)]">
+                  {selectedTarget?.display_name ?? (locale === "fr" ? "Cible vérifiée" : "Verified target")} · rev{" "}
+                  {String(prepareReceipt.target_revision)}
+                  {prepareReceipt.conversation ? ` · ${prepareReceipt.conversation.protocol}` : ""}
+                </p>
+                <TechDetailsInline
+                  entries={[
+                    { label: "Preparation ID", value: prepareReceipt.preparation_id },
+                    { label: "Operation ID", value: prepareReceipt.operation_id },
+                    { label: "Input Hash (SHA-256)", value: prepareReceipt.input_hash },
+                    { label: "Audit Hash (SHA-256)", value: prepareReceipt.audit_hash },
+                    { label: "Target ID", value: prepareReceipt.launch_target_id },
+                  ]}
+                />
+              </div>
+            ) : null}
+
+            {launchReceipt ? (
+              <div className="rounded-xl border border-[var(--emerald-border)] bg-[var(--emerald-bg)] p-4 space-y-2.5 text-xs text-[var(--emerald-ink)]">
+                <div className="flex items-center gap-2 font-semibold">
+                  <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                  <span>{locale === "fr" ? "Lancement accepté par le contrôle" : "Launch accepted by control"}</span>
+                </div>
+                <TechDetailsInline
+                  entries={[
+                    { label: "Session ID", value: launchReceipt.session_id },
+                    { label: "Launch Operation ID", value: launchReceipt.operation_id },
+                    { label: "Audit Hash", value: launchReceipt.audit_hash },
+                  ]}
+                />
+              </div>
+            ) : null}
+
+            {/* Action Buttons */}
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {!prepareReceipt ? (
+                <Button
+                  variant="primary"
+                  loading={launchBusy}
+                  disabled={!offers.prepare || (!selectedTargetId && !(manualTargetId.trim() && manualRevision.trim()))}
+                  onClick={() => void handlePrepare()}
+                >
+                  <Play className="h-4 w-4" aria-hidden="true" />
+                  <span>{t("prepareLaunch")}</span>
+                </Button>
+              ) : !launchReceipt ? (
+                <Button variant="accent" loading={launchBusy} disabled={!offers.launch} onClick={() => void handleLaunch()}>
+                  <Play className="h-4 w-4" aria-hidden="true" />
+                  <span>{t("confirmLaunch")}</span>
+                </Button>
+              ) : null}
+
+              {prepareReceipt || launchReceipt ? (
+                <Button
+                  variant="secondary"
+                  disabled={launchBusy}
+                  onClick={() => {
+                    setPrepareReceipt(null);
+                    setLaunchReceipt(null);
+                    setLaunchError(null);
+                  }}
+                >
+                  {t("reset")}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        </Card>
+
+        {/* Right Column: Active Sessions + Conversation v2 Command Deck + Kill-Switch */}
+        <Card className="xl:col-span-7 flex flex-col">
+          <CardHeader
+            title={t("conversationChannel")}
+            subtitle={t("deliveryNotExecuted")}
+            icon={<MessageSquare className="h-4 w-4" />}
+            action={
+              selectedSessionId && canStopSelected ? (
+                <Button
+                  variant="danger"
+                  size="sm"
+                  onClick={() => {
+                    const idx = sessions.findIndex((s) => s.resource.resource_id === selectedSessionId);
+                    const lbl = selectedSessionResource
+                      ? humanResourceLabel(selectedSessionResource, Math.max(0, idx), locale)
+                      : "Session";
+                    setStopTarget({ sessionId: selectedSessionId, label: lbl });
+                  }}
+                >
+                  <OctagonX className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{t("stopSession")}</span>
+                </Button>
+              ) : null
+            }
+          />
+
+          <div className="px-5 pb-5 space-y-5 flex-1">
+            {/* Active Sessions Selector */}
+            {sessionsLoading ? (
+              <p className="text-xs text-[var(--ink-muted)]">{t("loading")}</p>
+            ) : sessions.length === 0 ? (
+              <EmptyState
+                icon={<Terminal className="h-6 w-6" />}
+                title={t("noSessionsTitle")}
+                description={t("noSessionsDesc")}
+              />
+            ) : (
+              <div className="space-y-4">
+                <div className="flex flex-wrap gap-2">
+                  {sessions.map((s, idx) => {
+                    const id = s.resource.resource_id;
+                    const active = id === selectedSessionId;
+                    const label = humanResourceLabel(s, idx, locale);
+                    const ownerName = humanPrincipalName(s.owner, {
+                      displayName: s.owner_display_name,
+                      locale,
+                    });
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => setSelectedSessionId(id)}
+                        className={cn(
+                          "inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium transition-colors cursor-pointer",
+                          active
+                            ? "border-transparent bg-[var(--primary)] text-[var(--primary-ink)]"
+                            : "border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink)]",
+                        )}
+                      >
+                        <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{label}</span>
+                        <span className="opacity-70">· {ownerName}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Conversation v2 5-Node Protocol Stepper */}
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/50 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Badge tone={conversation?.status === "active" ? "emerald" : "neutral"} dot>
+                        {conversation ? conversation.status : convLoading ? t("loading") : "v2"}
+                      </Badge>
+                      {conversation?.provider ? (
+                        <span className="text-xs text-[var(--ink-secondary)]">
+                          {conversation.provider} · {conversation.protocol}
+                        </span>
+                      ) : null}
+                    </div>
+                    {conversation?.expires_at ? (
+                      <span className="text-xs text-[var(--ink-muted)]">
+                        {t("expiresAt")}: <RelativeTime iso={conversation.expires_at} />
+                      </span>
+                    ) : null}
+                  </div>
+
+                  {/* Horizontal 5-node tracker */}
+                  <ol className="grid grid-cols-5 gap-1.5 pt-1">
+                    {CONVERSATION_STAGES.map((stage, i) => {
+                      const latestSteps = conversation?.messages?.at(-1)?.steps ?? [];
+                      const reached = latestSteps.some((st) => st.state === stage);
+                      return (
+                        <li
+                          key={stage}
+                          className={cn(
+                            "rounded-lg border px-2 py-2 text-center text-[11px] font-medium",
+                            reached
+                              ? "border-[var(--emerald-border)] bg-[var(--emerald-bg)] text-[var(--emerald-ink)]"
+                              : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-muted)]",
+                          )}
+                        >
+                          <span className="block text-[10px] opacity-70">{i + 1}</span>
+                          <span className="block truncate">{DELIVERY_STEP_TEXT[stage]}</span>
+                        </li>
+                      );
+                    })}
+                  </ol>
+                </div>
+
+                {convError ? (
+                  <p className="text-xs text-[var(--ink-muted)]">{convError}</p>
+                ) : null}
+
+                {/* Instruction Composer */}
+                {canMessage && conversation?.status === "active" ? (
+                  <div className="space-y-2.5">
+                    <textarea
+                      rows={3}
+                      value={draft}
+                      onChange={(e) => setDraft(e.target.value)}
+                      placeholder={t("instructionPlaceholder")}
+                      className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg)] p-3 text-sm text-[var(--ink)] placeholder:text-[var(--ink-muted)] resize-y"
+                    />
+                    <div className="flex items-center justify-between gap-3">
+                      <span
+                        className={cn(
+                          "text-xs tabular-nums",
+                          draftBytes > SESSION_MESSAGE_CONTENT_BYTES
+                            ? "text-[var(--rose-ink)] font-semibold"
+                            : "text-[var(--ink-muted)]",
+                        )}
+                      >
+                        {draftBytes.toLocaleString()} / {SESSION_MESSAGE_CONTENT_BYTES.toLocaleString()} B UTF-8
+                      </span>
+                      <Button
+                        variant="accent"
+                        loading={sendingMsg}
+                        disabled={!draft.trim() || draftBytes > SESSION_MESSAGE_CONTENT_BYTES}
+                        onClick={() => void handleSendMessage()}
+                      >
+                        <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{t("sendInstruction")}</span>
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
+
+                {selectedSessionId ? (
+                  <TechDetailsInline
+                    entries={[
+                      { label: "Session ID", value: selectedSessionId },
+                      ...(lastReceipt
+                        ? [
+                            { label: "Last Message ID", value: lastReceipt.message_id },
+                            { label: "Audit Hash", value: lastReceipt.audit_hash },
+                          ]
+                        : []),
+                    ]}
+                  />
+                ) : null}
+              </div>
+            )}
+          </div>
+        </Card>
+      </div>
+
+      <ConfirmDialog
+        open={stopTarget !== null}
+        onClose={() => setStopTarget(null)}
+        onConfirm={() => void handleConfirmStop()}
+        loading={stopping}
+        title={`${t("confirmStopTitle")} — ${stopTarget?.label ?? ""}`}
+        body={t("confirmStopBody")}
+        confirmLabel={t("stopSession")}
+        confirmVariant="danger"
+      />
+    </div>
+  );
+}
