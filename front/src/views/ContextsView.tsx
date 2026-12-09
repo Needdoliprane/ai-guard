@@ -57,7 +57,7 @@ export function ContextsView({
             {identity.display_name} · {t("chooseWorkspaceSub")}
           </p>
         </div>
-        <Button variant="secondary" size="sm" onClick={onRefreshIdentity} loading={loading}>
+        <Button variant="secondary" size="sm" onClick={onRefreshIdentity} loading={loading} data-testid="context-refresh-btn">
           <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
           {t("rereadAccess")}
         </Button>
@@ -72,7 +72,7 @@ export function ContextsView({
           const tenantLabel = humanTenantName(ctx, locale);
 
           return (
-            <Card key={ctx.id} className="p-5 flex flex-col justify-between gap-5">
+            <Card key={ctx.id} data-testid={`context-card-${ctx.mode}`} className="p-5 flex flex-col justify-between gap-5">
               <div className="space-y-3">
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-center gap-3 min-w-0">
@@ -138,6 +138,7 @@ export function ContextsView({
                 <Button
                   variant={isAdmin ? "primary" : "accent"}
                   disabled={expired}
+                  data-testid={`context-enter-${ctx.mode}`}
                   aria-label={
                     locale === "fr"
                       ? `Ouvrir ${isAdmin ? "administration" : "personnel"} · ${tenantLabel}`

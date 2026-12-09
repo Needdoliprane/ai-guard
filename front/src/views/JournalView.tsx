@@ -1,21 +1,29 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, FileText, Radio, Search } from "lucide-react";
+import { Activity, Download, FileSpreadsheet, FileText, Radio, Search } from "lucide-react";
 import type { HumanApiClient } from "../human-api.ts";
 import { HumanSuperseded } from "../human-api.ts";
 import type { HumanContext, HumanEvent } from "../human-model.ts";
 import { can } from "../access-model.ts";
 import type { JournalTrends, TrendWindow } from "../journal-trends-model.ts";
-import { humanEventKind, humanEventSource, humanGuardScopeLabel, humanResourceLabel } from "../human-display.ts";
+import {
+  humanEventKind,
+  humanEventSource,
+  humanGuardScopeLabel,
+  humanResourceLabel,
+  humanTenantName,
+} from "../human-display.ts";
+import { formatAuditEventsCsv, formatAuditEventsMarkdown } from "../export-format.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card, CardHeader } from "../ui/Card.tsx";
 import { Badge, type BadgeTone } from "../ui/Badge.tsx";
 import { Button } from "../ui/Button.tsx";
-import { NativeDialog } from "../ui/Dialog.tsx";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { TableSkeleton } from "../ui/Skeleton.tsx";
 import { RelativeTime } from "../ui/RelativeTime.tsx";
-import { TechDetailsInline } from "../ui/TechDetailsDrawer.tsx";
+import { DropdownMenu } from "../ui/RadixPrimitives.tsx";
+import { InspectionDrawer } from "../ui/InspectionDrawer.tsx";
 import { ActivityLatencyChart, type ActivityLatencyPoint } from "../components/charts/ActivityLatencyChart.tsx";
+import { useToast } from "../ui/Toast.tsx";
 import { cn } from "../ui/cn.ts";
 
 function decisionTone(d: HumanEvent["metadata"]["decision"]): BadgeTone {
@@ -23,6 +31,19 @@ function decisionTone(d: HumanEvent["metadata"]["decision"]): BadgeTone {
   if (d === "deny") return "rose";
   if (d === "review") return "amber";
   return "neutral";
+}
+
+function triggerFileDownload(content: string, filename: string, mimeType: string) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.rel = "noopener";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function JournalView({
@@ -35,6 +56,7 @@ export function JournalView({
   refreshSignal: number;
 }) {
   const { t, locale } = useI18n();
+  const toast = useToast();
   const canStream = can(context, "events_stream");
   const canTrends = can(context, "journal_trends_read");
 
@@ -46,7 +68,7 @@ export function JournalView({
   const [liveStatus, setLiveStatus] = useState<"connecting" | "live" | "retrying" | "off">("off");
   const [search, setSearch] = useState("");
   const [decisionFilter, setDecisionFilter] = useState<"all" | "allow" | "deny" | "review" | "none">("all");
-  const [selectedEvent, setSelectedEvent] = useState<HumanEvent | null>(null);
+  const [selectedEvent, setSelectedEvent] = useState<{ event: HumanEvent; index: number } | null>(null);
 
   const [trendWindow, setTrendWindow] = useState<TrendWindow>("1h");
   const [trends, setTrends] = useState<JournalTrends | null>(null);
@@ -188,8 +210,43 @@ export function JournalView({
     }));
   }, [locale, trendWindow, trends]);
 
+  const handleExportCsv = () => {
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const csv = formatAuditEventsCsv(filtered, locale);
+    triggerFileDownload(csv, `ai-guard-journal-${dateStamp}.csv`, "text/csv;charset=utf-8");
+    toast.success(locale === "fr" ? "Export CSV propre téléchargé." : "Clean CSV export downloaded.");
+  };
+
+  const handleExportMarkdown = () => {
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const filterParts = [
+      decisionFilter !== "all" ? `${t("decisionLabel")}: ${decisionFilter}` : "",
+      search.trim() ? `recherche: ${search.trim()}` : "",
+    ].filter(Boolean);
+    const md = formatAuditEventsMarkdown(filtered, {
+      locale,
+      workspaceName: humanTenantName(context, locale),
+      exportedAtIso: new Date().toISOString(),
+      filterSummary: filterParts.join(" · "),
+    });
+    triggerFileDownload(md, `ai-guard-journal-${dateStamp}.md`, "text/markdown;charset=utf-8");
+    toast.success(locale === "fr" ? "Export Markdown téléchargé." : "Markdown export downloaded.");
+  };
+
+  const decisionText = (d: HumanEvent["metadata"]["decision"]) =>
+    d === "allow"
+      ? t("verdictAllowSingle")
+      : d === "deny"
+        ? t("verdictDenySingle")
+        : d === "review"
+          ? t("review")
+          : t("unspecified");
+
+  const provenanceText = (p: HumanEvent["metadata"]["provenance"]) =>
+    p === "observed" ? t("observed") : p === "declared" ? t("declared") : t("inferred");
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-6" data-testid="journal-view">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
@@ -198,6 +255,7 @@ export function JournalView({
               tone={liveStatus === "live" ? "emerald" : liveStatus === "retrying" ? "amber" : "neutral"}
               dot
               pulse={liveStatus === "live"}
+              data-testid="journal-live-badge"
             >
               <Radio className="h-3 w-3" aria-hidden="true" />
               <span>
@@ -213,6 +271,45 @@ export function JournalView({
           </div>
           <p className="mt-1 text-sm text-[var(--ink-secondary)]">{t("journalSub")}</p>
         </div>
+
+        {/* Clean CSV & Markdown Export Dropdown (formula-injection safe, zero secrets) */}
+        <DropdownMenu.Root modal={false}>
+          <DropdownMenu.Trigger asChild>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={loading || filtered.length === 0}
+              data-testid="journal-export-menu"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t("exportMenu")}</span>
+            </Button>
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content
+              align="end"
+              sideOffset={6}
+              className="z-50 min-w-[210px] rounded-xl border border-[var(--border-strong)] bg-[var(--surface-raised)] p-1.5 shadow-[var(--shadow-md)]"
+            >
+              <DropdownMenu.Item
+                onSelect={handleExportCsv}
+                data-testid="journal-export-csv"
+                className="flex cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-xs text-[var(--ink)] outline-none data-[highlighted]:bg-[var(--surface-hover)]"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5 text-[var(--emerald-solid)]" aria-hidden="true" />
+                <span>{t("exportCsv")}</span>
+              </DropdownMenu.Item>
+              <DropdownMenu.Item
+                onSelect={handleExportMarkdown}
+                data-testid="journal-export-md"
+                className="flex cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-xs text-[var(--ink)] outline-none data-[highlighted]:bg-[var(--surface-hover)]"
+              >
+                <FileText className="h-3.5 w-3.5 text-[var(--indigo-solid)]" aria-hidden="true" />
+                <span>{t("exportMarkdown")}</span>
+              </DropdownMenu.Item>
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        </DropdownMenu.Root>
       </div>
 
       {!loading && error ? (
@@ -241,6 +338,7 @@ export function JournalView({
                     key={win}
                     type="button"
                     aria-pressed={trendWindow === win}
+                    data-testid={`journal-trend-${win}`}
                     onClick={() => {
                       setTrendWindow(win);
                       void loadTrends(win);
@@ -279,6 +377,7 @@ export function JournalView({
             type="search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
+            data-testid="journal-search-input"
             placeholder={t("filterPlaceholder")}
             aria-label={t("filterPlaceholder")}
             className="h-9 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] pl-9 pr-3 text-sm text-[var(--ink)] placeholder:text-[var(--ink-muted)]"
@@ -299,6 +398,7 @@ export function JournalView({
               key={key}
               type="button"
               aria-pressed={decisionFilter === key}
+              data-testid={`journal-filter-${key}`}
               onClick={() => setDecisionFilter(key)}
               className={cn(
                 "rounded-lg px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors",
@@ -328,7 +428,7 @@ export function JournalView({
                   <th>{t("eventColumn")}</th>
                   <th>{t("resourceColumn")}</th>
                   <th>{t("provenance")}</th>
-                  <th>Verdict</th>
+                  <th>{t("decisionLabel")}</th>
                   <th className="text-right">{t("actions")}</th>
                 </tr>
               </thead>
@@ -356,27 +456,20 @@ export function JournalView({
                         {resLabel}
                       </td>
                       <td data-label={t("provenance")}>
-                        <Badge tone="neutral">
-                          {ev.metadata.provenance === "observed"
-                            ? t("observed")
-                            : ev.metadata.provenance === "declared"
-                              ? t("declared")
-                              : t("inferred")}
-                        </Badge>
+                        <Badge tone="neutral">{provenanceText(ev.metadata.provenance)}</Badge>
                       </td>
-                      <td data-label="Verdict">
+                      <td data-label={t("decisionLabel")}>
                         <Badge tone={decisionTone(ev.metadata.decision)} dot>
-                          {ev.metadata.decision === "allow"
-                            ? t("verdictAllowSingle")
-                            : ev.metadata.decision === "deny"
-                              ? t("verdictDenySingle")
-                              : ev.metadata.decision === "review"
-                                ? t("review")
-                                : t("unspecified")}
+                          {decisionText(ev.metadata.decision)}
                         </Badge>
                       </td>
                       <td data-label={t("actions")} className="text-right">
-                        <Button variant="ghost" size="sm" onClick={() => setSelectedEvent(ev)}>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          data-testid="journal-inspect-btn"
+                          onClick={() => setSelectedEvent({ event: ev, index: idx })}
+                        >
                           {t("inspect")}
                         </Button>
                       </td>
@@ -388,7 +481,13 @@ export function JournalView({
           </div>
           {nextCursor ? (
             <div className="border-t border-[var(--border)] px-5 py-3 flex justify-center">
-              <Button variant="secondary" size="sm" loading={loadingOlder} onClick={() => void loadOlder()}>
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={loadingOlder}
+                data-testid="journal-load-older"
+                onClick={() => void loadOlder()}
+              >
                 {t("loadOlder")}
               </Button>
             </div>
@@ -396,68 +495,65 @@ export function JournalView({
         </Card>
       )}
 
-      {/* Event Detail Drawer */}
-      <NativeDialog
+      {/* Structured Inspection Drawer (Who / What / Decision / Reason + Collapsed Crypto Proof) */}
+      <InspectionDrawer
         open={selectedEvent !== null}
         onClose={() => setSelectedEvent(null)}
-        variant="drawer"
-        title={selectedEvent ? humanEventKind(selectedEvent.metadata.kind, locale) : t("eventDetailTitle")}
-      >
-        {selectedEvent ? (
-          <div className="space-y-4">
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-                <p className="text-[var(--ink-muted)]">{t("date")}</p>
-                <p className="mt-1 font-semibold text-[var(--ink)]">
-                  <RelativeTime iso={selectedEvent.metadata.received_at} />
-                </p>
-              </div>
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-                <p className="text-[var(--ink-muted)]">Verdict</p>
-                <p className="mt-1">
-                  <Badge tone={decisionTone(selectedEvent.metadata.decision)} dot>
-                    {selectedEvent.metadata.decision === "allow"
-                      ? t("verdictAllowSingle")
-                      : selectedEvent.metadata.decision === "deny"
-                        ? t("verdictDenySingle")
-                        : selectedEvent.metadata.decision === "review"
-                          ? t("review")
-                          : t("unspecified")}
-                  </Badge>
-                </p>
-              </div>
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-                <p className="text-[var(--ink-muted)]">{t("provenance")}</p>
-                <p className="mt-1 font-semibold text-[var(--ink)]">
-                  {selectedEvent.metadata.provenance === "observed"
-                    ? t("observed")
-                    : selectedEvent.metadata.provenance === "declared"
-                      ? t("declared")
-                      : t("inferred")}
-                </p>
-              </div>
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-                <p className="text-[var(--ink-muted)]">Source</p>
-                <p className="mt-1 font-semibold text-[var(--ink)]">
-                  {humanEventSource(selectedEvent.metadata.source, locale)}
-                </p>
-              </div>
-            </div>
-
-            <TechDetailsInline
-              entries={[
-                { label: "Event UUID", value: selectedEvent.metadata.id },
-                { label: "Technical Kind", value: selectedEvent.metadata.kind },
-                { label: "Technical Source", value: selectedEvent.metadata.source },
-                { label: "Resource Kind", value: selectedEvent.metadata.resource.kind },
-                { label: "Resource ID", value: selectedEvent.metadata.resource.resource_id },
-                { label: "Received At (UTC)", value: selectedEvent.metadata.received_at },
-              ]}
-              rawJson={selectedEvent.content ?? undefined}
-            />
-          </div>
-        ) : null}
-      </NativeDialog>
+        title={selectedEvent ? humanEventKind(selectedEvent.event.metadata.kind, locale) : t("eventDetailTitle")}
+        subtitle={selectedEvent ? humanEventSource(selectedEvent.event.metadata.source, locale) : undefined}
+        dataTestId="journal-inspection-drawer"
+        summary={
+          selectedEvent
+            ? {
+                who: selectedEvent.event.metadata.actor_display_name
+                  ? humanGuardScopeLabel(selectedEvent.event.metadata.actor_display_name, locale)
+                  : locale === "fr"
+                    ? "Système de contrôle"
+                    : "Control system",
+                what: humanResourceLabel(
+                  {
+                    resource: selectedEvent.event.metadata.resource,
+                    display_name: selectedEvent.event.metadata.resource_display_name,
+                  },
+                  selectedEvent.index,
+                  locale,
+                ),
+                decisionLabel: decisionText(selectedEvent.event.metadata.decision),
+                decisionTone: decisionTone(selectedEvent.event.metadata.decision),
+                reason: `${humanEventKind(selectedEvent.event.metadata.kind, locale)} · ${humanEventSource(selectedEvent.event.metadata.source, locale)} (${provenanceText(selectedEvent.event.metadata.provenance)})`,
+                timestampIso: selectedEvent.event.metadata.received_at,
+                primaryRefId: selectedEvent.event.metadata.id,
+                extraBadges: [
+                  { label: provenanceText(selectedEvent.event.metadata.provenance), tone: "neutral" },
+                ],
+              }
+            : { who: "", what: "", decisionLabel: "", decisionTone: "neutral", reason: "" }
+        }
+        timeline={
+          selectedEvent
+            ? [
+                {
+                  label: locale === "fr" ? "Événement enregistré et chaîné dans l’audit" : "Event recorded and hash-chained in audit",
+                  at: selectedEvent.event.metadata.received_at,
+                  detail: `${humanEventSource(selectedEvent.event.metadata.source, locale)} · ${decisionText(selectedEvent.event.metadata.decision)}`,
+                },
+              ]
+            : undefined
+        }
+        techEntries={
+          selectedEvent
+            ? [
+                { label: "Event ID", value: selectedEvent.event.metadata.id },
+                { label: "Technical Kind", value: selectedEvent.event.metadata.kind },
+                { label: "Technical Source", value: selectedEvent.event.metadata.source },
+                { label: "Resource Kind", value: selectedEvent.event.metadata.resource.kind },
+                { label: "Resource ID", value: selectedEvent.event.metadata.resource.resource_id },
+                { label: "Received At (UTC)", value: selectedEvent.event.metadata.received_at },
+              ]
+            : []
+        }
+        rawJson={selectedEvent?.event.content ?? selectedEvent?.event.metadata ?? undefined}
+      />
     </div>
   );
 }

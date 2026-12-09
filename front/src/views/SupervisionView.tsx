@@ -21,12 +21,11 @@ import { useI18n } from "../i18n/index.tsx";
 import { Card } from "../ui/Card.tsx";
 import { Badge, type BadgeTone } from "../ui/Badge.tsx";
 import { Button } from "../ui/Button.tsx";
-import { NativeDialog } from "../ui/Dialog.tsx";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { TableSkeleton } from "../ui/Skeleton.tsx";
 import { RelativeTime } from "../ui/RelativeTime.tsx";
 import { Tabs } from "../ui/RadixPrimitives.tsx";
-import { TechDetailsInline } from "../ui/TechDetailsDrawer.tsx";
+import { InspectionDrawer } from "../ui/InspectionDrawer.tsx";
 
 function workerTone(state: HumanWorker["state"]): BadgeTone {
   if (state === "running") return "emerald";
@@ -175,7 +174,7 @@ export function SupervisionView({
   );
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6" data-testid="supervision-view">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[var(--ink)]">
@@ -193,6 +192,7 @@ export function SupervisionView({
             type="search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
+            data-testid="supervision-search-input"
             placeholder={t("filterPlaceholder")}
             aria-label={t("filterPlaceholder")}
             className="h-9 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] pl-9 pr-3 text-sm text-[var(--ink)] placeholder:text-[var(--ink-muted)]"
@@ -217,6 +217,7 @@ export function SupervisionView({
           {canWorkers ? (
             <Tabs.Trigger
               value="workers"
+              data-testid="supervision-tab-workers"
               className="inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-medium text-[var(--ink-secondary)] cursor-pointer data-[state=active]:bg-[var(--primary)] data-[state=active]:text-[var(--primary-ink)]"
             >
               <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
@@ -227,6 +228,7 @@ export function SupervisionView({
           {canBrokers ? (
             <Tabs.Trigger
               value="brokers"
+              data-testid="supervision-tab-brokers"
               className="inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-medium text-[var(--ink-secondary)] cursor-pointer data-[state=active]:bg-[var(--primary)] data-[state=active]:text-[var(--primary-ink)]"
             >
               <Server className="h-3.5 w-3.5" aria-hidden="true" />
@@ -237,6 +239,7 @@ export function SupervisionView({
           {canResources ? (
             <Tabs.Trigger
               value="resources"
+              data-testid="supervision-tab-resources"
               className="inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-medium text-[var(--ink-secondary)] cursor-pointer data-[state=active]:bg-[var(--primary)] data-[state=active]:text-[var(--primary-ink)]"
             >
               <Layers className="h-3.5 w-3.5" aria-hidden="true" />
@@ -411,11 +414,11 @@ export function SupervisionView({
         ) : null}
       </Tabs.Root>
 
-      {/* Slide-over Detail Drawer with collapsed Technical Details */}
-      <NativeDialog
+      {/* Structured Inspection Drawer (Zero raw UUID / JSON on facade) */}
+      <InspectionDrawer
         open={detail !== null}
         onClose={() => setDetail(null)}
-        variant="drawer"
+        dataTestId="supervision-inspection-drawer"
         title={
           detail?.kind === "worker"
             ? humanWorkerLabel(detail.item, detail.index, locale)
@@ -425,93 +428,79 @@ export function SupervisionView({
                 ? humanResourceLabel(detail.item, detail.index, locale)
                 : ""
         }
-      >
-        {detail?.kind === "worker" ? (
-          <div className="space-y-4">
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-                <p className="text-[var(--ink-muted)]">{t("status")}</p>
-                <p className="mt-1 font-semibold text-[var(--ink)]">{humanWorkerState(detail.item.state, locale)}</p>
-              </div>
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-                <p className="text-[var(--ink-muted)]">Runtime</p>
-                <p className="mt-1 font-semibold text-[var(--ink)]">{humanRuntimeLabel(detail.item.runtime_kind)}</p>
-              </div>
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-                <p className="text-[var(--ink-muted)]">CPU / RAM</p>
-                <p className="mt-1 font-semibold text-[var(--ink)] tabular-nums">
-                  {detail.item.cpu_millis.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")} mCPU · {formatGibibytes(detail.item.memory_bytes, locale)}
-                </p>
-              </div>
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-                <p className="text-[var(--ink-muted)]">{t("networkLabel")}</p>
-                <p className="mt-1 font-semibold text-[var(--ink)]">{humanWorkerNetwork(detail.item.network, locale)}</p>
-              </div>
-            </div>
-            <TechDetailsInline
-              entries={[
+        summary={
+          detail?.kind === "worker"
+            ? {
+                who: humanRuntimeLabel(detail.item.runtime_kind),
+                what: `${detail.item.cpu_millis.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")} mCPU · ${formatGibibytes(detail.item.memory_bytes, locale)}`,
+                decisionLabel: humanWorkerState(detail.item.state, locale),
+                decisionTone: workerTone(detail.item.state),
+                reason: `${t("networkLabel")}: ${humanWorkerNetwork(detail.item.network, locale)}`,
+                timestampIso: detail.item.last_observation?.observed_at ?? detail.item.observed_started_at,
+                primaryRefId: detail.item.worker_id,
+              }
+            : detail?.kind === "broker"
+              ? {
+                  who: humanBrokerLabel(detail.item, detail.index, locale),
+                  what: detail.item.authorities.map((a) => humanRuntimeLabel(a.runtime_kind)).join(", ") || "Broker",
+                  decisionLabel: humanBrokerState(detail.item.state, locale),
+                  decisionTone: brokerTone(detail.item.state),
+                  reason: `${t("expiresAt")}: ${detail.item.not_after}`,
+                  timestampIso: detail.item.last_heartbeat?.received_at ?? detail.item.not_after,
+                  primaryRefId: detail.item.broker_id,
+                }
+              : detail?.kind === "resource"
+                ? {
+                    who: humanPrincipalName(detail.item.owner, {
+                      displayName: detail.item.owner_display_name,
+                      isSelf: principalKey(detail.item.owner) === principalKey(principal),
+                      locale,
+                    }),
+                    what: humanResourceKind(detail.item.resource.kind, locale),
+                    decisionLabel: `${t("revisionLabel")} ${detail.item.revision}`,
+                    decisionTone: "neutral",
+                    reason: [
+                      detail.item.permissions.metadata ? t("permMetadata") : "",
+                      detail.item.permissions.content ? t("permContent") : "",
+                      detail.item.permissions.export ? t("permExport") : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" · "),
+                    primaryRefId: detail.item.resource.resource_id,
+                  }
+                : { who: "", what: "", decisionLabel: "", decisionTone: "neutral", reason: "" }
+        }
+        techEntries={
+          detail?.kind === "worker"
+            ? [
                 { label: "Worker ID", value: detail.item.worker_id },
                 { label: "Session ID", value: detail.item.session_id },
                 { label: "Request ID", value: detail.item.request_id },
                 { label: "Attempt ID", value: detail.item.attempt_id },
                 { label: "Revision", value: detail.item.revision },
-              ]}
-            />
-          </div>
-        ) : null}
-
-        {detail?.kind === "broker" ? (
-          <div className="space-y-4">
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-                <p className="text-[var(--ink-muted)]">{t("status")}</p>
-                <p className="mt-1 font-semibold text-[var(--ink)]">{humanBrokerState(detail.item.state, locale)}</p>
-              </div>
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-                <p className="text-[var(--ink-muted)]">{t("expiresAt")}</p>
-                <p className="mt-1 font-semibold text-[var(--ink)]">
-                  <RelativeTime iso={detail.item.not_after} />
-                </p>
-              </div>
-            </div>
-            <TechDetailsInline
-              entries={[
-                { label: "Broker ID", value: detail.item.broker_id },
-                { label: "Incarnation ID", value: detail.item.incarnation_id },
-                { label: "Grant Revision", value: detail.item.grant_revision },
-                { label: "Heartbeat Revision", value: detail.item.heartbeat_revision },
-              ]}
-            />
-          </div>
-        ) : null}
-
-        {detail?.kind === "resource" ? (
-          <div className="space-y-4">
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-                <p className="text-[var(--ink-muted)]">Type</p>
-                <p className="mt-1 font-semibold text-[var(--ink)]">{humanResourceKind(detail.item.resource.kind, locale)}</p>
-              </div>
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-                <p className="text-[var(--ink-muted)]">{t("revisionLabel")}</p>
-                <p className="mt-1 font-semibold text-[var(--ink)] tabular-nums">{detail.item.revision}</p>
-              </div>
-            </div>
-            <TechDetailsInline
-              entries={[
-                { label: "Resource ID", value: detail.item.resource.resource_id },
-                {
-                  label: "Owner Principal",
-                  value:
-                    detail.item.owner.kind === "human_oidc"
-                      ? `${detail.item.owner.issuer} :: ${detail.item.owner.subject}`
-                      : `${detail.item.owner.installation_id} :: ${detail.item.owner.account_id}`,
-                },
-              ]}
-            />
-          </div>
-        ) : null}
-      </NativeDialog>
+              ]
+            : detail?.kind === "broker"
+              ? [
+                  { label: "Broker ID", value: detail.item.broker_id },
+                  { label: "Incarnation ID", value: detail.item.incarnation_id },
+                  { label: "Grant Revision", value: detail.item.grant_revision },
+                  { label: "Heartbeat Revision", value: detail.item.heartbeat_revision },
+                ]
+              : detail?.kind === "resource"
+                ? [
+                    { label: "Resource ID", value: detail.item.resource.resource_id },
+                    {
+                      label: "Owner Principal",
+                      value:
+                        detail.item.owner.kind === "human_oidc"
+                          ? `${detail.item.owner.issuer} :: ${detail.item.owner.subject}`
+                          : `${detail.item.owner.installation_id} :: ${detail.item.owner.account_id}`,
+                    },
+                  ]
+                : []
+        }
+        rawJson={detail?.item ?? undefined}
+      />
     </div>
   );
 }

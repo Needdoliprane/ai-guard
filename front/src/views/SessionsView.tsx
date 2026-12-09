@@ -1,18 +1,32 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Camera,
   CheckCircle2,
   ChevronDown,
+  Cpu,
+  Eye,
+  Link2,
   MessageSquare,
   OctagonX,
   Play,
+  Plus,
   RefreshCw,
   Send,
   Sparkles,
+  Square,
   Terminal,
+  Unlink,
 } from "lucide-react";
 import type { HumanApiClient } from "../human-api.ts";
-import { HumanSuperseded } from "../human-api.ts";
-import type { HumanContext, HumanResource, Principal } from "../human-model.ts";
+import { HumanApiError, HumanSuperseded } from "../human-api.ts";
+import type { HumanContext, HumanResource, HumanWorker, Principal } from "../human-model.ts";
+import type { HumanCapabilitiesV1 } from "../capabilities-model.ts";
+import type {
+  PersistentSessionCheckpointReceiptV1,
+  PersistentSessionExecResultV1,
+  PersistentSessionRecordV1,
+} from "../persistent-sessions-model.ts";
+import { can } from "../access-model.ts";
 import {
   SESSION_PREPARE_TTL_MS,
   sessionLaunchOffers,
@@ -30,22 +44,30 @@ import {
 } from "../session-message-model.ts";
 import { sessionStopAvailable } from "../delegation-model.ts";
 import {
+  formatGibibytes,
   formatRevision,
   humanContentProblem,
   humanConversationStatus,
   humanDeliveryStep,
+  humanPersistentSessionState,
   humanPrincipalName,
   humanResourceLabel,
+  humanRuntimeLabel,
+  humanWorkerLabel,
+  humanWorkerState,
 } from "../human-display.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card, CardHeader } from "../ui/Card.tsx";
-import { Badge } from "../ui/Badge.tsx";
+import { Badge, type BadgeTone } from "../ui/Badge.tsx";
 import { Button } from "../ui/Button.tsx";
+import { Combobox, type ComboboxOption } from "../ui/Combobox.tsx";
 import { ConfirmDialog } from "../ui/Dialog.tsx";
 import { EmptyState } from "../ui/EmptyState.tsx";
-import { RadixSelect, ToggleSwitch } from "../ui/RadixPrimitives.tsx";
+import { ToggleSwitch } from "../ui/RadixPrimitives.tsx";
 import { RelativeTime } from "../ui/RelativeTime.tsx";
 import { TechDetailsInline } from "../ui/TechDetailsDrawer.tsx";
+import { InspectionDrawer } from "../ui/InspectionDrawer.tsx";
+import { PersistentSessionWizardModal } from "../components/PersistentSessionWizardModal.tsx";
 import { useToast } from "../ui/Toast.tsx";
 import { cn } from "../ui/cn.ts";
 
@@ -57,23 +79,85 @@ const CONVERSATION_STAGES = [
   "turn_result",
 ] as const;
 
+function persistentStateTone(state: PersistentSessionRecordV1["state"]): BadgeTone {
+  if (state === "running") return "emerald";
+  if (state === "detached" || state === "starting") return "indigo";
+  if (state === "revoked" || state === "failed") return "rose";
+  if (state === "stopping" || state === "expired") return "amber";
+  return "neutral";
+}
+
+function workerTone(state: HumanWorker["state"]): BadgeTone {
+  if (state === "running") return "emerald";
+  if (state === "in_doubt") return "amber";
+  if (state === "cancelled") return "rose";
+  if (state === "terminal") return "neutral";
+  return "indigo";
+}
+
+/** Splits a user command line into structured argv tokens (no host shell interpretation). */
+function tokenizeStructuredArgv(input: string): string[] {
+  const args: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur.length > 0) {
+        args.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.length > 0) args.push(cur);
+  return args;
+}
+
 export function SessionsView({
   api,
   context,
+  capabilities,
   principal,
   refreshSignal,
+  autoOpenWizard = false,
+  onClearAutoOpenWizard,
 }: {
   api: HumanApiClient;
   context: HumanContext;
+  capabilities: HumanCapabilitiesV1 | null;
   principal: Principal;
   refreshSignal: number;
+  autoOpenWizard?: boolean;
+  onClearAutoOpenWizard?: () => void;
 }) {
   const { t, locale } = useI18n();
   const toast = useToast();
   const offers = sessionLaunchOffers(context);
   const canMessage = sessionMessageAvailable(context);
+  const canWorkers = can(context, "workers_read");
+  const persistentEnabled = capabilities?.features.persistent_sessions_enabled ?? false;
 
-  // Targets & Launch Journey state
+  // Persistent Long Sessions state
+  const [persistentSessions, setPersistentSessions] = useState<PersistentSessionRecordV1[]>([]);
+  const [psLoading, setPsLoading] = useState(false);
+  const [psWizardOpen, setPsWizardOpen] = useState(false);
+  const [psSelectedId, setPsSelectedId] = useState<string | null>(null);
+  const [psCmdDraft, setPsCmdDraft] = useState("");
+  const [psBusyId, setPsBusyId] = useState<string | null>(null);
+  const [psLastExec, setPsLastExec] = useState<PersistentSessionExecResultV1 | null>(null);
+  const [psLastCheckpoint, setPsLastCheckpoint] = useState<PersistentSessionCheckpointReceiptV1 | null>(null);
+  const [psInspectRecord, setPsInspectRecord] = useState<PersistentSessionRecordV1 | null>(null);
+  const [psRevokeTarget, setPsRevokeTarget] = useState<PersistentSessionRecordV1 | null>(null);
+  const [psRevokeReason, setPsRevokeReason] = useState("");
+
+  // Targets & Nominative Launch Journey state
   const [targets, setTargets] = useState<SessionLaunchTarget[]>([]);
   const [targetsLoading, setTargetsLoading] = useState(false);
   const [selectedTargetId, setSelectedTargetId] = useState("");
@@ -86,8 +170,9 @@ export function SessionsView({
   const [launchBusy, setLaunchBusy] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
 
-  // Active sessions & Conversation state
+  // Active sessions, workers & Conversation state
   const [sessions, setSessions] = useState<HumanResource[]>([]);
+  const [workers, setWorkers] = useState<HumanWorker[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(true);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [conversation, setConversation] = useState<SessionConversationViewV1 | null>(null);
@@ -103,9 +188,26 @@ export function SessionsView({
 
   const abortRef = useRef<AbortController | null>(null);
 
+  useEffect(() => {
+    if (autoOpenWizard && persistentEnabled && offers.prepare) {
+      setPsWizardOpen(true);
+      onClearAutoOpenWizard?.();
+    }
+  }, [autoOpenWizard, offers.prepare, onClearAutoOpenWizard, persistentEnabled]);
+
   const selectedTarget = useMemo(
     () => targets.find((tg) => tg.launch_target_id === selectedTargetId) ?? null,
     [selectedTargetId, targets],
+  );
+
+  const targetOptions = useMemo<ComboboxOption[]>(
+    () =>
+      targets.map((tg, i) => ({
+        value: tg.launch_target_id,
+        label: tg.display_name || `${locale === "fr" ? "Cible autorisée" : "Authorized target"} #${i + 1}`,
+        hint: `${formatRevision(tg.revision, locale)}${tg.conversation ? (locale === "fr" ? " · Consignes en direct" : " · Live channel") : ""}`,
+      })),
+    [locale, targets],
   );
 
   const loadTargetsAndSessions = useCallback(async () => {
@@ -114,12 +216,15 @@ export function SessionsView({
     abortRef.current = controller;
     setSessionsLoading(true);
     if (offers.prepare && context.mode === "personal") setTargetsLoading(true);
+    if (persistentEnabled) setPsLoading(true);
 
-    const [targetsRes, resourcesRes] = await Promise.allSettled([
+    const [targetsRes, resourcesRes, workersRes, psRes] = await Promise.allSettled([
       offers.prepare && context.mode === "personal"
         ? api.sessionTargets(null, controller.signal)
         : Promise.resolve(null),
       api.resources(null, controller.signal, 50),
+      canWorkers ? api.workers(null, controller.signal, 50) : Promise.resolve(null),
+      persistentEnabled ? api.persistentSessions(controller.signal) : Promise.resolve(null),
     ]);
 
     if (controller.signal.aborted) return;
@@ -136,9 +241,25 @@ export function SessionsView({
           : onlySessions[0]?.resource.resource_id ?? prev,
       );
     }
+    if (workersRes.status === "fulfilled" && workersRes.value) {
+      setWorkers(workersRes.value.items);
+    }
+    if (psRes.status === "fulfilled" && psRes.value) {
+      setPersistentSessions(psRes.value);
+      setPsSelectedId((prev) =>
+        prev && psRes.value!.some((s) => s.session_id === prev)
+          ? prev
+          : psRes.value![0]?.session_id ?? null,
+      );
+    } else if (psRes.status === "rejected" && !(psRes.reason instanceof HumanSuperseded)) {
+      if (!(psRes.reason instanceof HumanApiError && psRes.reason.status === 404)) {
+        setPersistentSessions([]);
+      }
+    }
     setTargetsLoading(false);
     setSessionsLoading(false);
-  }, [api, context.mode, offers.prepare]);
+    setPsLoading(false);
+  }, [api, canWorkers, context.mode, offers.prepare, persistentEnabled]);
 
   useEffect(() => {
     void loadTargetsAndSessions();
@@ -171,6 +292,84 @@ export function SessionsView({
     if (selectedSessionId) void loadConversation(selectedSessionId);
     else setConversation(null);
   }, [loadConversation, selectedSessionId]);
+
+  const handlePsAction = async (
+    record: PersistentSessionRecordV1,
+    action: "attach" | "detach" | "checkpoint" | "stop",
+  ) => {
+    if (psBusyId) return;
+    setPsBusyId(record.session_id);
+    try {
+      if (action === "attach") {
+        await api.attachPersistentSession(record.session_id);
+        toast.success(locale === "fr" ? "Session rattachée." : "Session attached.");
+      } else if (action === "detach") {
+        await api.detachPersistentSession(record.session_id);
+        toast.info(locale === "fr" ? "Session détachée (active en arrière-plan)." : "Session detached.");
+      } else if (action === "checkpoint") {
+        const receipt = await api.checkpointPersistentSession(record.session_id);
+        setPsLastCheckpoint(receipt);
+        toast.success(locale === "fr" ? "Point de sauvegarde vérifié enregistré." : "Verified checkpoint saved.");
+      } else if (action === "stop") {
+        await api.stopPersistentSession(record.session_id, false);
+        toast.success(locale === "fr" ? "Session arrêtée proprement." : "Session stopped cleanly.");
+      }
+      await loadTargetsAndSessions();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t("unavailable"));
+    } finally {
+      setPsBusyId(null);
+    }
+  };
+
+  const handlePsExec = async (record: PersistentSessionRecordV1) => {
+    const argv = tokenizeStructuredArgv(psCmdDraft.trim());
+    if (argv.length === 0 || psBusyId) return;
+    setPsBusyId(record.session_id);
+    try {
+      const res = await api.execPersistentSession(record.session_id, argv);
+      setPsLastExec(res);
+      setPsCmdDraft("");
+      toast.success(
+        locale === "fr"
+          ? `Commande terminée (code ${res.exit_code} · ${res.duration_ms} ms)`
+          : `Command finished (exit ${res.exit_code} · ${res.duration_ms} ms)`,
+      );
+      await loadTargetsAndSessions();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t("unavailable"));
+    } finally {
+      setPsBusyId(null);
+    }
+  };
+
+  const handlePsRevokeConfirm = async () => {
+    if (!psRevokeTarget || psBusyId) return;
+    setPsBusyId(psRevokeTarget.session_id);
+    try {
+      const outcome = await api.revokePersistentSession(
+        psRevokeTarget.session_id,
+        psRevokeReason.trim() || (locale === "fr" ? "Arrêt d’urgence opérateur" : "Operator emergency stop"),
+        true,
+      );
+      if (outcome.audit === "unavailable") {
+        toast.info(
+          locale === "fr"
+            ? "Arrêt d’urgence exécuté immédiatement · audit de clôture temporairement indisponible (rattrapage en attente)."
+            : "Emergency stop executed immediately · closure audit temporarily unavailable (queued for catch-up).",
+        );
+      } else {
+        toast.success(t("stopSent"));
+      }
+      setPsRevokeTarget(null);
+      setPsRevokeReason("");
+      await loadTargetsAndSessions();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t("unavailable"));
+    } finally {
+      setPsBusyId(null);
+    }
+  };
 
   const handlePrepare = async () => {
     const targetId = showAdvanced && manualTargetId.trim() ? manualTargetId.trim() : selectedTargetId;
@@ -280,15 +479,260 @@ export function SessionsView({
   const canStopSelected =
     selectedSessionResource !== null && sessionStopAvailable(context, selectedSessionResource, principal);
 
+  const selectedPersistent = useMemo(
+    () => persistentSessions.find((s) => s.session_id === psSelectedId) ?? null,
+    [persistentSessions, psSelectedId],
+  );
+
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[var(--ink)]">{t("sessionsTitle")}</h1>
-        <p className="mt-1 text-sm text-[var(--ink-secondary)]">{t("sessionsSub")}</p>
+    <div className="space-y-6" data-testid="sessions-view">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[var(--ink)]">{t("sessionsTitle")}</h1>
+          <p className="mt-1 text-sm text-[var(--ink-secondary)]">{t("sessionsSub")}</p>
+        </div>
+
+        {persistentEnabled && offers.prepare ? (
+          <Button
+            variant="primary"
+            size="sm"
+            data-testid="ps-open-wizard-btn"
+            onClick={() => setPsWizardOpen(true)}
+          >
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            <span>{t("newPersistentSession")}</span>
+          </Button>
+        ) : null}
       </div>
 
+      {/* Persistent Long Sessions Deck (when enabled on gateway) */}
+      {persistentEnabled ? (
+        <Card data-testid="persistent-sessions-section">
+          <CardHeader
+            title={t("persistentSessionsTitle")}
+            subtitle={
+              locale === "fr"
+                ? "Sandboxes confinés sans secret, avec point de sauvegarde et arrêt d’urgence instantané."
+                : "Zero-secret confined sandboxes with verified checkpoints and instant emergency stop."
+            }
+            icon={<Terminal className="h-4 w-4" />}
+            action={
+              <Button
+                variant="ghost"
+                size="sm"
+                loading={psLoading}
+                onClick={() => void loadTargetsAndSessions()}
+                aria-label={t("refresh")}
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              </Button>
+            }
+          />
+          <div className="px-5 pb-5 space-y-4">
+            {persistentSessions.length === 0 ? (
+              <EmptyState
+                icon={<Terminal className="h-6 w-6" />}
+                title={locale === "fr" ? "Aucune session isolée active" : "No active isolated sessions"}
+                description={
+                  locale === "fr"
+                    ? "Lancez une session isolée confinée avec le wizard guidé en 3 étapes."
+                    : "Launch a confined isolated session using the 3-step guided wizard."
+                }
+                action={
+                  offers.prepare ? (
+                    <Button variant="primary" size="sm" onClick={() => setPsWizardOpen(true)}>
+                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{t("newPersistentSession")}</span>
+                    </Button>
+                  ) : undefined
+                }
+              />
+            ) : (
+              <div className="space-y-3">
+                {persistentSessions.map((ps, idx) => {
+                  const busy = psBusyId === ps.session_id;
+                  const active = ps.state === "running" || ps.state === "detached";
+                  const selected = ps.session_id === psSelectedId;
+                  return (
+                    <div
+                      key={ps.session_id}
+                      data-testid="persistent-session-card"
+                      className={cn(
+                        "rounded-xl border p-4 space-y-3 transition-colors",
+                        selected
+                          ? "border-[var(--primary)] bg-[var(--surface)]"
+                          : "border-[var(--border)] bg-[var(--bg-subtle)]/40",
+                      )}
+                    >
+                      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setPsSelectedId(ps.session_id)}
+                              className="text-sm font-semibold text-[var(--ink)] hover:underline cursor-pointer"
+                            >
+                              {locale === "fr" ? `Session isolée #${idx + 1}` : `Isolated Session #${idx + 1}`}
+                            </button>
+                            <Badge tone={persistentStateTone(ps.state)} dot>
+                              {humanPersistentSessionState(ps.state, locale)}
+                            </Badge>
+                            <Badge tone="neutral">{ps.image_ref}</Badge>
+                          </div>
+                          <p className="text-xs text-[var(--ink-muted)] tabular-nums">
+                            {ps.hardening.cpus_millicores} mCPU · {ps.hardening.memory_mb} Mio RAM ·{" "}
+                            {ps.exec_count} exec · {ps.checkpoint_count}{" "}
+                            {locale === "fr" ? "sauvegardes" : "checkpoints"}
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            data-testid="ps-inspect-btn"
+                            onClick={() => setPsInspectRecord(ps)}
+                          >
+                            <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{t("inspect")}</span>
+                          </Button>
+                          {ps.state === "running" ? (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={busy}
+                              data-testid="ps-detach-btn"
+                              onClick={() => void handlePsAction(ps, "detach")}
+                            >
+                              <Unlink className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>{locale === "fr" ? "Détacher" : "Detach"}</span>
+                            </Button>
+                          ) : ps.state === "detached" ? (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={busy}
+                              data-testid="ps-attach-btn"
+                              onClick={() => void handlePsAction(ps, "attach")}
+                            >
+                              <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>{locale === "fr" ? "Rattacher" : "Attach"}</span>
+                            </Button>
+                          ) : null}
+                          {active ? (
+                            <>
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                disabled={busy}
+                                data-testid="ps-checkpoint-btn"
+                                onClick={() => void handlePsAction(ps, "checkpoint")}
+                              >
+                                <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>{locale === "fr" ? "Sauvegarder" : "Checkpoint"}</span>
+                              </Button>
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                disabled={busy}
+                                data-testid="ps-stop-btn"
+                                onClick={() => void handlePsAction(ps, "stop")}
+                              >
+                                <Square className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>{locale === "fr" ? "Arrêter" : "Stop"}</span>
+                              </Button>
+                              <Button
+                                variant="danger"
+                                size="sm"
+                                disabled={busy}
+                                data-testid="ps-emergency-stop-btn"
+                                onClick={() => {
+                                  setPsRevokeReason("");
+                                  setPsRevokeTarget(ps);
+                                }}
+                              >
+                                <OctagonX className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>{t("emergencyStopAction")}</span>
+                              </Button>
+                            </>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      {/* Structured argv command bar when selected & running */}
+                      {selected && ps.state === "running" && canMessage ? (
+                        <div className="flex flex-col gap-2 sm:flex-row border-t border-[var(--border)] pt-3">
+                          <input
+                            type="text"
+                            value={psCmdDraft}
+                            onChange={(e) => setPsCmdDraft(e.target.value)}
+                            data-testid="ps-exec-input"
+                            placeholder={
+                              locale === "fr"
+                                ? "Commande structurée (ex. ls -la /workspace)…"
+                                : "Structured command (e.g. ls -la /workspace)…"
+                            }
+                            aria-label={locale === "fr" ? "Commande structurée" : "Structured command"}
+                            className="h-9 flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg)] px-3 text-xs font-mono text-[var(--ink)]"
+                          />
+                          <Button
+                            variant="accent"
+                            size="sm"
+                            loading={busy}
+                            disabled={!psCmdDraft.trim()}
+                            data-testid="ps-exec-submit"
+                            onClick={() => void handlePsExec(ps)}
+                          >
+                            <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{locale === "fr" ? "Exécuter" : "Run"}</span>
+                          </Button>
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+
+                {psLastExec && selectedPersistent && psLastExec.session_id === selectedPersistent.session_id ? (
+                  <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-3.5 space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-[var(--ink)]">
+                        {locale === "fr" ? "Dernier résultat" : "Last output"} · #{psLastExec.exec_seq}
+                      </span>
+                      <Badge tone={psLastExec.exit_code === 0 ? "emerald" : "rose"}>
+                        exit {psLastExec.exit_code} · {psLastExec.duration_ms} ms
+                      </Badge>
+                    </div>
+                    {psLastExec.stdout ? (
+                      <pre className="rounded-lg bg-[var(--surface)] p-2.5 text-[11px] font-mono text-[var(--ink)] overflow-x-auto max-h-40">
+                        {psLastExec.stdout}
+                      </pre>
+                    ) : null}
+                    {psLastExec.stderr ? (
+                      <pre className="rounded-lg bg-[var(--rose-bg)] p-2.5 text-[11px] font-mono text-[var(--rose-ink)] overflow-x-auto max-h-32">
+                        {psLastExec.stderr}
+                      </pre>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {psLastCheckpoint && selectedPersistent && psLastCheckpoint.session_id === selectedPersistent.session_id ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--emerald-border)] bg-[var(--emerald-bg)]/50 px-3.5 py-2.5 text-xs text-[var(--emerald-ink)]">
+                    <span className="font-medium">
+                      {locale === "fr" ? "Dernière sauvegarde vérifiée" : "Latest verified checkpoint"} ·{" "}
+                      {psLastCheckpoint.size_bytes.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")}{" "}
+                      {locale === "fr" ? "octets" : "bytes"}
+                    </span>
+                    <RelativeTime iso={new Date(psLastCheckpoint.created_at_ms).toISOString()} />
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </div>
+        </Card>
+      ) : null}
+
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
-        {/* Left Column: Create New Session */}
+        {/* Left Column: Create New Nominative Session */}
         <Card className="xl:col-span-5 flex flex-col">
           <CardHeader
             title={t("newSession")}
@@ -330,13 +774,13 @@ export function SessionsView({
               })}
             </ol>
 
-            {/* Target Picker */}
+            {/* Target Picker (upgraded to searchable Combobox!) */}
             <div className="space-y-3">
               <div className="space-y-1.5">
                 <span className="block text-xs font-semibold text-[var(--ink)]">{t("chooseTarget")}</span>
-                <RadixSelect
+                <Combobox
                   value={selectedTargetId}
-                  onValueChange={(val) => {
+                  onChange={(val) => {
                     setSelectedTargetId(val);
                     setPrepareReceipt(null);
                     setLaunchReceipt(null);
@@ -353,12 +797,8 @@ export function SessionsView({
                         : t("selectTargetPlaceholder")
                   }
                   ariaLabel={t("chooseTarget")}
-                  className="w-full"
-                  options={targets.map((tg, i) => ({
-                    value: tg.launch_target_id,
-                    label: tg.display_name || `${locale === "fr" ? "Cible autorisée" : "Authorized target"} #${i + 1}`,
-                    hint: `${formatRevision(tg.revision, locale)}${tg.conversation ? " · Conversation v2" : ""}`,
-                  }))}
+                  options={targetOptions}
+                  dataTestId="session-target-combobox"
                 />
               </div>
 
@@ -369,7 +809,7 @@ export function SessionsView({
                       {t("enableConversation")}
                     </label>
                     <p className="text-[11px] text-[var(--ink-muted)]">
-                      {selectedTarget.conversation.profile} · {selectedTarget.conversation.protocol}
+                      {selectedTarget.conversation.profile}
                     </p>
                   </div>
                   <ToggleSwitch
@@ -387,6 +827,7 @@ export function SessionsView({
                   type="button"
                   onClick={() => setShowAdvanced((v) => !v)}
                   aria-expanded={showAdvanced}
+                  data-testid="session-advanced-toggle"
                   className="flex w-full items-center justify-between text-xs font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
                 >
                   <span>{t("advancedManualTarget")}</span>
@@ -422,7 +863,6 @@ export function SessionsView({
               </div>
             ) : null}
 
-            {/* Prepared Receipt Confirmation Summary */}
             {prepareReceipt && !launchReceipt ? (
               <div className="rounded-xl border border-[var(--emerald-border)] bg-[var(--emerald-bg)]/50 p-4 space-y-2.5 text-xs">
                 <div className="flex items-center justify-between">
@@ -434,7 +874,6 @@ export function SessionsView({
                 <p className="text-[var(--ink-secondary)]">
                   {selectedTarget?.display_name ?? (locale === "fr" ? "Cible vérifiée" : "Verified target")} ·{" "}
                   {formatRevision(prepareReceipt.target_revision, locale)}
-                  {prepareReceipt.conversation ? ` · ${prepareReceipt.conversation.protocol}` : ""}
                 </p>
                 <TechDetailsInline
                   entries={[
@@ -470,6 +909,7 @@ export function SessionsView({
                 <Button
                   variant="primary"
                   loading={launchBusy}
+                  data-testid="session-prepare-btn"
                   disabled={!offers.prepare || (!selectedTargetId && !(manualTargetId.trim() && manualRevision.trim()))}
                   onClick={() => void handlePrepare()}
                 >
@@ -477,7 +917,13 @@ export function SessionsView({
                   <span>{t("prepareLaunch")}</span>
                 </Button>
               ) : !launchReceipt ? (
-                <Button variant="accent" loading={launchBusy} disabled={!offers.launch} onClick={() => void handleLaunch()}>
+                <Button
+                  variant="accent"
+                  loading={launchBusy}
+                  data-testid="session-launch-btn"
+                  disabled={!offers.launch}
+                  onClick={() => void handleLaunch()}
+                >
                   <Play className="h-4 w-4" aria-hidden="true" />
                   <span>{t("confirmLaunch")}</span>
                 </Button>
@@ -500,7 +946,7 @@ export function SessionsView({
           </div>
         </Card>
 
-        {/* Right Column: Active Sessions + Conversation v2 Command Deck + Kill-Switch */}
+        {/* Right Column: Active Sessions + Instruction Channel + Emergency Stop */}
         <Card className="xl:col-span-7 flex flex-col">
           <CardHeader
             title={t("conversationChannel")}
@@ -511,6 +957,7 @@ export function SessionsView({
                 <Button
                   variant="danger"
                   size="sm"
+                  data-testid="session-emergency-stop-btn"
                   onClick={() => {
                     const idx = sessions.findIndex((s) => s.resource.resource_id === selectedSessionId);
                     const lbl = selectedSessionResource
@@ -527,7 +974,6 @@ export function SessionsView({
           />
 
           <div className="px-5 pb-5 space-y-5 flex-1">
-            {/* Active Sessions Selector */}
             {sessionsLoading ? (
               <p className="text-xs text-[var(--ink-muted)]">{t("loading")}</p>
             ) : sessions.length === 0 ? (
@@ -567,17 +1013,21 @@ export function SessionsView({
                   })}
                 </div>
 
-                {/* Conversation v2 5-Node Protocol Stepper */}
+                {/* Delivery Stepper */}
                 <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/50 p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <Badge tone={conversation?.status === "active" ? "emerald" : "neutral"} dot>
-                        {conversation ? humanConversationStatus(conversation.status, locale) : convLoading ? t("loading") : "v2"}
+                        {conversation
+                          ? humanConversationStatus(conversation.status, locale)
+                          : convLoading
+                            ? t("loading")
+                            : locale === "fr"
+                              ? "Canal prêt"
+                              : "Channel ready"}
                       </Badge>
                       {conversation?.provider ? (
-                        <span className="text-xs text-[var(--ink-secondary)]">
-                          {conversation.provider} · {conversation.protocol}
-                        </span>
+                        <span className="text-xs text-[var(--ink-secondary)]">{conversation.provider}</span>
                       ) : null}
                     </div>
                     {conversation?.expires_at ? (
@@ -587,7 +1037,6 @@ export function SessionsView({
                     ) : null}
                   </div>
 
-                  {/* Horizontal 5-node tracker */}
                   <ol className="grid grid-cols-5 gap-1.5 pt-1">
                     {CONVERSATION_STAGES.map((stage, i) => {
                       const latestSteps = conversation?.messages?.at(-1)?.steps ?? [];
@@ -610,17 +1059,15 @@ export function SessionsView({
                   </ol>
                 </div>
 
-                {convError ? (
-                  <p className="text-xs text-[var(--ink-muted)]">{convError}</p>
-                ) : null}
+                {convError ? <p className="text-xs text-[var(--ink-muted)]">{convError}</p> : null}
 
-                {/* Instruction Composer */}
                 {canMessage && conversation?.status === "active" ? (
                   <div className="space-y-2.5">
                     <textarea
                       rows={3}
                       value={draft}
                       onChange={(e) => setDraft(e.target.value)}
+                      data-testid="session-instruction-input"
                       placeholder={t("instructionPlaceholder")}
                       aria-label={t("instructionPlaceholder")}
                       className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg)] p-3 text-sm text-[var(--ink)] placeholder:text-[var(--ink-muted)] resize-y"
@@ -641,6 +1088,7 @@ export function SessionsView({
                       <Button
                         variant="accent"
                         loading={sendingMsg}
+                        data-testid="session-send-instruction-btn"
                         disabled={!draft.trim() || draftBytes > SESSION_MESSAGE_CONTENT_BYTES}
                         onClick={() => void handleSendMessage()}
                       >
@@ -670,16 +1118,147 @@ export function SessionsView({
         </Card>
       </div>
 
+      {/* Unified Active Workers Summary (when authorized) */}
+      {canWorkers && workers.length > 0 ? (
+        <Card data-testid="sessions-workers-summary">
+          <CardHeader
+            title={t("workers")}
+            subtitle={
+              locale === "fr"
+                ? "Workers observés dans votre espace d’exécution."
+                : "Workers observed in your execution workspace."
+            }
+            icon={<Cpu className="h-4 w-4" />}
+            action={<Badge tone="neutral">{workers.length}</Badge>}
+          />
+          <div className="ag-table-wrap" tabIndex={0} role="region" aria-label={t("workers")}>
+            <table className="ag-table ag-table-stack">
+              <thead>
+                <tr>
+                  <th>Worker</th>
+                  <th>{t("status")}</th>
+                  <th>Runtime</th>
+                  <th>CPU / RAM</th>
+                  <th>{t("date")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {workers.slice(0, 10).map((w, idx) => (
+                  <tr key={w.worker_id}>
+                    <td data-label="Worker" className="font-medium text-[var(--ink)]">
+                      {humanWorkerLabel(w, idx, locale)}
+                    </td>
+                    <td data-label={t("status")}>
+                      <Badge tone={workerTone(w.state)} dot>
+                        {humanWorkerState(w.state, locale)}
+                      </Badge>
+                    </td>
+                    <td data-label="Runtime">{humanRuntimeLabel(w.runtime_kind)}</td>
+                    <td data-label="CPU / RAM" className="tabular-nums text-xs text-[var(--ink-secondary)]">
+                      {w.cpu_millis.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")} mCPU ·{" "}
+                      {formatGibibytes(w.memory_bytes, locale)}
+                    </td>
+                    <td data-label={t("date")}>
+                      <RelativeTime
+                        iso={w.last_observation?.observed_at ?? w.observed_started_at}
+                        className="text-xs text-[var(--ink-muted)]"
+                      />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      ) : null}
+
+      {/* Structured Inspection Drawer for Persistent Sessions */}
+      <InspectionDrawer
+        open={psInspectRecord !== null}
+        onClose={() => setPsInspectRecord(null)}
+        title={locale === "fr" ? "Détail de la session isolée" : "Isolated session details"}
+        subtitle={psInspectRecord?.image_ref}
+        dataTestId="ps-inspection-drawer"
+        summary={
+          psInspectRecord
+            ? {
+                who: locale === "fr" ? "Propriétaire authentifié" : "Authenticated owner",
+                what: psInspectRecord.image_ref,
+                decisionLabel: humanPersistentSessionState(psInspectRecord.state, locale),
+                decisionTone: persistentStateTone(psInspectRecord.state),
+                reason:
+                  psInspectRecord.termination_reason ??
+                  (locale === "fr"
+                    ? `Confiné sans secret · ${psInspectRecord.hardening.cpus_millicores} mCPU · ${psInspectRecord.hardening.memory_mb} Mio RAM · réseau coupé par défaut`
+                    : `Zero-secret confined · ${psInspectRecord.hardening.cpus_millicores} mCPU · ${psInspectRecord.hardening.memory_mb} MiB RAM · default-deny network`),
+                timestampIso: new Date(psInspectRecord.created_at_ms).toISOString(),
+                primaryRefId: psInspectRecord.session_id,
+              }
+            : { who: "", what: "", decisionLabel: "", decisionTone: "neutral", reason: "" }
+        }
+        techEntries={
+          psInspectRecord
+            ? [
+                { label: "Session ID", value: psInspectRecord.session_id },
+                { label: "Container Name", value: psInspectRecord.container_name },
+                { label: "Workspace Volume", value: psInspectRecord.workspace_volume },
+                { label: "Schema Version", value: psInspectRecord.schema_version },
+              ]
+            : []
+        }
+        rawJson={psInspectRecord ?? undefined}
+      />
+
+      <PersistentSessionWizardModal
+        open={psWizardOpen}
+        onClose={() => setPsWizardOpen(false)}
+        api={api}
+        capabilities={capabilities}
+        onLaunched={(record) => {
+          setPsSelectedId(record.session_id);
+          void loadTargetsAndSessions();
+        }}
+      />
+
       <ConfirmDialog
         open={stopTarget !== null}
         onClose={() => setStopTarget(null)}
         onConfirm={() => void handleConfirmStop()}
         loading={stopping}
+        dataTestId="session-stop-dialog"
         title={`${t("confirmStopTitle")} — ${stopTarget?.label ?? ""}`}
         body={t("confirmStopBody")}
         confirmLabel={t("stopSession")}
         confirmVariant="danger"
       />
+
+      <ConfirmDialog
+        open={psRevokeTarget !== null}
+        onClose={() => setPsRevokeTarget(null)}
+        onConfirm={() => void handlePsRevokeConfirm()}
+        loading={psBusyId !== null}
+        dataTestId="ps-revoke-dialog"
+        title={t("confirmStopTitle")}
+        body={t("confirmStopBody")}
+        confirmLabel={t("emergencyStopAction")}
+        confirmVariant="danger"
+      >
+        <div className="space-y-1.5">
+          <label htmlFor="ps-revoke-reason" className="block text-xs font-semibold text-[var(--ink)]">
+            {t("decisionReasonLabel")}
+          </label>
+          <input
+            id="ps-revoke-reason"
+            type="text"
+            maxLength={256}
+            value={psRevokeReason}
+            onChange={(e) => setPsRevokeReason(e.target.value)}
+            data-testid="ps-revoke-reason-input"
+            placeholder={locale === "fr" ? "Motif de l’arrêt d’urgence…" : "Reason for emergency stop…"}
+            className="h-9 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg)] px-3 text-sm text-[var(--ink)]"
+          />
+        </div>
+      </ConfirmDialog>
     </div>
   );
 }

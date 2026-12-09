@@ -11,15 +11,19 @@ import {
   LogOut,
   Menu,
   Moon,
+  Play,
+  Plus,
   RefreshCw,
   Search,
   Settings,
+  Shield,
   Sun,
   Terminal,
   Users,
 } from "lucide-react";
-import { HumanApiClient, HumanApiError } from "./human-api.ts";
+import { HumanApiClient, HumanApiError, HumanSuperseded } from "./human-api.ts";
 import { HumanContractError, type HumanContext, type HumanIdentity } from "./human-model.ts";
+import type { DeploymentMode, HumanCapabilitiesV1 } from "./capabilities-model.ts";
 import { OidcSession, OidcSessionError } from "./oidc-session.ts";
 import { translateControlMessage } from "./human-messages.ts";
 import { adminDestinationState, can } from "./access-model.ts";
@@ -40,7 +44,10 @@ import { Badge } from "./ui/Badge.tsx";
 import { NativeDialog } from "./ui/Dialog.tsx";
 import { BrandMark } from "./components/BrandMark.tsx";
 import { BuildIdentityPill } from "./components/BuildIdentityPill.tsx";
+import { HealthStatusPill } from "./components/HealthStatusPill.tsx";
 import { CommandPaletteModal, type PaletteAction } from "./components/CommandPaletteModal.tsx";
+import { ActionSimulatorModal } from "./components/ActionSimulatorModal.tsx";
+import type { EgressWizardInitialDraft } from "./components/EgressPolicyWizardModal.tsx";
 import { LoginView } from "./views/LoginView.tsx";
 import { ContextsView } from "./views/ContextsView.tsx";
 import { OverviewView } from "./views/OverviewView.tsx";
@@ -65,6 +72,19 @@ type ViewId =
   | "memberships"
   | "usage"
   | "configuration";
+
+const VALID_VIEWS = new Set<ViewId>([
+  "contexts",
+  "overview",
+  "approvals",
+  "sessions",
+  "egress",
+  "supervision",
+  "journal",
+  "memberships",
+  "usage",
+  "configuration",
+]);
 
 interface NavItem {
   id: ViewId;
@@ -108,17 +128,53 @@ function WorkspaceApp() {
   // Auth & API client state — bearer kept STRICTLY in memory (never localStorage/sessionStorage!)
   const apiRef = useRef<HumanApiClient | null>(null);
   const oidcRef = useRef<OidcSession | null>(null);
+  const capsAbortRef = useRef<AbortController | null>(null);
 
   const [identity, setIdentity] = useState<HumanIdentity | null>(null);
   const [context, setContext] = useState<HumanContext | null>(null);
-  const [view, setView] = useState<ViewId>("contexts");
+  const [runtimeCaps, setRuntimeCaps] = useState<HumanCapabilitiesV1 | null>(null);
+  const [view, setViewState] = useState<ViewId>("contexts");
   const [loginNotice, setLoginNotice] = useState<{ text: string; tone: "error" | "info" } | null>(null);
   const [identityLoading, setIdentityLoading] = useState(false);
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [pendingApprovals, setPendingApprovals] = useState<number>(0);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [simulatorOpen, setSimulatorOpen] = useState(false);
+  const [healthOpen, setHealthOpen] = useState(false);
+  const [systemHealthy, setSystemHealthy] = useState(true);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  const [egressAutoDraft, setEgressAutoDraft] = useState<EgressWizardInitialDraft | null>(null);
+  const [sessionAutoWizard, setSessionAutoWizard] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+
+  const navigateView = useCallback((next: ViewId, pushHistory = true) => {
+    setViewState(next);
+    if (pushHistory && typeof window !== "undefined") {
+      try {
+        window.history.pushState({ view: next }, "", `#view=${next}`);
+      } catch {
+        // Ignore history restrictions in sandboxed environments
+      }
+    }
+  }, []);
+
+  // Support browser Back/Forward cleanly across views without losing in-memory auth!
+  useEffect(() => {
+    const onPopState = (event: PopStateEvent) => {
+      const candidate = (event.state as { view?: unknown } | null)?.view;
+      if (typeof candidate === "string" && VALID_VIEWS.has(candidate as ViewId)) {
+        setViewState(candidate as ViewId);
+        return;
+      }
+      const match = /^#view=([a-z]+)$/.exec(window.location.hash);
+      if (match?.[1] && VALID_VIEWS.has(match[1] as ViewId)) {
+        setViewState(match[1] as ViewId);
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 5000);
@@ -138,20 +194,26 @@ function WorkspaceApp() {
   }, [identity]);
 
   const teardownSession = useCallback((notice?: string, tone: "error" | "info" = "error") => {
+    capsAbortRef.current?.abort();
     apiRef.current?.close();
     apiRef.current = null;
     setIdentity(null);
     setContext(null);
-    setView("contexts");
+    setRuntimeCaps(null);
+    setViewState("contexts");
     setPendingApprovals(0);
     setPaletteOpen(false);
+    setSimulatorOpen(false);
     setMobileMenuOpen(false);
+    setEgressAutoDraft(null);
+    setSessionAutoWizard(false);
     if (notice) setLoginNotice({ text: notice, tone });
   }, []);
 
   // Ensure SSE streams & OIDC timers close cleanly when unloading the page
   useEffect(() => {
     const onUnload = () => {
+      capsAbortRef.current?.abort();
       apiRef.current?.close();
       oidcRef.current?.close();
     };
@@ -159,15 +221,40 @@ function WorkspaceApp() {
     return () => window.removeEventListener("beforeunload", onUnload);
   }, []);
 
+  // Fetch server-derived adaptive capabilities whenever active context changes or refreshes
+  useEffect(() => {
+    capsAbortRef.current?.abort();
+    const api = apiRef.current;
+    if (!api || !context) {
+      setRuntimeCaps(null);
+      return;
+    }
+    const controller = new AbortController();
+    capsAbortRef.current = controller;
+    void api
+      .capabilities(controller.signal)
+      .then((caps) => {
+        if (!controller.signal.aborted) setRuntimeCaps(caps);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || err instanceof HumanSuperseded) return;
+        // Graceful fallback if endpoint is absent on older backend build (never invent fake true flags).
+        setRuntimeCaps(null);
+      });
+    return () => controller.abort();
+  }, [context, refreshSignal]);
+
   const connectWithToken = useCallback(
     async (bearer: string, options?: { isRenewal?: boolean }) => {
       const isRenewal = options?.isRenewal === true;
-      // Immediately close any prior client/SSE stream and purge active context BEFORE reading fresh identity.
+      capsAbortRef.current?.abort();
       apiRef.current?.close();
       setContext(null);
-      setView("contexts");
+      setRuntimeCaps(null);
+      setViewState("contexts");
       setPendingApprovals(0);
       setPaletteOpen(false);
+      setSimulatorOpen(false);
       setMobileMenuOpen(false);
 
       const client = new HumanApiClient(bearer, {
@@ -182,10 +269,13 @@ function WorkspaceApp() {
         },
         onContextInvalidated: (err, freshIdentity) => {
           if (apiRef.current !== client) return;
+          capsAbortRef.current?.abort();
           setContext(null);
-          setView("contexts");
+          setRuntimeCaps(null);
+          setViewState("contexts");
           setPendingApprovals(0);
           setPaletteOpen(false);
+          setSimulatorOpen(false);
           if (freshIdentity) setIdentity(freshIdentity);
           toast.info(errorMessage(err, localeRef.current));
         },
@@ -206,10 +296,10 @@ function WorkspaceApp() {
           const only = id.contexts[0]!;
           const selected = client.selectContext(only.id);
           setContext(selected);
-          setView(can(selected, "summary_read") ? "overview" : "supervision");
+          navigateView(can(selected, "summary_read") ? "overview" : "sessions", false);
         } else {
           setContext(null);
-          setView("contexts");
+          setViewState("contexts");
         }
       } catch (err) {
         if (apiRef.current === client) {
@@ -221,7 +311,7 @@ function WorkspaceApp() {
         setIdentityLoading(false);
       }
     },
-    [teardownSession, toast],
+    [navigateView, teardownSession, toast],
   );
 
   // OIDC callback completion (/auth/oidc/complete)
@@ -265,12 +355,16 @@ function WorkspaceApp() {
   const handleSignOut = async () => {
     const oidc = oidcRef.current;
     oidcRef.current = null;
+    capsAbortRef.current?.abort();
     apiRef.current?.close();
     apiRef.current = null;
     setIdentity(null);
     setContext(null);
-    setView("contexts");
+    setRuntimeCaps(null);
+    setViewState("contexts");
     setPendingApprovals(0);
+    setSimulatorOpen(false);
+    setPaletteOpen(false);
 
     if (oidc) {
       try {
@@ -309,7 +403,7 @@ function WorkspaceApp() {
     try {
       const selected = api.selectContext(next.id);
       setContext(selected);
-      setView(can(selected, "summary_read") ? "overview" : "supervision");
+      navigateView(can(selected, "summary_read") ? "overview" : "sessions", true);
     } catch (err) {
       toast.error(errorMessage(err, locale));
     }
@@ -329,23 +423,50 @@ function WorkspaceApp() {
     }
   }, [locale, toast]);
 
-  // Strict RBAC Navigation driven ONLY by Rust's `context.operations` catalogue
-  const navItems = useMemo<NavItem[]>(() => {
-    if (!context) return [];
-    const items: NavItem[] = [];
+  const deploymentMode: DeploymentMode = runtimeCaps?.deployment_mode ?? "local_compose";
+  // Keep sleek 5-tab + compact "Administration" dropdown in local_compose even when multi_tenant_enabled is true;
+  // expand the top nav bar only for enterprise / kubernetes deployments.
+  const isExtendedMode =
+    deploymentMode === "enterprise" ||
+    deploymentMode === "kubernetes" ||
+    Boolean(runtimeCaps?.features.kubernetes_enabled);
+
+  // Adaptive RBAC Navigation driven STRICTLY by Rust's `context.operations` + `capabilities.deployment_mode`!
+  const { primaryNavItems, adminNavItems, allNavItems } = useMemo(() => {
+    if (!context) {
+      return { primaryNavItems: [] as NavItem[], adminNavItems: [] as NavItem[], allNavItems: [] as NavItem[] };
+    }
+    const primary: NavItem[] = [];
+    const secondaryAdmin: NavItem[] = [];
     const isAdmin = context.mode === "administration";
 
+    // 1. Vue d'ensemble
     if (can(context, "summary_read")) {
-      items.push({
+      primary.push({
         id: "overview",
         label: isAdmin ? t("navOverviewAdmin") : t("navOverviewPersonal"),
         icon: <LayoutDashboard className="h-4 w-4" aria-hidden="true" />,
       });
     }
 
-    // Approvals (offered when launch_approve or admin/personal metadata available)
+    // 2. Sessions & Workers (unified in local_compose; always accessible when sessions or workers are offered)
+    if (
+      sessionLaunchAvailable(context) ||
+      sessionMessageAvailable(context) ||
+      can(context, "workers_read") ||
+      can(context, "resources_read") ||
+      Boolean(runtimeCaps?.features.persistent_sessions_enabled)
+    ) {
+      primary.push({
+        id: "sessions",
+        label: t("navSessions"),
+        icon: <Terminal className="h-4 w-4" aria-hidden="true" />,
+      });
+    }
+
+    // 3. Validations (only when launch_approve or administration context)
     if (can(context, "launch_approve") || isAdmin) {
-      items.push({
+      primary.push({
         id: "approvals",
         label: t("navApprovals"),
         icon: <CheckSquare className="h-4 w-4" aria-hidden="true" />,
@@ -353,40 +474,36 @@ function WorkspaceApp() {
       });
     }
 
-    if (sessionLaunchAvailable(context) || sessionMessageAvailable(context)) {
-      items.push({
-        id: "sessions",
-        label: t("navSessions"),
-        icon: <Terminal className="h-4 w-4" aria-hidden="true" />,
-      });
-    }
-
+    // 4. Accès réseau
     if (can(context, "egress_policies_read") || can(context, "egress_grant_approve") || isAdmin) {
-      items.push({
+      primary.push({
         id: "egress",
         label: t("navEgress"),
         icon: <GlobeLock className="h-4 w-4" aria-hidden="true" />,
       });
     }
 
-    if (can(context, "workers_read") || can(context, "brokers_read") || can(context, "resources_read")) {
-      items.push({
-        id: "supervision",
-        label: t("navSupervision"),
-        icon: <Activity className="h-4 w-4" aria-hidden="true" />,
-      });
-    }
-
+    // 5. Journal d'activité
     if (can(context, "events_read_metadata")) {
-      items.push({
+      primary.push({
         id: "journal",
         label: t("navJournal"),
         icon: <FileText className="h-4 w-4" aria-hidden="true" />,
       });
     }
 
+    // Extended / Secondary Administration items (tucked inside compact "Administration" dropdown in local_compose,
+    // revealed in primary bar in enterprise/kubernetes mode, and STRICTLY HIDDEN for non-admin user-1!)
+    if (isAdmin && (can(context, "brokers_read") || can(context, "workers_read"))) {
+      secondaryAdmin.push({
+        id: "supervision",
+        label: t("navSupervision"),
+        icon: <Activity className="h-4 w-4" aria-hidden="true" />,
+      });
+    }
+
     if (adminDestinationState(context, "memberships") === "view") {
-      items.push({
+      secondaryAdmin.push({
         id: "memberships",
         label: t("navUsers"),
         icon: <Users className="h-4 w-4" aria-hidden="true" />,
@@ -394,7 +511,7 @@ function WorkspaceApp() {
     }
 
     if (adminDestinationState(context, "usage") === "view") {
-      items.push({
+      secondaryAdmin.push({
         id: "usage",
         label: t("navUsage"),
         icon: <Gauge className="h-4 w-4" aria-hidden="true" />,
@@ -402,30 +519,95 @@ function WorkspaceApp() {
     }
 
     if (adminDestinationState(context, "configuration") === "view") {
-      items.push({
+      secondaryAdmin.push({
         id: "configuration",
         label: t("navConfig"),
         icon: <Settings className="h-4 w-4" aria-hidden="true" />,
       });
     }
 
-    return items;
-  }, [context, pendingApprovals, t]);
+    if (isExtendedMode) {
+      const merged = [...primary, ...secondaryAdmin];
+      return { primaryNavItems: merged, adminNavItems: [] as NavItem[], allNavItems: merged };
+    }
+    return {
+      primaryNavItems: primary,
+      adminNavItems: secondaryAdmin,
+      allNavItems: [...primary, ...secondaryAdmin],
+    };
+  }, [context, isExtendedMode, pendingApprovals, runtimeCaps, t]);
+
+  // If context switches to one where current view is no longer authorized, fall back immediately!
+  useEffect(() => {
+    if (!context || view === "contexts") return;
+    if (allNavItems.length > 0 && !allNavItems.some((item) => item.id === view)) {
+      navigateView(allNavItems[0]!.id, false);
+    }
+  }, [allNavItems, context, navigateView, view]);
 
   const paletteActions = useMemo<PaletteAction[]>(() => {
-    const list: PaletteAction[] = navItems.map((item) => ({
+    const list: PaletteAction[] = allNavItems.map((item) => ({
       id: `nav-${item.id}`,
       label: item.label,
       group: locale === "fr" ? "Navigation" : "Navigate",
       icon: item.icon,
-      onSelect: () => setView(item.id),
+      onSelect: () => navigateView(item.id),
     }));
+
+    if (context) {
+      list.push({
+        id: "open-simulator",
+        label: t("simulateActionCta"),
+        group: locale === "fr" ? "Actions rapides" : "Quick actions",
+        keywords: "simuler tester action politique dry-run",
+        icon: <Play className="h-4 w-4" aria-hidden="true" />,
+        onSelect: () => setSimulatorOpen(true),
+      });
+
+      if (can(context, "egress_grant_approve")) {
+        list.push({
+          id: "open-egress-wizard",
+          label: t("addRule"),
+          group: locale === "fr" ? "Actions rapides" : "Quick actions",
+          keywords: "egress réseau règle wizard preset",
+          icon: <Plus className="h-4 w-4" aria-hidden="true" />,
+          onSelect: () => {
+            setEgressAutoDraft({ selector: "tenant", destinations: [], ttlHours: 24 });
+            navigateView("egress");
+          },
+        });
+      }
+
+      if (runtimeCaps?.features.persistent_sessions_enabled && sessionLaunchAvailable(context)) {
+        list.push({
+          id: "open-session-wizard",
+          label: t("newPersistentSession"),
+          group: locale === "fr" ? "Actions rapides" : "Quick actions",
+          keywords: "session sandbox worker unleash lancer",
+          icon: <Terminal className="h-4 w-4" aria-hidden="true" />,
+          onSelect: () => {
+            setSessionAutoWizard(true);
+            navigateView("sessions");
+          },
+        });
+      }
+
+      list.push({
+        id: "open-health",
+        label: t("systemHealth"),
+        group: locale === "fr" ? "Diagnostic" : "Diagnostics",
+        keywords: "santé status gateway version mode",
+        icon: <Activity className="h-4 w-4" aria-hidden="true" />,
+        onSelect: () => setHealthOpen(true),
+      });
+    }
+
     if (identity && identity.contexts.length > 1) {
       list.push({
         id: "switch-ctx",
         label: t("navContexts"),
         group: locale === "fr" ? "Espaces" : "Workspaces",
-        onSelect: () => setView("contexts"),
+        onSelect: () => navigateView("contexts"),
       });
     }
     list.push({
@@ -441,7 +623,7 @@ function WorkspaceApp() {
       onSelect: toggleLocale,
     });
     return list;
-  }, [dark, identity, locale, navItems, t, toggleLocale]);
+  }, [allNavItems, context, dark, identity, locale, navigateView, runtimeCaps, t, toggleLocale]);
 
   // Unauthenticated view
   if (!identity || !apiRef.current) {
@@ -458,18 +640,20 @@ function WorkspaceApp() {
 
   const api = apiRef.current;
   const ttlSec = context ? Math.max(0, Math.floor((Date.parse(context.expires_at) - now) / 1000)) : 0;
+  const activeInAdminDropdown = adminNavItems.some((item) => item.id === view);
 
   return (
     <div className="min-h-dvh flex flex-col bg-[var(--bg)] text-[var(--ink)]">
       {/* Top Bar */}
       <header className="sticky top-0 z-30 border-b border-[var(--border)] bg-[var(--bg)]/90 backdrop-blur-md">
-        <div className="mx-auto flex h-15 max-w-7xl items-center justify-between gap-3 px-4 sm:px-6">
-          <div className="flex items-center gap-3 min-w-0">
+        <div className="mx-auto flex h-15 max-w-7xl items-center justify-between gap-2.5 px-4 sm:px-6">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             {context ? (
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(true)}
                 aria-label={t("menuOpen")}
+                data-testid="mobile-menu-open"
                 className="flex lg:hidden h-9 w-9 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] cursor-pointer"
               >
                 <Menu className="h-4 w-4" aria-hidden="true" />
@@ -482,6 +666,7 @@ function WorkspaceApp() {
               <DropdownMenu.Trigger asChild>
                 <button
                   type="button"
+                  data-testid="header-identity-trigger"
                   className="inline-flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 sm:px-3 py-1.5 text-xs font-medium text-[var(--ink)] shadow-[var(--shadow-xs)] hover:border-[var(--border-strong)] cursor-pointer max-w-[165px] sm:max-w-xs min-w-0"
                 >
                   <span
@@ -518,6 +703,7 @@ function WorkspaceApp() {
                     <DropdownMenu.Item
                       key={ctx.id}
                       onSelect={() => handleSelectContext(ctx)}
+                      data-testid={`switch-context-${ctx.mode}`}
                       className="flex cursor-pointer items-center justify-between gap-3 rounded-lg px-3 py-2 text-xs text-[var(--ink)] outline-none data-[highlighted]:bg-[var(--surface-hover)]"
                     >
                       <span className="font-medium truncate">
@@ -528,7 +714,8 @@ function WorkspaceApp() {
                   ))}
                   <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
                   <DropdownMenu.Item
-                    onSelect={() => setView("contexts")}
+                    onSelect={() => navigateView("contexts")}
+                    data-testid="header-open-contexts"
                     className="flex cursor-pointer items-center gap-2 rounded-lg px-3 py-2 text-xs text-[var(--ink-secondary)] outline-none data-[highlighted]:bg-[var(--surface-hover)]"
                   >
                     {t("navContexts")}
@@ -536,6 +723,15 @@ function WorkspaceApp() {
                 </DropdownMenu.Content>
               </DropdownMenu.Portal>
             </DropdownMenu.Root>
+
+            {/* Real-Time Health & Mode Indicator */}
+            <HealthStatusPill
+              capabilities={runtimeCaps}
+              authMethod={identity.authentication.method === "oidc_access_token" ? "oidc" : "local"}
+              openExternal={healthOpen}
+              onOpenExternalChange={setHealthOpen}
+              onHealthReady={setSystemHealthy}
+            />
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
@@ -543,6 +739,7 @@ function WorkspaceApp() {
               type="button"
               onClick={() => setPaletteOpen(true)}
               aria-label={t("searchShortcut")}
+              data-testid="header-palette-btn"
               className="hidden md:inline-flex h-9 items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 text-xs text-[var(--ink-muted)] hover:border-[var(--border-strong)] hover:text-[var(--ink)] cursor-pointer"
             >
               <Search className="h-3.5 w-3.5" aria-hidden="true" />
@@ -552,7 +749,14 @@ function WorkspaceApp() {
               </kbd>
             </button>
 
-            <Button variant="ghost" size="sm" onClick={toggleLocale} aria-label={t("switchLanguage")} className="hidden sm:inline-flex px-2">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={toggleLocale}
+              aria-label={t("switchLanguage")}
+              data-testid="header-lang-toggle"
+              className="hidden sm:inline-flex px-2"
+            >
               <Globe className="h-4 w-4" aria-hidden="true" />
               <span className="uppercase">{locale}</span>
             </Button>
@@ -562,34 +766,43 @@ function WorkspaceApp() {
               size="icon"
               onClick={() => setDark((d) => !d)}
               aria-label={dark ? t("lightTheme") : t("darkTheme")}
+              data-testid="header-theme-toggle"
               className="hidden sm:inline-flex"
             >
               {dark ? <Sun className="h-4 w-4" aria-hidden="true" /> : <Moon className="h-4 w-4" aria-hidden="true" />}
             </Button>
 
-            <Button variant="secondary" size="sm" onClick={() => void handleSignOut()} aria-label={t("signOut")}>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => void handleSignOut()}
+              aria-label={t("signOut")}
+              data-testid="header-signout-btn"
+            >
               <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
               <span className="hidden sm:inline">{t("signOut")}</span>
             </Button>
           </div>
         </div>
 
-        {/* Obsidian Primary Navigation Bar (Desktop) */}
-        {context && navItems.length > 0 ? (
+        {/* Obsidian Adaptive Primary Navigation Bar (Desktop) */}
+        {context && allNavItems.length > 0 ? (
           <nav
             aria-label={t("mainNavigation")}
+            data-testid="primary-nav"
             className="hidden lg:block bg-[var(--nav-bg)] text-[var(--nav-ink)] border-t border-[var(--nav-border)]"
           >
             <div className="mx-auto flex h-12 max-w-7xl items-center justify-between gap-4 px-6">
               <div className="flex items-center gap-1 overflow-x-auto">
-                {navItems.map((item) => {
+                {primaryNavItems.map((item) => {
                   const active = view === item.id;
                   return (
                     <button
                       key={item.id}
                       type="button"
                       aria-current={active ? "page" : undefined}
-                      onClick={() => setView(item.id)}
+                      data-testid={`nav-${item.id}`}
+                      onClick={() => navigateView(item.id)}
                       className={cn(
                         "inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer",
                         active
@@ -602,7 +815,7 @@ function WorkspaceApp() {
                       {item.badge ? (
                         <span
                           aria-label={formatCount(item.badge, locale, {
-                            fr: ["approbation en attente", "approbations en attente"],
+                            fr: ["validation en attente", "validations en attente"],
                             en: ["pending approval", "pending approvals"],
                           })}
                           className={cn(
@@ -618,10 +831,58 @@ function WorkspaceApp() {
                     </button>
                   );
                 })}
+
+                {/* Compact "Administration" dropdown in sleek local_compose mode (hidden for non-admin!) */}
+                {adminNavItems.length > 0 ? (
+                  <DropdownMenu.Root modal={false}>
+                    <DropdownMenu.Trigger asChild>
+                      <button
+                        type="button"
+                        data-testid="nav-admin-menu"
+                        className={cn(
+                          "inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer",
+                          activeInAdminDropdown
+                            ? "bg-[var(--accent)] text-[var(--accent-ink)] font-semibold"
+                            : "text-[var(--nav-muted)] hover:bg-[var(--nav-surface)] hover:text-[var(--nav-ink)]",
+                        )}
+                      >
+                        <Shield className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{t("navAdminMenu")}</span>
+                        <ChevronDown className="h-3.5 w-3.5 opacity-80" aria-hidden="true" />
+                      </button>
+                    </DropdownMenu.Trigger>
+                    <DropdownMenu.Portal>
+                      <DropdownMenu.Content
+                        align="start"
+                        sideOffset={6}
+                        data-testid="nav-admin-dropdown-content"
+                        className="z-50 min-w-[200px] rounded-xl border border-[var(--border-strong)] bg-[var(--surface-raised)] p-1.5 shadow-[var(--shadow-md)]"
+                      >
+                        {adminNavItems.map((item) => (
+                          <DropdownMenu.Item
+                            key={item.id}
+                            data-testid={`nav-admin-${item.id}`}
+                            onSelect={() => navigateView(item.id)}
+                            className={cn(
+                              "flex cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-xs outline-none data-[highlighted]:bg-[var(--surface-hover)]",
+                              view === item.id
+                                ? "font-semibold text-[var(--ink)] bg-[var(--bg-subtle)]"
+                                : "text-[var(--ink-secondary)]",
+                            )}
+                          >
+                            {item.icon}
+                            <span>{item.label}</span>
+                          </DropdownMenu.Item>
+                        ))}
+                      </DropdownMenu.Content>
+                    </DropdownMenu.Portal>
+                  </DropdownMenu.Root>
+                ) : null}
               </div>
 
               <button
                 type="button"
+                data-testid="nav-refresh-btn"
                 onClick={() => setRefreshSignal((n) => n + 1)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--nav-border)] px-3 py-1.5 text-xs font-medium text-[var(--nav-ink)] hover:bg-[var(--nav-surface)] cursor-pointer shrink-0"
               >
@@ -633,16 +894,17 @@ function WorkspaceApp() {
         ) : null}
       </header>
 
-      {/* Mobile Slide-Out Navigation Drawer (replaces legacy <select> + arrow!) */}
+      {/* Mobile Slide-Out Navigation Drawer */}
       <NativeDialog
         open={mobileMenuOpen}
         onClose={() => setMobileMenuOpen(false)}
         variant="drawer-left"
         title="ai-guard"
         subtitle={context ? humanTenantName(context, locale) : undefined}
+        dataTestId="mobile-nav-drawer"
       >
         <div className="space-y-1.5">
-          {navItems.map((item) => {
+          {primaryNavItems.map((item) => {
             const active = view === item.id;
             return (
               <button
@@ -650,7 +912,7 @@ function WorkspaceApp() {
                 type="button"
                 aria-current={active ? "page" : undefined}
                 onClick={() => {
-                  setView(item.id);
+                  navigateView(item.id);
                   setMobileMenuOpen(false);
                 }}
                 className={cn(
@@ -665,20 +927,57 @@ function WorkspaceApp() {
                   <span>{item.label}</span>
                 </span>
                 {item.badge ? (
-                  <span
-                    aria-label={formatCount(item.badge, locale, {
-                      fr: ["approbation en attente", "approbations en attente"],
-                      en: ["pending approval", "pending approvals"],
-                    })}
-                    className="rounded-full bg-[var(--amber-solid)] px-2 py-0.5 text-[11px] font-bold text-white tabular-nums"
-                  >
+                  <span className="rounded-full bg-[var(--amber-solid)] px-2 py-0.5 text-[11px] font-bold text-white tabular-nums">
                     {item.badge}
                   </span>
                 ) : null}
               </button>
             );
           })}
+
+          {adminNavItems.length > 0 ? (
+            <div className="pt-2 mt-2 border-t border-[var(--nav-border)] space-y-1">
+              <p className="px-3.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--nav-muted)]">
+                {t("navAdminMenu")}
+              </p>
+              {adminNavItems.map((item) => {
+                const active = view === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-current={active ? "page" : undefined}
+                    onClick={() => {
+                      navigateView(item.id);
+                      setMobileMenuOpen(false);
+                    }}
+                    className={cn(
+                      "flex w-full items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-colors cursor-pointer",
+                      active
+                        ? "bg-[var(--accent)] text-[var(--accent-ink)] font-semibold"
+                        : "text-[var(--nav-muted)] hover:bg-[var(--nav-surface)] hover:text-[var(--nav-ink)]",
+                    )}
+                  >
+                    {item.icon}
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+
           <div className="pt-3 mt-3 border-t border-[var(--nav-border)] space-y-1">
+            <button
+              type="button"
+              onClick={() => {
+                setSimulatorOpen(true);
+                setMobileMenuOpen(false);
+              }}
+              className="flex w-full items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-sm font-medium text-[var(--nav-muted)] hover:bg-[var(--nav-surface)] hover:text-[var(--nav-ink)] cursor-pointer"
+            >
+              <Play className="h-4 w-4" aria-hidden="true" />
+              <span>{t("simulateActionCta")}</span>
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -699,7 +998,9 @@ function WorkspaceApp() {
               className="flex w-full items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-sm font-medium text-[var(--nav-muted)] hover:bg-[var(--nav-surface)] hover:text-[var(--nav-ink)] cursor-pointer"
             >
               <Globe className="h-4 w-4" aria-hidden="true" />
-              <span>{t("switchLanguage")} ({locale.toUpperCase()})</span>
+              <span>
+                {t("switchLanguage")} ({locale.toUpperCase()})
+              </span>
             </button>
             <button
               type="button"
@@ -731,16 +1032,42 @@ function WorkspaceApp() {
             api={api}
             context={context}
             refreshSignal={refreshSignal}
-            onNavigate={(v) => setView(v as ViewId)}
+            systemHealthy={systemHealthy}
+            onboardingDismissed={onboardingDismissed}
+            onDismissOnboarding={() => setOnboardingDismissed(true)}
+            onOpenSimulator={() => setSimulatorOpen(true)}
+            onOpenHealth={() => setHealthOpen(true)}
+            onOpenEgressWizard={() => {
+              if (can(context, "egress_grant_approve")) {
+                setEgressAutoDraft({ selector: "tenant", destinations: [], ttlHours: 24 });
+              }
+              navigateView("egress");
+            }}
+            onNavigate={(v) => navigateView(v as ViewId)}
             onAccessDoubt={() => void refreshIdentity()}
             onPendingApprovalsCount={setPendingApprovals}
           />
         ) : view === "approvals" ? (
           <ApprovalsView api={api} refreshSignal={refreshSignal} onCountChange={setPendingApprovals} />
         ) : view === "sessions" ? (
-          <SessionsView api={api} context={context} principal={identity.principal} refreshSignal={refreshSignal} />
+          <SessionsView
+            api={api}
+            context={context}
+            capabilities={runtimeCaps}
+            principal={identity.principal}
+            refreshSignal={refreshSignal}
+            autoOpenWizard={sessionAutoWizard}
+            onClearAutoOpenWizard={() => setSessionAutoWizard(false)}
+          />
         ) : view === "egress" ? (
-          <EgressView api={api} context={context} refreshSignal={refreshSignal} />
+          <EgressView
+            api={api}
+            context={context}
+            capabilities={runtimeCaps}
+            refreshSignal={refreshSignal}
+            autoOpenDraft={egressAutoDraft}
+            onClearAutoOpenDraft={() => setEgressAutoDraft(null)}
+          />
         ) : view === "supervision" ? (
           <SupervisionView api={api} context={context} principal={identity.principal} refreshSignal={refreshSignal} />
         ) : view === "journal" ? (
@@ -755,7 +1082,7 @@ function WorkspaceApp() {
         ) : view === "usage" ? (
           <UsageView api={api} context={context} refreshSignal={refreshSignal} />
         ) : view === "configuration" ? (
-          <ConfigurationView api={api} refreshSignal={refreshSignal} />
+          <ConfigurationView api={api} capabilities={runtimeCaps} refreshSignal={refreshSignal} />
         ) : null}
       </main>
 
@@ -768,6 +1095,23 @@ function WorkspaceApp() {
       </footer>
 
       <CommandPaletteModal open={paletteOpen} onClose={() => setPaletteOpen(false)} actions={paletteActions} />
+
+      {context ? (
+        <ActionSimulatorModal
+          open={simulatorOpen}
+          onClose={() => setSimulatorOpen(false)}
+          api={api}
+          capabilities={runtimeCaps}
+          onOpenEgressWithHosts={
+            can(context, "egress_grant_approve")
+              ? (hosts) => {
+                  setEgressAutoDraft({ selector: "tenant", destinations: hosts, ttlHours: 24 });
+                  navigateView("egress");
+                }
+              : undefined
+          }
+        />
+      ) : null}
     </div>
   );
 }

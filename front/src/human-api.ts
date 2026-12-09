@@ -39,6 +39,34 @@ import {
   type GuardTelemetryWindow,
   type PendingApprovalPage,
 } from "./guard-telemetry-model.ts";
+import {
+  capabilitiesUrls,
+  parseHumanCapabilities,
+  parsePolicyExplanationResult,
+  parsePolicySimulationResult,
+  policyExplainBody,
+  policySimulateBody,
+  type HumanCapabilitiesV1,
+  type PolicyExplainRequestV1,
+  type PolicyExplanationResultV1,
+  type PolicySimulateRequestV1,
+  type PolicySimulationResultV1,
+} from "./capabilities-model.ts";
+import {
+  parsePersistentSessionCheckpoint,
+  parsePersistentSessionExecResult,
+  parsePersistentSessionList,
+  parsePersistentSessionRecord,
+  parsePersistentSessionRevocationOutcome,
+  persistentSessionCreateBody,
+  persistentSessionExecBody,
+  persistentSessionUrls,
+  type PersistentSessionCheckpointReceiptV1,
+  type PersistentSessionCreateInputV1,
+  type PersistentSessionExecResultV1,
+  type PersistentSessionRecordV1,
+  type PersistentSessionRevocationOutcomeV1,
+} from "./persistent-sessions-model.ts";
 
 export class HumanSuperseded extends Error { constructor() { super("Lecture abandonnée après changement de contexte."); } }
 export class HumanApiError extends Error {
@@ -58,10 +86,11 @@ const codes = new Set(["authentication_required", "credential_invalid", "credent
   "context_invalid", "context_expired", "context_revoked", "permission_denied", "not_found", "invalid_request", "invalid_cursor",
   "capacity_exhausted", "stream_admission_unavailable", "audit_read_budget_exhausted", "identity_unavailable", "audit_unavailable", "conflict", "archived_selection",
   "conversation_unavailable", "conversation_incompatible",
+  "secret_rejected", "request_timeout", "payload_too_large",
   // Distinct SendSessionMessage control-plane refusals: unsupported channel, STOP, changed/expired binding, retained
   // delivery uncertainty, and a masking refusal before enqueue. Each stays named, never collapsed into a generic refusal.
   "channel_not_admitted", "session_closed", "binding_changed", "binding_expired", "delivery_unknown", "content_requires_redaction"]);
-const actions = new Set(["authenticate", "select_context", "review_permissions", "reduce_page", "retry", "contact_operator", "close_unused_streams", "reread"]);
+const actions = new Set(["authenticate", "select_context", "review_permissions", "reduce_page", "retry", "contact_operator", "close_unused_streams", "reread", "remove_secrets", "none"]);
 
 /** Maps a validated SSE terminal `event: error` payload to its contract HTTP status; malformed frames fail closed to 403. */
 function sseErrorStatus(value: unknown): number {
@@ -205,20 +234,26 @@ export class HumanApiClient {
       !(body === undefined && /^\/api\/v1\/human\/approvals$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/approvals\/[A-Za-z0-9._-]{1,128}\/decide$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/egress\/policies$/.test(path)) &&
-      !(body !== undefined && /^\/api\/v1\/egress\/policies\/(?:inspect|replace|revoke)$/.test(path))) throw new HumanContractError();
+      !(body !== undefined && /^\/api\/v1\/egress\/policies\/(?:inspect|replace|revoke)$/.test(path)) &&
+      !(body === undefined && /^\/api\/v1\/human\/capabilities$/.test(path)) &&
+      !(body !== undefined && /^\/api\/v1\/human\/policy\/(?:simulate|explain)$/.test(path)) &&
+      !/^\/api\/v1\/human\/persistent-sessions$/.test(path) &&
+      !(body === undefined && /^\/api\/v1\/human\/persistent-sessions\/[0-9a-f-]{36}$/.test(path)) &&
+      !(body !== undefined && /^\/api\/v1\/human\/persistent-sessions\/[0-9a-f-]{36}\/(?:exec|checkpoint|detach|attach|stop|revoke)$/.test(path))) throw new HumanContractError();
     // The durable read budget bounds reads; a change is not a read and keeps its own refusals.
     if (this.#readBudgetStopped && body === undefined) {
       if (!this.#operatorReadAllowed || stream) throw new HumanApiError(429, "audit_read_budget_exhausted", "Lecture automatique suspendue : budget durable de lecture atteint. Contactez l’opérateur.", "contact_operator");
       this.#operatorReadAllowed = false; snapshot.operatorRetry = true;
     }
+    const hasNonEmptyBody = body !== undefined && body.length > 0;
     const headers: Record<string, string> = { Authorization: `Bearer ${this.#token}`, Accept: stream ? "text/event-stream" : "application/json",
-      ...(body !== undefined ? { "Content-Type": "application/json" } : {}) };
+      ...(hasNonEmptyBody ? { "Content-Type": "application/json" } : {}) };
     if (snapshot.context) headers["X-AiGuard-Context"] = snapshot.context.id;
     const signals = [this.#lifetime.signal, this.#scope.signal];
     if (signal) signals.push(signal);
     if (!stream) signals.push(AbortSignal.timeout(15000));
     const fetcher = this.#fetcher;
-    const response = await fetcher(path, { method: body === undefined ? "GET" : "POST", headers, ...(body !== undefined ? { body } : {}),
+    const response = await fetcher(path, { method: body === undefined ? "GET" : "POST", headers, ...(hasNonEmptyBody ? { body } : {}),
       credentials: "omit", cache: "no-store", redirect: "error", signal: AbortSignal.any(signals) });
     if (!this.#token || this.#lifetime.signal.aborted) {
       void response.body?.cancel().catch(() => {}); throw new HumanSuperseded();
@@ -243,7 +278,9 @@ export class HumanApiClient {
     const guardHumanReads = body === undefined && (
       /^\/api\/v1\/human\/guard\/telemetry(?:\?|$)/.test(path) ||
       path === "/api/v1/human/approvals" ||
-      path === "/api/v1/human/egress/policies"
+      path === "/api/v1/human/egress/policies" ||
+      path === "/api/v1/human/capabilities" ||
+      path === "/api/v1/human/persistent-sessions"
     );
     if (response.status === 403 && (messageReceipt || journalTrends || exportOrContent || registrySearch || ownedWorkers || ownedQuotaUsage || guardHumanReads || path === "/api/v1/human/identity" ||
         /^\/api\/v1\/human\/owned\/brokers(?:\?|$)/.test(path))) {
@@ -606,6 +643,116 @@ export class HumanApiClient {
     const response = await this.#request(egressUrls.revoke(), snapshot, signal, false, text);
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
     return this.#finishRead(parseEgressPolicyReceipt(body.value, "revoke", request.operation_id), snapshot, signal);
+  }
+  /** Server-derived adaptive deployment capabilities and dynamic UI catalog. */
+  async capabilities(signal?: AbortSignal): Promise<HumanCapabilitiesV1> {
+    const snapshot = this.#snapshot(true);
+    const response = await this.#request(capabilitiesUrls.get(), snapshot, signal);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parseHumanCapabilities(body.value), snapshot, signal);
+  }
+  /** Dry-run action or egress policy simulation (zero side effects, durable audit receipt). */
+  async simulatePolicy(
+    request: PolicySimulateRequestV1,
+    signal?: AbortSignal,
+  ): Promise<PolicySimulationResultV1> {
+    const snapshot = this.#snapshot(true);
+    const text = policySimulateBody(request);
+    const response = await this.#request(capabilitiesUrls.simulate(), snapshot, signal, false, text);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parsePolicySimulationResult(body.value), snapshot, signal);
+  }
+  /** Opt-in safe AI / deterministic policy explanation & server-revalidated fix proposal (zero auto-apply). */
+  async explainPolicy(
+    request: PolicyExplainRequestV1,
+    signal?: AbortSignal,
+  ): Promise<PolicyExplanationResultV1> {
+    const snapshot = this.#snapshot(true);
+    const text = policyExplainBody(request);
+    const response = await this.#request(capabilitiesUrls.explain(), snapshot, signal, false, text);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parsePolicyExplanationResult(body.value), snapshot, signal);
+  }
+  /** List managed persistent container sessions authorized for this tenant/principal. */
+  async persistentSessions(signal?: AbortSignal): Promise<PersistentSessionRecordV1[]> {
+    const snapshot = this.#snapshot(true);
+    const response = await this.#request(persistentSessionUrls.list(), snapshot, signal);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parsePersistentSessionList(body.value), snapshot, signal);
+  }
+  /** Launch a hardened persistent container session (requires LaunchSession). */
+  async createPersistentSession(
+    input: PersistentSessionCreateInputV1,
+    signal?: AbortSignal,
+  ): Promise<PersistentSessionRecordV1> {
+    const snapshot = this.#snapshot(true);
+    const text = persistentSessionCreateBody(input);
+    const response = await this.#request(persistentSessionUrls.create(), snapshot, signal, false, text);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parsePersistentSessionRecord(body.value), snapshot, signal);
+  }
+  /** Execute a structured argv inside an active persistent session (no host shell). */
+  async execPersistentSession(
+    sessionId: string,
+    argv: string[],
+    options?: { workdir?: string; timeoutSecs?: number },
+    signal?: AbortSignal,
+  ): Promise<PersistentSessionExecResultV1> {
+    const snapshot = this.#snapshot(true);
+    const text = persistentSessionExecBody(argv, options?.workdir ?? "/workspace", options?.timeoutSecs ?? 60);
+    const response = await this.#request(persistentSessionUrls.action(sessionId, "exec"), snapshot, signal, false, text);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parsePersistentSessionExecResult(body.value), snapshot, signal);
+  }
+  /** Create a verified workspace checkpoint inside a persistent session (empty POST body per Rust contract). */
+  async checkpointPersistentSession(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<PersistentSessionCheckpointReceiptV1> {
+    const snapshot = this.#snapshot(true);
+    const response = await this.#request(persistentSessionUrls.action(sessionId, "checkpoint"), snapshot, signal, false, "");
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parsePersistentSessionCheckpoint(body.value), snapshot, signal);
+  }
+  /** Detach a persistent session cleanly while keeping its confined container alive (empty POST body per Rust contract). */
+  async detachPersistentSession(sessionId: string, signal?: AbortSignal): Promise<PersistentSessionRecordV1> {
+    const snapshot = this.#snapshot(true);
+    const response = await this.#request(persistentSessionUrls.action(sessionId, "detach"), snapshot, signal, false, "");
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parsePersistentSessionRecord(body.value), snapshot, signal);
+  }
+  /** Re-attach a detached persistent session (empty POST body per Rust contract). */
+  async attachPersistentSession(sessionId: string, signal?: AbortSignal): Promise<PersistentSessionRecordV1> {
+    const snapshot = this.#snapshot(true);
+    const response = await this.#request(persistentSessionUrls.action(sessionId, "attach"), snapshot, signal, false, "");
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parsePersistentSessionRecord(body.value), snapshot, signal);
+  }
+  /** Stop a persistent session cleanly. */
+  async stopPersistentSession(
+    sessionId: string,
+    removeWorkspaceVolume = false,
+    signal?: AbortSignal,
+  ): Promise<PersistentSessionRecordV1> {
+    const snapshot = this.#snapshot(true);
+    const text = JSON.stringify({ remove_workspace_volume: removeWorkspaceVolume });
+    const response = await this.#request(persistentSessionUrls.action(sessionId, "stop"), snapshot, signal, false, text);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parsePersistentSessionRecord(body.value), snapshot, signal);
+  }
+  /** Emergency stop & immediate revocation of a persistent session (preserves `audit: "durable" | "unavailable"` status). */
+  async revokePersistentSession(
+    sessionId: string,
+    reason: string,
+    removeWorkspaceVolume = true,
+    signal?: AbortSignal,
+  ): Promise<PersistentSessionRevocationOutcomeV1> {
+    const snapshot = this.#snapshot(true);
+    const cleanReason = reason.trim() || "Emergency stop requested from dashboard";
+    const text = JSON.stringify({ reason: cleanReason, remove_workspace_volume: removeWorkspaceVolume });
+    const response = await this.#request(persistentSessionUrls.action(sessionId, "revoke"), snapshot, signal, false, text);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parsePersistentSessionRevocationOutcome(body.value), snapshot, signal);
   }
   /** Newest authorized events first. The first page carries the sealed `live_cursor` from which `listen` continues without replay. */
   async recentEvents(selection: HumanSelection, signal?: AbortSignal): Promise<HumanRecentEventPage> {

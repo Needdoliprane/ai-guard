@@ -82,3 +82,89 @@ test("si front/dist existe, le bundle compilé est 100 % hors-ligne et sans reac
     assert.doesNotMatch(content, /react-remove-scroll-bar/, `${file} sans injecteur de balise <style>`);
   }
 });
+
+test("zéro style inline dans les composants TSX et zéro jargon technique banni sur les façades utilisateur", () => {
+  const srcRoot = join(frontRoot, "src");
+  const allTsx = readdirSync(srcRoot, { recursive: true })
+    .map(String)
+    .filter((f) => f.endsWith(".tsx"));
+  assert.ok(allTsx.length >= 20, "arborescence TSX complète inspectée");
+
+  for (const rel of allTsx) {
+    const code = readFileSync(join(srcRoot, rel), "utf8");
+    assert.doesNotMatch(code, /\bstyle=\{\{/, `${rel} ne doit jamais utiliser style={{...}} (CSP style-src 'self')`);
+  }
+
+  // Ban raw internal jargon from user-facing i18n copy
+  const i18nCode = readFileSync(join(srcRoot, "i18n", "index.tsx"), "utf8");
+  const bannedFacadeTerms = [
+    /\bowned_sources\b/,
+    /\bJCS\b/,
+    /\bHMAC\b/,
+    /\bGuardPort\b/i,
+    /\bapproval_v1\b/,
+    /\bconnect-permits\b/,
+    /\bMode 2\b/i,
+    /\bmtls_allowed_identities\b/,
+    /\bbearer-only\b/i,
+    /\bkill-switch(?:es)?\b/i,
+    /\bTenant ceiling\b/i,
+    /\bPlafond du tenant\b/i,
+    /\/v1\/evaluate/,
+  ];
+  for (const rx of bannedFacadeTerms) {
+    assert.doesNotMatch(i18nCode, rx, `i18n/index.tsx ne doit pas exposer le jargon banni ${rx}`);
+  }
+});
+
+test("le registre E2E interactive-coverage.json est synchronisé avec les specs Playwright et les sélecteurs réels", () => {
+  const coveragePath = join(frontRoot, "e2e", "interactive-coverage.json");
+  const coverageMdPath = join(frontRoot, "e2e", "interactive-coverage.md");
+  assert.ok(existsSync(coveragePath), "e2e/interactive-coverage.json présent");
+  assert.ok(existsSync(coverageMdPath), "e2e/interactive-coverage.md présent");
+
+  const registry = JSON.parse(readFileSync(coveragePath, "utf8"));
+  assert.equal(registry.schema_version, 1);
+  assert.ok(Array.isArray(registry.controls) && registry.controls.length >= 40, "registre exhaustif (>= 40 contrôles)");
+
+  const srcRoot = join(frontRoot, "src");
+  const allSrcText = readdirSync(srcRoot, { recursive: true })
+    .map(String)
+    .filter((f) => /\.(tsx|ts)$/.test(f))
+    .map((f) => readFileSync(join(srcRoot, f), "utf8"))
+    .join("\n");
+
+  const helperCode = readFileSync(join(frontRoot, "e2e", "helpers", "live-stack.ts"), "utf8");
+  const playwrightCfg = readFileSync(join(frontRoot, "playwright.config.ts"), "utf8");
+  assert.match(playwrightCfg, /\btrace:\s*"off"/, "playwright.config.ts doit désactiver trace.zip brut (zéro secret)");
+  assert.match(playwrightCfg, /\bscreenshot:\s*"off"/, "playwright.config.ts doit passer par les diagnostics assainis");
+
+  const specCache = new Map();
+  for (const ctrl of registry.controls) {
+    const specAbs = join(frontRoot, ctrl.spec);
+    assert.ok(existsSync(specAbs), `spec ${ctrl.spec} référencée par ${ctrl.id} existe`);
+    if (!specCache.has(ctrl.spec)) {
+      specCache.set(ctrl.spec, readFileSync(specAbs, "utf8"));
+    }
+    const specText = specCache.get(ctrl.spec);
+    const match = /\[data-testid="([^"]+)"\]/.exec(ctrl.selector);
+    if (match?.[1]) {
+      const testId = match[1];
+      const prefix = testId.replace(/-(administration|personal|overview|sessions|approvals|egress|journal|memberships|usage|configuration|7d)$/, "-");
+      const foundExact = allSrcText.includes(`"${testId}"`) || allSrcText.includes(`\`${testId}\``);
+      const foundDynamic = allSrcText.includes(`\`${prefix}\${`);
+      assert.ok(
+        foundExact || foundDynamic,
+        `sélecteur ${ctrl.selector} (${ctrl.id}) introuvable dans front/src/`,
+      );
+      const exercisedInSpec =
+        specText.includes(testId) ||
+        helperCode.includes(testId) ||
+        (testId.startsWith("context-enter-") && helperCode.includes("context-enter-${preferredMode}"));
+      assert.ok(
+        exercisedInSpec,
+        `sélecteur ${ctrl.selector} (${ctrl.id}) déclaré dans ${ctrl.spec} mais non référencé dans cette spec ni dans live-stack.ts`,
+      );
+    }
+  }
+});

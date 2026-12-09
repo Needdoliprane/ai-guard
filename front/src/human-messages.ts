@@ -52,6 +52,9 @@ const CODE_FALLBACKS: Readonly<Record<string, string>> = {
   identity_unavailable: "Le service de contrôle est temporairement indisponible.",
   audit_unavailable: "Le journal d’audit obligatoire est indisponible.",
   conflict: "Conflit détecté par le contrôle sur la révision ou l’opération demandée.",
+  secret_rejected: "Secret ou jeton détecté et bloqué (politique zéro-secret). Retirez toute donnée sensible avant de réessayer.",
+  request_timeout: "La requête a expiré côté contrôle. Réessayez.",
+  payload_too_large: "La requête dépasse la taille maximale autorisée (64 Kio).",
 };
 
 const RAW_ENGLISH_PREFIX = /^(?:The |Select |Invalid |Permission |Access |Authentication |Concurrent |Live stream |Cursor |Page |This context |A current |No authorized )/;

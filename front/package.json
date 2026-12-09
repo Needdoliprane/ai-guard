@@ -12,10 +12,13 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1 --port 4173",
     "test": "node --test tests/*.test.mjs",
+    "typecheck:e2e": "tsc -p tsconfig.e2e.json --noEmit",
+    "test:e2e:live": "playwright test --config=playwright.config.ts",
     "test:browser": "node tests/browser_owned_snapshot.mjs",
     "test:browser:oidc-native": "node tests/browser_oidc_native_live.mjs"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "@tailwindcss/vite": "^4.3.5",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
