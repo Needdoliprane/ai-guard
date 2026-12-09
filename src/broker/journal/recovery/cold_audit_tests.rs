@@ -471,7 +471,7 @@ fn encoded_max_lifecycle_bytes(fixture: &Fixture, lifecycle: &BrokerCheckpointV3
         fixture.operation_id,
         &intent_hash,
         &expected,
-        &crate::broker::journal::LoadedCheckpoint::V3(lifecycle.clone()),
+        &crate::broker::journal::LoadedCheckpoint::v3(lifecycle.clone()),
     )
     .unwrap();
     assert_eq!(next.revision(), u64::MAX);
@@ -536,7 +536,7 @@ fn estimator_sizes_real_v4_metadata_and_tracks_decimal_revision_widths_without_m
         fixture.operation_id,
         &intent_hash,
         &expected,
-        &crate::broker::journal::LoadedCheckpoint::V4(maximum_v4),
+        &crate::broker::journal::LoadedCheckpoint::v4(maximum_v4),
     )
     .unwrap();
     assert_eq!(encoded_head.revision(), u64::MAX);

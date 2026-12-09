@@ -73,7 +73,7 @@ impl Journal {
         expected: RevisionRefV1,
         next: &BrokerCheckpointV5,
     ) -> JournalResult<CheckpointReceiptV1> {
-        self.advance_checkpoint(operation, expected, LoadedCheckpoint::V5(next.clone()))
+        self.advance_checkpoint(operation, expected, LoadedCheckpoint::v5(next.clone()))
     }
     pub(crate) fn bind_full3_registration(
         &self,
@@ -116,7 +116,7 @@ impl Journal {
         self.advance_loaded_checkpoint(
             operation,
             expected,
-            LoadedCheckpoint::V5(next),
+            LoadedCheckpoint::v5(next),
             job,
             &mut writer,
         )
@@ -231,7 +231,7 @@ impl Journal {
         let receipt = self.advance_loaded_checkpoint(
             operation,
             publication_head,
-            LoadedCheckpoint::V5(next),
+            LoadedCheckpoint::v5(next),
             job,
             &mut writer,
         )?;
@@ -257,7 +257,7 @@ impl Journal {
                 .persistent_child(&job.operation_id().to_string(), false),
         )?
         .ok_or(JournalError::Conflict)?;
-        let mut previous: Option<BrokerCheckpointV5> = None;
+        let mut previous: Option<Box<BrokerCheckpointV5>> = None;
         for reference in &job.0.chain[start..] {
             let file = self
                 .read_file(&directory, &revision_name(reference.revision()), CHECKPOINT)?

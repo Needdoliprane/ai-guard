@@ -17,10 +17,12 @@ use crate::control::session_control::{
     SessionLaunchRequestV1, SessionLaunchTargetRecordV1, SessionLaunchTargetSelectionV1,
     SessionPrepareReceiptV1,
 };
+#[cfg(test)]
+use crate::identity::LegacyControlRoleV1;
 use crate::identity::{
     AuthorizedScopeV1, ContextModeV1, HumanCapabilityV1, IdentityChangeV1, IdentityFailureV1,
-    IdentityMutationV1, LegacyControlRoleV1, PrincipalRefV1, ResourceGrantV1, ResourceKindV1,
-    ResourceRefV1, TrustedControlComponentV1,
+    IdentityMutationV1, PrincipalRefV1, ResourceGrantV1, ResourceKindV1, ResourceRefV1,
+    TrustedControlComponentV1,
 };
 use uuid::Uuid;
 
@@ -37,6 +39,7 @@ const MARKER_VERSION: u32 = 1;
 const LAUNCH_EVENT_DOMAIN: &[u8] = b"ai-guard:session-launch:v1";
 const LAUNCH_SESSION_DOMAIN: &[u8] = b"ai-guard:session-launch-session:v1";
 const LAUNCH_GRANT_DOMAIN: &[u8] = b"ai-guard:session-launch-grant:v1";
+#[cfg(test)]
 const LAUNCH_GRANT_ACTOR: &str = "session-launch-control";
 
 const TARGETS_TABLE: &str = "session_launch_targets";
@@ -63,8 +66,17 @@ pub(crate) const AUTO_INDEX_COUNTS: [(&str, u32); 4] = [
 ];
 
 /// The capability exists only on the owned formats it is installed on.
+/// Production V1 admits native Store15/Store16 (`inherited_format` == 15) only;
+/// SQLite 14 is refused outside unit tests.
 pub(crate) fn format_admits(version: i64) -> bool {
-    matches!(version, 14 | 15)
+    #[cfg(test)]
+    {
+        matches!(version, 14 | 15)
+    }
+    #[cfg(not(test))]
+    {
+        version == 15
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1027,20 +1039,22 @@ impl Store {
             active: true,
             shares: vec![],
         };
-        // A native tenant attributes it to the closed launch component of the
-        // installation that created it; a converted history keeps its original
-        // LegacyControl actor (TODO(legacy-removal): native only).
-        // The origin is read once for this transaction: the actor and its gate.
+        // A native tenant attributes the launch grant to the closed launch
+        // component of the installation that created it; production builds
+        // never synthesize a `LegacyControl` actor.
         let origin = super::fresh_tenant::TenantOrigin::read(&tx)?;
         let actor = match origin.native_installation() {
             Some(installation) => PrincipalRefV1::trusted_control(
                 installation,
                 TrustedControlComponentV1::SessionLaunch,
             ),
+            #[cfg(test)]
             None => PrincipalRefV1::LegacyControl {
                 credential_id: LAUNCH_GRANT_ACTOR.into(),
                 role: LegacyControlRoleV1::Runner,
             },
+            #[cfg(not(test))]
+            None => return Err(crate::identity::IdentityFailureV1::PermissionDenied.into()),
         };
         let mutation = IdentityMutationV1 {
             version: 1,

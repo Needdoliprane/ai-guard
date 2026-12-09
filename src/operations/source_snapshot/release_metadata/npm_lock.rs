@@ -305,6 +305,12 @@ pub(super) fn parse(lock: &[u8], manifest: &[u8]) -> Result<PackageLock, LockRef
                 && entry.integrity.is_none()
                 && entry.name.as_deref().is_none_or(|named| named == bundled)
             {
+                if entry.has_install_script == Some(true) {
+                    return Err(refused(format!(
+                        "bundled child {key:?} declares hasInstallScript; bundled install scripts \
+                         are refused by format 1"
+                    )));
+                }
                 bundled_by_parent
                     .entry(parent.to_owned())
                     .or_default()

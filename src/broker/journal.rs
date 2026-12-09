@@ -682,11 +682,11 @@ impl Bindings {
         Ok(())
     }
 }
-record!(Checkpoint { version:u32, operation_id:Uuid, intent_hash:String, revision:u64, previous:Option<RevisionRefV1>, payload:CheckpointPayloadV1 });
-record!(SupervisedCheckpoint { version:u32, operation_id:Uuid, intent_hash:String, revision:u64, previous:Option<RevisionRefV1>, payload:BrokerCheckpointV2 });
-record!(LifecycleCheckpoint { version:u32, operation_id:Uuid, intent_hash:String, revision:u64, previous:Option<RevisionRefV1>, payload:BrokerCheckpointV3 });
-record!(OutboxCheckpoint { version:u32, operation_id:Uuid, intent_hash:String, revision:u64, previous:Option<RevisionRefV1>, payload:BrokerCheckpointV4 });
-record!(RetirementCheckpoint { version:u32, operation_id:Uuid, intent_hash:String, revision:u64, previous:Option<RevisionRefV1>, payload:super::retirement_checkpoint::BrokerCheckpointV5 });
+record!(Checkpoint { version:u32, operation_id:Uuid, intent_hash:String, revision:u64, previous:Option<RevisionRefV1>, payload:Box<CheckpointPayloadV1> });
+record!(SupervisedCheckpoint { version:u32, operation_id:Uuid, intent_hash:String, revision:u64, previous:Option<RevisionRefV1>, payload:Box<BrokerCheckpointV2> });
+record!(LifecycleCheckpoint { version:u32, operation_id:Uuid, intent_hash:String, revision:u64, previous:Option<RevisionRefV1>, payload:Box<BrokerCheckpointV3> });
+record!(OutboxCheckpoint { version:u32, operation_id:Uuid, intent_hash:String, revision:u64, previous:Option<RevisionRefV1>, payload:Box<BrokerCheckpointV4> });
+record!(RetirementCheckpoint { version:u32, operation_id:Uuid, intent_hash:String, revision:u64, previous:Option<RevisionRefV1>, payload:Box<super::retirement_checkpoint::BrokerCheckpointV5> });
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Rejected {
@@ -775,6 +775,46 @@ fn checked_core_record(core: &Inner, value: &impl Serialize, max: u64) -> Journa
     Ok(bytes)
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn encode_checkpoint_envelope<P: Serialize>(
+    core: &Inner,
+    version: u32,
+    operation_id: Uuid,
+    intent_hash: &str,
+    revision: u64,
+    previous: Option<&RevisionRefV1>,
+    payload: &P,
+    domain: &str,
+) -> JournalResult<(Vec<u8>, RevisionRefV1)> {
+    #[derive(Serialize)]
+    struct Envelope<'a, T: Serialize> {
+        version: u32,
+        operation_id: Uuid,
+        intent_hash: &'a str,
+        revision: u64,
+        previous: Option<&'a RevisionRefV1>,
+        payload: &'a T,
+    }
+    let bytes = checked_core_record(
+        core,
+        &Envelope {
+            version,
+            operation_id,
+            intent_hash,
+            revision,
+            previous,
+            payload,
+        },
+        CHECKPOINT,
+    )?;
+    let head = RevisionRefV1 {
+        revision,
+        hash: digest(domain, &bytes),
+    };
+    Ok((bytes, head))
+}
+
 fn encode_checkpoint(
     core: &Inner,
     operation_id: Uuid,
@@ -786,54 +826,57 @@ fn encode_checkpoint(
         .revision
         .checked_add(1)
         .ok_or(JournalError::LimitExceeded)?;
-    macro_rules! encode {
-        ($record:ident, $version:literal, $payload:expr, $domain:literal) => {{
-            let bytes = checked_core_record(
-                core,
-                &$record {
-                    version: $version,
-                    operation_id,
-                    intent_hash: intent_hash.to_owned(),
-                    revision,
-                    previous: Some(expected.clone()),
-                    payload: $payload.clone(),
-                },
-                CHECKPOINT,
-            )?;
-            let head = RevisionRefV1 {
-                revision,
-                hash: digest($domain, &bytes),
-            };
-            Ok((bytes, head))
-        }};
-    }
     match next {
-        LoadedCheckpoint::V1(value) => {
-            encode!(Checkpoint, 1, value, "ai-guard:broker-checkpoint:v1")
-        }
-        LoadedCheckpoint::V2(value) => encode!(
-            SupervisedCheckpoint,
+        LoadedCheckpoint::V1(value) => encode_checkpoint_envelope(
+            core,
+            1,
+            operation_id,
+            intent_hash,
+            revision,
+            Some(expected),
+            value.as_ref(),
+            "ai-guard:broker-checkpoint:v1",
+        ),
+        LoadedCheckpoint::V2(value) => encode_checkpoint_envelope(
+            core,
             2,
-            value,
-            "ai-guard:broker-checkpoint:v2"
+            operation_id,
+            intent_hash,
+            revision,
+            Some(expected),
+            value.as_ref(),
+            "ai-guard:broker-checkpoint:v2",
         ),
-        LoadedCheckpoint::V3(value) => encode!(
-            LifecycleCheckpoint,
+        LoadedCheckpoint::V3(value) => encode_checkpoint_envelope(
+            core,
             3,
-            value,
-            "ai-guard:broker-checkpoint:v3"
+            operation_id,
+            intent_hash,
+            revision,
+            Some(expected),
+            value.as_ref(),
+            "ai-guard:broker-checkpoint:v3",
         ),
-        LoadedCheckpoint::V4(value) => {
-            encode!(OutboxCheckpoint, 4, value, "ai-guard:broker-checkpoint:v4")
-        }
-        LoadedCheckpoint::V5(value) => {
-            encode!(
-                RetirementCheckpoint,
-                5,
-                value,
-                "ai-guard:broker-checkpoint:v5"
-            )
-        }
+        LoadedCheckpoint::V4(value) => encode_checkpoint_envelope(
+            core,
+            4,
+            operation_id,
+            intent_hash,
+            revision,
+            Some(expected),
+            value.as_ref(),
+            "ai-guard:broker-checkpoint:v4",
+        ),
+        LoadedCheckpoint::V5(value) => encode_checkpoint_envelope(
+            core,
+            5,
+            operation_id,
+            intent_hash,
+            revision,
+            Some(expected),
+            value.as_ref(),
+            "ai-guard:broker-checkpoint:v5",
+        ),
     }
 }
 
@@ -1429,7 +1472,7 @@ impl Journal {
             intent_hash: intent_hash.clone(),
             revision: 0,
             previous: None,
-            payload: checkpoint0.clone(),
+            payload: Box::new(checkpoint0.clone()),
         };
         let checkpoint_bytes = self.checked_record(&checkpoint, CHECKPOINT)?;
         let head = RevisionRefV1 {
@@ -1693,7 +1736,7 @@ impl Journal {
         expected: RevisionRefV1,
         next: &CheckpointPayloadV1,
     ) -> JournalResult<CheckpointReceiptV1> {
-        self.advance_checkpoint(operation_id, expected, LoadedCheckpoint::V1(next.clone()))
+        self.advance_checkpoint(operation_id, expected, LoadedCheckpoint::v1(next.clone()))
     }
     pub fn advance_supervised(
         &self,
@@ -1701,7 +1744,7 @@ impl Journal {
         expected: RevisionRefV1,
         next: &BrokerCheckpointV2,
     ) -> JournalResult<CheckpointReceiptV1> {
-        self.advance_checkpoint(operation_id, expected, LoadedCheckpoint::V2(next.clone()))
+        self.advance_checkpoint(operation_id, expected, LoadedCheckpoint::v2(next.clone()))
     }
     pub fn advance_lifecycle(
         &self,
@@ -1709,7 +1752,7 @@ impl Journal {
         expected: RevisionRefV1,
         next: &BrokerCheckpointV3,
     ) -> JournalResult<CheckpointReceiptV1> {
-        self.advance_checkpoint(operation_id, expected, LoadedCheckpoint::V3(next.clone()))
+        self.advance_checkpoint(operation_id, expected, LoadedCheckpoint::v3(next.clone()))
     }
     pub fn advance_outbox(
         &self,
@@ -1723,8 +1766,8 @@ impl Journal {
             .load_locked(operation_id, &mut writer)?
             .ok_or(JournalError::InvalidInput)?;
         let next = match loaded.broker_checkpoint_v5() {
-            Some(current) => LoadedCheckpoint::V5(current.with_outbox(next.clone())?),
-            None => LoadedCheckpoint::V4(next.clone()),
+            Some(current) => LoadedCheckpoint::v5(current.with_outbox(next.clone())?),
+            None => LoadedCheckpoint::v4(next.clone()),
         };
         valid_hash(&expected.hash)?;
         self.advance_loaded_checkpoint(operation_id, expected, next, loaded, &mut writer)
@@ -1761,7 +1804,7 @@ impl Journal {
             if loaded.head() != &expected {
                 return Err(JournalError::Conflict);
             }
-            LoadedCheckpoint::V5(current.with_outbox(BrokerCheckpointV4::new(
+            LoadedCheckpoint::v5(current.with_outbox(BrokerCheckpointV4::new(
                 next.clone(),
                 current.outbox().events().to_vec(),
             )?)?)
@@ -1769,13 +1812,13 @@ impl Journal {
             if loaded.head() != &expected {
                 return Err(JournalError::Conflict);
             }
-            LoadedCheckpoint::V4(BrokerCheckpointV4::new(
+            LoadedCheckpoint::v4(BrokerCheckpointV4::new(
                 next.clone(),
                 current.events().to_vec(),
             )?)
         } else {
             super::outbox::validate_command_ids(next, &[])?;
-            LoadedCheckpoint::V3(next.clone())
+            LoadedCheckpoint::v3(next.clone())
         };
         // Preserve the writer adapter's ordering: load and V4 head/ID checks
         // precede the expected-hash validation of the ordinary advance path.

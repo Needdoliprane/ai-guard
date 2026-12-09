@@ -63,7 +63,7 @@ fn decision_receipt(value: &DecisionReceiptV1) -> JournalResult<()> {
 #[serde(deny_unknown_fields)]
 pub struct BrokerCheckpointV2 {
     version: u32,
-    runner: CheckpointPayloadV1,
+    runner: Box<CheckpointPayloadV1>,
     supervision: SupervisionCheckpointV1,
 }
 #[derive(Clone, Serialize)]
@@ -159,7 +159,7 @@ macro_rules! strict_record {
 }
 strict_record!(BrokerCheckpointV2 {
     version: u32,
-    runner: CheckpointPayloadV1,
+    runner: Box<CheckpointPayloadV1>,
     supervision: SupervisionCheckpointV1
 });
 strict_record!(SupervisionCheckpointV1 {
@@ -195,7 +195,7 @@ impl BrokerCheckpointV2 {
     ) -> JournalResult<Self> {
         let value = Self {
             version: 2,
-            runner,
+            runner: Box::new(runner),
             supervision,
         };
         value.canonical_bytes()?;

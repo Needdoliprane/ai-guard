@@ -502,9 +502,10 @@ native-local-guardport: build-cli build-front
 	    --initial-operator-capabilities "read-metadata,read-content,export,read-tenant-metadata,manage-memberships,manage-grants,read-broker-registry,read-worker-registry,approve-launch,read-memberships,read-configuration,launch-session,send-session-message,approve-egress,stop-session,settle-execution"; \
 	fi; \
 	if [ ! -f "$$gp/secrets/hmac.key" ]; then \
-	  python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_hex(32))' > "$$gp/secrets/hmac.key"; \
-	  python3 -c 'import secrets,sys; sys.stdout.write("gp-runner-" + secrets.token_hex(24))' > "$$gp/secrets/runner.token"; \
-	  python3 -c 'import secrets,sys; sys.stdout.write("gp-viewer-" + secrets.token_hex(24))' > "$$gp/secrets/viewer.token"; \
+	  rand_hex() { if [ -n "$$ossl" ] && [ -x "$$ossl" ]; then "$$ossl" rand -hex "$$1" | tr -d '\r\n'; else od -An -tx1 -N "$$1" /dev/urandom | tr -d ' \t\r\n'; fi; }; \
+	  printf '%s' "$$(rand_hex 32)" > "$$gp/secrets/hmac.key"; \
+	  printf 'gp-runner-%s' "$$(rand_hex 24)" > "$$gp/secrets/runner.token"; \
+	  printf 'gp-viewer-%s' "$$(rand_hex 24)" > "$$gp/secrets/viewer.token"; \
 	  chmod 0600 "$$gp/secrets/hmac.key" "$$gp/secrets/runner.token" "$$gp/secrets/viewer.token"; \
 	fi; \
 	mtls_ids='[]'; \
@@ -620,9 +621,11 @@ native-local-aifm: build-cli build-front
 	    --initial-operator-organization "$(OPERATOR_ORG)" \
 	    --initial-operator-capabilities "read-metadata,read-content,export,read-tenant-metadata,manage-memberships,manage-grants,read-broker-registry,read-worker-registry,approve-launch,read-memberships,read-configuration,launch-session,send-session-message,approve-egress,stop-session,settle-execution"; \
 	fi; \
+	ossl="$(OPENSSL_BIN)"; \
+	rand_hex() { if [ -n "$$ossl" ] && [ -x "$$ossl" ]; then "$$ossl" rand -hex "$$1" | tr -d '\r\n'; else od -An -tx1 -N "$$1" /dev/urandom | tr -d ' \t\r\n'; fi; }; \
 	for role in read policy-admin mission-operator; do \
 	  if [ ! -f "$$af/secrets/aifm-$$role.token" ]; then \
-	    python3 -c 'import secrets,sys; sys.stdout.write("aifm-" + sys.argv[1] + "-" + secrets.token_hex(24))' "$$role" > "$$af/secrets/aifm-$$role.token"; \
+	    printf 'aifm-%s-%s' "$$role" "$$(rand_hex 24)" > "$$af/secrets/aifm-$$role.token"; \
 	    chmod 0600 "$$af/secrets/aifm-$$role.token"; \
 	  fi; \
 	done; \
@@ -638,14 +641,13 @@ native-local-aifm: build-cli build-front
 	  k8s_mode="cluster réel ($(K8S_CONTEXT), ai-guard-tenant-a)"; \
 	else \
 	  printf '[init] Aucun cluster local provisionné via `make k8s-local-up` — autorité loopback locale générée (politiques & audit Mode 2 prêts).\n'; \
-	  ossl="$(OPENSSL_BIN)"; \
 	  [ -n "$$ossl" ] && [ -x "$$ossl" ] || { printf '[ERREUR] OpenSSL requis pour générer la CA locale AIFM.\n' >&2; exit 1; }; \
 	  if [ ! -f "$$af/k8s/ca.pem" ]; then \
 	    printf '[req]\ndistinguished_name=dn\n[dn]\n' > "$$af/k8s/req.cnf"; \
 	    "$$ossl" req -config "$$af/k8s/req.cnf" -x509 -newkey rsa:2048 -sha256 -days 7 -noenc \
 	      -subj "/CN=ai-guard-aifm-local-ca" -keyout "$$af/k8s/ca.key" -out "$$af/k8s/ca.pem" \
 	      -addext "basicConstraints=critical,CA:TRUE,pathlen:0" -addext "keyUsage=critical,keyCertSign,cRLSign" >/dev/null 2>&1; \
-	    python3 -c 'import secrets,sys; sys.stdout.write("k8s-local-token-" + secrets.token_hex(24))' > "$$af/k8s/api.token"; \
+	    printf 'k8s-local-token-%s' "$$(rand_hex 24)" > "$$af/k8s/api.token"; \
 	    chmod 0600 "$$af/k8s/ca.key" "$$af/k8s/ca.pem" "$$af/k8s/api.token"; \
 	  fi; \
 	  ca_sha=$$($(SHA256_CMD) "$$af/k8s/ca.pem" | awk '{print $$1}'); \
@@ -654,7 +656,13 @@ native-local-aifm: build-cli build-front
 	  k8s_mode="loopback hors ligne (lancez \`make k8s-local-up\` pour lier votre cluster)"; \
 	fi; \
 	printf '{\n  "allowed_argv": [["/usr/bin/id"], ["/bin/pwd"], ["/bin/echo", "sandbox-ok"]],\n  "denied_executables": ["sh", "bash", "sudo", "su", "rm", "dd", "mkfs", "curl", "wget", "docker", "podman", "nsenter", "unshare", "mount", "umount", "reboot", "shutdown"]\n}\n' > "$$af/policy.json"; chmod 0600 "$$af/policy.json"; \
-	python3 -c 'import json,sys; af,tid,iid=sys.argv[1:4]; auth=json.load(open(af+"/k8s/authority.json")); cfg={"schema_version":"ai-guard.aifm-config.v1","tenant_id":tid,"installation_id":iid,"state_dir":af+"/state","max_active_missions":16,"policy_freshness_window_seconds":30,"watched_policy_file":af+"/policy.json","credentials":[{"credential_id":"aifm-read-01","principal_id":"00000011-0000-4000-8000-000000000001","tenant_id":tid,"installation_id":iid,"role":"read","token_file":af+"/secrets/aifm-read.token"},{"credential_id":"aifm-policy-admin-01","principal_id":"00000012-0000-4000-8000-000000000001","tenant_id":tid,"installation_id":iid,"role":"policy_admin","token_file":af+"/secrets/aifm-policy-admin.token"},{"credential_id":"aifm-mission-operator-01","principal_id":"00000013-0000-4000-8000-000000000001","tenant_id":tid,"installation_id":iid,"role":"mission_operator","token_file":af+"/secrets/aifm-mission-operator.token"}],"kubernetes":{"cluster_id":"local-aifm-cluster","authority":auth,"ca_file":af+"/k8s/ca.pem","bearer_token_file":af+"/k8s/api.token","worker_service_account":"default","workload_issuer":"https://kubernetes.default.svc.cluster.local","projected_token_audience":"aifm-c12","projected_token_expiration_seconds":600,"gvisor_runtime_class_name":"gvisor","gvisor_runtime_class_handler":"runsc","allowed_images":[{"image_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","image_ref":"registry.internal.example.invalid/aifm/unleash-worker@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}}; open(af+"/aifm-config.json","w").write(json.dumps(cfg,indent=2)+"\n")' "$$af" "$(AIFM_TENANT_ID)" "$(AIFM_INSTALLATION_ID)"; \
+	auth_json=$$(cat "$$af/k8s/authority.json"); \
+	printf '{\n  "schema_version": "ai-guard.aifm-config.v1",\n  "tenant_id": "%s",\n  "installation_id": "%s",\n  "state_dir": "%s/state",\n  "max_active_missions": 16,\n  "policy_freshness_window_seconds": 30,\n  "watched_policy_file": "%s/policy.json",\n  "credentials": [\n    {\n      "credential_id": "aifm-read-01",\n      "principal_id": "00000011-0000-4000-8000-000000000001",\n      "tenant_id": "%s",\n      "installation_id": "%s",\n      "role": "read",\n      "token_file": "%s/secrets/aifm-read.token"\n    },\n    {\n      "credential_id": "aifm-policy-admin-01",\n      "principal_id": "00000012-0000-4000-8000-000000000001",\n      "tenant_id": "%s",\n      "installation_id": "%s",\n      "role": "policy_admin",\n      "token_file": "%s/secrets/aifm-policy-admin.token"\n    },\n    {\n      "credential_id": "aifm-mission-operator-01",\n      "principal_id": "00000013-0000-4000-8000-000000000001",\n      "tenant_id": "%s",\n      "installation_id": "%s",\n      "role": "mission_operator",\n      "token_file": "%s/secrets/aifm-mission-operator.token"\n    }\n  ],\n  "kubernetes": {\n    "cluster_id": "local-aifm-cluster",\n    "authority": %s,\n    "ca_file": "%s/k8s/ca.pem",\n    "bearer_token_file": "%s/k8s/api.token",\n    "worker_service_account": "default",\n    "workload_issuer": "https://kubernetes.default.svc.cluster.local",\n    "projected_token_audience": "aifm-c12",\n    "projected_token_expiration_seconds": 600,\n    "gvisor_runtime_class_name": "gvisor",\n    "gvisor_runtime_class_handler": "runsc",\n    "allowed_images": [\n      {\n        "image_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",\n        "image_ref": "registry.internal.example.invalid/aifm/unleash-worker@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"\n      }\n    ]\n  }\n}\n' \
+	  "$(AIFM_TENANT_ID)" "$(AIFM_INSTALLATION_ID)" "$$af" "$$af" \
+	  "$(AIFM_TENANT_ID)" "$(AIFM_INSTALLATION_ID)" "$$af" \
+	  "$(AIFM_TENANT_ID)" "$(AIFM_INSTALLATION_ID)" "$$af" \
+	  "$(AIFM_TENANT_ID)" "$(AIFM_INSTALLATION_ID)" "$$af" \
+	  "$$auth_json" "$$af" "$$af" > "$$af/aifm-config.json"; \
 	chmod 0600 "$$af/aifm-config.json"; \
 	for svc in gateway dashboard; do \
 	  pidf="$$af/run/$$svc.pid"; \
@@ -1420,7 +1428,7 @@ docker-local-mysql-tls: check-docker $(CFG_MYSQL)/.pki-ready
 	printf '[up] Démarrage MySQL 8.4 TLSv1.3 (REQUIRE SSL) sur 127.0.0.1:%s...\n' "$(MYSQL_PORT)"; \
 	QA_MYSQL_PRIVATE_DIR="$(CFG_MYSQL)" QA_MYSQL_PROJECT="$(STACK_MYSQL)" QA_MYSQL_PORT="$(MYSQL_PORT)" QA_MYSQL_IMAGE_DIGEST="$$digest" \
 	  docker compose -p "$(STACK_MYSQL)" -f tests/e2e/mysql/compose.yaml --profile mysql-password up -d mysql-password; \
-	i=0; until (nc -z 127.0.0.1 "$(MYSQL_PORT)" >/dev/null 2>&1 || python3 -c "import socket; socket.create_connection(('127.0.0.1', $(MYSQL_PORT)), 1).close()" >/dev/null 2>&1); do \
+	i=0; until (nc -z 127.0.0.1 "$(MYSQL_PORT)" >/dev/null 2>&1 || bash -c 'exec 3<>/dev/tcp/127.0.0.1/$$1' _ "$(MYSQL_PORT)" >/dev/null 2>&1); do \
 	  i=$$((i + 1)); [ "$$i" -lt 60 ] || { printf '[ERREUR] MySQL non joignable sur 127.0.0.1:%s\n' "$(MYSQL_PORT)" >&2; exit 1; }; \
 	  sleep 1; \
 	done; \
@@ -1450,7 +1458,7 @@ docker-local-mysql-mtls: check-docker $(CFG_MYSQL)/.pki-ready
 	printf '[up] Démarrage MySQL 8.4 mTLS X.509 (REQUIRE X509) sur 127.0.0.1:%s...\n' "$(MYSQL_PORT)"; \
 	QA_MYSQL_PRIVATE_DIR="$(CFG_MYSQL)" QA_MYSQL_PROJECT="$(STACK_MYSQL)" QA_MYSQL_PORT="$(MYSQL_PORT)" QA_MYSQL_IMAGE_DIGEST="$$digest" \
 	  docker compose -p "$(STACK_MYSQL)" -f tests/e2e/mysql/compose.yaml --profile mysql-mtls up -d mysql-mtls; \
-	i=0; until (nc -z 127.0.0.1 "$(MYSQL_PORT)" >/dev/null 2>&1 || python3 -c "import socket; socket.create_connection(('127.0.0.1', $(MYSQL_PORT)), 1).close()" >/dev/null 2>&1); do \
+	i=0; until (nc -z 127.0.0.1 "$(MYSQL_PORT)" >/dev/null 2>&1 || bash -c 'exec 3<>/dev/tcp/127.0.0.1/$$1' _ "$(MYSQL_PORT)" >/dev/null 2>&1); do \
 	  i=$$((i + 1)); [ "$$i" -lt 60 ] || { printf '[ERREUR] MySQL mTLS non joignable sur 127.0.0.1:%s\n' "$(MYSQL_PORT)" >&2; exit 1; }; \
 	  sleep 1; \
 	done; \
@@ -1482,7 +1490,7 @@ podman-local-mysql-tls: check-podman $(CFG_MYSQL)/.pki-ready
 	printf '[up] Démarrage MySQL 8.4 Podman TLSv1.3 (REQUIRE SSL) sur 127.0.0.1:%s...\n' "$(MYSQL_PORT)"; \
 	QA_MYSQL_PRIVATE_DIR="$(CFG_MYSQL)" QA_MYSQL_PROJECT="$(STACK_PODMAN_MYSQL)" QA_MYSQL_PORT="$(MYSQL_PORT)" QA_MYSQL_IMAGE_DIGEST="$$digest" \
 	  "$(PODMAN_BIN)" compose -p "$(STACK_PODMAN_MYSQL)" -f tests/e2e/mysql/compose.yaml --profile mysql-password up -d mysql-password; \
-	i=0; until (nc -z 127.0.0.1 "$(MYSQL_PORT)" >/dev/null 2>&1 || python3 -c "import socket; socket.create_connection(('127.0.0.1', $(MYSQL_PORT)), 1).close()" >/dev/null 2>&1); do \
+	i=0; until (nc -z 127.0.0.1 "$(MYSQL_PORT)" >/dev/null 2>&1 || bash -c 'exec 3<>/dev/tcp/127.0.0.1/$$1' _ "$(MYSQL_PORT)" >/dev/null 2>&1); do \
 	  i=$$((i + 1)); [ "$$i" -lt 60 ] || { printf '[ERREUR] MySQL Podman non joignable sur 127.0.0.1:%s\n' "$(MYSQL_PORT)" >&2; exit 1; }; \
 	  sleep 1; \
 	done; \
@@ -1511,7 +1519,7 @@ podman-local-mysql-mtls: check-podman $(CFG_MYSQL)/.pki-ready
 	printf '[up] Démarrage MySQL 8.4 Podman mTLS X.509 (REQUIRE X509) sur 127.0.0.1:%s...\n' "$(MYSQL_PORT)"; \
 	QA_MYSQL_PRIVATE_DIR="$(CFG_MYSQL)" QA_MYSQL_PROJECT="$(STACK_PODMAN_MYSQL)" QA_MYSQL_PORT="$(MYSQL_PORT)" QA_MYSQL_IMAGE_DIGEST="$$digest" \
 	  "$(PODMAN_BIN)" compose -p "$(STACK_PODMAN_MYSQL)" -f tests/e2e/mysql/compose.yaml --profile mysql-mtls up -d mysql-mtls; \
-	i=0; until (nc -z 127.0.0.1 "$(MYSQL_PORT)" >/dev/null 2>&1 || python3 -c "import socket; socket.create_connection(('127.0.0.1', $(MYSQL_PORT)), 1).close()" >/dev/null 2>&1); do \
+	i=0; until (nc -z 127.0.0.1 "$(MYSQL_PORT)" >/dev/null 2>&1 || bash -c 'exec 3<>/dev/tcp/127.0.0.1/$$1' _ "$(MYSQL_PORT)" >/dev/null 2>&1); do \
 	  i=$$((i + 1)); [ "$$i" -lt 60 ] || { printf '[ERREUR] MySQL Podman mTLS non joignable sur 127.0.0.1:%s\n' "$(MYSQL_PORT)" >&2; exit 1; }; \
 	  sleep 1; \
 	done; \

@@ -243,7 +243,7 @@ impl OutboxEventV1 {
 #[serde(deny_unknown_fields)]
 pub struct BrokerCheckpointV4 {
     version: u32,
-    lifecycle: BrokerCheckpointV3,
+    lifecycle: Box<BrokerCheckpointV3>,
     events: Vec<OutboxEventV1>,
 }
 impl<'de> Deserialize<'de> for BrokerCheckpointV4 {
@@ -252,7 +252,7 @@ impl<'de> Deserialize<'de> for BrokerCheckpointV4 {
         #[serde(deny_unknown_fields)]
         struct Wire {
             version: u32,
-            lifecycle: BrokerCheckpointV3,
+            lifecycle: Box<BrokerCheckpointV3>,
             events: Vec<OutboxEventV1>,
         }
         let mut ignored = false;
@@ -276,7 +276,7 @@ impl BrokerCheckpointV4 {
     pub fn new(lifecycle: BrokerCheckpointV3, events: Vec<OutboxEventV1>) -> JournalResult<Self> {
         let value = Self {
             version: 4,
-            lifecycle,
+            lifecycle: Box::new(lifecycle),
             events,
         };
         value.validate_shape()?;

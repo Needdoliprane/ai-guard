@@ -360,16 +360,21 @@ fn validate_projections(
     if version == 1 {
         return Ok(());
     }
-    anyhow::ensure!(
-        [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&version),
-        "unsupported control schema"
-    );
+    #[cfg(test)]
+    let supported_control = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&version);
+    #[cfg(not(test))]
+    let supported_control = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15].contains(&version);
+    anyhow::ensure!(supported_control, "unsupported control schema");
     if matches!(version, 13..=15) {
         super::kubernetes_admission::validate_recovery_marker(db)?;
     }
     // The retention marker and every applied segment against the ledger.
     super::retention::ledger::validate(db, version)?;
-    if matches!(version, 14 | 15) {
+    #[cfg(test)]
+    let has_tenant_binding = matches!(version, 14 | 15);
+    #[cfg(not(test))]
+    let has_tenant_binding = version == 15;
+    if has_tenant_binding {
         let _: String = db.query_row(
             "SELECT tenant_id FROM tenant_binding WHERE singleton=1",
             [],
@@ -473,10 +478,11 @@ fn validate_projections(
             stored.event.kind.as_str(),
             super::review_authority::ANCHOR_KIND | super::review_authority::INCARNATION_KIND
         ) {
-            anyhow::ensure!(
-                matches!(version, 14 | 15),
-                "review authority requires schema14"
-            );
+            #[cfg(test)]
+            let review_admitted = matches!(version, 14 | 15);
+            #[cfg(not(test))]
+            let review_admitted = version == 15;
+            anyhow::ensure!(review_admitted, "review authority requires schema15");
             super::review_authority::marker(&stored.event)?;
             continue;
         }

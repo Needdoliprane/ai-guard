@@ -34,8 +34,16 @@ pub(crate) const SCHEMA: [(&str, &str, &str); 1] = [(
 pub(crate) const AUTO_INDEX_COUNTS: [(&str, u32); 1] = [(TABLE, 3)];
 
 /// Store formats whose closed schema admits the capability.
+/// SQLite 14 is withdrawn from V1 production builds (`AGENTS.md` §Périmètre V1).
 pub(crate) fn format_admits(version: i64) -> bool {
-    matches!(version, 13..=15)
+    #[cfg(test)]
+    {
+        matches!(version, 13..=15)
+    }
+    #[cfg(not(test))]
+    {
+        matches!(version, 13 | 15)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

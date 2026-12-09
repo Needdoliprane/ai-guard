@@ -186,7 +186,7 @@ pub struct LocalCommandV1 {
 #[serde(deny_unknown_fields)]
 pub struct BrokerCheckpointV3 {
     version: u32,
-    broker: BrokerCheckpointV2,
+    broker: Box<BrokerCheckpointV2>,
     commands: Vec<LocalCommandV1>,
 }
 macro_rules! strict {
@@ -214,7 +214,7 @@ strict!(LocalCommandV1 {
     request: LocalCommandRequestV1,
     origin: Option<CancelOriginV1>
 });
-strict!(BrokerCheckpointV3 { version: u32, broker: BrokerCheckpointV2, commands: Vec<LocalCommandV1> });
+strict!(BrokerCheckpointV3 { version: u32, broker: Box<BrokerCheckpointV2>, commands: Vec<LocalCommandV1> });
 
 impl LocalCommandV1 {
     pub fn new(
@@ -348,7 +348,7 @@ impl BrokerCheckpointV3 {
     pub fn new(broker: BrokerCheckpointV2, commands: Vec<LocalCommandV1>) -> JournalResult<Self> {
         let value = Self {
             version: 3,
-            broker,
+            broker: Box::new(broker),
             commands,
         };
         value.validate_shape()?;

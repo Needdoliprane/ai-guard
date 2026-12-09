@@ -428,13 +428,28 @@ pub(super) struct AcceptedData {
 }
 #[derive(Clone)]
 pub(super) enum LoadedCheckpoint {
-    V1(CheckpointPayloadV1),
-    V2(super::super::checkpoint::BrokerCheckpointV2),
-    V3(BrokerCheckpointV3),
-    V4(BrokerCheckpointV4),
-    V5(super::super::retirement_checkpoint::BrokerCheckpointV5),
+    V1(Box<CheckpointPayloadV1>),
+    V2(Box<super::super::checkpoint::BrokerCheckpointV2>),
+    V3(Box<BrokerCheckpointV3>),
+    V4(Box<BrokerCheckpointV4>),
+    V5(Box<super::super::retirement_checkpoint::BrokerCheckpointV5>),
 }
 impl LoadedCheckpoint {
+    pub(super) fn v1(value: CheckpointPayloadV1) -> Self {
+        Self::V1(Box::new(value))
+    }
+    pub(super) fn v2(value: super::super::checkpoint::BrokerCheckpointV2) -> Self {
+        Self::V2(Box::new(value))
+    }
+    pub(super) fn v3(value: BrokerCheckpointV3) -> Self {
+        Self::V3(Box::new(value))
+    }
+    pub(super) fn v4(value: BrokerCheckpointV4) -> Self {
+        Self::V4(Box::new(value))
+    }
+    pub(super) fn v5(value: super::super::retirement_checkpoint::BrokerCheckpointV5) -> Self {
+        Self::V5(Box::new(value))
+    }
     pub(super) fn retirement(
         &self,
     ) -> Option<&super::super::retirement_checkpoint::BrokerCheckpointV5> {

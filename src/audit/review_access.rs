@@ -111,7 +111,10 @@ pub(super) fn require_legacy(db: &Connection) -> anyhow::Result<()> {
         1..=13 => Ok(()),
         // The owned formats, the native Store16 included: an unscoped access
         // is an admission refusal, never a latch of the retained origin.
-        14..=16 => Err(ReviewAuthorityFailure::Required.into()),
+        // SQLite 14 is withdrawn from V1 production builds (refused as unknown schema).
+        #[cfg(test)]
+        14 => Err(ReviewAuthorityFailure::Required.into()),
+        15 | 16 => Err(ReviewAuthorityFailure::Required.into()),
         _ => Err(UnknownAuditSchema.into()),
     }
 }

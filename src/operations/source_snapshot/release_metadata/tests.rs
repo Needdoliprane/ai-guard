@@ -763,7 +763,34 @@ fn npm_lock_refusals_cover_unknown_keys_nested_layouts_and_unsafe_urls() {
         "node_modules/leaf": npm_leaf(),
         "node_modules/leaf/node_modules/undeclared": { "version": "1.0.0", "inBundle": true }
     });
-    let cases: [(Vec<u8>, &[u8], &str); 23] = [
+    let mut bundled_parent = npm_leaf();
+    bundled_parent["bundleDependencies"] = json!(["bundled-child"]);
+    let bundled_child_safe = json!({
+        "": npm_root(),
+        "node_modules/leaf": bundled_parent.clone(),
+        "node_modules/leaf/node_modules/bundled-child": {
+            "version": "1.0.0",
+            "inBundle": true,
+            "hasInstallScript": false
+        }
+    });
+    npm_lock::parse(&npm_case(npm_top(bundled_child_safe)), NPM_CASE_MANIFEST)
+        .expect("a declared inBundle child without install script is admitted");
+    let bundled_child_with_install_script = json!({
+        "": npm_root(),
+        "node_modules/leaf": bundled_parent,
+        "node_modules/leaf/node_modules/bundled-child": {
+            "version": "1.0.0",
+            "inBundle": true,
+            "hasInstallScript": true
+        }
+    });
+    let cases: [(Vec<u8>, &[u8], &str); 24] = [
+        (
+            npm_case(npm_top(bundled_child_with_install_script)),
+            NPM_CASE_MANIFEST,
+            "declares hasInstallScript",
+        ),
         (
             npm_case(npm_top(
                 json!({ "": root_optional, "node_modules/leaf": npm_leaf() }),

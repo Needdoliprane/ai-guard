@@ -65,6 +65,12 @@ pub(crate) trait EgressControl: Send + Sync + 'static {
     ) -> ControlFuture<'_, EgressConnectPermitReceiptV1>;
     fn observe(&self, request: EgressObserveRequestV1) -> ControlFuture<'_, ()>;
     fn renew(&self, request: EgressRenewRequestV1) -> ControlFuture<'_, EgressRenewResponseV1>;
+    /// Resolves when the control plane signals a live revocation for `binding`
+    /// (for example via `KillSwitchCoordinator`). Returning triggers an
+    /// immediate renewal check on active flows without waiting for `renew_every`.
+    fn watch_revocation(&self, _binding: &EgressBindingV1) -> ControlFuture<'_, ()> {
+        Box::pin(std::future::pending())
+    }
 }
 
 /// Published time bounds. Product values; tests may only shorten them.
@@ -81,7 +87,7 @@ impl Default for ChannelTimes {
     fn default() -> Self {
         Self {
             lease: Duration::from_secs(5),
-            renew_every: Duration::from_secs(2),
+            renew_every: Duration::from_secs(1),
             open_budget: Duration::from_secs(8),
             connect_attempt: Duration::from_secs(3),
         }
@@ -557,6 +563,14 @@ struct Refusal {
     failure: Option<(&'static str, &'static str)>,
 }
 
+enum RenewOutcome {
+    Answered(EgressRenewResponseV1),
+    /// The control plane authoritatively refused renewal (HTTP 4xx, e.g. revoked/forbidden).
+    Refused,
+    /// Transient transport/server unavailability or malformed reply: keep bounded lease expiry.
+    Unavailable,
+}
+
 enum Event {
     Opened {
         flow_id: u64,
@@ -580,7 +594,7 @@ enum Event {
     Renewed {
         sent: Instant,
         decisions: Vec<IdV1>,
-        result: Result<EgressRenewResponseV1, ControlError>,
+        outcome: RenewOutcome,
     },
 }
 
@@ -636,6 +650,8 @@ struct Owner<W> {
     observations_unconfirmed: u64,
     retirement_unconfirmed: bool,
     renewing: bool,
+    recheck_revocation: bool,
+    revocation_signalled: bool,
 }
 
 /// Run one channel until the helper closes, a violation occurs or `stop`.
@@ -850,16 +866,29 @@ where
         observations_unconfirmed: 0,
         retirement_unconfirmed: false,
         renewing: false,
+        recheck_revocation: false,
+        revocation_signalled: false,
     };
     let mut reader = EgressFrameReader::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut renew = tokio::time::interval(times.renew_every);
     renew.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let revocation_control = Arc::clone(&owner.control);
+    let revocation_binding = owner.binding.clone();
+    let mut revocation_watch_enabled = true;
+    let mut revocation_watch = revocation_control.watch_revocation(&revocation_binding);
     let exit = loop {
         tokio::select! {
             biased;
             () = wait_for_channel_stop(&mut stop) => break ChannelExit::Stopped,
+            watch_result = &mut revocation_watch, if revocation_watch_enabled => {
+                revocation_watch_enabled = false;
+                if watch_result.is_ok() {
+                    owner.revocation_signalled = true;
+                    owner.request_revocation_check();
+                }
+            }
             frame = reader.read(&mut input) => match frame {
                 Ok(Some(message)) => {
                     if owner.worker_frame(message).await.is_err() { break ChannelExit::Protocol; }
@@ -1329,32 +1358,54 @@ impl<W: AsyncWrite + Unpin + Send> Owner<W> {
             Event::Renewed {
                 sent,
                 decisions,
-                result,
+                outcome,
             } => {
                 self.renewing = false;
-                let Ok(answer) = result else { return Ok(()) };
-                let leased_until = sent + self.times.lease;
-                let mut stopped = Vec::new();
-                for (flow_id, flow) in &self.flows {
-                    if answer.revoked.contains(&flow.decision_id) {
-                        stopped.push((
-                            *flow_id,
-                            TerminalFrame::Reset(EgressReasonV1::Revoked),
-                            EgressCloseReasonV1::Revoked,
-                        ));
-                    } else if answer.expired.contains(&flow.decision_id) {
-                        stopped.push((
-                            *flow_id,
-                            TerminalFrame::Reset(EgressReasonV1::Expired),
-                            EgressCloseReasonV1::Expired,
-                        ));
-                    } else if decisions.contains(&flow.decision_id)
-                        && let Some(socket) = &flow.socket
-                    {
-                        socket.renew_lease(leased_until);
+                let recheck = std::mem::take(&mut self.recheck_revocation);
+                match outcome {
+                    RenewOutcome::Answered(answer) => {
+                        let leased_until = sent + self.times.lease;
+                        let mut stopped = Vec::new();
+                        for (flow_id, flow) in &self.flows {
+                            if answer.revoked.contains(&flow.decision_id) {
+                                stopped.push((
+                                    *flow_id,
+                                    TerminalFrame::Reset(EgressReasonV1::Revoked),
+                                    EgressCloseReasonV1::Revoked,
+                                ));
+                            } else if answer.expired.contains(&flow.decision_id) {
+                                stopped.push((
+                                    *flow_id,
+                                    TerminalFrame::Reset(EgressReasonV1::Expired),
+                                    EgressCloseReasonV1::Expired,
+                                ));
+                            } else if decisions.contains(&flow.decision_id)
+                                && let Some(socket) = &flow.socket
+                            {
+                                socket.renew_lease(leased_until);
+                            }
+                        }
+                        self.retire_flows(stopped).await?;
                     }
+                    RenewOutcome::Refused => {
+                        let mut stopped = Vec::new();
+                        for (flow_id, flow) in &self.flows {
+                            if decisions.contains(&flow.decision_id) {
+                                stopped.push((
+                                    *flow_id,
+                                    TerminalFrame::Reset(EgressReasonV1::Revoked),
+                                    EgressCloseReasonV1::Revoked,
+                                ));
+                            }
+                        }
+                        self.retire_flows(stopped).await?;
+                    }
+                    RenewOutcome::Unavailable => {}
                 }
-                self.retire_flows(stopped).await
+                if recheck {
+                    self.renew();
+                }
+                Ok(())
             }
         }
     }
@@ -1391,6 +1442,9 @@ impl<W: AsyncWrite + Unpin + Send> Owner<W> {
                         let flow = self.flows.get_mut(&flow_id).ok_or(())?;
                         flow.socket = Some(opened.socket);
                         flow.started = opened.connected_at;
+                        if self.revocation_signalled {
+                            self.request_revocation_check();
+                        }
                         Ok(())
                     }
                     Ok(Admission::Stale) => {
@@ -1543,6 +1597,14 @@ impl<W: AsyncWrite + Unpin + Send> Owner<W> {
         self.retire_flows(stopped).await
     }
 
+    fn request_revocation_check(&mut self) {
+        if self.renewing {
+            self.recheck_revocation = true;
+        } else {
+            self.renew();
+        }
+    }
+
     fn renew(&mut self) {
         if self.renewing {
             return;
@@ -1570,32 +1632,45 @@ impl<W: AsyncWrite + Unpin + Send> Owner<W> {
         let events = self.events.clone();
         tokio::spawn(async move {
             let sent = Instant::now();
-            let result = control.renew(request).await.and_then(|answer| {
-                if !valid_renewal(&answer, &decisions) {
-                    return Err(ControlError::Refused);
-                }
-                let observed = Instant::now();
-                for (id, socket) in sockets {
-                    let reason = if answer.revoked.contains(&id) {
-                        EgressCloseReasonV1::Revoked
-                    } else if answer.expired.contains(&id) {
-                        EgressCloseReasonV1::Expired
+            let outcome = match control.renew(request).await {
+                Ok(answer) => {
+                    if !valid_renewal(&answer, &decisions) {
+                        RenewOutcome::Unavailable
                     } else {
-                        continue;
-                    };
-                    // A response only narrows authority on the exact socket
-                    // generation named when that renewal was sent.
-                    if let Some(authority) = socket.upgrade() {
-                        signal_loss(&authority, observed, reason);
+                        let observed = Instant::now();
+                        for (id, socket) in sockets {
+                            let reason = if answer.revoked.contains(&id) {
+                                EgressCloseReasonV1::Revoked
+                            } else if answer.expired.contains(&id) {
+                                EgressCloseReasonV1::Expired
+                            } else {
+                                continue;
+                            };
+                            // A response only narrows authority on the exact socket
+                            // generation named when that renewal was sent.
+                            if let Some(authority) = socket.upgrade() {
+                                signal_loss(&authority, observed, reason);
+                            }
+                        }
+                        RenewOutcome::Answered(answer)
                     }
                 }
-                Ok(answer)
-            });
+                Err(ControlError::Refused) => {
+                    let observed = Instant::now();
+                    for (_, socket) in sockets {
+                        if let Some(authority) = socket.upgrade() {
+                            signal_loss(&authority, observed, EgressCloseReasonV1::Revoked);
+                        }
+                    }
+                    RenewOutcome::Refused
+                }
+                Err(ControlError::Unavailable) => RenewOutcome::Unavailable,
+            };
             let _ = events
                 .send(Event::Renewed {
                     sent,
                     decisions,
-                    result,
+                    outcome,
                 })
                 .await;
         });

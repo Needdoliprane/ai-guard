@@ -4768,150 +4768,155 @@ impl Service {
         Ok(())
     }
 
-    async fn reconcile_retirement_audit_profile(
+    fn reconcile_retirement_audit_profile(
         self: Arc<Self>,
         profile: ControlProfileV1,
-    ) -> Result<(), BrokerErrorCodeV1> {
-        // Before owned execution members are wired, no owned job may exist.
-        // Once owned decision/execution is available, owned profiles reconcile
-        // Full3 retirements and deliver pending worker-bound retirement audit
-        // events over their enrolled `ExecutionControlV1::Owned` channel.
-        if profile.owned_execution && !crate::runner::broker::OWNED_DECISION_MEMBERS_AVAILABLE {
-            return self.refuse_unsettled_owned_jobs(&profile).await;
-        }
-        let jobs = self.profile_jobs(&profile.id)?;
-        if let Some(owner) = jobs
-            .retirement_startup
-            .retained()
-            .map_err(jobs::journal_error)?
-            && let Err(error) = self.resume_startup_profile(&profile, &jobs, owner).await
-        {
-            self.fenced.store(true, Ordering::Release);
-            return Err(error);
-        }
-        let Some(capabilities) = jobs.writer.get() else {
-            return Ok(());
-        };
-        let writer = capabilities.stops();
-        // Same FIFO actor as this profile's executions: yield (bounded) while
-        // a caller awaits its reply. Pending events stay durable in the
-        // journal and a later tick delivers them, even under a live owner.
-        if !jobs.admit_retirement_audit(writer.outstanding()) {
-            return Ok(());
-        }
-        let (verified_scope, control) = if profile.owned_execution {
-            let owned = self
-                .registry
-                .owned_executions
-                .get()
-                .and_then(|channels| channels.get(&profile.id))
-                .cloned()
-                .ok_or(BrokerErrorCodeV1::Unavailable)?;
-            let scope = owned
-                .scope(&self.registry, &profile)
-                .map_err(|_| BrokerErrorCodeV1::IncompatibleControl)?;
-            (scope, owned.control(self.material.literals.clone()))
-        } else {
-            let material = Arc::clone(&self.material);
-            let credential_profile = profile.clone();
-            let credential = self
-                .filesystem(move || material.checked_reconciler(&credential_profile))
-                .await?;
-            let verified =
-                VerifiedProfile::authenticate(&self.registry, &profile.id, &credential, false)
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), BrokerErrorCodeV1>> + Send>>
+    {
+        Box::pin(async move {
+            // Before owned execution members are wired, no owned job may exist.
+            // Once owned decision/execution is available, owned profiles reconcile
+            // Full3 retirements and deliver pending worker-bound retirement audit
+            // events over their enrolled `ExecutionControlV1::Owned` channel.
+            if profile.owned_execution && !crate::runner::broker::OWNED_DECISION_MEMBERS_AVAILABLE {
+                return self.refuse_unsettled_owned_jobs(&profile).await;
+            }
+            let jobs = self.profile_jobs(&profile.id)?;
+            if let Some(owner) = jobs
+                .retirement_startup
+                .retained()
+                .map_err(jobs::journal_error)?
+                && let Err(error) = self.resume_startup_profile(&profile, &jobs, owner).await
+            {
+                self.fenced.store(true, Ordering::Release);
+                return Err(error);
+            }
+            let Some(capabilities) = jobs.writer.get() else {
+                return Ok(());
+            };
+            let writer = capabilities.stops();
+            // Same FIFO actor as this profile's executions: yield (bounded) while
+            // a caller awaits its reply. Pending events stay durable in the
+            // journal and a later tick delivers them, even under a live owner.
+            if !jobs.admit_retirement_audit(writer.outstanding()) {
+                return Ok(());
+            }
+            let (verified_scope, control) = if profile.owned_execution {
+                let owned = self
+                    .registry
+                    .owned_executions
+                    .get()
+                    .and_then(|channels| channels.get(&profile.id))
+                    .cloned()
+                    .ok_or(BrokerErrorCodeV1::Unavailable)?;
+                let scope = owned
+                    .scope(&self.registry, &profile)
+                    .map_err(|_| BrokerErrorCodeV1::IncompatibleControl)?;
+                (scope, owned.control(self.material.literals.clone()))
+            } else {
+                let material = Arc::clone(&self.material);
+                let credential_profile = profile.clone();
+                let credential = self
+                    .filesystem(move || material.checked_reconciler(&credential_profile))
                     .await?;
-            (
-                verified.scope,
-                crate::runner::broker::ExecutionControlV1::Runner(
-                    verified.client.with_secrets(self.material.literals.clone()),
-                ),
-            )
-        };
-        if canonical(writer.scope()).map_err(jobs::journal_error)?
-            != canonical(&verified_scope).map_err(jobs::journal_error)?
-        {
-            return Err(BrokerErrorCodeV1::Conflict);
-        }
-        let full = self.enforcer.as_ref().and_then(|_| {
-            self.full_enforcer()
-                .ok()
-                .and_then(ExecutionEnforcerV1::full3)
-                .cloned()
-        });
-        let mut operations = futures_util::stream::FuturesUnordered::new();
-        for operation in jobs.retirement_audit_batch()? {
-            let writer = writer.clone();
-            let control = control.clone();
-            let full = full.clone();
-            let profile_jobs = Arc::clone(&jobs);
-            operations.push(async move {
-                if let Some(full) = full {
-                    #[cfg(test)]
-                    let mut test_completed = None;
-                    // Q work is one entry per job/round and cannot suppress
-                    // that job's independently promised audit delivery.
-                    let reconciliation: Result<(), BrokerErrorCodeV1> = async {
-                        let Some(retirement_query) =
-                            profile_jobs.try_retirement_query(operation)?
-                        else {
-                            // The original Full/Cold producer still owns this
-                            // Job. Independent audit delivery below continues.
-                            return Ok(());
-                        };
-                        let operation = retirement_query.operation_id();
-                        let local = Arc::clone(retirement_query.job());
-                        let Some(mut snapshot) = writer
-                            .recovery_status(operation)
-                            .await
-                            .map_err(jobs::journal_error)?
-                        else {
-                            return Ok(());
-                        };
-                        let mut candidates = Vec::new();
-                        for entry in snapshot.retirements() {
-                            if entry.request().audit_ack().is_none() {
-                                continue;
-                            }
-                            if entry.finalized().is_some()
-                                && !full
-                                    .has_local_slot(&entry.request().identity().arm().operation_id)
-                                    .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?
-                            {
-                                continue;
-                            }
-                            candidates.push(*entry.request().identity().retirement_id());
-                        }
-                        let Some(id) = local.next_retirement_query(&candidates)? else {
-                            return Ok(());
-                        };
-                        let entry = snapshot
-                            .retirements()
-                            .iter()
-                            .find(|entry| *entry.request().identity().retirement_id() == id)
-                            .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
-                        if local.preclaim.has_retained_retirement() {
-                            // A keeper never falls through to the generic Q/F
-                            // path. Only its exact Submitted+confirmed-F owner
-                            // may finish local cleanup; every other cap stays.
-                            return retirement_settlement::settle_confirmed_final(
-                                &retirement_query,
-                                &writer,
-                                &full,
-                                &snapshot,
-                                id,
-                            )
-                            .await;
-                        }
-                        let identity = entry.request().identity();
-                        let arm_id = Uuid::parse_str(&identity.arm().operation_id)
-                            .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
+                let verified =
+                    VerifiedProfile::authenticate(&self.registry, &profile.id, &credential, false)
+                        .await?;
+                (
+                    verified.scope,
+                    crate::runner::broker::ExecutionControlV1::Runner(
+                        verified.client.with_secrets(self.material.literals.clone()),
+                    ),
+                )
+            };
+            if canonical(writer.scope()).map_err(jobs::journal_error)?
+                != canonical(&verified_scope).map_err(jobs::journal_error)?
+            {
+                return Err(BrokerErrorCodeV1::Conflict);
+            }
+            let full = self.enforcer.as_ref().and_then(|_| {
+                self.full_enforcer()
+                    .ok()
+                    .and_then(ExecutionEnforcerV1::full3)
+                    .cloned()
+            });
+            let mut operations = futures_util::stream::FuturesUnordered::new();
+            for operation in jobs.retirement_audit_batch()? {
+                let writer = writer.clone();
+                let control = control.clone();
+                let full = full.clone();
+                let profile_jobs = Arc::clone(&jobs);
+                operations.push(Box::pin(async move {
+                    if let Some(full) = full {
                         #[cfg(test)]
-                        {
-                            test_completed =
-                                profile_jobs.retirement_snapshot_boundary_for_test().await;
-                        }
-                        let recovered =
-                            match writer.recover_final_retirement_state(operation, arm_id, id) {
+                        let mut test_completed = None;
+                        // Q work is one entry per job/round and cannot suppress
+                        // that job's independently promised audit delivery.
+                        let reconciliation: Result<(), BrokerErrorCodeV1> = async {
+                            let Some(retirement_query) =
+                                profile_jobs.try_retirement_query(operation)?
+                            else {
+                                // The original Full/Cold producer still owns this
+                                // Job. Independent audit delivery below continues.
+                                return Ok(());
+                            };
+                            let operation = retirement_query.operation_id();
+                            let local = Arc::clone(retirement_query.job());
+                            let Some(mut snapshot) = writer
+                                .recovery_status(operation)
+                                .await
+                                .map_err(jobs::journal_error)?
+                            else {
+                                return Ok(());
+                            };
+                            let mut candidates = Vec::new();
+                            for entry in snapshot.retirements() {
+                                if entry.request().audit_ack().is_none() {
+                                    continue;
+                                }
+                                if entry.finalized().is_some()
+                                    && !full
+                                        .has_local_slot(
+                                            &entry.request().identity().arm().operation_id,
+                                        )
+                                        .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?
+                                {
+                                    continue;
+                                }
+                                candidates.push(*entry.request().identity().retirement_id());
+                            }
+                            let Some(id) = local.next_retirement_query(&candidates)? else {
+                                return Ok(());
+                            };
+                            let entry = snapshot
+                                .retirements()
+                                .iter()
+                                .find(|entry| *entry.request().identity().retirement_id() == id)
+                                .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+                            if local.preclaim.has_retained_retirement() {
+                                // A keeper never falls through to the generic Q/F
+                                // path. Only its exact Submitted+confirmed-F owner
+                                // may finish local cleanup; every other cap stays.
+                                return retirement_settlement::settle_confirmed_final(
+                                    &retirement_query,
+                                    &writer,
+                                    &full,
+                                    &snapshot,
+                                    id,
+                                )
+                                .await;
+                            }
+                            let identity = entry.request().identity();
+                            let arm_id = Uuid::parse_str(&identity.arm().operation_id)
+                                .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
+                            #[cfg(test)]
+                            {
+                                test_completed =
+                                    profile_jobs.retirement_snapshot_boundary_for_test().await;
+                            }
+                            let recovered = match writer
+                                .recover_final_retirement_state(operation, arm_id, id)
+                            {
                                 Ok(crate::broker::writer::FinalRetirementRecovery::Absent) => None,
                                 Ok(crate::broker::writer::FinalRetirementRecovery::InFlight) => {
                                     // Its original input is already owned by the
@@ -4936,192 +4941,195 @@ impl Service {
                                 }
                                 Err(failure) => return Err(jobs::journal_error(failure.error())),
                             };
-                        // Absent is only a registry fact: another real caller
-                        // may already have consumed Completed after this old
-                        // snapshot. Re-read even then; absence grants no Final
-                        // or permission. The enclosing Job guard coordinates
-                        // this Q/admission path with the live Full producer.
-                        let request = canonical(entry.request()).map_err(jobs::journal_error)?;
-                        let current = writer
+                            // Absent is only a registry fact: another real caller
+                            // may already have consumed Completed after this old
+                            // snapshot. Re-read even then; absence grants no Final
+                            // or permission. The enclosing Job guard coordinates
+                            // this Q/admission path with the live Full producer.
+                            let request =
+                                canonical(entry.request()).map_err(jobs::journal_error)?;
+                            let current = writer
+                                .recovery_status(operation)
+                                .await
+                                .map_err(jobs::journal_error)?
+                                .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+                            let current_entry = current
+                                .retirements()
+                                .iter()
+                                .find(|entry| *entry.request().identity().retirement_id() == id)
+                                .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+                            if current.operation_id() != operation
+                                || current.head().revision() < snapshot.head().revision()
+                                || (current.head().revision() == snapshot.head().revision()
+                                    && current.head() != snapshot.head())
+                                || canonical(current_entry.request())
+                                    .map_err(jobs::journal_error)?
+                                    != request
+                            {
+                                return Err(BrokerErrorCodeV1::NeedsReconciliation);
+                            }
+                            if let Some(receipt) = recovered {
+                                // Completed/retry positively confirmed Final;
+                                // unlike Absent, it requires that exact Final now.
+                                if receipt.operation_id() != operation
+                                    || current.head().revision() < receipt.head().revision()
+                                    || (current.head().revision() == receipt.head().revision()
+                                        && current.head() != receipt.head())
+                                    || current_entry.finalized().is_none()
+                                {
+                                    return Err(BrokerErrorCodeV1::NeedsReconciliation);
+                                }
+                            }
+                            snapshot = current;
+                            let entry = snapshot
+                                .retirements()
+                                .iter()
+                                .find(|entry| *entry.request().identity().retirement_id() == id)
+                                .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+                            #[cfg(test)]
+                            if let Some(completed) =
+                                profile_jobs.retirement_before_q_boundary_for_test().await
+                            {
+                                test_completed = Some(completed);
+                            }
+                            let Some(verified) = full
+                                .query_retirement(entry.request().identity())
+                                .await
+                                .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?
+                            else {
+                                return Ok(());
+                            };
+                            if let Some(final_entry) = entry.finalized() {
+                                // Final data alone cannot remove a slot. Obtain a
+                                // fresh authenticated Q and compare its exact receipt.
+                                if verified.receipt().digest().map_err(jobs::journal_error)?
+                                    != final_entry
+                                        .receipt()
+                                        .digest()
+                                        .map_err(jobs::journal_error)?
+                                {
+                                    return Err(BrokerErrorCodeV1::NeedsReconciliation);
+                                }
+                                full.retire_local_slot(&verified)
+                                    .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
+                            } else {
+                                let identity = verified.identity().clone();
+                                let receipt_hash =
+                                    verified.receipt().digest().map_err(jobs::journal_error)?;
+                                #[cfg(test)]
+                                if let Some(completed) =
+                                    profile_jobs.retirement_after_q_boundary_for_test().await
+                                {
+                                    // The actual authenticated Q is already owned;
+                                    // pause only before its real Final admission.
+                                    test_completed = Some(completed);
+                                }
+                                if let Err(failure) = writer.finalize_retirement(verified).await {
+                                    let code = jobs::journal_error(failure.error());
+                                    if let crate::broker::writer::RetirementFailure::NotQueued {
+                                        input,
+                                        ..
+                                    } = failure
+                                    {
+                                        local.preclaim.retain_retirement(
+                                            arm_id,
+                                            *identity.original_epoch(),
+                                            *identity.generation(),
+                                            super::preclaim::RetainedRetirementV1::Verified {
+                                                _owner: Box::new(input),
+                                            },
+                                        );
+                                    }
+                                    // Refused/Unknown leave their actual input in
+                                    // the original writer registry, not this Err.
+                                    return Err(code);
+                                }
+                                let replay = full
+                                    .query_retirement(&identity)
+                                    .await
+                                    .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?
+                                    .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+                                if replay.receipt().digest().map_err(jobs::journal_error)?
+                                    != receipt_hash
+                                {
+                                    return Err(BrokerErrorCodeV1::NeedsReconciliation);
+                                }
+                                full.retire_local_slot(&replay)
+                                    .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
+                            }
+                            // Keep the exact Job mutex across every snapshot, Q,
+                            // retained Final/retry and local-slot removal. Early
+                            // returns, cancellation and unwind drop it as well.
+                            drop(retirement_query);
+                            Ok(())
+                        }
+                        .await;
+                        #[cfg(test)]
+                        if let Some(completed) = test_completed {
+                            let _ = completed.send(());
+                        }
+                        if reconciliation.is_err() {
+                            eprintln!(
+                                "broker retirement guardian result remains unknown for a known Arm"
+                            );
+                        }
+                    }
+                    let Some(event) = writer
+                        .pending_retirement_events(operation)
+                        .await
+                        .map_err(jobs::journal_error)?
+                        .into_iter()
+                        .next()
+                    else {
+                        return Ok::<(), BrokerErrorCodeV1>(());
+                    };
+                    let worker_ids = if control.runner().is_none() {
+                        let snapshot = writer
                             .recovery_status(operation)
                             .await
                             .map_err(jobs::journal_error)?
                             .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
-                        let current_entry = current
-                            .retirements()
-                            .iter()
-                            .find(|entry| *entry.request().identity().retirement_id() == id)
-                            .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
-                        if current.operation_id() != operation
-                            || current.head().revision() < snapshot.head().revision()
-                            || (current.head().revision() == snapshot.head().revision()
-                                && current.head() != snapshot.head())
-                            || canonical(current_entry.request()).map_err(jobs::journal_error)?
-                                != request
-                        {
-                            return Err(BrokerErrorCodeV1::NeedsReconciliation);
-                        }
-                        if let Some(receipt) = recovered {
-                            // Completed/retry positively confirmed Final;
-                            // unlike Absent, it requires that exact Final now.
-                            if receipt.operation_id() != operation
-                                || current.head().revision() < receipt.head().revision()
-                                || (current.head().revision() == receipt.head().revision()
-                                    && current.head() != receipt.head())
-                                || current_entry.finalized().is_none()
-                            {
-                                return Err(BrokerErrorCodeV1::NeedsReconciliation);
-                            }
-                        }
-                        snapshot = current;
+                        let event_id = event.event_id();
                         let entry = snapshot
                             .retirements()
                             .iter()
-                            .find(|entry| *entry.request().identity().retirement_id() == id)
+                            .find(|entry| {
+                                entry.request().intention_event_id() == event_id
+                                    || entry.request().final_event_id() == event_id
+                            })
                             .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
-                        #[cfg(test)]
-                        if let Some(completed) =
-                            profile_jobs.retirement_before_q_boundary_for_test().await
-                        {
-                            test_completed = Some(completed);
-                        }
-                        let Some(verified) = full
-                            .query_retirement(entry.request().identity())
-                            .await
-                            .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?
-                        else {
-                            return Ok(());
-                        };
-                        if let Some(final_entry) = entry.finalized() {
-                            // Final data alone cannot remove a slot. Obtain a
-                            // fresh authenticated Q and compare its exact receipt.
-                            if verified.receipt().digest().map_err(jobs::journal_error)?
-                                != final_entry
-                                    .receipt()
-                                    .digest()
-                                    .map_err(jobs::journal_error)?
-                            {
-                                return Err(BrokerErrorCodeV1::NeedsReconciliation);
-                            }
-                            full.retire_local_slot(&verified)
-                                .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
-                        } else {
-                            let identity = verified.identity().clone();
-                            let receipt_hash =
-                                verified.receipt().digest().map_err(jobs::journal_error)?;
-                            #[cfg(test)]
-                            if let Some(completed) =
-                                profile_jobs.retirement_after_q_boundary_for_test().await
-                            {
-                                // The actual authenticated Q is already owned;
-                                // pause only before its real Final admission.
-                                test_completed = Some(completed);
-                            }
-                            if let Err(failure) = writer.finalize_retirement(verified).await {
-                                let code = jobs::journal_error(failure.error());
-                                if let crate::broker::writer::RetirementFailure::NotQueued {
-                                    input,
-                                    ..
-                                } = failure
-                                {
-                                    local.preclaim.retain_retirement(
-                                        arm_id,
-                                        *identity.original_epoch(),
-                                        *identity.generation(),
-                                        super::preclaim::RetainedRetirementV1::Verified {
-                                            _owner: Box::new(input),
-                                        },
-                                    );
-                                }
-                                // Refused/Unknown leave their actual input in
-                                // the original writer registry, not this Err.
-                                return Err(code);
-                            }
-                            let replay = full
-                                .query_retirement(&identity)
-                                .await
-                                .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?
-                                .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
-                            if replay.receipt().digest().map_err(jobs::journal_error)?
-                                != receipt_hash
-                            {
-                                return Err(BrokerErrorCodeV1::NeedsReconciliation);
-                            }
-                            full.retire_local_slot(&replay)
-                                .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
-                        }
-                        // Keep the exact Job mutex across every snapshot, Q,
-                        // retained Final/retry and local-slot removal. Early
-                        // returns, cancellation and unwind drop it as well.
-                        drop(retirement_query);
-                        Ok(())
-                    }
-                    .await;
-                    #[cfg(test)]
-                    if let Some(completed) = test_completed {
-                        let _ = completed.send(());
-                    }
-                    if reconciliation.is_err() {
-                        eprintln!(
-                            "broker retirement guardian result remains unknown for a known Arm"
-                        );
-                    }
-                }
-                let Some(event) = writer
-                    .pending_retirement_events(operation)
-                    .await
-                    .map_err(jobs::journal_error)?
-                    .into_iter()
-                    .next()
-                else {
-                    return Ok::<(), BrokerErrorCodeV1>(());
-                };
-                let worker_ids = if control.runner().is_none() {
-                    let snapshot = writer
-                        .recovery_status(operation)
+                        let arm = entry.request().identity().arm();
+                        Some((arm.worker_id.clone(), arm.attempt_id.clone()))
+                    } else {
+                        None
+                    };
+                    let sequence = control
+                        .post_worker_event(
+                            worker_ids.as_ref().map(|(worker_id, attempt_id)| {
+                                (worker_id.as_str(), attempt_id.as_str())
+                            }),
+                            event.event(),
+                            true,
+                        )
                         .await
-                        .map_err(jobs::journal_error)?
-                        .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
-                    let event_id = event.event_id();
-                    let entry = snapshot
-                        .retirements()
-                        .iter()
-                        .find(|entry| {
-                            entry.request().intention_event_id() == event_id
-                                || entry.request().final_event_id() == event_id
-                        })
-                        .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
-                    let arm = entry.request().identity().arm();
-                    Some((arm.worker_id.clone(), arm.attempt_id.clone()))
-                } else {
-                    None
-                };
-                let sequence = control
-                    .post_worker_event(
-                        worker_ids.as_ref().map(|(worker_id, attempt_id)| {
-                            (worker_id.as_str(), attempt_id.as_str())
-                        }),
-                        event.event(),
-                        true,
-                    )
-                    .await
-                    .map_err(|_| BrokerErrorCodeV1::Unavailable)?;
-                writer
-                    .acknowledge_retirement_events(
-                        operation,
-                        vec![(event.event_id(), event.input_hash().to_owned(), sequence)],
-                    )
-                    .await
-                    .map_err(jobs::journal_error)?;
-                Ok(())
-            });
-        }
-        while let Some(result) = operations.next().await {
-            if result.is_err() {
-                eprintln!("broker retirement audit remains pending for a known job");
+                        .map_err(|_| BrokerErrorCodeV1::Unavailable)?;
+                    writer
+                        .acknowledge_retirement_events(
+                            operation,
+                            vec![(event.event_id(), event.input_hash().to_owned(), sequence)],
+                        )
+                        .await
+                        .map_err(jobs::journal_error)?;
+                    Ok(())
+                }));
             }
-        }
-        Ok(())
+            while let Some(result) = operations.next().await {
+                if result.is_err() {
+                    eprintln!("broker retirement audit remains pending for a known job");
+                }
+            }
+            Ok(())
+        })
     }
 }
 

@@ -961,39 +961,33 @@ enum FullOwnerBoundary {
     FirstFinalDuringShutdown,
 }
 
-async fn retirement_reconcile_race(registry_closed: bool, actor_consumer: bool) {
-    retirement_reconcile_race_with_consumed_final(registry_closed, actor_consumer, false).await;
+fn retirement_reconcile_race(
+    registry_closed: bool,
+    actor_consumer: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+    Box::pin(retirement_reconcile_with_guarded_producer(
+        registry_closed,
+        actor_consumer,
+        false,
+        false,
+        false,
+        FullOwnerBoundary::None,
+    ))
 }
 
-async fn retirement_reconcile_race_with_consumed_final(
+fn retirement_reconcile_race_with_consumed_final(
     registry_closed: bool,
     actor_consumer: bool,
     consume_final_before_lookup: bool,
-) {
-    retirement_reconcile_race_at_boundary(
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+    Box::pin(retirement_reconcile_with_guarded_producer(
         registry_closed,
         actor_consumer,
         consume_final_before_lookup,
         false,
-    )
-    .await;
-}
-
-async fn retirement_reconcile_race_at_boundary(
-    registry_closed: bool,
-    actor_consumer: bool,
-    consume_final_before_resume: bool,
-    after_q: bool,
-) {
-    retirement_reconcile_with_guarded_producer(
-        registry_closed,
-        actor_consumer,
-        consume_final_before_resume,
-        after_q,
         false,
         FullOwnerBoundary::None,
-    )
-    .await;
+    ))
 }
 
 async fn retirement_reconcile_with_guarded_producer(
@@ -1038,7 +1032,7 @@ async fn retirement_reconcile_with_guarded_producer(
     let mut producer_input: Option<WriterClient> = None;
     let mut verified_guard: Option<crate::broker::enforcer::retirement::VerifiedRetirementReceipt> =
         None;
-    let outcome: Result<(bool, bool, bool, bool, Arc<Service>)> = async {
+    let outcome: Result<(bool, bool, bool, bool, Arc<Service>)> = Box::pin(async {
         phases.enter("closed.writer.start");
         let operation = intent.operation_id();
         producer_input = Some(WriterClient::start(
@@ -1291,11 +1285,12 @@ async fn retirement_reconcile_with_guarded_producer(
         let mut consumed_final = None;
         phases.enter("closed.service.real_pump");
         if matches!(full_owner_boundary, FullOwnerBoundary::FirstFinalDuringShutdown) {
-            full_owner_first_final_during_shutdown(
+            Box::pin(full_owner_first_final_during_shutdown(
                 &service, &job, &stops, &full, operation, arm, &mut verified_guard,
-            ).await?;
+            ))
+            .await?;
         } else if matches!(full_owner_boundary, FullOwnerBoundary::FinalBeforePump) {
-            full_owner_held_while_pump_audits(FullOwnerPumpCase {
+            Box::pin(full_owner_held_while_pump_audits(FullOwnerPumpCase {
                 service: &service,
                 profile,
                 jobs: &jobs,
@@ -1306,7 +1301,7 @@ async fn retirement_reconcile_with_guarded_producer(
                 operation,
                 arm,
                 original: &mut verified_guard,
-            })
+            }))
             .await?;
         } else if registry_closed {
             Arc::clone(&service)
@@ -1319,7 +1314,7 @@ async fn retirement_reconcile_with_guarded_producer(
                 jobs.gate_retirement_snapshot_for_test()
             };
             let pump = Arc::clone(&service).reconcile_retirement_audit_profile(profile.clone());
-            let control = async {
+            let control = Box::pin(async {
                 tokio::time::timeout(Duration::from_secs(30), entered)
                     .await
                     .context(if after_q {
@@ -1464,7 +1459,7 @@ async fn retirement_reconcile_with_guarded_producer(
                 drop(receive);
                 drop(controller_running);
                 Ok::<(), anyhow::Error>(())
-            };
+            });
             let (pumped, controlled) = tokio::join!(pump, control);
             controlled?;
             pumped?;
@@ -1505,7 +1500,7 @@ async fn retirement_reconcile_with_guarded_producer(
             registry_retained,
             service,
         ))
-    }
+    })
     .await
     .map_err(|error| phases.failure(error));
     native.finish().await;
