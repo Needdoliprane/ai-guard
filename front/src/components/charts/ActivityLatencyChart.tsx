@@ -30,7 +30,8 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
   points: ActivityLatencyPoint[];
   showLatency: boolean;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const numTag = locale === "fr" ? "fr-FR" : "en-US";
   const hasIndeterminate = points.some((p) => p.indeterminate);
 
   return (
@@ -70,25 +71,25 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
                   <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--surface-raised)] p-3 text-xs shadow-[var(--shadow-md)] space-y-1.5 min-w-[180px]">
                     <p className="font-semibold text-[var(--ink)]">{row.rangeLabel}</p>
                     {row.indeterminate ? (
-                      <p className="text-[var(--amber-ink)]">Couverture indéterminée</p>
+                      <p className="text-[var(--amber-ink)]">{t("indeterminateCoverage")}</p>
                     ) : (
                       <div className="space-y-1 tabular-nums">
                         <div className="flex justify-between gap-4">
                           <span className="text-[var(--emerald-ink)]">{t("allow")}</span>
-                          <strong>{row.allow}</strong>
+                          <strong>{row.allow.toLocaleString(numTag)}</strong>
                         </div>
                         <div className="flex justify-between gap-4">
                           <span className="text-[var(--amber-ink)]">{showLatency ? t("requireApproval") : t("review")}</span>
-                          <strong>{row.review}</strong>
+                          <strong>{row.review.toLocaleString(numTag)}</strong>
                         </div>
                         <div className="flex justify-between gap-4">
                           <span className="text-[var(--rose-ink)]">{t("deny")}</span>
-                          <strong>{row.deny}</strong>
+                          <strong>{row.deny.toLocaleString(numTag)}</strong>
                         </div>
                         {row.unspecified ? (
                           <div className="flex justify-between gap-4">
                             <span className="text-[var(--ink-muted)]">{t("unspecified")}</span>
-                            <strong>{row.unspecified}</strong>
+                            <strong>{row.unspecified.toLocaleString(numTag)}</strong>
                           </div>
                         ) : null}
                         {showLatency && (row.p50Ms != null || row.p95Ms != null) ? (
@@ -171,7 +172,7 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
           </>
         ) : null}
         {hasIndeterminate ? (
-          <span className="text-[var(--amber-ink)]">· Tranches partielles signalées</span>
+          <span className="text-[var(--amber-ink)]">· {t("partialBucketsNote")}</span>
         ) : null}
       </div>
     </div>

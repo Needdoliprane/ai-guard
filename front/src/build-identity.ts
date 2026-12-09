@@ -133,22 +133,51 @@ export async function readBuildStatus(component: ServiceComponent, request: type
 }
 
 const unavailableLabels = {
-  unsupported: "Indisponible · route absente (version ancienne possible)", invalid: "Indisponible · réponse incompatible",
-  timeout: "Indisponible · délai dépassé", network: "Indisponible · connexion impossible", http: "Indisponible · service en erreur",
+  fr: {
+    unsupported: "Indisponible · route absente (version ancienne possible)",
+    invalid: "Indisponible · réponse incompatible",
+    timeout: "Indisponible · délai dépassé",
+    network: "Indisponible · connexion impossible",
+    http: "Indisponible · service en erreur",
+  },
+  en: {
+    unsupported: "Unavailable · route missing (older version possible)",
+    invalid: "Unavailable · incompatible response",
+    timeout: "Unavailable · request timed out",
+    network: "Unavailable · connection failed",
+    http: "Unavailable · service error",
+  },
 };
-export function identityRows(frontend: FrontendIdentity, state: ServiceIdentities) {
+export function identityRows(frontend: FrontendIdentity, state: ServiceIdentities, locale: "fr" | "en" = "fr") {
   const rows: { label: string; version: string | null; build: BuildMetadata | null; message: string }[] = [
-    { label: "Interface", version: frontend.version, build: frontend.build, message: "Bundle chargé dans ce navigateur" },
+    {
+      label: locale === "fr" ? "Interface" : "Frontend",
+      version: frontend.version,
+      build: frontend.build,
+      message: locale === "fr" ? "Bundle chargé dans ce navigateur" : "Bundle loaded in this browser",
+    },
   ];
   for (const component of ["dashboard", "gateway"] as const) {
     const reading = state[component];
-    rows.push({ label: component === "dashboard" ? "Dashboard" : "Gateway", version: reading.kind === "available" ? reading.identity.version : null,
+    rows.push({
+      label: component === "dashboard" ? "Dashboard" : "Gateway",
+      version: reading.kind === "available" ? reading.identity.version : null,
       build: reading.kind === "available" ? reading.identity.build : null,
-      message: reading.kind === "available" ? "Identité déclarée par le service" : reading.kind === "loading" ? "Lecture en cours…" : unavailableLabels[reading.reason] });
+      message:
+        reading.kind === "available"
+          ? locale === "fr"
+            ? "Identité déclarée par le service"
+            : "Identity declared by service"
+          : reading.kind === "loading"
+            ? locale === "fr"
+              ? "Lecture en cours…"
+              : "Reading…"
+            : unavailableLabels[locale][reading.reason],
+    });
   }
   return rows;
 }
-export function identitySummary(frontend: FrontendIdentity, state: ServiceIdentities) {
+export function identitySummary(frontend: FrontendIdentity, state: ServiceIdentities, locale: "fr" | "en" = "fr") {
   const readings = [state.dashboard, state.gateway];
   const identities = [frontend, ...readings.flatMap((reading) => reading.kind === "available" ? [reading.identity] : [])];
   const versionMismatch = identities.some((identity) => identity.version !== frontend.version);
@@ -160,9 +189,31 @@ export function identitySummary(frontend: FrontendIdentity, state: ServiceIdenti
   const mismatch = versionMismatch || buildMismatch;
   const complete = readings.every((reading) => reading.kind === "available");
   const missingBuild = identities.some((identity) => identity.build.id === null);
-  return { mismatch, complete, message: versionMismatch ? "Versions différentes" : buildMismatch ? "Builds différents" :
-    readings.some((reading) => reading.kind === "loading") ? "Lecture des identités…" : complete ?
-      missingBuild ? "Version concordante · build inconnu" : "Identités concordantes" : "Identité des services incomplète" };
+  const message =
+    locale === "fr"
+      ? versionMismatch
+        ? "Versions différentes"
+        : buildMismatch
+          ? "Builds différents"
+          : readings.some((reading) => reading.kind === "loading")
+            ? "Lecture des identités…"
+            : complete
+              ? missingBuild
+                ? "Version concordante · build inconnu"
+                : "Identités concordantes"
+              : "Identité des services incomplète"
+      : versionMismatch
+        ? "Version mismatch"
+        : buildMismatch
+          ? "Build mismatch"
+          : readings.some((reading) => reading.kind === "loading")
+            ? "Reading identities…"
+            : complete
+              ? missingBuild
+                ? "Matching version · unknown build"
+                : "Matching builds"
+              : "Incomplete service identity";
+  return { mismatch, complete, message };
 }
 
 /** Tracks completed announcements, independently of intermediate visual updates. */

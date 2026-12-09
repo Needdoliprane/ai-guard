@@ -5,14 +5,18 @@ import { HumanSuperseded } from "../human-api.ts";
 import type { HumanBroker, HumanContext, HumanResource, HumanWorker, Principal } from "../human-model.ts";
 import { can } from "../access-model.ts";
 import {
+  formatGibibytes,
   humanBrokerLabel,
+  humanBrokerState,
   humanPrincipalName,
+  humanResourceKind,
   humanResourceLabel,
   humanRuntimeLabel,
   humanWorkerLabel,
+  humanWorkerNetwork,
+  humanWorkerState,
 } from "../human-display.ts";
 import { principalKey } from "../supervision-model.ts";
-import { gibibytes } from "../summary-model.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card } from "../ui/Card.tsx";
 import { Badge, type BadgeTone } from "../ui/Badge.tsx";
@@ -120,16 +124,32 @@ export function SupervisionView({
   const filteredWorkers = useMemo(
     () =>
       workers
-        .map((item, index) => ({ item, index, label: humanWorkerLabel(item, index, locale) }))
-        .filter(({ item, label }) => !term || `${label} ${item.state} ${item.runtime_kind}`.toLowerCase().includes(term)),
+        .map((item, index) => ({
+          item,
+          index,
+          label: humanWorkerLabel(item, index, locale),
+          stateLabel: humanWorkerState(item.state, locale),
+        }))
+        .filter(
+          ({ item, label, stateLabel }) =>
+            !term || `${label} ${item.state} ${stateLabel} ${item.runtime_kind}`.toLowerCase().includes(term),
+        ),
     [locale, term, workers],
   );
 
   const filteredBrokers = useMemo(
     () =>
       brokers
-        .map((item, index) => ({ item, index, label: humanBrokerLabel(item, index, locale) }))
-        .filter(({ item, label }) => !term || `${label} ${item.state}`.toLowerCase().includes(term)),
+        .map((item, index) => ({
+          item,
+          index,
+          label: humanBrokerLabel(item, index, locale),
+          stateLabel: humanBrokerState(item.state, locale),
+        }))
+        .filter(
+          ({ item, label, stateLabel }) =>
+            !term || `${label} ${item.state} ${stateLabel}`.toLowerCase().includes(term),
+        ),
     [brokers, locale, term],
   );
 
@@ -140,13 +160,17 @@ export function SupervisionView({
           item,
           index,
           label: humanResourceLabel(item, index, locale),
+          kindLabel: humanResourceKind(item.resource.kind, locale),
           ownerName: humanPrincipalName(item.owner, {
             displayName: item.owner_display_name,
             isSelf: principalKey(item.owner) === principalKey(principal),
             locale,
           }),
         }))
-        .filter(({ item, label, ownerName }) => !term || `${label} ${item.resource.kind} ${ownerName}`.toLowerCase().includes(term)),
+        .filter(
+          ({ item, label, kindLabel, ownerName }) =>
+            !term || `${label} ${item.resource.kind} ${kindLabel} ${ownerName}`.toLowerCase().includes(term),
+        ),
     [locale, principal, resources, term],
   );
 
@@ -244,19 +268,19 @@ export function SupervisionView({
                       </tr>
                     </thead>
                     <tbody>
-                      {filteredWorkers.map(({ item, index, label }) => (
+                      {filteredWorkers.map(({ item, index, label, stateLabel }) => (
                         <tr key={item.worker_id}>
                           <td data-label="Worker" className="font-medium text-[var(--ink)]">
                             {label}
                           </td>
                           <td data-label={t("status")}>
                             <Badge tone={workerTone(item.state)} dot>
-                              {item.state}
+                              {stateLabel}
                             </Badge>
                           </td>
                           <td data-label="Runtime">{humanRuntimeLabel(item.runtime_kind)}</td>
                           <td data-label="CPU / RAM" className="tabular-nums text-xs text-[var(--ink-secondary)]">
-                            {item.cpu_millis} mCPU · {gibibytes(item.memory_bytes)}
+                            {item.cpu_millis.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")} mCPU · {formatGibibytes(item.memory_bytes, locale)}
                           </td>
                           <td data-label={t("date")}>
                             <RelativeTime iso={item.last_observation?.observed_at ?? item.observed_started_at} className="text-xs text-[var(--ink-muted)]" />
@@ -296,14 +320,14 @@ export function SupervisionView({
                       </tr>
                     </thead>
                     <tbody>
-                      {filteredBrokers.map(({ item, index, label }) => (
+                      {filteredBrokers.map(({ item, index, label, stateLabel }) => (
                         <tr key={item.broker_id}>
                           <td data-label="Broker" className="font-medium text-[var(--ink)]">
                             {label}
                           </td>
                           <td data-label={t("status")}>
                             <Badge tone={brokerTone(item.state)} dot>
-                              {item.state}
+                              {stateLabel}
                             </Badge>
                           </td>
                           <td data-label="Runtimes">
@@ -347,28 +371,28 @@ export function SupervisionView({
                   <table className="ag-table ag-table-stack">
                     <thead>
                       <tr>
-                        <th>{t("resources")}</th>
+                        <th>{t("resourceColumn")}</th>
                         <th>Type</th>
-                        <th>{t("requester")}</th>
-                        <th>Droits</th>
+                        <th>{t("ownerColumn")}</th>
+                        <th>{t("permissionsColumn")}</th>
                         <th className="text-right">{t("actions")}</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {filteredResources.map(({ item, index, label, ownerName }) => (
+                      {filteredResources.map(({ item, index, label, kindLabel, ownerName }) => (
                         <tr key={`${item.resource.kind}:${item.resource.resource_id}`}>
-                          <td data-label={t("resources")} className="font-medium text-[var(--ink)]">
+                          <td data-label={t("resourceColumn")} className="font-medium text-[var(--ink)]">
                             {label}
                           </td>
                           <td data-label="Type">
-                            <Badge tone="neutral">{item.resource.kind}</Badge>
+                            <Badge tone="neutral">{kindLabel}</Badge>
                           </td>
-                          <td data-label={t("requester")}>{ownerName}</td>
-                          <td data-label="Droits">
+                          <td data-label={t("ownerColumn")}>{ownerName}</td>
+                          <td data-label={t("permissionsColumn")}>
                             <div className="flex flex-wrap gap-1">
-                              {item.permissions.metadata ? <Badge tone="emerald">Meta</Badge> : null}
-                              {item.permissions.content ? <Badge tone="indigo">Contenu</Badge> : null}
-                              {item.permissions.export ? <Badge tone="neutral">Export</Badge> : null}
+                              {item.permissions.metadata ? <Badge tone="emerald">{t("permMetadata")}</Badge> : null}
+                              {item.permissions.content ? <Badge tone="indigo">{t("permContent")}</Badge> : null}
+                              {item.permissions.export ? <Badge tone="neutral">{t("permExport")}</Badge> : null}
                             </div>
                           </td>
                           <td data-label={t("actions")} className="text-right">
@@ -407,7 +431,7 @@ export function SupervisionView({
             <div className="grid grid-cols-2 gap-3 text-xs">
               <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
                 <p className="text-[var(--ink-muted)]">{t("status")}</p>
-                <p className="mt-1 font-semibold text-[var(--ink)]">{detail.item.state}</p>
+                <p className="mt-1 font-semibold text-[var(--ink)]">{humanWorkerState(detail.item.state, locale)}</p>
               </div>
               <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
                 <p className="text-[var(--ink-muted)]">Runtime</p>
@@ -416,12 +440,12 @@ export function SupervisionView({
               <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
                 <p className="text-[var(--ink-muted)]">CPU / RAM</p>
                 <p className="mt-1 font-semibold text-[var(--ink)] tabular-nums">
-                  {detail.item.cpu_millis} mCPU · {gibibytes(detail.item.memory_bytes)}
+                  {detail.item.cpu_millis.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")} mCPU · {formatGibibytes(detail.item.memory_bytes, locale)}
                 </p>
               </div>
               <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-                <p className="text-[var(--ink-muted)]">Network</p>
-                <p className="mt-1 font-semibold text-[var(--ink)]">{detail.item.network}</p>
+                <p className="text-[var(--ink-muted)]">{t("networkLabel")}</p>
+                <p className="mt-1 font-semibold text-[var(--ink)]">{humanWorkerNetwork(detail.item.network, locale)}</p>
               </div>
             </div>
             <TechDetailsInline
@@ -441,7 +465,7 @@ export function SupervisionView({
             <div className="grid grid-cols-2 gap-3 text-xs">
               <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
                 <p className="text-[var(--ink-muted)]">{t("status")}</p>
-                <p className="mt-1 font-semibold text-[var(--ink)]">{detail.item.state}</p>
+                <p className="mt-1 font-semibold text-[var(--ink)]">{humanBrokerState(detail.item.state, locale)}</p>
               </div>
               <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
                 <p className="text-[var(--ink-muted)]">{t("expiresAt")}</p>
@@ -466,10 +490,10 @@ export function SupervisionView({
             <div className="grid grid-cols-2 gap-3 text-xs">
               <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
                 <p className="text-[var(--ink-muted)]">Type</p>
-                <p className="mt-1 font-semibold text-[var(--ink)]">{detail.item.resource.kind}</p>
+                <p className="mt-1 font-semibold text-[var(--ink)]">{humanResourceKind(detail.item.resource.kind, locale)}</p>
               </div>
               <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-                <p className="text-[var(--ink-muted)]">Revision</p>
+                <p className="text-[var(--ink-muted)]">{t("revisionLabel")}</p>
                 <p className="mt-1 font-semibold text-[var(--ink)] tabular-nums">{detail.item.revision}</p>
               </div>
             </div>

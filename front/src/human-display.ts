@@ -1,9 +1,68 @@
 // Pure human-first label & relative-time helpers: ensures zero raw UUIDs, SHA-256 hashes,
 // container IDs, or cryptic snake_case machine tokens ever appear on main UI surfaces.
 // Technical identifiers remain accessible exclusively inside collapsed Technical Details drawers.
-import type { HumanBroker, HumanContext, HumanResource, HumanWorker, Principal, ResourceKind } from "./human-model.ts";
+import type { Capability, HumanBroker, HumanContext, HumanResource, HumanWorker, Principal, ResourceKind } from "./human-model.ts";
+import type { ApprovalStatus } from "./guard-telemetry-model.ts";
+import type { AttentionKind } from "./summary-model.ts";
+import type { ContentProblem, DeliveryStep } from "./session-message-model.ts";
 
 export type Locale = "fr" | "en";
+
+/** French treats 0 and 1 as singular; English treats only 1 as singular. */
+export function isPlural(count: number | bigint, locale: Locale): boolean {
+  const n = typeof count === "bigint" ? (count < 0n ? -count : count) : Math.abs(count);
+  return locale === "fr" ? n > 1 : n !== 1;
+}
+
+export function pluralize(
+  count: number | bigint,
+  locale: Locale,
+  forms: { fr: readonly [singular: string, plural: string]; en: readonly [singular: string, plural: string] },
+): string {
+  const [singular, plural] = forms[locale];
+  return isPlural(count, locale) ? plural : singular;
+}
+
+export function formatCount(
+  count: number | bigint,
+  locale: Locale,
+  forms: { fr: readonly [singular: string, plural: string]; en: readonly [singular: string, plural: string] },
+): string {
+  const tag = locale === "fr" ? "fr-FR" : "en-US";
+  return `${count.toLocaleString(tag)} ${pluralize(count, locale, forms)}`;
+}
+
+/** Exact decimal integer grouping without float conversion: narrow NBSP in FR, comma in EN. */
+export function formatGroupedInteger(decimalStr: string, locale: Locale): string {
+  const sep = locale === "fr" ? "\u202f" : ",";
+  return decimalStr.replace(/\B(?=(\d{3})+(?!\d))/g, sep);
+}
+
+/** Exact GiB/Gio formatting from a decimal byte string without float loss. */
+export function formatGibibytes(bytesStr: string, locale: Locale): string {
+  const tenths = (BigInt(bytesStr) * 10n) / (1n << 30n);
+  const whole = formatGroupedInteger((tenths / 10n).toString(), locale);
+  const dec = (tenths % 10n).toString();
+  return locale === "fr" ? `${whole},${dec} Gio` : `${whole}.${dec} GiB`;
+}
+
+/** Exact GiB·s / Gio·s formatting from a decimal byte-nanoseconds string without float loss. */
+export function formatGibSeconds(byteNsStr: string, locale: Locale): string {
+  const tenths = (BigInt(byteNsStr) * 10n) / ((1n << 30n) * 1_000_000_000n);
+  const whole = formatGroupedInteger((tenths / 10n).toString(), locale);
+  const dec = (tenths % 10n).toString();
+  return locale === "fr" ? `${whole},${dec} Gio·s` : `${whole}.${dec} GiB·s`;
+}
+
+/** Exact nanosecond-to-second truncation formatted for locale. */
+export function formatPerSecond(nsStr: string, locale: Locale): string {
+  return formatGroupedInteger((BigInt(nsStr) / 1_000_000_000n).toString(), locale);
+}
+
+/** Localized revision tag: `rév. 1` in FR, `rev 1` in EN. */
+export function formatRevision(revision: string | number | bigint, locale: Locale): string {
+  return locale === "fr" ? `rév. ${String(revision)}` : `rev ${String(revision)}`;
+}
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEX_HASH_PATTERN = /^(?:sha256:)?[0-9a-f]{24,64}$/i;
@@ -75,6 +134,10 @@ const RESOURCE_SINGULAR: Record<Locale, Record<ResourceKind, string>> = {
   fr: { session: "Session", agent: "Agent", sandbox: "Sandbox", project: "Projet" },
   en: { session: "Session", agent: "Agent", sandbox: "Sandbox", project: "Project" },
 };
+
+export function humanResourceKind(kind: ResourceKind, locale: Locale): string {
+  return RESOURCE_SINGULAR[locale][kind];
+}
 
 export function humanResourceLabel(
   item: Pick<HumanResource, "resource" | "display_name"> | { resource: { kind: ResourceKind; resource_id: string }; display_name?: string | null },
@@ -234,6 +297,7 @@ const CONFIG_VALUE_LABELS: Record<Locale, Record<string, string>> = {
     enabled: "Activé",
     disabled: "Désactivé",
     native_intent_only: "OIDC natif (PKCE S256)",
+    selected_unavailable: "Sélectionné (indisponible)",
     https_only: "HTTPS strict",
     isolated_demo_http: "HTTP loopback démo",
     sqlite: "SQLite local",
@@ -243,8 +307,15 @@ const CONFIG_VALUE_LABELS: Record<Locale, Record<string, string>> = {
     absent: "Absent",
     jev_typesafe: "Jev réel (TypeSafe)",
     deterministic_rust: "Moteur Rust déterministe",
+    rust_rules: "Moteur Rust déterministe",
+    rust_policy_only: "Politique Rust uniquement",
     local_small_model: "Petit modèle local",
+    local_model: "Petit modèle local",
     environment: "Configuration environnement",
+    cli: "Option CLI",
+    programmatic: "Configuration programmatique",
+    default: "Par défaut",
+    configured: "Configuré",
     docker: "Docker",
     podman: "Podman",
     kubernetes: "Kubernetes",
@@ -252,6 +323,9 @@ const CONFIG_VALUE_LABELS: Record<Locale, Record<string, string>> = {
     not_configured: "Non configuré",
     unknown: "Non observé",
     none: "Aucun",
+    clear: "Aucune dette",
+    pending: "En attente",
+    latched: "Verrouillé",
     deny_by_default: "Refus par défaut",
     mediated: "Médié par le contrôle",
   },
@@ -260,6 +334,7 @@ const CONFIG_VALUE_LABELS: Record<Locale, Record<string, string>> = {
     enabled: "Enabled",
     disabled: "Disabled",
     native_intent_only: "Native OIDC (PKCE S256)",
+    selected_unavailable: "Selected (unavailable)",
     https_only: "Strict HTTPS",
     isolated_demo_http: "Loopback demo HTTP",
     sqlite: "Local SQLite",
@@ -269,8 +344,15 @@ const CONFIG_VALUE_LABELS: Record<Locale, Record<string, string>> = {
     absent: "Absent",
     jev_typesafe: "Real Jev (TypeSafe)",
     deterministic_rust: "Deterministic Rust engine",
+    rust_rules: "Deterministic Rust engine",
+    rust_policy_only: "Rust policy only",
     local_small_model: "Local small model",
+    local_model: "Local small model",
     environment: "Environment config",
+    cli: "CLI option",
+    programmatic: "Programmatic config",
+    default: "Default",
+    configured: "Configured",
     docker: "Docker",
     podman: "Podman",
     kubernetes: "Kubernetes",
@@ -278,6 +360,9 @@ const CONFIG_VALUE_LABELS: Record<Locale, Record<string, string>> = {
     not_configured: "Not configured",
     unknown: "Not observed",
     none: "None",
+    clear: "Clear",
+    pending: "Pending",
+    latched: "Latched",
     deny_by_default: "Deny by default",
     mediated: "Control-mediated",
   },
@@ -292,7 +377,402 @@ export function humanConfigValue(value: string, locale: Locale): string {
   if (exact) return exact;
   if (/^\d+$/.test(value)) return value;
   if (/^\d+\.\d+\.\d+/.test(value)) return value;
+  if (value.includes(",")) {
+    const parts = value.split(",").map((p) => p.trim()).filter(Boolean);
+    if (parts.length > 0 && parts.every((p) => p === "docker" || p === "podman" || p === "kubernetes")) {
+      return parts.map(humanRuntimeLabel).join(", ");
+    }
+  }
   return value.replace(/_/g, " ");
+}
+
+const APPROVAL_STATUS_LABELS: Record<Locale, Record<ApprovalStatus, string>> = {
+  fr: {
+    pending: "En attente",
+    approved: "Approuvée",
+    denied: "Refusée",
+    expired: "Expirée",
+  },
+  en: {
+    pending: "Pending",
+    approved: "Approved",
+    denied: "Denied",
+    expired: "Expired",
+  },
+};
+
+export function humanApprovalStatus(status: ApprovalStatus | string, locale: Locale): string {
+  if (status === "pending" || status === "approved" || status === "denied" || status === "expired") {
+    return APPROVAL_STATUS_LABELS[locale][status];
+  }
+  return status.replace(/_/g, " ");
+}
+
+const GUARD_SCOPE_PREFIX_LABELS: Record<Locale, Record<string, string>> = {
+  fr: {
+    project: "Projet",
+    tenant: "Tenant",
+    session: "Session",
+    agent: "Agent",
+    mission: "Mission",
+    principal: "Principal",
+    sandbox: "Sandbox",
+  },
+  en: {
+    project: "Project",
+    tenant: "Tenant",
+    session: "Session",
+    agent: "Agent",
+    mission: "Mission",
+    principal: "Principal",
+    sandbox: "Sandbox",
+  },
+};
+
+/**
+ * Humanizes GuardPort machine-formatted scope/requester strings such as
+ * `project:v1cert-demo|scope_rev:1|policy_rev:12` or `global|scope_rev:0|policy_rev:2`
+ * into clean localized labels (`Projet v1cert-demo` / `Project v1cert-demo`), while never
+ * surfacing raw UUIDs or SHA-256 digests on main UI views.
+ */
+export function humanGuardScopeLabel(raw: string | null | undefined, locale: Locale): string {
+  if (!raw) {
+    return locale === "fr" ? "Périmètre du tenant" : "Tenant scope";
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return locale === "fr" ? "Périmètre du tenant" : "Tenant scope";
+  }
+
+  const lower = trimmed.toLowerCase();
+  if (lower === "tenant scope") {
+    return locale === "fr" ? "Périmètre du tenant" : "Tenant scope";
+  }
+  if (lower === "system") {
+    return locale === "fr" ? "Système" : "System";
+  }
+
+  // Strip pipe-delimited GuardPort metadata segments (e.g., `|scope_rev:1|policy_rev:12`).
+  const hasGuardPipe = /\|(?:scope_rev|policy_rev|rev|epoch|env):/i.test(trimmed) || trimmed.includes("|");
+  const primary = hasGuardPipe ? (trimmed.split("|")[0] ?? "").trim() : trimmed;
+  const primaryLower = primary.toLowerCase();
+
+  if (primaryLower === "global") {
+    return locale === "fr" ? "Périmètre global" : "Global scope";
+  }
+
+  const colonIdx = primary.indexOf(":");
+  if (colonIdx > 0) {
+    const kind = primary.slice(0, colonIdx).trim().toLowerCase();
+    const rest = primary.slice(colonIdx + 1).trim();
+    if (kind === "user") {
+      if (!rest || isOpaqueMachineId(rest)) {
+        return locale === "fr" ? "Utilisateur" : "User";
+      }
+      return rest;
+    }
+    const prefixLabel = GUARD_SCOPE_PREFIX_LABELS[locale][kind];
+    if (prefixLabel) {
+      if (!rest || isOpaqueMachineId(rest)) {
+        if (kind === "tenant") return locale === "fr" ? "Périmètre du tenant" : "Tenant scope";
+        return prefixLabel;
+      }
+      return `${prefixLabel} ${rest}`;
+    }
+  }
+
+  if (isOpaqueMachineId(primary)) {
+    return locale === "fr" ? "Périmètre contrôlé" : "Controlled scope";
+  }
+  return primary;
+}
+
+/** Humanizes GuardPort approval action titles generated from scope prefixes or reason codes. */
+export function humanApprovalActionLabel(raw: string, locale: Locale): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return locale === "fr" ? "Approbation d’action" : "Action approval";
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === "action project") {
+    return locale === "fr" ? "Action sur projet" : "Project action";
+  }
+  if (lower === "action global" || lower.startsWith("action global|")) {
+    return locale === "fr" ? "Action globale" : "Global action";
+  }
+  if (lower === "action tenant") {
+    return locale === "fr" ? "Action sur tenant" : "Tenant action";
+  }
+  if (lower === "high-impact action approval") {
+    return locale === "fr" ? "Approbation d’action sensible" : "High-impact action approval";
+  }
+  if (lower === "action approval") {
+    return locale === "fr" ? "Approbation d’action" : "Action approval";
+  }
+  if (/\|(?:scope_rev|policy_rev):/i.test(trimmed)) {
+    return humanGuardScopeLabel(trimmed.replace(/^action\s+/i, ""), locale);
+  }
+  return trimmed;
+}
+
+/** Humanizes egress policy owner labels emitted by the Rust control plane. */
+export function humanEgressOwnerLabel(owner: string, locale: Locale): string {
+  const trimmed = owner.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === "tenant ceiling") {
+    return locale === "fr" ? "Plafond du tenant" : "Tenant ceiling";
+  }
+  if (lower === "session owner") {
+    return locale === "fr" ? "Propriétaire de la session" : "Session owner";
+  }
+  if (lower === "tenant operator") {
+    return locale === "fr" ? "Opérateur du tenant" : "Tenant operator";
+  }
+  return humanGuardScopeLabel(trimmed, locale);
+}
+
+export function humanEgressStatus(status: "active" | "revoked" | "expired" | string, locale: Locale): string {
+  if (status === "active") return "Active";
+  if (status === "revoked") return locale === "fr" ? "Révoquée" : "Revoked";
+  if (status === "expired") return locale === "fr" ? "Expirée" : "Expired";
+  return status.replace(/_/g, " ");
+}
+
+const WORKER_STATE_LABELS: Record<Locale, Record<HumanWorker["state"], string>> = {
+  fr: {
+    reserved: "Réservé",
+    preparing: "Préparation",
+    created: "Créé",
+    start_issued: "Démarrage émis",
+    running: "En cours",
+    stopping: "Arrêt en cours",
+    terminal: "Terminé",
+    in_doubt: "Incertain",
+    cancelled: "Annulé",
+  },
+  en: {
+    reserved: "Reserved",
+    preparing: "Preparing",
+    created: "Created",
+    start_issued: "Start issued",
+    running: "Running",
+    stopping: "Stopping",
+    terminal: "Finished",
+    in_doubt: "In doubt",
+    cancelled: "Cancelled",
+  },
+};
+
+export function humanWorkerState(state: HumanWorker["state"] | string, locale: Locale): string {
+  if (Object.hasOwn(WORKER_STATE_LABELS[locale], state)) {
+    return WORKER_STATE_LABELS[locale][state as HumanWorker["state"]];
+  }
+  return state.replace(/_/g, " ");
+}
+
+// Canonical FR labels align strictly with docs/ui.md broker registry state table.
+const BROKER_STATE_LABELS: Record<Locale, Record<HumanBroker["state"], string>> = {
+  fr: {
+    unseen: "Heartbeat non reçu",
+    current: "Bail courant",
+    stale: "Bail périmé",
+    expired: "Autorisation expirée",
+    revoked: "Autorisation révoquée",
+    clock_uncertain: "Horloge incertaine",
+  },
+  en: {
+    unseen: "Heartbeat unseen",
+    current: "Current lease",
+    stale: "Stale lease",
+    expired: "Grant expired",
+    revoked: "Grant revoked",
+    clock_uncertain: "Clock uncertain",
+  },
+};
+
+export function humanBrokerState(state: HumanBroker["state"] | string, locale: Locale): string {
+  if (Object.hasOwn(BROKER_STATE_LABELS[locale], state)) {
+    return BROKER_STATE_LABELS[locale][state as HumanBroker["state"]];
+  }
+  return state.replace(/_/g, " ");
+}
+
+export function humanWorkerNetwork(network: HumanWorker["network"] | string, locale: Locale): string {
+  if (network === "none") return locale === "fr" ? "Coupé (aucun)" : "Disabled (none)";
+  if (network === "bridge") return locale === "fr" ? "Pont isolé" : "Isolated bridge";
+  return network.replace(/_/g, " ");
+}
+
+const ATTENTION_KIND_LABELS: Record<Locale, Record<AttentionKind, string>> = {
+  fr: {
+    worker_in_doubt: "Worker dans un état incertain",
+    worker_allocation_inconsistent: "Allocation worker incohérente",
+    worker_oom_killed: "Worker arrêté par manque de mémoire (OOM)",
+    broker_heartbeat_unseen: "Heartbeat broker non reçu",
+    broker_lease_stale: "Bail broker périmé",
+    broker_grant_expired: "Autorisation broker expirée",
+    broker_revoked: "Autorisation broker révoquée",
+    broker_clock_uncertain: "Horloge broker incertaine",
+  },
+  en: {
+    worker_in_doubt: "Worker in doubt",
+    worker_allocation_inconsistent: "Inconsistent worker allocation",
+    worker_oom_killed: "Worker killed (out of memory)",
+    broker_heartbeat_unseen: "Broker heartbeat unseen",
+    broker_lease_stale: "Broker lease stale",
+    broker_grant_expired: "Broker grant expired",
+    broker_revoked: "Broker grant revoked",
+    broker_clock_uncertain: "Broker clock uncertain",
+  },
+};
+
+export function humanAttentionKind(kind: AttentionKind | string, locale: Locale): string {
+  if (Object.hasOwn(ATTENTION_KIND_LABELS[locale], kind)) {
+    return ATTENTION_KIND_LABELS[locale][kind as AttentionKind];
+  }
+  return kind.replace(/_/g, " ");
+}
+
+export function humanConversationStatus(status: "prepared" | "active" | "closed" | string, locale: Locale): string {
+  if (status === "prepared") return locale === "fr" ? "Préparé" : "Prepared";
+  if (status === "active") return locale === "fr" ? "Actif" : "Active";
+  if (status === "closed") return locale === "fr" ? "Fermé" : "Closed";
+  return status.replace(/_/g, " ");
+}
+
+const DELIVERY_STEP_LABELS: Record<Locale, Record<DeliveryStep, string>> = {
+  fr: {
+    queued: "En file",
+    emission_authorized: "Émission autorisée",
+    transmitted: "Transmis au worker",
+    acknowledged: "Accusé par le client",
+    turn_result: "Résultat du tour",
+    delivery_uncertain: "Livraison incertaine",
+    interrupted_by_stop: "Interrompu par STOP",
+    late_acknowledgement: "Accusé tardif",
+  },
+  en: {
+    queued: "Queued",
+    emission_authorized: "Emission authorized",
+    transmitted: "Transmitted",
+    acknowledged: "Acknowledged",
+    turn_result: "Turn result",
+    delivery_uncertain: "Delivery uncertain",
+    interrupted_by_stop: "Stopped (STOP)",
+    late_acknowledgement: "Late ack",
+  },
+};
+
+export function humanDeliveryStep(step: DeliveryStep | string, locale: Locale): string {
+  if (Object.hasOwn(DELIVERY_STEP_LABELS[locale], step)) {
+    return DELIVERY_STEP_LABELS[locale][step as DeliveryStep];
+  }
+  return step.replace(/_/g, " ");
+}
+
+const CONTENT_PROBLEM_LABELS: Record<Locale, Record<ContentProblem, string>> = {
+  fr: {
+    empty: "La consigne ne peut pas être vide.",
+    too_long: "La consigne dépasse 8 192 octets : raccourcissez-la avant envoi.",
+    control: "La consigne contient un caractère de contrôle interdit (seuls retour à la ligne et tabulation sont admis).",
+  },
+  en: {
+    empty: "The instruction cannot be empty.",
+    too_long: "The instruction exceeds 8,192 UTF-8 bytes; shorten it before sending.",
+    control: "The instruction contains a forbidden control character (only newline and tab are permitted).",
+  },
+};
+
+export function humanContentProblem(problem: ContentProblem, locale: Locale): string {
+  return CONTENT_PROBLEM_LABELS[locale][problem];
+}
+
+const CAPABILITY_LABEL_MAP: Record<Locale, Record<Capability, string>> = {
+  fr: {
+    read_metadata: "Métadonnées",
+    read_content: "Contenus",
+    export: "Export",
+    read_tenant_metadata: "Métadonnées de l’organisation",
+    manage_memberships: "Gestion des appartenances",
+    manage_grants: "Gestion des partages",
+    read_broker_registry: "Registre des brokers",
+    read_worker_registry: "Registre des workers",
+    approve_launch: "Approbation de lancement",
+    read_memberships: "Lecture des appartenances",
+    read_configuration: "Configuration",
+    launch_session: "Lancement de session",
+    send_session_message: "Consigne à une session",
+    approve_egress: "Approbation des sorties réseau",
+    stop_session: "Arrêt de session",
+    settle_execution: "Règlement d’exécution",
+  },
+  en: {
+    read_metadata: "Metadata",
+    read_content: "Content",
+    export: "Export",
+    read_tenant_metadata: "Organization metadata",
+    manage_memberships: "Manage memberships",
+    manage_grants: "Manage resource shares",
+    read_broker_registry: "Broker registry",
+    read_worker_registry: "Worker registry",
+    approve_launch: "Approve launches",
+    read_memberships: "Read memberships",
+    read_configuration: "Read configuration",
+    launch_session: "Launch sessions",
+    send_session_message: "Send session instructions",
+    approve_egress: "Approve network egress",
+    stop_session: "Stop sessions",
+    settle_execution: "Settle execution",
+  },
+};
+
+export function humanCapabilityLabel(capability: Capability, locale: Locale): string {
+  return CAPABILITY_LABEL_MAP[locale][capability];
+}
+
+const EVENT_SOURCE_LABELS: Record<Locale, Record<string, string>> = {
+  fr: {
+    gateway: "Passerelle",
+    control: "Plan de contrôle",
+    broker: "Broker",
+    guard_v1: "GuardPort v1.1",
+    human_api: "API nominative",
+    worker: "Worker",
+  },
+  en: {
+    gateway: "Gateway",
+    control: "Control plane",
+    broker: "Broker",
+    guard_v1: "GuardPort v1.1",
+    human_api: "Nominative API",
+    worker: "Worker",
+  },
+};
+
+export function humanEventSource(source: string, locale: Locale): string {
+  const exact = EVENT_SOURCE_LABELS[locale][source];
+  if (exact) return exact;
+  return source.replace(/[_-]+/g, " ");
+}
+
+export function humanProviderLogoutStatus(status: string, locale: Locale): string {
+  const map: Record<Locale, Record<string, string>> = {
+    fr: {
+      accepted: "fermeture fournisseur confirmée",
+      failed: "échec de fermeture fournisseur",
+      unavailable: "fournisseur indisponible",
+      unsupported: "déconnexion fournisseur non prise en charge",
+      not_attempted: "déconnexion fournisseur non tentée",
+    },
+    en: {
+      accepted: "provider logout confirmed",
+      failed: "provider logout failed",
+      unavailable: "provider unavailable",
+      unsupported: "provider logout unsupported",
+      not_attempted: "provider logout not attempted",
+    },
+  };
+  return map[locale][status] ?? status.replace(/_/g, " ");
 }
 
 /** Human-readable relative date ("il y a 3 min" / "3 min ago") + exact localized timestamp for hover tooltip. */

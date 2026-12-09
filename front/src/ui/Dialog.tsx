@@ -105,7 +105,7 @@ export function NativeDialog({
             )}
           >
             <div className="min-w-0">
-              <h1
+              <h2
                 id={titleId}
                 className={cn(
                   "text-base font-semibold tracking-tight",
@@ -113,7 +113,7 @@ export function NativeDialog({
                 )}
               >
                 {title}
-              </h1>
+              </h2>
               {subtitle ? (
                 <p className={cn("mt-0.5 text-xs", isDarkDrawer ? "text-[var(--nav-muted)]" : "text-[var(--ink-muted)]")}>
                   {subtitle}

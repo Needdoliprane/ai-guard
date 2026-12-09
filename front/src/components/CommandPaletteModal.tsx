@@ -51,6 +51,8 @@ export function CommandPaletteModal({
     item.onSelect();
   };
 
+  const activeOptionId = filtered[activeIndex] ? `palette-opt-${filtered[activeIndex].id}` : undefined;
+
   return (
     <NativeDialog open={open} onClose={onClose} title={t("searchShortcut")} className="max-w-lg">
       <div className="space-y-3">
@@ -78,16 +80,17 @@ export function CommandPaletteModal({
             }}
             placeholder={t("searchShortcut")}
             aria-label={t("searchShortcut")}
+            aria-activedescendant={activeOptionId}
             className="h-10 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] pl-9 pr-3 text-sm text-[var(--ink)] placeholder:text-[var(--ink-muted)]"
           />
         </div>
 
-        <ul className="max-h-72 overflow-y-auto space-y-1" role="listbox">
+        <ul className="max-h-72 overflow-y-auto space-y-1" role="listbox" aria-label={t("searchShortcut")}>
           {filtered.length === 0 ? (
-            <li className="py-8 text-center text-xs text-[var(--ink-muted)]">—</li>
+            <li className="py-8 text-center text-xs text-[var(--ink-muted)]">{t("noResults")}</li>
           ) : (
             filtered.map((item, idx) => (
-              <li key={item.id} role="option" aria-selected={idx === activeIndex}>
+              <li key={item.id} id={`palette-opt-${item.id}`} role="option" aria-selected={idx === activeIndex}>
                 <button
                   type="button"
                   onClick={() => runSelected(item)}

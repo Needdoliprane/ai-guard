@@ -2,6 +2,7 @@ import { memo } from "react";
 import { ShieldAlert, ShieldOff, GlobeLock, KeyRound } from "lucide-react";
 import { Bar, BarChart, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import type { GuardTelemetry } from "../../guard-telemetry-model.ts";
+import { humanGuardScopeLabel } from "../../human-display.ts";
 import { useI18n } from "../../i18n/index.tsx";
 import { RelativeTime } from "../../ui/RelativeTime.tsx";
 import { Badge } from "../../ui/Badge.tsx";
@@ -11,7 +12,8 @@ export const EgressKillSwitchPanel = memo(function EgressKillSwitchPanel({
 }: {
   telemetry: GuardTelemetry;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const numTag = locale === "fr" ? "fr-FR" : "en-US";
   const chartData = [
     { name: t("egressAllowed"), value: telemetry.egress.allowed_count, fill: "var(--emerald-solid)" },
     { name: t("egressBlocked"), value: telemetry.egress.blocked_count, fill: "var(--rose-solid)" },
@@ -27,7 +29,7 @@ export const EgressKillSwitchPanel = memo(function EgressKillSwitchPanel({
             <span>{t("egressBlocked")}</span>
           </div>
           <p className="mt-1.5 text-xl font-semibold text-[var(--ink)] tabular-nums">
-            {telemetry.egress.blocked_count.toLocaleString()}
+            {telemetry.egress.blocked_count.toLocaleString(numTag)}
           </p>
         </div>
         <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/50 p-3">
@@ -36,7 +38,7 @@ export const EgressKillSwitchPanel = memo(function EgressKillSwitchPanel({
             <span>{t("egressAllowed")}</span>
           </div>
           <p className="mt-1.5 text-xl font-semibold text-[var(--ink)] tabular-nums">
-            {telemetry.egress.allowed_count.toLocaleString()}
+            {telemetry.egress.allowed_count.toLocaleString(numTag)}
           </p>
         </div>
         <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/50 p-3">
@@ -45,7 +47,7 @@ export const EgressKillSwitchPanel = memo(function EgressKillSwitchPanel({
             <span>{t("activeKillSwitches")}</span>
           </div>
           <p className="mt-1.5 text-xl font-semibold text-[var(--ink)] tabular-nums">
-            {telemetry.kill_switches.active_count.toLocaleString()}
+            {telemetry.kill_switches.active_count.toLocaleString(numTag)}
           </p>
         </div>
         <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/50 p-3">
@@ -54,7 +56,7 @@ export const EgressKillSwitchPanel = memo(function EgressKillSwitchPanel({
             <span>{t("activeEgressGrants")}</span>
           </div>
           <p className="mt-1.5 text-xl font-semibold text-[var(--ink)] tabular-nums">
-            {telemetry.egress.active_grants.toLocaleString()}
+            {telemetry.egress.active_grants.toLocaleString(numTag)}
           </p>
         </div>
       </div>
@@ -68,10 +70,11 @@ export const EgressKillSwitchPanel = memo(function EgressKillSwitchPanel({
               content={({ active, payload }) => {
                 if (!active || !payload?.length) return null;
                 const row = payload[0];
+                const num = typeof row?.value === "number" ? row.value.toLocaleString(numTag) : row?.value;
                 return (
                   <div className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface-raised)] px-2.5 py-1.5 text-xs shadow-[var(--shadow-sm)]">
                     <span className="font-medium text-[var(--ink)]">{row?.name}: </span>
-                    <strong className="tabular-nums">{row?.value}</strong>
+                    <strong className="tabular-nums">{num}</strong>
                   </div>
                 );
               }}
@@ -90,13 +93,13 @@ export const EgressKillSwitchPanel = memo(function EgressKillSwitchPanel({
           {telemetry.kill_switches.recent.slice(0, 3).map((rev) => (
             <li key={rev.revocation_id} className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs">
               <div className="min-w-0">
-                <p className="font-medium text-[var(--ink)] truncate">{rev.subject_label}</p>
+                <p className="font-medium text-[var(--ink)] truncate">{humanGuardScopeLabel(rev.subject_label, locale)}</p>
                 <p className="text-[var(--ink-muted)] truncate">
-                  {rev.reason} · {rev.actor_display_name}
+                  {rev.reason} · {humanGuardScopeLabel(rev.actor_display_name, locale)}
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                <Badge tone={rev.active ? "rose" : "neutral"}>{rev.active ? "Actif" : "Clos"}</Badge>
+                <Badge tone={rev.active ? "rose" : "neutral"}>{rev.active ? t("active") : t("closed")}</Badge>
                 <RelativeTime iso={rev.revoked_at} className="text-[var(--ink-muted)]" />
               </div>
             </li>

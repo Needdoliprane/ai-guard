@@ -10,6 +10,12 @@ import {
   type EgressPolicyItem,
   type EgressPolicySelectorV1,
 } from "../guard-telemetry-model.ts";
+import {
+  formatRevision,
+  humanEgressOwnerLabel,
+  humanEgressStatus,
+  humanGuardScopeLabel,
+} from "../human-display.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card } from "../ui/Card.tsx";
 import { Badge } from "../ui/Badge.tsx";
@@ -269,7 +275,9 @@ export function EgressView({
               <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                 <div className="space-y-1.5">
                   <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="text-base font-semibold text-[var(--ink)]">{policy.session_label}</h2>
+                    <h2 className="text-base font-semibold text-[var(--ink)]">
+                      {humanGuardScopeLabel(policy.session_label, locale)}
+                    </h2>
                     <Badge
                       tone={
                         policy.status === "active"
@@ -280,26 +288,16 @@ export function EgressView({
                       }
                       dot
                     >
-                      {policy.status === "active"
-                        ? locale === "fr"
-                          ? "Actif"
-                          : "Active"
-                        : policy.status === "revoked"
-                          ? locale === "fr"
-                            ? "Révoquée"
-                            : "Revoked"
-                          : locale === "fr"
-                            ? "Expirée"
-                            : "Expired"}
+                      {humanEgressStatus(policy.status, locale)}
                     </Badge>
                   </div>
                   <p className="text-xs text-[var(--ink-muted)]">
-                    {policy.owner_display_name} · rev {policy.revision} ·{" "}
+                    {humanEgressOwnerLabel(policy.owner_display_name, locale)} · {formatRevision(policy.revision, locale)} ·{" "}
                     <RelativeTime iso={policy.updated_at} />
                     {policy.expires_at ? (
                       <>
                         {" "}
-                        · {t("expiresAt")} <RelativeTime iso={policy.expires_at} />
+                        · {t("expiresAt")}: <RelativeTime iso={policy.expires_at} />
                       </>
                     ) : null}
                   </p>

@@ -4,7 +4,7 @@ import { Bar, BarChart, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from 
 import type { HumanApiClient } from "../human-api.ts";
 import { HumanSuperseded } from "../human-api.ts";
 import type { HumanAuditIntegrity, HumanConfiguration } from "../admin-model.ts";
-import { humanConfigKey, humanConfigValue } from "../human-display.ts";
+import { formatCount, humanConfigKey, humanConfigValue } from "../human-display.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card, CardHeader } from "../ui/Card.tsx";
 import { Badge } from "../ui/Badge.tsx";
@@ -210,19 +210,25 @@ export function ConfigurationView({
               <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/60 p-3.5">
                 <p className="text-xs text-[var(--ink-muted)]">{t("totalEvents")}</p>
                 <p className="mt-1 text-2xl font-semibold text-[var(--ink)] tabular-nums">
-                  {integrity.event_count.toLocaleString()}
+                  {integrity.event_count.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")}
                 </p>
               </div>
               <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/60 p-3.5">
                 <p className="text-xs text-[var(--ink-muted)]">{t("liveEvents")}</p>
                 <p className="mt-1 text-2xl font-semibold text-[var(--ink)] tabular-nums">
-                  {integrity.stored_events.toLocaleString()}
+                  {integrity.stored_events.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")}
                 </p>
               </div>
               <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/60 p-3.5">
                 <p className="text-xs text-[var(--ink-muted)]">{t("archivedEvents")}</p>
                 <p className="mt-1 text-2xl font-semibold text-[var(--ink)] tabular-nums">
-                  {integrity.retention.reclaimed_events.toLocaleString()} ({integrity.retention.segments})
+                  {integrity.retention.reclaimed_events.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")}
+                </p>
+                <p className="mt-0.5 text-[11px] text-[var(--ink-muted)] tabular-nums">
+                  {formatCount(integrity.retention.segments, locale, {
+                    fr: ["segment", "segments"],
+                    en: ["segment", "segments"],
+                  })}
                 </p>
               </div>
             </div>
@@ -236,10 +242,14 @@ export function ConfigurationView({
                     content={({ active, payload }) => {
                       if (!active || !payload?.length) return null;
                       const row = payload[0];
+                      const num =
+                        typeof row?.value === "number"
+                          ? row.value.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")
+                          : row?.value;
                       return (
                         <div className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface-raised)] px-2.5 py-1.5 text-xs shadow-[var(--shadow-sm)]">
                           <span>{row?.name}: </span>
-                          <strong className="tabular-nums">{row?.value}</strong>
+                          <strong className="tabular-nums">{num}</strong>
                         </div>
                       );
                     }}
@@ -325,7 +335,19 @@ export function ConfigurationView({
                     </p>
                   </div>
                   <div className="text-right shrink-0 space-y-1">
-                    <Badge tone={entry.value === "unknown" ? "amber" : "emerald"}>
+                    <Badge
+                      tone={
+                        entry.value === "unknown" || entry.value === "selected_unavailable"
+                          ? "amber"
+                          : entry.value === "disabled" ||
+                              entry.value === "absent" ||
+                              entry.value === "none" ||
+                              entry.value === "not_configured" ||
+                              entry.value === "not_applicable"
+                            ? "neutral"
+                            : "emerald"
+                      }
+                    >
                       {humanConfigValue(entry.value, locale)}
                     </Badge>
                   </div>

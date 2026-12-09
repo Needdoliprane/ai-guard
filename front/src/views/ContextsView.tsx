@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ArrowRight, Building2, RefreshCw, Shield, UserCheck } from "lucide-react";
 import type { HumanContext, HumanIdentity } from "../human-model.ts";
-import { formatDurationSeconds, humanTenantName } from "../human-display.ts";
+import { formatCount, formatDurationSeconds, humanTenantName, isOpaqueMachineId } from "../human-display.ts";
 import { Card } from "../ui/Card.tsx";
 import { Badge } from "../ui/Badge.tsx";
 import { Button } from "../ui/Button.tsx";
@@ -88,7 +88,8 @@ export function ContextsView({
                       <p className="flex items-center gap-1.5 text-xs text-[var(--ink-muted)]">
                         <Building2 className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>
-                          {t("organization")} · {ctx.organization_scope}
+                          {t("organization")}
+                          {!isOpaqueMachineId(ctx.organization_scope) ? ` · ${ctx.organization_scope}` : ""}
                         </span>
                       </p>
                     </div>
@@ -115,7 +116,10 @@ export function ContextsView({
                     )}
                   </span>
                   <span>
-                    {ctx.capabilities.length} {t("capabilitiesCount")}
+                    {formatCount(ctx.capabilities.length, locale, {
+                      fr: ["capacité", "capacités"],
+                      en: ["capability", "capabilities"],
+                    })}
                   </span>
                 </div>
               </div>

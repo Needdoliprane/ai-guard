@@ -137,7 +137,7 @@ export function LoginView({
           <div className="lg:col-span-6 space-y-6">
             <div className="inline-flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-xs font-medium text-[var(--ink-secondary)] shadow-[var(--shadow-xs)]">
               <span className="h-2 w-2 rounded-full bg-[var(--emerald-solid)]" aria-hidden="true" />
-              <span>Zero-trust · Audit-before-effect</span>
+              <span>{t("zeroTrustBadge")}</span>
             </div>
 
             <div className="space-y-3">

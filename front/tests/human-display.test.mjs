@@ -1,20 +1,45 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  formatCount,
   formatDurationSeconds,
+  formatGibSeconds,
+  formatGibibytes,
+  formatGroupedInteger,
+  formatPerSecond,
   formatRelativeTime,
+  formatRevision,
+  humanApprovalActionLabel,
+  humanApprovalStatus,
+  humanAttentionKind,
   humanBrokerLabel,
+  humanBrokerState,
+  humanCapabilityLabel,
   humanConfigKey,
   humanConfigValue,
+  humanContentProblem,
+  humanConversationStatus,
+  humanDeliveryStep,
+  humanEgressOwnerLabel,
+  humanEgressStatus,
   humanEventKind,
+  humanEventSource,
+  humanGuardScopeLabel,
   humanPrincipalAuthBadge,
   humanPrincipalName,
+  humanProviderLogoutStatus,
+  humanResourceKind,
   humanResourceLabel,
   humanRuntimeLabel,
   humanTenantName,
   humanWorkerLabel,
+  humanWorkerNetwork,
+  humanWorkerState,
   isOpaqueMachineId,
+  isPlural,
+  pluralize,
 } from "../src/human-display.ts";
+import { identityRows, identitySummary } from "../src/build-identity.ts";
 
 const rawUuid = "d96c1f45-1bfe-4f50-afaa-9803426c8365";
 const rawSha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -96,4 +121,145 @@ test("humanEventKind, humanConfigKey, formatRelativeTime et formatDurationSecond
 
   assert.equal(formatDurationSeconds(125, "fr"), "2 min 5 s");
   assert.equal(formatDurationSeconds(3660, "en"), "1h 1m");
+});
+
+test("humanGuardScopeLabel et humanApprovalActionLabel humanisent les chaînes techniques GuardPort sans exposer de UUID", () => {
+  const scope = "project:v1cert-demo|scope_rev:1|policy_rev:12";
+  assert.equal(humanGuardScopeLabel(scope, "fr"), "Projet v1cert-demo");
+  assert.equal(humanGuardScopeLabel(scope, "en"), "Project v1cert-demo");
+
+  assert.equal(humanGuardScopeLabel("global|scope_rev:0|policy_rev:2", "fr"), "Périmètre global");
+  assert.equal(humanGuardScopeLabel("global|scope_rev:0|policy_rev:2", "en"), "Global scope");
+
+  assert.equal(humanGuardScopeLabel(`project:${rawUuid}|scope_rev:1|policy_rev:3`, "fr"), "Projet");
+  assert.equal(humanGuardScopeLabel(`project:${rawUuid}|scope_rev:1|policy_rev:3`, "en"), "Project");
+  assert.equal(humanGuardScopeLabel("Tenant scope", "fr"), "Périmètre du tenant");
+  assert.equal(humanGuardScopeLabel("Tenant scope", "en"), "Tenant scope");
+  assert.equal(humanGuardScopeLabel("System", "fr"), "Système");
+  assert.equal(humanGuardScopeLabel("System", "en"), "System");
+  assert.equal(humanGuardScopeLabel("user:alice", "fr"), "alice");
+  assert.equal(humanGuardScopeLabel(rawUuid, "fr"), "Périmètre contrôlé");
+  assert.equal(humanGuardScopeLabel(rawSha, "en"), "Controlled scope");
+  assert.equal(humanGuardScopeLabel("Alice Martin", "fr"), "Alice Martin");
+
+  assert.equal(humanApprovalActionLabel("Action project", "fr"), "Action sur projet");
+  assert.equal(humanApprovalActionLabel("Action project", "en"), "Project action");
+  assert.equal(humanApprovalActionLabel("Action global|scope_rev", "fr"), "Action globale");
+  assert.equal(humanApprovalActionLabel("Action global|scope_rev", "en"), "Global action");
+  assert.equal(humanApprovalActionLabel("High-impact action approval", "fr"), "Approbation d’action sensible");
+  assert.equal(humanApprovalActionLabel("Exécution git push", "fr"), "Exécution git push");
+});
+
+test("humanApprovalStatus traduit tous les statuts d’approbation en FR et EN", () => {
+  assert.equal(humanApprovalStatus("pending", "fr"), "En attente");
+  assert.equal(humanApprovalStatus("approved", "fr"), "Approuvée");
+  assert.equal(humanApprovalStatus("denied", "fr"), "Refusée");
+  assert.equal(humanApprovalStatus("expired", "fr"), "Expirée");
+
+  assert.equal(humanApprovalStatus("pending", "en"), "Pending");
+  assert.equal(humanApprovalStatus("approved", "en"), "Approved");
+  assert.equal(humanApprovalStatus("denied", "en"), "Denied");
+  assert.equal(humanApprovalStatus("expired", "en"), "Expired");
+});
+
+test("isPlural, pluralize et formatCount appliquent exactement la grammaire singulier/pluriel FR et EN", () => {
+  assert.equal(isPlural(0, "fr"), false);
+  assert.equal(isPlural(1, "fr"), false);
+  assert.equal(isPlural(2, "fr"), true);
+  assert.equal(isPlural(0, "en"), true);
+  assert.equal(isPlural(1, "en"), false);
+  assert.equal(isPlural(2, "en"), true);
+
+  const ksForms = {
+    fr: ["kill-switch actif", "kill-switches actifs"],
+    en: ["active kill-switch", "active kill-switches"],
+  };
+  assert.equal(formatCount(0, "fr", ksForms), "0 kill-switch actif");
+  assert.equal(formatCount(1, "fr", ksForms), "1 kill-switch actif");
+  assert.equal(formatCount(2, "fr", ksForms), "2 kill-switches actifs");
+  assert.equal(formatCount(0, "en", ksForms), "0 active kill-switches");
+  assert.equal(formatCount(1, "en", ksForms), "1 active kill-switch");
+  assert.equal(formatCount(2, "en", ksForms), "2 active kill-switches");
+
+  const capForms = { fr: ["capacité", "capacités"], en: ["capability", "capabilities"] };
+  assert.equal(formatCount(1, "fr", capForms), "1 capacité");
+  assert.equal(formatCount(6, "fr", capForms), "6 capacités");
+  assert.equal(formatCount(1, "en", capForms), "1 capability");
+  assert.equal(formatCount(6, "en", capForms), "6 capabilities");
+
+  const approvalForms = {
+    fr: ["approbation en attente", "approbations en attente"],
+    en: ["pending approval", "pending approvals"],
+  };
+  assert.equal(formatCount(0, "fr", approvalForms), "0 approbation en attente");
+  assert.equal(formatCount(1, "fr", approvalForms), "1 approbation en attente");
+  assert.equal(formatCount(3, "fr", approvalForms), "3 approbations en attente");
+  assert.equal(formatCount(0, "en", approvalForms), "0 pending approvals");
+  assert.equal(formatCount(1, "en", approvalForms), "1 pending approval");
+  assert.equal(formatCount(3, "en", approvalForms), "3 pending approvals");
+
+  assert.equal(pluralize(1n, "fr", { fr: ["session", "sessions"], en: ["session", "sessions"] }), "session");
+  assert.equal(pluralize(0n, "en", { fr: ["session", "sessions"], en: ["session", "sessions"] }), "sessions");
+});
+
+test("humanEgressOwnerLabel, formatRevision et humanEgressStatus traduisent proprement les politiques réseau", () => {
+  assert.equal(
+    `${humanEgressOwnerLabel("Tenant ceiling", "fr")} · ${formatRevision("1", "fr")}`,
+    "Plafond du tenant · rév. 1",
+  );
+  assert.equal(
+    `${humanEgressOwnerLabel("Tenant ceiling", "en")} · ${formatRevision("1", "en")}`,
+    "Tenant ceiling · rev 1",
+  );
+  assert.equal(humanEgressOwnerLabel("Session owner", "fr"), "Propriétaire de la session");
+  assert.equal(humanEgressOwnerLabel("Tenant operator", "fr"), "Opérateur du tenant");
+  assert.equal(humanEgressStatus("active", "fr"), "Active");
+  assert.equal(humanEgressStatus("revoked", "fr"), "Révoquée");
+  assert.equal(humanEgressStatus("expired", "fr"), "Expirée");
+  assert.equal(humanEgressStatus("revoked", "en"), "Revoked");
+});
+
+test("états workers, brokers, attention, sessions, unités et build identity sont intégralement traduits FR/EN", () => {
+  assert.equal(humanWorkerState("in_doubt", "fr"), "Incertain");
+  assert.equal(humanWorkerState("start_issued", "en"), "Start issued");
+  assert.equal(humanBrokerState("current", "fr"), "Bail courant");
+  assert.equal(humanBrokerState("unseen", "fr"), "Heartbeat non reçu");
+  assert.equal(humanBrokerState("clock_uncertain", "en"), "Clock uncertain");
+  assert.equal(humanWorkerNetwork("none", "fr"), "Coupé (aucun)");
+  assert.equal(humanWorkerNetwork("bridge", "en"), "Isolated bridge");
+  assert.equal(humanResourceKind("project", "fr"), "Projet");
+  assert.equal(humanResourceKind("project", "en"), "Project");
+  assert.equal(humanAttentionKind("worker_oom_killed", "fr"), "Worker arrêté par manque de mémoire (OOM)");
+  assert.equal(humanAttentionKind("broker_lease_stale", "en"), "Broker lease stale");
+  assert.equal(humanConversationStatus("active", "fr"), "Actif");
+  assert.equal(humanConversationStatus("closed", "en"), "Closed");
+  assert.equal(humanDeliveryStep("acknowledged", "fr"), "Accusé par le client");
+  assert.equal(humanDeliveryStep("acknowledged", "en"), "Acknowledged");
+  assert.equal(humanContentProblem("too_long", "en"), "The instruction exceeds 8,192 UTF-8 bytes; shorten it before sending.");
+  assert.equal(humanCapabilityLabel("approve_egress", "fr"), "Approbation des sorties réseau");
+  assert.equal(humanCapabilityLabel("approve_egress", "en"), "Approve network egress");
+  assert.equal(humanEventSource("guard_v1", "fr"), "GuardPort v1.1");
+  assert.equal(humanProviderLogoutStatus("not_attempted", "fr"), "déconnexion fournisseur non tentée");
+  assert.equal(humanProviderLogoutStatus("not_attempted", "en"), "provider logout not attempted");
+
+  assert.equal(formatGroupedInteger("6000", "fr"), "6\u202f000");
+  assert.equal(formatGroupedInteger("6000", "en"), "6,000");
+  assert.equal(formatGibibytes(String(3n * (1n << 30n)), "fr"), "3,0 Gio");
+  assert.equal(formatGibibytes(String(3n * (1n << 30n)), "en"), "3.0 GiB");
+  assert.equal(formatGibSeconds(String(2n * (1n << 30n) * 1_000_000_000n), "fr"), "2,0 Gio·s");
+  assert.equal(formatGibSeconds(String(2n * (1n << 30n) * 1_000_000_000n), "en"), "2.0 GiB·s");
+  assert.equal(formatPerSecond("5000000000", "en"), "5");
+
+  assert.equal(humanConfigValue("rust_rules", "fr"), "Moteur Rust déterministe");
+  assert.equal(humanConfigValue("rust_rules", "en"), "Deterministic Rust engine");
+  assert.equal(humanConfigValue("docker,podman,kubernetes", "en"), "Docker, Podman, Kubernetes");
+
+  const fe = { version: "0.0.1", build: { id: null, revision: null } };
+  const okStatus = { schema_version: 1, product: "ai-guard", version: "0.0.1", component: "dashboard", build: { id: null, revision: null } };
+  const enSum = identitySummary(fe, { dashboard: { kind: "available", identity: okStatus }, gateway: { kind: "available", identity: { ...okStatus, component: "gateway" } } }, "en");
+  assert.equal(enSum.message, "Matching version · unknown build");
+  const enRows = identityRows(fe, { dashboard: { kind: "loading" }, gateway: { kind: "unavailable", reason: "timeout" } }, "en");
+  assert.equal(enRows[0].label, "Frontend");
+  assert.equal(enRows[1].message, "Reading…");
+  assert.equal(enRows[2].message, "Unavailable · request timed out");
 });
