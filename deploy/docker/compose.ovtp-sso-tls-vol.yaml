@@ -1,0 +1,29 @@
+# Optional Compose override for macOS SMB / virtiofs hosts where Docker Desktop refuses
+# direct host bind-mounts of `./nginx-tls.conf`.
+#
+# Replaces `./nginx-tls.conf:/etc/nginx/tls-conf/nginx.conf:ro` on `tls-proxy` with the
+# named read-only Docker volume `${AI_GUARD_TLS_CONF_VOLUME:-ai-guard-live_tls_nginx_conf}`
+# containing `nginx.conf` (copied from `deploy/docker/nginx-tls.conf`).
+#
+# One-time population of the named volume:
+#   docker volume create ai-guard-live_tls_nginx_conf
+#   docker run --rm -i --user 0:0 --entrypoint /bin/sh -v ai-guard-live_tls_nginx_conf:/conf \
+#     agentsandbox-control:local -c 'cat > /conf/nginx.conf && chmod 0444 /conf/nginx.conf' \
+#     < deploy/docker/nginx-tls.conf
+
+services:
+  tls-proxy:
+    volumes: !override
+      - tls_nginx_conf_vol:/etc/nginx/tls-conf:ro
+      - tls_certs_vol:/etc/nginx/tls-certs:ro
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /var/run/nginx.pid && kill -0 \"$(cat /var/run/nginx.pid)\""]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+      start_period: 3s
+
+volumes:
+  tls_nginx_conf_vol:
+    external: true
+    name: ${AI_GUARD_TLS_CONF_VOLUME:-ai-guard-live_tls_nginx_conf}
