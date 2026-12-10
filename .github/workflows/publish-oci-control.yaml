@@ -118,6 +118,10 @@ jobs:
           fi
 
           version=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z._-]+)?$ ]]; then
+            echo "ERROR: could not extract valid semver version from Cargo.toml (got: '${version}')." >&2
+            exit 1
+          fi
           short_sha=$(printf '%s' "$GITHUB_SHA" | cut -c1-12)
 
           case "$GITHUB_EVENT_NAME" in
@@ -314,13 +318,26 @@ jobs:
           scanned_image_id=$(docker image inspect --format '{{.Id}}' "${IMAGE_REF}")
           repo_digest="${IMAGE_REPO}@${INDEX_DIGEST}"
           index_json=$(docker buildx imagetools inspect --raw "${repo_digest}")
-          amd64_manifest_digest=$(printf '%s' "$index_json" | jq -er '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest')
-          attestation_digest=$(printf '%s' "$index_json" | jq -er --arg d "$amd64_manifest_digest" '.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest" and .annotations["vnd.docker.reference.digest"] == $d) | .digest')
+          amd64_manifest_digest=$(printf '%s' "$index_json" | jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest] | if length == 1 then .[0] else error("expected exactly 1 linux/amd64 manifest") end')
+          attestation_digest=$(printf '%s' "$index_json" | jq -er --arg d "$amd64_manifest_digest" '[.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest" and .annotations["vnd.docker.reference.digest"] == $d) | .digest] | if length == 1 then .[0] else error("expected exactly 1 attestation-manifest for linux/amd64") end')
+          att_json=$(docker buildx imagetools inspect --raw "${IMAGE_REPO}@${attestation_digest}")
+          printf '%s' "$att_json" | jq -e --arg d "$amd64_manifest_digest" '
+            (.subject.digest == $d) and
+            ([.layers[] | select(.mediaType == "application/vnd.in-toto+json" and .annotations["in-toto.io/predicate-type"] == "https://spdx.dev/Document")] | length >= 1) and
+            ([.layers[] | select(.mediaType == "application/vnd.in-toto+json" and ((.annotations["in-toto.io/predicate-type"] // "") | startswith("https://slsa.dev/provenance/")))] | length >= 1)
+          ' >/dev/null || {
+            echo "ERROR: attestation-manifest ${attestation_digest} is missing required SPDX SBOM, SLSA provenance, or matching subject digest ${amd64_manifest_digest}" >&2
+            exit 1
+          }
           pushed_config_digest=$(docker buildx imagetools inspect --raw "${IMAGE_REPO}@${amd64_manifest_digest}" | jq -er '.config.digest')
           if [[ "$pushed_config_digest" != "$scanned_image_id" ]]; then
             echo "ERROR: pushed linux/amd64 config digest ($pushed_config_digest) differs from CVE-scanned local image ($scanned_image_id)" >&2
             exit 1
           fi
+          {
+            printf 'amd64_manifest_digest=%s\n' "$amd64_manifest_digest"
+            printf 'attestation_digest=%s\n' "$attestation_digest"
+          } >>"$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/receipt"
           {
             printf 'revision=%s\n' "$GITHUB_SHA"
@@ -351,6 +368,8 @@ jobs:
         env:
           IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
           INDEX_DIGEST: ${{ steps.build.outputs.digest }}
+          AMD64_MANIFEST_DIGEST: ${{ steps.verify_ghcr.outputs.amd64_manifest_digest }}
+          ATTESTATION_DIGEST: ${{ steps.verify_ghcr.outputs.attestation_digest }}
           CVE_SCANNER: ${{ steps.cve_gate.outputs.cve_scanner }}
           DOCKERHUB_ENABLED: ${{ steps.meta.outputs.dockerhub_enabled }}
           DOCKERHUB_REPO: ${{ steps.meta.outputs.dockerhub_repo }}
@@ -391,8 +410,23 @@ jobs:
             echo "ERROR: Docker Hub replicated index digest ($dh_sha) differs from GHCR attested index ($INDEX_DIGEST)" >&2
             exit 1
           fi
-          DOCKER_CONFIG="$anon_cfg" docker buildx imagetools inspect --raw "${DOCKERHUB_REPO}@${dh_sha}" \
-            | jq -e '.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest")' >/dev/null
+          dh_index_json=$(DOCKER_CONFIG="$anon_cfg" docker buildx imagetools inspect --raw "${DOCKERHUB_REPO}@${dh_sha}")
+          printf '%s' "$dh_index_json" | jq -e --arg m "$AMD64_MANIFEST_DIGEST" --arg a "$ATTESTATION_DIGEST" '
+            ([.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64" and .digest == $m)] | length == 1) and
+            ([.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest" and .annotations["vnd.docker.reference.digest"] == $m and .digest == $a)] | length == 1)
+          ' >/dev/null || {
+            echo "ERROR: Docker Hub public index missing expected linux/amd64 (${AMD64_MANIFEST_DIGEST}) or attestation-manifest (${ATTESTATION_DIGEST})" >&2
+            exit 1
+          }
+          dh_att_json=$(DOCKER_CONFIG="$anon_cfg" docker buildx imagetools inspect --raw "${DOCKERHUB_REPO}@${ATTESTATION_DIGEST}")
+          printf '%s' "$dh_att_json" | jq -e --arg m "$AMD64_MANIFEST_DIGEST" '
+            (.subject.digest == $m) and
+            ([.layers[] | select(.mediaType == "application/vnd.in-toto+json" and .annotations["in-toto.io/predicate-type"] == "https://spdx.dev/Document")] | length >= 1) and
+            ([.layers[] | select(.mediaType == "application/vnd.in-toto+json" and ((.annotations["in-toto.io/predicate-type"] // "") | startswith("https://slsa.dev/provenance/")))] | length >= 1)
+          ' >/dev/null || {
+            echo "ERROR: Docker Hub public attestation-manifest ${ATTESTATION_DIGEST} failed anonymous SPDX/SLSA predicate verification" >&2
+            exit 1
+          }
 
           PINNED_REF="${DOCKERHUB_REF}@${dh_sha}"
           scout_user="${DOCKER_SCOUT_HUB_USER:-$DOCKERHUB_USERNAME}"

@@ -941,3 +941,424 @@ fn manual_release_workflow_supports_tag_dispatch_inputs_and_multi_platform_build
         "draft release must only be published after final asset and digest verification"
     );
 }
+
+#[test]
+fn publish_oci_control_workflow_enforces_supply_chain_attestations_oat_and_scout_gates() {
+    let wf = workflow("publish-oci-control.yaml");
+
+    // Automatic triggers + manual dispatch preserved.
+    for needle in [
+        "workflow_dispatch:",
+        "tags:\n      - \"v*\"",
+        "branches:\n      - main",
+        "- images/control.Dockerfile",
+        "- .dockerignore",
+        "- Cargo.toml",
+        "- Cargo.lock",
+        "- src/**",
+        "- front/**",
+        "- policies/**",
+        "- .github/workflows/publish-oci-control.yaml",
+        "release:\n    types:\n      - published",
+    ] {
+        assert!(
+            wf.contains(needle),
+            "publish-oci-control.yaml missing trigger clause: {needle}"
+        );
+    }
+
+    // Every GitHub Action reference must be pinned to a full 40-hex commit SHA.
+    let uses_lines: Vec<&str> = wf
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("uses: "))
+        .collect();
+    assert!(
+        uses_lines.len() >= 6,
+        "expected pinned Buildx/login/checkout/upload actions, got {}",
+        uses_lines.len()
+    );
+    for action in &uses_lines {
+        let spec = action.split_whitespace().next().unwrap_or("");
+        let (_, sha) = spec
+            .split_once('@')
+            .unwrap_or_else(|| panic!("action not SHA-pinned: {action}"));
+        assert!(
+            sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "action not pinned to 40-hex commit SHA: {action}"
+        );
+    }
+    for required_action in [
+        "docker/setup-buildx-action@",
+        "docker/login-action@",
+        "docker/build-push-action@",
+        "actions/upload-artifact@",
+    ] {
+        assert!(
+            uses_lines
+                .iter()
+                .any(|line| line.starts_with(required_action)),
+            "publish-oci-control.yaml missing {required_action}"
+        );
+    }
+
+    // Buildx GHA cache + SLSA provenance max + SPDX SBOM + linux/amd64.
+    for needle in [
+        "platforms: linux/amd64",
+        "provenance: mode=max",
+        "sbom: true",
+        "cache-from: type=gha,scope=ai-guard-control",
+        "cache-to: type=gha,mode=max,scope=ai-guard-control",
+        "attestations=provenance-max,sbom-spdx",
+        "scout_gate=pass",
+        "https://spdx.dev/Document",
+        "https://slsa.dev/provenance/",
+        "docker scout cves",
+        "--only-severity critical,high",
+        "--only-fixed",
+        "--exit-code",
+        "\"${PINNED_REF}\"",
+    ] {
+        assert!(
+            wf.contains(needle),
+            "publish-oci-control.yaml missing supply-chain/Scout setting: {needle}"
+        );
+    }
+
+    // Docker Hub OAT scoping invariant: docker.io login must happen strictly AFTER
+    // BuildKit finishes pulling docker.io/library/* base images and pushing to GHCR.
+    let ghcr_push = wf
+        .find("Push attested linux/amd64 control image to GHCR")
+        .expect("GHCR attested push step");
+    let dh_login = wf
+        .find("Log in to Docker Hub (conditional, after Buildx base-image pulls)")
+        .expect("Docker Hub conditional login step");
+    let dh_replicate = wf
+        .find("Replicate attested OCI index to Docker Hub & run post-push Docker Scout gate")
+        .expect("Docker Hub replicate & post-push Scout step");
+    assert!(
+        ghcr_push < dh_login && dh_login < dh_replicate,
+        "Docker Hub login must execute after GHCR Buildx push and before Docker Hub replication"
+    );
+
+    // Anti-TOCTOU parity and anonymous public verification checks.
+    let runs = run_blocks(&job(&wf, "publish-control-amd64")).join("\n");
+    assert!(
+        runs.contains("pushed_config_digest\" != \"$scanned_image_id\""),
+        "missing anti-TOCTOU config digest parity check"
+    );
+    assert!(
+        runs.contains("DOCKER_CONFIG=\"$anon_cfg\" docker buildx imagetools inspect --raw \"${DOCKERHUB_REPO}@${ATTESTATION_DIGEST}\""),
+        "missing anonymous Docker Hub attestation-manifest verification"
+    );
+}
+
+#[test]
+fn publish_oci_control_meta_step_validates_tags_triggers_and_oat_credentials() {
+    let wf = workflow("publish-oci-control.yaml");
+    let steps = run_blocks(&job(&wf, "publish-control-amd64"));
+    let meta = steps
+        .iter()
+        .find(|step| step.contains("DOCKERHUB_TOKEN is a Docker OAT"))
+        .and_then(|step| step.strip_prefix("|\n"))
+        .expect("publish-oci-control meta step script");
+
+    let scratch = tempfile::tempdir().unwrap();
+    let bin_dir = scratch.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let uname_shim = bin_dir.join("uname");
+    fs::write(
+        &uname_shim,
+        "#!/bin/sh\nif [ \"$1\" = \"-s\" ]; then echo Linux; elif [ \"$1\" = \"-m\" ]; then echo x86_64; else echo Linux; fi\n",
+    )
+    .unwrap();
+    fs::set_permissions(&uname_shim, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+    let sha = "34eb0a2eea37f18411e2b02a1f98dd850ad708f5";
+
+    struct Case<'a> {
+        name: &'a str,
+        envs: &'a [(&'a str, &'a str)],
+        expected_rc: i32,
+        expected_outputs: &'a [&'a str],
+    }
+
+    let cases = [
+        Case {
+            name: "dispatch_default_sha_no_dockerhub",
+            envs: &[
+                ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+                ("GITHUB_REF_TYPE", "branch"),
+                ("GITHUB_REF_NAME", "main"),
+            ],
+            expected_rc: 0,
+            expected_outputs: &[
+                "image_tag=sha-34eb0a2eea37",
+                "dockerhub_enabled=false",
+                "dockerhub_repo=docker.io/dolicorp/ai-guard-control",
+            ],
+        },
+        Case {
+            name: "dispatch_rejects_latest_prefix",
+            envs: &[
+                ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+                ("TAG_PREFIX", "latest"),
+            ],
+            expected_rc: 1,
+            expected_outputs: &[],
+        },
+        Case {
+            name: "dispatch_rejects_uppercase_latest_prefix",
+            envs: &[
+                ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+                ("TAG_PREFIX", "LATEST"),
+            ],
+            expected_rc: 1,
+            expected_outputs: &[],
+        },
+        Case {
+            name: "dispatch_rejects_path_traversal_prefix",
+            envs: &[
+                ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+                ("TAG_PREFIX", "../bad"),
+            ],
+            expected_rc: 1,
+            expected_outputs: &[],
+        },
+        Case {
+            name: "push_main_branch_produces_sha_tag",
+            envs: &[
+                ("GITHUB_EVENT_NAME", "push"),
+                ("GITHUB_REF_TYPE", "branch"),
+                ("GITHUB_REF_NAME", "main"),
+            ],
+            expected_rc: 0,
+            expected_outputs: &["image_tag=sha-34eb0a2eea37"],
+        },
+        Case {
+            name: "push_v_tag_produces_immutable_tag",
+            envs: &[
+                ("GITHUB_EVENT_NAME", "push"),
+                ("GITHUB_REF_TYPE", "tag"),
+                ("GITHUB_REF_NAME", "v0.1.0"),
+            ],
+            expected_rc: 0,
+            expected_outputs: &[
+                "image_tag=v0.1.0",
+                "dockerhub_ref=docker.io/dolicorp/ai-guard-control:v0.1.0",
+            ],
+        },
+        Case {
+            name: "push_tag_rejects_latest",
+            envs: &[
+                ("GITHUB_EVENT_NAME", "push"),
+                ("GITHUB_REF_TYPE", "tag"),
+                ("GITHUB_REF_NAME", "latest"),
+            ],
+            expected_rc: 1,
+            expected_outputs: &[],
+        },
+        Case {
+            name: "push_tag_rejects_malformed_v_dot",
+            envs: &[
+                ("GITHUB_EVENT_NAME", "push"),
+                ("GITHUB_REF_TYPE", "tag"),
+                ("GITHUB_REF_NAME", "v.bad"),
+            ],
+            expected_rc: 1,
+            expected_outputs: &[],
+        },
+        Case {
+            name: "release_published_v_tag",
+            envs: &[
+                ("GITHUB_EVENT_NAME", "release"),
+                ("RELEASE_TAG", "v0.2.0-rc.1"),
+            ],
+            expected_rc: 0,
+            expected_outputs: &["image_tag=v0.2.0-rc.1"],
+        },
+        Case {
+            name: "release_published_rejects_latest",
+            envs: &[("GITHUB_EVENT_NAME", "release"), ("RELEASE_TAG", "latest")],
+            expected_rc: 1,
+            expected_outputs: &[],
+        },
+        Case {
+            name: "oat_valid_matching_dolicorp_username",
+            envs: &[
+                ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+                ("DOCKERHUB_USERNAME", "dolicorp"),
+                ("DOCKERHUB_TOKEN", "dckr_oat_synthetic_test_only"),
+            ],
+            expected_rc: 0,
+            expected_outputs: &["dockerhub_enabled=true"],
+        },
+        Case {
+            name: "oat_rejects_mismatched_username",
+            envs: &[
+                ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+                ("DOCKERHUB_USERNAME", "wronguser"),
+                ("DOCKERHUB_TOKEN", "dckr_oat_synthetic_test_only"),
+            ],
+            expected_rc: 1,
+            expected_outputs: &[],
+        },
+        Case {
+            name: "rejects_half_set_dockerhub_user_only",
+            envs: &[
+                ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+                ("DOCKERHUB_USERNAME", "dolicorp"),
+            ],
+            expected_rc: 1,
+            expected_outputs: &[],
+        },
+        Case {
+            name: "rejects_half_set_dockerhub_token_only",
+            envs: &[
+                ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+                ("DOCKERHUB_TOKEN", "dckr_pat_synthetic_test_only"),
+            ],
+            expected_rc: 1,
+            expected_outputs: &[],
+        },
+        Case {
+            name: "rejects_half_set_scout_user_only",
+            envs: &[
+                ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+                ("DOCKER_SCOUT_HUB_USER", "dolicorp"),
+            ],
+            expected_rc: 1,
+            expected_outputs: &[],
+        },
+        Case {
+            name: "rejects_scout_oat_with_wrong_username",
+            envs: &[
+                ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+                ("DOCKER_SCOUT_HUB_USER", "wronguser"),
+                ("DOCKER_SCOUT_HUB_PASSWORD", "dckr_oat_synthetic_test_only"),
+            ],
+            expected_rc: 1,
+            expected_outputs: &[],
+        },
+    ];
+
+    for case in cases {
+        let out_file = scratch.path().join(format!("out-{}.txt", case.name));
+        let mut cmd = Command::new("/bin/bash");
+        cmd.arg("-c")
+            .arg(meta)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env_clear()
+            .envs([
+                ("PATH", path_env.as_str()),
+                ("LC_ALL", "C"),
+                ("GITHUB_SHA", sha),
+                ("GITHUB_REPOSITORY", "Needdoliprane/ai-guard"),
+                ("TAG_PREFIX", ""),
+                ("RELEASE_TAG", ""),
+                ("DOCKERHUB_NAMESPACE", ""),
+                ("DOCKERHUB_USERNAME", ""),
+                ("DOCKERHUB_TOKEN", ""),
+                ("DOCKER_SCOUT_HUB_USER", ""),
+                ("DOCKER_SCOUT_HUB_PASSWORD", ""),
+            ])
+            .env("GITHUB_OUTPUT", &out_file);
+        for &(k, v) in case.envs {
+            cmd.env(k, v);
+        }
+        let result = cmd.output().expect("run publish-oci-control meta script");
+        assert_eq!(
+            result.status.code(),
+            Some(case.expected_rc),
+            "case {} failed: stderr={}",
+            case.name,
+            String::from_utf8_lossy(&result.stderr)
+        );
+        if case.expected_rc == 0 {
+            let text = fs::read_to_string(&out_file).unwrap();
+            for expected in case.expected_outputs {
+                assert!(
+                    text.lines().any(|line| line == *expected),
+                    "case {} missing output line {expected:?}; got:\n{text}",
+                    case.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn publish_oci_control_attestation_predicate_jq_rejects_incomplete_manifests() {
+    let wf = workflow("publish-oci-control.yaml");
+    let filter = r#"
+        (.subject.digest == $d) and
+        ([.layers[] | select(.mediaType == "application/vnd.in-toto+json" and .annotations["in-toto.io/predicate-type"] == "https://spdx.dev/Document")] | length >= 1) and
+        ([.layers[] | select(.mediaType == "application/vnd.in-toto+json" and ((.annotations["in-toto.io/predicate-type"] // "") | startswith("https://slsa.dev/provenance/")))] | length >= 1)
+    "#;
+    assert!(
+        wf.contains("https://spdx.dev/Document")
+            && wf.contains("startswith(\"https://slsa.dev/provenance/\")")
+            && wf.contains(".subject.digest == $d"),
+        "workflow attestation verification filter drifted from guard"
+    );
+
+    let subject = "sha256:f27f3be25c3c72260dbea6df2a1671773f678deed5c9bd43a1b7a64387e95b37";
+    let spdx_layer = r#"{"mediaType":"application/vnd.in-toto+json","annotations":{"in-toto.io/predicate-type":"https://spdx.dev/Document"}}"#;
+    let slsa_layer = r#"{"mediaType":"application/vnd.in-toto+json","annotations":{"in-toto.io/predicate-type":"https://slsa.dev/provenance/v1"}}"#;
+
+    let cases = [
+        (
+            "valid_both_predicates_and_subject",
+            format!(
+                r#"{{"subject":{{"digest":"{subject}"}},"layers":[{spdx_layer},{slsa_layer}]}}"#
+            ),
+            true,
+        ),
+        (
+            "missing_spdx_sbom",
+            format!(r#"{{"subject":{{"digest":"{subject}"}},"layers":[{slsa_layer}]}}"#),
+            false,
+        ),
+        (
+            "missing_slsa_provenance",
+            format!(r#"{{"subject":{{"digest":"{subject}"}},"layers":[{spdx_layer}]}}"#),
+            false,
+        ),
+        (
+            "mismatched_subject_digest",
+            format!(
+                r#"{{"subject":{{"digest":"sha256:0000"}},"layers":[{spdx_layer},{slsa_layer}]}}"#
+            ),
+            false,
+        ),
+        (
+            "missing_subject",
+            format!(r#"{{"layers":[{spdx_layer},{slsa_layer}]}}"#),
+            false,
+        ),
+    ];
+
+    for (name, payload, should_pass) in cases {
+        let mut child = Command::new("jq")
+            .args(["-e", "--arg", "d", subject, filter])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn jq");
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(
+            output.status.success(),
+            should_pass,
+            "jq attestation predicate case {name} unexpected result (stderr={})",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
