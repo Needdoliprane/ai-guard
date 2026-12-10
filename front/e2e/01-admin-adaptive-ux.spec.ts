@@ -29,14 +29,13 @@ test.describe("Admin Adaptive UX 2026 (live stack, zero mocks)", () => {
         await expect(page.getByTestId("login-token-input")).toBeHidden();
       }
 
-      const [capsJson] = await Promise.all([
-        waitForJsonResponse<{
-          deployment_mode: string;
-          caller_role: string;
-          features: { kubernetes_enabled: boolean; aifm_mode2_enabled: boolean };
-        }>(page, (res) => res.url().endsWith("/api/v1/human/capabilities") && res.status() === 200),
+      const capsJson = await waitForJsonResponse<{
+        deployment_mode: string;
+        caller_role: string;
+        features: { kubernetes_enabled: boolean; aifm_mode2_enabled: boolean };
+      }>(page, "/api/v1/human/capabilities", () =>
         loginViaOidc(page, { username: ADMIN_USER, password: ADMIN_PASS }, "administration"),
-      ]);
+      );
       expect(capsJson.caller_role).toBe("admin");
 
       // 1. Adaptive navigation check: in local_compose mode, primary bar holds daily tabs + compact Administration dropdown
@@ -114,25 +113,21 @@ test.describe("Admin Adaptive UX 2026 (live stack, zero mocks)", () => {
         await page.getByTestId("simulator-target-input").fill("169.254.169.254:80");
       }
 
-      const [simBody] = await Promise.all([
-        waitForJsonResponse<{ dry_run: boolean; verdict: string }>(
-          page,
-          (res) => res.url().endsWith("/api/v1/human/policy/simulate") && res.status() === 200,
-        ),
-        page.getByTestId("simulator-run-btn").click(),
-      ]);
+      const simBody = await waitForJsonResponse<{ dry_run: boolean; verdict: string }>(
+        page,
+        "/api/v1/human/policy/simulate",
+        () => page.getByTestId("simulator-run-btn").click(),
+      );
       expect(simBody.dry_run).toBe(true);
       expect(simBody.verdict).toBe("deny");
       await expect(page.getByTestId("simulator-result")).toBeVisible();
 
       // Click explicit Opt-in Safe AI Explain CTA -> real backend POST /api/v1/human/policy/explain
-      const [explainBody] = await Promise.all([
-        waitForJsonResponse<{ auto_applied: boolean; source: string }>(
-          page,
-          (res) => res.url().endsWith("/api/v1/human/policy/explain") && res.status() === 200,
-        ),
-        page.getByTestId("simulator-ai-explain-btn").click(),
-      ]);
+      const explainBody = await waitForJsonResponse<{ auto_applied: boolean; source: string }>(
+        page,
+        "/api/v1/human/policy/explain",
+        () => page.getByTestId("simulator-ai-explain-btn").click(),
+      );
       expect(explainBody.auto_applied).toBe(false);
       expect(["ai_assistant", "deterministic_analyzer"]).toContain(explainBody.source);
       await expect(page.getByTestId("simulator-ai-result")).toBeVisible();

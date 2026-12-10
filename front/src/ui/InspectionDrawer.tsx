@@ -104,7 +104,7 @@ export function InspectionDrawer({
               <dt className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
                 {t("reasonLabel")}
               </dt>
-              <dd className="mt-1 text-[var(--ink-secondary)] leading-relaxed break-words">
+              <dd data-audit-user-text="true" className="mt-1 text-[var(--ink-secondary)] leading-relaxed break-words">
                 {stripBidiControls(summary.reason)}
               </dd>
             </div>
