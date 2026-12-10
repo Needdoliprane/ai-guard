@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -209,8 +209,11 @@ export function EgressPolicyWizardModal({
     setExplanation(null);
   };
 
+  const simulatingRef = useRef(false);
+  const explainingRef = useRef(false);
+
   const runSimulation = async () => {
-    if (simulating) return;
+    if (simulating || simulatingRef.current) return;
     if (targetScope === "session" && (!UUID_RE.test(sessionId.trim()) || sessionId.trim() === "00000000-0000-0000-0000-000000000000")) {
       setSimError(
         locale === "fr"
@@ -219,6 +222,7 @@ export function EgressPolicyWizardModal({
       );
       return;
     }
+    simulatingRef.current = true;
     setSimulating(true);
     setSimError(null);
     setExplanation(null);
@@ -246,12 +250,14 @@ export function EgressPolicyWizardModal({
       }
       setStep(2);
     } finally {
+      simulatingRef.current = false;
       setSimulating(false);
     }
   };
 
   const runOptInAiExplain = async () => {
-    if (explaining) return;
+    if (explaining || explainingRef.current) return;
+    explainingRef.current = true;
     setExplaining(true);
     setExplainError(null);
     try {
@@ -271,6 +277,7 @@ export function EgressPolicyWizardModal({
     } catch (err) {
       setExplainError(err instanceof Error ? err.message : t("unavailable"));
     } finally {
+      explainingRef.current = false;
       setExplaining(false);
     }
   };
