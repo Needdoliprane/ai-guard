@@ -56,22 +56,16 @@ jobs:
             printf 'dockerhub_ref=%s:%s\n' "$dockerhub_repo" "$image_tag"
           } >>"$GITHUB_OUTPUT"
 
-      - name: Log in to GHCR
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Build and push linux/amd64 control image to GHCR
-        id: build
+      - name: Build linux/amd64 control image locally for CVE gate
         env:
           IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
-          IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
-          docker build \
+          docker buildx build \
             --platform linux/amd64 \
             --file images/control.Dockerfile \
             --build-arg "AI_GUARD_VERSION=${VERSION}" \
@@ -82,24 +76,75 @@ jobs:
             --label "org.opencontainers.image.version=${VERSION}" \
             --label "org.opencontainers.image.licenses=Apache-2.0" \
             --tag "${IMAGE_REF}" \
+            --load \
             .
-          docker push "${IMAGE_REF}"
-          repo_digest=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${IMAGE_REF}" | grep -m1 "^${IMAGE_REPO}@sha256:")
+
+      - name: Docker Scout CVE gate (block publish on fixable Critical/High)
+        uses: docker/scout-action@b265cd48f8a1451d2680815b3e8dc4ed65ee16e7 # v1.30.0
+        with:
+          command: cves
+          image: local://${{ steps.meta.outputs.image_ref }}
+          platform: linux/amd64
+          only-severities: critical,high
+          only-fixed: true
+          exit-code: true
+          write-comment: false
+          dockerhub-user: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Push attested linux/amd64 control image to GHCR (SBOM + SLSA provenance)
+        id: build
+        env:
+          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
+          IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --platform linux/amd64 \
+            --file images/control.Dockerfile \
+            --build-arg "AI_GUARD_VERSION=${VERSION}" \
+            --build-arg "AI_GUARD_BUILD_REVISION=${GITHUB_SHA}" \
+            --build-arg "CARGO_BUILD_JOBS=4" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${VERSION}" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            --provenance=mode=max \
+            --sbom=true \
+            --metadata-file "$RUNNER_TEMP/ghcr-metadata.json" \
+            --tag "${IMAGE_REF}" \
+            --push \
+            .
+          index_digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/ghcr-metadata.json")
+          repo_digest="${IMAGE_REPO}@${index_digest}"
           image_id=$(docker image inspect --format '{{.Id}}' "${IMAGE_REF}")
+          printf 'index_digest=%s\n' "$index_digest" >>"$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/receipt"
           {
             printf 'revision=%s\n' "$GITHUB_SHA"
             printf 'version=%s\n' "$VERSION"
             printf 'platform=linux/amd64\n'
+            printf 'provenance=mode=max\n'
+            printf 'sbom=true\n'
+            printf 'cve_gate=pass\n'
             printf 'image_ref=%s\n' "$IMAGE_REF"
             printf 'repo_digest=%s\n' "$repo_digest"
             printf 'image_id=%s\n' "$image_id"
           } >"$RUNNER_TEMP/receipt/ghcr-control-amd64.txt"
           cat "$RUNNER_TEMP/receipt/ghcr-control-amd64.txt"
 
-      - name: Publish linux/amd64 control image to Docker Hub (conditional)
+      - name: Publish attested linux/amd64 control image to Docker Hub (conditional)
         env:
-          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
+          IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
+          INDEX_DIGEST: ${{ steps.build.outputs.index_digest }}
           DOCKERHUB_REPO: ${{ steps.meta.outputs.dockerhub_repo }}
           DOCKERHUB_REF: ${{ steps.meta.outputs.dockerhub_ref }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -114,11 +159,8 @@ jobs:
           fi
           printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
           trap 'docker logout docker.io >/dev/null 2>&1 || true' EXIT
-          docker tag "${IMAGE_REF}" "${DOCKERHUB_REF}"
-          docker push "${DOCKERHUB_REF}"
-          dh_repo_no_host="${DOCKERHUB_REPO#docker.io/}"
-          dh_digest=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${DOCKERHUB_REF}" | grep -Em1 "^(docker\.io/)?${dh_repo_no_host}@sha256:")
-          dh_sha="${dh_digest#*@}"
+          docker buildx imagetools create --tag "${DOCKERHUB_REF}" "${IMAGE_REPO}@${INDEX_DIGEST}"
+          dh_sha=$(docker buildx imagetools inspect "${DOCKERHUB_REF}" --format '{{.Manifest.Digest}}')
           {
             printf 'dockerhub_published=true\n'
             printf 'dockerhub_ref=%s\n' "$DOCKERHUB_REF"

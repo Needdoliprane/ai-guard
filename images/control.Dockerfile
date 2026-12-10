@@ -1,7 +1,11 @@
 # Base images are pinned by multi-platform index digest, verified with
-# `docker buildx imagetools inspect` on 2026-11-21 (node 24-bookworm-slim, rust 1.99.1-bookworm,
-# debian bookworm-slim). Update tag and digest together, never the digest alone.
-FROM node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 AS front-build
+# `docker buildx imagetools inspect` on 2026-12-10 (node 24-trixie-slim,
+# rust 1.99.1-trixie, debian trixie-slim). Update tag and digest together,
+# never the digest alone.
+# Runtime stays on Debian 13 (trixie-slim) with `apt-get upgrade` rather than
+# distroless because Kubernetes gateway initContainers (`mkprivate`,
+# `setup-prepare`) and E2E recovery harnesses require `/bin/sh` and coreutils.
+FROM node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7 AS front-build
 WORKDIR /build/front
 COPY front/package.json front/package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -14,7 +18,7 @@ ENV AI_GUARD_VERSION=${AI_GUARD_VERSION} \
     AI_GUARD_BUILD_REVISION=${AI_GUARD_BUILD_REVISION}
 RUN npm run build
 
-FROM rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS rust-build
+FROM rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS rust-build
 WORKDIR /build
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY src/ ./src/
@@ -35,10 +39,12 @@ ARG CARGO_PROFILE_RELEASE_LTO=off
 ENV CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO}
 RUN cargo build --jobs "$CARGO_BUILD_JOBS" --release --locked --bin agentsandbox --bin ai-guard-audit-checkpoint --bin ai-guard-diagnose
 
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 LABEL ai-guard.image.recipe="images/control.Dockerfile"
-RUN apt-get update \
-    && apt-get install --yes --no-install-recommends ca-certificates libgcc-s1 \
+RUN DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade --yes \
+    && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends ca-certificates libgcc-s1 \
+    && apt-get clean \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 agent \
     && useradd --uid 1000 --gid 1000 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin agent \

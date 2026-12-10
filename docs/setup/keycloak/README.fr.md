@@ -54,10 +54,10 @@ docker build -f images/control.Dockerfile -t agentsandbox-control:local .
 
 Choisissez un tag distinct et adaptez `AI_GUARD_DEMO_CONTROL_IMAGE` si ce tag est déjà utilisé par une autre installation. La construction peut télécharger des dépendances ; une image déjà préparée ne demande pas une reconstruction à chaque démarrage.
 
-Le Dockerfile Keycloak épingle la version 26.8.1 et le digest multi-plateforme ci-dessous. Acquérez explicitement cette image de base publique, puis préparez l'image locale optimisée :
+Le Dockerfile Keycloak épingle la version 26.8.2 et le digest multi-plateforme ci-dessous. Acquérez explicitement cette image de base publique, puis préparez l'image locale optimisée :
 
 ```sh
-docker pull quay.io/keycloak/keycloak:26.8.1@sha256:3f3c5f8e03c614774b4bd9173b88391fefa4153bfc010d8012d59ad825377332
+docker pull quay.io/keycloak/keycloak:26.8.2@sha256:b12c63c23040beff917078db3d32acfefae21383dc96362cd4b47dd7a9e3ec43
 docker compose --env-file .env.exemple.local-keycloak -p ai-guard-keycloak \
   -f deploy/keycloak-demo/compose.yaml --profile keycloak-demo-http config --quiet
 docker compose --env-file .env.exemple.local-keycloak -p ai-guard-keycloak \

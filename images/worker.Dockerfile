@@ -1,7 +1,8 @@
 # Base images are pinned by multi-platform index digest, verified with
-# `docker buildx imagetools inspect` on 2026-11-21 (node 24-bookworm-slim, rust 1.99.1-bookworm,
-# debian bookworm-slim). Update tag and digest together, never the digest alone.
-FROM rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS rust-toolchain
+# `docker buildx imagetools inspect` on 2026-12-10 (node 24-trixie-slim,
+# rust 1.99.1-trixie, debian trixie-slim). Update tag and digest together,
+# never the digest alone.
+FROM rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS rust-toolchain
 
 FROM rust-toolchain AS provider-build
 WORKDIR /build
@@ -22,7 +23,7 @@ RUN cargo build --release --locked --bin ai-guard-provider --bin ai-guard-relay 
 
 # Install optional npm provider CLIs in an isolated stage without lifecycle
 # scripts and without any trusted worker helpers or managed hook templates.
-FROM node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 AS provider-npm
+FROM node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7 AS provider-npm
 ARG CODEX_VERSION=""
 ARG CLAUDE_CODE_VERSION=""
 ARG CLAUDE_ACTIVITY_PROFILE=""
@@ -44,7 +45,7 @@ RUN mkdir -p /opt/ai-guard-providers/bin /opt/ai-guard-providers/lib \
     fi \
     && npm cache clean --force
 
-FROM node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54
+FROM node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7
 ARG CODEX_VERSION=""
 ARG CLAUDE_CODE_VERSION=""
 # Managed Claude Code hook profile, computed by `agentsandbox build` from
@@ -55,6 +56,7 @@ LABEL ai-guard.image.recipe="images/worker.Dockerfile" \
     ai-guard.provider.codex.requested-version="${CODEX_VERSION}" \
     ai-guard.provider.claude-code.requested-version="${CLAUDE_CODE_VERSION}"
 RUN DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade --yes \
     && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends bash git python3 python3-pip python3-venv curl ca-certificates build-essential pkg-config tar coreutils findutils \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* \
@@ -85,7 +87,7 @@ RUN if [ -n "$CODEX_VERSION" ]; then \
         && ln -s /opt/ai-guard-providers/bin/claude /usr/local/bin/claude; \
       fi; \
     fi
-# Builder and final image both use Debian bookworm (glibc 2.36). The bootstrap
+# Builder and final image both use Debian trixie (glibc 2.41). The bootstrap
 # is a native Rust binary; its source and credential configuration stay outside
 # the worker image, and credentials arrive only through the private handoff.
 COPY --from=provider-build --chown=0:0 --chmod=0555 /build/target/release/ai-guard-provider /usr/local/bin/ai-guard-provider

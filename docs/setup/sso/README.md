@@ -184,7 +184,7 @@ If a tag is already used, choose a new one in the new env file and in the build 
 "$AIGUARD_ENGINE" build -f deploy/keycloak-demo/Dockerfile -t ai-guard-keycloak-demo:local-sso deploy/keycloak-demo
 ```
 
-The [control Dockerfile](../../../images/control.Dockerfile) compiles Rust and the static frontend. The [Keycloak Dockerfile](../../../deploy/keycloak-demo/Dockerfile) pins Keycloak 26.8.1 and its upstream digest, then copies this checkout's realm file into the local image for import at startup. Reusing an older local image would omit the explicit demo subjects. Record the actual image IDs with the installation inventory. `AI_GUARD_DEMO_IDP_IMAGE` selects the local IdP tag; old profiles that omit it retain their previous image default.
+The [control Dockerfile](../../../images/control.Dockerfile) compiles Rust and the static frontend. The [Keycloak Dockerfile](../../../deploy/keycloak-demo/Dockerfile) pins Keycloak 26.8.2 and its upstream digest, then copies this checkout's realm file into the local image for import at startup. Reusing an older local image would omit the explicit demo subjects. Record the actual image IDs with the installation inventory. `AI_GUARD_DEMO_IDP_IMAGE` selects the local IdP tag; old profiles that omit it retain their previous image default.
 
 ### 3. Start the new IdP and inspect its network
 
