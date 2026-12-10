@@ -6,6 +6,7 @@ import {
   loginViaOidc,
   maybeSaveEvidenceScreenshot,
   saveSanitizedFailureDiagnostics,
+  waitForJsonResponse,
 } from "./helpers/live-stack.ts";
 
 test.describe("Egress Wizard, Live Simulation, Opt-In AI Fix, Duplicate, Revoke & F5 Persistence", () => {
@@ -42,14 +43,13 @@ test.describe("Egress Wizard, Live Simulation, Opt-In AI Fix, Duplicate, Revoke 
       await page.getByTestId("egress-wizard-add-dest").click();
 
       // Step 2: Live Simulation -> detects SSRF conflict & disables Next!
-      const simConflictPromise = page.waitForResponse(
-        (res) => res.url().endsWith("/api/v1/human/policy/simulate") && res.status() === 200,
-      );
-      await page.getByTestId("egress-wizard-simulate-btn").click();
-      const simConflict = (await (await simConflictPromise).json()) as {
-        valid: boolean;
-        conflicts: unknown[];
-      };
+      const [simConflict] = await Promise.all([
+        waitForJsonResponse<{ valid: boolean; conflicts: unknown[] }>(
+          page,
+          (res) => res.url().endsWith("/api/v1/human/policy/simulate") && res.status() === 200,
+        ),
+        page.getByTestId("egress-wizard-simulate-btn").click(),
+      ]);
       expect(simConflict.valid).toBe(false);
       expect(simConflict.conflicts.length).toBeGreaterThan(0);
       await expect(page.getByTestId("egress-wizard-step-2")).toBeVisible();
@@ -57,14 +57,13 @@ test.describe("Egress Wizard, Live Simulation, Opt-In AI Fix, Duplicate, Revoke 
       await expect(page.getByTestId("egress-wizard-next-btn")).toBeDisabled();
 
       // Opt-in Safe AI Explain & Fix (NEVER auto-applied silently!)
-      const explainPromise = page.waitForResponse(
-        (res) => res.url().endsWith("/api/v1/human/policy/explain") && res.status() === 200,
-      );
-      await page.getByTestId("egress-wizard-ai-explain-btn").click();
-      const explainJson = (await (await explainPromise).json()) as {
-        auto_applied: boolean;
-        server_validation: { valid: boolean };
-      };
+      const [explainJson] = await Promise.all([
+        waitForJsonResponse<{ auto_applied: boolean; server_validation: { valid: boolean } }>(
+          page,
+          (res) => res.url().endsWith("/api/v1/human/policy/explain") && res.status() === 200,
+        ),
+        page.getByTestId("egress-wizard-ai-explain-btn").click(),
+      ]);
       expect(explainJson.auto_applied).toBe(false);
       expect(explainJson.server_validation.valid).toBe(true);
       await expect(page.getByTestId("egress-wizard-ai-proposal")).toBeVisible();
@@ -72,11 +71,13 @@ test.describe("Egress Wizard, Live Simulation, Opt-In AI Fix, Duplicate, Revoke 
       await maybeSaveEvidenceScreenshot(page, "05-egress-wizard-ai-proposal");
 
       // Explicit human click to apply server-validated proposal -> auto re-simulates green!
-      const reSimPromise = page.waitForResponse(
-        (res) => res.url().endsWith("/api/v1/human/policy/simulate") && res.status() === 200,
-      );
-      await page.getByTestId("egress-wizard-apply-ai-btn").click();
-      const reSimJson = (await (await reSimPromise).json()) as { valid: boolean };
+      const [reSimJson] = await Promise.all([
+        waitForJsonResponse<{ valid: boolean }>(
+          page,
+          (res) => res.url().endsWith("/api/v1/human/policy/simulate") && res.status() === 200,
+        ),
+        page.getByTestId("egress-wizard-apply-ai-btn").click(),
+      ]);
       expect(reSimJson.valid).toBe(true);
       await expect(page.getByTestId("egress-wizard-next-btn")).toBeEnabled();
 
@@ -84,11 +85,10 @@ test.describe("Egress Wizard, Live Simulation, Opt-In AI Fix, Duplicate, Revoke 
       await page.getByTestId("egress-wizard-next-btn").click();
       await expect(page.getByTestId("egress-wizard-step-3")).toBeVisible();
 
-      const replacePromise = page.waitForResponse(
-        (res) => res.url().endsWith("/api/v1/egress/policies/replace") && res.status() === 200,
-      );
-      await page.getByTestId("egress-wizard-confirm-btn").click();
-      await replacePromise;
+      await Promise.all([
+        page.waitForResponse((res) => res.url().endsWith("/api/v1/egress/policies/replace") && res.status() === 200),
+        page.getByTestId("egress-wizard-confirm-btn").click(),
+      ]);
       await expect(page.getByTestId("egress-wizard-modal")).toBeHidden();
       await expect(page.getByText("api.github.com")).toBeVisible();
       await maybeSaveEvidenceScreenshot(page, "06-egress-active-rule");
@@ -118,11 +118,10 @@ test.describe("Egress Wizard, Live Simulation, Opt-In AI Fix, Duplicate, Revoke 
       if (await revokeBtn.isVisible().catch(() => false)) {
         await revokeBtn.click();
         await expect(page.getByTestId("egress-revoke-dialog")).toBeVisible();
-        const revokePromise = page.waitForResponse(
-          (res) => res.url().endsWith("/api/v1/egress/policies/revoke") && res.status() === 200,
-        );
-        await page.getByTestId("egress-revoke-dialog-confirm").click();
-        await revokePromise;
+        await Promise.all([
+          page.waitForResponse((res) => res.url().endsWith("/api/v1/egress/policies/revoke") && res.status() === 200),
+          page.getByTestId("egress-revoke-dialog-confirm").click(),
+        ]);
         await expect(page.getByTestId("egress-revoke-dialog")).toBeHidden();
       }
 

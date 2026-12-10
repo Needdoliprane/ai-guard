@@ -19,11 +19,10 @@ test.describe("Approvals, Sessions & Workers, Journal Inspection & Clean CSV/Mar
       await loginViaOidc(page, { username: ADMIN_USER, password: ADMIN_PASS }, "administration");
 
       // 1. Validations view
-      const approvalsPromise = page.waitForResponse(
-        (res) => res.url().endsWith("/api/v1/human/approvals") && res.status() === 200,
-      );
-      await page.getByTestId("nav-approvals").click();
-      await approvalsPromise;
+      await Promise.all([
+        page.waitForResponse((res) => res.url().endsWith("/api/v1/human/approvals") && res.status() === 200),
+        page.getByTestId("nav-approvals").click(),
+      ]);
       await expect(page.getByTestId("approvals-view")).toBeVisible();
 
       const firstApproveBtn = page.getByTestId("approval-approve-btn").first();
@@ -73,11 +72,10 @@ test.describe("Approvals, Sessions & Workers, Journal Inspection & Clean CSV/Mar
       }
 
       // 3. Journal d'activité: filters + structured Inspection Drawer + clean CSV & Markdown export
-      const recentPromise = page.waitForResponse(
-        (res) => res.url().includes("/api/v1/human/events/recent") && res.status() === 200,
-      );
-      await page.getByTestId("nav-journal").click();
-      await recentPromise;
+      await Promise.all([
+        page.waitForResponse((res) => res.url().includes("/api/v1/human/events/recent") && res.status() === 200),
+        page.getByTestId("nav-journal").click(),
+      ]);
       await expect(page.getByTestId("journal-view")).toBeVisible();
 
       // Filter controls

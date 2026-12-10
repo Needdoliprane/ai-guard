@@ -220,6 +220,18 @@ function safeUrlPath(raw: string): string {
 }
 
 /**
+ * Captures a real live-stack JSON response body eagerly as soon as the response completes,
+ * preventing Chromium CDP from evicting `Cache-Control: no-store` response buffers while
+ * subsequent UI clicks or navigations settle.
+ */
+export function waitForJsonResponse<T>(
+  page: Page,
+  predicate: (res: Response) => boolean,
+): Promise<T> {
+  return page.waitForResponse(predicate).then((res) => res.json() as Promise<T>);
+}
+
+/**
  * Authenticates a real human user through the live dashboard + real Keycloak OIDC PKCE S256 flow.
  * Never logs or prints passwords or bearer tokens.
  */
@@ -234,10 +246,12 @@ export async function loginViaOidc(
   await expect(ssoBtn).toBeVisible({ timeout: 15_000 });
   await ssoBtn.click();
 
-  // Keycloak login form (may auto-redirect if Keycloak browser session cookie is still active)
-  await page.waitForURL((url) => url.pathname.includes("/realms/") || url.origin === new URL(LIVE_BASE_URL).origin, {
-    timeout: 15_000,
-  });
+  // Wait until EITHER the real Keycloak login form renders (#username) OR an active Keycloak
+  // browser session auto-redirects directly back into the authenticated dashboard.
+  await page.waitForSelector(
+    '#username, [data-testid="header-identity-trigger"], [data-testid="context-enter-administration"], [data-testid="context-enter-personal"]',
+    { timeout: 20_000 },
+  );
 
   if (page.url().includes("/realms/")) {
     const usernameInput = page.locator("#username");

@@ -8,6 +8,7 @@ import {
   loginViaOidc,
   maybeSaveEvidenceScreenshot,
   saveSanitizedFailureDiagnostics,
+  waitForJsonResponse,
 } from "./helpers/live-stack.ts";
 
 test.describe("Non-Admin RBAC Isolation (user-1) & Clumsy-User Resilience", () => {
@@ -19,14 +20,13 @@ test.describe("Non-Admin RBAC Isolation (user-1) & Clumsy-User Resilience", () =
     const watchdog = await attachPageWatchdog(page);
 
     try {
-      const capsPromise = page.waitForResponse(
-        (res) => res.url().endsWith("/api/v1/human/capabilities") && res.status() === 200,
-      );
-      await loginViaOidc(page, { username: STANDARD_USER, password: STANDARD_PASS }, "personal");
-      const capsBody = (await (await capsPromise).json()) as {
-        caller_role: string;
-        catalog: { roles: { id: string }[] };
-      };
+      const [capsBody] = await Promise.all([
+        waitForJsonResponse<{ caller_role: string; catalog: { roles: { id: string }[] } }>(
+          page,
+          (res) => res.url().endsWith("/api/v1/human/capabilities") && res.status() === 200,
+        ),
+        loginViaOidc(page, { username: STANDARD_USER, password: STANDARD_PASS }, "personal"),
+      ]);
       expect(capsBody.caller_role).toBe("user");
       expect(capsBody.catalog.roles.some((r) => r.id === "admin")).toBe(false);
 
@@ -121,11 +121,10 @@ test.describe("Non-Admin RBAC Isolation (user-1) & Clumsy-User Resilience", () =
       await expect(tokenInput).toBeVisible();
       await tokenInput.fill("expired-session-token-e2e-probe");
       watchdog.allowNextUnauthorized("/api/v1/human/identity");
-      const unauthPromise = page.waitForResponse(
-        (res) => res.url().endsWith("/api/v1/human/identity") && res.status() === 401,
-      );
-      await page.getByTestId("login-token-submit").click();
-      const unauthRes = await unauthPromise;
+      const [unauthRes] = await Promise.all([
+        page.waitForResponse((res) => res.url().endsWith("/api/v1/human/identity") && res.status() === 401),
+        page.getByTestId("login-token-submit").click(),
+      ]);
       expect(unauthRes.status()).toBe(401);
       await expect(page.locator('[role="alert"]')).toBeVisible({ timeout: 10_000 });
       await expect(tokenInput).toHaveValue("");

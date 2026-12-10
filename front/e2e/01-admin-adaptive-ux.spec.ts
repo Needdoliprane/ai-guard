@@ -8,6 +8,7 @@ import {
   loginViaOidc,
   maybeSaveEvidenceScreenshot,
   saveSanitizedFailureDiagnostics,
+  waitForJsonResponse,
 } from "./helpers/live-stack.ts";
 
 test.describe("Admin Adaptive UX 2026 (live stack, zero mocks)", () => {
@@ -28,16 +29,14 @@ test.describe("Admin Adaptive UX 2026 (live stack, zero mocks)", () => {
         await expect(page.getByTestId("login-token-input")).toBeHidden();
       }
 
-      const capsPromise = page.waitForResponse(
-        (res) => res.url().endsWith("/api/v1/human/capabilities") && res.status() === 200,
-      );
-      await loginViaOidc(page, { username: ADMIN_USER, password: ADMIN_PASS }, "administration");
-      const capsRes = await capsPromise;
-      const capsJson = (await capsRes.json()) as {
-        deployment_mode: string;
-        caller_role: string;
-        features: { kubernetes_enabled: boolean; aifm_mode2_enabled: boolean };
-      };
+      const [capsJson] = await Promise.all([
+        waitForJsonResponse<{
+          deployment_mode: string;
+          caller_role: string;
+          features: { kubernetes_enabled: boolean; aifm_mode2_enabled: boolean };
+        }>(page, (res) => res.url().endsWith("/api/v1/human/capabilities") && res.status() === 200),
+        loginViaOidc(page, { username: ADMIN_USER, password: ADMIN_PASS }, "administration"),
+      ]);
       expect(capsJson.caller_role).toBe("admin");
 
       // 1. Adaptive navigation check: in local_compose mode, primary bar holds daily tabs + compact Administration dropdown
@@ -62,11 +61,10 @@ test.describe("Admin Adaptive UX 2026 (live stack, zero mocks)", () => {
       await page.getByTestId("header-identity-trigger").click();
       await page.getByTestId("header-open-contexts").click();
       await expect(page.getByTestId("context-refresh-btn")).toBeVisible();
-      const refreshIdentityPromise = page.waitForResponse(
-        (res) => res.url().endsWith("/api/v1/human/identity") && res.status() === 200,
-      );
-      await page.getByTestId("context-refresh-btn").click();
-      await refreshIdentityPromise;
+      await Promise.all([
+        page.waitForResponse((res) => res.url().endsWith("/api/v1/human/identity") && res.status() === 200),
+        page.getByTestId("context-refresh-btn").click(),
+      ]);
       await page.getByTestId("context-enter-administration").click();
       await expect(page.getByTestId("overview-kpi-grid")).toBeVisible();
 
@@ -116,25 +114,25 @@ test.describe("Admin Adaptive UX 2026 (live stack, zero mocks)", () => {
         await page.getByTestId("simulator-target-input").fill("169.254.169.254:80");
       }
 
-      const simResPromise = page.waitForResponse(
-        (res) => res.url().endsWith("/api/v1/human/policy/simulate") && res.status() === 200,
-      );
-      await page.getByTestId("simulator-run-btn").click();
-      const simRes = await simResPromise;
-      const simBody = (await simRes.json()) as { dry_run: boolean; verdict: string };
+      const [simBody] = await Promise.all([
+        waitForJsonResponse<{ dry_run: boolean; verdict: string }>(
+          page,
+          (res) => res.url().endsWith("/api/v1/human/policy/simulate") && res.status() === 200,
+        ),
+        page.getByTestId("simulator-run-btn").click(),
+      ]);
       expect(simBody.dry_run).toBe(true);
       expect(simBody.verdict).toBe("deny");
       await expect(page.getByTestId("simulator-result")).toBeVisible();
 
       // Click explicit Opt-in Safe AI Explain CTA -> real backend POST /api/v1/human/policy/explain
-      const explainPromise = page.waitForResponse(
-        (res) => res.url().endsWith("/api/v1/human/policy/explain") && res.status() === 200,
-      );
-      await page.getByTestId("simulator-ai-explain-btn").click();
-      const explainBody = (await (await explainPromise).json()) as {
-        auto_applied: boolean;
-        source: string;
-      };
+      const [explainBody] = await Promise.all([
+        waitForJsonResponse<{ auto_applied: boolean; source: string }>(
+          page,
+          (res) => res.url().endsWith("/api/v1/human/policy/explain") && res.status() === 200,
+        ),
+        page.getByTestId("simulator-ai-explain-btn").click(),
+      ]);
       expect(explainBody.auto_applied).toBe(false);
       expect(["ai_assistant", "deterministic_analyzer"]).toContain(explainBody.source);
       await expect(page.getByTestId("simulator-ai-result")).toBeVisible();
@@ -195,11 +193,10 @@ test.describe("Admin Adaptive UX 2026 (live stack, zero mocks)", () => {
         await page.getByTestId("nav-configuration").click();
       }
       await expect(page.getByTestId("config-view")).toBeVisible();
-      const integrityPromise = page.waitForResponse(
-        (res) => res.url().endsWith("/api/v1/human/admin/integrity") && res.status() === 200,
-      );
-      await page.getByTestId("config-verify-integrity-btn").click();
-      await integrityPromise;
+      await Promise.all([
+        page.waitForResponse((res) => res.url().endsWith("/api/v1/human/admin/integrity") && res.status() === 200),
+        page.getByTestId("config-verify-integrity-btn").click(),
+      ]);
       await expect(page.getByTestId("config-integrity-result")).toBeVisible();
 
       // 6. Cmd+K Command Palette + FR/EN toggle + Dark/Light toggle

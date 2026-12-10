@@ -110,6 +110,11 @@ function sseErrorStatus(value: unknown): number {
 
 /** Native owned-source human API client. */
 export class HumanApiClient {
+  // Backend per-tenant `Lane::Read` semaphore caps concurrent in-flight store reads at 4
+  // (and aborted requests can still hold a slot briefly while SQLite unwinds). Keeping at
+  // most 2 concurrent non-streaming client requests guarantees 0 × 429 even during Overview
+  // mount + rapid period switches without weakening backend DoS protection.
+  static readonly #maxConcurrentRequests = 2;
   #token: string;
   #fetcher: typeof fetch;
   #handlers: Handlers;
@@ -123,6 +128,8 @@ export class HumanApiClient {
   #credentialExpiry: ReturnType<typeof setTimeout> | undefined;
   #readBudgetStopped = false;
   #operatorReadAllowed = false;
+  #inFlightRequests = 0;
+  #requestWaiters: { wake: () => void }[] = [];
   constructor(token: string, handlers: Handlers, fetcher: typeof fetch = fetch) {
     this.#token = token; this.#handlers = handlers; this.#fetcher = fetcher;
   }
@@ -213,6 +220,44 @@ export class HumanApiClient {
       return { value: this.#parseText(text, preserveTargetRevision), bytes };
     } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
   }
+  #waitForRequestSlot(combinedSignal: AbortSignal, snapshot: Snapshot, priority: boolean): Promise<void> {
+    if (this.#inFlightRequests < HumanApiClient.#maxConcurrentRequests) {
+      this.#inFlightRequests += 1;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      const abortReason = () =>
+        !this.#current(snapshot) || this.#lifetime.signal.aborted
+          ? new HumanSuperseded()
+          : (combinedSignal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+      if (combinedSignal.aborted) {
+        reject(abortReason());
+        return;
+      }
+      const waiter = {
+        wake: () => {
+          combinedSignal.removeEventListener("abort", onAbort);
+          this.#inFlightRequests += 1;
+          resolve();
+        },
+      };
+      const onAbort = () => {
+        const idx = this.#requestWaiters.indexOf(waiter);
+        if (idx !== -1) this.#requestWaiters.splice(idx, 1);
+        reject(abortReason());
+      };
+      combinedSignal.addEventListener("abort", onAbort, { once: true });
+      if (priority) this.#requestWaiters.unshift(waiter);
+      else this.#requestWaiters.push(waiter);
+    });
+  }
+  #releaseRequestSlot() {
+    this.#inFlightRequests = Math.max(0, this.#inFlightRequests - 1);
+    while (this.#inFlightRequests < HumanApiClient.#maxConcurrentRequests && this.#requestWaiters.length > 0) {
+      const next = this.#requestWaiters.shift();
+      next?.wake();
+    }
+  }
   /** `body` makes the request a POST of that JSON text: a delegated change, never a read. */
   async #request(path: string, snapshot: Snapshot, signal?: AbortSignal, stream = false, body?: string): Promise<Response> {
     this.#assert(snapshot);
@@ -246,15 +291,39 @@ export class HumanApiClient {
       this.#operatorReadAllowed = false; snapshot.operatorRetry = true;
     }
     const hasNonEmptyBody = body !== undefined && body.length > 0;
-    const headers: Record<string, string> = { Authorization: `Bearer ${this.#token}`, Accept: stream ? "text/event-stream" : "application/json",
-      ...(hasNonEmptyBody ? { "Content-Type": "application/json" } : {}) };
-    if (snapshot.context) headers["X-AiGuard-Context"] = snapshot.context.id;
     const signals = [this.#lifetime.signal, this.#scope.signal];
     if (signal) signals.push(signal);
     if (!stream) signals.push(AbortSignal.timeout(15000));
+    const combinedSignal = AbortSignal.any(signals);
     const fetcher = this.#fetcher;
-    const response = await fetcher(path, { method: body === undefined ? "GET" : "POST", headers, ...(hasNonEmptyBody ? { body } : {}),
-      credentials: "omit", cache: "no-store", redirect: "error", signal: AbortSignal.any(signals) });
+    let response: Response;
+    if (!stream) {
+      // Acquire synchronously when below concurrency limit (no extra microtask); queue when saturated.
+      if (this.#inFlightRequests < HumanApiClient.#maxConcurrentRequests) {
+        this.#inFlightRequests += 1;
+      } else {
+        await this.#waitForRequestSlot(combinedSignal, snapshot, body !== undefined);
+      }
+      try {
+        this.#assert(snapshot);
+        if (this.#readBudgetStopped && body === undefined && !snapshot.operatorRetry) {
+          throw new HumanApiError(429, "audit_read_budget_exhausted", "Lecture automatique suspendue : budget durable de lecture atteint. Contactez l’opérateur.", "contact_operator");
+        }
+        const headers: Record<string, string> = { Authorization: `Bearer ${this.#token}`, Accept: "application/json",
+          ...(hasNonEmptyBody ? { "Content-Type": "application/json" } : {}) };
+        if (snapshot.context) headers["X-AiGuard-Context"] = snapshot.context.id;
+        response = await fetcher(path, { method: body === undefined ? "GET" : "POST", headers, ...(hasNonEmptyBody ? { body } : {}),
+          credentials: "omit", cache: "no-store", redirect: "error", signal: combinedSignal });
+      } finally {
+        this.#releaseRequestSlot();
+      }
+    } else {
+      const headers: Record<string, string> = { Authorization: `Bearer ${this.#token}`, Accept: "text/event-stream",
+        ...(hasNonEmptyBody ? { "Content-Type": "application/json" } : {}) };
+      if (snapshot.context) headers["X-AiGuard-Context"] = snapshot.context.id;
+      response = await fetcher(path, { method: body === undefined ? "GET" : "POST", headers, ...(hasNonEmptyBody ? { body } : {}),
+        credentials: "omit", cache: "no-store", redirect: "error", signal: combinedSignal });
+    }
     if (!this.#token || this.#lifetime.signal.aborted) {
       void response.body?.cancel().catch(() => {}); throw new HumanSuperseded();
     }

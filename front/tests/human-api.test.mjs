@@ -480,3 +480,84 @@ test("le SSE filtré reprend au dernier lot valide et refuse un lot contenant un
     });
   }
 });
+
+test("HumanApiClient plafonne la concurrence non-streaming à 2 et évince les lectures annulées en file (zéro 429)", async () => {
+  let active = 0;
+  let peak = 0;
+  const startedOrder = [];
+  const gates = [];
+
+  const { client } = make(async (path, options) => {
+    if (identityRoute(path)) return Response.json(identity());
+    active += 1;
+    peak = Math.max(peak, active);
+    startedOrder.push(`${options.method}:${path.split("?")[0]}`);
+    await new Promise((resolve) => {
+      gates.push(resolve);
+    });
+    active -= 1;
+    if (path.endsWith("/api/v1/human/policy/simulate")) {
+      return Response.json({
+        version: 1,
+        kind: "action",
+        dry_run: true,
+        valid: true,
+        evaluated_at: "2026-12-09T23:00:00Z",
+        verdict: "deny",
+        reason_code: "policy_deny",
+        summary_fr: "Refusé",
+        summary_en: "Denied",
+        checks: [],
+        conflicts: [],
+        normalized_destinations: [],
+        read_receipt: { request_id: uuid, audit_event_id: uuid, received_at: "2026-12-09T23:00:00Z" },
+      });
+    }
+    return Response.json(page("context-a", [resource("context-a")]));
+  });
+
+  try {
+    await client.identity();
+    client.selectContext("context-a");
+
+    const cancelQueued = new AbortController();
+    const r1 = client.resources(null);
+    const r2 = client.resources(null);
+    const r3QueuedCancelled = client.resources(null, cancelQueued.signal);
+    const r4QueuedGet = client.resources(null);
+    const p5PriorityPost = client.simulatePolicy({
+      kind: "action",
+      action_kind: "network_connect",
+      target: "169.254.169.254:80",
+      isolation_mode: "strict",
+    });
+
+    // Only 2 requests may enter fetcher concurrently
+    assert.equal(active, 2, "au plus 2 requêtes simultanées en vol");
+    assert.equal(peak, 2);
+
+    // Abort r3 while still queued -> must reject immediately without ever hitting fetcher
+    cancelQueued.abort();
+    await assert.rejects(r3QueuedCancelled, (err) => err?.name === "AbortError");
+
+    // Release first slot -> priority POST must run BEFORE r4QueuedGet
+    gates.shift()();
+    await r1;
+    // Allow microtask for next slot dispatch
+    await Promise.resolve();
+    assert.equal(peak, 2);
+    assert.equal(startedOrder[2], "POST:/api/v1/human/policy/simulate", "POST prioritaire devant les GET en attente");
+
+    // Release remaining slots cleanly
+    while (gates.length > 0) {
+      gates.shift()();
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    await Promise.all([r2, r4QueuedGet, p5PriorityPost]);
+    assert.equal(peak, 2, "la concurrence maximale ne dépasse jamais 2");
+    assert.equal(startedOrder.length, 4, "r3 annulée en file n’a jamais atteint fetcher");
+  } finally {
+    while (gates.length > 0) gates.shift()();
+    client.close();
+  }
+});

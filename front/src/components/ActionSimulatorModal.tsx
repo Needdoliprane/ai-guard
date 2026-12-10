@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bot,
@@ -121,6 +121,8 @@ export function ActionSimulatorModal({
   const [explaining, setExplaining] = useState(false);
   const [explanation, setExplanation] = useState<PolicyExplanationResultV1 | null>(null);
   const [explainError, setExplainError] = useState<string | null>(null);
+  const runningRef = useRef(false);
+  const explainingRef = useRef(false);
 
   useEffect(() => {
     if (!open) return;
@@ -174,7 +176,7 @@ export function ActionSimulatorModal({
   };
 
   const handleSimulate = async () => {
-    if (running) return;
+    if (running || runningRef.current) return;
     const cleanTarget = target.trim();
     if (!cleanTarget) {
       setError(
@@ -184,6 +186,7 @@ export function ActionSimulatorModal({
       );
       return;
     }
+    runningRef.current = true;
     setRunning(true);
     setError(null);
     setExplanation(null);
@@ -208,12 +211,14 @@ export function ActionSimulatorModal({
         setError(err instanceof Error ? err.message : t("unavailable"));
       }
     } finally {
+      runningRef.current = false;
       setRunning(false);
     }
   };
 
   const handleOptInExplain = async () => {
-    if (!result || explaining) return;
+    if (!result || explaining || explainingRef.current) return;
+    explainingRef.current = true;
     setExplaining(true);
     setExplainError(null);
     try {
@@ -229,6 +234,7 @@ export function ActionSimulatorModal({
     } catch (err) {
       setExplainError(err instanceof Error ? err.message : t("unavailable"));
     } finally {
+      explainingRef.current = false;
       setExplaining(false);
     }
   };
