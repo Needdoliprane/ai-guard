@@ -1,3 +1,30 @@
+# Publish immutable linux/amd64 control OCI image to GHCR and public Docker Hub
+# (docker.io/dolicorp/ai-guard-control) with Docker Buildx, GHA layer cache,
+# SLSA provenance (mode=max), SPDX SBOM attestations, and blocking CVE gates.
+#
+# GitHub Actions configuration:
+#   Secrets (optional; both required together to enable Docker Hub publish):
+#     - DOCKERHUB_USERNAME: Docker Hub account name. MUST be `dolicorp` (matching
+#       DOCKERHUB_NAMESPACE) when DOCKERHUB_TOKEN is an Organization Access Token
+#       (`dckr_oat_*`).
+#     - DOCKERHUB_TOKEN: Docker Hub token with Read & Write scope on `dolicorp`.
+#     - DOCKER_SCOUT_HUB_USER / DOCKER_SCOUT_HUB_PASSWORD (optional): dedicated
+#       Docker Scout credentials; when unset, DOCKERHUB_USERNAME / DOCKERHUB_TOKEN
+#       are reused for Docker Scout.
+#   Variables (optional):
+#     - DOCKERHUB_NAMESPACE: Docker Hub namespace (default: `dolicorp`).
+#       `docker.io/dolicorp/ai-guard-control` is a public repository, so QA
+#       Kubernetes clusters pull anonymously without any imagePullSecret.
+#
+# OAT scoping note:
+#   A `dolicorp`-scoped Organization Access Token (`dckr_oat_*`) returns
+#   401 Unauthorized if used against `docker.io/library/*` base images (`node`,
+#   `rust`, `debian`). Therefore, Buildx builds and pushes to GHCR BEFORE
+#   logging into `docker.io`, pre-publish Docker Scout runs inside an ephemeral
+#   0700 DOCKER_CONFIG, and Docker Hub receives the exact attested OCI index
+#   (identical digest + SBOM + SLSA provenance) via `buildx imagetools create`
+#   followed by a blocking post-push Docker Scout gate on the pinned `@sha256:`.
+
 name: Publish control OCI image to GHCR & Docker Hub (linux/amd64)
 
 on:
@@ -7,6 +34,32 @@ on:
         description: Immutable tag prefix (never latest)
         required: false
         default: sha
+  push:
+    tags:
+      - "v*"
+    branches:
+      - main
+    paths:
+      - images/control.Dockerfile
+      - .dockerignore
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - src/**
+      - crates/**
+      - schema/**
+      - front/**
+      - policies/**
+      - LICENSE
+      - NOTICE
+      - .github/workflows/publish-oci-control.yaml
+  release:
+    types:
+      - published
+
+concurrency:
+  group: publish-oci-control-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -22,30 +75,96 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify host architecture and derive immutable tag
+      - name: Verify host architecture, validate credentials, and derive immutable tag
         id: meta
         env:
           TAG_PREFIX: ${{ inputs.tag_prefix }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
           DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKER_SCOUT_HUB_USER: ${{ secrets.DOCKER_SCOUT_HUB_USER }}
+          DOCKER_SCOUT_HUB_PASSWORD: ${{ secrets.DOCKER_SCOUT_HUB_PASSWORD }}
         run: |
           set -euo pipefail
           test "$(uname -s)/$(uname -m)" = Linux/x86_64
-          prefix="${TAG_PREFIX:-sha}"
-          if [[ "$prefix" == "latest" ]] || [[ ! "$prefix" =~ ^[a-z0-9][a-z0-9._-]{0,31}$ ]]; then
-            echo "Invalid tag_prefix: $prefix" >&2
-            exit 1
-          fi
+
           dh_ns="${DOCKERHUB_NAMESPACE:-dolicorp}"
           if [[ ! "$dh_ns" =~ ^[a-z0-9][a-z0-9._-]{0,62}$ ]]; then
             echo "Invalid DOCKERHUB_NAMESPACE: $dh_ns" >&2
             exit 1
           fi
+
+          if [[ -n "$DOCKERHUB_USERNAME" && -z "$DOCKERHUB_TOKEN" ]] || [[ -z "$DOCKERHUB_USERNAME" && -n "$DOCKERHUB_TOKEN" ]]; then
+            echo "ERROR: DOCKERHUB_USERNAME and DOCKERHUB_TOKEN must either both be set or both be unset." >&2
+            exit 1
+          fi
+          dockerhub_enabled="false"
+          if [[ -n "$DOCKERHUB_USERNAME" && -n "$DOCKERHUB_TOKEN" ]]; then
+            if [[ "$DOCKERHUB_TOKEN" == dckr_oat_* && "$DOCKERHUB_USERNAME" != "$dh_ns" ]]; then
+              echo "ERROR: DOCKERHUB_TOKEN is a Docker OAT (dckr_oat_*); DOCKERHUB_USERNAME must equal '${dh_ns}'." >&2
+              exit 1
+            fi
+            dockerhub_enabled="true"
+          fi
+
+          if [[ -n "$DOCKER_SCOUT_HUB_USER" && -z "$DOCKER_SCOUT_HUB_PASSWORD" ]] || [[ -z "$DOCKER_SCOUT_HUB_USER" && -n "$DOCKER_SCOUT_HUB_PASSWORD" ]]; then
+            echo "ERROR: DOCKER_SCOUT_HUB_USER and DOCKER_SCOUT_HUB_PASSWORD must either both be set or both be unset." >&2
+            exit 1
+          fi
+          if [[ -n "$DOCKER_SCOUT_HUB_USER" && "$DOCKER_SCOUT_HUB_PASSWORD" == dckr_oat_* && "$DOCKER_SCOUT_HUB_USER" != "$dh_ns" ]]; then
+            echo "ERROR: DOCKER_SCOUT_HUB_PASSWORD is a Docker OAT (dckr_oat_*); DOCKER_SCOUT_HUB_USER must equal '${dh_ns}'." >&2
+            exit 1
+          fi
+
           version=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
           short_sha=$(printf '%s' "$GITHUB_SHA" | cut -c1-12)
+
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch)
+              prefix="${TAG_PREFIX:-sha}"
+              if [[ "$prefix" == "latest" ]] || [[ ! "$prefix" =~ ^[a-z0-9][a-z0-9._-]{0,31}$ ]]; then
+                echo "Invalid tag_prefix: $prefix" >&2
+                exit 1
+              fi
+              image_tag="${prefix}-${short_sha}"
+              ;;
+            push)
+              if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+                image_tag="${GITHUB_REF_NAME}"
+                if [[ "$image_tag" == "latest" ]] || [[ ! "$image_tag" =~ ^v[0-9A-Za-z][0-9A-Za-z._-]{0,63}$ ]]; then
+                  echo "Invalid release tag: $image_tag" >&2
+                  exit 1
+                fi
+              elif [[ "$GITHUB_REF_TYPE" == "branch" ]]; then
+                image_tag="sha-${short_sha}"
+              else
+                echo "Unsupported push ref type: $GITHUB_REF_TYPE" >&2
+                exit 1
+              fi
+              ;;
+            release)
+              image_tag="${RELEASE_TAG:-$GITHUB_REF_NAME}"
+              if [[ "$image_tag" == "latest" ]] || [[ ! "$image_tag" =~ ^v[0-9A-Za-z][0-9A-Za-z._-]{0,63}$ ]]; then
+                echo "Invalid release tag: $image_tag" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Unsupported trigger event: $GITHUB_EVENT_NAME" >&2
+              exit 1
+              ;;
+          esac
+
+          if [[ -z "$image_tag" || "$image_tag" == "latest" ]]; then
+            echo "Refusing empty or mutable latest tag." >&2
+            exit 1
+          fi
+
           repo_lc=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
           image_repo="ghcr.io/${repo_lc}-control"
           dockerhub_repo="docker.io/${dh_ns}/ai-guard-control"
-          image_tag="${prefix}-${short_sha}"
+
           {
             printf 'version=%s\n' "$version"
             printf 'short_sha=%s\n' "$short_sha"
@@ -54,32 +173,42 @@ jobs:
             printf 'image_tag=%s\n' "$image_tag"
             printf 'image_ref=%s:%s\n' "$image_repo" "$image_tag"
             printf 'dockerhub_ref=%s:%s\n' "$dockerhub_repo" "$image_tag"
+            printf 'dockerhub_enabled=%s\n' "$dockerhub_enabled"
           } >>"$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Build linux/amd64 control image locally for CVE gate
-        env:
-          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
-          VERSION: ${{ steps.meta.outputs.version }}
-        run: |
-          set -euo pipefail
-          docker buildx build \
-            --platform linux/amd64 \
-            --file images/control.Dockerfile \
-            --build-arg "AI_GUARD_VERSION=${VERSION}" \
-            --build-arg "AI_GUARD_BUILD_REVISION=${GITHUB_SHA}" \
-            --build-arg "CARGO_BUILD_JOBS=4" \
-            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            --label "org.opencontainers.image.version=${VERSION}" \
-            --label "org.opencontainers.image.licenses=Apache-2.0" \
-            --tag "${IMAGE_REF}" \
-            --load \
-            .
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: CVE gate before publish (Docker Scout when Hub creds set, Trivy fail-closed otherwise)
+      - name: Build linux/amd64 control image locally with GHA cache for pre-publish CVE gate
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: images/control.Dockerfile
+          platforms: linux/amd64
+          load: true
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=ai-guard-control
+          cache-to: type=gha,mode=max,scope=ai-guard-control
+          build-args: |
+            AI_GUARD_VERSION=${{ steps.meta.outputs.version }}
+            AI_GUARD_BUILD_REVISION=${{ github.sha }}
+            CARGO_BUILD_JOBS=4
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.licenses=Apache-2.0
+          tags: ${{ steps.meta.outputs.image_ref }}
+
+      - name: Pre-publish CVE gate (Docker Scout in isolated config when Hub creds set, Trivy fail-closed otherwise)
         id: cve_gate
         env:
           IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
@@ -103,18 +232,20 @@ jobs:
             scout_token="$DOCKERHUB_TOKEN"
           fi
           if [[ -n "$scout_user" && -n "$scout_token" ]]; then
-            scout_cfg=$(mktemp -d "$RUNNER_TEMP/docker-scout-cfg.XXXXXX")
-            chmod 0700 "$scout_cfg"
-            trap 'rm -rf "$scout_cfg"' EXIT
             archive="$RUNNER_TEMP/docker-scout_${SCOUT_CLI_VERSION#v}_linux_amd64.tar.gz"
             curl -fsSL --proto '=https' --tlsv1.2 \
               "https://github.com/docker/scout-cli/releases/download/${SCOUT_CLI_VERSION}/docker-scout_${SCOUT_CLI_VERSION#v}_linux_amd64.tar.gz" \
               -o "$archive"
             printf '%s  %s\n' "$SCOUT_CLI_SHA256" "$archive" | sha256sum -c -
-            mkdir -p -m 0700 "$scout_cfg/cli-plugins"
-            tar -xzf "$archive" -C "$scout_cfg/cli-plugins" docker-scout
-            chmod 0755 "$scout_cfg/cli-plugins/docker-scout"
+            mkdir -p -m 0700 "$RUNNER_TEMP/scout-cli-plugins"
+            tar -xzf "$archive" -C "$RUNNER_TEMP/scout-cli-plugins" docker-scout
+            chmod 0755 "$RUNNER_TEMP/scout-cli-plugins/docker-scout"
             rm -f "$archive"
+
+            scout_cfg=$(mktemp -d "$RUNNER_TEMP/docker-scout-cfg.XXXXXX")
+            chmod 0700 "$scout_cfg"
+            trap 'rm -rf "$scout_cfg"' EXIT
+            ln -s "$RUNNER_TEMP/scout-cli-plugins" "$scout_cfg/cli-plugins"
             DOCKER_CONFIG="$scout_cfg" docker scout version
             printf '%s' "$scout_token" | DOCKER_CONFIG="$scout_cfg" docker login docker.io -u "$scout_user" --password-stdin
             DOCKER_CONFIG="$scout_cfg" docker scout cves \
@@ -145,41 +276,41 @@ jobs:
             printf 'cve_scanner=trivy\n' >>"$GITHUB_OUTPUT"
           fi
 
-      - name: Log in to GHCR
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-
-      - name: Push attested linux/amd64 control image to GHCR (SBOM + SLSA provenance)
+      - name: Push attested linux/amd64 control image to GHCR (SLSA provenance max + SPDX SBOM)
         id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: images/control.Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=ai-guard-control
+          build-args: |
+            AI_GUARD_VERSION=${{ steps.meta.outputs.version }}
+            AI_GUARD_BUILD_REVISION=${{ github.sha }}
+            CARGO_BUILD_JOBS=4
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.licenses=Apache-2.0
+          tags: ${{ steps.meta.outputs.image_ref }}
+
+      - name: Verify GHCR attestations and anti-TOCTOU config digest parity
+        id: verify_ghcr
         env:
           IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
           IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
+          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
           VERSION: ${{ steps.meta.outputs.version }}
           CVE_SCANNER: ${{ steps.cve_gate.outputs.cve_scanner }}
         run: |
           set -euo pipefail
-          docker buildx build \
-            --platform linux/amd64 \
-            --file images/control.Dockerfile \
-            --build-arg "AI_GUARD_VERSION=${VERSION}" \
-            --build-arg "AI_GUARD_BUILD_REVISION=${GITHUB_SHA}" \
-            --build-arg "CARGO_BUILD_JOBS=4" \
-            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            --label "org.opencontainers.image.version=${VERSION}" \
-            --label "org.opencontainers.image.licenses=Apache-2.0" \
-            --provenance=mode=max \
-            --sbom=true \
-            --metadata-file "$RUNNER_TEMP/ghcr-metadata.json" \
-            --tag "${IMAGE_REF}" \
-            --push \
-            .
+          test -n "${INDEX_DIGEST}"
           scanned_image_id=$(docker image inspect --format '{{.Id}}' "${IMAGE_REF}")
-          index_digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/ghcr-metadata.json")
-          repo_digest="${IMAGE_REPO}@${index_digest}"
+          repo_digest="${IMAGE_REPO}@${INDEX_DIGEST}"
           index_json=$(docker buildx imagetools inspect --raw "${repo_digest}")
           amd64_manifest_digest=$(printf '%s' "$index_json" | jq -er '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest')
           attestation_digest=$(printf '%s' "$index_json" | jq -er --arg d "$amd64_manifest_digest" '.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest" and .annotations["vnd.docker.reference.digest"] == $d) | .digest')
@@ -188,7 +319,6 @@ jobs:
             echo "ERROR: pushed linux/amd64 config digest ($pushed_config_digest) differs from CVE-scanned local image ($scanned_image_id)" >&2
             exit 1
           fi
-          printf 'index_digest=%s\n' "$index_digest" >>"$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/receipt"
           {
             printf 'revision=%s\n' "$GITHUB_SHA"
@@ -196,6 +326,7 @@ jobs:
             printf 'platform=linux/amd64\n'
             printf 'provenance=mode=max\n'
             printf 'sbom=true\n'
+            printf 'attestations=provenance-max,sbom-spdx\n'
             printf 'cve_gate=pass\n'
             printf 'cve_scanner=%s\n' "$CVE_SCANNER"
             printf 'image_ref=%s\n' "$IMAGE_REF"
@@ -206,42 +337,81 @@ jobs:
           } >"$RUNNER_TEMP/receipt/ghcr-control-amd64.txt"
           cat "$RUNNER_TEMP/receipt/ghcr-control-amd64.txt"
 
-      - name: Publish attested linux/amd64 control image to Docker Hub (conditional)
+      - name: Log in to Docker Hub (conditional, after Buildx base-image pulls)
+        if: steps.meta.outputs.dockerhub_enabled == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Replicate attested OCI index to Docker Hub & run post-push Docker Scout gate
         env:
           IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
-          INDEX_DIGEST: ${{ steps.build.outputs.index_digest }}
+          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
           CVE_SCANNER: ${{ steps.cve_gate.outputs.cve_scanner }}
+          DOCKERHUB_ENABLED: ${{ steps.meta.outputs.dockerhub_enabled }}
           DOCKERHUB_REPO: ${{ steps.meta.outputs.dockerhub_repo }}
           DOCKERHUB_REF: ${{ steps.meta.outputs.dockerhub_ref }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKER_SCOUT_HUB_USER: ${{ secrets.DOCKER_SCOUT_HUB_USER }}
+          DOCKER_SCOUT_HUB_PASSWORD: ${{ secrets.DOCKER_SCOUT_HUB_PASSWORD }}
         run: |
           set -euo pipefail
           receipt="$RUNNER_TEMP/receipt/ghcr-control-amd64.txt"
-          if [[ -z "${DOCKERHUB_USERNAME}" || -z "${DOCKERHUB_TOKEN}" ]]; then
+          if [[ "${DOCKERHUB_ENABLED}" != "true" ]]; then
             echo "Docker Hub secrets (DOCKERHUB_USERNAME / DOCKERHUB_TOKEN) not configured; skipping Docker Hub publish."
-            printf 'dockerhub_published=skipped\n' >>"$receipt"
+            {
+              printf 'scout_gate=%s\n' "$( [[ "${CVE_SCANNER}" == "docker-scout" ]] && echo pass || echo skipped )"
+              printf 'dockerhub_published=skipped\n'
+            } >>"$receipt"
             exit 0
           fi
+
           test "${CVE_SCANNER}" = "docker-scout" || {
             echo "ERROR: Docker Hub publish requires Docker Scout CVE gate verification." >&2
             exit 1
           }
-          printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
-          trap 'docker logout >/dev/null 2>&1 || true; docker logout docker.io >/dev/null 2>&1 || true' EXIT
+
           docker buildx imagetools create --tag "${DOCKERHUB_REF}" "${IMAGE_REPO}@${INDEX_DIGEST}"
-          dh_sha=$(docker buildx imagetools inspect "${DOCKERHUB_REF}" --format '{{.Manifest.Digest}}')
+
+          anon_cfg=$(mktemp -d "$RUNNER_TEMP/docker-anon-cfg.XXXXXX")
+          scout_cfg=$(mktemp -d "$RUNNER_TEMP/docker-scout-post-cfg.XXXXXX")
+          chmod 0700 "$anon_cfg" "$scout_cfg"
+          trap 'rm -rf "$anon_cfg" "$scout_cfg"' EXIT
+          if [[ -d "${HOME}/.docker/cli-plugins" ]]; then
+            ln -s "${HOME}/.docker/cli-plugins" "$anon_cfg/cli-plugins"
+          fi
+
+          dh_sha=$(DOCKER_CONFIG="$anon_cfg" docker buildx imagetools inspect "${DOCKERHUB_REF}" --format '{{.Manifest.Digest}}')
           if [[ "$dh_sha" != "$INDEX_DIGEST" ]]; then
             echo "ERROR: Docker Hub replicated index digest ($dh_sha) differs from GHCR attested index ($INDEX_DIGEST)" >&2
             exit 1
           fi
+          DOCKER_CONFIG="$anon_cfg" docker buildx imagetools inspect --raw "${DOCKERHUB_REPO}@${dh_sha}" \
+            | jq -e '.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest")' >/dev/null
+
+          PINNED_REF="${DOCKERHUB_REF}@${dh_sha}"
+          scout_user="${DOCKER_SCOUT_HUB_USER:-$DOCKERHUB_USERNAME}"
+          scout_token="${DOCKER_SCOUT_HUB_PASSWORD:-$DOCKERHUB_TOKEN}"
+          ln -s "$RUNNER_TEMP/scout-cli-plugins" "$scout_cfg/cli-plugins"
+          printf '%s' "$scout_token" | DOCKER_CONFIG="$scout_cfg" docker login docker.io -u "$scout_user" --password-stdin
+          DOCKER_CONFIG="$scout_cfg" docker scout cves \
+            --platform linux/amd64 \
+            --only-severity critical,high \
+            --only-fixed \
+            --exit-code \
+            "${PINNED_REF}"
+
           {
+            printf 'scout_gate=pass\n'
             printf 'dockerhub_published=true\n'
             printf 'dockerhub_ref=%s\n' "$DOCKERHUB_REF"
             printf 'dockerhub_digest=%s@%s\n' "$DOCKERHUB_REPO" "$dh_sha"
-            printf 'dockerhub_pinned=%s@%s\n' "$DOCKERHUB_REF" "$dh_sha"
+            printf 'dockerhub_pinned=%s\n' "$PINNED_REF"
           } >>"$receipt"
-          grep '^dockerhub_' "$receipt"
+          grep -E '^(scout_gate=|dockerhub_)' "$receipt"
 
       - name: Publish receipt summary
         run: |

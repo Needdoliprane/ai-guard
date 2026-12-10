@@ -345,3 +345,19 @@
 | `local://agentsandbox-control:local` (`15fdf6843c49`, `linux/arm64`) | **APRÈS** | **A (94 %)** | **0** | **1 / 0 fixable** | **1** | **27** | **PASS (0 deviations, SBOM + SLSA max)** | `debian:trixie-slim` |
 
 *(Note : la seule CVE High restante `CVE-2026-148636` sur `perl-base 5.40.1-6+deb13u1` est non corrigée en amont dans Debian 13 ; `0` CVE Critical et `0` CVE High fixable ; la seule policy Docker Scout non verte sur les 7 est `Copyleft licensed packages found` inhérente aux paquets GPL de la base Debian.)*
+
+---
+
+## 13. Mandat 26 — CI/CD Automatisée (`Buildx` SBOM/Provenance + Cache GHA + Gate Scout), Push `docker.io/dolicorp/ai-guard-control` & Alignement K8s DEV/QA (`2026-12-10`)
+
+- **Démarrage (ISO-8601 UTC)** : `2026-12-10T19:57:00Z`
+- **Branche active** : `feat/mandat-26-cicd-dockerhub` (issue de `main@0ce94595`, version produit maintenue à `0.0.1`, `0` tag Git, non déclaré « production-ready »)
+- **Périmètre exclusif** : dépôt `ai-guard` + namespace K8s `ai-guard` (DEV Harbor LAN `registry.k8s.home.arpa/dev/ai-guard-control` & QA Docker Hub public `docker.io/dolicorp/ai-guard-control`, `is_private: false`).
+
+### Tableau d'avancement continu (Mandat 26)
+
+| Phase | Statut | Horodatage (UTC) | Cible & Preuves |
+|---|---|---|---|
+| 13.1 Phase 1 — Modernisation CI/CD (`.github/workflows/publish-oci-control.yaml`), secrets GitHub Actions (`DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN` OAT `dolicorp`) & doc `deploy/kubernetes/homelab/README.md` | **DONE** | `2026-12-10T20:03:00Z` | Triggers auto (`push` tags `v*`, `release` `published`, `push` `main` filtré par `paths` de build + `workflow_dispatch`), validation OAT fail-closed (`dckr_oat_*` => `DOCKERHUB_USERNAME == dolicorp`), actions épinglées par SHA 40 caractères (`actions/checkout@v7.0.1`, `docker/setup-buildx-action@v4.4.1`, `docker/login-action@v4.8.0`, `docker/build-push-action@v7.4.0`, `actions/upload-artifact@v7.0.2`), cache GHA (`type=gha,scope=ai-guard-control`), `--provenance=mode=max --sbom=true`, gate Docker Scout pré- et post-push sur `@sha256:...`, reçu enrichi (`attestations=provenance-max,sbom-spdx`, `scout_gate=pass`). Secrets GitHub Actions `DOCKERHUB_USERNAME` (`dolicorp`) & `DOCKERHUB_TOKEN` configurés via stdin uniquement (`gh secret list` vérifié). Validation YAML + `bash -n` + 8/8 cas unitaires `meta` + `release_workflow_guard` (`19/19`) + `source_snapshot::release_metadata::tests` (`21/21`) **PASS**. |
+| 13.2 Phase 2 — Audit hygiène OSS (`.dockerignore` + `images/control.Dockerfile`), push réel `linux/amd64` attesté vers Docker Hub public (`dolicorp/ai-guard-control`) + Harbor DEV & vérifications anonymes / Scout | **EN COURS** | `2026-12-10T20:03:00Z` | Audit hygiène OSS préalable **PASS** (`1 154` fichiers suivis dans les `COPY`, `0` secret / `.env` / clé / cert homelab / chemin hôte ; `.dockerignore` et `images/control.Dockerfile` Debian 13 `trixie-slim` + `apt-get upgrade` + `USER 1000:1000` vérifiés). Exécution réelle CI `ubuntu-24.04` + réplication Harbor DEV + vérifications anonymes/Scout en cours. |
+| 13.3 Phase 3 — Alignement overlays K8s DEV & QA (`deploy/kubernetes/homelab/overlays/{dev,qa}`), `apply --dry-run=server` (PSS `restricted` + `qa-immutable-images`), rollout & vérification pods DEV/QA | **À FAIRE** | — | En attente fin Phase 2. |
