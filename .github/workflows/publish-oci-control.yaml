@@ -1,4 +1,4 @@
-name: Publish control OCI image to GHCR (linux/amd64)
+name: Publish control OCI image to GHCR & Docker Hub (linux/amd64)
 
 on:
   workflow_dispatch:
@@ -26,6 +26,7 @@ jobs:
         id: meta
         env:
           TAG_PREFIX: ${{ inputs.tag_prefix }}
+          DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
         run: |
           set -euo pipefail
           test "$(uname -s)/$(uname -m)" = Linux/x86_64
@@ -34,17 +35,25 @@ jobs:
             echo "Invalid tag_prefix: $prefix" >&2
             exit 1
           fi
+          dh_ns="${DOCKERHUB_NAMESPACE:-dolicorp}"
+          if [[ ! "$dh_ns" =~ ^[a-z0-9][a-z0-9._-]{0,62}$ ]]; then
+            echo "Invalid DOCKERHUB_NAMESPACE: $dh_ns" >&2
+            exit 1
+          fi
           version=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
           short_sha=$(printf '%s' "$GITHUB_SHA" | cut -c1-12)
           repo_lc=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
           image_repo="ghcr.io/${repo_lc}-control"
+          dockerhub_repo="docker.io/${dh_ns}/ai-guard-control"
           image_tag="${prefix}-${short_sha}"
           {
             printf 'version=%s\n' "$version"
             printf 'short_sha=%s\n' "$short_sha"
             printf 'image_repo=%s\n' "$image_repo"
+            printf 'dockerhub_repo=%s\n' "$dockerhub_repo"
             printf 'image_tag=%s\n' "$image_tag"
             printf 'image_ref=%s:%s\n' "$image_repo" "$image_tag"
+            printf 'dockerhub_ref=%s:%s\n' "$dockerhub_repo" "$image_tag"
           } >>"$GITHUB_OUTPUT"
 
       - name: Log in to GHCR
@@ -54,7 +63,7 @@ jobs:
           set -euo pipefail
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
-      - name: Build and push linux/amd64 control image
+      - name: Build and push linux/amd64 control image to GHCR
         id: build
         env:
           IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
@@ -67,6 +76,7 @@ jobs:
             --file images/control.Dockerfile \
             --build-arg "AI_GUARD_VERSION=${VERSION}" \
             --build-arg "AI_GUARD_BUILD_REVISION=${GITHUB_SHA}" \
+            --build-arg "CARGO_BUILD_JOBS=4" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             --label "org.opencontainers.image.version=${VERSION}" \
@@ -74,7 +84,7 @@ jobs:
             --tag "${IMAGE_REF}" \
             .
           docker push "${IMAGE_REF}"
-          repo_digest=$(docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE_REF}")
+          repo_digest=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${IMAGE_REF}" | grep -m1 "^${IMAGE_REPO}@sha256:")
           image_id=$(docker image inspect --format '{{.Id}}' "${IMAGE_REF}")
           mkdir -p "$RUNNER_TEMP/receipt"
           {
@@ -86,6 +96,40 @@ jobs:
             printf 'image_id=%s\n' "$image_id"
           } >"$RUNNER_TEMP/receipt/ghcr-control-amd64.txt"
           cat "$RUNNER_TEMP/receipt/ghcr-control-amd64.txt"
+
+      - name: Publish linux/amd64 control image to Docker Hub (conditional)
+        env:
+          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
+          DOCKERHUB_REPO: ${{ steps.meta.outputs.dockerhub_repo }}
+          DOCKERHUB_REF: ${{ steps.meta.outputs.dockerhub_ref }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/receipt/ghcr-control-amd64.txt"
+          if [[ -z "${DOCKERHUB_USERNAME}" || -z "${DOCKERHUB_TOKEN}" ]]; then
+            echo "Docker Hub secrets (DOCKERHUB_USERNAME / DOCKERHUB_TOKEN) not configured; skipping Docker Hub publish."
+            printf 'dockerhub_published=skipped\n' >>"$receipt"
+            exit 0
+          fi
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
+          trap 'docker logout docker.io >/dev/null 2>&1 || true' EXIT
+          docker tag "${IMAGE_REF}" "${DOCKERHUB_REF}"
+          docker push "${DOCKERHUB_REF}"
+          dh_repo_no_host="${DOCKERHUB_REPO#docker.io/}"
+          dh_digest=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${DOCKERHUB_REF}" | grep -Em1 "^(docker\.io/)?${dh_repo_no_host}@sha256:")
+          dh_sha="${dh_digest#*@}"
+          {
+            printf 'dockerhub_published=true\n'
+            printf 'dockerhub_ref=%s\n' "$DOCKERHUB_REF"
+            printf 'dockerhub_digest=%s@%s\n' "$DOCKERHUB_REPO" "$dh_sha"
+            printf 'dockerhub_pinned=%s@%s\n' "$DOCKERHUB_REF" "$dh_sha"
+          } >>"$receipt"
+          grep '^dockerhub_' "$receipt"
+
+      - name: Publish receipt summary
+        run: |
+          set -euo pipefail
           {
             echo "### Published linux/amd64 control image"
             echo '```'
@@ -93,7 +137,7 @@ jobs:
             echo '```'
           } >>"$GITHUB_STEP_SUMMARY"
 
-      - name: Upload GHCR receipt
+      - name: Upload OCI publication receipt
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ghcr-control-amd64-receipt
