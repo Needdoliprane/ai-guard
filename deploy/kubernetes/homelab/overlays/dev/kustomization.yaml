@@ -9,6 +9,6 @@ patches:
   - path: gateway-pvc-patch.yaml
 images:
   - name: ghcr.io/needdoliprane/ai-guard-control
-    newName: ghcr.io/needdoliprane/ai-guard-control
-    newTag: sha-57ef6bf3bafc
-    digest: sha256:3a5d470c8d332220cae85e81e54b82ebd3de6bfb313baa788db9fca4b81d2f34
+    newName: registry.k8s.home.arpa/dev/ai-guard-control
+    newTag: sha-a14aeff92aae
+    digest: sha256:d6c13ab183106f3ebb5e6eedb9c87e1a877cab8f838168d1872f7d27189da8c1
