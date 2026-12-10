@@ -43,13 +43,11 @@ test.describe("Egress Wizard, Live Simulation, Opt-In AI Fix, Duplicate, Revoke 
       await page.getByTestId("egress-wizard-add-dest").click();
 
       // Step 2: Live Simulation -> detects SSRF conflict & disables Next!
-      const [simConflict] = await Promise.all([
-        waitForJsonResponse<{ valid: boolean; conflicts: unknown[] }>(
-          page,
-          (res) => res.url().endsWith("/api/v1/human/policy/simulate") && res.status() === 200,
-        ),
-        page.getByTestId("egress-wizard-simulate-btn").click(),
-      ]);
+      const simConflict = await waitForJsonResponse<{ valid: boolean; conflicts: unknown[] }>(
+        page,
+        "/api/v1/human/policy/simulate",
+        () => page.getByTestId("egress-wizard-simulate-btn").click(),
+      );
       expect(simConflict.valid).toBe(false);
       expect(simConflict.conflicts.length).toBeGreaterThan(0);
       await expect(page.getByTestId("egress-wizard-step-2")).toBeVisible();
@@ -57,13 +55,11 @@ test.describe("Egress Wizard, Live Simulation, Opt-In AI Fix, Duplicate, Revoke 
       await expect(page.getByTestId("egress-wizard-next-btn")).toBeDisabled();
 
       // Opt-in Safe AI Explain & Fix (NEVER auto-applied silently!)
-      const [explainJson] = await Promise.all([
-        waitForJsonResponse<{ auto_applied: boolean; server_validation: { valid: boolean } }>(
-          page,
-          (res) => res.url().endsWith("/api/v1/human/policy/explain") && res.status() === 200,
-        ),
-        page.getByTestId("egress-wizard-ai-explain-btn").click(),
-      ]);
+      const explainJson = await waitForJsonResponse<{ auto_applied: boolean; server_validation: { valid: boolean } }>(
+        page,
+        "/api/v1/human/policy/explain",
+        () => page.getByTestId("egress-wizard-ai-explain-btn").click(),
+      );
       expect(explainJson.auto_applied).toBe(false);
       expect(explainJson.server_validation.valid).toBe(true);
       await expect(page.getByTestId("egress-wizard-ai-proposal")).toBeVisible();
@@ -71,13 +67,11 @@ test.describe("Egress Wizard, Live Simulation, Opt-In AI Fix, Duplicate, Revoke 
       await maybeSaveEvidenceScreenshot(page, "05-egress-wizard-ai-proposal");
 
       // Explicit human click to apply server-validated proposal -> auto re-simulates green!
-      const [reSimJson] = await Promise.all([
-        waitForJsonResponse<{ valid: boolean }>(
-          page,
-          (res) => res.url().endsWith("/api/v1/human/policy/simulate") && res.status() === 200,
-        ),
-        page.getByTestId("egress-wizard-apply-ai-btn").click(),
-      ]);
+      const reSimJson = await waitForJsonResponse<{ valid: boolean }>(
+        page,
+        "/api/v1/human/policy/simulate",
+        () => page.getByTestId("egress-wizard-apply-ai-btn").click(),
+      );
       expect(reSimJson.valid).toBe(true);
       await expect(page.getByTestId("egress-wizard-next-btn")).toBeEnabled();
 

@@ -20,13 +20,11 @@ test.describe("Non-Admin RBAC Isolation (user-1) & Clumsy-User Resilience", () =
     const watchdog = await attachPageWatchdog(page);
 
     try {
-      const [capsBody] = await Promise.all([
-        waitForJsonResponse<{ caller_role: string; catalog: { roles: { id: string }[] } }>(
-          page,
-          (res) => res.url().endsWith("/api/v1/human/capabilities") && res.status() === 200,
-        ),
-        loginViaOidc(page, { username: STANDARD_USER, password: STANDARD_PASS }, "personal"),
-      ]);
+      const capsBody = await waitForJsonResponse<{ caller_role: string; catalog: { roles: { id: string }[] } }>(
+        page,
+        "/api/v1/human/capabilities",
+        () => loginViaOidc(page, { username: STANDARD_USER, password: STANDARD_PASS }, "personal"),
+      );
       expect(capsBody.caller_role).toBe("user");
       expect(capsBody.catalog.roles.some((r) => r.id === "admin")).toBe(false);
 

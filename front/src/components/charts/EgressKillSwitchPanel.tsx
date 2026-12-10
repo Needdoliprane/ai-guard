@@ -2,7 +2,7 @@ import { memo } from "react";
 import { ShieldAlert, ShieldOff, GlobeLock, KeyRound } from "lucide-react";
 import { Bar, BarChart, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import type { GuardTelemetry } from "../../guard-telemetry-model.ts";
-import { humanGuardScopeLabel } from "../../human-display.ts";
+import { humanGuardScopeLabel, stripBidiControls } from "../../human-display.ts";
 import { useI18n } from "../../i18n/index.tsx";
 import { RelativeTime } from "../../ui/RelativeTime.tsx";
 import { Badge } from "../../ui/Badge.tsx";
@@ -95,7 +95,8 @@ export const EgressKillSwitchPanel = memo(function EgressKillSwitchPanel({
               <div className="min-w-0">
                 <p className="font-medium text-[var(--ink)] truncate">{humanGuardScopeLabel(rev.subject_label, locale)}</p>
                 <p className="text-[var(--ink-muted)] truncate">
-                  {rev.reason} · {humanGuardScopeLabel(rev.actor_display_name, locale)}
+                  <span data-audit-user-text="true">{stripBidiControls(rev.reason)}</span> ·{" "}
+                  {humanGuardScopeLabel(rev.actor_display_name, locale)}
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0">

@@ -1,4 +1,4 @@
-import { expect, type Page, type Response, type TestInfo } from "@playwright/test";
+import { expect, type Page, type Response, type Route, type TestInfo } from "@playwright/test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -129,11 +129,25 @@ export async function attachPageWatchdog(page: Page): Promise<PageWatchdog> {
     assertClean: async () => {
       const runtime = await page.evaluate(() => {
         const win = window as unknown as { __agCspViolations?: string[] };
+        // Collect visible UI chrome text while excluding operator-authored audit/revocation
+        // data nodes (`[data-audit-user-text]`) that faithfully display user-entered reasons.
+        const chunks: string[] = [];
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        let node: Node | null;
+        while ((node = walker.nextNode())) {
+          const parent = node.parentElement;
+          if (!parent) continue;
+          if (parent.closest("[data-audit-user-text], script, style, noscript, [hidden]")) continue;
+          const style = window.getComputedStyle(parent);
+          if (style.display === "none" || style.visibility === "hidden") continue;
+          const text = node.nodeValue?.trim();
+          if (text) chunks.push(text);
+        }
         return {
           csp: win.__agCspViolations ?? [],
           localLen: window.localStorage.length,
           sessionLen: window.sessionStorage.length,
-          bodyText: document.body.innerText || "",
+          bodyText: chunks.join(" "),
         };
       });
       cspViolations.push(...runtime.csp);
@@ -220,15 +234,70 @@ function safeUrlPath(raw: string): string {
 }
 
 /**
- * Captures a real live-stack JSON response body eagerly as soon as the response completes,
- * preventing Chromium CDP from evicting `Cache-Control: no-store` response buffers while
- * subsequent UI clicks or navigations settle.
+ * Captures a real live-stack JSON response body via a one-shot passive `page.route`
+ * observer (`route.fetch()` -> `res.text()` -> `route.fulfill()`), preserving 100%
+ * real live backend traffic (zero mocks) while preventing Chromium CDP from evicting
+ * `Cache-Control: no-store` response buffers streamed via `ReadableStream.getReader()`.
  */
-export function waitForJsonResponse<T>(
+export async function waitForJsonResponse<T>(
   page: Page,
-  predicate: (res: Response) => boolean,
+  pathSuffix: string,
+  action: () => Promise<unknown>,
+  expectedStatus = 200,
+  timeoutMs = 20_000,
 ): Promise<T> {
-  return page.waitForResponse(predicate).then((res) => res.json() as Promise<T>);
+  let settled = false;
+  let resolveJson!: (value: T) => void;
+  let rejectJson!: (reason: Error) => void;
+  const captured = new Promise<T>((resolve, reject) => {
+    resolveJson = resolve;
+    rejectJson = reject;
+  });
+
+  const timer = setTimeout(() => {
+    if (!settled) {
+      settled = true;
+      rejectJson(new Error(`Timed out waiting for live JSON response ${pathSuffix} (status ${expectedStatus})`));
+    }
+  }, timeoutMs);
+
+  const matcher = (url: URL) => url.pathname.endsWith(pathSuffix);
+  const handler = async (route: Route) => {
+    if (settled) {
+      await route.continue().catch(() => {});
+      return;
+    }
+    try {
+      const res = await route.fetch();
+      const text = await res.text();
+      const headers = { ...res.headers() };
+      delete headers["content-encoding"];
+      delete headers["content-length"];
+      await route.fulfill({ status: res.status(), headers, body: text });
+      if (!settled && res.status() === expectedStatus) {
+        settled = true;
+        clearTimeout(timer);
+        resolveJson(JSON.parse(text) as T);
+      }
+    } catch (err) {
+      await route.abort().catch(() => {});
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        rejectJson(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+  };
+
+  await page.route(matcher, handler);
+  try {
+    const [json] = await Promise.all([captured, action()]);
+    return json;
+  } finally {
+    settled = true;
+    clearTimeout(timer);
+    await page.unroute(matcher, handler).catch(() => {});
+  }
 }
 
 /**

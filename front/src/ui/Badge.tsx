@@ -18,6 +18,7 @@ export function Badge({
   pulse = false,
   className,
   title,
+  "data-testid": dataTestId,
   children,
 }: {
   tone?: BadgeTone;
@@ -25,6 +26,7 @@ export function Badge({
   pulse?: boolean;
   className?: string;
   title?: string;
+  "data-testid"?: string;
   children: ReactNode;
 }) {
   const dotColor =
@@ -41,6 +43,7 @@ export function Badge({
   return (
     <span
       title={title}
+      data-testid={dataTestId}
       className={cn(
         "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium leading-5 whitespace-nowrap",
         TONE_STYLES[tone],
