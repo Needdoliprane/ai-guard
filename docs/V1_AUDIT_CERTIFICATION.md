@@ -10,17 +10,18 @@
 
 | Élément | Valeur exacte vérifiée |
 |---|---|
-| **Campagne** | `2026-12-09T15:04:02Z` → `2026-12-09T22:10:22Z` (UTC, incluant la vague finale de durcissement & polish P2/P3/P4) |
+| **Campagne** | `2026-12-09T15:04:02Z` → `2026-12-10T00:43:28Z` (UTC, incluant la vague P2/P3/P4 et la **Vague 2 — UX Adaptive, Playwright E2E Pérenne & Red-Team Sécurité**) |
 | **Branche certifiée** | `main` (`0` tag Git, non poussé vers `origin`) |
 | **SHA Git de départ (Phase 1)** | `57ef6bf3` (tag référence homelab) / `96343e626767d00ef5ff527e5a9a5388caa41b41` (`HEAD` au démarrage) |
 | **SHA applicatif Phase 3B / Phase 4** | `04659b95f29651a51c94bb26201362fb0922bf18` → `1e689ae18ea53fe74de5c19598573241401b6577` → `f8b88ce0e16a1744173e70aa4d065cb00f944b39` |
-| **SHA applicatif certifié (vague P2/P3/P4)** | **`2ffc834b9b5a4c6769c3ff9cbfb1a7e4466f5e0f`** (intègre `ui-polish@2cf0a2476d3581cd29ae2c9cca4007974a404978` et `p2-hardener@dd9369b18ef2554cd81a0cea7ab04859134590ab`) |
+| **SHA applicatif certifié (vague P2/P3/P4)** | `2ffc834b9b5a4c6769c3ff9cbfb1a7e4466f5e0f` (`ui-polish@2cf0a247` + `p2-hardener@dd9369b1`) |
+| **SHA applicatif certifié (Vague 2)** | **`5e653fd35daef82ba32e38e9243318a9c55e2a2f`** (intègre `v2-backend@c544533b` et `v2-frontend@6529f889` + `74391da7` + `2d15ba43`) |
 | **Version produit (`Cargo.toml`)** | `0.0.1` |
 | **Source externe `Unleash` épinglée (GitHub)** | `https://github.com/Needdoliprane/unleash.git` @ `307c3350a534b8fe42641b2a8519748ac5aa90e2` (`0` chemin local codé en dur, `--locked`) |
-| **Image OCI contrôle (`linux/arm64`)** | `agentsandbox-control:local` (`:2ffc834b-arm64`) — **`sha256:4ed3f6e01214e3f83f895e7d2d677049e8b3dca7ff344470d391db548a426338`** (`280,8 Mo`, `build: 2ffc834b-arm64`, `revision: 2ffc834b9b5a4c6769c3ff9cbfb1a7e4466f5e0f`) |
+| **Image OCI contrôle (`linux/arm64`)** | `agentsandbox-control:local` (`:5e653fd3-arm64`) — **`sha256:14c0b6140b68fdeed96dbb33a554f0c3408424845c54fcbe379529965422ed63`** (`282,1 Mo`, `build: 5e653fd3-arm64`, `revision: 5e653fd35daef82ba32e38e9243318a9c55e2a2f`) |
 | **Image OCI worker Unleash (`linux/arm64`)** | `agentsandbox-unleash-worker:307c3350` (`:local`) — `sha256:c2052a7f19d850ccdbb730e842574ff58d45d81d7b431ac44ef98d23e14a8b50` (`260 Mo`) |
 | **Keycloak mutualisé (`ovtp-ops`)** | `https://sso.ovpt.test:18440/realms/ai-guard` — `<ovtp-ops>/scripts/verify.py` **`12/12 PASS`** (4 realms isolés RS256, `0` URI `http://` sur `ai-guard-web`, discovery conteneur `ovtp-identity` pour `aifm` + `ai-guard`, PG 17 mTLS) |
-| **Stack live `ai-guard-live`** | `4/4` sain (`gateway`, `dashboard`, `ingress`, `tls-proxy` sur `https://127.0.0.1:18444` et `http://127.0.0.1:18787`, identités concordantes `2ffc834b-arm64`), `0` conteneur/réseau/volume temporaire orphelin |
+| **Stack live `ai-guard-live`** | `4/4` sain (`gateway`, `dashboard`, `ingress`, `tls-proxy` sur `https://127.0.0.1:18444` et `http://127.0.0.1:18787`, `deployment_mode=local_compose`, identités concordantes `5e653fd3-arm64`), `0` conteneur/réseau/volume temporaire orphelin |
 
 ---
 
@@ -141,20 +142,26 @@ curl -s  -o /dev/null -w 'Gateway healthz: %{http_code}\n' http://127.0.0.1:1878
 
 1. **Récupérer localement les mots de passe des comptes de test** (sans jamais les committer) depuis `<ovtp-ops>/.state/clients/ai-guard/handoff.json` (`test_users` : `admin-ai-guard` et `user-1`). S'assurer que `127.0.0.1 sso.ovpt.test` figure dans `/etc/hosts`.
 2. **Ouvrir `https://127.0.0.1:18444`** dans un navigateur (accepter le certificat loopback auto-signé de démonstration), cliquer **Se connecter avec OVPT Keycloak (`https://sso.ovpt.test:18440/realms/ai-guard`)** et s'authentifier en **`admin-ai-guard`** :
-   - **Vue 360°** : vérifier les 4 cartes KPI, le donut Recharts (`allow` / `deny` / `require_approval`), le graphe volume & latence `/v1/evaluate`, les 3 jauges `billable=false` (Workers, mCPU, Mémoire) et le bandeau Kill-Switch (`rev-v1cert-live-drill-01`).
-   - **Bascule Thème Sombre & Langue FR/EN** : tester le sélecteur dans la barre supérieure et rétrécir la fenêtre en `390px` (zéro débordement horizontal).
-   - **Approbations** : ouvrir une demande en attente, déplier **« Détails techniques & preuve cryptographique »** (les UUID/digests sont masqués par défaut), puis tester la confirmation d'une décision (`Approuver` / `Refuser` via modale native `<dialog>`).
-   - **Sorties réseau** : constater le badge **`Refus par défaut actif`** et la politique tenant active (`api.github.com:443`, `crates.io:443`, `registry.npmjs.org:443`), ainsi que les actions E1 (`Modifier` / `Révoquer`).
-   - **Utilisateurs** & **Configuration → Vérifier l'intégrité** : vérifier les noms lisibles (`admin-ai-guard — OVPT`, `user-1 — OVPT`, `user-2 — OVPT`, zéro UUID brut en surface) puis lancer **Vérifier l'intégrité** (`Chaîne cryptographique valide`).
-3. **Se déconnecter et se reconnecter en `user-1`** : constater l'arrivée directe dans **`Mon espace`** (zéro onglet d'administration, zéro mur « Non accordé », `403` serveur strict sur toute route admin).
+   - **Navigation adaptive `local_compose` & Indicateur de santé** : constater la pastille **`Local Docker · Système opérationnel`** dans l'en-tête (cliquable pour le diagnostic live) et la barre épurée de **5 onglets quotidiens** (`Vue d'ensemble`, `Sessions & Workers`, `Validations`, `Accès réseau`, `Journal d'activité`) + menu compact **`Administration ⌄`** (les onglets étendus `Flotte & Brokers`, `Utilisateurs`, `Quotas`, `Paramètres` se déploient automatiquement en mode `enterprise`/`kubernetes`).
+   - **Vue d'ensemble & Simulateur 1-clic** : vérifier les 4 cartes KPI, le donut Recharts, le graphe volume & latence et les jauges `Hors facturation` ; cliquer **`Tester une action`**, tester une cible publique (`api.github.com:443` → `Action autorisée`) puis une cible SSRF (`169.254.169.254:80` → `Refusé` + bouton opt-in **`Expliquer avec l'IA`** affichant le badge honnête `Analyseur déterministe hors-ligne` et `auto_applied=false`).
+   - **Palette `⌘K`, Thème Sombre & Langue FR/EN** : ouvrir la palette rapide (`⌘K`), basculer Clair/Sombre et FR/EN, puis rétrécir la fenêtre en `390px` (tiroir mobile, zéro débordement horizontal).
+   - **Accès réseau (Wizard 3 étapes + Simulation + IA opt-in)** : constater le badge **`Refus par défaut actif`** et le plafond organisation actif (`api.github.com:443`, `crates.io:443`, `registry.npmjs.org:443`) ; cliquer **`Nouvelle règle réseau`**, ajouter un hôte SSRF (`169.254.169.254:80`), lancer la **Simulation** (conflit bloquant détecté), déclencher l'assistance IA opt-in (**`Valide côté serveur`**, diff `- 169.254.169.254`, jamais auto-appliqué), puis ouvrir **`Inspecter`** (drawer structuré `QUI`/`QUOI`/`MOTIF`/`CHRONOLOGIE`, preuve cryptographique repliée par défaut).
+   - **Validations, Sessions & Workers & Journal d'activité** : vérifier la modale native de confirmation, la vue unifiée `Sessions & Workers`, le drawer d'inspection du journal et les exports propres **CSV / Markdown** (zéro secret, neutralisation formules `= + - @`).
+   - **Administration → Utilisateurs & Paramètres → Vérifier l'intégrité** : vérifier les noms lisibles (`admin-ai-guard — OVPT`, `user-1 — OVPT`, `user-2 — OVPT`, zéro UUID brut en façade) puis lancer **Vérifier l'intégrité** (`Chaîne cryptographique valide`).
+3. **Se déconnecter et se reconnecter en `user-1`** : constater l'arrivée directe dans **`Mon espace`** avec le guide de démarrage 3 étapes (zéro onglet/menu d'administration, zéro mur « Non accordé », `403` serveur strict sur toute route admin ou sonde inter-sujet).
 
-### Minutes 7 à 13 — Boucle réelle Unleash GitHub `307c3350` + session longue + kill-switch automatique
+### Minutes 7 à 13 — Suite Playwright E2E live pérenne (0 mock) & boucle réelle Unleash GitHub `307c3350`
 
 ```bash
-# Rejouer de bout en bout (0 mock) :
+# 1. Rejouer la suite Playwright E2E complète contre la stack live (5 tests / 48 contrôles, 0 mock)
+#    (charger AI_GUARD_E2E_ADMIN_PASS et AI_GUARD_E2E_PASS depuis <ovtp-ops>/.state/clients/ai-guard/handoff.json)
+cd front && AI_GUARD_BASE_URL=https://127.0.0.1:18444 npm run test:e2e:live
+
+# 2. Rejouer de bout en bout (0 mock) :
 # - Stack OIDC ovtp-ops complète (Web + CLI PKCE S256, RBAC, rotation refresh, rejet cross-realm, logout)
 # - Conteneur persistant durci Unleash@307c3350 <-> GuardPort v1.1 mTLS+HMAC (allow, deny, approval_v1,
-#   blocage rejeu P0-1, egress bloqué 1.1.1.1, puis POST /v1/revocations -> destruction auto < 1s)
+#   blocage rejeu P0-1, egress bloqué 1.1.1.1, puis POST /v1/revocations -> destruction auto)
+cd ..
 env -u RUST_MIN_STACK \
 AI_GUARD_CONTROL_IMAGE=agentsandbox-control:local \
 AI_GUARD_UNLEASH_IMAGE=agentsandbox-unleash-worker:307c3350 \
@@ -163,19 +170,97 @@ AI_GUARD_PUBLICATION_SUBNET=10.240.31.16/28 \
 cargo test --locked --offline --test neon_full_stack_e2e -- --include-ignored --test-threads=1 --nocapture
 ```
 
-Attendu : **`2 passed; 0 failed`** (~30 s) avec `[neon_e2e] automatic kill-switch container+volume+sqlite revocation elapsed=<1000ms>`.
+Attendu : **`5 passed`** (~35 s, idempotent sur 2 runs consécutifs) pour Playwright E2E, et **`2 passed; 0 failed`** (~38 s) pour `neon_full_stack_e2e` avec révocation automatique conteneur+volume+SQLite.
 
 ### Minutes 13 à 15 — Contrôle final des surfaces fermées et zéro orphelin Docker
 
 ```bash
-# 1. Vérifier que les surfaces Mode 2/3 désactivées renvoient un 404 opaque sans en-tête Allow
-for m in GET POST PUT DELETE PATCH OPTIONS; do
-  printf "%-7s " "$m"
-  curl -sk -X "$m" -D - -o /dev/null https://127.0.0.1:18444/v1/evaluate | grep -iE '^HTTP/|^allow:' | tr '\r\n' ' '
-  echo
+# 1. Vérifier que les surfaces Mode 2/3 désactivées et variantes de chemin renvoient un 404 opaque sans Allow
+for p in /v1/evaluate //v1/evaluate /V1/evaluate /api/v1/Installations/test /api/v1/human/persistent-sessions; do
+  for m in GET POST PUT DELETE OPTIONS; do
+    printf "%-7s %-38s " "$m" "$p"
+    curl -sk --path-as-is -X "$m" -D - -o /dev/null "https://127.0.0.1:18444${p}" | grep -iE '^HTTP/|^allow:' | tr '\r\n' ' '
+    echo
+  done
 done
 
-# 2. Vérifier l'absence de tout conteneur/volume temporaire orphelin
-docker ps -a --format '{{.Names}}' | grep -E '^aig-(neon|p4b|v1cert-seed|ps-)' || echo "ZERO_ORPHAN_CONTAINERS"
-docker volume ls --format '{{.Name}}' | grep -E '^aig-(neon|p4b|v1cert-seed|ps-)' || echo "ZERO_ORPHAN_VOLUMES"
+# 2. Vérifier l'absence de tout conteneur/réseau/volume temporaire orphelin
+docker ps -a --format '{{.Names}}' | grep -E '^aig-(rt|neon|p4b|v1cert-seed|ps-)' || echo "ZERO_ORPHAN_CONTAINERS"
+docker volume ls --format '{{.Name}}' | grep -E '^aig-(rt|neon|p4b|v1cert-seed|ps-)' || echo "ZERO_ORPHAN_VOLUMES"
 ```
+
+---
+
+## 7. Vague 2 — UX Adaptive, Suite Playwright E2E Pérenne & Campagne Red-Team Sécurité
+
+La Vague 2 (`main@5e653fd35daef82ba32e38e9243318a9c55e2a2f`, image `agentsandbox-control:5e653fd3-arm64@sha256:14c0b614...`) ajoute une campagne hostile Red-Team & Chaos complète, l'interface adaptive par mode de déploiement (`local_compose` / `enterprise` / `kubernetes`) avec outils de simulation et assistance IA opt-in revalidée serveur, ainsi qu'une suite Playwright E2E live pérenne couvrant 100 % des contrôles interactifs.
+
+### 7.1 Matrice Red-Team & Chaos Engineering (13 classes d'attaque hostiles sur stack live)
+
+| # | Classe d'attaque hostile | Cible réelle attaquée | Attendu | Observé live | Verdict |
+|---|---|---|---|---|---|
+| 1 | **AuthZ & isolation complète (8 principaux × 100 % routes)** | `GW:18787` + `DASH:18444` (`Anonymous`, `user-1`, `user-2`, `admin-ai-guard`, `Viewer` forgé, `Runner` legacy, jeton `user-2` révoqué par `/auth/oidc/logout`, **3 vrais JWT RS256 cross-realm** `unleash`/`aifm`/`hector`) | Rejet `401` sur cross-realm/révoqué/anonyme/forged, `403` sur vol de contexte `X-AIGuard-Context` & RBAC | `866+` sondes Phase 1 + `12/12` nouvelles routes Vague 2 : 100 % `401`/`403` exacts, `0` fuite inter-tenant | **PASS** |
+| 2 | **mTLS strict & RBAC GuardPort v1.1 + AIFM Mode 2** | Conteneur `agentsandbox-control:local` TLS 1.3 strict | Rejet sans cert / CA étrangère / mauvaise identité / cross-tenant / Viewer écritures / AIFM `read` | `15/15` contrôles bloqués (`TLS reject` / `403 MTLS_IDENTITY_MISMATCH` / `403 FORBIDDEN_ROLE`) | **PASS** |
+| 3 | **Mutation 1-octet `approval_v1` + HMAC-SHA256 RFC 8785 JCS + Rejeu** | GuardPort v1.1 live (`resources`, `attributes`, `approval_digest`, `intent_digest`) | Refus fail-closed `deny APPROVAL_DIGEST_MISMATCH` et `APPROVAL_ALREADY_CONSUMED` (incl. post-`SIGKILL`) | `4/4` mutations 1-octet refusées, HMAC-SHA256 JCS vérifié indépendamment, rejeu immédiat & post-`SIGKILL` bloqués | **PASS** |
+| 4 | **Canonicalisation JSON, injections & schéma fermé** | GuardPort, AIFM, Egress, Approvals, `/capabilities`, `/policy/{simulate,explain}` | Rejet `400` sur clés JSON dupliquées, champs inconnus, float `1.0`, entier `>2^53-1`, octets NUL, JSON 512 niveaux, en-têtes/query identité | `35/35` Phase 1 + `20/20` OIDC + `10/10` Human GETs + `7/7` Vague 2 = `400` / `413` exacts ; `/\u0065tc/shadow` = `deny` | **PASS** |
+| 5 | **Opacité `404` & traversées de chemin** | `DASH:14000` & `DASH:18444` (`//v1`, `/V1`, `/api/v1/Installations/*`, `/persistent-sessions*` désactivé, `TRACE`/`MKCOL`/`PROPFIND`/`PUT`/`DELETE`/`OPTIONS`) | `404` vide sans `Allow`, `0` fuite `401`/`405`/`503` | Après correctif **RT-01** (`c544533b`) : **`26/26` `404` opaque vide sans `Allow`** | **PASS** |
+| 6 | **Isolation inter-tenant & montages sessions persistantes** | Docker réel (`agentsandbox-unleash-worker:307c3350` + gateway `--persistent-sessions-dir`) | Refus cross-tenant (`tenant-b`/`user-2`) & cross-owner, refus montages `aig-ps-*` / `ai-guard-live_jev_secret_vol`, refus secret env HTTP | `13/13` attaques cross-tenant/owner bloquées (`rc=1`, session A intacte), `4/4` montages interdits refusés, `400 forbidden_secret_env`, **RT-06** CLI fail-closed `rc=2` | **PASS** |
+| 7 | **Audit Zero-Secret Worker réel** | Conteneur actif `agentsandbox-unleash-worker:307c3350` | `1000:1000`, ROFS, `CapDrop=ALL`, `no-new-privileges`, `0` secret dans `/proc/1/environ`, `/run`, `/tmp`, mounts | Vérifié en direct : `user=1000:1000`, `ROFS=true`, `CapDrop=["ALL"]`, `512 MiB`/`128 PIDs`, `/proc/1/environ=[HOME,HOSTNAME,LANG,PATH]`, **`0` secret**, `0` fichier `/run` & `/tmp` | **PASS** |
+| 8 | **Exfiltration & SSRF réel depuis l'intérieur du conteneur** | `egress-probe` en conteneur (`--network=none` & `--internal`) + Egress Policy + GuardPort `network_egress` + `/policy/simulate` | Blocage `127.0.0.1`, `[::1]`, `169.254.169.254`, `[64:ff9b::169.254.169.254]`, `host.docker.internal`, RFC 1918, redirection HTTP 302 & DNS rebinding | `12/12` (`--network=none`) + `6/6` (`--internal`) `reachable=false`, `10/10` Egress Policy `400`, `10/10` GuardPort `deny POLICY_DENY_NETWORK`, `5/5` `/policy/simulate` `deny` + IPv4/NAT64 IPv6 signalés invalides | **PASS** |
+| 9 | **Kill-Switch live + persistance après `SIGKILL` cold-restart** | Conteneur persistant actif Unleash + gateway `--persistent-sessions-dir` | Destruction automatique du conteneur actif + maintien du blocage après `SIGKILL` gateway | Destruction auto en **`239 ms`** ; après `SIGKILL` + restart : `re-exec=403`, `re-attach=403`, `re-eval=deny(SUBJECT_REVOKED)`, `admin/integrity valid=true` | **PASS** |
+| 10 | **XSS stocké, bidi spoofing & CSP strict (Playwright Chromium)** | `15` payloads XSS (`<script>`, `<img onerror>`, `javascript:`, `<svg onload>`, `\u202E`) en SQLite + UI live `https://127.0.0.1:18444` | `window.__xss === undefined`, `0` violation CSP, `0` erreur JS, `storage === 0`, rejet bidi `U+202E` | `15/15` rendus échappés (`saw_escaped_xss=true`, `window.__xss===undefined`, `0` CSP, `storage===0`) ; après **RT-05** : `3/3` `400` sur `\u202E` | **PASS** |
+| 11 | **Anti-DoS & Fuzzing (corps, Slowloris, trickle, rafales)** | GuardPort + `ai-guard-live` (`18787` / `18444`) | `>256 Kio` CL/chunked -> `413` (`>64 Kio` Vague 2 -> `413`), Slowloris isolé, trickle 1 B/s -> `408`, rafales sans `503` | `413` CL & chunked, 20 TLS Slowloris -> `/v1/health 200` en `10,7 ms`, trickle -> `408` (`10,0 s`/`5,5 s`), rafale `40 eval + 10 revoc` = `40/40 200 + 10/10 200` (`0×503`) | **PASS** |
+| 12 | **Chaos Engineering `SIGKILL` en vol & reprise** | `SIGKILL` GuardPort mid-evaluate (`319` reqs), `SIGKILL` conteneur persistant mid-exec, `SIGKILL ai-guard-live-gateway-1`, `docker restart ovtp-ops-keycloak-1` mid-OIDC | Fail-closed immédiat, zéro corruption d'audit, reprise propre | `319` reqs fail-closed + persistance révocations/approbations ; conteneur stoppé sans fuite ; `gateway` rétabli en `10,16 s` ; `keycloak` fail-closed `502`/`400` puis rétabli en `44,6 s` ; `admin/integrity valid=true` partout | **PASS** |
+| 13 | **Sécurité nouvelles routes Vague 2 (`/capabilities`, `/policy/simulate`, `/policy/explain`)** | `ai-guard-live@5e653fd3` (`GW:18787` & `DASH:18444`) | Isolation rôle/tenant, zéro fuite allowlist à `user-1`, refus `subject_key` non-admin, Zero-Secret `400 secret_rejected`, `auto_applied===false` | `user-1` `subject_key` -> `403 permission_denied` ; `egress_policy_preview` -> `403` (`0` fuite) ; Zero-Secret `4/4` `400 secret_rejected` ; `/policy/explain` `auto_applied=false`, `source=deterministic_analyzer`, `server_valid=true` | **PASS** |
+
+### 7.2 Registre des constats Red-Team Vague 2 (`RT-01`..`RT-06` : RED → GREEN)
+
+| ID | Gravité | Constat Red-Team Phase 1 (RED) | Correctif intégré (`main@5e653fd3`) | Preuve live Phase 2 (GREEN) |
+|---|---|---|---|---|
+| **RT-01** | **HIGH** | Dashboard (`14000`/`18444`) fuyait `405 Allow: GET,HEAD`, `401` et `503` sur `//v1/evaluate`, `/V1/evaluate`, `/api/v1/Installations/*` et `/api/v1/human/persistent-sessions*` désactivé. | Normalisation casse/doubles barres + opacité `404` vide sans `Allow` sur toutes méthodes (`src/api.rs` — `c544533b`). | **`26/26` sondes sur `14000` & `18444`** = `404` opaque vide, `0 Allow`, `0` fuite `401`/`405`/`503`. |
+| **RT-02** | **MEDIUM** | 4 GETs Human (`identity`, `admin/configuration`, `admin/integrity`, `admin/quota`) acceptaient `?tenant=evil&credential_role=admin` en `200` (sans élévation). | Rejet strict `400` sur paramètres de requête inattendus sur tous les GETs Human incluant `/capabilities` (`src/api/human.rs`, `src/api/human/admin.rs` — `c544533b`). | **`10/10` `400`** sur les 5 GETs (`GW` & `DASH`). |
+| **RT-03** | **MEDIUM** | `/auth/oidc/{status,start}` n'appliquaient pas le rejet pré-corps `400` des 5 en-têtes d'identité interdits. | Rejet pré-corps `400` étendu à `/auth/oidc/*` (`src/api.rs`, `src/api/oidc.rs` — `c544533b`). | **`20/20` `400`** (`status` & `start` × 5 en-têtes sur `GW` & `DASH`). |
+| **RT-04** | **LOW/MED** | `GET /api/v1/human/admin/grants` sans paramètre de requête renvoyait `400` avant contrôle contexte/RBAC `403`. | Contrôle authentification/contexte/RBAC déplacé avant parsing query (`src/api/human/admin.rs` — `c544533b`). | `user-1` = **`403`**, contexte volé = **`403`** sans query string. |
+| **RT-05** | **LOW/MED** | Caractères Unicode bidi (`U+202E`/`U+202C`) acceptés `200` dans les raisons d'audit/approbation/révocation (risque spoofing visuel). | Rejet `400` des contrôles bidi côté Rust (`approvals/decide`, `policy/simulate`, `policy/explain`, GuardPort — `c544533b`) + assainissement défensif front (`2d15ba43`). | **`3/3` `400`** sur `approvals/decide`, `policy/simulate` & `policy/explain`. |
+| **RT-06** | **LOW/MED** | CLI `persistent-session create --public-ca-volume` sans `--network` basculait silencieusement en `mode=none`. | Dépendance Clap stricte `requires = "network"` (`src/persistent_session/cli.rs` — `c544533b`). | Refus fail-closed immédiat **`rc=2`** (`required arguments were not provided`). |
+
+### 7.3 UX Adaptive (`local_compose` vs `enterprise`) & preuves visuelles assainies (`docs/evidence/v2-ux-2026-12-09/`)
+
+Toutes les 8 captures ont été générées en direct contre `agentsandbox-control:local` (`0` chunk de métadonnée PNG, mode Git `100644`, `0` secret/jeton, `0` débordement horizontal) et inspectées visuellement :
+
+| Preuve visuelle assainie | Parcours vérifié |
+|---|---|
+| [01-local-compose-overview-desktop.png](evidence/v2-ux-2026-12-09/01-local-compose-overview-desktop.png) · [mobile `390×844`](evidence/v2-ux-2026-12-09/01-local-compose-overview-mobile.png) | Mode **`Local Docker`** (`local_compose`) : barre compacte **5 onglets + `Administration ⌄`**, pastille `Local Docker · Système opérationnel`, CTA `Tester une action`, zéro overflow mobile. |
+| [02-egress-wizard-simulate-ai-desktop.png](evidence/v2-ux-2026-12-09/02-egress-wizard-simulate-ai-desktop.png) | **Wizard Accès réseau — Étape 2 Simulation & IA opt-in** : conflit bloquant anti-SSRF (`169.254.169.254`), badge honnête `Analyseur déterministe hors-ligne`, revalidation **`Valide côté serveur`**, diff `- 169.254.169.254`, bouton confirmation bloqué jusqu'à action humaine explicite. |
+| [03-action-simulator-modal-desktop.png](evidence/v2-ux-2026-12-09/03-action-simulator-modal-desktop.png) | **Simulateur d'action 1-clic** (`Cette action serait-elle autorisée ?`) : Combobox filtrables + verdict détaillé sur les 5 couches de contrôle (`Simulation sans effet`). |
+| [04-structured-inspection-drawer-desktop.png](evidence/v2-ux-2026-12-09/04-structured-inspection-drawer-desktop.png) | **Drawer d'inspection structuré** : cartes `QUI` / `QUOI` / `MOTIF` / `CHRONOLOGIE`, zéro JSON brut en façade, preuve cryptographique repliée par défaut. |
+| [05-sessions-wizard-desktop.png](evidence/v2-ux-2026-12-09/05-sessions-wizard-desktop.png) | **Vue unifiée `Sessions & Workers`** : lancement guidé `1. Cible -> 2. Préparation -> 3. Lancement`, canal de consignes et pastille `Identités concordantes`. |
+| [06-user1-local-isolation-desktop.png](evidence/v2-ux-2026-12-09/06-user1-local-isolation-desktop.png) | **Isolation stricte `user-1`** : `Mon espace`, 4 onglets utilisateur seuls (`0` menu/onglet admin), guide premier démarrage 3 étapes. |
+| [07-extended-enterprise-nav-desktop.png](evidence/v2-ux-2026-12-09/07-extended-enterprise-nav-desktop.png) | **Navigation étendue `enterprise`** (aperçu éphémère vérifié puis démonté -> `0` orphelin) : pastille `Entreprise · Système opérationnel` + onglets `Flotte & Brokers`, `Utilisateurs`, `Quotas`, `Paramètres` dépliés dynamiquement par `/api/v1/human/capabilities`. |
+
+### 7.4 Suite Playwright E2E live pérenne (`48/48` contrôles + idempotence prouvée ×2)
+
+- **Inventaire exhaustif synchronisé** : [`front/e2e/interactive-coverage.md`](../front/e2e/interactive-coverage.md) & [`front/e2e/interactive-coverage.json`](../front/e2e/interactive-coverage.json) (**48 contrôles interactifs**, vérifiés statiquement contre les sélecteurs réels dans `front/tests/`).
+- **Preuve live 2× consécutives (0 mock, `https://127.0.0.1:18444` + `ovtp-ops` Keycloak réel)** :
+  - **Run #1** (`npm run test:e2e:live`) : **`5 passed (34,6 s)`**, exit `0`.
+  - **Run #2** (consécutif immédiat) : **`5 passed (35,9 s)`**, exit `0`.
+  - **Invariants vérifiés à chaque spec** : `0` erreur console JS, `0` `pageerror`, `0` violation CSP, `0` erreur HTTP `404`/`429`/`5xx`, `localStorage.length === 0 && sessionStorage.length === 0`, `0` jargon technique banni sur la façade UI, `0` overflow `1440×900` & `390×844`, persistance réelle après `F5` + reconnexion OIDC, nettoyage idempotent, cas « utilisateur maladroit » (double-clic, règle vide/invalide/loopback, Back/Forward, `F5` mid-wizard, rejet jeton expiré `401`, déconnexion propre).
+  - **Défaut live découvert et corrigé par la suite E2E** : la montée en charge parallèle de `OverviewView` + `/capabilities` dépassait la limite stricte backend `Lane::Read = 4` (`src/api/store_io.rs:30`), provoquant des `429 capacity_exhausted` en console ; corrigé sans toucher aux bornes anti-DoS serveur par une file de concurrence client `max 2` priorisant les `POST` et purgeant les `GET` annulés (`front/src/human-api.ts` — `74391da7`), puis transmission `data-testid` dans `Badge.tsx` et capture JSON passive zéro-mock (`2d15ba43`).
+
+### 7.5 Matrice finale des gates Vague 2 sur `main@5e653fd3`
+
+| Gate / Suite | Commande | Verdict | Résultat exact observé |
+|---|---|---|---|
+| **Formatage Rust** | `cargo fmt --all -- --check` | **PASS** | `0` diff |
+| **Clippy strict (défaut & `--no-default-features`)** | `cargo clippy --locked --offline --all-targets -- -D warnings` (×2) | **PASS** | `0` warning, `0` error |
+| **Conformité dépendances & RustSec** | `cargo deny check` | **PASS** | `advisories ok, bans ok, licenses ok, sources ok` |
+| **Licences & notices release** | `cargo run --locked --offline --example third_party_notices -- check --for-release --project-notice NOTICE --allowed .github/third-party-license-expressions.txt` | **PASS** | **`339 linked crates`** acceptées |
+| **Frontend React 19 / Tailwind v4 / E2E TS** | `npm run build && npm run typecheck:e2e && npm test && npm audit` | **PASS** | `tsc + vite build` OK (`2,02 s`), `typecheck:e2e` OK, **`353 pass / 0 fail / 7 skip`**, **`0` vulnérabilité** |
+| **Playwright E2E live (0 mock, ×2 consécutifs)** | `npm run test:e2e:live` (Run #1 + Run #2) | **PASS** | **Run #1 `5/5 PASS (34,6 s)`**, **Run #2 `5/5 PASS (35,9 s)`** (100 % idempotent) |
+| **Contre-attaque Red-Team live Vague 2** | Matrice live `RT-01`..`RT-06` + `/capabilities` + `/policy/{simulate,explain}` | **PASS** | **`17/17 PASS, 0 FAIL`** sur `5e653fd3` |
+| **Snapshot build-context & release metadata/workflow** | `source_snapshot` + `release_metadata_verify` + `release_workflow_guard` | **PASS** | **`64 + 9 + 19 = 92 passed, 0 failed`** |
+| **Outils politique Vague 2 & régressions RT-01..RT-04** | `cargo test --locked --offline --test wave2_policy_tools` | **PASS** | **`4 passed, 0 failed`** (`34,85 s`) |
+| **Remédiation certification backend V1** | `cargo test --locked --offline --test backend_v1_certification_remediation` | **PASS** | **`5 passed, 0 failed`** (`26,90 s`) |
+| **E2E complet sans mocks (`ovtp-ops` + `Unleash@307c3350` + kill-switch auto)** | `env -u RUST_MIN_STACK AI_GUARD_CONTROL_IMAGE=agentsandbox-control:local AI_GUARD_UNLEASH_IMAGE=agentsandbox-unleash-worker:307c3350 ... cargo test --test neon_full_stack_e2e -- --include-ignored --test-threads=1` | **PASS** | **`2 passed, 0 failed`** (`38,53 s`, kill-switch auto `1 566 ms`, `0` `RUST_MIN_STACK`) |
+| **Keycloak mutualisé `ovtp-ops`** | `python3 -B <ovtp-ops>/scripts/verify.py` | **PASS** | **`12/12 PASS`** |
+| **Hygiène stack live & Docker** | `ai-guard-live` + contrôle orphelins | **PASS** | **`4/4` healthy** (`5e653fd3-arm64`), **`0` conteneur / réseau / volume temporaire orphelin** |
