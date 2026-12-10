@@ -84,10 +84,18 @@ jobs:
           IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKER_SCOUT_HUB_USER: ${{ secrets.DOCKER_SCOUT_HUB_USER }}
+          DOCKER_SCOUT_HUB_PASSWORD: ${{ secrets.DOCKER_SCOUT_HUB_PASSWORD }}
           SCOUT_CLI_VERSION: v1.30.0
           SCOUT_CLI_SHA256: bd8d24896d2aa0f9e01d25830ac53cfd416a3254f8fbfce2cb10bcd7a1afe152
         run: |
           set -euo pipefail
+          scout_user="${DOCKER_SCOUT_HUB_USER:-${DOCKERHUB_USERNAME}}"
+          scout_token="${DOCKER_SCOUT_HUB_PASSWORD:-${DOCKERHUB_TOKEN}}"
+          if [[ -z "$scout_user" || -z "$scout_token" ]]; then
+            echo "ERROR: Docker Scout CVE gate requires DOCKER_SCOUT_HUB_USER/DOCKER_SCOUT_HUB_PASSWORD or DOCKERHUB_USERNAME/DOCKERHUB_TOKEN secrets; refusing unverified publish (fail-closed)." >&2
+            exit 1
+          fi
           archive="$RUNNER_TEMP/docker-scout_${SCOUT_CLI_VERSION#v}_linux_amd64.tar.gz"
           curl -fsSL --proto '=https' --tlsv1.2 \
             "https://github.com/docker/scout-cli/releases/download/${SCOUT_CLI_VERSION}/docker-scout_${SCOUT_CLI_VERSION#v}_linux_amd64.tar.gz" \
@@ -98,10 +106,8 @@ jobs:
           chmod 0755 "$HOME/.docker/cli-plugins/docker-scout"
           rm -f "$archive"
           docker scout version
-          if [[ -n "${DOCKERHUB_USERNAME}" && -n "${DOCKERHUB_TOKEN}" ]]; then
-            printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
-            trap 'docker logout docker.io >/dev/null 2>&1 || true' EXIT
-          fi
+          printf '%s' "$scout_token" | docker login docker.io -u "$scout_user" --password-stdin
+          trap 'docker logout docker.io >/dev/null 2>&1 || true' EXIT
           docker scout cves \
             --platform linux/amd64 \
             --only-severity critical,high \
