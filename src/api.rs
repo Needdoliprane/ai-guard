@@ -1185,6 +1185,22 @@ impl TenantState {
 pub async fn security_headers(request: Request, next: Next) -> Response {
     security_headers_inner(request, next, false, false, false).await
 }
+fn browser_api_path(path: &str) -> bool {
+    path == "/api/v1/status"
+        || path == "/api/v1/gateway/status"
+        || path.starts_with("/api/v1/human/")
+        || path.starts_with("/api/v1/egress/policies/")
+}
+
+fn dashboard_same_origin_path(method: &axum::http::Method, path: &str) -> bool {
+    oidc::browser_post(method, path)
+        || browser_api_path(path)
+        || (method == axum::http::Method::GET
+            && !path.starts_with("/api/")
+            && !path.starts_with("/auth/")
+            && !path.starts_with("/v1"))
+}
+
 async fn gateway_security_headers(
     State(state): State<GatewayState>,
     request: Request,
@@ -1209,7 +1225,8 @@ async fn gateway_security_headers(
         && request.method() == "GET"
         && request.uri().path() == "/auth/oidc/callback";
     let trusted_origin = configured.is_some_and(|oidc| {
-        oidc::browser_post(request.method(), request.uri().path())
+        (oidc::browser_post(request.method(), request.uri().path())
+            || browser_api_path(request.uri().path()))
             && oidc::same_origin(request.headers(), &oidc.config.web_origin)
             || request.method() == "GET"
                 && request.uri().path() == "/auth/oidc/status"
@@ -2669,7 +2686,7 @@ async fn dashboard_security_headers(
             values.next().is_some_and(|value| value == expected) && values.next().is_none()
         });
     let trusted = state.oidc_web_origin.as_ref().is_some_and(|origin| {
-        oidc::browser_post(request.method(), request.uri().path())
+        dashboard_same_origin_path(request.method(), request.uri().path())
             && oidc::same_origin(request.headers(), origin)
             || request.method() == "GET"
                 && request.uri().path() == "/auth/oidc/status"
@@ -4425,6 +4442,109 @@ mod dashboard_proxy_bounds_tests {
                     .get("content-security-policy")
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|v| v.contains("default-src 'self'"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_non_loopback_origin_allowed_only_on_browser_api_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let router = dashboard_router_with_human_mode(
+            "http://127.0.0.1:9".into(),
+            None,
+            dir.path().to_path_buf(),
+            Some("https://ai-guard.example.test".into()),
+            true,
+        )
+        .unwrap();
+
+        // Exact configured non-loopback origin passes the origin guard on browser API routes
+        // and Vite crossorigin module/stylesheet assets.
+        std::fs::create_dir_all(dir.path().join("assets")).unwrap();
+        std::fs::write(dir.path().join("assets/app.js"), "console.log('ok');").unwrap();
+        std::fs::write(dir.path().join("assets/app.css"), "body{}").unwrap();
+        for (method, path) in [
+            ("GET", "/assets/app.js"),
+            ("GET", "/assets/app.css"),
+            ("POST", "/api/v1/egress/policies/inspect"),
+            ("POST", "/api/v1/egress/policies/replace"),
+            ("POST", "/api/v1/human/owned/sessions/prepare"),
+            ("GET", "/api/v1/status"),
+        ] {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::ORIGIN, "https://ai-guard.example.test")
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-mode", "cors")
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_ne!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "configured same-origin must not be rejected on {method} {path}"
+            );
+        }
+
+        // Foreign origins, scheme downgrades, cross-site fetches, and non-browser machine paths
+        // remain strictly fail-closed.
+        for (method, path, origin, sfs, expected) in [
+            (
+                "POST",
+                "/api/v1/egress/policies/inspect",
+                "https://evil.example.test",
+                "same-origin",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "POST",
+                "/api/v1/egress/policies/inspect",
+                "http://ai-guard.example.test",
+                "same-origin",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "POST",
+                "/api/v1/egress/policies/inspect",
+                "https://ai-guard.example.test",
+                "cross-site",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "POST",
+                "/api/v1/egress/connect-permits",
+                "https://ai-guard.example.test",
+                "same-origin",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "GET",
+                "/v1/health",
+                "https://ai-guard.example.test",
+                "same-origin",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "GET",
+                "/api/v1/installations/test",
+                "https://ai-guard.example.test",
+                "same-origin",
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::ORIGIN, origin)
+                .header("sec-fetch-site", sfs)
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                expected,
+                "unexpected status for {method} {path} origin={origin} sfs={sfs}"
             );
         }
     }

@@ -50,3 +50,7 @@ mounted-secrets/
 # Local Qwen cgroup evidence helper
 /tests/e2e/qwen_runtime_evidence.rs
 /tests/e2e/run_qwen_probe.py
+
+# Local quick-test guide containing environment credentials (strictly 0600, never committed)
+/QUICK_TEST.local.md
+QUICK_TEST.local.md
