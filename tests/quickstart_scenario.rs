@@ -70,3 +70,85 @@ case "$args" in *"/api/v1/human/identity "*) exit 42;; *) exit 94;; esac
         assert!(!String::from_utf8_lossy(stream).contains("fixture-quickstart-operator-token"));
     }
 }
+
+#[test]
+fn test_quick_requires_the_live_scenario_and_propagates_its_result() {
+    let temp = tempfile::tempdir().unwrap();
+    let tools = temp.path().join("tools");
+    let trace = temp.path().join("trace");
+    let config = temp.path().join("no-credentials");
+    let target = temp.path().join("target");
+    fs::create_dir_all(&tools).unwrap();
+    let recipe = include_str!("../Makefile")
+        .split_once("\ntest-quick:\n")
+        .unwrap()
+        .1
+        .split_once("\ntest-quick-ci:")
+        .unwrap()
+        .0;
+    fs::write(
+        temp.path().join("Makefile"),
+        format!("test-quick:\n{recipe}\n"),
+    )
+    .unwrap();
+    executable(
+        &tools.join("curl"),
+        "#!/bin/sh\nprintf 'curl %s\\n' \"$*\" >> \"$TRACE\"\n[ \"$ONLINE\" != 0 ] || exit 7\ncase \"$ONLINE:$*\" in dashboard-down:*:14009/healthz*) exit 7;; esac\ncase \"$*\" in *http_code*) printf '401';; esac\n",
+    );
+    executable(
+        &tools.join("bash"),
+        "#!/bin/sh\nprintf 'scenario %s\\n' \"$*\" >> \"$TRACE\"\nexit \"$SCENARIO_EXIT\"\n",
+    );
+    executable(
+        &tools.join("cargo"),
+        "#!/bin/sh\nprintf 'cargo %s\\n' \"$*\" >> \"$TRACE\"\n",
+    );
+    let run = |online: &str, scenario_exit: &str| {
+        let _ = fs::remove_file(&trace);
+        let output = Command::new("/usr/bin/make")
+            .current_dir(temp.path())
+            .arg("test-quick")
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+            .env("HOME", temp.path())
+            .env("TRACE", &trace)
+            .env("ONLINE", online)
+            .env("SCENARIO_EXIT", scenario_exit)
+            .env("AIGUARD_CONFIG", &config)
+            .env("CFG_NATIVE_SQLITE", &config)
+            .env("CFG_DOCKER_SQLITE", &config)
+            .env("CFG_BROKER_DOCKER", &config)
+            .env("CFG_NATIVE_AIFM", &config)
+            .env("CARGO_TARGET_DIR", &target)
+            .env("GATEWAY_PORT", "18789")
+            .env("DASHBOARD_PORT", "14009")
+            .output()
+            .unwrap();
+        (output, fs::read_to_string(&trace).unwrap_or_default())
+    };
+
+    let (offline, trace_offline) = run("0", "0");
+    assert!(!offline.status.success(), "offline must not pass");
+    assert!(String::from_utf8_lossy(&offline.stderr).contains("NOT_RUN"));
+    assert!(!trace_offline.contains("scenario "));
+
+    let (dashboard_down, dashboard_trace) = run("dashboard-down", "0");
+    assert!(
+        !dashboard_down.status.success(),
+        "dashboard failure must not pass"
+    );
+    assert!(String::from_utf8_lossy(&dashboard_down.stderr).contains("NOT_RUN"));
+    assert!(!dashboard_trace.contains("scenario "));
+
+    let (online, trace_online) = run("1", "0");
+    assert!(online.status.success(), "live scenario should pass");
+    assert!(trace_online.contains(&format!(
+        "scenario examples/scenarios/01-quickstart-first-run/run.sh --gateway-port 18789 --dashboard-port 14009 --config-root {} --target-dir {}",
+        config.display(), target.display()
+    )));
+    assert!(!trace_online.contains("Authorization:"));
+
+    let (failed, _) = run("1", "12");
+    assert!(!failed.status.success(), "scenario failure must propagate");
+    assert!(!String::from_utf8_lossy(&failed.stdout).contains("PASS"));
+}

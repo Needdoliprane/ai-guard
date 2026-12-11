@@ -59,7 +59,7 @@ You will see:
 ## Step 4 — Explore scenarios and stop cleanly
 
 ```sh
-make test-quick    # Fast < 30s check: health, auth, RBAC, audit, fmt, tsc
+make test-quick    # Requires a live gateway and dashboard, then runs scenario 01 and verifies the audit
 make examples      # List all 7 runnable scenarios (Egress, Worker, Session, SSO, GuardPort, K8s)
 make status        # Readable table of active stacks, URLs, and health
 make logs          # Readable logs (optional: SERVICE=gateway)

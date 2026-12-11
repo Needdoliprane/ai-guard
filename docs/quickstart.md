@@ -80,7 +80,7 @@ Vous allez voir en direct :
 ## Étape 4 — Valider et explorer les autres scénarios
 
 ```sh
-make test-quick    # Vérif rapide (< 30s) : santé, auth, RBAC, audit, fmt, tsc
+make test-quick    # Exige le gateway et le dashboard, puis exécute le scénario 01 et vérifie l’audit
 make examples      # Liste les 7 scénarios exécutables (Egress, Worker, Session, SSO, GuardPort, K8s)
 make status        # Tableau clair de toutes les piles actives
 make logs          # Logs lisibles (ou make logs SERVICE=gateway)
