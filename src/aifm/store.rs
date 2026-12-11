@@ -3336,6 +3336,62 @@ impl AifmStore {
         }
     }
 
+    /// List all revoked/cancelled mission operations whose Kubernetes cleanup is still
+    /// unconfirmed (`cleanup_confirmed = 0`) so `reconcile_pending_kill_switch_deletions`
+    /// can retry deletion after transient Kubernetes API outages (PNC-G5).
+    pub fn list_pending_kill_switch_operations(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+    ) -> Result<Vec<MissionOperationRow>, AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|_| {
+                AifmStoreError::Unavailable("begin pending kill-switch query tx".into())
+            })?;
+        let op_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT operation_id FROM mission_operations
+                     WHERE installation_id = ?1
+                       AND tenant_id = ?2
+                       AND (revoked_at IS NOT NULL OR cancel_requested != 0)
+                       AND cleanup_confirmed = 0
+                     ORDER BY observed_at ASC
+                     LIMIT 256",
+                )
+                .map_err(|_| {
+                    AifmStoreError::Unavailable("prepare pending kill-switch ops failed".into())
+                })?;
+            let rows = stmt
+                .query_map(
+                    params![installation_id.to_string(), tenant_id.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|_| {
+                    AifmStoreError::Unavailable("query pending kill-switch ops failed".into())
+                })?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item.map_err(|_| {
+                    AifmStoreError::Unavailable("read pending kill-switch op failed".into())
+                })?);
+            }
+            out
+        };
+        let mut ops = Vec::with_capacity(op_ids.len());
+        for op_id in op_ids {
+            if let Some(row) = load_operation_tx(&tx, &op_id)? {
+                ops.push(row);
+            }
+        }
+        Ok(ops)
+    }
+
     /// Record a durable audit entry when a warm-pool virgin Pod candidate is admitted
     /// via HTTP, honestly tagging `attestation_source = caller_declared_unobserved` (AUD-GUARD-005).
     pub fn record_warm_pool_virgin_admission_audit(

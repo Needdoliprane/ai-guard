@@ -1012,9 +1012,11 @@ fn publish_oci_control_workflow_enforces_supply_chain_attestations_oat_and_scout
         "cache-from: type=gha,scope=ai-guard-control",
         "cache-to: type=gha,mode=max,scope=ai-guard-control",
         "provenance_predicate=%s",
+        "provenance_build_type=%s",
+        "sbom_predicate=%s",
+        "sbom_spdx_version=%s",
         "sbom_spdx_packages=%s",
-        "attestations_verified=true",
-        "scout_gate=pass",
+        "scout_gate=%s",
         "https://spdx.dev/Document",
         "https://slsa.dev/provenance/",
         "docker scout cves",
@@ -1391,7 +1393,7 @@ fn aud_guard_004_010_011_ci_sharding_and_oci_publish_gates_and_dynamic_receipts(
     );
 
     // AUD-GUARD-010: publish-oci-control.yaml must require green CI, protected refs,
-    // environment gate, and refuse silent overwrite of existing immutable tags.
+    // environment gate, and fail-closed collision checks (never swallowing non-404 errors).
     let pub_wf = workflow("publish-oci-control.yaml");
     for required in [
         "ci-gate:",
@@ -1399,7 +1401,11 @@ fn aud_guard_004_010_011_ci_sharding_and_oci_publish_gates_and_dynamic_receipts(
         "needs: [ci-gate]",
         "github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')",
         "environment: oci-publish",
+        "Protected environment: `oci-publish`",
         "Refuse overwrite of existing immutable GHCR tag",
+        "not found|manifest unknown|NAME_UNKNOWN|404",
+        "GHCR tag collision check failed closed",
+        "Docker Hub tag collision check failed closed",
         "refusing overwrite",
     ] {
         assert!(
@@ -1408,14 +1414,19 @@ fn aud_guard_004_010_011_ci_sharding_and_oci_publish_gates_and_dynamic_receipts(
         );
     }
 
-    // AUD-GUARD-011: publish-oci-control.yaml must inspect actual SLSA Provenance (attesting GITHUB_SHA)
-    // and SPDX SBOM package counts, with zero hardcoded provenance/attestation receipt strings.
+    // AUD-GUARD-011: publish-oci-control.yaml must inspect structured SLSA Provenance fields
+    // (never `tostring | contains`) and SPDX SBOM metadata, with zero hardcoded attestation constants.
     for required in [
         "--format '{{json .Provenance}}'",
-        "SLSA provenance does not attest GITHUB_SHA",
+        "vcs.revision",
+        "SLSA provenance vcs.revision does not match GITHUB_SHA",
+        "SLSA provenance missing structured buildType URL",
         "--format '{{json .SBOM}}'",
+        "SPDX SBOM missing valid spdxVersion",
         "SPDX SBOM contains zero packages",
         "printf 'provenance_predicate=%s\\n' \"$slsa_predicate_type\"",
+        "printf 'provenance_build_type=%s\\n' \"$slsa_build_type\"",
+        "printf 'sbom_spdx_version=%s\\n' \"$spdx_version\"",
         "printf 'sbom_spdx_packages=%s\\n' \"$spdx_package_count\"",
     ] {
         assert!(
@@ -1426,10 +1437,116 @@ fn aud_guard_004_010_011_ci_sharding_and_oci_publish_gates_and_dynamic_receipts(
     for forbidden in [
         "printf 'provenance=mode=max\\n'",
         "printf 'attestations=provenance-max,sbom-spdx\\n'",
+        "printf 'attestations_verified=true\\n'",
+        "tostring | contains($sha)",
+        "\"slsa-verified\"",
     ] {
         assert!(
             !pub_wf.contains(forbidden),
-            "publish-oci-control.yaml must not hardcode receipt attestation constant: {forbidden}"
+            "publish-oci-control.yaml must not contain forbidden constant/tautology: {forbidden}"
         );
     }
+}
+
+#[test]
+fn aud_guard_011_slsa_and_spdx_jq_filters_reject_wrong_revision_and_missing_fields() {
+    use std::io::Write;
+
+    let sha = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+    let wrong_sha = "ffffffffffffffffffffffffffffffffffffffff";
+    let slsa_filter = r#"
+        (if type == "object" and has("linux/amd64") then .["linux/amd64"] else . end)
+        | (if type == "object" and has("SLSA") then .SLSA else . end) as $p
+        | ($p.buildType // $p.buildDefinition.buildType // "") as $bt
+        | ($p.metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs.revision // null) as $vcs_rev
+        | ([($p.buildDefinition.resolvedDependencies // [])[] | (.digest.gitCommit // .digest.sha1 // empty)] | map(select(. == $sha)) | length > 0) as $slsa_v1_sha
+        | (($p.invocation.parameters.args["build-arg:AI_GUARD_BUILD_REVISION"] // "") == $sha and ($p.invocation.parameters.args["label:org.opencontainers.image.revision"] // "") == $sha) as $bk_args_sha
+        | if ($bt | startswith("https://")) | not then error("SLSA provenance missing structured buildType URL")
+          elif ($vcs_rev != null and $vcs_rev != $sha) then error("SLSA provenance vcs.revision does not match GITHUB_SHA")
+          elif ($vcs_rev == $sha or $slsa_v1_sha or $bk_args_sha) then $bt
+          else error("SLSA provenance does not attest GITHUB_SHA in structured revision fields")
+          end
+    "#;
+    let spdx_ver_filter = r#"
+        (if type == "object" and has("linux/amd64") then .["linux/amd64"] else . end)
+        | (if type == "object" and has("SPDX") then .SPDX else . end) as $s
+        | ($s.spdxVersion // "") as $ver
+        | if ($ver | startswith("SPDX-")) then $ver else error("SPDX SBOM missing valid spdxVersion") end
+    "#;
+
+    let run_jq = |filter: &str, payload: &str, with_sha: bool| -> bool {
+        let mut cmd = Command::new("jq");
+        cmd.arg("-er");
+        if with_sha {
+            cmd.args(["--arg", "sha", sha]);
+        }
+        cmd.arg(filter)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn jq");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap().status.success()
+    };
+
+    let slsa_cases = [
+        (
+            "valid_buildkit_v02_platform_wrapped",
+            format!(
+                r#"{{"linux/amd64":{{"SLSA":{{"buildType":"https://mobyproject.org/buildkit@v1","metadata":{{"https://mobyproject.org/buildkit@v1#metadata":{{"vcs":{{"revision":"{sha}"}}}}}}}}}}}}"#
+            ),
+            true,
+        ),
+        (
+            "valid_slsa_v1_resolved_dependencies",
+            format!(
+                r#"{{"SLSA":{{"buildDefinition":{{"buildType":"https://slsa.dev/provenance/v1","resolvedDependencies":[{{"uri":"git+https://github.com/Needdoliprane/ai-guard","digest":{{"gitCommit":"{sha}"}}}}]}}}}}}"#
+            ),
+            true,
+        ),
+        (
+            "reject_wrong_vcs_revision_even_if_args_match",
+            format!(
+                r#"{{"linux/amd64":{{"SLSA":{{"buildType":"https://mobyproject.org/buildkit@v1","invocation":{{"parameters":{{"args":{{"build-arg:AI_GUARD_BUILD_REVISION":"{sha}","label:org.opencontainers.image.revision":"{sha}"}}}}}},"metadata":{{"https://mobyproject.org/buildkit@v1#metadata":{{"vcs":{{"revision":"{wrong_sha}"}}}}}}}}}}}}"#
+            ),
+            false,
+        ),
+        (
+            "reject_sha_smuggled_in_unrelated_field",
+            format!(
+                r#"{{"SLSA":{{"buildType":"https://mobyproject.org/buildkit@v1","unrelated_comment":"contains {sha} as substring"}}}}"#
+            ),
+            false,
+        ),
+        (
+            "reject_missing_build_type",
+            format!(
+                r#"{{"SLSA":{{"metadata":{{"https://mobyproject.org/buildkit@v1#metadata":{{"vcs":{{"revision":"{sha}"}}}}}}}}}}"#
+            ),
+            false,
+        ),
+    ];
+    for (name, payload, expect_ok) in slsa_cases {
+        assert_eq!(
+            run_jq(slsa_filter, &payload, true),
+            expect_ok,
+            "SLSA jq fixture {name} failed"
+        );
+    }
+
+    assert!(run_jq(
+        spdx_ver_filter,
+        r#"{"linux/amd64":{"SPDX":{"spdxVersion":"SPDX-2.3","packages":[{"name":"agentsandbox"}]}}}"#,
+        false
+    ));
+    assert!(!run_jq(
+        spdx_ver_filter,
+        r#"{"linux/amd64":{"SPDX":{"packages":[{"name":"agentsandbox"}]}}}"#,
+        false
+    ));
 }

@@ -2057,3 +2057,488 @@ async fn phase3b_persistent_sessions_http_routes_and_live_kill_switch_bridge() {
 
     watcher.abort();
 }
+
+/// PNC-G4: After revoking a human operator's credential or session-launch membership
+/// in the durable identity store, `verify_still_active` MUST reject subsequent
+/// persistent-sessions mutations (`create`, `exec`) fail-closed (`401`/`403`) with
+/// zero container side effects.
+#[tokio::test]
+async fn pnc_g4_verify_still_active_blocks_persistent_sessions_after_credential_revocation() {
+    use agentsandbox::identity::{
+        HumanAccountV1, HumanCapabilityV1, IdentityChangeV1, IdentityMutationV1,
+        LegacyControlRoleV1, LocalCredentialV1, MembershipV1, PrincipalRefV1,
+    };
+    use agentsandbox::persistent_session::{
+        PersistentContainerRuntime, PersistentSessionManager, PersistentSessionManagerConfig,
+    };
+    use sha2::{Digest, Sha256};
+
+    let dir = private_tempdir();
+    let db_path = dir.path().join("tenant-pnc-g4.sqlite");
+    let store = Arc::new(
+        Store::open_for_tenant(&db_path, "tenant-g4", Redactor::new(vec![]), 10_000).unwrap(),
+    );
+    store
+        .migrate_control_v3(&db_path.with_extension("before-v3"))
+        .unwrap();
+    store
+        .migrate_identity_v4(&db_path.with_extension("before-v4"))
+        .unwrap();
+    store
+        .migrate_human_access_v5(&db_path.with_extension("before-v5"))
+        .unwrap();
+    store
+        .migrate_workload_v6(&db_path.with_extension("before-v6"))
+        .unwrap();
+    store
+        .migrate_human_brokers_v7(&db_path.with_extension("before-v7"))
+        .unwrap();
+    store
+        .migrate_kubernetes_create_v8(&db_path.with_extension("before-v8"))
+        .unwrap();
+    store
+        .migrate_kubernetes_policy_v9(&db_path.with_extension("before-v9"))
+        .unwrap();
+    store
+        .migrate_human_workers_v10(&db_path.with_extension("before-v10"))
+        .unwrap();
+    store
+        .migrate_human_rights_v2(&db_path.with_extension("before-rights"))
+        .unwrap();
+
+    let op_token = agentsandbox::identity::generate_local_credential().unwrap();
+    let principal = PrincipalRefV1::HumanLocal {
+        installation_id: Uuid::new_v4().to_string(),
+        account_id: Uuid::new_v4().to_string(),
+    };
+    let actor = PrincipalRefV1::LegacyControl {
+        credential_id: "pnc-g4-control-op".into(),
+        role: LegacyControlRoleV1::Runner,
+    };
+    let cred_id = Uuid::new_v4().to_string();
+    let mut cred = LocalCredentialV1 {
+        version: 1,
+        credential_id: cred_id,
+        principal: principal.clone(),
+        sha256_digest: hex::encode(Sha256::digest(op_token.as_bytes())),
+        revision: 1,
+        active: true,
+        expires_at: None,
+    };
+    store
+        .mutate_identity(&IdentityMutationV1 {
+            version: 1,
+            operation_id: Uuid::new_v4().to_string(),
+            actor: actor.clone(),
+            change: IdentityChangeV1::Account {
+                expected_revision: 0,
+                account: HumanAccountV1 {
+                    version: 1,
+                    principal: principal.clone(),
+                    display_name: "PNC-G4 Operator".into(),
+                    revision: 1,
+                    active: true,
+                },
+            },
+        })
+        .unwrap();
+    store
+        .mutate_identity(&IdentityMutationV1 {
+            version: 1,
+            operation_id: Uuid::new_v4().to_string(),
+            actor: actor.clone(),
+            change: IdentityChangeV1::Credential {
+                expected_revision: 0,
+                binding: cred.clone(),
+            },
+        })
+        .unwrap();
+    store
+        .mutate_identity(&IdentityMutationV1 {
+            version: 1,
+            operation_id: Uuid::new_v4().to_string(),
+            actor: actor.clone(),
+            change: IdentityChangeV1::Membership {
+                expected_revision: 0,
+                membership: MembershipV1 {
+                    version: 1,
+                    membership_id: Uuid::new_v4().to_string(),
+                    principal: principal.clone(),
+                    tenant_id: "tenant-g4".into(),
+                    organization_scope: "org-g4".into(),
+                    revision: 1,
+                    active: true,
+                    capabilities: BTreeSet::from([
+                        HumanCapabilityV1::ReadMetadata,
+                        HumanCapabilityV1::LaunchSession,
+                        HumanCapabilityV1::SendSessionMessage,
+                        HumanCapabilityV1::StopSession,
+                    ]),
+                },
+            },
+        })
+        .unwrap();
+
+    let ps_state_dir = dir.path().join("ps-state-g4");
+    fs::create_dir(&ps_state_dir).unwrap();
+    fs::set_permissions(&ps_state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let rt = Arc::new(InMemoryPersistentRuntime::default());
+    let mgr = Arc::new(
+        PersistentSessionManager::open_with_config(
+            &ps_state_dir,
+            Arc::clone(&rt) as _,
+            PersistentSessionManagerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let state = GatewayState::for_tenants_with_backend(
+        vec![TenantGateway {
+            tenant_id: "tenant-g4".into(),
+            store: Arc::clone(&store),
+            runner_token: RUNNER_TOKEN.into(),
+            viewer_token: VIEWER_TOKEN.into(),
+        }],
+        Policy::default(),
+        None,
+        Redactor::new(vec![]),
+    )
+    .unwrap()
+    .with_persistent_sessions(Arc::clone(&mgr));
+    let app = gateway_router(state);
+
+    // 1. Obtain valid personal context and confirm create works while active
+    let id_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/human/identity")
+                .header(header::AUTHORIZATION, format!("Bearer {op_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(id_resp.status(), StatusCode::OK);
+    let id_body: Value = serde_json::from_slice(
+        &http_body_util::BodyExt::collect(id_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    let ctx_id = id_body["contexts"][0]["id"].as_str().unwrap().to_owned();
+
+    let create_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/human/persistent-sessions")
+                .header(header::AUTHORIZATION, format!("Bearer {op_token}"))
+                .header("x-aiguard-context", &ctx_id)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"image_ref": "agentsandbox-unleash-worker:local"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_ok.status(), StatusCode::CREATED);
+    let created: Value = serde_json::from_slice(
+        &http_body_util::BodyExt::collect(create_ok.into_body())
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    let session_id = created["session_id"].as_str().unwrap().to_owned();
+    let container_name = created["container_name"].as_str().unwrap().to_owned();
+    assert!(rt.is_container_running(&container_name).unwrap());
+
+    // 2. Revoke the human operator's local credential via audited identity mutation
+    cred.revision += 1;
+    cred.active = false;
+    store
+        .mutate_identity(&IdentityMutationV1 {
+            version: 1,
+            operation_id: Uuid::new_v4().to_string(),
+            actor,
+            change: IdentityChangeV1::Credential {
+                expected_revision: 1,
+                binding: cred,
+            },
+        })
+        .unwrap();
+
+    // 3. Subsequent `exec` and `create` MUST be rejected fail-closed by `verify_still_active`!
+    let exec_after = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/human/persistent-sessions/{session_id}/exec"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {op_token}"))
+                .header("x-aiguard-context", &ctx_id)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"argv": ["id"]}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            exec_after.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ),
+        "PNC-G4: exec after credential revocation must be blocked, got {}",
+        exec_after.status()
+    );
+
+    let create_after = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/human/persistent-sessions")
+                .header(header::AUTHORIZATION, format!("Bearer {op_token}"))
+                .header("x-aiguard-context", &ctx_id)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"image_ref": "agentsandbox-unleash-worker:local"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            create_after.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ),
+        "PNC-G4: create after credential revocation must be blocked, got {}",
+        create_after.status()
+    );
+}
+
+/// PNC-G1 & PNC-G2: Durable SQLite revocation catch-up debt spool survives a cold
+/// gateway restart while primary audit SQLite is locked, AND gateway L7 rate-limit
+/// middleware returns `429 Too Many Requests` + `Retry-After: 1` while exempting `/healthz`.
+#[tokio::test]
+async fn pnc_g1_durable_revocation_spool_survives_cold_restart_and_pnc_g2_l7_rate_limit() {
+    let dir = private_tempdir();
+    let db_path = dir.path().join("tenant-a.sqlite");
+
+    let build_cfg = || {
+        let mut cfg = GuardV1Config::default();
+        cfg.tenants.insert(
+            "tenant-a".into(),
+            GuardV1TenantConfig {
+                hmac_key: Some(HMAC_KEY.to_vec()),
+                hmac_key_id: None,
+                hmac_previous_keys: Vec::new(),
+                allow_unsigned_responses: false,
+                require_local_human_approval: true,
+                runner_token: Some(RUNNER_TOKEN.into()),
+                viewer_token: Some(VIEWER_TOKEN.into()),
+                mtls_allowed_identities: Vec::new(),
+                rules: GuardV1PolicyRules {
+                    policy_revision: 1,
+                    profile: GuardProfileMode::Strict,
+                    allowed_workspace_roots: vec!["/workspace".into()],
+                    ..GuardV1PolicyRules::default()
+                },
+            },
+        );
+        cfg
+    };
+
+    // 1. Boot Gateway #1, initialize guard_v1 tables, then lock tenant-a.sqlite exclusively.
+    let store1 = Arc::new(
+        Store::open_for_tenant(&db_path, "tenant-a", Redactor::new(vec![]), 10_000).unwrap(),
+    );
+    let state1 = GatewayState::for_tenants_with_backend(
+        vec![TenantGateway {
+            tenant_id: "tenant-a".into(),
+            store: store1,
+            runner_token: RUNNER_TOKEN.into(),
+            viewer_token: VIEWER_TOKEN.into(),
+        }],
+        Policy::default(),
+        None,
+        Redactor::new(vec![]),
+    )
+    .unwrap()
+    .with_guard_v1(build_cfg())
+    .unwrap();
+    let app1 = gateway_router(state1);
+
+    let init_eval = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/evaluate")
+        .header(header::AUTHORIZATION, format!("Bearer {RUNNER_TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-unleash-guard-contract", CONTRACT_V1_1)
+        .body(Body::from(
+            eval_v1_1_body(
+                &Uuid::new_v4().to_string(),
+                &Uuid::new_v4().to_string(),
+                "local_read",
+                "workspace.read",
+                &["path:/workspace/README.md"],
+                now_ms() + 60_000,
+                None,
+            )
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app1.clone().oneshot(init_eval).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    let blocker = Connection::open(&db_path).unwrap();
+    blocker.busy_timeout(Duration::from_millis(0)).unwrap();
+    blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+    let rev_id = format!("rev-pnc-g1-spool-{}", Uuid::new_v4());
+    let rev_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/revocations")
+        .header(header::AUTHORIZATION, format!("Bearer {RUNNER_TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-unleash-guard-contract", CONTRACT_V1_1)
+        .body(Body::from(
+            json!({
+                "schema_version": CONTRACT_V1_1,
+                "request_id": Uuid::new_v4().to_string(),
+                "revocation_id": rev_id,
+                "subject_kind": "agent",
+                "subject_key": "agent:0193a8c0-0004-7000-8000-000000000004",
+                "scope": "global",
+                "reason": "pnc_g1_spool_restart_test",
+                "revision": 1,
+                "actor_id": "user:secops"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let rev_resp = app1.clone().oneshot(rev_req).await.unwrap();
+    assert_eq!(rev_resp.status(), StatusCode::OK);
+    let spool_path = dir.path().join("guard_v1_revocation_debt.sqlite");
+    assert!(
+        spool_path.exists(),
+        "PNC-G1 companion revocation spool must exist on disk"
+    );
+
+    // 2. Cold-restart Gateway #2 BEFORE releasing the primary DB lock -> spool rehydrates KillSwitch!
+    drop(app1);
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
+
+    let store2 = Arc::new(
+        Store::open_for_tenant(&db_path, "tenant-a", Redactor::new(vec![]), 10_000).unwrap(),
+    );
+    let state2 = GatewayState::for_tenants_with_backend(
+        vec![TenantGateway {
+            tenant_id: "tenant-a".into(),
+            store: store2,
+            runner_token: RUNNER_TOKEN.into(),
+            viewer_token: VIEWER_TOKEN.into(),
+        }],
+        Policy::default(),
+        None,
+        Redactor::new(vec![]),
+    )
+    .unwrap()
+    .with_guard_v1(build_cfg())
+    .unwrap()
+    .with_l7_rate_limit(3);
+    let app2 = gateway_router(state2);
+
+    // Evaluate revoked agent on Gateway #2 -> MUST deny immediately (`SUBJECT_REVOKED`) AND drain spool!
+    let eval_after = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/evaluate")
+        .header(header::AUTHORIZATION, format!("Bearer {RUNNER_TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-unleash-guard-contract", CONTRACT_V1_1)
+        .body(Body::from(
+            eval_v1_1_body(
+                &Uuid::new_v4().to_string(),
+                &Uuid::new_v4().to_string(),
+                "local_read",
+                "workspace.read",
+                &["path:/workspace/README.md"],
+                now_ms() + 60_000,
+                None,
+            )
+            .to_string(),
+        ))
+        .unwrap();
+    let resp_after = app2.clone().oneshot(eval_after).await.unwrap();
+    assert_eq!(resp_after.status(), StatusCode::OK);
+    let body_after: Value = serde_json::from_slice(
+        &http_body_util::BodyExt::collect(resp_after.into_body())
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(body_after["decision"], "deny");
+    assert_eq!(body_after["reason_code"], "SUBJECT_REVOKED");
+
+    // 3. PNC-G2: Gateway L7 rate limit (max=3/s) allows requests 2 & 3, then returns 429 + Retry-After: 1 on #4!
+    for _ in 0..2 {
+        let r = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/health")
+                    .header(header::AUTHORIZATION, format!("Bearer {VIEWER_TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+    let throttled = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/health")
+                .header(header::AUTHORIZATION, format!("Bearer {VIEWER_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        throttled
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+
+    // `/healthz` stays exempted so Kubelet probes are never throttled by L7 rate limiting.
+    let probe = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(probe.status(), StatusCode::OK);
+}

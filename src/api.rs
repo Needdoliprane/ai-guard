@@ -304,6 +304,75 @@ impl TenantState {
     }
 }
 
+const DEFAULT_GATEWAY_L7_RPS: u32 = 4_000;
+const MAX_L7_RATE_BUCKETS: usize = 16_384;
+
+/// PNC-G2: Bounded per-client-IP L7 rate limiter for gateway HTTP surfaces.
+/// Uses socket peer IP (`ConnectInfo<SocketAddr>`) when present, never spoofable
+/// `X-Forwarded-For` headers, and returns `429 Too Many Requests` + `Retry-After: 1`.
+pub(super) struct L7RateLimiter {
+    max_per_second: u32,
+    buckets: Mutex<std::collections::HashMap<String, (Instant, u32)>>,
+}
+
+impl L7RateLimiter {
+    fn new(max_per_second: u32) -> Self {
+        Self {
+            max_per_second: max_per_second.max(1),
+            buckets: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn check(&self, key: &str) -> bool {
+        let now = Instant::now();
+        let Ok(mut guard) = self.buckets.lock() else {
+            return false;
+        };
+        if guard.len() >= MAX_L7_RATE_BUCKETS && !guard.contains_key(key) {
+            guard.retain(|_, (started, _)| now.duration_since(*started) < Duration::from_secs(1));
+            if guard.len() >= MAX_L7_RATE_BUCKETS {
+                return false;
+            }
+        }
+        let entry = guard.entry(key.to_owned()).or_insert((now, 0));
+        if now.duration_since(entry.0) >= Duration::from_secs(1) {
+            *entry = (now, 1);
+            return true;
+        }
+        if entry.1 >= self.max_per_second {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+}
+
+async fn l7_rate_limit_middleware(
+    State(state): State<GatewayState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if request.uri().path() == "/healthz" {
+        return next.run(request).await;
+    }
+    let key = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+        .unwrap_or_else(|| "local".to_owned());
+    if !state.l7_rate_limiter.check(&key) {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": "rate_limited"})),
+        )
+            .into_response();
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return resp;
+    }
+    next.run(request).await
+}
+
 #[derive(Clone)]
 pub struct GatewayState {
     tenants: Arc<Vec<TenantState>>,
@@ -324,6 +393,7 @@ pub struct GatewayState {
     explicit_deployment_mode: Option<crate::build_identity::DeploymentMode>,
     ai_assistant: Option<Arc<ai_assistant::AiAssistantClient>>,
     configured_worker_images: Arc<Vec<String>>,
+    l7_rate_limiter: Arc<L7RateLimiter>,
 }
 impl GatewayState {
     #[cfg(test)]
@@ -533,6 +603,9 @@ impl GatewayState {
                     );
                 }
                 runtime.hydrate_consumed_approvals(&tenant.tenant_id, consumed);
+                if let Some(dir) = store.sqlite_dir() {
+                    runtime.hydrate_revocation_debt_spool(tenant_index, &tenant.tenant_id, dir);
+                }
             }
         }
         if !secrets.is_empty() {
@@ -559,6 +632,12 @@ impl GatewayState {
     /// Explicitly pin the adaptive deployment profile (`local_compose`, `enterprise`, `kubernetes`).
     pub fn with_deployment_mode(mut self, mode: crate::build_identity::DeploymentMode) -> Self {
         self.explicit_deployment_mode = Some(mode);
+        self
+    }
+
+    /// PNC-G2: Override the per-client-IP L7 request-per-second ceiling on the gateway.
+    pub fn with_l7_rate_limit(mut self, max_per_second: u32) -> Self {
+        self.l7_rate_limiter = Arc::new(L7RateLimiter::new(max_per_second));
         self
     }
 
@@ -858,6 +937,7 @@ impl GatewayState {
                     explicit_deployment_mode: None,
                     ai_assistant: None,
                     configured_worker_images: Arc::new(Vec::new()),
+                    l7_rate_limiter: Arc::new(L7RateLimiter::new(DEFAULT_GATEWAY_L7_RPS)),
                 };
             }
         };
@@ -901,6 +981,7 @@ impl GatewayState {
             explicit_deployment_mode: None,
             ai_assistant: None,
             configured_worker_images: Arc::new(Vec::new()),
+            l7_rate_limiter: Arc::new(L7RateLimiter::new(DEFAULT_GATEWAY_L7_RPS)),
         }
     }
     /// Non-production test harness constructor (legacy shared runner/viewer tokens).
@@ -1025,6 +1106,7 @@ impl GatewayState {
             explicit_deployment_mode: None,
             ai_assistant: None,
             configured_worker_images: Arc::new(Vec::new()),
+            l7_rate_limiter: Arc::new(L7RateLimiter::new(DEFAULT_GATEWAY_L7_RPS)),
         })
     }
     fn control_binding(
@@ -1469,7 +1551,11 @@ impl crate::persistent_session::PersistentRevocationSource for GatewayPersistent
 /// the dedicated listener use the same tenant-owned admission capacity.
 pub fn gateway_router(state: GatewayState) -> Router {
     gateway_base_router(state.clone())
-        .nest("/control", control_transport::nested_router(state))
+        .nest("/control", control_transport::nested_router(state.clone()))
+        .layer(middleware::from_fn_with_state(
+            state,
+            l7_rate_limit_middleware,
+        ))
         .layer(middleware::from_fn(|req, next| {
             crate::observability::http_observability_middleware(
                 crate::observability::SERVICE_GATEWAY,
@@ -1516,6 +1602,10 @@ pub fn gateway_interconnect_router(state: GatewayState) -> Router {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             gateway_security_headers,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            l7_rate_limit_middleware,
         ))
         .layer(middleware::from_fn(|req, next| {
             crate::observability::http_observability_middleware(

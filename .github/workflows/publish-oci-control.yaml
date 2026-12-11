@@ -3,7 +3,9 @@
 # SLSA provenance (mode=max), SPDX SBOM attestations, and blocking CVE gates.
 #
 # GitHub Actions configuration:
-#   Secrets (optional; both required together to enable Docker Hub publish):
+#   Protected environment: `oci-publish` (restricted to `main` and `v*` refs).
+#   Environment secrets (`oci-publish`, optional; both Docker Hub secrets required
+#   together to enable Docker Hub publish):
 #     - DOCKERHUB_USERNAME: Docker Hub account name. MUST be `dolicorp` (matching
 #       DOCKERHUB_NAMESPACE) when DOCKERHUB_TOKEN is an Organization Access Token
 #       (`dckr_oat_*`).
@@ -298,8 +300,21 @@ jobs:
           IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
         run: |
           set -euo pipefail
-          if existing_digest=$(docker buildx imagetools inspect "${IMAGE_REF}" --format '{{.Manifest.Digest}}' 2>/dev/null) && [[ -n "${existing_digest}" ]]; then
+          # AUD-GUARD-010: Fail closed on tag collision AND on registry/auth/network errors;
+          # only an explicit not-found / manifest-unknown response proves the tag is unused.
+          err_file=$(mktemp "$RUNNER_TEMP/ghcr-inspect-err.XXXXXX")
+          trap 'rm -f "$err_file"' EXIT
+          set +e
+          existing_digest=$(docker buildx imagetools inspect "${IMAGE_REF}" --format '{{.Manifest.Digest}}' 2>"$err_file")
+          rc=$?
+          set -e
+          if [[ "$rc" -eq 0 ]]; then
             echo "ERROR: immutable tag ${IMAGE_REF} already exists on GHCR (${existing_digest}); refusing silent overwrite." >&2
+            exit 1
+          fi
+          if ! grep -Eiq 'not found|manifest unknown|NAME_UNKNOWN|404' "$err_file"; then
+            echo "ERROR: GHCR tag collision check failed closed (rc=${rc}); registry error is not a confirmed 404:" >&2
+            cat "$err_file" >&2
             exit 1
           fi
 
@@ -351,17 +366,32 @@ jobs:
             [.layers[] | select(.mediaType == "application/vnd.in-toto+json" and ((.annotations["in-toto.io/predicate-type"] // "") | startswith("https://slsa.dev/provenance/"))) | .annotations["in-toto.io/predicate-type"]]
             | if length >= 1 then .[0] else error("missing SLSA provenance layer") end
           ')
-          # AUD-GUARD-011: Inspect actual SLSA provenance & SPDX SBOM predicates from the published
-          # OCI index rather than trusting workflow inputs or hardcoded receipt strings.
+          # AUD-GUARD-011: Strictly verify structured SLSA provenance fields (never `tostring | contains`)
+          # and SPDX SBOM metadata directly from the published OCI index.
           prov_json=$(docker buildx imagetools inspect "${repo_digest}" --format '{{json .Provenance}}')
           slsa_build_type=$(printf '%s' "$prov_json" | jq -er --arg sha "$GITHUB_SHA" '
-            (if type == "object" and has("SLSA") then .SLSA else . end) as $p
-            | ($p | tostring | contains($sha)) as $has_sha
-            | if $has_sha then ($p.buildType // "slsa-verified") else error("SLSA provenance does not attest GITHUB_SHA") end
+            (if type == "object" and has("linux/amd64") then .["linux/amd64"] else . end)
+            | (if type == "object" and has("SLSA") then .SLSA else . end) as $p
+            | ($p.buildType // $p.buildDefinition.buildType // "") as $bt
+            | ($p.metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs.revision // null) as $vcs_rev
+            | ([($p.buildDefinition.resolvedDependencies // [])[] | (.digest.gitCommit // .digest.sha1 // empty)] | map(select(. == $sha)) | length > 0) as $slsa_v1_sha
+            | (($p.invocation.parameters.args["build-arg:AI_GUARD_BUILD_REVISION"] // "") == $sha and ($p.invocation.parameters.args["label:org.opencontainers.image.revision"] // "") == $sha) as $bk_args_sha
+            | if ($bt | startswith("https://")) | not then error("SLSA provenance missing structured buildType URL")
+              elif ($vcs_rev != null and $vcs_rev != $sha) then error("SLSA provenance vcs.revision does not match GITHUB_SHA")
+              elif ($vcs_rev == $sha or $slsa_v1_sha or $bk_args_sha) then $bt
+              else error("SLSA provenance does not attest GITHUB_SHA in structured revision fields")
+              end
           ')
           sbom_json=$(docker buildx imagetools inspect "${repo_digest}" --format '{{json .SBOM}}')
+          spdx_version=$(printf '%s' "$sbom_json" | jq -er '
+            (if type == "object" and has("linux/amd64") then .["linux/amd64"] else . end)
+            | (if type == "object" and has("SPDX") then .SPDX else . end) as $s
+            | ($s.spdxVersion // "") as $ver
+            | if ($ver | startswith("SPDX-")) then $ver else error("SPDX SBOM missing valid spdxVersion") end
+          ')
           spdx_package_count=$(printf '%s' "$sbom_json" | jq -er '
-            (if type == "object" and has("SPDX") then .SPDX else . end) as $s
+            (if type == "object" and has("linux/amd64") then .["linux/amd64"] else . end)
+            | (if type == "object" and has("SPDX") then .SPDX else . end) as $s
             | ($s.packages // []) | length
             | if . >= 1 then . else error("SPDX SBOM contains zero packages") end
           ')
@@ -374,7 +404,9 @@ jobs:
             printf 'amd64_manifest_digest=%s\n' "$amd64_manifest_digest"
             printf 'attestation_digest=%s\n' "$attestation_digest"
             printf 'slsa_predicate_type=%s\n' "$slsa_predicate_type"
+            printf 'slsa_build_type=%s\n' "$slsa_build_type"
             printf 'spdx_predicate_type=%s\n' "$spdx_predicate_type"
+            printf 'spdx_version=%s\n' "$spdx_version"
             printf 'spdx_package_count=%s\n' "$spdx_package_count"
           } >>"$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/receipt"
@@ -385,8 +417,8 @@ jobs:
             printf 'provenance_predicate=%s\n' "$slsa_predicate_type"
             printf 'provenance_build_type=%s\n' "$slsa_build_type"
             printf 'sbom_predicate=%s\n' "$spdx_predicate_type"
+            printf 'sbom_spdx_version=%s\n' "$spdx_version"
             printf 'sbom_spdx_packages=%s\n' "$spdx_package_count"
-            printf 'attestations_verified=true\n'
             printf 'cve_gate=pass\n'
             printf 'cve_scanner=%s\n' "$CVE_SCANNER"
             printf 'image_ref=%s\n' "$IMAGE_REF"
@@ -436,11 +468,25 @@ jobs:
             exit 1
           }
 
-          # AUD-GUARD-010: Refuse silent overwrite of an existing immutable Docker Hub tag with a different digest.
-          if existing_dh=$(docker buildx imagetools inspect "${DOCKERHUB_REF}" --format '{{.Manifest.Digest}}' 2>/dev/null) && [[ -n "${existing_dh}" && "${existing_dh}" != "${INDEX_DIGEST}" ]]; then
-            echo "ERROR: immutable Docker Hub tag ${DOCKERHUB_REF} already points to ${existing_dh} != ${INDEX_DIGEST}; refusing overwrite." >&2
+          # AUD-GUARD-010: Fail closed on Docker Hub tag collision AND on registry/auth/network errors.
+          dh_err=$(mktemp "$RUNNER_TEMP/dh-inspect-err.XXXXXX")
+          set +e
+          existing_dh=$(docker buildx imagetools inspect "${DOCKERHUB_REF}" --format '{{.Manifest.Digest}}' 2>"$dh_err")
+          dh_rc=$?
+          set -e
+          if [[ "$dh_rc" -eq 0 ]]; then
+            if [[ -n "${existing_dh}" && "${existing_dh}" != "${INDEX_DIGEST}" ]]; then
+              rm -f "$dh_err"
+              echo "ERROR: immutable Docker Hub tag ${DOCKERHUB_REF} already points to ${existing_dh} != ${INDEX_DIGEST}; refusing overwrite." >&2
+              exit 1
+            fi
+          elif ! grep -Eiq 'not found|manifest unknown|NAME_UNKNOWN|404' "$dh_err"; then
+            echo "ERROR: Docker Hub tag collision check failed closed (rc=${dh_rc}); registry error is not a confirmed 404:" >&2
+            cat "$dh_err" >&2
+            rm -f "$dh_err"
             exit 1
           fi
+          rm -f "$dh_err"
 
           docker buildx imagetools create --tag "${DOCKERHUB_REF}" "${IMAGE_REPO}@${INDEX_DIGEST}"
 

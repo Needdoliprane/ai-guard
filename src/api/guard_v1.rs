@@ -102,6 +102,32 @@ struct PendingRevocationDebt {
 }
 
 const MAX_PENDING_REVOCATION_DEBT_PER_TENANT: usize = 1024;
+const REVOCATION_DEBT_SPOOL_FILE: &str = "guard_v1_revocation_debt.sqlite";
+
+fn open_revocation_debt_spool(dir: &std::path::Path) -> anyhow::Result<rusqlite::Connection> {
+    let path = dir.join(REVOCATION_DEBT_SPOOL_FILE);
+    let conn = rusqlite::Connection::open(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    conn.busy_timeout(Duration::from_secs(2))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = FULL;
+         PRAGMA trusted_schema = OFF;
+         CREATE TABLE IF NOT EXISTS pending_revocation_debt (
+             tenant_id TEXT NOT NULL,
+             revocation_id TEXT NOT NULL,
+             request_json TEXT NOT NULL,
+             request_hash TEXT NOT NULL,
+             revoked_at_ms INTEGER NOT NULL,
+             PRIMARY KEY (tenant_id, revocation_id)
+         );",
+    )?;
+    Ok(conn)
+}
 
 /// Runtime state for `/v1/*` GuardPort endpoints inside `GatewayState`.
 #[derive(Default)]
@@ -112,9 +138,12 @@ pub(super) struct GuardV1Runtime {
     rates: Mutex<HashMap<String, (Instant, u32)>>,
     kill_switch: Arc<KillSwitchCoordinator>,
     consumed_approvals: Mutex<HashMap<(String, String), String>>,
-    /// PNC-G1: Per-tenant bounded revocation catch-up debt so one tenant flooding
-    /// revocations under an audit outage can NEVER evict another tenant's debt.
+    /// PNC-G1: Per-tenant bounded revocation catch-up debt backed by a companion
+    /// SQLite spool (`guard_v1_revocation_debt.sqlite`) so revocations during a
+    /// primary audit outage survive cold gateway restarts and NEVER silently evict.
     pending_revocation_debt: Mutex<HashMap<String, Vec<PendingRevocationDebt>>>,
+    revocation_debt_spool_dirs: Mutex<HashMap<String, std::path::PathBuf>>,
+    revocation_debt_saturated: Mutex<std::collections::HashSet<String>>,
 }
 
 impl GuardV1Runtime {
@@ -176,10 +205,123 @@ impl GuardV1Runtime {
             kill_switch,
             consumed_approvals: Mutex::new(HashMap::new()),
             pending_revocation_debt: Mutex::new(HashMap::new()),
+            revocation_debt_spool_dirs: Mutex::new(HashMap::new()),
+            revocation_debt_saturated: Mutex::new(std::collections::HashSet::new()),
         })
     }
 
+    /// PNC-G1: Register a tenant's SQLite directory for durable catch-up spooling
+    /// and rehydrate any persisted revocation debt across cold gateway restarts.
+    pub(super) fn hydrate_revocation_debt_spool(
+        &self,
+        tenant_index: usize,
+        tenant_id: &str,
+        dir: std::path::PathBuf,
+    ) {
+        if let Ok(mut dirs) = self.revocation_debt_spool_dirs.lock() {
+            dirs.insert(tenant_id.to_owned(), dir.clone());
+        }
+        let spool_path = dir.join(REVOCATION_DEBT_SPOOL_FILE);
+        if !spool_path.exists() {
+            return;
+        }
+        let Ok(conn) = open_revocation_debt_spool(&dir) else {
+            return;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT request_json, request_hash, revoked_at_ms
+             FROM pending_revocation_debt
+             WHERE tenant_id = ?1
+             ORDER BY revoked_at_ms ASC",
+        ) else {
+            return;
+        };
+        let Ok(rows) = stmt.query_map(rusqlite::params![tenant_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        }) else {
+            return;
+        };
+        for item in rows.flatten() {
+            let (req_json, request_hash, revoked_at_ms) = item;
+            let Ok(req) = serde_json::from_str::<GuardRevocationRequestV1>(&req_json) else {
+                continue;
+            };
+            let debt = PendingRevocationDebt {
+                tenant_index,
+                tenant_id: tenant_id.to_owned(),
+                req,
+                request_hash,
+                revoked_at_ms,
+            };
+            let synthetic = synthetic_revocation_from_debt(&debt);
+            hydrate_kill_switch_from_revocation(&self.kill_switch, tenant_id, &synthetic);
+            if let Ok(mut guard) = self.pending_revocation_debt.lock() {
+                let queue = guard.entry(tenant_id.to_owned()).or_default();
+                if !queue
+                    .iter()
+                    .any(|e| e.req.revocation_id == debt.req.revocation_id)
+                {
+                    if queue.len() < MAX_PENDING_REVOCATION_DEBT_PER_TENANT {
+                        queue.push(debt);
+                    } else if let Ok(mut sat) = self.revocation_debt_saturated.lock() {
+                        sat.insert(tenant_id.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    fn persist_revocation_debt_row(&self, debt: &PendingRevocationDebt) {
+        let dir = self
+            .revocation_debt_spool_dirs
+            .lock()
+            .ok()
+            .and_then(|dirs| dirs.get(&debt.tenant_id).cloned());
+        let Some(dir) = dir else {
+            return;
+        };
+        let Ok(req_json) = serde_json::to_string(&debt.req) else {
+            return;
+        };
+        if let Ok(conn) = open_revocation_debt_spool(&dir) {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO pending_revocation_debt (
+                    tenant_id, revocation_id, request_json, request_hash, revoked_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    debt.tenant_id,
+                    debt.req.revocation_id,
+                    req_json,
+                    debt.request_hash,
+                    debt.revoked_at_ms,
+                ],
+            );
+        }
+    }
+
+    fn clear_persisted_revocation_debt(&self, tenant_id: &str, revocation_id: &str) {
+        let dir = self
+            .revocation_debt_spool_dirs
+            .lock()
+            .ok()
+            .and_then(|dirs| dirs.get(tenant_id).cloned());
+        let Some(dir) = dir else {
+            return;
+        };
+        if let Ok(conn) = open_revocation_debt_spool(&dir) {
+            let _ = conn.execute(
+                "DELETE FROM pending_revocation_debt WHERE tenant_id = ?1 AND revocation_id = ?2",
+                rusqlite::params![tenant_id, revocation_id],
+            );
+        }
+    }
+
     fn enqueue_revocation_debt(&self, debt: PendingRevocationDebt) {
+        self.persist_revocation_debt_row(&debt);
         if let Ok(mut guard) = self.pending_revocation_debt.lock() {
             let queue = guard.entry(debt.tenant_id.clone()).or_default();
             if queue
@@ -189,16 +331,28 @@ impl GuardV1Runtime {
                 return;
             }
             if queue.len() >= MAX_PENDING_REVOCATION_DEBT_PER_TENANT {
-                queue.remove(0);
+                // PNC-G1: NEVER silently evict an older pending revocation!
+                // The row is already durably persisted in `guard_v1_revocation_debt.sqlite`;
+                // mark the tenant saturated so `/v1/health` stays degraded until drained.
+                if let Ok(mut sat) = self.revocation_debt_saturated.lock() {
+                    sat.insert(debt.tenant_id.clone());
+                }
+                return;
             }
             queue.push(debt);
         }
     }
 
     fn has_pending_revocation_debt(&self, tenant_id: &str) -> bool {
-        self.pending_revocation_debt
+        let in_mem = self
+            .pending_revocation_debt
             .lock()
-            .is_ok_and(|guard| guard.get(tenant_id).is_some_and(|q| !q.is_empty()))
+            .is_ok_and(|guard| guard.get(tenant_id).is_some_and(|q| !q.is_empty()));
+        let saturated = self
+            .revocation_debt_saturated
+            .lock()
+            .is_ok_and(|sat| sat.contains(tenant_id));
+        in_mem || saturated
     }
 
     fn take_revocation_debt_for_tenant(&self, tenant_id: &str) -> Vec<PendingRevocationDebt> {
@@ -2896,7 +3050,11 @@ async fn flush_pending_revocation_debt(state: &GatewayState, tenant_id: &str) {
         })
         .await;
         match res {
-            Ok(Ok(_)) => {}
+            Ok(Ok(_)) => {
+                state
+                    .guard_v1
+                    .clear_persisted_revocation_debt(&debt.tenant_id, &debt.req.revocation_id);
+            }
             Ok(Err(_)) | Err(_) => {
                 eprintln!(
                     "guard_v1 revocation catch-up audit write still unavailable for tenant={} revocation_id={}; re-queued",

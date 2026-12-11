@@ -1,0 +1,78 @@
+# PNC-G8: Periodic audit anchor rotation CronJob (`ai-guard-audit-checkpoint advance-anchor`).
+# Opt-in Kustomize component requiring a dedicated external anchor volume/Secret (`ai-guard-audit-anchor`)
+# separated from the primary gateway SQLite volume so anchor verification survives primary volume tampering.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: audit-anchor-advance
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: audit-anchor
+spec:
+  schedule: "0 */6 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 120
+      template:
+        metadata:
+          labels:
+            app: audit-anchor-advance
+            app.kubernetes.io/name: ai-guard
+            app.kubernetes.io/component: audit-anchor
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: audit-anchor-advance
+              image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
+              imagePullPolicy: IfNotPresent
+              command:
+                - "ai-guard-audit-checkpoint"
+                - "advance-anchor"
+                - "--state-dir"
+                - "/data/installation"
+                - "--anchor-dir"
+                - "/var/lib/ai-guard-anchor"
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: "50m"
+                  memory: "64Mi"
+                limits:
+                  cpu: "250m"
+                  memory: "128Mi"
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+                  subPath: private
+                  readOnly: true
+                - name: audit-anchor
+                  mountPath: /var/lib/ai-guard-anchor
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: gateway-data
+            - name: audit-anchor
+              persistentVolumeClaim:
+                claimName: ai-guard-audit-anchor
+            - name: tmp
+              emptyDir:
+                sizeLimit: 16Mi

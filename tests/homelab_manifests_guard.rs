@@ -162,7 +162,28 @@ fn every_gateway_service_port_has_a_listener_and_is_allowed() {
     ] {
         assert!(
             ic_netpol.contains(required),
-            "mtls-networkpolicy.yaml missing required rule token: {required}"
+            "mtls-networkpolicy.yaml missing required ingress rule: {required}"
+        );
+    }
+
+    // 5. PNC-G8: Audit anchor rotation CronJob component must be PSS restricted and invoke advance-anchor.
+    let anchor_cj = read_manifest(
+        "deploy/kubernetes/homelab/components/audit-anchor-cronjob/audit-anchor-cronjob.yaml",
+    );
+    for required in [
+        "kind: CronJob",
+        "ai-guard-audit-checkpoint",
+        "advance-anchor",
+        "automountServiceAccountToken: false",
+        "runAsNonRoot: true",
+        "readOnlyRootFilesystem: true",
+        "allowPrivilegeEscalation: false",
+        "drop: [\"ALL\"]",
+        "ai-guard-audit-anchor",
+    ] {
+        assert!(
+            anchor_cj.contains(required),
+            "audit-anchor-cronjob.yaml missing required PNC-G8 setting: {required}"
         );
     }
 }

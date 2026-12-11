@@ -3148,6 +3148,13 @@ impl AifmService {
             } if *tenant_id == my_tenant => {
                 wp.terminate_pods_for_mission(self.tenant_id, *mission_id, now_ms)
             }
+            KillSwitchScope::WorkerEgress {
+                tenant_id,
+                worker_id,
+                ..
+            } if *tenant_id == my_tenant && !worker_id.is_empty() => wp
+                .terminate_pod_by_uid(self.tenant_id, worker_id, now_ms)
+                .map(|_| Vec::new()),
             _ => return,
         };
         if let Err(err) = res {
@@ -3306,6 +3313,29 @@ impl AifmService {
             report.cleanup_confirmed &= sub.cleanup_confirmed;
         }
         Ok(report)
+    }
+
+    /// PNC-G5: Reconcile and retry Kubernetes Job deletion for every durably revoked/cancelled
+    /// mission operation whose cleanup was previously unconfirmed (e.g. during a transient K8s
+    /// API outage when the kill-switch fired).
+    pub async fn reconcile_pending_kill_switch_deletions(
+        &self,
+        actor_id: &str,
+    ) -> std::result::Result<KillSwitchMissionReport, AifmServiceError> {
+        let pending = self
+            .store
+            .list_pending_kill_switch_operations(self.installation_id, self.tenant_id)?;
+        if pending.is_empty() {
+            return Ok(KillSwitchMissionReport {
+                cleanup_confirmed: true,
+                ..Default::default()
+            });
+        }
+        let mut mission_ids: Vec<Uuid> = pending.iter().map(|r| r.mission_id).collect();
+        mission_ids.sort();
+        mission_ids.dedup();
+        self.kill_switch_delete_operations(mission_ids, pending, actor_id)
+            .await
     }
 
     async fn kill_switch_delete_operations(

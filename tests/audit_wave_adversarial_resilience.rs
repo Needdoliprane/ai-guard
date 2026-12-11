@@ -4408,3 +4408,139 @@ async fn aud_guard_003_and_005_closure_mandatory_egress_policy_mission_kind_and_
         "durable audit payload must tag caller_declared_unobserved: {payload}"
     );
 }
+
+#[tokio::test]
+async fn pnc_g5_kill_switch_reconciles_after_k8s_outage_and_matches_warm_pool_pod_uid() {
+    let h = RestartableLot2Harness::create(4, default_guard_rules());
+    let mission_id = Uuid::new_v4();
+    let (_op_id, obs) = h.submit_mission(mission_id).await;
+    assert_eq!(h.k8s.live_job_count(), 1);
+
+    // 1. Simulate a Kubernetes API deletion outage while the live kill-switch fires!
+    h.k8s.set_fail_delete(true);
+    let report_outage = h
+        .aifm
+        .kill_switch_revoke_mission(mission_id, "rev-pnc-g5-outage", "secops", "k8s_outage_kill")
+        .await
+        .expect("kill_switch_revoke_mission must succeed durably even when K8s delete fails");
+    assert!(
+        !report_outage.cleanup_confirmed,
+        "cleanup_confirmed must be false while K8s deletion failed"
+    );
+    assert_eq!(
+        h.k8s.live_job_count(),
+        1,
+        "Job still exists on K8s until outage resolves"
+    );
+    let pending_before = h
+        .aifm
+        .store()
+        .list_pending_kill_switch_operations(h.installation_id, h.tenant_a_uuid)
+        .unwrap();
+    assert_eq!(pending_before.len(), 1);
+    assert!(!pending_before[0].accepted, "admission revoked immediately");
+
+    // 2. K8s recovers -> reconcile_pending_kill_switch_deletions retries & confirms cleanup!
+    h.k8s.set_fail_delete(false);
+    let report_reconciled = h
+        .aifm
+        .reconcile_pending_kill_switch_deletions("secops-reconciler")
+        .await
+        .expect("reconcile pending kill-switch deletions");
+    assert!(
+        report_reconciled.cleanup_confirmed,
+        "reconcile must confirm cleanup once K8s recovers"
+    );
+    assert_eq!(
+        h.k8s.live_job_count(),
+        0,
+        "Job must be deleted after reconcile"
+    );
+    let pending_after = h
+        .aifm
+        .store()
+        .list_pending_kill_switch_operations(h.installation_id, h.tenant_a_uuid)
+        .unwrap();
+    assert!(
+        pending_after.is_empty(),
+        "no pending kill-switch deletions may remain after successful reconcile"
+    );
+
+    // 3. WorkerEgress kill-switch with exact `pod_uid` terminates matching bound warm-pool Pod!
+    let wp_cfg = WarmPoolConfigV1 {
+        schema_version: WARM_POOL_CONFIG_SCHEMA_V1.into(),
+        enabled: true,
+        max_virgin_pods: 2,
+        virgin_pod_ttl_ms: 600_000,
+        target_admission_latency_ms: 5_000,
+        isolation_profile: IsolationProfileV1::CloudMultiTenant,
+        default_tenant_quota: TenantQuotaConfigV1 {
+            max_active_workers: 2,
+            max_cpu_millicores: 4_000,
+            max_memory_mib: 4_096,
+        },
+    };
+    let wp = Arc::new(WarmPoolManager::new(wp_cfg).unwrap());
+    h.aifm.attach_warm_pool(Arc::clone(&wp)).unwrap();
+    let target_pod = PodUidV1::random();
+    let cand = VirginPodCandidateV1 {
+        pod_uid: target_pod.clone(),
+        pod_name: "aig-wp-pnc-g5-01".into(),
+        namespace: "aifm-workers".into(),
+        image_ref: IMAGE_REF.into(),
+        runtime_class_name: "gvisor".into(),
+        runtime_class_handler: "runsc".into(),
+        runtime_class_deleting: false,
+        read_only_root_filesystem: true,
+        allow_privilege_escalation: false,
+        run_as_non_root: true,
+        network_mode: VirginNetworkModeV1::None,
+        mounted_volumes: vec![],
+        env_vars: BTreeMap::new(),
+        secret_refs: vec![],
+        labels: BTreeMap::from([(
+            "app.kubernetes.io/managed-by".to_owned(),
+            "ai-guard-warmpool".to_owned(),
+        )]),
+        annotations: BTreeMap::new(),
+        resources: PodResourceAllocationV1 {
+            cpu_millicores: 500,
+            memory_mib: 512,
+        },
+    };
+    wp.admit_virgin_pod(cand, BASE_NOW * 1_000).unwrap();
+    let claim = wp
+        .claim_virgin_pod(
+            AttemptBindingV1 {
+                tenant_id: h.tenant_a_uuid,
+                mission_id: Uuid::new_v4(),
+                attempt_id: obs.mission.attempt_id,
+                generation: 1,
+                mission_kind: CloudMissionKindV1::WorkflowRun,
+            },
+            BASE_NOW * 1_000,
+            BASE_NOW * 1_000,
+        )
+        .unwrap();
+    assert_eq!(claim.pod_uid, target_pod);
+    assert_eq!(wp.status_snapshot(h.tenant_a_uuid).unwrap().bound_pods, 1);
+
+    h.kill_switch
+        .activate(agentsandbox::guard_v1::kill_switch::KillSwitchRecord {
+            revocation_id: "rev-pnc-g5-pod-uid".into(),
+            scope: KillSwitchScope::WorkerEgress {
+                tenant_id: h.tenant_a_uuid.to_string(),
+                session_id: String::new(),
+                worker_id: target_pod.as_str().to_owned(),
+            },
+            reason: "pod_uid_kill".into(),
+            actor_id: "secops".into(),
+            revoked_at_ms: BASE_NOW * 1_000,
+        });
+    let snap = wp.status_snapshot(h.tenant_a_uuid).unwrap();
+    assert_eq!(
+        snap.bound_pods, 0,
+        "matching bound warm-pool pod must be terminated"
+    );
+    assert_eq!(snap.pending_destruction_pods, 1);
+}

@@ -1500,6 +1500,11 @@ impl Store {
     pub fn tenant_id(&self) -> &str {
         &self.tenant_id
     }
+
+    /// Parent directory of the SQLite database file (for companion durable spools such as PNC-G1).
+    pub(crate) fn sqlite_dir(&self) -> Option<std::path::PathBuf> {
+        self.backing.path().parent().map(Path::to_path_buf)
+    }
     pub fn healthy(&self) -> bool {
         self.permanently_healthy() && !self.supervision_lease.suspended.load(Ordering::Acquire)
     }

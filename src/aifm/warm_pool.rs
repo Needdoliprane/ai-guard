@@ -1964,6 +1964,32 @@ impl WarmPoolManager {
         Ok(terminated)
     }
 
+    /// PNC-G5: Terminate one exact `Bound` warm-pool Pod belonging to `tenant_id`
+    /// matching `pod_uid` (e.g. from a `KillSwitchScope::WorkerEgress` event).
+    pub fn terminate_pod_by_uid(
+        &self,
+        tenant_id: Uuid,
+        pod_uid: &str,
+        now_ms: i64,
+    ) -> Result<bool, WarmPoolError> {
+        let matched: Option<PodUidV1> = {
+            let guard = self.inner.lock().map_err(|_| WarmPoolError::LockPoisoned)?;
+            guard.pods.values().find_map(|rec| match &rec.state {
+                WarmPodStateV1::Bound { binding, .. }
+                    if binding.tenant_id == tenant_id && rec.pod_uid.as_str() == pod_uid =>
+                {
+                    Some(rec.pod_uid.clone())
+                }
+                _ => None,
+            })
+        };
+        let Some(uid) = matched else {
+            return Ok(false);
+        };
+        self.begin_pod_termination(&uid, TerminationReasonV1::RevokedKillSwitch, now_ms)?;
+        Ok(true)
+    }
+
     /// List all Pods in `Terminated { destroyed_confirmed: false }` awaiting
     /// confirmed cluster deletion.
     pub fn pending_destruction_pods(&self) -> Result<Vec<PodUidV1>, WarmPoolError> {

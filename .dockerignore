@@ -83,6 +83,7 @@ mounted-secrets
 # Documentation, configuration, deployment, tests and tooling are not inputs.
 *.md
 Makefile
+mk
 deny.toml
 config
 deploy
@@ -92,4 +93,8 @@ schemas
 tests
 tools
 front/tests
+front/e2e
+front/playwright.config.ts
+front/playwright.demos.config.ts
+front/tsconfig.e2e.json
 front/.gitignore

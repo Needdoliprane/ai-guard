@@ -2291,6 +2291,7 @@ impl GatewayState {
             explicit_deployment_mode: None,
             ai_assistant: None,
             configured_worker_images: Arc::new(Vec::new()),
+            l7_rate_limiter: Arc::new(super::L7RateLimiter::new(super::DEFAULT_GATEWAY_L7_RPS)),
         })
     }
 }
