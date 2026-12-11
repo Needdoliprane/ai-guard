@@ -42,7 +42,7 @@ pub struct RunOptions {
     pub config_dir: PathBuf,
     #[arg(long, default_value = "http://127.0.0.1:8787")]
     pub gateway: String,
-    #[arg(long, value_enum, default_value = "docker")]
+    #[arg(skip = RuntimeKind::Docker)]
     pub runtime: RuntimeKind,
     /// Absolute engine program selected by the trusted control operator.
     #[arg(long)]

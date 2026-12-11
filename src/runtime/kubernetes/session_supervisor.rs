@@ -50,7 +50,7 @@ use super::{
     session_profile::{KubernetesSessionInvocationV2, KubernetesSessionProfileV2},
     session_protocol::{
         ArchiveEndV3, BrokerControlV3, ChannelV3, ExitedV3, FrameReaderV3, FrameV3, HandoffV3,
-        ImportedV3, MAX_DATA_BYTES, RefusalV3, SessionModeV3, SessionProtocolError,
+        ImportedV3, MAX_DATA_BYTES, RefusalV3, ResizeV3, SessionModeV3, SessionProtocolError,
         WorkerControlV3, WorkerInboundOrderV3, encode_frame,
     },
     session_worker::{EXIT_DEADLINE, EXIT_IO, EXIT_NO_HANDOFF, EXIT_PROTOCOL},
@@ -58,12 +58,12 @@ use super::{
 use crate::workspace::{Limits, Manifest, scan_workspace_archive, validate_relative_path};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     ffi::{CString, OsStr, OsString},
     fs::File,
     io::{Read, Write},
     os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{ffi::OsStrExt, fs::MetadataExt, process::ExitStatusExt},
     },
     path::{Component, Path, PathBuf},
@@ -75,7 +75,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, unix::AsyncFd},
     process::{Child, ChildStdin},
     sync::{Semaphore, mpsc},
     task::JoinHandle,
@@ -116,8 +116,17 @@ const WORKSPACE: &str = "/workspace";
 const HOME: &str = "/home/agent";
 /// Encoded frames queued towards standard output.
 const OUTPUT_FRAMES: usize = 8;
-/// Data frames queued towards one child's stdin.
+/// Data frames queued towards one child's stdin feeder.
 const CHILD_INPUT_FRAMES: usize = 4;
+/// Maximum STDIN frames buffered in memory per session when a provider is
+/// silent; excess frames are dropped instead of stalling CONTROL or EGRESS.
+const MAX_BUFFERED_STDIN_FRAMES: usize = 16;
+/// If queued STDIN cannot be handed to the provider feeder within this bound,
+/// the stalled buffer is cleared so memory stays bounded.
+const STDIN_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_PTY_COLS: u16 = 80;
+const DEFAULT_PTY_ROWS: u16 = 24;
+const ROOT_LOST_AND_FOUND: &str = "lost+found";
 const MAX_TREE_DEPTH: usize = 64;
 
 /// How one supervisor run ended. `Refused` carries the closed reason that
@@ -518,7 +527,7 @@ async fn session<R: AsyncRead + Unpin>(
     run(reader, input, order, output, config, prepared).await
 }
 
-enum PreparedV3 {
+enum PreparedLauncherV3 {
     Provider(crate::provider::bootstrap::BootstrapExecution),
     #[cfg(test)]
     Fixed {
@@ -526,6 +535,11 @@ enum PreparedV3 {
         args: Vec<String>,
         environment: BTreeMap<String, String>,
     },
+}
+
+struct PreparedV3 {
+    interactive: bool,
+    launcher: PreparedLauncherV3,
 }
 
 /// Every check of the Handoff, before any byte of the archive is accepted.
@@ -561,9 +575,7 @@ fn validate_handoff(
     let provider = profile
         .retained_provider()
         .map_err(|_| RefusalV3::ProfileMismatch)?;
-    if provider.transport.is_interactive() {
-        return Err(RefusalV3::InteractiveUnsupported);
-    }
+    let interactive = provider.transport.is_interactive();
     let (_, _, committed_bytes) = profile.retained_workspace_commitment();
     if committed_bytes > handoff.archive_bytes() {
         return Err(RefusalV3::ArchiveMismatch);
@@ -577,8 +589,8 @@ fn validate_handoff(
         &config.home,
     )
     .map_err(|_| RefusalV3::CredentialInvalid);
-    let prepared = match &config.launcher {
-        LauncherV3::Provider => PreparedV3::Provider(execution?),
+    let launcher = match &config.launcher {
+        LauncherV3::Provider => PreparedLauncherV3::Provider(execution?),
         #[cfg(test)]
         LauncherV3::Fixed {
             program,
@@ -586,14 +598,20 @@ fn validate_handoff(
             environment,
         } => {
             drop(execution?);
-            PreparedV3::Fixed {
+            PreparedLauncherV3::Fixed {
                 program: program.clone(),
                 args: args.clone(),
                 environment: environment.clone(),
             }
         }
     };
-    Ok((profile, prepared))
+    Ok((
+        profile,
+        PreparedV3 {
+            interactive,
+            launcher,
+        },
+    ))
 }
 
 enum Received {
@@ -723,23 +741,74 @@ fn directories(root: &File, names: &[&OsStr]) -> Result<File, RefusalV3> {
     Ok(current)
 }
 
+/// Returns `Ok(true)` ONLY for a mount-root `lost+found` directory created by
+/// ext4/xfs block PVCs: exact name `"lost+found"`, `S_IFDIR` (never symlink or
+/// regular file, checked with `AT_SYMLINK_NOFOLLOW`), owned by
+/// `expected_owner_uid` (root `0` in production), and either unreadable due to
+/// `0700 root:root` (`EACCES`) or strictly empty.
+fn is_tolerated_root_lost_and_found(
+    root: &File,
+    name: &OsStr,
+    expected_owner_uid: u32,
+) -> Result<bool, RefusalV3> {
+    if name != OsStr::new(ROOT_LOST_AND_FOUND) {
+        return Ok(false);
+    }
+    let encoded = c_name(name)?;
+    let mut facts = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: relative to retained directory FD, no-follow, writable out.
+    let status = unsafe {
+        libc::fstatat(
+            root.as_raw_fd(),
+            encoded.as_ptr(),
+            facts.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if status != 0 {
+        return Err(RefusalV3::ImportFailed);
+    }
+    // SAFETY: fstatat succeeded and initialized `facts`.
+    let facts = unsafe { facts.assume_init() };
+    if (facts.st_mode & libc::S_IFMT) != libc::S_IFDIR || facts.st_uid != expected_owner_uid {
+        return Ok(false);
+    }
+    match open_at(root, &encoded, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
+        Ok(dir) => Ok(directory_names(&dir)?.is_empty()),
+        Err(error) if error.raw_os_error() == Some(libc::EACCES) => Ok(true),
+        Err(_) => Err(RefusalV3::ImportFailed),
+    }
+}
+
 /// Writes an archive that `scan_workspace_archive` accepted into an empty
-/// workspace. Every creation is relative to a retained directory FD,
-/// exclusive and no-follow; file contents are hashed again against the
-/// scanned manifest, which the profile commitment already matched.
+/// workspace (tolerating only an empty/unreadable root-owned ext4 `lost+found`
+/// directory at the mount root). Every creation is relative to a retained
+/// directory FD, exclusive and no-follow; file contents are hashed again
+/// against the scanned manifest, which the profile commitment already matched.
 fn write_workspace(archive: &[u8], manifest: &Manifest, workspace: &Path) -> Result<(), RefusalV3> {
+    write_workspace_with_lost_and_found_uid(archive, manifest, workspace, 0)
+}
+
+fn write_workspace_with_lost_and_found_uid(
+    archive: &[u8],
+    manifest: &Manifest,
+    workspace: &Path,
+    lost_and_found_uid: u32,
+) -> Result<(), RefusalV3> {
     let root = open_directory(workspace).map_err(|_| RefusalV3::ImportFailed)?;
     let facts = root.metadata().map_err(|_| RefusalV3::ImportFailed)?;
     let named = std::fs::symlink_metadata(workspace).map_err(|_| RefusalV3::ImportFailed)?;
     if facts.dev() != named.dev() || facts.ino() != named.ino() {
         return Err(RefusalV3::ImportFailed);
     }
-    if std::fs::read_dir(workspace)
-        .map_err(|_| RefusalV3::ImportFailed)?
-        .next()
-        .is_some()
-    {
-        return Err(RefusalV3::WorkspaceNotEmpty);
+    let existing = directory_names(&root).map_err(|_| RefusalV3::ImportFailed)?;
+    let mut has_root_lost_and_found = false;
+    for entry_name in &existing {
+        if is_tolerated_root_lost_and_found(&root, entry_name, lost_and_found_uid)? {
+            has_root_lost_and_found = true;
+        } else {
+            return Err(RefusalV3::WorkspaceNotEmpty);
+        }
     }
     let mut entries = tar::Archive::new(archive);
     for entry in entries.entries().map_err(|_| RefusalV3::ImportFailed)? {
@@ -752,6 +821,9 @@ fn write_workspace(archive: &[u8], manifest: &Manifest, workspace: &Path) -> Res
         let names = components(&path);
         if names.is_empty() {
             continue;
+        }
+        if has_root_lost_and_found && names[0] == OsStr::new(ROOT_LOST_AND_FOUND) {
+            return Err(RefusalV3::WorkspaceInvalid);
         }
         if kind.is_dir() {
             directories(&root, &names)?;
@@ -877,14 +949,219 @@ fn spawn_helper(config: &SupervisorConfigV3) -> std::io::Result<Child> {
         .spawn()
 }
 
-async fn spawn_provider(prepared: PreparedV3, config: &SupervisorConfigV3) -> Option<Child> {
-    let proxy = proxy_environment(config.egress_port);
-    match prepared {
-        PreparedV3::Provider(execution) => {
-            execution.spawn_child(&config.workspace, &proxy).await.ok()
+/// Allocates an unprivileged POSIX PTY pair (`openpty`, `FD_CLOEXEC`, non-blocking
+/// master) with default kernel termios on the slave. Fails closed with
+/// `RefusalV3::InteractiveUnsupported` if `/dev/ptmx` or PTY allocation is unavailable.
+fn open_pty(cols: u16, rows: u16) -> Result<(Arc<AsyncFd<OwnedFd>>, File), RefusalV3> {
+    let dimensions = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let (mut master, mut slave) = (-1_i32, -1_i32);
+    #[cfg(target_os = "linux")]
+    let open_result = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &dimensions,
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let open_result = {
+        let mut dimensions = dimensions;
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dimensions,
+            )
         }
+    };
+    if open_result != 0 {
+        return Err(RefusalV3::InteractiveUnsupported);
+    }
+    // SAFETY: openpty returned 0 and transferred ownership of both valid FDs.
+    let master = unsafe { OwnedFd::from_raw_fd(master) };
+    // SAFETY: openpty returned 0 and transferred ownership of both valid FDs.
+    let slave = unsafe { File::from_raw_fd(slave) };
+    for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(RefusalV3::InteractiveUnsupported);
+        }
+    }
+    let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } != 0
+    {
+        return Err(RefusalV3::InteractiveUnsupported);
+    }
+    // SAFETY: `master` is a valid owned non-blocking PTY descriptor registered once.
+    let master =
+        unsafe { AsyncFd::register(master) }.map_err(|_| RefusalV3::InteractiveUnsupported)?;
+    Ok((Arc::new(master), slave))
+}
+
+/// Propagates a validated window size update (`TIOCSWINSZ`) to the PTY master.
+fn resize_pty(master: &AsyncFd<OwnedFd>, resize: ResizeV3) {
+    if !resize.valid() {
+        return;
+    }
+    let dimensions = libc::winsize {
+        ws_row: resize.rows,
+        ws_col: resize.cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: `master` is a live PTY master descriptor and `dimensions` is a valid winsize.
+    let _ = unsafe {
+        #[allow(clippy::unnecessary_cast)]
+        let request = libc::TIOCSWINSZ as libc::c_ulong;
+        libc::ioctl(master.as_raw_fd(), request, &dimensions)
+    };
+}
+
+/// Feeds an interactive PTY master from a bounded queue without blocking the
+/// supervisor event loop.
+fn pty_feeder(master: Arc<AsyncFd<OwnedFd>>) -> mpsc::Sender<Vec<u8>> {
+    let (sender, mut queue) = mpsc::channel::<Vec<u8>>(CHILD_INPUT_FRAMES);
+    tokio::spawn(async move {
+        while let Some(bytes) = queue.recv().await {
+            let mut offset = 0;
+            while offset < bytes.len() {
+                let Ok(mut guard) = master.writable().await else {
+                    return;
+                };
+                match guard.try_io(|inner| {
+                    let written = unsafe {
+                        libc::write(
+                            inner.as_raw_fd(),
+                            bytes[offset..].as_ptr().cast(),
+                            bytes.len() - offset,
+                        )
+                    };
+                    if written < 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(written as usize)
+                    }
+                }) {
+                    Ok(Ok(0)) => return,
+                    Ok(Ok(count)) => offset += count,
+                    Ok(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Ok(Err(_)) => return,
+                    Err(_would_block) => continue,
+                }
+            }
+        }
+    });
+    sender
+}
+
+/// Reads from the PTY master; returns `Ok(0)` on clean EOF or Linux `EIO`
+/// (which Linux returns when the last slave descriptor closes after child exit).
+async fn read_pty_some(
+    master: &mut Option<Arc<AsyncFd<OwnedFd>>>,
+    buffer: &mut [u8],
+) -> std::io::Result<usize> {
+    let Some(fd) = master.as_ref() else {
+        return std::future::pending().await;
+    };
+    loop {
+        let mut guard = fd.readable().await?;
+        match guard.try_io(|inner| {
+            let count =
+                unsafe { libc::read(inner.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
+            if count < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EIO) {
+                    Ok(0)
+                } else {
+                    Err(error)
+                }
+            } else {
+                Ok(count as usize)
+            }
+        }) {
+            Ok(Ok(count)) => return Ok(count),
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(Err(error)) => return Err(error),
+            Err(_would_block) => continue,
+        }
+    }
+}
+
+async fn spawn_provider(
+    prepared: PreparedV3,
+    config: &SupervisorConfigV3,
+) -> Result<(Child, Option<Arc<AsyncFd<OwnedFd>>>), RefusalV3> {
+    let proxy = proxy_environment(config.egress_port);
+    if prepared.interactive {
+        let (master, slave) = open_pty(DEFAULT_PTY_COLS, DEFAULT_PTY_ROWS)?;
+        let child = match prepared.launcher {
+            PreparedLauncherV3::Provider(execution) => execution
+                .spawn_child_on_pty(&config.workspace, &proxy, slave)
+                .await
+                .map_err(|_| RefusalV3::ProviderUnavailable)?,
+            #[cfg(test)]
+            PreparedLauncherV3::Fixed {
+                program,
+                args,
+                mut environment,
+            } => {
+                environment.extend(proxy);
+                environment
+                    .entry("TERM".into())
+                    .or_insert_with(|| "xterm-256color".into());
+                let stdin_fd = slave
+                    .try_clone()
+                    .map_err(|_| RefusalV3::ProviderUnavailable)?;
+                let stdout_fd = slave
+                    .try_clone()
+                    .map_err(|_| RefusalV3::ProviderUnavailable)?;
+                let mut command = tokio::process::Command::new(program);
+                command
+                    .args(args)
+                    .env_clear()
+                    .envs(environment)
+                    .current_dir(&config.workspace)
+                    .stdin(Stdio::from(stdin_fd))
+                    .stdout(Stdio::from(stdout_fd))
+                    .stderr(Stdio::from(slave))
+                    .kill_on_drop(true);
+                // SAFETY: only async-signal-safe syscalls between fork and exec.
+                unsafe {
+                    command.pre_exec(|| {
+                        if libc::setsid() < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        #[allow(clippy::unnecessary_cast)]
+                        let request = libc::TIOCSCTTY as libc::c_ulong;
+                        if libc::ioctl(0, request, 0) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                command
+                    .spawn()
+                    .map_err(|_| RefusalV3::ProviderUnavailable)?
+            }
+        };
+        return Ok((child, Some(master)));
+    }
+    let child = match prepared.launcher {
+        PreparedLauncherV3::Provider(execution) => execution
+            .spawn_child(&config.workspace, &proxy)
+            .await
+            .map_err(|_| RefusalV3::ProviderUnavailable)?,
         #[cfg(test)]
-        PreparedV3::Fixed {
+        PreparedLauncherV3::Fixed {
             program,
             args,
             mut environment,
@@ -901,9 +1178,10 @@ async fn spawn_provider(prepared: PreparedV3, config: &SupervisorConfigV3) -> Op
                 .kill_on_drop(true)
                 .process_group(0)
                 .spawn()
-                .ok()
+                .map_err(|_| RefusalV3::ProviderUnavailable)?
         }
-    }
+    };
+    Ok((child, None))
 }
 
 /// Data frame towards standard output, refused only by its own bound.
@@ -930,14 +1208,23 @@ async fn run<R: AsyncRead + Unpin>(
     let helper_group = helper.id();
     let mut helper_stdout = helper.stdout.take();
     let mut helper_stdin = helper.stdin.take().map(feeder);
-    let Some(mut child) = spawn_provider(prepared, config).await else {
-        drop(helper_stdin.take());
-        kill_group(helper_group);
-        let _ = timeout(HELPER_CLOSE_TIME, helper.wait()).await;
-        return refuse(output, RefusalV3::ProviderUnavailable).await;
+    let (mut child, pty_master) = match spawn_provider(prepared, config).await {
+        Ok(spawned) => spawned,
+        Err(reason) => {
+            drop(helper_stdin.take());
+            kill_group(helper_group);
+            let _ = timeout(HELPER_CLOSE_TIME, helper.wait()).await;
+            return refuse(output, reason).await;
+        }
     };
     let child_group = child.id();
-    let mut child_stdin = child.stdin.take().map(feeder);
+    let mut child_stdin = if let Some(master) = pty_master.as_ref() {
+        Some(pty_feeder(master.clone()))
+    } else {
+        child.stdin.take().map(feeder)
+    };
+    let pty_control = pty_master.clone();
+    let mut pty_read = pty_master;
     let mut child_stdout = child.stdout.take();
     let mut child_stderr = child.stderr.take();
     if !output.control(WorkerControlV3::Started).await {
@@ -951,10 +1238,15 @@ async fn run<R: AsyncRead + Unpin>(
         return SupervisorEndV3::Io;
     };
     let mut out_buffer = vec![0_u8; MAX_DATA_BYTES];
+    let mut pty_buffer = vec![0_u8; MAX_DATA_BYTES];
     let mut err_buffer = vec![0_u8; MAX_DATA_BYTES];
     let mut egress_buffer = vec![0_u8; MAX_DATA_BYTES];
     let mut pending_out: Option<Vec<u8>> = None;
-    let mut pending_in: Option<(ChannelV3, Vec<u8>)> = None;
+    // Separate STDIN backpressure from EGRESS/CONTROL so a silent provider
+    // whose stdin pipe fills can NEVER head-of-line block Stop, Resize or G05 Egress.
+    let mut pending_egress: Option<Vec<u8>> = None;
+    let mut stdin_queue: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut stdin_stalled_since: Option<Instant> = None;
     let mut input_open = true;
     let mut cause: Option<SupervisorEndV3> = None;
     let mut status = None;
@@ -964,18 +1256,24 @@ async fn run<R: AsyncRead + Unpin>(
             && pending_out.is_none()
             && child_stdout.is_none()
             && child_stderr.is_none()
+            && pty_read.is_none()
         {
             break;
         }
         let drain_deadline =
             drain_until.unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400));
-        let reading_input = input_open && pending_in.is_none() && status.is_none();
-        // The queue that the pending input waits for, cloned for this round
-        // so that a handler may close the original.
-        let input_queue = match pending_in.as_ref().map(|(channel, _)| *channel) {
-            Some(ChannelV3::Stdin) => child_stdin.clone(),
-            Some(_) => helper_stdin.clone(),
-            None => None,
+        let stdin_stall_deadline = stdin_stalled_since
+            .map(|since| since + STDIN_BACKPRESSURE_TIMEOUT)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400));
+        // Reading inbound broker frames is NEVER gated on `stdin_queue`: CONTROL
+        // (Stop, Resize, StdinClose) and EGRESS stay responsive even if the
+        // provider ignores stdin completely.
+        let reading_input = input_open && pending_egress.is_none() && status.is_none();
+        let egress_queue = pending_egress.as_ref().and_then(|_| helper_stdin.clone());
+        let stdin_sender = if !stdin_queue.is_empty() {
+            child_stdin.clone()
+        } else {
+            None
         };
         tokio::select! {
             biased;
@@ -984,6 +1282,15 @@ async fn run<R: AsyncRead + Unpin>(
                 status = Some(waited.ok());
                 drain_until = Some(Instant::now() + DRAIN_TIME);
                 child_stdin.take();
+                stdin_queue.clear();
+                stdin_stalled_since = None;
+            }
+            () = sleep_until(stdin_stall_deadline), if stdin_stalled_since.is_some() => {
+                // Silent provider failed to drain buffered STDIN within the
+                // bounded backpressure window: discard stale frames so memory
+                // stays strictly bounded while CONTROL & EGRESS continue.
+                stdin_queue.clear();
+                stdin_stalled_since = None;
             }
             permit = frames.reserve(), if pending_out.is_some() => match permit {
                 Ok(permit) => {
@@ -997,25 +1304,93 @@ async fn run<R: AsyncRead + Unpin>(
                     pending_out = None;
                     child_stdout = None;
                     child_stderr = None;
+                    pty_read = None;
                     helper_stdout = None;
                 }
             },
             permit = async {
-                match input_queue.as_ref() {
+                match egress_queue.as_ref() {
                     Some(queue) => queue.reserve().await.ok(),
                     None => None,
                 }
-            }, if pending_in.is_some() => {
-                // A closed queue (child or helper gone) drops the bytes.
-                if let (Some(permit), Some((_, bytes))) = (permit, pending_in.take()) {
+            }, if pending_egress.is_some() => {
+                if let (Some(permit), Some(bytes)) = (permit, pending_egress.take()) {
                     permit.send(bytes);
                 }
-                pending_in = None;
+                pending_egress = None;
+            }
+            permit = async {
+                match stdin_sender.as_ref() {
+                    Some(queue) => queue.reserve().await.ok(),
+                    None => None,
+                }
+            }, if !stdin_queue.is_empty() => {
+                match permit {
+                    Some(permit) => {
+                        if let Some(bytes) = stdin_queue.pop_front() {
+                            permit.send(bytes);
+                        }
+                        if stdin_queue.len() < MAX_BUFFERED_STDIN_FRAMES {
+                            stdin_stalled_since = None;
+                        }
+                    }
+                    None => {
+                        // Child stdin feeder closed: discard queued bytes.
+                        stdin_queue.clear();
+                        stdin_stalled_since = None;
+                    }
+                }
             }
             received = inbound(&mut reader, input, &mut order), if reading_input => match received {
-                Ok(Inbound::Data(channel, bytes)) => pending_in = Some((channel, bytes)),
+                Ok(Inbound::Data(ChannelV3::Egress, bytes)) => pending_egress = Some(bytes),
+                Ok(Inbound::Data(ChannelV3::Stdin, bytes)) => {
+                    if let Some(queue) = child_stdin.as_ref() {
+                        if stdin_queue.is_empty() {
+                            match queue.try_send(bytes) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(bytes)) => {
+                                    stdin_queue.push_back(bytes);
+                                    stdin_stalled_since.get_or_insert_with(Instant::now);
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    child_stdin.take();
+                                }
+                            }
+                        } else if stdin_queue.len() < MAX_BUFFERED_STDIN_FRAMES {
+                            stdin_queue.push_back(bytes);
+                            stdin_stalled_since.get_or_insert_with(Instant::now);
+                        } else {
+                            // Bounded per-session STDIN queue full: drop excess frame
+                            // instead of stalling CONTROL or EGRESS.
+                            stdin_stalled_since.get_or_insert_with(Instant::now);
+                        }
+                    }
+                }
+                Ok(Inbound::Data(_, _)) => {
+                    cause.get_or_insert(SupervisorEndV3::Protocol);
+                    kill_group(child_group);
+                    let _ = child.start_kill();
+                    input_open = false;
+                }
                 Ok(Inbound::Control(BrokerControlV3::StdinClose)) => {
+                    // Flush any queued stdin bytes into the feeder before closing
+                    // if immediately possible; dropping `child_stdin` closes the pipe
+                    // once the feeder finishes its queued frames.
+                    if let Some(queue) = child_stdin.as_ref() {
+                        while let Some(bytes) = stdin_queue.pop_front() {
+                            if queue.try_send(bytes).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    stdin_queue.clear();
+                    stdin_stalled_since = None;
                     child_stdin.take();
+                }
+                Ok(Inbound::Control(BrokerControlV3::Resize(resize))) => {
+                    if let Some(master) = pty_control.as_ref() {
+                        resize_pty(master, resize);
+                    }
                 }
                 Ok(Inbound::Control(BrokerControlV3::Stop(_))) => {
                     // Nothing is accepted after Stop: the next input event
@@ -1043,6 +1418,10 @@ async fn run<R: AsyncRead + Unpin>(
                     input_open = false;
                 }
             },
+            read = read_pty_some(&mut pty_read, &mut pty_buffer), if pending_out.is_none() && pty_read.is_some() => match read {
+                Ok(count) if count > 0 => pending_out = data_frame(ChannelV3::Stdout, &pty_buffer[..count]),
+                _ => pty_read = None,
+            },
             read = read_some(&mut child_stdout, &mut out_buffer), if pending_out.is_none() && child_stdout.is_some() => match read {
                 Ok(count) if count > 0 => pending_out = data_frame(ChannelV3::Stdout, &out_buffer[..count]),
                 _ => child_stdout = None,
@@ -1058,6 +1437,9 @@ async fn run<R: AsyncRead + Unpin>(
         }
     }
     drop(frames);
+    drop(pty_control);
+    drop(pty_read);
+    drop(child_stdin);
     if status.is_none() {
         // The drain bound ended the loop before the exit was seen: the
         // provider is killed and waited for a bounded time.
@@ -1260,13 +1642,28 @@ fn directory_names(directory: &File) -> Result<Vec<OsString>, RefusalV3> {
 }
 
 fn export_workspace(workspace: &Path, sink: ArchiveSink) -> Result<ArchiveEndV3, RefusalV3> {
+    export_workspace_with_lost_and_found_uid(workspace, sink, 0)
+}
+
+fn export_workspace_with_lost_and_found_uid(
+    workspace: &Path,
+    sink: ArchiveSink,
+    lost_and_found_uid: u32,
+) -> Result<ArchiveEndV3, RefusalV3> {
     let root = open_directory(workspace).map_err(|_| RefusalV3::ExportFailed)?;
     let mut builder = tar::Builder::new(sink);
     let mut count = ExportCount {
         entries: 0,
         bytes: 0,
     };
-    export_directory(&root, Path::new(""), 0, &mut builder, &mut count)?;
+    export_directory(
+        &root,
+        Path::new(""),
+        0,
+        &mut builder,
+        &mut count,
+        lost_and_found_uid,
+    )?;
     let sink = builder.into_inner().map_err(|_| RefusalV3::ExportFailed)?;
     sink.end().map_err(|_| RefusalV3::ExportFailed)
 }
@@ -1277,6 +1674,7 @@ fn export_directory(
     depth: usize,
     builder: &mut tar::Builder<ArchiveSink>,
     count: &mut ExportCount,
+    lost_and_found_uid: u32,
 ) -> Result<(), RefusalV3> {
     let limits = Limits::default();
     if depth >= MAX_TREE_DEPTH {
@@ -1300,6 +1698,15 @@ fn export_directory(
         }
         // SAFETY: a successful fstatat initialized the structure.
         let facts = unsafe { facts.assume_init() };
+        if depth == 0
+            && name == OsStr::new(ROOT_LOST_AND_FOUND)
+            && (facts.st_mode & libc::S_IFMT) == libc::S_IFDIR
+            && facts.st_uid == lost_and_found_uid
+        {
+            // Skip ext4/xfs block PVC mount-root `lost+found` (`0700 root:root`)
+            // without following symlinks or skipping nested/non-directory entries.
+            continue;
+        }
         count.entries += 1;
         if count.entries > limits.max_files {
             return Err(RefusalV3::ExportLimit);
@@ -1318,7 +1725,7 @@ fn export_directory(
                 builder
                     .append_data(&mut header, &path, std::io::empty())
                     .map_err(|_| RefusalV3::ExportFailed)?;
-                export_directory(&child, &path, depth + 1, builder, count)?;
+                export_directory(&child, &path, depth + 1, builder, count, lost_and_found_uid)?;
             }
             libc::S_IFREG => {
                 let file = open_at(directory, &encoded, libc::O_RDONLY, 0)

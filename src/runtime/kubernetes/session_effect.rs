@@ -608,7 +608,7 @@ impl KubernetesRuntime {
     /// Most-recent GET of the exact instance by name, after the anchors.
     ///
     /// A 404 stays `ApiRejected(404)`: unknown, never terminal.
-    pub(in crate::runtime::kubernetes) async fn observe_session_instance(
+    pub(crate) async fn observe_session_instance(
         &self,
         instance: &SessionInstanceV2,
     ) -> Outcome<SessionObservedV2> {

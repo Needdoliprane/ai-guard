@@ -11,13 +11,6 @@
 //! The ledger is a seam with two adapters: the broker's authenticated HTTP
 //! client in production and the tenant Store in tests. Kubernetes answers
 //! are what this module observes; worker messages stay declared.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "driver without its CLI entry until the session run command lands (K4)"
-    )
-)]
 use super::{
     KubernetesError, KubernetesRuntime,
     bootstrap::BootstrapCapacity,
@@ -28,7 +21,10 @@ use super::{
         KubernetesSessionClaimRequestV2, KubernetesSessionStorageRequestV2,
         SessionClaimCreateOutcomeV2,
     },
-    session_effect::{SessionCreateOutcomeV2, SessionFinalizerOutcomeV2, SessionReleaseOutcomeV2},
+    session_effect::{
+        SessionCreateOutcomeV2, SessionDeleteOutcomeV2, SessionFinalizerOutcomeV2,
+        SessionReleaseOutcomeV2,
+    },
     session_instance::{
         KubernetesSessionRuntimeError, KubernetesSessionWorkspaceClaimV2, SessionContainerStateV2,
         SessionInstanceV2, SessionObservationStateV2, SessionObservedV2,
@@ -36,7 +32,10 @@ use super::{
     session_permit::{CentralEffectPermitV2, RetainedEffectClaimV2},
     session_pod::{KubernetesSessionPodRequestV2, session_workspace_claim_name},
     session_protocol::{SessionChannelV3, SessionModeV3},
-    session_requests::{attach_request, release_finalizer_request, release_gate_request},
+    session_requests::{
+        attach_request, delete_claim_request, delete_pod_request, release_finalizer_request,
+        release_gate_request,
+    },
 };
 use crate::broker::held_create_client::sessions::{SessionControlClientV2, SessionControlErrorV2};
 use crate::control::kubernetes_session::{
@@ -93,6 +92,10 @@ pub(crate) enum SessionDriverErrorV2 {
     WorkspaceResumeUnavailable,
     /// The control state changed during the Kubernetes observation.
     WorkspaceObservationStale,
+    /// The Pod did not reach a running attachable container before the wait elapsed.
+    PodNotRunning,
+    /// The Pod did not reach an observed terminal container state before the wait elapsed.
+    PodNotTerminal,
 }
 impl fmt::Display for SessionDriverErrorV2 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -131,6 +134,12 @@ impl fmt::Display for SessionDriverErrorV2 {
             }
             Self::WorkspaceObservationStale => {
                 f.write_str("the Kubernetes workspace observation became stale")
+            }
+            Self::PodNotRunning => {
+                f.write_str("the session Pod did not reach a running container within the configured wait")
+            }
+            Self::PodNotTerminal => {
+                f.write_str("the session Pod did not reach an observed terminal state within the configured wait")
             }
         }
     }
@@ -318,6 +327,7 @@ struct Claimed {
 impl<'a, L: SessionLedgerV2> SessionDriverV2<'a, L> {
     /// Stops every later send of this driver. Cleanup of already issued
     /// effects goes through a new driver opened on the same reservation.
+    #[cfg(test)]
     pub(crate) fn cancel(&self) {
         self.cancelled
             .store(true, std::sync::atomic::Ordering::Release);
@@ -602,16 +612,84 @@ impl<'a, L: SessionLedgerV2> SessionDriverV2<'a, L> {
             .await
     }
 
+    /// Polls the exact Pod instance by UID until it is running with an attachable
+    /// container identity, or fails closed if it terminates or the deadline elapses.
+    pub(crate) async fn wait_for_pod_running(
+        &self,
+        instance: &SessionInstanceV2,
+        deadline: tokio::time::Instant,
+    ) -> Driven<SessionObservedV2> {
+        loop {
+            let observed = self.runtime.observe_session_instance(instance).await?;
+            if AttachIdentityV2::from_observation(&observed).is_some() {
+                return Ok(observed);
+            }
+            if pod_end(&observed).is_some() || tokio::time::Instant::now() >= deadline {
+                return Err(SessionDriverErrorV2::PodNotRunning);
+            }
+            tokio::time::sleep(self.waits.poll).await;
+        }
+    }
+
+    /// Polls the exact Pod instance by UID until a terminal container state
+    /// (or gated deletion) is observed.
+    pub(crate) async fn wait_for_pod_terminal(
+        &self,
+        instance: &SessionInstanceV2,
+        deadline: tokio::time::Instant,
+    ) -> Driven<SessionObservedV2> {
+        loop {
+            let observed = self.runtime.observe_session_instance(instance).await?;
+            if pod_end(&observed).is_some() {
+                return Ok(observed);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(SessionDriverErrorV2::PodNotTerminal);
+            }
+            tokio::time::sleep(self.waits.poll).await;
+        }
+    }
+
     /// The single attach of a running session Pod (`stdinOnce`; no second
     /// attach, decision D6). The claimed digest binds identity one, read
     /// here from the same observation fields the bracket reads again before
     /// sending: a changed container refuses the permit, nothing is sent.
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "the streaming attach inputs; each is owned by a different layer"
     )]
     pub(in crate::runtime::kubernetes) async fn attach_session(
         &mut self,
+        instance: &SessionInstanceV2,
+        binding: SessionBootstrapBindingV2,
+        attempt: &AttachAttemptV2,
+        bootstrap: BootstrapCapacity,
+        until: tokio::time::Instant,
+        session_until: tokio::time::Instant,
+        mode: SessionModeV3,
+    ) -> Driven<SessionChannelV3> {
+        self.attach_pod(
+            Subject::SessionPod,
+            instance,
+            binding,
+            attempt,
+            bootstrap,
+            until,
+            session_until,
+            mode,
+        )
+        .await
+    }
+
+    /// Single attach of a running session or export Pod bound to its exact UID.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the streaming attach inputs; each is owned by a different layer"
+    )]
+    pub(crate) async fn attach_pod(
+        &mut self,
+        subject: Subject,
         instance: &SessionInstanceV2,
         binding: SessionBootstrapBindingV2,
         attempt: &AttachAttemptV2,
@@ -631,7 +709,7 @@ impl<'a, L: SessionLedgerV2> SessionDriverV2<'a, L> {
         )?;
         let Claimed { ack, permit } = self
             .claim(
-                Subject::SessionPod,
+                subject,
                 Action::Attach,
                 &body.request_sha256,
                 Some(instance.pod_uid()),
@@ -684,6 +762,65 @@ impl<'a, L: SessionLedgerV2> SessionDriverV2<'a, L> {
                 }
             }
         }
+    }
+
+    /// DELETE of the exact Pod by UID precondition. Never forces gracePeriodSeconds=0.
+    pub(crate) async fn delete_pod(
+        &mut self,
+        subject: Subject,
+        instance: &SessionInstanceV2,
+        observed: &SessionObservedV2,
+    ) -> Driven<()> {
+        let held_rv = matches!(observed.state(), SessionObservationStateV2::Held)
+            .then(|| observed.resource_version());
+        let body = delete_pod_request(
+            self.runtime.binding(),
+            instance.target().pod_name(),
+            instance.pod_uid(),
+            held_rv,
+        )?;
+        let Claimed { ack, permit } = self
+            .claim(
+                subject,
+                Action::Delete,
+                &body.request_sha256,
+                Some(instance.pod_uid()),
+                held_rv,
+                None,
+                None,
+            )
+            .await?;
+        let sent = self
+            .runtime
+            .delete_session_exact(instance, observed, permit, &self.cancelled);
+        let outcome = self.sent(&ack, sent.await).await?;
+        self.finish(&ack, instance.pod_uid(), delete_outcome(outcome))
+            .await
+    }
+
+    /// DELETE of the exact workspace PersistentVolumeClaim by UID precondition.
+    pub(crate) async fn delete_workspace_claim(
+        &mut self,
+        claim: &KubernetesSessionWorkspaceClaimV2,
+    ) -> Driven<()> {
+        let body = delete_claim_request(self.runtime.binding(), claim.name(), claim.uid())?;
+        let Claimed { ack, permit } = self
+            .claim(
+                Subject::WorkspaceClaim,
+                Action::Delete,
+                &body.request_sha256,
+                Some(claim.uid()),
+                None,
+                None,
+                None,
+            )
+            .await?;
+        let sent =
+            self.runtime
+                .delete_session_workspace_claim_exact(claim, permit, &self.cancelled);
+        let outcome = self.sent(&ack, sent.await).await?;
+        self.finish(&ack, claim.uid(), delete_outcome(outcome))
+            .await
     }
 
     /// The runtime-observed end of one Pod, kept readable by the terminal
@@ -839,6 +976,18 @@ fn finalizer_outcome(outcome: SessionFinalizerOutcomeV2) -> StepOutcome {
         }
         SessionFinalizerOutcomeV2::NotFound => StepOutcome::NotApplied { status: 404 },
         SessionFinalizerOutcomeV2::Uncertain { http_status, .. } => {
+            StepOutcome::Uncertain { http_status }
+        }
+    }
+}
+fn delete_outcome(outcome: SessionDeleteOutcomeV2) -> StepOutcome {
+    match outcome {
+        SessionDeleteOutcomeV2::DeletionRequested => StepOutcome::Applied {
+            resource_version: None,
+        },
+        SessionDeleteOutcomeV2::NotFound => StepOutcome::NotApplied { status: 404 },
+        SessionDeleteOutcomeV2::PreconditionFailed => StepOutcome::NotApplied { status: 409 },
+        SessionDeleteOutcomeV2::Uncertain { http_status, .. } => {
             StepOutcome::Uncertain { http_status }
         }
     }

@@ -1,0 +1,24 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-guard-mysql-ingress-only-gateway
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: mysql-storage
+spec:
+  podSelector:
+    matchLabels:
+      app: ai-guard-mysql
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: gateway
+      ports:
+        - protocol: TCP
+          port: 3306
+  egress: []

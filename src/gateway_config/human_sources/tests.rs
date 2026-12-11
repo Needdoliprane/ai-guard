@@ -632,13 +632,14 @@ fn owned_mysql_selection_refusals_are_named_before_any_file_is_opened() {
     let mysql = [owned_mysql_tenant("tenant-b")];
     let mixed = [owned_tenant("tenant-a"), owned_mysql_tenant("tenant-b")];
 
+    // Owned OIDC is now supported with owned MySQL tenants: passing a missing
+    // OIDC file must NOT fail with OwnedMysqlOidcUnavailable, and must instead
+    // proceed to fail-closed manifest/OIDC file verification.
     for tenants in [&mysql[..], &mixed[..]] {
         let refusal = resolve(tenants, Some(missing));
-        assert!(refusal.is::<OwnedMysqlOidcUnavailable>());
         assert!(
-            refusal
-                .to_string()
-                .starts_with("owned_mysql_oidc_unavailable:")
+            !refusal.is::<OwnedMysqlOidcUnavailable>(),
+            "owned OIDC with MySQL tenants must no longer be refused with OwnedMysqlOidcUnavailable"
         );
     }
 

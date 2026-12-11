@@ -28,7 +28,7 @@ ai-guard runs in **two explicit modes** served by the **same Rust binary** (`age
 | Policy authority | Operator `--policy` used by human `owned_sources` launches | Isolated `LivePolicyHandle` owned exclusively by `AifmService`; **never replaces or alters human `--policy`** |
 | Identity | Offline local named human identity or optional public OIDC PKCE S256; owned broker binding | Dedicated machine credentials bound to served `(tenant_id, installation_id)` with closed roles `read`, `policy_admin`, `mission_operator` |
 | HTTP surface | Owned V1 API and 360° dashboard; all `/api/v1/installations/...` paths return a **uniform opaque `404` across all HTTP methods with no `Allow` header** | Serves all **18** machine control endpoints (**17** path templates) under `/api/v1/installations/{installation_id}/...` (10 core `AIFM-023` + 8 `ADR 0011` suspend/resume, warm-pool, and egress evaluation extensions) with no `/api/...` alias |
-| Execution runtime | Local Docker or rootless Podman broker (`docker_minimal` / `podman_minimal`) | Kubernetes `batch/v1` Job + `core/v1` Pod + gVisor `RuntimeClass` & `j05` `NetworkPolicy` preflight |
+| Execution runtime | Local Docker, rootless Podman, or explicit fail-closed Mode 1 Kubernetes (`--runtime kubernetes`) | Kubernetes `batch/v1` Job + `core/v1` Pod + gVisor/Kata `RuntimeClass` & `j05` `NetworkPolicy` preflight + cluster-side Warm-Pool controller (`agentsandbox kubernetes warm-pool-controller`) |
 
 ### Shared Invariants, Mode 1 Non-Regression, and Strict Policy Decoupling
 

@@ -7,16 +7,28 @@ use crate::{
         },
     },
     control_fs::absolute_path,
+    kubernetes_cli::{DoctorArgs, SessionRunArgs, execute_session_run},
     runner::{self, RunOptions},
+    runtime::{
+        RuntimeKind,
+        kubernetes::{DEFAULT_MAX_CONCURRENT_ATTACH, MAX_CONFIGURABLE_ATTACH_SLOTS},
+    },
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use clap::{ArgGroup, Args};
+use clap::{ArgGroup, Args, ValueEnum};
 use std::{path::PathBuf, time::Duration};
 use tokio::{
     signal::unix::{SignalKind, signal},
     time::{Instant, MissedTickBehavior, interval, sleep_until, timeout_at},
 };
 use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum RunRuntimeKind {
+    Docker,
+    Podman,
+    Kubernetes,
+}
 
 #[derive(Args, Debug)]
 #[command(group(ArgGroup::new("broker_source")
@@ -27,8 +39,50 @@ use uuid::Uuid;
         "interactive", "secret_env_file"
     ])))]
 pub struct RunCommand {
+    /// Execution runtime (`docker`, `podman`, or `kubernetes`).
+    #[arg(long, value_enum, default_value = "docker")]
+    runtime: RunRuntimeKind,
     #[command(flatten)]
     run: RunOptions,
+    /// Explicit private Kubernetes session control config (`--runtime kubernetes` only).
+    #[arg(long, value_name = "FILE")]
+    k8s_control_file: Option<PathBuf>,
+    /// Explicit private Kubernetes session journal directory (`--runtime kubernetes` only).
+    #[arg(long, value_name = "DIR")]
+    k8s_journal_dir: Option<PathBuf>,
+    /// Explicit private KubernetesAuthorityV1 JSON file (`--runtime kubernetes` only).
+    #[arg(long, value_name = "FILE")]
+    k8s_authority_file: Option<PathBuf>,
+    /// Explicit private Kubernetes CA bundle (`--runtime kubernetes` only).
+    #[arg(long, value_name = "FILE")]
+    k8s_ca_file: Option<PathBuf>,
+    /// Explicit private Kubernetes Bearer token file (`--runtime kubernetes` only).
+    #[arg(long, value_name = "FILE")]
+    k8s_token_file: Option<PathBuf>,
+    /// Explicit private Kubernetes mTLS client certificate chain (`--runtime kubernetes` only).
+    #[arg(long, value_name = "FILE", requires = "k8s_client_key_file")]
+    k8s_client_cert_file: Option<PathBuf>,
+    /// Explicit private Kubernetes mTLS client key (`--runtime kubernetes` only).
+    #[arg(long, value_name = "FILE", requires = "k8s_client_cert_file")]
+    k8s_client_key_file: Option<PathBuf>,
+    /// Explicit private KubernetesSessionActivationV2 JSON file (`--runtime kubernetes` only).
+    #[arg(long, value_name = "FILE")]
+    k8s_activation_file: Option<PathBuf>,
+    /// Explicit private provider bootstrap JSON file (`--runtime kubernetes` only).
+    #[arg(long, value_name = "FILE")]
+    k8s_bootstrap_file: Option<PathBuf>,
+    /// Pre-packed workspace archive matching the confirmed reservation (`--runtime kubernetes` only).
+    #[arg(long, value_name = "FILE")]
+    k8s_archive_file: Option<PathBuf>,
+    /// Brand-new destination directory for post-session ExportPod extraction (`--runtime kubernetes` only).
+    #[arg(long, value_name = "DIR")]
+    k8s_export_dir: Option<PathBuf>,
+    /// Optional qualified RuntimeClass `name:handler` verified fail-closed (`--runtime kubernetes` only).
+    #[arg(long, value_name = "NAME:HANDLER")]
+    k8s_runtime_class: Option<String>,
+    /// Maximum concurrent streaming attach sessions (`--runtime kubernetes` only, default 100).
+    #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENT_ATTACH as u16, value_parser = clap::value_parser!(u16).range(1..=(MAX_CONFIGURABLE_ATTACH_SLOTS as i64)))]
+    k8s_max_concurrent_attach: u16,
     /// Use the already-running broker at this private root.
     #[arg(long, requires_all = ["broker_profile", "broker_token_file"])]
     broker_root: Option<PathBuf>,
@@ -64,7 +118,64 @@ impl RunCommand {
         self.explicit_timeout = explicit;
     }
 
-    pub(super) async fn execute(self) -> Result<()> {
+    pub(super) async fn execute(mut self) -> Result<()> {
+        if self.runtime == RunRuntimeKind::Kubernetes {
+            let control_file = self.k8s_control_file.context(
+                "--runtime kubernetes requires explicit --k8s-control-file (no ambient kubeconfig/env fallback)",
+            )?;
+            let journal_dir = self
+                .k8s_journal_dir
+                .context("--runtime kubernetes requires explicit --k8s-journal-dir")?;
+            let authority_file = self
+                .k8s_authority_file
+                .context("--runtime kubernetes requires explicit --k8s-authority-file")?;
+            let ca_file = self
+                .k8s_ca_file
+                .context("--runtime kubernetes requires explicit --k8s-ca-file")?;
+            let activation_file = self
+                .k8s_activation_file
+                .context("--runtime kubernetes requires explicit --k8s-activation-file")?;
+            let bootstrap_file = self
+                .k8s_bootstrap_file
+                .context("--runtime kubernetes requires explicit --k8s-bootstrap-file")?;
+            let archive_file = self
+                .k8s_archive_file
+                .context("--runtime kubernetes requires explicit --k8s-archive-file")?;
+            ensure!(
+                self.k8s_token_file.is_some()
+                    || (self.k8s_client_cert_file.is_some() && self.k8s_client_key_file.is_some()),
+                "--runtime kubernetes requires explicit --k8s-token-file or --k8s-client-cert-file/--k8s-client-key-file"
+            );
+            let args = SessionRunArgs::from_run_command(
+                control_file,
+                journal_dir,
+                DoctorArgs {
+                    authority_file,
+                    ca_file,
+                    token_file: self.k8s_token_file,
+                    client_cert_file: self.k8s_client_cert_file,
+                    client_key_file: self.k8s_client_key_file,
+                    max_concurrent_attach: self.k8s_max_concurrent_attach,
+                },
+                activation_file,
+                bootstrap_file,
+                archive_file,
+                self.run.argv.clone(),
+                self.run.interactive,
+                self.k8s_export_dir,
+                self.k8s_runtime_class,
+                self.run.timeout,
+            );
+            execute_session_run(args)
+                .await
+                .map_err(|error| anyhow!("{error}"))?;
+            return Ok(());
+        }
+        self.run.runtime = match self.runtime {
+            RunRuntimeKind::Docker => RuntimeKind::Docker,
+            RunRuntimeKind::Podman => RuntimeKind::Podman,
+            RunRuntimeKind::Kubernetes => unreachable!(),
+        };
         if self.broker_root.is_none()
             && self.broker_config.is_none()
             && self.broker_selection.is_none()

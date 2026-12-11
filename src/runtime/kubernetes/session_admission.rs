@@ -8,13 +8,7 @@
 //! enforces `ReadWriteOncePod` or bytes, or that no other subject can attach
 //! or exec in the namespace: those stay qualification facts (plan steps 4a
 //! and 9, R7 exclusivity). The separate reads are not an atomic snapshot.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "admission without a production caller until the broker driver (K4) lands"
-    )
-)]
+#![allow(dead_code)]
 use super::{
     KubernetesAuthorityV1, KubernetesError, KubernetesResult, KubernetesRuntime,
     prerequisites::{KubernetesPermissionActionV1, KubernetesPermissionDecisionV1, parse_review},

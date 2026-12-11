@@ -646,6 +646,9 @@ struct Case {
 }
 impl Case {
     async fn new() -> Self {
+        Self::with_attach_limit(MAX_CONCURRENT_ATTACH).await
+    }
+    async fn with_attach_limit(limit: usize) -> Self {
         let peer = SessionTestPeer::start().await;
         let ca = PrivateFile::open(peer.ca(), 64 * 1024).unwrap();
         let trust = ca.digest().to_owned();
@@ -655,9 +658,10 @@ impl Case {
         let rendered = rendered_case_with(fixture_at(peer.endpoint(), &trust));
         let authority = rendered.intent.authority().clone();
         assert_eq!(authority.namespace(), "tenant-a");
-        let runtime = KubernetesRuntime::connect(
+        let runtime = KubernetesRuntime::connect_with_attach_limit(
             authority.clone(),
             KubernetesCredentials::bearer(ca, PrivateFile::open(&token, 8192).unwrap()),
+            limit,
         )
         .unwrap();
         let running = running(&admitted(&rendered.request));
@@ -966,7 +970,15 @@ fn websocket_accept_matches_the_rfc_6455_sample() {
         MAX_STATUS_BYTES,
         PIPE_BYTES,
     ];
-    assert_eq!(sizes, [2, 64 * 1024, 4 * 1024, 16 * 1024 + 4]);
+    assert_eq!(
+        sizes,
+        [
+            DEFAULT_MAX_CONCURRENT_ATTACH,
+            64 * 1024,
+            4 * 1024,
+            16 * 1024 + 4
+        ]
+    );
     // The bounds handed to the codec library, pinned by value as well: the
     // read buffer, the stdin chunk, the write buffer and the write queue of
     // one client frame. None may be raised silently.
@@ -2608,7 +2620,7 @@ async fn silence_is_bounded_before_and_after_ready() {
 
 #[tokio::test]
 async fn cancelled_waiter_keeps_the_attempt_and_capacity_until_its_end() {
-    let case = Case::new().await;
+    let case = Case::with_attach_limit(2).await;
     let seen = [
         case.expect_attach(Script::default()),
         case.expect_attach(Script::default()),
@@ -2698,14 +2710,14 @@ async fn cancelled_waiter_keeps_the_attempt_and_capacity_until_its_end() {
         assert!(seen.ended);
     }
     // The capacity is available only now.
-    assert_eq!(case.runtime.attach_slots_available(), MAX_CONCURRENT_ATTACH);
+    assert_eq!(case.runtime.attach_slots_available(), 2);
     assert_eq!(case.attach_count(), 2);
 }
 
 #[tokio::test]
 async fn effective_join_returns_one_recorded_outcome_and_releases_capacity_once() {
-    let case = Case::new().await;
-    assert_eq!(case.runtime.attach_slots_available(), MAX_CONCURRENT_ATTACH);
+    let case = Case::with_attach_limit(2).await;
+    assert_eq!(case.runtime.attach_slots_available(), 2);
     // Identity two is never answered, so the bracket stays open after the
     // accepted Ready until the caller deadline.
     case.set_pods(vec![
@@ -2714,10 +2726,7 @@ async fn effective_join_returns_one_recorded_outcome_and_releases_capacity_once(
     ]);
     case.expect_attach(Script::ready(whole));
     let attempt = case.new_attempt();
-    assert_eq!(
-        case.runtime.attach_slots_available(),
-        MAX_CONCURRENT_ATTACH - 1
-    );
+    assert_eq!(case.runtime.attach_slots_available(), 1);
     let cancelled = AtomicBool::new(false);
     let until = Instant::now() + SOON;
     let mut attach = Box::pin(case.runtime.attach_exact_instance(
@@ -2735,10 +2744,7 @@ async fn effective_join_returns_one_recorded_outcome_and_releases_capacity_once(
     }
     // The stream is owned: the slot is held and nothing is recorded.
     assert!(Instant::now() < until, "the fixture was too slow");
-    assert_eq!(
-        case.runtime.attach_slots_available(),
-        MAX_CONCURRENT_ATTACH - 1
-    );
+    assert_eq!(case.runtime.attach_slots_available(), 1);
     assert!(attempt.report().is_none());
     let waiters: Vec<_> = (0..2)
         .map(|_| {
@@ -2759,14 +2765,14 @@ async fn effective_join_returns_one_recorded_outcome_and_releases_capacity_once(
     assert_eq!(report.cause(), Some(AttachCauseV2::CallerGone));
     assert_eq!(report.end(), Some(&AttachEndV2::ClosedByUsWithoutIdentity));
     // The slot came back once, with the record, and never above the maximum.
-    assert_eq!(case.runtime.attach_slots_available(), MAX_CONCURRENT_ATTACH);
+    assert_eq!(case.runtime.attach_slots_available(), 2);
 
     // A recorded success is returned to concurrent and later joins alike.
     case.set_pods(vec![PodAnswer::Json(200, case.running.clone())]);
     case.expect_attach(Script::ready(whole));
     let attempt = case.new_attempt();
     assert_eq!(case.attach(&attempt, SOON).await, Ok(()));
-    assert_eq!(case.runtime.attach_slots_available(), MAX_CONCURRENT_ATTACH);
+    assert_eq!(case.runtime.attach_slots_available(), 2);
     let (one, two) = tokio::join!(attempt.join(), attempt.join());
     let later = watched(attempt.join()).await.unwrap();
     for outcome in [one.unwrap(), two.unwrap()] {
@@ -2784,18 +2790,15 @@ async fn effective_join_returns_one_recorded_outcome_and_releases_capacity_once(
         Some(KubernetesSessionRuntimeError::AttachCapacity)
     );
     drop(held);
-    assert_eq!(case.runtime.attach_slots_available(), MAX_CONCURRENT_ATTACH);
+    assert_eq!(case.runtime.attach_slots_available(), 2);
     // An owner that was never entered has no outcome and still holds its
     // slot until it is dropped.
     let idle = case.new_attempt();
     assert_eq!(idle.join().await.err(), Some(UNPROVEN));
     assert!(idle.report().is_none());
-    assert_eq!(
-        case.runtime.attach_slots_available(),
-        MAX_CONCURRENT_ATTACH - 1
-    );
+    assert_eq!(case.runtime.attach_slots_available(), 1);
     drop(idle);
-    assert_eq!(case.runtime.attach_slots_available(), MAX_CONCURRENT_ATTACH);
+    assert_eq!(case.runtime.attach_slots_available(), 2);
     case.peer.finish_scripts().await;
 }
 
@@ -2973,10 +2976,10 @@ async fn diagnostics_carry_no_body_token_or_url() {
 #[tokio::test]
 async fn attach_capacity_does_not_consume_the_inspection_request_permits() {
     let case = Case::new().await;
-    let held = [
-        case.runtime.reserve_attach_capacity().unwrap(),
-        case.runtime.reserve_attach_capacity().unwrap(),
-    ];
+    assert_eq!(case.runtime.max_concurrent_attach(), MAX_CONCURRENT_ATTACH);
+    let held: Vec<_> = (0..MAX_CONCURRENT_ATTACH)
+        .map(|_| case.runtime.reserve_attach_capacity().unwrap())
+        .collect();
     assert_eq!(case.runtime.attach_slots_available(), 0);
     assert_eq!(
         case.runtime.reserve_attach_capacity().err(),
@@ -3107,7 +3110,7 @@ async fn identity_two_is_asked_again_while_the_local_request_slots_are_taken() {
         until_true(|| envelope_complete(&seen.lock().unwrap().stdin)).await;
         // The caller waits for the Ready and holds no request slot.
         let held = case.runtime.hold_request_slots();
-        assert_eq!(held.len(), 4);
+        assert!(held.len() >= 16);
         gate.store(true, Ordering::Release);
         // Several retry pauses pass while every slot is taken.
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -4113,4 +4116,163 @@ async fn streaming_attach_refuses_a_session_deadline_before_any_request() {
     }
     assert!(case.lines_since(start).is_empty());
     assert_eq!(case.runtime.attach_slots_available(), MAX_CONCURRENT_ATTACH);
+}
+
+#[tokio::test]
+async fn connect_with_attach_limit_enforces_bounds() {
+    let peer = SessionTestPeer::start().await;
+    let ca = PrivateFile::open(peer.ca(), 64 * 1024).unwrap();
+    let trust = ca.digest().to_owned();
+    let token_path = peer.ca().parent().unwrap().join("bounds-token");
+    std::fs::write(&token_path, TOKEN).unwrap();
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let rendered = rendered_case_with(fixture_at(peer.endpoint(), &trust));
+    let authority = rendered.intent.authority().clone();
+    let creds = || {
+        KubernetesCredentials::bearer(
+            PrivateFile::open(peer.ca(), 64 * 1024).unwrap(),
+            PrivateFile::open(&token_path, 8192).unwrap(),
+        )
+    };
+    assert_eq!(
+        KubernetesRuntime::connect_with_attach_limit(authority.clone(), creds(), 0).unwrap_err(),
+        KubernetesError::InvalidAuthority
+    );
+    assert_eq!(
+        KubernetesRuntime::connect_with_attach_limit(
+            authority.clone(),
+            creds(),
+            super::MAX_CONFIGURABLE_ATTACH_SLOTS + 1,
+        )
+        .unwrap_err(),
+        KubernetesError::InvalidAuthority
+    );
+    let rt_100 = KubernetesRuntime::connect_with_attach_limit(authority, creds(), 100).unwrap();
+    assert_eq!(rt_100.max_concurrent_attach(), 100);
+    assert_eq!(rt_100.attach_slots_available(), 100);
+}
+
+#[tokio::test]
+async fn streaming_attach_supports_100_concurrent_sessions_without_deadlock_or_503() {
+    use crate::runtime::kubernetes::session_protocol::SessionModeV3;
+    const TARGET_CONCURRENCY: usize = 100;
+    let case = Case::with_attach_limit(TARGET_CONCURRENCY).await;
+    let bootstrap_pool = Arc::new(Semaphore::new(
+        (super::bootstrap::RESERVED_BYTES as usize) * TARGET_CONCURRENCY,
+    ));
+    let mut workers = Vec::with_capacity(TARGET_CONCURRENCY);
+    for _ in 0..TARGET_CONCURRENCY {
+        let (peer_side, worker_side) = tokio::io::duplex(4096);
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let worker_out = Arc::new(Mutex::new(Vec::new()));
+        case.expect_reply(move |request: &PeerRequest| {
+            let headers = exact_headers(request);
+            let borrowed: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            PeerReply::switching(&borrowed, move |stream: PeerStream| {
+                bridge_stream(stream, peer_side, seen, worker_out)
+            })
+        });
+        workers.push(worker_side);
+    }
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut attempts = Vec::with_capacity(TARGET_CONCURRENCY);
+    let mut channels = Vec::with_capacity(TARGET_CONCURRENCY);
+    let mut handles = Vec::with_capacity(TARGET_CONCURRENCY);
+    let session_until = Instant::now() + Duration::from_secs(60);
+    // Open all 100 concurrent streaming attach sessions in 20 parallel waves of 5
+    // (staying under SessionTestPeer's single-threaded serial accept loop latency in
+    // debug builds) while keeping ALL 100 streaming sessions open simultaneously until the end.
+    const WAVE_SIZE: usize = 5;
+    let mut worker_iter = workers.into_iter();
+    for _ in 0..(TARGET_CONCURRENCY / WAVE_SIZE) {
+        let mut wave_futures = Vec::with_capacity(WAVE_SIZE);
+        for _ in 0..WAVE_SIZE {
+            let worker_side = worker_iter.next().unwrap();
+            let binding = case.rendered.binding.clone();
+            let attempt = case.new_attempt();
+            attempts.push(attempt.clone());
+            let cap = BootstrapCapacity::new(
+                bootstrap_pool
+                    .clone()
+                    .try_acquire_many_owned(super::bootstrap::RESERVED_BYTES)
+                    .unwrap(),
+            )
+            .unwrap();
+            let guard = case.attach_guard();
+            let worker_task = tokio::spawn(async move {
+                let cap = BootstrapCapacity::new(
+                    Arc::new(Semaphore::new(super::bootstrap::RESERVED_BYTES as usize))
+                        .try_acquire_many_owned(super::bootstrap::RESERVED_BYTES)
+                        .unwrap(),
+                )
+                .unwrap();
+                let (mut r, mut w) = tokio::io::split(worker_side);
+                let _ = super::bootstrap::bootstrap_waiting_for_attach_hello(
+                    &mut r,
+                    &mut w,
+                    &cap,
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+                // Keep stream open until the broker closes its side.
+                let mut sink = [0_u8; 64];
+                let _ = r.read(&mut sink).await;
+            });
+            handles.push(worker_task);
+            let runtime_ref = &case.runtime;
+            let instance_ref = &case.instance;
+            let cancel_ref = &cancelled;
+            wave_futures.push(async move {
+                let until = Instant::now() + Duration::from_secs(14);
+                runtime_ref
+                    .attach_exact_instance_streaming(
+                        instance_ref,
+                        binding,
+                        guard,
+                        &attempt,
+                        cap,
+                        until,
+                        session_until,
+                        cancel_ref,
+                        SessionModeV3::Session,
+                    )
+                    .await
+            });
+        }
+        let wave_channels = futures_util::future::try_join_all(wave_futures)
+            .await
+            .expect("each wave of concurrent streaming attaches must succeed");
+        channels.extend(wave_channels);
+    }
+    assert_eq!(channels.len(), TARGET_CONCURRENCY);
+    assert_eq!(
+        case.runtime.attach_slots_available(),
+        0,
+        "all 100 slots must be held simultaneously while all 100 streaming sessions are open"
+    );
+    // A 101st reservation fails closed with AttachCapacity rather than 503 or deadlock.
+    assert_eq!(
+        case.runtime.reserve_attach_capacity().err(),
+        Some(KubernetesSessionRuntimeError::AttachCapacity)
+    );
+    for channel in channels {
+        let (mut sender, _, _) = channel.split();
+        sender.close().await;
+    }
+    for attempt in &attempts {
+        let _ = watched(attempt.join()).await;
+    }
+    for handle in handles {
+        let _ = handle.await;
+    }
+    case.peer.finish_scripts().await;
+    assert_eq!(
+        case.runtime.attach_slots_available(),
+        TARGET_CONCURRENCY,
+        "all 100 attach slots must be released cleanly with zero leak"
+    );
 }

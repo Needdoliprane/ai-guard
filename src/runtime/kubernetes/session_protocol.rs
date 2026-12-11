@@ -101,6 +101,9 @@ pub(crate) const MAX_DATA_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_PROFILE_BYTES: usize = 64 * 1024;
 /// Same bound as `provider::bootstrap::prepare_execution`.
 pub(crate) const MAX_BOOTSTRAP_PAYLOAD_BYTES: usize = 64 * 1024;
+/// Maximum columns/rows admitted on a PTY resize frame.
+pub(crate) const MAX_PTY_COLS: u16 = 512;
+pub(crate) const MAX_PTY_ROWS: u16 = 512;
 const MAX_JSON_DEPTH: usize = 8;
 /// Frames queued towards the writer of a broker channel.
 const OUTGOING_FRAMES: usize = 4;
@@ -571,11 +574,25 @@ pub(crate) struct ArchiveEndV3 {
     pub(crate) archive_sha256: String,
 }
 
+/// Terminal window resize for an interactive PTY session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ResizeV3 {
+    pub(crate) cols: u16,
+    pub(crate) rows: u16,
+}
+impl ResizeV3 {
+    pub(crate) fn valid(self) -> bool {
+        (1..=MAX_PTY_COLS).contains(&self.cols) && (1..=MAX_PTY_ROWS).contains(&self.rows)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum BrokerControlV3 {
     Handoff(Box<HandoffV3>),
     Start,
     StdinClose,
+    Resize(ResizeV3),
     Stop(StopReasonV3),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -604,6 +621,11 @@ enum BrokerWire {
     },
     StdinClose {
         version: u32,
+    },
+    Resize {
+        version: u32,
+        cols: u16,
+        rows: u16,
     },
     Stop {
         version: u32,
@@ -788,6 +810,20 @@ impl BrokerControlV3 {
                     .map_err(|_| SessionProtocolError::Protocol)?,
                 MAX_CONTROL_BYTES,
             ),
+            Self::Resize(resize) => {
+                if !resize.valid() {
+                    return Err(SessionProtocolError::Protocol);
+                }
+                (
+                    serde_json::to_vec(&BrokerWire::Resize {
+                        version,
+                        cols: resize.cols,
+                        rows: resize.rows,
+                    })
+                    .map_err(|_| SessionProtocolError::Protocol)?,
+                    MAX_CONTROL_BYTES,
+                )
+            }
             Self::Stop(reason) => (
                 serde_json::to_vec(&BrokerWire::Stop {
                     version,
@@ -859,6 +895,17 @@ impl BrokerControlV3 {
             BrokerWire::StdinClose {
                 version: PROTOCOL_VERSION,
             } => Ok(Self::StdinClose),
+            BrokerWire::Resize {
+                version: PROTOCOL_VERSION,
+                cols,
+                rows,
+            } => {
+                let resize = ResizeV3 { cols, rows };
+                if !resize.valid() {
+                    return Err(SessionProtocolError::Protocol);
+                }
+                Ok(Self::Resize(resize))
+            }
             BrokerWire::Stop {
                 version: PROTOCOL_VERSION,
                 reason,
@@ -959,6 +1006,11 @@ impl WorkerInboundOrderV3 {
             (_, WorkerPhase::Running { stdin_open: true }, BrokerControlV3::StdinClose) => {
                 WorkerPhase::Running { stdin_open: false }
             }
+            (
+                SessionModeV3::Session,
+                WorkerPhase::Running { .. },
+                BrokerControlV3::Resize(resize),
+            ) if resize.valid() => self.phase,
             _ => return Err(SessionProtocolError::Protocol),
         };
         Ok(())
@@ -1061,6 +1113,11 @@ impl BrokerOrderV3 {
                 self.stdin_open = false;
                 self.phase.clone()
             }
+            (
+                SessionModeV3::Session,
+                BrokerPhase::AwaitStarted | BrokerPhase::Running,
+                BrokerControlV3::Resize(resize),
+            ) if resize.valid() => self.phase.clone(),
             (
                 _,
                 BrokerPhase::Archive { .. } | BrokerPhase::AwaitImported | BrokerPhase::Imported,

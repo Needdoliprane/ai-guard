@@ -1,0 +1,10 @@
+# Talos Image Factory schematic adding siderolabs/gvisor while preserving the
+# 3 existing homelab worker extensions (iscsi-tools, qemu-guest-agent, util-linux-tools).
+# Submit to https://factory.talos.dev/schematics (or Omni ClusterTemplate) ONLY after explicit approval.
+customization:
+  systemExtensions:
+    officialExtensions:
+      - siderolabs/iscsi-tools
+      - siderolabs/qemu-guest-agent
+      - siderolabs/util-linux-tools
+      - siderolabs/gvisor

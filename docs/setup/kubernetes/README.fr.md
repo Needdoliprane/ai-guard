@@ -1,26 +1,15 @@
-# Kubernetes : autorité, inspection, préflight d'admission et réconciliation
+# Kubernetes : autorité, inspection, runtime workers Mode 1, préflight d'admission et réconciliation
 
 [English](README.md) · [Français](README.fr.md) · [Index de configuration](../README.fr.md)
 
-La cible locale de qualification est le cluster Kubernetes à un nœud de Docker
-Desktop. Utiliser Docker/Podman pour les sessions d'agents : l'adaptateur Rust
-Kubernetes fournit diagnostic HTTPS, inspection et dry-run d'admission audité,
-pas le lancement de workers. La qualification sur ce cluster réel reste
-`NOT_RUN`. Il n'existe pas d'option de lancement
-`--runtime kubernetes` ni de profil dotenv Kubernetes.
+La cible locale de qualification est le cluster Kubernetes de Docker Desktop (`v1.36.4`, `StorageClass ai-guard-rwop` via `hostpath.csi.k8s.io`), complétée par les clusters Homelab Talos DEV & QA (`v1.37.4`).
 
-Le chemin interne de CREATE retenu relie le broker à l'API authentifiée du
-contrôle et conserve demande, candidat résultat et ACK dans un journal privé.
-La permission d'émission CREATE exige un201 live exact reçu dans la fenêtre
-du claim original ; un replay ou GET ne peut pas la donner. La reprise soumet le même résultat
-retenu. Si celui-ci a été perdu avant rétention, elle peut relire le claim
-historique exact et enregistrer durablement une propriété inconnue.
-`kubernetes reconcile-held-create` expose cette réconciliation du contrôle sans
-joindre Kubernetes. L'activation de production et le lancement restent fermés.
-Ses tests
-HTTP/SQLite et peer TLS local ne qualifient ni le cluster Docker Desktop ni
-le confinement des workers ; voir le [contrat d'ingénierie](../../engineering/KUBERNETES_ADMISSION.md)
-et les [preuves](../../engineering/VALIDATION.md).
+**État courant (mis à jour le 11 décembre 2026) :**
+- **Runtime workers Mode 1 (`--runtime kubernetes` et `agentsandbox kubernetes session {run,export,stop,reconcile,status}`)** : câblé de bout en bout avec prérequis cluster fail-closed. `kubernetes session status` renvoie `execution_available: true` **uniquement** lorsque `doctor --check-permissions`, `admit_session_workload` et (si demandé) `verify_runtime_class` réussissent en HTTPS live ; tout appel hors ligne sans autorité épinglée conserve `execution_available: false`. `agentsandbox run --runtime kubernetes` exige des fichiers privés `--k8s-*` explicites sans aucun repli kubeconfig/env.
+- **Concurrence d’attachement streaming (`2 -> 100`) & isolation contre-pression STDIN** : `KubernetesRuntime::connect_with_attach_limit` (`--max-concurrent-attach`, défaut `100`, configurable `1..=256`) lève le plafond historique de 2 slots ; `session_supervisor.rs` découple une file STDIN bornée de `CONTROL`/`EGRESS` afin qu’un fournisseur muet ne bloque jamais l’egress ni l’arrêt.
+- **Superviseur v3 (`ai-guard-provider kubernetes-session-v3`)** : PTY POSIX non-root (`openpty` + `setsid` + `TIOCSCTTY`) avec `BrokerControlV3::Resize { cols, rows }` (`TIOCSWINSZ`), tolérance stricte du seul `lost+found` racine (`depth == 0`, `AT_SYMLINK_NOFOLLOW`, `S_IFDIR`, `st_uid == 0`, vide ou `0700 EACCES`), et qualification Pod réelle sur Docker Desktop K8s (PVC `ReadWriteOncePod`, PSS `restricted`, UID `1000`, `SA_TOKEN_ABSENT`, `ZERO_SECRET_ENV`, `READONLY_ROOTFS`, `stty size` `42 132`, `ai-guard-relay serve-egress-v1 --port 3128`, 3/3 sondes négatives `NetworkPolicy/ai-guard-default-deny` bloquées, démarrage PID 1 réel et survie pod-kill sur PVC durable avec `fsGroupChangePolicy: OnRootMismatch` + `chmod 00700 && chmod g-s`).
+- **Contrôleur Warm-Pool Mode 2 (`agentsandbox kubernetes warm-pool-controller`)** : réconciliateur cluster-side fail-closed (`gvisor`/`runsc` ou `kata*` exigé ; refuse `runc` ou une `RuntimeClass` absente). Sur Homelab Talos DEV & QA, `warm-pool-controller --check-only` valide la connexion HTTPS et échoue en fail-closed (`runtime_class_qualified: false`) tant que le patch déclaratif d’extension `siderolabs/gvisor` (`deploy/kubernetes/homelab/talos-gvisor-patch/`) attend l’accord explicite du mainteneur.
+- **Limite explicite restante** : aucune déclaration « production-ready » (`v0.0.1`, `0` tag Git) ; l’application de la `RuntimeClass` `gVisor`/`Kata` sur les nœuds Talos DEV/QA attend l’accord explicite du mainteneur, et la charge de 100 conteneurs actifs reste suivie séparément. Voir le [contrat d'ingénierie](../../engineering/KUBERNETES_ADMISSION.md), la [matrice de qualification](../../engineering/PRODUCTION_READINESS.md) et les [preuves](../../engineering/VALIDATION.md).
 
 ## Préparer l'identité d'inspection Docker Desktop
 

@@ -1,15 +1,9 @@
 //! V2 session instance, observation and workspace-claim facts. Every type here
 //! is descriptive: a parsed claim, a name presence or a Pod observation is
 //! never an identity, ownership, quota or effect capability. A
-//! `SessionInstanceV2` comes only from a validated CREATE 201 (later also from
-//! a central acknowledged instance), never from a journal file alone.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "V2 mechanics without a production caller (DESIGN section 0, layers B and C); only the workspace-claim inspection is public"
-    )
-)]
+//! `SessionInstanceV2` comes only from a validated CREATE 201 (or from
+//! a central acknowledged Pod UID during explicit reconciliation), never from a journal file alone.
+#![allow(dead_code)]
 use super::{
     KubernetesAuthorityV1, KubernetesError, KubernetesPodHandle, KubernetesResult,
     KubernetesRuntime, observation, preflight,
@@ -400,6 +394,39 @@ impl SessionInstanceV2 {
     }
     pub(crate) fn created_resource_version(&self) -> &str {
         &self.created_resource_version
+    }
+
+    /// Rehydrates a `SessionInstanceV2` from the centrally acknowledged `pod_uid`
+    /// and the deterministically re-rendered Pod request for stop/reconcile
+    /// observation and exact-UID cleanup.
+    pub(crate) fn rehydrate_for_reconcile(
+        request: &KubernetesSessionPodRequestV2,
+        pod_uid: String,
+    ) -> Outcome<Self> {
+        if !valid_uid(&pod_uid) {
+            return Err(KubernetesSessionRuntimeError::EffectRefusedBeforeSend);
+        }
+        let requested: Value = serde_json::from_slice(request.bytes())
+            .map_err(|_| KubernetesSessionRuntimeError::ProfileChanged)?;
+        let spec = requested
+            .get("spec")
+            .ok_or(KubernetesSessionRuntimeError::ProfileChanged)?;
+        let mut released = spec
+            .as_object()
+            .cloned()
+            .ok_or(KubernetesSessionRuntimeError::ProfileChanged)?;
+        released.remove("schedulingGates");
+        Ok(Self {
+            target: request.target().clone(),
+            pod_uid,
+            created_resource_version: "1".into(),
+            admitted_configuration_sha256: KubernetesPodHandle::configuration_digest(spec)
+                .map_err(KubernetesSessionRuntimeError::Kubernetes)?,
+            released_configuration_sha256: KubernetesPodHandle::configuration_digest(
+                &Value::Object(released),
+            )
+            .map_err(KubernetesSessionRuntimeError::Kubernetes)?,
+        })
     }
 }
 

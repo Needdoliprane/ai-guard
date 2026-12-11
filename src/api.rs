@@ -4450,7 +4450,7 @@ mod dashboard_proxy_bounds_tests {
     async fn configured_non_loopback_origin_allowed_only_on_browser_api_paths() {
         let dir = tempfile::tempdir().unwrap();
         let router = dashboard_router_with_human_mode(
-            "http://127.0.0.1:9".into(),
+            "http://127.0.0.1:9",
             None,
             dir.path().to_path_buf(),
             Some("https://ai-guard.example.test".into()),

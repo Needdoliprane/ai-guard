@@ -464,11 +464,6 @@ pub(crate) fn resolve_owned_gateway_sources(
             tenants.iter().all(|tenant| tenant.technical.is_none()),
             super::OwnedTechnicalCredentialRefused
         );
-        let mysql_tenants = tenants.iter().any(|tenant| tenant.storage.is_owned_mysql());
-        anyhow::ensure!(
-            oidc_path.is_none() || !mysql_tenants,
-            OwnedMysqlOidcUnavailable
-        );
         let manifest = PrivateFile::open(
             &absolute_path(manifest_path)?,
             agentsandbox::human_authority::MAX_HUMAN_MANIFEST_BYTES as u64,

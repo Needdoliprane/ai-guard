@@ -136,10 +136,15 @@ const MAX_STATUS_BYTES: usize = 4 * 1024;
 pub(in crate::runtime::kubernetes) const ATTACH_HANDSHAKE: Duration = Duration::from_secs(5);
 /// Upper bound of the caller deadline of one bracket.
 const ATTACH_BRACKET_MAX: Duration = Duration::from_secs(15);
-/// Concurrent preamble attempts of one runtime. Each lasts at most
-/// `ATTACH_BRACKET_MAX` plus its bounded close, so this bounds a rate of
-/// attempts. It is not a number of live sessions.
-pub(in crate::runtime::kubernetes) const MAX_CONCURRENT_ATTACH: usize = 2;
+/// Default concurrent streaming attach capacity per Kubernetes runtime
+/// (aligned with the G10/G11 target of 100 active workers per tenant).
+pub const DEFAULT_MAX_CONCURRENT_ATTACH: usize = 100;
+/// Hard ceiling on configurable concurrent attach slots per runtime so memory
+/// and descriptor bounds remain explicit and fail-closed.
+pub const MAX_CONFIGURABLE_ATTACH_SLOTS: usize = 256;
+/// Default concurrent attach slots of one runtime.
+pub(in crate::runtime::kubernetes) const MAX_CONCURRENT_ATTACH: usize =
+    DEFAULT_MAX_CONCURRENT_ATTACH;
 /// Bound of each write of the final close, after any deadline.
 const CLOSE_WRITE_LIMIT: Duration = Duration::from_secs(1);
 /// Upper bound of the session deadline of one streaming attach (protocol
@@ -510,7 +515,7 @@ impl AttachIdentityV2 {
 /// matched. The preamble stays declared metadata, and nothing here is a
 /// start, a permit, a settlement or a quota release.
 #[derive(Clone, Debug)]
-pub(in crate::runtime::kubernetes) struct AttachPreambleOutcomeV2 {
+pub(crate) struct AttachPreambleOutcomeV2 {
     identity: AttachIdentityV2,
     preamble: BootstrapObservationV2,
     end: AttachEndV2,
@@ -567,7 +572,7 @@ impl AttachReportV2 {
 
 /// One slot of the attach capacity of a runtime. Dropping it returns the
 /// slot, which only the attempt owner does, at its effective end.
-pub(in crate::runtime::kubernetes) struct AttachCapacity {
+pub(crate) struct AttachCapacity {
     permit: OwnedSemaphorePermit,
 }
 impl AttachCapacity {
@@ -724,9 +729,9 @@ impl AttemptInner {
 ///
 /// Drop is never a successful join.
 #[derive(Clone)]
-pub(in crate::runtime::kubernetes) struct AttachAttemptV2(Arc<AttemptInner>);
+pub(crate) struct AttachAttemptV2(Arc<AttemptInner>);
 impl AttachAttemptV2 {
-    pub(in crate::runtime::kubernetes) fn new(capacity: AttachCapacity) -> Self {
+    pub(crate) fn new(capacity: AttachCapacity) -> Self {
         let (record, _) = watch::channel(None);
         Self(Arc::new(AttemptInner {
             phase: Mutex::new(AttachPhase::Idle(capacity)),
@@ -740,7 +745,7 @@ impl AttachAttemptV2 {
     /// An attempt that was never entered has no outcome to wait for: the
     /// answer is then an immediate `AttachIdentityUnproven`, and `report`
     /// stays `None`. No path returns success without a recorded success.
-    pub(in crate::runtime::kubernetes) async fn join(&self) -> Outcome<AttachPreambleOutcomeV2> {
+    pub(crate) async fn join(&self) -> Outcome<AttachPreambleOutcomeV2> {
         if self.is_idle() {
             return Err(UNPROVEN);
         }
@@ -1704,15 +1709,16 @@ async fn raised(cancelled: &AtomicBool) {
 impl KubernetesRuntime {
     /// Reserves one slot of this runtime's attach capacity, or
     /// `AttachCapacity`. The slot is separate from the request slots.
-    pub(in crate::runtime::kubernetes) fn reserve_attach_capacity(
-        &self,
-    ) -> Outcome<AttachCapacity> {
+    pub(crate) fn reserve_attach_capacity(&self) -> Outcome<AttachCapacity> {
         self.transport.reserve_attach()
     }
 
-    #[cfg(test)]
-    pub(in crate::runtime::kubernetes) fn attach_slots_available(&self) -> usize {
+    pub fn attach_slots_available(&self) -> usize {
         self.transport.attach_slots_available()
+    }
+
+    pub fn max_concurrent_attach(&self) -> usize {
+        self.transport.max_attach_slots()
     }
 
     /// Takes every request slot that is free now, so that a test can hold

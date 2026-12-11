@@ -856,8 +856,30 @@ impl BootstrapExecution {
         extra: &BTreeMap<String, String>,
     ) -> Result<tokio::process::Child> {
         let (managed, expected) = managed_activity_config(self.client);
-        self.spawn_child_with_activity_config(workspace, extra, managed, expected, 0)
+        self.spawn_child_with_activity_config(workspace, extra, managed, expected, 0, None)
             .await
+    }
+
+    /// Spawns the prepared provider attached to a pre-allocated unprivileged
+    /// POSIX PTY slave descriptor (`setsid` + `TIOCSCTTY`), running the same
+    /// managed activity hook verification, capability probe, private login,
+    /// and credential overwrite guarantees as `spawn_child`.
+    pub async fn spawn_child_on_pty(
+        self,
+        workspace: &Path,
+        extra: &BTreeMap<String, String>,
+        pty_slave: File,
+    ) -> Result<tokio::process::Child> {
+        let (managed, expected) = managed_activity_config(self.client);
+        self.spawn_child_with_activity_config(
+            workspace,
+            extra,
+            managed,
+            expected,
+            0,
+            Some(pty_slave),
+        )
+        .await
     }
 
     async fn spawn_child_with_activity_config(
@@ -867,6 +889,7 @@ impl BootstrapExecution {
         managed_activity_path: &Path,
         expected_activity_digests: &[&str],
         activity_owner: u32,
+        pty_slave: Option<File>,
     ) -> Result<tokio::process::Child> {
         ensure!(
             extra
@@ -898,11 +921,44 @@ impl BootstrapExecution {
             .envs(&self.environment)
             .envs(extra)
             .current_dir(workspace)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .process_group(0);
+            .kill_on_drop(true);
+        if let Some(slave) = pty_slave {
+            if !self.environment.contains_key("TERM") && !extra.contains_key("TERM") {
+                command.env("TERM", "xterm-256color");
+            }
+            let stdin_fd = slave
+                .try_clone()
+                .map_err(|_| anyhow!("interactive PTY slave duplicate failed"))?;
+            let stdout_fd = slave
+                .try_clone()
+                .map_err(|_| anyhow!("interactive PTY slave duplicate failed"))?;
+            command
+                .stdin(Stdio::from(stdin_fd))
+                .stdout(Stdio::from(stdout_fd))
+                .stderr(Stdio::from(slave));
+            // SAFETY: only async-signal-safe syscalls (`setsid`, `ioctl`) run
+            // between fork and exec to make the PTY slave the controlling tty
+            // and place the child in its own session/process group.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    #[allow(clippy::unnecessary_cast)]
+                    let request = libc::TIOCSCTTY as libc::c_ulong;
+                    if libc::ioctl(0, request, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        } else {
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0);
+        }
         let spawned = command.spawn();
         drop(command);
         for value in self.environment.values_mut() {
@@ -1568,6 +1624,7 @@ esac
                     hook_path,
                     expected_digests,
                     own_uid(),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -1638,6 +1695,7 @@ esac
                     path,
                     managed_activity_config(ClientKind::ClaudeCode).1,
                     own_uid(),
+                    None,
                 )
                 .await
                 .unwrap_err();

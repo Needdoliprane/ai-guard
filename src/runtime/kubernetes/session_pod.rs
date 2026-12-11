@@ -13,13 +13,7 @@
 //! Workspace claims are single-use per attempt: the claim name is derived from
 //! the attempt id, so another attempt cannot render against it. The reuse of a
 //! claim UID across reservations is unproven and must be refused centrally.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "V2 request mechanics without a production caller (DESIGN section 0, layer B)"
-    )
-)]
+#![allow(dead_code)]
 use super::{
     KubernetesError, KubernetesPodHandle, KubernetesResult,
     admission::{cpu_quantity, mib},

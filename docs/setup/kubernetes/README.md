@@ -1,25 +1,15 @@
-# Kubernetes: authority, inspection, admission preflight and reconciliation
+# Kubernetes: authority, inspection, Mode 1 worker runtime, admission preflight and reconciliation
 
 [English](README.md) · [Français](README.fr.md) · [Configuration index](../README.md)
 
-The local qualification target is the single-node Kubernetes cluster in Docker
-Desktop. Keep Docker/Podman execution for agent sessions: the Kubernetes Rust
-adapter supplies HTTPS diagnostics, inspection and an audited admission dry-run,
-not worker launch. Qualification against that real cluster remains `NOT_RUN`.
-There is no `--runtime kubernetes` launch option or Kubernetes dotenv profile.
+The local qualification target is Docker Desktop Kubernetes (`v1.36.4`, `StorageClass ai-guard-rwop` via `hostpath.csi.k8s.io`), alongside the Homelab Talos DEV & QA clusters (`v1.37.4`).
 
-The internal held-CREATE path connects the broker to the authenticated control
-API and retains its request, result candidate and ACK in a private journal.
-One-shot CREATE permission requires an exact live201 received within the
-original claim window; replay or GET responses cannot grant it. Recovery submits the
-same retained result. When that result was lost before retention, recovery can
-look up the exact historical claim and durably report unknown ownership.
-`kubernetes reconcile-held-create` exposes this control reconciliation without
-contacting Kubernetes. Production activation and worker launch remain closed.
-Its HTTP/SQLite
-and local TLS-peer tests do not qualify the Docker Desktop cluster or worker
-confinement; see the [engineering contract](../../engineering/KUBERNETES_ADMISSION.md)
-and [validation record](../../engineering/VALIDATION.md).
+**Current status (updated 11 December 2026):**
+- **Mode 1 worker runtime (`--runtime kubernetes` & `agentsandbox kubernetes session {run,export,stop,reconcile,status}`)**: wired end-to-end with fail-closed cluster prerequisites. `kubernetes session status` reports `execution_available: true` **only** when live HTTPS `doctor --check-permissions`, `admit_session_workload`, and optional `verify_runtime_class` pass; offline calls without pinned cluster authority keep `execution_available: false`. `agentsandbox run --runtime kubernetes` requires explicit private `--k8s-*` files with zero kubeconfig/env fallback.
+- **Streaming attach concurrency (`2 -> 100`) & STDIN backpressure isolation**: `KubernetesRuntime::connect_with_attach_limit` (`--max-concurrent-attach`, default `100`, configurable `1..=256`) replaces the historical 2-slot cap; `session_supervisor.rs` decouples bounded STDIN frames from `CONTROL`/`EGRESS` so a silent provider never stalls egress or stop signals.
+- **Supervisor v3 (`ai-guard-provider kubernetes-session-v3`)**: unprivileged POSIX PTY (`openpty` + `setsid` + `TIOCSCTTY`) with `BrokerControlV3::Resize { cols, rows }` (`TIOCSWINSZ`), strict mount-root `lost+found` tolerance (`depth == 0`, `AT_SYMLINK_NOFOLLOW`, `S_IFDIR`, `st_uid == 0`, empty or `0700 EACCES`), and real Pod qualification on Docker Desktop K8s (`ReadWriteOncePod` PVC, PSS `restricted`, UID `1000`, `SA_TOKEN_ABSENT`, `ZERO_SECRET_ENV`, `READONLY_ROOTFS`, `stty size` `42 132`, `ai-guard-relay serve-egress-v1 --port 3128`, 3/3 `NetworkPolicy/ai-guard-default-deny` negative egress blocks, real PID 1 launch, and durable PVC pod-kill recovery with `fsGroupChangePolicy: OnRootMismatch` + `chmod 00700 && chmod g-s`).
+- **Mode 2 Warm-Pool controller (`agentsandbox kubernetes warm-pool-controller`)**: fail-closed cluster-side reconciler (`gvisor`/`runsc` or `kata*` required; refuses `runc` or absent `RuntimeClass`). On Homelab Talos DEV & QA, `warm-pool-controller --check-only` verifies live HTTPS connectivity and fails closed (`runtime_class_qualified: false`) while the declarative `siderolabs/gvisor` extension patch (`deploy/kubernetes/homelab/talos-gvisor-patch/`) awaits explicit maintainer approval.
+- **Explicit remaining limit**: no production claim (`v0.0.1`, `0` Git tag); Talos `gVisor`/`Kata` `RuntimeClass` deployment on Homelab DEV/QA awaits explicit maintainer approval, and 100-active-container cluster load remains tracked separately. See the [engineering contract](../../engineering/KUBERNETES_ADMISSION.md), [production readiness](../../engineering/PRODUCTION_READINESS.md), and [validation record](../../engineering/VALIDATION.md).
 
 ## Prepare the Docker Desktop inspection identity
 

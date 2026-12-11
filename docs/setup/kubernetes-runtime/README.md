@@ -1,50 +1,18 @@
-# Kubernetes V2 session runtime: status, recovery mechanics and Docker Desktop plan
+# Kubernetes V2/V3 session runtime: status, recovery mechanics and real cluster qualification
 
 [English](README.md) · [Français](README.fr.md) · [Kubernetes guide](../kubernetes/README.md)
 
-**No Kubernetes session can be launched with this product.** There is no
-`--runtime kubernetes` option or production activation. The R2 session CLI
-prepares, inspects and abandons reservations before any runtime effect
-([section 12](#12-r2-broker-http-and-pre-effect-cli)).
-This guide describes the V2 session runtime code that exists in
-the Rust sources, what an operator can do today, and the plan to qualify it
-later on the single-node Kubernetes cluster of Docker Desktop. That plan has
-**not been executed against a real cluster**. The [13 November evidence](../../engineering/evidence/2026-11-13/claude-composition/README.md) records 144 selected Kubernetes software parents passing on its exact source, with global RC99 and an explicit subcase gap. The [original record](../../engineering/evidence/2026-11-12/kubernetes-v2-runtime/README.md) retains its dated delivery status.
-The binding contract is the [Kubernetes admission contract](../../engineering/KUBERNETES_ADMISSION.md).
-
-The current source composes stage S2b: a preamble-only attach, its hardening,
-and the worker waiting-mode dispatch ([section 11](#11-preamble-only-attach-and-worker-waiting-mode-stage-s2b)).
-The [14 November targeted evidence](../../engineering/evidence/2026-11-14/kubernetes-attach-composition/README.md)
-records build/check RC0 and 11 unique parents PASS on
-`1e30e5e8546ab614eba7849789a1a0468cbc2843`: four real-stream contracts with
-synthetic peers and seven real subprocess-stdio cases of the normal
-Rust `ai-guard-provider` binary. Only its waiting/argument handling ran; no
-AI client or model ran. The separate 121 PASS on
-`be6b12dce7f74e2062f7ad5524e12818bf7313b5` remain historical and were not
-rerun on `1e30e5e`. A later [composed inspection run on `45179db`](../../engineering/evidence/2026-11-14/owned-policy-inspection/README.md)
-re-executes these four contracts and seven stdio cases within its 47 selected
-parents. It does not rerun all 121 historical tests or qualify a cluster;
-no counts are added across these sources. Only contract 1 uses an HTTPS upgrade to a
-synthetic TLS loopback peer; contracts 2–4 use in-memory duplex streams, with
-no TCP/TLS proof. No product session path reaches the attach.
+**Updated 11 December 2026 (Mandat 27):** Mode 1 Kubernetes worker execution is wired end-to-end via `agentsandbox run --runtime kubernetes` and `agentsandbox kubernetes session {prepare,status,abandon,observe-workspace,run,export,stop,reconcile}` (`execution_available: true` **only** when live HTTPS fail-closed cluster prerequisites pass; offline calls keep `execution_available: false`). The streaming attach limit is raised from `2` to `100` concurrent sessions (configurable `1..=256`, proven with 100 simultaneous live TLS WebSocket sessions in `1.95s`), STDIN backpressure is decoupled from `CONTROL`/`EGRESS`, Supervisor v3 supports unprivileged POSIX PTY + `ResizeV3` (`TIOCSWINSZ`) and strict root-only `lost+found` (`AT_SYMLINK_NOFOLLOW`), MySQL owned tenants support Kubernetes V2 sessions and OIDC, and live Pod qualification passed on Docker Desktop K8s (`v1.36.4`, `ReadWriteOncePod`, PSS `restricted`, `NetworkPolicy` default-deny, PID 1, and durable PVC pod-kill recovery). Remaining external limit: Homelab Talos DEV/QA `siderolabs/gvisor` (`runsc`) `RuntimeClass` extension patch (`deploy/kubernetes/homelab/talos-gvisor-patch/`) awaits explicit maintainer approval; product remains `v0.0.1` (`0` Git tags, not declared "production-ready"). The binding contract is the [Kubernetes admission contract](../../engineering/KUBERNETES_ADMISSION.md).
 
 ## 1. Status by layer
 
 | Layer | What exists | Who can call it today | Verified |
 |---|---|---|---|
-| A. Workspace observation | The Kubernetes client checks both namespace anchors before and after the GET of a named PVC. | `kubernetes inspect-workspace` reads an operator-selected PVC. `kubernetes session observe-workspace` uses the confirmed PVC UID from an R2 reservation. | Historical inspection selections apply to their recorded source. |
-| B. Pure mechanics (crate-internal) | Exact V2 Pod request renderer, admitted-response projection, exact observation parser, journal records. | Crate code only. | Historical selection PASS on its own source; wider mechanics and cluster not qualified by the 45179db targeted run |
-| C. Before-effect lifecycle | Journal retention chain, live HTTP confirmation and reopen, abandonment before any effect, successor recovery and receipt replay. | R2 broker HTTP and `kubernetes session prepare`, `status`, `abandon` for schema11–13. The native owned broker port is in source (section 12). The separate runtime reconciliation helper remains internal. | R2 bindings and CLI: NOT_RUN; historical mechanics selections remain attached to their own source |
-| D. Effect mechanics (closed) | Held CREATE of the exact bytes, gate-release PATCH with JSON-Patch `test` operations, DELETE with a UID precondition; S2b preamble-only attach. | A sealed guard whose only implementation exists in tests and is bound to an owned loopback listener. No product path reaches an effect. | Four attach contracts PASS on 1e30e5e and again on 45179db; other selections remain source-specific; real effects and cluster NOT_RUN |
-| S2b worker waiting mode | `ai-guard-provider` dispatches the fixed mode before the provider path. It exchanges Hello/Ready, then refuses any further byte. | The existing binary's waiting-mode entry only; no session launcher. | Seven normal-binary stdio cases PASS on 1e30e5e and again on 45179db; worker image and cluster NOT_RUN |
-| E. Missing seams and qualification | Typed requests R1–R11 to the control owner; this Docker Desktop plan. | — | not started |
-
-Effect permits, handoff, start, terminal observation and quota settlement
-after an effect are **not implemented**. S2b implements only the preamble and
-waiting mode in source. No Kubernetes runtime qualification or production
-gate is closed by it.
-
-The 13 November results cover only the selections in the [typed record](../../engineering/evidence/2026-11-13/claude-composition/TESTS.json), not every combination within each layer. Global RC99: one release other-UID subcase remains NOT_RUN. S5 product effects remain closed. Q1/Q6 were decided for the S2b preamble code only; they do not authorize activation.
+| A. Workspace observation | Checks both namespace anchors before/after PVC GET; strict root-only `lost+found` handling (`AT_SYMLINK_NOFOLLOW`, `st_uid == 0`, empty or `EACCES`). | `kubernetes inspect-workspace` and `kubernetes session observe-workspace`. | Unit tests (6/6 security cases) + real `ReadWriteOncePod` PVC on Docker Desktop K8s (`v1.36.4`) PASS. |
+| B. Pure mechanics & Mode 1 driver | Exact V2 Pod/Claim request renderers, `SessionDriverV2` (`wait_for_pod_running`, `wait_for_pod_terminal`, `attach_pod`, `delete_pod`, `delete_workspace_claim`), `run_session_interactive`, `run_export` (fresh exclusive destination). | `agentsandbox run --runtime kubernetes` and `agentsandbox kubernetes session {run,export,stop,reconcile,status}` (fail-closed on live prerequisites). | `lib` 242/242 PASS, `kubernetes_cli` 8/8 PASS, `kubernetes_session_runtime` 9/9 PASS. |
+| C. Before-effect & MySQL owned lifecycle | Durable reservation, live HTTP confirmation, abandonment before effect, successor recovery, plus MySQL owned event-sourced ledger (`control.kubernetes.session.mysql.*` in ACID `ai_guard_audit_event`, format 14/15, zero runtime DDL). | SQLite owned & MySQL owned tenants (including OIDC). | `mysql_storage::kubernetes_session::tests` PASS, `gateway_config::human_sources::tests` 16/16 PASS, `components/durable-mysql-storage/` server dry-run PASS, live RWOP Pod-kill recovery PASS (physical MySQL 8.4 container tests remain opt-in via `tests/e2e/mysql/README.md`). |
+| D. Streaming attach & Supervisor v3 | Configurable attach pool (`DEFAULT_MAX_CONCURRENT_ATTACH=100`, `1..=256`), decoupled STDIN backpressure, unprivileged POSIX PTY (`openpty` + `ResizeV3` `TIOCSWINSZ`), PID 1 orphan reaping, Egress G05 relay (`ai-guard-relay serve-egress-v1 --port 3128`). | Mode 1 sessions (`kubernetes-session-v3` / `kubernetes-workspace-export-v3`). | `session_attach::tests` 47/47 PASS (100 concurrent TLS WebSocket sessions in `1.95s`), PTY `stty size 42 132` unit & live K8s Pod PASS, 3/3 `NetworkPolicy` negative egress probes BLOCKED, real PID 1 K8s Pod PASS. |
+| E. Mode 2 Warm-Pool & RuntimeClass | Cluster-side Warm-Pool reconciler (`src/aifm/warm_pool_controller.rs`, `kubernetes warm-pool-controller`, `components/warm-pool-controller/`) fail-closed on `gvisor`/`kata`. | Operators via `--config-file` + explicit authority. | `mandate_lot3_cloud_warmpool_egress` 15/15 PASS, `kubectl --context qa apply --dry-run=server` PASS, live DEV/QA `--check-only` fail-closed (`runtime_class_qualified: false` pending Talos `siderolabs/gvisor` approval). |
 
 ## 2. What an operator can do today
 

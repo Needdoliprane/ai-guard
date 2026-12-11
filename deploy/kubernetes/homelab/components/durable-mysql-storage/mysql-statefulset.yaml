@@ -1,0 +1,104 @@
+# Opt-in durable MySQL 8.4 TLS backend for ai-guard on Kubernetes clusters
+# without a block-RWO CSI StorageClass (compatible with owned MySQL + OIDC).
+# PSS restricted compliant (non-root UID 999, drop ALL, RuntimeDefault seccomp).
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-guard-mysql
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: mysql-storage
+spec:
+  clusterIP: None
+  selector:
+    app: ai-guard-mysql
+  ports:
+    - name: mysql-tls
+      port: 3306
+      targetPort: 3306
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: ai-guard-mysql
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: mysql-storage
+spec:
+  serviceName: ai-guard-mysql
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ai-guard-mysql
+  template:
+    metadata:
+      labels:
+        app: ai-guard-mysql
+        app.kubernetes.io/name: ai-guard
+        app.kubernetes.io/component: mysql-storage
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mysql
+          image: docker.io/library/mysql:8.4.4@sha256:6b21a5256f7509a29f029f9506253257825a7243440d096d6b99a2c4f6934d89
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--require-secure-transport=ON"
+            - "--ssl-ca=/run/mysql-tls/ca.crt"
+            - "--ssl-cert=/run/mysql-tls/tls.crt"
+            - "--ssl-key=/run/mysql-tls/tls.key"
+            - "--innodb-flush-method=fsync"
+            - "--skip-name-resolve"
+          env:
+            - name: MYSQL_ROOT_PASSWORD_FILE
+              value: "/run/mysql-secrets/root-password"
+          ports:
+            - name: mysql-tls
+              containerPort: 3306
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          volumeMounts:
+            - name: mysql-data
+              mountPath: /var/lib/mysql
+            - name: mysql-tls
+              mountPath: /run/mysql-tls
+              readOnly: true
+            - name: mysql-secrets
+              mountPath: /run/mysql-secrets
+              readOnly: true
+      volumes:
+        - name: mysql-tls
+          secret:
+            secretName: ai-guard-mysql-tls
+            defaultMode: 256
+        - name: mysql-secrets
+          secret:
+            secretName: ai-guard-mysql-credentials
+            defaultMode: 256
+  volumeClaimTemplates:
+    - metadata:
+        name: mysql-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi

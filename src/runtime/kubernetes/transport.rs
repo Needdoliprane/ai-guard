@@ -40,17 +40,10 @@ pub(crate) struct Transport {
     /// Independent permit pool for AIFM POST/DELETE mutations and submission
     /// preflight checks (`RuntimeClass` / `NetworkPolicy`).
     mutation_permits: Arc<Semaphore>,
-    /// Slots of the V2 preamble-only attach attempts. They are separate from
-    /// `permits`, so an open attach never takes a request slot. The field is
-    /// read only by the V2 attach route, which has no production caller yet.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "read only by the V2 attach route, which has no production caller (DESIGN section 3.6)"
-        )
-    )]
+    /// Slots of concurrent streaming/preamble attach attempts. They are separate
+    /// from `permits`, so an open attach never takes an inspection request slot.
     attach_permits: Arc<Semaphore>,
+    max_attach_slots: usize,
 }
 /// The outer Result is reserved for refusals before HTTP initiation. Once the
 /// consumed guard has admitted initiation, every failure is an uncertain effect.
@@ -70,6 +63,21 @@ impl Transport {
         binding: &KubernetesAuthorityV1,
         credentials: KubernetesCredentials,
     ) -> KubernetesResult<Self> {
+        Self::new_with_attach_limit(
+            binding,
+            credentials,
+            super::session_attach::DEFAULT_MAX_CONCURRENT_ATTACH,
+        )
+    }
+
+    pub(super) fn new_with_attach_limit(
+        binding: &KubernetesAuthorityV1,
+        credentials: KubernetesCredentials,
+        max_attach_slots: usize,
+    ) -> KubernetesResult<Self> {
+        if !(1..=super::session_attach::MAX_CONFIGURABLE_ATTACH_SLOTS).contains(&max_attach_slots) {
+            return Err(KubernetesError::InvalidAuthority);
+        }
         credentials.revalidate()?;
         if credentials.ca.digest() != binding.trust_sha256 {
             return Err(KubernetesError::InvalidCredentials);
@@ -126,14 +134,16 @@ impl Transport {
             .default_headers(headers)
             .build()
             .map_err(|_| KubernetesError::InvalidCredentials)?;
+        let inspection_permits = max_attach_slots.clamp(16, 128);
         Ok(Self {
             client,
             endpoint: binding.endpoint.trim_end_matches('/').into(),
             credentials,
-            permits: Semaphore::new(4),
+            permits: Semaphore::new(inspection_permits),
             read_permits: Arc::new(Semaphore::new(AIFM_READ_PERMIT_SLOTS)),
             mutation_permits: Arc::new(Semaphore::new(AIFM_MUTATION_PERMIT_SLOTS)),
-            attach_permits: Arc::new(Semaphore::new(super::session_attach::MAX_CONCURRENT_ATTACH)),
+            attach_permits: Arc::new(Semaphore::new(max_attach_slots)),
+            max_attach_slots,
         })
     }
 

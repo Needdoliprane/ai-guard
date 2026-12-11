@@ -8,15 +8,16 @@ use crate::{
     control_fs::{Directory, PrivateFile},
     redaction::Redactor,
     runtime::kubernetes::{
-        KubernetesAdmissionGapV1, KubernetesAuthorityV1, KubernetesCredentials,
-        KubernetesDiagnosticsV1, KubernetesError, KubernetesPrerequisitesV1, KubernetesRuntime,
-        KubernetesSessionWorkspaceClaimV2,
+        DEFAULT_MAX_CONCURRENT_ATTACH, KubernetesAdmissionGapV1, KubernetesAuthorityV1,
+        KubernetesCredentials, KubernetesDiagnosticsV1, KubernetesError, KubernetesPrerequisitesV1,
+        KubernetesRuntime, KubernetesSessionWorkspaceClaimV2, MAX_CONFIGURABLE_ATTACH_SLOTS,
         admission::{
             coordinator::CoordinatorError,
             journal::{AdmissionJournal, AdmissionJournalProtection},
             journal_io::JournalIo,
             remote_coordinator::RemoteHeldCreateCoordinator,
         },
+        session_admission::KubernetesSessionActivationV2,
         session_instance::KubernetesSessionRuntimeError,
     },
 };
@@ -36,7 +37,7 @@ const MAX_KEY_BYTES: u64 = 16 * 1024;
 const MAX_TOKEN_BYTES: u64 = 8192;
 const MAX_CONTROL_BYTES: u64 = 16 * 1024;
 mod sessions;
-pub use sessions::SessionCliErrorV2;
+pub use sessions::{SessionCliErrorV2, SessionRunArgs, execute_session_run};
 
 #[derive(Args)]
 pub struct KubernetesArgs {
@@ -47,13 +48,27 @@ pub struct KubernetesArgs {
 #[derive(Subcommand)]
 enum KubernetesCommand {
     /// Prepare, inspect or abandon a durable session reservation before any runtime effect.
-    Session(sessions::SessionArgs),
+    Session(Box<sessions::SessionArgs>),
     /// Inspect an explicit Kubernetes authority over HTTPS; never admit work.
     Doctor(DoctorCommandArgs),
     /// Inspect one existing workspace claim in the configured namespace using GET requests only.
     InspectWorkspace(WorkspaceInspectionArgs),
     /// Confirm a retained held-CREATE result using its exact control history.
     ReconcileHeldCreate(ReconcileHeldCreateArgs),
+    /// Validate or run the Mode 2 cluster-side Warm-Pool controller (fail-closed on gVisor/Kata RuntimeClass).
+    WarmPoolController(WarmPoolControllerArgs),
+}
+
+#[derive(Args)]
+struct WarmPoolControllerArgs {
+    #[command(flatten)]
+    connection: DoctorArgs,
+    /// Absolute path to a private WarmPoolControllerConfigV1 JSON file (16 KiB max).
+    #[arg(long, value_name = "FILE")]
+    config_file: PathBuf,
+    /// Verify cluster RuntimeClass & config prerequisites fail-closed without creating Pods.
+    #[arg(long)]
+    check_only: bool,
 }
 
 #[derive(Args)]
@@ -63,6 +78,10 @@ struct DoctorCommandArgs {
     /// Query the current identity's explicit permissions with SSAR POSTs; never grant admission.
     #[arg(long)]
     check_permissions: bool,
+    /// Optional explicit KubernetesSessionActivationV2 JSON file; when passed with
+    /// `--check-permissions`, verifies all R7 workload admission prerequisites fail-closed.
+    #[arg(long, value_name = "FILE", requires = "check_permissions")]
+    activation_file: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -95,21 +114,21 @@ struct KubernetesReconciliationControlV1 {
     gateway_ca_file: Option<PathBuf>,
 }
 
-#[derive(Args)]
+#[derive(Args, Debug, Clone)]
 #[command(group(ArgGroup::new("authentication")
     .required(true)
     .multiple(false)
     .args(["token_file", "client_cert_file"])))]
-struct DoctorArgs {
+pub struct DoctorArgs {
     /// Absolute path to a private KubernetesAuthorityV1 JSON file (16 KiB max).
     #[arg(long, value_name = "FILE")]
-    authority_file: PathBuf,
+    pub authority_file: PathBuf,
     /// Absolute path to the explicit private PEM CA file (64 KiB max).
     #[arg(long, value_name = "FILE")]
-    ca_file: PathBuf,
+    pub ca_file: PathBuf,
     /// Absolute path to a private static Bearer token file (8 KiB max).
     #[arg(long, value_name = "FILE", conflicts_with_all = ["client_cert_file", "client_key_file"])]
-    token_file: Option<PathBuf>,
+    pub token_file: Option<PathBuf>,
     /// Absolute path to the private PEM client chain (64 KiB max).
     #[arg(
         long,
@@ -117,7 +136,7 @@ struct DoctorArgs {
         requires = "client_key_file",
         conflicts_with = "token_file"
     )]
-    client_cert_file: Option<PathBuf>,
+    pub client_cert_file: Option<PathBuf>,
     /// Absolute path to the private PEM client key (16 KiB max).
     #[arg(
         long,
@@ -125,7 +144,10 @@ struct DoctorArgs {
         requires = "client_cert_file",
         conflicts_with = "token_file"
     )]
-    client_key_file: Option<PathBuf>,
+    pub client_key_file: Option<PathBuf>,
+    /// Maximum concurrent streaming attach sessions for this runtime (1..=256, default 100).
+    #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENT_ATTACH as u16, value_parser = clap::value_parser!(u16).range(1..=(MAX_CONFIGURABLE_ATTACH_SLOTS as i64)))]
+    pub max_concurrent_attach: u16,
 }
 
 /// Closed categories never retain parser, filesystem, credential or HTTP data.
@@ -207,13 +229,55 @@ fn protect(file: &PrivateFile, values: &mut Vec<String>) -> Result<(), Kubernete
 
 pub async fn execute(args: KubernetesArgs) -> Result<(), KubernetesCliError> {
     match args.command {
-        KubernetesCommand::Session(args) => sessions::execute(args)
+        KubernetesCommand::Session(args) => sessions::execute(*args)
             .await
             .map_err(KubernetesCliError::Session),
         KubernetesCommand::Doctor(args) => doctor(args).await,
         KubernetesCommand::InspectWorkspace(args) => inspect_workspace(args).await,
         KubernetesCommand::ReconcileHeldCreate(args) => reconcile_held_create(args).await,
+        KubernetesCommand::WarmPoolController(args) => warm_pool_controller(args).await,
     }
+}
+
+async fn warm_pool_controller(args: WarmPoolControllerArgs) -> Result<(), KubernetesCliError> {
+    let config_file = PrivateFile::open(&args.config_file, MAX_AUTHORITY_BYTES)
+        .map_err(|_| KubernetesCliError::InvalidAuthority)?;
+    let value = crate::json::decode_unique(config_file.bytes(), 16)
+        .map_err(|_| KubernetesCliError::InvalidAuthority)?;
+    let config: crate::aifm::warm_pool_controller::WarmPoolControllerConfigV1 =
+        serde_json::from_value(value).map_err(|_| KubernetesCliError::InvalidAuthority)?;
+    config
+        .validate()
+        .map_err(|_| KubernetesCliError::InvalidAuthority)?;
+    let LoadedConnection {
+        source,
+        runtime,
+        protected,
+    } = load_connection(args.connection)?;
+    let redactor = Redactor::new(protected);
+    let rc_result = runtime
+        .verify_runtime_class(&config.runtime_class_name, &config.expected_runtime_handler)
+        .await;
+    let runtime_class_qualified = rc_result.is_ok();
+    let report = serde_json::json!({
+        "version": 1,
+        "schema": crate::aifm::warm_pool_controller::WARM_POOL_CONTROLLER_SCHEMA_V1,
+        "namespace": config.namespace,
+        "runtime_class_name": config.runtime_class_name,
+        "expected_runtime_handler": config.expected_runtime_handler,
+        "runtime_class_qualified": runtime_class_qualified,
+        "min_ready": config.min_ready,
+        "max_ready": config.max_ready,
+        "virgin_pod_ttl_ms": config.virgin_pod_ttl_ms,
+        "check_only": args.check_only,
+    });
+    write_inspection_report(&report, &source, &redactor)?;
+    if !runtime_class_qualified {
+        return Err(KubernetesCliError::Session(
+            SessionCliErrorV2::RuntimeClassNotQualified,
+        ));
+    }
+    Ok(())
 }
 
 struct LoadedConnection {
@@ -260,8 +324,12 @@ fn load_connection(args: DoctorArgs) -> Result<LoadedConnection, KubernetesCliEr
     source
         .revalidate()
         .map_err(|_| KubernetesCliError::InvalidAuthority)?;
-    let runtime = KubernetesRuntime::connect(authority, credentials)
-        .map_err(KubernetesCliError::Inspection)?;
+    let runtime = KubernetesRuntime::connect_with_attach_limit(
+        authority,
+        credentials,
+        usize::from(args.max_concurrent_attach),
+    )
+    .map_err(KubernetesCliError::Inspection)?;
     Ok(LoadedConnection {
         source,
         runtime,
@@ -269,7 +337,25 @@ fn load_connection(args: DoctorArgs) -> Result<LoadedConnection, KubernetesCliEr
     })
 }
 
+fn load_activation(path: &Path) -> Result<KubernetesSessionActivationV2, KubernetesCliError> {
+    let file = PrivateFile::open(path, MAX_AUTHORITY_BYTES)
+        .map_err(|_| KubernetesCliError::InvalidAuthority)?;
+    let value = crate::json::decode_unique(file.bytes(), 16)
+        .map_err(|_| KubernetesCliError::InvalidAuthority)?;
+    let activation: KubernetesSessionActivationV2 =
+        serde_json::from_value(value).map_err(|_| KubernetesCliError::InvalidAuthority)?;
+    activation
+        .validate()
+        .map_err(|_| KubernetesCliError::InvalidAuthority)?;
+    Ok(activation)
+}
+
 async fn doctor(args: DoctorCommandArgs) -> Result<(), KubernetesCliError> {
+    let activation = args
+        .activation_file
+        .as_deref()
+        .map(load_activation)
+        .transpose()?;
     let LoadedConnection {
         source,
         runtime,
@@ -291,6 +377,10 @@ async fn doctor(args: DoctorCommandArgs) -> Result<(), KubernetesCliError> {
             None,
         )
     };
+    let admission_available = match (&activation, &prerequisites) {
+        (Some(activation), Some(_)) => runtime.admit_session_workload(activation).await.is_ok(),
+        _ => false,
+    };
     let admission_gap_reasons = diagnostics
         .admission_gaps
         .iter()
@@ -302,7 +392,7 @@ async fn doctor(args: DoctorCommandArgs) -> Result<(), KubernetesCliError> {
         .collect();
     let report = KubernetesDoctorReportV1 {
         version: 1,
-        admission_available: false,
+        admission_available,
         diagnostics,
         admission_gap_reasons,
         prerequisites,

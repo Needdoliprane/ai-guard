@@ -2111,10 +2111,8 @@ impl GatewayState {
         }
         #[cfg(feature = "mysql-storage")]
         anyhow::ensure!(
-            bundle.mysql_stores.is_empty()
-                && (mysql_tenants.is_empty()
-                    || bundle.authentication.is_none() && bundle.gateway_oidc.is_none()),
-            "incomplete human tenant union or owned OIDC with a MySQL tenant"
+            bundle.mysql_stores.is_empty(),
+            "incomplete human tenant union"
         );
         anyhow::ensure!(!ids.is_empty(), "incomplete human tenant union");
         anyhow::ensure!(

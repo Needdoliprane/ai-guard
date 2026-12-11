@@ -8,6 +8,7 @@ pub mod model;
 pub mod service;
 pub mod store;
 pub mod warm_pool;
+pub mod warm_pool_controller;
 
 pub use auth::{
     AifmAuthError, AifmAuthenticator, AifmMachineCredentialConfig, AifmMachineIdentity,

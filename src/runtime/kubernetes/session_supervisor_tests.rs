@@ -501,16 +501,6 @@ async fn handoff_is_refused_on_profile_invocation_credential_and_interactive_mis
         RefusalV3::CredentialInvalid,
     )
     .await;
-    // Interactive transport: refused explicitly, never faked.
-    let interactive = fixture_with(default_archive(), ClientTransport::InteractiveTty);
-    refused_handoff(
-        &interactive,
-        &payload,
-        &interactive.archive,
-        &interactive.binding,
-        RefusalV3::InteractiveUnsupported,
-    )
-    .await;
 }
 
 fn raw_entry(path: &[u8], kind: tar::EntryType, link: Option<&str>, data: &[u8]) -> Vec<u8> {
@@ -960,4 +950,223 @@ fn v3_modes_dispatch_on_the_exact_raw_first_argument() {
     .map(exit_code)
     .collect();
     assert_eq!(exits, [0, 64, 65, 66, 67, 68, 69, 70]);
+}
+
+#[tokio::test]
+async fn silent_provider_flooded_with_stdin_still_delivers_egress_and_stop() {
+    let fixture = profile_fixture(default_archive());
+    let dirs = fresh_dirs();
+    let mut harness = started(&fixture, config(&dirs, "/bin/sleep", &["30"], &[])).await;
+    // Flood > 1.5 MiB of STDIN frames to a provider that never reads stdin.
+    let chunk = vec![b'X'; MAX_DATA_BYTES];
+    let frame = encode_frame(ChannelV3::Stdin, &chunk).unwrap();
+    for _ in 0..24 {
+        harness.send(&frame).await;
+    }
+    // EGRESS must still round-trip immediately without head-of-line blocking!
+    let egress_ping = encode_frame(ChannelV3::Egress, b"egress-alive").unwrap();
+    harness.send(&egress_ping).await;
+    let started_at = Instant::now();
+    let mut egress_reply = Vec::new();
+    while egress_reply.len() < b"egress-alive".len() {
+        let next = tokio::time::timeout(
+            Duration::from_secs(2),
+            harness
+                .reader
+                .read(&mut harness.from_worker, MAX_CONTROL_BYTES),
+        )
+        .await
+        .expect("EGRESS must not stall behind full STDIN")
+        .unwrap()
+        .expect("expected EGRESS frame");
+        assert_eq!(next.channel, ChannelV3::Egress);
+        egress_reply.extend_from_slice(&next.payload);
+    }
+    assert_eq!(egress_reply, b"egress-alive");
+    assert!(
+        started_at.elapsed() < Duration::from_secs(1),
+        "EGRESS round-trip delayed by STDIN flood: {:?}",
+        started_at.elapsed()
+    );
+    // CONTROL Stop must also take effect immediately.
+    let stop_at = Instant::now();
+    harness
+        .control(BrokerControlV3::Stop(StopReasonV3::Cancelled))
+        .await;
+    let (message, _) = tokio::time::timeout(Duration::from_secs(2), harness.until_control())
+        .await
+        .expect("Stop must not stall behind full STDIN");
+    assert_eq!(
+        message,
+        WorkerControlV3::Exited(ExitedV3 {
+            code: None,
+            signal: Some(libc::SIGKILL),
+        })
+    );
+    assert!(
+        stop_at.elapsed() < Duration::from_secs(1),
+        "Stop delayed by STDIN flood: {:?}",
+        stop_at.elapsed()
+    );
+    let (end, _) = harness.end().await;
+    assert_eq!(end, SupervisorEndV3::Complete);
+}
+
+#[tokio::test]
+async fn interactive_pty_runs_real_tty_handles_resize_and_cleans_up() {
+    use crate::runtime::kubernetes::session_protocol::{MAX_PTY_COLS, ResizeV3};
+    assert!(ResizeV3 { cols: 80, rows: 24 }.valid());
+    assert!(!ResizeV3 { cols: 0, rows: 24 }.valid());
+    assert!(
+        !ResizeV3 {
+            cols: MAX_PTY_COLS + 1,
+            rows: 24
+        }
+        .valid()
+    );
+
+    let interactive = fixture_with(default_archive(), ClientTransport::InteractiveTty);
+    let dirs = fresh_dirs();
+    let script = "test -t 0 && printf 'TTY_OK\\n' && IFS= read -r line && printf 'GOT:%s\\n' \"$line\" && stty size";
+    let mut harness = started(&interactive, config(&dirs, "/bin/sh", &["-c", script], &[])).await;
+    // Wait until the shell prints TTY_OK so we know it is live on the slave PTY.
+    let mut output = String::new();
+    while !output.contains("TTY_OK") {
+        let frame = watched(
+            harness
+                .reader
+                .read(&mut harness.from_worker, MAX_CONTROL_BYTES),
+        )
+        .await
+        .unwrap()
+        .expect("expected PTY output");
+        assert_eq!(frame.channel, ChannelV3::Stdout);
+        output.push_str(&String::from_utf8_lossy(&frame.payload));
+    }
+    // Propagate a real TIOCSWINSZ resize before sending the line that triggers `stty size`.
+    harness
+        .control(BrokerControlV3::Resize(ResizeV3 {
+            cols: 132,
+            rows: 42,
+        }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let line = encode_frame(ChannelV3::Stdin, b"hello-pty\n").unwrap();
+    harness.send(&line).await;
+    let (exited, frames) = harness.until_control().await;
+    for frame in frames {
+        if frame.channel == ChannelV3::Stdout {
+            output.push_str(&String::from_utf8_lossy(&frame.payload));
+        }
+    }
+    assert_eq!(
+        exited,
+        WorkerControlV3::Exited(ExitedV3 {
+            code: Some(0),
+            signal: None,
+        }),
+        "PTY output was: {output:?}"
+    );
+    assert!(output.contains("TTY_OK"), "missing TTY_OK in {output:?}");
+    assert!(
+        output.contains("GOT:hello-pty"),
+        "missing GOT:hello-pty in {output:?}"
+    );
+    assert!(
+        output.contains("42 132"),
+        "stty size did not observe TIOCSWINSZ 42x132 in {output:?}"
+    );
+    let (end, _) = harness.end().await;
+    assert_eq!(end, SupervisorEndV3::Complete);
+}
+
+#[test]
+fn root_lost_and_found_is_tolerated_only_when_expected_owner_dir_and_empty() {
+    let archive = default_archive();
+    let manifest = scan_workspace_archive(archive.as_slice(), Limits::default()).unwrap();
+    let my_uid = unsafe { libc::geteuid() };
+
+    // 1. Production uid=0 check rejects a non-root lost+found (when running unprivileged).
+    if my_uid != 0 {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("lost+found")).unwrap();
+        assert_eq!(
+            write_workspace(&archive, &manifest, dir.path()),
+            Err(RefusalV3::WorkspaceNotEmpty)
+        );
+    }
+
+    // 2. Empty mount-root lost+found owned by expected root uid is tolerated on import
+    //    and skipped on export without losing workspace files.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("lost+found")).unwrap();
+    write_workspace_with_lost_and_found_uid(&archive, &manifest, dir.path(), my_uid).unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join("README.md")).unwrap(),
+        b"hello\n"
+    );
+    let (tx, mut rx) = mpsc::channel(32);
+    let sink = ArchiveSink {
+        frames: tx,
+        buffer: Vec::with_capacity(MAX_DATA_BYTES),
+        hasher: Sha256::new(),
+        total: 0,
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    let end = export_workspace_with_lost_and_found_uid(dir.path(), sink, my_uid).unwrap();
+    let mut exported = Vec::new();
+    while let Ok(frame) = rx.try_recv() {
+        exported.extend_from_slice(&frame[FRAME_HEADER_BYTES..]);
+    }
+    assert_eq!(exported.len() as u64, end.archive_bytes);
+    let exported_manifest = scan_workspace_archive(exported.as_slice(), Limits::default()).unwrap();
+    assert!(!exported_manifest.contains_key("lost+found"));
+    assert!(exported_manifest.contains_key("README.md"));
+
+    // 3. Non-empty lost+found is refused fail-closed.
+    let non_empty = tempfile::tempdir().unwrap();
+    std::fs::create_dir(non_empty.path().join("lost+found")).unwrap();
+    std::fs::write(non_empty.path().join("lost+found/orphan"), b"data").unwrap();
+    assert_eq!(
+        write_workspace_with_lost_and_found_uid(&archive, &manifest, non_empty.path(), my_uid),
+        Err(RefusalV3::WorkspaceNotEmpty)
+    );
+
+    // 4. Symlink named lost+found is refused on import AND export.
+    let sym = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("/tmp", sym.path().join("lost+found")).unwrap();
+    assert_eq!(
+        write_workspace_with_lost_and_found_uid(&archive, &manifest, sym.path(), my_uid),
+        Err(RefusalV3::WorkspaceNotEmpty)
+    );
+    let (tx2, _rx2) = mpsc::channel(8);
+    let sink2 = ArchiveSink {
+        frames: tx2,
+        buffer: Vec::with_capacity(MAX_DATA_BYTES),
+        hasher: Sha256::new(),
+        total: 0,
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    assert_eq!(
+        export_workspace_with_lost_and_found_uid(sym.path(), sink2, my_uid),
+        Err(RefusalV3::ExportUnsupportedEntry)
+    );
+
+    // 5. Regular file named lost+found is refused on import.
+    let reg = tempfile::tempdir().unwrap();
+    std::fs::write(reg.path().join("lost+found"), b"not-a-dir").unwrap();
+    assert_eq!(
+        write_workspace_with_lost_and_found_uid(&archive, &manifest, reg.path(), my_uid),
+        Err(RefusalV3::WorkspaceNotEmpty)
+    );
+
+    // 6. Incoming archive trying to write under lost+found when mount-root lost+found exists is refused.
+    let target = tempfile::tempdir().unwrap();
+    std::fs::create_dir(target.path().join("lost+found")).unwrap();
+    let bad_archive = tar_of(&[("lost+found/injected", b"nope", 0o644)]);
+    let bad_manifest = scan_workspace_archive(bad_archive.as_slice(), Limits::default()).unwrap();
+    assert_eq!(
+        write_workspace_with_lost_and_found_uid(&bad_archive, &bad_manifest, target.path(), my_uid),
+        Err(RefusalV3::WorkspaceInvalid)
+    );
 }

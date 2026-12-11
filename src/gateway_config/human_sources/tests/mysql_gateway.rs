@@ -458,8 +458,8 @@ async fn owned_gateway_starts_on_a_fresh_mysql_tenant_with_its_technical_routes_
             installation
                 .resolve(Some(&oidc))
                 .err()
-                .is_some_and(|error| error.is::<OwnedMysqlOidcUnavailable>()),
-            "owned OIDC must be refused with a MySQL tenant"
+                .is_some_and(|error| !error.is::<OwnedMysqlOidcUnavailable>()),
+            "owned OIDC with a MySQL tenant must proceed to OIDC validation instead of OwnedMysqlOidcUnavailable"
         );
         let with_keys = Installation::new(&config, &base, profile, ids, &anchor, true, |_| {})?;
         ensure!(

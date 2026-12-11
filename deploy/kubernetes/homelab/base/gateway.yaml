@@ -36,7 +36,7 @@ spec:
           command:
             - "/bin/sh"
             - "-c"
-            - "umask 077 && mkdir -p /vol/private && chmod 0700 /vol/private"
+            - "umask 077 && mkdir -p /vol/private && chmod 00700 /vol/private && chmod g-s /vol/private"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

@@ -2759,6 +2759,151 @@ impl MysqlAuditStore {
         .await
     }
 
+    /// Replays the tenant's verified MySQL event chain into the deterministic
+    /// Kubernetes V2 session reservation and effect ledger.
+    pub async fn kubernetes_session_ledger(
+        &self,
+    ) -> Result<super::kubernetes_session::MysqlKubernetesSessionLedger> {
+        let events = self
+            .events(&EventQuery {
+                limit: Some(100_000),
+                ..EventQuery::default()
+            })
+            .await?;
+        super::kubernetes_session::MysqlKubernetesSessionLedger::replay(self.tenant_id(), &events)
+    }
+
+    /// Durably reserves a Kubernetes V2 session in the MySQL owned audit chain
+    /// (format 14/15, zero runtime DDL, full quota & replay idempotency).
+    pub async fn reserve_kubernetes_session(
+        &self,
+        intent: &crate::control::kubernetes_session::KubernetesSessionReservationIntentV2,
+        policy: &crate::control::kubernetes_session::KubernetesSessionReservationPolicyV2,
+        quota: &QuotaPolicyV1,
+    ) -> Result<crate::control::kubernetes_session::KubernetesSessionReservationMutationResponseV2>
+    {
+        let ledger = self.kubernetes_session_ledger().await?;
+        let ns_uuid = Uuid::parse_str(&self.namespace)
+            .context("MySQL owned store control_namespace_uuid is not a valid UUID")?;
+        match ledger.plan_reserve(self.tenant_id(), ns_uuid, intent, policy, quota)? {
+            super::kubernetes_session::ReservePlan::Replay(resp) => Ok(*resp),
+            super::kubernetes_session::ReservePlan::Append {
+                event,
+                snapshot,
+                input_hash,
+            } => {
+                let stored = self.append_control_event(*event).await?;
+                Ok(
+                    crate::control::kubernetes_session::KubernetesSessionReservationMutationResponseV2 {
+                        version: 2,
+                        receipt: crate::control::kubernetes_session::KubernetesSessionReservationReceiptV2 {
+                            version: 2,
+                            operation: crate::control::kubernetes_session::KubernetesSessionReservationOperationV2::Reserve,
+                            operation_id: intent.reservation_id().to_owned(),
+                            input_hash,
+                            control_namespace_uuid: self.namespace.to_string(),
+                            audit_seq: stored.seq,
+                            audit_hash: stored.hash,
+                        },
+                        snapshot: *snapshot,
+                        replayed: false,
+                    },
+                )
+            }
+        }
+    }
+
+    /// Durably claims one Kubernetes V2 session effect step (`EmitOnce` / `ObserveOnly`).
+    pub async fn claim_kubernetes_session_effect(
+        &self,
+        request: &crate::control::kubernetes_session::effects::KubernetesSessionEffectRequestV2,
+        policy: Option<
+            &crate::control::kubernetes_session::effects::KubernetesSessionEffectPolicyV2,
+        >,
+    ) -> Result<crate::control::kubernetes_session::effects::KubernetesSessionEffectClaimAckV2>
+    {
+        let ledger = self.kubernetes_session_ledger().await?;
+        let ns_uuid = Uuid::parse_str(&self.namespace)
+            .context("MySQL owned store control_namespace_uuid is not a valid UUID")?;
+        match ledger.plan_claim_effect(self.tenant_id(), ns_uuid, request, policy, Utc::now())? {
+            super::kubernetes_session::ClaimPlan::Replay(ack) => Ok(*ack),
+            super::kubernetes_session::ClaimPlan::Append {
+                event,
+                issued_at,
+                not_after,
+                input_hash,
+            } => {
+                let stored = self.append_control_event(*event).await?;
+                Ok(
+                    crate::control::kubernetes_session::effects::KubernetesSessionEffectClaimAckV2 {
+                        version: 1,
+                        request: request.clone(),
+                        disposition: crate::control::kubernetes_session::effects::KubernetesSessionEffectDispositionV2::EmitOnce,
+                        issued_at,
+                        not_after,
+                        receipt: crate::control::kubernetes_session::effects::KubernetesSessionEffectReceiptV2 {
+                            version: 1,
+                            operation_id: request.operation_id.clone(),
+                            input_hash,
+                            control_namespace_uuid: self.namespace.to_string(),
+                            audit_seq: stored.seq,
+                            audit_hash: stored.hash,
+                        },
+                        replayed: false,
+                    },
+                )
+            }
+        }
+    }
+
+    /// Records the observed Kubernetes effect result durably in the MySQL audit chain.
+    pub async fn record_kubernetes_session_effect_result(
+        &self,
+        result: &crate::control::kubernetes_session::effects::KubernetesSessionEffectResultV2,
+    ) -> Result<crate::control::kubernetes_session::effects::KubernetesSessionEffectStateV2> {
+        let mut ledger = self.kubernetes_session_ledger().await?;
+        match ledger.plan_effect_result(self.tenant_id(), result)? {
+            super::kubernetes_session::EffectStatePlan::Replay(state) => Ok(state),
+            super::kubernetes_session::EffectStatePlan::Append { event } => {
+                let stored = self.append_control_event(*event).await?;
+                ledger.apply(self.tenant_id(), &stored)?;
+                ledger.effect_state(&result.reservation_id)
+            }
+        }
+    }
+
+    /// Records an observed Pod terminal state by UID durably in the MySQL audit chain.
+    pub async fn record_kubernetes_session_terminal(
+        &self,
+        terminal: &crate::control::kubernetes_session::effects::KubernetesSessionTerminalV2,
+    ) -> Result<crate::control::kubernetes_session::effects::KubernetesSessionEffectStateV2> {
+        let mut ledger = self.kubernetes_session_ledger().await?;
+        match ledger.plan_terminal(self.tenant_id(), terminal)? {
+            super::kubernetes_session::EffectStatePlan::Replay(state) => Ok(state),
+            super::kubernetes_session::EffectStatePlan::Append { event } => {
+                let stored = self.append_control_event(*event).await?;
+                ledger.apply(self.tenant_id(), &stored)?;
+                ledger.effect_state(&terminal.reservation_id)
+            }
+        }
+    }
+
+    /// Settles a completed Kubernetes V2 session durably, releasing tenant quota.
+    pub async fn settle_kubernetes_session(
+        &self,
+        settlement: &crate::control::kubernetes_session::effects::KubernetesSessionSettlementV2,
+    ) -> Result<crate::control::kubernetes_session::effects::KubernetesSessionEffectStateV2> {
+        let mut ledger = self.kubernetes_session_ledger().await?;
+        match ledger.plan_settle(self.tenant_id(), settlement)? {
+            super::kubernetes_session::EffectStatePlan::Replay(state) => Ok(state),
+            super::kubernetes_session::EffectStatePlan::Append { event } => {
+                let stored = self.append_control_event(*event).await?;
+                ledger.apply(self.tenant_id(), &stored)?;
+                ledger.effect_state(&settlement.reservation_id)
+            }
+        }
+    }
+
     async fn change_workload(&self, change: WorkloadChange) -> Result<WorkloadBindingReceiptV1> {
         let original = serde_json::to_value(&change)?;
         workload_valid(self.redactor.value(&original) == original)?;

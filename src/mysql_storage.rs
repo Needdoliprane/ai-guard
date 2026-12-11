@@ -12,6 +12,7 @@ mod broker_registry;
 mod decision;
 mod event_read;
 mod identity;
+pub mod kubernetes_session;
 mod owned_authority;
 mod owned_origin;
 mod owned_session;

@@ -28,7 +28,7 @@ ai-guard fonctionne selon **deux modes explicites** portés par le **même binai
 | Autorité de politique | `--policy` opérateur utilisé par les lancements humains `owned_sources` | `LivePolicyHandle` isolé appartenant exclusivement à `AifmService` ; **ne remplace ni n'altère jamais `--policy` humain** |
 | Identité | Identité humaine locale nominative hors ligne ou SSO OIDC public PKCE S256 ; binding broker owned | Credentials machine dédiés liés au couple servi `(tenant_id, installation_id)` avec rôles fermés `read`, `policy_admin`, `mission_operator` |
 | Surface HTTP | API owned V1 et dashboard 360° ; tout appel sous `/api/v1/installations/...` reçoit un **`404` uniforme opaque sur toutes les méthodes HTTP sans en-tête `Allow`** | Expose les **18** routes (**17** modèles de chemins) de contrôle machine sous `/api/v1/installations/{installation_id}/...` (10 socles `AIFM-023` + 8 extensions `ADR 0011` suspend/resume, warm-pool et évaluation egress) sans alias `/api/...` |
-| Runtime d'exécution | Broker local Docker ou Podman rootless (`docker_minimal` / `podman_minimal`) | Backend Kubernetes `batch/v1` Job + `core/v1` Pod + prévol `RuntimeClass` gVisor et `NetworkPolicy` `j05` |
+| Runtime d'exécution | Broker local Docker, Podman rootless ou Mode 1 Kubernetes explicite fail-closed (`--runtime kubernetes`) | Backend Kubernetes `batch/v1` Job + `core/v1` Pod + prévol `RuntimeClass` gVisor/Kata et `NetworkPolicy` `j05` + contrôleur Warm-Pool cluster-side (`agentsandbox kubernetes warm-pool-controller`) |
 
 ### Invariants communs, non-régression Mode 1 et découplage strict des politiques
 

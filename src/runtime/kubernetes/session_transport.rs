@@ -241,9 +241,12 @@ impl Transport {
             .map_err(|_| KubernetesSessionRuntimeError::AttachCapacity)
     }
 
-    #[cfg(test)]
     pub(in crate::runtime::kubernetes) fn attach_slots_available(&self) -> usize {
         self.attach_permits.available_permits()
+    }
+
+    pub(in crate::runtime::kubernetes) fn max_attach_slots(&self) -> usize {
+        self.max_attach_slots
     }
 
     /// Takes every request slot that is free now. Only for the test of the

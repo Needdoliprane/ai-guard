@@ -69,6 +69,7 @@ pub use prerequisites::{
     KubernetesPermissionReviewStatusV1, KubernetesPrerequisitesV1,
 };
 pub use runtime_class::RuntimeClassObservation;
+pub use session_attach::{DEFAULT_MAX_CONCURRENT_ATTACH, MAX_CONFIGURABLE_ATTACH_SLOTS};
 pub use session_claim::KubernetesSessionStorageRequestV2;
 pub use session_instance::KubernetesSessionWorkspaceClaimV2;
 use transport::Transport;
@@ -400,12 +401,30 @@ impl KubernetesRuntime {
         binding: KubernetesAuthorityV1,
         credentials: KubernetesCredentials,
     ) -> KubernetesResult<Self> {
+        Self::connect_with_attach_limit(binding, credentials, DEFAULT_MAX_CONCURRENT_ATTACH)
+    }
+    pub fn connect_with_attach_limit(
+        binding: KubernetesAuthorityV1,
+        credentials: KubernetesCredentials,
+        max_concurrent_attach: usize,
+    ) -> KubernetesResult<Self> {
         binding.validate()?;
-        let transport = Transport::new(&binding, credentials)?;
+        let transport =
+            Transport::new_with_attach_limit(&binding, credentials, max_concurrent_attach)?;
         Ok(Self { binding, transport })
     }
     pub fn binding(&self) -> &KubernetesAuthorityV1 {
         &self.binding
+    }
+    /// Verifies that the cluster exposes the exact `node.k8s.io/v1` RuntimeClass
+    /// with the expected handler and without a deletion timestamp (fail-closed).
+    pub async fn verify_runtime_class(
+        &self,
+        name: &str,
+        expected_handler: &str,
+    ) -> Result<runtime_class::RuntimeClassObservation, runtime_class::RuntimeClassCheckFailure>
+    {
+        runtime_class::verify_runtime_class(&self.transport, name, expected_handler).await
     }
     async fn verify_authority(&self) -> KubernetesResult<Namespace> {
         let cluster: Namespace = self.transport.get("/api/v1/namespaces/kube-system").await?;
