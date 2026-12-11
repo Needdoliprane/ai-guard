@@ -1,13 +1,13 @@
 //! Zero-Trust Web UI Reverse Proxy for Persistent Unleash Workspaces (Mandat 41).
 //!
 //! Surface mounted ONLY when Mode 2 AIFM is active (`state.aifm.is_some()`):
-//! - `GET|POST /ui-proxy/workspaces/{workspace_id}/_auth/exchange`
-//! - `ANY      /ui-proxy/workspaces/{workspace_id}`
+//! - `POST /ui-proxy/workspaces/{workspace_id}/_auth/exchange`
+//! - `ANY      /ui-proxy/workspaces/{workspace_id}` with or without a trailing slash
 //! - `ANY      /ui-proxy/workspaces/{workspace_id}/{*rest}`
 //!
 //! Security guarantees:
-//! - Single-use `ui-ticket` exchanged atomically into an `HttpOnly; Secure; SameSite=Lax`
-//!   `__Host-aiguard_ws_ui` cookie bound cryptographically to `(tenant_id, owner_principal_id,
+//! - Single-use `ui-ticket` exchanged atomically into an `HttpOnly; Secure; SameSite=Strict`
+//!   `__Secure-aiguard_ws_ui` cookie bound cryptographically to `(tenant_id, owner_principal_id,
 //!   workspace_id, generation)`.
 //! - Every HTTP request, SSE stream, and WebSocket upgrade re-verifies session validity,
 //!   exact workspace/owner/tenant scope (zero IDOR -> `403`), `RUNNING` state, and live
@@ -154,6 +154,7 @@ async fn connect_upstream_websocket(
 pub(super) const UI_PROXY_EXCHANGE_TEMPLATE: &str =
     "/ui-proxy/workspaces/{workspace_id}/_auth/exchange";
 pub(super) const UI_PROXY_ROOT_TEMPLATE: &str = "/ui-proxy/workspaces/{workspace_id}";
+const UI_PROXY_INDEX_TEMPLATE: &str = "/ui-proxy/workspaces/{workspace_id}/";
 pub(super) const UI_PROXY_WILDCARD_TEMPLATE: &str = "/ui-proxy/workspaces/{workspace_id}/{*rest}";
 
 /// Strict CSP scoped specifically to `/ui-proxy/workspaces/{workspace_id}/*` so `unleash-web`
@@ -178,13 +179,17 @@ pub(super) fn routes() -> Router<GatewayState> {
         // no cross-site GET login-CSRF exemption).
         .route(UI_PROXY_EXCHANGE_TEMPLATE, post(exchange_ticket_post))
         .route(UI_PROXY_ROOT_TEMPLATE, any(proxy_workspace_root))
+        .route(UI_PROXY_INDEX_TEMPLATE, any(proxy_workspace_root))
         .route(UI_PROXY_WILDCARD_TEMPLATE, any(proxy_workspace_subpath))
 }
 
 pub(super) fn is_ui_proxy_template(template: &str) -> bool {
     matches!(
         template,
-        UI_PROXY_EXCHANGE_TEMPLATE | UI_PROXY_ROOT_TEMPLATE | UI_PROXY_WILDCARD_TEMPLATE
+        UI_PROXY_EXCHANGE_TEMPLATE
+            | UI_PROXY_ROOT_TEMPLATE
+            | UI_PROXY_INDEX_TEMPLATE
+            | UI_PROXY_WILDCARD_TEMPLATE
     )
 }
 
@@ -484,6 +489,35 @@ async fn proxy_workspace_inner(
         Ok(Err(err)) => return access_error_response(err),
         Err(_) => return access_error_response(UiProxyAccessError::Unavailable("worker_failed")),
     };
+
+    // Vite emits ./assets/* links. A browser needs a directory URL to keep the workspace ID.
+    if rest.is_empty()
+        && !request.uri().path().ends_with('/')
+        && request.method() == axum::http::Method::GET
+        && !request.headers().contains_key(header::UPGRADE)
+        && request
+            .headers()
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|accept| {
+                accept
+                    .split(',')
+                    .any(|item| item.trim().eq_ignore_ascii_case("text/html"))
+            })
+    {
+        let mut location = format!("{UI_PROXY_PATH_PREFIX}/{workspace_id}/");
+        if let Some(query) = request.uri().query() {
+            location.push('?');
+            location.push_str(query);
+        }
+        let mut response = (
+            StatusCode::TEMPORARY_REDIRECT,
+            [(header::LOCATION, location)],
+        )
+            .into_response();
+        apply_ui_proxy_security_headers(&mut response);
+        return response;
+    }
 
     let ts_unix = service.now_unix();
     let Some(signed_headers) = signed_identity_headers(&verified, ts_unix) else {

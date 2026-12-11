@@ -43,6 +43,8 @@ Run `make help` anytime for a single-screen overview. On macOS Docker Desktop, `
 | **Enterprise MySQL 8.4 storage** | `make up-mysql` (optional `MYSQL_MODE=mtls`) | Hardened MySQL 8.4 TLSv1.3 / mTLS X.509 |
 | **Deploy & qualify on Kubernetes** | `make up-k8s` | Local Kubernetes recipe (`docker-desktop`) + `kubernetes doctor --check-permissions` |
 
+In Mode 2, open the [workspace UI](docs/engineering/PERSISTENT_WORKSPACES_V1.md) at the returned `ui_base_path` after ticket exchange. The gateway adds a trailing slash for HTML navigation so relative assets stay inside the workspace.
+
 > **7 runnable scenarios in 1 command** (`make examples`):  
 > `make example-quickstart` · `make example-egress` · `make example-broker-export` · `make example-persistent-session` · `make example-sso` · `make example-guardport-unleash` · `make example-k8s-aifm` — see [examples/README.md](examples/README.md).
 

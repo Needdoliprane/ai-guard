@@ -43,6 +43,8 @@ Tapez `make help` à tout moment pour voir la liste complète en 1 écran. Sur m
 | **Base SQL entreprise MySQL 8.4** | `make up-mysql` (`MYSQL_MODE=mtls` en option) | MySQL 8.4 durci TLSv1.3 / mTLS X.509 |
 | **Déployer & qualifier sur Kubernetes** | `make up-k8s` | Recette Kubernetes locale (`docker-desktop`) + `kubernetes doctor --check-permissions` |
 
+En mode 2, après échange du ticket, ouvrez [l’interface de l’espace](docs/engineering/PERSISTENT_WORKSPACES_V1.md) à l’adresse `ui_base_path` reçue. Le gateway ajoute une barre oblique finale lors de la navigation HTML pour que les ressources relatives restent dans l’espace.
+
 > **7 scénarios prêts à lancer en 1 commande** (`make examples`) :  
 > `make example-quickstart` · `make example-egress` · `make example-broker-export` · `make example-persistent-session` · `make example-sso` · `make example-guardport-unleash` · `make example-k8s-aifm` — voir [examples/README.fr.md](examples/README.fr.md).
 

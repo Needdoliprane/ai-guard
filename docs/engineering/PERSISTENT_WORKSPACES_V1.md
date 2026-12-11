@@ -79,6 +79,7 @@ This Kubernetes example gives the target service addresses. AI-Guard forwards `r
   - `GET /_auth/exchange` is explicitly refused (`405 Method Not Allowed`) to prevent cross-site GET login-CSRF and ticket leakage in URLs/referrers/logs.
   - Enforces exact browser `Origin` + `Sec-Fetch-Site: same-origin` against `ui_proxy_origin` (when configured in `AifmConfigV1`, isolating workspaces from the admin origin and rejecting workspace `Host` on `/auth/*` and `/api/v1/human/*`) or the configured gateway `oidc.web_origin`.
   - Consumes `ticket` atomically once, sets `Set-Cookie: __Secure-aiguard_ws_ui=<token>; Path=/ui-proxy/workspaces/{workspace_id}; Secure; HttpOnly; SameSite=Strict; Max-Age=28800`, and responds `200 OK` JSON.
+- Open the returned `ui_base_path` in the same browser. After session validation, a root `GET` accepting `text/html` receives a `307` to the same path with a trailing slash and the original query. The browser resolves `./assets/…` inside the workspace. The gateway strips the public workspace prefix before forwarding requests to Unleash. WebSocket upgrades skip this redirect.
 - Replay or expiration -> `401 Unauthorized`. Wrong `workspace_id`, origin mismatch, or paused/killed workspace -> `403 Forbidden`.
 - WebSocket upgrades (`Sec-Fetch-Mode: websocket`) require the same exact `Origin` and `Sec-Fetch-Site: same-origin` (anti-CSWSH).
 

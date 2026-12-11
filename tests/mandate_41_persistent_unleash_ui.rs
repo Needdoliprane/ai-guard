@@ -728,13 +728,10 @@ async fn dial_proxy_websocket(
     .await
 }
 
-#[tokio::test]
-async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
-    let gw = boot_test_gateway().await;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
+async fn provision_workspace(
+    gw: &TestGatewayHarness,
+    client: &reqwest::Client,
+) -> (String, String, String) {
     let base = format!("http://{}", gw.addr);
     let inst = gw.installation_id;
 
@@ -810,6 +807,84 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
     let ticket_json: Value = ticket_resp.json().await.unwrap();
     let ticket = ticket_json["ticket"].as_str().unwrap().to_owned();
     assert_eq!(ticket.len(), 64);
+    (ws_id, volume_name, ticket)
+}
+
+async fn open_workspace_ui(
+    client: &reqwest::Client,
+    base: &str,
+    ws_id: &str,
+    ticket: &str,
+) -> String {
+    // Valid same-origin POST exchange with real browser Origin header -> 200 OK
+    let exch_resp = client
+        .post(format!("{base}/ui-proxy/workspaces/{ws_id}/_auth/exchange"))
+        .header("host", "ws.aiguard.example.test")
+        .header("origin", TEST_UI_PROXY_ORIGIN)
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-mode", "cors")
+        .json(&json!({ "ticket": ticket }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exch_resp.status(), StatusCode::OK);
+    let set_cookie = exch_resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    extract_host_cookie_value(set_cookie, ws_id)
+}
+
+#[tokio::test]
+async fn m41_browser_resolves_relative_assets_inside_the_workspace() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let (ws_id, _, ticket) = provision_workspace(&gw, &client).await;
+    let cookie = open_workspace_ui(&client, &base, &ws_id, &ticket).await;
+    let root = format!("/ui-proxy/workspaces/{ws_id}");
+    let fetch = |url: reqwest::Url| {
+        client
+            .get(url)
+            .header("host", "ws.aiguard.example.test")
+            .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie}"))
+            .header("accept", "text/html,application/xhtml+xml")
+            .send()
+    };
+    let entry = reqwest::Url::parse(&format!("{base}{root}?view=tasks")).unwrap();
+    let first = fetch(entry.clone()).await.unwrap();
+    assert_eq!(first.status(), StatusCode::TEMPORARY_REDIRECT);
+    let location = first.headers().get("location").unwrap().to_str().unwrap();
+    assert_eq!(location, format!("{root}/?view=tasks"));
+    let canonical = entry.join(location).unwrap();
+    let index = fetch(canonical.clone()).await.unwrap();
+    assert_eq!(index.status(), StatusCode::OK);
+    let asset = canonical.join("./assets/app.js").unwrap();
+    assert_eq!(asset.path(), format!("{root}/assets/app.js"));
+    let response = fetch(asset).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["path"],
+        "/assets/app.js"
+    );
+}
+
+#[tokio::test]
+async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let inst = gw.installation_id;
+
+    let (ws_id, volume_name, ticket) = provision_workspace(&gw, &client).await;
 
     // 5. PISTE-GUARD-04: GET ticket exchange is refused (405 Method Not Allowed, no login-CSRF),
     // and cross-site POST exchange is refused (403 Forbidden).
@@ -844,24 +919,7 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
         .unwrap();
     assert_eq!(evil_origin_exch.status(), StatusCode::FORBIDDEN);
 
-    // Valid same-origin POST exchange with real browser Origin header -> 200 OK
-    let exch_resp = client
-        .post(format!("{base}/ui-proxy/workspaces/{ws_id}/_auth/exchange"))
-        .header("origin", TEST_UI_PROXY_ORIGIN)
-        .header("sec-fetch-site", "same-origin")
-        .header("sec-fetch-mode", "cors")
-        .json(&json!({ "ticket": ticket }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(exch_resp.status(), StatusCode::OK);
-    let set_cookie = exch_resp
-        .headers()
-        .get("set-cookie")
-        .unwrap()
-        .to_str()
-        .unwrap();
-    let cookie_gen2 = extract_host_cookie_value(set_cookie, &ws_id);
+    let cookie_gen2 = open_workspace_ui(&client, &base, &ws_id, &ticket).await;
 
     // PISTE-GUARD-04: workspace Host MUST be refused on admin/OIDC routes
     let admin_from_ws_host = client
