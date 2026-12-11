@@ -89,3 +89,44 @@ exit 7
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn scenario_03_reports_missing_probe_and_limits_its_claims() {
+    let script = include_str!("../examples/scenarios/03-broker-confined-worker-and-export/run.sh");
+    let readme =
+        include_str!("../examples/scenarios/03-broker-confined-worker-and-export/README.md");
+    let probe_fallback = script
+        .split_once("elif command -v wget")
+        .unwrap()
+        .1
+        .split_once("    printf \"status=traite")
+        .unwrap()
+        .0;
+    assert!(
+        probe_fallback.contains("else\n      echo \"[NOT_RUN]")
+            && probe_fallback.contains("exit 1"),
+        "missing probe must report NOT_RUN and fail"
+    );
+    for unsupported_claim in [
+        "Copie filtrée",
+        "network=none confirmé",
+        "source 100 %% intacte",
+        "volume nettoyé",
+    ] {
+        assert!(
+            !script.contains(unsupported_claim),
+            "unsupported script claim: {unsupported_claim}"
+        );
+    }
+    for unsupported_claim in [
+        "Copie filtrée",
+        "copie filtrée",
+        "100 % intact",
+        "Preuve que le réseau sortant est coupé",
+    ] {
+        assert!(
+            !readme.contains(unsupported_claim),
+            "unsupported README claim: {unsupported_claim}"
+        );
+    }
+}

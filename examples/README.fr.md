@@ -2,7 +2,7 @@
 
 [Français](README.fr.md) · [English](README.md) · [Guide de démarrage 5 min](../docs/quickstart.md)
 
-Chaque scénario dans `examples/scenarios/` est autonome, non destructif, sans secret et exécutable en **1 commande `make`**.
+`make examples` affiche les sept commandes. Vérifiez les prérequis de chaque guide avant de lancer un scénario. Les scénarios 05 et 07 renvoient `NOT_RUN` et un code non nul si les services ou fichiers requis sont absents.
 
 ## Scénarios utilisateur (`examples/scenarios/`)
 
@@ -10,11 +10,11 @@ Chaque scénario dans `examples/scenarios/` est autonome, non destructif, sans s
 |---|---|---|---|
 | 01 | [Premier démarrage & découverte](scenarios/01-quickstart-first-run/README.md) | `make example-quickstart` (ou `make demo`) | Santé Gateway/Dashboard, refus `401` sans jeton, simulation action autorisée vs refusée/SSRF, `verify-audit` cryptographique |
 | 02 | [Politique Egress & blocage SSRF](scenarios/02-egress-policy-and-ssrf/README.md) | `make example-egress` | Liste blanche (`api.github.com:443`), blocage fail-closed SSRF (`169.254.169.254`) et IP privée (`10.0.0.1`) |
-| 03 | [Worker confiné & export sécurisé](scenarios/03-broker-confined-worker-and-export/README.md) | `make example-broker-export` | Copie isolée (`network=none`), inspection des diffs, export vers un dossier neuf sans toucher au projet source |
+| 03 | [Copie de travail et export](scenarios/03-broker-confined-worker-and-export/README.md) | `make example-broker-export` | Exécuter la fixture en conteneur avec `network=none`, examiner l’export et comparer l’empreinte du fichier source `hello.txt`. Le broker n’intervient pas. |
 | 04 | [Session longue persistante & kill-switch](scenarios/04-persistent-session-and-killswitch/README.md) | `make example-persistent-session` | Conteneur persistant multi-étapes, checkpoint SHA-256, détachement/réattachement, révocation instantanée |
-| 05 | [SSO OIDC & isolation multi-tenants](scenarios/05-sso-oidc-multi-tenant/README.md) | `make example-sso` | Découverte OIDC + PKCE `S256` (`ovtp-ops` ou Keycloak DEMO) et séparation Admin/User & Entreprise A/B |
+| 05 | [Découverte OIDC](scenarios/05-sso-oidc-multi-tenant/README.md) | `make example-sso` | Vérifier l’issuer, l’annonce de PKCE `S256` et les refus sans authentification. La connexion et l’isolation des tenants restent à tester. |
 | 06 | [Unleash GuardPort v1.1 (mTLS + HMAC)](scenarios/06-unleash-guardport-mtls/README.md) | `make example-guardport-unleash` | Mode 3 GuardPort v1.1 live : mTLS + HMAC RFC 8785 JCS, `allow`, `deny`, `require_approval` et révocation |
-| 07 | [Kubernetes local & Mode 2 AIFM](scenarios/07-kubernetes-local-and-aifm/README.md) | `make example-k8s-aifm` | `agentsandbox kubernetes doctor --check-permissions` (`--max-concurrent-attach 100`), validation Kustomize et Mode 2 AIFM |
+| 07 | [Précontrôles Kubernetes](scenarios/07-kubernetes-local-and-aifm/README.md) | `make example-k8s-aifm` | Rendre deux overlays Kustomize, lire le JSON AIFM et exécuter `agentsandbox kubernetes doctor --check-permissions`. Aucun Pod n’est lancé. |
 
 ## Exemples techniques Rust (`examples/*.rs`)
 

@@ -2,6 +2,8 @@
 
 ## Mandat 61 · 2026-12-11 · EN COURS
 
+- 21 h 21 UTC. Après `9bedaefd`, fetch dev/main, ancêtres à `7007eb06` et `ddc40488`. DONE sur les affirmations du scénario 03. `cargo test --locked --offline --test scenario_prerequisites scenario_03_reports_missing_probe_and_limits_its_claims -- --exact` rouge 0/1 puis vert 1/1. Contrôle statique seulement, sans exécution du moteur. La copie de la fixture ne passe pas par le broker, le hash porte sur un fichier et l’absence de sonde entraîne NOT_RUN. `git diff --stat -- tests/scenario_prerequisites.rs examples/scenarios/03-broker-confined-worker-and-export examples/README.md examples/README.fr.md` donne 5 fichiers +76/−28, dont l’alignement des scénarios 05 et 07 dans les deux index.
+
 - 21 h 19 UTC. Après `44d68801`, fetch dev/main, ancêtres à `7007eb06` et `ddc40488`. DONE sur la configuration TLS de Playwright. Depuis `front/`, `node --test tests/ui-2026-react.test.mjs` rouge 5/6 puis vert 6/6 après retrait des sept dérogations dans les configurations et contextes. `npm run typecheck:e2e` PASS, `npm test` 358 PASS, 7 SKIP sur 365 en attente des réponses Rust. `git diff --stat -- front` donne 6 fichiers +14/−7. La validation TLS réelle demande un navigateur faisant confiance à la chaîne du service. Pas de modification du trousseau.
 
 - 21 h 16 UTC. `git push --quiet origin f7ca826a4529e57586492c6df6d6d76d955cc1d3:refs/heads/fix/astra-63-audit-fixes` puis `git ls-remote --heads origin refs/heads/fix/astra-63-audit-fixes` concordants, 13 commits. `git fetch --quiet --no-tags origin dev main` puis vérification des ancêtres, dev rejoint `7007eb06`, main reste à `ddc40488`. CI 48864840295 de la base réussie, build-context 48864853217 en échec Podman. Ces résultats ne portent pas sur cette branche.
