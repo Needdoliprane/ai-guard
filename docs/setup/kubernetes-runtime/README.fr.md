@@ -6,6 +6,8 @@
 
 ## 1. État par couche
 
+En Mode 1 avec une RuntimeClass, renseignez `runtime_class_name` dans le profil avant la réservation. Par exemple, associez `"runtime_class_name": "gvisor"` à `--runtime-class gvisor:runsc` pour `status` en ligne, `run` et `export`. Le nom entre dans l’empreinte du profil et les spécifications des Pods de session et d’export. Une sélection différente ou manquante bloque l’admission. Si le profil ne précise aucune classe, omettez l’option.
+
 | Couche | Ce qui existe | Qui peut l'appeler aujourd'hui | Vérifié |
 |---|---|---|---|
 | A. Observation du workspace | Vérification des deux ancrages de namespace avant/après GET du PVC ; gestion stricte du seul `lost+found` racine (`AT_SYMLINK_NOFOLLOW`, `st_uid == 0`, vide ou `EACCES`). | `kubernetes inspect-workspace` et `kubernetes session observe-workspace`. | Tests unitaires (6/6 cas sécurité) + PVC `ReadWriteOncePod` réel sur Docker Desktop K8s (`v1.36.4`) PASS. |
@@ -934,7 +936,7 @@ routes de session :
 > [!NOTE]
 > **Historique (supprimé en V1) :** `agentsandbox enable-kubernetes-session-effects` et les formats SQLite legacy 11 à 13 ont été supprimés en V1 native. Les installations owned natives Store15/Store16 utilisent les routes de session Kubernetes owned (`/api/v1/owned/brokers/kubernetes/session-reservations/...`, voir [Contrôle de fédération owned](../federation-control/README.fr.md#routes-de-supervision-owned-côté-contrôle)) sans commande séparée de migration legacy.
 
-Limites : en V1, le lancement de Pods workers Kubernetes en Mode 1 reste indisponible (`execution_available=false`) ; une réservation incertaine retient son quota jusqu’à résolution autorisée, et les tenants MySQL possédés refusent la famille de session Kubernetes. La qualification sur cluster réel avec `RuntimeClass` gVisor et CNI de production reste ouverte hors V1.
+Hors ligne, le statut indique `execution_available=false`. Le prévol en ligne vérifie les conditions de lancement. Une réservation incertaine retient son quota jusqu’à résolution autorisée. La qualification sur cluster réel avec gVisor et le CNI de production reste ouverte.
 
 ## 14. Protocole de session v3
 

@@ -308,7 +308,7 @@ fn pod(
         resources.deadline_seconds
     };
     // activeDeadlineSeconds is a runtime defense only, never quiescence proof.
-    let spec = json!({
+    let mut spec = json!({
         "automountServiceAccountToken":false,"serviceAccountName":"default","enableServiceLinks":false,
         "hostNetwork":false,"hostPID":false,"hostIPC":false,"shareProcessNamespace":false,
         "restartPolicy":"Never","activeDeadlineSeconds":deadline,
@@ -316,6 +316,9 @@ fn pod(
         "schedulerName":"default-scheduler","schedulingGates":[{"name":SESSION_SCHEDULING_GATE}],
         "securityContext":pod_security,"containers":[worker],"volumes":volumes
     });
+    if let Some(name) = intent.profile().retained_runtime_class_name() {
+        spec["runtimeClassName"] = json!(name);
+    }
     let (name, purpose) = if export {
         (session_export_pod_name(ids.attempt_id), "export-v2")
     } else {

@@ -128,6 +128,52 @@ fn decode(value: &Value) -> SessionProfileResult<KubernetesSessionProfileV2> {
 }
 
 #[test]
+fn mode1_retained_runtime_class_reaches_session_and_export_pods() {
+    use crate::{
+        control::kubernetes_session::KubernetesSessionReservationIntentV2,
+        runtime::kubernetes::{
+            preflight::validate_admitted,
+            session_pod::{SessionPodPurposeV2, effectful_request_bytes},
+        },
+    };
+
+    for name in [None, Some("gvisor"), Some("kata-qemu")] {
+        let mut wire = serde_json::to_value(profile()).unwrap();
+        if let Some(name) = name {
+            wire["runtime_class_name"] = json!(name);
+        }
+        let intent = KubernetesSessionReservationIntentV2::new(
+            &Uuid::from_u128(11).to_string(),
+            &Uuid::from_u128(12).to_string(),
+            &authority(),
+            &decode(&wire).unwrap(),
+        )
+        .unwrap();
+        let retained = KubernetesSessionReservationIntentV2::from_json(
+            &serde_json::to_vec(&intent).unwrap(),
+            &authority(),
+            &binding(&authority()),
+        )
+        .unwrap();
+        for purpose in [SessionPodPurposeV2::Session, SessionPodPurposeV2::Export] {
+            let (bytes, _) = effectful_request_bytes(&retained, purpose).unwrap();
+            let pod: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                pod["spec"].get("runtimeClassName").and_then(Value::as_str),
+                name
+            );
+            assert!(validate_admitted(&pod, &pod).is_ok());
+            let mut changed = pod.clone();
+            changed["spec"]["runtimeClassName"] = json!("different-class");
+            assert_eq!(
+                validate_admitted(&pod, &changed),
+                Err(KubernetesError::PreflightProfileChanged)
+            );
+        }
+    }
+}
+
+#[test]
 fn profile_has_independent_commitments_and_contains_no_private_invocation() {
     // Literal SHA-256 oracles were computed with system shasum from the
     // domain+NUL and structured JSON, independently of the production helpers.

@@ -2,7 +2,9 @@
 //! Validation grants no authority, Pod ownership, bootstrap identity or start.
 //! The private invocation and full workspace remain separate artifacts; a
 //! future trusted handoff must verify both exact commitments before any effect.
-use super::{KubernetesAuthorityV1, valid_digest, valid_immutable_image, valid_uid};
+use super::{
+    KubernetesAuthorityV1, valid_digest, valid_dns_label, valid_immutable_image, valid_uid,
+};
 use crate::{
     provider::{
         AuthMode, ClientKind, ClientTransport, ProviderChoiceProvenanceV1, ProviderResolutionV1,
@@ -361,6 +363,8 @@ struct ProfileWire {
     profile: String,
     binding: BindingWire,
     image: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_class_name: Option<String>,
     network: NetworkRequest,
     resources: KubernetesSessionResourcesV2,
     provider: ProviderWire,
@@ -373,6 +377,10 @@ impl ProfileWire {
             self.version == 2
                 && self.profile == PROFILE
                 && valid_immutable_image(&self.image)
+                && self
+                    .runtime_class_name
+                    .as_deref()
+                    .is_none_or(valid_dns_label)
                 && valid_digest(&self.invocation_sha256),
         )?;
         self.binding.validate()?;
@@ -412,6 +420,9 @@ impl KubernetesSessionProfileV2 {
 
     pub(crate) fn retained_image(&self) -> &str {
         &self.0.image
+    }
+    pub(crate) fn retained_runtime_class_name(&self) -> Option<&str> {
+        self.0.runtime_class_name.as_deref()
     }
     pub(crate) fn retained_resources(&self) -> KubernetesSessionResourcesV2 {
         self.0.resources
@@ -515,6 +526,7 @@ impl KubernetesSessionProfileV2 {
             profile: PROFILE.into(),
             binding: binding.0.clone(),
             image: image.into(),
+            runtime_class_name: None,
             network,
             resources,
             provider: ProviderWire::new(provider)?,

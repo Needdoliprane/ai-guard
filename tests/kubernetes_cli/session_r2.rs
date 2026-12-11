@@ -160,6 +160,80 @@ fn session_profile(
     .unwrap()
 }
 
+#[test]
+fn mode1_runtime_class_is_committed_and_retained_by_profile_replay() {
+    let authority = KubernetesAuthorityV1::new(
+        Uuid::from_u128(7),
+        "https://127.0.0.1:6443",
+        CLUSTER_UID,
+        "tenant-a",
+        NAMESPACE_UID,
+        &"a".repeat(64),
+    )
+    .unwrap();
+    let ids = || KubernetesSessionIdsV2 {
+        installation_id: Uuid::from_u128(1),
+        control_namespace_uuid: Uuid::from_u128(2),
+        broker_id: Uuid::from_u128(3),
+        incarnation_id: Uuid::from_u128(4),
+        session_id: Uuid::from_u128(5),
+        attempt_id: Uuid::from_u128(6),
+    };
+    let binding = KubernetesSessionBindingV2::new(&authority, ids()).unwrap();
+    let profile = session_profile(
+        &authority,
+        ids(),
+        &format!("worker@sha256:{}", "b".repeat(64)),
+    );
+    let original = profile.canonical_bytes().unwrap();
+    let mut wire: Value = serde_json::from_slice(&original).unwrap();
+    assert!(wire.get("runtime_class_name").is_none());
+    let decode = |wire: &Value| {
+        KubernetesSessionProfileV2::from_json(
+            &serde_json::to_vec(wire).unwrap(),
+            &authority,
+            &binding,
+        )
+    };
+    assert_eq!(decode(&wire).unwrap().canonical_bytes().unwrap(), original);
+
+    for name in ["gvisor", "kata-qemu"] {
+        wire["runtime_class_name"] = json!(name);
+        let selected = decode(&wire).expect("Mode 1 must retain the selected RuntimeClass");
+        assert_ne!(
+            selected.profile_hash().unwrap(),
+            profile.profile_hash().unwrap()
+        );
+        let intent = KubernetesSessionReservationIntentV2::new(
+            &Uuid::from_u128(8).to_string(),
+            &Uuid::from_u128(9).to_string(),
+            &authority,
+            &selected,
+        )
+        .unwrap();
+        let replayed = KubernetesSessionReservationIntentV2::from_json(
+            &serde_json::to_vec(&intent).unwrap(),
+            &authority,
+            &binding,
+        )
+        .unwrap();
+        let retained: Value =
+            serde_json::from_slice(&replayed.profile().canonical_bytes().unwrap()).unwrap();
+        assert_eq!(retained["runtime_class_name"], name);
+        assert_eq!(
+            replayed.input_hash(TENANT).unwrap(),
+            intent.input_hash(TENANT).unwrap()
+        );
+    }
+    for name in ["", "../gvisor", "GVisor", "gvisor:runsc"] {
+        wire["runtime_class_name"] = json!(name);
+        assert!(
+            decode(&wire).is_err(),
+            "invalid RuntimeClass accepted: {name}"
+        );
+    }
+}
+
 #[derive(Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct SessionReport {

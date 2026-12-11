@@ -6,6 +6,8 @@
 
 ## 1. Status by layer
 
+For Mode 1 with a RuntimeClass, set `runtime_class_name` in the session profile before preparing the reservation. For example, pair `"runtime_class_name": "gvisor"` with `--runtime-class gvisor:runsc` on live `status`, `run` and `export`. The name is part of the profile hash and the session and export Pod specs. A different or missing selection prevents admission. If the profile has no class, omit the flag.
+
 | Layer | What exists | Who can call it today | Verified |
 |---|---|---|---|
 | A. Workspace observation | Checks both namespace anchors before/after PVC GET; strict root-only `lost+found` handling (`AT_SYMLINK_NOFOLLOW`, `st_uid == 0`, empty or `EACCES`). | `kubernetes inspect-workspace` and `kubernetes session observe-workspace`. | Unit tests (6/6 security cases) + real `ReadWriteOncePod` PVC on Docker Desktop K8s (`v1.36.4`) PASS. |
@@ -871,7 +873,7 @@ session routes:
 > [!NOTE]
 > **Historical (removed in V1):** `agentsandbox enable-kubernetes-session-effects` and legacy SQLite store formats 11–13 were removed in native V1. Native V1 Store15/Store16 owned installations use the owned Kubernetes broker session routes (`/api/v1/owned/brokers/kubernetes/session-reservations/...`, see [Owned federation control](../federation-control/README.md#owned-supervision-routes-control-side)) without any separate legacy ledger migration command.
 
-Limits: in V1, Mode 1 Kubernetes worker Pod launch remains unavailable (`execution_available=false`); an uncertain reservation keeps its quota held until an authorized recovery resolves it, and MySQL owned tenants refuse the Kubernetes session family. Real cluster confinement with gVisor `RuntimeClass` and production CNI remains outside V1 qualification.
+Offline status reports `execution_available=false`. A live preflight checks eligibility to launch. An uncertain reservation retains its quota until authorized recovery resolves it. Qualification on a real cluster with gVisor and the production CNI remains open.
 
 ## 14. Session protocol v3
 

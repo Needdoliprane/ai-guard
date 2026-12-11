@@ -551,7 +551,12 @@ async fn verify_execution_prerequisites(
     runtime: &KubernetesRuntime,
     activation: &KubernetesSessionActivationV2,
     runtime_class: Option<&str>,
+    retained_runtime_class: Option<&str>,
 ) -> Result<KubernetesSessionAdmissionV2, SessionCliErrorV2> {
+    let selected = runtime_class.map(parse_runtime_class_spec).transpose()?;
+    if selected.map(|(name, _)| name) != retained_runtime_class {
+        return Err(SessionCliErrorV2::RuntimeClassNotQualified);
+    }
     let (_diagnostics, _prerequisites) = runtime
         .doctor_with_prerequisites()
         .await
@@ -560,8 +565,7 @@ async fn verify_execution_prerequisites(
         .admit_session_workload(activation)
         .await
         .map_err(|_| SessionCliErrorV2::AdmissionRefused)?;
-    if let Some(spec) = runtime_class {
-        let (name, handler) = parse_runtime_class_spec(spec)?;
+    if let Some((name, handler)) = selected {
         runtime
             .verify_runtime_class(name, handler)
             .await
@@ -712,12 +716,15 @@ async fn run_session_cmd(args: SessionRunArgs) -> Result<(), SessionCliErrorV2> 
         runtime, protected, ..
     } = k8s;
     let redactor = redactor.union(&Redactor::new(protected));
-    let admission =
-        verify_execution_prerequisites(&runtime, &activation, args.runtime_class.as_deref())
-            .await?;
-
     let view = remote::inspect(&client, root.clone(), protection).await?;
     let intent = view.intent().clone();
+    let admission = verify_execution_prerequisites(
+        &runtime,
+        &activation,
+        args.runtime_class.as_deref(),
+        intent.profile().retained_runtime_class_name(),
+    )
+    .await?;
     let binding = reopen_binding(&client, root, reopen_protection, &intent).await?;
     let tenant_id = client.scope().tenant_id.clone();
 
@@ -963,11 +970,15 @@ async fn run_export_cmd(args: SessionExportArgs) -> Result<(), SessionCliErrorV2
     let activation =
         load_activation(&args.activation_file).map_err(|_| SessionCliErrorV2::AdmissionRefused)?;
     let redactor = loaded.redactor.union(&Redactor::new(k8s.protected));
-    let admission =
-        verify_execution_prerequisites(&k8s.runtime, &activation, args.runtime_class.as_deref())
-            .await?;
     let view = remote::inspect(&loaded.client, loaded.root.clone(), loaded.protection).await?;
     let intent = view.intent().clone();
+    let admission = verify_execution_prerequisites(
+        &k8s.runtime,
+        &activation,
+        args.runtime_class.as_deref(),
+        intent.profile().retained_runtime_class_name(),
+    )
+    .await?;
     let binding = reopen_binding(
         &loaded.client,
         loaded.root,
@@ -1043,7 +1054,7 @@ async fn run_stop_or_reconcile(
     let activation =
         load_activation(&activation_file).map_err(|_| SessionCliErrorV2::AdmissionRefused)?;
     let redactor = loaded.redactor.union(&Redactor::new(k8s.protected));
-    let _admission = verify_execution_prerequisites(&k8s.runtime, &activation, None).await?;
+    let _admission = verify_execution_prerequisites(&k8s.runtime, &activation, None, None).await?;
     let view = remote::inspect(&loaded.client, loaded.root.clone(), loaded.protection).await?;
     let intent = view.intent().clone();
     let binding = reopen_binding(
@@ -1297,6 +1308,7 @@ pub(super) async fn execute(args: SessionArgs) -> Result<(), SessionCliErrorV2> 
                     &runtime,
                     &activation,
                     status_runtime_class.as_deref(),
+                    view.intent().profile().retained_runtime_class_name(),
                 )
                 .await
                 .is_ok();
