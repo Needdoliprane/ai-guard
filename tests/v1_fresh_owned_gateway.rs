@@ -246,17 +246,23 @@ impl Gateway {
             .arg(installation.human_control_config_revision.to_string())
             .arg("--policy")
             .arg(policy)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .context("spawn owned gateway")?;
         let mut lines =
-            BufReader::new(child.stderr.take().context("gateway stderr absent")?).lines();
+            BufReader::new(child.stdout.take().context("gateway stdout absent")?).lines();
         let address = timeout(Duration::from_secs(30), async {
             while let Some(line) = lines.next_line().await? {
                 if let Some(address) = line
                     .strip_prefix("Gateway ")
                     .and_then(|tail| tail.split_whitespace().next())
+                {
+                    return Ok::<_, anyhow::Error>(address.parse::<SocketAddr>()?);
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
+                    && v.get("message").and_then(|m| m.as_str()) == Some("service.started")
+                    && let Some(address) = v.get("listen").and_then(|l| l.as_str())
                 {
                     return Ok::<_, anyhow::Error>(address.parse::<SocketAddr>()?);
                 }

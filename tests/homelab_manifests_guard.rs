@@ -295,23 +295,32 @@ fn aud_guard_002_subpath_secret_mounts_boot_while_k8s_symlink_dir_fails_closed()
     let srv_csr = gen_dir.join("tls.csr");
     let srv_crt = gen_dir.join("tls.crt");
 
+    let srv_ext = gen_dir.join("tls.ext");
+    fs::write(
+        &srv_ext,
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:gateway-mtls.ai-guard.svc.cluster.local,DNS:localhost,IP:127.0.0.1\n",
+    )
+    .unwrap();
+
     let st_ca = Command::new("openssl")
         .args([
             "req",
             "-x509",
             "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
+            "rsa:2048",
             "-nodes",
             "-keyout",
             ca_key.to_str().unwrap(),
             "-out",
             ca_crt.to_str().unwrap(),
             "-days",
-            "1",
+            "2",
             "-subj",
             "/CN=ai-guard-test-ca",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
         ])
         .output()
         .expect("openssl req ca");
@@ -324,9 +333,7 @@ fn aud_guard_002_subpath_secret_mounts_boot_while_k8s_symlink_dir_fails_closed()
         .args([
             "req",
             "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
+            "rsa:2048",
             "-nodes",
             "-keyout",
             srv_key.to_str().unwrap(),
@@ -353,10 +360,12 @@ fn aud_guard_002_subpath_secret_mounts_boot_while_k8s_symlink_dir_fails_closed()
             "-CAkey",
             ca_key.to_str().unwrap(),
             "-CAcreateserial",
+            "-extfile",
+            srv_ext.to_str().unwrap(),
             "-out",
             srv_crt.to_str().unwrap(),
             "-days",
-            "1",
+            "2",
         ])
         .output()
         .expect("openssl x509 sign");

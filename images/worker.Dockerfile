@@ -99,8 +99,8 @@ COPY --from=provider-build --chown=0:0 --chmod=0555 /build/target/release/ai-gua
 COPY --from=provider-build --chown=0:0 --chmod=0555 /build/target/release/ai-guard-activity /usr/local/bin/ai-guard-activity
 COPY --chown=0:0 --chmod=0444 images/provider-activity/claude-code/managed-settings.v1.json images/provider-activity/claude-code/managed-settings.v1-onfailure.json /usr/share/ai-guard/provider-activity/claude-code/
 COPY --chown=0:0 --chmod=0444 images/provider-activity/codex/requirements.toml /usr/share/ai-guard/provider-activity/codex/
-COPY LICENSE NOTICE /usr/share/licenses/ai-guard/
-RUN chmod -R a+rX /usr/share/licenses/ai-guard
+COPY --chown=0:0 --chmod=0444 LICENSE NOTICE /usr/share/licenses/ai-guard/
+RUN chmod 0755 /usr/share/licenses/ai-guard
 # Each installed client gets its managed hook configuration, root-owned and
 # read-only; the provider bootstrap refuses to start a client without it.
 RUN if [ -n "$CLAUDE_CODE_VERSION" ]; then \
