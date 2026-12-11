@@ -141,7 +141,7 @@ const fn default_max_browser_permit_ttl_seconds() -> u64 {
 
 /// AUD-GUARD-005 (Arbitrage A18): Server-side authoritative Mode 2 egress policy.
 ///
-/// When configured in `AifmConfigV1`, caller-supplied `BrowserEgressProfileV1` values
+/// Caller-supplied `BrowserEgressProfileV1` values
 /// on `/egress/browser-evaluate` and `/egress/c12-evaluate` can never relax these
 /// server-owned invariants (C12 endpoint/CA pin/CIDRs, HTTP-80 ban, redirect hop cap,
 /// or permit TTL ceiling).
@@ -210,9 +210,8 @@ pub struct AifmConfigV1 {
     /// Optional Lot 3 Cloud Warm-Pool configuration (disabled by default; opt-in only).
     #[serde(default)]
     pub warm_pool: Option<WarmPoolConfigV1>,
-    /// Optional AUD-GUARD-005 server-side authoritative egress policy.
-    #[serde(default)]
-    pub egress_policy: Option<AifmServerEgressPolicyV1>,
+    /// Mandatory server policy for Mode 2 (AUD-GUARD-005).
+    pub egress_policy: AifmServerEgressPolicyV1,
     /// Optional dedicated isolated browser origin (e.g. `https://ws.ai-guard.example`)
     /// strictly separating `/ui-proxy/workspaces/*` from the admin/OIDC origin (PISTE-GUARD-04).
     #[serde(default)]
@@ -311,12 +310,7 @@ impl AifmConfigV1 {
             wp.validate()
                 .map_err(|err| anyhow::anyhow!("invalid warm_pool config: {err}"))?;
         }
-        let ep = self.egress_policy.as_ref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "AUD-GUARD-005 (A18): AIFM config requires an authoritative server-side egress_policy with c12_control_endpoint"
-            )
-        })?;
-        ep.validate()?;
+        self.egress_policy.validate()?;
         if let Some(origin) = &self.ui_proxy_origin {
             validate_ui_proxy_origin(origin)?;
         }
@@ -676,9 +670,7 @@ impl AifmService {
                 .map_err(|err| anyhow::anyhow!("open AIFM durable warm-pool registry: {err}"))?;
             service.attach_warm_pool(Arc::new(mgr))?;
         }
-        if let Some(ep_cfg) = config.egress_policy {
-            service.attach_egress_policy(ep_cfg)?;
-        }
+        service.attach_egress_policy(config.egress_policy)?;
         if let Some(origin) = config.ui_proxy_origin {
             service.attach_ui_proxy_origin(origin)?;
         }

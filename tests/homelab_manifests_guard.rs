@@ -459,5 +459,5 @@ fn aud_guard_002_subpath_secret_mounts_boot_while_k8s_symlink_dir_fails_closed()
     fs::set_permissions(&aifm_cfg_file, fs::Permissions::from_mode(0o440)).unwrap();
     let loaded_aifm = AifmConfigV1::load_private_file(&aifm_cfg_file)
         .expect("AifmConfigV1 must load cleanly from 0440 subPath projection");
-    assert!(loaded_aifm.egress_policy.is_some());
+    assert!(loaded_aifm.egress_policy.c12_control_endpoint.is_some());
 }
