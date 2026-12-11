@@ -69,6 +69,9 @@ struct WarmPoolControllerArgs {
     /// Verify cluster RuntimeClass & config prerequisites fail-closed without creating Pods.
     #[arg(long)]
     check_only: bool,
+    /// Repeat reconciliation at the configured interval; by default run one pass.
+    #[arg(long, conflicts_with = "check_only")]
+    watch: bool,
 }
 
 #[derive(Args)]
@@ -170,6 +173,8 @@ pub enum KubernetesCliError {
     ReconciliationRefused,
     ReconciliationUnavailable,
     ReconciliationReportUnavailable,
+    WarmPoolNetworkPolicyNotQualified,
+    WarmPoolEffectUncertain,
 }
 impl std::fmt::Display for KubernetesCliError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -191,6 +196,8 @@ impl std::fmt::Display for KubernetesCliError {
             Self::ReconciliationRefused => f.write_str("held CREATE reconciliation was refused or its historical claim was not found; inspect the exact retained request and current broker identity and grant"),
             Self::ReconciliationUnavailable => f.write_str("held CREATE reconciliation confirmation is unavailable; preserve the journal and retry the same reconciliation"),
             Self::ReconciliationReportUnavailable => f.write_str("held CREATE reconciliation report is unavailable; the result may already be confirmed, preserve the journal and retry the same reconciliation"),
+            Self::WarmPoolNetworkPolicyNotQualified => f.write_str("warm-pool namespace lacks the configured active namespace-wide deny-all egress policy or another policy opens egress"),
+            Self::WarmPoolEffectUncertain => f.write_str("warm-pool effect is unconfirmed; preserve the namespace and reconcile its exact Pods before retrying; no destruction or readiness is inferred"),
         }
     }
 }
@@ -255,29 +262,86 @@ async fn warm_pool_controller(args: WarmPoolControllerArgs) -> Result<(), Kubern
         protected,
     } = load_connection(args.connection)?;
     let redactor = Redactor::new(protected);
-    let rc_result = runtime
-        .verify_runtime_class(&config.runtime_class_name, &config.expected_runtime_handler)
-        .await;
-    let runtime_class_qualified = rc_result.is_ok();
-    let report = serde_json::json!({
-        "version": 1,
-        "schema": crate::aifm::warm_pool_controller::WARM_POOL_CONTROLLER_SCHEMA_V1,
-        "namespace": config.namespace,
-        "runtime_class_name": config.runtime_class_name,
-        "expected_runtime_handler": config.expected_runtime_handler,
-        "runtime_class_qualified": runtime_class_qualified,
-        "min_ready": config.min_ready,
-        "max_ready": config.max_ready,
-        "virgin_pod_ttl_ms": config.virgin_pod_ttl_ms,
-        "check_only": args.check_only,
-    });
-    write_inspection_report(&report, &source, &redactor)?;
-    if !runtime_class_qualified {
-        return Err(KubernetesCliError::Session(
-            SessionCliErrorV2::RuntimeClassNotQualified,
-        ));
+    loop {
+        config_file
+            .revalidate()
+            .map_err(|_| KubernetesCliError::InvalidAuthority)?;
+        source
+            .revalidate()
+            .map_err(|_| KubernetesCliError::InvalidAuthority)?;
+        let qualification = runtime
+            .verify_runtime_class(&config.runtime_class_name, &config.expected_runtime_handler)
+            .await;
+        let mut report = serde_json::json!({
+            "version": 1,
+            "schema": crate::aifm::warm_pool_controller::WARM_POOL_CONTROLLER_SCHEMA_V1,
+            "namespace": config.namespace,
+            "runtime_class_name": config.runtime_class_name,
+            "expected_runtime_handler": config.expected_runtime_handler,
+            "runtime_class_qualified": qualification.is_ok(),
+            "min_ready": config.min_ready,
+            "max_ready": config.max_ready,
+            "virgin_pod_ttl_ms": config.virgin_pod_ttl_ms,
+            "check_only": args.check_only,
+            "watch": args.watch,
+            "manager_admission_available": false,
+        });
+        if let Err(failure) = qualification {
+            write_inspection_report(&report, &source, &redactor)?;
+            return Err(match failure {
+                crate::runtime::kubernetes::runtime_class::RuntimeClassCheckFailure::NotQualified(_) =>
+                    KubernetesCliError::Session(SessionCliErrorV2::RuntimeClassNotQualified),
+                crate::runtime::kubernetes::runtime_class::RuntimeClassCheckFailure::TransientUnavailable(error) =>
+                    KubernetesCliError::Inspection(error),
+            });
+        }
+        let reconciliation = runtime
+            .reconcile_warm_pool(
+                &config,
+                args.check_only,
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await;
+        match reconciliation {
+            Ok(result) => {
+                let result = serde_json::to_value(result)
+                    .map_err(|_| KubernetesCliError::OutputUnavailable)?;
+                if let (Some(report), Some(result)) = (report.as_object_mut(), result.as_object()) {
+                    report.extend(result.clone());
+                }
+            }
+            Err(error) => {
+                use crate::runtime::kubernetes::warm_pool::WarmPoolReconciliationError;
+                report["effects_uncertain"] = serde_json::json!(matches!(
+                    error,
+                    WarmPoolReconciliationError::EffectUncertain
+                ));
+                write_inspection_report(&report, &source, &redactor)?;
+                return Err(match error {
+                    WarmPoolReconciliationError::Inspection(error) => {
+                        KubernetesCliError::Inspection(error)
+                    }
+                    WarmPoolReconciliationError::NetworkPolicyNotQualified => {
+                        KubernetesCliError::WarmPoolNetworkPolicyNotQualified
+                    }
+                    WarmPoolReconciliationError::EffectUncertain => {
+                        KubernetesCliError::WarmPoolEffectUncertain
+                    }
+                });
+            }
+        }
+        write_inspection_report(&report, &source, &redactor)?;
+        if !args.watch {
+            return Ok(());
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(config.reconcile_interval_secs)) => {}
+            signal = tokio::signal::ctrl_c() => {
+                signal.map_err(|_| KubernetesCliError::OutputUnavailable)?;
+                return Ok(());
+            }
+        }
     }
-    Ok(())
 }
 
 struct LoadedConnection {

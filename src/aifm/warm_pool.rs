@@ -856,7 +856,7 @@ fn valid_k8s_dns_label(value: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn valid_immutable_image_ref(image: &str) -> bool {
+pub(super) fn valid_immutable_image_ref(image: &str) -> bool {
     image.split_once("@sha256:").is_some_and(|(name, digest)| {
         !name.is_empty()
             && image.len() <= 256

@@ -1,0 +1,344 @@
+//! Namespace-scoped warm-pool effects. This does not admit Pods to the Mode 2 manager.
+use super::{KubernetesError, KubernetesRuntime, MissionRequestPurpose, valid_dns_label};
+use crate::aifm::warm_pool::PodUidV1;
+use crate::aifm::warm_pool_controller::{ReconcileReportV1, WarmPoolControllerConfigV1};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WarmPoolReconciliationError {
+    Inspection(KubernetesError),
+    NetworkPolicyNotQualified,
+    EffectUncertain,
+}
+
+impl From<KubernetesError> for WarmPoolReconciliationError {
+    fn from(error: KubernetesError) -> Self {
+        Self::Inspection(error)
+    }
+}
+
+impl KubernetesRuntime {
+    pub(crate) async fn reconcile_warm_pool(
+        &self,
+        config: &WarmPoolControllerConfigV1,
+        check_only: bool,
+        now_ms: i64,
+    ) -> Result<ReconcileReportV1, WarmPoolReconciliationError> {
+        if config.namespace != self.binding.namespace || now_ms <= 0 {
+            return Err(KubernetesError::InvalidAuthority.into());
+        }
+        let namespace = self.verify_authority().await?;
+        if namespace
+            .metadata
+            .labels
+            .get("pod-security.kubernetes.io/enforce")
+            .map(String::as_str)
+            != Some("restricted")
+        {
+            return Err(KubernetesError::InvalidAuthority.into());
+        }
+        let template = config
+            .render_virgin_pod_manifest("ai-guard-wp-template")
+            .map_err(|_| KubernetesError::InvalidAuthority)?;
+        let (_, policies) = self
+            .transport
+            .get_json(
+                &format!(
+                    "/apis/networking.k8s.io/v1/namespaces/{}/networkpolicies",
+                    config.namespace
+                ),
+                MissionRequestPurpose::Observation,
+            )
+            .await?;
+        verify_network_policies(config, &template["metadata"]["labels"], &policies)?;
+        let path = format!("/api/v1/namespaces/{}/pods", config.namespace);
+        let (_, listed) = self
+            .transport
+            .get_json(&path, MissionRequestPurpose::Observation)
+            .await?;
+        let pods = list_items(&listed, "v1", "PodList")?;
+        let mut occupied = 0;
+        let mut live = 0;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut report = ReconcileReportV1 {
+            version: 1,
+            runtime_class_qualified: true,
+            network_policy_verified: true,
+            expired_evicted: 0,
+            pending_destroyed: 0,
+            virgin_created: 0,
+            virgin_pods_ready: 0,
+        };
+        for pod in pods {
+            if pod
+                .pointer("/metadata/labels/app.kubernetes.io~1component")
+                .and_then(Value::as_str)
+                != Some("warm-pool-virgin")
+                || pod
+                    .pointer("/metadata/labels/app.kubernetes.io~1part-of")
+                    .and_then(Value::as_str)
+                    != Some("ai-guard")
+            {
+                continue;
+            }
+            if !seen.insert(
+                pod["metadata"]["uid"]
+                    .as_str()
+                    .ok_or(KubernetesError::InvalidResponse)?,
+            ) {
+                return Err(KubernetesError::InvalidResponse.into());
+            }
+            occupied += 1;
+            // Assigned, foreign, modified or deleting Pods are never adopted or deleted.
+            if !virgin_pod(config, &template, pod) {
+                continue;
+            }
+            let created = pod
+                .pointer("/metadata/creationTimestamp")
+                .and_then(Value::as_str)
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .map(|value| value.timestamp_millis())
+                .filter(|created| *created > 0 && *created <= now_ms)
+                .ok_or(KubernetesError::InvalidResponse)?;
+            let expired = now_ms.saturating_sub(created) >= config.virgin_pod_ttl_ms as i64;
+            let terminal = matches!(
+                pod.pointer("/status/phase").and_then(Value::as_str),
+                Some("Failed" | "Succeeded")
+            );
+            if expired || terminal {
+                if !check_only {
+                    self.delete_warm_pool_pod(&path, pod).await?;
+                    occupied -= 1;
+                    if expired {
+                        report.expired_evicted += 1;
+                    } else {
+                        report.pending_destroyed += 1;
+                    }
+                }
+            } else {
+                live += 1;
+                report.virgin_pods_ready += usize::from(pod_ready(pod));
+            }
+        }
+        if !check_only {
+            let deficit = config
+                .min_ready
+                .saturating_sub(live)
+                .min(config.max_ready.saturating_sub(occupied));
+            for _ in 0..deficit {
+                self.verify_authority().await?;
+                let name = format!("ai-guard-wp-{}", &Uuid::new_v4().simple().to_string()[..12]);
+                let manifest = config
+                    .render_virgin_pod_manifest(&name)
+                    .map_err(|_| KubernetesError::InvalidAuthority)?;
+                let (status, accepted) = self
+                    .transport
+                    .post_json(&path, &manifest)
+                    .await
+                    .map_err(|_| WarmPoolReconciliationError::EffectUncertain)?;
+                if status != 201
+                    || !virgin_pod(config, &template, &accepted)
+                    || accepted["metadata"]["name"] != name
+                {
+                    return Err(WarmPoolReconciliationError::EffectUncertain);
+                }
+                let (status, observed) = self
+                    .transport
+                    .get_json(
+                        &format!("{path}/{name}"),
+                        MissionRequestPurpose::Observation,
+                    )
+                    .await
+                    .map_err(|_| WarmPoolReconciliationError::EffectUncertain)?;
+                if status != 200
+                    || !virgin_pod(config, &template, &observed)
+                    || observed["metadata"]["uid"] != accepted["metadata"]["uid"]
+                {
+                    return Err(WarmPoolReconciliationError::EffectUncertain);
+                }
+                report.virgin_created += 1;
+                report.virgin_pods_ready += usize::from(pod_ready(&observed));
+            }
+        }
+        Ok(report)
+    }
+
+    async fn delete_warm_pool_pod(
+        &self,
+        path: &str,
+        pod: &Value,
+    ) -> Result<(), WarmPoolReconciliationError> {
+        self.verify_authority().await?;
+        let name = pod["metadata"]["name"]
+            .as_str()
+            .ok_or(KubernetesError::InvalidResponse)?;
+        let path = format!("{path}/{name}");
+        let status = self.transport.delete_json_with_body(&path, &json!({
+            "apiVersion": "v1", "kind": "DeleteOptions",
+            "preconditions": {"uid": pod["metadata"]["uid"], "resourceVersion": pod["metadata"]["resourceVersion"]}
+        })).await.map_err(|_| WarmPoolReconciliationError::EffectUncertain)?;
+        if !matches!(status, 200 | 202 | 404) {
+            return Err(WarmPoolReconciliationError::EffectUncertain);
+        }
+        let (status, _) = self
+            .transport
+            .get_json(&path, MissionRequestPurpose::Observation)
+            .await
+            .map_err(|_| WarmPoolReconciliationError::EffectUncertain)?;
+        if status != 404 {
+            return Err(WarmPoolReconciliationError::EffectUncertain);
+        }
+        Ok(())
+    }
+}
+
+fn list_items<'a>(
+    value: &'a Value,
+    api: &str,
+    kind: &str,
+) -> Result<&'a Vec<Value>, KubernetesError> {
+    if value["apiVersion"] != api
+        || value["kind"] != kind
+        || value
+            .pointer("/metadata/continue")
+            .is_some_and(|value| value.as_str() != Some(""))
+    {
+        return Err(KubernetesError::InvalidResponse);
+    }
+    value["items"]
+        .as_array()
+        .ok_or(KubernetesError::InvalidResponse)
+}
+
+fn virgin_pod(config: &WarmPoolControllerConfigV1, template: &Value, pod: &Value) -> bool {
+    pod["apiVersion"] == "v1"
+        && pod["kind"] == "Pod"
+        && pod["metadata"]["namespace"] == config.namespace
+        && pod["metadata"]["name"]
+            .as_str()
+            .is_some_and(|name| valid_dns_label(name) && name.starts_with("ai-guard-wp-"))
+        && pod["metadata"]["uid"]
+            .as_str()
+            .is_some_and(|uid| PodUidV1::parse(uid).is_ok())
+        && pod["metadata"]["resourceVersion"]
+            .as_str()
+            .is_some_and(|version| !version.is_empty())
+        && pod["metadata"]["deletionTimestamp"].is_null()
+        && pod["metadata"]["labels"] == template["metadata"]["labels"]
+        && ["annotations", "ownerReferences"]
+            .iter()
+            .all(|key| empty(&pod["metadata"][key]))
+        && [
+            "volumes",
+            "initContainers",
+            "ephemeralContainers",
+            "imagePullSecrets",
+        ]
+        .iter()
+        .all(|key| empty(&pod["spec"][key]))
+        && [
+            "env",
+            "envFrom",
+            "volumeMounts",
+            "volumeDevices",
+            "args",
+            "lifecycle",
+            "startupProbe",
+            "livenessProbe",
+            "readinessProbe",
+        ]
+        .iter()
+        .all(|key| empty(&pod["spec"]["containers"][0][key]))
+        && empty(&pod["spec"]["containers"][0]["securityContext"]["capabilities"]["add"])
+        && pod["spec"]["containers"][0]["securityContext"]["privileged"] != true
+        && contains_template(&template["spec"], &pod["spec"])
+}
+
+fn empty(value: &Value) -> bool {
+    value.is_null()
+        || value.as_array().is_some_and(Vec::is_empty)
+        || value.as_object().is_some_and(serde_json::Map::is_empty)
+}
+
+fn contains_template(expected: &Value, observed: &Value) -> bool {
+    match expected {
+        Value::Object(fields) => fields.iter().all(|(key, value)| {
+            (value == false
+                && observed[key].is_null()
+                && matches!(
+                    key.as_str(),
+                    "hostNetwork" | "hostPID" | "hostIPC" | "shareProcessNamespace" | "tty"
+                ))
+                || contains_template(value, &observed[key])
+        }),
+        Value::Array(values) => observed.as_array().is_some_and(|actual| {
+            values.len() == actual.len()
+                && values
+                    .iter()
+                    .zip(actual)
+                    .all(|(expected, actual)| contains_template(expected, actual))
+        }),
+        _ => expected == observed,
+    }
+}
+
+fn pod_ready(pod: &Value) -> bool {
+    pod["status"]["phase"] == "Running"
+        && pod["status"]["conditions"]
+            .as_array()
+            .is_some_and(|conditions| {
+                conditions
+                    .iter()
+                    .any(|condition| condition["type"] == "Ready" && condition["status"] == "True")
+            })
+}
+
+fn verify_network_policies(
+    config: &WarmPoolControllerConfigV1,
+    labels: &Value,
+    policies: &Value,
+) -> Result<(), WarmPoolReconciliationError> {
+    let mut baseline = false;
+    for policy in list_items(policies, "networking.k8s.io/v1", "NetworkPolicyList")? {
+        if policy["metadata"]["namespace"] != config.namespace {
+            return Err(KubernetesError::InvalidResponse.into());
+        }
+        // Only a namespace-wide deny-all is accepted; narrower/complex policies
+        // cannot establish this controller's zero-egress prerequisite.
+        let selector = &policy["spec"]["podSelector"];
+        let matches = selector.as_object().is_some_and(|selector| {
+            empty(&policy["spec"]["podSelector"]["matchExpressions"])
+                && selector.get("matchLabels").is_none_or(|entries| {
+                    entries.as_object().is_some_and(|entries| {
+                        entries.iter().all(|(key, value)| labels[key] == *value)
+                    })
+                })
+        });
+        let types = &policy["spec"]["policyTypes"];
+        let egress = types
+            .as_array()
+            .is_some_and(|types| types.iter().any(|value| value == "Egress"))
+            || (empty(types) && !policy["spec"]["egress"].is_null());
+        if !egress {
+            continue;
+        }
+        if !empty(&selector["matchExpressions"]) || !selector.is_object() {
+            return Err(WarmPoolReconciliationError::NetworkPolicyNotQualified);
+        }
+        if !matches {
+            continue;
+        }
+        if !empty(&policy["spec"]["egress"]) {
+            return Err(WarmPoolReconciliationError::NetworkPolicyNotQualified);
+        }
+        baseline |= policy["metadata"]["name"] == config.network_policy_name
+            && policy["metadata"]["deletionTimestamp"].is_null()
+            && empty(&selector["matchLabels"]);
+    }
+    if baseline {
+        Ok(())
+    } else {
+        Err(WarmPoolReconciliationError::NetworkPolicyNotQualified)
+    }
+}
