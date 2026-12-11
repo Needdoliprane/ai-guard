@@ -27,4 +27,4 @@ Après chaque lot : relier le besoin au code, aux erreurs traitées, aux tests p
 
 ### 11 décembre 2026 — Mandat 06
 
-C2/C3, rendus des overlays validés par les deux serveurs Kubernetes. Le test structurel passe, deux tests de la même suite échouent encore. Déploiements bloqués sur les prérequis de stockage, d’isolation et de configuration. Voir le [journal du lot](../HANDOFF.md#mandat-06--interconnexion-des-overlays-dev-et-qa).
+C2/C3, rendus des overlays validés par les deux serveurs Kubernetes. Le test structurel passe, deux tests de la même suite échouent encore. Les six tests JCS et le test de format NDJSON passent sur `9d257f3c`. La négociation avec Unleash et la décision humaine restent à démontrer. Déploiements bloqués sur les prérequis de stockage, d’isolation et de configuration. Voir le [journal du lot](../HANDOFF.md#mandat-06--interconnexion-des-overlays-dev-et-qa).
