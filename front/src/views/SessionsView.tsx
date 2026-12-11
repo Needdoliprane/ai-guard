@@ -114,6 +114,18 @@ function persistentWorkspaceStateLabel(state: PersistentWorkspaceRecordV1["state
   return labels[state][locale];
 }
 
+function persistentWorkspaceObservationLabel(
+  observation: PersistentWorkspaceRecordV1["runtime_observation"],
+  locale: "fr" | "en",
+): string {
+  const labels = {
+    unknown: { fr: "Inconnue", en: "Unknown" },
+    paused: { fr: "Arrêt observé", en: "Stop observed" },
+    absent: { fr: "Absence observée", en: "Absence observed" },
+  };
+  return labels[observation][locale];
+}
+
 function workerTone(state: HumanWorker["state"]): BadgeTone {
   if (state === "running") return "emerald";
   if (state === "in_doubt") return "amber";
@@ -312,7 +324,12 @@ export function SessionsView({
   const handleWorkspacePause = async (ws: PersistentWorkspaceRecordV1) => {
     setWsBusyId(ws.workspace_id);
     try {
-      await api.pausePersistentWorkspace(ws.workspace_id, "dashboard_pause");
+      const paused = await api.pausePersistentWorkspace(ws.workspace_id, "dashboard_pause");
+      if (paused.state !== "PAUSED" || paused.runtime_observation !== "paused") {
+        throw new Error(locale === "fr"
+          ? "L’arrêt du workspace n’est pas confirmé."
+          : "Workspace stop is not confirmed.");
+      }
       toast.success(
         locale === "fr"
           ? `Workspace « ${ws.label} » mis en veille (volume préservé).`
@@ -321,6 +338,9 @@ export function SessionsView({
       await loadTargetsAndSessions();
     } catch (err) {
       if (!(err instanceof HumanSuperseded)) {
+        setUnleashWorkspaces((prev) => prev.map((item) =>
+          item.workspace_id === ws.workspace_id ? { ...item, runtime_observation: "unknown" } : item,
+        ));
         toast.error(err instanceof Error ? err.message : String(err));
       }
     } finally {
@@ -348,6 +368,9 @@ export function SessionsView({
       await loadTargetsAndSessions();
     } catch (err) {
       if (!(err instanceof HumanSuperseded)) {
+        setUnleashWorkspaces((prev) => prev.map((item) =>
+          item.workspace_id === wsKillTarget.workspace_id ? { ...item, runtime_observation: "unknown" } : item,
+        ));
         toast.error(err instanceof Error ? err.message : String(err));
       }
     } finally {
@@ -1397,7 +1420,7 @@ export function SessionsView({
             action={
               <Badge tone="indigo">
                 {unleashWorkspaces.filter((ws) => ws.state === "RUNNING").length} /{" "}
-                {unleashWorkspaces.length} {locale === "fr" ? "actif(s)" : "running"}
+                {unleashWorkspaces.length} {locale === "fr" ? "actif(s) côté contrôle" : "active in control state"}
               </Badge>
             }
           />
@@ -1407,7 +1430,8 @@ export function SessionsView({
                 <tr>
                   <th>{locale === "fr" ? "Workspace" : "Workspace"}</th>
                   <th>{locale === "fr" ? "Propriétaire" : "Owner"}</th>
-                  <th>{t("status")}</th>
+                  <th>{locale === "fr" ? "État du contrôle" : "Control state"}</th>
+                  <th>{locale === "fr" ? "Observation moteur" : "Runtime observation"}</th>
                   <th>{locale === "fr" ? "Ressources" : "Resources"}</th>
                   <th>Runtime</th>
                   <th className="text-right">{locale === "fr" ? "Actions" : "Actions"}</th>
@@ -1416,8 +1440,8 @@ export function SessionsView({
               <tbody>
                 {unleashWorkspaces.map((ws) => {
                   const busy = wsBusyId === ws.workspace_id;
-                  const canPause = ws.state === "RUNNING";
-                  const canKill = ws.state !== "KILLED";
+                  const canPause = ws.state === "RUNNING" || (ws.state === "PAUSED" && ws.runtime_observation === "unknown");
+                  const canKill = ws.state !== "KILLED" || ws.runtime_observation === "unknown";
                   return (
                     <tr key={ws.workspace_id} data-testid={`pw-row-${ws.workspace_id}`}>
                       <td data-label="Workspace">
@@ -1432,10 +1456,13 @@ export function SessionsView({
                       <td data-label={locale === "fr" ? "Propriétaire" : "Owner"} className="text-sm text-[var(--ink-secondary)]">
                         {ws.owner_display_name}
                       </td>
-                      <td data-label={t("status")}>
+                      <td data-label={locale === "fr" ? "État du contrôle" : "Control state"}>
                         <Badge tone={persistentWorkspaceStateTone(ws.state)} dot>
                           {persistentWorkspaceStateLabel(ws.state, locale)}
                         </Badge>
+                      </td>
+                      <td data-label={locale === "fr" ? "Observation moteur" : "Runtime observation"} className="text-xs text-[var(--ink-secondary)]">
+                        {persistentWorkspaceObservationLabel(ws.runtime_observation, locale)}
                       </td>
                       <td data-label={locale === "fr" ? "Ressources" : "Resources"} className="tabular-nums text-xs text-[var(--ink-secondary)]">
                         {formatWorkspaceResourcesSummary(ws.resources)}

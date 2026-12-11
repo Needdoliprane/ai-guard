@@ -16,6 +16,7 @@ const SAMPLE_WS = {
   owner_display_name: "Alice Martin",
   label: "Audit Sécurité Tâche X-Y",
   state: "RUNNING",
+  runtime_observation: "unknown",
   generation: 2,
   runtime_kind: "kubernetes",
   image_digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -59,10 +60,34 @@ test("rejects malformed workspace URLs and invalid kill responses", () => {
     schema_version: "aifm.persistent-workspace.v1",
     workspace_id: SAMPLE_WS.workspace_id,
     state: "KILLED",
+    runtime_observation: "absent",
     volume_removed: false,
     ui_sessions_revoked: 3,
   });
   assert.equal(killed.state, "KILLED");
   assert.equal(killed.ui_sessions_revoked, 3);
   assert.throws(() => parsePersistentWorkspaceDeleteResponse({ schema_version: "wrong" }));
+});
+
+test("keeps durable workspace state separate from runtime observation", () => {
+  const list = (item) => parsePersistentWorkspaceList({
+    schema_version: "aifm.persistent-workspace.v1", items: [item],
+  });
+  for (const state of ["PAUSED", "KILLED"]) {
+    const [workspace] = list({ ...SAMPLE_WS, state, runtime_observation: "unknown" });
+    assert.equal(workspace.state, state);
+    assert.equal(workspace.runtime_observation, "unknown");
+  }
+  for (const runtime_observation of [undefined, null, "running", true]) {
+    assert.throws(() => list({ ...SAMPLE_WS, runtime_observation }));
+  }
+  const killed = {
+    schema_version: "aifm.persistent-workspace.v1", workspace_id: SAMPLE_WS.workspace_id,
+    state: "KILLED", runtime_observation: "absent", volume_removed: false,
+    ui_sessions_revoked: 3,
+  };
+  assert.equal(parsePersistentWorkspaceDeleteResponse(killed).runtime_observation, "absent");
+  for (const runtime_observation of [undefined, null, "unknown", "paused"]) {
+    assert.throws(() => parsePersistentWorkspaceDeleteResponse({ ...killed, runtime_observation }));
+  }
 });

@@ -9,6 +9,7 @@ export type PersistentWorkspaceStateV1 =
   | "ERROR";
 
 export type PersistentWorkspaceRuntimeKindV1 = "docker" | "kubernetes";
+export type PersistentWorkspaceRuntimeObservationV1 = "unknown" | "paused" | "absent";
 
 export interface PersistentWorkspaceResourcesV1 {
   cpu_millicores: number;
@@ -26,6 +27,7 @@ export interface PersistentWorkspaceRecordV1 {
   owner_display_name: string;
   label: string;
   state: PersistentWorkspaceStateV1;
+  runtime_observation: PersistentWorkspaceRuntimeObservationV1;
   generation: number;
   runtime_kind: PersistentWorkspaceRuntimeKindV1;
   image_digest: string;
@@ -51,6 +53,7 @@ export interface PersistentWorkspaceDeleteResponseV1 {
   schema_version: string;
   workspace_id: string;
   state: PersistentWorkspaceStateV1;
+  runtime_observation: "absent";
   volume_removed: boolean;
   ui_sessions_revoked: number;
 }
@@ -65,6 +68,7 @@ const STATES = new Set<PersistentWorkspaceStateV1>([
 ]);
 
 const RUNTIMES = new Set<PersistentWorkspaceRuntimeKindV1>(["docker", "kubernetes"]);
+const OBSERVATIONS = new Set<PersistentWorkspaceRuntimeObservationV1>(["unknown", "paused", "absent"]);
 
 export const persistentWorkspaceUrls = {
   list: () => "/api/v1/human/persistent-workspaces",
@@ -89,6 +93,8 @@ export function parsePersistentWorkspaceRecord(value: unknown): PersistentWorksp
     typeof value.label !== "string" ||
     typeof value.state !== "string" ||
     !STATES.has(value.state as PersistentWorkspaceStateV1) ||
+    typeof value.runtime_observation !== "string" ||
+    !OBSERVATIONS.has(value.runtime_observation as PersistentWorkspaceRuntimeObservationV1) ||
     typeof value.generation !== "number" ||
     typeof value.runtime_kind !== "string" ||
     !RUNTIMES.has(value.runtime_kind as PersistentWorkspaceRuntimeKindV1) ||
@@ -121,6 +127,7 @@ export function parsePersistentWorkspaceRecord(value: unknown): PersistentWorksp
     owner_display_name: value.owner_display_name,
     label: value.label,
     state: value.state as PersistentWorkspaceStateV1,
+    runtime_observation: value.runtime_observation as PersistentWorkspaceRuntimeObservationV1,
     generation: value.generation,
     runtime_kind: value.runtime_kind as PersistentWorkspaceRuntimeKindV1,
     image_digest: value.image_digest,
@@ -169,8 +176,8 @@ export function parsePersistentWorkspaceDeleteResponse(
     value.schema_version !== "aifm.persistent-workspace.v1" ||
     typeof value.workspace_id !== "string" ||
     !uuid(value.workspace_id) ||
-    typeof value.state !== "string" ||
-    !STATES.has(value.state as PersistentWorkspaceStateV1) ||
+    value.state !== "KILLED" ||
+    value.runtime_observation !== "absent" ||
     typeof value.volume_removed !== "boolean" ||
     typeof value.ui_sessions_revoked !== "number"
   ) {
@@ -180,6 +187,7 @@ export function parsePersistentWorkspaceDeleteResponse(
     schema_version: value.schema_version,
     workspace_id: value.workspace_id,
     state: value.state as PersistentWorkspaceStateV1,
+    runtime_observation: value.runtime_observation,
     volume_removed: value.volume_removed,
     ui_sessions_revoked: value.ui_sessions_revoked,
   };
