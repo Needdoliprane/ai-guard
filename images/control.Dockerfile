@@ -16,7 +16,9 @@ ARG AI_GUARD_BUILD_REVISION=""
 ENV AI_GUARD_VERSION=${AI_GUARD_VERSION} \
     AI_GUARD_BUILD_ID=${AI_GUARD_BUILD_ID} \
     AI_GUARD_BUILD_REVISION=${AI_GUARD_BUILD_REVISION}
-RUN npm run build
+# Set public modes in the producing layer. Rootless Podman cannot reliably
+# chmod copied files in a later layer.
+RUN npm run build && chmod -R a+rX dist
 
 FROM docker.io/library/rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS rust-build
 WORKDIR /build
@@ -55,11 +57,9 @@ COPY --from=rust-build /build/target/release/agentsandbox /usr/local/bin/agentsa
 COPY --from=rust-build /build/target/release/ai-guard-audit-checkpoint /usr/local/bin/ai-guard-audit-checkpoint
 COPY --from=rust-build /build/target/release/ai-guard-diagnose /usr/local/bin/ai-guard-diagnose
 COPY --from=front-build --chown=0:0 /build/front/dist/ /app/front/
-COPY --chown=0:0 policies/ /app/policies/
+COPY --chown=0:0 --chmod=0444 policies/default.json /app/policies/
 COPY --chown=0:0 --chmod=0444 LICENSE NOTICE /usr/share/licenses/ai-guard/
-# Public assets must be readable by UID1000 even from a private checkout.
-# Data and projected credentials retain their separate private modes.
-RUN chmod -R a+rX /app/front /app/policies && chmod 0755 /usr/share/licenses/ai-guard
+RUN chmod 0755 /usr/share/licenses/ai-guard
 WORKDIR /app
 USER 1000:1000
 EXPOSE 8787 4000

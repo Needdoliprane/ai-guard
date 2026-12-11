@@ -7,6 +7,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[test]
+fn rootless_control_build_prepares_public_files_before_the_final_layer() {
+    let recipe = include_str!("../images/control.Dockerfile");
+    let (build, runtime) = recipe.rsplit_once("\nFROM ").unwrap();
+    assert!(!runtime.contains("chmod -R a+rX /app/front /app/policies"));
+    assert!(build.contains("npm run build && chmod -R a+rX dist"));
+    assert!(runtime.contains("COPY --chown=0:0 --chmod=0444 policies/default.json /app/policies/"));
+    assert!(runtime.contains("chmod 0700 /data /run/secrets /app/native-projections"));
+    assert!(runtime.contains("USER 1000:1000"));
+}
+
+#[test]
 fn podman_and_docker_use_the_same_pinned_public_bases() {
     for dockerfile in [
         include_str!("../images/worker.Dockerfile"),
