@@ -50,16 +50,18 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 agent \
     && useradd --uid 1000 --gid 1000 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin agent \
-    && mkdir -p /app/front /app/policies /data /run/secrets /app/native-projections \
+    && mkdir -p /app/front /app/policies /usr/share/licenses/ai-guard /data /run/secrets /app/native-projections \
+    && chmod 0755 /app /app/front /app/policies /usr/share/licenses/ai-guard \
     && chown 1000:1000 /data /run/secrets /app/native-projections \
     && chmod 0700 /data /run/secrets /app/native-projections
-COPY --from=rust-build /build/target/release/agentsandbox /usr/local/bin/agentsandbox
-COPY --from=rust-build /build/target/release/ai-guard-audit-checkpoint /usr/local/bin/ai-guard-audit-checkpoint
-COPY --from=rust-build /build/target/release/ai-guard-diagnose /usr/local/bin/ai-guard-diagnose
+COPY --from=rust-build --chown=0:0 --chmod=0555 /build/target/release/agentsandbox /usr/local/bin/agentsandbox
+COPY --from=rust-build --chown=0:0 --chmod=0555 /build/target/release/ai-guard-audit-checkpoint /usr/local/bin/ai-guard-audit-checkpoint
+COPY --from=rust-build --chown=0:0 --chmod=0555 /build/target/release/ai-guard-diagnose /usr/local/bin/ai-guard-diagnose
+# Public assets must be readable by UID1000 even from a private checkout or rootless Podman vfs build.
+# Data and projected credentials retain their separate private modes.
 COPY --from=front-build --chown=0:0 /build/front/dist/ /app/front/
 COPY --chown=0:0 --chmod=0444 policies/default.json /app/policies/
 COPY --chown=0:0 --chmod=0444 LICENSE NOTICE /usr/share/licenses/ai-guard/
-RUN chmod 0755 /usr/share/licenses/ai-guard
 WORKDIR /app
 USER 1000:1000
 EXPOSE 8787 4000
