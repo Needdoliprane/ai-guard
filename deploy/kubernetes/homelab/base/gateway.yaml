@@ -117,6 +117,8 @@ spec:
             - "--policy"
             - "/app/policies/default.json"
           env:
+            - name: AI_GUARD_DEPLOYMENT_MODE
+              value: "kubernetes"
             - name: JEV_BACKEND
               value: "typesafe"
             - name: JEV_URL

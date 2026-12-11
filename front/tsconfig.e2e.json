@@ -13,5 +13,5 @@
     "noUncheckedIndexedAccess": true,
     "skipLibCheck": true
   },
-  "include": ["playwright.config.ts", "e2e/**/*.ts", "e2e/**/*.d.ts"]
+  "include": ["playwright.config.ts", "playwright.demos.config.ts", "e2e/**/*.ts", "e2e/**/*.d.ts"]
 }

@@ -43,6 +43,9 @@ spec:
             - "https://ai-guard.dev.k8s.home.arpa"
             - "--front-dir"
             - "/app/front"
+          env:
+            - name: AI_GUARD_DEPLOYMENT_MODE
+              value: "kubernetes"
           ports:
             - name: http
               containerPort: 4000

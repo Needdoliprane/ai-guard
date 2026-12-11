@@ -43,6 +43,7 @@ const executablePath = resolveChromiumExecutable();
 export default defineConfig({
   testDir: "./e2e",
   testMatch: "**/*.spec.ts",
+  testIgnore: ["demos/**"],
   fullyParallel: false,
   workers: 1,
   retries: 0,
