@@ -21,6 +21,7 @@ pub(super) mod event_read_test_hook;
 pub(super) mod guard_telemetry;
 pub(super) mod owned_session_actions;
 pub(super) mod persistent_sessions;
+pub(super) mod persistent_workspaces;
 pub(super) mod policy_tools;
 mod recent;
 mod session_targets;
@@ -2054,6 +2055,7 @@ pub(super) fn routes() -> Router<GatewayState> {
         )
         .route("/human/brokers", get(brokers::brokers))
         .route("/human/owned/brokers", get(brokers_owned::brokers))
+        .merge(persistent_workspaces::routes())
         .route("/human/workers", get(workers::workers))
         .route(
             "/human/federation/workers",

@@ -6,13 +6,23 @@
 //! `trusted_schema=OFF`, `user_version=1`, and a hash-chained append-only
 //! `aifm_audit_events` log whose payloads are passed through `Redactor`.
 use crate::{
-    aifm::model::{
-        AifmErrorCodeV1, MISSION_OBSERVATION_V1, MissionApprovalCheckpointV1,
-        MissionMutationRequestV1, MissionObservationV1, MissionOperationRequestV1,
-        MissionOperationStateV1, MissionResumeRequestV1, MissionSuspendForApprovalRequestV1,
-        POLICY_ACTIVATION_OBSERVATION_V1, POLICY_REVISION_OBSERVATION_V1,
-        PolicyActivationObservationV1, PolicyActivationRequestV1, PolicyRevisionObservationV1,
-        PutPolicyRevisionRequestV1, WorkloadIdentityV1,
+    aifm::{
+        model::{
+            AifmErrorCodeV1, MISSION_OBSERVATION_V1, MissionApprovalCheckpointV1,
+            MissionMutationRequestV1, MissionObservationV1, MissionOperationRequestV1,
+            MissionOperationStateV1, MissionResumeRequestV1, MissionSuspendForApprovalRequestV1,
+            POLICY_ACTIVATION_OBSERVATION_V1, POLICY_REVISION_OBSERVATION_V1,
+            PolicyActivationObservationV1, PolicyActivationRequestV1, PolicyRevisionObservationV1,
+            PutPolicyRevisionRequestV1, WorkloadIdentityV1,
+        },
+        persistent_workspaces::{
+            PERSISTENT_WORKSPACE_SCHEMA_V1, PersistentWorkspaceC14RelayConfigV1,
+            PersistentWorkspaceCheckpointResponseV1, PersistentWorkspaceRecordV1,
+            PersistentWorkspaceResourcesV1, PersistentWorkspaceRuntimeKindV1,
+            PersistentWorkspaceStateV1, UI_PROXY_PATH_PREFIX, UiProxyAccessError,
+            UiTicketResponseV1, VerifiedUiProxySessionV1, generate_opaque_secret_token,
+            sha256_hex_bytes,
+        },
     },
     control_fs,
     redaction::Redactor,
@@ -211,6 +221,91 @@ CREATE TABLE browser_egress_permits (
 
 CREATE INDEX idx_browser_egress_permits_mission
     ON browser_egress_permits (installation_id, tenant_id, mission_id, attempt_id);
+"#;
+
+const PERSISTENT_WORKSPACES_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS persistent_workspaces (
+    workspace_id TEXT PRIMARY KEY,
+    installation_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    owner_principal_id TEXT NOT NULL,
+    owner_display_name TEXT NOT NULL,
+    label TEXT NOT NULL,
+    state TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 1,
+    runtime_kind TEXT NOT NULL,
+    image_digest TEXT NOT NULL,
+    image_ref TEXT NOT NULL,
+    volume_name TEXT NOT NULL UNIQUE,
+    workload_name TEXT NOT NULL UNIQUE,
+    internal_ui_endpoint TEXT,
+    ui_base_path TEXT NOT NULL,
+    resources_json TEXT NOT NULL,
+    idle_sleep_secs INTEGER NOT NULL,
+    ttl_secs INTEGER NOT NULL,
+    c14_relay_config_json TEXT NOT NULL,
+    proxy_hmac_key_hex TEXT NOT NULL,
+    latest_checkpoint_sha256 TEXT,
+    latest_checkpoint_bytes INTEGER,
+    storage_bytes_used INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_active_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    killed_at INTEGER,
+    kill_reason TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_persistent_workspaces_scope
+    ON persistent_workspaces (installation_id, tenant_id, owner_principal_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS persistent_workspace_checkpoints (
+    checkpoint_id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    installation_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    audit_seq INTEGER NOT NULL,
+    audit_hash TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_persistent_workspace_checkpoints_ws
+    ON persistent_workspace_checkpoints (workspace_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS persistent_workspace_ui_tickets (
+    ticket_sha256 TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    installation_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    owner_principal_id TEXT NOT NULL,
+    owner_display_name TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    consumed_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_persistent_workspace_ui_tickets_ws
+    ON persistent_workspace_ui_tickets (workspace_id, consumed_at);
+
+CREATE TABLE IF NOT EXISTS persistent_workspace_ui_sessions (
+    session_sha256 TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL UNIQUE,
+    workspace_id TEXT NOT NULL,
+    installation_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    owner_principal_id TEXT NOT NULL,
+    owner_display_name TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_persistent_workspace_ui_sessions_ws
+    ON persistent_workspace_ui_sessions (workspace_id, revoked_at);
 "#;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -459,7 +554,12 @@ impl AifmStore {
                         )
                     },
                 )?;
-                for schema in [POLICY_SCHEMA, MISSION_OPERATIONS_SCHEMA, HISTORY_SCHEMA] {
+                for schema in [
+                    POLICY_SCHEMA,
+                    MISSION_OPERATIONS_SCHEMA,
+                    HISTORY_SCHEMA,
+                    PERSISTENT_WORKSPACES_SCHEMA,
+                ] {
                     tx.execute_batch(schema)
                         .context("initialize AIFM companion SQLite schema")?;
                 }
@@ -3693,6 +3793,1091 @@ impl AifmStore {
             .map_err(|_| AifmStoreError::Unavailable("query quota count failed".into()))?;
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
     }
+
+    // -------------------------------------------------------------------------
+    // Mode 2 Persistent Unleash Workspaces (Mandat 41 — aifm.persistent-workspace.v1)
+    // -------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_persistent_workspace(
+        &self,
+        record: &PersistentWorkspaceRecordV1,
+        proxy_hmac_key: &[u8],
+        actor_id: &str,
+        now_unix: i64,
+    ) -> Result<PersistentWorkspaceRecordV1, AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| {
+                AifmStoreError::Unavailable("begin persistent workspace tx failed".into())
+            })?;
+        let ws_id = record.workspace_id.to_string();
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM persistent_workspaces WHERE workspace_id = ?1)",
+                params![&ws_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| {
+                AifmStoreError::Unavailable("check persistent workspace exists failed".into())
+            })?;
+        if exists {
+            return Err(AifmStoreError::Conflict(
+                "persistent workspace already exists".into(),
+            ));
+        }
+        let resources_json = serde_json::to_string(&record.resources).map_err(|_| {
+            AifmStoreError::Unavailable("serialize workspace resources failed".into())
+        })?;
+        let c14_json = serde_json::to_string(&record.c14_relay_config)
+            .map_err(|_| AifmStoreError::Unavailable("serialize c14_relay_config failed".into()))?;
+        let seq = append_audit_event_tx(
+            &tx,
+            &self.redactor,
+            record.installation_id,
+            record.tenant_id,
+            actor_id,
+            "persistent_workspace.created",
+            &json!({
+                "workspace_id": record.workspace_id,
+                "owner_principal_id": record.owner_principal_id,
+                "label": record.label,
+                "runtime_kind": record.runtime_kind.as_str(),
+                "image_digest": record.image_digest,
+                "volume_name": record.volume_name,
+                "workload_name": record.workload_name,
+            }),
+            now_unix,
+        )
+        .map_err(|_| {
+            AifmStoreError::Unavailable("append persistent workspace audit failed".into())
+        })?;
+        tx.execute(
+            "INSERT INTO persistent_workspaces (
+                workspace_id, installation_id, tenant_id, owner_principal_id, owner_display_name,
+                label, state, generation, runtime_kind, image_digest, image_ref,
+                volume_name, workload_name, internal_ui_endpoint, ui_base_path,
+                resources_json, idle_sleep_secs, ttl_secs, c14_relay_config_json,
+                proxy_hmac_key_hex, latest_checkpoint_sha256, latest_checkpoint_bytes,
+                storage_bytes_used, created_at, updated_at, last_active_at, expires_at,
+                killed_at, kill_reason
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15,
+                ?16, ?17, ?18, ?19,
+                ?20, ?21, ?22,
+                ?23, ?24, ?25, ?26, ?27,
+                ?28, ?29
+            )",
+            params![
+                ws_id,
+                record.installation_id.to_string(),
+                record.tenant_id.to_string(),
+                record.owner_principal_id,
+                record.owner_display_name,
+                record.label,
+                record.state.as_str(),
+                i64::try_from(record.generation).unwrap_or(1),
+                record.runtime_kind.as_str(),
+                record.image_digest,
+                record.image_ref,
+                record.volume_name,
+                record.workload_name,
+                record.internal_ui_endpoint,
+                record.ui_base_path,
+                resources_json,
+                i64::try_from(record.idle_sleep_secs).unwrap_or(1800),
+                i64::try_from(record.ttl_secs).unwrap_or(604_800),
+                c14_json,
+                hex::encode(proxy_hmac_key),
+                record.latest_checkpoint_sha256,
+                record
+                    .latest_checkpoint_bytes
+                    .map(|b| i64::try_from(b).unwrap_or(i64::MAX)),
+                i64::try_from(record.storage_bytes_used).unwrap_or(0),
+                record.created_at,
+                record.updated_at,
+                record.last_active_at,
+                record.expires_at,
+                record.killed_at,
+                record.kill_reason,
+            ],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("insert persistent workspace failed".into()))?;
+        tx.commit().map_err(|_| {
+            AifmStoreError::Unavailable("commit persistent workspace failed".into())
+        })?;
+        self.last_audit_seq.store(seq, Ordering::Release);
+        Ok(record.clone())
+    }
+
+    pub fn get_persistent_workspace(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        workspace_id: Uuid,
+    ) -> Result<Option<PersistentWorkspaceRecordV1>, AifmStoreError> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        Ok(
+            load_persistent_workspace_conn(&conn, installation_id, tenant_id, workspace_id)?
+                .map(|(record, _)| record),
+        )
+    }
+
+    pub fn get_persistent_workspace_with_hmac_key(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        workspace_id: Uuid,
+    ) -> Result<Option<(PersistentWorkspaceRecordV1, Vec<u8>)>, AifmStoreError> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        load_persistent_workspace_conn(&conn, installation_id, tenant_id, workspace_id)
+    }
+
+    pub fn list_persistent_workspaces(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        owner_filter: Option<&str>,
+    ) -> Result<Vec<PersistentWorkspaceRecordV1>, AifmStoreError> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let mut ids: Vec<Uuid> = Vec::new();
+        if let Some(owner) = owner_filter {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT workspace_id FROM persistent_workspaces
+                     WHERE installation_id = ?1 AND tenant_id = ?2 AND owner_principal_id = ?3
+                     ORDER BY created_at DESC",
+                )
+                .map_err(|_| {
+                    AifmStoreError::Unavailable("prepare list workspaces failed".into())
+                })?;
+            let rows = stmt
+                .query_map(
+                    params![installation_id.to_string(), tenant_id.to_string(), owner],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|_| AifmStoreError::Unavailable("query list workspaces failed".into()))?;
+            for row in rows {
+                let raw = row.map_err(|_| {
+                    AifmStoreError::Unavailable("read workspace id row failed".into())
+                })?;
+                let id = Uuid::parse_str(&raw).map_err(|_| {
+                    AifmStoreError::Unavailable("corrupt workspace_id in store".into())
+                })?;
+                ids.push(id);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT workspace_id FROM persistent_workspaces
+                     WHERE installation_id = ?1 AND tenant_id = ?2
+                     ORDER BY created_at DESC",
+                )
+                .map_err(|_| {
+                    AifmStoreError::Unavailable("prepare list workspaces failed".into())
+                })?;
+            let rows = stmt
+                .query_map(
+                    params![installation_id.to_string(), tenant_id.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|_| AifmStoreError::Unavailable("query list workspaces failed".into()))?;
+            for row in rows {
+                let raw = row.map_err(|_| {
+                    AifmStoreError::Unavailable("read workspace id row failed".into())
+                })?;
+                let id = Uuid::parse_str(&raw).map_err(|_| {
+                    AifmStoreError::Unavailable("corrupt workspace_id in store".into())
+                })?;
+                ids.push(id);
+            }
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some((record, _)) =
+                load_persistent_workspace_conn(&conn, installation_id, tenant_id, id)?
+            {
+                out.push(record);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn mark_persistent_workspace_running(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        workspace_id: Uuid,
+        internal_ui_endpoint: &str,
+        actor_id: &str,
+        now_unix: i64,
+    ) -> Result<PersistentWorkspaceRecordV1, AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AifmStoreError::Unavailable("begin workspace start tx failed".into()))?;
+        let Some((mut record, _)) =
+            load_persistent_workspace_conn(&tx, installation_id, tenant_id, workspace_id)?
+        else {
+            return Err(AifmStoreError::NotFound);
+        };
+        if record.state == PersistentWorkspaceStateV1::Killed {
+            return Err(AifmStoreError::Conflict(
+                "killed persistent workspace cannot be restarted".into(),
+            ));
+        }
+        record.generation = record.generation.saturating_add(1);
+        record.state = PersistentWorkspaceStateV1::Running;
+        record.internal_ui_endpoint = Some(internal_ui_endpoint.to_owned());
+        record.updated_at = now_unix;
+        record.last_active_at = now_unix;
+        let seq = append_audit_event_tx(
+            &tx,
+            &self.redactor,
+            installation_id,
+            tenant_id,
+            actor_id,
+            "persistent_workspace.started",
+            &json!({
+                "workspace_id": workspace_id,
+                "generation": record.generation,
+                "state": record.state.as_str(),
+            }),
+            now_unix,
+        )
+        .map_err(|_| AifmStoreError::Unavailable("append workspace start audit failed".into()))?;
+        tx.execute(
+            "UPDATE persistent_workspaces
+             SET state = ?1, generation = ?2, internal_ui_endpoint = ?3,
+                 updated_at = ?4, last_active_at = ?4
+             WHERE workspace_id = ?5 AND installation_id = ?6 AND tenant_id = ?7",
+            params![
+                record.state.as_str(),
+                i64::try_from(record.generation).unwrap_or(i64::MAX),
+                internal_ui_endpoint,
+                now_unix,
+                workspace_id.to_string(),
+                installation_id.to_string(),
+                tenant_id.to_string(),
+            ],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("update workspace running failed".into()))?;
+        tx.commit()
+            .map_err(|_| AifmStoreError::Unavailable("commit workspace start failed".into()))?;
+        self.last_audit_seq.store(seq, Ordering::Release);
+        Ok(record)
+    }
+
+    pub fn mark_persistent_workspace_paused(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        workspace_id: Uuid,
+        actor_id: &str,
+        reason: &str,
+        now_unix: i64,
+    ) -> Result<(PersistentWorkspaceRecordV1, u64), AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AifmStoreError::Unavailable("begin workspace pause tx failed".into()))?;
+        let Some((mut record, _)) =
+            load_persistent_workspace_conn(&tx, installation_id, tenant_id, workspace_id)?
+        else {
+            return Err(AifmStoreError::NotFound);
+        };
+        if record.state == PersistentWorkspaceStateV1::Killed {
+            return Err(AifmStoreError::Conflict(
+                "killed persistent workspace cannot be paused".into(),
+            ));
+        }
+        record.state = PersistentWorkspaceStateV1::Paused;
+        record.internal_ui_endpoint = None;
+        record.updated_at = now_unix;
+        let ws_str = workspace_id.to_string();
+        let revoked_sessions = tx
+            .execute(
+                "UPDATE persistent_workspace_ui_sessions
+                 SET revoked_at = ?1
+                 WHERE workspace_id = ?2 AND revoked_at IS NULL",
+                params![now_unix, &ws_str],
+            )
+            .map_err(|_| AifmStoreError::Unavailable("revoke ui sessions on pause failed".into()))?
+            as u64;
+        tx.execute(
+            "UPDATE persistent_workspace_ui_tickets
+             SET consumed_at = ?1
+             WHERE workspace_id = ?2 AND consumed_at IS NULL",
+            params![now_unix, &ws_str],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("invalidate ui tickets on pause failed".into()))?;
+        let seq = append_audit_event_tx(
+            &tx,
+            &self.redactor,
+            installation_id,
+            tenant_id,
+            actor_id,
+            "persistent_workspace.paused",
+            &json!({
+                "workspace_id": workspace_id,
+                "generation": record.generation,
+                "reason": reason,
+                "ui_sessions_revoked": revoked_sessions,
+            }),
+            now_unix,
+        )
+        .map_err(|_| AifmStoreError::Unavailable("append workspace pause audit failed".into()))?;
+        tx.execute(
+            "UPDATE persistent_workspaces
+             SET state = ?1, internal_ui_endpoint = NULL, updated_at = ?2
+             WHERE workspace_id = ?3 AND installation_id = ?4 AND tenant_id = ?5",
+            params![
+                record.state.as_str(),
+                now_unix,
+                ws_str,
+                installation_id.to_string(),
+                tenant_id.to_string(),
+            ],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("update workspace paused failed".into()))?;
+        tx.commit()
+            .map_err(|_| AifmStoreError::Unavailable("commit workspace pause failed".into()))?;
+        self.last_audit_seq.store(seq, Ordering::Release);
+        Ok((record, revoked_sessions))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_persistent_workspace_checkpoint(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        workspace_id: Uuid,
+        sha256: &str,
+        size_bytes: u64,
+        actor_id: &str,
+        now_unix: i64,
+    ) -> Result<PersistentWorkspaceCheckpointResponseV1, AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AifmStoreError::Unavailable("begin checkpoint tx failed".into()))?;
+        let Some((record, _)) =
+            load_persistent_workspace_conn(&tx, installation_id, tenant_id, workspace_id)?
+        else {
+            return Err(AifmStoreError::NotFound);
+        };
+        if record.state == PersistentWorkspaceStateV1::Killed {
+            return Err(AifmStoreError::Conflict(
+                "cannot checkpoint killed persistent workspace".into(),
+            ));
+        }
+        let checkpoint_id = Uuid::new_v4();
+        let seq = append_audit_event_tx(
+            &tx,
+            &self.redactor,
+            installation_id,
+            tenant_id,
+            actor_id,
+            "persistent_workspace.checkpointed",
+            &json!({
+                "workspace_id": workspace_id,
+                "checkpoint_id": checkpoint_id,
+                "sha256": sha256,
+                "size_bytes": size_bytes,
+            }),
+            now_unix,
+        )
+        .map_err(|_| AifmStoreError::Unavailable("append checkpoint audit failed".into()))?;
+        let audit_hash: String = tx
+            .query_row(
+                "SELECT hash FROM aifm_audit_events WHERE seq = ?1",
+                params![seq],
+                |row| row.get(0),
+            )
+            .map_err(|_| AifmStoreError::Unavailable("read checkpoint audit hash failed".into()))?;
+        tx.execute(
+            "INSERT INTO persistent_workspace_checkpoints (
+                checkpoint_id, workspace_id, installation_id, tenant_id,
+                sha256, size_bytes, created_at, audit_seq, audit_hash
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                checkpoint_id.to_string(),
+                workspace_id.to_string(),
+                installation_id.to_string(),
+                tenant_id.to_string(),
+                sha256,
+                i64::try_from(size_bytes).unwrap_or(i64::MAX),
+                now_unix,
+                seq,
+                &audit_hash,
+            ],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("insert checkpoint row failed".into()))?;
+        tx.execute(
+            "UPDATE persistent_workspaces
+             SET latest_checkpoint_sha256 = ?1, latest_checkpoint_bytes = ?2,
+                 storage_bytes_used = MAX(storage_bytes_used, ?2), updated_at = ?3
+             WHERE workspace_id = ?4 AND installation_id = ?5 AND tenant_id = ?6",
+            params![
+                sha256,
+                i64::try_from(size_bytes).unwrap_or(i64::MAX),
+                now_unix,
+                workspace_id.to_string(),
+                installation_id.to_string(),
+                tenant_id.to_string(),
+            ],
+        )
+        .map_err(|_| {
+            AifmStoreError::Unavailable("update workspace checkpoint metadata failed".into())
+        })?;
+        tx.commit()
+            .map_err(|_| AifmStoreError::Unavailable("commit checkpoint failed".into()))?;
+        self.last_audit_seq.store(seq, Ordering::Release);
+        Ok(PersistentWorkspaceCheckpointResponseV1 {
+            schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
+            workspace_id,
+            checkpoint_id,
+            sha256: sha256.to_owned(),
+            size_bytes,
+            created_at: now_unix,
+            audit_seq: seq,
+            audit_hash,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_persistent_workspace_ui_ticket(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        workspace_id: Uuid,
+        owner_principal_id: &str,
+        owner_display_name: Option<&str>,
+        ttl_seconds: u64,
+        actor_id: &str,
+        now_unix: i64,
+    ) -> Result<UiTicketResponseV1, AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AifmStoreError::Unavailable("begin ui-ticket tx failed".into()))?;
+        let Some((record, _)) =
+            load_persistent_workspace_conn(&tx, installation_id, tenant_id, workspace_id)?
+        else {
+            return Err(AifmStoreError::NotFound);
+        };
+        if record.owner_principal_id != owner_principal_id {
+            return Err(AifmStoreError::Conflict(
+                "owner_principal_id_mismatch".into(),
+            ));
+        }
+        if record.state != PersistentWorkspaceStateV1::Running
+            || record.internal_ui_endpoint.is_none()
+            || now_unix >= record.expires_at
+        {
+            return Err(AifmStoreError::Conflict(
+                "workspace is not running or has expired".into(),
+            ));
+        }
+        let raw_ticket = generate_opaque_secret_token()
+            .map_err(|_| AifmStoreError::Unavailable("csprng failed".into()))?;
+        let ticket_sha256 = sha256_hex_bytes(raw_ticket.as_bytes());
+        let expires_at = now_unix.saturating_add(i64::try_from(ttl_seconds).unwrap_or(60));
+        let display = owner_display_name.unwrap_or(&record.owner_display_name);
+        let seq = append_audit_event_tx(
+            &tx,
+            &self.redactor,
+            installation_id,
+            tenant_id,
+            actor_id,
+            "persistent_workspace.ui_ticket_issued",
+            &json!({
+                "workspace_id": workspace_id,
+                "owner_principal_id": owner_principal_id,
+                "generation": record.generation,
+                "expires_at": expires_at,
+            }),
+            now_unix,
+        )
+        .map_err(|_| AifmStoreError::Unavailable("append ui-ticket audit failed".into()))?;
+        tx.execute(
+            "INSERT INTO persistent_workspace_ui_tickets (
+                ticket_sha256, workspace_id, installation_id, tenant_id,
+                owner_principal_id, owner_display_name, generation,
+                created_at, expires_at, consumed_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+            params![
+                ticket_sha256,
+                workspace_id.to_string(),
+                installation_id.to_string(),
+                tenant_id.to_string(),
+                owner_principal_id,
+                display,
+                i64::try_from(record.generation).unwrap_or(1),
+                now_unix,
+                expires_at,
+            ],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("insert ui ticket failed".into()))?;
+        tx.commit()
+            .map_err(|_| AifmStoreError::Unavailable("commit ui ticket failed".into()))?;
+        self.last_audit_seq.store(seq, Ordering::Release);
+        Ok(UiTicketResponseV1 {
+            schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
+            workspace_id,
+            ticket: raw_ticket,
+            exchange_path: format!("{UI_PROXY_PATH_PREFIX}/{workspace_id}/_auth/exchange"),
+            ui_base_path: record.ui_base_path,
+            expires_at,
+            generation: record.generation,
+        })
+    }
+
+    pub fn exchange_persistent_workspace_ui_ticket(
+        &self,
+        workspace_id: Uuid,
+        raw_ticket: &str,
+        session_ttl_secs: u64,
+        now_unix: i64,
+    ) -> Result<(String, VerifiedUiProxySessionV1), UiProxyAccessError> {
+        if raw_ticket.is_empty() || raw_ticket.len() > 256 {
+            return Err(UiProxyAccessError::Unauthorized("invalid_ticket"));
+        }
+        let ticket_sha256 = sha256_hex_bytes(raw_ticket.as_bytes());
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| UiProxyAccessError::Unavailable("store_poisoned"))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| UiProxyAccessError::Unavailable("tx_failed"))?;
+        struct UiTicketRow {
+            workspace_id: String,
+            installation_id: String,
+            tenant_id: String,
+            owner_principal_id: String,
+            owner_display_name: String,
+            generation: i64,
+            expires_at: i64,
+            consumed_at: Option<i64>,
+        }
+        let row: Option<UiTicketRow> = tx
+            .query_row(
+                "SELECT workspace_id, installation_id, tenant_id, owner_principal_id,
+                        owner_display_name, generation, expires_at, consumed_at
+                 FROM persistent_workspace_ui_tickets
+                 WHERE ticket_sha256 = ?1",
+                params![&ticket_sha256],
+                |r| {
+                    Ok(UiTicketRow {
+                        workspace_id: r.get(0)?,
+                        installation_id: r.get(1)?,
+                        tenant_id: r.get(2)?,
+                        owner_principal_id: r.get(3)?,
+                        owner_display_name: r.get(4)?,
+                        generation: r.get(5)?,
+                        expires_at: r.get(6)?,
+                        consumed_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|_| UiProxyAccessError::Unavailable("query_ticket_failed"))?;
+        let Some(UiTicketRow {
+            workspace_id: ticket_ws_str,
+            installation_id: inst_str,
+            tenant_id: tenant_str,
+            owner_principal_id,
+            owner_display_name,
+            generation: ticket_gen,
+            expires_at: ticket_expires_at,
+            consumed_at,
+        }) = row
+        else {
+            return Err(UiProxyAccessError::Unauthorized("unknown_ticket"));
+        };
+        if consumed_at.is_some() {
+            return Err(UiProxyAccessError::Unauthorized("ticket_already_consumed"));
+        }
+        if now_unix >= ticket_expires_at {
+            return Err(UiProxyAccessError::Unauthorized("ticket_expired"));
+        }
+        let ticket_ws_id = Uuid::parse_str(&ticket_ws_str)
+            .map_err(|_| UiProxyAccessError::Unavailable("corrupt"))?;
+        if ticket_ws_id != workspace_id {
+            return Err(UiProxyAccessError::Forbidden("ticket_workspace_mismatch"));
+        }
+        let installation_id =
+            Uuid::parse_str(&inst_str).map_err(|_| UiProxyAccessError::Unavailable("corrupt"))?;
+        let tenant_id =
+            Uuid::parse_str(&tenant_str).map_err(|_| UiProxyAccessError::Unavailable("corrupt"))?;
+        let Some((record, proxy_hmac_key)) =
+            load_persistent_workspace_conn(&tx, installation_id, tenant_id, workspace_id)
+                .map_err(|_| UiProxyAccessError::Unavailable("load_workspace_failed"))?
+        else {
+            return Err(UiProxyAccessError::Forbidden("workspace_not_found"));
+        };
+        let ticket_gen_u64 = u64::try_from(ticket_gen).unwrap_or(0);
+        if record.state != PersistentWorkspaceStateV1::Running
+            || record.generation != ticket_gen_u64
+            || record.owner_principal_id != owner_principal_id
+            || now_unix >= record.expires_at
+        {
+            return Err(UiProxyAccessError::Forbidden("workspace_not_running"));
+        }
+        let Some(internal_ui_endpoint) = record.internal_ui_endpoint.clone() else {
+            return Err(UiProxyAccessError::Forbidden("workspace_endpoint_missing"));
+        };
+        // Atomically mark ticket consumed (single-use enforcement).
+        let updated = tx
+            .execute(
+                "UPDATE persistent_workspace_ui_tickets
+                 SET consumed_at = ?1
+                 WHERE ticket_sha256 = ?2 AND consumed_at IS NULL",
+                params![now_unix, &ticket_sha256],
+            )
+            .map_err(|_| UiProxyAccessError::Unavailable("consume_ticket_failed"))?;
+        if updated != 1 {
+            return Err(UiProxyAccessError::Unauthorized("ticket_already_consumed"));
+        }
+        let raw_session = generate_opaque_secret_token()
+            .map_err(|_| UiProxyAccessError::Unavailable("csprng_failed"))?;
+        let session_sha256 = sha256_hex_bytes(raw_session.as_bytes());
+        let session_id = Uuid::new_v4();
+        let session_expires_at = now_unix
+            .saturating_add(i64::try_from(session_ttl_secs).unwrap_or(28_800))
+            .min(record.expires_at);
+        let seq = append_audit_event_tx(
+            &tx,
+            &self.redactor,
+            installation_id,
+            tenant_id,
+            &owner_principal_id,
+            "persistent_workspace.ui_session_started",
+            &json!({
+                "workspace_id": workspace_id,
+                "session_id": session_id,
+                "generation": record.generation,
+            }),
+            now_unix,
+        )
+        .map_err(|_| UiProxyAccessError::Unavailable("audit_failed"))?;
+        tx.execute(
+            "INSERT INTO persistent_workspace_ui_sessions (
+                session_sha256, session_id, workspace_id, installation_id, tenant_id,
+                owner_principal_id, owner_display_name, generation,
+                created_at, expires_at, revoked_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)",
+            params![
+                session_sha256,
+                session_id.to_string(),
+                workspace_id.to_string(),
+                installation_id.to_string(),
+                tenant_id.to_string(),
+                &owner_principal_id,
+                &owner_display_name,
+                i64::try_from(record.generation).unwrap_or(1),
+                now_unix,
+                session_expires_at,
+            ],
+        )
+        .map_err(|_| UiProxyAccessError::Unavailable("insert_session_failed"))?;
+        tx.commit()
+            .map_err(|_| UiProxyAccessError::Unavailable("commit_session_failed"))?;
+        self.last_audit_seq.store(seq, Ordering::Release);
+        Ok((
+            raw_session,
+            VerifiedUiProxySessionV1 {
+                session_id,
+                workspace_id,
+                installation_id,
+                tenant_id,
+                owner_principal_id,
+                owner_display_name,
+                generation: record.generation,
+                internal_ui_endpoint,
+                proxy_hmac_key,
+                expires_at: session_expires_at,
+            },
+        ))
+    }
+
+    pub fn validate_persistent_workspace_ui_session(
+        &self,
+        requested_workspace_id: Uuid,
+        raw_session_token: &str,
+        now_unix: i64,
+    ) -> Result<VerifiedUiProxySessionV1, UiProxyAccessError> {
+        if raw_session_token.is_empty() || raw_session_token.len() > 256 {
+            return Err(UiProxyAccessError::Unauthorized("missing_session"));
+        }
+        let session_sha256 = sha256_hex_bytes(raw_session_token.as_bytes());
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| UiProxyAccessError::Unavailable("store_poisoned"))?;
+        struct UiSessionRow {
+            session_id: String,
+            workspace_id: String,
+            installation_id: String,
+            tenant_id: String,
+            owner_principal_id: String,
+            owner_display_name: String,
+            generation: i64,
+            expires_at: i64,
+            revoked_at: Option<i64>,
+        }
+        let row: Option<UiSessionRow> = conn
+            .query_row(
+                "SELECT session_id, workspace_id, installation_id, tenant_id,
+                        owner_principal_id, owner_display_name, generation,
+                        expires_at, revoked_at
+                 FROM persistent_workspace_ui_sessions
+                 WHERE session_sha256 = ?1",
+                params![&session_sha256],
+                |r| {
+                    Ok(UiSessionRow {
+                        session_id: r.get(0)?,
+                        workspace_id: r.get(1)?,
+                        installation_id: r.get(2)?,
+                        tenant_id: r.get(3)?,
+                        owner_principal_id: r.get(4)?,
+                        owner_display_name: r.get(5)?,
+                        generation: r.get(6)?,
+                        expires_at: r.get(7)?,
+                        revoked_at: r.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|_| UiProxyAccessError::Unavailable("query_session_failed"))?;
+        let Some(UiSessionRow {
+            session_id: session_id_str,
+            workspace_id: bound_ws_str,
+            installation_id: inst_str,
+            tenant_id: tenant_str,
+            owner_principal_id,
+            owner_display_name,
+            generation: bound_gen,
+            expires_at,
+            revoked_at,
+        }) = row
+        else {
+            return Err(UiProxyAccessError::Unauthorized("unknown_session"));
+        };
+        if revoked_at.is_some() {
+            return Err(UiProxyAccessError::Forbidden("session_revoked"));
+        }
+        if now_unix >= expires_at {
+            return Err(UiProxyAccessError::Unauthorized("session_expired"));
+        }
+        let bound_ws_id = Uuid::parse_str(&bound_ws_str)
+            .map_err(|_| UiProxyAccessError::Unavailable("corrupt"))?;
+        if bound_ws_id != requested_workspace_id {
+            // Strict anti-IDOR: a valid session for workspace A attempting to access workspace B gets 403.
+            return Err(UiProxyAccessError::Forbidden("workspace_scope_mismatch"));
+        }
+        let session_id = Uuid::parse_str(&session_id_str)
+            .map_err(|_| UiProxyAccessError::Unavailable("corrupt"))?;
+        let installation_id =
+            Uuid::parse_str(&inst_str).map_err(|_| UiProxyAccessError::Unavailable("corrupt"))?;
+        let tenant_id =
+            Uuid::parse_str(&tenant_str).map_err(|_| UiProxyAccessError::Unavailable("corrupt"))?;
+        let Some((record, proxy_hmac_key)) = load_persistent_workspace_conn(
+            &conn,
+            installation_id,
+            tenant_id,
+            requested_workspace_id,
+        )
+        .map_err(|_| UiProxyAccessError::Unavailable("load_workspace_failed"))?
+        else {
+            return Err(UiProxyAccessError::Forbidden("workspace_not_found"));
+        };
+        let bound_gen_u64 = u64::try_from(bound_gen).unwrap_or(0);
+        if record.state != PersistentWorkspaceStateV1::Running
+            || record.generation != bound_gen_u64
+            || record.tenant_id != tenant_id
+            || record.owner_principal_id != owner_principal_id
+            || now_unix >= record.expires_at
+        {
+            return Err(UiProxyAccessError::Forbidden(
+                "workspace_inactive_or_revoked",
+            ));
+        }
+        let Some(internal_ui_endpoint) = record.internal_ui_endpoint else {
+            return Err(UiProxyAccessError::Forbidden("workspace_endpoint_missing"));
+        };
+        Ok(VerifiedUiProxySessionV1 {
+            session_id,
+            workspace_id: requested_workspace_id,
+            installation_id,
+            tenant_id,
+            owner_principal_id,
+            owner_display_name,
+            generation: record.generation,
+            internal_ui_endpoint,
+            proxy_hmac_key,
+            expires_at,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn kill_persistent_workspace(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        workspace_id: Uuid,
+        actor_id: &str,
+        reason: &str,
+        remove_volume: bool,
+        now_unix: i64,
+    ) -> Result<(PersistentWorkspaceRecordV1, u64), AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AifmStoreError::Unavailable("begin workspace kill tx failed".into()))?;
+        let Some((mut record, _)) =
+            load_persistent_workspace_conn(&tx, installation_id, tenant_id, workspace_id)?
+        else {
+            return Err(AifmStoreError::NotFound);
+        };
+        let ws_str = workspace_id.to_string();
+        let revoked_sessions = tx
+            .execute(
+                "UPDATE persistent_workspace_ui_sessions
+                 SET revoked_at = ?1
+                 WHERE workspace_id = ?2 AND revoked_at IS NULL",
+                params![now_unix, &ws_str],
+            )
+            .map_err(|_| AifmStoreError::Unavailable("revoke ui sessions on kill failed".into()))?
+            as u64;
+        tx.execute(
+            "UPDATE persistent_workspace_ui_tickets
+             SET consumed_at = ?1
+             WHERE workspace_id = ?2 AND consumed_at IS NULL",
+            params![now_unix, &ws_str],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("invalidate ui tickets on kill failed".into()))?;
+        record.generation = record.generation.saturating_add(1);
+        record.state = PersistentWorkspaceStateV1::Killed;
+        record.internal_ui_endpoint = None;
+        record.updated_at = now_unix;
+        record.killed_at = Some(now_unix);
+        record.kill_reason = Some(reason.to_owned());
+        let seq = append_audit_event_tx(
+            &tx,
+            &self.redactor,
+            installation_id,
+            tenant_id,
+            actor_id,
+            "persistent_workspace.killed",
+            &json!({
+                "workspace_id": workspace_id,
+                "generation": record.generation,
+                "reason": reason,
+                "remove_volume": remove_volume,
+                "ui_sessions_revoked": revoked_sessions,
+            }),
+            now_unix,
+        )
+        .map_err(|_| AifmStoreError::Unavailable("append workspace kill audit failed".into()))?;
+        tx.execute(
+            "UPDATE persistent_workspaces
+             SET state = ?1, generation = ?2, internal_ui_endpoint = NULL,
+                 updated_at = ?3, killed_at = ?3, kill_reason = ?4
+             WHERE workspace_id = ?5 AND installation_id = ?6 AND tenant_id = ?7",
+            params![
+                record.state.as_str(),
+                i64::try_from(record.generation).unwrap_or(i64::MAX),
+                now_unix,
+                reason,
+                ws_str,
+                installation_id.to_string(),
+                tenant_id.to_string(),
+            ],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("update workspace killed failed".into()))?;
+        tx.commit()
+            .map_err(|_| AifmStoreError::Unavailable("commit workspace kill failed".into()))?;
+        self.last_audit_seq.store(seq, Ordering::Release);
+        Ok((record, revoked_sessions))
+    }
+
+    pub fn revoke_all_tenant_workspace_ui_sessions(
+        &self,
+        tenant_id: Uuid,
+        now_unix: i64,
+    ) -> Result<u64, AifmStoreError> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let revoked = conn
+            .execute(
+                "UPDATE persistent_workspace_ui_sessions
+                 SET revoked_at = ?1
+                 WHERE tenant_id = ?2 AND revoked_at IS NULL",
+                params![now_unix, tenant_id.to_string()],
+            )
+            .map_err(|_| AifmStoreError::Unavailable("revoke tenant ui sessions failed".into()))?
+            as u64;
+        let _ = conn.execute(
+            "UPDATE persistent_workspace_ui_tickets
+             SET consumed_at = ?1
+             WHERE tenant_id = ?2 AND consumed_at IS NULL",
+            params![now_unix, tenant_id.to_string()],
+        );
+        Ok(revoked)
+    }
+}
+
+fn load_persistent_workspace_conn(
+    conn: &Connection,
+    installation_id: Uuid,
+    tenant_id: Uuid,
+    workspace_id: Uuid,
+) -> Result<Option<(PersistentWorkspaceRecordV1, Vec<u8>)>, AifmStoreError> {
+    let raw = conn
+        .query_row(
+            "SELECT workspace_id, installation_id, tenant_id, owner_principal_id, owner_display_name,
+                    label, state, generation, runtime_kind, image_digest, image_ref,
+                    volume_name, workload_name, internal_ui_endpoint, ui_base_path,
+                    resources_json, idle_sleep_secs, ttl_secs, c14_relay_config_json,
+                    proxy_hmac_key_hex, latest_checkpoint_sha256, latest_checkpoint_bytes,
+                    storage_bytes_used, created_at, updated_at, last_active_at, expires_at,
+                    killed_at, kill_reason
+             FROM persistent_workspaces
+             WHERE workspace_id = ?1 AND installation_id = ?2 AND tenant_id = ?3",
+            params![
+                workspace_id.to_string(),
+                installation_id.to_string(),
+                tenant_id.to_string(),
+            ],
+            |row| {
+                Ok((
+                    (
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
+                    ),
+                    (
+                        row.get::<_, String>(10)?,
+                        row.get::<_, String>(11)?,
+                        row.get::<_, String>(12)?,
+                        row.get::<_, Option<String>>(13)?,
+                        row.get::<_, String>(14)?,
+                        row.get::<_, String>(15)?,
+                        row.get::<_, i64>(16)?,
+                        row.get::<_, i64>(17)?,
+                        row.get::<_, String>(18)?,
+                        row.get::<_, String>(19)?,
+                    ),
+                    (
+                        row.get::<_, Option<String>>(20)?,
+                        row.get::<_, Option<i64>>(21)?,
+                        row.get::<_, i64>(22)?,
+                        row.get::<_, i64>(23)?,
+                        row.get::<_, i64>(24)?,
+                        row.get::<_, i64>(25)?,
+                        row.get::<_, i64>(26)?,
+                        row.get::<_, Option<i64>>(27)?,
+                        row.get::<_, Option<String>>(28)?,
+                    ),
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| AifmStoreError::Unavailable("read persistent_workspaces failed".into()))?;
+    let Some((a, b, c)) = raw else {
+        return Ok(None);
+    };
+    let ws_id = Uuid::parse_str(&a.0)
+        .map_err(|_| AifmStoreError::Unavailable("corrupt workspace_id in store".into()))?;
+    let inst_id = Uuid::parse_str(&a.1)
+        .map_err(|_| AifmStoreError::Unavailable("corrupt installation_id in store".into()))?;
+    let t_id = Uuid::parse_str(&a.2)
+        .map_err(|_| AifmStoreError::Unavailable("corrupt tenant_id in store".into()))?;
+    let state = PersistentWorkspaceStateV1::parse(&a.6)
+        .ok_or_else(|| AifmStoreError::Unavailable("corrupt workspace state".into()))?;
+    let runtime_kind = PersistentWorkspaceRuntimeKindV1::parse(&a.8)
+        .ok_or_else(|| AifmStoreError::Unavailable("corrupt runtime_kind".into()))?;
+    let resources: PersistentWorkspaceResourcesV1 = serde_json::from_str(&b.5)
+        .map_err(|_| AifmStoreError::Unavailable("corrupt resources_json".into()))?;
+    let c14_relay_config: PersistentWorkspaceC14RelayConfigV1 = serde_json::from_str(&b.8)
+        .map_err(|_| AifmStoreError::Unavailable("corrupt c14_relay_config_json".into()))?;
+    let proxy_hmac_key = hex::decode(&b.9)
+        .map_err(|_| AifmStoreError::Unavailable("corrupt proxy_hmac_key_hex".into()))?;
+    Ok(Some((
+        PersistentWorkspaceRecordV1 {
+            schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
+            workspace_id: ws_id,
+            installation_id: inst_id,
+            tenant_id: t_id,
+            owner_principal_id: a.3,
+            owner_display_name: a.4,
+            label: a.5,
+            state,
+            generation: u64::try_from(a.7).unwrap_or(1),
+            runtime_kind,
+            image_digest: a.9,
+            image_ref: b.0,
+            volume_name: b.1,
+            workload_name: b.2,
+            internal_ui_endpoint: b.3,
+            ui_base_path: b.4,
+            resources,
+            idle_sleep_secs: u64::try_from(b.6).unwrap_or(1800),
+            ttl_secs: u64::try_from(b.7).unwrap_or(604_800),
+            c14_relay_config,
+            latest_checkpoint_sha256: c.0,
+            latest_checkpoint_bytes: c.1.and_then(|v| u64::try_from(v).ok()),
+            storage_bytes_used: u64::try_from(c.2).unwrap_or(0),
+            created_at: c.3,
+            updated_at: c.4,
+            last_active_at: c.5,
+            expires_at: c.6,
+            killed_at: c.7,
+            kill_reason: c.8,
+        },
+        proxy_hmac_key,
+    )))
 }
 
 #[cfg(unix)]
@@ -3969,6 +5154,7 @@ fn migrate_companion_columns_tx(tx: &Transaction<'_>) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_browser_egress_permits_mission
             ON browser_egress_permits(installation_id, tenant_id, mission_id, attempt_id);",
     )?;
+    tx.execute_batch(PERSISTENT_WORKSPACES_SCHEMA)?;
     migrate_mission_attempts_tx(tx)
 }
 

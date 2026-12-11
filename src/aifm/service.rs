@@ -16,6 +16,17 @@ use crate::{
             PolicyRevisionObservationV1, PutPolicyRevisionRequestV1, WorkloadIdentityV1,
             valid_sha256_prefixed,
         },
+        persistent_workspaces::{
+            CreatePersistentWorkspaceRequestV1, DEFAULT_UI_SESSION_TTL_SECS,
+            DEFAULT_UI_TICKET_TTL_SECS, IssueUiTicketRequestV1, KillPersistentWorkspaceRequestV1,
+            MAX_UI_TICKET_TTL_SECS, MIN_UI_TICKET_TTL_SECS, PERSISTENT_WORKSPACE_SCHEMA_V1,
+            PersistentWorkspaceActionRequestV1, PersistentWorkspaceBackend,
+            PersistentWorkspaceCheckpointResponseV1, PersistentWorkspaceDeleteResponseV1,
+            PersistentWorkspaceListResponseV1, PersistentWorkspaceRecordV1,
+            PersistentWorkspaceStateV1, UI_PROXY_PATH_PREFIX, UiProxyAccessError,
+            UiTicketResponseV1, VerifiedUiProxySessionV1, generate_proxy_hmac_key,
+            validate_principal_id, workspace_volume_name, workspace_workload_name,
+        },
         store::{
             ActivatePolicyOutcome, AifmStore, AifmStoreError, MissionOperationRow,
             PutPolicyRevisionOutcome, ReconciledMissionUpdate, RecordMutationOutcome,
@@ -486,6 +497,9 @@ pub struct AifmService {
     k8s_read_cache: Mutex<HashMap<String, CachedK8sObservation>>,
     warm_pool: std::sync::OnceLock<Arc<WarmPoolManager>>,
     egress_policy: std::sync::OnceLock<AifmServerEgressPolicyV1>,
+    state_dir: PathBuf,
+    persistent_workspace_backend: std::sync::OnceLock<Arc<dyn PersistentWorkspaceBackend>>,
+    workspace_ui_revocations: tokio::sync::broadcast::Sender<(Uuid, u64)>,
 }
 
 impl fmt::Debug for AifmService {
@@ -751,6 +765,9 @@ impl AifmService {
             k8s_read_cache: Mutex::new(HashMap::new()),
             warm_pool: std::sync::OnceLock::new(),
             egress_policy: std::sync::OnceLock::new(),
+            state_dir: state_dir.to_path_buf(),
+            persistent_workspace_backend: std::sync::OnceLock::new(),
+            workspace_ui_revocations: tokio::sync::broadcast::channel(256).0,
         });
 
         Ok((service, policy_handle, redactor))
@@ -776,6 +793,604 @@ impl AifmService {
     /// Return the attached `WarmPoolManager`, if configured for this installation.
     pub fn warm_pool(&self) -> Option<&Arc<WarmPoolManager>> {
         self.warm_pool.get()
+    }
+
+    /// Attach a `PersistentWorkspaceBackend` (Docker, Kubernetes, or integration harness).
+    pub fn attach_persistent_workspace_backend(
+        &self,
+        backend: Arc<dyn PersistentWorkspaceBackend>,
+    ) -> Result<()> {
+        self.persistent_workspace_backend
+            .set(backend)
+            .map_err(|_| anyhow::anyhow!("persistent workspace backend is already attached"))
+    }
+
+    /// Subscribe to immediate UI proxy session invalidation broadcasts `(workspace_id, generation)`.
+    /// A `Uuid::nil()` workspace_id signals a tenant-wide Kill-Switch revocation.
+    pub fn subscribe_workspace_ui_revocations(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<(Uuid, u64)> {
+        self.workspace_ui_revocations.subscribe()
+    }
+
+    /// Current Unix timestamp from this service's authoritative clock.
+    pub fn now_unix(&self) -> i64 {
+        self.clock.now_unix()
+    }
+
+    fn require_persistent_workspace_backend(
+        &self,
+    ) -> std::result::Result<&Arc<dyn PersistentWorkspaceBackend>, AifmServiceError> {
+        self.persistent_workspace_backend
+            .get()
+            .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))
+    }
+
+    // -------------------------------------------------------------------------
+    // Mode 2 Persistent Unleash Workspaces (Mandat 41 — aifm.persistent-workspace.v1)
+    // -------------------------------------------------------------------------
+
+    pub fn create_persistent_workspace(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        req: CreatePersistentWorkspaceRequestV1,
+    ) -> std::result::Result<PersistentWorkspaceRecordV1, AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_operate_mission() {
+            self.record_auth_refusal(
+                "auth.refused.forbidden",
+                &identity.credential_id,
+                "POST",
+                "persistent-workspaces",
+                "role_forbidden",
+            );
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        req.validate()
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+        if let Some(req_tenant) = req.tenant_id
+            && req_tenant != self.tenant_id
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if self.store.is_tenant_revoked(self.tenant_id)? {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        }
+        let Some(image_ref) = self.allowed_images.get(&req.image_digest).cloned() else {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        };
+        let workspace_id = req.workspace_id.unwrap_or_else(Uuid::new_v4);
+        let now = self.clock.now_unix();
+        let owner_display_name = req
+            .owner_display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&req.owner_principal_id)
+            .to_owned();
+        let proxy_hmac_key = generate_proxy_hmac_key()
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        let record = PersistentWorkspaceRecordV1 {
+            schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
+            workspace_id,
+            installation_id: self.installation_id,
+            tenant_id: self.tenant_id,
+            owner_principal_id: req.owner_principal_id,
+            owner_display_name,
+            label: req.label.trim().to_owned(),
+            state: PersistentWorkspaceStateV1::Provisioning,
+            generation: 1,
+            runtime_kind: req.runtime_kind,
+            image_digest: req.image_digest,
+            image_ref,
+            volume_name: workspace_volume_name(self.tenant_id, workspace_id),
+            workload_name: workspace_workload_name(workspace_id),
+            internal_ui_endpoint: None,
+            ui_base_path: format!("{UI_PROXY_PATH_PREFIX}/{workspace_id}"),
+            resources: req.resources,
+            idle_sleep_secs: req.idle_sleep_secs,
+            ttl_secs: req.ttl_secs,
+            c14_relay_config: req.c14_relay_config,
+            latest_checkpoint_sha256: None,
+            latest_checkpoint_bytes: None,
+            storage_bytes_used: 0,
+            created_at: now,
+            updated_at: now,
+            last_active_at: now,
+            expires_at: now.saturating_add(i64::try_from(req.ttl_secs).unwrap_or(604_800)),
+            killed_at: None,
+            kill_reason: None,
+        };
+        self.store
+            .create_persistent_workspace(&record, &proxy_hmac_key, &identity.credential_id, now)
+            .map_err(AifmServiceError::from)
+    }
+
+    pub fn list_persistent_workspaces(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        owner_filter: Option<&str>,
+    ) -> std::result::Result<PersistentWorkspaceListResponseV1, AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if let Some(owner) = owner_filter {
+            validate_principal_id(owner)
+                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+        }
+        let items = self.store.list_persistent_workspaces(
+            self.installation_id,
+            self.tenant_id,
+            owner_filter,
+        )?;
+        Ok(PersistentWorkspaceListResponseV1 {
+            schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
+            items,
+        })
+    }
+
+    pub fn get_persistent_workspace(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        workspace_id: Uuid,
+        owner_scope: Option<&str>,
+    ) -> std::result::Result<PersistentWorkspaceRecordV1, AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if workspace_id.is_nil() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+        }
+        if let Some(owner) = owner_scope {
+            validate_principal_id(owner)
+                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+        }
+        let Some(record) = self.store.get_persistent_workspace(
+            self.installation_id,
+            self.tenant_id,
+            workspace_id,
+        )?
+        else {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
+        };
+        if let Some(owner) = owner_scope
+            && record.owner_principal_id != owner
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        Ok(record)
+    }
+
+    pub fn start_persistent_workspace(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        workspace_id: Uuid,
+        _req: PersistentWorkspaceActionRequestV1,
+    ) -> std::result::Result<PersistentWorkspaceRecordV1, AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_operate_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if workspace_id.is_nil() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+        }
+        if self.store.is_tenant_revoked(self.tenant_id)? {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        }
+        let Some((record, proxy_hmac_key)) = self.store.get_persistent_workspace_with_hmac_key(
+            self.installation_id,
+            self.tenant_id,
+            workspace_id,
+        )?
+        else {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
+        };
+        if record.state == PersistentWorkspaceStateV1::Killed {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        }
+        let now = self.clock.now_unix();
+        if now >= record.expires_at {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        }
+        let backend = self.require_persistent_workspace_backend()?;
+        let endpoint = backend
+            .start_workspace(&record, &proxy_hmac_key)
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        self.store
+            .mark_persistent_workspace_running(
+                self.installation_id,
+                self.tenant_id,
+                workspace_id,
+                &endpoint,
+                &identity.credential_id,
+                now,
+            )
+            .map_err(AifmServiceError::from)
+    }
+
+    pub fn pause_persistent_workspace(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        workspace_id: Uuid,
+        req: PersistentWorkspaceActionRequestV1,
+    ) -> std::result::Result<PersistentWorkspaceRecordV1, AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_operate_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if workspace_id.is_nil() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+        }
+        let reason = req.reason.as_deref().unwrap_or("operator_pause");
+        self.pause_persistent_workspace_internal(workspace_id, &identity.credential_id, reason)
+    }
+
+    fn pause_persistent_workspace_internal(
+        &self,
+        workspace_id: Uuid,
+        actor_id: &str,
+        reason: &str,
+    ) -> std::result::Result<PersistentWorkspaceRecordV1, AifmServiceError> {
+        let Some(record) = self.store.get_persistent_workspace(
+            self.installation_id,
+            self.tenant_id,
+            workspace_id,
+        )?
+        else {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
+        };
+        if record.state == PersistentWorkspaceStateV1::Killed {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        }
+        let now = self.clock.now_unix();
+        // Cut live UI sessions immediately via broadcast before stopping container/Pod.
+        let _ = self
+            .workspace_ui_revocations
+            .send((workspace_id, record.generation));
+        if let Some(backend) = self.persistent_workspace_backend.get() {
+            backend
+                .pause_workspace(&record)
+                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        }
+        let (updated, _) = self.store.mark_persistent_workspace_paused(
+            self.installation_id,
+            self.tenant_id,
+            workspace_id,
+            actor_id,
+            reason,
+            now,
+        )?;
+        Ok(updated)
+    }
+
+    pub fn checkpoint_persistent_workspace(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        workspace_id: Uuid,
+    ) -> std::result::Result<PersistentWorkspaceCheckpointResponseV1, AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_operate_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if workspace_id.is_nil() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+        }
+        let Some(record) = self.store.get_persistent_workspace(
+            self.installation_id,
+            self.tenant_id,
+            workspace_id,
+        )?
+        else {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
+        };
+        if record.state == PersistentWorkspaceStateV1::Killed {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        }
+        let backend = self.require_persistent_workspace_backend()?;
+        let ckpt_dir = self.state_dir.join("persistent-workspace-checkpoints");
+        std::fs::create_dir_all(&ckpt_dir)
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&ckpt_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let now = self.clock.now_unix();
+        let out_path = ckpt_dir.join(format!("ws-{workspace_id}-{now}.tar.gz"));
+        let (sha256, size_bytes) = backend
+            .checkpoint_workspace(&record, &out_path)
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o600));
+        }
+        self.store
+            .record_persistent_workspace_checkpoint(
+                self.installation_id,
+                self.tenant_id,
+                workspace_id,
+                &sha256,
+                size_bytes,
+                &identity.credential_id,
+                now,
+            )
+            .map_err(AifmServiceError::from)
+    }
+
+    pub fn issue_persistent_workspace_ui_ticket(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        workspace_id: Uuid,
+        req: IssueUiTicketRequestV1,
+        kill_switch: &KillSwitchCoordinator,
+    ) -> std::result::Result<UiTicketResponseV1, AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_operate_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if workspace_id.is_nil() || req.schema_version != PERSISTENT_WORKSPACE_SCHEMA_V1 {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+        }
+        validate_principal_id(&req.owner_principal_id)
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+        let ttl = req.ttl_seconds.unwrap_or(DEFAULT_UI_TICKET_TTL_SECS);
+        if !(MIN_UI_TICKET_TTL_SECS..=MAX_UI_TICKET_TTL_SECS).contains(&ttl) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+        }
+        let tenant_str = self.tenant_id.to_string();
+        if self.store.is_tenant_revoked(self.tenant_id)?
+            || kill_switch.is_tenant_revoked(&tenant_str).is_some()
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let Some(record) = self.store.get_persistent_workspace(
+            self.installation_id,
+            self.tenant_id,
+            workspace_id,
+        )?
+        else {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
+        };
+        if record.owner_principal_id != req.owner_principal_id {
+            // Strict zero-IDOR: cross-owner UI ticket issuance is always 403 Forbidden.
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if kill_switch.is_egress_revoked(
+            &tenant_str,
+            &workspace_id.to_string(),
+            &record.workload_name,
+            None,
+        ) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let now = self.clock.now_unix();
+        self.store
+            .issue_persistent_workspace_ui_ticket(
+                self.installation_id,
+                self.tenant_id,
+                workspace_id,
+                &req.owner_principal_id,
+                req.owner_display_name.as_deref(),
+                ttl,
+                &identity.credential_id,
+                now,
+            )
+            .map_err(AifmServiceError::from)
+    }
+
+    pub fn exchange_persistent_workspace_ui_ticket(
+        &self,
+        workspace_id: Uuid,
+        raw_ticket: &str,
+        kill_switch: &KillSwitchCoordinator,
+    ) -> std::result::Result<(String, VerifiedUiProxySessionV1), UiProxyAccessError> {
+        let tenant_str = self.tenant_id.to_string();
+        if kill_switch.is_tenant_revoked(&tenant_str).is_some()
+            || kill_switch.is_egress_revoked(&tenant_str, &workspace_id.to_string(), "", None)
+        {
+            return Err(UiProxyAccessError::Forbidden("kill_switch_revoked"));
+        }
+        let now = self.clock.now_unix();
+        self.store.exchange_persistent_workspace_ui_ticket(
+            workspace_id,
+            raw_ticket,
+            DEFAULT_UI_SESSION_TTL_SECS,
+            now,
+        )
+    }
+
+    pub fn validate_persistent_workspace_ui_session(
+        &self,
+        workspace_id: Uuid,
+        raw_session_token: &str,
+        kill_switch: &KillSwitchCoordinator,
+    ) -> std::result::Result<VerifiedUiProxySessionV1, UiProxyAccessError> {
+        let now = self.clock.now_unix();
+        let session = self.store.validate_persistent_workspace_ui_session(
+            workspace_id,
+            raw_session_token,
+            now,
+        )?;
+        let tenant_str = session.tenant_id.to_string();
+        if kill_switch.is_tenant_revoked(&tenant_str).is_some()
+            || kill_switch.is_egress_revoked(&tenant_str, &workspace_id.to_string(), "", None)
+        {
+            return Err(UiProxyAccessError::Forbidden("kill_switch_revoked"));
+        }
+        Ok(session)
+    }
+
+    pub fn kill_persistent_workspace(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        workspace_id: Uuid,
+        req: KillPersistentWorkspaceRequestV1,
+        kill_switch: &KillSwitchCoordinator,
+    ) -> std::result::Result<PersistentWorkspaceDeleteResponseV1, AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_operate_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if workspace_id.is_nil() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+        }
+        let reason = req.reason.as_deref().unwrap_or("operator_kill_switch");
+        self.kill_persistent_workspace_internal(
+            workspace_id,
+            &identity.credential_id,
+            reason,
+            req.remove_volume,
+            kill_switch,
+        )
+    }
+
+    fn kill_persistent_workspace_internal(
+        &self,
+        workspace_id: Uuid,
+        actor_id: &str,
+        reason: &str,
+        remove_volume: bool,
+        kill_switch: &KillSwitchCoordinator,
+    ) -> std::result::Result<PersistentWorkspaceDeleteResponseV1, AifmServiceError> {
+        let Some(record) = self.store.get_persistent_workspace(
+            self.installation_id,
+            self.tenant_id,
+            workspace_id,
+        )?
+        else {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
+        };
+        let now = self.clock.now_unix();
+        // 1. Immediately fire live KillSwitchCoordinator + workspace UI broadcast to cut WebSockets/SSE.
+        let _ = kill_switch.activate(KillSwitchRecord {
+            revocation_id: format!("pw_kill_{}", Uuid::new_v4().simple()),
+            scope: KillSwitchScope::WorkerEgress {
+                tenant_id: self.tenant_id.to_string(),
+                session_id: workspace_id.to_string(),
+                worker_id: record.workload_name.clone(),
+            },
+            reason: reason.to_owned(),
+            actor_id: actor_id.to_owned(),
+            revoked_at_ms: now.saturating_mul(1_000).max(1),
+        });
+        let _ = self.workspace_ui_revocations.send((workspace_id, u64::MAX));
+        // 2. Persist revocation & KILLED state in companion SQLite store.
+        let (updated, ui_sessions_revoked) = self.store.kill_persistent_workspace(
+            self.installation_id,
+            self.tenant_id,
+            workspace_id,
+            actor_id,
+            reason,
+            remove_volume,
+            now,
+        )?;
+        // 3. Destroy container/Pod (and volume ONLY when remove_volume == true).
+        let volume_removed = if let Some(backend) = self.persistent_workspace_backend.get() {
+            backend
+                .kill_workspace(&record, remove_volume)
+                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?
+        } else {
+            false
+        };
+        Ok(PersistentWorkspaceDeleteResponseV1 {
+            schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
+            workspace_id,
+            state: updated.state,
+            volume_removed,
+            ui_sessions_revoked,
+        })
+    }
+
+    // --- Dashboard Human API helpers (strict tenant_id binding) ---
+
+    pub fn list_persistent_workspaces_for_human(
+        &self,
+        tenant_id: Uuid,
+        owner_filter: Option<&str>,
+    ) -> std::result::Result<PersistentWorkspaceListResponseV1, AifmServiceError> {
+        if tenant_id != self.tenant_id {
+            return Ok(PersistentWorkspaceListResponseV1 {
+                schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
+                items: Vec::new(),
+            });
+        }
+        let items = self.store.list_persistent_workspaces(
+            self.installation_id,
+            self.tenant_id,
+            owner_filter,
+        )?;
+        Ok(PersistentWorkspaceListResponseV1 {
+            schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
+            items,
+        })
+    }
+
+    pub fn pause_persistent_workspace_for_human(
+        &self,
+        tenant_id: Uuid,
+        workspace_id: Uuid,
+        actor_id: &str,
+        required_owner: Option<&str>,
+        reason: &str,
+    ) -> std::result::Result<PersistentWorkspaceRecordV1, AifmServiceError> {
+        if tenant_id != self.tenant_id {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if let Some(owner) = required_owner {
+            let Some(record) = self.store.get_persistent_workspace(
+                self.installation_id,
+                self.tenant_id,
+                workspace_id,
+            )?
+            else {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
+            };
+            if record.owner_principal_id != owner {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+            }
+        }
+        self.pause_persistent_workspace_internal(workspace_id, actor_id, reason)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn kill_persistent_workspace_for_human(
+        &self,
+        tenant_id: Uuid,
+        workspace_id: Uuid,
+        actor_id: &str,
+        required_owner: Option<&str>,
+        reason: &str,
+        remove_volume: bool,
+        kill_switch: &KillSwitchCoordinator,
+    ) -> std::result::Result<PersistentWorkspaceDeleteResponseV1, AifmServiceError> {
+        if tenant_id != self.tenant_id {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if let Some(owner) = required_owner {
+            let Some(record) = self.store.get_persistent_workspace(
+                self.installation_id,
+                self.tenant_id,
+                workspace_id,
+            )?
+            else {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
+            };
+            if record.owner_principal_id != owner {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+            }
+        }
+        self.kill_persistent_workspace_internal(
+            workspace_id,
+            actor_id,
+            reason,
+            remove_volume,
+            kill_switch,
+        )
     }
 
     pub fn tenant_id(&self) -> Uuid {
@@ -2438,12 +3053,20 @@ impl AifmService {
     /// whenever a revocation fires, ensuring bound warm-pool pods are marked for
     /// immediate destruction even for revocations triggered outside HTTP MissionOperator.
     pub fn on_kill_switch_record(&self, record: &KillSwitchRecord) {
+        let now_unix = self.clock.now_unix();
+        let my_tenant = self.tenant_id.to_string();
+        if let KillSwitchScope::Tenant { tenant_id } = &record.scope
+            && *tenant_id == my_tenant
+        {
+            let _ = self
+                .store
+                .revoke_all_tenant_workspace_ui_sessions(self.tenant_id, now_unix);
+            let _ = self.workspace_ui_revocations.send((Uuid::nil(), u64::MAX));
+        }
         let Some(wp) = self.warm_pool.get() else {
             return;
         };
-        let now_unix = self.clock.now_unix();
         let now_ms = now_unix.saturating_mul(1_000).max(1);
-        let my_tenant = self.tenant_id.to_string();
         let res = match &record.scope {
             KillSwitchScope::Tenant { tenant_id } if *tenant_id == my_tenant => {
                 wp.terminate_pods_for_tenant(self.tenant_id, now_ms)

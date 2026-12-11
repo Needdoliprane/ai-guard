@@ -1,0 +1,119 @@
+# Contract — Persistent Unleash Workspaces & Zero-Trust Web UI Proxy (`aifm.persistent-workspace.v1`)
+
+> **Status**: Implemented on branch `feat/m41-persistent-unleash-ui` (Mandat 41, version `0.0.1` — qualification contract, not a "production-ready" declaration).
+> **Coordinated mandates**: Mandat 41 (`ai-guard`), Mandat 42 (`Unleash`), Mandat 43 (`ovpt-aifm`), Mandat 44 (`ovpt-hector`).
+
+## 1. Purpose & Security Model
+
+In addition to ephemeral one-shot sandboxes, Mode 2 AIFM (`--aifm-config`) supports **persistent Unleash interactive workspaces** where a dedicated volume (`/workspace`) persists across pause/resume cycles while every UI interaction traverses AI-Guard's authenticated reverse proxy.
+
+### Non-negotiable invariants
+
+1. **Strict isolation (`1 workspace = 1 tenant + 1 owner`)**: no cross-tenant or cross-owner workspace sharing; IDOR on `workspace_id` returns `403 Forbidden`.
+2. **Zero host port / Zero direct Ingress**: worker containers/Pods NEVER expose a host port or direct Ingress. All HTTP, SSE, and WebSocket traffic passes through `/ui-proxy/workspaces/{workspace_id}/*`.
+3. **Zero-Secret workers**: LLM API keys and OAuth tokens are forbidden in worker env and mounts (`verify_worker_zero_llm_secrets`). Every LLM call traverses AIFM C14 mTLS (`UNLEASH_C14_RELAY_URL`) and every sensitive action traverses GuardPort v1.1 mTLS (`UNLEASH_GUARD_URL`, `UNLEASH_GUARD_MODE=required_fail_closed`).
+4. **Hardened Docker & Kubernetes**:
+   - Docker: `--pull=never`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--user 1000:1000`, `--pids-limit`, `--memory`, `--cpus`, `--tmpfs /tmp:rw,noexec,nosuid,size=128m`, verified `Internal == true` network, dedicated volume `aig-pw-<tenant8>-<ws8>`.
+   - Kubernetes: `ReadWriteOncePod` PVC, Pod PSS `restricted`, qualified `RuntimeClass` (`gvisor` or `kata*`), `automountServiceAccountToken: false`, strict `NetworkPolicy` (Ingress ONLY `ai-guard/gateway -> unleash-web`; Egress ONLY `gateway:8443` + `ovpt-aifm:8443` + DNS `53`).
+5. **Single-use `ui-ticket` -> Cryptographically bound cookie**: tickets are stored only as `SHA-256(ticket)` in `aifm_control.sqlite`, consumed atomically inside `BEGIN IMMEDIATE`, and exchanged into `__Host-aiguard_ws_ui` (`Path=/; Secure; HttpOnly; SameSite=Lax`) bound to `(tenant_id, owner_principal_id, workspace_id, generation)`.
+6. **Live Kill-Switch & Pause tear-down**: `pause`, `kill`, `DELETE`, and tenant-wide GuardPort `/v1/revocations` immediately revoke SQLite UI sessions and push on broadcast channels (`AifmService::subscribe_workspace_ui_revocations` + `KillSwitchCoordinator::subscribe`) to close active WebSockets (`CloseCode::Policy 1008`) and SSE streams instantaneously.
+7. **Audit before effect**: every lifecycle transition (`created`, `started`, `paused`, `checkpointed`, `ui_ticket_issued`, `ui_session_started`, `killed`) appends a redacted hash-chained event to `aifm_audit_events` before committing state.
+8. **Mode 1 Standalone untouched**: when `--aifm-config` is omitted (`state.aifm == None`), `/api/v1/installations/*` and `/ui-proxy/workspaces/*` return opaque `404 Not Found`.
+
+---
+
+## 2. Mode 2 Control-Plane API (`/api/v1/installations/{installation_id}/persistent-workspaces`)
+
+All Mode 2 routes require `AifmAuthenticated` (Bearer + pinned mTLS identity when configured), reject query strings (`400 INVALID_REQUEST`), and enforce `#[serde(deny_unknown_fields)]`.
+
+| Method & Path | Role | Status | Description |
+|---|---|---|---|
+| `POST /persistent-workspaces` | `mission_operator` | `201` | Create persistent workspace metadata & dedicated HMAC key (`image_digest` allowlisted). |
+| `GET /persistent-workspaces` | `read` / `mission_operator` | `200` | List workspaces of the installation (optional header `x-aiguard-owner-principal` filter). |
+| `GET /persistent-workspaces/{workspace_id}` | `read` / `mission_operator` | `200` | Inspect one workspace (optional `x-aiguard-owner-principal` enforces `403` on mismatch). |
+| `POST /persistent-workspaces/{workspace_id}/start` (alias `/resume`) | `mission_operator` | `200` | Start/resume container or Pod on its persistent volume (`generation += 1`, state `RUNNING`). |
+| `POST /persistent-workspaces/{workspace_id}/pause` (alias `/sleep`) | `mission_operator` | `200` | Cut live UI sessions/WS, stop container/Pod (`SIGTERM`), keep `/workspace` intact (`PAUSED`). |
+| `POST /persistent-workspaces/{workspace_id}/checkpoint` | `mission_operator` | `200` | Create verified `.tar.gz` snapshot (<= 64 MiB), record SHA-256 + `audit_seq`/`audit_hash`. |
+| `POST /persistent-workspaces/{workspace_id}/ui-ticket` | `mission_operator` | `201` | Issue single-use UI ticket (`ttl_seconds` in `10..=120`, default `60`). Enforces exact `owner_principal_id` (`403` otherwise). |
+| `POST /persistent-workspaces/{workspace_id}/kill` | `mission_operator` | `200` | Live Kill-Switch: revoke all UI sessions, cut WS/SSE, destroy workload. Volume deleted ONLY if `remove_volume: true`. |
+| `DELETE /persistent-workspaces/{workspace_id}` | `mission_operator` | `200` | Alias of `/kill` (optional JSON body `{ "remove_volume": true, "reason": "..." }`). |
+
+### Create Request (`aifm.persistent-workspace.v1`)
+
+```json
+{
+  "schema_version": "aifm.persistent-workspace.v1",
+  "owner_principal_id": "oidc-sub-alice",
+  "owner_display_name": "Alice Martin",
+  "label": "Audit Sécurité Tâche X-Y",
+  "image_digest": "sha256:...",
+  "runtime_kind": "docker",
+  "resources": {
+    "cpu_millicores": 1000,
+    "memory_mib": 1024,
+    "storage_gib": 10,
+    "pids_limit": 256
+  },
+  "idle_sleep_secs": 1800,
+  "ttl_secs": 604800,
+  "c14_relay_config": {
+    "relay_url": "https://aifm-c14.ovpt-aifm.svc:8443/v1/relay",
+    "model_profile_id": "claude-sonnet-managed",
+    "mtls_secret_name": "unleash-worker-mtls",
+    "guardport_url": "https://ai-guard-interconnect.ai-guard.svc:8443",
+    "return_url": "https://hector.dev.ovpt.test/workspaces",
+    "internal_ui_port": 3000
+  }
+}
+```
+
+---
+
+## 3. Zero-Trust Web UI Proxy (`/ui-proxy/workspaces/{workspace_id}/*`)
+
+### 3.1 Ticket Exchange
+
+- `GET /ui-proxy/workspaces/{workspace_id}/_auth/exchange?ticket=<opaque>`
+  - Allowed as cross-site top-level navigation (for Hector 1-click launch, Mandat 44).
+  - Consumes `ticket` atomically once, sets `Set-Cookie: __Host-aiguard_ws_ui=<token>; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=28800`, and responds `303 See Other` -> `/ui-proxy/workspaces/{workspace_id}/`.
+- `POST /ui-proxy/workspaces/{workspace_id}/_auth/exchange` with `{ "ticket": "<opaque>" }`
+  - Same atomic consumption + `Set-Cookie`, responds `200 OK` JSON.
+- Replay or expiration -> `401 Unauthorized`. Wrong `workspace_id` or paused/killed workspace -> `403 Forbidden`.
+
+### 3.2 Signed Identity Headers for `unleash-web` (Mandat 42 Verification Spec)
+
+AI-Guard strips ALL incoming `Cookie`, `Authorization`, `Host`, and client-supplied `x-aiguard-*` headers before injecting these 7 headers on every forwarded HTTP request, SSE connection, and WebSocket upgrade:
+
+- `x-aiguard-tenant-id`: canonical UUID string
+- `x-aiguard-owner-principal`: owner principal string
+- `x-aiguard-owner-display-name`: human display name
+- `x-aiguard-workspace-id`: canonical UUID string
+- `x-aiguard-generation`: unsigned decimal integer (`u64`)
+- `x-aiguard-auth-ts`: Unix seconds (`i64`)
+- `x-aiguard-auth-sig`: lowercase hex `HMAC-SHA256(key, canonical_message)`
+
+Where `key` is the 32-byte key mounted read-only (`0400`) at `/run/secrets/ui-proxy-hmac.key` (hex-encoded file) and `canonical_message` is:
+
+```text
+"aiguard.ui_proxy.identity.v1\0"
+  || tenant_id || "\n"
+  || owner_principal_id || "\n"
+  || owner_display_name || "\n"
+  || workspace_id || "\n"
+  || generation || "\n"
+  || ts_unix
+```
+
+`unleash-web` MUST verify `x-aiguard-auth-sig` in constant time, reject timestamps older than ±60 s, and attribute all actions to `(x-aiguard-tenant-id, x-aiguard-owner-principal)`.
+
+### 3.3 Environment Injected Into Confined Worker (Zero-Secret)
+
+`UNLEASH_MODE=persistent_confined_ui`, `UNLEASH_WEB_BASE_PATH=/ui-proxy/workspaces/<workspace_id>`, `UNLEASH_WEB_PORT=<port>`, `UNLEASH_STATE_DIR=/workspace/.unleash-state`, `UNLEASH_GUARD_URL`, `UNLEASH_GUARD_MODE=required_fail_closed`, `UNLEASH_C14_RELAY_URL`, `UNLEASH_MODEL_PROFILE`, optional `UNLEASH_RETURN_URL`, `AIGUARD_WORKSPACE_ID`, `AIGUARD_TENANT_ID`, `AIGUARD_OWNER_PRINCIPAL_ID`, `AIGUARD_PROXY_AUTH_KEY_FILE=/run/secrets/ui-proxy-hmac.key`, `TMPDIR=/tmp`.
+
+---
+
+## 4. Dashboard Human Control Routes
+
+- `GET /api/v1/human/persistent-workspaces` — returns workspaces scoped to the authenticated human's tenant (filtered to `owner_principal_id` in personal mode; full tenant in `Administration` mode; empty list when Mode 2 is inactive).
+- `POST /api/v1/human/persistent-workspaces/{workspace_id}/pause` — pauses a running workspace (requires `StopSession` or `Administration`, re-verifies active context before mutating).
+- `POST /api/v1/human/persistent-workspaces/{workspace_id}/kill` — activates live Kill-Switch (revokes UI sessions/WebSockets and destroys container/Pod).

@@ -1,0 +1,1586 @@
+//! Mandat 41 — Qualification & Red-Team Integration Suite:
+//! Persistent Unleash Workspaces (`aifm.persistent-workspace.v1`) + Zero-Trust Web UI Proxy.
+//!
+//! Exercises the REAL Axum gateway (`axum::serve`), REAL Mode 2 SQLite store (`aifm_control.sqlite`),
+//! REAL `KillSwitchCoordinator`, REAL HTTP + SSE + RFC 6455 WebSocket proxying to a live loopback
+//! `unleash-web` server verifying HMAC-SHA256 `x-aiguard-*` identity headers, full Red-Team matrix,
+//! Docker & Kubernetes confinement audit, Mode 1 Standalone `404` non-regression, and live Docker
+//! daemon `--internal` enforcement when Docker is running locally.
+
+#![cfg(unix)]
+
+use agentsandbox::{
+    aifm::{
+        AifmAllowedImageV1, AifmClock, AifmMachineCredentialConfig, AifmMachineRole, AifmService,
+        AifmServiceRuntimeOptions, DockerPersistentWorkspaceBackend,
+        PERSISTENT_WORKSPACE_SCHEMA_V1, PersistentWorkspaceBackend,
+        PersistentWorkspaceBackendError, PersistentWorkspaceRecordV1, UI_PROXY_COOKIE_NAME,
+        build_docker_run_args, build_kubernetes_workspace_network_policy,
+        build_kubernetes_workspace_pod, build_kubernetes_workspace_pvc,
+        verify_proxy_identity_signature,
+    },
+    api::{GatewayState, gateway_router},
+    audit::Store,
+    guard_v1::kill_switch::{KillSwitchRecord, KillSwitchScope},
+    policy::Policy,
+    redaction::Redactor,
+    runtime::kubernetes::{
+        BackendFuture, DeleteJobOutcome, JobLaunchSpec, KubernetesJobError,
+        MissionResourceProfileV1, MissionRuntimeBackend, ObservedJob, ObservedJobPod,
+        RuntimeClassObservation,
+    },
+};
+use axum::http::StatusCode;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use futures_util::{SinkExt, StreamExt};
+use ring::digest;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs,
+    net::SocketAddr,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Duration,
+};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{Message as WsMessage, protocol::Role},
+};
+use uuid::Uuid;
+
+const AIFM_OP_TOKEN: &str = "m41-aifm-operator-token-0000000000000001";
+const AIFM_READ_TOKEN: &str = "m41-aifm-reader-token-0000000000000002";
+const IMAGE_DIGEST: &str =
+    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const IMAGE_REF: &str = "docker.io/dolicorp/unleash-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const READINESS_POLICY_JSON: &str = r#"{
+  "allowed_argv": [["/usr/local/bin/unleash-worker"]],
+  "denied_executables": [
+    "sh","bash","curl","wget","rm","dd","mkfs","mount","umount",
+    "sudo","su","docker","podman","nsenter","unshare","reboot","shutdown"
+  ]
+}"#;
+const BASE_NOW: i64 = 1_893_500_000;
+const WS_RFC6455_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+fn derive_ws_accept(key: &[u8]) -> String {
+    let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+    ctx.update(key);
+    ctx.update(WS_RFC6455_GUID);
+    BASE64_STANDARD.encode(ctx.finish().as_ref())
+}
+
+struct ManualClock(AtomicI64);
+impl ManualClock {
+    fn new(now: i64) -> Arc<Self> {
+        Arc::new(Self(AtomicI64::new(now)))
+    }
+    fn advance(&self, secs: i64) {
+        self.0.fetch_add(secs, Ordering::AcqRel);
+    }
+}
+impl AifmClock for ManualClock {
+    fn now_unix(&self) -> i64 {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Minimal `MissionRuntimeBackend` stub (Mode 2 missions aren't launched in this suite).
+struct NoopMissionBackend;
+impl MissionRuntimeBackend for NoopMissionBackend {
+    fn cluster_id(&self) -> &str {
+        "m41-test-cluster"
+    }
+    fn namespace(&self) -> &str {
+        "ai-guard"
+    }
+    fn check_sandbox_qualified<'a>(
+        &'a self,
+        _: MissionResourceProfileV1,
+        _: Option<&'a str>,
+        _: Option<&'a str>,
+    ) -> BackendFuture<'a, Option<RuntimeClassObservation>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn create_job<'a>(&'a self, _: &'a JobLaunchSpec) -> BackendFuture<'a, ObservedJob> {
+        Box::pin(async { Err(KubernetesJobError::AlreadyExists) })
+    }
+    fn get_job<'a>(&'a self, _: &'a str) -> BackendFuture<'a, Option<ObservedJob>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn observe_job_pods<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+    ) -> BackendFuture<'a, Vec<ObservedJobPod>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn delete_job_with_uid<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+    ) -> BackendFuture<'a, DeleteJobOutcome> {
+        Box::pin(async { Ok(DeleteJobOutcome::AlreadyAbsent) })
+    }
+}
+
+/// Live loopback HTTP + SSE + RFC 6455 WebSocket server simulating `unleash-web` (Mandat 42).
+/// Verifies `x-aiguard-*` HMAC-SHA256 signature on EVERY request and persists files to `volume_dir`.
+struct LiveUnleashServer {
+    endpoint: String,
+    handle: JoinHandle<()>,
+}
+
+impl Drop for LiveUnleashServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+fn verify_incoming_signed_headers(
+    headers: &HashMap<String, String>,
+    hmac_key: &[u8],
+) -> Result<(String, String, u64), &'static str> {
+    // Ensure browser cookies were stripped by AI-Guard proxy.
+    if headers.contains_key("cookie") || headers.contains_key("authorization") {
+        return Err("browser_secret_header_leaked");
+    }
+    let tenant_raw = headers
+        .get("x-aiguard-tenant-id")
+        .ok_or("missing_tenant_id")?;
+    let owner = headers
+        .get("x-aiguard-owner-principal")
+        .ok_or("missing_owner")?;
+    let display = headers
+        .get("x-aiguard-owner-display-name")
+        .ok_or("missing_display_name")?;
+    let ws_raw = headers
+        .get("x-aiguard-workspace-id")
+        .ok_or("missing_workspace_id")?;
+    let gen_raw = headers
+        .get("x-aiguard-generation")
+        .ok_or("missing_generation")?;
+    let ts_raw = headers.get("x-aiguard-auth-ts").ok_or("missing_ts")?;
+    let sig = headers.get("x-aiguard-auth-sig").ok_or("missing_sig")?;
+
+    let tenant_id = Uuid::parse_str(tenant_raw).map_err(|_| "bad_tenant_uuid")?;
+    let workspace_id = Uuid::parse_str(ws_raw).map_err(|_| "bad_ws_uuid")?;
+    let generation: u64 = gen_raw.parse().map_err(|_| "bad_generation")?;
+    let ts_unix: i64 = ts_raw.parse().map_err(|_| "bad_ts")?;
+    if !verify_proxy_identity_signature(
+        hmac_key,
+        tenant_id,
+        owner,
+        display,
+        workspace_id,
+        generation,
+        ts_unix,
+        sig,
+    ) {
+        return Err("invalid_hmac_signature");
+    }
+    Ok((owner.clone(), display.clone(), generation))
+}
+
+fn spawn_live_unleash_server(
+    volume_dir: PathBuf,
+    hmac_key: Vec<u8>,
+) -> Result<LiveUnleashServer, PersistentWorkspaceBackendError> {
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| {
+        PersistentWorkspaceBackendError::new(format!("bind mock unleash-web: {e}"), true)
+    })?;
+    std_listener.set_nonblocking(true).map_err(|e| {
+        PersistentWorkspaceBackendError::new(format!("set_nonblocking failed: {e}"), true)
+    })?;
+    let addr = std_listener.local_addr().map_err(|e| {
+        PersistentWorkspaceBackendError::new(format!("local_addr failed: {e}"), true)
+    })?;
+    let listener = TcpListener::from_std(std_listener).map_err(|e| {
+        PersistentWorkspaceBackendError::new(format!("tokio listener failed: {e}"), true)
+    })?;
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let vol = volume_dir.clone();
+            let key = hmac_key.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut byte = [0u8; 1];
+                while buf.len() < 16_384 {
+                    match stream.read(&mut byte).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            buf.push(byte[0]);
+                            if buf.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let mut raw_headers = [httparse::EMPTY_HEADER; 48];
+                let mut req = httparse::Request::new(&mut raw_headers);
+                if !matches!(req.parse(&buf), Ok(httparse::Status::Complete(_))) {
+                    return;
+                }
+                let method = req.method.unwrap_or("GET").to_owned();
+                let path = req.path.unwrap_or("/").to_owned();
+                let mut headers = HashMap::new();
+                for h in req.headers {
+                    if let Ok(v) = std::str::from_utf8(h.value) {
+                        headers.insert(h.name.to_ascii_lowercase(), v.trim().to_owned());
+                    }
+                }
+                let content_len: usize = headers
+                    .get("content-length")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 && stream.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+
+                let verified = match verify_incoming_signed_headers(&headers, &key) {
+                    Ok(ok) => ok,
+                    Err(reason) => {
+                        let msg = format!(r#"{{"error":"{reason}"}}"#);
+                        let resp = format!(
+                            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            msg.len(),
+                            msg
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                };
+                let (owner, display, generation) = verified;
+
+                // 1. WebSocket upgrade `/ws`
+                if headers
+                    .get("upgrade")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+                    && let Some(ws_key) = headers.get("sec-websocket-key")
+                {
+                    let accept = derive_ws_accept(ws_key.as_bytes());
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    if stream.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let mut ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+                    while let Some(Ok(msg)) = ws.next().await {
+                        match msg {
+                            WsMessage::Text(txt) => {
+                                let reply = format!("echo:{txt}:owner={owner}:gen={generation}");
+                                if ws.send(WsMessage::Text(reply.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            WsMessage::Close(_) => break,
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
+
+                // 2. SSE stream `/sse`
+                if path == "/sse" {
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n";
+                    if stream.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    for i in 1..=100 {
+                        let ev = format!("data: tick-{i}-owner-{owner}\n\n");
+                        if stream.write_all(ev.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let _ = stream.flush().await;
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                    }
+                    return;
+                }
+
+                // 3. Persistent workspace file write `/api/write`
+                let state_file = vol.join("state.txt");
+                if method == "POST" && path == "/api/write" {
+                    let text = String::from_utf8_lossy(&body).to_string();
+                    let _ = fs::write(&state_file, text.as_bytes());
+                    let out = json!({
+                        "written": text,
+                        "owner": owner,
+                        "generation": generation,
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        out.len(),
+                        out
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                // 4. Default HTTP state read `/api/state` or `/`
+                let persisted = fs::read_to_string(&state_file).unwrap_or_default();
+                let out = json!({
+                    "service": "unleash-web",
+                    "path": path,
+                    "owner": owner,
+                    "display_name": display,
+                    "generation": generation,
+                    "persisted_state": persisted,
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    out.len(),
+                    out
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    Ok(LiveUnleashServer {
+        endpoint: format!("http://{addr}"),
+        handle,
+    })
+}
+
+/// Persistent backend using real on-disk workspace volumes + real loopback `unleash-web` servers.
+struct LoopbackPersistentWorkspaceBackend {
+    volumes_root: PathBuf,
+    running: Mutex<HashMap<Uuid, LiveUnleashServer>>,
+}
+
+impl LoopbackPersistentWorkspaceBackend {
+    fn new(volumes_root: PathBuf) -> Self {
+        fs::create_dir_all(&volumes_root).expect("create volumes_root");
+        Self {
+            volumes_root,
+            running: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn volume_dir(&self, volume_name: &str) -> PathBuf {
+        self.volumes_root.join(volume_name)
+    }
+}
+
+impl PersistentWorkspaceBackend for LoopbackPersistentWorkspaceBackend {
+    fn start_workspace(
+        &self,
+        record: &PersistentWorkspaceRecordV1,
+        proxy_hmac_key: &[u8],
+    ) -> Result<String, PersistentWorkspaceBackendError> {
+        let vol_dir = self.volume_dir(&record.volume_name);
+        fs::create_dir_all(&vol_dir).map_err(|e| {
+            PersistentWorkspaceBackendError::new(format!("create volume dir failed: {e}"), true)
+        })?;
+        let srv = spawn_live_unleash_server(vol_dir, proxy_hmac_key.to_vec())?;
+        let endpoint = srv.endpoint.clone();
+        self.running
+            .lock()
+            .expect("lock running")
+            .insert(record.workspace_id, srv);
+        Ok(endpoint)
+    }
+
+    fn pause_workspace(
+        &self,
+        record: &PersistentWorkspaceRecordV1,
+    ) -> Result<(), PersistentWorkspaceBackendError> {
+        // Drop live server while keeping volume_dir intact!
+        self.running
+            .lock()
+            .expect("lock running")
+            .remove(&record.workspace_id);
+        Ok(())
+    }
+
+    fn checkpoint_workspace(
+        &self,
+        record: &PersistentWorkspaceRecordV1,
+        output_path: &Path,
+    ) -> Result<(String, u64), PersistentWorkspaceBackendError> {
+        let vol_dir = self.volume_dir(&record.volume_name);
+        let file = fs::File::create(output_path).map_err(|e| {
+            PersistentWorkspaceBackendError::new(format!("create checkpoint tar.gz: {e}"), true)
+        })?;
+        let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        let mut tar = tar::Builder::new(enc);
+        tar.append_dir_all(".", &vol_dir).map_err(|e| {
+            PersistentWorkspaceBackendError::new(format!("tar workspace dir: {e}"), true)
+        })?;
+        let enc = tar
+            .into_inner()
+            .map_err(|e| PersistentWorkspaceBackendError::new(format!("finish tar: {e}"), true))?;
+        enc.finish()
+            .map_err(|e| PersistentWorkspaceBackendError::new(format!("finish gzip: {e}"), true))?;
+        let bytes = fs::read(output_path).map_err(|e| {
+            PersistentWorkspaceBackendError::new(format!("read checkpoint: {e}"), true)
+        })?;
+        let sha = hex::encode(Sha256::digest(&bytes));
+        Ok((sha, bytes.len() as u64))
+    }
+
+    fn kill_workspace(
+        &self,
+        record: &PersistentWorkspaceRecordV1,
+        remove_volume: bool,
+    ) -> Result<bool, PersistentWorkspaceBackendError> {
+        self.running
+            .lock()
+            .expect("lock running")
+            .remove(&record.workspace_id);
+        if remove_volume {
+            let vol_dir = self.volume_dir(&record.volume_name);
+            if vol_dir.exists() {
+                fs::remove_dir_all(&vol_dir).map_err(|e| {
+                    PersistentWorkspaceBackendError::new(format!("remove volume: {e}"), true)
+                })?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+struct TestGatewayHarness {
+    _temp: TempDir,
+    addr: SocketAddr,
+    tenant_id: Uuid,
+    installation_id: Uuid,
+    clock: Arc<ManualClock>,
+    service: Arc<AifmService>,
+    backend: Arc<LoopbackPersistentWorkspaceBackend>,
+    state: GatewayState,
+    server_task: JoinHandle<()>,
+}
+
+impl Drop for TestGatewayHarness {
+    fn drop(&mut self) {
+        self.server_task.abort();
+    }
+}
+
+async fn boot_test_gateway() -> TestGatewayHarness {
+    let temp = TempDir::new().expect("tempdir");
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let aifm_dir = temp.path().join("aifm_state");
+    fs::create_dir_all(&aifm_dir).expect("aifm_state");
+    fs::set_permissions(&aifm_dir, fs::Permissions::from_mode(0o700)).expect("chmod aifm_state");
+    let volumes_root = temp.path().join("volumes");
+
+    let tenant_id = Uuid::new_v4();
+    let installation_id = Uuid::new_v4();
+    let clock = ManualClock::new(BASE_NOW);
+    let initial_policy: Policy = serde_json::from_str(READINESS_POLICY_JSON).expect("policy");
+    let options = AifmServiceRuntimeOptions {
+        tenant_id,
+        installation_id,
+        max_active_missions: 8,
+        policy_freshness_window_seconds: 30,
+        watched_policy_file: None,
+        worker_service_account: "ai-guard-unleash-workspace-worker".into(),
+        workload_issuer: "https://issuer.local.invalid".into(),
+        projected_token_audience: "aifm-c12".into(),
+        projected_token_expiration_seconds: 600,
+        gvisor_runtime_class_name: Some("gvisor".into()),
+        gvisor_runtime_class_handler: Some("runsc".into()),
+        worker_mtls_secret_name: Some("unleash-worker-mtls".into()),
+        allowed_images: vec![AifmAllowedImageV1 {
+            image_digest: IMAGE_DIGEST.into(),
+            image_ref: IMAGE_REF.into(),
+        }],
+    };
+    let op_tok_path = temp.path().join("op.token");
+    fs::write(&op_tok_path, AIFM_OP_TOKEN).expect("write op token");
+    fs::set_permissions(&op_tok_path, fs::Permissions::from_mode(0o600)).expect("chmod op token");
+    let read_tok_path = temp.path().join("read.token");
+    fs::write(&read_tok_path, AIFM_READ_TOKEN).expect("write read token");
+    fs::set_permissions(&read_tok_path, fs::Permissions::from_mode(0o600))
+        .expect("chmod read token");
+
+    let credentials = vec![
+        AifmMachineCredentialConfig {
+            credential_id: "aifm-op".into(),
+            principal_id: Uuid::new_v4(),
+            tenant_id,
+            installation_id,
+            role: AifmMachineRole::MissionOperator,
+            token_file: op_tok_path,
+            mtls_allowed_identities: Vec::new(),
+        },
+        AifmMachineCredentialConfig {
+            credential_id: "aifm-read".into(),
+            principal_id: Uuid::new_v4(),
+            tenant_id,
+            installation_id,
+            role: AifmMachineRole::Read,
+            token_file: read_tok_path,
+            mtls_allowed_identities: Vec::new(),
+        },
+    ];
+    let (service, _policy_handle, redactor) = AifmService::new(
+        &aifm_dir,
+        options,
+        &credentials,
+        initial_policy.clone(),
+        READINESS_POLICY_JSON.as_bytes(),
+        Arc::new(NoopMissionBackend),
+        clock.clone(),
+        &Redactor::new(Vec::new()),
+    )
+    .expect("AifmService::new");
+    let backend = Arc::new(LoopbackPersistentWorkspaceBackend::new(volumes_root));
+    service
+        .attach_persistent_workspace_backend(backend.clone())
+        .expect("attach backend");
+
+    let db_path = temp.path().join("gateway.sqlite");
+    let store =
+        Store::open(&db_path, Redactor::new(Vec::new()), 10_000).expect("open gateway store");
+    let state = GatewayState::new(
+        Arc::new(store),
+        "runner-token-m41".into(),
+        "viewer-token-m41".into(),
+        initial_policy,
+        None,
+        Redactor::new(Vec::new()),
+    )
+    .with_aifm(service.clone(), redactor)
+    .expect("with_aifm");
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind gateway");
+    let addr = listener.local_addr().expect("local_addr");
+    let router = gateway_router(state.clone());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    TestGatewayHarness {
+        _temp: temp,
+        addr,
+        tenant_id,
+        installation_id,
+        clock,
+        service,
+        backend,
+        state,
+        server_task,
+    }
+}
+
+fn create_workspace_payload(owner: &str, display: &str, label: &str) -> Value {
+    json!({
+        "schema_version": PERSISTENT_WORKSPACE_SCHEMA_V1,
+        "owner_principal_id": owner,
+        "owner_display_name": display,
+        "label": label,
+        "image_digest": IMAGE_DIGEST,
+        "runtime_kind": "docker",
+        "resources": {
+            "cpu_millicores": 1000,
+            "memory_mib": 1024,
+            "storage_gib": 10,
+            "pids_limit": 256
+        },
+        "idle_sleep_secs": 1800,
+        "ttl_secs": 86400,
+        "c14_relay_config": {
+            "relay_url": "https://aifm-c14.ovpt-aifm.svc:8443/v1/relay",
+            "model_profile_id": "claude-sonnet-managed",
+            "mtls_secret_name": "unleash-worker-mtls",
+            "guardport_url": "https://ai-guard-interconnect.ai-guard.svc:8443",
+            "return_url": "https://hector.dev.ovpt.test/workspaces",
+            "internal_ui_port": 3000
+        }
+    })
+}
+
+fn extract_host_cookie_value(set_cookie: &str) -> String {
+    assert!(
+        set_cookie.starts_with(&format!("{UI_PROXY_COOKIE_NAME}=")),
+        "expected {UI_PROXY_COOKIE_NAME} cookie, got: {set_cookie}"
+    );
+    assert!(set_cookie.contains("Path=/"));
+    assert!(set_cookie.contains("Secure"));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Lax"));
+    set_cookie
+        .split(';')
+        .next()
+        .unwrap()
+        .split_once('=')
+        .unwrap()
+        .1
+        .to_owned()
+}
+
+/// Dial a real RFC 6455 WebSocket directly against the gateway's `/ui-proxy/workspaces/{id}/ws`
+/// endpoint with the given Cookie header, returning `(http_status, Option<WebSocketStream>)`.
+async fn dial_proxy_websocket(
+    addr: SocketAddr,
+    path: &str,
+    cookie: Option<&str>,
+) -> (u16, Option<WebSocketStream<TcpStream>>) {
+    let mut tcp = TcpStream::connect(addr).await.expect("connect gateway ws");
+    let ws_key = BASE64_STANDARD.encode(b"0123456789abcdef");
+    let expected_accept = derive_ws_accept(ws_key.as_bytes());
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: {ws_key}\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         x-aiguard-owner-principal: spoofed-ws-attacker\r\n"
+    );
+    if let Some(c) = cookie {
+        req.push_str(&format!("Cookie: {UI_PROXY_COOKIE_NAME}={c}\r\n"));
+    }
+    req.push_str("\r\n");
+    tcp.write_all(req.as_bytes()).await.expect("write ws req");
+    tcp.flush().await.expect("flush ws req");
+
+    let mut resp_buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while resp_buf.len() < 8192 {
+        let n = tcp.read(&mut byte).await.expect("read ws resp");
+        if n == 0 {
+            break;
+        }
+        resp_buf.push(byte[0]);
+        if resp_buf.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut parsed = httparse::Response::new(&mut headers);
+    parsed.parse(&resp_buf).expect("parse ws response");
+    let code = parsed.code.expect("ws response status");
+    if code != 101 {
+        return (code, None);
+    }
+    let accept_ok = parsed.headers.iter().any(|h| {
+        h.name.eq_ignore_ascii_case("sec-websocket-accept")
+            && std::str::from_utf8(h.value).ok().map(str::trim) == Some(expected_accept.as_str())
+    });
+    assert!(accept_ok, "gateway returned invalid Sec-WebSocket-Accept");
+    let ws = WebSocketStream::from_raw_socket(tcp, Role::Client, None).await;
+    (code, Some(ws))
+}
+
+#[tokio::test]
+async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let inst = gw.installation_id;
+
+    // 1. Create workspace
+    let create_resp = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&create_workspace_payload(
+            "alice@entreprise-a",
+            "Alice Martin",
+            "Audit Unleash Tâche X-Y",
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let created: Value = create_resp.json().await.unwrap();
+    let ws_id = created["workspace_id"].as_str().unwrap().to_owned();
+    let volume_name = created["volume_name"].as_str().unwrap().to_owned();
+    assert_eq!(created["state"], "PROVISIONING");
+    assert_eq!(created["generation"], 1);
+    assert_eq!(
+        created["ui_base_path"],
+        format!("/ui-proxy/workspaces/{ws_id}")
+    );
+
+    // 2. List & Get with owner header filter
+    let list_resp = client
+        .get(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces"
+        ))
+        .bearer_auth(AIFM_READ_TOKEN)
+        .header("x-aiguard-owner-principal", "alice@entreprise-a")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: Value = list_resp.json().await.unwrap();
+    assert_eq!(list_json["items"].as_array().unwrap().len(), 1);
+
+    // 3. Start workspace
+    let start_resp = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/start"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), StatusCode::OK);
+    let started: Value = start_resp.json().await.unwrap();
+    assert_eq!(started["state"], "RUNNING");
+    assert_eq!(started["generation"], 2);
+
+    // 4. Issue single-use UI ticket
+    let ticket_resp = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/ui-ticket"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({
+            "schema_version": PERSISTENT_WORKSPACE_SCHEMA_V1,
+            "owner_principal_id": "alice@entreprise-a",
+            "owner_display_name": "Alice Martin",
+            "ttl_seconds": 60
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ticket_resp.status(), StatusCode::CREATED);
+    let ticket_json: Value = ticket_resp.json().await.unwrap();
+    let ticket = ticket_json["ticket"].as_str().unwrap().to_owned();
+    assert_eq!(ticket.len(), 64);
+
+    // 5. Exchange ticket via GET (simulating Hector cross-site navigation!)
+    let exch_resp = client
+        .get(format!(
+            "{base}/ui-proxy/workspaces/{ws_id}/_auth/exchange?ticket={ticket}"
+        ))
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exch_resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        exch_resp
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("/ui-proxy/workspaces/{ws_id}/")
+    );
+    let set_cookie = exch_resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let cookie_gen2 = extract_host_cookie_value(set_cookie);
+
+    // 6. Authenticated HTTP GET with spoofed x-aiguard-* header (must be stripped & replaced!)
+    let http_resp = client
+        .get(format!("{base}/ui-proxy/workspaces/{ws_id}/api/state"))
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_gen2}"))
+        .header("x-aiguard-owner-principal", "spoofed-evil-admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_resp.status(), StatusCode::OK);
+    let csp = http_resp
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("connect-src 'self' ws: wss:"));
+    assert_eq!(
+        http_resp
+            .headers()
+            .get("x-frame-options")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "SAMEORIGIN"
+    );
+    let state_body: Value = http_resp.json().await.unwrap();
+    assert_eq!(state_body["owner"], "alice@entreprise-a");
+    assert_eq!(state_body["generation"], 2);
+
+    // 7. Write persistent file into /workspace via proxy
+    let write_resp = client
+        .post(format!("{base}/ui-proxy/workspaces/{ws_id}/api/write"))
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_gen2}"))
+        .body("persisted-artifact-v1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(write_resp.status(), StatusCode::OK);
+
+    // 8. Real bidirectional WebSocket through proxy (verifies signed headers & frames)
+    let (ws_code, ws_opt) = dial_proxy_websocket(
+        gw.addr,
+        &format!("/ui-proxy/workspaces/{ws_id}/ws"),
+        Some(&cookie_gen2),
+    )
+    .await;
+    assert_eq!(ws_code, 101);
+    let mut ws = ws_opt.expect("upgraded ws");
+    ws.send(WsMessage::Text("hello-unleash".into()))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("ws reply timeout")
+        .expect("ws stream open")
+        .expect("ws ok frame");
+    assert_eq!(
+        reply.into_text().unwrap().as_str(),
+        "echo:hello-unleash:owner=alice@entreprise-a:gen=2"
+    );
+
+    // 9. Pause workspace -> live WebSocket MUST close immediately with Policy (1008)
+    let pause_resp = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/pause"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({ "reason": "idle_sleep" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_resp.status(), StatusCode::OK);
+    let paused: Value = pause_resp.json().await.unwrap();
+    assert_eq!(paused["state"], "PAUSED");
+
+    let closed_frame = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("ws must close promptly on pause");
+    match closed_frame {
+        Some(Ok(WsMessage::Close(Some(frame)))) => {
+            assert_eq!(u16::from(frame.code), 1008);
+        }
+        None | Some(Ok(WsMessage::Close(None))) => {}
+        other => panic!("expected immediate Close frame on pause, got: {other:?}"),
+    }
+
+    // Old cookie MUST be rejected with 403 while paused
+    let paused_http = client
+        .get(format!("{base}/ui-proxy/workspaces/{ws_id}/api/state"))
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_gen2}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(paused_http.status(), StatusCode::FORBIDDEN);
+
+    // 10. Resume workspace -> volume persists, generation increments to 3, old cookie stays 403
+    let resume_resp = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/resume"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resume_resp.status(), StatusCode::OK);
+    let resumed: Value = resume_resp.json().await.unwrap();
+    assert_eq!(resumed["state"], "RUNNING");
+    assert_eq!(resumed["generation"], 3);
+
+    let stale_cookie_resp = client
+        .get(format!("{base}/ui-proxy/workspaces/{ws_id}/api/state"))
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_gen2}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_cookie_resp.status(), StatusCode::FORBIDDEN);
+
+    // Fresh ticket + POST exchange
+    let ticket2: Value = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/ui-ticket"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({
+            "schema_version": PERSISTENT_WORKSPACE_SCHEMA_V1,
+            "owner_principal_id": "alice@entreprise-a"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let post_exch = client
+        .post(format!("{base}/ui-proxy/workspaces/{ws_id}/_auth/exchange"))
+        .json(&json!({ "ticket": ticket2["ticket"].as_str().unwrap() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_exch.status(), StatusCode::OK);
+    let cookie_gen3 = extract_host_cookie_value(
+        post_exch
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    );
+
+    // Verify `/workspace/state.txt` survived pause -> resume intact!
+    let resumed_state: Value = client
+        .get(format!("{base}/ui-proxy/workspaces/{ws_id}/api/state"))
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_gen3}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resumed_state["persisted_state"], "persisted-artifact-v1");
+    assert_eq!(resumed_state["generation"], 3);
+
+    // 11. Checkpoint workspace -> verified .tar.gz SHA-256 + chained audit_seq
+    let ckpt_resp = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/checkpoint"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ckpt_resp.status(), StatusCode::OK);
+    let ckpt: Value = ckpt_resp.json().await.unwrap();
+    assert_eq!(ckpt["sha256"].as_str().unwrap().len(), 64);
+    assert!(ckpt["size_bytes"].as_u64().unwrap() > 0);
+    assert!(ckpt["audit_seq"].as_i64().unwrap() > 0);
+
+    // 12. Open live WebSocket + live SSE stream, then fire Kill-Switch (`remove_volume: false`)
+    let (ws2_code, ws2_opt) = dial_proxy_websocket(
+        gw.addr,
+        &format!("/ui-proxy/workspaces/{ws_id}/ws"),
+        Some(&cookie_gen3),
+    )
+    .await;
+    assert_eq!(ws2_code, 101);
+    let mut ws2 = ws2_opt.expect("ws2");
+    ws2.send(WsMessage::Text("before-kill".into()))
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws2.next())
+        .await
+        .unwrap();
+
+    let sse_resp = client
+        .get(format!("{base}/ui-proxy/workspaces/{ws_id}/sse"))
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_gen3}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse_stream = sse_resp.bytes_stream();
+    let first_sse = tokio::time::timeout(Duration::from_secs(2), sse_stream.next())
+        .await
+        .expect("first sse tick")
+        .expect("sse open")
+        .expect("sse bytes");
+    assert!(String::from_utf8_lossy(&first_sse).contains("tick-1-owner-alice@entreprise-a"));
+
+    // Fire Kill-Switch (keep volume)
+    let kill_resp = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/kill"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({ "reason": "security_incident", "remove_volume": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kill_resp.status(), StatusCode::OK);
+    let killed: Value = kill_resp.json().await.unwrap();
+    assert_eq!(killed["state"], "KILLED");
+    assert_eq!(killed["volume_removed"], false);
+    assert!(killed["ui_sessions_revoked"].as_u64().unwrap() >= 1);
+    assert!(gw.backend.volume_dir(&volume_name).exists());
+
+    // Live WebSocket closes immediately with Policy (1008)
+    let ws2_end = tokio::time::timeout(Duration::from_secs(3), ws2.next())
+        .await
+        .expect("ws2 must terminate immediately on kill-switch");
+    match ws2_end {
+        Some(Ok(WsMessage::Close(Some(frame)))) => assert_eq!(u16::from(frame.code), 1008),
+        None | Some(Ok(WsMessage::Close(None))) => {}
+        other => panic!("expected immediate Close on kill-switch, got: {other:?}"),
+    }
+
+    // Live SSE stream terminates promptly (without waiting 4s for 100 ticks)
+    let sse_ended = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(_)) = sse_stream.next().await {}
+    })
+    .await;
+    assert!(
+        sse_ended.is_ok(),
+        "SSE stream must terminate immediately on kill-switch"
+    );
+
+    // Subsequent HTTP & WS access returns 403 Forbidden
+    let post_kill_http = client
+        .get(format!("{base}/ui-proxy/workspaces/{ws_id}/api/state"))
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_gen3}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_kill_http.status(), StatusCode::FORBIDDEN);
+    let (post_kill_ws, _) = dial_proxy_websocket(
+        gw.addr,
+        &format!("/ui-proxy/workspaces/{ws_id}/ws"),
+        Some(&cookie_gen3),
+    )
+    .await;
+    assert_eq!(post_kill_ws, 403);
+
+    // 13. DELETE with `remove_volume: true` deletes the volume on disk
+    let del_resp = client
+        .delete(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({ "reason": "cleanup", "remove_volume": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+    let deleted: Value = del_resp.json().await.unwrap();
+    assert_eq!(deleted["volume_removed"], true);
+    assert!(!gw.backend.volume_dir(&volume_name).exists());
+
+    // 14. Verify full AIFM audit chain integrity
+    assert!(gw.service.store().verify_audit_chain().is_ok());
+}
+
+#[tokio::test]
+async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let inst = gw.installation_id;
+
+    // Create & start Alice's workspace A and Bob's workspace B (same tenant!)
+    let ws_a: Value = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&create_workspace_payload("alice", "Alice", "WS Alice"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_a_id = ws_a["workspace_id"].as_str().unwrap().to_owned();
+    let ws_b: Value = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&create_workspace_payload("bob", "Bob", "WS Bob"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_b_id = ws_b["workspace_id"].as_str().unwrap().to_owned();
+
+    for id in [&ws_a_id, &ws_b_id] {
+        let r = client
+            .post(format!(
+                "{base}/api/v1/installations/{inst}/persistent-workspaces/{id}/start"
+            ))
+            .bearer_auth(AIFM_OP_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    // Red-Team 1: Missing cookie on HTTP and WebSocket -> 401 Unauthorized
+    assert_eq!(
+        client
+            .get(format!("{base}/ui-proxy/workspaces/{ws_a_id}/api/state"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let (ws_no_cookie, _) =
+        dial_proxy_websocket(gw.addr, &format!("/ui-proxy/workspaces/{ws_a_id}/ws"), None).await;
+    assert_eq!(ws_no_cookie, 401);
+
+    // Red-Team 2: Forged cookie -> 401 Unauthorized
+    assert_eq!(
+        client
+            .get(format!("{base}/ui-proxy/workspaces/{ws_a_id}/api/state"))
+            .header(
+                "cookie",
+                format!("{UI_PROXY_COOKIE_NAME}=forged-token-0000")
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Red-Team 3: Cross-owner UI ticket request -> 403 Forbidden
+    assert_eq!(
+        client
+            .post(format!(
+                "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_a_id}/ui-ticket"
+            ))
+            .bearer_auth(AIFM_OP_TOKEN)
+            .json(&json!({
+                "schema_version": PERSISTENT_WORKSPACE_SCHEMA_V1,
+                "owner_principal_id": "bob"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Red-Team 4: Cross-owner inspect with owner header -> 403 Forbidden
+    assert_eq!(
+        client
+            .get(format!(
+                "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_a_id}"
+            ))
+            .bearer_auth(AIFM_READ_TOKEN)
+            .header("x-aiguard-owner-principal", "bob")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Red-Team 5: Read role attempting mutation -> 403 Forbidden
+    assert_eq!(
+        client
+            .post(format!(
+                "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_a_id}/kill"
+            ))
+            .bearer_auth(AIFM_READ_TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Red-Team 6: Cross-tenant create & unallowlisted image -> 403 Forbidden
+    let mut bad_tenant = create_workspace_payload("alice", "Alice", "Bad Tenant");
+    bad_tenant["tenant_id"] = json!(Uuid::new_v4());
+    assert_eq!(
+        client
+            .post(format!(
+                "{base}/api/v1/installations/{inst}/persistent-workspaces"
+            ))
+            .bearer_auth(AIFM_OP_TOKEN)
+            .json(&bad_tenant)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let mut bad_image = create_workspace_payload("alice", "Alice", "Bad Image");
+    bad_image["image_digest"] =
+        json!("sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    assert_eq!(
+        client
+            .post(format!(
+                "{base}/api/v1/installations/{inst}/persistent-workspaces"
+            ))
+            .bearer_auth(AIFM_OP_TOKEN)
+            .json(&bad_image)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Red-Team 7: Valid session for Bob (WS B) attempting IDOR on Alice's WS A -> 403 Forbidden!
+    let bob_ticket: Value = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_b_id}/ui-ticket"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({
+            "schema_version": PERSISTENT_WORKSPACE_SCHEMA_V1,
+            "owner_principal_id": "bob"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_raw_ticket = bob_ticket["ticket"].as_str().unwrap();
+
+    // Ticket for WS B presented on WS A exchange -> 403 Forbidden
+    assert_eq!(
+        client
+            .post(format!(
+                "{base}/ui-proxy/workspaces/{ws_a_id}/_auth/exchange"
+            ))
+            .json(&json!({ "ticket": bob_raw_ticket }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Exchange Bob's ticket on WS B -> 200 OK
+    let bob_exch = client
+        .post(format!(
+            "{base}/ui-proxy/workspaces/{ws_b_id}/_auth/exchange"
+        ))
+        .json(&json!({ "ticket": bob_raw_ticket }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_exch.status(), StatusCode::OK);
+    let bob_cookie = extract_host_cookie_value(
+        bob_exch
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    );
+
+    // Red-Team 8: Ticket replay -> 401 Unauthorized
+    assert_eq!(
+        client
+            .post(format!(
+                "{base}/ui-proxy/workspaces/{ws_b_id}/_auth/exchange"
+            ))
+            .json(&json!({ "ticket": bob_raw_ticket }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Bob's valid cookie trying to access Alice's WS A (HTTP + WS) -> 403 Forbidden (zero IDOR!)
+    assert_eq!(
+        client
+            .get(format!("{base}/ui-proxy/workspaces/{ws_a_id}/api/state"))
+            .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={bob_cookie}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let (idor_ws, _) = dial_proxy_websocket(
+        gw.addr,
+        &format!("/ui-proxy/workspaces/{ws_a_id}/ws"),
+        Some(&bob_cookie),
+    )
+    .await;
+    assert_eq!(idor_ws, 403);
+
+    // Red-Team 9: Expired ticket -> 401 Unauthorized
+    let exp_ticket: Value = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_a_id}/ui-ticket"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({
+            "schema_version": PERSISTENT_WORKSPACE_SCHEMA_V1,
+            "owner_principal_id": "alice",
+            "ttl_seconds": 15
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    gw.clock.advance(20);
+    assert_eq!(
+        client
+            .post(format!(
+                "{base}/ui-proxy/workspaces/{ws_a_id}/_auth/exchange"
+            ))
+            .json(&json!({ "ticket": exp_ticket["ticket"].as_str().unwrap() }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Red-Team 10: Tenant-wide GuardPort Kill-Switch cuts Bob's live WebSocket & returns 403!
+    let (bob_ws_code, bob_ws_opt) = dial_proxy_websocket(
+        gw.addr,
+        &format!("/ui-proxy/workspaces/{ws_b_id}/ws"),
+        Some(&bob_cookie),
+    )
+    .await;
+    assert_eq!(bob_ws_code, 101);
+    let mut bob_ws = bob_ws_opt.expect("bob ws");
+
+    let _ = gw.state.kill_switch().activate(KillSwitchRecord {
+        revocation_id: "rev_tenant_m41".into(),
+        scope: KillSwitchScope::Tenant {
+            tenant_id: gw.tenant_id.to_string(),
+        },
+        reason: "tenant_compromised".into(),
+        actor_id: "security-admin".into(),
+        revoked_at_ms: BASE_NOW * 1000,
+    });
+    let cut = tokio::time::timeout(Duration::from_secs(3), bob_ws.next())
+        .await
+        .expect("tenant kill-switch must close ws immediately");
+    match cut {
+        Some(Ok(WsMessage::Close(Some(frame)))) => assert_eq!(u16::from(frame.code), 1008),
+        None | Some(Ok(WsMessage::Close(None))) => {}
+        other => panic!("expected immediate Close on tenant kill-switch, got: {other:?}"),
+    }
+    assert_eq!(
+        client
+            .get(format!("{base}/ui-proxy/workspaces/{ws_b_id}/api/state"))
+            .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={bob_cookie}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Red-Team 11: Confinement & Zero-Secret Audit (Docker argv + Kubernetes manifests)
+    let record: PersistentWorkspaceRecordV1 = serde_json::from_value(ws_a).unwrap();
+    let docker_args = build_docker_run_args(
+        &record,
+        "aiguard-ws-internal",
+        Some(Path::new("/run/aiguard/ws.key")),
+        Some("aiguard-mtls-vol"),
+    )
+    .expect("docker args");
+    assert!(docker_args.contains(&"--pull=never".to_owned()));
+    assert!(docker_args.contains(&"--read-only".to_owned()));
+    assert!(docker_args.contains(&"--cap-drop=ALL".to_owned()));
+    assert!(docker_args.contains(&"--security-opt=no-new-privileges:true".to_owned()));
+    assert!(docker_args.contains(&"1000:1000".to_owned()));
+    assert!(
+        !docker_args
+            .iter()
+            .any(|a| a == "-p" || a.starts_with("--publish"))
+    );
+    let joined_args = docker_args.join(" ");
+    for forbidden in [
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GOOGLE_API_KEY",
+    ] {
+        assert!(
+            !joined_args.contains(forbidden),
+            "Zero-Secret violated: {forbidden}"
+        );
+    }
+
+    let pvc = build_kubernetes_workspace_pvc("ai-guard", &record, "local-path");
+    assert_eq!(pvc["spec"]["accessModes"][0], "ReadWriteOncePod");
+
+    let netpol = build_kubernetes_workspace_network_policy("ai-guard", &record);
+    assert_eq!(
+        netpol["spec"]["ingress"][0]["from"][0]["podSelector"]["matchLabels"]["app"],
+        "gateway"
+    );
+    assert_eq!(netpol["spec"]["egress"][0]["ports"][0]["port"], 8443);
+    assert_eq!(
+        netpol["spec"]["egress"][1]["to"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+        "ovpt-aifm"
+    );
+
+    let pod = build_kubernetes_workspace_pod(
+        "ai-guard",
+        &record,
+        "ai-guard-unleash-workspace-worker",
+        "gvisor",
+        Some("unleash-worker-mtls"),
+        "ws-hmac-secret",
+    )
+    .expect("k8s pod");
+    assert_eq!(pod["spec"]["automountServiceAccountToken"], false);
+    assert_eq!(pod["spec"]["runtimeClassName"], "gvisor");
+    assert_eq!(pod["spec"]["securityContext"]["runAsNonRoot"], true);
+    assert_eq!(
+        pod["spec"]["containers"][0]["securityContext"]["readOnlyRootFilesystem"],
+        true
+    );
+    assert_eq!(
+        pod["spec"]["containers"][0]["securityContext"]["allowPrivilegeEscalation"],
+        false
+    );
+    assert_eq!(
+        pod["spec"]["containers"][0]["securityContext"]["capabilities"]["drop"][0],
+        "ALL"
+    );
+    // Unqualified runtimeClass (`runc`) MUST be refused fail-closed!
+    assert!(
+        build_kubernetes_workspace_pod(
+            "ai-guard",
+            &record,
+            "ai-guard-unleash-workspace-worker",
+            "runc",
+            None,
+            "ws-hmac-secret",
+        )
+        .is_err()
+    );
+
+    // Red-Team 12: Mode 1 Standalone (without with_aifm) returns opaque 404 on both surfaces!
+    let standalone_dir = TempDir::new().unwrap();
+    fs::set_permissions(standalone_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let standalone_store = Store::open(
+        &standalone_dir.path().join("s.sqlite"),
+        Redactor::new(Vec::new()),
+        10_000,
+    )
+    .unwrap();
+    let standalone_policy: Policy = serde_json::from_str(READINESS_POLICY_JSON).unwrap();
+    let standalone_state = GatewayState::new(
+        Arc::new(standalone_store),
+        "r".into(),
+        "v".into(),
+        standalone_policy,
+        None,
+        Redactor::new(Vec::new()),
+    );
+    let sl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let saddr = sl.local_addr().unwrap();
+    let stask = tokio::spawn(async move {
+        let _ = axum::serve(sl, gateway_router(standalone_state)).await;
+    });
+    assert_eq!(
+        client
+            .get(format!(
+                "http://{saddr}/api/v1/installations/{inst}/persistent-workspaces"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client
+            .get(format!("http://{saddr}/ui-proxy/workspaces/{ws_a_id}/"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    stask.abort();
+}
+
+#[test]
+fn m41_docker_backend_refuses_non_internal_network_fail_closed() {
+    // Runs against real local Docker daemon when available: verifies fail-closed refusal on bridge network.
+    let Ok(docker_info) = std::process::Command::new("docker")
+        .args(["info", "--format", "{{.ServerVersion}}"])
+        .output()
+    else {
+        return;
+    };
+    if !docker_info.status.success() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let backend = DockerPersistentWorkspaceBackend::new(
+        PathBuf::from("docker"),
+        "bridge".to_owned(),
+        tmp.path().join("keys"),
+        None,
+    );
+    let ws_id = Uuid::new_v4();
+    let record = PersistentWorkspaceRecordV1 {
+        schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.into(),
+        workspace_id: ws_id,
+        installation_id: Uuid::new_v4(),
+        tenant_id: Uuid::new_v4(),
+        owner_principal_id: "alice".into(),
+        owner_display_name: "Alice".into(),
+        label: "Bridge Rejection Probe".into(),
+        state: agentsandbox::aifm::PersistentWorkspaceStateV1::Provisioning,
+        generation: 1,
+        runtime_kind: agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Docker,
+        image_digest: IMAGE_DIGEST.into(),
+        image_ref: IMAGE_REF.into(),
+        volume_name: "aig-pw-test-bridge".into(),
+        workload_name: "aig-pw-ws-testbridge".into(),
+        internal_ui_endpoint: None,
+        ui_base_path: format!("/ui-proxy/workspaces/{ws_id}"),
+        resources: Default::default(),
+        idle_sleep_secs: 1800,
+        ttl_secs: 86400,
+        c14_relay_config: agentsandbox::aifm::PersistentWorkspaceC14RelayConfigV1 {
+            relay_url: "https://aifm-c14.local:8443/v1/relay".into(),
+            model_profile_id: "default".into(),
+            mtls_secret_name: None,
+            guardport_url: "https://guardport.local:8443".into(),
+            return_url: None,
+            internal_ui_port: 3000,
+        },
+        latest_checkpoint_sha256: None,
+        latest_checkpoint_bytes: None,
+        storage_bytes_used: 0,
+        created_at: BASE_NOW,
+        updated_at: BASE_NOW,
+        last_active_at: BASE_NOW,
+        expires_at: BASE_NOW + 86400,
+        killed_at: None,
+        kill_reason: None,
+    };
+    let err = backend
+        .start_workspace(&record, &[0x42u8; 32])
+        .expect_err("bridge network MUST be refused fail-closed");
+    assert!(
+        err.message.contains("not --internal"),
+        "unexpected error: {err}"
+    );
+}

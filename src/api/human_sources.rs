@@ -2724,6 +2724,12 @@ pub(super) async fn route_gate(
         }
         return next.run(request).await;
     }
+    if ui_proxy::is_ui_proxy_template(template) {
+        if state.aifm.is_none() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        return next.run(request).await;
+    }
     if guard_v1::is_guard_v1_template(template, state.guard_v1.path_prefix()) {
         if !state.guard_v1.explicit_enabled() {
             return StatusCode::NOT_FOUND.into_response();
@@ -2734,6 +2740,9 @@ pub(super) async fn route_gate(
         if state.persistent_sessions.is_none() {
             return StatusCode::NOT_FOUND.into_response();
         }
+        return next.run(request).await;
+    }
+    if human::persistent_workspaces::is_persistent_workspace_human_template(template) {
         return next.run(request).await;
     }
     let Some((_, methods)) = REGISTERED_ROUTES.iter().find(|(path, _)| *path == template) else {

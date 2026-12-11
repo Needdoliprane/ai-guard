@@ -1,0 +1,60 @@
+# Zero-Trust baseline NetworkPolicy for Persistent Unleash Workspaces (Mandat 41).
+# - No host port or direct Ingress is ever allowed.
+# - Ingress ONLY from `ai-guard` namespace `app: gateway` on unleash-web port 3000.
+# - Egress ONLY to:
+#     1) `ai-guard` `app: gateway` TCP 8443 (GuardPort v1.1 mTLS),
+#     2) `ovpt-aifm` TCP 8443 (C14 LLM Relay mTLS),
+#     3) `kube-system` UDP/TCP 53 (CoreDNS).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-guard-persistent-unleash-workspaces
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: persistent-unleash-workspace
+spec:
+  podSelector:
+    matchLabels:
+      ai-guard.ovpt.io/component: persistent-unleash-workspace
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ai-guard
+          podSelector:
+            matchLabels:
+              app: gateway
+      ports:
+        - protocol: TCP
+          port: 3000
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ai-guard
+          podSelector:
+            matchLabels:
+              app: gateway
+      ports:
+        - protocol: TCP
+          port: 8443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ovpt-aifm
+      ports:
+        - protocol: TCP
+          port: 8443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

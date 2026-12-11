@@ -94,6 +94,7 @@ mod relay;
 mod relay_admission;
 mod store_io;
 mod supervision;
+mod ui_proxy;
 mod workload;
 pub(crate) use auth::AuthenticatedControlRecoveryV2;
 pub use auth::GatewayControlRecoveryRetirementV2;
@@ -1215,15 +1216,19 @@ async fn gateway_security_headers(
         // A disabled machine API has an opaque fallback, including browser requests.
         // A mounted GuardPort prefix inside the installations namespace is an active route.
         if (!state.guard_v1.explicit_enabled() && within("/v1"))
-            || (state.aifm.is_none() && within("/api/v1/installations"))
+            || (state.aifm.is_none()
+                && (within("/api/v1/installations") || within("/ui-proxy/workspaces")))
         {
             return apply_security_headers(StatusCode::NOT_FOUND.into_response());
         }
     }
     let configured = state.oidc.as_ref();
-    let callback = configured.is_some()
-        && request.method() == "GET"
-        && request.uri().path() == "/auth/oidc/callback";
+    let ui_proxy_exchange = state.aifm.is_some()
+        && ui_proxy::is_ui_proxy_exchange_navigation(request.method(), request.uri().path());
+    let callback = ui_proxy_exchange
+        || (configured.is_some()
+            && request.method() == "GET"
+            && request.uri().path() == "/auth/oidc/callback");
     let trusted_origin = configured.is_some_and(|oidc| {
         (oidc::browser_post(request.method(), request.uri().path())
             || browser_api_path(request.uri().path()))
@@ -1339,7 +1344,15 @@ async fn security_headers_inner(
     {
         return reject(StatusCode::FORBIDDEN, "Requête cross-site refusée.");
     }
-    apply_security_headers(next.run(request).await)
+    let is_ui_proxy = ui_proxy::is_ui_proxy_path(request.uri().path());
+    let response = next.run(request).await;
+    if is_ui_proxy
+        && (response.status() == StatusCode::SWITCHING_PROTOCOLS
+            || response.headers().contains_key("content-security-policy"))
+    {
+        return response;
+    }
+    apply_security_headers(response)
 }
 
 /// [`crate::persistent_session::PersistentRevocationSource`] backed by a live [`GatewayState`],
@@ -1501,6 +1514,9 @@ fn gateway_base_router(state: GatewayState) -> Router {
         .nest("/auth/oidc", oidc::routes())
         .nest(API_PREFIX, v1_routes)
         .nest("/api", routes);
+    if state.aifm.is_some() {
+        router = router.merge(ui_proxy::routes());
+    }
     if state.owned_human.is_none() || state.guard_v1.explicit_enabled() {
         router = router.merge(guard_v1::routes());
         if let Some(prefix) = state.guard_v1.path_prefix() {
@@ -2541,7 +2557,13 @@ fn dashboard_router_with_bounds(
             .route(
                 human_sources::HUMAN_POLICY_EXPLAIN_PATH,
                 post(dashboard_proxy),
-            );
+            )
+            .route(HUMAN_PERSISTENT_WORKSPACES_PATH, get(dashboard_proxy))
+            .route(
+                HUMAN_PERSISTENT_WORKSPACE_PAUSE_ROUTE,
+                post(dashboard_proxy),
+            )
+            .route(HUMAN_PERSISTENT_WORKSPACE_KILL_ROUTE, post(dashboard_proxy));
         if persistent_sessions_enabled {
             owned_router
                 .route(
@@ -2918,6 +2940,11 @@ const HUMAN_PERSISTENT_SESSION_STOP_ROUTE: &str =
     "/api/v1/human/persistent-sessions/{session_id}/stop";
 const HUMAN_PERSISTENT_SESSION_REVOKE_ROUTE: &str =
     "/api/v1/human/persistent-sessions/{session_id}/revoke";
+const HUMAN_PERSISTENT_WORKSPACES_PATH: &str = "/api/v1/human/persistent-workspaces";
+const HUMAN_PERSISTENT_WORKSPACE_PAUSE_ROUTE: &str =
+    "/api/v1/human/persistent-workspaces/{workspace_id}/pause";
+const HUMAN_PERSISTENT_WORKSPACE_KILL_ROUTE: &str =
+    "/api/v1/human/persistent-workspaces/{workspace_id}/kill";
 
 #[derive(Clone, Copy)]
 enum DashboardPersistentSessionChange {
@@ -3008,6 +3035,7 @@ enum DashboardHumanChange<'a> {
     PolicySimulate,
     PolicyExplain,
     PersistentSession(DashboardPersistentSessionChange),
+    PersistentWorkspaceControl,
 }
 
 async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> ApiResult<Response> {
@@ -3054,6 +3082,18 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
                 return Err(human::persistent_sessions::invalid_persistent_session_request());
             }
             DashboardHumanChange::PersistentSession(ps_change)
+        } else if path
+            .strip_prefix("/api/v1/human/persistent-workspaces/")
+            .and_then(|tail| tail.split_once('/'))
+            .is_some_and(|(id, action)| {
+                uuid::Uuid::parse_str(id).is_ok_and(|u| !u.is_nil() && u.to_string() == id)
+                    && matches!(action, "pause" | "kill")
+            })
+        {
+            if request.uri().query().is_some() {
+                return Err(human::invalid_request());
+            }
+            DashboardHumanChange::PersistentWorkspaceControl
         } else if path == human_sources::HUMAN_POLICY_SIMULATE_PATH {
             if request.uri().query().is_some() {
                 return Err(human::policy_tools::invalid_policy_tool_request());
@@ -3109,6 +3149,7 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
             "/api/v1/human/admin/quota",
             "/api/v1/human/admin/usage",
             HUMAN_PERSISTENT_SESSIONS_PATH,
+            HUMAN_PERSISTENT_WORKSPACES_PATH,
         ]
         .contains(&path);
         let allowed = request.method() == "GET"
@@ -3214,7 +3255,8 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
             | DashboardHumanChange::EgressPolicy
             | DashboardHumanChange::PolicySimulate
             | DashboardHumanChange::PolicyExplain
-            | DashboardHumanChange::PersistentSession(_),
+            | DashboardHumanChange::PersistentSession(_)
+            | DashboardHumanChange::PersistentWorkspaceControl,
         ) => {
             // The exact admitted path; a query was refused before admission.
             url.set_path(path);
@@ -3381,6 +3423,24 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
                     (axum::body::Bytes::new(), json)
                 }
             },
+            DashboardHumanChange::PersistentWorkspaceControl => {
+                let has_ct = request.headers().contains_key(header::CONTENT_TYPE);
+                if has_ct {
+                    dashboard_json_change_body(request, 4 * 1024, human::invalid_request).await?
+                } else {
+                    let raw = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        axum::body::to_bytes(request.into_body(), 4 * 1024),
+                    )
+                    .await
+                    .map_err(|_| human::invalid_request())?
+                    .map_err(|_| human::invalid_request())?;
+                    if !raw.is_empty() {
+                        return Err(human::invalid_request());
+                    }
+                    (axum::body::Bytes::from_static(b"{}"), json)
+                }
+            }
         };
         // Forward the exact change and its operation ID. The gateway rechecks
         // the bearer, selected context, stored subject and current authority.
@@ -3613,6 +3673,7 @@ fn human_dashboard_path(path: &str) -> bool {
         "/api/human/capabilities",
         "/api/human/egress/policies",
         "/api/human/persistent-sessions",
+        "/api/human/persistent-workspaces",
         "/api/human/export",
         "/api/human/stream",
     ]

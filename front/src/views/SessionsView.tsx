@@ -9,6 +9,7 @@ import {
   Link2,
   MessageSquare,
   OctagonX,
+  Pause,
   Play,
   Plus,
   RefreshCw,
@@ -29,6 +30,10 @@ import type {
   PersistentSessionExecResultV1,
   PersistentSessionRecordV1,
 } from "../persistent-sessions-model.ts";
+import {
+  formatWorkspaceResourcesSummary,
+  type PersistentWorkspaceRecordV1,
+} from "../persistent-workspaces-model.ts";
 import { can } from "../access-model.ts";
 import {
   SESSION_PREPARE_TTL_MS,
@@ -88,6 +93,25 @@ function persistentStateTone(state: PersistentSessionRecordV1["state"]): BadgeTo
   if (state === "revoked" || state === "failed") return "rose";
   if (state === "stopping" || state === "expired") return "amber";
   return "neutral";
+}
+
+function persistentWorkspaceStateTone(state: PersistentWorkspaceRecordV1["state"]): BadgeTone {
+  if (state === "RUNNING") return "emerald";
+  if (state === "PAUSED" || state === "STOPPED") return "indigo";
+  if (state === "KILLED" || state === "ERROR") return "rose";
+  return "amber";
+}
+
+function persistentWorkspaceStateLabel(state: PersistentWorkspaceRecordV1["state"], locale: "fr" | "en"): string {
+  const labels: Record<PersistentWorkspaceRecordV1["state"], { fr: string; en: string }> = {
+    PROVISIONING: { fr: "Préparation", en: "Provisioning" },
+    RUNNING: { fr: "Actif", en: "Running" },
+    PAUSED: { fr: "En veille", en: "Paused" },
+    STOPPED: { fr: "Arrêté", en: "Stopped" },
+    KILLED: { fr: "Révoqué (Kill-Switch)", en: "Killed" },
+    ERROR: { fr: "Erreur", en: "Error" },
+  };
+  return labels[state][locale];
 }
 
 function workerTone(state: HumanWorker["state"]): BadgeTone {
@@ -163,6 +187,13 @@ export function SessionsView({
   const [psRevokeReason, setPsRevokeReason] = useState("");
   const [psSearch, setPsSearch] = useState("");
 
+  // Mode 2 Persistent Unleash Workspaces state (Mandat 41)
+  const [unleashWorkspaces, setUnleashWorkspaces] = useState<PersistentWorkspaceRecordV1[]>([]);
+  const [wsBusyId, setWsBusyId] = useState<string | null>(null);
+  const [wsKillTarget, setWsKillTarget] = useState<PersistentWorkspaceRecordV1 | null>(null);
+  const [wsKillReason, setWsKillReason] = useState("");
+  const [wsKillRemoveVolume, setWsKillRemoveVolume] = useState(false);
+
   // Targets & Nominative Launch Journey state
   const [targets, setTargets] = useState<SessionLaunchTarget[]>([]);
   const [targetsLoading, setTargetsLoading] = useState(false);
@@ -224,13 +255,14 @@ export function SessionsView({
     if (offers.prepare && context.mode === "personal") setTargetsLoading(true);
     if (persistentEnabled) setPsLoading(true);
 
-    const [targetsRes, resourcesRes, workersRes, psRes] = await Promise.allSettled([
+    const [targetsRes, resourcesRes, workersRes, psRes, wsRes] = await Promise.allSettled([
       offers.prepare && context.mode === "personal"
         ? api.sessionTargets(null, controller.signal)
         : Promise.resolve(null),
       api.resources(null, controller.signal, 50),
       canWorkers ? api.workers(null, controller.signal, 50) : Promise.resolve(null),
       persistentEnabled ? api.persistentSessions(controller.signal) : Promise.resolve(null),
+      api.listPersistentWorkspaces(controller.signal),
     ]);
 
     if (controller.signal.aborted) return;
@@ -262,6 +294,11 @@ export function SessionsView({
         setPersistentSessions([]);
       }
     }
+    if (wsRes.status === "fulfilled" && wsRes.value) {
+      setUnleashWorkspaces(wsRes.value);
+    } else if (wsRes.status === "rejected" && !(wsRes.reason instanceof HumanSuperseded)) {
+      setUnleashWorkspaces([]);
+    }
     setTargetsLoading(false);
     setSessionsLoading(false);
     setPsLoading(false);
@@ -271,6 +308,52 @@ export function SessionsView({
     void loadTargetsAndSessions();
     return () => abortRef.current?.abort();
   }, [loadTargetsAndSessions, refreshSignal]);
+
+  const handleWorkspacePause = async (ws: PersistentWorkspaceRecordV1) => {
+    setWsBusyId(ws.workspace_id);
+    try {
+      await api.pausePersistentWorkspace(ws.workspace_id, "dashboard_pause");
+      toast.success(
+        locale === "fr"
+          ? `Workspace « ${ws.label} » mis en veille (volume préservé).`
+          : `Workspace "${ws.label}" paused (volume preserved).`,
+      );
+      await loadTargetsAndSessions();
+    } catch (err) {
+      if (!(err instanceof HumanSuperseded)) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setWsBusyId(null);
+    }
+  };
+
+  const handleWorkspaceKillConfirm = async () => {
+    if (!wsKillTarget) return;
+    setWsBusyId(wsKillTarget.workspace_id);
+    try {
+      const resp = await api.killPersistentWorkspace(
+        wsKillTarget.workspace_id,
+        wsKillReason || "dashboard_kill_switch",
+        wsKillRemoveVolume,
+      );
+      toast.success(
+        locale === "fr"
+          ? `Kill-Switch activé sur « ${wsKillTarget.label} » (${resp.ui_sessions_revoked} session(s) UI révoquée(s)).`
+          : `Kill-Switch activated on "${wsKillTarget.label}" (${resp.ui_sessions_revoked} UI session(s) revoked).`,
+      );
+      setWsKillTarget(null);
+      setWsKillReason("");
+      setWsKillRemoveVolume(false);
+      await loadTargetsAndSessions();
+    } catch (err) {
+      if (!(err instanceof HumanSuperseded)) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setWsBusyId(null);
+    }
+  };
 
   const loadConversation = useCallback(
     async (sessionId: string) => {
@@ -1297,6 +1380,110 @@ export function SessionsView({
         </Card>
       ) : null}
 
+      {/* Mode 2 Persistent Unleash Workspaces (Mandat 41) */}
+      {unleashWorkspaces.length > 0 ? (
+        <Card data-testid="persistent-unleash-workspaces-card">
+          <CardHeader
+            title={
+              locale === "fr"
+                ? "Workspaces Unleash (Persistants)"
+                : "Persistent Unleash Workspaces"
+            }
+            subtitle={
+              locale === "fr"
+                ? "Workers interactifs confinés (Zero-Secret, GuardPort v1.1 + Relais C14) supervisés par AI-Guard."
+                : "Confined interactive workers (Zero-Secret, GuardPort v1.1 + C14 Relay) supervised by AI-Guard."
+            }
+            action={
+              <Badge tone="indigo">
+                {unleashWorkspaces.filter((ws) => ws.state === "RUNNING").length} /{" "}
+                {unleashWorkspaces.length} {locale === "fr" ? "actif(s)" : "running"}
+              </Badge>
+            }
+          />
+          <div className="overflow-x-auto">
+            <table className="ag-table ag-table-stack">
+              <thead>
+                <tr>
+                  <th>{locale === "fr" ? "Workspace" : "Workspace"}</th>
+                  <th>{locale === "fr" ? "Propriétaire" : "Owner"}</th>
+                  <th>{t("status")}</th>
+                  <th>{locale === "fr" ? "Ressources" : "Resources"}</th>
+                  <th>Runtime</th>
+                  <th className="text-right">{locale === "fr" ? "Actions" : "Actions"}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {unleashWorkspaces.map((ws) => {
+                  const busy = wsBusyId === ws.workspace_id;
+                  const canPause = ws.state === "RUNNING";
+                  const canKill = ws.state !== "KILLED";
+                  return (
+                    <tr key={ws.workspace_id} data-testid={`pw-row-${ws.workspace_id}`}>
+                      <td data-label="Workspace">
+                        <div className="font-medium text-[var(--ink)]">{ws.label}</div>
+                        <div className="text-xs text-[var(--ink-muted)]">
+                          {locale === "fr" ? `Génération #${ws.generation}` : `Generation #${ws.generation}`}
+                          {ws.latest_checkpoint_sha256
+                            ? ` · ${locale === "fr" ? "Snapshot vérifié" : "Verified checkpoint"}`
+                            : ""}
+                        </div>
+                      </td>
+                      <td data-label={locale === "fr" ? "Propriétaire" : "Owner"} className="text-sm text-[var(--ink-secondary)]">
+                        {ws.owner_display_name}
+                      </td>
+                      <td data-label={t("status")}>
+                        <Badge tone={persistentWorkspaceStateTone(ws.state)} dot>
+                          {persistentWorkspaceStateLabel(ws.state, locale)}
+                        </Badge>
+                      </td>
+                      <td data-label={locale === "fr" ? "Ressources" : "Resources"} className="tabular-nums text-xs text-[var(--ink-secondary)]">
+                        {formatWorkspaceResourcesSummary(ws.resources)}
+                      </td>
+                      <td data-label="Runtime" className="text-xs text-[var(--ink-secondary)]">
+                        {ws.runtime_kind === "kubernetes" ? "Kubernetes" : "Docker"}
+                      </td>
+                      <td data-label="Actions">
+                        <div className="flex flex-wrap justify-end gap-2">
+                          {canPause ? (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={busy}
+                              data-testid={`pw-pause-${ws.workspace_id}`}
+                              onClick={() => void handleWorkspacePause(ws)}
+                            >
+                              <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                              {locale === "fr" ? "Mettre en veille" : "Pause"}
+                            </Button>
+                          ) : null}
+                          {canKill ? (
+                            <Button
+                              variant="danger"
+                              size="sm"
+                              disabled={busy}
+                              data-testid={`pw-kill-${ws.workspace_id}`}
+                              onClick={() => {
+                                setWsKillTarget(ws);
+                                setWsKillReason("");
+                                setWsKillRemoveVolume(false);
+                              }}
+                            >
+                              <OctagonX className="h-3.5 w-3.5" aria-hidden="true" />
+                              Kill-Switch
+                            </Button>
+                          ) : null}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      ) : null}
+
       {/* Structured Inspection Drawer for Persistent Sessions */}
       <InspectionDrawer
         open={psInspectRecord !== null}
@@ -1382,6 +1569,57 @@ export function SessionsView({
             placeholder={locale === "fr" ? "Motif de l’arrêt d’urgence…" : "Reason for emergency stop…"}
             className="h-9 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg)] px-3 text-sm text-[var(--ink)]"
           />
+        </div>
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        open={wsKillTarget !== null}
+        onClose={() => setWsKillTarget(null)}
+        onConfirm={() => void handleWorkspaceKillConfirm()}
+        loading={wsBusyId !== null}
+        dataTestId="pw-kill-dialog"
+        title={
+          locale === "fr"
+            ? `Activer le Kill-Switch — ${wsKillTarget?.label ?? ""}`
+            : `Activate Kill-Switch — ${wsKillTarget?.label ?? ""}`
+        }
+        body={
+          locale === "fr"
+            ? "Révoque immédiatement toutes les sessions Web UI et WebSockets actifs et détruit le conteneur/Pod."
+            : "Immediately revokes all active Web UI sessions and WebSockets and destroys the container/Pod."
+        }
+        confirmLabel="Kill-Switch"
+        confirmVariant="danger"
+      >
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <label htmlFor="pw-kill-reason" className="block text-xs font-semibold text-[var(--ink)]">
+              {t("decisionReasonLabel")}
+            </label>
+            <input
+              id="pw-kill-reason"
+              type="text"
+              maxLength={256}
+              value={wsKillReason}
+              onChange={(e) => setWsKillReason(e.target.value)}
+              data-testid="pw-kill-reason-input"
+              placeholder={
+                locale === "fr" ? "Motif de révocation immédiate…" : "Immediate revocation reason…"
+              }
+              className="h-9 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg)] px-3 text-sm text-[var(--ink)]"
+            />
+          </div>
+          <label className="flex items-center gap-2 text-xs text-[var(--ink-secondary)]">
+            <input
+              type="checkbox"
+              checked={wsKillRemoveVolume}
+              onChange={(e) => setWsKillRemoveVolume(e.target.checked)}
+              data-testid="pw-kill-remove-volume"
+            />
+            {locale === "fr"
+              ? "Supprimer définitivement le volume persistant /workspace"
+              : "Permanently delete the persistent /workspace volume"}
+          </label>
         </div>
       </ConfirmDialog>
     </div>

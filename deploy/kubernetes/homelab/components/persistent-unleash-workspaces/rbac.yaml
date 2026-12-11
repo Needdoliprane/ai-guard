@@ -1,0 +1,47 @@
+# Zero-Trust ServiceAccount and least-privilege RBAC for Persistent Unleash Workspaces (Mandat 41).
+# Workers run with automountServiceAccountToken: false and PSS restricted.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ai-guard-unleash-workspace-worker
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: persistent-unleash-workspace
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ai-guard-persistent-workspaces-manager
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: persistent-unleash-workspace
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "persistentvolumeclaims", "secrets"]
+    verbs: ["get", "list", "watch", "create", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "create", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ai-guard-persistent-workspaces-manager
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: persistent-unleash-workspace
+subjects:
+  - kind: ServiceAccount
+    name: default
+    namespace: ai-guard
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ai-guard-persistent-workspaces-manager

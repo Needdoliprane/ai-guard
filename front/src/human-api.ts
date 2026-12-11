@@ -68,6 +68,14 @@ import {
   type PersistentSessionRecordV1,
   type PersistentSessionRevocationOutcomeV1,
 } from "./persistent-sessions-model.ts";
+import {
+  parsePersistentWorkspaceDeleteResponse,
+  parsePersistentWorkspaceList,
+  parsePersistentWorkspaceRecord,
+  persistentWorkspaceUrls,
+  type PersistentWorkspaceDeleteResponseV1,
+  type PersistentWorkspaceRecordV1,
+} from "./persistent-workspaces-model.ts";
 
 export class HumanSuperseded extends Error { constructor() { super("Lecture abandonnée après changement de contexte."); } }
 export class HumanApiError extends Error {
@@ -827,6 +835,53 @@ export class HumanApiClient {
     const response = await this.#request(persistentSessionUrls.action(sessionId, "revoke"), snapshot, signal, false, text);
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
     return this.#finishRead(parsePersistentSessionRevocationOutcome(body.value), snapshot, signal);
+  }
+  /** List Mode 2 Persistent Unleash Workspaces visible in the current tenant/principal scope. */
+  async listPersistentWorkspaces(signal?: AbortSignal): Promise<PersistentWorkspaceRecordV1[]> {
+    const snapshot = this.#snapshot(true);
+    const response = await this.#request(persistentWorkspaceUrls.list(), snapshot, signal);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parsePersistentWorkspaceList(body.value), snapshot, signal);
+  }
+  /** Put a persistent Unleash workspace to sleep (stops container/Pod while preserving /workspace). */
+  async pausePersistentWorkspace(
+    workspaceId: string,
+    reason?: string,
+    signal?: AbortSignal,
+  ): Promise<PersistentWorkspaceRecordV1> {
+    const snapshot = this.#snapshot(true);
+    const text = JSON.stringify({ reason: reason?.trim() || "dashboard_pause" });
+    const response = await this.#request(
+      persistentWorkspaceUrls.action(workspaceId, "pause"),
+      snapshot,
+      signal,
+      false,
+      text,
+    );
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parsePersistentWorkspaceRecord(body.value), snapshot, signal);
+  }
+  /** Trigger an immediate Kill-Switch on a persistent Unleash workspace (revokes UI sessions & destroys workload). */
+  async killPersistentWorkspace(
+    workspaceId: string,
+    reason: string,
+    removeVolume = false,
+    signal?: AbortSignal,
+  ): Promise<PersistentWorkspaceDeleteResponseV1> {
+    const snapshot = this.#snapshot(true);
+    const text = JSON.stringify({
+      reason: reason.trim() || "dashboard_kill_switch",
+      remove_volume: removeVolume,
+    });
+    const response = await this.#request(
+      persistentWorkspaceUrls.action(workspaceId, "kill"),
+      snapshot,
+      signal,
+      false,
+      text,
+    );
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parsePersistentWorkspaceDeleteResponse(body.value), snapshot, signal);
   }
   /** Newest authorized events first. The first page carries the sealed `live_cursor` from which `listen` continues without replay. */
   async recentEvents(selection: HumanSelection, signal?: AbortSignal): Promise<HumanRecentEventPage> {

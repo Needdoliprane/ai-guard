@@ -1,0 +1,826 @@
+//! Zero-Trust Web UI Reverse Proxy for Persistent Unleash Workspaces (Mandat 41).
+//!
+//! Surface mounted ONLY when Mode 2 AIFM is active (`state.aifm.is_some()`):
+//! - `GET|POST /ui-proxy/workspaces/{workspace_id}/_auth/exchange`
+//! - `ANY      /ui-proxy/workspaces/{workspace_id}`
+//! - `ANY      /ui-proxy/workspaces/{workspace_id}/{*rest}`
+//!
+//! Security guarantees:
+//! - Single-use `ui-ticket` exchanged atomically into an `HttpOnly; Secure; SameSite=Lax`
+//!   `__Host-aiguard_ws_ui` cookie bound cryptographically to `(tenant_id, owner_principal_id,
+//!   workspace_id, generation)`.
+//! - Every HTTP request, SSE stream, and WebSocket upgrade re-verifies session validity,
+//!   exact workspace/owner/tenant scope (zero IDOR -> `403`), `RUNNING` state, and live
+//!   `KillSwitchCoordinator` status.
+//! - Subscribes to both `AifmService::subscribe_workspace_ui_revocations()` (pause/kill)
+//!   and `KillSwitchCoordinator::subscribe()` (GuardPort revocations) to tear down live
+//!   WebSockets (`CloseCode::Policy 1008`) and SSE streams immediately upon revocation.
+//! - Strips all browser `Cookie`, `Authorization`, and client-supplied `x-aiguard-*` headers
+//!   before injecting HMAC-SHA256 signed `x-aiguard-*` identity headers for `unleash-web`.
+
+use super::GatewayState;
+use crate::aifm::persistent_workspaces::{
+    UI_PROXY_COOKIE_NAME, UI_PROXY_PATH_PREFIX, UiProxyAccessError, VerifiedUiProxySessionV1,
+    sign_proxy_identity_headers,
+};
+use crate::guard_v1::kill_switch::{KillSwitchRecord, KillSwitchScope};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{Path, Request, State},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{any, get},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use futures_util::{SinkExt, StreamExt};
+use hyper_util::rt::TokioIo;
+use ring::{
+    digest,
+    rand::{SecureRandom, SystemRandom},
+};
+use serde::Deserialize;
+use serde_json::json;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{
+        Message as WsMessage,
+        protocol::{CloseFrame, Role, frame::coding::CloseCode},
+    },
+};
+use uuid::Uuid;
+
+const WS_RFC6455_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+fn derive_ws_accept_key(client_key: &[u8]) -> String {
+    let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+    ctx.update(client_key);
+    ctx.update(WS_RFC6455_GUID);
+    BASE64_STANDARD.encode(ctx.finish().as_ref())
+}
+
+fn generate_ws_client_key() -> Result<String, ()> {
+    let mut nonce = [0u8; 16];
+    SystemRandom::new().fill(&mut nonce).map_err(|_| ())?;
+    Ok(BASE64_STANDARD.encode(nonce))
+}
+
+/// Perform a bounded RFC 6455 HTTP/1.1 WebSocket client upgrade on `tcp` with the
+/// AI-Guard signed identity headers, returning the negotiated `Sec-WebSocket-Protocol`
+/// (if any) and the upgraded `WebSocketStream<TcpStream>`.
+async fn connect_upstream_websocket(
+    mut tcp: TcpStream,
+    host_header: &str,
+    target_path: &str,
+    subprotocol: Option<&str>,
+    signed_headers: &[(&'static str, String)],
+) -> Result<(WebSocketStream<TcpStream>, Option<String>), ()> {
+    let ws_key = generate_ws_client_key()?;
+    let expected_accept = derive_ws_accept_key(ws_key.as_bytes());
+    let mut req = format!(
+        "GET {target_path} HTTP/1.1\r\n\
+         Host: {host_header}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: {ws_key}\r\n\
+         Sec-WebSocket-Version: 13\r\n"
+    );
+    if let Some(proto) = subprotocol
+        && !proto
+            .chars()
+            .any(|c| c == '\r' || c == '\n' || c.is_control())
+    {
+        req.push_str("Sec-WebSocket-Protocol: ");
+        req.push_str(proto);
+        req.push_str("\r\n");
+    }
+    for (k, v) in signed_headers {
+        if !v.chars().any(|c| c == '\r' || c == '\n' || c.is_control()) {
+            req.push_str(k);
+            req.push_str(": ");
+            req.push_str(v);
+            req.push_str("\r\n");
+        }
+    }
+    req.push_str("\r\n");
+    tcp.write_all(req.as_bytes()).await.map_err(|_| ())?;
+    tcp.flush().await.map_err(|_| ())?;
+
+    // Read HTTP/1.1 101 Switching Protocols response headers (bounded to 8 KiB).
+    let mut resp_buf = Vec::with_capacity(1024);
+    let mut byte = [0u8; 1];
+    let header_end = loop {
+        if resp_buf.len() >= 8192 {
+            return Err(());
+        }
+        let n = tcp.read(&mut byte).await.map_err(|_| ())?;
+        if n == 0 {
+            return Err(());
+        }
+        resp_buf.push(byte[0]);
+        if resp_buf.ends_with(b"\r\n\r\n") {
+            break resp_buf.len();
+        }
+    };
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut parsed = httparse::Response::new(&mut headers);
+    let status = parsed.parse(&resp_buf[..header_end]).map_err(|_| ())?;
+    if !status.is_complete() || parsed.code != Some(101) {
+        return Err(());
+    }
+    let mut accept_ok = false;
+    let mut negotiated_proto = None;
+    for h in parsed.headers {
+        if h.name.eq_ignore_ascii_case("sec-websocket-accept")
+            && std::str::from_utf8(h.value).ok().map(str::trim) == Some(expected_accept.as_str())
+        {
+            accept_ok = true;
+        } else if h.name.eq_ignore_ascii_case("sec-websocket-protocol")
+            && let Ok(p) = std::str::from_utf8(h.value)
+        {
+            negotiated_proto = Some(p.trim().to_owned());
+        }
+    }
+    if !accept_ok {
+        return Err(());
+    }
+    let ws = WebSocketStream::from_raw_socket(tcp, Role::Client, None).await;
+    Ok((ws, negotiated_proto))
+}
+
+pub(super) const UI_PROXY_EXCHANGE_TEMPLATE: &str =
+    "/ui-proxy/workspaces/{workspace_id}/_auth/exchange";
+pub(super) const UI_PROXY_ROOT_TEMPLATE: &str = "/ui-proxy/workspaces/{workspace_id}";
+pub(super) const UI_PROXY_WILDCARD_TEMPLATE: &str = "/ui-proxy/workspaces/{workspace_id}/{*rest}";
+
+/// Strict CSP scoped specifically to `/ui-proxy/workspaces/{workspace_id}/*` so `unleash-web`
+/// works (WebSockets, SSE, styles) without relaxing the global gateway/dashboard CSP.
+pub(super) const UI_PROXY_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'";
+
+const MAX_EXCHANGE_BODY_BYTES: usize = 4 * 1024;
+const MAX_PROXY_BODY_BYTES: usize = 4 * 1024 * 1024;
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const UPSTREAM_HTTP_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExchangeTicketBody {
+    ticket: String,
+}
+
+pub(super) fn routes() -> Router<GatewayState> {
+    Router::new()
+        .route(
+            UI_PROXY_EXCHANGE_TEMPLATE,
+            get(exchange_ticket_get).post(exchange_ticket_post),
+        )
+        .route(UI_PROXY_ROOT_TEMPLATE, any(proxy_workspace_root))
+        .route(UI_PROXY_WILDCARD_TEMPLATE, any(proxy_workspace_subpath))
+}
+
+pub(super) fn is_ui_proxy_template(template: &str) -> bool {
+    matches!(
+        template,
+        UI_PROXY_EXCHANGE_TEMPLATE | UI_PROXY_ROOT_TEMPLATE | UI_PROXY_WILDCARD_TEMPLATE
+    )
+}
+
+pub(super) fn is_ui_proxy_path(path: &str) -> bool {
+    path.strip_prefix(UI_PROXY_PATH_PREFIX)
+        .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+}
+
+pub(super) fn is_ui_proxy_exchange_navigation(method: &Method, path: &str) -> bool {
+    *method == Method::GET
+        && path.starts_with("/ui-proxy/workspaces/")
+        && path.ends_with("/_auth/exchange")
+}
+
+fn parse_workspace_id(raw: &str) -> Option<Uuid> {
+    let parsed = Uuid::parse_str(raw).ok()?;
+    if parsed.is_nil() || parsed.to_string() != raw {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn invalid_workspace_id_response() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "invalid_workspace_id" })),
+    )
+        .into_response()
+}
+
+fn access_error_response(err: UiProxyAccessError) -> Response {
+    match err {
+        UiProxyAccessError::Unauthorized(reason) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized", "reason": reason })),
+        )
+            .into_response(),
+        UiProxyAccessError::Forbidden(reason) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "forbidden", "reason": reason })),
+        )
+            .into_response(),
+        UiProxyAccessError::Unavailable(reason) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "service_unavailable", "reason": reason })),
+        )
+            .into_response(),
+    }
+}
+
+fn apply_ui_proxy_security_headers(response: &mut Response) {
+    let headers = response.headers_mut();
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(UI_PROXY_CSP),
+    );
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+}
+
+fn build_session_cookie_header(session_token: &str) -> Option<HeaderValue> {
+    let raw = format!(
+        "{UI_PROXY_COOKIE_NAME}={session_token}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=28800"
+    );
+    HeaderValue::from_str(&raw).ok()
+}
+
+fn extract_ticket_from_query(query: Option<&str>) -> Option<String> {
+    let q = query?;
+    let mut ticket: Option<String> = None;
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=')?;
+        if k == "ticket" && ticket.is_none() && !v.is_empty() && v.len() <= 256 {
+            ticket = Some(v.to_owned());
+        } else {
+            return None;
+        }
+    }
+    ticket
+}
+
+fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            if let Some((name, value)) = trimmed.split_once('=')
+                && name.trim() == UI_PROXY_COOKIE_NAME
+            {
+                let v = value.trim();
+                if !v.is_empty() && v.len() <= 256 {
+                    return Some(v.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn exchange_ticket_get(
+    State(state): State<GatewayState>,
+    Path(workspace_raw): Path<String>,
+    request: Request,
+) -> Response {
+    let Some(service) = state.aifm.as_ref().cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(workspace_id) = parse_workspace_id(&workspace_raw) else {
+        return invalid_workspace_id_response();
+    };
+    let Some(ticket) = extract_ticket_from_query(request.uri().query()) else {
+        return access_error_response(UiProxyAccessError::Unauthorized("missing_ticket"));
+    };
+    let ks = std::sync::Arc::clone(state.kill_switch());
+    let result = tokio::task::spawn_blocking(move || {
+        service.exchange_persistent_workspace_ui_ticket(workspace_id, &ticket, &ks)
+    })
+    .await;
+    let (raw_session, _verified) = match result {
+        Ok(Ok(ok)) => ok,
+        Ok(Err(err)) => return access_error_response(err),
+        Err(_) => return access_error_response(UiProxyAccessError::Unavailable("worker_failed")),
+    };
+    let Some(cookie) = build_session_cookie_header(&raw_session) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let location = format!("{UI_PROXY_PATH_PREFIX}/{workspace_id}/");
+    let Ok(loc_val) = HeaderValue::from_str(&location) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let mut resp = Response::builder()
+        .status(StatusCode::SEE_OTHER)
+        .header(header::LOCATION, loc_val)
+        .header(header::SET_COOKIE, cookie)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    apply_ui_proxy_security_headers(&mut resp);
+    resp
+}
+
+async fn exchange_ticket_post(
+    State(state): State<GatewayState>,
+    Path(workspace_raw): Path<String>,
+    body: Body,
+) -> Response {
+    let Some(service) = state.aifm.as_ref().cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(workspace_id) = parse_workspace_id(&workspace_raw) else {
+        return invalid_workspace_id_response();
+    };
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_EXCHANGE_BODY_BYTES).await else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_request" })),
+        )
+            .into_response();
+    };
+    let Ok(req): Result<ExchangeTicketBody, _> = serde_json::from_slice(&bytes) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_request" })),
+        )
+            .into_response();
+    };
+    let ks = std::sync::Arc::clone(state.kill_switch());
+    let result = tokio::task::spawn_blocking(move || {
+        service.exchange_persistent_workspace_ui_ticket(workspace_id, &req.ticket, &ks)
+    })
+    .await;
+    let (raw_session, verified) = match result {
+        Ok(Ok(ok)) => ok,
+        Ok(Err(err)) => return access_error_response(err),
+        Err(_) => return access_error_response(UiProxyAccessError::Unavailable("worker_failed")),
+    };
+    let Some(cookie) = build_session_cookie_header(&raw_session) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let mut resp = (
+        StatusCode::OK,
+        Json(json!({
+            "authenticated": true,
+            "workspace_id": verified.workspace_id,
+            "tenant_id": verified.tenant_id,
+            "owner_principal_id": verified.owner_principal_id,
+            "generation": verified.generation,
+            "ui_base_path": format!("{UI_PROXY_PATH_PREFIX}/{}", verified.workspace_id),
+            "expires_at": verified.expires_at,
+        })),
+    )
+        .into_response();
+    resp.headers_mut().insert(header::SET_COOKIE, cookie);
+    apply_ui_proxy_security_headers(&mut resp);
+    resp
+}
+
+async fn proxy_workspace_root(
+    State(state): State<GatewayState>,
+    Path(workspace_raw): Path<String>,
+    request: Request,
+) -> Response {
+    proxy_workspace_inner(state, &workspace_raw, "", request).await
+}
+
+async fn proxy_workspace_subpath(
+    State(state): State<GatewayState>,
+    Path((workspace_raw, rest)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    proxy_workspace_inner(state, &workspace_raw, &rest, request).await
+}
+
+fn signed_identity_headers(
+    session: &VerifiedUiProxySessionV1,
+    ts_unix: i64,
+) -> Option<Vec<(&'static str, String)>> {
+    let sig = sign_proxy_identity_headers(
+        &session.proxy_hmac_key,
+        session.tenant_id,
+        &session.owner_principal_id,
+        &session.owner_display_name,
+        session.workspace_id,
+        session.generation,
+        ts_unix,
+    )
+    .ok()?;
+    Some(vec![
+        ("x-aiguard-tenant-id", session.tenant_id.to_string()),
+        (
+            "x-aiguard-owner-principal",
+            session.owner_principal_id.clone(),
+        ),
+        (
+            "x-aiguard-owner-display-name",
+            session.owner_display_name.clone(),
+        ),
+        ("x-aiguard-workspace-id", session.workspace_id.to_string()),
+        ("x-aiguard-generation", session.generation.to_string()),
+        ("x-aiguard-auth-ts", ts_unix.to_string()),
+        ("x-aiguard-auth-sig", sig),
+    ])
+}
+
+fn is_hop_by_hop_or_stripped_request_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("x-aiguard-")
+        || matches!(
+            lower.as_str(),
+            "host"
+                | "cookie"
+                | "authorization"
+                | "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "proxy-connection"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+                | "sec-websocket-key"
+                | "sec-websocket-version"
+                | "sec-websocket-extensions"
+        )
+}
+
+fn is_hop_by_hop_response_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-security-policy"
+            | "x-frame-options"
+            | "set-cookie"
+    )
+}
+
+fn revocation_matches_session(
+    record: &KillSwitchRecord,
+    session: &VerifiedUiProxySessionV1,
+) -> bool {
+    let my_tenant = session.tenant_id.to_string();
+    let my_ws = session.workspace_id.to_string();
+    match &record.scope {
+        KillSwitchScope::Tenant { tenant_id } => *tenant_id == my_tenant,
+        KillSwitchScope::WorkerEgress {
+            tenant_id,
+            session_id,
+            ..
+        } => *tenant_id == my_tenant && *session_id == my_ws,
+        KillSwitchScope::Mission {
+            tenant_id,
+            mission_id,
+        } => *tenant_id == my_tenant && *mission_id == session.workspace_id,
+        _ => false,
+    }
+}
+
+fn build_upstream_target_path(rest: &str, query: Option<&str>) -> String {
+    let clean_rest = rest.trim_start_matches('/');
+    let mut path = format!("/{clean_rest}");
+    if let Some(q) = query
+        && !q.is_empty()
+    {
+        path.push('?');
+        path.push_str(q);
+    }
+    path
+}
+
+async fn proxy_workspace_inner(
+    state: GatewayState,
+    workspace_raw: &str,
+    rest: &str,
+    request: Request,
+) -> Response {
+    let Some(service) = state.aifm.as_ref().cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(workspace_id) = parse_workspace_id(workspace_raw) else {
+        return invalid_workspace_id_response();
+    };
+    let Some(cookie_val) = extract_session_cookie(request.headers()) else {
+        return access_error_response(UiProxyAccessError::Unauthorized("missing_session_cookie"));
+    };
+    let ks = std::sync::Arc::clone(state.kill_switch());
+    let svc_for_val = std::sync::Arc::clone(&service);
+    let verified = match tokio::task::spawn_blocking(move || {
+        svc_for_val.validate_persistent_workspace_ui_session(workspace_id, &cookie_val, &ks)
+    })
+    .await
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(err)) => return access_error_response(err),
+        Err(_) => return access_error_response(UiProxyAccessError::Unavailable("worker_failed")),
+    };
+
+    let ts_unix = service.now_unix();
+    let Some(signed_headers) = signed_identity_headers(&verified, ts_unix) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    let is_ws_upgrade = request
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        && request.headers().contains_key("sec-websocket-key");
+
+    if is_ws_upgrade {
+        return proxy_websocket(state, service, verified, signed_headers, rest, request).await;
+    }
+
+    proxy_http_or_sse(state, service, verified, signed_headers, rest, request).await
+}
+
+async fn proxy_http_or_sse(
+    state: GatewayState,
+    service: std::sync::Arc<crate::aifm::AifmService>,
+    session: VerifiedUiProxySessionV1,
+    signed_headers: Vec<(&'static str, String)>,
+    rest: &str,
+    request: Request,
+) -> Response {
+    let target_path = build_upstream_target_path(rest, request.uri().query());
+    let base = session.internal_ui_endpoint.trim_end_matches('/');
+    let upstream_url = format!("{base}{target_path}");
+    let Ok(parsed_url) = reqwest::Url::parse(&upstream_url) else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    if !matches!(parsed_url.scheme(), "http" | "https") {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+
+    // Subscribe to revocation channels BEFORE dispatching upstream so no race can slip through.
+    let mut ws_rev_rx = service.subscribe_workspace_ui_revocations();
+    let mut ks_rx = state.kill_switch().subscribe();
+
+    let method = request.method().clone();
+    let req_headers = request.headers().clone();
+    let Ok(body_bytes) = axum::body::to_bytes(request.into_body(), MAX_PROXY_BODY_BYTES).await
+    else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+
+    let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
+        .timeout(UPSTREAM_HTTP_TIMEOUT)
+        .build()
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    let Ok(req_method) = reqwest::Method::from_bytes(method.as_str().as_bytes()) else {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    };
+    let mut builder = client.request(req_method, parsed_url);
+    for (name, value) in &req_headers {
+        if !is_hop_by_hop_or_stripped_request_header(name.as_str()) {
+            builder = builder.header(name.as_str(), value.as_bytes());
+        }
+    }
+    for (k, v) in &signed_headers {
+        builder = builder.header(*k, v.as_str());
+    }
+    if !body_bytes.is_empty() {
+        builder = builder.body(body_bytes);
+    }
+
+    let upstream_resp = match builder.send().await {
+        Ok(resp) => resp,
+        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+    };
+
+    let status =
+        StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut resp_builder = Response::builder().status(status);
+    for (name, value) in upstream_resp.headers() {
+        if !is_hop_by_hop_response_header(name.as_str()) {
+            resp_builder = resp_builder.header(name, value);
+        }
+    }
+
+    // Stream upstream chunks (supporting SSE `text/event-stream`) while watching Kill-Switch/Pause.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(16);
+    let mut upstream_stream = upstream_resp.bytes_stream();
+    let session_for_stream = session.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                rev = ws_rev_rx.recv() => {
+                    if let Ok((ws_id, rev_gen)) = rev
+                        && (ws_id.is_nil() || (ws_id == session_for_stream.workspace_id && session_for_stream.generation <= rev_gen))
+                    {
+                        break;
+                    }
+                }
+                ks_ev = ks_rx.recv() => {
+                    if let Ok((record, _)) = ks_ev
+                        && revocation_matches_session(&record, &session_for_stream)
+                    {
+                        break;
+                    }
+                }
+                chunk = upstream_stream.next() => {
+                    match chunk {
+                        Some(Ok(bytes)) => {
+                            if tx.send(Ok(bytes)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Err(_)) | None => break,
+                    }
+                }
+            }
+        }
+    });
+
+    let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }));
+    let mut resp = resp_builder
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    apply_ui_proxy_security_headers(&mut resp);
+    resp
+}
+
+async fn proxy_websocket(
+    state: GatewayState,
+    service: std::sync::Arc<crate::aifm::AifmService>,
+    session: VerifiedUiProxySessionV1,
+    signed_headers: Vec<(&'static str, String)>,
+    rest: &str,
+    request: Request,
+) -> Response {
+    let Some(client_ws_key) = request
+        .headers()
+        .get("sec-websocket-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let subprotocol = request
+        .headers()
+        .get("sec-websocket-protocol")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    let target_path = build_upstream_target_path(rest, request.uri().query());
+    let Ok(base_url) = reqwest::Url::parse(&session.internal_ui_endpoint) else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    let Some(host) = base_url.host_str().map(str::to_owned) else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    let Some(port) = base_url.port_or_known_default() else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    let host_header = format!("{host}:{port}");
+
+    // Subscribe BEFORE connecting upstream or accepting client upgrade.
+    let mut ws_rev_rx = service.subscribe_workspace_ui_revocations();
+    let mut ks_rx = state.kill_switch().subscribe();
+
+    let tcp = match tokio::time::timeout(
+        UPSTREAM_CONNECT_TIMEOUT,
+        TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        _ => return StatusCode::BAD_GATEWAY.into_response(),
+    };
+
+    let (mut upstream_ws, negotiated_proto) = match tokio::time::timeout(
+        UPSTREAM_CONNECT_TIMEOUT,
+        connect_upstream_websocket(
+            tcp,
+            &host_header,
+            &target_path,
+            subprotocol.as_deref(),
+            &signed_headers,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        _ => return StatusCode::BAD_GATEWAY.into_response(),
+    };
+
+    let accept_key = derive_ws_accept_key(client_ws_key.as_bytes());
+
+    let on_upgrade = hyper::upgrade::on(request);
+    let session_for_ws = session.clone();
+    tokio::spawn(async move {
+        let Ok(upgraded) = on_upgrade.await else {
+            let _ = upstream_ws.close(None).await;
+            return;
+        };
+        let mut client_ws =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
+        let close_revoked = WsMessage::Close(Some(CloseFrame {
+            code: CloseCode::Policy,
+            reason: "workspace_revoked".into(),
+        }));
+        loop {
+            tokio::select! {
+                biased;
+                rev = ws_rev_rx.recv() => {
+                    if let Ok((ws_id, rev_gen)) = rev
+                        && (ws_id.is_nil() || (ws_id == session_for_ws.workspace_id && session_for_ws.generation <= rev_gen))
+                    {
+                        let _ = client_ws.send(close_revoked.clone()).await;
+                        let _ = upstream_ws.send(close_revoked).await;
+                        break;
+                    }
+                }
+                ks_ev = ks_rx.recv() => {
+                    if let Ok((record, _)) = ks_ev
+                        && revocation_matches_session(&record, &session_for_ws)
+                    {
+                        let _ = client_ws.send(close_revoked.clone()).await;
+                        let _ = upstream_ws.send(close_revoked).await;
+                        break;
+                    }
+                }
+                msg = client_ws.next() => {
+                    match msg {
+                        Some(Ok(m)) => {
+                            let is_close = matches!(m, WsMessage::Close(_));
+                            if upstream_ws.send(m).await.is_err() || is_close {
+                                break;
+                            }
+                        }
+                        Some(Err(_)) | None => {
+                            let _ = upstream_ws.close(None).await;
+                            break;
+                        }
+                    }
+                }
+                msg = upstream_ws.next() => {
+                    match msg {
+                        Some(Ok(m)) => {
+                            let is_close = matches!(m, WsMessage::Close(_));
+                            if client_ws.send(m).await.is_err() || is_close {
+                                break;
+                            }
+                        }
+                        Some(Err(_)) | None => {
+                            let _ = client_ws.close(None).await;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let mut resp_builder = Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::UPGRADE, "websocket")
+        .header(header::CONNECTION, "Upgrade")
+        .header("sec-websocket-accept", accept_key);
+    if let Some(proto) = negotiated_proto {
+        resp_builder = resp_builder.header("sec-websocket-protocol", proto);
+    }
+    resp_builder
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}

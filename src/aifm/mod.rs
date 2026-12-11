@@ -5,6 +5,7 @@
 //! inactive (`GatewayState.aifm == None`) and Store15/16 untouched.
 pub mod auth;
 pub mod model;
+pub mod persistent_workspaces;
 pub mod service;
 pub mod store;
 pub mod warm_pool;
@@ -25,6 +26,20 @@ pub use model::{
     POLICY_REVISION_OBSERVATION_V1, POLICY_REVISION_REQUEST_V1, PolicyActivationObservationV1,
     PolicyActivationRequestV1, PolicyObservationV1, PolicyRevisionObservationV1,
     PutPolicyRevisionRequestV1, WorkloadIdentityV1,
+};
+pub use persistent_workspaces::{
+    CreatePersistentWorkspaceRequestV1, DockerPersistentWorkspaceBackend, IssueUiTicketRequestV1,
+    KillPersistentWorkspaceRequestV1, KubernetesPersistentWorkspaceBackend,
+    PERSISTENT_WORKSPACE_SCHEMA_V1, PersistentWorkspaceActionRequestV1, PersistentWorkspaceBackend,
+    PersistentWorkspaceBackendError, PersistentWorkspaceC14RelayConfigV1,
+    PersistentWorkspaceCheckpointResponseV1, PersistentWorkspaceDeleteResponseV1,
+    PersistentWorkspaceListResponseV1, PersistentWorkspaceRecordV1, PersistentWorkspaceResourcesV1,
+    PersistentWorkspaceRuntimeKindV1, PersistentWorkspaceStateV1, UI_PROXY_COOKIE_NAME,
+    UI_PROXY_PATH_PREFIX, UiProxyAccessError, UiTicketResponseV1, VerifiedUiProxySessionV1,
+    build_docker_run_args, build_kubernetes_workspace_network_policy,
+    build_kubernetes_workspace_pod, build_kubernetes_workspace_pvc, build_zero_secret_worker_env,
+    sign_proxy_identity_headers, verify_proxy_identity_signature, workspace_volume_name,
+    workspace_workload_name,
 };
 pub use service::{
     AIFM_CONFIG_SCHEMA_V1, AifmAllowedImageV1, AifmClock, AifmConfigV1, AifmKubernetesConfigV1,

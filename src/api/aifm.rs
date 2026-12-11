@@ -9,8 +9,10 @@ use crate::{
     aifm::{
         AifmErrorCodeV1, AifmErrorEnvelopeV1, AifmMachineIdentity, AifmService, AifmServiceError,
         AttemptBindingV1, BrowserEgressEvaluateRequestV1, C12EgressEvaluateRequestV1,
-        IssueBrowserEgressPermitRequestV1, MissionMutationRequestV1, MissionObservationV1,
-        MissionOperationRequestV1, MissionResumeRequestV1, MissionSuspendForApprovalRequestV1,
+        CreatePersistentWorkspaceRequestV1, IssueBrowserEgressPermitRequestV1,
+        IssueUiTicketRequestV1, KillPersistentWorkspaceRequestV1, MissionMutationRequestV1,
+        MissionObservationV1, MissionOperationRequestV1, MissionResumeRequestV1,
+        MissionSuspendForApprovalRequestV1, PersistentWorkspaceActionRequestV1,
         PolicyActivationRequestV1, PutPolicyRevisionRequestV1, VirginPodCandidateV1,
         WarmPoolTerminateRequestV1,
     },
@@ -68,6 +70,24 @@ const AIFM_EGRESS_BROWSER_PERMITS_PATH: &str =
     "/api/v1/installations/{installation_id}/egress/browser-permits";
 const AIFM_EGRESS_BROWSER_PERMIT_DETAIL_PATH: &str =
     "/api/v1/installations/{installation_id}/egress/browser-permits/{permit_id}";
+const AIFM_PERSISTENT_WORKSPACES_PATH: &str =
+    "/api/v1/installations/{installation_id}/persistent-workspaces";
+const AIFM_PERSISTENT_WORKSPACE_DETAIL_PATH: &str =
+    "/api/v1/installations/{installation_id}/persistent-workspaces/{workspace_id}";
+const AIFM_PERSISTENT_WORKSPACE_START_PATH: &str =
+    "/api/v1/installations/{installation_id}/persistent-workspaces/{workspace_id}/start";
+const AIFM_PERSISTENT_WORKSPACE_RESUME_PATH: &str =
+    "/api/v1/installations/{installation_id}/persistent-workspaces/{workspace_id}/resume";
+const AIFM_PERSISTENT_WORKSPACE_PAUSE_PATH: &str =
+    "/api/v1/installations/{installation_id}/persistent-workspaces/{workspace_id}/pause";
+const AIFM_PERSISTENT_WORKSPACE_SLEEP_PATH: &str =
+    "/api/v1/installations/{installation_id}/persistent-workspaces/{workspace_id}/sleep";
+const AIFM_PERSISTENT_WORKSPACE_CHECKPOINT_PATH: &str =
+    "/api/v1/installations/{installation_id}/persistent-workspaces/{workspace_id}/checkpoint";
+const AIFM_PERSISTENT_WORKSPACE_UI_TICKET_PATH: &str =
+    "/api/v1/installations/{installation_id}/persistent-workspaces/{workspace_id}/ui-ticket";
+const AIFM_PERSISTENT_WORKSPACE_KILL_PATH: &str =
+    "/api/v1/installations/{installation_id}/persistent-workspaces/{workspace_id}/kill";
 
 pub(super) fn routes() -> Router<GatewayState> {
     Router::new()
@@ -149,6 +169,42 @@ pub(super) fn routes() -> Router<GatewayState> {
             "/installations/{installation_id}/egress/browser-permits/{permit_id}",
             delete(revoke_browser_egress_permit),
         )
+        .route(
+            "/installations/{installation_id}/persistent-workspaces",
+            post(create_persistent_workspace).get(list_persistent_workspaces),
+        )
+        .route(
+            "/installations/{installation_id}/persistent-workspaces/{workspace_id}",
+            get(get_persistent_workspace).delete(delete_persistent_workspace),
+        )
+        .route(
+            "/installations/{installation_id}/persistent-workspaces/{workspace_id}/start",
+            post(start_persistent_workspace),
+        )
+        .route(
+            "/installations/{installation_id}/persistent-workspaces/{workspace_id}/resume",
+            post(start_persistent_workspace),
+        )
+        .route(
+            "/installations/{installation_id}/persistent-workspaces/{workspace_id}/pause",
+            post(pause_persistent_workspace),
+        )
+        .route(
+            "/installations/{installation_id}/persistent-workspaces/{workspace_id}/sleep",
+            post(pause_persistent_workspace),
+        )
+        .route(
+            "/installations/{installation_id}/persistent-workspaces/{workspace_id}/checkpoint",
+            post(checkpoint_persistent_workspace),
+        )
+        .route(
+            "/installations/{installation_id}/persistent-workspaces/{workspace_id}/ui-ticket",
+            post(issue_persistent_workspace_ui_ticket),
+        )
+        .route(
+            "/installations/{installation_id}/persistent-workspaces/{workspace_id}/kill",
+            post(kill_persistent_workspace),
+        )
 }
 
 pub(super) fn is_aifm_template(template: &str) -> bool {
@@ -173,6 +229,15 @@ pub(super) fn is_aifm_template(template: &str) -> bool {
             | AIFM_EGRESS_C12_EVALUATE_PATH
             | AIFM_EGRESS_BROWSER_PERMITS_PATH
             | AIFM_EGRESS_BROWSER_PERMIT_DETAIL_PATH
+            | AIFM_PERSISTENT_WORKSPACES_PATH
+            | AIFM_PERSISTENT_WORKSPACE_DETAIL_PATH
+            | AIFM_PERSISTENT_WORKSPACE_START_PATH
+            | AIFM_PERSISTENT_WORKSPACE_RESUME_PATH
+            | AIFM_PERSISTENT_WORKSPACE_PAUSE_PATH
+            | AIFM_PERSISTENT_WORKSPACE_SLEEP_PATH
+            | AIFM_PERSISTENT_WORKSPACE_CHECKPOINT_PATH
+            | AIFM_PERSISTENT_WORKSPACE_UI_TICKET_PATH
+            | AIFM_PERSISTENT_WORKSPACE_KILL_PATH
     )
 }
 
@@ -1217,4 +1282,344 @@ async fn revoke_browser_egress_permit(
     .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
     .map_err(err_response)?;
     Ok((StatusCode::OK, Json(resp)).into_response())
+}
+
+// -----------------------------------------------------------------------------
+// Mode 2 Persistent Unleash Workspaces (Mandat 41 — aifm.persistent-workspace.v1)
+// -----------------------------------------------------------------------------
+
+async fn decode_optional_strict_json<T: DeserializeOwned + Default>(
+    headers: &HeaderMap,
+    body: Body,
+    max_bytes: usize,
+) -> AifmApiResult<T> {
+    let bytes = tokio::time::timeout(BODY_READ_TIMEOUT, axum::body::to_bytes(body, max_bytes))
+        .await
+        .map_err(|_| err_code(AifmErrorCodeV1::InvalidRequest))?
+        .map_err(|err| {
+            if is_length_limit_error(&err) {
+                err_code(AifmErrorCodeV1::PayloadTooLarge)
+            } else {
+                err_code(AifmErrorCodeV1::InvalidRequest)
+            }
+        })?;
+    if bytes.is_empty() {
+        return Ok(T::default());
+    }
+    let content_type_ok = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            raw.split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+        });
+    if !content_type_ok {
+        return Err(err_code(AifmErrorCodeV1::InvalidRequest));
+    }
+    let value = crate::json::decode_unique(&bytes, 16)
+        .map_err(|_| err_code(AifmErrorCodeV1::InvalidRequest))?;
+    serde_json::from_value(value).map_err(|_| err_code(AifmErrorCodeV1::InvalidRequest))
+}
+
+fn extract_optional_owner_header(headers: &HeaderMap) -> AifmApiResult<Option<String>> {
+    let Some(val) = headers.get("x-aiguard-owner-principal") else {
+        return Ok(None);
+    };
+    let s = val
+        .to_str()
+        .map_err(|_| err_code(AifmErrorCodeV1::InvalidRequest))?
+        .trim();
+    if s.is_empty() {
+        return Err(err_code(AifmErrorCodeV1::InvalidRequest));
+    }
+    Ok(Some(s.to_owned()))
+}
+
+async fn create_persistent_workspace(
+    auth: AifmAuthenticated,
+    Path(installation_raw): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    if !identity.role.can_operate_mission() {
+        audit_forbidden_role(
+            &service,
+            &identity,
+            "POST",
+            AIFM_PERSISTENT_WORKSPACES_PATH,
+            "role_forbidden",
+        )
+        .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    let req: CreatePersistentWorkspaceRequestV1 =
+        decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let record = tokio::task::spawn_blocking(move || {
+        service.create_persistent_workspace(&identity, installation_id, req)
+    })
+    .await
+    .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
+    .map_err(err_response)?;
+    Ok((StatusCode::CREATED, Json(record)).into_response())
+}
+
+async fn list_persistent_workspaces(
+    auth: AifmAuthenticated,
+    Path(installation_raw): Path<String>,
+    headers: HeaderMap,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    let owner_filter = extract_optional_owner_header(&headers)?;
+    let list = tokio::task::spawn_blocking(move || {
+        service.list_persistent_workspaces(&identity, installation_id, owner_filter.as_deref())
+    })
+    .await
+    .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
+    .map_err(err_response)?;
+    Ok((StatusCode::OK, Json(list)).into_response())
+}
+
+async fn get_persistent_workspace(
+    auth: AifmAuthenticated,
+    Path((installation_raw, workspace_raw)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    let workspace_id = parse_canonical_uuid(&workspace_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    let owner_scope = extract_optional_owner_header(&headers)?;
+    let record = tokio::task::spawn_blocking(move || {
+        service.get_persistent_workspace(
+            &identity,
+            installation_id,
+            workspace_id,
+            owner_scope.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
+    .map_err(err_response)?;
+    Ok((StatusCode::OK, Json(record)).into_response())
+}
+
+async fn start_persistent_workspace(
+    auth: AifmAuthenticated,
+    Path((installation_raw, workspace_raw)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    let workspace_id = parse_canonical_uuid(&workspace_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    if !identity.role.can_operate_mission() {
+        audit_forbidden_role(
+            &service,
+            &identity,
+            "POST",
+            AIFM_PERSISTENT_WORKSPACE_START_PATH,
+            "role_forbidden",
+        )
+        .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    let req: PersistentWorkspaceActionRequestV1 =
+        decode_optional_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let record = tokio::task::spawn_blocking(move || {
+        service.start_persistent_workspace(&identity, installation_id, workspace_id, req)
+    })
+    .await
+    .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
+    .map_err(err_response)?;
+    Ok((StatusCode::OK, Json(record)).into_response())
+}
+
+async fn pause_persistent_workspace(
+    auth: AifmAuthenticated,
+    Path((installation_raw, workspace_raw)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    let workspace_id = parse_canonical_uuid(&workspace_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    if !identity.role.can_operate_mission() {
+        audit_forbidden_role(
+            &service,
+            &identity,
+            "POST",
+            AIFM_PERSISTENT_WORKSPACE_PAUSE_PATH,
+            "role_forbidden",
+        )
+        .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    let req: PersistentWorkspaceActionRequestV1 =
+        decode_optional_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let record = tokio::task::spawn_blocking(move || {
+        service.pause_persistent_workspace(&identity, installation_id, workspace_id, req)
+    })
+    .await
+    .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
+    .map_err(err_response)?;
+    Ok((StatusCode::OK, Json(record)).into_response())
+}
+
+async fn checkpoint_persistent_workspace(
+    auth: AifmAuthenticated,
+    Path((installation_raw, workspace_raw)): Path<(String, String)>,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    let workspace_id = parse_canonical_uuid(&workspace_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    if !identity.role.can_operate_mission() {
+        audit_forbidden_role(
+            &service,
+            &identity,
+            "POST",
+            AIFM_PERSISTENT_WORKSPACE_CHECKPOINT_PATH,
+            "role_forbidden",
+        )
+        .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    let ckpt = tokio::task::spawn_blocking(move || {
+        service.checkpoint_persistent_workspace(&identity, installation_id, workspace_id)
+    })
+    .await
+    .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
+    .map_err(err_response)?;
+    Ok((StatusCode::OK, Json(ckpt)).into_response())
+}
+
+async fn issue_persistent_workspace_ui_ticket(
+    State(state): State<GatewayState>,
+    auth: AifmAuthenticated,
+    Path((installation_raw, workspace_raw)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    let workspace_id = parse_canonical_uuid(&workspace_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    if !identity.role.can_operate_mission() {
+        audit_forbidden_role(
+            &service,
+            &identity,
+            "POST",
+            AIFM_PERSISTENT_WORKSPACE_UI_TICKET_PATH,
+            "role_forbidden",
+        )
+        .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    let req: IssueUiTicketRequestV1 =
+        decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let ks = Arc::clone(state.kill_switch());
+    let ticket = tokio::task::spawn_blocking(move || {
+        service.issue_persistent_workspace_ui_ticket(
+            &identity,
+            installation_id,
+            workspace_id,
+            req,
+            &ks,
+        )
+    })
+    .await
+    .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
+    .map_err(err_response)?;
+    Ok((StatusCode::CREATED, Json(ticket)).into_response())
+}
+
+async fn kill_persistent_workspace(
+    State(state): State<GatewayState>,
+    auth: AifmAuthenticated,
+    Path((installation_raw, workspace_raw)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    let workspace_id = parse_canonical_uuid(&workspace_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    if !identity.role.can_operate_mission() {
+        audit_forbidden_role(
+            &service,
+            &identity,
+            "POST",
+            AIFM_PERSISTENT_WORKSPACE_KILL_PATH,
+            "role_forbidden",
+        )
+        .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    let req: KillPersistentWorkspaceRequestV1 =
+        decode_optional_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let ks = Arc::clone(state.kill_switch());
+    let resp = tokio::task::spawn_blocking(move || {
+        service.kill_persistent_workspace(&identity, installation_id, workspace_id, req, &ks)
+    })
+    .await
+    .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
+    .map_err(err_response)?;
+    Ok((StatusCode::OK, Json(resp)).into_response())
+}
+
+async fn delete_persistent_workspace(
+    State(state): State<GatewayState>,
+    auth: AifmAuthenticated,
+    Path((installation_raw, workspace_raw)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> AifmApiResult<Response> {
+    kill_persistent_workspace(
+        State(state),
+        auth,
+        Path((installation_raw, workspace_raw)),
+        headers,
+        body,
+    )
+    .await
 }
