@@ -83,6 +83,8 @@ agentsandbox gateway \
 
 ### `--guard-v1-config` Format
 
+Use a regular JSON file up to 256 KiB. Keep it private locally or mount it read-only via a Kubernetes `subPath` (`0440`). The loader rejects symbolic links. Referenced secret files must still satisfy the private file rules.
+
 ```json
 {
   "path_prefix": null,

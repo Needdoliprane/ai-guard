@@ -1,6 +1,6 @@
 # Suivi de réalisation
 
-Le [mandat 61](../HANDOFF.md) est en cours sur `fix/astra-63-audit-fixes` depuis `7007eb06`. La CI et la recette de cette branche restent à qualifier.
+Le [mandat 61](../HANDOFF.md) est en cours sur `fix/astra-63-audit-fixes` depuis `7007eb06`. Le premier point publié sur cette branche est `f7ca826a`. Les validations locales partielles, la CI de la base et la qualification de la branche sont distinguées dans le [registre](engineering/WORK_TRACKING.md).
 
 Le produit demandé est complet, local-first et cloud, dans l'architecture validée par le mainteneur. Le découpage historique MVP/V2 ne définit plus le périmètre. La qualification production n'est pas acquise.
 

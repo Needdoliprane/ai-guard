@@ -85,6 +85,8 @@ Le listener applique la même échéance à la négociation TLS et à la récept
 
 ### Format de `--guard-v1-config`
 
+Utilisez un fichier JSON ordinaire de 256 Kio au plus. Gardez-le privé en local ou montez-le en lecture seule via `subPath` sous Kubernetes (`0440`). Le chargeur refuse les liens symboliques. Les fichiers de secrets référencés restent soumis aux exigences des fichiers privés.
+
 ```json
 {
   "path_prefix": null,

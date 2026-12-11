@@ -1,5 +1,7 @@
 # Gates de qualification production
 
+> **Mandat 61, 11 décembre 2026 — EN COURS.** [Résultats et limites](../../HANDOFF.md). Le rendu de Pod du Mode 1 est testé localement. Pour G04/G06, le prévol OIDC et la lecture auditée sur une source MySQL demandent encore une recette avec appartenance réelle. Pour G11, vérifier sur QA la politique réseau interne, le listener 8443, les montages, la RuntimeClass et les effets observés du contrôleur. Pour G12, distinguer la vérification locale des filtres de la publication réelle. Aucun gate de production n'est refermé par ce point d'étape.
+
 Les exigences détaillées G01–G12 sont conservées dans le [document racine](../../PRODUCTION_READINESS.md). Ses anciennes affirmations d'implémentation multi-client ont été contredites par l'inventaire du checkout ; elles ne constituent pas des preuves. L'[état courant](CURRENT_STATE.md) et les [résultats exécutés](VALIDATION.md) font autorité sur l'avancement.
 
 > **Mise à jour datée du 11 décembre 2026 — Mandat 27 : clôture des limites workers Kubernetes (`feat/k8s-workers-full-closure`, `v0.0.1`, `0` tag Git)** —

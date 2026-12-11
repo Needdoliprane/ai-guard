@@ -6,7 +6,7 @@ Dernière revue le 21 novembre 2026 à 16 h 14 CET. Le mainteneur confie à Clau
 
 ## Travaux en cours
 
-Mandat 61, 11 décembre 2026. Codex, `fix/astra-63-audit-fixes` depuis `7007eb06`, worktree unique `wt-ai-guard`, compilation privée sous `target/`. [Preuves et actions restantes](../../HANDOFF.md). G12, trois vérifications locales réussies, publication non exécutée. Les tests de stockage et du contrôleur attendent un système de fichiers compatible. Conservation jusqu'à intégration et fin des consommateurs. Aucun transfert de la coordination de la branche du mandat 47.
+Mandat 61, 11 décembre 2026. Codex, `fix/astra-63-audit-fixes` depuis `7007eb06`, unique worktree `wt-ai-guard`. [Preuves et actions restantes](../../HANDOFF.md). Le distant de la branche est vérifié à `f7ca826a`. Contrôles ciblés locaux sur les modes 1 à 3, le proxy et les exemples. Suite Rust en cours dans le conteneur temporaire `ai-guard-m61-7b2e3e26-ci`, à retirer après la dernière validation. G04/G06 sur MySQL, G11 sur QA et G12 restent ouverts. Conservation du worktree jusqu’à intégration et fin des consommateurs. Aucun transfert de la coordination du mandat 47.
 
 | Lot et état | Propriétaire et environnement | Preuve et prochaine action |
 |---|---|---|

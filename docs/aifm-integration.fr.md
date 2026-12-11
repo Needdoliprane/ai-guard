@@ -27,7 +27,7 @@ ai-guard fonctionne selon **deux modes explicites** portés par le **même binai
 | Stockage | `owned_sources` V1 : SQLite Store15/16 ou MySQL owned 14/15 (**100 % inchangé**, aucun DDL modifié) | Store SQLite compagnon Mode 2 dédié (`<state_dir>/aifm_control.sqlite`) ; Store15/16 reste strictement intact |
 | Autorité de politique | `--policy` opérateur utilisé par les lancements humains `owned_sources` | `LivePolicyHandle` isolé appartenant exclusivement à `AifmService` ; **ne remplace ni n'altère jamais `--policy` humain** |
 | Identité | Identité humaine locale nominative hors ligne ou SSO OIDC public PKCE S256 ; binding broker owned | Credentials machine dédiés liés au couple servi `(tenant_id, installation_id)` avec rôles fermés `read`, `policy_admin`, `mission_operator` |
-| Surface HTTP | API owned V1 et dashboard 360° ; tout appel sous `/api/v1/installations/...` reçoit un **`404` uniforme opaque sur toutes les méthodes HTTP sans en-tête `Allow`** | Expose les **18** routes (**17** modèles de chemins) de contrôle machine sous `/api/v1/installations/{installation_id}/...` (10 socles `AIFM-023` + 8 extensions `ADR 0011` suspend/resume, warm-pool et évaluation egress) sans alias `/api/...` |
+| Surface HTTP | API owned V1 et dashboard 360° ; tout appel sous `/api/v1/installations/...` reçoit un **`404` uniforme opaque sur toutes les méthodes HTTP sans en-tête `Allow`** | 32 opérations machine sur 28 chemins sous `/api/v1/installations/{installation_id}` |
 | Runtime d'exécution | Broker local Docker, Podman rootless ou Mode 1 Kubernetes explicite fail-closed (`--runtime kubernetes`) | Backend Kubernetes `batch/v1` Job + `core/v1` Pod + prévol `RuntimeClass` gVisor/Kata et `NetworkPolicy` `j05` + contrôleur Warm-Pool cluster-side (`agentsandbox kubernetes warm-pool-controller`) |
 
 ### Invariants communs, non-régression Mode 1 et découplage strict des politiques
@@ -54,16 +54,16 @@ Chaque credential déclaré dans `--aifm-config` doit correspondre exactement au
 
 ### Règles de frontière de confiance
 
-1. **Authentification avant parsing** : sur l'ensemble des 18 routes Mode 2, l'extraction du Bearer, la comparaison SHA-256 en temps constant et le contrôle optionnel d'épinglage d'identité client mTLS (`mtls_allowed_identities`, validé contre `PeerClientCert` avec préfixes typés `spiffe://`/`uri:`/`dns:`/`cn:`/`sha256:`) s'exécutent **avant** la validation des paramètres de chemin et avant la lecture/désérialisation du corps. Tout en-tête `Authorization` absent, malformé, inconnu ou dupliqué renvoie `401 UNAUTHORIZED` ; tout certificat client absent ou non autorisé par `mtls_allowed_identities` renvoie `403 FORBIDDEN`.
+1. **Authentification avant parsing** : sur l'ensemble des 32 routes Mode 2, l'extraction du Bearer, la comparaison SHA-256 en temps constant et le contrôle optionnel d'épinglage d'identité client mTLS (`mtls_allowed_identities`, validé contre `PeerClientCert` avec préfixes typés `spiffe://`/`uri:`/`dns:`/`cn:`/`sha256:`) s'exécutent **avant** la validation des paramètres de chemin et avant la lecture/désérialisation du corps. Tout en-tête `Authorization` absent, malformé, inconnu ou dupliqué renvoie `401 UNAUTHORIZED` ; tout certificat client absent ou non autorisé par `mtls_allowed_identities` renvoie `403 FORBIDDEN`.
 2. **Périmètre et rôles imposés côté serveur** : `(tenant_id, installation_id, principal_id, role)` proviennent exclusivement du credential authentifié côté Rust. Tout en-tête de surcharge interdit (`tenant`, `tenant_id`, `x-tenant-id`, `credential_role`, `x-credential-role`) est rejeté (`400 INVALID_REQUEST`). Tout accès inter-tenant ou sur un mauvais `{installation_id}`, tout rôle insuffisant, toute divergence `administrator_id != principal_id`, toute mission expirée, toute image non approuvée ou toute violation du plafond de privilèges renvoie **`403 FORBIDDEN`**.
 3. **Audit plafonné des refus (`11-008`) et audit durable avant effet** : les refus `401 UNAUTHORIZED` et `403 FORBIDDEN` ainsi que toute évaluation egress (`browser-evaluate`, `c12-evaluate`) sont enregistrés durablement dans `aifm_audit_events` (expurgés par `Redactor`) avant le retour de la réponse ; les permis browser-egress fournis dans le corps de requête sont vérifiés contre le store SQLite durable `browser_egress_permits` (aucun permis forgé dans le corps n'est accepté).
 4. **Étanchéité vis-à-vis des workers** : aucun credential machine Mode 2 (`read`, `policy_admin`, `mission_operator`), aucun credential d'accès à l'API Kubernetes et aucun secret de contrôle ai-guard n'est jamais injecté dans un Pod worker (ni par variable d'environnement, ni par argument, ni par Secret/ConfigMap monté). Chaque jeton Bearer configuré est enregistré dans le `Redactor` du gateway et effacé de la mémoire (`zeroize`).
-5. **Absence d'escalade** : un credential machine Mode 2 n'accorde aucun accès aux routes humaines `/api/v1/human/*`, au dashboard 360° ni aux routes broker Standalone. Réciproquement, une identité humaine locale/OIDC n'accorde aucun accès aux 18 routes machine Mode 2.
+5. **Absence d'escalade** : un credential machine Mode 2 n'accorde aucun accès aux routes humaines `/api/v1/human/*`, au dashboard 360° ni aux routes broker Standalone. Réciproquement, une identité humaine locale/OIDC n'accorde aucun accès aux 32 routes machine Mode 2.
 6. **Cadrage HTTP/JSON fermé** : chaque route Mode 2 refuse toute chaîne de requête inattendue (`400 INVALID_REQUEST`), impose `Content-Type: application/json` sur les mutations, rejette les clés JSON dupliquées à toute profondeur, borne la profondeur JSON (`32`), impose des DTO fermés `#[serde(deny_unknown_fields)]`, borne le délai de lecture du corps (`408 REQUEST_TIMEOUT` en cas de corps lent), borne la taille / `Content-Length` (`413 PAYLOAD_TOO_LARGE` au-delà de `64 Kio` sur les routes de contrôle ou `2 Mio` sur `PUT /policy-revisions/{revision}`), et applique une limite de concurrence par credential (`429 TOO_MANY_REQUESTS`).
 
-## Surface HTTP Mode 2 — les 18 routes servies (17 modèles de chemins)
+## Mode 2 — 32 opérations sur 28 chemins
 
-Les **18** routes ci-dessous (**10** socles `AIFM-023` + **8** extensions `ADR 0011` suspend/resume, warm-pool et évaluation egress, avec les **16** canaux C12 officiels de `c12-orchestrator`) sont exposées exclusivement sous `/api/v1/installations/{installation_id}` lorsque le gateway démarre avec `--aifm-config <path>`. Aucun alias `/api/...` n'est exposé et aucune chaîne de requête n'est admise sur aucune des 18 routes.
+Le [routeur machine](../src/api/aifm.rs) utilise le préfixe `/api/v1/installations/{installation_id}` avec `--aifm-config`. Les 21 premières opérations concernent les politiques, les missions, la réserve de Pods et les sorties réseau. Les 11 autres concernent les espaces persistants. Les routes machine refusent les paramètres de requête.
 
 | # | Méthode et route sous `/api/v1/installations/{installation_id}` | Rôles admis | Schéma requête / réponse | Statuts HTTP clés |
 |---|---|---|---|---|
@@ -90,6 +90,12 @@ Les **18** routes ci-dessous (**10** socles `AIFM-023` + **8** extensions `ADR 0
 | 21 | `DELETE /egress/browser-permits/{permit_id}` | `mission_operator` | (aucun) -> `BrowserEgressPermitRevokeResponseV1` (révocation durable auditée avant effet ; `404` sur ID inconnu sans événement d'audit parasite) | `200`, `400`, `403`, `404`, `503` |
 
 > **Autorité serveur de politique egress (`AUD-GUARD-005` / Arbitrage A18)** : `AifmConfigV1` **exige** un bloc `egress_policy` faisant autorité avec un `c12_control_endpoint` validé (`host`, `port`, `pinned_ca_sha256`, `pinned_ips`). `POST /egress/browser-evaluate`, `POST /egress/c12-evaluate` et `POST /egress/browser-permits` échouent fermé (`503`) en son absence, rejettent toute divergence de l'endpoint C12 fourni par l'appelant (`403`), dérivent le couple autoritaire `(operation_id, pod_uid)` depuis les `mission_operations` actives non terminales (empêchant le contournement d'un kill-switch `WorkerEgress` par omission) et imposent `mission_kind == "web_research"` sur chaque permis browser persisté (`AUD-GUARD-003`). Les admissions warm-pool via `POST /warm-pool/virgin-pods` sont auditées avec `"attestation_source": "caller_declared_unobserved"`.
+
+### Espaces persistants
+
+Le chemin `/persistent-workspaces` accepte `POST` et `GET`. Sous `/persistent-workspaces/{workspace_id}`, utilisez `GET` ou `DELETE` sur l’espace et `POST` sur chacune des sept actions `start`, `resume`, `pause`, `sleep`, `checkpoint`, `ui-ticket` et `kill`. Le pilote doit être déclaré dans `persistent_workspaces`. Un état durable ne confirme pas à lui seul l’effet dans le moteur.
+
+L’[interface de l’espace](engineering/PERSISTENT_WORKSPACES_V1.md) utilise `/ui-proxy/workspaces/{workspace_id}` sur une origine distincte, configurée par `ui_proxy_origin`. Conservez l’hôte public exact et séparez-le de celui du dashboard. L’échange du ticket se fait par `POST` sur `/_auth/exchange` sous ce chemin.
 
 ### 1. `PUT /api/v1/installations/{installation_id}/policy-revisions/{revision}`
 
@@ -271,7 +277,7 @@ Le Mode 2 accepte **exclusivement** les **6 noms de profil canoniques** suivants
 
 ## Schéma exact de configuration `AifmConfigV1` (`--aifm-config`)
 
-Le Mode 2 s'active exclusivement par `--aifm-config <path>`, désignant un **fichier régulier privé en mode `0600`** (`<= 256 Kio`, hors Git, hors workspace et hors conteneurs workers). Chaque objet applique `#[serde(deny_unknown_fields)]`, refuse les clés JSON dupliquées à toute profondeur et limite la profondeur d'imbrication à `32`. Voir l'exemple public exécutable [docs/examples/aifm-config.example.json](examples/aifm-config.example.json).
+Le Mode 2 s'active exclusivement par `--aifm-config <path>`, désignant un fichier ordinaire, normalement `0600` en local ou monté en lecture seule avec `subPath` et `0440` sous Kubernetes (`<= 256 Kio`, hors Git, hors workspace et hors conteneurs workers). Chaque objet applique `#[serde(deny_unknown_fields)]`, refuse les clés JSON dupliquées à toute profondeur et limite la profondeur d'imbrication à `32`. Voir l'exemple public exécutable [docs/examples/aifm-config.example.json](examples/aifm-config.example.json).
 
 ### Clés de premier niveau (`AifmConfigV1`)
 
