@@ -79,8 +79,12 @@ if ! curl -sf --max-time 2 "${GW}/healthz" >/dev/null 2>&1 || [ -z "$CRED" ]; th
   done
 fi
 
+unset TOKEN
 TOKEN="$(cat "$CRED")"
-ID_JSON="$(curl -sf --max-time 5 -H "Authorization: Bearer ${TOKEN}" "${GW}/api/v1/human/identity")"
+authenticated_curl() {
+  printf 'Authorization: Bearer %s\n' "$TOKEN" | curl -H @- "$@"
+}
+ID_JSON="$(authenticated_curl -sf --max-time 5 "${GW}/api/v1/human/identity")"
 CTX_HEADER="$(python3 - "$ID_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
@@ -91,8 +95,7 @@ PY
 )"
 
 printf '[1/3] Simulation liste blanche PROPRE (api.github.com:443, crates.io:443)...\n'
-CLEAN_JSON="$(curl -sf --max-time 5 \
-  -H "Authorization: Bearer ${TOKEN}" \
+CLEAN_JSON="$(authenticated_curl -sf --max-time 5 \
   -H "X-AiGuard-Context: ${CTX_HEADER}" \
   -H "Content-Type: application/json" \
   -d '{"version":1,"kind":"egress_policy_preview","selector":"tenant","destinations":[{"host":"api.github.com","port":443,"protocol":"https"},{"host":"crates.io","port":443,"protocol":"https"}]}' \
@@ -107,8 +110,7 @@ assert len(errs) == 0, f"erreurs inattendues: {errs}"
 PY
 
 printf '\n[2/3] Simulation liste contenant SSRF (169.254.169.254), RFC1918 (10.0.0.1) & loopback (127.0.0.1)...\n'
-BAD_JSON="$(curl -sf --max-time 5 \
-  -H "Authorization: Bearer ${TOKEN}" \
+BAD_JSON="$(authenticated_curl -sf --max-time 5 \
   -H "X-AiGuard-Context: ${CTX_HEADER}" \
   -H "Content-Type: application/json" \
   --data-binary "@${SCRIPT_DIR}/egress-policy.example.json" \
@@ -126,12 +128,12 @@ assert len(errs) >= 3, f"attendu >= 3 blocages SSRF/privé/loopback, reçu {len(
 PY
 
 printf '\n[3/3] Simulation connexion réseau vers un domaine inconnu (unapproved.example.test:443)...\n'
-UNK_JSON="$(curl -sf --max-time 5 \
-  -H "Authorization: Bearer ${TOKEN}" \
+UNK_JSON="$(authenticated_curl -sf --max-time 5 \
   -H "X-AiGuard-Context: ${CTX_HEADER}" \
   -H "Content-Type: application/json" \
   -d '{"version":1,"kind":"action","action_kind":"network_connect","target":"unapproved.example.test:443"}' \
   "${GW}/api/v1/human/policy/simulate")"
+unset TOKEN
 python3 - "$UNK_JSON" <<'PY'
 import json, sys
 r = json.loads(sys.argv[1])

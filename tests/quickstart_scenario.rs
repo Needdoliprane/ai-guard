@@ -10,6 +10,15 @@ fn executable(path: &Path, contents: &str) {
 
 #[test]
 fn quickstart_authenticates_without_putting_the_bearer_in_process_arguments_or_environment() {
+    assert_private_operator_header("01-quickstart-first-run");
+}
+
+#[test]
+fn egress_authenticates_without_putting_the_bearer_in_process_arguments_or_environment() {
+    assert_private_operator_header("02-egress-policy-and-ssrf");
+}
+
+fn assert_private_operator_header(scenario: &str) {
     let temp = tempfile::Builder::new()
         .prefix("quickstart-scenario-")
         .tempdir()
@@ -53,12 +62,15 @@ case "$args" in *"/api/v1/human/identity "*) exit 42;; *) exit 94;; esac
     let output = Command::new("/bin/bash")
         .arg(
             Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("examples/scenarios/01-quickstart-first-run/run.sh"),
+                .join("examples/scenarios")
+                .join(scenario)
+                .join("run.sh"),
         )
         .args(["--config-root", config.to_str().unwrap()])
         .env_clear()
         .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
         .env("HOME", temp.path())
+        .env("TOKEN", "previous-exported-placeholder")
         .output()
         .unwrap();
     assert_eq!(
@@ -69,6 +81,18 @@ case "$args" in *"/api/v1/human/identity "*) exit 42;; *) exit 94;; esac
     for stream in [&output.stdout, &output.stderr] {
         assert!(!String::from_utf8_lossy(stream).contains("fixture-quickstart-operator-token"));
     }
+}
+
+#[test]
+fn guardport_routes_bearer_through_private_stdin_without_consuming_request_bodies() {
+    // Executing the complete scenario would create a PKI and start a gateway.
+    let source = include_str!("../examples/scenarios/06-unleash-guardport-mtls/run.sh");
+    assert!(!source.contains("-H \"Authorization: Bearer"));
+    assert!(source.contains("unset RUNNER_TOK"));
+    assert!(source.contains("curl -H @-"));
+    assert!(source.matches("authenticated_curl ").count() >= 5);
+    assert!(source.contains("-d \"$body\""));
+    assert!(source.contains("-d \"$REV_BODY\""));
 }
 
 #[test]
