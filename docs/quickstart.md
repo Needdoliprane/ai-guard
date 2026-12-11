@@ -99,9 +99,21 @@ make down          # Arrêt propre (conserve vos données et votre audit)
 | 4 | `os error 45` lors de `cargo build` sur volume externe/SMB | Utilisez `make` (auto-redirection) ou `CARGO_TARGET_DIR=/tmp/ai-guard-target` |
 | 5 | `LibreSSL` incompatible avec `-noenc` sur macOS | `brew install openssl@3` (`make` le détecte automatiquement dans `/opt/homebrew/opt/openssl@3/bin/openssl`) |
 | 6 | `control ancestor permits group/other modification` | Le dossier de config doit être en `0700` : `chmod 0700 ~/.ai-guard-dev` |
-| 7 | `make reset` refuse de tourner | Garde-fou volontaire : passez `make reset CONFIRM=1` (ne touche jamais `ovtp-ops`) |
+| 7 | `make reset` refuse de tourner | Vérifiez l’attribution des [conteneurs jetables](#conteneurs-jetables) et les deux variables de démarrage. |
 | 8 | Erreur certificat CA dans le navigateur (mode SSO HTTPS) | Importez la CA publique `ca.crt` dans le trousseau/navigateur — jamais de désactivation TLS |
 | 9 | `verify-audit` échoue après arrêt brutal | Vérifiez que le gateway cible tourne (`make status`) et pointe sur le bon `GATEWAY_PORT` |
 | 10 | Vous hésitez entre natif, Docker, Podman, MySQL ou K8s | Consultez [guides/choosing-your-deployment.md](guides/choosing-your-deployment.md) |
 
 Voir la FAQ complète : **[docs/guides/troubleshooting.md](guides/troubleshooting.md)** et le **[Glossaire](guides/glossary.md)**.
+
+## Conteneurs jetables
+
+Pour une nouvelle pile Docker SQLite de développement, choisissez un nom de projet inutilisé commençant par `aig-reset-`. Depuis la racine du dépôt sur un volume local respectant les permissions, lancez une seule fois la commande suivante.
+
+```sh
+export AIGUARD_CONFIG="$(pwd -P)/.claude/resettable-docker"
+export STACK_DOCKER_SQLITE=aig-reset-local
+make docker-local-sqlite RESETTABLE_DOCKER=1
+```
+
+Avec ces mêmes variables, `make reset CONFIRM=1` vérifie le marqueur du dépôt et les labels de chaque conteneur avant de les arrêter puis de les retirer. Les volumes, données et configurations sont conservés. Réutilisez `make docker-local-sqlite` sans l’option d’initialisation pour redémarrer. Une autre installation ou un marqueur absent entraîne un refus.

@@ -720,9 +720,28 @@ broker-allow-session-egress: build-cli
 # ---------------------------------------------------------------------------
 # 3. Full local Docker + SQLite (mode nominal V1 via agentsandbox up)
 # ---------------------------------------------------------------------------
+export RESETTABLE_DOCKER
 docker-local-sqlite: build-images-docker
 	@set -eu; \
 	umask 077; \
+	if [ "$${RESETTABLE_DOCKER:-0}" = 1 ]; then \
+	  root=$$(pwd -P); expected="$$root/.claude/resettable-docker"; \
+	  [ "$$AIGUARD_CONFIG" = "$$expected" ] && [ -d "$$root/.claude" ] && [ ! -L "$$root/.claude" ] && \
+	    [ ! -e "$$expected" ] && [ ! -L "$$expected" ] || \
+	    { printf '[init] Configuration jetable déjà présente ou chemin refusé.\n' >&2; exit 1; }; \
+	  case "$$STACK_DOCKER_SQLITE" in aig-reset-*) ;; *) printf '[init] Nom de projet jetable refusé.\n' >&2; exit 1;; esac; \
+	  case "$$STACK_DOCKER_SQLITE" in *[!a-z0-9_-]*) printf '[init] Nom de projet invalide.\n' >&2; exit 1;; esac; \
+	  containers=$$(docker ps -aq --filter "label=com.docker.compose.project=$$STACK_DOCKER_SQLITE"); \
+	  volumes=$$(docker volume ls -q --filter "label=com.docker.compose.project=$$STACK_DOCKER_SQLITE"); \
+	  networks=$$(docker network ls -q --filter "label=com.docker.compose.project=$$STACK_DOCKER_SQLITE"); \
+	  [ -z "$$containers$$volumes$$networks" ] || { printf '[init] Projet déjà occupé ; aucune adoption.\n' >&2; exit 1; }; \
+	  volume_names=$$(docker volume ls --format '{{.Name}}'); \
+	  network_names=$$(docker network ls --format '{{.Name}}'); \
+	  for name in $$volume_names; do [ "$$name" != "$${STACK_DOCKER_SQLITE}_audit_data" ] || { printf '[init] Volume déjà présent.\n' >&2; exit 1; }; done; \
+	  for name in $$network_names; do case "$$name" in "$${STACK_DOCKER_SQLITE}_control"|"$${STACK_DOCKER_SQLITE}_publication") printf '[init] Réseau déjà présent.\n' >&2; exit 1;; esac; done; \
+	  mkdir -m 0700 "$$expected"; \
+	  printf '%s\n%s\n%s\n' "$$root" "$$expected" "$$STACK_DOCKER_SQLITE" > "$$expected/reset-owner"; \
+	fi; \
 	mkdir -m 0700 -p "$(AIGUARD_CONFIG)"; \
 	if [ ! -d "$(CFG_DOCKER_SQLITE)" ]; then \
 	  printf '[init] Préparation du répertoire privé %s (agentsandbox init)...\n' "$(CFG_DOCKER_SQLITE)"; \

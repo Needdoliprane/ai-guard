@@ -1,6 +1,9 @@
 name: agentsandbox
+x-ai-guard-labels: &ai-guard-labels
+  ai-guard.config: ${AGENTSANDBOX_CONFIG_DIR:?Run agentsandbox init first}
 services:
   native-init:
+    labels: *ai-guard-labels
     profiles: [native-create]
     image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
     pull_policy: never
@@ -22,6 +25,7 @@ services:
     network_mode: none
     restart: "no"
   gateway:
+    labels: *ai-guard-labels
     image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
     pull_policy: never
     command: ["gateway", "--listen", "0.0.0.0:8787", "--control-listen", "0.0.0.0:8788", "--container-listen", "--human-source-mode", "owned_sources", "--tenants-file", "/data/installation/tenants.json", "--human-sources-manifest", "/data/installation/closure/manifest.json", "--human-control-config-revision", "1", "--require-native-compose-binding", "--policy", "/app/policies/default.json"]
@@ -49,6 +53,7 @@ services:
       driver: local
       options: {max-size: "10m", max-file: "3"}
   dashboard:
+    labels: *ai-guard-labels
     image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
     pull_policy: never
     command: ["dashboard", "--listen", "0.0.0.0:4000", "--container-listen", "--upstream", "http://gateway:8787", "--human-source-mode", "owned_sources", "--shared-tenants", "--front-dir", "/app/front"]
@@ -75,6 +80,7 @@ services:
       driver: local
       options: {max-size: "10m", max-file: "3"}
   ingress:
+    labels: *ai-guard-labels
     image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
     pull_policy: never
     command: ["ingress", "--gateway-listen", "0.0.0.0:8787", "--dashboard-listen", "0.0.0.0:4000", "--container-listen", "--gateway-upstream", "http://gateway:8787", "--control-upstream", "http://gateway:8788", "--dashboard-upstream", "http://dashboard:4000"]

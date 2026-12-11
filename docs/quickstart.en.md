@@ -76,7 +76,19 @@ make down          # Clean stop preserving data & audit
 4. **SMB/external drive `os error 45`** -> handled automatically by `Makefile`, or export `CARGO_TARGET_DIR=/tmp/ai-guard-target`.
 5. **macOS LibreSSL `-noenc` error** -> install OpenSSL 3 (`brew install openssl@3`).
 6. **Directory permission error** -> keep config directory private (`chmod 0700 ~/.ai-guard-dev`).
-7. **`make reset` refuses** -> safety guard: pass `make reset CONFIRM=1` (never touches `ovtp-ops`).
+7. **`make reset` refused** — Check the [disposable containers](#disposable-containers) and both startup variables.
 8. **Browser TLS warning on local HTTPS SSO** -> trust the public `ca.crt`; never disable TLS verification.
 9. **`verify-audit` fails** -> verify the right stack is up (`make status`) on matching `GATEWAY_PORT`.
 10. **Not sure which deployment mode fits** -> see [Choosing your deployment](guides/choosing-your-deployment.md) and [Troubleshooting FAQ](guides/troubleshooting.md).
+
+## Disposable containers
+
+For a new development Docker SQLite stack, choose an unused project name starting with `aig-reset-`. Run the following once from the repository root on a local volume that enforces ownership.
+
+```sh
+export AIGUARD_CONFIG="$(pwd -P)/.claude/resettable-docker"
+export STACK_DOCKER_SQLITE=aig-reset-local
+make docker-local-sqlite RESETTABLE_DOCKER=1
+```
+
+With both variables still set, `make reset CONFIRM=1` checks the checkout marker and every container’s labels before stopping and removing those containers. It keeps volumes, data and configuration. Run `make docker-local-sqlite` without the initialization option to restart. A missing marker or a different installation causes a refusal.

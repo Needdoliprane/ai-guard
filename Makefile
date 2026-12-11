@@ -221,7 +221,7 @@ help:
 	@printf '   make logs [SERVICE=...]    Logs lisibles (ex. make logs SERVICE=gateway)\n'
 	@printf '   make verify-audit          Vérifier cryptographiquement la chaîne d’audit SQLite\n'
 	@printf '   make down / make down-all  Arrêt propre sans perte de données (ne touche jamais ovtp-ops)\n'
-	@printf '   make reset CONFIRM=1       Réinitialisation complète de %s (exige CONFIRM=1)\n\n' "$(AIGUARD_CONFIG)"
+	@printf '   make reset CONFIRM=1       Retire les conteneurs Docker jetables attribués ; données conservées\n\n'
 	@printf 'Aide avancée (54 cibles historiques Docker/Podman/Qwen/Jev/K8s) : make help-advanced\n'
 	@printf 'Guide pas-à-pas : docs/quickstart.md  |  Ports : GATEWAY_PORT=%s DASHBOARD_PORT=%s\n\n' "$(GATEWAY_PORT)" "$(DASHBOARD_PORT)"
 
@@ -643,25 +643,33 @@ down: down-native-local-sqlite
 	fi; \
 	printf '[down] Pile par défaut arrêtée proprement (données, volumes & ovtp-ops préservés).\n'
 
+export AIGUARD_CONFIG STACK_DOCKER_SQLITE CONFIRM
 reset:
 	@set -eu; \
-	if [ "$(CONFIRM)" != "1" ]; then \
-	  printf '[SÉCURITÉ] `make reset` supprime uniquement l’état de développement dans %s\n' "$(AIGUARD_CONFIG)" >&2; \
-	  printf '           et les volumes Compose locaux du projet `%s`.\n' "$(STACK_DOCKER_SQLITE)" >&2; \
-	  printf '           (Ne touche JAMAIS à ovtp_ops_pg_data, ovtp-ops ni aux autres produits.)\n' >&2; \
-	  printf '           Relancez avec : make reset CONFIRM=1\n' >&2; \
-	  exit 1; \
-	fi; \
-	case "$(AIGUARD_CONFIG)" in \
-	  ""|"/"|"$(HOME)"|*ovtp-ops*|*ovtp_ops*) \
-	    printf '[ERREUR] AIGUARD_CONFIG="%s" refusé par garde-fou anti-destruction.\n' "$(AIGUARD_CONFIG)" >&2; exit 1;; \
-	esac; \
-	$(MAKE) --no-print-directory down-all; \
-	if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then \
-	  docker compose -p "$(STACK_DOCKER_SQLITE)" -f deploy/docker/compose.yaml down -v >/dev/null 2>&1 || true; \
-	fi; \
-	rm -rf "$(AIGUARD_CONFIG)"; \
-	printf '[reset] État local %s et volumes dev `%s` réinitialisés proprement (ovtp_ops_pg_data intact).\n' "$(AIGUARD_CONFIG)" "$(STACK_DOCKER_SQLITE)"
+	root=$$(pwd -P); expected="$$root/.claude/resettable-docker"; owner="$$expected/reset-owner"; \
+	[ "$$CONFIRM" = 1 ] && [ "$$AIGUARD_CONFIG" = "$$expected" ] && \
+	  [ -d "$$root/.claude" ] && [ ! -L "$$root/.claude" ] && \
+	  [ -d "$$expected" ] && [ ! -L "$$expected" ] && [ -f "$$owner" ] && [ ! -L "$$owner" ] || \
+	  { printf '[reset] Attribution absente ou chemin refusé ; aucun effet.\n' >&2; exit 1; }; \
+	{ IFS= read -r checkout; IFS= read -r config; IFS= read -r project; } < "$$owner"; \
+	[ "$$checkout" = "$$root" ] && [ "$$config" = "$$expected" ] && [ "$$project" = "$$STACK_DOCKER_SQLITE" ] || \
+	  { printf '[reset] Attribution différente ; aucun effet.\n' >&2; exit 1; }; \
+	case "$$project" in aig-reset-*) ;; *) printf '[reset] Projet non jetable.\n' >&2; exit 1;; esac; \
+	ids=$$(docker ps -aq --no-trunc --filter "label=com.docker.compose.project=$$project"); \
+	[ -n "$$ids" ] || { printf '[reset] Aucun conteneur attribué.\n' >&2; exit 1; }; \
+	set -f; set -- $$ids; running=''; \
+	for id do \
+	  case "$$id" in ''|-*|*[!a-zA-Z0-9_-]*) printf '[reset] ID invalide.\n' >&2; exit 1;; esac; \
+	  actual_project=$$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project" }}' "$$id"); \
+	  actual_config=$$(docker inspect --format '{{ index .Config.Labels "ai-guard.config" }}' "$$id"); \
+	  [ "$$actual_project" = "$$project" ] && [ "$$actual_config" = "$$expected/docker-sqlite" ] || \
+	    { printf '[reset] Conteneur non attribué ; aucun effet.\n' >&2; exit 1; }; \
+	  state=$$(docker inspect --format '{{ .State.Running }}' "$$id"); \
+	  case "$$state" in true) running="$$running $$id";; false) ;; *) printf '[reset] État inconnu ; aucun effet.\n' >&2; exit 1;; esac; \
+	done; \
+	[ -z "$$running" ] || docker stop $$running; \
+	docker rm "$$@"; \
+	printf '[reset] Conteneurs attribués retirés ; configuration, données et volumes conservés.\n'
 
 # ---------------------------------------------------------------------------
 # Inclusion des 54 cibles avancées & rétrocompatibles

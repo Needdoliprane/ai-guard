@@ -56,9 +56,9 @@ Avant toute manipulation, lancez **`make doctor`** : il diagnostique en quelques
   make verify-audit GATEWAY_PORT=8787
   ```
 
-## 9. `make reset` échoue avec `[SÉCURITÉ]`
-- **Cause :** protection anti-destruction accidentelle.
-- **Solution :** passez explicitement `make reset CONFIRM=1`. Cette commande ne nettoie **que** `$AIGUARD_CONFIG` et le projet Compose local `agentsandbox` — elle ne touche jamais à `ovtp_ops_pg_data` ni aux autres projets.
+## 9. `make reset` refuse de retirer les conteneurs
+
+Seuls les [conteneurs jetables](../quickstart.md#conteneurs-jetables) attribués à ce dépôt sont éligibles. Vérifiez le nom du projet, le chemin de configuration et la disponibilité de Docker. Conservez les fichiers privés et les volumes. Utilisez `make down` pour arrêter la pile par défaut.
 
 ## 10. Tests `lib` Rust (`egress_ack_tests`) qui dépassent la pile par défaut
 - **Cause :** certaines combinaisons async/TLS nécessitent une pile thread de 8 Mio (identique à la CI).
