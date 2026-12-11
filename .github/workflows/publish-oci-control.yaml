@@ -295,29 +295,6 @@ jobs:
             printf 'cve_scanner=trivy\n' >>"$GITHUB_OUTPUT"
           fi
 
-      - name: Refuse overwrite of existing immutable GHCR tag
-        env:
-          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
-        run: |
-          set -euo pipefail
-          # AUD-GUARD-010: Fail closed on tag collision AND on registry/auth/network errors;
-          # only an explicit not-found / manifest-unknown response proves the tag is unused.
-          err_file=$(mktemp "$RUNNER_TEMP/ghcr-inspect-err.XXXXXX")
-          trap 'rm -f "$err_file"' EXIT
-          set +e
-          existing_digest=$(docker buildx imagetools inspect "${IMAGE_REF}" --format '{{.Manifest.Digest}}' 2>"$err_file")
-          rc=$?
-          set -e
-          if [[ "$rc" -eq 0 ]]; then
-            echo "ERROR: immutable tag ${IMAGE_REF} already exists on GHCR (${existing_digest}); refusing silent overwrite." >&2
-            exit 1
-          fi
-          if ! grep -Eiq 'not found|manifest unknown|NAME_UNKNOWN|404' "$err_file"; then
-            echo "ERROR: GHCR tag collision check failed closed (rc=${rc}); registry error is not a confirmed 404:" >&2
-            cat "$err_file" >&2
-            exit 1
-          fi
-
       - name: Push attested linux/amd64 control image to GHCR (SLSA provenance max + SPDX SBOM)
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -325,7 +302,7 @@ jobs:
           context: .
           file: images/control.Dockerfile
           platforms: linux/amd64
-          push: true
+          outputs: type=image,name=${{ steps.meta.outputs.image_repo }},push-by-digest=true,name-canonical=true,push=true
           provenance: mode=max
           sbom: true
           cache-from: type=gha,scope=ai-guard-control
@@ -338,7 +315,6 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
             org.opencontainers.image.licenses=Apache-2.0
-          tags: ${{ steps.meta.outputs.image_ref }}
 
       - name: Verify GHCR attestations and anti-TOCTOU config digest parity
         id: verify_ghcr
@@ -374,12 +350,9 @@ jobs:
             | (if type == "object" and has("SLSA") then .SLSA else . end) as $p
             | ($p.buildType // $p.buildDefinition.buildType // "") as $bt
             | ($p.metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs.revision // null) as $vcs_rev
-            | ([($p.buildDefinition.resolvedDependencies // [])[] | (.digest.gitCommit // .digest.sha1 // empty)] | map(select(. == $sha)) | length > 0) as $slsa_v1_sha
-            | (($p.invocation.parameters.args["build-arg:AI_GUARD_BUILD_REVISION"] // "") == $sha and ($p.invocation.parameters.args["label:org.opencontainers.image.revision"] // "") == $sha) as $bk_args_sha
             | if ($bt | startswith("https://")) | not then error("SLSA provenance missing structured buildType URL")
-              elif ($vcs_rev != null and $vcs_rev != $sha) then error("SLSA provenance vcs.revision does not match GITHUB_SHA")
-              elif ($vcs_rev == $sha or $slsa_v1_sha or $bk_args_sha) then $bt
-              else error("SLSA provenance does not attest GITHUB_SHA in structured revision fields")
+              elif $vcs_rev != $sha then error("SLSA provenance vcs.revision does not match GITHUB_SHA")
+              else $bt
               end
           ')
           sbom_json=$(docker buildx imagetools inspect "${repo_digest}" --format '{{json .SBOM}}')
@@ -428,6 +401,34 @@ jobs:
             printf 'image_id=%s\n' "$pushed_config_digest"
           } >"$RUNNER_TEMP/receipt/ghcr-control-amd64.txt"
           cat "$RUNNER_TEMP/receipt/ghcr-control-amd64.txt"
+
+      - name: Refuse overwrite of existing immutable GHCR tag and publish the verified index
+        env:
+          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
+          IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
+          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          # AUD-GUARD-010: Fail closed on tag collision AND on registry/auth/network errors;
+          # only an explicit not-found / manifest-unknown response proves the tag is unused.
+          err_file=$(mktemp "$RUNNER_TEMP/ghcr-inspect-err.XXXXXX")
+          trap 'rm -f "$err_file"' EXIT
+          set +e
+          existing_digest=$(docker buildx imagetools inspect "${IMAGE_REF}" --format '{{.Manifest.Digest}}' 2>"$err_file")
+          rc=$?
+          set -e
+          if [[ "$rc" -eq 0 ]]; then
+            echo "ERROR: immutable tag ${IMAGE_REF} already exists on GHCR (${existing_digest}); refusing silent overwrite." >&2
+            exit 1
+          fi
+          if ! grep -Eiq 'not found|manifest unknown|NAME_UNKNOWN|404' "$err_file"; then
+            echo "ERROR: GHCR tag collision check failed closed (rc=${rc}); registry error is not a confirmed 404:" >&2
+            cat "$err_file" >&2
+            exit 1
+          fi
+          docker buildx imagetools create --tag "${IMAGE_REF}" "${IMAGE_REPO}@${INDEX_DIGEST}"
+          published_digest=$(docker buildx imagetools inspect "${IMAGE_REF}" --format '{{.Manifest.Digest}}')
+          test "$published_digest" = "$INDEX_DIGEST"
 
       - name: Log in to Docker Hub (conditional, after Buildx base-image pulls)
         if: steps.meta.outputs.dockerhub_enabled == 'true'

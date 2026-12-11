@@ -1449,30 +1449,52 @@ fn aud_guard_004_010_011_ci_sharding_and_oci_publish_gates_and_dynamic_receipts(
 }
 
 #[test]
+fn publish_control_tags_only_the_verified_index() {
+    let wf = workflow("publish-oci-control.yaml");
+    let build = wf
+        .split_once("id: build\n")
+        .unwrap()
+        .1
+        .split_once("- name:")
+        .unwrap()
+        .0;
+    assert!(build.contains("push-by-digest=true") && build.contains("push=true"));
+    assert!(!build.contains("tags:") && !build.contains("push: true"));
+
+    let runs = run_blocks(&job(&wf, "publish-control-amd64")).join("\n");
+    let (before, after) = runs
+        .split_once(r#"docker buildx imagetools create --tag "${IMAGE_REF}" "${IMAGE_REPO}@${INDEX_DIGEST}""#)
+        .expect("publish the verified digest without rebuilding");
+    for check in [
+        "slsa_build_type=$(",
+        "spdx_package_count=$(",
+        "pushed_config_digest\" !=",
+        "GHCR tag collision check failed closed",
+    ] {
+        assert!(before.contains(check), "missing pre-tag check {check}");
+    }
+    assert!(after.contains(r#"test "$published_digest" = "$INDEX_DIGEST""#));
+}
+
+#[test]
 fn aud_guard_011_slsa_and_spdx_jq_filters_reject_wrong_revision_and_missing_fields() {
     use std::io::Write;
 
     let sha = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
     let wrong_sha = "ffffffffffffffffffffffffffffffffffffffff";
-    let slsa_filter = r#"
-        (if type == "object" and has("linux/amd64") then .["linux/amd64"] else . end)
-        | (if type == "object" and has("SLSA") then .SLSA else . end) as $p
-        | ($p.buildType // $p.buildDefinition.buildType // "") as $bt
-        | ($p.metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs.revision // null) as $vcs_rev
-        | ([($p.buildDefinition.resolvedDependencies // [])[] | (.digest.gitCommit // .digest.sha1 // empty)] | map(select(. == $sha)) | length > 0) as $slsa_v1_sha
-        | (($p.invocation.parameters.args["build-arg:AI_GUARD_BUILD_REVISION"] // "") == $sha and ($p.invocation.parameters.args["label:org.opencontainers.image.revision"] // "") == $sha) as $bk_args_sha
-        | if ($bt | startswith("https://")) | not then error("SLSA provenance missing structured buildType URL")
-          elif ($vcs_rev != null and $vcs_rev != $sha) then error("SLSA provenance vcs.revision does not match GITHUB_SHA")
-          elif ($vcs_rev == $sha or $slsa_v1_sha or $bk_args_sha) then $bt
-          else error("SLSA provenance does not attest GITHUB_SHA in structured revision fields")
-          end
-    "#;
-    let spdx_ver_filter = r#"
-        (if type == "object" and has("linux/amd64") then .["linux/amd64"] else . end)
-        | (if type == "object" and has("SPDX") then .SPDX else . end) as $s
-        | ($s.spdxVersion // "") as $ver
-        | if ($ver | startswith("SPDX-")) then $ver else error("SPDX SBOM missing valid spdxVersion") end
-    "#;
+    let runs = run_blocks(&job(
+        &workflow("publish-oci-control.yaml"),
+        "publish-control-amd64",
+    ))
+    .join("\n");
+    let filter = |start: &str| {
+        runs.split_once(start)
+            .and_then(|(_, tail)| tail.split_once("\n')"))
+            .expect("inline jq filter in the publication job")
+            .0
+    };
+    let slsa_filter = filter("jq -er --arg sha \"$GITHUB_SHA\" '");
+    let spdx_ver_filter = filter("spdx_version=$(printf '%s' \"$sbom_json\" | jq -er '");
 
     let run_jq = |filter: &str, payload: &str, with_sha: bool| -> bool {
         let mut cmd = Command::new("jq");
@@ -1503,11 +1525,23 @@ fn aud_guard_011_slsa_and_spdx_jq_filters_reject_wrong_revision_and_missing_fiel
             true,
         ),
         (
-            "valid_slsa_v1_resolved_dependencies",
+            "reject_missing_revision_even_if_dependency_matches",
             format!(
                 r#"{{"SLSA":{{"buildDefinition":{{"buildType":"https://slsa.dev/provenance/v1","resolvedDependencies":[{{"uri":"git+https://github.com/Needdoliprane/ai-guard","digest":{{"gitCommit":"{sha}"}}}}]}}}}}}"#
             ),
-            true,
+            false,
+        ),
+        (
+            "reject_missing_revision_even_if_args_match",
+            serde_json::json!({
+                "buildType": "https://mobyproject.org/buildkit@v1",
+                "invocation": {"parameters": {"args": {
+                    "build-arg:AI_GUARD_BUILD_REVISION": sha,
+                    "label:org.opencontainers.image.revision": sha,
+                }}}
+            })
+            .to_string(),
+            false,
         ),
         (
             "reject_wrong_vcs_revision_even_if_args_match",

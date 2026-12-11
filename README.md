@@ -114,6 +114,8 @@ Browse the full [setup manual index](docs/setup/README.md) and [executable scena
 
 ## Contribute & security
 
+The [control image workflow](.github/workflows/publish-oci-control.yaml) stages the OCI index by digest. It checks the SBOM, requires the BuildKit provenance field `vcs.revision` to match the GitHub commit exactly and compares the image configuration with the scanned build. Only then does it tag the verified index and check that the tag resolves to the same digest.
+
 - **Contributing:** Application code outside `front/` is Rust. Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md). Product changes update English/French docs and examples together.
 - **Security:** Report vulnerabilities privately via GitHub Security Advisories — see [SECURITY.md](SECURITY.md) ([FR](SECURITY.fr.md)).
 - **License:** [Apache-2.0](LICENSE).

@@ -114,6 +114,8 @@ Consulter l’[index complet du manuel](docs/setup/README.fr.md) et le [catalogu
 
 ## Contribuer & sécurité
 
+Le [workflow de l’image de contrôle](.github/workflows/publish-oci-control.yaml) dépose l’index OCI par empreinte. Il vérifie la nomenclature logicielle, exige que le champ `vcs.revision` de la provenance BuildKit corresponde exactement au commit GitHub et compare la configuration de l’image à celle du build analysé. Il pose ensuite le tag et vérifie que celui-ci pointe vers la même empreinte.
+
 - **Contribuer :** le code applicatif hors `front/` est en Rust. Lire [CONTRIBUTING.fr.md](CONTRIBUTING.fr.md) et [AGENTS.md](AGENTS.md). Tout changement de comportement met à jour les guides EN/FR et les exemples ensemble.
 - **Sécurité :** signaler toute vulnérabilité en privé via GitHub Security Advisories — voir [SECURITY.fr.md](SECURITY.fr.md) ([EN](SECURITY.md)).
 - **Licence :** [Apache-2.0](LICENSE).

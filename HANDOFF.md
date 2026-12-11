@@ -1,5 +1,22 @@
 # HANDOFF — `ai-guard`
 
+## Mandat 61 · 2026-12-11T20:27Z · EN COURS
+
+Codex sur `fix/astra-63-audit-fixes`, seul worktree `wt-ai-guard`. Départ `7007eb06b79ca953653f7066a1158d3866822b09`, après `git fetch --quiet --no-tags origin dev main fix/closure-audit-06`. Les deux cibles à `ddc40488` sont ancêtres. `git status --short --branch` donne `## fix/astra-63-audit-fixes`. Aucun changement de dépendance, ressource applicative, tag ou promotion.
+
+- Les quatre commits du mandat 47 sont conservés. [CI initiale](https://github.com/Needdoliprane/ai-guard/actions/runs/48860168762) en échec sur deux cibles du shard 2. [Nouvelle CI](https://github.com/Needdoliprane/ai-guard/actions/runs/48864840295) à contrôler. Le [reçu Podman 16564477081](https://github.com/Needdoliprane/ai-guard/actions/runs/48864853217) signale un échec au téléchargement de Rust avant le test de la correction des droits.
+- G12, `.github/workflows/publish-oci-control.yaml` et `tests/release_workflow_guard.rs`. RED sur le filtre réel avec `jq -er --arg sha "$GITHUB_SHA" "$filter"` et quatre entrées synthétiques. Identique et divergente donnent 0 et 5. Sans révision, une dépendance concordante ou les arguments concordants donnent 0 au lieu d’un refus. Premier essai de confinement avorté (134), essai isolé en lecture seule et sans réseau exécuté ensuite.
+- G12, DONE pour les vérifications locales ciblées. Les deux régressions échouaient sur l'absence de révision et le tag prématuré. Les trois commandes suivantes ont chacune donné 1 PASS, 0 échec et 0 ignoré. YAML lu par Ruby, 13 étapes de publication. `git diff --stat -- .github/workflows/publish-oci-control.yaml README.md README.fr.md tests/release_workflow_guard.rs` donne 4 fichiers, +90/−51. Publication réelle NOT_RUN.
+
+```sh
+cargo test --locked --offline --test release_workflow_guard aud_guard_011_slsa_and_spdx_jq_filters_reject_wrong_revision_and_missing_fields -- --exact
+cargo test --locked --offline --test release_workflow_guard publish_control_tags_only_the_verified_index -- --exact
+cargo test --locked --offline --test release_workflow_guard publish_oci_control_workflow_enforces_supply_chain_attestations_oat_and_scout_gates -- --exact
+```
+
+- Au contrôle du 11 décembre à 20 h 24 UTC, la CI de **la base** a réussi les quatre shards, les deux tâches front et les dépendances. Rust restait en cours. Docker est vert, Podman reste rouge. `git fetch --quiet --no-tags origin dev main` puis `git merge-base --is-ancestor origin/dev HEAD` et `git merge-base --is-ancestor origin/main HEAD` confirment les deux ancêtres inchangés.
+- M41, Guard V1 et warm-pool BLOQUÉS au montage local `noowners` avant les assertions, même avec des répertoires 0700. Le contrôle de chaque composant du chemin reste actif. Aucun changement de volume système. L'image de test vide n'a pas été montée (autorisation refusée) et a été retirée. Restent les tests sur une destination privée compatible, le proxy, les quotas, OIDC MySQL, quickstart et reset, les guides EN/FR, le front et les gates de promotion. Aucun conteneur, réseau, port ou volume applicatif créé.
+
 > **Statut honnête** : Version produit `0.0.1` (`v0.0.1`, aucun tag publié, non déclaré « production-ready »). Document vivant maintenu selon la règle globale [`AGENTS.md`](AGENTS.md#règle-globale--handoff--traçabilité-obligatoire) et `.claude/rules/handoff-traceability.md` (règle locale ignorée par `.gitignore`).
 
 ## 1. Identité d'exécution
