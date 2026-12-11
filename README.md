@@ -88,6 +88,8 @@ Production qualification remains open (`v0.0.1`, `0` Git tags); see [V1 delivery
 | **Mode 2 AIFM-023 (opt-in)** | Explicitly enabled via `--aifm-config <path>`: installation-scoped machine control plane for hardened Kubernetes `batch/v1` Jobs ([EN](docs/aifm-integration.md) · [FR](docs/aifm-integration.fr.md)). | Disabled by default (uniform opaque `404` with no `Allow` header); never mixed with human routes. |
 | **Mode 3 Unleash GuardPort v1/v1.1 (opt-in)** | Explicitly enabled via `--guard-v1-config <path>` (with optional native `--tls-cert`/`--tls-key`/`--mtls-ca-cert`): GuardPort machine facade ([EN](docs/unleash-guard-v1.md) · [FR](docs/unleash-guard-v1.fr.md)). | Disabled by default (uniform opaque `404` with no `Allow` header); never mixed with human or Mode 2 routes. |
 
+The [homelab DEV and QA overlays](deploy/kubernetes/homelab/README.md) enable both modes on `gateway-mtls.ai-guard.svc.cluster.local:8443`. Check durable storage and provision the private configurations for `--aifm-config` and `--guard-v1-config` before replacing a gateway.
+
 ---
 
 ## Operator diagnostics & security rules

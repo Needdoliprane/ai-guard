@@ -4,10 +4,10 @@
 //! Ensures:
 //! 1. No Gateway Service exposes a `targetPort` without a matching `containerPort`
 //!    and CLI `--*listen` flag on `gateway`.
-//! 2. Default DEV and QA overlays do NOT expose an inert/unserved port 8443.
+//! 2. DEV and QA must enable the complete mTLS component, never a standalone Service.
 //! 3. `base/gateway-networkpolicy.yaml` explicitly permits internal `ingress` and
 //!    `dashboard` traffic to `gateway:8787` and `gateway:8788`.
-//! 4. The optional `components/interconnect-aifm-guardport` component wires
+//! 4. The `components/interconnect-aifm-guardport` component wires
 //!    `--interconnect-listen 0.0.0.0:8443` + strict mTLS cert/key/CA mounts matching
 //!    `mtls-certificate.yaml` AND preserves internal `ingress`/`dashboard` access in
 //!    `mtls-networkpolicy.yaml`.
@@ -72,21 +72,16 @@ fn every_gateway_service_port_has_a_listener_and_is_allowed() {
         "base/gateway-networkpolicy.yaml must allow ingress & dashboard -> gateway:8787/8788"
     );
 
-    // 3. Default DEV & QA overlays (Option A) MUST NOT include an inert unserved interconnect component.
+    // 3. Both deployed profiles need the listener, policy and Service together.
     for (env_name, kust) in [("dev", &dev_kustomization), ("qa", &qa_kustomization)] {
-        let active_lines: Vec<&str> = kust
-            .lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
-            .collect();
         assert!(
-            !active_lines
-                .iter()
-                .any(|l| l.contains("interconnect-aifm-guardport")),
-            "overlays/{env_name}/kustomization.yaml must not activate inert interconnect-aifm-guardport by default"
+            kust.lines()
+                .any(|line| line.trim() == "- ../../components/interconnect-aifm-guardport"),
+            "overlays/{env_name} must enable the complete mTLS component"
         );
     }
 
-    // 4. Optional interconnect component (Option B) MUST be completely self-consistent.
+    // 4. The interconnect component must be self-consistent.
     let ic_kust = read_manifest(
         "deploy/kubernetes/homelab/components/interconnect-aifm-guardport/kustomization.yaml",
     );
