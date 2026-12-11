@@ -10,13 +10,14 @@ WORKDIR /build/front
 COPY front/package.json front/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY front/ ./
+COPY --chown=0:0 --chmod=0644 front/public/ ./public/
 ARG AI_GUARD_VERSION=""
 ARG AI_GUARD_BUILD_ID=""
 ARG AI_GUARD_BUILD_REVISION=""
 ENV AI_GUARD_VERSION=${AI_GUARD_VERSION} \
     AI_GUARD_BUILD_ID=${AI_GUARD_BUILD_ID} \
     AI_GUARD_BUILD_REVISION=${AI_GUARD_BUILD_REVISION}
-RUN npm run build && chmod -R a+rX /build/front/dist
+RUN umask 022 && npm run build
 
 FROM rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS rust-build
 WORKDIR /build
