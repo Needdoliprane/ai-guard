@@ -11,7 +11,9 @@ fn rootless_control_build_prepares_public_files_before_the_final_layer() {
     let recipe = include_str!("../images/control.Dockerfile");
     let (build, runtime) = recipe.rsplit_once("\nFROM ").unwrap();
     assert!(!runtime.contains("chmod -R a+rX /app/front /app/policies"));
-    assert!(build.contains("npm run build && chmod -R a+rX dist"));
+    assert!(!build.contains("chmod -R"));
+    assert!(build.contains("COPY --chown=0:0 --chmod=0644 front/public/ ./public/"));
+    assert!(build.contains("RUN umask 022 && npm run build"));
     assert!(runtime.contains("COPY --chown=0:0 --chmod=0444 policies/default.json /app/policies/"));
     assert!(runtime.contains("chmod 0700 /data /run/secrets /app/native-projections"));
     assert!(runtime.contains("USER 1000:1000"));
