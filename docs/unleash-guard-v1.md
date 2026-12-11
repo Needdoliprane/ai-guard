@@ -58,6 +58,8 @@ All closed schemas (`additionalProperties: false`) and canonical RFC 8785 JCS + 
 
 Both peers use `serde_jcs 0.2.0` to canonicalize signed bytes per RFC 8785. Integer protocol fields representing revisions, counters, or timestamps must remain exact integers in `[-(2^53 - 1), 2^53 - 1]`. Missing expiries are omitted from the signed payload (so `deny` signs differently from `allow` with an expiry).
 
+When an active `hmac_key_id` is configured, every successful signed response includes `x-unleash-guard-key-id`. The signed v1.1 verdict carries an opaque `audit_ref` binding the sequence and SHA-256 head of its durable decision event; replay keeps that reference after later writes. If a revocation replaces the verdict, its durable event supplies the reference. Missing durable proof returns `503 SERVICE_UNAVAILABLE`; revocation itself still withdraws access. Audit lookups reject a divergent hash with `404 NOT_FOUND`.
+
 ## 3. Native TLS 1.2+ / TLS 1.3 and mTLS Transport
 
 `agentsandbox gateway` supports native `tokio-rustls` transport flags (zero system OpenSSL dependency; TLS < 1.2 forbidden):
@@ -144,7 +146,7 @@ AI-Guard uses its native **genesis-activated capability family** mechanism witho
 | `supports_revocation` | `true` | Durable SQLite revocations (`agent`, `invocation`, `replay_worker`, `principal`, `role_version`, `skill_version`, `control_plane`) surviving restarts. |
 | `supports_remote_approval` | `true` | Authoritative two-phase `require_approval` flow: by default (`require_local_human_approval: true`), Phase 2 requires a local human `approve` recorded via `POST /api/v1/human/approvals/{id}/decide` (both `approval_v1` and `none_accepted` profiles) verified atomically inside SQLite against concurrent `deny`, revocations, expiration, and single-use consumption (`APPROVAL_PENDING_LOCAL_HUMAN`, `APPROVAL_DENIED`, `APPROVAL_ALREADY_CONSUMED`). Setting `require_local_human_approval: false` is strictly opt-in for delegated runners. |
 | `supports_policy_summary` | `true` | HMAC-signed `GET /v1/policy/summary`. |
-| `supports_audit_reference` | `true` | `GET /v1/audit/{audit_ref}` (`audit:<t>:seq:<n>`, `eval:<uuid>`, `req:<uuid>`, `rev:<uuid>`) with SQLite integrity verification. |
+| `supports_audit_reference` | `true` | `GET /v1/audit/{audit_ref}` (`audit:<t>:seq:<n>:sha256:<hash>`, `audit:<t>:seq:<n>`, `eval:<uuid>`, `req:<uuid>`, `rev:<uuid>`) with SQLite integrity verification. |
 | `supported_obligations` | `[]` | Initial profile `unleash.guard_mapping.none_accepted.v1`: every `allow` emits `constraints: []`. |
 | `supports_suspend_resume` | `false` | Temporary suspend/resume is outside V1 (permanent revocation only). |
 | `supports_execute_authorized_action` | `false` | Delegated execution is outside V1 (`ADR-10`: Unleash executes locally). |

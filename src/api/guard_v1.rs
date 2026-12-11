@@ -688,6 +688,7 @@ fn ok_json_response<T: Serialize>(
     payload: &T,
     contract: ContractVersion,
     request_id_header: Option<&str>,
+    hmac_key_id: Option<&str>,
 ) -> Response {
     // Older stores can contain full-width SQLite integers. Unsigned responses
     // must preserve the same integer identities as the HMAC signing projection.
@@ -706,9 +707,10 @@ fn ok_json_response<T: Serialize>(
         );
     }
     match serde_json::to_vec(payload) {
-        Ok(bytes) if bytes.len() <= MAX_GUARD_RESPONSE_BYTES => {
-            build_json_response(StatusCode::OK, bytes, contract, request_id_header, None)
-        }
+        Ok(bytes) if bytes.len() <= MAX_GUARD_RESPONSE_BYTES => attach_hmac_key_id(
+            build_json_response(StatusCode::OK, bytes, contract, request_id_header, None),
+            hmac_key_id,
+        ),
         Ok(_) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             GuardErrorCodeV1::InternalError,
@@ -1451,8 +1453,10 @@ async fn health(State(state): State<GatewayState>, ctx: GuardCallContext) -> Res
                     None,
                 );
             }
-            attach_hmac_key_id(
-                ok_json_response(&resp, ctx.contract, ctx.request_id_header.as_deref()),
+            ok_json_response(
+                &resp,
+                ctx.contract,
+                ctx.request_id_header.as_deref(),
                 tenant_cfg.hmac_key_id.as_deref(),
             )
         }
@@ -1498,8 +1502,10 @@ async fn health(State(state): State<GatewayState>, ctx: GuardCallContext) -> Res
                     None,
                 );
             }
-            attach_hmac_key_id(
-                ok_json_response(&resp, ctx.contract, ctx.request_id_header.as_deref()),
+            ok_json_response(
+                &resp,
+                ctx.contract,
+                ctx.request_id_header.as_deref(),
                 tenant_cfg.hmac_key_id.as_deref(),
             )
         }
@@ -1545,9 +1551,15 @@ async fn capabilities(State(state): State<GatewayState>, ctx: GuardCallContext) 
             None,
         );
     }
-    ok_json_response(&resp, ctx.contract, ctx.request_id_header.as_deref())
+    ok_json_response(
+        &resp,
+        ctx.contract,
+        ctx.request_id_header.as_deref(),
+        tenant_cfg.hmac_key_id.as_deref(),
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_evaluate_response_from_row(
     row: &StoredGuardEvaluation,
     revocation: Option<&StoredGuardRevocation>,
@@ -1555,6 +1567,7 @@ fn build_evaluate_response_from_row(
     incoming_request_id: &str,
     contract: ContractVersion,
     hmac_key: Option<&[u8]>,
+    hmac_key_id: Option<&str>,
     request_id_header: Option<&str>,
 ) -> Response {
     // Historical receipts remain observable via /audit. An evaluation replay
@@ -1630,9 +1643,25 @@ fn build_evaluate_response_from_row(
                     None,
                 );
             }
-            ok_json_response(&resp, contract, request_id_header)
+            ok_json_response(&resp, contract, request_id_header, hmac_key_id)
         }
         ContractVersion::V1_1 => {
+            let audit_hash =
+                active_revocation.map_or(row.audit_hash.as_str(), |rev| &rev.audit_hash);
+            if audit_seq <= 0 || audit_hash.len() != 64 {
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    GuardErrorCodeV1::ServiceUnavailable,
+                    "La preuve d'audit durable de la décision est indisponible.",
+                    true,
+                    None,
+                    contract,
+                    request_id_header,
+                    Some(incoming_request_id.to_owned()),
+                    None,
+                    None,
+                );
+            }
             let policy_revision = row.policy_version.parse::<u64>().unwrap_or(1);
             let (reasons, constraints) = if active_revocation.is_some() {
                 (
@@ -1678,7 +1707,7 @@ fn build_evaluate_response_from_row(
                 reasons,
                 expires_at_ms,
                 constraints,
-                audit_ref: format!("audit:{tenant_id}:seq:{audit_seq}"),
+                audit_ref: format!("audit:{tenant_id}:seq:{audit_seq}:sha256:{audit_hash}"),
                 request_hash: row.request_hash.clone(),
                 signature_sha256: None,
             };
@@ -1698,7 +1727,7 @@ fn build_evaluate_response_from_row(
                     None,
                 );
             }
-            ok_json_response(&resp, contract, request_id_header)
+            ok_json_response(&resp, contract, request_id_header, hmac_key_id)
         }
     }
 }
@@ -1950,6 +1979,7 @@ async fn evaluate(
                         &input.request_id,
                         ctx.contract,
                         tenant_cfg.hmac_key.as_deref(),
+                        tenant_cfg.hmac_key_id.as_deref(),
                         ctx.request_id_header.as_deref(),
                     ),
                     GuardIdempotencyCheck::Conflict {
@@ -1988,6 +2018,7 @@ async fn evaluate(
                 &input.request_id,
                 ctx.contract,
                 tenant_cfg.hmac_key.as_deref(),
+                tenant_cfg.hmac_key_id.as_deref(),
                 ctx.request_id_header.as_deref(),
             );
         }
@@ -2876,20 +2907,18 @@ async fn evaluate(
                     &evaluation_id_for_claim,
                 );
             }
-            attach_hmac_key_id(
-                build_evaluate_response_from_row(
-                    &row,
-                    committed
-                        .revocation
-                        .as_ref()
-                        .or(synthetic_live_rev.as_ref()),
-                    &ctx.tenant.tenant_id,
-                    &request_id,
-                    ctx.contract,
-                    tenant_cfg.hmac_key.as_deref(),
-                    ctx.request_id_header.as_deref(),
-                ),
+            build_evaluate_response_from_row(
+                &row,
+                committed
+                    .revocation
+                    .as_ref()
+                    .or(synthetic_live_rev.as_ref()),
+                &ctx.tenant.tenant_id,
+                &request_id,
+                ctx.contract,
+                tenant_cfg.hmac_key.as_deref(),
                 tenant_cfg.hmac_key_id.as_deref(),
+                ctx.request_id_header.as_deref(),
             )
         }
         GuardIdempotencyCheck::Conflict {
@@ -3066,12 +3095,14 @@ async fn flush_pending_revocation_debt(state: &GatewayState, tenant_id: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_revocation_response(
     row: &StoredGuardRevocation,
     tenant_id: &str,
     response_request_id: &str,
     contract: ContractVersion,
     hmac_key: Option<&[u8]>,
+    hmac_key_id: Option<&str>,
     request_id_header: Option<&str>,
     audit_unavailable: bool,
 ) -> Response {
@@ -3112,7 +3143,7 @@ fn build_revocation_response(
             None,
         );
     }
-    let mut response = ok_json_response(&resp, contract, request_id_header);
+    let mut response = ok_json_response(&resp, contract, request_id_header, hmac_key_id);
     if audit_unavailable {
         response.headers_mut().insert(
             HeaderName::from_static("x-aiguard-audit"),
@@ -3293,6 +3324,7 @@ async fn create_revocation(
                 &body_req_id,
                 ctx.contract,
                 tenant_cfg.hmac_key.as_deref(),
+                tenant_cfg.hmac_key_id.as_deref(),
                 ctx.request_id_header.as_deref(),
                 true,
             );
@@ -3309,6 +3341,7 @@ async fn create_revocation(
                 &body_req_id,
                 ctx.contract,
                 tenant_cfg.hmac_key.as_deref(),
+                tenant_cfg.hmac_key_id.as_deref(),
                 ctx.request_id_header.as_deref(),
                 false,
             )
@@ -3694,6 +3727,7 @@ async fn get_revocation(
         &row.request_id,
         ctx.contract,
         tenant_cfg.hmac_key.as_deref(),
+        tenant_cfg.hmac_key_id.as_deref(),
         ctx.request_id_header.as_deref(),
         audit_unavailable,
     )
@@ -3767,7 +3801,12 @@ async fn policy_summary(State(state): State<GatewayState>, ctx: GuardCallContext
             None,
         );
     }
-    ok_json_response(&resp, ctx.contract, ctx.request_id_header.as_deref())
+    ok_json_response(
+        &resp,
+        ctx.contract,
+        ctx.request_id_header.as_deref(),
+        tenant_cfg.hmac_key_id.as_deref(),
+    )
 }
 
 async fn get_audit_reference(
@@ -3910,12 +3949,92 @@ async fn get_audit_reference(
             None,
         );
     }
-    ok_json_response(&resp, ctx.contract, ctx.request_id_header.as_deref())
+    ok_json_response(
+        &resp,
+        ctx.contract,
+        ctx.request_id_header.as_deref(),
+        tenant_cfg.hmac_key_id.as_deref(),
+    )
 }
 
 #[cfg(test)]
 mod historical_receipt_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn signed_verdict_binds_the_exact_audit_head() {
+        let mut row = StoredGuardEvaluation {
+            request_id: "request-a".into(),
+            evaluation_id: "evaluation-a".into(),
+            action_id: "action-a".into(),
+            request_hash: format!("sha256:{}", "a".repeat(64)),
+            decision: WireGuardDecision::Deny,
+            reason_code: "POLICY_DENIED".into(),
+            reason_message: "Refused by policy".into(),
+            policy_version: "12".into(),
+            expires_at_ms: None,
+            response_json: json!({
+                "schema_version": CONTRACT_V1_1,
+                "request_id": "request-a", "authorization_evaluation_id": "evaluation-a",
+                "evaluation_id": "evaluation-a", "decision": "deny", "policy_version": "12",
+                "policy_revision": 12, "reason_code": "POLICY_DENIED",
+                "reason_message": "Refused by policy", "reasons": [], "constraints": [],
+                "audit_ref": "", "request_hash": format!("sha256:{}", "a".repeat(64)),
+            })
+            .to_string(),
+            intent_digest: format!("sha256:{}", "c".repeat(64)),
+            target_scope: "project:p1".into(),
+            audit_seq: 42,
+            audit_hash: "b".repeat(64),
+            observed_at_ms: 1000,
+            approval_context_hash: None,
+        };
+        let tenant_id = "a".repeat(128);
+        let response = build_evaluate_response_from_row(
+            &row,
+            None,
+            &tenant_id,
+            "replay-request",
+            ContractVersion::V1_1,
+            Some(b"synthetic-test-signing-key"),
+            Some("key-active"),
+            None,
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(HEADER_GUARD_KEY_ID).unwrap(),
+            "key-active"
+        );
+        let bytes = to_bytes(response.into_body(), MAX_GUARD_RESPONSE_BYTES)
+            .await
+            .unwrap();
+        let receipt: GuardEvaluateResponseV1_1 = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            receipt.audit_ref,
+            format!("audit:{tenant_id}:seq:42:sha256:{}", "b".repeat(64))
+        );
+        assert!(receipt.audit_ref.len() <= 256);
+        assert!(jcs::verify_hmac_sha256_hex_with_domain(
+            b"synthetic-test-signing-key",
+            crate::guard_v1::DOMAIN_EVALUATE_RESPONSE_V1_1,
+            &receipt.canonical_signing_bytes().unwrap(),
+            receipt.signature_sha256.as_deref().unwrap(),
+        ));
+        row.audit_seq = 0;
+        row.audit_hash.clear();
+        let unavailable = build_evaluate_response_from_row(
+            &row,
+            None,
+            &tenant_id,
+            "replay-request",
+            ContractVersion::V1_1,
+            Some(b"synthetic-test-signing-key"),
+            Some("key-active"),
+            None,
+        );
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!unavailable.headers().contains_key(HEADER_GUARD_KEY_ID));
+    }
 
     #[tokio::test]
     async fn stored_revocation_uses_the_same_integer_range_with_or_without_hmac() {
@@ -3944,6 +4063,7 @@ mod historical_receipt_tests {
                     &row.request_id,
                     ContractVersion::V1,
                     key,
+                    None,
                     Some(&row.request_id),
                     false,
                 );

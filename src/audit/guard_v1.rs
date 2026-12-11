@@ -1339,7 +1339,7 @@ impl Store {
     }
 
     /// Resolve `GET /v1/audit/{audit_ref}` with SQLite chain integrity verification.
-    /// Supports `audit:<tenant>:seq:<n>`, `eval:<uuid>`, `req:<uuid>`, and `rev:<uuid>`.
+    /// Resolves sequence references (optionally hash-bound), evaluation, request, and revocation IDs.
     pub(crate) fn guard_v1_get_audit_reference(
         &self,
         access: Option<&HumanSourceAccess<'_>>,
@@ -1366,6 +1366,9 @@ impl Store {
 
         let tenant_prefix = format!("audit:{}:seq:", self.tenant_id());
         let found = if let Some(seq_str) = audit_ref.strip_prefix(&tenant_prefix) {
+            let (seq_str, expected_hash) = seq_str
+                .split_once(":sha256:")
+                .map_or((seq_str, None), |(seq, hash)| (seq, Some(hash)));
             if let Ok(seq) = seq_str.parse::<i64>() {
                 if let Some(ev) = tx
                     .query_row(
@@ -1375,7 +1378,11 @@ impl Store {
                     )
                     .optional()?
                 {
-                    GuardAuditLookup::Evaluate(ev)
+                    if expected_hash.is_none_or(|hash| hash == ev.audit_hash) {
+                        GuardAuditLookup::Evaluate(ev)
+                    } else {
+                        GuardAuditLookup::NotFound
+                    }
                 } else if let Some(rev) = tx
                     .query_row(
                         &format!("{REV_SELECT} WHERE audit_seq=?1"),
@@ -1384,7 +1391,11 @@ impl Store {
                     )
                     .optional()?
                 {
-                    GuardAuditLookup::Revocation(rev)
+                    if expected_hash.is_none_or(|hash| hash == rev.audit_hash) {
+                        GuardAuditLookup::Revocation(rev)
+                    } else {
+                        GuardAuditLookup::NotFound
+                    }
                 } else {
                     GuardAuditLookup::NotFound
                 }

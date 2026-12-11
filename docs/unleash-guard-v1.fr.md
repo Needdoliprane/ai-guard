@@ -58,6 +58,8 @@ Tous les schémas fermés (`additionalProperties: false`) et vecteurs canoniques
 
 Les deux côtés utilisent `serde_jcs 0.2.0` pour produire les octets à signer suivant le RFC 8785. Les nombres du protocole qui représentent une révision, un compteur ou un temps doivent rester des entiers exacts entre −(2⁵³−1) et 2⁵³−1. Une réponse historique hors de cet intervalle est refusée, que la signature HMAC soit activée ou non. Une échéance absente est omise du document signé. La forme signée de `deny` diffère ainsi de celle d'un `allow` avec une échéance.
 
+Si un `hmac_key_id` actif est configuré, chaque réponse signée réussie inclut `x-unleash-guard-key-id`. Le verdict signé v1.1 porte une référence opaque `audit_ref` qui lie la séquence et la tête SHA-256 de son événement de décision durable ; le rejeu la conserve après des écritures ultérieures. Si une révocation remplace le verdict, son événement durable fournit la référence. Une preuve durable absente produit `503 SERVICE_UNAVAILABLE` ; la révocation retire toujours l'accès. La lecture d'audit refuse une empreinte divergente avec `404 NOT_FOUND`.
+
 ## 3. Transport TLS 1.2+ / TLS 1.3 et mTLS natif
 
 La passerelle `agentsandbox gateway` accepte les drapeaux natifs `tokio-rustls` (sans dépendance OpenSSL système, TLS < 1.2 interdit) :
@@ -165,7 +167,7 @@ Une autorisation de deuxième phase exige un contexte d'action et de politique e
 | `supports_revocation` | `true` | Révocations durables SQLite (`agent`, `invocation`, `replay_worker`, `principal`, `role_version`, `skill_version`, `control_plane`) survivant aux redémarrages. |
 | `supports_remote_approval` | `true` | Flux d'approbation en deux phases autoritaire : par défaut (`require_local_human_approval: true`), la phase 2 exige une décision humaine locale `approve` enregistrée via `POST /api/v1/human/approvals/{id}/decide` (profils `approval_v1` et `none_accepted`), vérifiée atomiquement dans SQLite face aux refus concurrents (`deny`), révocations, expirations et consommations à usage unique (`APPROVAL_PENDING_LOCAL_HUMAN`, `APPROVAL_DENIED`, `APPROVAL_ALREADY_CONSUMED`). Le réglage `require_local_human_approval: false` reste strictement opt-in pour un runner délégué. |
 | `supports_policy_summary` | `true` | `GET /v1/policy/summary` signé HMAC. |
-| `supports_audit_reference` | `true` | `GET /v1/audit/{audit_ref}` (`audit:<t>:seq:<n>`, `eval:<uuid>`, `req:<uuid>`, `rev:<uuid>`) avec contrôle d'intégrité SQLite. |
+| `supports_audit_reference` | `true` | `GET /v1/audit/{audit_ref}` (`audit:<t>:seq:<n>:sha256:<hash>`, `audit:<t>:seq:<n>`, `eval:<uuid>`, `req:<uuid>`, `rev:<uuid>`) avec contrôle d'intégrité SQLite. |
 | `supported_obligations` | `[]` | Profil initial `unleash.guard_mapping.none_accepted.v1` : tout `allow` émet `constraints: []`. |
 | `supports_suspend_resume` | `false` | Suspension/reprise temporaire non implémentée en V1 (seule la révocation définitive est active). |
 | `supports_execute_authorized_action` | `false` | Exécution déléguée hors périmètre V1 (`ADR-10` : Unleash exécute localement). |

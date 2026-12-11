@@ -100,6 +100,14 @@ fn single_tenant_app(
     rules: GuardV1PolicyRules,
     jev: Option<JevBackend>,
 ) -> (TempDir, PathBuf, Arc<Store>, Router) {
+    single_tenant_app_with_key_id(rules, jev, None)
+}
+
+fn single_tenant_app_with_key_id(
+    rules: GuardV1PolicyRules,
+    jev: Option<JevBackend>,
+    key_id: Option<&str>,
+) -> (TempDir, PathBuf, Arc<Store>, Router) {
     let dir = private_tempdir();
     let db_path = dir.path().join("tenant-a.sqlite");
     let store = Arc::new(
@@ -110,7 +118,7 @@ fn single_tenant_app(
         "tenant-a".into(),
         GuardV1TenantConfig {
             hmac_key: Some(HMAC_KEY_A.to_vec()),
-            hmac_key_id: None,
+            hmac_key_id: key_id.map(str::to_owned),
             hmac_previous_keys: Vec::new(),
             allow_unsigned_responses: false,
             require_local_human_approval: false,
@@ -2815,6 +2823,192 @@ fn m32_v1_1_eval_body(action_kind: &str, verb: &str, scope: &str, resources: &[&
         },
         "attributes": {}
     })
+}
+
+#[tokio::test]
+async fn guard_signed_verdict_keeps_its_durable_audit_head_on_replay() {
+    let (_dir, _db, _store, app) = single_tenant_app(default_test_rules(), None);
+    let original = m32_v1_1_eval_body(
+        "local_read",
+        "fs.read_file",
+        "project:p1",
+        &["path:/workspace/a"],
+    );
+    let mut replay = original.clone();
+    replay["request_id"] = json!(Uuid::new_v4().to_string());
+    let unrelated = m32_v1_1_eval_body(
+        "local_read",
+        "fs.read_file",
+        "project:p1",
+        &["path:/workspace/b"],
+    );
+    let mut receipts = Vec::new();
+    for body in [&original, &unrelated, &replay] {
+        let (status, _, bytes) = send_req(
+            &app,
+            Method::POST,
+            "/v1/evaluate",
+            Some(RUNNER_A),
+            Some(CONTRACT_V1_1),
+            None,
+            &[],
+            Some("application/json"),
+            Some(serde_json::to_vec(body).unwrap()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let receipt: GuardEvaluateResponseV1_1 = serde_json::from_slice(&bytes).unwrap();
+        assert!(jcs::verify_hmac_sha256_hex_with_domain(
+            HMAC_KEY_A,
+            DOMAIN_EVALUATE_RESPONSE_V1_1,
+            &receipt.canonical_signing_bytes().unwrap(),
+            receipt.signature_sha256.as_deref().unwrap(),
+        ));
+        receipts.push(receipt);
+    }
+    let first = &receipts[0];
+    assert_eq!(first.decision, WireGuardDecision::Allow);
+    assert_eq!(first.audit_ref, receipts[2].audit_ref);
+    assert_ne!(first.audit_ref, receipts[1].audit_ref);
+    assert!(first.audit_ref.len() <= 256);
+    let (status, _, bytes) = send_req(
+        &app,
+        Method::GET,
+        &format!("/v1/audit/{}", first.audit_ref),
+        Some(VIEWER_A),
+        Some(CONTRACT_V1_1),
+        None,
+        &[],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let audit: GuardAuditReferenceResponseV1 = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        audit.evaluation_id.as_deref(),
+        Some(first.evaluation_id.as_str())
+    );
+    assert_eq!(audit.decision, Some(first.decision));
+    assert_eq!(audit.request_hash, first.request_hash);
+    assert_eq!(
+        first.audit_ref,
+        format!("{}:{}", audit.audit_id, audit.audit_hash)
+    );
+    assert!(jcs::verify_hmac_sha256_hex_with_domain(
+        HMAC_KEY_A,
+        DOMAIN_AUDIT_RESPONSE_V1,
+        &audit.canonical_signing_bytes().unwrap(),
+        audit.signature_sha256.as_deref().unwrap(),
+    ));
+    let divergent = format!("{}:sha256:{}", audit.audit_id, "0".repeat(64));
+    assert_ne!(divergent, first.audit_ref);
+    let (status, _, _) = send_req(
+        &app,
+        Method::GET,
+        &format!("/v1/audit/{divergent}"),
+        Some(VIEWER_A),
+        Some(CONTRACT_V1_1),
+        None,
+        &[],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn guard_signed_responses_identify_the_active_hmac_key() {
+    let (_dir, _db, _store, app) =
+        single_tenant_app_with_key_id(default_test_rules(), None, Some("kid-active-2"));
+    let request_id = Uuid::new_v4().to_string();
+    let evaluation_id = Uuid::new_v4().to_string();
+    let evaluate = eval_v1_body(
+        &request_id,
+        &evaluation_id,
+        &Uuid::new_v4().to_string(),
+        "local_read",
+        "fs.read_file",
+        "project:p1",
+        &format!("sha256:{}", "b".repeat(64)),
+        "strict",
+        &["path:/workspace/a"],
+        &[],
+    );
+    let revocation_id = Uuid::new_v4().to_string();
+    let revoke = json!({
+        "schema_version": CONTRACT_V1, "request_id": Uuid::new_v4().to_string(),
+        "revocation_id": revocation_id, "subject_kind": "principal", "subject_key": "principal:other",
+        "scope": "global", "reason": "Operator request", "revision": 1, "actor_id": "user:operator"
+    });
+    let revocation_path = format!("/v1/revocations/{revocation_id}");
+    let audit_path = format!("/v1/audit/eval:{evaluation_id}");
+    let requests: [(&str, &[u8], Option<Value>); 7] = [
+        ("/v1/health", DOMAIN_HEALTH_RESPONSE_V1, None),
+        ("/v1/capabilities", DOMAIN_CAPABILITIES_RESPONSE_V1, None),
+        ("/v1/evaluate", DOMAIN_EVALUATE_RESPONSE_V1, Some(evaluate)),
+        (
+            "/v1/revocations",
+            DOMAIN_REVOCATION_RESPONSE_V1,
+            Some(revoke),
+        ),
+        (&revocation_path, DOMAIN_REVOCATION_RESPONSE_V1, None),
+        (
+            "/v1/policy/summary",
+            DOMAIN_POLICY_SUMMARY_RESPONSE_V1,
+            None,
+        ),
+        (&audit_path, DOMAIN_AUDIT_RESPONSE_V1, None),
+    ];
+    for (path, domain, body) in requests {
+        let method = if body.is_some() {
+            Method::POST
+        } else {
+            Method::GET
+        };
+        let (status, headers, bytes) = send_req(
+            &app,
+            method,
+            path,
+            Some(RUNNER_A),
+            Some(CONTRACT_V1),
+            None,
+            &[],
+            body.as_ref().map(|_| "application/json"),
+            body.as_ref()
+                .map(|value| serde_json::to_vec(value).unwrap()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{path}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(
+            headers
+                .get("x-unleash-guard-key-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("kid-active-2"),
+            "{path}"
+        );
+        let mut payload: Value = serde_json::from_slice(&bytes).unwrap();
+        let signature = payload
+            .as_object_mut()
+            .unwrap()
+            .remove("signature_sha256")
+            .unwrap();
+        assert!(
+            jcs::verify_hmac_sha256_hex_with_domain(
+                HMAC_KEY_A,
+                domain,
+                &jcs::to_jcs_vec(&payload).unwrap(),
+                signature.as_str().unwrap(),
+            ),
+            "{path}"
+        );
+    }
 }
 
 #[tokio::test]
