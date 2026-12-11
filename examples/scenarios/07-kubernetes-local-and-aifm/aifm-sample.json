@@ -1,0 +1,8 @@
+{
+  "description": "Résumé public des profils Kubernetes worker-v2 et du contrôleur Warm-Pool Mode 2 (zéro secret)",
+  "profiles": ["j05", "readiness-probe", "bootstrap-abc-v1", "worker-v2", "worker-v2-j05", "worker-v2-web"],
+  "qualified_runtime_classes": ["gvisor (handler: runsc)", "kata / kata-qemu / kata-clh"],
+  "default_max_concurrent_attach": 100,
+  "configurable_attach_range": "1..=256",
+  "canonical_aifm_example": "docs/examples/aifm-config.example.json"
+}

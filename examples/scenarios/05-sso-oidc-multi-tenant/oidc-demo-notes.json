@@ -1,0 +1,15 @@
+{
+  "description": "Configuration publique non-secrète de référence pour le scénario 05 (OIDC PKCE S256)",
+  "ovtp_ops": {
+    "issuer": "https://sso.ovpt.test:18440/realms/ai-guard",
+    "clients": ["ai-guard-api", "ai-guard-web", "ai-guard-cli"],
+    "pkce_method": "S256",
+    "dashboard_https": "https://localhost:18444",
+    "gateway_http": "http://127.0.0.1:18787"
+  },
+  "local_demo": {
+    "issuer": "http://keycloak.ai-guard.test:18080/realms/ai-guard-demo",
+    "demo_accounts": ["admin-ai-guard", "user-1", "user-2"],
+    "start_command": "make up-sso"
+  }
+}

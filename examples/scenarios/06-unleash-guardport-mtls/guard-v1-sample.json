@@ -1,0 +1,8 @@
+{
+  "description": "Exemple de règles GuardPort v1.1 (strict, workspace /workspace, egress api.github.com)",
+  "profile": "strict",
+  "allowed_workspace_roots": ["/workspace"],
+  "allowed_connectors": ["linear"],
+  "allowed_egress_hosts": ["api.github.com"],
+  "allowed_model_providers": ["ollama"]
+}

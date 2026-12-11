@@ -1,0 +1,12 @@
+{
+  "description": "Paramètres de référence de la session longue persistante du scénario 04 (aucun secret)",
+  "tenant_id": "tenant-demo-a",
+  "owner": "alice@demo.local",
+  "engine": "docker",
+  "memory_mb": 256,
+  "cpus_millicores": 1000,
+  "pids_limit": 128,
+  "ttl_secs": 300,
+  "idle_timeout_secs": 180,
+  "network": "none"
+}

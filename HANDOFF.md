@@ -467,3 +467,48 @@
   5. Contrôleur Warm-Pool Mode 2 cluster-side (`src/aifm/warm_pool_controller.rs`, CLI `warm-pool-controller`, `components/warm-pool-controller/`) + audit Talos DEV/QA + patch déclaratif `deploy/kubernetes/homelab/talos-gvisor-patch/`.
   6. Documentation EN/FR & `PRODUCTION_READINESS.md` synchronisées honnêtement (version `0.0.1`, `0` tag Git, non déclaré « production-ready »).
 - **Seul point externe en attente de feu vert mainteneur** : application du patch déclaratif Talos Image Factory `siderolabs/gvisor` (`deploy/kubernetes/homelab/talos-gvisor-patch/`) sur les clusters Homelab DEV & QA (aucune modification appliquée aux nœuds Talos sans accord explicite de Louis ; `warm-pool-controller --check-only` reste fail-closed `runtime_class_qualified: false` jusque-là).
+
+---
+
+## 18. Mandat 28 — `/goal /boost` Documentation, Exemples & Prise en main 5 min via `Makefile` (`ai-guard`) (`2026-12-11`)
+
+- **Démarrage (ISO-8601 UTC)** : `2026-12-11T03:57:00Z`
+- **Branche active** : `feat/dx-makefile-examples-docs` (issue de `feat/k8s-workers-full-closure@e4021d89`, version produit maintenue à `0.0.1`, `0` tag Git, non déclaré « production-ready »)
+- **Règles vérifiées** : `.claude/rules/handoff-traceability.md` présent, `AGENTS.md` (zéro logique métier hors Rust/front — `Makefile` & `examples/scenarios/*/run.sh` sont de simples orchestrateurs déclaratifs qui délèguent aux binaires Rust / Compose / `kubectl` / `curl`), zéro modification de `ovtp_ops_pg_data` ou des piles live (`ovtp-ops`, `ai-guard-live`, `ai-guard-oss`).
+
+### Tableau d'avancement continu (Mandat 28 — Étapes 18.0 à 18.4)
+
+| Étape | Statut | Horodatage (UTC) | Cible & Preuves |
+|---|---|---|---|
+| 18.0 Audit prévol (`Makefile` 2 033 lignes, 10 `.env.exemple.*`, `examples/`, captures `docs/evidence/v2-ux-2026-12-09/`, garde-fous `tests/diagnose_cli.rs`, piles live actives) | **DONE** | `2026-12-11T03:57:00Z` | Inventaire complet relevé ; `ovtp-ops`, `ai-guard-live` (`14000`/`18787`/`18444`), `ai-guard-oss` (`14006`/`18788`/`18446`) actifs ; ports par défaut `4000` & `8787` libres ; contrainte `tests/diagnose_cli.rs` sur `README.md`/`README.fr.md` identifiée. |
+| 18.1 Livrable 1 — Refonte UX du `Makefile` (`Makefile` + `mk/legacy-stacks.mk`, 100 % rétrocompatible, `help`, `doctor`, `quickstart`, `up*`, `demo`, `test-quick`, `example-*`, `status`, `logs`, `verify-audit`, `down`, `reset`) | **DONE** | `2026-12-11T04:32:00Z` | **PASS** : `Makefile` refondu en façade 1 écran + `mk/stacks.mk` (54 cibles rétrocompatibles préservées) ; auto-détection macOS Docker Desktop (`ALLOW_ROOTFUL=1`), volume SMB (`CARGO_TARGET_DIR=/tmp/ai-guard-target`), ports occupés (`check-ports`), daemon Docker arrêté, Keycloak `ovtp-ops` ; `make help`, `make doctor`, `make examples`, `make status`, et garde-fou `make reset` sans `CONFIRM=1` vérifiés en réel. |
+| 18.2 Livrable 2 — Catalogue `examples/scenarios/01..07` + `examples/README*.md` | **DONE** | `2026-12-11T04:36:00Z` | **PASS** : `examples/README.md`, `examples/README.fr.md` et 7 scénarios complets créés et rendus exécutables (`01-quickstart-first-run`, `02-egress-policy-and-ssrf`, `03-broker-confined-worker-and-export`, `04-persistent-session-and-killswitch`, `05-sso-oidc-multi-tenant`, `06-unleash-guardport-mtls`, `07-kubernetes-local-and-aifm`) ; 3 exemples Rust `examples/*.rs` conservés intacts. |
+| 18.3 Livrable 3 — Documentation utilisateur FR/EN (`README*.md`, `docs/quickstart*.md`, `docs/guides/*`) & contrôle zéro lien mort | **DONE** | `2026-12-11T04:39:15Z` | **PASS** : `README.fr.md`, `README.md`, `docs/quickstart.md`, `docs/quickstart.en.md`, `docs/guides/{choosing-your-deployment,env-profiles-explained,troubleshooting,glossary}.md` livrés avec parcours 3 commandes, tableau décisionnel, captures `docs/evidence/v2-ux-2026-12-09/*.png`, Mermaid, et contrôle automatisé **0 lien mort** sur 100 % de `README*.md`, `docs/quickstart*.md`, `docs/guides/*` et `examples/**`. |
+| 18.4 Vérification réelle de bout en bout (chronométrée, zéro mock) + non-régression + intégrité piles live + commit/push | **DONE** | `2026-12-11T05:26:00Z` | **PASS 100 % (zéro mock)** — voir tableau détaillé ci-dessous. |
+
+### Preuves factuelles vérifiées (Mandat 28 — `2026-12-11T05:26:00Z`)
+
+- **Parcours 5 min chronométré (état neuf `0700` isolé, `GATEWAY_PORT=18799 DASHBOARD_PORT=14019`)** :
+  - `make quickstart` : **21 s** (`make doctor` + compilation incrémentale debug + init Store15 + gateway/dashboard `/healthz` + `verify-audit valid=true`, 27 événements).
+  - `make demo` (Scénario `01`) : **PASS** (`401` sans jeton → auth nominative → `/workspace/README.md` `ALLOW` → `/etc/shadow` `DENY` → SSRF `169.254.169.254` bloqué → `verify-audit valid=True`, 33 événements).
+  - `make test-quick` : **5 s** (`< 30 s` respecté : `/healthz`, `401` fail-closed, auth + RBAC `200`, politique `allow`/`deny`, `verify-audit valid=true`).
+  - `make verify-audit` : **PASS** (`valid=true`, 38 événements).
+  - `make down` : **PASS** (`DOWN_CLEAN_VERIFIED=PASS`, gateway/dashboard arrêtés proprement, base SQLite conservée, 0 orphelin).
+- **7/7 scénarios `examples/scenarios/01..07` exécutés en réel (zéro mock)** :
+  1. `01-quickstart-first-run` (`make demo` / `make example-quickstart`) : **PASS** (gateway/dashboard natifs SQLite Store15).
+  2. `02-egress-policy-and-ssrf` (`make example-egress`) : **PASS** (`api.github.com`/`crates.io` `verdict=allow`, `169.254.169.254` + `10.0.0.1` + `127.0.0.1` bloqués `SSRF_FORBIDDEN_HOST`, domaine inconnu `unapproved.example.test:443` `DENY`).
+  3. `03-broker-confined-worker-and-export` (`make example-broker-export`) : **PASS** (Podman rootless `/opt/podman/bin/podman`, `network=none`, `--read-only`, `--cap-drop=ALL`, `UID 1000`, diff vérifié, export destination neuve, SHA-256 source identique, volume nettoyé).
+  4. `04-persistent-session-and-killswitch` (`make example-persistent-session`) : **PASS** (`CONTAINER_ENGINE=podman`, `agentsandbox persistent-session` : création session persistante `network=none`, 2 commandes conservant `/workspace/etat.txt`, checkpoint SHA-256 vérifié, `detach`/`attach`, refus inter-tenant `tenant-demo-b`, `revoke --remove-volume` + refus exec post-révocation).
+  5. `05-sso-oidc-multi-tenant` (`make example-sso`) : **PASS** (découverte OIDC live `https://sso.ovpt.test:18440/realms/ai-guard`, PKCE `S256`, refus fail-closed `401` et en-tête forgé `X-Tenant-Id` -> `401`).
+  6. `06-unleash-guardport-mtls` (`make example-guardport-unleash`) : **PASS** (PKI OpenSSL 3 TLS 1.3 + mTLS client `unleash-demo`, `/v1/capabilities` HMAC 64-hex, `/v1/evaluate` `allow` `POLICY_ALLOW` + `deny` `POLICY_DENY_RESOURCE`, `/v1/revocations` -> réévaluation `deny` `SUBJECT_REVOKED`).
+  7. `07-kubernetes-local-and-aifm` (`make example-k8s-aifm`) : **PASS** (4/4 overlays/composants Kustomize valides, contrat Mode 2 AIFM `ai-guard.aifm-config.v1` valide, `agentsandbox kubernetes doctor --check-permissions` live HTTPS contre `docker-desktop` `v1.36.4`, namespace `ai-guard-tenant-a`, `PSS=restricted`, `12` actions SSAR `complete`).
+- **Non-régression, hygiène & intégrité des piles live** :
+  - `cargo fmt --all -- --check` : **PASS**.
+  - `cargo clippy --locked --offline --all-targets -- -D warnings` : **PASS (`0` warning)**.
+  - `cargo test --locked --offline --no-run --examples` : **PASS (`4/4` cibles d'exemples Rust compilées)**.
+  - `cargo test --locked --offline --test release_workflow_guard` : **22/22 PASS**.
+  - `cargo test --locked --offline --test diagnose_cli` (`documented_examples_are_the_real_output` + `entry_points_state_what_is_opened_as_the_report_does`) : **2/2 PASS**.
+  - Liens internes Markdown (`README*.md`, `docs/quickstart*.md`, `docs/guides/*`, `examples/**`) : **194 liens / 18 fichiers, `0` lien cassé**.
+  - Scan secrets & chemins personnels sur les 35 fichiers modifiés/ajoutés : **`0` fuite**.
+  - Version & tags : `Cargo.toml` = `0.0.1`, `0` tag Git, non déclaré « production-ready ».
+  - Piles live intactes : `ai-guard-live` (`http://127.0.0.1:18787/healthz` -> `ok`), `ovtp-ops` HTTPS (`https://sso.ovpt.test:18440/realms/{ai-guard,unleash,aifm,hector}/.well-known/openid-configuration` -> `4/4 HTTP 200` ; noter que le daemon Docker Desktop était temporairement saturé par une charge externe durant cette fenêtre, d'où la vérification directe HTTPS sans appel CLI Docker bloquant et l'exécution des scénarios `03`/`04` via Podman rootless), `0` conteneur/volume Podman orphelin, `/tmp/ai-guard-target` nettoyé.

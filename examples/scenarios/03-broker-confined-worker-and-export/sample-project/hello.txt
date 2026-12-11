@@ -1,0 +1,2 @@
+status=initial
+message=Bonjour depuis le projet source original
