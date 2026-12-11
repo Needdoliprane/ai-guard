@@ -3,7 +3,7 @@
 # - Ingress ONLY from `ai-guard` namespace `app: gateway` on unleash-web port 3000.
 # - Egress ONLY to:
 #     1) `ai-guard` `app: gateway` TCP 8443 (GuardPort v1.1 mTLS),
-#     2) `ovpt-aifm` TCP 8443 (C14 LLM Relay mTLS),
+#     2) `ovpt-aifm` `engine-v1` TCP 8447 (workspace C14 relay mTLS),
 #     3) `kube-system` UDP/TCP 53 (CoreDNS).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -46,9 +46,12 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: ovpt-aifm
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: engine-v1
       ports:
         - protocol: TCP
-          port: 8443
+          port: 8447
     - to:
         - namespaceSelector:
             matchLabels:
@@ -58,3 +61,23 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+---
+# Only this optional component adds local workspace clients to the mTLS listener.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-guard-workspace-guardport
+  namespace: ai-guard
+spec:
+  podSelector:
+    matchLabels:
+      app: gateway
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              ai-guard.ovpt.io/component: persistent-unleash-workspace
+      ports:
+        - protocol: TCP
+          port: 8443

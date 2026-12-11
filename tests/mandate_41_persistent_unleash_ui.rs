@@ -607,10 +607,10 @@ fn create_workspace_payload(owner: &str, display: &str, label: &str) -> Value {
         "idle_sleep_secs": 1800,
         "ttl_secs": 86400,
         "c14_relay_config": {
-            "relay_url": "https://aifm-c14.ovpt-aifm.svc:8443/v1/relay",
+            "relay_url": "https://engine-v1.ovpt-aifm.svc.cluster.local:8447",
             "model_profile_id": "claude-sonnet-managed",
             "mtls_secret_name": "unleash-worker-mtls",
-            "guardport_url": "https://ai-guard-interconnect.ai-guard.svc:8443",
+            "guardport_url": "https://gateway-mtls.ai-guard.svc.cluster.local:8443",
             "return_url": "https://hector.dev.ovpt.test/workspaces",
             "internal_ui_port": 3000
         }
@@ -1671,18 +1671,53 @@ fn m41_docker_backend_refuses_non_internal_network_fail_closed() {
         tmp.path().join("keys"),
         None,
     );
+    let record = workspace_record(agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Docker);
+    let err = backend
+        .start_workspace(&record, &[0x42u8; 32])
+        .expect_err("bridge network MUST be refused fail-closed");
+    assert!(
+        err.message.contains("not --internal"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn m41_kubernetes_workspace_routes_to_guard_and_workspace_engine() {
+    let record = workspace_record(agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Kubernetes);
+    let policy = build_kubernetes_workspace_network_policy("ai-guard", &record);
+    let egress = &policy["spec"]["egress"];
+    assert_eq!(egress[0]["ports"][0]["port"], 8443);
+    assert_eq!(
+        egress[0]["to"][0]["podSelector"]["matchLabels"]["app"],
+        "gateway"
+    );
+    assert_eq!(
+        egress[1],
+        json!({
+            "to": [{
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ovpt-aifm"}},
+                "podSelector": {"matchLabels": {"app.kubernetes.io/name": "engine-v1"}}
+            }],
+            "ports": [{"protocol": "TCP", "port": 8447}]
+        })
+    );
+}
+
+fn workspace_record(
+    runtime_kind: agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1,
+) -> PersistentWorkspaceRecordV1 {
     let ws_id = Uuid::new_v4();
-    let record = PersistentWorkspaceRecordV1 {
+    PersistentWorkspaceRecordV1 {
         schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.into(),
         workspace_id: ws_id,
         installation_id: Uuid::new_v4(),
         tenant_id: Uuid::new_v4(),
         owner_principal_id: "alice".into(),
         owner_display_name: "Alice".into(),
-        label: "Bridge Rejection Probe".into(),
+        label: "Workspace network".into(),
         state: agentsandbox::aifm::PersistentWorkspaceStateV1::Provisioning,
         generation: 1,
-        runtime_kind: agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Docker,
+        runtime_kind,
         image_digest: IMAGE_DIGEST.into(),
         image_ref: IMAGE_REF.into(),
         volume_name: "aig-pw-test-bridge".into(),
@@ -1693,10 +1728,10 @@ fn m41_docker_backend_refuses_non_internal_network_fail_closed() {
         idle_sleep_secs: 1800,
         ttl_secs: 86400,
         c14_relay_config: agentsandbox::aifm::PersistentWorkspaceC14RelayConfigV1 {
-            relay_url: "https://aifm-c14.local:8443/v1/relay".into(),
+            relay_url: "https://engine-v1.ovpt-aifm.svc.cluster.local:8447".into(),
             model_profile_id: "default".into(),
             mtls_secret_name: None,
-            guardport_url: "https://guardport.local:8443".into(),
+            guardport_url: "https://gateway-mtls.ai-guard.svc.cluster.local:8443".into(),
             return_url: None,
             internal_ui_port: 3000,
         },
@@ -1709,12 +1744,5 @@ fn m41_docker_backend_refuses_non_internal_network_fail_closed() {
         expires_at: BASE_NOW + 86400,
         killed_at: None,
         kill_reason: None,
-    };
-    let err = backend
-        .start_workspace(&record, &[0x42u8; 32])
-        .expect_err("bridge network MUST be refused fail-closed");
-    assert!(
-        err.message.contains("not --internal"),
-        "unexpected error: {err}"
-    );
+    }
 }

@@ -1,6 +1,6 @@
 # Contract — Persistent Unleash Workspaces & Zero-Trust Web UI Proxy (`aifm.persistent-workspace.v1`)
 
-> **Status**: Implemented on branch `feat/m41-persistent-unleash-ui` (Mandat 41, version `0.0.1` — qualification contract, not a "production-ready" declaration).
+> **Status**: Qualification contract for Mandat 41, version `0.0.1`. The gateway still needs a persistent backend at startup. Until one is attached, start and resume return a service-unavailable error.
 > **Coordinated mandates**: Mandat 41 (`ai-guard`), Mandat 42 (`Unleash`), Mandat 43 (`ovpt-aifm`), Mandat 44 (`ovpt-hector`).
 
 ## 1. Purpose & Security Model
@@ -14,7 +14,7 @@ In addition to ephemeral one-shot sandboxes, Mode 2 AIFM (`--aifm-config`) suppo
 3. **Zero-Secret workers**: LLM API keys and OAuth tokens are forbidden in worker env and mounts (`verify_worker_zero_llm_secrets`). Every LLM call traverses AIFM C14 mTLS (`UNLEASH_C14_RELAY_URL`) and every sensitive action traverses GuardPort v1.1 mTLS (`UNLEASH_GUARD_URL`, `UNLEASH_GUARD_MODE=required_fail_closed`).
 4. **Hardened Docker & Kubernetes**:
    - Docker: `--pull=never`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--user 1000:1000`, `--pids-limit`, `--memory`, `--cpus`, `--tmpfs /tmp:rw,noexec,nosuid,size=128m`, verified `Internal == true` network, dedicated volume `aig-pw-<tenant8>-<ws8>`.
-   - Kubernetes: `ReadWriteOncePod` PVC, Pod PSS `restricted`, qualified `RuntimeClass` (`gvisor` or `kata*`), `automountServiceAccountToken: false`, strict `NetworkPolicy` (Ingress ONLY `ai-guard/gateway -> unleash-web`; Egress ONLY `gateway:8443` + `ovpt-aifm:8443` + DNS `53`).
+   - Kubernetes requires a `ReadWriteOncePod` PVC, PSS `restricted`, a qualified `RuntimeClass` (`gvisor` or `kata*`) and `automountServiceAccountToken: false`. The [homelab policies](../../deploy/kubernetes/homelab/components/persistent-unleash-workspaces/README.md) restrict UI access to the gateway and workspace egress to GuardPort, the workspace relay and DNS.
 5. **Single-use `ui-ticket` -> Cryptographically bound cookie**: tickets are stored only as `SHA-256(ticket)` in `aifm_control.sqlite`, consumed atomically inside `BEGIN IMMEDIATE`, and exchanged via `POST /_auth/exchange` into `__Secure-aiguard_ws_ui` (`Path=/ui-proxy/workspaces/{workspace_id}; Secure; HttpOnly; SameSite=Strict`) bound to `(tenant_id, owner_principal_id, workspace_id, generation)`. Optional `ui_proxy_origin` isolates workspace UI traffic onto a dedicated origin distinct from the admin dashboard origin.
 6. **Live Kill-Switch & Pause tear-down**: `pause`, `kill`, `DELETE`, and tenant-wide GuardPort `/v1/revocations` immediately revoke SQLite UI sessions and push on broadcast channels (`AifmService::subscribe_workspace_ui_revocations` + `KillSwitchCoordinator::subscribe`) to close active WebSockets (`CloseCode::Policy 1008`) and SSE streams instantaneously.
 7. **Audit before effect**: every lifecycle transition (`created`, `started`, `paused`, `checkpointed`, `ui_ticket_issued`, `ui_session_started`, `killed`) appends a redacted hash-chained event to `aifm_audit_events` before committing state.
@@ -40,6 +40,8 @@ All Mode 2 routes require `AifmAuthenticated` (Bearer + pinned mTLS identity whe
 
 ### Create Request (`aifm.persistent-workspace.v1`)
 
+This Kubernetes example gives the target service addresses. AI-Guard forwards `relay_url` unchanged as `UNLEASH_C14_RELAY_URL`. AIFM and Unleash must agree on how to build `POST /engine/v1/workspaces/unleash/{workspace_id}/c14-relay` and supply the caller identity. The separate C12 worker-mission route uses a different contract.
+
 ```json
 {
   "schema_version": "aifm.persistent-workspace.v1",
@@ -47,7 +49,7 @@ All Mode 2 routes require `AifmAuthenticated` (Bearer + pinned mTLS identity whe
   "owner_display_name": "Alice Martin",
   "label": "Audit Sécurité Tâche X-Y",
   "image_digest": "sha256:...",
-  "runtime_kind": "docker",
+  "runtime_kind": "kubernetes",
   "resources": {
     "cpu_millicores": 1000,
     "memory_mib": 1024,
@@ -57,10 +59,10 @@ All Mode 2 routes require `AifmAuthenticated` (Bearer + pinned mTLS identity whe
   "idle_sleep_secs": 1800,
   "ttl_secs": 604800,
   "c14_relay_config": {
-    "relay_url": "https://aifm-c14.ovpt-aifm.svc:8443/v1/relay",
+    "relay_url": "https://engine-v1.ovpt-aifm.svc.cluster.local:8447",
     "model_profile_id": "claude-sonnet-managed",
     "mtls_secret_name": "unleash-worker-mtls",
-    "guardport_url": "https://ai-guard-interconnect.ai-guard.svc:8443",
+    "guardport_url": "https://gateway-mtls.ai-guard.svc.cluster.local:8443",
     "return_url": "https://hector.dev.ovpt.test/workspaces",
     "internal_ui_port": 3000
   }

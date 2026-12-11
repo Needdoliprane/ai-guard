@@ -28,3 +28,5 @@ Après chaque lot : relier le besoin au code, aux erreurs traitées, aux tests p
 ### 11 décembre 2026 — Mandat 06
 
 C2/C3, rendus des overlays validés par les deux serveurs Kubernetes. Le test structurel passe, deux tests de la même suite échouent encore. Les six tests JCS et le test de format NDJSON passent sur `9d257f3c`. La négociation avec Unleash et la décision humaine restent à démontrer. Déploiements bloqués sur les prérequis de stockage, d’isolation et de configuration. Voir le [journal du lot](../HANDOFF.md#mandat-06--interconnexion-des-overlays-dev-et-qa).
+
+C5 C, les règles de l’espace persistant ciblent désormais GuardPort sur 8443 et le relais de l’espace sur `engine-v1` sur 8447. Le test Rust ciblé passe après correction. Les deux serveurs acceptent les règles en simulation. Seul le socle DEV a changé, sans démarrer de worker. Le backend du mandat 61, le client, le relais et le parcours connecté restent à qualifier ensemble.

@@ -1,14 +1,18 @@
 # Homelab Component — Persistent Unleash Workspaces (`aifm.persistent-workspace.v1`)
 
-Optional Kustomize component providing the least-privilege RBAC (`ServiceAccount`, namespace-scoped `Role`/`RoleBinding`) and strict default-deny `NetworkPolicy` required when running **Mode 2 Persistent Unleash Workspaces** on Kubernetes (DEV & QA, Talos + PSS `restricted` + `gVisor`/`Kata` `RuntimeClass`).
+This optional Kustomize component defines RBAC and network policies for persistent workspaces. DEV and QA leave it disabled. Before enabling it, bind the manager role to a dedicated controller identity, connect the gateway's workspace backend and qualify storage and the sandbox runtime.
 
-## Guarantees
+The DEV platform isolates Pods labelled `ai-guard.ovpt.io/component=persistent-unleash-workspace` by default. Keep the component disabled in QA until the equivalent baseline is approved and verified there.
+
+## Intended traffic and Pod settings
 
 1. **Zero direct Ingress / Zero `hostPort`**: `unleash-web` pods listen only on their internal cluster IP (`TCP 3000`), reachable exclusively from `app: gateway` in namespace `ai-guard` via `/ui-proxy/workspaces/{workspace_id}/*`.
-2. **Strict Egress isolation**: workspace pods can only reach `gateway:8443` (GuardPort v1.1 mTLS), `ovpt-aifm:8443` (AIFM C14 LLM Relay mTLS), and `kube-system:53` (DNS).
+2. Workspace egress targets `gateway-mtls.ai-guard.svc.cluster.local:8443` (GuardPort), `engine-v1.ovpt-aifm.svc.cluster.local:8447` (workspace relay) and DNS on port 53. The gateway policy admits local workspace Pods on 8443. AIFM must configure the relay URL, authenticate the workspace caller and admit its traffic at the engine. See the [workspace contract](../../../../../docs/engineering/PERSISTENT_WORKSPACES_V1.md).
 3. **Zero-Secret & PSS `restricted`**: `automountServiceAccountToken: false`, `runAsNonRoot: true`, UID/GID `1000:1000`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`, dedicated `ReadWriteOncePod` PVC per workspace.
 
 ## Validation
+
+Server dry runs check admission only. A real workspace must also reach GuardPort and invoke the engine's workspace relay over mTLS.
 
 ```bash
 kubectl --context dev apply --dry-run=server -f deploy/kubernetes/homelab/components/persistent-unleash-workspaces/rbac.yaml -f deploy/kubernetes/homelab/components/persistent-unleash-workspaces/networkpolicy.yaml
