@@ -15,7 +15,7 @@ test.describe("Non-Admin RBAC Isolation (user-1) & Clumsy-User Resilience", () =
   test("user-1 strictly hides all global admin menus, tabs, and write controls with zero 403 screens", async ({
     browser,
   }, testInfo) => {
-    const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1440, height: 900 } });
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
     const watchdog = await attachPageWatchdog(page);
 
@@ -53,7 +53,7 @@ test.describe("Non-Admin RBAC Isolation (user-1) & Clumsy-User Resilience", () =
   test("clumsy-user edge cases: rapid double-click, invalid/contradictory rule, Back/Forward, F5 mid-wizard, expired credential rejection, and clean sign-out", async ({
     browser,
   }, testInfo) => {
-    const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1440, height: 900 } });
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
     const watchdog = await attachPageWatchdog(page);
 
