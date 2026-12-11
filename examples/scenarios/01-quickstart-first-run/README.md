@@ -22,7 +22,7 @@ make example-quickstart
 ## Ce qui se passe sous le capot
 - Le script appelle uniquement l'API HTTP du Gateway (`GET /healthz`, `GET /api/v1/human/identity`, `POST /api/v1/human/policy/simulate`) et la CLI Rust `agentsandbox verify-audit`.
 - Toute décision de simulation produit un reçu d'audit durable sans modifier votre politique active (`dry-run` pur).
-- Le jeton opérateur est lu depuis son fichier `0600` hors dépôt et n'est jamais imprimé dans la sortie.
+- Le jeton opérateur est lu depuis son fichier `0600` hors dépôt, transmis à `curl` par son entrée standard et n'apparaît ni dans les arguments, ni dans l'environnement des processus, ni dans la sortie.
 
 ## Aller plus loin
 - Ouvrir le Dashboard : `http://127.0.0.1:4000`

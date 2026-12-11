@@ -1,6 +1,8 @@
 # HANDOFF — `ai-guard`
 
-## Mandat 61 · 2026-12-11T20:27Z · EN COURS
+## Mandat 61 · 2026-12-11 · EN COURS
+
+- 20 h 30 UTC. OCI intégré sur la branche au commit `9577b6f3`. Quickstart DONE pour le premier appel authentifié du scénario. `cargo test --locked --offline --test quickstart_scenario` avec curl de fixture donne 0/1 sur le script de base (91, jeton synthétique dans argv) puis 1/1 sans ignoré après correction. Le premier harnais plus large échouait sans diagnostic et ne vaut pas preuve du parcours complet. `git diff --stat` sur le scénario et son test donne 3 fichiers, +82/−8. Pas d'appel fournisseur ou de gateway réel. Les deux ancêtres `origin/dev` et `origin/main` restent à `ddc40488`.
 
 Codex sur `fix/astra-63-audit-fixes`, seul worktree `wt-ai-guard`. Départ `7007eb06b79ca953653f7066a1158d3866822b09`, après `git fetch --quiet --no-tags origin dev main fix/closure-audit-06`. Les deux cibles à `ddc40488` sont ancêtres. `git status --short --branch` donne `## fix/astra-63-audit-fixes`. Aucun changement de dépendance, ressource applicative, tag ou promotion.
 
