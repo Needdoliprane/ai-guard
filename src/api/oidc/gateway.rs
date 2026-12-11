@@ -264,25 +264,27 @@ fn membership_at(
         if owned.is_some_and(|(_, candidates)| !candidates.contains(&tenant.tenant_id)) {
             continue;
         }
-        let profile = match state
-            .io_scope
-            .with_store(tenant, store_io::Lane::Read, true, |store| {
-                if let Some((owned, _)) = owned {
-                    owned.audited_profile(index, store, &principal, &state.redactor)
-                } else {
-                    store
-                        .human_profile(&principal, &state.redactor)
-                        .map_err(human::store_failure)
+        let profile =
+            match state
+                .io_scope
+                .with_tenant_store(tenant, store_io::Lane::Read, true, |store| {
+                    if let Some((owned, _)) = owned {
+                        owned.audited_profile(index, store, &principal, &state.redactor)
+                    } else {
+                        store
+                            .sqlite_api()?
+                            .human_profile(&principal, &state.redactor)
+                            .map_err(human::store_failure)
+                    }
+                }) {
+                Ok(profile) => profile,
+                Err(error) if owned.is_some() => return Err(error),
+                Err(error) => {
+                    unavailable = true;
+                    admission_failure = Some(error);
+                    continue;
                 }
-            }) {
-            Ok(profile) => profile,
-            Err(error) if owned.is_some() => return Err(error),
-            Err(error) => {
-                unavailable = true;
-                admission_failure = Some(error);
-                continue;
-            }
-        };
+            };
         let profile = match profile {
             Ok(profile) => profile,
             Err(error) if owned.is_some() => return Err(error),
@@ -815,26 +817,28 @@ fn membership_capacity_candidates(
         // Internal authorization preflight only, with no human read payload
         // returned or persisted. The normal atomic, audited human_profile runs
         // again after the new proof is durably reserved; this is not authority.
-        let eligible = state
-            .io_scope
-            .with_store(tenant, store_io::Lane::Read, true, |store| {
-                let snapshot = if let Some(owned) = owned {
-                    owned.membership_snapshot(index, store, principal)?
-                } else {
-                    store
-                        .authentication_membership_snapshot(principal)
-                        .map_err(human::store_failure)?
-                };
-                // This revision describes the observation, not an enduring
-                // permission. The normal audited profile is still required.
-                let _observed_revision = snapshot.authorization_revision;
-                let Some(_account) = snapshot.account.filter(|account| account.active) else {
-                    return Ok(false);
-                };
-                ApiResult::Ok(snapshot.memberships.iter().any(|member| {
-                    member.active && member.capabilities.intersection(&ceiling).next().is_some()
-                }))
-            });
+        let eligible =
+            state
+                .io_scope
+                .with_tenant_store(tenant, store_io::Lane::Read, true, |store| {
+                    let snapshot = if let Some(owned) = owned {
+                        owned.membership_snapshot(index, store, principal)?
+                    } else {
+                        store
+                            .sqlite_api()?
+                            .authentication_membership_snapshot(principal)
+                            .map_err(human::store_failure)?
+                    };
+                    // This revision describes the observation, not an enduring
+                    // permission. The normal audited profile is still required.
+                    let _observed_revision = snapshot.authorization_revision;
+                    let Some(_account) = snapshot.account.filter(|account| account.active) else {
+                        return Ok(false);
+                    };
+                    ApiResult::Ok(snapshot.memberships.iter().any(|member| {
+                        member.active && member.capabilities.intersection(&ceiling).next().is_some()
+                    }))
+                });
         match eligible {
             Ok(Ok(true)) => candidates.push(tenant.tenant_id.clone()),
             Ok(Ok(false)) => {}

@@ -22,6 +22,7 @@ use crate::{
         entities,
         event_codec::{digest, prepare_event},
         human::{HumanReadAuditV1, safe_source},
+        identity::AuthenticationMembershipSnapshotV1,
         overview,
         owned_mysql_authority::{self, OwnedAuthoritySnapshotV1, OwnedIncarnationInputV1},
         retirement_resume_record, supervision_admission, supervision_genesis,
@@ -706,6 +707,22 @@ pub enum KnownControlCollision {
 }
 
 impl VerifiedPrefix {
+    fn authentication_membership(
+        &self,
+        expected_revision: u64,
+        principal: &PrincipalRefV1,
+    ) -> Result<AuthenticationMembershipSnapshotV1> {
+        let (identity, _) = self.control_projections()?;
+        let revision = identity.projection().revision();
+        ensure!(revision == expected_revision, HumanDiscoveryStale);
+        let profile = identity.projection().human_profile_snapshot(principal)?;
+        Ok(AuthenticationMembershipSnapshotV1 {
+            account: profile.account,
+            memberships: profile.memberships,
+            authorization_revision: revision,
+        })
+    }
+
     fn control_projections(&self) -> Result<(&identity::Verified, &workload::Verified)> {
         let identity = self
             .identity
@@ -2609,6 +2626,22 @@ impl MysqlAuditStore {
         )
     }
 
+    /// Internal OIDC capacity preflight from one verified projection. It
+    /// appends no human read audit and grants no lasting authorization; the
+    /// audited profile must still be read after reserving the admission proof.
+    pub(crate) async fn owned_authentication_membership_snapshot(
+        &self,
+        expected_revision: u64,
+        principal: &PrincipalRefV1,
+    ) -> Result<AuthenticationMembershipSnapshotV1> {
+        ensure!(
+            self.owned_source.is_some(),
+            "owned authentication membership requires an owned MySQL source"
+        );
+        let (prefix, _, _) = self.read_verified(None, None).await?;
+        prefix.authentication_membership(expected_revision, principal)
+    }
+
     /// Read the authenticated human's profile snapshot on an owned MySQL source,
     /// appending a real `control.identity.access` (`identity`) audit event when
     /// the account is active.
@@ -3965,6 +3998,24 @@ impl MysqlAuditStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oidc_preflight_requires_a_verified_mysql_identity_projection() {
+        let prefix = VerifiedPrefix {
+            head: AuditHead::empty(),
+            boundary: None,
+            identity: None,
+            workload: None,
+            broker_registry: None,
+            authority: None,
+            human_reads: HumanReadUsage::default(),
+        };
+        let principal = PrincipalRefV1::HumanOidc {
+            issuer: "https://id.example.test".to_owned(),
+            subject: "alice".to_owned(),
+        };
+        assert!(prefix.authentication_membership(0, &principal).is_err());
+    }
 
     #[test]
     fn owned_epoch_retains_only_verified_business_refusals() {

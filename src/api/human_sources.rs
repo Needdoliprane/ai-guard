@@ -282,30 +282,45 @@ impl OwnedAuthenticationWrite<'_> {
     pub(super) fn membership_snapshot(
         &self,
         index: usize,
-        store: &Store,
+        store: &TenantStore,
         principal: &PrincipalRefV1,
     ) -> ApiResult<crate::audit::identity::AuthenticationMembershipSnapshotV1> {
-        self.read_store(index, |source, expected| {
-            store.authentication_membership_snapshot_scoped(source, expected, principal)
-        })
+        match store {
+            TenantStore::Sqlite(store) => self.read_store(index, |source, expected| {
+                store.authentication_membership_snapshot_scoped(source, expected, principal)
+            }),
+            #[cfg(feature = "mysql-storage")]
+            TenantStore::Mysql(store) => self.read_mysql(index, store, |expected| {
+                store.owned_authentication_membership_snapshot(expected, principal)
+            }),
+        }
     }
 
     pub(super) fn audited_profile(
         &self,
         index: usize,
-        store: &Store,
+        store: &TenantStore,
         principal: &PrincipalRefV1,
         redactor: &Redactor,
     ) -> ApiResult<crate::audit::HumanProfileSnapshotV1> {
-        self.read_store(index, |source, expected| {
-            let result =
-                store.modern_human_profile_at_generation(source, expected, principal, redactor);
+        let observe = |result| {
             #[cfg(test)]
             self.observe_for_test(|stamp| {
                 stamp.audited_profile = Some(crate::audit::read_test_observer::outcome(&result))
             });
             result
-        })
+        };
+        match store {
+            TenantStore::Sqlite(store) => self.read_store(index, |source, expected| {
+                observe(
+                    store.modern_human_profile_at_generation(source, expected, principal, redactor),
+                )
+            }),
+            #[cfg(feature = "mysql-storage")]
+            TenantStore::Mysql(store) => self.read_mysql(index, store, |expected| {
+                observe(store.owned_human_profile(expected, principal, redactor))
+            }),
+        }
     }
 
     fn read_store<T>(
@@ -328,6 +343,48 @@ impl OwnedAuthenticationWrite<'_> {
                 human::store_failure(error)
             }
         })?;
+        self.check()?;
+        Ok(value)
+    }
+
+    #[cfg(feature = "mysql-storage")]
+    fn read_mysql<T>(
+        &self,
+        index: usize,
+        store: &crate::tenant_store::MysqlTenant,
+        work: impl FnOnce(u64) -> anyhow::Result<T>,
+    ) -> ApiResult<T> {
+        self.check()?;
+        let source = self
+            .gateway
+            .mysql_sources
+            .get(&index)
+            .ok_or_else(unavailable)?;
+        let expected = *self
+            .gateway
+            .mysql_revisions
+            .get(&index)
+            .ok_or_else(unavailable)?;
+        // Authentication already holds the exclusive owner epoch. Validate
+        // this exact MySQL source under it; a second read epoch would contend.
+        self.epoch
+            .validate_mysql_source(source)
+            .map_err(|_| unavailable())?;
+        store
+            .store()
+            .require_owned_binding(source.descriptor().map_err(|_| unavailable())?)
+            .map_err(human::store_failure)?;
+        let value = work(expected).map_err(|error| {
+            if error.is::<HumanDiscoveryStale>() {
+                self.gateway.require_rebuild();
+                unavailable()
+            } else {
+                human::store_failure(error)
+            }
+        })?;
+        self.epoch
+            .validate_mysql_source(source)
+            .map_err(|_| unavailable())?;
         self.check()?;
         Ok(value)
     }
