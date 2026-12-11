@@ -5044,6 +5044,7 @@ fn load_persistent_workspace_conn(
         .map_err(|_| AifmStoreError::Unavailable("corrupt proxy_hmac_key_hex".into()))?;
     Ok(Some((
         PersistentWorkspaceRecordV1 {
+            runtime_observation: Default::default(),
             schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
             workspace_id: ws_id,
             installation_id: inst_id,

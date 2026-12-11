@@ -55,6 +55,15 @@ pub enum PersistentWorkspaceStateV1 {
     Error,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistentWorkspaceRuntimeObservationV1 {
+    #[default]
+    Unknown,
+    Paused,
+    Absent,
+}
+
 impl PersistentWorkspaceStateV1 {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -102,6 +111,59 @@ impl PersistentWorkspaceRuntimeKindV1 {
             "kubernetes" => Some(Self::Kubernetes),
             _ => None,
         }
+    }
+}
+
+/// Explicit control-owned driver selection; no engine or Kubernetes context is inferred.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "runtime_kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PersistentWorkspaceBackendConfigV1 {
+    Docker {
+        program: PathBuf,
+        internal_network: String,
+        #[serde(default)]
+        guard_creds_volume: Option<String>,
+    },
+    Kubernetes {
+        program: PathBuf,
+        kubeconfig: PathBuf,
+        context: String,
+        storage_class_name: String,
+    },
+}
+
+impl PersistentWorkspaceBackendConfigV1 {
+    pub fn validate(&self) -> Result<(), String> {
+        let valid_name = |name: &str| {
+            !name.is_empty()
+                && name.len() <= 253
+                && !name.chars().any(char::is_whitespace)
+                && !name.chars().any(char::is_control)
+        };
+        let (program, valid) = match self {
+            Self::Docker {
+                program,
+                internal_network,
+                guard_creds_volume,
+            } => (
+                program,
+                valid_name(internal_network)
+                    && guard_creds_volume.as_deref().is_none_or(valid_name),
+            ),
+            Self::Kubernetes {
+                program,
+                kubeconfig,
+                context,
+                storage_class_name,
+            } => (
+                program,
+                kubeconfig.is_absolute() && valid_name(context) && valid_name(storage_class_name),
+            ),
+        };
+        if !program.is_absolute() || !valid {
+            return Err("persistent_workspaces requires explicit absolute paths and nonempty runtime settings".into());
+        }
+        Ok(())
     }
 }
 
@@ -313,6 +375,9 @@ pub struct PersistentWorkspaceRecordV1 {
     pub owner_display_name: String,
     pub label: String,
     pub state: PersistentWorkspaceStateV1,
+    /// Fresh operation result only; durable reads do not attest a runtime effect.
+    #[serde(default)]
+    pub runtime_observation: PersistentWorkspaceRuntimeObservationV1,
     pub generation: u64,
     pub runtime_kind: PersistentWorkspaceRuntimeKindV1,
     pub image_digest: String,
@@ -406,6 +471,7 @@ pub struct PersistentWorkspaceDeleteResponseV1 {
     pub schema_version: String,
     pub workspace_id: Uuid,
     pub state: PersistentWorkspaceStateV1,
+    pub runtime_observation: PersistentWorkspaceRuntimeObservationV1,
     pub volume_removed: bool,
     pub ui_sessions_revoked: u64,
 }
@@ -944,9 +1010,28 @@ impl fmt::Display for PersistentWorkspaceBackendError {
 
 impl std::error::Error for PersistentWorkspaceBackendError {}
 
+fn confirm_runtime_absence(
+    output: std::io::Result<std::process::Output>,
+) -> Result<(), PersistentWorkspaceBackendError> {
+    let output = output.map_err(|_| {
+        PersistentWorkspaceBackendError::new("runtime observation unavailable", true)
+    })?;
+    if !output.status.success() || !String::from_utf8_lossy(&output.stdout).trim().is_empty() {
+        return Err(PersistentWorkspaceBackendError::new(
+            "runtime resource absence was not observed",
+            true,
+        ));
+    }
+    Ok(())
+}
+
 /// Runtime driver abstraction supporting Docker (local/Compose), Kubernetes (DEV/QA),
 /// and deterministic in-process integration harnesses.
 pub trait PersistentWorkspaceBackend: Send + Sync {
+    fn runtime_kind(&self) -> Option<PersistentWorkspaceRuntimeKindV1> {
+        None
+    }
+
     /// Ensure persistent volume/PVC exists and launch the confined Unleash worker container/Pod.
     /// Returns the internal-only `http://<ip>:<port>` UI endpoint reachable ONLY by AI-Guard's proxy.
     fn start_workspace(
@@ -998,6 +1083,25 @@ impl DockerPersistentWorkspaceBackend {
             key_dir,
             guard_creds_volume,
         }
+    }
+
+    fn confirm_workload_absent(
+        &self,
+        record: &PersistentWorkspaceRecordV1,
+    ) -> Result<(), PersistentWorkspaceBackendError> {
+        confirm_runtime_absence(
+            Command::new(&self.program)
+                .args([
+                    "container",
+                    "ls",
+                    "--all",
+                    "--filter",
+                    &format!("name=^/{}$", record.workload_name),
+                    "--format",
+                    "{{.ID}}",
+                ])
+                .output(),
+        )
     }
 
     fn verify_internal_network(&self) -> Result<(), PersistentWorkspaceBackendError> {
@@ -1058,6 +1162,10 @@ impl DockerPersistentWorkspaceBackend {
 }
 
 impl PersistentWorkspaceBackend for DockerPersistentWorkspaceBackend {
+    fn runtime_kind(&self) -> Option<PersistentWorkspaceRuntimeKindV1> {
+        Some(PersistentWorkspaceRuntimeKindV1::Docker)
+    }
+
     fn start_workspace(
         &self,
         record: &PersistentWorkspaceRecordV1,
@@ -1154,7 +1262,7 @@ impl PersistentWorkspaceBackend for DockerPersistentWorkspaceBackend {
         let _ = Command::new(&self.program)
             .args(["rm", "-f", &record.workload_name])
             .output();
-        Ok(())
+        self.confirm_workload_absent(record)
     }
 
     fn checkpoint_workspace(
@@ -1244,6 +1352,7 @@ impl PersistentWorkspaceBackend for DockerPersistentWorkspaceBackend {
         let _ = Command::new(&self.program)
             .args(["rm", "-f", &record.workload_name])
             .output();
+        self.confirm_workload_absent(record)?;
         let _ = std::fs::remove_file(
             self.key_dir
                 .join(format!("ws-{}.hmac.key", record.workspace_id)),
@@ -1259,7 +1368,25 @@ impl PersistentWorkspaceBackend for DockerPersistentWorkspaceBackend {
                         true,
                     )
                 })?;
-            removed = out.status.success();
+            if !out.status.success() {
+                return Err(PersistentWorkspaceBackendError::new(
+                    "volume removal failed",
+                    true,
+                ));
+            }
+            confirm_runtime_absence(
+                Command::new(&self.program)
+                    .args([
+                        "volume",
+                        "ls",
+                        "--filter",
+                        &format!("name=^{}$", record.volume_name),
+                        "--format",
+                        "{{.Name}}",
+                    ])
+                    .output(),
+            )?;
+            removed = true;
         }
         Ok(removed)
     }
@@ -1269,6 +1396,7 @@ impl PersistentWorkspaceBackend for DockerPersistentWorkspaceBackend {
 /// `ReadWriteOncePod` PVC, strict `NetworkPolicy`, and verified `gvisor`/`kata*` RuntimeClass.
 pub struct KubernetesPersistentWorkspaceBackend {
     kubectl_program: PathBuf,
+    kubeconfig: Option<PathBuf>,
     kube_context: Option<String>,
     namespace: String,
     storage_class_name: String,
@@ -1290,6 +1418,7 @@ impl KubernetesPersistentWorkspaceBackend {
     ) -> Self {
         Self {
             kubectl_program,
+            kubeconfig: None,
             kube_context,
             namespace,
             storage_class_name,
@@ -1299,13 +1428,33 @@ impl KubernetesPersistentWorkspaceBackend {
         }
     }
 
+    pub fn with_kubeconfig(mut self, kubeconfig: PathBuf) -> Self {
+        self.kubeconfig = Some(kubeconfig);
+        self
+    }
+
     fn kubectl_cmd(&self) -> Command {
         let mut cmd = Command::new(&self.kubectl_program);
+        if let Some(path) = &self.kubeconfig {
+            cmd.env_remove("KUBECONFIG").arg("--kubeconfig").arg(path);
+        }
         if let Some(ctx) = &self.kube_context {
             cmd.args(["--context", ctx]);
         }
-        cmd.args(["-n", &self.namespace]);
+        cmd.args(["--request-timeout=10s", "-n", &self.namespace]);
         cmd
+    }
+
+    fn confirm_absent(
+        &self,
+        kind: &str,
+        name: &str,
+    ) -> Result<(), PersistentWorkspaceBackendError> {
+        confirm_runtime_absence(
+            self.kubectl_cmd()
+                .args(["get", kind, name, "--ignore-not-found=true", "-o", "name"])
+                .output(),
+        )
     }
 
     fn apply_json(&self, manifest: &Value) -> Result<(), PersistentWorkspaceBackendError> {
@@ -1353,6 +1502,10 @@ impl KubernetesPersistentWorkspaceBackend {
 }
 
 impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
+    fn runtime_kind(&self) -> Option<PersistentWorkspaceRuntimeKindV1> {
+        Some(PersistentWorkspaceRuntimeKindV1::Kubernetes)
+    }
+
     fn start_workspace(
         &self,
         record: &PersistentWorkspaceRecordV1,
@@ -1458,6 +1611,7 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
                 "pod",
                 &record.workload_name,
                 "--grace-period=5",
+                "--wait=false",
                 "--ignore-not-found=true",
             ])
             .output()
@@ -1476,7 +1630,7 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
                 true,
             ));
         }
-        Ok(())
+        self.confirm_absent("pod", &record.workload_name)
     }
 
     fn checkpoint_workspace(
@@ -1571,9 +1725,11 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
                 &record.workload_name,
                 "--grace-period=0",
                 "--force",
+                "--wait=false",
                 "--ignore-not-found=true",
             ])
             .output();
+        self.confirm_absent("pod", &record.workload_name)?;
         let _ = self
             .kubectl_cmd()
             .args([
@@ -1600,6 +1756,7 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
                     "delete",
                     "pvc",
                     &record.volume_name,
+                    "--wait=false",
                     "--ignore-not-found=true",
                 ])
                 .output()
@@ -1609,7 +1766,14 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
                         true,
                     )
                 })?;
-            removed = out.status.success();
+            if !out.status.success() {
+                return Err(PersistentWorkspaceBackendError::new(
+                    "PVC removal failed",
+                    true,
+                ));
+            }
+            self.confirm_absent("pvc", &record.volume_name)?;
+            removed = true;
         }
         Ok(removed)
     }

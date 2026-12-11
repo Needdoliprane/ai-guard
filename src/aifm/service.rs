@@ -18,11 +18,13 @@ use crate::{
         },
         persistent_workspaces::{
             CreatePersistentWorkspaceRequestV1, DEFAULT_UI_SESSION_TTL_SECS,
-            DEFAULT_UI_TICKET_TTL_SECS, IssueUiTicketRequestV1, KillPersistentWorkspaceRequestV1,
+            DEFAULT_UI_TICKET_TTL_SECS, DockerPersistentWorkspaceBackend, IssueUiTicketRequestV1,
+            KillPersistentWorkspaceRequestV1, KubernetesPersistentWorkspaceBackend,
             MAX_UI_TICKET_TTL_SECS, MIN_UI_TICKET_TTL_SECS, PERSISTENT_WORKSPACE_SCHEMA_V1,
             PersistentWorkspaceActionRequestV1, PersistentWorkspaceBackend,
-            PersistentWorkspaceCheckpointResponseV1, PersistentWorkspaceDeleteResponseV1,
-            PersistentWorkspaceListResponseV1, PersistentWorkspaceRecordV1,
+            PersistentWorkspaceBackendConfigV1, PersistentWorkspaceCheckpointResponseV1,
+            PersistentWorkspaceDeleteResponseV1, PersistentWorkspaceListResponseV1,
+            PersistentWorkspaceRecordV1, PersistentWorkspaceRuntimeObservationV1,
             PersistentWorkspaceStateV1, UI_PROXY_PATH_PREFIX, UiProxyAccessError,
             UiTicketResponseV1, VerifiedUiProxySessionV1, generate_proxy_hmac_key,
             validate_principal_id, workspace_volume_name, workspace_workload_name,
@@ -215,6 +217,9 @@ pub struct AifmConfigV1 {
     /// strictly separating `/ui-proxy/workspaces/*` from the admin/OIDC origin (PISTE-GUARD-04).
     #[serde(default)]
     pub ui_proxy_origin: Option<String>,
+    /// Persistent workspaces stay disabled unless a runtime is explicitly selected.
+    #[serde(default)]
+    pub persistent_workspaces: Option<PersistentWorkspaceBackendConfigV1>,
 }
 
 impl AifmConfigV1 {
@@ -314,6 +319,21 @@ impl AifmConfigV1 {
         ep.validate()?;
         if let Some(origin) = &self.ui_proxy_origin {
             validate_ui_proxy_origin(origin)?;
+        }
+        if let Some(backend) = &self.persistent_workspaces {
+            backend.validate().map_err(anyhow::Error::msg)?;
+            if matches!(
+                backend,
+                PersistentWorkspaceBackendConfigV1::Kubernetes { .. }
+            ) {
+                ensure!(
+                    self.kubernetes
+                        .gvisor_runtime_class_name
+                        .as_deref()
+                        .is_some_and(|name| { name == "gvisor" || name.starts_with("kata") }),
+                    "persistent Kubernetes workspaces require an explicit gvisor/kata RuntimeClass"
+                );
+            }
         }
         Ok(())
     }
@@ -614,6 +634,42 @@ impl AifmService {
             Arc::new(SystemClock),
             &effective_redactor,
         )?;
+        if let Some(ws) = config.persistent_workspaces {
+            let backend: Arc<dyn PersistentWorkspaceBackend> = match ws {
+                PersistentWorkspaceBackendConfigV1::Docker {
+                    program,
+                    internal_network,
+                    guard_creds_volume,
+                } => Arc::new(DockerPersistentWorkspaceBackend::new(
+                    program,
+                    internal_network,
+                    config.state_dir.join("persistent-workspace-keys"),
+                    guard_creds_volume,
+                )),
+                PersistentWorkspaceBackendConfigV1::Kubernetes {
+                    program,
+                    kubeconfig,
+                    context,
+                    storage_class_name,
+                } => Arc::new(
+                    KubernetesPersistentWorkspaceBackend::new(
+                        program,
+                        Some(context),
+                        config.kubernetes.authority.namespace().to_owned(),
+                        storage_class_name,
+                        config.kubernetes.worker_service_account.clone(),
+                        config
+                            .kubernetes
+                            .gvisor_runtime_class_name
+                            .clone()
+                            .context("persistent workspace RuntimeClass is missing")?,
+                        config.kubernetes.worker_mtls_secret_name.clone(),
+                    )
+                    .with_kubeconfig(kubeconfig),
+                ),
+            };
+            service.attach_persistent_workspace_backend(backend)?;
+        }
         if let Some(wp_cfg) = config.warm_pool {
             let wp_db = config.state_dir.join("aifm_warm_pool.sqlite");
             let mgr = WarmPoolManager::open_durable(&wp_db, wp_cfg)
@@ -891,10 +947,19 @@ impl AifmService {
 
     fn require_persistent_workspace_backend(
         &self,
+        record: &PersistentWorkspaceRecordV1,
     ) -> std::result::Result<&Arc<dyn PersistentWorkspaceBackend>, AifmServiceError> {
-        self.persistent_workspace_backend
+        let backend = self
+            .persistent_workspace_backend
             .get()
-            .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))
+            .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        if backend
+            .runtime_kind()
+            .is_some_and(|kind| kind != record.runtime_kind)
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        }
+        Ok(backend)
     }
 
     // -------------------------------------------------------------------------
@@ -951,6 +1016,7 @@ impl AifmService {
             owner_display_name,
             label: req.label.trim().to_owned(),
             state: PersistentWorkspaceStateV1::Provisioning,
+            runtime_observation: PersistentWorkspaceRuntimeObservationV1::Unknown,
             generation: 1,
             runtime_kind: req.runtime_kind,
             image_digest: req.image_digest,
@@ -1063,7 +1129,15 @@ impl AifmService {
         if now >= record.expires_at {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
-        let backend = self.require_persistent_workspace_backend()?;
+        let backend = self.require_persistent_workspace_backend(&record)?;
+        self.store.record_refusal(
+            self.installation_id,
+            self.tenant_id,
+            &identity.credential_id,
+            "persistent_workspace.start_requested",
+            &json!({"workspace_id": workspace_id, "generation": record.generation}),
+            now,
+        )?;
         let endpoint = backend
             .start_workspace(&record, &proxy_hmac_key)
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
@@ -1119,19 +1193,25 @@ impl AifmService {
         let _ = self
             .workspace_ui_revocations
             .send((workspace_id, record.generation));
-        if let Some(backend) = self.persistent_workspace_backend.get() {
-            backend
-                .pause_workspace(&record)
-                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
-        }
-        let (updated, _) = self.store.mark_persistent_workspace_paused(
+        let durable = self.store.mark_persistent_workspace_paused(
             self.installation_id,
             self.tenant_id,
             workspace_id,
             actor_id,
             reason,
             now,
-        )?;
+        );
+        // Revocation and stopping remain independent: neither failure cancels the other.
+        let stopped = self
+            .require_persistent_workspace_backend(&record)
+            .and_then(|backend| {
+                backend
+                    .pause_workspace(&record)
+                    .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))
+            });
+        let (mut updated, _) = durable?;
+        stopped?;
+        updated.runtime_observation = PersistentWorkspaceRuntimeObservationV1::Paused;
         Ok(updated)
     }
 
@@ -1159,7 +1239,7 @@ impl AifmService {
         if record.state == PersistentWorkspaceStateV1::Killed {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
-        let backend = self.require_persistent_workspace_backend()?;
+        let backend = self.require_persistent_workspace_backend(&record)?;
         let ckpt_dir = self.state_dir.join("persistent-workspace-checkpoints");
         std::fs::create_dir_all(&ckpt_dir)
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
@@ -1351,7 +1431,7 @@ impl AifmService {
         });
         let _ = self.workspace_ui_revocations.send((workspace_id, u64::MAX));
         // 2. Persist revocation & KILLED state in companion SQLite store.
-        let (updated, ui_sessions_revoked) = self.store.kill_persistent_workspace(
+        let durable = self.store.kill_persistent_workspace(
             self.installation_id,
             self.tenant_id,
             workspace_id,
@@ -1359,19 +1439,22 @@ impl AifmService {
             reason,
             remove_volume,
             now,
-        )?;
+        );
         // 3. Destroy container/Pod (and volume ONLY when remove_volume == true).
-        let volume_removed = if let Some(backend) = self.persistent_workspace_backend.get() {
-            backend
-                .kill_workspace(&record, remove_volume)
-                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?
-        } else {
-            false
-        };
+        let stopped = self
+            .require_persistent_workspace_backend(&record)
+            .and_then(|backend| {
+                backend
+                    .kill_workspace(&record, remove_volume)
+                    .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))
+            });
+        let (updated, ui_sessions_revoked) = durable?;
+        let volume_removed = stopped?;
         Ok(PersistentWorkspaceDeleteResponseV1 {
             schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
             workspace_id,
             state: updated.state,
+            runtime_observation: PersistentWorkspaceRuntimeObservationV1::Absent,
             volume_removed,
             ui_sessions_revoked,
         })

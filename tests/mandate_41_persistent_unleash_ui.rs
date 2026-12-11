@@ -619,6 +619,172 @@ fn create_workspace_payload(owner: &str, display: &str, label: &str) -> Value {
 
 const TEST_UI_PROXY_ORIGIN: &str = "https://ws.aiguard.example.test";
 
+#[test]
+fn acknowledged_workspace_stop_requires_observed_runtime_absence() {
+    let workspace_id = Uuid::new_v4();
+    let mut record = create_workspace_payload("alice", "Alice", "Stop observation");
+    record.as_object_mut().unwrap().extend(
+        json!({
+            "workspace_id": workspace_id, "installation_id": Uuid::new_v4(),
+            "tenant_id": Uuid::new_v4(), "state": "RUNNING", "generation": 2,
+            "image_ref": IMAGE_REF, "volume_name": "m41-observation-volume",
+            "workload_name": "m41-observation-worker", "storage_bytes_used": 0,
+            "ui_base_path": format!("/ui-proxy/workspaces/{workspace_id}"),
+            "created_at": BASE_NOW, "updated_at": BASE_NOW,
+            "last_active_at": BASE_NOW, "expires_at": BASE_NOW + 86400
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    let mut record: PersistentWorkspaceRecordV1 = serde_json::from_value(record).unwrap();
+    // This inert executable acknowledges every command but never reports absence.
+    let docker = DockerPersistentWorkspaceBackend::new(
+        "/usr/bin/printf".into(),
+        "m41-unused".into(),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/m41-unused-keys"),
+        None,
+    );
+    let docker_pause = docker.pause_workspace(&record);
+    let docker_kill = docker.kill_workspace(&record, false);
+    record.runtime_kind = agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Kubernetes;
+    let kubernetes = agentsandbox::aifm::KubernetesPersistentWorkspaceBackend::new(
+        "/usr/bin/printf".into(),
+        Some("m41-explicit".into()),
+        "ai-guard".into(),
+        "workspace-storage".into(),
+        "workspace-worker".into(),
+        "gvisor".into(),
+        None,
+    )
+    .with_kubeconfig("/m41-unused-kubeconfig".into());
+    let kubernetes_pause = kubernetes.pause_workspace(&record);
+    let kubernetes_kill = kubernetes.kill_workspace(&record, false);
+    for (runtime, pause, kill) in [
+        ("docker", docker_pause, docker_kill),
+        ("kubernetes", kubernetes_pause, kubernetes_kill),
+    ] {
+        assert!(
+            pause.is_err(),
+            "{runtime}: accepted pause without observation is unknown"
+        );
+        assert!(
+            kill.is_err(),
+            "{runtime}: accepted kill without observed absence is unknown"
+        );
+    }
+}
+
+fn persistent_workspace_gateway_config(root: &Path) -> Value {
+    let tenant_id = Uuid::new_v4();
+    let installation_id = Uuid::new_v4();
+    let authority = agentsandbox::runtime::kubernetes::KubernetesAuthorityV1::new(
+        Uuid::new_v4(),
+        "https://127.0.0.1:1",
+        "11111111-1111-4111-8111-111111111111",
+        "ai-guard",
+        "22222222-2222-4222-8222-222222222222",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    )
+    .unwrap();
+    json!({
+        "schema_version": "ai-guard.aifm-config.v1",
+        "tenant_id": tenant_id,
+        "installation_id": installation_id,
+        "state_dir": root.join("state"),
+        "max_active_missions": 2,
+        "ui_proxy_origin": TEST_UI_PROXY_ORIGIN,
+        "credentials": [{
+            "credential_id": "m41-config-op", "principal_id": Uuid::new_v4(),
+            "tenant_id": tenant_id, "installation_id": installation_id,
+            "role": "mission_operator", "token_file": root.join("operator.token")
+        }],
+        "kubernetes": {
+            "cluster_id": "m41-config-cluster", "authority": authority,
+            "ca_file": root.join("ca.crt"), "bearer_token_file": root.join("operator.token"),
+            "worker_service_account": "workspace-worker",
+            "workload_issuer": "https://issuer.local.invalid",
+            "projected_token_audience": "aifm-c12",
+            "allowed_images": [{"image_digest": IMAGE_DIGEST, "image_ref": IMAGE_REF}]
+        },
+        "egress_policy": {"c12_control_endpoint": {
+            "host": "aifm-c12.local.invalid", "port": 8443, "require_mtls": true,
+            "pinned_ca_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "allowed_channels": ["llm_relay_c14"], "zero_llm_keys_in_worker": true,
+            "pinned_ips": []
+        }},
+        "persistent_workspaces": {
+            "runtime_kind": "docker", "program": "/usr/bin/false",
+            "internal_network": "m41-internal"
+        }
+    })
+}
+
+#[test]
+fn configured_gateway_accepts_explicit_persistent_workspace_backend() {
+    serde_json::from_value::<agentsandbox::aifm::AifmConfigV1>(
+        persistent_workspace_gateway_config(Path::new("/m41-private-fixture")),
+    )
+    .expect("gateway configuration must accept an explicit persistent workspace backend");
+}
+
+#[test]
+fn configured_gateway_attaches_persistent_workspace_backend() {
+    let temp = TempDir::new().expect("private config fixture");
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let ca_path = temp.path().join("ca.crt");
+    let status = std::process::Command::new("/usr/bin/openssl")
+        .env_clear()
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=M41 local fixture",
+            "-keyout",
+            "/dev/null",
+            "-out",
+        ])
+        .arg(&ca_path)
+        .output()
+        .expect("OpenSSL for synthetic public CA")
+        .status;
+    assert!(status.success(), "generate public CA fixture");
+    fs::set_permissions(&ca_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let token_path = temp.path().join("operator.token");
+    fs::write(&token_path, AIFM_OP_TOKEN).unwrap();
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut config = persistent_workspace_gateway_config(temp.path());
+    config["kubernetes"]["authority"]["trust_sha256"] =
+        hex::encode(Sha256::digest(fs::read(&ca_path).unwrap())).into();
+    let config_path = temp.path().join("aifm-config.json");
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let policy = Policy::default_aifm();
+    let (service, _, _) = AifmService::open_from_config(
+        &config_path,
+        policy.clone(),
+        &serde_json::to_vec(&policy).unwrap(),
+        None,
+        &Redactor::new(Vec::new()),
+    )
+    .expect("gateway must accept and attach its explicit persistent backend");
+    assert!(
+        service
+            .attach_persistent_workspace_backend(Arc::new(LoopbackPersistentWorkspaceBackend::new(
+                temp.path().join("unused-volumes")
+            )))
+            .is_err(),
+        "open_from_config must already own the configured backend"
+    );
+}
+
 fn extract_host_cookie_value(set_cookie: &str, expected_workspace_id: &str) -> String {
     assert!(
         set_cookie.starts_with(&format!("{UI_PROXY_COOKIE_NAME}=")),
