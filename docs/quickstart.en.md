@@ -37,7 +37,7 @@ make quickstart
 
 ![OVPT Dashboard Overview](evidence/v2-ux-2026-12-09/01-local-compose-overview-desktop.png)
 
-Open `http://127.0.0.1:4000`, read your local token with `cat <path-printed-by-quickstart>`, and sign in.
+Open `http://127.0.0.1:4000` or the selected dashboard port. Use the private file identified at startup to fill in **Personal access token**. Keep the token out of commands, logs and screenshots.
 
 ---
 
@@ -60,7 +60,7 @@ You will see:
 
 ```sh
 make test-quick    # Requires a live gateway and dashboard, then runs scenario 01 and verifies the audit
-make examples      # List all 7 runnable scenarios (Egress, Worker, Session, SSO, GuardPort, K8s)
+make examples      # List all 7 scenarios and check their prerequisites (Egress, Worker, Session, SSO, GuardPort, K8s)
 make status        # Readable table of active stacks, URLs, and health
 make logs          # Readable logs (optional: SERVICE=gateway)
 make down          # Clean stop preserving data & audit

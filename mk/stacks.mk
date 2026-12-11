@@ -185,7 +185,6 @@ native-local-sqlite: build-cli build-front
 	printf '\n  2. Jeton opérateur nominatif (16/16 capacités, mode 0600 — jamais affiché ici) :\n'; \
 	printf '     - Fichier à lire      : %s/native/closure/initial-operator/credential\n' "$(CFG_NATIVE_SQLITE)"; \
 	printf '     - Reçu de création    : %s/native/closure/initial-operator/receipt.json\n' "$(CFG_NATIVE_SQLITE)"; \
-	printf '     - Pour le lire        : cat "%s/native/closure/initial-operator/credential"\n' "$(CFG_NATIVE_SQLITE)"; \
 	printf '       -> Coller ce jeton sur http://127.0.0.1:%s ("Jeton d’accès personnel")\n' "$(DASHBOARD_PORT)"; \
 	printf '\n  3. Commandes de vérification & journaux :\n'; \
 	printf '     - Vérifier l’audit    : make verify-audit AIGUARD_CONFIG=%s\n' "$(AIGUARD_CONFIG)"; \
@@ -422,7 +421,7 @@ native-local-aifm: build-cli build-front
 	printf '     - Rôles machine   : %s/secrets/aifm-{read,policy-admin,mission-operator}.token\n' "$$af"; \
 	printf '     - Jeton humain UI : %s/native/closure/initial-operator/credential\n' "$$af"; \
 	printf '\n  3. Test rapide (observation de politique) :\n'; \
-	printf '     curl -sS -H "Authorization: Bearer $$(cat %s/secrets/aifm-read.token)" \\\n' "$$af"; \
+	printf '     printf '\''header = "Authorization: Bearer %%s"\\n'\'' "$$(cat "%s/secrets/aifm-read.token")" | curl -sS -K - \\\n' "$$af"; \
 	printf '       http://127.0.0.1:%s/api/v1/installations/%s/policy-observation\n' "$(GATEWAY_PORT)" "$(AIFM_INSTALLATION_ID)"; \
 	printf '\n  4. Arrêt propre : make down-native-local-aifm\n'; \
 	printf '================================================================================\n\n'
@@ -547,7 +546,7 @@ broker-docker-local: check-docker build-front
 	printf '     - Claude Code API local (modèle %s, profil claude-api)\n' "$(BROKER_CLAUDE_MODEL)"; \
 	printf '     - Plafond tenant E1     : %s\n' "$(BROKER_EGRESS_ALLOW)"; \
 	printf '\n  3. Jeton opérateur nominatif (16/16 capacités, mode 0600 — jamais affiché ici) :\n'; \
-	printf '     - cat "%s/native/closure/initial-operator/credential"\n' "$$dir"; \
+	printf '     - Fichier privé : "%s/native/closure/initial-operator/credential"\n' "$$dir"; \
 	printf '\n  4. Approuver la politique E1 d’une session après lancement depuis l’UI :\n'; \
 	printf '     - make broker-allow-session-egress SESSION_ID=<uuid> ALLOW=api.openai.com:443\n'; \
 	printf '     - make broker-allow-session-egress SESSION_ID=<uuid> ALLOW=api.anthropic.com:443\n'; \
@@ -672,7 +671,7 @@ broker-podman-local: check-podman build-front
 	printf '     - Claude Code API local (modèle %s, profil claude-api)\n' "$(BROKER_CLAUDE_MODEL)"; \
 	printf '     - Plafond tenant E1     : %s\n' "$(BROKER_EGRESS_ALLOW)"; \
 	printf '\n  3. Jeton opérateur nominatif (16/16 capacités, mode 0600 — jamais affiché ici) :\n'; \
-	printf '     - cat "%s/native/closure/initial-operator/credential"\n' "$$dir"; \
+	printf '     - Fichier privé : "%s/native/closure/initial-operator/credential"\n' "$$dir"; \
 	printf '\n  4. Approuver la politique E1 d’une session après lancement depuis l’UI :\n'; \
 	printf '     - make broker-allow-session-egress SESSION_ID=<uuid> ALLOW=api.openai.com:443\n'; \
 	printf '     - make broker-allow-session-egress SESSION_ID=<uuid> ALLOW=api.anthropic.com:443\n'; \
@@ -777,7 +776,6 @@ docker-local-sqlite: build-images-docker
 	printf '\n  2. Jeton opérateur initial (mode 0600 — jamais affiché ici) :\n'; \
 	printf '     - Fichier à lire      : %s/native-local/credential\n' "$(CFG_DOCKER_SQLITE)"; \
 	printf '     - Plan d’installation : %s/native-local/request.json\n' "$(CFG_DOCKER_SQLITE)"; \
-	printf '     - Pour le lire        : cat "%s/native-local/credential"\n' "$(CFG_DOCKER_SQLITE)"; \
 	printf '       -> Note: l’opérateur initial créé par `up` démarre en lecture métadonnées.\n'; \
 	printf '\n  3. Vérifications & supervision Docker :\n'; \
 	printf '     - Diagnostic          : "%s" --config-dir "%s"\n' "$(DIAGNOSE_BIN)" "$(CFG_DOCKER_SQLITE)"; \
@@ -828,7 +826,6 @@ podman-local-sqlite: build-images-podman
 	printf '     - Gateway API         : http://127.0.0.1:%s\n' "$(GATEWAY_PORT)"; \
 	printf '\n  2. Jeton opérateur initial (mode 0600) :\n'; \
 	printf '     - Fichier à lire      : %s/native-local/credential\n' "$(CFG_PODMAN_SQLITE)"; \
-	printf '     - Pour le lire        : cat "%s/native-local/credential"\n' "$(CFG_PODMAN_SQLITE)"; \
 	printf '\n  3. Vérifications & arrêt propre :\n'; \
 	printf '     - Diagnostic          : "%s" --config-dir "%s"\n' "$(DIAGNOSE_BIN)" "$(CFG_PODMAN_SQLITE)"; \
 	printf '     - État conteneurs     : podman compose -p "%s" -f deploy/podman/compose.yaml ps\n' "$(STACK_PODMAN_SQLITE)"; \

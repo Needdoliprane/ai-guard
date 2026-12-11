@@ -51,12 +51,7 @@ Ce que fait `make quickstart` automatiquement :
 
 Pour vous connecter dans le navigateur :
 1. Ouvrez `http://127.0.0.1:4000` (ou le `DASHBOARD_PORT` choisi).
-2. Affichez votre jeton dans votre terminal local :
-   ```sh
-   cat ~/.ai-guard-dev/native-sqlite/native/closure/initial-operator/credential
-   # (ou ~/.ai-guard-dev/docker-sqlite/native-local/credential en mode Docker)
-   ```
-3. Collez-le dans **Jeton d'accès personnel**.
+2. Utilisez le fichier privé indiqué au démarrage pour renseigner **Jeton d’accès personnel**. Ne copiez le jeton ni dans une commande, ni dans un journal ou une capture.
 
 ---
 

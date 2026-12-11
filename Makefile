@@ -395,7 +395,7 @@ quickstart: doctor check-ports
 	printf '║  Gateway API   : http://127.0.0.1:%-42s ║\n' "$(GATEWAY_PORT)"; \
 	printf '║  Connexion     : jeton 0600 (jamais imprimé en clair) :                     ║\n'; \
 	printf '║    %-72s ║\n' "$$cred"; \
-	printf '║    Commande locale : cat "%s"\n' "$$cred"; \
+	printf '║    Utilisez le fichier privé pour vous connecter au dashboard.             ║\n'; \
 	printf '╠══════════════════════════════════════════════════════════════════════════════╣\n'; \
 	printf '║  3 prochaines commandes à essayer :                                         ║\n'; \
 	printf '║    1. make demo          (action autorisée + SSRF bloqué + verify-audit)    ║\n'; \
@@ -484,11 +484,11 @@ examples:
 	@printf '\n=== Scénarios exécutables ai-guard (examples/scenarios/) ===\n'
 	@printf '  1. make example-quickstart          Premier démarrage, action autorisée/refusée & verify-audit\n'
 	@printf '  2. make example-egress              Politique Egress P1/G05, simulation & blocage SSRF 169.254.169.254\n'
-	@printf '  3. make example-broker-export       Worker confiné (network=none), diff & export vers destination neuve\n'
+	@printf '  3. make example-broker-export       Copie en conteneur, diff et export temporaire sans broker\n'
 	@printf '  4. make example-persistent-session  Session longue persistante, checkpoint SHA-256 & kill-switch\n'
-	@printf '  5. make example-sso                 SSO OIDC multi-tenants (Admin vs User, Entreprise A vs B)\n'
+	@printf '  5. make example-sso                 Découverte OIDC, PKCE annoncé et refus sans jeton\n'
 	@printf '  6. make example-guardport-unleash   GuardPort v1.1 mTLS + HMAC RFC 8785 JCS + approval_v1 + révocation\n'
-	@printf '  7. make example-k8s-aifm            Kubernetes local + doctor --check-permissions + Mode 2 AIFM\n'
+	@printf '  7. make example-k8s-aifm            Rendus Kustomize, exemple JSON AIFM et diagnostic Kubernetes\n'
 	@printf '\nCatalogue complet : examples/README.fr.md (FR) | examples/README.md (EN)\n\n'
 
 example-quickstart:

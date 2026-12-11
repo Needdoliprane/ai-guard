@@ -96,6 +96,25 @@ fn guardport_routes_bearer_through_private_stdin_without_consuming_request_bodie
 }
 
 #[test]
+fn operator_guidance_keeps_credentials_out_of_terminal_output_and_curl_arguments() {
+    for guide in [
+        include_str!("../Makefile"),
+        include_str!("../mk/stacks.mk"),
+        include_str!("../docs/quickstart.md"),
+        include_str!("../docs/quickstart.en.md"),
+    ] {
+        for line in guide.lines() {
+            assert!(!line.contains("curl -sS -H \"Authorization: Bearer"));
+            if line.trim_start().starts_with("printf") || line.trim_start().starts_with("cat ") {
+                assert!(!line.contains("cat ") || !line.contains("/credential"));
+            }
+            assert!(!line.contains("Commande locale : cat"));
+            assert!(!line.contains("cat <path-printed-by-quickstart>"));
+        }
+    }
+}
+
+#[test]
 fn test_quick_requires_the_live_scenario_and_propagates_its_result() {
     let temp = tempfile::tempdir().unwrap();
     let tools = temp.path().join("tools");
