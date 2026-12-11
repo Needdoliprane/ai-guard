@@ -600,6 +600,10 @@ pub struct WarmPoolAuditEventV1 {
     pub pod_uid: PodUidV1,
     pub kind: WarmPoolAuditKindV1,
     pub detail_code: String,
+    /// Honest provenance label distinguishing caller-declared admission assertions
+    /// from independently observed kubelet/runtime facts (AUD-GUARD-005).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation_source: Option<String>,
 }
 
 /// Closed, secret-free errors for Cloud multi-tenant Pod isolation and warm-pool.
@@ -2132,6 +2136,11 @@ fn push_audit(
     kind: WarmPoolAuditKindV1,
     detail_code: &'static str,
 ) {
+    let attestation_source = matches!(
+        kind,
+        WarmPoolAuditKindV1::VirginPodAdmitted | WarmPoolAuditKindV1::VirginPodRejected
+    )
+    .then(|| "caller_declared_unobserved".to_owned());
     guard.audit_events.push(WarmPoolAuditEventV1 {
         event_id: Uuid::new_v4(),
         timestamp_ms,
@@ -2141,6 +2150,7 @@ fn push_audit(
         pod_uid,
         kind,
         detail_code: detail_code.to_owned(),
+        attestation_source,
     });
 }
 

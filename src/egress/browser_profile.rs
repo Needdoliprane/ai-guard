@@ -104,6 +104,21 @@ impl EgressMissionKindV1 {
             Self::CommitReview => "commit_review",
         }
     }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "workflow_run" => Some(Self::WorkflowRun),
+            "automation_replay" => Some(Self::AutomationReplay),
+            "code_diagnostic_j05" => Some(Self::CodeDiagnosticJ05),
+            "web_research" => Some(Self::WebResearch),
+            "commit_review" => Some(Self::CommitReview),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn default_web_research_mission_kind() -> EgressMissionKindV1 {
+    EgressMissionKindV1::WebResearch
 }
 
 /// Parse a canonical SHA-256 digest accepted on Mode 2 AIFM egress endpoints
@@ -753,6 +768,11 @@ impl BrowserEgressProfileV1 {
         if permit.tenant_id != self.tenant_id {
             return Err(BrowserEgressDenyReasonV1::CrossTenantPermitRefused);
         }
+        if !permit.mission_kind.allows_external_web_research()
+            || permit.mission_kind != self.mission_kind
+        {
+            return Err(BrowserEgressDenyReasonV1::ExternalWebForbiddenForMissionKind);
+        }
         if permit.mission_id != self.mission_id || permit.attempt_id != self.attempt_id {
             return Err(BrowserEgressDenyReasonV1::PermitBindingMismatch);
         }
@@ -835,6 +855,8 @@ pub struct DurableConnectPermitV1 {
     pub tenant_id: Uuid,
     pub mission_id: Uuid,
     pub attempt_id: Uuid,
+    #[serde(default = "default_web_research_mission_kind")]
+    pub mission_kind: EgressMissionKindV1,
     pub host: String,
     pub port: u16,
     pub not_before_ms: i64,

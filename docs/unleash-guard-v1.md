@@ -142,7 +142,7 @@ AI-Guard uses its native **genesis-activated capability family** mechanism witho
 | Capability (`GET /v1/capabilities`) | V1 Value | Rationale / Explicit Limit |
 |---|---|---|
 | `supports_revocation` | `true` | Durable SQLite revocations (`agent`, `invocation`, `replay_worker`, `principal`, `role_version`, `skill_version`, `control_plane`) surviving restarts. |
-| `supports_remote_approval` | `true` | Two-phase `require_approval` flow verifying action/policy correlation and absence of intervening revocations. |
+| `supports_remote_approval` | `true` | Authoritative two-phase `require_approval` flow: by default (`require_local_human_approval: true`), Phase 2 requires a local human `approve` recorded via `POST /api/v1/human/approvals/{id}/decide` (both `approval_v1` and `none_accepted` profiles) verified atomically inside SQLite against concurrent `deny`, revocations, expiration, and single-use consumption (`APPROVAL_PENDING_LOCAL_HUMAN`, `APPROVAL_DENIED`, `APPROVAL_ALREADY_CONSUMED`). Setting `require_local_human_approval: false` is strictly opt-in for delegated runners. |
 | `supports_policy_summary` | `true` | HMAC-signed `GET /v1/policy/summary`. |
 | `supports_audit_reference` | `true` | `GET /v1/audit/{audit_ref}` (`audit:<t>:seq:<n>`, `eval:<uuid>`, `req:<uuid>`, `rev:<uuid>`) with SQLite integrity verification. |
 | `supported_obligations` | `[]` | Initial profile `unleash.guard_mapping.none_accepted.v1`: every `allow` emits `constraints: []`. |

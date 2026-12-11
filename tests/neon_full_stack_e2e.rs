@@ -455,9 +455,10 @@ async fn e2e_unleash_github_persistent_container_vs_live_ai_guard_mtls_guardport
 
     let control_img = control_image();
     let unleash_img = unleash_image();
-    // 5. Initialize fresh native Store15 inside `gw_data_vol`.
+    // 5. Initialize fresh native Store15 inside `gw_data_vol` and capture the initial operator bearer
+    //    so Step 3c exercises authoritative local human approval via `/api/v1/human/approvals/{id}/decide` (AUD-GUARD-001).
     run_ok("docker", &["volume", "create", &gw_data_vol]);
-    run_ok(
+    let init_stdout = run_ok(
         "docker",
         &[
             "run",
@@ -479,9 +480,33 @@ async fn e2e_unleash_github_persistent_container_vs_live_ai_guard_mtls_guardport
             "--initial-operator-organization",
             "OVPT",
             "--initial-operator-capabilities",
-            "read-metadata,read-content,export,read-tenant-metadata,read-configuration",
+            "read-metadata,read-content,export,read-tenant-metadata,read-configuration,approve-launch",
         ],
     );
+    let init_json: Value =
+        serde_json::from_str(init_stdout.trim()).expect("initialize-native JSON output");
+    let operator_cred_path = init_json["initial_operator"]["credential_file"]
+        .as_str()
+        .expect("operator credential_file in initialize-native output")
+        .to_owned();
+    let operator_bearer = run_ok(
+        "docker",
+        &[
+            "run",
+            "--rm",
+            "--network=none",
+            "--user",
+            "1000:1000",
+            "--mount",
+            &format!("type=volume,source={gw_data_vol},target=/data,readonly"),
+            "--entrypoint",
+            "cat",
+            &unleash_img,
+            &operator_cred_path,
+        ],
+    )
+    .trim()
+    .to_owned();
 
     // Fix ownership of `/etc/aig` files for UID 1000 inside gw_cfg_vol.
     run_ok(
@@ -899,14 +924,81 @@ async fn e2e_unleash_github_persistent_container_vs_live_ai_guard_mtls_guardport
         r_forged.stdout, r_forged.stderr
     );
 
-    // 3c. Compute canonical SHA-256 approval digest for Unleash's human approval receipt (C15)
-    //     bound to `prev_eval_id` and submit valid Phase 2!
+    // 3c. AUD-GUARD-001 (A1=A): Compute canonical SHA-256 approval digest, verify premature Phase 2
+    //     WITHOUT authoritative local human approval is refused (`APPROVAL_PENDING_LOCAL_HUMAN`),
+    //     then record a real human `approve` via `POST /api/v1/human/approvals/{id}/decide` and
+    //     submit Phase 2 for single-use `allow`!
     let approval_digest = sha256_prefixed(
         format!("{approval_id}:{prev_eval_id}:approved:user:neon-op:{decided_at_ms}").as_bytes(),
     );
     forged_req["evaluation_id"] = json!(Uuid::new_v4().to_string());
-    forged_req["approval_resolution"]["note"] = json!("human approved in Neon E2E");
+    forged_req["approval_resolution"]["note"] = json!("premature runner-only claim");
     forged_req["approval_resolution"]["approval_digest"] = json!(approval_digest);
+    write_req("req-appr-p2-premature.json", &forged_req);
+    let r_premature = exec_runner(vec![
+        "evaluate".into(),
+        "--request-file".into(),
+        "/workspace/req-appr-p2-premature.json".into(),
+    ]);
+    let v_pre: Value = serde_json::from_str(&r_premature.stdout).unwrap();
+    assert_eq!(
+        v_pre["response"]["decision"], "deny",
+        "AUD-GUARD-001: runner self-claimed Phase 2 without local human /decide must deny: {v_pre}"
+    );
+    assert_eq!(
+        v_pre["response"]["reason_code"], "APPROVAL_PENDING_LOCAL_HUMAN",
+        "AUD-GUARD-001: expected APPROVAL_PENDING_LOCAL_HUMAN: {v_pre}"
+    );
+
+    let human_mtls = reqwest::Client::builder()
+        .add_root_certificate(ca_cert.clone())
+        .identity(client_id.clone())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let id_resp: Value = human_mtls
+        .get(format!(
+            "https://127.0.0.1:{host_gp_port}/api/v1/human/identity"
+        ))
+        .bearer_auth(&operator_bearer)
+        .send()
+        .await
+        .expect("GET /api/v1/human/identity")
+        .error_for_status()
+        .expect("human identity 200")
+        .json()
+        .await
+        .unwrap();
+    let admin_ctx = id_resp["contexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["mode"] == "administration")
+        .expect("administration context")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let encoded_prev = prev_eval_id.replace(':', "%3A");
+    let decide_status = human_mtls
+        .post(format!(
+            "https://127.0.0.1:{host_gp_port}/api/v1/human/approvals/{encoded_prev}/decide"
+        ))
+        .bearer_auth(&operator_bearer)
+        .header("x-aiguard-context", &admin_ctx)
+        .json(&json!({
+            "version": 1,
+            "operation_id": Uuid::new_v4().to_string(),
+            "decision": "approve",
+            "reason": "human approved in Neon E2E"
+        }))
+        .send()
+        .await
+        .expect("POST /api/v1/human/approvals/{id}/decide")
+        .status();
+    assert_eq!(decide_status, reqwest::StatusCode::OK);
+
+    forged_req["evaluation_id"] = json!(Uuid::new_v4().to_string());
+    forged_req["approval_resolution"]["note"] = json!("human approved in Neon E2E");
     let phase2_req = forged_req;
     write_req("req-appr-p2.json", &phase2_req);
     let r_p2 = exec_runner(vec![

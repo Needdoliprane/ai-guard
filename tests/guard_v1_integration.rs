@@ -3036,6 +3036,479 @@ fn aud_x_011_hardened_guard_v1_file_refuses_silent_unsigned_mode() {
     );
 }
 
+#[tokio::test]
+async fn aud_guard_001_load_from_file_defaults_require_local_human_approval_true() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = private_tempdir();
+    let hmac_file = dir.path().join("hmac.key");
+    let runner_file = dir.path().join("runner.token");
+    let viewer_file = dir.path().join("viewer.token");
+    std::fs::write(&hmac_file, HMAC_KEY_A).unwrap();
+    std::fs::write(&runner_file, format!("{RUNNER_A}\n")).unwrap();
+    std::fs::write(&viewer_file, format!("{VIEWER_A}\n")).unwrap();
+    for p in [&hmac_file, &runner_file, &viewer_file] {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // Explicitly omit `require_local_human_approval` in BOTH `default_tenant` and `tenants["tenant-a"]`
+    // so this test exercises the real `--guard-v1-config` serde deserialization path.
+    let cfg_path = dir.path().join("guard-v1.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_vec(&json!({
+            "default_tenant": {
+                "hmac_key_file": hmac_file,
+                "rules": {
+                    "policy_revision": 12,
+                    "profile": "strict",
+                    "allowed_workspace_roots": ["/workspace"]
+                }
+            },
+            "tenants": {
+                "tenant-a": {
+                    "hmac_key_file": hmac_file,
+                    "runner_token_file": runner_file,
+                    "viewer_token_file": viewer_file,
+                    "rules": {
+                        "policy_revision": 12,
+                        "profile": "strict",
+                        "allowed_workspace_roots": ["/workspace"]
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let loaded = GuardV1Config::load_from_file(&cfg_path).expect("load --guard-v1-config");
+    assert!(
+        loaded.default_tenant.require_local_human_approval,
+        "default_tenant must default require_local_human_approval=true via serde"
+    );
+    assert!(
+        loaded.tenants["tenant-a"].require_local_human_approval,
+        "named tenant must default require_local_human_approval=true via serde"
+    );
+
+    let db_path = dir.path().join("tenant-a.sqlite");
+    let store = Arc::new(
+        Store::open_for_tenant(&db_path, "tenant-a", Redactor::new(vec![]), 10_000).unwrap(),
+    );
+    let state = GatewayState::for_tenants_with_backend(
+        vec![TenantGateway {
+            tenant_id: "tenant-a".into(),
+            store,
+            runner_token: RUNNER_A.into(),
+            viewer_token: VIEWER_A.into(),
+        }],
+        Policy::default(),
+        None,
+        Redactor::new(vec![]),
+    )
+    .unwrap()
+    .with_guard_v1(loaded)
+    .unwrap();
+    let app = gateway_router(state);
+
+    let p1_eval_id = "unleash:eval:aud001-file-p1";
+    let mut p1 = m32_v1_1_eval_body(
+        "git_remote",
+        "git.push",
+        "project:p1",
+        &["git:repo:feat/aud001"],
+    );
+    p1["authorization_evaluation_id"] = json!(p1_eval_id);
+    let (st1, _, b1) = send_req(
+        &app,
+        Method::POST,
+        "/v1/evaluate",
+        Some(RUNNER_A),
+        Some(CONTRACT_V1_1),
+        None,
+        &[("x-unleash-guard-mapping-profile", APPROVAL_V1_PROFILE_ID)],
+        Some("application/json"),
+        Some(serde_json::to_vec(&p1).unwrap()),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    let r1: GuardEvaluateResponseV1_1 = serde_json::from_slice(&b1).unwrap();
+    assert_eq!(r1.decision, WireGuardDecision::RequireApproval);
+    let digest = r1.constraints[0].parameters["approval_digest"].clone();
+
+    let mut p2 = p1.clone();
+    p2["request_id"] = json!(Uuid::new_v4().to_string());
+    p2["authorization_evaluation_id"] = json!("unleash:eval:aud001-file-p2");
+    p2["approval_resolution"] = json!({
+        "approval_id": "appr-from-runner-only",
+        "previous_evaluation_id": p1_eval_id,
+        "decision": "approved",
+        "actor_id": "user:untrusted-runner",
+        "decided_at_ms": now_ms(),
+        "approval_digest": digest
+    });
+    let (st2, _, b2) = send_req(
+        &app,
+        Method::POST,
+        "/v1/evaluate",
+        Some(RUNNER_A),
+        Some(CONTRACT_V1_1),
+        None,
+        &[("x-unleash-guard-mapping-profile", APPROVAL_V1_PROFILE_ID)],
+        Some("application/json"),
+        Some(serde_json::to_vec(&p2).unwrap()),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    let r2: GuardEvaluateResponseV1_1 = serde_json::from_slice(&b2).unwrap();
+    assert_eq!(r2.decision, WireGuardDecision::Deny);
+    assert_eq!(r2.reason_code, "APPROVAL_PENDING_LOCAL_HUMAN");
+}
+
+#[tokio::test]
+async fn aud_guard_001_none_accepted_profile_enforces_local_human_approval_end_to_end() {
+    use agentsandbox::{
+        audit::{AuditCapacityPolicyV1, FreshTenantProfile, WorkloadAuditPolicyV1},
+        control_fs::Directory,
+        human_authority::{
+            HumanAuthorityClosureV1, HumanConfigurationFileKindV1, HumanSourcesConfigurationV1,
+            startup::{HumanOwnedSourceOptions, HumanOwnedStartupBundle, HumanOwnedStartupRequest},
+        },
+        identity::HumanCapabilityV1,
+        operations::{InitialOwnedOperator, initialize_fresh_owned_sqlite_with_profile},
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let dir = private_tempdir();
+    let root = dir.path().canonicalize().unwrap();
+    let install_dir = root.join("native");
+    let init = initialize_fresh_owned_sqlite_with_profile(
+        &install_dir,
+        "tenant-a",
+        10_000,
+        FreshTenantProfile::Store15,
+        Some(InitialOwnedOperator {
+            name: "Audit Approver",
+            organization: "OVPT",
+            capabilities: BTreeSet::from([
+                HumanCapabilityV1::ReadMetadata,
+                HumanCapabilityV1::ReadTenantMetadata,
+                HumanCapabilityV1::ApproveLaunch,
+            ]),
+        }),
+        |registry, _rev| Ok(registry.digest().to_owned()),
+    )
+    .unwrap();
+    let op_token = std::fs::read_to_string(
+        &init
+            .initial_operator
+            .as_ref()
+            .expect("initial operator")
+            .credential_file,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    let mut cfg = GuardV1Config::default();
+    let mut tc = GuardV1TenantConfig::default();
+    tc.hmac_key = Some(HMAC_KEY_A.to_vec());
+    tc.runner_token = Some(RUNNER_A.into());
+    tc.viewer_token = Some(VIEWER_A.into());
+    tc.rules = default_test_rules();
+    assert!(tc.require_local_human_approval);
+    cfg.tenants.insert("tenant-a".into(), tc);
+
+    let redactor = Redactor::new(cfg.redaction_secrets());
+    let capacity = AuditCapacityPolicyV1::resolved(10_000);
+    let m_dir = Directory::open_existing(init.manifest.parent().unwrap()).unwrap();
+    let r_dir = Directory::open_existing(init.registry.parent().unwrap()).unwrap();
+    let manifest = m_dir
+        .read_private_file(
+            init.manifest.file_name().unwrap().to_str().unwrap(),
+            262_144,
+        )
+        .unwrap();
+    let closure: HumanAuthorityClosureV1 = serde_json::from_slice(manifest.bytes()).unwrap();
+    let registry = r_dir
+        .read_private_file(
+            init.registry.file_name().unwrap().to_str().unwrap(),
+            262_144,
+        )
+        .unwrap();
+    let mut opts = BTreeMap::new();
+    for desc in &closure.sources {
+        opts.insert(
+            desc.source_id,
+            HumanOwnedSourceOptions::TenantStore {
+                redactor: redactor.clone(),
+                max_events: 10_000,
+                capacity: capacity.clone(),
+                workload: WorkloadAuditPolicyV1::resolved(10_000, &capacity),
+                retention: Default::default(),
+            },
+        );
+    }
+    let bundle = HumanOwnedStartupBundle::open_native_sqlite(HumanOwnedStartupRequest {
+        manifest,
+        configuration: HumanSourcesConfigurationV1::new(
+            closure.sources.clone(),
+            closure.configuration.clone(),
+            vec![(HumanConfigurationFileKindV1::ControlConfiguration, registry)],
+        )
+        .unwrap(),
+        sources: opts,
+    })
+    .unwrap();
+
+    let state = GatewayState::for_owned_human_sources(bundle, Policy::default(), None, redactor)
+        .unwrap()
+        .with_guard_v1(cfg)
+        .unwrap();
+    let app = gateway_router(state);
+
+    // Fetch operator's administration context ID.
+    let (id_st, _, id_body) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/human/identity",
+        Some(&op_token),
+        None,
+        None,
+        &[],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(id_st, StatusCode::OK);
+    let id_json: Value = serde_json::from_slice(&id_body).unwrap();
+    let admin_ctx = id_json["contexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["mode"] == "administration")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Phase 1 under `none_accepted` profile -> require_approval.
+    let p1_eval_id = "unleash:eval:none-acc-p1";
+    let mut p1 = m32_v1_1_eval_body(
+        "git_remote",
+        "git.push",
+        "project:p1",
+        &["git:repo:feat/none-acc"],
+    );
+    p1["authorization_evaluation_id"] = json!(p1_eval_id);
+    let (st1, _, b1) = send_req(
+        &app,
+        Method::POST,
+        "/v1/evaluate",
+        Some(RUNNER_A),
+        Some(CONTRACT_V1_1),
+        None,
+        &[("x-unleash-guard-mapping-profile", NONE_ACCEPTED_PROFILE_ID)],
+        Some("application/json"),
+        Some(serde_json::to_vec(&p1).unwrap()),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    let r1: GuardEvaluateResponseV1_1 = serde_json::from_slice(&b1).unwrap();
+    assert_eq!(r1.decision, WireGuardDecision::RequireApproval);
+
+    // 2. Phase 2 under `none_accepted` BEFORE local human /decide -> Deny APPROVAL_PENDING_LOCAL_HUMAN (not consumed).
+    let fake_digest = format!("sha256:{}", "a".repeat(64));
+    let mut p2_pre = p1.clone();
+    p2_pre["request_id"] = json!(Uuid::new_v4().to_string());
+    p2_pre["authorization_evaluation_id"] = json!("unleash:eval:none-acc-p2-pre");
+    p2_pre["approval_resolution"] = json!({
+        "approval_id": "appr-none-acc-1",
+        "previous_evaluation_id": p1_eval_id,
+        "decision": "approved",
+        "actor_id": "user:spoofed-runner",
+        "decided_at_ms": now_ms(),
+        "approval_digest": fake_digest
+    });
+    let (st_pre, _, b_pre) = send_req(
+        &app,
+        Method::POST,
+        "/v1/evaluate",
+        Some(RUNNER_A),
+        Some(CONTRACT_V1_1),
+        None,
+        &[("x-unleash-guard-mapping-profile", NONE_ACCEPTED_PROFILE_ID)],
+        Some("application/json"),
+        Some(serde_json::to_vec(&p2_pre).unwrap()),
+    )
+    .await;
+    assert_eq!(st_pre, StatusCode::OK);
+    let r_pre: GuardEvaluateResponseV1_1 = serde_json::from_slice(&b_pre).unwrap();
+    assert_eq!(r_pre.decision, WireGuardDecision::Deny);
+    assert_eq!(r_pre.reason_code, "APPROVAL_PENDING_LOCAL_HUMAN");
+
+    // 3. Authoritative local human approval via POST /api/v1/human/approvals/{id}/decide.
+    let encoded_p1 = p1_eval_id.replace(':', "%3A");
+    let (dec_st, _, dec_body) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/human/approvals/{encoded_p1}/decide"),
+        Some(&op_token),
+        None,
+        None,
+        &[("x-aiguard-context", admin_ctx.as_str())],
+        Some("application/json"),
+        Some(
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "operation_id": Uuid::new_v4().to_string(),
+                "decision": "approve",
+                "reason": "AUD-GUARD-001 none_accepted test"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        dec_st,
+        StatusCode::OK,
+        "human approve failed: {}",
+        String::from_utf8_lossy(&dec_body)
+    );
+
+    // 4. Phase 2 under `none_accepted` AFTER local human approval -> Allow once with empty constraints!
+    let mut p2_ok = p2_pre.clone();
+    p2_ok["request_id"] = json!(Uuid::new_v4().to_string());
+    p2_ok["authorization_evaluation_id"] = json!("unleash:eval:none-acc-p2-ok");
+    let (st_ok, _, b_ok) = send_req(
+        &app,
+        Method::POST,
+        "/v1/evaluate",
+        Some(RUNNER_A),
+        Some(CONTRACT_V1_1),
+        None,
+        &[("x-unleash-guard-mapping-profile", NONE_ACCEPTED_PROFILE_ID)],
+        Some("application/json"),
+        Some(serde_json::to_vec(&p2_ok).unwrap()),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK);
+    let r_ok: GuardEvaluateResponseV1_1 = serde_json::from_slice(&b_ok).unwrap();
+    assert_eq!(r_ok.decision, WireGuardDecision::Allow);
+    assert!(
+        r_ok.constraints.is_empty(),
+        "none_accepted allow must emit empty constraints"
+    );
+    assert!(
+        !r_ok.reason_message.contains("spoofed-runner"),
+        "reason_message must attribute the real authenticated human principal, not runner-supplied actor_id: {}",
+        r_ok.reason_message
+    );
+
+    // 5. Replay under `none_accepted` -> Deny APPROVAL_ALREADY_CONSUMED (409/Deny, never second Allow).
+    let mut p2_replay = p2_ok.clone();
+    p2_replay["request_id"] = json!(Uuid::new_v4().to_string());
+    p2_replay["authorization_evaluation_id"] = json!("unleash:eval:none-acc-p2-replay");
+    let (st_rep, _, b_rep) = send_req(
+        &app,
+        Method::POST,
+        "/v1/evaluate",
+        Some(RUNNER_A),
+        Some(CONTRACT_V1_1),
+        None,
+        &[("x-unleash-guard-mapping-profile", NONE_ACCEPTED_PROFILE_ID)],
+        Some("application/json"),
+        Some(serde_json::to_vec(&p2_replay).unwrap()),
+    )
+    .await;
+    let replay_denied = st_rep == StatusCode::CONFLICT
+        || serde_json::from_slice::<GuardEvaluateResponseV1_1>(&b_rep)
+            .ok()
+            .is_some_and(|r| {
+                r.decision == WireGuardDecision::Deny
+                    && r.reason_code == "APPROVAL_ALREADY_CONSUMED"
+            });
+    assert!(
+        replay_denied,
+        "none_accepted replay must be refused: status={st_rep} body={}",
+        String::from_utf8_lossy(&b_rep)
+    );
+
+    // 6. Second Phase 1 + local human `deny` under `none_accepted` -> Phase 2 MUST return Deny APPROVAL_DENIED.
+    let p1_deny_id = "unleash:eval:none-acc-deny-p1";
+    let mut p1_d = m32_v1_1_eval_body(
+        "git_remote",
+        "git.push",
+        "project:p1",
+        &["git:repo:feat/none-acc-deny"],
+    );
+    p1_d["authorization_evaluation_id"] = json!(p1_deny_id);
+    let (std1, _, _) = send_req(
+        &app,
+        Method::POST,
+        "/v1/evaluate",
+        Some(RUNNER_A),
+        Some(CONTRACT_V1_1),
+        None,
+        &[("x-unleash-guard-mapping-profile", NONE_ACCEPTED_PROFILE_ID)],
+        Some("application/json"),
+        Some(serde_json::to_vec(&p1_d).unwrap()),
+    )
+    .await;
+    assert_eq!(std1, StatusCode::OK);
+    let enc_d1 = p1_deny_id.replace(':', "%3A");
+    let (dec_d_st, _, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/human/approvals/{enc_d1}/decide"),
+        Some(&op_token),
+        None,
+        None,
+        &[("x-aiguard-context", admin_ctx.as_str())],
+        Some("application/json"),
+        Some(
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "operation_id": Uuid::new_v4().to_string(),
+                "decision": "deny",
+                "reason": "Blocked by operator"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(dec_d_st, StatusCode::OK);
+    let mut p2_d = p1_d.clone();
+    p2_d["request_id"] = json!(Uuid::new_v4().to_string());
+    p2_d["authorization_evaluation_id"] = json!("unleash:eval:none-acc-deny-p2");
+    p2_d["approval_resolution"] = json!({
+        "approval_id": "appr-none-acc-deny",
+        "previous_evaluation_id": p1_deny_id,
+        "decision": "approved",
+        "actor_id": "user:spoofed-runner",
+        "decided_at_ms": now_ms(),
+        "approval_digest": fake_digest
+    });
+    let (st_d2, _, b_d2) = send_req(
+        &app,
+        Method::POST,
+        "/v1/evaluate",
+        Some(RUNNER_A),
+        Some(CONTRACT_V1_1),
+        None,
+        &[("x-unleash-guard-mapping-profile", NONE_ACCEPTED_PROFILE_ID)],
+        Some("application/json"),
+        Some(serde_json::to_vec(&p2_d).unwrap()),
+    )
+    .await;
+    assert_eq!(st_d2, StatusCode::OK);
+    let r_d2: GuardEvaluateResponseV1_1 = serde_json::from_slice(&b_d2).unwrap();
+    assert_eq!(r_d2.decision, WireGuardDecision::Deny);
+    assert_eq!(r_d2.reason_code, "APPROVAL_DENIED");
+}
+
 #[path = "guard_v1_integration/http_contract.rs"]
 mod http_contract;
 

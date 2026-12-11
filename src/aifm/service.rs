@@ -173,10 +173,13 @@ impl Default for AifmServerEgressPolicyV1 {
 
 impl AifmServerEgressPolicyV1 {
     pub fn validate(&self) -> Result<()> {
-        if let Some(ep) = &self.c12_control_endpoint {
-            ep.validate()
-                .map_err(|err| anyhow::anyhow!("invalid server c12_control_endpoint: {err}"))?;
-        }
+        let ep = self.c12_control_endpoint.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "AUD-GUARD-005 (A18): server egress_policy requires an authoritative c12_control_endpoint"
+            )
+        })?;
+        ep.validate()
+            .map_err(|err| anyhow::anyhow!("invalid server c12_control_endpoint: {err}"))?;
         ensure!(
             (1..=86_400).contains(&self.max_browser_permit_ttl_seconds),
             "max_browser_permit_ttl_seconds must be between 1 and 86400"
@@ -217,9 +220,9 @@ pub struct AifmConfigV1 {
 impl AifmConfigV1 {
     pub fn load_private_file(path: &Path) -> Result<Self> {
         let abs = control_fs::absolute_path(path).context("AIFM config path is invalid")?;
-        let file = control_fs::PrivateFile::open(&abs, 256 * 1024)
-            .context("AIFM config file must be a private 0600 regular file")?;
-        let value = crate::json::decode_unique(file.bytes(), 32)
+        let bytes = control_fs::read_trusted_projected_file(&abs, 256 * 1024)
+            .context("AIFM config file must be a trusted non-symlink projected file")?;
+        let value = crate::json::decode_unique(&bytes, 32)
             .context("AIFM config JSON is invalid or has duplicate keys")?;
         let config: Self =
             serde_json::from_value(value).context("AIFM config schema validation failed")?;
@@ -303,9 +306,12 @@ impl AifmConfigV1 {
             wp.validate()
                 .map_err(|err| anyhow::anyhow!("invalid warm_pool config: {err}"))?;
         }
-        if let Some(ep) = &self.egress_policy {
-            ep.validate()?;
-        }
+        let ep = self.egress_policy.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "AUD-GUARD-005 (A18): AIFM config requires an authoritative server-side egress_policy with c12_control_endpoint"
+            )
+        })?;
+        ep.validate()?;
         if let Some(origin) = &self.ui_proxy_origin {
             validate_ui_proxy_origin(origin)?;
         }
@@ -383,6 +389,8 @@ pub struct IssueBrowserEgressPermitRequestV1 {
     pub permit_id: Option<String>,
     pub mission_id: Uuid,
     pub attempt_id: Uuid,
+    #[serde(default = "crate::egress::browser_profile::default_web_research_mission_kind")]
+    pub mission_kind: crate::egress::EgressMissionKindV1,
     pub host: String,
     pub port: u16,
     #[serde(default)]
@@ -3463,9 +3471,20 @@ impl AifmService {
             .warm_pool
             .get()
             .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::NotFound))?;
-        let now_ms = self.clock.now_unix().saturating_mul(1_000).max(1);
-        wp.admit_virgin_pod(candidate, now_ms)
-            .map_err(map_warm_pool_error)
+        let now_unix = self.clock.now_unix();
+        let now_ms = now_unix.saturating_mul(1_000).max(1);
+        let pod_uid = wp
+            .admit_virgin_pod(candidate, now_ms)
+            .map_err(map_warm_pool_error)?;
+        // AUD-GUARD-005: record durable admission audit explicitly tagged as caller-declared.
+        self.store.record_warm_pool_virgin_admission_audit(
+            self.installation_id,
+            self.tenant_id,
+            &identity.credential_id,
+            pod_uid.as_str(),
+            now_unix,
+        )?;
+        Ok(pod_uid)
     }
 
     /// Lot 3 Mode 2 runtime: atomically claim & bind one virgin Pod to an attempt
@@ -3602,24 +3621,27 @@ impl AifmService {
         if req.mission_id.is_nil() || req.attempt_id.is_nil() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
         }
+        // AUD-GUARD-003: Browser egress permits are strictly limited to `web_research` missions.
+        if !req.mission_kind.allows_external_web_research() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
         let host = req.host.trim().to_ascii_lowercase();
         if crate::egress::browser_profile::validate_external_hostname_anti_ssrf(&host).is_err() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
-        let policy = self.egress_policy.get();
-        let allow_http_port_80 = policy.is_some_and(|p| p.allow_http_port_80);
+        // AUD-GUARD-005 (A18): Server-owned egress policy is mandatory (fail-closed if unconfigured).
+        let policy = self
+            .egress_policy
+            .get()
+            .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        let allow_http_port_80 = policy.allow_http_port_80;
         if req.port != 443 && !(req.port == 80 && allow_http_port_80) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         let now_unix = self.clock.now_unix();
         let now_ms = now_unix.saturating_mul(1_000).max(1);
-        let max_ttl_ms = i64::try_from(
-            policy
-                .map(|p| p.max_browser_permit_ttl_seconds)
-                .unwrap_or_else(default_max_browser_permit_ttl_seconds)
-                .saturating_mul(1_000),
-        )
-        .unwrap_or(86_400_000);
+        let max_ttl_ms = i64::try_from(policy.max_browser_permit_ttl_seconds.saturating_mul(1_000))
+            .unwrap_or(86_400_000);
         let not_before_ms = req.not_before_ms.unwrap_or(now_ms);
         let expires_at_ms = match (req.expires_at_ms, req.ttl_seconds) {
             (Some(exp), None) => exp,
@@ -3657,20 +3679,30 @@ impl AifmService {
         };
         let tenant_str = self.tenant_id.to_string();
         let attempt_str = req.attempt_id.to_string();
+        let Some((auth_op_id, auth_pod_uid)) = self.store.active_mission_operation_binding(
+            self.installation_id,
+            self.tenant_id,
+            req.mission_id,
+            req.attempt_id,
+            now_unix,
+        )?
+        else {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        };
+        let auth_op_str = auth_op_id.to_string();
+        let auth_pod_str = auth_pod_uid.as_deref().unwrap_or("");
         if self.store.is_tenant_revoked(self.tenant_id)?
             || self.store.is_mission_revoked(req.mission_id)?
-            || self.store.is_mission_operation_inactive(
-                self.installation_id,
-                self.tenant_id,
-                req.mission_id,
-                req.attempt_id,
-                now_unix,
-            )?
             || kill_switch.is_tenant_revoked(&tenant_str).is_some()
             || kill_switch
                 .is_mission_revoked(&tenant_str, req.mission_id)
                 .is_some()
-            || kill_switch.is_egress_revoked(&tenant_str, "", "", Some(&attempt_str))
+            || kill_switch.is_egress_revoked(
+                &tenant_str,
+                &auth_op_str,
+                auth_pod_str,
+                Some(&attempt_str),
+            )
         {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
@@ -3679,6 +3711,7 @@ impl AifmService {
             tenant_id: self.tenant_id,
             mission_id: req.mission_id,
             attempt_id: req.attempt_id,
+            mission_kind: req.mission_kind,
             host,
             port: req.port,
             not_before_ms,
@@ -3757,51 +3790,80 @@ impl AifmService {
         if req.profile.tenant_id != self.tenant_id {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
-        // AUD-GUARD-005 (A18): Enforce server-owned egress policy ceilings when configured.
-        if let Some(policy) = self.egress_policy.get() {
-            if !policy.allow_http_port_80 && req.profile.allow_http_port_80 {
-                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
-            }
-            if let Some(max_hops) = policy.max_redirect_hops
-                && req
-                    .max_redirect_hops
-                    .is_some_and(|req_max| req_max > max_hops)
-            {
-                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
-            }
-            if let Some(server_c12) = &policy.c12_control_endpoint
-                && &req.profile.c12_control_endpoint != server_c12
-            {
-                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
-            }
+        // AUD-GUARD-005 (A18): Server-owned egress policy & C12 endpoint are mandatory (fail-closed).
+        let policy = self
+            .egress_policy
+            .get()
+            .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        let server_c12 = policy
+            .c12_control_endpoint
+            .as_ref()
+            .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        if !policy.allow_http_port_80 && req.profile.allow_http_port_80 {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if let Some(max_hops) = policy.max_redirect_hops
+            && req
+                .max_redirect_hops
+                .is_some_and(|req_max| req_max > max_hops)
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if &req.profile.c12_control_endpoint != server_c12 {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         let now_unix = self.clock.now_unix();
         let now_ms = now_unix.saturating_mul(1_000).max(1);
         let tenant_str = self.tenant_id.to_string();
         let attempt_str = req.profile.attempt_id.to_string();
-        let session_str = req
+        let active_binding = self.store.active_mission_operation_binding(
+            self.installation_id,
+            self.tenant_id,
+            req.profile.mission_id,
+            req.profile.attempt_id,
+            now_unix,
+        )?;
+        // Reject caller-supplied operation_id / pod_uid mismatches against server-owned binding.
+        if let Some((auth_op_id, auth_pod_uid)) = &active_binding {
+            if let Some(caller_op) = req.operation_id
+                && caller_op != *auth_op_id
+            {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+            }
+            if let (Some(caller_pod), Some(server_pod)) =
+                (req.pod_uid.as_deref(), auth_pod_uid.as_deref())
+                && caller_pod != server_pod
+            {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+            }
+        }
+        let (auth_session_str, auth_worker_str) = match &active_binding {
+            Some((op_id, pod_uid)) => (op_id.to_string(), pod_uid.as_deref().unwrap_or("")),
+            None => (String::new(), ""),
+        };
+        let caller_session_str = req
             .operation_id
             .map(|id| id.to_string())
             .unwrap_or_default();
-        let worker_str = req.pod_uid.as_deref().unwrap_or("");
+        let caller_worker_str = req.pod_uid.as_deref().unwrap_or("");
         // Fail closed immediately if tenant, mission, attempt, operation, or worker egress is revoked or inactive.
-        let decision = if self.store.is_tenant_revoked(self.tenant_id)?
+        let decision = if active_binding.is_none()
+            || self.store.is_tenant_revoked(self.tenant_id)?
             || self.store.is_mission_revoked(req.profile.mission_id)?
-            || self.store.is_mission_operation_inactive(
-                self.installation_id,
-                self.tenant_id,
-                req.profile.mission_id,
-                req.profile.attempt_id,
-                now_unix,
-            )?
             || kill_switch.is_tenant_revoked(&tenant_str).is_some()
             || kill_switch
                 .is_mission_revoked(&tenant_str, req.profile.mission_id)
                 .is_some()
             || kill_switch.is_egress_revoked(
                 &tenant_str,
-                &session_str,
-                worker_str,
+                &auth_session_str,
+                auth_worker_str,
+                Some(&attempt_str),
+            )
+            || kill_switch.is_egress_revoked(
+                &tenant_str,
+                &caller_session_str,
+                caller_worker_str,
                 Some(&attempt_str),
             ) {
             BrowserEgressDecisionV1 {
@@ -3824,12 +3886,14 @@ impl AifmService {
             }
         } else {
             // Verify caller-supplied permits strictly against the durable SQLite store
-            // so forged or server-revoked permits in the HTTP body can never authorize egress.
+            // (including `mission_kind == web_research`) so forged, altered, or server-revoked
+            // permits in the HTTP body can never authorize egress.
             let verified_permits = self.store.verify_browser_egress_permits(
                 self.installation_id,
                 self.tenant_id,
                 req.profile.mission_id,
                 req.profile.attempt_id,
+                req.profile.mission_kind,
                 &req.permits,
             )?;
             match (
@@ -3891,39 +3955,68 @@ impl AifmService {
         if req.profile.tenant_id != self.tenant_id {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
-        // AUD-GUARD-005 (A18): When server-side C12 endpoint is configured, caller-supplied
-        // profile endpoint/CA pin/private CIDRs MUST match server truth verbatim.
-        if let Some(policy) = self.egress_policy.get()
-            && let Some(server_c12) = &policy.c12_control_endpoint
-            && &req.profile.c12_control_endpoint != server_c12
-        {
+        // AUD-GUARD-005 (A18): Server-side C12 endpoint truth is mandatory (fail-closed if unconfigured);
+        // caller-supplied profile endpoint/CA pin/private CIDRs MUST match server truth verbatim.
+        let policy = self
+            .egress_policy
+            .get()
+            .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        let server_c12 = policy
+            .c12_control_endpoint
+            .as_ref()
+            .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        if &req.profile.c12_control_endpoint != server_c12 {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         let now_unix = self.clock.now_unix();
         let tenant_str = self.tenant_id.to_string();
         let attempt_str = req.profile.attempt_id.to_string();
-        let session_str = req
+        let active_binding = self.store.active_mission_operation_binding(
+            self.installation_id,
+            self.tenant_id,
+            req.profile.mission_id,
+            req.profile.attempt_id,
+            now_unix,
+        )?;
+        if let Some((auth_op_id, auth_pod_uid)) = &active_binding {
+            if let Some(caller_op) = req.operation_id
+                && caller_op != *auth_op_id
+            {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+            }
+            if let (Some(caller_pod), Some(server_pod)) =
+                (req.pod_uid.as_deref(), auth_pod_uid.as_deref())
+                && caller_pod != server_pod
+            {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+            }
+        }
+        let (auth_session_str, auth_worker_str) = match &active_binding {
+            Some((op_id, pod_uid)) => (op_id.to_string(), pod_uid.as_deref().unwrap_or("")),
+            None => (String::new(), ""),
+        };
+        let caller_session_str = req
             .operation_id
             .map(|id| id.to_string())
             .unwrap_or_default();
-        let worker_str = req.pod_uid.as_deref().unwrap_or("");
-        let decision = if self.store.is_tenant_revoked(self.tenant_id)?
+        let caller_worker_str = req.pod_uid.as_deref().unwrap_or("");
+        let decision = if active_binding.is_none()
+            || self.store.is_tenant_revoked(self.tenant_id)?
             || self.store.is_mission_revoked(req.profile.mission_id)?
-            || self.store.is_mission_operation_inactive(
-                self.installation_id,
-                self.tenant_id,
-                req.profile.mission_id,
-                req.profile.attempt_id,
-                now_unix,
-            )?
             || kill_switch.is_tenant_revoked(&tenant_str).is_some()
             || kill_switch
                 .is_mission_revoked(&tenant_str, req.profile.mission_id)
                 .is_some()
             || kill_switch.is_egress_revoked(
                 &tenant_str,
-                &session_str,
-                worker_str,
+                &auth_session_str,
+                auth_worker_str,
+                Some(&attempt_str),
+            )
+            || kill_switch.is_egress_revoked(
+                &tenant_str,
+                &caller_session_str,
+                caller_worker_str,
                 Some(&attempt_str),
             ) {
             BrowserEgressDecisionV1 {

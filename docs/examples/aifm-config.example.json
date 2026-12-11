@@ -58,5 +58,28 @@
         "image_ref": "registry.internal.example.invalid/aifm/unleash-worker@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
       }
     ]
+  },
+  "egress_policy": {
+    "c12_control_endpoint": {
+      "host": "aifm-c12.ovpt-aifm.svc.cluster.local",
+      "port": 8443,
+      "require_mtls": true,
+      "pinned_ca_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "allowed_channels": [
+        "bootstrap",
+        "acknowledge",
+        "claim_start",
+        "llm_relay_c14",
+        "artifacts_c07",
+        "events",
+        "checkpoint",
+        "resume_context"
+      ],
+      "zero_llm_keys_in_worker": true,
+      "pinned_ips": []
+    },
+    "allow_http_port_80": false,
+    "max_redirect_hops": 5,
+    "max_browser_permit_ttl_seconds": 3600
   }
 }

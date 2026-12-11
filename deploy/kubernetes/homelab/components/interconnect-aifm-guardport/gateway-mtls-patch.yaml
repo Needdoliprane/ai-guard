@@ -1,5 +1,7 @@
-# AUD-GUARD-002 (A10 Option B): Wire the dedicated mTLS interconnect listener (8443)
-# and mount the cert-manager issued `ai-guard-mtls-server-tls` Secret read-only into `gateway`.
+# AUD-GUARD-002 / AUD-X-002 (A10 Option B): Wire the dedicated mTLS interconnect listener (8443),
+# Mode 2 AIFM (`--aifm-config`), and Mode 3 GuardPort (`--guard-v1-config`).
+# Every Secret key is mounted via explicit `subPath` with `defaultMode: 288` (0440 for fsGroup 1000)
+# so kubelet projects regular non-symlink files (zero `..data/` symlinks / zero `ELOOP` under `control_fs.rs`).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -25,6 +27,10 @@ spec:
             - "/run/mtls/tls.key"
             - "--interconnect-mtls-ca-cert"
             - "/run/mtls/ca.crt"
+            - "--aifm-config"
+            - "/run/aifm/aifm-config.json"
+            - "--guard-v1-config"
+            - "/run/guard-v1/guard-v1-config.json"
             - "--human-source-mode"
             - "owned_sources"
             - "--tenants-file"
@@ -51,10 +57,35 @@ spec:
               protocol: TCP
           volumeMounts:
             - name: mtls-server-tls
-              mountPath: /run/mtls
+              mountPath: /run/mtls/tls.crt
+              subPath: tls.crt
+              readOnly: true
+            - name: mtls-server-tls
+              mountPath: /run/mtls/tls.key
+              subPath: tls.key
+              readOnly: true
+            - name: mtls-server-tls
+              mountPath: /run/mtls/ca.crt
+              subPath: ca.crt
+              readOnly: true
+            - name: aifm-config
+              mountPath: /run/aifm/aifm-config.json
+              subPath: aifm-config.json
+              readOnly: true
+            - name: guard-v1-config
+              mountPath: /run/guard-v1/guard-v1-config.json
+              subPath: guard-v1-config.json
               readOnly: true
       volumes:
         - name: mtls-server-tls
           secret:
             secretName: ai-guard-mtls-server-tls
-            defaultMode: 0400
+            defaultMode: 288
+        - name: aifm-config
+          secret:
+            secretName: ai-guard-aifm-config
+            defaultMode: 288
+        - name: guard-v1-config
+          secret:
+            secretName: ai-guard-guard-v1-config
+            defaultMode: 288

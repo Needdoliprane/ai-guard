@@ -142,6 +142,7 @@ fn active_permit(
         tenant_id,
         mission_id,
         attempt_id,
+        mission_kind: EgressMissionKindV1::WebResearch,
         host: host.to_owned(),
         port,
         not_before_ms: now_ms - 1_000,

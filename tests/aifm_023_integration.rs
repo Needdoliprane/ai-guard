@@ -4310,9 +4310,53 @@ async fn case_12_aifm_config_file_loading_and_token_redaction() {
                 "image_digest": IMAGE_DIGEST,
                 "image_ref": IMAGE_REF
             }]
+        },
+        "egress_policy": {
+            "c12_control_endpoint": {
+                "host": "aifm-c12.ovpt-aifm.svc.cluster.local",
+                "port": 8443,
+                "require_mtls": true,
+                "pinned_ca_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "allowed_channels": ["bootstrap", "llm_relay_c14", "events"],
+                "zero_llm_keys_in_worker": true,
+                "pinned_ips": []
+            },
+            "allow_http_port_80": false,
+            "max_redirect_hops": 5,
+            "max_browser_permit_ttl_seconds": 3600
         }
     });
     private_write(&cfg_path, &serde_json::to_vec_pretty(&cfg_json).unwrap());
+
+    // AUD-GUARD-005 (A18): Omitting `egress_policy` or `c12_control_endpoint` MUST fail closed.
+    let mut cfg_no_egress = cfg_json.clone();
+    cfg_no_egress
+        .as_object_mut()
+        .unwrap()
+        .remove("egress_policy");
+    let cfg_no_egress_path = dir.path().join("aifm-config-no-egress.json");
+    private_write(
+        &cfg_no_egress_path,
+        &serde_json::to_vec_pretty(&cfg_no_egress).unwrap(),
+    );
+    assert!(
+        AifmConfigV1::load_private_file(&cfg_no_egress_path).is_err(),
+        "AifmConfigV1 without egress_policy must fail closed (AUD-GUARD-005 / A18)"
+    );
+    let mut cfg_no_c12 = cfg_json.clone();
+    cfg_no_c12["egress_policy"]
+        .as_object_mut()
+        .unwrap()
+        .remove("c12_control_endpoint");
+    let cfg_no_c12_path = dir.path().join("aifm-config-no-c12.json");
+    private_write(
+        &cfg_no_c12_path,
+        &serde_json::to_vec_pretty(&cfg_no_c12).unwrap(),
+    );
+    assert!(
+        AifmConfigV1::load_private_file(&cfg_no_c12_path).is_err(),
+        "AifmConfigV1 without c12_control_endpoint must fail closed (AUD-GUARD-005 / A18)"
+    );
 
     let default_policy = Policy::default_aifm();
     let policy_bytes = serde_json::to_vec(&default_policy).unwrap();

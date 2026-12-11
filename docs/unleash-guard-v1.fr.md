@@ -163,7 +163,7 @@ Une autorisation de deuxième phase exige un contexte d'action et de politique e
 | Capacité (`GET /v1/capabilities`) | Valeur V1 | Justification / Limite connue |
 |---|---|---|
 | `supports_revocation` | `true` | Révocations durables SQLite (`agent`, `invocation`, `replay_worker`, `principal`, `role_version`, `skill_version`, `control_plane`) survivant aux redémarrages. |
-| `supports_remote_approval` | `true` | Phase 1 `require_approval` + Phase 2 résolue via `attributes` (`v1`) ou `approval_resolution` (`v1.1`), vérifiant corrélation et absence de révocation intermédiaire. |
+| `supports_remote_approval` | `true` | Flux d'approbation en deux phases autoritaire : par défaut (`require_local_human_approval: true`), la phase 2 exige une décision humaine locale `approve` enregistrée via `POST /api/v1/human/approvals/{id}/decide` (profils `approval_v1` et `none_accepted`), vérifiée atomiquement dans SQLite face aux refus concurrents (`deny`), révocations, expirations et consommations à usage unique (`APPROVAL_PENDING_LOCAL_HUMAN`, `APPROVAL_DENIED`, `APPROVAL_ALREADY_CONSUMED`). Le réglage `require_local_human_approval: false` reste strictement opt-in pour un runner délégué. |
 | `supports_policy_summary` | `true` | `GET /v1/policy/summary` signé HMAC. |
 | `supports_audit_reference` | `true` | `GET /v1/audit/{audit_ref}` (`audit:<t>:seq:<n>`, `eval:<uuid>`, `req:<uuid>`, `rev:<uuid>`) avec contrôle d'intégrité SQLite. |
 | `supported_obligations` | `[]` | Profil initial `unleash.guard_mapping.none_accepted.v1` : tout `allow` émet `constraints: []`. |

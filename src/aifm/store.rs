@@ -208,6 +208,7 @@ CREATE TABLE browser_egress_permits (
     tenant_id TEXT NOT NULL,
     mission_id TEXT NOT NULL,
     attempt_id TEXT NOT NULL,
+    mission_kind TEXT NOT NULL DEFAULT 'web_research',
     host TEXT NOT NULL,
     port INTEGER NOT NULL,
     not_before_ms INTEGER NOT NULL,
@@ -3234,10 +3235,12 @@ impl AifmStore {
                       AND tenant_id = ?2
                       AND mission_id = ?3
                       AND attempt_id = ?4
+                      AND accepted = 1
+                      AND terminal = 0
                       AND cancel_requested = 0
                       AND remove_requested = 0
                       AND revoked_at IS NULL
-                      AND state NOT IN ('cancelled', 'removed', 'refused', 'failed', 'suspended_for_approval')
+                      AND state NOT IN ('cancelled', 'removed', 'refused', 'failed', 'succeeded', 'completed', 'suspended_for_approval')
                       AND expires_at > ?5
                 )",
                 params![
@@ -3255,6 +3258,121 @@ impl AifmStore {
         Ok(!has_active_attempt)
     }
 
+    /// AUD-GUARD-005 (A18): Derive the server-authoritative `(operation_id, pod_uid)` for an
+    /// active, non-terminal, non-revoked, non-expired mission attempt so callers cannot omit
+    /// `operation_id`/`pod_uid` to bypass a `WorkerEgress` kill-switch.
+    pub fn active_mission_operation_binding(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        mission_id: Uuid,
+        attempt_id: Uuid,
+        now_unix: i64,
+    ) -> Result<Option<(Uuid, Option<String>)>, AifmStoreError> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let mission_revoked: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM mission_operations
+                    WHERE installation_id = ?1
+                      AND tenant_id = ?2
+                      AND mission_id = ?3
+                      AND (cancel_requested != 0 OR remove_requested != 0 OR revoked_at IS NOT NULL)
+                )",
+                params![
+                    installation_id.to_string(),
+                    tenant_id.to_string(),
+                    mission_id.to_string(),
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|_| {
+                AifmStoreError::Unavailable(
+                    "query mission_operations revocation status failed".into(),
+                )
+            })?;
+        if mission_revoked {
+            return Ok(None);
+        }
+        let row: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT operation_id, pod_uid FROM mission_operations
+                 WHERE installation_id = ?1
+                   AND tenant_id = ?2
+                   AND mission_id = ?3
+                   AND attempt_id = ?4
+                   AND accepted = 1
+                   AND terminal = 0
+                   AND cancel_requested = 0
+                   AND remove_requested = 0
+                   AND revoked_at IS NULL
+                   AND state NOT IN ('cancelled', 'removed', 'refused', 'failed', 'succeeded', 'completed', 'suspended_for_approval')
+                   AND expires_at > ?5
+                 LIMIT 1",
+                params![
+                    installation_id.to_string(),
+                    tenant_id.to_string(),
+                    mission_id.to_string(),
+                    attempt_id.to_string(),
+                    now_unix,
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| {
+                AifmStoreError::Unavailable("query active mission_operations binding failed".into())
+            })?;
+        match row {
+            None => Ok(None),
+            Some((op_raw, pod_uid)) => {
+                let op_id = Uuid::parse_str(&op_raw).map_err(|_| {
+                    AifmStoreError::Unavailable("corrupt operation_id in mission_operations".into())
+                })?;
+                Ok(Some((op_id, pod_uid)))
+            }
+        }
+    }
+
+    /// Record a durable audit entry when a warm-pool virgin Pod candidate is admitted
+    /// via HTTP, honestly tagging `attestation_source = caller_declared_unobserved` (AUD-GUARD-005).
+    pub fn record_warm_pool_virgin_admission_audit(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        actor_id: &str,
+        pod_uid: &str,
+        now_unix: i64,
+    ) -> Result<i64, AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AifmStoreError::Unavailable("begin warm_pool audit tx failed".into()))?;
+        let seq = append_audit_event_tx(
+            &tx,
+            &self.redactor,
+            installation_id,
+            tenant_id,
+            actor_id,
+            "warm_pool.virgin_pod.admitted",
+            &json!({
+                "pod_uid": pod_uid,
+                "attestation_source": "caller_declared_unobserved",
+            }),
+            now_unix,
+        )
+        .map_err(|_| AifmStoreError::Unavailable("append warm_pool audit failed".into()))?;
+        tx.commit()
+            .map_err(|_| AifmStoreError::Unavailable("commit warm_pool audit failed".into()))?;
+        self.record_audit_high_water(seq);
+        Ok(seq)
+    }
+
     /// Durably record an authorized browser egress `connect-permit` in SQLite +
     /// `aifm_audit_events` BEFORE it can be honored by `evaluate_browser_egress`.
     pub fn record_browser_egress_permit(
@@ -3268,6 +3386,11 @@ impl AifmStore {
         if permit.tenant_id != tenant_id {
             return Err(AifmStoreError::Conflict(
                 "permit tenant_id does not match installation tenant".into(),
+            ));
+        }
+        if !permit.mission_kind.allows_external_web_research() {
+            return Err(AifmStoreError::Conflict(
+                "browser egress permits are strictly restricted to web_research missions".into(),
             ));
         }
         let mut conn = self
@@ -3329,16 +3452,17 @@ impl AifmStore {
         stored.revoked_at_ms = None;
         tx.execute(
             "INSERT INTO browser_egress_permits (
-                permit_id, installation_id, tenant_id, mission_id, attempt_id,
+                permit_id, installation_id, tenant_id, mission_id, attempt_id, mission_kind,
                 host, port, not_before_ms, expires_at_ms, revoked, revoked_at_ms,
                 audit_seq, audit_hash, resolution_digest
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, NULL, ?10, ?11, ?12)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, NULL, ?11, ?12, ?13)",
             params![
                 stored.permit_id.as_str(),
                 installation_id.to_string(),
                 tenant_id.to_string(),
                 stored.mission_id.to_string(),
                 stored.attempt_id.to_string(),
+                stored.mission_kind.as_str(),
                 stored.host.to_ascii_lowercase(),
                 i64::from(stored.port),
                 stored.not_before_ms,
@@ -3451,7 +3575,7 @@ impl AifmStore {
             .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
         let mut stmt = conn
             .prepare(
-                "SELECT permit_id, mission_id, attempt_id, host, port, not_before_ms,
+                "SELECT permit_id, mission_id, attempt_id, mission_kind, host, port, not_before_ms,
                         expires_at_ms, revoked, revoked_at_ms, audit_seq, audit_hash,
                         resolution_digest
                  FROM browser_egress_permits
@@ -3477,14 +3601,15 @@ impl AifmStore {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
-                        row.get::<_, i64>(4)?,
+                        row.get::<_, String>(4)?,
                         row.get::<_, i64>(5)?,
                         row.get::<_, i64>(6)?,
                         row.get::<_, i64>(7)?,
-                        row.get::<_, Option<i64>>(8)?,
-                        row.get::<_, i64>(9)?,
-                        row.get::<_, String>(10)?,
-                        row.get::<_, Option<String>>(11)?,
+                        row.get::<_, i64>(8)?,
+                        row.get::<_, Option<i64>>(9)?,
+                        row.get::<_, i64>(10)?,
+                        row.get::<_, String>(11)?,
+                        row.get::<_, Option<String>>(12)?,
                     ))
                 },
             )
@@ -3497,6 +3622,7 @@ impl AifmStore {
                 permit_id,
                 mission_raw,
                 attempt_raw,
+                mission_kind_raw,
                 host,
                 port,
                 not_before_ms,
@@ -3518,6 +3644,12 @@ impl AifmStore {
             let attempt_uuid = Uuid::parse_str(&attempt_raw).map_err(|_| {
                 AifmStoreError::Unavailable("corrupt attempt_id in browser_egress_permits".into())
             })?;
+            let mission_kind = crate::egress::EgressMissionKindV1::parse_str(&mission_kind_raw)
+                .ok_or_else(|| {
+                    AifmStoreError::Unavailable(
+                        "corrupt mission_kind in browser_egress_permits".into(),
+                    )
+                })?;
             let port = u16::try_from(port).map_err(|_| {
                 AifmStoreError::Unavailable("corrupt port in browser_egress_permits".into())
             })?;
@@ -3538,6 +3670,7 @@ impl AifmStore {
                 tenant_id,
                 mission_id: mission_uuid,
                 attempt_id: attempt_uuid,
+                mission_kind,
                 host,
                 port,
                 not_before_ms,
@@ -3561,11 +3694,16 @@ impl AifmStore {
         tenant_id: Uuid,
         mission_id: Uuid,
         attempt_id: Uuid,
+        expected_mission_kind: crate::egress::EgressMissionKindV1,
         candidates: &[crate::egress::DurableConnectPermitV1],
     ) -> Result<Vec<crate::egress::DurableConnectPermitV1>, AifmStoreError> {
+        if !expected_mission_kind.allows_external_web_research() {
+            return Ok(Vec::new());
+        }
         struct StoredBrowserPermitRow {
             mission_id: String,
             attempt_id: String,
+            mission_kind: String,
             host: String,
             port: i64,
             not_before_ms: i64,
@@ -3584,8 +3722,9 @@ impl AifmStore {
         for cand in candidates {
             let row = conn
                 .query_row(
-                    "SELECT mission_id, attempt_id, host, port, not_before_ms, expires_at_ms,
-                            revoked, revoked_at_ms, audit_seq, audit_hash, resolution_digest
+                    "SELECT mission_id, attempt_id, mission_kind, host, port, not_before_ms,
+                            expires_at_ms, revoked, revoked_at_ms, audit_seq, audit_hash,
+                            resolution_digest
                      FROM browser_egress_permits
                      WHERE permit_id = ?1 AND installation_id = ?2 AND tenant_id = ?3",
                     params![
@@ -3597,15 +3736,16 @@ impl AifmStore {
                         Ok(StoredBrowserPermitRow {
                             mission_id: row.get(0)?,
                             attempt_id: row.get(1)?,
-                            host: row.get(2)?,
-                            port: row.get(3)?,
-                            not_before_ms: row.get(4)?,
-                            expires_at_ms: row.get(5)?,
-                            revoked: row.get(6)?,
-                            revoked_at_ms: row.get(7)?,
-                            audit_seq: row.get(8)?,
-                            audit_hash: row.get(9)?,
-                            resolution_digest: row.get(10)?,
+                            mission_kind: row.get(2)?,
+                            host: row.get(3)?,
+                            port: row.get(4)?,
+                            not_before_ms: row.get(5)?,
+                            expires_at_ms: row.get(6)?,
+                            revoked: row.get(7)?,
+                            revoked_at_ms: row.get(8)?,
+                            audit_seq: row.get(9)?,
+                            audit_hash: row.get(10)?,
+                            resolution_digest: row.get(11)?,
                         })
                     },
                 )
@@ -3620,6 +3760,8 @@ impl AifmStore {
             let cand_res = cand.resolution_digest.as_ref().map(|d| d.as_str());
             if stored.mission_id != mission_id.to_string()
                 || stored.attempt_id != attempt_id.to_string()
+                || stored.mission_kind != expected_mission_kind.as_str()
+                || cand.mission_kind != expected_mission_kind
                 || cand.tenant_id != tenant_id
                 || cand.mission_id != mission_id
                 || cand.attempt_id != attempt_id
@@ -5141,6 +5283,7 @@ fn migrate_companion_columns_tx(tx: &Transaction<'_>) -> Result<()> {
             tenant_id TEXT NOT NULL,
             mission_id TEXT NOT NULL,
             attempt_id TEXT NOT NULL,
+            mission_kind TEXT NOT NULL DEFAULT 'web_research',
             host TEXT NOT NULL,
             port INTEGER NOT NULL,
             not_before_ms INTEGER NOT NULL,
@@ -5154,6 +5297,12 @@ fn migrate_companion_columns_tx(tx: &Transaction<'_>) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_browser_egress_permits_mission
             ON browser_egress_permits(installation_id, tenant_id, mission_id, attempt_id);",
     )?;
+    if !table_has_column(tx, "browser_egress_permits", "mission_kind")? {
+        tx.execute(
+            "ALTER TABLE browser_egress_permits ADD COLUMN mission_kind TEXT NOT NULL DEFAULT 'web_research'",
+            [],
+        )?;
+    }
     tx.execute_batch(PERSISTENT_WORKSPACES_SCHEMA)?;
     migrate_mission_attempts_tx(tx)
 }

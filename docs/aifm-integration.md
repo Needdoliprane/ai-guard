@@ -85,6 +85,11 @@ All **18** endpoints below (**10** core `AIFM-023` + **8** `ADR 0011` suspend/re
 | 16 | `POST /warm-pool/pods/{pod_uid}/terminate` | `mission_operator` | `WarmPoolTerminateRequestV1` -> `{ pod_uid, state, destroyed_confirmed }` | `200`, `400`, `403`, `404`, `409`, `503` |
 | 17 | `POST /egress/browser-evaluate` | `mission_operator` | `BrowserEgressEvaluateRequestV1` -> `BrowserEgressDecisionV1` | `200`, `400`, `403`, `503` |
 | 18 | `POST /egress/c12-evaluate` | `mission_operator` | `C12EgressEvaluateRequestV1` -> `BrowserEgressDecisionV1` | `200`, `400`, `403`, `503` |
+| 19 | `POST /egress/browser-permits` | `mission_operator` | `IssueBrowserEgressPermitRequestV1` -> `DurableConnectPermitV1` (`mission_kind == "web_research"` strictly enforced, anti-SSRF, port/TTL ceilings, active mission binding, audit before effect) | `201`, `400`, `403`, `409`, `503` |
+| 20 | `GET /egress/browser-permits` | `read`, `mission_operator` | (none) -> `BrowserEgressPermitListResponseV1` (durable SQLite permits with persisted `mission_kind`) | `200`, `400`, `403`, `503` |
+| 21 | `DELETE /egress/browser-permits/{permit_id}` | `mission_operator` | (none) -> `BrowserEgressPermitRevokeResponseV1` (durable revocation audited before effect; `404` on unknown ID without spurious audit) | `200`, `400`, `403`, `404`, `503` |
+
+> **Authoritative server-side egress policy (`AUD-GUARD-005` / Arbitration A18)**: `AifmConfigV1` **requires** an authoritative `egress_policy` with a validated `c12_control_endpoint` (`host`, `port`, `pinned_ca_sha256`, `pinned_ips`). `POST /egress/browser-evaluate`, `POST /egress/c12-evaluate`, and `POST /egress/browser-permits` fail closed (`503`) if unconfigured, reject caller-supplied C12 endpoint divergence (`403`), derive the authoritative `(operation_id, pod_uid)` from active non-terminal `mission_operations` (blocking omission bypass of `WorkerEgress` kill-switches), and enforce `mission_kind == "web_research"` on every persisted browser permit (`AUD-GUARD-003`). Warm-pool virgin-pod admissions via `POST /warm-pool/virgin-pods` are audited with `"attestation_source": "caller_declared_unobserved"`.
 
 ### 1. `PUT /api/v1/installations/{installation_id}/policy-revisions/{revision}`
 

@@ -119,10 +119,25 @@ fn every_gateway_service_port_has_a_listener_and_is_allowed() {
         "--interconnect-listen",
         "0.0.0.0:8443",
         "--interconnect-tls-cert",
+        "/run/mtls/tls.crt",
         "--interconnect-tls-key",
+        "/run/mtls/tls.key",
         "--interconnect-mtls-ca-cert",
+        "/run/mtls/ca.crt",
+        "--aifm-config",
+        "/run/aifm/aifm-config.json",
+        "--guard-v1-config",
+        "/run/guard-v1/guard-v1-config.json",
         "containerPort: 8443",
         "secretName: ai-guard-mtls-server-tls",
+        "secretName: ai-guard-aifm-config",
+        "secretName: ai-guard-guard-v1-config",
+        "subPath: tls.crt",
+        "subPath: tls.key",
+        "subPath: ca.crt",
+        "subPath: aifm-config.json",
+        "subPath: guard-v1-config.json",
+        "defaultMode: 288",
         "readOnly: true",
     ] {
         assert!(
@@ -130,6 +145,11 @@ fn every_gateway_service_port_has_a_listener_and_is_allowed() {
             "gateway-mtls-patch.yaml missing required interconnect setting: {required}"
         );
     }
+    // AUD-GUARD-002: Bare directory Secret mount creates `..data/` symlinks rejected with ELOOP by control_fs.
+    assert!(
+        !ic_patch.lines().any(|l| l.trim() == "mountPath: /run/mtls"),
+        "gateway-mtls-patch.yaml must NEVER mount /run/mtls as a bare directory Secret volume (causes ELOOP)"
+    );
     // AUD-GUARD-002: mtls-networkpolicy MUST NOT break internal dashboard/ingress -> 8787/8788 traffic.
     for required in [
         "app: ingress",
@@ -228,4 +248,186 @@ async fn interconnect_router_exposes_only_machine_surfaces_and_blocks_human_rout
             "interconnect router must never expose {forbidden_path}"
         );
     }
+}
+
+/// AUD-GUARD-002 / AUD-X-002 (A10 Option B): Real runtime proof that Kubernetes
+/// directory Secret mounts (`tls.crt -> ..data/tls.crt`) fail closed (`ELOOP`)
+/// under `control_fs.rs`, while the `subPath` regular-file projection (`0440`)
+/// boots cleanly across `ServerIdentity`, `GuardV1Config`, and `AifmConfigV1`.
+#[test]
+fn aud_guard_002_subpath_secret_mounts_boot_while_k8s_symlink_dir_fails_closed() {
+    use agentsandbox::{aifm::AifmConfigV1, tls::ServerIdentity};
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Generate a real self-signed ECDSA P-256 CA + server certificate using openssl.
+    let gen_dir = root.join("gen");
+    fs::create_dir(&gen_dir).unwrap();
+    fs::set_permissions(&gen_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let ca_key = gen_dir.join("ca.key");
+    let ca_crt = gen_dir.join("ca.crt");
+    let srv_key = gen_dir.join("tls.key");
+    let srv_csr = gen_dir.join("tls.csr");
+    let srv_crt = gen_dir.join("tls.crt");
+
+    let st_ca = Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            ca_key.to_str().unwrap(),
+            "-out",
+            ca_crt.to_str().unwrap(),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=ai-guard-test-ca",
+        ])
+        .output()
+        .expect("openssl req ca");
+    assert!(
+        st_ca.status.success(),
+        "openssl ca failed: {}",
+        String::from_utf8_lossy(&st_ca.stderr)
+    );
+    let st_srv = Command::new("openssl")
+        .args([
+            "req",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            srv_key.to_str().unwrap(),
+            "-out",
+            srv_csr.to_str().unwrap(),
+            "-subj",
+            "/CN=gateway-mtls.ai-guard.svc.cluster.local",
+        ])
+        .output()
+        .expect("openssl req server");
+    assert!(
+        st_srv.status.success(),
+        "openssl srv csr failed: {}",
+        String::from_utf8_lossy(&st_srv.stderr)
+    );
+    let st_sign = Command::new("openssl")
+        .args([
+            "x509",
+            "-req",
+            "-in",
+            srv_csr.to_str().unwrap(),
+            "-CA",
+            ca_crt.to_str().unwrap(),
+            "-CAkey",
+            ca_key.to_str().unwrap(),
+            "-CAcreateserial",
+            "-out",
+            srv_crt.to_str().unwrap(),
+            "-days",
+            "1",
+        ])
+        .output()
+        .expect("openssl x509 sign");
+    assert!(
+        st_sign.status.success(),
+        "openssl sign failed: {}",
+        String::from_utf8_lossy(&st_sign.stderr)
+    );
+
+    // 1. Simulate Kubernetes directory Secret volume (`..data` symlinks) -> MUST FAIL CLOSED (ELOOP).
+    let k8s_dir_mount = root.join("k8s-dir-secret");
+    let dot_data = k8s_dir_mount.join("..2026_12_11");
+    fs::create_dir_all(&dot_data).unwrap();
+    fs::set_permissions(&k8s_dir_mount, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&dot_data, fs::Permissions::from_mode(0o755)).unwrap();
+    for name in ["tls.crt", "tls.key", "ca.crt"] {
+        let target = dot_data.join(name);
+        fs::copy(gen_dir.join(name), &target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o440)).unwrap();
+    }
+    symlink(&dot_data, k8s_dir_mount.join("..data")).unwrap();
+    for name in ["tls.crt", "tls.key", "ca.crt"] {
+        symlink(format!("..data/{name}"), k8s_dir_mount.join(name)).unwrap();
+    }
+    assert!(
+        ServerIdentity::from_files_with_client_ca(
+            &k8s_dir_mount.join("tls.crt"),
+            &k8s_dir_mount.join("tls.key"),
+            Some(&k8s_dir_mount.join("ca.crt")),
+        )
+        .is_err(),
+        "Kubernetes bare directory Secret mount (..data symlinks) MUST fail closed under control_fs"
+    );
+
+    // 2. Simulate Kubernetes `subPath` regular-file projection (`defaultMode: 288` = 0440) -> MUST BOOT!
+    let subpath_mtls = root.join("subpath-mtls");
+    let subpath_aifm = root.join("subpath-aifm");
+    let subpath_gp = root.join("subpath-gp");
+    for d in [&subpath_mtls, &subpath_aifm, &subpath_gp] {
+        fs::create_dir(d).unwrap();
+        fs::set_permissions(d, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for name in ["tls.crt", "tls.key", "ca.crt"] {
+        let dst = subpath_mtls.join(name);
+        fs::copy(gen_dir.join(name), &dst).unwrap();
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o440)).unwrap();
+    }
+    ServerIdentity::from_files_with_client_ca(
+        &subpath_mtls.join("tls.crt"),
+        &subpath_mtls.join("tls.key"),
+        Some(&subpath_mtls.join("ca.crt")),
+    )
+    .expect("subPath regular-file mTLS Secret projection (0440) must load cleanly");
+
+    // Verify GuardV1Config & AifmConfigV1 also load cleanly from 0440 subPath regular files
+    // (referenced secret key/token files remain strictly 0600 owned by UID 1000 per control_fs).
+    let private_secrets = root.join("private-secrets");
+    fs::create_dir(&private_secrets).unwrap();
+    fs::set_permissions(&private_secrets, fs::Permissions::from_mode(0o700)).unwrap();
+    let hmac_file = private_secrets.join("hmac.key");
+    let runner_file = private_secrets.join("runner.token");
+    fs::write(&hmac_file, "subpath-guard-v1-hmac-key-0123456789abcdef").unwrap();
+    fs::write(&runner_file, "subpath-guard-v1-runner-token-0123456789\n").unwrap();
+    fs::set_permissions(&hmac_file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&runner_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let gp_cfg_file = subpath_gp.join("guard-v1-config.json");
+    fs::write(
+        &gp_cfg_file,
+        serde_json::to_vec(&serde_json::json!({
+            "tenants": {
+                "tenant-a": {
+                    "hmac_key_file": hmac_file,
+                    "runner_token_file": runner_file
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&gp_cfg_file, fs::Permissions::from_mode(0o440)).unwrap();
+    let loaded_gp = GuardV1Config::load_from_file(&gp_cfg_file)
+        .expect("GuardV1Config must load cleanly from 0440 subPath projection");
+    assert!(loaded_gp.tenants["tenant-a"].require_local_human_approval);
+
+    let aifm_cfg_file = subpath_aifm.join("aifm-config.json");
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/examples/aifm-config.example.json"),
+        &aifm_cfg_file,
+    )
+    .unwrap();
+    fs::set_permissions(&aifm_cfg_file, fs::Permissions::from_mode(0o440)).unwrap();
+    let loaded_aifm = AifmConfigV1::load_private_file(&aifm_cfg_file)
+        .expect("AifmConfigV1 must load cleanly from 0440 subPath projection");
+    assert!(loaded_aifm.egress_policy.is_some());
 }
