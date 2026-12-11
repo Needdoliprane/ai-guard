@@ -588,6 +588,7 @@ async fn proxy_http_or_sse(
     let mut ws_rev_rx = service.subscribe_workspace_ui_revocations();
     let mut ks_rx = state.kill_switch().subscribe();
 
+    let corr = crate::observability::correlation_from_request(&request);
     let method = request.method().clone();
     let req_headers = request.headers().clone();
     let Ok(body_bytes) = axum::body::to_bytes(request.into_body(), MAX_PROXY_BODY_BYTES).await
@@ -609,10 +610,18 @@ async fn proxy_http_or_sse(
     };
     let mut builder = client.request(req_method, parsed_url);
     for (name, value) in &req_headers {
-        if !is_hop_by_hop_or_stripped_request_header(name.as_str()) {
+        if !is_hop_by_hop_or_stripped_request_header(name.as_str())
+            && !name
+                .as_str()
+                .eq_ignore_ascii_case(crate::observability::HEADER_REQUEST_ID)
+            && !name
+                .as_str()
+                .eq_ignore_ascii_case(crate::observability::HEADER_TRACEPARENT)
+        {
             builder = builder.header(name.as_str(), value.as_bytes());
         }
     }
+    builder = corr.apply_to_reqwest(builder);
     for (k, v) in &signed_headers {
         builder = builder.header(*k, v.as_str());
     }
@@ -728,6 +737,17 @@ async fn proxy_websocket(
         _ => return StatusCode::BAD_GATEWAY.into_response(),
     };
 
+    let corr = crate::observability::correlation_from_request(&request);
+    let mut ws_upstream_headers = signed_headers;
+    ws_upstream_headers.push((
+        crate::observability::HEADER_REQUEST_ID,
+        corr.request_id.clone(),
+    ));
+    ws_upstream_headers.push((
+        crate::observability::HEADER_TRACEPARENT,
+        corr.traceparent_value(),
+    ));
+
     let (mut upstream_ws, negotiated_proto) = match tokio::time::timeout(
         UPSTREAM_CONNECT_TIMEOUT,
         connect_upstream_websocket(
@@ -735,7 +755,7 @@ async fn proxy_websocket(
             &host_header,
             &target_path,
             subprotocol.as_deref(),
-            &signed_headers,
+            &ws_upstream_headers,
         ),
     )
     .await

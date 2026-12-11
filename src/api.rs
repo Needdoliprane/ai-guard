@@ -1387,12 +1387,26 @@ impl crate::persistent_session::PersistentRevocationSource for GatewayPersistent
 /// Public API with the shared control routes under `/control`. This nest and
 /// the dedicated listener use the same tenant-owned admission capacity.
 pub fn gateway_router(state: GatewayState) -> Router {
-    gateway_base_router(state.clone()).nest("/control", control_transport::nested_router(state))
+    gateway_base_router(state.clone())
+        .nest("/control", control_transport::nested_router(state))
+        .layer(middleware::from_fn(|req, next| {
+            crate::observability::http_observability_middleware(
+                crate::observability::SERVICE_GATEWAY,
+                req,
+                next,
+            )
+        }))
 }
 
 /// Control API served at the root of the dedicated listener.
 pub fn gateway_control_router(state: GatewayState) -> Router {
-    control_transport::router(state)
+    control_transport::router(state).layer(middleware::from_fn(|req, next| {
+        crate::observability::http_observability_middleware(
+            crate::observability::SERVICE_GATEWAY,
+            req,
+            next,
+        )
+    }))
 }
 
 /// AUD-GUARD-002 / AUD-X-002: Machine-to-machine interconnect surface served on the
@@ -1422,6 +1436,13 @@ pub fn gateway_interconnect_router(state: GatewayState) -> Router {
             state.clone(),
             gateway_security_headers,
         ))
+        .layer(middleware::from_fn(|req, next| {
+            crate::observability::http_observability_middleware(
+                crate::observability::SERVICE_GATEWAY,
+                req,
+                next,
+            )
+        }))
         .with_state(state)
 }
 
@@ -2602,6 +2623,13 @@ fn dashboard_router_with_bounds(
             s.clone(),
             dashboard_security_headers,
         ))
+        .layer(middleware::from_fn(|req, next| {
+            crate::observability::http_observability_middleware(
+                crate::observability::SERVICE_DASHBOARD,
+                req,
+                next,
+            )
+        }))
         .with_state(s))
 }
 async fn opaque_machine_not_found() -> Response {
@@ -2638,17 +2666,22 @@ async fn dashboard_build_status(
 /// The complete send/read/decode is bounded independently from human proxies.
 async fn dashboard_gateway_build_status(
     State(state): State<DashboardState>,
+    request: Request,
 ) -> ApiResult<Json<crate::build_identity::BuildStatusV1>> {
     use crate::build_identity::{BuildStatusV1, Component, MAX_STATUS_BYTES};
+    let corr = crate::observability::correlation_from_request(&request);
     let mut destination = state.upstream.clone();
     destination.set_path("/api/v1/status");
     destination.set_query(None);
     destination.set_fragment(None);
     let fetched = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut response = state
-            .client
-            .get(destination)
-            .header(header::ACCEPT, "application/json")
+        let mut response = corr
+            .apply_to_reqwest(
+                state
+                    .client
+                    .get(destination)
+                    .header(header::ACCEPT, "application/json"),
+            )
             .send()
             .await
             .map_err(|_| ())?;
@@ -2760,6 +2793,7 @@ async fn dashboard_oidc_proxy(
     if has_forbidden_identity_header(request.headers()) {
         return Err(oidc::invalid_request());
     }
+    let corr = crate::observability::correlation_from_request(&request);
     if state.owned_sources && state.oidc_web_origin.is_none() {
         let allowed = request.method() == "GET"
             && ["/auth/oidc/status", "/auth/oidc/cli-profile"].contains(&request.uri().path());
@@ -2768,10 +2802,13 @@ async fn dashboard_oidc_proxy(
         }
         let mut destination = state.upstream.clone();
         destination.set_path(request.uri().path());
-        let response = state
-            .client
-            .get(destination)
-            .timeout(Duration::from_secs(5))
+        let response = corr
+            .apply_to_reqwest(
+                state
+                    .client
+                    .get(destination)
+                    .timeout(Duration::from_secs(5)),
+            )
             .send()
             .await
             .map_err(|_| human_sources::unavailable())?;
@@ -2812,10 +2849,12 @@ async fn dashboard_oidc_proxy(
     let mut destination = state.upstream.clone();
     destination.set_path(path);
     destination.set_query(request.uri().query());
-    let mut call = state
-        .client
-        .request(request.method().clone(), destination)
-        .timeout(Duration::from_secs(35));
+    let mut call = corr.apply_to_reqwest(
+        state
+            .client
+            .request(request.method().clone(), destination)
+            .timeout(Duration::from_secs(35)),
+    );
     for name in [
         header::ORIGIN,
         header::CONTENT_TYPE,
@@ -3042,6 +3081,7 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
     if has_forbidden_identity_header(request.headers()) {
         return Err(human::invalid_request());
     }
+    let corr = crate::observability::correlation_from_request(&request);
     let path = request.uri().path();
     let canonical_path = path
         .strip_prefix("/api/v1/")
@@ -3234,10 +3274,10 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
         // gateway's own modern authentication and context checks.
     } else if human_path {
         if canonical_path != "/api/human/identity" {
-            verify_dashboard_human(&s, &token).await?;
+            verify_dashboard_human(&s, &token, &corr).await?;
         }
     } else {
-        verify_dashboard_viewer(&s, &token).await?;
+        verify_dashboard_viewer(&s, &token, &corr).await?;
     }
     let mut url = s.upstream.clone();
     match change {
@@ -3280,10 +3320,12 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
     } else {
         s.proxy.unary_timeout
     };
-    let mut call = s
-        .client
-        .request(request.method().clone(), url)
-        .bearer_auth(&token)
+    let mut call = corr
+        .apply_to_reqwest(
+            s.client
+                .request(request.method().clone(), url)
+                .bearer_auth(&token),
+        )
         .timeout(if stream_route {
             s.proxy.stream_max_lifetime
         } else {
@@ -3717,14 +3759,21 @@ fn human_dashboard_session_conversation(path: &str) -> bool {
         .is_some_and(|id| crate::control::session_control::canonical_uuid(id).is_ok())
 }
 
-async fn verify_dashboard_human(state: &DashboardState, token: &str) -> ApiResult<()> {
+async fn verify_dashboard_human(
+    state: &DashboardState,
+    token: &str,
+    corr: &crate::observability::RequestCorrelation,
+) -> ApiResult<()> {
     let mut url = state.upstream.clone();
     url.set_path("/api/v1/human/identity");
-    let mut response = state
-        .client
-        .get(url)
-        .bearer_auth(token)
-        .timeout(Duration::from_secs(3))
+    let mut response = corr
+        .apply_to_reqwest(
+            state
+                .client
+                .get(url)
+                .bearer_auth(token)
+                .timeout(Duration::from_secs(3)),
+        )
         .send()
         .await
         .map_err(|_| {
@@ -3868,14 +3917,20 @@ async fn dashboard_human_preflight_failure(
     unavailable()
 }
 
-async fn verify_dashboard_viewer(s: &DashboardState, token: &str) -> ApiResult<()> {
+async fn verify_dashboard_viewer(
+    s: &DashboardState,
+    token: &str,
+    corr: &crate::observability::RequestCorrelation,
+) -> ApiResult<()> {
     let mut url = s.upstream.clone();
     url.set_path("/api/v1/identity");
-    let mut response = s
-        .client
-        .get(url)
-        .bearer_auth(token)
-        .timeout(Duration::from_secs(3))
+    let mut response = corr
+        .apply_to_reqwest(
+            s.client
+                .get(url)
+                .bearer_auth(token)
+                .timeout(Duration::from_secs(3)),
+        )
         .send()
         .await
         .map_err(|_| {

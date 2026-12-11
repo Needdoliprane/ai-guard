@@ -429,10 +429,17 @@ fn read_stdin() -> Result<Vec<u8>> {
 }
 
 fn report(path: &std::path::Path) -> Result<()> {
-    let mut bytes = serde_json::to_vec_pretty(&serde_json::json!({
-        "version":1,"status":"prepared","installation_dir":path,
-        "operator_authentication":"private_control_filesystem_effective_uid",
-        "identity_provider_contacted":false,"live_human_sessions_restored":false
+    let mut bytes = serde_json::to_vec(&serde_json::json!({
+        "timestamp": crate::observability::now_rfc3339_utc(),
+        "level": "info",
+        "service": crate::observability::SERVICE_SETUP_PREPARE,
+        "message": "setup.prepare.completed",
+        "version": 1,
+        "status": "prepared",
+        "installation_dir": path,
+        "operator_authentication": "private_control_filesystem_effective_uid",
+        "identity_provider_contacted": false,
+        "live_human_sessions_restored": false
     }))?;
     bytes.push(b'\n');
     std::io::stdout()

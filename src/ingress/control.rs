@@ -114,7 +114,16 @@ fn router_with_timeouts(upstream: &str, timeouts: Timeouts) -> anyhow::Result<Ro
             .build()?,
         timeouts,
     };
-    Ok(Router::new().fallback(any(forward)).with_state(state))
+    Ok(Router::new()
+        .fallback(any(forward))
+        .layer(axum::middleware::from_fn(|req, next| {
+            crate::observability::http_observability_middleware(
+                crate::observability::SERVICE_INGRESS,
+                req,
+                next,
+            )
+        }))
+        .with_state(state))
 }
 
 fn bounded_headers(headers: &HeaderMap) -> bool {
@@ -263,6 +272,7 @@ async fn forward(State(state): State<ControlRelay>, request: Request) -> Respons
             _ => return failure(StatusCode::BAD_REQUEST, "Longueur de requête invalide."),
         },
     };
+    let corr = crate::observability::correlation_from_request(&request);
     let mut headers = match end_to_end_headers(request.headers(), true) {
         Ok(headers) => headers,
         Err(()) => return failure(StatusCode::BAD_REQUEST, "En-têtes de requête invalides."),
@@ -270,6 +280,7 @@ async fn forward(State(state): State<ControlRelay>, request: Request) -> Respons
     // Reframe the bounded stream as chunked: successful EOF must follow the
     // relay's length/deadline checks, even when the input declared a length.
     headers.remove(header::CONTENT_LENGTH);
+    corr.apply_to_header_map(&mut headers);
     if let Some(value) = headers.get_mut(header::AUTHORIZATION) {
         value.set_sensitive(true);
     }

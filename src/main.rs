@@ -655,7 +655,12 @@ async fn serve_http(
             if let Ok(result) = tokio::time::timeout(std::time::Duration::from_secs(5), &mut serving).await {
                 result?;
             } else {
-                eprintln!("Délai de drainage HTTP de 5 secondes atteint ; arrêt du service.");
+                agentsandbox::observability::log_service_event(
+                    agentsandbox::observability::SERVICE_GATEWAY,
+                    "warn",
+                    "service.drain_timeout",
+                    &[("drain_timeout_s", serde_json::json!(5))],
+                );
             }
         }
     }
@@ -1017,39 +1022,38 @@ async fn serve_prepared_owned_human_gateway(
             public_tls,
             shutdown_signal()?,
             move |listen, _, interconnect_addr| {
-                eprintln!(
-                    "Gateway {} — owned human sources active (native Store15/16); legacy routes closed",
-                    listen
+                agentsandbox::observability::log_service_event(
+                    agentsandbox::observability::SERVICE_GATEWAY,
+                    "info",
+                    "service.started",
+                    &[
+                        ("listen", serde_json::json!(listen.to_string())),
+                        ("human_source_mode", serde_json::json!("owned_sources")),
+                        ("tls_transport", serde_json::json!(tls_banner)),
+                        (
+                            "interconnect_listen",
+                            serde_json::json!(interconnect_addr.map(|a| a.to_string())),
+                        ),
+                        ("guard_v1_enabled", serde_json::json!(guard_v1_enabled)),
+                        (
+                            "persistent_sessions_enabled",
+                            serde_json::json!(persistent_sessions_enabled),
+                        ),
+                        (
+                            "aifm_tenant_id",
+                            serde_json::json!(aifm_banner.map(|(t, _)| t.to_string())),
+                        ),
+                        (
+                            "aifm_installation_id",
+                            serde_json::json!(aifm_banner.map(|(_, i)| i.to_string())),
+                        ),
+                        ("mysql_tenants", serde_json::json!(mysql_tenants)),
+                    ],
                 );
-                if let Some(transport) = tls_banner {
-                    eprintln!("Gateway public listener transport: {transport}");
-                }
-                if let Some(ic_addr) = interconnect_addr {
-                    eprintln!(
-                        "Gateway mTLS interconnect listener {} active (TLS 1.2+/1.3 + strict mTLS; /healthz, /v1/*, /api/v1/installations/* only)",
-                        ic_addr
-                    );
-                }
-        if guard_v1_enabled {
-            eprintln!("Unleash GuardPort v1/v1.1 facade enabled (/v1/*)");
-        }
-        if persistent_sessions_enabled {
-            eprintln!(
-                "Managed persistent sessions enabled (/api/v1/human/persistent-sessions*, live kill-switch watcher active)"
-            );
-        }
-        if let Some((tenant_id, installation_id)) = aifm_banner {
-            eprintln!(
-                "AIFM-023 control plane enabled (tenant={tenant_id}, installation={installation_id})"
-            );
-        }
-        for tenant in &mysql_tenants {
-            eprintln!(
-                "Tenant {tenant} — owned MySQL source opened; runner/viewer routes closed (no technical credential); human reads open for resources and metadata events"
-            );
-        }
-        Ok(())
-    }).await;
+                Ok(())
+            },
+        )
+        .await;
     if let Some(watcher) = persistent_sessions_watcher {
         watcher.abort();
     }
@@ -1286,10 +1290,20 @@ async fn run(matches: clap::ArgMatches) -> Result<()> {
             )?;
             let shutdown = shutdown_signal()?;
             let listener = tokio::net::TcpListener::bind(args.listen).await?;
-            eprintln!(
-                "Dashboard {} — profil humain {}",
-                listener.local_addr()?,
-                args.human_source_mode
+            agentsandbox::observability::log_service_event(
+                agentsandbox::observability::SERVICE_DASHBOARD,
+                "info",
+                "service.started",
+                &[
+                    (
+                        "listen",
+                        serde_json::json!(listener.local_addr()?.to_string()),
+                    ),
+                    (
+                        "human_source_mode",
+                        serde_json::json!(args.human_source_mode.to_string()),
+                    ),
+                ],
             );
             serve_http(
                 listener,
@@ -1330,20 +1344,30 @@ async fn run(matches: clap::ArgMatches) -> Result<()> {
                 Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
                 None => None,
             };
-            if let Some(control_listener) = &control_listener {
-                eprintln!(
-                    "Ingress gateway {} / dashboard {} / control {} — relais sans secrets",
-                    gateway_listener.local_addr()?,
-                    dashboard_listener.local_addr()?,
-                    control_listener.local_addr()?
-                );
-            } else {
-                eprintln!(
-                    "Ingress gateway {} / dashboard {} — relais sans secrets",
-                    gateway_listener.local_addr()?,
-                    dashboard_listener.local_addr()?
-                );
-            }
+            agentsandbox::observability::log_service_event(
+                agentsandbox::observability::SERVICE_INGRESS,
+                "info",
+                "service.started",
+                &[
+                    (
+                        "gateway_listen",
+                        serde_json::json!(gateway_listener.local_addr()?.to_string()),
+                    ),
+                    (
+                        "dashboard_listen",
+                        serde_json::json!(dashboard_listener.local_addr()?.to_string()),
+                    ),
+                    (
+                        "control_listen",
+                        serde_json::json!(
+                            control_listener
+                                .as_ref()
+                                .and_then(|l| l.local_addr().ok())
+                                .map(|a| a.to_string())
+                        ),
+                    ),
+                ],
+            );
             let gateway_shutdown = shutdown.clone();
             let dashboard_shutdown = shutdown.clone();
             let control_shutdown = shutdown.clone();
@@ -1401,7 +1425,12 @@ async fn run(matches: clap::ArgMatches) -> Result<()> {
                     } else {
                         // Main exits after this branch; runtime teardown ends
                         // remaining connection tasks, not the dropped future alone.
-                        eprintln!("Ingress arrêté après le délai de drainage de 5 secondes.");
+                        agentsandbox::observability::log_service_event(
+                            agentsandbox::observability::SERVICE_INGRESS,
+                            "warn",
+                            "service.drain_timeout",
+                            &[("drain_timeout_s", serde_json::json!(5))],
+                        );
                     }
                 }
             }
@@ -1411,9 +1440,14 @@ async fn run(matches: clap::ArgMatches) -> Result<()> {
             let router = agentsandbox::ingress::ingress_router(&args.upstream)?;
             let shutdown = shutdown_signal()?;
             let listener = tokio::net::TcpListener::bind(args.listen).await?;
-            eprintln!(
-                "HTTP relay {} — fixed destination without secrets or control route",
-                listener.local_addr()?
+            agentsandbox::observability::log_service_event(
+                agentsandbox::observability::SERVICE_HTTP_RELAY,
+                "info",
+                "service.started",
+                &[(
+                    "listen",
+                    serde_json::json!(listener.local_addr()?.to_string()),
+                )],
             );
             serve_http(
                 listener,
@@ -1437,10 +1471,20 @@ async fn run(matches: clap::ArgMatches) -> Result<()> {
             )?;
             let shutdown = shutdown_signal()?;
             let listener = tokio::net::TcpListener::bind(args.listen).await?;
-            eprintln!(
-                "Model ingress {} — TLS; TCP32, handshakes8/2s, idle30s, drain5s; fixed model upstream, inference1, health4, body65536/2s, exchange{}s",
-                listener.local_addr()?,
-                args.exchange_timeout_seconds
+            agentsandbox::observability::log_service_event(
+                agentsandbox::observability::SERVICE_MODEL_INGRESS,
+                "info",
+                "service.started",
+                &[
+                    (
+                        "listen",
+                        serde_json::json!(listener.local_addr()?.to_string()),
+                    ),
+                    (
+                        "exchange_timeout_seconds",
+                        serde_json::json!(args.exchange_timeout_seconds),
+                    ),
+                ],
             );
             agentsandbox::tls::serve(listener, router, identity, shutdown).await?;
         }

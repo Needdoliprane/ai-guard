@@ -578,3 +578,20 @@
 - **AIFM (Mandat 43)** : 9 routes Mode 2 sous `/api/v1/installations/{installation_id}/persistent-workspaces/*` (schéma fermé `aifm.persistent-workspace.v1`, Bearer + mTLS, audit chaîné dans `aifm_control.sqlite`, `ui-ticket` à usage unique).
 - **Hector (Mandat 44)** : échange navigateur `GET /ui-proxy/workspaces/{workspace_id}/_auth/exchange?ticket=<opaque>` autorisé en navigation cross-site (protégé par ticket 256 bits à usage unique), posant `__Host-aiguard_ws_ui` (`Path=/; Secure; HttpOnly; SameSite=Lax`) et redirigeant `303` vers `/ui-proxy/workspaces/{workspace_id}/`.
 - **Hygiène & limites honnêtes** : version produit maintenue à `0.0.1`, `0` tag Git, non déclaré « production-ready » ; le test d'intégration sur image réelle `unleash-worker` complète reste conditionné à la publication du binaire `unleash-web` en mode `persistent_confined_ui` (Mandat 42) et à l'activation du `RuntimeClass` `gVisor`/`Kata` côté cluster.
+
+---
+
+## 21. Mandat 45 — `/goal /boost` Uniformisation Logs JSON OVPT & Traçabilité Bout-en-Bout (`2026-12-11`)
+
+- **Démarrage (ISO-8601 UTC)** : `2026-12-11T10:25:00Z`
+- **Branche active** : `feat/m45-ovpt-json-logging` (issue de `main@1743600ca1aadcb347dd183ed9005cf95376243f`, version `0.0.1`, `0` tag Git)
+- **Références plateforme** : `ovtp-ops/docs/logging-contract.md`, `ovtp-ops/reports/k8s-logs-qualification-dev-qa.md`, `ovtp-ops/scripts/verify-k8s-logs.py`
+
+### Tableau de traçabilité continu (Mandat 45)
+
+| Phase | Statut | Horodatage (UTC) | Preuve factuelle |
+|---|---|---|---|
+| **Phase 1** — Module `src/observability.rs` (NDJSON OVPT canonique, `X-Request-ID`, `traceparent` W3C, Zero-Secret) + câblage `ingress`, `dashboard`, `gateway`, `setup-prepare` & `gateway.yaml` | **DONE** | `2026-12-11T10:35:00Z` | `src/observability.rs` créé et câblé sur `src/lib.rs`, `src/main.rs`, `src/setup.rs`, `src/ingress.rs`, `src/ingress/control.rs`, `src/api.rs`, `src/api/ui_proxy.rs`, `deploy/kubernetes/homelab/base/gateway.yaml` (NDJSON compact 1 ligne, champs `timestamp`/`level`/`service`/`message`/`request_id`/`trace_id`/`span_id`/`parent_span_id`/`actor_type`/`http_method`/`http_path`/`http_status`/`duration_ms`/`error_code`, masquage Zero-Secret, suppression bruit probes `/healthz` `200`). |
+| **Phase 2** — Tests unitaires & intégration (NDJSON valide, propagation bout-en-bout `ingress → dashboard → gateway`, test négatif Zero-Secret) + gates `fmt`/`clippy`/`deny` | **DONE** | `2026-12-11T10:46:00Z` | `cargo fmt --all -- --check` **PASS**, `cargo clippy --locked --offline --lib --bins --test mandate_45_ovpt_json_logging -- -D warnings` **PASS (`0` warning)**, `cargo clippy --locked --offline --lib --bins --no-default-features -- -D warnings` **PASS (`0` warning)**, `cargo deny --offline check` **PASS** ; **150/150 tests PASS** (`mandate_45_ovpt_json_logging` 2/2, `mandate_41_persistent_unleash_ui` 3/3, `aifm_023_integration` 33/33, `guard_v1_integration` 39/39, `ingress` 6/6, `setup_prepare` 11/11, `homelab_manifests_guard` 2/2, `release_workflow_guard` 23/23, `setup::`+`ingress::` 31/31). |
+| **Phase 3** — Build image `linux/amd64` + Push Harbor DEV & Docker Hub QA (`dolicorp/ai-guard-control`) + gate Docker Scout + Déploiement K8s DEV & QA | **EN COURS** | `2026-12-11T10:47:00Z` | Build `images/control.Dockerfile` `--platform linux/amd64 --provenance=mode=max --sbom=true`, publication Harbor DEV + Docker Hub public `docker.io/dolicorp/ai-guard-control`, mise à jour overlays DEV & QA et rollout K8s. |
+| **Phase 4** — Qualification live `ovtp-logging` (`verify-k8s-logs.py --env dev\|qa`) + preuve bout-en-bout VictoriaLogs (`request_id` + `trace_id`) + commit/push | **À FAIRE** | — | JSON >= 95 % (`100 %` cible), `leaks=0`, corrélation `ingress` → `dashboard` → `gateway` sous 1 unique `request_id` en DEV et QA. |

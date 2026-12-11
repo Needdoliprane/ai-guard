@@ -31,6 +31,7 @@ pub mod model_ingress;
 pub mod model_tls;
 #[cfg(feature = "mysql-storage")]
 pub mod mysql_storage;
+pub mod observability;
 pub mod oidc;
 pub mod operations;
 pub mod persistent_session;

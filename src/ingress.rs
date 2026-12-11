@@ -253,7 +253,16 @@ fn router(upstream: &str, timeouts: Timeouts) -> anyhow::Result<Router> {
     };
     // /healthz goes to the real backend, like every other path. It must not
     // manufacture a healthy response when that service is unavailable.
-    Ok(Router::new().fallback(any(forward)).with_state(state))
+    Ok(Router::new()
+        .fallback(any(forward))
+        .layer(axum::middleware::from_fn(|req, next| {
+            crate::observability::http_observability_middleware(
+                crate::observability::SERVICE_INGRESS,
+                req,
+                next,
+            )
+        }))
+        .with_state(state))
 }
 
 fn failure(status: StatusCode, message: &'static str) -> Response {
@@ -597,11 +606,13 @@ async fn forward(State(state): State<Ingress>, request: Request) -> Response {
     }
     let caller_bearer = caller_bearer_digest(request.headers());
     let upload_peer = upload_caller_key(&request);
+    let corr = crate::observability::correlation_from_request(&request);
     let mut headers = match end_to_end_headers(request.headers(), true) {
         Ok(headers) => headers,
         Err(()) => return failure(StatusCode::BAD_REQUEST, "En-têtes de requête invalides."),
     };
     headers.remove(header::CONTENT_LENGTH);
+    corr.apply_to_header_map(&mut headers);
     // set_path/set_query preserve the configured authority; Host, forwarded
     // headers, absolute request targets and redirects cannot choose another one.
     let mut destination = state.origin.clone();

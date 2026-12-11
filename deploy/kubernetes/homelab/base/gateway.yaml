@@ -62,11 +62,11 @@ spec:
               set -eu;
               umask 077;
               if [ -f /data/installation/closure/manifest.json ]; then
-                echo "ai-guard installation already present; preserving existing tenant SQLite stores";
+                printf '{"timestamp":"%s","level":"info","service":"setup-prepare","message":"installation.preserved"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)";
                 exit 0;
               fi;
               if [ -e /data/installation ]; then
-                echo "ERROR: /data/installation exists without closure/manifest.json; refusing destructive wipe" >&2;
+                printf '{"timestamp":"%s","level":"error","service":"setup-prepare","message":"installation.manifest_missing","error_code":"INSTALLATION_MANIFEST_MISSING"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >&2;
                 exit 1;
               fi;
               exec agentsandbox setup prepare --input - --output-dir /data/installation < /run/setup/manifest.json
