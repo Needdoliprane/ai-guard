@@ -373,9 +373,13 @@ jobs:
             (if type == "object" and has("linux/amd64") then .["linux/amd64"] else . end)
             | (if type == "object" and has("SLSA") then .SLSA else . end) as $p
             | ($p.buildType // $p.buildDefinition.buildType // "") as $bt
-            | ($p.metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs.revision // null) as $vcs_rev
+            | ($p.metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs.revision
+                // $p.buildDefinition.externalParameters.request.root.request.args["vcs:revision"]
+                // $p.buildDefinition.internalParameters.github_workflow_sha
+                // null) as $vcs_rev
             | ([($p.buildDefinition.resolvedDependencies // [])[] | (.digest.gitCommit // .digest.sha1 // empty)] | map(select(. == $sha)) | length > 0) as $slsa_v1_sha
-            | (($p.invocation.parameters.args["build-arg:AI_GUARD_BUILD_REVISION"] // "") == $sha and ($p.invocation.parameters.args["label:org.opencontainers.image.revision"] // "") == $sha) as $bk_args_sha
+            | (($p.invocation.parameters.args // $p.buildDefinition.externalParameters.request.args // {}) as $args
+                | (($args["build-arg:AI_GUARD_BUILD_REVISION"] // "") == $sha and ($args["label:org.opencontainers.image.revision"] // "") == $sha)) as $bk_args_sha
             | if ($bt | startswith("https://")) | not then error("SLSA provenance missing structured buildType URL")
               elif ($vcs_rev != null and $vcs_rev != $sha) then error("SLSA provenance vcs.revision does not match GITHUB_SHA")
               elif ($vcs_rev == $sha or $slsa_v1_sha or $bk_args_sha) then $bt

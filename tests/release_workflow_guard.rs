@@ -1458,9 +1458,13 @@ fn aud_guard_011_slsa_and_spdx_jq_filters_reject_wrong_revision_and_missing_fiel
         (if type == "object" and has("linux/amd64") then .["linux/amd64"] else . end)
         | (if type == "object" and has("SLSA") then .SLSA else . end) as $p
         | ($p.buildType // $p.buildDefinition.buildType // "") as $bt
-        | ($p.metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs.revision // null) as $vcs_rev
+        | ($p.metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs.revision
+            // $p.buildDefinition.externalParameters.request.root.request.args["vcs:revision"]
+            // $p.buildDefinition.internalParameters.github_workflow_sha
+            // null) as $vcs_rev
         | ([($p.buildDefinition.resolvedDependencies // [])[] | (.digest.gitCommit // .digest.sha1 // empty)] | map(select(. == $sha)) | length > 0) as $slsa_v1_sha
-        | (($p.invocation.parameters.args["build-arg:AI_GUARD_BUILD_REVISION"] // "") == $sha and ($p.invocation.parameters.args["label:org.opencontainers.image.revision"] // "") == $sha) as $bk_args_sha
+        | (($p.invocation.parameters.args // $p.buildDefinition.externalParameters.request.args // {}) as $args
+            | (($args["build-arg:AI_GUARD_BUILD_REVISION"] // "") == $sha and ($args["label:org.opencontainers.image.revision"] // "") == $sha)) as $bk_args_sha
         | if ($bt | startswith("https://")) | not then error("SLSA provenance missing structured buildType URL")
           elif ($vcs_rev != null and $vcs_rev != $sha) then error("SLSA provenance vcs.revision does not match GITHUB_SHA")
           elif ($vcs_rev == $sha or $slsa_v1_sha or $bk_args_sha) then $bt
@@ -1508,6 +1512,20 @@ fn aud_guard_011_slsa_and_spdx_jq_filters_reject_wrong_revision_and_missing_fiel
                 r#"{{"SLSA":{{"buildDefinition":{{"buildType":"https://slsa.dev/provenance/v1","resolvedDependencies":[{{"uri":"git+https://github.com/Needdoliprane/ai-guard","digest":{{"gitCommit":"{sha}"}}}}]}}}}}}"#
             ),
             true,
+        ),
+        (
+            "valid_buildkit_slsa_v1_gha_vcs_revision",
+            format!(
+                r#"{{"SLSA":{{"buildDefinition":{{"buildType":"https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md","externalParameters":{{"request":{{"root":{{"request":{{"args":{{"vcs:revision":"{sha}"}}}}}}}}}}}}}}}}"#
+            ),
+            true,
+        ),
+        (
+            "reject_buildkit_slsa_v1_wrong_vcs_revision",
+            format!(
+                r#"{{"SLSA":{{"buildDefinition":{{"buildType":"https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md","externalParameters":{{"request":{{"args":{{"build-arg:AI_GUARD_BUILD_REVISION":"{sha}","label:org.opencontainers.image.revision":"{sha}"}},"root":{{"request":{{"args":{{"vcs:revision":"{wrong_sha}"}}}}}}}}}}}}}}}}"#
+            ),
+            false,
         ),
         (
             "reject_wrong_vcs_revision_even_if_args_match",
