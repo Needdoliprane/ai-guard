@@ -1,0 +1,60 @@
+# AUD-GUARD-002 (A10 Option B): Wire the dedicated mTLS interconnect listener (8443)
+# and mount the cert-manager issued `ai-guard-mtls-server-tls` Secret read-only into `gateway`.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: ai-guard
+spec:
+  template:
+    spec:
+      containers:
+        - name: gateway
+          args:
+            - "gateway"
+            - "--listen"
+            - "0.0.0.0:8787"
+            - "--control-listen"
+            - "0.0.0.0:8788"
+            - "--container-listen"
+            - "--interconnect-listen"
+            - "0.0.0.0:8443"
+            - "--interconnect-tls-cert"
+            - "/run/mtls/tls.crt"
+            - "--interconnect-tls-key"
+            - "/run/mtls/tls.key"
+            - "--interconnect-mtls-ca-cert"
+            - "/run/mtls/ca.crt"
+            - "--human-source-mode"
+            - "owned_sources"
+            - "--tenants-file"
+            - "/data/installation/tenants.json"
+            - "--human-sources-manifest"
+            - "/data/installation/closure/manifest.json"
+            - "--human-control-config-revision"
+            - "1"
+            - "--human-oidc-mapping-revision"
+            - "1"
+            - "--oidc-config"
+            - "/data/installation/oidc.json"
+            - "--policy"
+            - "/app/policies/default.json"
+          ports:
+            - name: http
+              containerPort: 8787
+              protocol: TCP
+            - name: control
+              containerPort: 8788
+              protocol: TCP
+            - name: mtls
+              containerPort: 8443
+              protocol: TCP
+          volumeMounts:
+            - name: mtls-server-tls
+              mountPath: /run/mtls
+              readOnly: true
+      volumes:
+        - name: mtls-server-tls
+          secret:
+            secretName: ai-guard-mtls-server-tls
+            defaultMode: 0400

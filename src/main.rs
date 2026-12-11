@@ -211,6 +211,22 @@ struct GatewayArgs {
     /// Mandatory client CA certificate PEM for strict mTLS (`WebPkiClientVerifier`).
     #[arg(long, requires_all = ["tls_cert", "tls_key"])]
     mtls_ca_cert: Option<PathBuf>,
+    /// Dedicated strict-mTLS machine-to-machine interconnect listener (e.g. `0.0.0.0:8443`)
+    /// serving ONLY `/healthz`, GuardPort `/v1/*`, and AIFM Mode 2 `/api/v1/installations/*`.
+    #[arg(
+        long,
+        requires_all = ["interconnect_tls_cert", "interconnect_tls_key", "interconnect_mtls_ca_cert"]
+    )]
+    interconnect_listen: Option<SocketAddr>,
+    /// Server TLS certificate chain PEM for `--interconnect-listen`.
+    #[arg(long, requires = "interconnect_listen")]
+    interconnect_tls_cert: Option<PathBuf>,
+    /// Server TLS private key PEM for `--interconnect-listen`.
+    #[arg(long, requires = "interconnect_listen")]
+    interconnect_tls_key: Option<PathBuf>,
+    /// Mandatory client CA certificate PEM for strict mTLS on `--interconnect-listen`.
+    #[arg(long, requires = "interconnect_listen")]
+    interconnect_mtls_ca_cert: Option<PathBuf>,
     /// Optional Unleash GuardPort v1 / v1.1 (`EXT-GUARD`) configuration JSON file.
     #[arg(long)]
     guard_v1_config: Option<PathBuf>,
@@ -785,6 +801,32 @@ async fn serve_owned_human_gateway(
         ),
         _ => None,
     };
+    let interconnect_tls = match (
+        args.interconnect_listen,
+        &args.interconnect_tls_cert,
+        &args.interconnect_tls_key,
+        &args.interconnect_mtls_ca_cert,
+    ) {
+        (Some(addr), Some(cert), Some(key), Some(ca)) => {
+            validate_bind(addr, args.container_listen)?;
+            anyhow::ensure!(
+                addr.port() == 0 || (addr != args.listen && args.control_listen != Some(addr)),
+                "--interconnect-listen must not collide with --listen or --control-listen"
+            );
+            Some((
+                addr,
+                agentsandbox::tls::ServerIdentity::from_files_with_client_ca(
+                    cert,
+                    key,
+                    Some(ca.as_path()),
+                )?,
+            ))
+        }
+        (None, None, None, None) => None,
+        _ => anyhow::bail!(
+            "--interconnect-listen requires --interconnect-tls-cert, --interconnect-tls-key, and --interconnect-mtls-ca-cert"
+        ),
+    };
     let prepared = gateway_config::human_sources::resolve_owned_gateway_sources(
         args.human_sources_manifest
             .as_deref()
@@ -812,6 +854,7 @@ async fn serve_owned_human_gateway(
         guard_v1_config,
         ai_assistant,
         public_tls,
+        interconnect_tls,
     )
     .await
 }
@@ -828,6 +871,7 @@ async fn serve_prepared_owned_human_gateway(
     guard_v1_config: Option<agentsandbox::guard_v1::policy::GuardV1Config>,
     ai_assistant: Option<api::ai_assistant::AiAssistantClient>,
     public_tls: Option<agentsandbox::tls::ServerIdentity>,
+    interconnect_tls: Option<(SocketAddr, agentsandbox::tls::ServerIdentity)>,
 ) -> Result<()> {
     let policies = GatewaySessionPolicies::from_tenants(&tenants);
     let mysql_tenants = tenants
@@ -957,15 +1001,35 @@ async fn serve_prepared_owned_human_gateway(
     let control = args
         .control_listen
         .map(|address| (address, api::gateway_control_router(state.clone())));
+    let interconnect = interconnect_tls.map(|(address, tls)| {
+        (
+            address,
+            api::gateway_interconnect_router(state.clone()),
+            tls,
+        )
+    });
     let router = api::gateway_router(state);
-    let serve_result = server.serve_with_tls((args.listen,router),control,public_tls,shutdown_signal()?,move |listen,_|{
-        eprintln!(
-            "Gateway {} — owned human sources active (native Store15/16); legacy routes closed",
-            listen
-        );
-        if let Some(transport) = tls_banner {
-            eprintln!("Gateway public listener transport: {transport}");
-        }
+    let serve_result = server
+        .serve_with_tls_and_interconnect(
+            (args.listen, router),
+            control,
+            interconnect,
+            public_tls,
+            shutdown_signal()?,
+            move |listen, _, interconnect_addr| {
+                eprintln!(
+                    "Gateway {} — owned human sources active (native Store15/16); legacy routes closed",
+                    listen
+                );
+                if let Some(transport) = tls_banner {
+                    eprintln!("Gateway public listener transport: {transport}");
+                }
+                if let Some(ic_addr) = interconnect_addr {
+                    eprintln!(
+                        "Gateway mTLS interconnect listener {} active (TLS 1.2+/1.3 + strict mTLS; /healthz, /v1/*, /api/v1/installations/* only)",
+                        ic_addr
+                    );
+                }
         if guard_v1_enabled {
             eprintln!("Unleash GuardPort v1/v1.1 facade enabled (/v1/*)");
         }

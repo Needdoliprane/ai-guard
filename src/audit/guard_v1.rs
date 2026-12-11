@@ -410,6 +410,7 @@ pub struct NewGuardEvaluation<'a> {
     pub subject_keys: &'a [String],
     pub approval_context_hash: Option<&'a str>,
     pub consumed_approval_evaluation_id: Option<&'a str>,
+    pub require_local_human_approval: bool,
     pub intent_digest: &'a str,
     pub target_scope: &'a str,
     pub project_id: Option<&'a str>,
@@ -1013,6 +1014,50 @@ impl Store {
                     message: new_eval.reason_message.to_owned(),
                     source: "approval".to_owned(),
                 }];
+            } else {
+                // AUD-GUARD-001 & AUD-GUARD-006: atomically verify human operator decision inside
+                // the same IMMEDIATE SQLite transaction as Phase 2 consumption. A concurrent human
+                // `/decide deny` committed before this transaction MUST always override `Allow`,
+                // and when `require_local_human_approval` is enabled (default), an explicit local
+                // human `approve` event MUST exist before committing `Allow`.
+                let human_decision: Option<String> = tx
+                    .query_row(
+                        "SELECT json_extract(payload,'$.data.decision') FROM events
+                         WHERE kind=?1 AND json_extract(payload,'$.data.evaluation_id')=?2
+                         ORDER BY seq ASC LIMIT 1",
+                        params![APPROVAL_DECISION_KIND, prev_eval_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if human_decision.as_deref() == Some("deny") {
+                    new_eval.decision = WireGuardDecision::Deny;
+                    new_eval.reason_code = "APPROVAL_DENIED";
+                    new_eval.reason_message =
+                        "Action refusée par un opérateur humain dans ai-guard.";
+                    new_eval.expires_at_ms = None;
+                    new_eval.approval_context_hash = None;
+                    new_eval.consumed_approval_evaluation_id = None;
+                    new_eval.reasons = vec![ReasonEntryV1_1 {
+                        code: new_eval.reason_code.to_owned(),
+                        message: new_eval.reason_message.to_owned(),
+                        source: "approval".to_owned(),
+                    }];
+                } else if new_eval.require_local_human_approval
+                    && human_decision.as_deref() != Some("approve")
+                {
+                    new_eval.decision = WireGuardDecision::Deny;
+                    new_eval.reason_code = "APPROVAL_PENDING_LOCAL_HUMAN";
+                    new_eval.reason_message =
+                        "Approbation humaine locale obligatoire dans ai-guard avant exécution.";
+                    new_eval.expires_at_ms = None;
+                    new_eval.approval_context_hash = None;
+                    new_eval.consumed_approval_evaluation_id = None;
+                    new_eval.reasons = vec![ReasonEntryV1_1 {
+                        code: new_eval.reason_code.to_owned(),
+                        message: new_eval.reason_message.to_owned(),
+                        source: "approval".to_owned(),
+                    }];
+                }
             }
         }
         let response_json = serialize_response(&new_eval)?;

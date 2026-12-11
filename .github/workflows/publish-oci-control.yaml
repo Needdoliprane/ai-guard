@@ -66,7 +66,18 @@ permissions:
   packages: write
 
 jobs:
+  ci-gate:
+    # AUD-GUARD-010: Never publish an OCI image unless the full CI workflow (fmt, clippy,
+    # cargo-deny, sharded Rust integration tests, frontend unit/wire/Playwright E2E) is green
+    # on this exact commit.
+    uses: ./.github/workflows/ci.yaml
+
   publish-control-amd64:
+    needs: [ci-gate]
+    # AUD-GUARD-010: Restrict publication strictly to protected refs (`main` or `v*` tags);
+    # workflow_dispatch from an arbitrary feature branch is refused fail-closed.
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    environment: oci-publish
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -282,6 +293,16 @@ jobs:
             printf 'cve_scanner=trivy\n' >>"$GITHUB_OUTPUT"
           fi
 
+      - name: Refuse overwrite of existing immutable GHCR tag
+        env:
+          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
+        run: |
+          set -euo pipefail
+          if existing_digest=$(docker buildx imagetools inspect "${IMAGE_REF}" --format '{{.Manifest.Digest}}' 2>/dev/null) && [[ -n "${existing_digest}" ]]; then
+            echo "ERROR: immutable tag ${IMAGE_REF} already exists on GHCR (${existing_digest}); refusing silent overwrite." >&2
+            exit 1
+          fi
+
       - name: Push attested linux/amd64 control image to GHCR (SLSA provenance max + SPDX SBOM)
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -321,14 +342,29 @@ jobs:
           amd64_manifest_digest=$(printf '%s' "$index_json" | jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest] | if length == 1 then .[0] else error("expected exactly 1 linux/amd64 manifest") end')
           attestation_digest=$(printf '%s' "$index_json" | jq -er --arg d "$amd64_manifest_digest" '[.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest" and .annotations["vnd.docker.reference.digest"] == $d) | .digest] | if length == 1 then .[0] else error("expected exactly 1 attestation-manifest for linux/amd64") end')
           att_json=$(docker buildx imagetools inspect --raw "${IMAGE_REPO}@${attestation_digest}")
-          printf '%s' "$att_json" | jq -e --arg d "$amd64_manifest_digest" '
-            (.subject.digest == $d) and
-            ([.layers[] | select(.mediaType == "application/vnd.in-toto+json" and .annotations["in-toto.io/predicate-type"] == "https://spdx.dev/Document")] | length >= 1) and
-            ([.layers[] | select(.mediaType == "application/vnd.in-toto+json" and ((.annotations["in-toto.io/predicate-type"] // "") | startswith("https://slsa.dev/provenance/")))] | length >= 1)
-          ' >/dev/null || {
-            echo "ERROR: attestation-manifest ${attestation_digest} is missing required SPDX SBOM, SLSA provenance, or matching subject digest ${amd64_manifest_digest}" >&2
-            exit 1
-          }
+          spdx_predicate_type=$(printf '%s' "$att_json" | jq -er --arg d "$amd64_manifest_digest" '
+            select(.subject.digest == $d)
+            | [.layers[] | select(.mediaType == "application/vnd.in-toto+json" and .annotations["in-toto.io/predicate-type"] == "https://spdx.dev/Document") | .annotations["in-toto.io/predicate-type"]]
+            | if length >= 1 then .[0] else error("missing SPDX SBOM layer") end
+          ')
+          slsa_predicate_type=$(printf '%s' "$att_json" | jq -er '
+            [.layers[] | select(.mediaType == "application/vnd.in-toto+json" and ((.annotations["in-toto.io/predicate-type"] // "") | startswith("https://slsa.dev/provenance/"))) | .annotations["in-toto.io/predicate-type"]]
+            | if length >= 1 then .[0] else error("missing SLSA provenance layer") end
+          ')
+          # AUD-GUARD-011: Inspect actual SLSA provenance & SPDX SBOM predicates from the published
+          # OCI index rather than trusting workflow inputs or hardcoded receipt strings.
+          prov_json=$(docker buildx imagetools inspect "${repo_digest}" --format '{{json .Provenance}}')
+          slsa_build_type=$(printf '%s' "$prov_json" | jq -er --arg sha "$GITHUB_SHA" '
+            (if type == "object" and has("SLSA") then .SLSA else . end) as $p
+            | ($p | tostring | contains($sha)) as $has_sha
+            | if $has_sha then ($p.buildType // "slsa-verified") else error("SLSA provenance does not attest GITHUB_SHA") end
+          ')
+          sbom_json=$(docker buildx imagetools inspect "${repo_digest}" --format '{{json .SBOM}}')
+          spdx_package_count=$(printf '%s' "$sbom_json" | jq -er '
+            (if type == "object" and has("SPDX") then .SPDX else . end) as $s
+            | ($s.packages // []) | length
+            | if . >= 1 then . else error("SPDX SBOM contains zero packages") end
+          ')
           pushed_config_digest=$(docker buildx imagetools inspect --raw "${IMAGE_REPO}@${amd64_manifest_digest}" | jq -er '.config.digest')
           if [[ "$pushed_config_digest" != "$scanned_image_id" ]]; then
             echo "ERROR: pushed linux/amd64 config digest ($pushed_config_digest) differs from CVE-scanned local image ($scanned_image_id)" >&2
@@ -337,15 +373,20 @@ jobs:
           {
             printf 'amd64_manifest_digest=%s\n' "$amd64_manifest_digest"
             printf 'attestation_digest=%s\n' "$attestation_digest"
+            printf 'slsa_predicate_type=%s\n' "$slsa_predicate_type"
+            printf 'spdx_predicate_type=%s\n' "$spdx_predicate_type"
+            printf 'spdx_package_count=%s\n' "$spdx_package_count"
           } >>"$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/receipt"
           {
             printf 'revision=%s\n' "$GITHUB_SHA"
             printf 'version=%s\n' "$VERSION"
             printf 'platform=linux/amd64\n'
-            printf 'provenance=mode=max\n'
-            printf 'sbom=true\n'
-            printf 'attestations=provenance-max,sbom-spdx\n'
+            printf 'provenance_predicate=%s\n' "$slsa_predicate_type"
+            printf 'provenance_build_type=%s\n' "$slsa_build_type"
+            printf 'sbom_predicate=%s\n' "$spdx_predicate_type"
+            printf 'sbom_spdx_packages=%s\n' "$spdx_package_count"
+            printf 'attestations_verified=true\n'
             printf 'cve_gate=pass\n'
             printf 'cve_scanner=%s\n' "$CVE_SCANNER"
             printf 'image_ref=%s\n' "$IMAGE_REF"
@@ -394,6 +435,12 @@ jobs:
             echo "ERROR: Docker Hub publish requires Docker Scout CVE gate verification." >&2
             exit 1
           }
+
+          # AUD-GUARD-010: Refuse silent overwrite of an existing immutable Docker Hub tag with a different digest.
+          if existing_dh=$(docker buildx imagetools inspect "${DOCKERHUB_REF}" --format '{{.Manifest.Digest}}' 2>/dev/null) && [[ -n "${existing_dh}" && "${existing_dh}" != "${INDEX_DIGEST}" ]]; then
+            echo "ERROR: immutable Docker Hub tag ${DOCKERHUB_REF} already points to ${existing_dh} != ${INDEX_DIGEST}; refusing overwrite." >&2
+            exit 1
+          fi
 
           docker buildx imagetools create --tag "${DOCKERHUB_REF}" "${IMAGE_REPO}@${INDEX_DIGEST}"
 

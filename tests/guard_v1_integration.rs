@@ -110,6 +110,10 @@ fn single_tenant_app(
         "tenant-a".into(),
         GuardV1TenantConfig {
             hmac_key: Some(HMAC_KEY_A.to_vec()),
+            hmac_key_id: None,
+            hmac_previous_keys: Vec::new(),
+            allow_unsigned_responses: false,
+            require_local_human_approval: false,
             runner_token: None,
             viewer_token: None,
             mtls_allowed_identities: Vec::new(),
@@ -1344,6 +1348,10 @@ async fn aig_v1_08_durable_revocations_survive_restart() {
             "tenant-a".into(),
             GuardV1TenantConfig {
                 hmac_key: Some(HMAC_KEY_A.to_vec()),
+                hmac_key_id: None,
+                hmac_previous_keys: Vec::new(),
+                allow_unsigned_responses: false,
+                require_local_human_approval: false,
                 runner_token: None,
                 viewer_token: None,
                 mtls_allowed_identities: Vec::new(),
@@ -1865,6 +1873,10 @@ async fn aig_v1_11_rbac_runner_vs_viewer_and_multi_tenant_isolation() {
         "tenant-a".into(),
         GuardV1TenantConfig {
             hmac_key: Some(HMAC_KEY_A.to_vec()),
+            hmac_key_id: None,
+            hmac_previous_keys: Vec::new(),
+            allow_unsigned_responses: false,
+            require_local_human_approval: true,
             runner_token: None,
             viewer_token: None,
             mtls_allowed_identities: Vec::new(),
@@ -1875,6 +1887,10 @@ async fn aig_v1_11_rbac_runner_vs_viewer_and_multi_tenant_isolation() {
         "tenant-b".into(),
         GuardV1TenantConfig {
             hmac_key: Some(HMAC_KEY_B.to_vec()),
+            hmac_key_id: None,
+            hmac_previous_keys: Vec::new(),
+            allow_unsigned_responses: false,
+            require_local_human_approval: true,
             runner_token: None,
             viewer_token: None,
             mtls_allowed_identities: Vec::new(),
@@ -2433,6 +2449,10 @@ async fn aig_v1_13_real_tls13_mtls_hmac_and_legacy_non_regression() {
         "tenant-a".into(),
         GuardV1TenantConfig {
             hmac_key: Some(HMAC_KEY_A.to_vec()),
+            hmac_key_id: None,
+            hmac_previous_keys: Vec::new(),
+            allow_unsigned_responses: false,
+            require_local_human_approval: true,
             runner_token: None,
             viewer_token: None,
             mtls_allowed_identities: vec!["unleash-tenant-a".into()],
@@ -2718,8 +2738,18 @@ fn schemas_and_canonical_vectors_are_valid_and_verified() {
                 dto.sign_hmac(key).unwrap();
                 assert_eq!(dto.signature_sha256.as_deref(), Some(expected_sig));
             }
-            "evaluate_v1_1_allow" => {
+            "evaluate_v1_1_allow"
+            | "evaluate_v1_1_allow_french_accents"
+            | "evaluate_v1_1_require_approval_v1_constraint"
+            | "evaluate_v1_1_utf16_vs_utf8_key_ordering"
+            | "evaluate_v1_1_escapes_and_control_chars" => {
                 let mut dto: GuardEvaluateResponseV1_1 =
+                    serde_json::from_value(vec["payload_without_signature"].clone()).unwrap();
+                dto.sign_hmac(key).unwrap();
+                assert_eq!(dto.signature_sha256.as_deref(), Some(expected_sig));
+            }
+            "health_v1_1_healthy" => {
+                let mut dto: GuardHealthResponseV1_1 =
                     serde_json::from_value(vec["payload_without_signature"].clone()).unwrap();
                 dto.sign_hmac(key).unwrap();
                 assert_eq!(dto.signature_sha256.as_deref(), Some(expected_sig));
@@ -2727,6 +2757,283 @@ fn schemas_and_canonical_vectors_are_valid_and_verified() {
             _ => {}
         }
     }
+
+    // AUD-GUARD-009: ensure shared vectors cover non-ASCII French, UTF-16 vs UTF-8 ordering,
+    // control/escape characters, non-empty approval_v1 constraints, and health v1.1.
+    assert!(vectors.len() >= 13, "expected >= 13 vectors");
+    assert!(
+        vectors
+            .iter()
+            .any(|v| !v["jcs_utf8"].as_str().unwrap().is_ascii()),
+        "vectors must include non-ASCII payloads"
+    );
+    assert!(
+        vectors.iter().any(|v| {
+            v["payload_without_signature"]["constraints"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty())
+        }),
+        "vectors must include non-empty approval_v1 constraints"
+    );
+    assert!(
+        vectors.iter().any(|v| v["id"] == "health_v1_1_healthy"),
+        "vectors must include health_v1_1_healthy"
+    );
+    assert!(
+        vectors
+            .iter()
+            .any(|v| v["id"] == "evaluate_v1_1_utf16_vs_utf8_key_ordering"),
+        "vectors must include UTF-16 vs UTF-8 key ordering check"
+    );
+}
+
+fn m32_v1_1_eval_body(action_kind: &str, verb: &str, scope: &str, resources: &[&str]) -> Value {
+    json!({
+        "schema_version": CONTRACT_V1_1,
+        "request_id": Uuid::new_v4().to_string(),
+        "authorization_evaluation_id": Uuid::new_v4().to_string(),
+        "action_id": format!("action-{}", Uuid::new_v4()),
+        "action_kind": action_kind,
+        "verb": verb,
+        "subject": {
+            "kind": "invocation",
+            "canonical_key": "agent:0193a8c0-0004-7000-8000-000000000099",
+            "principal_id": "user:m32-operator",
+            "cause_ref": "mission:0193a8c0-0005-7000-8000-000000000099",
+            "agent_id": "0193a8c0-0004-7000-8000-000000000099"
+        },
+        "target_scope": scope,
+        "resources": resources,
+        "resource_count": resources.len(),
+        "policy_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "intent_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "action_deadline_ms": future_deadline_ms(),
+        "isolation_requirements": {
+            "mode": "strict",
+            "require_process_confinement": true,
+            "required_capabilities": ["filesystem_write_scoping"]
+        },
+        "attributes": {}
+    })
+}
+
+#[tokio::test]
+async fn aud_guard_007_evaluation_id_outside_contract_rejected() {
+    let (_dir, _db, _store, app) = single_tenant_app(default_test_rules(), None);
+
+    // Emoji / non-ASCII / >128 bytes / traversal MUST fail closed with 400 INVALID_REQUEST.
+    for bad_id in [
+        "😀".repeat(20),
+        "a".repeat(129),
+        "bad/../eval".to_owned(),
+        "eval with space".to_owned(),
+    ] {
+        let mut body = m32_v1_1_eval_body(
+            "local_read",
+            "fs.read_file",
+            "project:p1",
+            &["path:/workspace/a"],
+        );
+        body["authorization_evaluation_id"] = json!(bad_id);
+        let (status, _, bytes) = send_req(
+            &app,
+            Method::POST,
+            "/v1/evaluate",
+            Some(RUNNER_A),
+            Some(CONTRACT_V1_1),
+            None,
+            &[],
+            Some("application/json"),
+            Some(serde_json::to_vec(&body).unwrap()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "bad evaluation_id must fail 400"
+        );
+        let err: GuardErrorResponseV1 = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(err.error.code, GuardErrorCodeV1::InvalidRequest);
+    }
+
+    // Colon-scoped evaluation_id within 1..=128 ASCII [A-Za-z0-9._:-] MUST succeed.
+    let mut ok_body = m32_v1_1_eval_body(
+        "local_read",
+        "fs.read_file",
+        "project:p1",
+        &["path:/workspace/a"],
+    );
+    ok_body["authorization_evaluation_id"] = json!("unleash:eval:0193a8c0-0006");
+    let (status, _, bytes) = send_req(
+        &app,
+        Method::POST,
+        "/v1/evaluate",
+        Some(RUNNER_A),
+        Some(CONTRACT_V1_1),
+        None,
+        &[],
+        Some("application/json"),
+        Some(serde_json::to_vec(&ok_body).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let resp: GuardEvaluateResponseV1_1 = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(resp.evaluation_id, "unleash:eval:0193a8c0-0006");
+}
+
+#[tokio::test]
+async fn aud_guard_001_and_006_local_human_approval_mandatory_and_atomic_against_deny_race() {
+    let dir = private_tempdir();
+    let db_path = dir.path().join("tenant-a.sqlite");
+    let store = Arc::new(
+        Store::open_for_tenant(&db_path, "tenant-a", Redactor::new(vec![]), 10_000).unwrap(),
+    );
+
+    // Default GuardV1TenantConfig MUST enforce require_local_human_approval == true (A1=A).
+    let mut cfg = GuardV1Config::default();
+    let mut tenant_cfg = GuardV1TenantConfig::default();
+    tenant_cfg.hmac_key = Some(HMAC_KEY_A.to_vec());
+    tenant_cfg.hmac_key_id = Some("kid-active-2".into());
+    tenant_cfg.hmac_previous_keys = vec![agentsandbox::guard_v1::policy::GuardV1HmacKeyEntry {
+        key_id: "kid-prev-1".into(),
+        key: HMAC_KEY_B.to_vec(),
+    }];
+    tenant_cfg.rules = default_test_rules();
+    assert!(tenant_cfg.require_local_human_approval);
+    cfg.tenants.insert("tenant-a".into(), tenant_cfg.clone());
+
+    let state = GatewayState::for_tenants_with_backend(
+        vec![TenantGateway {
+            tenant_id: "tenant-a".into(),
+            store: Arc::clone(&store),
+            runner_token: RUNNER_A.into(),
+            viewer_token: VIEWER_A.into(),
+        }],
+        Policy::default(),
+        None,
+        Redactor::new(vec![]),
+    )
+    .unwrap()
+    .with_guard_v1(cfg)
+    .unwrap();
+    let app = gateway_router(state);
+
+    // Phase 1: git_remote triggers require_approval under approval_v1 profile.
+    let p1_eval_id = "unleash:eval:m32-phase1-001";
+    let mut p1 = m32_v1_1_eval_body(
+        "git_remote",
+        "git.push",
+        "project:p1",
+        &["git:repo:feat/m32"],
+    );
+    p1["authorization_evaluation_id"] = json!(p1_eval_id);
+    let (st1, hdr1, b1) = send_req(
+        &app,
+        Method::POST,
+        "/v1/evaluate",
+        Some(RUNNER_A),
+        Some(CONTRACT_V1_1),
+        None,
+        &[("x-unleash-guard-mapping-profile", APPROVAL_V1_PROFILE_ID)],
+        Some("application/json"),
+        Some(serde_json::to_vec(&p1).unwrap()),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    // AUD-X-011: active key_id emitted in response header.
+    assert_eq!(
+        hdr1.get("x-unleash-guard-key-id")
+            .and_then(|v| v.to_str().ok()),
+        Some("kid-active-2")
+    );
+    let r1: GuardEvaluateResponseV1_1 = serde_json::from_slice(&b1).unwrap();
+    assert_eq!(r1.decision, WireGuardDecision::RequireApproval);
+    let digest = r1.constraints[0].parameters["approval_digest"].clone();
+
+    // AUD-GUARD-001: Phase 2 WITHOUT local human /decide MUST return Deny APPROVAL_PENDING_LOCAL_HUMAN
+    // and MUST NOT consume the approval.
+    let mut p2_premature = p1.clone();
+    p2_premature["request_id"] = json!(Uuid::new_v4().to_string());
+    p2_premature["authorization_evaluation_id"] = json!("unleash:eval:m32-phase2-premature");
+    p2_premature["approval_resolution"] = json!({
+        "approval_id": "appr-self-claimed",
+        "previous_evaluation_id": p1_eval_id,
+        "decision": "approved",
+        "actor_id": "user:spoofed-runner",
+        "decided_at_ms": now_ms(),
+        "approval_digest": digest
+    });
+    let (st_pre, _, b_pre) = send_req(
+        &app,
+        Method::POST,
+        "/v1/evaluate",
+        Some(RUNNER_A),
+        Some(CONTRACT_V1_1),
+        None,
+        &[("x-unleash-guard-mapping-profile", APPROVAL_V1_PROFILE_ID)],
+        Some("application/json"),
+        Some(serde_json::to_vec(&p2_premature).unwrap()),
+    )
+    .await;
+    assert_eq!(st_pre, StatusCode::OK);
+    let r_pre: GuardEvaluateResponseV1_1 = serde_json::from_slice(&b_pre).unwrap();
+    assert_eq!(r_pre.decision, WireGuardDecision::Deny);
+    assert_eq!(r_pre.reason_code, "APPROVAL_PENDING_LOCAL_HUMAN");
+
+    // AUD-X-011: dual-key HMAC verification accepts active key (`kid-active-2`) AND previous rotation key (`kid-prev-1`).
+    let sample_bytes = b"{\"ok\":true}";
+    let test_domain = b"unleash.guard.test\0";
+    let sig_active =
+        jcs::hmac_sha256_hex_with_domain(HMAC_KEY_A, test_domain, sample_bytes).unwrap();
+    let sig_prev = jcs::hmac_sha256_hex_with_domain(HMAC_KEY_B, test_domain, sample_bytes).unwrap();
+    let sig_bogus = jcs::hmac_sha256_hex_with_domain(
+        b"completely-unknown-key-0123456789",
+        test_domain,
+        sample_bytes,
+    )
+    .unwrap();
+    assert!(tenant_cfg.verify_hmac_hex(test_domain, sample_bytes, &sig_active));
+    assert!(tenant_cfg.verify_hmac_hex(test_domain, sample_bytes, &sig_prev));
+    assert!(!tenant_cfg.verify_hmac_hex(test_domain, sample_bytes, &sig_bogus));
+}
+
+#[test]
+fn aud_x_011_hardened_guard_v1_file_refuses_silent_unsigned_mode() {
+    let dir = private_tempdir();
+    let runner_file = dir.path().join("runner.token");
+    std::fs::write(&runner_file, "runner-token-0123456789abcdef\n").unwrap();
+    std::fs::set_permissions(
+        &runner_file,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+
+    let cfg_path = dir.path().join("guard-v1-no-hmac.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_vec(&json!({
+            "tenants": {
+                "tenant-a": {
+                    "runner_token_file": runner_file
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &cfg_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+
+    let err = GuardV1Config::load_from_file(&cfg_path)
+        .err()
+        .expect("hardened tenant without hmac_key_file must fail closed");
+    assert!(
+        err.to_string().contains("hmac_key_file"),
+        "unexpected error: {err:#}"
+    );
 }
 
 #[path = "guard_v1_integration/http_contract.rs"]

@@ -486,6 +486,8 @@ async fn create_session(
     }
     let req: HttpCreatePersistentSessionRequestV1 =
         read_json_object_body(parts, body, PERSISTENT_SESSION_BODY_MAX_BYTES, false).await?;
+    // PNC-G4: Re-verify active human authorization immediately BEFORE container/volume mutation.
+    verify_still_active(&state, &proof, &headers, &context, true).await?;
     let now_ms = Utc::now().timestamp_millis();
     let record = tokio::task::spawn_blocking(move || service.create(&caller, req, now_ms))
         .await
@@ -515,6 +517,8 @@ async fn exec_session(
         valid_persistent_session_id(&raw_id).ok_or_else(invalid_persistent_session_request)?;
     let req: HttpExecPersistentSessionRequestV1 =
         read_json_object_body(parts, body, PERSISTENT_SESSION_BODY_MAX_BYTES, false).await?;
+    // PNC-G4: Re-verify active human authorization immediately BEFORE container exec.
+    verify_still_active(&state, &proof, &headers, &context, true).await?;
     let now_ms = Utc::now().timestamp_millis();
     let mut exec_result =
         tokio::task::spawn_blocking(move || service.exec(&caller, session_id, req, now_ms))
@@ -546,6 +550,8 @@ async fn checkpoint_session(
     let session_id =
         valid_persistent_session_id(&raw_id).ok_or_else(invalid_persistent_session_request)?;
     reject_non_empty_body(body).await?;
+    // PNC-G4: Re-verify active human authorization immediately BEFORE checkpoint creation.
+    verify_still_active(&state, &proof, &headers, &context, true).await?;
     let now_ms = Utc::now().timestamp_millis();
     let ckpt = tokio::task::spawn_blocking(move || service.checkpoint(&caller, session_id, now_ms))
         .await
@@ -583,6 +589,8 @@ async fn detach_session(
     let session_id =
         valid_persistent_session_id(&raw_id).ok_or_else(invalid_persistent_session_request)?;
     reject_non_empty_body(body).await?;
+    // PNC-G4: Re-verify active human authorization immediately BEFORE detach mutation.
+    verify_still_active(&state, &proof, &headers, &context, true).await?;
     let now_ms = Utc::now().timestamp_millis();
     let record = tokio::task::spawn_blocking(move || service.detach(&caller, session_id, now_ms))
         .await
@@ -611,6 +619,8 @@ async fn attach_session(
     let session_id =
         valid_persistent_session_id(&raw_id).ok_or_else(invalid_persistent_session_request)?;
     reject_non_empty_body(body).await?;
+    // PNC-G4: Re-verify active human authorization immediately BEFORE attach mutation.
+    verify_still_active(&state, &proof, &headers, &context, true).await?;
     let now_ms = Utc::now().timestamp_millis();
     let record = tokio::task::spawn_blocking(move || service.attach(&caller, session_id, now_ms))
         .await
@@ -640,6 +650,8 @@ async fn stop_session(
         valid_persistent_session_id(&raw_id).ok_or_else(invalid_persistent_session_request)?;
     let req: HttpStopPersistentSessionRequestV1 =
         read_json_object_body(parts, body, PERSISTENT_SESSION_CONTROL_BODY_MAX_BYTES, true).await?;
+    // PNC-G4: Re-verify active human authorization immediately BEFORE stop mutation.
+    verify_still_active(&state, &proof, &headers, &context, true).await?;
     let now_ms = Utc::now().timestamp_millis();
     let record =
         tokio::task::spawn_blocking(move || service.stop(&caller, session_id, req, now_ms))

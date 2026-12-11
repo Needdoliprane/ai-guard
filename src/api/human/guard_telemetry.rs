@@ -43,14 +43,40 @@ pub(super) struct HumanApprovalDecideResponseV1 {
 }
 
 pub(in crate::api) fn valid_approval_id(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.len() <= 128
-        && !raw.contains("..")
-        && !raw.contains('/')
-        && !raw.contains('\\')
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    crate::guard_v1::policy::is_valid_guard_evaluation_id(raw)
+}
+
+/// AUD-GUARD-007: Validate a raw URL path segment (which may percent-encode `:` as `%3A`)
+/// before proxying `POST /api/v1/human/approvals/{approval_id}/decide` from the dashboard.
+pub(in crate::api) fn valid_approval_id_path_segment(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 384 {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return false;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            let (Some(hi), Some(lo)) = (hi, lo) else {
+                return false;
+            };
+            let byte = ((hi << 4) | lo) as u8;
+            if byte == 0 || byte == b'/' || byte == b'\\' {
+                return false;
+            }
+            decoded.push(byte);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    std::str::from_utf8(&decoded).is_ok_and(valid_approval_id)
 }
 
 pub(in crate::api) fn invalid_approval_decide_request() -> (StatusCode, Json<Value>) {

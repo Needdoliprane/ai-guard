@@ -239,11 +239,40 @@ impl GuardV1PolicyRules {
     }
 }
 
-/// Per-tenant GuardPort v1 runtime configuration (HMAC key, optional machine tokens,
-/// mTLS binding, policy rules).
-#[derive(Clone, Default)]
+fn default_require_local_human_approval() -> bool {
+    true
+}
+
+/// Additional HMAC verification key entry used during zero-downtime key rotation (`AUD-X-011`).
+#[derive(Clone)]
+pub struct GuardV1HmacKeyEntry {
+    pub key_id: String,
+    pub key: Vec<u8>,
+}
+
+impl Drop for GuardV1HmacKeyEntry {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.key.zeroize();
+    }
+}
+
+/// Per-tenant GuardPort v1 runtime configuration (HMAC key + rotation keys, optional machine tokens,
+/// mTLS binding, local human approval authority, policy rules).
+#[derive(Clone)]
 pub struct GuardV1TenantConfig {
     pub hmac_key: Option<Vec<u8>>,
+    /// Optional identifier (`kid`) of the active HMAC signing key emitted in `x-unleash-guard-key-id`.
+    pub hmac_key_id: Option<String>,
+    /// Previous HMAC verification keys retained during zero-downtime key rotation (`AUD-X-011`).
+    pub hmac_previous_keys: Vec<GuardV1HmacKeyEntry>,
+    /// Explicit opt-in allowing unsigned responses when no `hmac_key` is configured.
+    /// Defaults to `false` (hardened configs with machine tokens or mTLS fail closed without HMAC).
+    pub allow_unsigned_responses: bool,
+    /// When `true` (default, `AUD-GUARD-001` / A1=A), Phase 2 `approval_resolution` requires an
+    /// authoritative local human `approve` decision recorded via `/api/v1/human/approvals/{id}/decide`.
+    /// Setting `false` is an explicit opt-in for remote-delegated approval (displayed as `approved_remote`).
+    pub require_local_human_approval: bool,
     /// Optional explicit GuardPort v1 machine tokens (used when gateway runs in
     /// `owned_sources` mode without legacy shared tokens).
     pub runner_token: Option<String>,
@@ -252,6 +281,22 @@ pub struct GuardV1TenantConfig {
     /// exact DNS SAN, URI SAN, Subject CN, or `sha256:<64hex>` leaf cert digest.
     pub mtls_allowed_identities: Vec<String>,
     pub rules: GuardV1PolicyRules,
+}
+
+impl Default for GuardV1TenantConfig {
+    fn default() -> Self {
+        Self {
+            hmac_key: None,
+            hmac_key_id: None,
+            hmac_previous_keys: Vec::new(),
+            allow_unsigned_responses: false,
+            require_local_human_approval: true,
+            runner_token: None,
+            viewer_token: None,
+            mtls_allowed_identities: Vec::new(),
+            rules: GuardV1PolicyRules::default(),
+        }
+    }
 }
 
 impl Drop for GuardV1TenantConfig {
@@ -277,6 +322,45 @@ impl GuardV1TenantConfig {
                 "GuardPort v1 HMAC key must be at least {MIN_HMAC_KEY_BYTES} bytes"
             );
         }
+        if let Some(kid) = &self.hmac_key_id {
+            ensure!(
+                !kid.is_empty()
+                    && kid.len() <= 64
+                    && kid
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
+                "invalid GuardPort v1 hmac_key_id"
+            );
+            ensure!(
+                self.hmac_key.is_some(),
+                "hmac_key_id requires an active hmac_key"
+            );
+        }
+        let mut seen_kids = BTreeSet::new();
+        if let Some(kid) = &self.hmac_key_id {
+            seen_kids.insert(kid.as_str());
+        }
+        for prev in &self.hmac_previous_keys {
+            ensure!(
+                !prev.key_id.is_empty()
+                    && prev.key_id.len() <= 64
+                    && prev
+                        .key_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
+                "invalid GuardPort v1 previous hmac key_id"
+            );
+            ensure!(
+                seen_kids.insert(prev.key_id.as_str()),
+                "duplicate GuardPort v1 HMAC key_id `{}`",
+                prev.key_id
+            );
+            ensure!(
+                prev.key.len() >= MIN_HMAC_KEY_BYTES,
+                "GuardPort v1 previous HMAC key `{}` must be at least {MIN_HMAC_KEY_BYTES} bytes",
+                prev.key_id
+            );
+        }
         for tok in [&self.runner_token, &self.viewer_token]
             .into_iter()
             .flatten()
@@ -296,6 +380,34 @@ impl GuardV1TenantConfig {
             );
         }
         self.rules.validate()
+    }
+
+    /// Verify a response HMAC-SHA256 signature against the active signing key OR any retained
+    /// rotation key (`hmac_previous_keys`) in constant time (`AUD-X-011`).
+    pub fn verify_hmac_hex(
+        &self,
+        domain: &[u8],
+        canonical_bytes: &[u8],
+        signature_hex: &str,
+    ) -> bool {
+        if let Some(active) = self.hmac_key.as_deref()
+            && jcs::verify_hmac_sha256_hex_with_domain(
+                active,
+                domain,
+                canonical_bytes,
+                signature_hex,
+            )
+        {
+            return true;
+        }
+        self.hmac_previous_keys.iter().any(|entry| {
+            jcs::verify_hmac_sha256_hex_with_domain(
+                &entry.key,
+                domain,
+                canonical_bytes,
+                signature_hex,
+            )
+        })
     }
 }
 
@@ -422,11 +534,26 @@ struct GuardV1ConfigFile {
     tenants: BTreeMap<String, GuardV1TenantConfigFile>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuardV1PreviousHmacKeyFile {
+    key_id: String,
+    hmac_key_file: std::path::PathBuf,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GuardV1TenantConfigFile {
     #[serde(default)]
     hmac_key_file: Option<std::path::PathBuf>,
+    #[serde(default)]
+    hmac_key_id: Option<String>,
+    #[serde(default)]
+    hmac_previous_key_files: Vec<GuardV1PreviousHmacKeyFile>,
+    #[serde(default)]
+    allow_unsigned_responses: bool,
+    #[serde(default = "default_require_local_human_approval")]
+    require_local_human_approval: bool,
     #[serde(default)]
     runner_token_file: Option<std::path::PathBuf>,
     #[serde(default)]
@@ -435,6 +562,22 @@ struct GuardV1TenantConfigFile {
     mtls_allowed_identities: Vec<String>,
     #[serde(default)]
     rules: GuardV1PolicyRules,
+}
+
+impl Default for GuardV1TenantConfigFile {
+    fn default() -> Self {
+        Self {
+            hmac_key_file: None,
+            hmac_key_id: None,
+            hmac_previous_key_files: Vec::new(),
+            allow_unsigned_responses: false,
+            require_local_human_approval: true,
+            runner_token_file: None,
+            viewer_token_file: None,
+            mtls_allowed_identities: Vec::new(),
+            rules: GuardV1PolicyRules::default(),
+        }
+    }
 }
 
 impl GuardV1TenantConfigFile {
@@ -475,6 +618,20 @@ impl GuardV1TenantConfigFile {
             }
             None => None,
         };
+        let mut hmac_previous_keys = Vec::with_capacity(self.hmac_previous_key_files.len());
+        for entry in self.hmac_previous_key_files {
+            let raw = Self::read_private_secret(
+                &entry.hmac_key_file,
+                "GuardPort v1 previous HMAC key file",
+            )?;
+            let trimmed = std::str::from_utf8(&raw)
+                .map(|s| s.trim_end_matches(['\r', '\n']).as_bytes().to_vec())
+                .unwrap_or(raw);
+            hmac_previous_keys.push(GuardV1HmacKeyEntry {
+                key_id: entry.key_id,
+                key: trimmed,
+            });
+        }
         let runner_token = self
             .runner_token_file
             .as_deref()
@@ -485,8 +642,22 @@ impl GuardV1TenantConfigFile {
             .as_deref()
             .map(Self::read_token_file)
             .transpose()?;
+        // AUD-X-011: in hardened GuardPort tenant configs (carrying machine tokens or mTLS
+        // identities), silently omitting `hmac_key_file` is refused fail-closed unless the
+        // operator explicitly sets `allow_unsigned_responses: true`.
+        let is_hardened_tenant = runner_token.is_some()
+            || viewer_token.is_some()
+            || !self.mtls_allowed_identities.is_empty();
+        ensure!(
+            !is_hardened_tenant || hmac_key.is_some() || self.allow_unsigned_responses,
+            "GuardPort v1 hardened tenant requires hmac_key_file (set allow_unsigned_responses: true only for explicit unsigned dev mode)"
+        );
         let cfg = GuardV1TenantConfig {
             hmac_key,
+            hmac_key_id: self.hmac_key_id,
+            hmac_previous_keys,
+            allow_unsigned_responses: self.allow_unsigned_responses,
+            require_local_human_approval: self.require_local_human_approval,
             runner_token,
             viewer_token,
             mtls_allowed_identities: self.mtls_allowed_identities,
@@ -532,6 +703,26 @@ pub struct NormalizedEvaluateInput {
     pub canonical_request_hash: String,
 }
 
+/// Shared closed grammar for GuardPort `evaluation_id` / `authorization_evaluation_id`
+/// and human approval path identifiers (`AUD-GUARD-007`).
+pub fn is_valid_guard_evaluation_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && !raw.contains("..")
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn validate_guard_evaluation_id(raw: &str) -> Result<(), WireValidationError> {
+    if !is_valid_guard_evaluation_id(raw) {
+        return Err(WireValidationError::InvalidRequest(
+            "invalid evaluation_id: must be 1..=128 ASCII [A-Za-z0-9._:-] without '..'",
+        ));
+    }
+    Ok(())
+}
+
 impl NormalizedEvaluateInput {
     pub fn from_v1(
         req: &GuardEvaluateRequestV1,
@@ -563,7 +754,8 @@ impl NormalizedEvaluateInput {
             .ok_or(WireValidationError::InvalidRequest(
                 "missing required attribute evaluation_id",
             ))?;
-        validate_non_empty_wire_field(&eval_id, 512)?;
+        validate_non_empty_wire_field(&eval_id, 128)?;
+        validate_guard_evaluation_id(&eval_id)?;
         let verb = req
             .attributes
             .get("verb")
@@ -709,7 +901,8 @@ impl NormalizedEvaluateInput {
         req.validate_structured_fields()?;
         validate_non_empty_wire_field(&req.schema_version, 512)?;
         validate_non_empty_wire_field(&req.request_id, 512)?;
-        validate_non_empty_wire_field(&req.authorization_evaluation_id, 512)?;
+        validate_non_empty_wire_field(&req.authorization_evaluation_id, 128)?;
+        validate_guard_evaluation_id(&req.authorization_evaluation_id)?;
         validate_non_empty_wire_field(&req.action_id, 512)?;
         validate_non_empty_wire_field(&req.action_kind, 512)?;
         validate_non_empty_wire_field(&req.verb, 128)?;
@@ -940,7 +1133,8 @@ fn validate_approval_resolution(
     redactor: &Redactor,
 ) -> Result<(), WireValidationError> {
     validate_non_empty_wire_field(&approval.approval_id, 512)?;
-    validate_non_empty_wire_field(&approval.previous_evaluation_id, 512)?;
+    validate_non_empty_wire_field(&approval.previous_evaluation_id, 128)?;
+    validate_guard_evaluation_id(&approval.previous_evaluation_id)?;
     validate_non_empty_wire_field(&approval.actor_id, 512)?;
     validate_non_empty_wire_field(&approval.approval_digest, 512)?;
     if !matches!(approval.decision.as_str(), "approved" | "denied") {
@@ -978,6 +1172,7 @@ fn parse_v1_approval_attributes(
         .ok_or(WireValidationError::InvalidRequest(
             "missing previous_evaluation_id for phase 2 approval",
         ))?;
+    validate_guard_evaluation_id(&previous_evaluation_id)?;
     let approval_id = attrs
         .get("approval_id")
         .cloned()

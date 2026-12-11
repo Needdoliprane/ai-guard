@@ -442,6 +442,10 @@ fn single_tenant_app_for_store(store: Arc<Store>, rules: GuardV1PolicyRules) -> 
         "tenant-a".into(),
         GuardV1TenantConfig {
             hmac_key: Some(HMAC_KEY_A.to_vec()),
+            hmac_key_id: None,
+            hmac_previous_keys: Vec::new(),
+            allow_unsigned_responses: false,
+            require_local_human_approval: false,
             runner_token: None,
             viewer_token: None,
             mtls_allowed_identities: Vec::new(),

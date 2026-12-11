@@ -262,8 +262,18 @@ export function parseGuardTelemetry(value: unknown, expectedWindow: GuardTelemet
 // 2. Pending Human Approvals: GET /api/v1/human/approvals & POST .../decide
 // ---------------------------------------------------------------------------
 
-export type ApprovalStatus = "pending" | "approved" | "denied" | "expired";
+export type ApprovalStatus = "pending" | "approved" | "approved_remote" | "denied" | "expired";
 export type ApprovalDecisionAction = "approve" | "deny";
+
+export function isValidApprovalId(raw: unknown): raw is string {
+  return (
+    typeof raw === "string" &&
+    raw.length > 0 &&
+    raw.length <= 128 &&
+    !raw.includes("..") &&
+    /^[A-Za-z0-9._:-]+$/.test(raw)
+  );
+}
 
 export interface PendingApprovalItem {
   approval_id: string;
@@ -287,6 +297,7 @@ export interface PendingApprovalPage {
   version: 1;
   evaluated_at: string;
   items: PendingApprovalItem[];
+  malformed_count: number;
   read_receipt: ReadReceipt;
 }
 
@@ -302,71 +313,82 @@ export interface ApprovalDecisionReceipt {
 export const approvalUrls = {
   list: () => "/api/v1/human/approvals",
   decide: (approvalId: string) => {
-    requireContract(boundedText(approvalId, 128) && /^[A-Za-z0-9._-]+$/.test(approvalId));
-    return `/api/v1/human/approvals/${approvalId}/decide`;
+    requireContract(isValidApprovalId(approvalId));
+    return `/api/v1/human/approvals/${encodeURIComponent(approvalId)}/decide`;
   },
 };
+
+function parsePendingApprovalItem(item: unknown): PendingApprovalItem {
+  closed(item, [
+    "approval_id",
+    "evaluation_id",
+    "action_label",
+    "action_summary",
+    "requester_display_name",
+    "target_scope_label",
+    "reason_code",
+    "reason_message",
+    "policy_version",
+    "status",
+    "requested_at",
+    "expires_at",
+    "intent_digest",
+    "audit_hash",
+    "can_decide",
+  ]);
+  requireContract(
+    isValidApprovalId(item.approval_id) &&
+      isValidApprovalId(item.evaluation_id) &&
+      boundedText(item.action_label, 256) &&
+      boundedText(item.action_summary, 1024) &&
+      boundedText(item.requester_display_name, 160) &&
+      boundedText(item.target_scope_label, 256) &&
+      boundedText(item.reason_code, 128) &&
+      boundedText(item.reason_message, 1024) &&
+      boundedText(item.policy_version, 128) &&
+      ["pending", "approved", "approved_remote", "denied", "expired"].includes(String(item.status)) &&
+      instant(item.requested_at) &&
+      (item.expires_at === null || instant(item.expires_at)) &&
+      boundedText(item.intent_digest, 128) &&
+      boundedText(item.audit_hash, 128) &&
+      typeof item.can_decide === "boolean",
+  );
+  return {
+    approval_id: item.approval_id as string,
+    evaluation_id: item.evaluation_id as string,
+    action_label: item.action_label as string,
+    action_summary: item.action_summary as string,
+    requester_display_name: item.requester_display_name as string,
+    target_scope_label: item.target_scope_label as string,
+    reason_code: item.reason_code as string,
+    reason_message: item.reason_message as string,
+    policy_version: item.policy_version as string,
+    status: item.status as ApprovalStatus,
+    requested_at: item.requested_at as string,
+    expires_at: item.expires_at as string | null,
+    intent_digest: item.intent_digest as string,
+    audit_hash: item.audit_hash as string,
+    can_decide: item.can_decide as boolean,
+  };
+}
 
 export function parsePendingApprovals(value: unknown): PendingApprovalPage {
   closed(value, ["version", "evaluated_at", "items", "read_receipt"]);
   requireContract(value.version === 1 && instant(value.evaluated_at) && Array.isArray(value.items) && value.items.length <= 200);
-  const items = value.items.map((item): PendingApprovalItem => {
-    closed(item, [
-      "approval_id",
-      "evaluation_id",
-      "action_label",
-      "action_summary",
-      "requester_display_name",
-      "target_scope_label",
-      "reason_code",
-      "reason_message",
-      "policy_version",
-      "status",
-      "requested_at",
-      "expires_at",
-      "intent_digest",
-      "audit_hash",
-      "can_decide",
-    ]);
-    requireContract(
-      boundedText(item.approval_id, 128) &&
-        boundedText(item.evaluation_id, 128) &&
-        boundedText(item.action_label, 256) &&
-        boundedText(item.action_summary, 1024) &&
-        boundedText(item.requester_display_name, 160) &&
-        boundedText(item.target_scope_label, 256) &&
-        boundedText(item.reason_code, 128) &&
-        boundedText(item.reason_message, 1024) &&
-        boundedText(item.policy_version, 128) &&
-        ["pending", "approved", "denied", "expired"].includes(String(item.status)) &&
-        instant(item.requested_at) &&
-        (item.expires_at === null || instant(item.expires_at)) &&
-        boundedText(item.intent_digest, 128) &&
-        boundedText(item.audit_hash, 128) &&
-        typeof item.can_decide === "boolean",
-    );
-    return {
-      approval_id: item.approval_id as string,
-      evaluation_id: item.evaluation_id as string,
-      action_label: item.action_label as string,
-      action_summary: item.action_summary as string,
-      requester_display_name: item.requester_display_name as string,
-      target_scope_label: item.target_scope_label as string,
-      reason_code: item.reason_code as string,
-      reason_message: item.reason_message as string,
-      policy_version: item.policy_version as string,
-      status: item.status as ApprovalStatus,
-      requested_at: item.requested_at as string,
-      expires_at: item.expires_at as string | null,
-      intent_digest: item.intent_digest as string,
-      audit_hash: item.audit_hash as string,
-      can_decide: item.can_decide as boolean,
-    };
-  });
+  const items: PendingApprovalItem[] = [];
+  let malformed_count = 0;
+  for (const rawItem of value.items) {
+    try {
+      items.push(parsePendingApprovalItem(rawItem));
+    } catch {
+      malformed_count += 1;
+    }
+  }
   return {
     version: 1,
     evaluated_at: value.evaluated_at as string,
     items,
+    malformed_count,
     read_receipt: parseReceipt(value.read_receipt),
   };
 }

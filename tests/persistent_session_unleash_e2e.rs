@@ -646,6 +646,10 @@ async fn persistent_session_reconciling_kill_switch_watcher_live_cold_restart_la
         tenant_a.clone(),
         GuardV1TenantConfig {
             hmac_key: Some(HMAC_KEY.to_vec()),
+            hmac_key_id: None,
+            hmac_previous_keys: Vec::new(),
+            allow_unsigned_responses: false,
+            require_local_human_approval: false,
             runner_token: None,
             viewer_token: None,
             mtls_allowed_identities: Vec::new(),
@@ -1415,6 +1419,10 @@ async fn e2e_real_docker_persistent_session_lifecycle_isolation_and_kill_switch(
         tenant_a.clone(),
         GuardV1TenantConfig {
             hmac_key: Some(HMAC_KEY.to_vec()),
+            hmac_key_id: None,
+            hmac_previous_keys: Vec::new(),
+            allow_unsigned_responses: false,
+            require_local_human_approval: false,
             runner_token: None,
             viewer_token: None,
             mtls_allowed_identities: Vec::new(),

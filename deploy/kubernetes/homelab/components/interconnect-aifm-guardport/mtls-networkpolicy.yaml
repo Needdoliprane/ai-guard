@@ -1,3 +1,6 @@
+# AUD-GUARD-002 / AUD-X-002: When the opt-in interconnect component is enabled,
+# explicitly preserve internal `ingress`/`dashboard` -> `gateway:8787/8788` traffic
+# alongside cross-namespace mTLS `ovpt-aifm`/`unleash` -> `gateway:8443`.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -10,6 +13,18 @@ spec:
   policyTypes:
     - Ingress
   ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: ingress
+        - podSelector:
+            matchLabels:
+              app: dashboard
+      ports:
+        - protocol: TCP
+          port: 8787
+        - protocol: TCP
+          port: 8788
     - from:
         - namespaceSelector:
             matchLabels:

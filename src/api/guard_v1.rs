@@ -101,7 +101,7 @@ struct PendingRevocationDebt {
     revoked_at_ms: i64,
 }
 
-const MAX_PENDING_REVOCATION_DEBT: usize = 1024;
+const MAX_PENDING_REVOCATION_DEBT_PER_TENANT: usize = 1024;
 
 /// Runtime state for `/v1/*` GuardPort endpoints inside `GatewayState`.
 #[derive(Default)]
@@ -112,7 +112,9 @@ pub(super) struct GuardV1Runtime {
     rates: Mutex<HashMap<String, (Instant, u32)>>,
     kill_switch: Arc<KillSwitchCoordinator>,
     consumed_approvals: Mutex<HashMap<(String, String), String>>,
-    pending_revocation_debt: Mutex<Vec<PendingRevocationDebt>>,
+    /// PNC-G1: Per-tenant bounded revocation catch-up debt so one tenant flooding
+    /// revocations under an audit outage can NEVER evict another tenant's debt.
+    pending_revocation_debt: Mutex<HashMap<String, Vec<PendingRevocationDebt>>>,
 }
 
 impl GuardV1Runtime {
@@ -173,46 +175,37 @@ impl GuardV1Runtime {
             rates: Mutex::new(HashMap::new()),
             kill_switch,
             consumed_approvals: Mutex::new(HashMap::new()),
-            pending_revocation_debt: Mutex::new(Vec::new()),
+            pending_revocation_debt: Mutex::new(HashMap::new()),
         })
     }
 
     fn enqueue_revocation_debt(&self, debt: PendingRevocationDebt) {
         if let Ok(mut guard) = self.pending_revocation_debt.lock() {
-            if guard.iter().any(|existing| {
-                existing.tenant_id == debt.tenant_id
-                    && existing.req.revocation_id == debt.req.revocation_id
-            }) {
+            let queue = guard.entry(debt.tenant_id.clone()).or_default();
+            if queue
+                .iter()
+                .any(|existing| existing.req.revocation_id == debt.req.revocation_id)
+            {
                 return;
             }
-            if guard.len() >= MAX_PENDING_REVOCATION_DEBT {
-                guard.remove(0);
+            if queue.len() >= MAX_PENDING_REVOCATION_DEBT_PER_TENANT {
+                queue.remove(0);
             }
-            guard.push(debt);
+            queue.push(debt);
         }
     }
 
     fn has_pending_revocation_debt(&self, tenant_id: &str) -> bool {
         self.pending_revocation_debt
             .lock()
-            .is_ok_and(|guard| guard.iter().any(|item| item.tenant_id == tenant_id))
+            .is_ok_and(|guard| guard.get(tenant_id).is_some_and(|q| !q.is_empty()))
     }
 
     fn take_revocation_debt_for_tenant(&self, tenant_id: &str) -> Vec<PendingRevocationDebt> {
         let Ok(mut guard) = self.pending_revocation_debt.lock() else {
             return Vec::new();
         };
-        let mut taken = Vec::new();
-        let mut remaining = Vec::with_capacity(guard.len());
-        for item in guard.drain(..) {
-            if item.tenant_id == tenant_id {
-                taken.push(item);
-            } else {
-                remaining.push(item);
-            }
-        }
-        *guard = remaining;
-        taken
+        guard.remove(tenant_id).unwrap_or_default()
     }
 
     fn find_pending_revocation(
@@ -222,8 +215,9 @@ impl GuardV1Runtime {
     ) -> Option<StoredGuardRevocation> {
         let guard = self.pending_revocation_debt.lock().ok()?;
         guard
+            .get(tenant_id)?
             .iter()
-            .find(|item| item.tenant_id == tenant_id && item.req.revocation_id == revocation_id)
+            .find(|item| item.req.revocation_id == revocation_id)
             .map(synthetic_revocation_from_debt)
     }
 
@@ -504,6 +498,36 @@ pub(super) fn outer_rejection(
         None,
         None,
     )
+}
+
+const HEADER_GUARD_KEY_ID: &str = "x-unleash-guard-key-id";
+
+fn format_verified_human_principal(principal: &crate::identity::PrincipalRefV1) -> String {
+    match principal {
+        crate::identity::PrincipalRefV1::HumanLocal { account_id, .. } => {
+            format!("human_local:{account_id}")
+        }
+        crate::identity::PrincipalRefV1::HumanOidc { subject, .. } => {
+            format!("human_oidc:{subject}")
+        }
+        crate::identity::PrincipalRefV1::LegacyControl { credential_id, .. } => {
+            format!("control:{credential_id}")
+        }
+        crate::identity::PrincipalRefV1::TrustedControl { local_uid, .. } => {
+            format!("trusted_control:uid:{local_uid}")
+        }
+    }
+}
+
+fn attach_hmac_key_id(mut response: Response, key_id: Option<&str>) -> Response {
+    if let Some(kid) = key_id
+        && let Ok(val) = HeaderValue::from_str(kid)
+    {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static(HEADER_GUARD_KEY_ID), val);
+    }
+    response
 }
 
 fn ok_json_response<T: Serialize>(
@@ -1273,7 +1297,10 @@ async fn health(State(state): State<GatewayState>, ctx: GuardCallContext) -> Res
                     None,
                 );
             }
-            ok_json_response(&resp, ctx.contract, ctx.request_id_header.as_deref())
+            attach_hmac_key_id(
+                ok_json_response(&resp, ctx.contract, ctx.request_id_header.as_deref()),
+                tenant_cfg.hmac_key_id.as_deref(),
+            )
         }
         ContractVersion::V1_1 => {
             let Ok(policy_digest) = rules.policy_digest() else {
@@ -1317,7 +1344,10 @@ async fn health(State(state): State<GatewayState>, ctx: GuardCallContext) -> Res
                     None,
                 );
             }
-            ok_json_response(&resp, ctx.contract, ctx.request_id_header.as_deref())
+            attach_hmac_key_id(
+                ok_json_response(&resp, ctx.contract, ctx.request_id_header.as_deref()),
+                tenant_cfg.hmac_key_id.as_deref(),
+            )
         }
     }
 }
@@ -1882,9 +1912,14 @@ async fn evaluate(
                 Ok(p) => p,
                 Err(resp) => return *resp,
             };
-        let human_denied = human_decision
-            .as_ref()
-            .is_some_and(|d| d.record.decision == "deny");
+        let human_denied_record = human_decision.as_ref().filter(|d| {
+            d.record.decision == "deny" && d.record.evaluation_id == approval.previous_evaluation_id
+        });
+        let human_approved_record = human_decision.as_ref().filter(|d| {
+            d.record.decision == "approve"
+                && d.record.evaluation_id == approval.previous_evaluation_id
+        });
+        let human_denied = human_denied_record.is_some();
         match prior {
             None => {
                 if ctx.mapping_profile == MappingProfile::ApprovalV1 {
@@ -1977,8 +2012,11 @@ async fn evaluate(
                         None,
                     )
                 } else if approval.decision == "denied" || human_denied {
+                    let denying_actor = human_denied_record
+                        .map(|d| format_verified_human_principal(&d.record.actor_principal))
+                        .unwrap_or_else(|| approval.actor_id.clone());
                     let msg = sanitize_response_text(
-                        &format!("Action refusée par l'approbateur ({}).", approval.actor_id),
+                        &format!("Action refusée par l'approbateur ({denying_actor})."),
                         &state.redactor,
                     );
                     (
@@ -1987,6 +2025,24 @@ async fn evaluate(
                         msg.clone(),
                         vec![ReasonEntryV1_1 {
                             code: "APPROVAL_DENIED".to_owned(),
+                            message: msg,
+                            source: "approval".to_owned(),
+                        }],
+                        None,
+                    )
+                } else if tenant_cfg.require_local_human_approval && human_approved_record.is_none()
+                {
+                    // AUD-GUARD-001 (A1=A): Runner cannot self-approve Phase 2; an explicit local
+                    // human `approve` recorded via /api/v1/human/approvals/{id}/decide is required.
+                    let msg =
+                        "Approbation humaine locale obligatoire dans ai-guard avant exécution (aucune décision approve enregistrée)."
+                            .to_owned();
+                    (
+                        WireGuardDecision::Deny,
+                        "APPROVAL_PENDING_LOCAL_HUMAN".to_owned(),
+                        msg.clone(),
+                        vec![ReasonEntryV1_1 {
+                            code: "APPROVAL_PENDING_LOCAL_HUMAN".to_owned(),
                             message: msg,
                             source: "approval".to_owned(),
                         }],
@@ -2078,13 +2134,26 @@ async fn evaluate(
                                     rules.default_allow_ttl_ms,
                                 ) {
                                     Some(exp) => {
-                                        let msg = sanitize_response_text(
-                                            &format!(
-                                                "Approbation opérateur validée ({}, réf. {}).",
-                                                approval.actor_id, approval.approval_id
-                                            ),
-                                            &state.redactor,
-                                        );
+                                        let msg = if let Some(human) = human_approved_record {
+                                            sanitize_response_text(
+                                                &format!(
+                                                    "Approbation opérateur validée ({}, réf. {}).",
+                                                    format_verified_human_principal(
+                                                        &human.record.actor_principal
+                                                    ),
+                                                    human.record.operation_id
+                                                ),
+                                                &state.redactor,
+                                            )
+                                        } else {
+                                            sanitize_response_text(
+                                                &format!(
+                                                    "Approbation distante déclarée ({}, réf. {} — non vérifiée par ai-guard).",
+                                                    approval.actor_id, approval.approval_id
+                                                ),
+                                                &state.redactor,
+                                            )
+                                        };
                                         (
                                             WireGuardDecision::Allow,
                                             "APPROVAL_GRANTED".to_owned(),
@@ -2178,8 +2247,11 @@ async fn evaluate(
                         None,
                     )
                 } else if approval.decision == "denied" || human_denied {
+                    let denying_actor = human_denied_record
+                        .map(|d| format_verified_human_principal(&d.record.actor_principal))
+                        .unwrap_or_else(|| approval.actor_id.clone());
                     let msg = sanitize_response_text(
-                        &format!("Action refusée par l'approbateur ({}).", approval.actor_id),
+                        &format!("Action refusée par l'approbateur ({denying_actor})."),
                         &state.redactor,
                     );
                     (
@@ -2188,6 +2260,24 @@ async fn evaluate(
                         msg.clone(),
                         vec![ReasonEntryV1_1 {
                             code: "APPROVAL_DENIED".to_owned(),
+                            message: msg,
+                            source: "approval".to_owned(),
+                        }],
+                        None,
+                    )
+                } else if tenant_cfg.require_local_human_approval && human_approved_record.is_none()
+                {
+                    // AUD-GUARD-001 (A1=A): Runner cannot self-approve Phase 2; an explicit local
+                    // human `approve` recorded via /api/v1/human/approvals/{id}/decide is required.
+                    let msg =
+                        "Approbation humaine locale obligatoire dans ai-guard avant exécution (aucune décision approve enregistrée)."
+                            .to_owned();
+                    (
+                        WireGuardDecision::Deny,
+                        "APPROVAL_PENDING_LOCAL_HUMAN".to_owned(),
+                        msg.clone(),
+                        vec![ReasonEntryV1_1 {
+                            code: "APPROVAL_PENDING_LOCAL_HUMAN".to_owned(),
                             message: msg,
                             source: "approval".to_owned(),
                         }],
@@ -2267,13 +2357,26 @@ async fn evaluate(
                                 rules.default_allow_ttl_ms,
                             ) {
                                 Some(exp) => {
-                                    let msg = sanitize_response_text(
-                                        &format!(
-                                            "Approbation opérateur validée ({}, réf. {}).",
-                                            approval.actor_id, approval.approval_id
-                                        ),
-                                        &state.redactor,
-                                    );
+                                    let msg = if let Some(human) = human_approved_record {
+                                        sanitize_response_text(
+                                            &format!(
+                                                "Approbation opérateur validée ({}, réf. {}).",
+                                                format_verified_human_principal(
+                                                    &human.record.actor_principal
+                                                ),
+                                                human.record.operation_id
+                                            ),
+                                            &state.redactor,
+                                        )
+                                    } else {
+                                        sanitize_response_text(
+                                            &format!(
+                                                "Approbation distante déclarée ({}, réf. {} — non vérifiée par ai-guard).",
+                                                approval.actor_id, approval.approval_id
+                                            ),
+                                            &state.redactor,
+                                        )
+                                    };
                                     (
                                         WireGuardDecision::Allow,
                                         "APPROVAL_GRANTED".to_owned(),
@@ -2556,6 +2659,7 @@ async fn evaluate(
                 subject_keys: &subject_keys,
                 approval_context_hash: approval_context_hash.as_deref(),
                 consumed_approval_evaluation_id: durable_consumed_approval_prev_id.as_deref(),
+                require_local_human_approval: tenant_cfg.require_local_human_approval,
                 intent_digest: &input.intent_digest,
                 target_scope: &input.target_scope,
                 project_id: input.project_id.as_deref(),
@@ -2618,17 +2722,20 @@ async fn evaluate(
                     &evaluation_id_for_claim,
                 );
             }
-            build_evaluate_response_from_row(
-                &row,
-                committed
-                    .revocation
-                    .as_ref()
-                    .or(synthetic_live_rev.as_ref()),
-                &ctx.tenant.tenant_id,
-                &request_id,
-                ctx.contract,
-                tenant_cfg.hmac_key.as_deref(),
-                ctx.request_id_header.as_deref(),
+            attach_hmac_key_id(
+                build_evaluate_response_from_row(
+                    &row,
+                    committed
+                        .revocation
+                        .as_ref()
+                        .or(synthetic_live_rev.as_ref()),
+                    &ctx.tenant.tenant_id,
+                    &request_id,
+                    ctx.contract,
+                    tenant_cfg.hmac_key.as_deref(),
+                    ctx.request_id_header.as_deref(),
+                ),
+                tenant_cfg.hmac_key_id.as_deref(),
             )
         }
         GuardIdempotencyCheck::Conflict {
@@ -3173,27 +3280,70 @@ async fn activate_kill_switch_from_revocation(
                 .strip_prefix("mission:")
                 .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
             {
-                aifm.kill_switch_revoke_mission(mid, &row.revocation_id, &row.actor_id, &row.reason)
+                match aifm
+                    .kill_switch_revoke_mission(mid, &row.revocation_id, &row.actor_id, &row.reason)
                     .await
-                    .ok()
+                {
+                    Ok(rep) => Some(rep),
+                    Err(err) => {
+                        // PNC-G5: Never silently swallow K8s/store errors during kill-switch;
+                        // log non-secret diagnostic and keep live Mission/WorkerEgress kill-switch active.
+                        eprintln!(
+                            "ai-guard kill-switch warning: AIFM mission revocation propagation failed for revocation_id={} code={:?}; live kill-switch remains active",
+                            row.revocation_id, err.code
+                        );
+                        None
+                    }
+                }
             } else {
                 None
             }
         }
-        "tenant" => aifm
+        "tenant" => match aifm
             .kill_switch_revoke_all_active(&row.revocation_id, &row.actor_id, &row.reason)
             .await
-            .ok(),
+        {
+            Ok(rep) => Some(rep),
+            Err(err) => {
+                eprintln!(
+                    "ai-guard kill-switch warning: AIFM tenant-wide revocation propagation failed for revocation_id={} code={:?}; live tenant kill-switch remains active",
+                    row.revocation_id, err.code
+                );
+                None
+            }
+        },
         _ => {
             if let Some((_, raw_id)) = row.subject_key.split_once(':') {
-                aifm.kill_switch_revoke_by_identifier(
-                    raw_id,
-                    &row.revocation_id,
-                    &row.actor_id,
-                    &row.reason,
-                )
-                .await
-                .ok()
+                // PNC-G5: Always activate WorkerEgress for the revoked identifier even if K8s Job cleanup fails.
+                state.kill_switch().activate(KillSwitchRecord {
+                    revocation_id: row.revocation_id.clone(),
+                    scope: KillSwitchScope::WorkerEgress {
+                        tenant_id: tenant_id.to_owned(),
+                        session_id: raw_id.to_owned(),
+                        worker_id: raw_id.to_owned(),
+                    },
+                    reason: row.reason.clone(),
+                    actor_id: row.actor_id.clone(),
+                    revoked_at_ms: row.revoked_at_ms,
+                });
+                match aifm
+                    .kill_switch_revoke_by_identifier(
+                        raw_id,
+                        &row.revocation_id,
+                        &row.actor_id,
+                        &row.reason,
+                    )
+                    .await
+                {
+                    Ok(rep) => Some(rep),
+                    Err(err) => {
+                        eprintln!(
+                            "ai-guard kill-switch warning: AIFM identifier revocation propagation failed for revocation_id={} code={:?}; live WorkerEgress kill-switch remains active",
+                            row.revocation_id, err.code
+                        );
+                        None
+                    }
+                }
             } else {
                 None
             }

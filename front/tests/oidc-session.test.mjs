@@ -151,3 +151,30 @@ test("malformed token delivery never grants a bearer and exposes no provider bod
   await assert.rejects(session.redeem(), (error) => error instanceof OidcSessionError && !error.message.includes("private-provider-body"));
   assert.equal(session.accessToken, null); session.close();
 });
+
+test("AUD-GUARD-012: authentication_subject_capacity_exhausted maps to explicit operator guidance", async () => {
+  const storage = memoryStorage({ [CORRELATION_KEY]: correlation_token });
+  const session = new OidcSession(
+    async () =>
+      new Response(
+        JSON.stringify({
+          error: {
+            code: "authentication_subject_capacity_exhausted",
+            message: "Subject session capacity exhausted",
+            next_action: "contact_operator",
+          },
+        }),
+        { status: 429, headers: { "Content-Type": "application/json" } },
+      ),
+    {},
+    storage,
+  );
+  await assert.rejects(
+    session.redeem(),
+    (error) =>
+      error instanceof OidcSessionError &&
+      error.code === "authentication_subject_capacity_exhausted" &&
+      error.message.toLowerCase().includes("opérateur"),
+  );
+  session.close();
+});

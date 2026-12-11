@@ -122,6 +122,61 @@ pub struct AifmKubernetesConfigV1 {
     pub allowed_images: Vec<AifmAllowedImageV1>,
 }
 
+const fn default_max_browser_permit_ttl_seconds() -> u64 {
+    86_400
+}
+
+/// AUD-GUARD-005 (Arbitrage A18): Server-side authoritative Mode 2 egress policy.
+///
+/// When configured in `AifmConfigV1`, caller-supplied `BrowserEgressProfileV1` values
+/// on `/egress/browser-evaluate` and `/egress/c12-evaluate` can never relax these
+/// server-owned invariants (C12 endpoint/CA pin/CIDRs, HTTP-80 ban, redirect hop cap,
+/// or permit TTL ceiling).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AifmServerEgressPolicyV1 {
+    /// Authoritative C12 control-plane relay endpoint (host, port, CA pin, private CIDRs).
+    #[serde(default)]
+    pub c12_control_endpoint: Option<crate::egress::PinnedC12EndpointV1>,
+    /// Whether callers may enable cleartext HTTP port 80 (default: `false`).
+    #[serde(default)]
+    pub allow_http_port_80: bool,
+    /// Optional hard upper bound on redirect hops allowed during browser egress evaluation.
+    #[serde(default)]
+    pub max_redirect_hops: Option<u8>,
+    /// Maximum TTL (seconds) for browser egress permits issued via HTTP (default: 86400s / 24h).
+    #[serde(default = "default_max_browser_permit_ttl_seconds")]
+    pub max_browser_permit_ttl_seconds: u64,
+}
+
+impl Default for AifmServerEgressPolicyV1 {
+    fn default() -> Self {
+        Self {
+            c12_control_endpoint: None,
+            allow_http_port_80: false,
+            max_redirect_hops: None,
+            max_browser_permit_ttl_seconds: default_max_browser_permit_ttl_seconds(),
+        }
+    }
+}
+
+impl AifmServerEgressPolicyV1 {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(ep) = &self.c12_control_endpoint {
+            ep.validate()
+                .map_err(|err| anyhow::anyhow!("invalid server c12_control_endpoint: {err}"))?;
+        }
+        ensure!(
+            (1..=86_400).contains(&self.max_browser_permit_ttl_seconds),
+            "max_browser_permit_ttl_seconds must be between 1 and 86400"
+        );
+        if let Some(max_hops) = self.max_redirect_hops {
+            ensure!(max_hops <= 10, "max_redirect_hops must be <= 10");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AifmConfigV1 {
@@ -139,6 +194,9 @@ pub struct AifmConfigV1 {
     /// Optional Lot 3 Cloud Warm-Pool configuration (disabled by default; opt-in only).
     #[serde(default)]
     pub warm_pool: Option<WarmPoolConfigV1>,
+    /// Optional AUD-GUARD-005 server-side authoritative egress policy.
+    #[serde(default)]
+    pub egress_policy: Option<AifmServerEgressPolicyV1>,
 }
 
 impl AifmConfigV1 {
@@ -230,6 +288,9 @@ impl AifmConfigV1 {
             wp.validate()
                 .map_err(|err| anyhow::anyhow!("invalid warm_pool config: {err}"))?;
         }
+        if let Some(ep) = &self.egress_policy {
+            ep.validate()?;
+        }
         Ok(())
     }
 }
@@ -259,6 +320,40 @@ pub struct WarmPoolTerminateRequestV1 {
     pub confirm_destroyed: bool,
 }
 
+/// Closed request body for `POST /api/v1/installations/{id}/egress/browser-permits` (AUD-GUARD-003).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssueBrowserEgressPermitRequestV1 {
+    #[serde(default)]
+    pub permit_id: Option<String>,
+    pub mission_id: Uuid,
+    pub attempt_id: Uuid,
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub ttl_seconds: Option<u64>,
+    #[serde(default)]
+    pub not_before_ms: Option<i64>,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub resolution_digest: Option<String>,
+}
+
+/// Response body for `GET /api/v1/installations/{id}/egress/browser-permits` (AUD-GUARD-003).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserEgressPermitListResponseV1 {
+    pub items: Vec<DurableConnectPermitV1>,
+}
+
+/// Response body for `DELETE /api/v1/installations/{id}/egress/browser-permits/{permit_id}` (AUD-GUARD-003).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserEgressPermitRevokeResponseV1 {
+    pub permit_id: String,
+    pub revoked: bool,
+    pub already_revoked: bool,
+}
+
 /// Closed request body for `POST /api/v1/installations/{id}/egress/browser-evaluate`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -274,6 +369,10 @@ pub struct BrowserEgressEvaluateRequestV1 {
     pub redirect_hop_index: Option<u8>,
     #[serde(default)]
     pub max_redirect_hops: Option<u8>,
+    #[serde(default)]
+    pub pod_uid: Option<String>,
+    #[serde(default)]
+    pub operation_id: Option<Uuid>,
 }
 
 /// Closed request body for `POST /api/v1/installations/{id}/egress/c12-evaluate`.
@@ -286,6 +385,10 @@ pub struct C12EgressEvaluateRequestV1 {
     pub resolved_ips: Vec<std::net::IpAddr>,
     #[serde(default)]
     pub worker_env_keys: Vec<String>,
+    #[serde(default)]
+    pub pod_uid: Option<String>,
+    #[serde(default)]
+    pub operation_id: Option<Uuid>,
 }
 
 fn map_warm_pool_error(err: WarmPoolError) -> AifmServiceError {
@@ -382,6 +485,7 @@ pub struct AifmService {
     credential_inflight: HashMap<String, Arc<Semaphore>>,
     k8s_read_cache: Mutex<HashMap<String, CachedK8sObservation>>,
     warm_pool: std::sync::OnceLock<Arc<WarmPoolManager>>,
+    egress_policy: std::sync::OnceLock<AifmServerEgressPolicyV1>,
 }
 
 impl fmt::Debug for AifmService {
@@ -448,6 +552,9 @@ impl AifmService {
             let mgr = WarmPoolManager::open_durable(&wp_db, wp_cfg)
                 .map_err(|err| anyhow::anyhow!("open AIFM durable warm-pool registry: {err}"))?;
             service.attach_warm_pool(Arc::new(mgr))?;
+        }
+        if let Some(ep_cfg) = config.egress_policy {
+            service.attach_egress_policy(ep_cfg)?;
         }
         Ok((service, policy_handle, redactor))
     }
@@ -643,9 +750,19 @@ impl AifmService {
             credential_inflight,
             k8s_read_cache: Mutex::new(HashMap::new()),
             warm_pool: std::sync::OnceLock::new(),
+            egress_policy: std::sync::OnceLock::new(),
         });
 
         Ok((service, policy_handle, redactor))
+    }
+
+    /// Attach a server-side authoritative egress policy (AUD-GUARD-005 / A18).
+    /// Fails closed if already attached or invalid.
+    pub fn attach_egress_policy(&self, policy: AifmServerEgressPolicyV1) -> Result<()> {
+        policy.validate()?;
+        self.egress_policy
+            .set(policy)
+            .map_err(|_| anyhow::anyhow!("AIFM server egress policy already attached"))
     }
 
     /// Attach a durable or in-memory `WarmPoolManager` to this Mode 2 AIFM service
@@ -2769,7 +2886,7 @@ impl AifmService {
         &self,
         actor_id: &str,
         permit_id: &str,
-    ) -> std::result::Result<(), AifmServiceError> {
+    ) -> std::result::Result<bool, AifmServiceError> {
         let now_unix = self.clock.now_unix();
         self.store
             .revoke_browser_egress_permit(
@@ -2782,10 +2899,164 @@ impl AifmService {
             .map_err(AifmServiceError::from)
     }
 
+    /// AUD-GUARD-003: Authenticated Mode 2 HTTP route to durably issue a browser egress
+    /// `connect-permit` after enforcing role, installation/tenant scope, anti-SSRF hostname
+    /// validation, port/TTL ceilings, active `mission_operations`, and kill-switch state.
+    pub fn issue_browser_egress_permit_http(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        req: IssueBrowserEgressPermitRequestV1,
+        kill_switch: &KillSwitchCoordinator,
+    ) -> std::result::Result<DurableConnectPermitV1, AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_operate_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if req.mission_id.is_nil() || req.attempt_id.is_nil() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+        }
+        let host = req.host.trim().to_ascii_lowercase();
+        if crate::egress::browser_profile::validate_external_hostname_anti_ssrf(&host).is_err() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let policy = self.egress_policy.get();
+        let allow_http_port_80 = policy.is_some_and(|p| p.allow_http_port_80);
+        if req.port != 443 && !(req.port == 80 && allow_http_port_80) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let now_unix = self.clock.now_unix();
+        let now_ms = now_unix.saturating_mul(1_000).max(1);
+        let max_ttl_ms = i64::try_from(
+            policy
+                .map(|p| p.max_browser_permit_ttl_seconds)
+                .unwrap_or_else(default_max_browser_permit_ttl_seconds)
+                .saturating_mul(1_000),
+        )
+        .unwrap_or(86_400_000);
+        let not_before_ms = req.not_before_ms.unwrap_or(now_ms);
+        let expires_at_ms = match (req.expires_at_ms, req.ttl_seconds) {
+            (Some(exp), None) => exp,
+            (None, Some(ttl)) => {
+                if ttl == 0 {
+                    return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+                }
+                let ttl_ms = i64::try_from(ttl.saturating_mul(1_000))
+                    .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+                not_before_ms.saturating_add(ttl_ms)
+            }
+            (None, None) => not_before_ms.saturating_add(300_000),
+            (Some(_), Some(_)) => {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+            }
+        };
+        if not_before_ms <= 0
+            || expires_at_ms <= not_before_ms
+            || expires_at_ms <= now_ms
+            || expires_at_ms.saturating_sub(not_before_ms) > max_ttl_ms
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+        }
+        let permit_id = match req.permit_id {
+            Some(raw) => crate::egress::ids::IdV1::parse(&raw)
+                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?,
+            None => crate::egress::ids::IdV1::random(),
+        };
+        let resolution_digest = match req.resolution_digest {
+            Some(raw) => Some(
+                crate::egress::browser_profile::parse_aifm_sha256_digest(&raw)
+                    .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?,
+            ),
+            None => None,
+        };
+        let tenant_str = self.tenant_id.to_string();
+        let attempt_str = req.attempt_id.to_string();
+        if self.store.is_tenant_revoked(self.tenant_id)?
+            || self.store.is_mission_revoked(req.mission_id)?
+            || self.store.is_mission_operation_inactive(
+                self.installation_id,
+                self.tenant_id,
+                req.mission_id,
+                req.attempt_id,
+                now_unix,
+            )?
+            || kill_switch.is_tenant_revoked(&tenant_str).is_some()
+            || kill_switch
+                .is_mission_revoked(&tenant_str, req.mission_id)
+                .is_some()
+            || kill_switch.is_egress_revoked(&tenant_str, "", "", Some(&attempt_str))
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        }
+        let permit = DurableConnectPermitV1 {
+            permit_id,
+            tenant_id: self.tenant_id,
+            mission_id: req.mission_id,
+            attempt_id: req.attempt_id,
+            host,
+            port: req.port,
+            not_before_ms,
+            expires_at_ms,
+            revoked: false,
+            revoked_at_ms: None,
+            audit_seq: 0,
+            audit_hash: String::new(),
+            resolution_digest,
+        };
+        self.store
+            .record_browser_egress_permit(
+                self.installation_id,
+                self.tenant_id,
+                &identity.credential_id,
+                &permit,
+                now_unix,
+            )
+            .map_err(AifmServiceError::from)
+    }
+
+    /// AUD-GUARD-003: List durable browser egress `connect-permits` for this installation.
+    pub fn list_browser_egress_permits_http(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        mission_id: Option<Uuid>,
+    ) -> std::result::Result<BrowserEgressPermitListResponseV1, AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        let items = self.store.list_browser_egress_permits(
+            self.installation_id,
+            self.tenant_id,
+            mission_id,
+        )?;
+        Ok(BrowserEgressPermitListResponseV1 { items })
+    }
+
+    /// AUD-GUARD-003: Revoke a durable browser egress `connect-permit` via HTTP.
+    pub fn revoke_browser_egress_permit_http(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        permit_id: &str,
+    ) -> std::result::Result<BrowserEgressPermitRevokeResponseV1, AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_operate_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let parsed = crate::egress::ids::IdV1::parse(permit_id)
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+        let newly_revoked =
+            self.revoke_browser_egress_permit(&identity.credential_id, parsed.as_str())?;
+        Ok(BrowserEgressPermitRevokeResponseV1 {
+            permit_id: parsed.as_str().to_owned(),
+            revoked: true,
+            already_revoked: !newly_revoked,
+        })
+    }
+
     /// Lot 3 Mode 2 runtime: evaluate an `unleash-browser` external web/redirect egress
-    /// request against `BrowserEgressProfileV1`, live `KillSwitchCoordinator`, server-side
-    /// verified SQLite `connect-permits`, and strict dual-layer anti-SSRF, persisting a
-    /// durable audit event in `aifm_audit_events` BEFORE returning the decision.
+    /// request against `BrowserEgressProfileV1`, server-side `AifmServerEgressPolicyV1`,
+    /// live `KillSwitchCoordinator`, server-side verified SQLite `connect-permits`, and
+    /// strict dual-layer anti-SSRF, persisting a durable audit event in `aifm_audit_events`
+    /// BEFORE returning the decision.
     pub fn evaluate_browser_egress(
         &self,
         identity: &AifmMachineIdentity,
@@ -2800,10 +3071,34 @@ impl AifmService {
         if req.profile.tenant_id != self.tenant_id {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
+        // AUD-GUARD-005 (A18): Enforce server-owned egress policy ceilings when configured.
+        if let Some(policy) = self.egress_policy.get() {
+            if !policy.allow_http_port_80 && req.profile.allow_http_port_80 {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+            }
+            if let Some(max_hops) = policy.max_redirect_hops
+                && req
+                    .max_redirect_hops
+                    .is_some_and(|req_max| req_max > max_hops)
+            {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+            }
+            if let Some(server_c12) = &policy.c12_control_endpoint
+                && &req.profile.c12_control_endpoint != server_c12
+            {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+            }
+        }
         let now_unix = self.clock.now_unix();
         let now_ms = now_unix.saturating_mul(1_000).max(1);
         let tenant_str = self.tenant_id.to_string();
-        // Fail closed immediately if tenant or mission is revoked or cancelled in durable store or live kill-switch.
+        let attempt_str = req.profile.attempt_id.to_string();
+        let session_str = req
+            .operation_id
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        let worker_str = req.pod_uid.as_deref().unwrap_or("");
+        // Fail closed immediately if tenant, mission, attempt, operation, or worker egress is revoked or inactive.
         let decision = if self.store.is_tenant_revoked(self.tenant_id)?
             || self.store.is_mission_revoked(req.profile.mission_id)?
             || self.store.is_mission_operation_inactive(
@@ -2817,7 +3112,12 @@ impl AifmService {
             || kill_switch
                 .is_mission_revoked(&tenant_str, req.profile.mission_id)
                 .is_some()
-        {
+            || kill_switch.is_egress_revoked(
+                &tenant_str,
+                &session_str,
+                worker_str,
+                Some(&attempt_str),
+            ) {
             BrowserEgressDecisionV1 {
                 allowed: false,
                 route: None,
@@ -2888,8 +3188,9 @@ impl AifmService {
     }
 
     /// Lot 3 Mode 2 runtime: evaluate a pinned mTLS `AIFM C12/C14` relay request
-    /// (channel path prefix, CA pin, anti-SSRF, Worker Zero-Secret, and live kill-switch),
-    /// persisting a durable audit event in `aifm_audit_events` BEFORE returning.
+    /// (server-owned C12 endpoint truth, channel path prefix, CA pin, anti-SSRF, Worker
+    /// Zero-Secret, and live kill-switch), persisting a durable audit event in
+    /// `aifm_audit_events` BEFORE returning.
     pub fn evaluate_c12_egress(
         &self,
         identity: &AifmMachineIdentity,
@@ -2904,8 +3205,22 @@ impl AifmService {
         if req.profile.tenant_id != self.tenant_id {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
+        // AUD-GUARD-005 (A18): When server-side C12 endpoint is configured, caller-supplied
+        // profile endpoint/CA pin/private CIDRs MUST match server truth verbatim.
+        if let Some(policy) = self.egress_policy.get()
+            && let Some(server_c12) = &policy.c12_control_endpoint
+            && &req.profile.c12_control_endpoint != server_c12
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
         let now_unix = self.clock.now_unix();
         let tenant_str = self.tenant_id.to_string();
+        let attempt_str = req.profile.attempt_id.to_string();
+        let session_str = req
+            .operation_id
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        let worker_str = req.pod_uid.as_deref().unwrap_or("");
         let decision = if self.store.is_tenant_revoked(self.tenant_id)?
             || self.store.is_mission_revoked(req.profile.mission_id)?
             || self.store.is_mission_operation_inactive(
@@ -2919,7 +3234,12 @@ impl AifmService {
             || kill_switch
                 .is_mission_revoked(&tenant_str, req.profile.mission_id)
                 .is_some()
-        {
+            || kill_switch.is_egress_revoked(
+                &tenant_str,
+                &session_str,
+                worker_str,
+                Some(&attempt_str),
+            ) {
             BrowserEgressDecisionV1 {
                 allowed: false,
                 route: None,

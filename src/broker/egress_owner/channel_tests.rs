@@ -3196,6 +3196,10 @@ async fn egress_broker_kill_switch_revocation_tears_down_active_tcp_tunnel_promp
                 hmac_key: Some(
                     format!("{tenant}-egress-kill-switch-hmac-key-0123456").into_bytes(),
                 ),
+                hmac_key_id: None,
+                hmac_previous_keys: Vec::new(),
+                allow_unsigned_responses: false,
+                require_local_human_approval: true,
                 runner_token: None,
                 viewer_token: None,
                 mtls_allowed_identities: Vec::new(),

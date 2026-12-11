@@ -3,8 +3,8 @@ kind: Kustomization
 namespace: ai-guard
 resources:
   - ../../base
-components:
-  - ../../components/interconnect-aifm-guardport
+# AUD-GUARD-002 (A10): `components/interconnect-aifm-guardport` is opt-in once Mode 2/3
+# configs (`--aifm-config` / `--guard-v1-config`) are provisioned for DEV.
 patches:
   - path: gateway-pvc-patch.yaml
 images:

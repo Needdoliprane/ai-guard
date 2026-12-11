@@ -442,3 +442,62 @@ test("HumanApiClient : E1 inspect/replace/revoke typés et retrait immédiat sur
   assert.equal(invalidated, 3);
   assert.equal(cancelledBodies, 3);
 });
+
+test("AUD-GUARD-007: colon evaluation_id encodes cleanly and one malformed approval item never rejects the whole page", async (t) => {
+  const colonId = "unleash:eval:0193a8c0-0006";
+  assert.equal(approvalUrls.decide(colonId), `/api/v1/human/approvals/${encodeURIComponent(colonId)}/decide`);
+  assert.throws(() => approvalUrls.decide("bad/../id"), HumanContractError);
+  assert.throws(() => approvalUrls.decide("a".repeat(129)), HumanContractError);
+
+  const wire = approvalsWire();
+  const page = parsePendingApprovals({
+    ...wire,
+    items: [
+      wire.items[0],
+      {
+        ...wire.items[0],
+        approval_id: "😀".repeat(70),
+        evaluation_id: "😀".repeat(70),
+      },
+      {
+        ...wire.items[0],
+        approval_id: colonId,
+        evaluation_id: colonId,
+      },
+    ],
+  });
+  assert.equal(page.items.length, 2);
+  assert.equal(page.items[1].approval_id, colonId);
+  assert.equal(page.malformed_count, 1);
+
+  const calls = [];
+  const adminCtx = {
+    ...context("ctx-colon", "administration"),
+    operations: catalogue({ launch_approve: tenantScope }),
+  };
+  const api = new HumanApiClient(
+    "bearer-colon-1234567890",
+    { onAuthentication: assert.fail, onContextInvalidated: assert.fail },
+    async (path) => {
+      calls.push(path);
+      if (path === "/api/v1/human/identity") return Response.json({ ...identity(), contexts: [adminCtx] });
+      if (path === `/api/v1/human/approvals/${encodeURIComponent(colonId)}/decide`) {
+        return Response.json({
+          version: 1,
+          approval_id: colonId,
+          decision: "deny",
+          decided_at: nowIso,
+          audit_event_id: secondUuid,
+          audit_hash: sha,
+        });
+      }
+      throw new Error(`unexpected path: ${path}`);
+    },
+  );
+  t.after(() => api.close());
+  await api.identity();
+  api.selectContext("ctx-colon");
+  const receipt = await api.decideApproval(colonId, { operation_id: uuid, decision: "deny" });
+  assert.equal(receipt.approval_id, colonId);
+  assert.ok(calls.includes(`/api/v1/human/approvals/${encodeURIComponent(colonId)}/decide`));
+});

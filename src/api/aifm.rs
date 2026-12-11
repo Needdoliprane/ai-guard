@@ -9,9 +9,10 @@ use crate::{
     aifm::{
         AifmErrorCodeV1, AifmErrorEnvelopeV1, AifmMachineIdentity, AifmService, AifmServiceError,
         AttemptBindingV1, BrowserEgressEvaluateRequestV1, C12EgressEvaluateRequestV1,
-        MissionMutationRequestV1, MissionObservationV1, MissionOperationRequestV1,
-        MissionResumeRequestV1, MissionSuspendForApprovalRequestV1, PolicyActivationRequestV1,
-        PutPolicyRevisionRequestV1, VirginPodCandidateV1, WarmPoolTerminateRequestV1,
+        IssueBrowserEgressPermitRequestV1, MissionMutationRequestV1, MissionObservationV1,
+        MissionOperationRequestV1, MissionResumeRequestV1, MissionSuspendForApprovalRequestV1,
+        PolicyActivationRequestV1, PutPolicyRevisionRequestV1, VirginPodCandidateV1,
+        WarmPoolTerminateRequestV1,
     },
     guard_v1::kill_switch::{KillSwitchRecord, KillSwitchScope},
 };
@@ -21,7 +22,7 @@ use axum::{
     extract::{DefaultBodyLimit, FromRequestParts, Path, State},
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use serde::de::DeserializeOwned;
 use std::{sync::Arc, time::Duration};
@@ -63,6 +64,10 @@ const AIFM_EGRESS_BROWSER_EVALUATE_PATH: &str =
     "/api/v1/installations/{installation_id}/egress/browser-evaluate";
 const AIFM_EGRESS_C12_EVALUATE_PATH: &str =
     "/api/v1/installations/{installation_id}/egress/c12-evaluate";
+const AIFM_EGRESS_BROWSER_PERMITS_PATH: &str =
+    "/api/v1/installations/{installation_id}/egress/browser-permits";
+const AIFM_EGRESS_BROWSER_PERMIT_DETAIL_PATH: &str =
+    "/api/v1/installations/{installation_id}/egress/browser-permits/{permit_id}";
 
 pub(super) fn routes() -> Router<GatewayState> {
     Router::new()
@@ -136,6 +141,14 @@ pub(super) fn routes() -> Router<GatewayState> {
             "/installations/{installation_id}/egress/c12-evaluate",
             post(evaluate_c12_egress),
         )
+        .route(
+            "/installations/{installation_id}/egress/browser-permits",
+            post(issue_browser_egress_permit).get(list_browser_egress_permits),
+        )
+        .route(
+            "/installations/{installation_id}/egress/browser-permits/{permit_id}",
+            delete(revoke_browser_egress_permit),
+        )
 }
 
 pub(super) fn is_aifm_template(template: &str) -> bool {
@@ -158,6 +171,8 @@ pub(super) fn is_aifm_template(template: &str) -> bool {
             | AIFM_WARM_POOL_TERMINATE_POD_PATH
             | AIFM_EGRESS_BROWSER_EVALUATE_PATH
             | AIFM_EGRESS_C12_EVALUATE_PATH
+            | AIFM_EGRESS_BROWSER_PERMITS_PATH
+            | AIFM_EGRESS_BROWSER_PERMIT_DETAIL_PATH
     )
 }
 
@@ -926,7 +941,11 @@ async fn admit_warm_pool_virgin_pod(
     .map_err(err_response)?;
     Ok((
         StatusCode::CREATED,
-        Json(serde_json::json!({ "pod_uid": pod_uid.as_str(), "state": "virgin" })),
+        Json(serde_json::json!({
+            "pod_uid": pod_uid.as_str(),
+            "state": "virgin",
+            "attestation_mode": "caller_declared_unobserved"
+        })),
     )
         .into_response())
 }
@@ -1110,4 +1129,92 @@ async fn evaluate_c12_egress(
     .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
     .map_err(err_response)?;
     Ok((StatusCode::OK, Json(decision)).into_response())
+}
+
+async fn issue_browser_egress_permit(
+    State(state): State<GatewayState>,
+    auth: AifmAuthenticated,
+    Path(installation_raw): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    if !identity.role.can_operate_mission() {
+        audit_forbidden_role(
+            &service,
+            &identity,
+            "POST",
+            AIFM_EGRESS_BROWSER_PERMITS_PATH,
+            "role_forbidden",
+        )
+        .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    let req: IssueBrowserEgressPermitRequestV1 =
+        decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let ks = Arc::clone(state.kill_switch());
+    let permit = tokio::task::spawn_blocking(move || {
+        service.issue_browser_egress_permit_http(&identity, installation_id, req, &ks)
+    })
+    .await
+    .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
+    .map_err(err_response)?;
+    Ok((StatusCode::CREATED, Json(permit)).into_response())
+}
+
+async fn list_browser_egress_permits(
+    auth: AifmAuthenticated,
+    Path(installation_raw): Path<String>,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    let list = tokio::task::spawn_blocking(move || {
+        service.list_browser_egress_permits_http(&identity, installation_id, None)
+    })
+    .await
+    .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
+    .map_err(err_response)?;
+    Ok((StatusCode::OK, Json(list)).into_response())
+}
+
+async fn revoke_browser_egress_permit(
+    auth: AifmAuthenticated,
+    Path((installation_raw, permit_id_raw)): Path<(String, String)>,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    if !identity.role.can_operate_mission() {
+        audit_forbidden_role(
+            &service,
+            &identity,
+            "DELETE",
+            AIFM_EGRESS_BROWSER_PERMIT_DETAIL_PATH,
+            "role_forbidden",
+        )
+        .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    let resp = tokio::task::spawn_blocking(move || {
+        service.revoke_browser_egress_permit_http(&identity, installation_id, &permit_id_raw)
+    })
+    .await
+    .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
+    .map_err(err_response)?;
+    Ok((StatusCode::OK, Json(resp)).into_response())
 }

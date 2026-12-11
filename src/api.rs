@@ -1382,6 +1382,36 @@ pub fn gateway_control_router(state: GatewayState) -> Router {
     control_transport::router(state)
 }
 
+/// AUD-GUARD-002 / AUD-X-002: Machine-to-machine interconnect surface served on the
+/// dedicated mTLS listener (`--interconnect-listen`, e.g. `:8443`).
+///
+/// Exposes ONLY `/healthz`, GuardPort (`/v1/*` when enabled) and AIFM Mode 2
+/// (`/api/v1/installations/*` when enabled). Human, OIDC, legacy, and control-recovery
+/// routes are intentionally NEVER mounted on this listener.
+pub fn gateway_interconnect_router(state: GatewayState) -> Router {
+    let mut router = Router::new().route("/healthz", get(gateway_health));
+    if state.aifm.is_some() {
+        router = router.nest(API_PREFIX, aifm::routes());
+    }
+    if state.owned_human.is_none() || state.guard_v1.explicit_enabled() {
+        router = router.merge(guard_v1::routes());
+        if let Some(prefix) = state.guard_v1.path_prefix() {
+            router = router.nest(prefix, guard_v1::routes());
+        }
+    }
+    router
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            human_sources::route_gate,
+        ))
+        .layer(DefaultBodyLimit::max(262_144))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            gateway_security_headers,
+        ))
+        .with_state(state)
+}
+
 async fn owned_legacy_route_refused() -> Response {
     human_sources::unavailable().into_response()
 }
@@ -3013,7 +3043,7 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
         } else if path
             .strip_prefix("/api/v1/human/approvals/")
             .and_then(|tail| tail.strip_suffix("/decide"))
-            .is_some_and(human::guard_telemetry::valid_approval_id)
+            .is_some_and(human::guard_telemetry::valid_approval_id_path_segment)
         {
             if request.uri().query().is_some() {
                 return Err(human::guard_telemetry::invalid_approval_decide_request());

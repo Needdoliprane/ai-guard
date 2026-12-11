@@ -16,6 +16,7 @@ import { parseSessionStopReceipt, sessionStopBody, sessionStopUrl, type SessionS
 import {
   approvalDecisionBody,
   approvalUrls,
+  isValidApprovalId,
   egressInspectBody,
   egressReplaceBody,
   egressRevokeBody,
@@ -277,7 +278,11 @@ export class HumanApiClient {
       !(body === undefined && /^\/api\/v1\/human\/owned\/sessions\/messages\/[0-9a-f-]{36}$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/guard\/telemetry\?window=(?:1h|6h|24h|7d)$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/approvals$/.test(path)) &&
-      !(body !== undefined && /^\/api\/v1\/human\/approvals\/[A-Za-z0-9._-]{1,128}\/decide$/.test(path)) &&
+      !(body !== undefined && (() => {
+        const m = /^\/api\/v1\/human\/approvals\/([^/#?]+)\/decide$/.exec(path);
+        if (!m || !m[1]) return false;
+        try { return isValidApprovalId(decodeURIComponent(m[1])); } catch { return false; }
+      })()) &&
       !(body === undefined && /^\/api\/v1\/human\/egress\/policies$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/egress\/policies\/(?:inspect|replace|revoke)$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/capabilities$/.test(path)) &&

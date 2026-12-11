@@ -28,8 +28,11 @@ pub use model::{
 };
 pub use service::{
     AIFM_CONFIG_SCHEMA_V1, AifmAllowedImageV1, AifmClock, AifmConfigV1, AifmKubernetesConfigV1,
-    AifmService, AifmServiceError, AifmServiceRuntimeOptions, BrowserEgressEvaluateRequestV1,
-    C12EgressEvaluateRequestV1, KillSwitchMissionReport, SystemClock, WarmPoolTerminateRequestV1,
+    AifmServerEgressPolicyV1, AifmService, AifmServiceError, AifmServiceRuntimeOptions,
+    BrowserEgressEvaluateRequestV1, BrowserEgressPermitListResponseV1,
+    BrowserEgressPermitRevokeResponseV1, C12EgressEvaluateRequestV1,
+    IssueBrowserEgressPermitRequestV1, KillSwitchMissionReport, SystemClock,
+    WarmPoolTerminateRequestV1,
 };
 pub use store::{AifmStore, AifmStoreError};
 pub use warm_pool::{

@@ -118,6 +118,28 @@ impl GatewayServer {
         shutdown: impl Future<Output = ()> + Send + 'static,
         on_bound: impl FnOnce(SocketAddr, Option<SocketAddr>) -> Result<()> + Send + 'static,
     ) -> Result<()> {
+        self.serve_with_tls_and_interconnect(
+            public,
+            control,
+            None,
+            public_tls,
+            shutdown,
+            move |public_addr, control_addr, _| on_bound(public_addr, control_addr),
+        )
+        .await
+    }
+
+    pub async fn serve_with_tls_and_interconnect(
+        self,
+        public: (SocketAddr, Router),
+        control: Option<(SocketAddr, Router)>,
+        interconnect: Option<(SocketAddr, Router, ServerIdentity)>,
+        public_tls: Option<ServerIdentity>,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+        on_bound: impl FnOnce(SocketAddr, Option<SocketAddr>, Option<SocketAddr>) -> Result<()>
+        + Send
+        + 'static,
+    ) -> Result<()> {
         // Proposed compatibility values, not a measured resource guarantee.
         // Maintainers can select public/control policies independently through
         // serve_with_listener_bounds without changing any authentication owner.
@@ -125,9 +147,12 @@ impl GatewayServer {
             ListenerBounds::new(256, Duration::from_secs(5))?.with_max_pending_headers(64)?;
         let control_bounds =
             ListenerBounds::new(128, Duration::from_secs(5))?.with_max_pending_headers(64)?;
-        self.serve_with_listener_bounds_and_tls(
+        let interconnect_bounds =
+            ListenerBounds::new(128, Duration::from_secs(5))?.with_max_pending_headers(64)?;
+        self.serve_with_listener_bounds_tls_and_interconnect(
             (public.0, public.1, public_bounds),
             control.map(|(address, router)| (address, router, control_bounds)),
+            interconnect.map(|(address, router, tls)| (address, router, interconnect_bounds, tls)),
             public_tls,
             shutdown,
             on_bound,
@@ -147,12 +172,34 @@ impl GatewayServer {
     }
 
     pub async fn serve_with_listener_bounds_and_tls(
-        mut self,
+        self,
         public: (SocketAddr, Router, ListenerBounds),
         control: Option<(SocketAddr, Router, ListenerBounds)>,
         public_tls: Option<ServerIdentity>,
         shutdown: impl Future<Output = ()> + Send + 'static,
         on_bound: impl FnOnce(SocketAddr, Option<SocketAddr>) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        self.serve_with_listener_bounds_tls_and_interconnect(
+            public,
+            control,
+            None,
+            public_tls,
+            shutdown,
+            move |public_addr, control_addr, _| on_bound(public_addr, control_addr),
+        )
+        .await
+    }
+
+    pub async fn serve_with_listener_bounds_tls_and_interconnect(
+        mut self,
+        public: (SocketAddr, Router, ListenerBounds),
+        control: Option<(SocketAddr, Router, ListenerBounds)>,
+        interconnect: Option<(SocketAddr, Router, ListenerBounds, ServerIdentity)>,
+        public_tls: Option<ServerIdentity>,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+        on_bound: impl FnOnce(SocketAddr, Option<SocketAddr>, Option<SocketAddr>) -> Result<()>
+        + Send
+        + 'static,
     ) -> Result<()> {
         let retirement = Arc::clone(&self.retirement);
         let stop = self.stop.clone();
@@ -170,8 +217,22 @@ impl GatewayServer {
                     Some(surface) => Some(bound.bind_with_tls(surface, None).await?),
                     None => None,
                 };
+                let interconnect_address = match interconnect {
+                    Some((addr, router, bounds, tls)) => {
+                        anyhow::ensure!(
+                            tls.requires_client_auth(),
+                            "interconnect listener requires strict mTLS client authentication"
+                        );
+                        Some(
+                            bound
+                                .bind_with_tls((addr, router, bounds), Some(tls))
+                                .await?,
+                        )
+                    }
+                    None => None,
+                };
                 anyhow::ensure!(!*bound.stop.borrow(), "gateway startup was cancelled");
-                on_bound(public_address, control_address)?;
+                on_bound(public_address, control_address, interconnect_address)?;
                 supervise_owners(
                     std::mem::take(&mut bound.owners),
                     shutdown,

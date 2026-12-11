@@ -216,6 +216,10 @@ async fn p1_1_guard_revocation_succeeds_under_sqlite_outage_and_catches_up_durab
         "tenant-a".into(),
         GuardV1TenantConfig {
             hmac_key: Some(HMAC_KEY.to_vec()),
+            hmac_key_id: None,
+            hmac_previous_keys: Vec::new(),
+            allow_unsigned_responses: false,
+            require_local_human_approval: false,
             runner_token: None,
             viewer_token: None,
             mtls_allowed_identities: Vec::new(),
@@ -650,6 +654,10 @@ async fn ui_2026_gaps_1_through_4_end_to_end_via_dashboard_proxy() {
         tenant_id.into(),
         GuardV1TenantConfig {
             hmac_key: Some(HMAC_KEY.to_vec()),
+            hmac_key_id: None,
+            hmac_previous_keys: Vec::new(),
+            allow_unsigned_responses: false,
+            require_local_human_approval: false,
             runner_token: Some(RUNNER_TOKEN.into()),
             viewer_token: Some(VIEWER_TOKEN.into()),
             mtls_allowed_identities: Vec::new(),
@@ -1425,7 +1433,7 @@ async fn ui_2026_gaps_1_through_4_end_to_end_via_dashboard_proxy() {
             .iter()
             .find(|item| item["evaluation_id"] == p1_eval_id)
             .expect("consumed phase 1 approval listed");
-        assert_eq!(entry["status"], "approved");
+        assert_eq!(entry["status"], "approved_remote");
         assert_eq!(entry["can_decide"], false);
     }
 }
@@ -1627,6 +1635,10 @@ async fn phase3b_persistent_sessions_http_routes_and_live_kill_switch_bridge() {
         tenant_id.into(),
         GuardV1TenantConfig {
             hmac_key: Some(HMAC_KEY.to_vec()),
+            hmac_key_id: None,
+            hmac_previous_keys: Vec::new(),
+            allow_unsigned_responses: false,
+            require_local_human_approval: true,
             runner_token: Some(RUNNER_TOKEN.into()),
             viewer_token: Some(VIEWER_TOKEN.into()),
             mtls_allowed_identities: Vec::new(),

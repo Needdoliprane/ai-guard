@@ -1,0 +1,30 @@
+# AUD-GUARD-002 / AUD-X-002: Explicit default-deny Ingress NetworkPolicy on `app: gateway`.
+# Allows ONLY intra-namespace `app: ingress` and `app: dashboard` pods to reach the gateway
+# loopback/internal HTTP ports 8787 and 8788 under strict CNIs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-guard-gateway-internal
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: gateway
+spec:
+  podSelector:
+    matchLabels:
+      app: gateway
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: ingress
+        - podSelector:
+            matchLabels:
+              app: dashboard
+      ports:
+        - protocol: TCP
+          port: 8787
+        - protocol: TCP
+          port: 8788

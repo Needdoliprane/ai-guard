@@ -351,6 +351,38 @@ export async function loginViaOidc(
   await expect(page.getByTestId("primary-nav")).toBeVisible({ timeout: 15_000 });
 }
 
+/**
+ * Authenticates a real local nominative operator token through the live dashboard login UI.
+ * Never logs or persists the token.
+ */
+export async function loginViaLocalToken(
+  page: Page,
+  token: string,
+  preferredMode: "administration" | "personal" = "administration",
+): Promise<void> {
+  await page.goto(LIVE_BASE_URL, { waitUntil: "domcontentloaded" });
+  const tokenInput = page.getByTestId("login-token-input");
+  if (!(await tokenInput.isVisible({ timeout: 2_000 }).catch(() => false))) {
+    const localToggle = page.getByTestId("login-local-toggle");
+    if (await localToggle.isVisible({ timeout: 3_000 }).catch(() => false)) {
+      await localToggle.click();
+    }
+  }
+  await expect(tokenInput).toBeVisible({ timeout: 15_000 });
+  await tokenInput.fill(token);
+  await page.getByTestId("login-token-submit").click();
+
+  await page.waitForSelector(
+    '[data-testid="header-identity-trigger"], [data-testid="context-enter-administration"], [data-testid="context-enter-personal"]',
+    { timeout: 20_000 },
+  );
+  const targetEnter = page.getByTestId(`context-enter-${preferredMode}`);
+  if (await targetEnter.isVisible({ timeout: 2_000 }).catch(() => false)) {
+    await targetEnter.click();
+  }
+  await expect(page.getByTestId("primary-nav")).toBeVisible({ timeout: 15_000 });
+}
+
 /** Optionally saves a sanitized visual verification screenshot when AI_GUARD_SCREENSHOT_DIR is set. */
 export async function maybeSaveEvidenceScreenshot(page: Page, name: string): Promise<void> {
   const dir = process.env.AI_GUARD_SCREENSHOT_DIR;

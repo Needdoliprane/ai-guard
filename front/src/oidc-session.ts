@@ -19,6 +19,7 @@ const errors: Record<string, string> = {
   origin_denied: "L’origine de connexion n’est pas autorisée. Vérifiez l’adresse du dashboard.",
   session_conflict: "Cette session a déjà changé. Connectez-vous de nouveau.",
   capacity_exhausted: "La capacité de connexion est atteinte. Réessayez après expiration des sessions.",
+  authentication_subject_capacity_exhausted: "Trop de sessions actives sont ouvertes pour ce compte. Contactez l’opérateur pour en libérer.",
   audit_unavailable: "L’audit obligatoire est indisponible. Contactez l’opérateur.",
   identity_unavailable: "Le contrôle d’identité est indisponible. Réessayez.",
   provider_unavailable: "Le fournisseur d’identité est indisponible. Connectez-vous de nouveau.",
@@ -26,6 +27,27 @@ const errors: Record<string, string> = {
   invalid_request: "La réponse de connexion est incompatible. Vérifiez les versions du contrôle et du dashboard.",
   session_closed: "La session locale est fermée.",
 };
+const errorsEn: Record<string, string> = {
+  oidc_not_configured: "SSO sign-in is not enabled on this control plane.",
+  authentication_required: "Sign in again with your identity provider.",
+  credential_invalid: "Your access proof was rejected. Sign in again.",
+  credential_expired: "Your session has expired. Sign in again.",
+  permission_denied: "This account has no authorized access. Contact your operator.",
+  origin_denied: "This sign-in origin is not allowed. Check the dashboard URL.",
+  session_conflict: "This session has already changed. Sign in again.",
+  capacity_exhausted: "Sign-in capacity is currently full. Retry after existing sessions expire.",
+  authentication_subject_capacity_exhausted: "Too many active sessions are open for this account. Contact your operator to release a session.",
+  audit_unavailable: "Mandatory audit storage is unavailable. Contact your operator.",
+  identity_unavailable: "Identity verification is unavailable. Retry.",
+  provider_unavailable: "The identity provider is unavailable. Sign in again.",
+  login_cancelled: "Sign-in was cancelled at the identity provider.",
+  invalid_request: "The sign-in response is incompatible. Check control plane and dashboard versions.",
+  session_closed: "The local session is closed.",
+};
+export function oidcErrorMessage(code: string, locale: "fr" | "en" = "fr"): string {
+  const table = locale === "en" ? errorsEn : errors;
+  return (Object.hasOwn(table, code) ? table[code] : undefined) ?? table.identity_unavailable ?? "";
+}
 export class OidcSessionError extends Error {
   readonly code: string;
   constructor(code: string) {

@@ -402,19 +402,27 @@ const APPROVAL_STATUS_LABELS: Record<Locale, Record<ApprovalStatus, string>> = {
   fr: {
     pending: "En attente",
     approved: "Approuvée",
+    approved_remote: "Approuvée à distance (non vérifiée par ai-guard)",
     denied: "Refusée",
     expired: "Expirée",
   },
   en: {
     pending: "Pending",
     approved: "Approved",
+    approved_remote: "Approved remotely (unverified by ai-guard)",
     denied: "Denied",
     expired: "Expired",
   },
 };
 
 export function humanApprovalStatus(status: ApprovalStatus | string, locale: Locale): string {
-  if (status === "pending" || status === "approved" || status === "denied" || status === "expired") {
+  if (
+    status === "pending" ||
+    status === "approved" ||
+    status === "approved_remote" ||
+    status === "denied" ||
+    status === "expired"
+  ) {
     return APPROVAL_STATUS_LABELS[locale][status];
   }
   return status.replace(/_/g, " ");

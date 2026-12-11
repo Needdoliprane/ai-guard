@@ -4,6 +4,7 @@ namespace: ai-guard
 resources:
   - gateway-pvc.yaml
   - gateway.yaml
+  - gateway-networkpolicy.yaml
   - dashboard.yaml
   - ingress-proxy.yaml
   - traefik-ingress.yaml

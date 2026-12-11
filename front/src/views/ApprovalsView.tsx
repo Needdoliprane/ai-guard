@@ -23,6 +23,7 @@ import { useToast } from "../ui/Toast.tsx";
 
 function statusTone(status: PendingApprovalItem["status"]): BadgeTone {
   if (status === "approved") return "emerald";
+  if (status === "approved_remote") return "amber";
   if (status === "denied") return "rose";
   if (status === "pending") return "amber";
   return "neutral";
@@ -44,6 +45,7 @@ export function ApprovalsView({
   const { t, locale } = useI18n();
   const toast = useToast();
   const [items, setItems] = useState<PendingApprovalItem[]>([]);
+  const [malformedCount, setMalformedCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [endpointPending, setEndpointPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -63,11 +65,13 @@ export function ApprovalsView({
       const page = await api.pendingApprovals(controller.signal);
       if (controller.signal.aborted) return;
       setItems(page.items);
+      setMalformedCount(page.malformed_count);
       onCountChange?.(page.items.filter((i) => i.status === "pending").length);
     } catch (err) {
       if (controller.signal.aborted || err instanceof HumanSuperseded) return;
       // Clear any previously displayed items/dialogs on error or 403 refusal (AGENTS.md invariant).
       setItems([]);
+      setMalformedCount(0);
       setDialog(null);
       setInspectItem(null);
       setReason("");
@@ -151,6 +155,18 @@ export function ApprovalsView({
           <Button variant="secondary" size="sm" onClick={() => void load()}>
             {t("retry")}
           </Button>
+        </div>
+      ) : null}
+
+      {!loading && malformedCount > 0 ? (
+        <div
+          role="status"
+          data-testid="approvals-malformed-warning"
+          className="rounded-2xl border border-[var(--amber-border)] bg-[var(--amber-bg)] px-5 py-3 text-xs text-[var(--amber-ink)]"
+        >
+          {locale === "fr"
+            ? `${malformedCount} demande(s) d’approbation au format non conforme ont été isolées sans bloquer le reste de la liste.`
+            : `${malformedCount} malformed approval entry(ies) were isolated without blocking the rest of the list.`}
         </div>
       ) : null}
 

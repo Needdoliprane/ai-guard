@@ -12,7 +12,7 @@ import {
   Sun,
   ChevronDown,
 } from "lucide-react";
-import { OidcSession, OidcSessionError, type OidcStatus } from "../oidc-session.ts";
+import { OidcSession, OidcSessionError, oidcErrorMessage, type OidcStatus } from "../oidc-session.ts";
 import { BrandMark } from "../components/BrandMark.tsx";
 import { BuildIdentityPill } from "../components/BuildIdentityPill.tsx";
 import { Button } from "../ui/Button.tsx";
@@ -85,7 +85,7 @@ export function LoginView({
     } catch (cause) {
       setSsoBusy(false);
       setErrorTone("error");
-      setErrorMsg(cause instanceof OidcSessionError ? cause.message : t("ssoUnavailable"));
+      setErrorMsg(cause instanceof OidcSessionError ? oidcErrorMessage(cause.code, locale) : t("ssoUnavailable"));
     }
   };
 

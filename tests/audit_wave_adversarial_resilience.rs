@@ -482,6 +482,10 @@ impl RestartableLot2Harness {
             tenant_a_id.to_owned(),
             GuardV1TenantConfig {
                 hmac_key: Some(HMAC_KEY_A.to_vec()),
+                hmac_key_id: None,
+                hmac_previous_keys: Vec::new(),
+                allow_unsigned_responses: false,
+                require_local_human_approval: false,
                 runner_token: None,
                 viewer_token: None,
                 mtls_allowed_identities: Vec::new(),
@@ -2988,11 +2992,13 @@ async fn lot3_http_warm_pool_lifecycle_kill_switch_callback_and_broadcast_push()
 async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant_and_kill_switch() {
     let h = RestartableLot2Harness::create(2, default_guard_rules());
     let mission_id = Uuid::new_v4();
-    let attempt_id = Uuid::new_v4();
+    // AUD-GUARD-005: register an active mission operation before egress evaluation.
+    let (op_id, obs) = h.submit_mission(mission_id).await;
+    let attempt_id = obs.mission.attempt_id;
     let now_ms = BASE_NOW * 1_000;
 
     let profile = sample_browser_profile(h.tenant_a_uuid, mission_id, attempt_id);
-    let permit = active_permit(
+    let forged_permit = active_permit(
         h.tenant_a_uuid,
         mission_id,
         attempt_id,
@@ -3001,6 +3007,10 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
         now_ms,
     );
 
+    let permits_uri = format!(
+        "/api/v1/installations/{}/egress/browser-permits",
+        h.installation_id
+    );
     let browser_uri = format!(
         "/api/v1/installations/{}/egress/browser-evaluate",
         h.installation_id
@@ -3022,10 +3032,12 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
                     profile: profile.clone(),
                     target_url: "https://docs.example.com/guide".into(),
                     resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
-                    permits: vec![permit.clone()],
+                    permits: vec![forged_permit.clone()],
                     redirect_from_url: None,
                     redirect_hop_index: None,
                     max_redirect_hops: None,
+                    pod_uid: None,
+                    operation_id: Some(op_id),
                 })
                 .unwrap(),
             ),
@@ -3054,6 +3066,8 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
                     request_path: "/internal/v1/worker-missions/llm-relay/completions".into(),
                     resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(10, 96, 12, 10))],
                     worker_env_keys: vec!["AIGUARD_MISSION_ID".into()],
+                    pod_uid: None,
+                    operation_id: Some(op_id),
                 })
                 .unwrap(),
             ),
@@ -3073,10 +3087,12 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
                     profile: profile.clone(),
                     target_url: "https://docs.example.com/guide".into(),
                     resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
-                    permits: vec![permit.clone()],
+                    permits: vec![forged_permit.clone()],
                     redirect_from_url: None,
                     redirect_hop_index: None,
                     max_redirect_hops: None,
+                    pod_uid: None,
+                    operation_id: Some(op_id),
                 })
                 .unwrap(),
             ),
@@ -3086,18 +3102,46 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
     let d_forged: BrowserEgressDecisionV1 = serde_json::from_value(val_forged).unwrap();
     assert!(!d_forged.allowed, "unregistered body permit must be denied");
 
-    // Register the permit durably in AIFM's SQLite store before requesting allow.
-    // The store mints the authoritative `audit_seq` and `audit_hash`.
-    let permit = h
-        .aifm
-        .record_browser_egress_permit("operator:test", &permit)
-        .unwrap();
-    // Re-recording the same `permit_id` MUST fail closed with Conflict (no overwrite / un-revoke).
-    let dup_err = h
-        .aifm
-        .record_browser_egress_permit("operator:test", &permit)
-        .unwrap_err();
-    assert_eq!(dup_err.code, agentsandbox::aifm::AifmErrorCodeV1::Conflict);
+    // AUD-GUARD-003: Register the permit durably via the REAL production HTTP route (no backdoor!).
+    let (st_issue, val_issue) = h
+        .send(
+            Method::POST,
+            &permits_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(json!({
+                "permit_id": forged_permit.permit_id.as_str(),
+                "mission_id": mission_id,
+                "attempt_id": attempt_id,
+                "host": "docs.example.com",
+                "port": 443,
+                "not_before_ms": now_ms - 5_000,
+                "expires_at_ms": now_ms + 60_000
+            })),
+        )
+        .await;
+    assert_eq!(st_issue, StatusCode::CREATED, "issue permit: {val_issue}");
+    let permit: DurableConnectPermitV1 = serde_json::from_value(val_issue).unwrap();
+
+    // Re-recording the same `permit_id` over HTTP MUST fail closed with 409 Conflict.
+    let (st_dup, _) = h
+        .send(
+            Method::POST,
+            &permits_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(json!({
+                "permit_id": permit.permit_id.as_str(),
+                "mission_id": mission_id,
+                "attempt_id": attempt_id,
+                "host": "docs.example.com",
+                "port": 443,
+                "not_before_ms": now_ms - 5_000,
+                "expires_at_ms": now_ms + 60_000
+            })),
+        )
+        .await;
+    assert_eq!(st_dup, StatusCode::CONFLICT);
 
     // 1. Valid web_research request allowed + returns pinned public IPs + writes durable audit.
     let (st1, val1) = h
@@ -3115,6 +3159,8 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
                     redirect_from_url: None,
                     redirect_hop_index: None,
                     max_redirect_hops: None,
+                    pod_uid: None,
+                    operation_id: Some(op_id),
                 })
                 .unwrap(),
             ),
@@ -3141,6 +3187,8 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
                     redirect_from_url: None,
                     redirect_hop_index: None,
                     max_redirect_hops: None,
+                    pod_uid: None,
+                    operation_id: Some(op_id),
                 })
                 .unwrap(),
             ),
@@ -3172,6 +3220,8 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
                     redirect_from_url: None,
                     redirect_hop_index: None,
                     max_redirect_hops: None,
+                    pod_uid: None,
+                    operation_id: Some(op_id),
                 })
                 .unwrap(),
             ),
@@ -3200,6 +3250,8 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
                     request_path: "/internal/v1/worker-missions/llm-relay/completions".into(),
                     resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(10, 96, 12, 10))],
                     worker_env_keys: vec!["AIGUARD_MISSION_ID".into()],
+                    pod_uid: None,
+                    operation_id: Some(op_id),
                 })
                 .unwrap(),
             ),
@@ -3222,6 +3274,8 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
                     request_path: "/internal/v1/worker-missions/llm-relay/../admin".into(),
                     resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(10, 96, 12, 10))],
                     worker_env_keys: vec!["OPENAI_API_KEY".into()],
+                    pod_uid: None,
+                    operation_id: Some(op_id),
                 })
                 .unwrap(),
             ),
@@ -3268,6 +3322,8 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
                     redirect_from_url: None,
                     redirect_hop_index: None,
                     max_redirect_hops: None,
+                    pod_uid: None,
+                    operation_id: Some(op_id),
                 })
                 .unwrap(),
             ),
@@ -3295,6 +3351,8 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
                     request_path: "/internal/v1/worker-missions/llm-relay/completions".into(),
                     resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(10, 96, 12, 10))],
                     worker_env_keys: vec![],
+                    pod_uid: None,
+                    operation_id: Some(op_id),
                 })
                 .unwrap(),
             ),
@@ -3314,13 +3372,18 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
 async fn wave2_http_egress_sha256_prefix_and_10_c12_channels_strict_contract() {
     let h = RestartableLot2Harness::create(4, default_guard_rules());
     let mission_id = Uuid::new_v4();
-    let attempt_id = Uuid::new_v4();
+    let (_op_id, obs) = h.submit_mission(mission_id).await;
+    let attempt_id = obs.mission.attempt_id;
     let now_ms = BASE_NOW * 1_000;
     let public_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
     let c12_ip = IpAddr::V4(Ipv4Addr::new(10, 96, 12, 10));
 
     let raw_ca = DigestV1::of(b"aifm-c12-root-ca-http-sha256");
     let raw_res = egress_resolution_digest_v1(&[public_ip]).unwrap();
+    let permits_uri = format!(
+        "/api/v1/installations/{}/egress/browser-permits",
+        h.installation_id
+    );
     let browser_uri = format!(
         "/api/v1/installations/{}/egress/browser-evaluate",
         h.installation_id
@@ -3367,30 +3430,33 @@ async fn wave2_http_egress_sha256_prefix_and_10_c12_channels_strict_contract() {
         "denied_extra_cidrs": []
     });
 
-    // 1. POST /egress/browser-evaluate accepts `sha256:<64hex>` resolution_digest verbatim
-    //    when the permit is durably recorded in AIFM's SQLite store.
+    // 1. POST /egress/browser-permits issues the durable permit over HTTP with `sha256:` digest,
+    //    and POST /egress/browser-evaluate accepts it verbatim.
     let permit_id = IdV1::random();
-    let stored_permit = h
-        .aifm
-        .record_browser_egress_permit(
-            "operator:test",
-            &DurableConnectPermitV1 {
-                permit_id: permit_id.clone(),
-                tenant_id: h.tenant_a_uuid,
-                mission_id,
-                attempt_id,
-                host: "docs.example.com".into(),
-                port: 443,
-                not_before_ms: now_ms - 5_000,
-                expires_at_ms: now_ms + 60_000,
-                revoked: false,
-                revoked_at_ms: None,
-                audit_seq: 10,
-                audit_hash: DigestV1::of(b"durable-audit-entry-10").as_str().to_owned(),
-                resolution_digest: Some(raw_res.clone()),
-            },
+    let (st_issue, val_issue) = h
+        .send(
+            Method::POST,
+            &permits_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(json!({
+                "permit_id": permit_id.as_str(),
+                "mission_id": mission_id,
+                "attempt_id": attempt_id,
+                "host": "docs.example.com",
+                "port": 443,
+                "not_before_ms": now_ms - 5_000,
+                "expires_at_ms": now_ms + 60_000,
+                "resolution_digest": format!("sha256:{}", raw_res.as_str())
+            })),
         )
-        .unwrap();
+        .await;
+    assert_eq!(
+        st_issue,
+        StatusCode::CREATED,
+        "issue permit sha256: {val_issue}"
+    );
+    let stored_permit: DurableConnectPermitV1 = serde_json::from_value(val_issue).unwrap();
     let (st_ok, val_ok) = h
         .send(
             Method::POST,
@@ -3545,4 +3611,420 @@ async fn wave2_http_egress_sha256_prefix_and_10_c12_channels_strict_contract() {
             Some(BrowserEgressDenyReasonV1::C12ChannelNotAllowed)
         );
     }
+}
+
+#[tokio::test]
+async fn aud_guard_003_and_005_http_browser_permits_suspended_mission_c12_truth_and_worker_egress_ks()
+ {
+    let h = RestartableLot2Harness::create(4, default_guard_rules());
+    let permits_uri = format!(
+        "/api/v1/installations/{}/egress/browser-permits",
+        h.installation_id
+    );
+    let browser_uri = format!(
+        "/api/v1/installations/{}/egress/browser-evaluate",
+        h.installation_id
+    );
+    let c12_uri = format!(
+        "/api/v1/installations/{}/egress/c12-evaluate",
+        h.installation_id
+    );
+
+    // 1. AUD-GUARD-005: Unknown (unregistered) mission MUST be denied fail-closed on BOTH endpoints
+    //    AND cannot be issued a browser permit via HTTP.
+    let ghost_mission = Uuid::new_v4();
+    let ghost_attempt = Uuid::new_v4();
+    let ghost_profile = sample_browser_profile(h.tenant_a_uuid, ghost_mission, ghost_attempt);
+    let (st_ghost_issue, _) = h
+        .send(
+            Method::POST,
+            &permits_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(json!({
+                "mission_id": ghost_mission,
+                "attempt_id": ghost_attempt,
+                "host": "docs.example.com",
+                "port": 443,
+                "ttl_seconds": 60
+            })),
+        )
+        .await;
+    assert_eq!(st_ghost_issue, StatusCode::CONFLICT);
+
+    let (st_ghost_c12, val_ghost_c12) = h
+        .send(
+            Method::POST,
+            &c12_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(
+                serde_json::to_value(C12EgressEvaluateRequestV1 {
+                    profile: ghost_profile.clone(),
+                    request: C12RelayRequestV1 {
+                        channel: C12ChannelV1::LlmRelayC14,
+                        host: ghost_profile.c12_control_endpoint.host.clone(),
+                        port: 8443,
+                        using_mtls: true,
+                        presented_ca_sha256: Some(
+                            ghost_profile.c12_control_endpoint.pinned_ca_sha256.clone(),
+                        ),
+                    },
+                    request_path: "/internal/v1/worker-missions/llm-relay/completions".into(),
+                    resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(10, 96, 12, 10))],
+                    worker_env_keys: vec![],
+                    pod_uid: None,
+                    operation_id: None,
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(st_ghost_c12, StatusCode::OK);
+    let dec_ghost: BrowserEgressDecisionV1 = serde_json::from_value(val_ghost_c12).unwrap();
+    assert!(!dec_ghost.allowed, "unregistered mission must fail closed");
+
+    // 2. Submit real active mission and attach authoritative server-side egress policy (A18).
+    let mission_id = Uuid::new_v4();
+    let (op_id, obs) = h.submit_mission(mission_id).await;
+    let attempt_id = obs.mission.attempt_id;
+    let mut profile = sample_browser_profile(h.tenant_a_uuid, mission_id, attempt_id);
+    profile.allow_http_port_80 = false;
+    h.aifm
+        .attach_egress_policy(agentsandbox::aifm::AifmServerEgressPolicyV1 {
+            c12_control_endpoint: Some(profile.c12_control_endpoint.clone()),
+            allow_http_port_80: false,
+            max_redirect_hops: Some(3),
+            max_browser_permit_ttl_seconds: 3600,
+        })
+        .unwrap();
+
+    // 3. AUD-GUARD-003: RBAC + SSRF + port + TTL checks on POST/GET/DELETE browser-permits.
+    let (st_read_post, _) = h
+        .send(
+            Method::POST,
+            &permits_uri,
+            AIFM_READ_TOKEN,
+            &[],
+            Some(json!({
+                "mission_id": mission_id,
+                "attempt_id": attempt_id,
+                "host": "docs.example.com",
+                "port": 443,
+                "ttl_seconds": 60
+            })),
+        )
+        .await;
+    assert_eq!(st_read_post, StatusCode::FORBIDDEN);
+
+    for bad_host in ["169.254.169.254", "localhost", "metadata.google.internal"] {
+        let (st_ssrf, _) = h
+            .send(
+                Method::POST,
+                &permits_uri,
+                AIFM_OP_TOKEN,
+                &[],
+                Some(json!({
+                    "mission_id": mission_id,
+                    "attempt_id": attempt_id,
+                    "host": bad_host,
+                    "port": 443,
+                    "ttl_seconds": 60
+                })),
+            )
+            .await;
+        assert_eq!(
+            st_ssrf,
+            StatusCode::FORBIDDEN,
+            "host {bad_host} must be forbidden"
+        );
+    }
+
+    let (st_port80, _) = h
+        .send(
+            Method::POST,
+            &permits_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(json!({
+                "mission_id": mission_id,
+                "attempt_id": attempt_id,
+                "host": "docs.example.com",
+                "port": 80,
+                "ttl_seconds": 60
+            })),
+        )
+        .await;
+    assert_eq!(st_port80, StatusCode::FORBIDDEN);
+
+    let (st_ttl_over, _) = h
+        .send(
+            Method::POST,
+            &permits_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(json!({
+                "mission_id": mission_id,
+                "attempt_id": attempt_id,
+                "host": "docs.example.com",
+                "port": 443,
+                "ttl_seconds": 7200
+            })),
+        )
+        .await;
+    assert_eq!(st_ttl_over, StatusCode::BAD_REQUEST);
+
+    // Valid issue -> 201 Created, list -> contains it, DELETE unknown -> 404 NotFound (0 audit),
+    // DELETE existing -> 200 (revoked=true, already_revoked=false), repeat -> already_revoked=true.
+    let (st_ok, val_ok) = h
+        .send(
+            Method::POST,
+            &permits_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(json!({
+                "mission_id": mission_id,
+                "attempt_id": attempt_id,
+                "host": "docs.example.com",
+                "port": 443,
+                "ttl_seconds": 300
+            })),
+        )
+        .await;
+    assert_eq!(st_ok, StatusCode::CREATED, "issue valid permit: {val_ok}");
+    let permit: DurableConnectPermitV1 = serde_json::from_value(val_ok).unwrap();
+
+    let (st_list, val_list) = h
+        .send(Method::GET, &permits_uri, AIFM_READ_TOKEN, &[], None)
+        .await;
+    assert_eq!(st_list, StatusCode::OK, "list permits: {val_list}");
+    assert_eq!(val_list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        val_list["items"][0]["mission_id"],
+        json!(mission_id.to_string())
+    );
+
+    let (st_del_unknown, _) = h
+        .send(
+            Method::DELETE,
+            &format!("{permits_uri}/{}", IdV1::random().as_str()),
+            AIFM_OP_TOKEN,
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(st_del_unknown, StatusCode::NOT_FOUND);
+
+    // 4. AUD-GUARD-005 (A18): Server-owned C12 endpoint & allow_http_port_80 reject caller tampering.
+    let mut spoofed_profile = profile.clone();
+    spoofed_profile.c12_control_endpoint.host = "evil-c12.attacker.invalid".into();
+    let (st_spoof, _) = h
+        .send(
+            Method::POST,
+            &c12_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(
+                serde_json::to_value(C12EgressEvaluateRequestV1 {
+                    profile: spoofed_profile,
+                    request: C12RelayRequestV1 {
+                        channel: C12ChannelV1::LlmRelayC14,
+                        host: "evil-c12.attacker.invalid".into(),
+                        port: 8443,
+                        using_mtls: true,
+                        presented_ca_sha256: Some(
+                            profile.c12_control_endpoint.pinned_ca_sha256.clone(),
+                        ),
+                    },
+                    request_path: "/internal/v1/worker-missions/llm-relay/completions".into(),
+                    resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(10, 96, 12, 10))],
+                    worker_env_keys: vec![],
+                    pod_uid: None,
+                    operation_id: Some(op_id),
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(st_spoof, StatusCode::FORBIDDEN);
+
+    let mut http80_profile = profile.clone();
+    http80_profile.allow_http_port_80 = true;
+    let (st_h80, _) = h
+        .send(
+            Method::POST,
+            &browser_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(
+                serde_json::to_value(BrowserEgressEvaluateRequestV1 {
+                    profile: http80_profile,
+                    target_url: "https://docs.example.com/guide".into(),
+                    resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+                    permits: vec![permit.clone()],
+                    redirect_from_url: None,
+                    redirect_hop_index: None,
+                    max_redirect_hops: None,
+                    pod_uid: None,
+                    operation_id: Some(op_id),
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(st_h80, StatusCode::FORBIDDEN);
+
+    // 5. AUD-GUARD-005: KillSwitchScope::WorkerEgress on pod_uid immediately blocks evaluation!
+    h.kill_switch
+        .activate(agentsandbox::guard_v1::kill_switch::KillSwitchRecord {
+            revocation_id: "rev-worker-pod-001".into(),
+            scope: KillSwitchScope::WorkerEgress {
+                tenant_id: h.tenant_a_uuid.to_string(),
+                session_id: String::new(),
+                worker_id: "pod-uid-killed-001".into(),
+            },
+            reason: "worker_compromised".into(),
+            actor_id: "secops".into(),
+            revoked_at_ms: BASE_NOW * 1_000,
+        });
+    let (st_ks_w, val_ks_w) = h
+        .send(
+            Method::POST,
+            &browser_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(
+                serde_json::to_value(BrowserEgressEvaluateRequestV1 {
+                    profile: profile.clone(),
+                    target_url: "https://docs.example.com/guide".into(),
+                    resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+                    permits: vec![permit.clone()],
+                    redirect_from_url: None,
+                    redirect_hop_index: None,
+                    max_redirect_hops: None,
+                    pod_uid: Some("pod-uid-killed-001".into()),
+                    operation_id: Some(op_id),
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(st_ks_w, StatusCode::OK);
+    let dec_ks_w: BrowserEgressDecisionV1 = serde_json::from_value(val_ks_w).unwrap();
+    assert!(!dec_ks_w.allowed);
+    assert_eq!(dec_ks_w.audit_record.reason_code, "kill_switch_revoked");
+
+    // 6. AUD-GUARD-003: DELETE permit revokes it -> browser-evaluate denies even for healthy pod.
+    let (st_del1, val_del1) = h
+        .send(
+            Method::DELETE,
+            &format!("{permits_uri}/{}", permit.permit_id.as_str()),
+            AIFM_OP_TOKEN,
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(st_del1, StatusCode::OK);
+    assert_eq!(val_del1["revoked"], json!(true));
+    assert_eq!(val_del1["already_revoked"], json!(false));
+
+    let (st_del2, val_del2) = h
+        .send(
+            Method::DELETE,
+            &format!("{permits_uri}/{}", permit.permit_id.as_str()),
+            AIFM_OP_TOKEN,
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(st_del2, StatusCode::OK);
+    assert_eq!(val_del2["already_revoked"], json!(true));
+
+    let (st_after_rev, val_after_rev) = h
+        .send(
+            Method::POST,
+            &browser_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(
+                serde_json::to_value(BrowserEgressEvaluateRequestV1 {
+                    profile: profile.clone(),
+                    target_url: "https://docs.example.com/guide".into(),
+                    resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+                    permits: vec![permit.clone()],
+                    redirect_from_url: None,
+                    redirect_hop_index: None,
+                    max_redirect_hops: None,
+                    pod_uid: None,
+                    operation_id: Some(op_id),
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(st_after_rev, StatusCode::OK);
+    let dec_after_rev: BrowserEgressDecisionV1 = serde_json::from_value(val_after_rev).unwrap();
+    assert!(!dec_after_rev.allowed, "revoked permit must be denied");
+
+    // 7. AUD-GUARD-005: Suspended mission (`suspended_for_approval`) MUST fail closed on c12-evaluate!
+    let suspend_req = MissionSuspendForApprovalRequestV1 {
+        schema_version: MISSION_SUSPEND_FOR_APPROVAL_REQUEST_V1.into(),
+        request_id: Uuid::new_v4(),
+        expected_generation: 1,
+        job_uid: obs.job_uid.clone(),
+        pod_uid: obs.pod_uid.clone(),
+        approval_request_id: "appr_v1_m32_suspend_egress".into(),
+        approval_digest: format!("sha256:{HASH_A}"),
+        checkpoint_sha256: format!("sha256:{HASH_B}"),
+        checkpoint_generation: 1,
+        approval_expires_at: Some(BASE_NOW + 600),
+        reason: Some("approval_pause".into()),
+    };
+    let (st_susp, val_susp) = h
+        .send(
+            Method::POST,
+            &format!(
+                "/api/v1/installations/{}/mission-operations/{op_id}/suspend-for-approval",
+                h.installation_id
+            ),
+            AIFM_OP_TOKEN,
+            &[],
+            Some(serde_json::to_value(suspend_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_susp, StatusCode::OK, "suspend: {val_susp}");
+
+    let pinned_ca = profile.c12_control_endpoint.pinned_ca_sha256.clone();
+    let (st_susp_c12, val_susp_c12) = h
+        .send(
+            Method::POST,
+            &c12_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(
+                serde_json::to_value(C12EgressEvaluateRequestV1 {
+                    profile,
+                    request: C12RelayRequestV1 {
+                        channel: C12ChannelV1::LlmRelayC14,
+                        host: "aifm-c12.aifm-system.svc.cluster.local".into(),
+                        port: 8443,
+                        using_mtls: true,
+                        presented_ca_sha256: Some(pinned_ca),
+                    },
+                    request_path: "/internal/v1/worker-missions/llm-relay/completions".into(),
+                    resolved_ips: vec![IpAddr::V4(Ipv4Addr::new(10, 96, 12, 10))],
+                    worker_env_keys: vec![],
+                    pod_uid: None,
+                    operation_id: Some(op_id),
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(st_susp_c12, StatusCode::OK);
+    let dec_susp: BrowserEgressDecisionV1 = serde_json::from_value(val_susp_c12).unwrap();
+    assert!(
+        !dec_susp.allowed,
+        "suspended_for_approval mission must fail closed on c12-evaluate"
+    );
 }

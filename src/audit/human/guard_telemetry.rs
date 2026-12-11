@@ -867,7 +867,7 @@ impl Store {
                     let status = match human_decisions.get(&evaluation_id).map(String::as_str) {
                         Some("approve") => "approved",
                         Some("deny") => "denied",
-                        _ if consumed_prev.contains(&evaluation_id) => "approved",
+                        _ if consumed_prev.contains(&evaluation_id) => "approved_remote",
                         _ if expires_at_ms.is_some_and(|exp| exp <= now_ms) => "expired",
                         _ => "pending",
                     }

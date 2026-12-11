@@ -979,6 +979,9 @@ fn publish_oci_control_workflow_enforces_supply_chain_attestations_oat_and_scout
     );
     for action in &uses_lines {
         let spec = action.split_whitespace().next().unwrap_or("");
+        if spec.starts_with("./.github/workflows/") && spec.ends_with(".yaml") {
+            continue;
+        }
         let (_, sha) = spec
             .split_once('@')
             .unwrap_or_else(|| panic!("action not SHA-pinned: {action}"));
@@ -1008,7 +1011,9 @@ fn publish_oci_control_workflow_enforces_supply_chain_attestations_oat_and_scout
         "sbom: true",
         "cache-from: type=gha,scope=ai-guard-control",
         "cache-to: type=gha,mode=max,scope=ai-guard-control",
-        "attestations=provenance-max,sbom-spdx",
+        "provenance_predicate=%s",
+        "sbom_spdx_packages=%s",
+        "attestations_verified=true",
         "scout_gate=pass",
         "https://spdx.dev/Document",
         "https://slsa.dev/provenance/",
@@ -1359,6 +1364,72 @@ fn publish_oci_control_attestation_predicate_jq_rejects_incomplete_manifests() {
             should_pass,
             "jq attestation predicate case {name} unexpected result (stderr={})",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn aud_guard_004_010_011_ci_sharding_and_oci_publish_gates_and_dynamic_receipts() {
+    // AUD-GUARD-004: CI must support workflow_call, shard ALL tests/*.rs on main/dev/PR,
+    // and run frontend wire + live Playwright approvals E2E.
+    let ci = workflow("ci.yaml");
+    assert!(
+        ci.contains("workflow_call:"),
+        "ci.yaml must expose workflow_call so publish-oci-control can gate on it"
+    );
+    assert!(
+        ci.contains("rust-integration-tests:")
+            && ci.contains("shard: [0, 1, 2, 3]")
+            && ci.contains("find tests -maxdepth 1 -name '*.rs'"),
+        "ci.yaml must discover and execute 100% of tests/*.rs across shards on main/dev/PR"
+    );
+    assert!(
+        ci.contains("frontend-wire-and-e2e:")
+            && ci.contains("node front/tests/run_rust_wire.mjs all")
+            && ci.contains("bash front/e2e/run-approvals-ci-e2e.sh"),
+        "ci.yaml must run frontend wire parity and live Playwright approvals E2E"
+    );
+
+    // AUD-GUARD-010: publish-oci-control.yaml must require green CI, protected refs,
+    // environment gate, and refuse silent overwrite of existing immutable tags.
+    let pub_wf = workflow("publish-oci-control.yaml");
+    for required in [
+        "ci-gate:",
+        "uses: ./.github/workflows/ci.yaml",
+        "needs: [ci-gate]",
+        "github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')",
+        "environment: oci-publish",
+        "Refuse overwrite of existing immutable GHCR tag",
+        "refusing overwrite",
+    ] {
+        assert!(
+            pub_wf.contains(required),
+            "publish-oci-control.yaml missing AUD-GUARD-010 guard: {required}"
+        );
+    }
+
+    // AUD-GUARD-011: publish-oci-control.yaml must inspect actual SLSA Provenance (attesting GITHUB_SHA)
+    // and SPDX SBOM package counts, with zero hardcoded provenance/attestation receipt strings.
+    for required in [
+        "--format '{{json .Provenance}}'",
+        "SLSA provenance does not attest GITHUB_SHA",
+        "--format '{{json .SBOM}}'",
+        "SPDX SBOM contains zero packages",
+        "printf 'provenance_predicate=%s\\n' \"$slsa_predicate_type\"",
+        "printf 'sbom_spdx_packages=%s\\n' \"$spdx_package_count\"",
+    ] {
+        assert!(
+            pub_wf.contains(required),
+            "publish-oci-control.yaml missing AUD-GUARD-011 dynamic attestation check: {required}"
+        );
+    }
+    for forbidden in [
+        "printf 'provenance=mode=max\\n'",
+        "printf 'attestations=provenance-max,sbom-spdx\\n'",
+    ] {
+        assert!(
+            !pub_wf.contains(forbidden),
+            "publish-oci-control.yaml must not hardcode receipt attestation constant: {forbidden}"
         );
     }
 }

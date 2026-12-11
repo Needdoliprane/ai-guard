@@ -421,6 +421,10 @@ impl Lot2Harness {
             tenant_a_id.clone(),
             GuardV1TenantConfig {
                 hmac_key: Some(HMAC_KEY_A.to_vec()),
+                hmac_key_id: None,
+                hmac_previous_keys: Vec::new(),
+                allow_unsigned_responses: false,
+                require_local_human_approval: false,
                 runner_token: None,
                 viewer_token: None,
                 mtls_allowed_identities: Vec::new(),
@@ -431,6 +435,10 @@ impl Lot2Harness {
             tenant_b_id.clone(),
             GuardV1TenantConfig {
                 hmac_key: Some(HMAC_KEY_B.to_vec()),
+                hmac_key_id: None,
+                hmac_previous_keys: Vec::new(),
+                allow_unsigned_responses: false,
+                require_local_human_approval: false,
                 runner_token: None,
                 viewer_token: None,
                 mtls_allowed_identities: Vec::new(),
