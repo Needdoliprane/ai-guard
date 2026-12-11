@@ -227,6 +227,7 @@ async fn p1_1_guard_revocation_succeeds_under_sqlite_outage_and_catches_up_durab
                 policy_revision: 12,
                 profile: GuardProfileMode::Strict,
                 allowed_workspace_roots: vec!["/workspace".into()],
+                default_server_budget_ms: 15_000,
                 ..GuardV1PolicyRules::default()
             },
         },
@@ -665,6 +666,7 @@ async fn ui_2026_gaps_1_through_4_end_to_end_via_dashboard_proxy() {
                 policy_revision: 12,
                 profile: GuardProfileMode::Strict,
                 allowed_workspace_roots: vec!["/workspace".into()],
+                default_server_budget_ms: 15_000,
                 ..GuardV1PolicyRules::default()
             },
         },

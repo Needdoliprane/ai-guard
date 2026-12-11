@@ -268,7 +268,6 @@ async fn call(
         .uri(path)
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
-        .header("x-tenant-id", "tenant-b")
         .body(Body::from(serde_json::to_vec(&body).unwrap()))
         .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
@@ -306,7 +305,6 @@ async fn bound_worker_relay_credential_cannot_publish_control_events_before_body
         .method("POST")
         .uri("/api/v1/control/events")
         .header("authorization", format!("Bearer {token}"))
-        .header("x-tenant-id", "tenant-b")
         .header("content-type", "application/json")
         .body(Body::from_stream(futures_util::stream::once(async move {
             observed.store(true, std::sync::atomic::Ordering::SeqCst);

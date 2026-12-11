@@ -550,6 +550,9 @@ async fn boot_test_gateway() -> TestGatewayHarness {
     service
         .attach_persistent_workspace_backend(backend.clone())
         .expect("attach backend");
+    service
+        .attach_ui_proxy_origin(TEST_UI_PROXY_ORIGIN)
+        .expect("attach ui_proxy_origin");
 
     let db_path = temp.path().join("gateway.sqlite");
     let store =
@@ -614,15 +617,28 @@ fn create_workspace_payload(owner: &str, display: &str, label: &str) -> Value {
     })
 }
 
-fn extract_host_cookie_value(set_cookie: &str) -> String {
+const TEST_UI_PROXY_ORIGIN: &str = "https://ws.aiguard.example.test";
+
+fn extract_host_cookie_value(set_cookie: &str, expected_workspace_id: &str) -> String {
     assert!(
         set_cookie.starts_with(&format!("{UI_PROXY_COOKIE_NAME}=")),
         "expected {UI_PROXY_COOKIE_NAME} cookie, got: {set_cookie}"
     );
-    assert!(set_cookie.contains("Path=/"));
+    let expected_path = format!("Path=/ui-proxy/workspaces/{expected_workspace_id}");
+    assert!(
+        set_cookie.contains(&expected_path),
+        "PISTE-GUARD-04: cookie must be strictly scoped to {expected_path}, got: {set_cookie}"
+    );
+    assert!(
+        !set_cookie.contains("Path=/;"),
+        "PISTE-GUARD-04: cookie must never use broad Path=/, got: {set_cookie}"
+    );
     assert!(set_cookie.contains("Secure"));
     assert!(set_cookie.contains("HttpOnly"));
-    assert!(set_cookie.contains("SameSite=Lax"));
+    assert!(
+        set_cookie.contains("SameSite=Strict"),
+        "PISTE-GUARD-04: cookie must use SameSite=Strict, got: {set_cookie}"
+    );
     set_cookie
         .split(';')
         .next()
@@ -634,24 +650,34 @@ fn extract_host_cookie_value(set_cookie: &str) -> String {
 }
 
 /// Dial a real RFC 6455 WebSocket directly against the gateway's `/ui-proxy/workspaces/{id}/ws`
-/// endpoint with the given Cookie header, returning `(http_status, Option<WebSocketStream>)`.
-async fn dial_proxy_websocket(
+/// endpoint with real browser `Origin` / `Sec-Fetch-Site` / `Sec-Fetch-Mode` headers (`NEW-GUARD-01`),
+/// returning `(http_status, Option<WebSocketStream>)`.
+async fn dial_proxy_websocket_with_origin(
     addr: SocketAddr,
     path: &str,
     cookie: Option<&str>,
+    origin: Option<&str>,
+    sec_fetch_site: Option<&str>,
 ) -> (u16, Option<WebSocketStream<TcpStream>>) {
     let mut tcp = TcpStream::connect(addr).await.expect("connect gateway ws");
     let ws_key = BASE64_STANDARD.encode(b"0123456789abcdef");
     let expected_accept = derive_ws_accept(ws_key.as_bytes());
     let mut req = format!(
         "GET {path} HTTP/1.1\r\n\
-         Host: {addr}\r\n\
+         Host: ws.aiguard.example.test\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
          Sec-WebSocket-Key: {ws_key}\r\n\
          Sec-WebSocket-Version: 13\r\n\
+         Sec-Fetch-Mode: websocket\r\n\
          x-aiguard-owner-principal: spoofed-ws-attacker\r\n"
     );
+    if let Some(o) = origin {
+        req.push_str(&format!("Origin: {o}\r\n"));
+    }
+    if let Some(sfs) = sec_fetch_site {
+        req.push_str(&format!("Sec-Fetch-Site: {sfs}\r\n"));
+    }
     if let Some(c) = cookie {
         req.push_str(&format!("Cookie: {UI_PROXY_COOKIE_NAME}={c}\r\n"));
     }
@@ -685,6 +711,21 @@ async fn dial_proxy_websocket(
     assert!(accept_ok, "gateway returned invalid Sec-WebSocket-Accept");
     let ws = WebSocketStream::from_raw_socket(tcp, Role::Client, None).await;
     (code, Some(ws))
+}
+
+async fn dial_proxy_websocket(
+    addr: SocketAddr,
+    path: &str,
+    cookie: Option<&str>,
+) -> (u16, Option<WebSocketStream<TcpStream>>) {
+    dial_proxy_websocket_with_origin(
+        addr,
+        path,
+        cookie,
+        Some(TEST_UI_PROXY_ORIGIN),
+        Some("same-origin"),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -770,36 +811,71 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
     let ticket = ticket_json["ticket"].as_str().unwrap().to_owned();
     assert_eq!(ticket.len(), 64);
 
-    // 5. Exchange ticket via GET (simulating Hector cross-site navigation!)
-    let exch_resp = client
+    // 5. PISTE-GUARD-04: GET ticket exchange is refused (405 Method Not Allowed, no login-CSRF),
+    // and cross-site POST exchange is refused (403 Forbidden).
+    let get_exch_resp = client
         .get(format!(
             "{base}/ui-proxy/workspaces/{ws_id}/_auth/exchange?ticket={ticket}"
         ))
-        .header("sec-fetch-site", "cross-site")
+        .header("origin", TEST_UI_PROXY_ORIGIN)
+        .header("sec-fetch-site", "same-origin")
         .send()
         .await
         .unwrap();
-    assert_eq!(exch_resp.status(), StatusCode::SEE_OTHER);
-    assert_eq!(
-        exch_resp
-            .headers()
-            .get("location")
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        format!("/ui-proxy/workspaces/{ws_id}/")
-    );
+    assert_eq!(get_exch_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    let cross_site_exch = client
+        .post(format!("{base}/ui-proxy/workspaces/{ws_id}/_auth/exchange"))
+        .header("origin", TEST_UI_PROXY_ORIGIN)
+        .header("sec-fetch-site", "cross-site")
+        .json(&json!({ "ticket": ticket }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_site_exch.status(), StatusCode::FORBIDDEN);
+
+    let evil_origin_exch = client
+        .post(format!("{base}/ui-proxy/workspaces/{ws_id}/_auth/exchange"))
+        .header("origin", "https://evil.example")
+        .header("sec-fetch-site", "same-origin")
+        .json(&json!({ "ticket": ticket }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_origin_exch.status(), StatusCode::FORBIDDEN);
+
+    // Valid same-origin POST exchange with real browser Origin header -> 200 OK
+    let exch_resp = client
+        .post(format!("{base}/ui-proxy/workspaces/{ws_id}/_auth/exchange"))
+        .header("origin", TEST_UI_PROXY_ORIGIN)
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-mode", "cors")
+        .json(&json!({ "ticket": ticket }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exch_resp.status(), StatusCode::OK);
     let set_cookie = exch_resp
         .headers()
         .get("set-cookie")
         .unwrap()
         .to_str()
         .unwrap();
-    let cookie_gen2 = extract_host_cookie_value(set_cookie);
+    let cookie_gen2 = extract_host_cookie_value(set_cookie, &ws_id);
+
+    // PISTE-GUARD-04: workspace Host MUST be refused on admin/OIDC routes
+    let admin_from_ws_host = client
+        .get(format!("{base}/auth/oidc/status"))
+        .header("host", "ws.aiguard.example.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_from_ws_host.status(), StatusCode::FORBIDDEN);
 
     // 6. Authenticated HTTP GET with spoofed x-aiguard-* header (must be stripped & replaced!)
     let http_resp = client
         .get(format!("{base}/ui-proxy/workspaces/{ws_id}/api/state"))
+        .header("host", "ws.aiguard.example.test")
         .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_gen2}"))
         .header("x-aiguard-owner-principal", "spoofed-evil-admin")
         .send()
@@ -813,6 +889,7 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
         .to_str()
         .unwrap();
     assert!(csp.contains("connect-src 'self' ws: wss:"));
+    assert!(csp.contains("frame-ancestors 'none'"));
     assert_eq!(
         http_resp
             .headers()
@@ -820,15 +897,40 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
             .unwrap()
             .to_str()
             .unwrap(),
-        "SAMEORIGIN"
+        "DENY"
     );
     let state_body: Value = http_resp.json().await.unwrap();
     assert_eq!(state_body["owner"], "alice@entreprise-a");
     assert_eq!(state_body["generation"], 2);
 
-    // 7. Write persistent file into /workspace via proxy
+    // 7. NEW-GUARD-01: Browser POST with foreign Origin -> 403; with exact Origin -> 200
+    let evil_write = client
+        .post(format!("{base}/ui-proxy/workspaces/{ws_id}/api/write"))
+        .header("origin", "https://evil.example")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_gen2}"))
+        .body("should-not-write")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_write.status(), StatusCode::FORBIDDEN);
+
+    let admin_origin_write = client
+        .post(format!("{base}/ui-proxy/workspaces/{ws_id}/api/write"))
+        .header("origin", "https://aiguard.example.test")
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_gen2}"))
+        .body("admin-origin-must-be-isolated")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_origin_write.status(), StatusCode::FORBIDDEN);
+
     let write_resp = client
         .post(format!("{base}/ui-proxy/workspaces/{ws_id}/api/write"))
+        .header("origin", TEST_UI_PROXY_ORIGIN)
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-mode", "cors")
         .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_gen2}"))
         .body("persisted-artifact-v1")
         .send()
@@ -836,7 +938,17 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
         .unwrap();
     assert_eq!(write_resp.status(), StatusCode::OK);
 
-    // 8. Real bidirectional WebSocket through proxy (verifies signed headers & frames)
+    // 8. NEW-GUARD-01: Anti-CSWSH WebSocket checks (foreign Origin -> 403, valid Origin -> 101)
+    let (evil_ws_code, _) = dial_proxy_websocket_with_origin(
+        gw.addr,
+        &format!("/ui-proxy/workspaces/{ws_id}/ws"),
+        Some(&cookie_gen2),
+        Some("https://evil.example"),
+        Some("cross-site"),
+    )
+    .await;
+    assert_eq!(evil_ws_code, 403);
+
     let (ws_code, ws_opt) = dial_proxy_websocket(
         gw.addr,
         &format!("/ui-proxy/workspaces/{ws_id}/ws"),
@@ -886,6 +998,7 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
     // Old cookie MUST be rejected with 403 while paused
     let paused_http = client
         .get(format!("{base}/ui-proxy/workspaces/{ws_id}/api/state"))
+        .header("host", "ws.aiguard.example.test")
         .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_gen2}"))
         .send()
         .await
@@ -908,6 +1021,7 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
 
     let stale_cookie_resp = client
         .get(format!("{base}/ui-proxy/workspaces/{ws_id}/api/state"))
+        .header("host", "ws.aiguard.example.test")
         .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_gen2}"))
         .send()
         .await
@@ -932,6 +1046,8 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
         .unwrap();
     let post_exch = client
         .post(format!("{base}/ui-proxy/workspaces/{ws_id}/_auth/exchange"))
+        .header("origin", TEST_UI_PROXY_ORIGIN)
+        .header("sec-fetch-site", "same-origin")
         .json(&json!({ "ticket": ticket2["ticket"].as_str().unwrap() }))
         .send()
         .await
@@ -944,11 +1060,13 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
             .unwrap()
             .to_str()
             .unwrap(),
+        &ws_id,
     );
 
     // Verify `/workspace/state.txt` survived pause -> resume intact!
     let resumed_state: Value = client
         .get(format!("{base}/ui-proxy/workspaces/{ws_id}/api/state"))
+        .header("host", "ws.aiguard.example.test")
         .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_gen3}"))
         .send()
         .await
@@ -992,6 +1110,7 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
 
     let sse_resp = client
         .get(format!("{base}/ui-proxy/workspaces/{ws_id}/sse"))
+        .header("host", "ws.aiguard.example.test")
         .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_gen3}"))
         .send()
         .await
@@ -1045,6 +1164,7 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
     // Subsequent HTTP & WS access returns 403 Forbidden
     let post_kill_http = client
         .get(format!("{base}/ui-proxy/workspaces/{ws_id}/api/state"))
+        .header("host", "ws.aiguard.example.test")
         .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_gen3}"))
         .send()
         .await
@@ -1131,6 +1251,7 @@ async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
     assert_eq!(
         client
             .get(format!("{base}/ui-proxy/workspaces/{ws_a_id}/api/state"))
+            .header("host", "ws.aiguard.example.test")
             .send()
             .await
             .unwrap()
@@ -1145,6 +1266,7 @@ async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
     assert_eq!(
         client
             .get(format!("{base}/ui-proxy/workspaces/{ws_a_id}/api/state"))
+            .header("host", "ws.aiguard.example.test")
             .header(
                 "cookie",
                 format!("{UI_PROXY_COOKIE_NAME}=forged-token-0000")
@@ -1260,6 +1382,8 @@ async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
             .post(format!(
                 "{base}/ui-proxy/workspaces/{ws_a_id}/_auth/exchange"
             ))
+            .header("origin", TEST_UI_PROXY_ORIGIN)
+            .header("sec-fetch-site", "same-origin")
             .json(&json!({ "ticket": bob_raw_ticket }))
             .send()
             .await
@@ -1273,6 +1397,8 @@ async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
         .post(format!(
             "{base}/ui-proxy/workspaces/{ws_b_id}/_auth/exchange"
         ))
+        .header("origin", TEST_UI_PROXY_ORIGIN)
+        .header("sec-fetch-site", "same-origin")
         .json(&json!({ "ticket": bob_raw_ticket }))
         .send()
         .await
@@ -1285,6 +1411,7 @@ async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
             .unwrap()
             .to_str()
             .unwrap(),
+        &ws_b_id,
     );
 
     // Red-Team 8: Ticket replay -> 401 Unauthorized
@@ -1293,6 +1420,8 @@ async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
             .post(format!(
                 "{base}/ui-proxy/workspaces/{ws_b_id}/_auth/exchange"
             ))
+            .header("origin", TEST_UI_PROXY_ORIGIN)
+            .header("sec-fetch-site", "same-origin")
             .json(&json!({ "ticket": bob_raw_ticket }))
             .send()
             .await
@@ -1305,6 +1434,7 @@ async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
     assert_eq!(
         client
             .get(format!("{base}/ui-proxy/workspaces/{ws_a_id}/api/state"))
+            .header("host", "ws.aiguard.example.test")
             .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={bob_cookie}"))
             .send()
             .await
@@ -1343,6 +1473,8 @@ async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
             .post(format!(
                 "{base}/ui-proxy/workspaces/{ws_a_id}/_auth/exchange"
             ))
+            .header("origin", TEST_UI_PROXY_ORIGIN)
+            .header("sec-fetch-site", "same-origin")
             .json(&json!({ "ticket": exp_ticket["ticket"].as_str().unwrap() }))
             .send()
             .await
@@ -1381,6 +1513,7 @@ async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
     assert_eq!(
         client
             .get(format!("{base}/ui-proxy/workspaces/{ws_b_id}/api/state"))
+            .header("host", "ws.aiguard.example.test")
             .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={bob_cookie}"))
             .send()
             .await
@@ -1519,17 +1652,18 @@ async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
 }
 
 #[test]
+#[ignore = "requires docker daemon (NEW-GUARD-02: never skip silently)"]
 fn m41_docker_backend_refuses_non_internal_network_fail_closed() {
-    // Runs against real local Docker daemon when available: verifies fail-closed refusal on bridge network.
-    let Ok(docker_info) = std::process::Command::new("docker")
+    // Runs against real local Docker daemon: fails loudly if Docker is unavailable (no silent green skip).
+    let docker_info = std::process::Command::new("docker")
         .args(["info", "--format", "{{.ServerVersion}}"])
         .output()
-    else {
-        return;
-    };
-    if !docker_info.status.success() {
-        return;
-    }
+        .expect("docker binary must be available when running ignored docker tests");
+    assert!(
+        docker_info.status.success(),
+        "docker daemon must be reachable when running ignored docker tests: {}",
+        String::from_utf8_lossy(&docker_info.stderr)
+    );
     let tmp = TempDir::new().unwrap();
     let backend = DockerPersistentWorkspaceBackend::new(
         PathBuf::from("docker"),

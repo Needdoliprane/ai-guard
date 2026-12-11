@@ -865,19 +865,33 @@ async fn https_failures_are_bounded_opaque_and_not_retried_or_redirected() {
 async fn transport_capacity_is_bounded_and_released_on_cancellation() {
     let fixture = Fixture::new().await;
     fixture.state.lock().unwrap().mode = Mode::Slow;
-    let runtime = Arc::new(fixture.runtime());
+    // Use bounded inspection_permits = 16 (`16.clamp(16, 128)`) so the single-threaded mock TLS
+    // listener saturates deterministically well under the test timeout on 2-vCPU CI runners.
+    let expected_permits = 16usize;
+    let runtime = Arc::new(
+        KubernetesRuntime::connect_with_attach_limit(
+            fixture.authority(),
+            credentials(&fixture.ca, &fixture.token),
+            expected_permits,
+        )
+        .unwrap(),
+    );
+    // Spawn in waves of 8 (matching `tls::serve`'s 8-slot TLS handshake cap) so every
+    // client establishes TLS cleanly and occupies one of the 16 `inspection_permits`.
     let mut clients = Vec::new();
-    for _ in 0..4 {
-        let runtime = runtime.clone();
-        clients.push(tokio::spawn(async move { runtime.doctor().await }));
-    }
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while fixture.state.lock().unwrap().requests < 4 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    for wave_end in [8usize, expected_permits] {
+        while clients.len() < wave_end {
+            let runtime = runtime.clone();
+            clients.push(tokio::spawn(async move { runtime.doctor().await }));
         }
-    })
-    .await
-    .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fixture.state.lock().unwrap().requests < wave_end {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
     assert_eq!(runtime.doctor().await.unwrap_err(), KubernetesError::Busy);
     for client in clients {
         client.abort();

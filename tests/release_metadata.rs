@@ -174,12 +174,19 @@ fn manifest_entries_and_lock_hashes_are_those_of_the_original_bytes() {
         .as_object()
         .expect("SETUP: packages")
         .iter()
-        .filter(|(key, _)| key.starts_with("node_modules/"))
+        .filter(|(key, entry)| {
+            key.starts_with("node_modules/")
+                && !(key.contains("/node_modules/") && entry["inBundle"].as_bool() == Some(true))
+        })
         .collect();
     let count = |key: &str| {
         installed
             .iter()
-            .filter(|(_, entry)| entry[key].as_bool() == Some(true))
+            .filter(|(_, entry)| {
+                entry[key].as_bool() == Some(true)
+                    || (matches!(key, "dev" | "optional")
+                        && entry["devOptional"].as_bool() == Some(true))
+            })
             .count() as u64
     };
     assert_eq!(npm["packages"], installed.len() as u64);
@@ -822,6 +829,9 @@ fn sbom_lists_locked_components_with_their_registry_hashes_and_names_what_locks_
         let Some(name) = key.strip_prefix("node_modules/") else {
             continue;
         };
+        if name.contains("/node_modules/") && entry["inBundle"].as_bool() == Some(true) {
+            continue;
+        }
         npm_count += 1;
         let reference = format!(
             "npm:{name}@{}",
@@ -839,7 +849,8 @@ fn sbom_lists_locked_components_with_their_registry_hashes_and_names_what_locks_
             component["hashes"][0]["content"],
             hex::encode(digest).as_str()
         );
-        let dev = entry["dev"].as_bool() == Some(true);
+        let dev =
+            entry["dev"].as_bool() == Some(true) || entry["devOptional"].as_bool() == Some(true);
         assert_eq!(
             component.get("scope").is_some(),
             dev,

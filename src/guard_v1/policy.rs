@@ -723,6 +723,21 @@ fn validate_guard_evaluation_id(raw: &str) -> Result<(), WireValidationError> {
     Ok(())
 }
 
+/// Shared closed ASCII grammar for GuardPort `intent_digest` (`AUD-GUARD-007`).
+/// Guarantees UTF-8 byte length == UTF-16 code-unit length <= 128 across Rust and TypeScript.
+pub fn is_valid_guard_intent_digest(raw: &str) -> bool {
+    !raw.is_empty() && raw.len() <= 128 && raw.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn validate_guard_intent_digest(raw: &str) -> Result<(), WireValidationError> {
+    if !is_valid_guard_intent_digest(raw) {
+        return Err(WireValidationError::InvalidRequest(
+            "invalid intent_digest: must be 1..=128 printable ASCII non-whitespace characters",
+        ));
+    }
+    Ok(())
+}
+
 impl NormalizedEvaluateInput {
     pub fn from_v1(
         req: &GuardEvaluateRequestV1,
@@ -734,7 +749,8 @@ impl NormalizedEvaluateInput {
         validate_non_empty_wire_field(&req.action_kind, 512)?;
         validate_non_empty_wire_field(&req.target_scope, 4_096)?;
         validate_non_empty_wire_field(&req.policy_digest, 512)?;
-        validate_non_empty_wire_field(&req.intent_digest, 512)?;
+        validate_non_empty_wire_field(&req.intent_digest, 128)?;
+        validate_guard_intent_digest(&req.intent_digest)?;
         if !is_valid_action_kind(&req.action_kind) {
             return Err(WireValidationError::InvalidRequest(
                 "unknown or unsupported action_kind",
@@ -908,7 +924,8 @@ impl NormalizedEvaluateInput {
         validate_non_empty_wire_field(&req.verb, 128)?;
         validate_non_empty_wire_field(&req.target_scope, 4_096)?;
         validate_non_empty_wire_field(&req.policy_digest, 512)?;
-        validate_non_empty_wire_field(&req.intent_digest, 512)?;
+        validate_non_empty_wire_field(&req.intent_digest, 128)?;
+        validate_guard_intent_digest(&req.intent_digest)?;
         validate_non_empty_wire_field(&req.subject.principal_id, 512)?;
         validate_non_empty_wire_field(&req.subject.cause_ref, 512)?;
         if !is_valid_action_kind(&req.action_kind) {
@@ -2281,21 +2298,77 @@ mod tests {
 
     #[test]
     fn legacy_evaluation_identity_fits_the_durable_receipt() {
-        let mut req: GuardEvaluateRequestV1 = serde_json::from_value(serde_json::json!({
-            "schema_version": "unleash.guard.v1", "request_id": "sample", "action_id": "action-sample",
-            "action_kind": "local_read", "target_scope": "global", "policy_digest": "policy-sample",
-            "intent_digest": "intent-sample",
-            "attributes": {"evaluation_id":"sample", "verb":"inspect", "subject_kind":"invocation",
-                "principal_id":"sample", "cause_ref":"invocation:sample", "action_deadline_ms":"2000",
-                "isolation_mode":"strict", "resource_count":"0"}
-        })).unwrap();
+        let base_req = || -> GuardEvaluateRequestV1 {
+            serde_json::from_value(serde_json::json!({
+                "schema_version": "unleash.guard.v1", "request_id": "sample", "action_id": "action-sample",
+                "action_kind": "local_read", "target_scope": "global", "policy_digest": "policy-sample",
+                "intent_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "attributes": {"evaluation_id":"sample", "verb":"inspect", "subject_kind":"invocation",
+                    "principal_id":"sample", "cause_ref":"invocation:sample", "action_deadline_ms":"2000",
+                    "isolation_mode":"strict", "resource_count":"0"}
+            })).unwrap()
+        };
         let redactor = Redactor::new(vec![]);
-        for length in [512, 513] {
-            req.attributes
-                .insert("evaluation_id".into(), "x".repeat(length));
+
+        // AUD-GUARD-007: evaluation_id closed grammar on v1 (1..=128 ASCII [A-Za-z0-9._:-], no "..")
+        for (candidate, expected_ok) in [
+            ("x".repeat(128), true),
+            ("eval:v1_item-01.ok".to_owned(), true),
+            ("x".repeat(129), false),
+            ("eval..traversal".to_owned(), false),
+            ("eval with space".to_owned(), false),
+            ("eval-🚀".to_owned(), false),
+        ] {
+            let mut req = base_req();
+            req.attributes.insert("evaluation_id".into(), candidate);
             assert_eq!(
                 NormalizedEvaluateInput::from_v1(&req, &redactor).is_ok(),
-                length == 512
+                expected_ok
+            );
+        }
+
+        // AUD-GUARD-007: previous_evaluation_id on v1 phase 2 follows the exact same closed grammar
+        for (prev, expected_ok) in [
+            ("p".repeat(128), true),
+            ("prev:eval-1".to_owned(), true),
+            ("p".repeat(129), false),
+            ("prev..bad".to_owned(), false),
+            ("prev bad".to_owned(), false),
+            ("prev-🚀".to_owned(), false),
+        ] {
+            let mut req = base_req();
+            req.attributes.insert("previous_evaluation_id".into(), prev);
+            req.attributes
+                .insert("approval_id".into(), "appr_v1_test".into());
+            req.attributes
+                .insert("approval_decision".into(), "approved".into());
+            req.attributes
+                .insert("approval_actor_id".into(), "human:alice".into());
+            req.attributes
+                .insert("approval_digest".into(), "sha256:abcd".into());
+            assert_eq!(
+                NormalizedEvaluateInput::from_v1(&req, &redactor).is_ok(),
+                expected_ok
+            );
+        }
+
+        // AUD-GUARD-007: intent_digest closed ASCII grammar (65 emoji / >128 / whitespace rejected)
+        for (digest, expected_ok) in [
+            ("d".repeat(128), true),
+            (
+                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .to_owned(),
+                true,
+            ),
+            ("d".repeat(129), false),
+            ("🚀".repeat(65), false),
+            ("intent with space".to_owned(), false),
+        ] {
+            let mut req = base_req();
+            req.intent_digest = digest;
+            assert_eq!(
+                NormalizedEvaluateInput::from_v1(&req, &redactor).is_ok(),
+                expected_ok
             );
         }
     }

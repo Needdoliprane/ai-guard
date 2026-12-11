@@ -31,7 +31,10 @@ use std::process::{Command, Stdio};
 use uuid::Uuid;
 
 pub const PERSISTENT_WORKSPACE_SCHEMA_V1: &str = "aifm.persistent-workspace.v1";
-pub const UI_PROXY_COOKIE_NAME: &str = "__Host-aiguard_ws_ui";
+/// Strictly path-scoped workspace session cookie (`Path=/ui-proxy/workspaces/{workspace_id};
+/// Secure; HttpOnly; SameSite=Strict`, PISTE-GUARD-04) so the browser never transmits the
+/// workspace session cookie to `/auth/oidc/*`, `/api/v1/human/*`, or sibling workspaces.
+pub const UI_PROXY_COOKIE_NAME: &str = "__Secure-aiguard_ws_ui";
 pub const UI_PROXY_PATH_PREFIX: &str = "/ui-proxy/workspaces";
 pub const DEFAULT_UNLEASH_WEB_PORT: u16 = 3000;
 pub const MIN_UI_TICKET_TTL_SECS: u64 = 10;

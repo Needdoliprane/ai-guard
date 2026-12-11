@@ -177,17 +177,24 @@ impl RunningGateway {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::null());
         let mut child = cmd.spawn().context("spawn owned gateway")?;
-        let mut stderr = BufReader::new(child.stderr.take().context("gateway stderr missing")?);
+        let mut stdout = BufReader::new(child.stdout.take().context("gateway stdout missing")?);
         let addr: std::net::SocketAddr = timeout(Duration::from_secs(20), async {
             let mut seen = Vec::new();
             loop {
                 let mut line = String::new();
-                let n = stderr.read_line(&mut line).await?;
+                let n = stdout.read_line(&mut line).await?;
                 ensure!(
                     n > 0,
-                    "owned gateway exited before reporting readiness; stderr={seen:?}"
+                    "owned gateway exited before reporting readiness; stdout={seen:?}"
                 );
+                if let Ok(v) = serde_json::from_str::<Value>(&line)
+                    && v.get("message").and_then(Value::as_str) == Some("service.started")
+                    && let Some(addr_str) = v.get("listen").and_then(Value::as_str)
+                {
+                    return Ok::<_, anyhow::Error>(addr_str.parse()?);
+                }
                 if let Some(rest) = line.strip_prefix("Gateway ") {
                     let parsed: std::net::SocketAddr = rest
                         .split_whitespace()
@@ -203,7 +210,7 @@ impl RunningGateway {
         ensure!(addr.ip().is_loopback(), "gateway must listen on loopback");
         tokio::spawn(async move {
             let mut line = String::new();
-            while stderr.read_line(&mut line).await.unwrap_or(0) > 0 {
+            while stdout.read_line(&mut line).await.unwrap_or(0) > 0 {
                 line.clear();
             }
         });
@@ -2513,14 +2520,22 @@ async fn owned_cli_cases(cases: &[CliCase]) -> Result<()> {
                 cmd
             };
             let start_gateway = |listen: String| async move {
-                let mut child = spawn_gateway(listen).spawn().context("spawn gateway")?;
-                let mut stderr = BufReader::new(child.stderr.take().context("stderr")?);
+                let mut cmd = spawn_gateway(listen);
+                cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+                let mut child = cmd.spawn().context("spawn gateway")?;
+                let mut stdout = BufReader::new(child.stdout.take().context("stdout")?);
                 let addr: std::net::SocketAddr = timeout(Duration::from_secs(20), async {
                     let mut seen = Vec::new();
                     loop {
                         let mut line = String::new();
-                        let n = stderr.read_line(&mut line).await?;
+                        let n = stdout.read_line(&mut line).await?;
                         ensure!(n > 0, "gateway exited early: {seen:?}");
+                        if let Ok(v) = serde_json::from_str::<Value>(&line)
+                            && v.get("message").and_then(Value::as_str) == Some("service.started")
+                            && let Some(addr_str) = v.get("listen").and_then(Value::as_str)
+                        {
+                            return Ok::<_, anyhow::Error>(addr_str.parse()?);
+                        }
                         if let Some(rest) = line.strip_prefix("Gateway ") {
                             return Ok::<_, anyhow::Error>(
                                 rest.split_whitespace().next().unwrap().parse()?,
@@ -2532,7 +2547,7 @@ async fn owned_cli_cases(cases: &[CliCase]) -> Result<()> {
                 .await??;
                 tokio::spawn(async move {
                     let mut line = String::new();
-                    while stderr.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    while stdout.read_line(&mut line).await.unwrap_or(0) > 0 {
                         line.clear();
                     }
                 });

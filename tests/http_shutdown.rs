@@ -39,10 +39,22 @@ fn child_command() -> Command {
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     command
+}
+
+fn parse_started_listen_addr(line: &str, legacy_prefix: &str) -> Option<SocketAddr> {
+    if let Ok(v) = serde_json::from_str::<Value>(line)
+        && v.get("message").and_then(Value::as_str) == Some("service.started")
+        && let Some(addr) = v.get("listen").and_then(Value::as_str)
+    {
+        return addr.parse::<SocketAddr>().ok();
+    }
+    line.strip_prefix(legacy_prefix)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|addr| addr.parse::<SocketAddr>().ok())
 }
 
 async fn start_gateway(dir: &tempfile::TempDir) -> (Service, String) {
@@ -118,22 +130,18 @@ async fn start_gateway(dir: &tempfile::TempDir) -> (Service, String) {
         .arg("--policy")
         .arg(policy);
     let mut child = child.spawn().expect("spawn gateway child");
-    let mut stderr = BufReader::new(child.stderr.take().expect("gateway stderr"));
+    let mut stdout = BufReader::new(child.stdout.take().expect("gateway stdout"));
     let mut line = String::new();
-    let read = tokio::time::timeout(Duration::from_secs(15), stderr.read_line(&mut line))
+    let read = tokio::time::timeout(Duration::from_secs(15), stdout.read_line(&mut line))
         .await
         .expect("gateway startup timed out")
         .expect("read gateway startup");
     assert!(read > 0, "gateway exited before readiness: {line:?}");
-    let address = line
-        .strip_prefix("Gateway ")
-        .and_then(|rest| rest.split_whitespace().next())
-        .expect("gateway did not report its address")
-        .parse::<SocketAddr>()
-        .expect("gateway reported an invalid address");
+    let address =
+        parse_started_listen_addr(&line, "Gateway ").expect("gateway did not report its address");
     assert!(address.ip().is_loopback());
     let drain =
-        tokio::spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await });
+        tokio::spawn(async move { tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await });
     (
         Service {
             child,
@@ -167,22 +175,18 @@ async fn start_dashboard(dir: &tempfile::TempDir, gateway: SocketAddr) -> Servic
         .arg("--front-dir")
         .arg(front);
     let mut child = child.spawn().expect("spawn dashboard child");
-    let mut stderr = BufReader::new(child.stderr.take().expect("dashboard stderr"));
+    let mut stdout = BufReader::new(child.stdout.take().expect("dashboard stdout"));
     let mut line = String::new();
-    let read = tokio::time::timeout(Duration::from_secs(8), stderr.read_line(&mut line))
+    let read = tokio::time::timeout(Duration::from_secs(8), stdout.read_line(&mut line))
         .await
         .expect("dashboard startup timed out")
         .expect("read dashboard startup");
     assert!(read > 0, "dashboard exited before readiness: {line:?}");
-    let address = line
-        .strip_prefix("Dashboard ")
-        .and_then(|rest| rest.split_whitespace().next())
-        .expect("dashboard did not report its address")
-        .parse::<SocketAddr>()
-        .expect("dashboard reported an invalid address");
+    let address = parse_started_listen_addr(&line, "Dashboard ")
+        .expect("dashboard did not report its address");
     assert!(address.ip().is_loopback());
     let drain =
-        tokio::spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await });
+        tokio::spawn(async move { tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await });
     Service {
         child,
         _drain: drain,

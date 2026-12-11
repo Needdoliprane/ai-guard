@@ -376,10 +376,20 @@ async fn worker_api_enforces_tenant_roles_and_reservation_quota() {
                 StatusCode::FORBIDDEN
             );
         }
-        let response = http
+        // Forbidden tenant override header must be rejected fail-closed (400 Bad Request).
+        let spoofed_tenant = http
             .post(&endpoint)
             .bearer_auth("a".repeat(48))
             .header("x-tenant-id", "b")
+            .json(&admission)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(spoofed_tenant.status(), StatusCode::BAD_REQUEST);
+
+        let response = http
+            .post(&endpoint)
+            .bearer_auth("a".repeat(48))
             .json(&admission)
             .send()
             .await
@@ -608,13 +618,27 @@ async fn shared_dashboard_uses_the_authenticated_viewer_scope_and_remains_read_o
         agentsandbox::api::dashboard_shared_router(&backend.base, front.path().to_path_buf())
             .unwrap();
     for (token, tenant, active) in [("v", "a", 2), ("w", "b", 1)] {
-        let response = dashboard
+        // Forbidden tenant override header is rejected fail-closed (400).
+        let spoofed = dashboard
             .clone()
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/api/v1/identity")
                     .header("authorization", format!("Bearer {}", token.repeat(48)))
                     .header("x-tenant-id", if tenant == "a" { "b" } else { "a" })
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spoofed.status(), StatusCode::BAD_REQUEST);
+
+        let response = dashboard
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/identity")
+                    .header("authorization", format!("Bearer {}", token.repeat(48)))
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )
@@ -634,7 +658,6 @@ async fn shared_dashboard_uses_the_authenticated_viewer_scope_and_remains_read_o
                 axum::http::Request::builder()
                     .uri("/api/v1/workers")
                     .header("authorization", format!("Bearer {}", token.repeat(48)))
-                    .header("x-tenant-id", if tenant == "a" { "b" } else { "a" })
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )

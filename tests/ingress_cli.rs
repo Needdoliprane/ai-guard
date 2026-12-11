@@ -82,21 +82,27 @@ async fn ingress_binary_serves_both_listeners_and_stops_with_an_active_sse_clien
             &origin,
         ])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(10), stderr.read_line(&mut line))
+    tokio::time::timeout(Duration::from_secs(10), stdout.read_line(&mut line))
         .await
         .unwrap()
         .unwrap();
-    let parts: Vec<_> = line.split_whitespace().collect();
-    assert_eq!(parts.first(), Some(&"Ingress"));
-    let gateway: std::net::SocketAddr = parts[2].parse().unwrap();
-    let dashboard: std::net::SocketAddr = parts[5].parse().unwrap();
+    let started: serde_json::Value = serde_json::from_str(&line).expect("ingress startup JSON");
+    assert_eq!(started["message"], "service.started");
+    assert_eq!(started["service"], "ai-guard-ingress");
+    let gateway: std::net::SocketAddr =
+        started["gateway_listen"].as_str().unwrap().parse().unwrap();
+    let dashboard: std::net::SocketAddr = started["dashboard_listen"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
     assert!(gateway.ip().is_loopback() && dashboard.ip().is_loopback());
     assert_ne!(gateway.port(), dashboard.port());
     let http = reqwest::Client::builder()

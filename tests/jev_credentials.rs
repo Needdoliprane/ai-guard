@@ -30,6 +30,7 @@ struct GatewayFixture {
 
 fn gateway_fixture() -> GatewayFixture {
     let mut fixture = gateway_control_fixture();
+    fixture.command.args(["--jev-backend", "typesafe"]);
     add_typesafe_options(&mut fixture.command, fixture.provider.local_addr().unwrap());
     fixture
 }
@@ -99,6 +100,13 @@ fn gateway_control_fixture() -> GatewayFixture {
     std::fs::set_permissions(&jev_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let credentials = vec![operator_cred, key];
     let databases = vec![installation_dir.join("events.sqlite")];
+    let policy_copy = root.join("default-policy.json");
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("policies/default.json"),
+        &policy_copy,
+    )
+    .unwrap();
+    std::fs::set_permissions(&policy_copy, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_agentsandbox"));
     command
         .env_clear()
@@ -117,7 +125,7 @@ fn gateway_control_fixture() -> GatewayFixture {
             &revision,
             "--policy",
         ])
-        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("policies/default.json"))
+        .arg(&policy_copy)
         .arg("--jev-allow-local-http")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -187,20 +195,18 @@ async fn explicit_local_jev_rejects_typesafe_options_before_database_or_provider
 
 async fn assert_gateway_starts_without_provider_contact(mut fixture: GatewayFixture) {
     let mut child = fixture.command.spawn().unwrap();
-    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut diagnostic = String::new();
-    tokio::time::timeout(Duration::from_secs(10), stderr.read_line(&mut diagnostic))
+    tokio::time::timeout(Duration::from_secs(10), stdout.read_line(&mut diagnostic))
         .await
         .unwrap()
         .unwrap();
     assert_no_credentials(&diagnostic, &fixture.credentials);
-    assert!(diagnostic.starts_with("Gateway "));
-    let address: SocketAddr = diagnostic
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
+    let started: serde_json::Value =
+        serde_json::from_str(&diagnostic).expect("gateway startup NDJSON");
+    assert_eq!(started["message"], "service.started");
+    assert_eq!(started["service"], "ai-guard-gateway");
+    let address: SocketAddr = started["listen"].as_str().unwrap().parse().unwrap();
     assert!(address.ip().is_loopback());
     let response = reqwest::Client::builder()
         .no_proxy()
@@ -221,8 +227,8 @@ async fn assert_gateway_starts_without_provider_contact(mut fixture: GatewayFixt
         .unwrap()
         .unwrap();
     assert!(!output.status.success());
-    stderr.read_to_string(&mut diagnostic).await.unwrap();
-    diagnostic.push_str(&String::from_utf8_lossy(&output.stdout));
+    stdout.read_to_string(&mut diagnostic).await.unwrap();
+    diagnostic.push_str(&String::from_utf8_lossy(&output.stderr));
     assert_no_credentials(&diagnostic, &fixture.credentials);
     assert_no_provider_contact(&fixture.provider);
 }

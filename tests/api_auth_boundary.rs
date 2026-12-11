@@ -26,7 +26,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
-    process::{Child, ChildStderr, Command},
+    process::{Child, Command},
 };
 use tower::ServiceExt;
 
@@ -405,7 +405,7 @@ async fn health_stays_public_and_authenticated_identity_selects_tenant_and_role_
 
 struct GatewayChild {
     child: Child,
-    _stderr: BufReader<ChildStderr>,
+    _stderr: BufReader<tokio::process::ChildStdout>,
     address: SocketAddr,
 }
 
@@ -486,28 +486,34 @@ async fn start_gateway_child(directory: &tempfile::TempDir) -> GatewayChild {
         .arg("--policy")
         .arg(policy)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
-    let read = tokio::time::timeout(Duration::from_secs(15), stderr.read_line(&mut line))
+    let read = tokio::time::timeout(Duration::from_secs(15), stdout.read_line(&mut line))
         .await
         .expect("gateway child startup timed out")
         .unwrap();
     assert!(read > 0, "gateway child exited before readiness");
-    let address = line
-        .strip_prefix("Gateway ")
-        .and_then(|rest| rest.split_whitespace().next())
+    let address = serde_json::from_str::<serde_json::Value>(&line)
+        .ok()
+        .filter(|v| v.get("message").and_then(|m| m.as_str()) == Some("service.started"))
+        .and_then(|v| v.get("listen").and_then(|l| l.as_str()).map(str::to_owned))
+        .or_else(|| {
+            line.strip_prefix("Gateway ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .map(str::to_owned)
+        })
         .expect("gateway child did not report its listener address")
         .parse::<SocketAddr>()
         .unwrap();
     assert!(address.ip().is_loopback());
     GatewayChild {
         child,
-        _stderr: stderr,
+        _stderr: stdout,
         address,
     }
 }

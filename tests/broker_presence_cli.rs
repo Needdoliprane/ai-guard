@@ -441,8 +441,8 @@ impl OwnedControlHarness {
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .env("HOME", &root_path)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .kill_on_drop(true)
             .args([
                 "gateway",
@@ -462,36 +462,45 @@ impl OwnedControlHarness {
             ])
             .arg(&policy_file);
         let mut gateway_child = gw_cmd.spawn().context("spawn owned gateway")?;
-        let mut stderr = BufReader::new(
+        let mut stdout = BufReader::new(
             gateway_child
-                .stderr
+                .stdout
                 .take()
-                .context("gateway stderr missing")?,
+                .context("gateway stdout missing")?,
         );
         let gateway_addr: std::net::SocketAddr = timeout(Duration::from_secs(20), async {
-            let mut stderr_bytes = 0usize;
+            let mut stdout_bytes = 0usize;
             loop {
                 let mut line = String::new();
-                let n = stderr.read_line(&mut line).await?;
-                stderr_bytes = stderr_bytes.saturating_add(n);
-                ensure!(n > 0, "presence_diag phase=gateway_start outcome=early_exit stderr_bytes={stderr_bytes}");
+                let n = stdout.read_line(&mut line).await?;
+                stdout_bytes = stdout_bytes.saturating_add(n);
+                ensure!(n > 0, "presence_diag phase=gateway_start outcome=early_exit stdout_bytes={stdout_bytes}");
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
+                    && v.get("message").and_then(|m| m.as_str()) == Some("service.started")
+                    && let Some(addr_str) = v.get("listen").and_then(|l| l.as_str())
+                {
+                    let addr: std::net::SocketAddr = addr_str.parse().map_err(|_| {
+                        anyhow::anyhow!("presence_diag phase=gateway_start outcome=invalid_address stdout_bytes={stdout_bytes}")
+                    })?;
+                    return Ok::<_, anyhow::Error>(addr);
+                }
                 if let Some(rest) = line.strip_prefix("Gateway ") {
                     let addr: std::net::SocketAddr = rest
                         .split_whitespace()
                         .next()
-                        .ok_or_else(|| anyhow::anyhow!("presence_diag phase=gateway_start outcome=missing_address stderr_bytes={stderr_bytes}"))?
+                        .ok_or_else(|| anyhow::anyhow!("presence_diag phase=gateway_start outcome=missing_address stdout_bytes={stdout_bytes}"))?
                         .parse()
-                        .map_err(|_| anyhow::anyhow!("presence_diag phase=gateway_start outcome=invalid_address stderr_bytes={stderr_bytes}"))?;
+                        .map_err(|_| anyhow::anyhow!("presence_diag phase=gateway_start outcome=invalid_address stdout_bytes={stdout_bytes}"))?;
                     return Ok::<_, anyhow::Error>(addr);
                 }
             }
         })
         .await
-        .map_err(|_| anyhow::anyhow!("presence_diag phase=gateway_start outcome=timeout timeout_seconds=20 stderr_bytes=unknown"))??;
-        // Drain stderr in background so gateway never blocks on pipe writes.
+        .map_err(|_| anyhow::anyhow!("presence_diag phase=gateway_start outcome=timeout timeout_seconds=20 stdout_bytes=unknown"))??;
+        // Drain stdout in background so gateway never blocks on pipe writes.
         tokio::spawn(async move {
             let mut sink = String::new();
-            while stderr.read_line(&mut sink).await.unwrap_or(0) > 0 {
+            while stdout.read_line(&mut sink).await.unwrap_or(0) > 0 {
                 sink.clear();
             }
         });

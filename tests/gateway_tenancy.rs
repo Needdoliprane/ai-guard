@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    process::{Child, ChildStderr, Command},
+    process::{Child, ChildStdout, Command},
 };
 
 struct NativeInstallation {
@@ -25,7 +25,7 @@ struct NativeInstallation {
 
 struct Gateway {
     child: Child,
-    _stderr: BufReader<ChildStderr>,
+    _stdout: BufReader<ChildStdout>,
     base: String,
 }
 
@@ -79,6 +79,18 @@ async fn init_native(root: &Path, dir_name: &str, tenant_id: &str) -> NativeInst
 }
 
 async fn start_owned(installation: &NativeInstallation, root: &Path) -> Gateway {
+    let policy_copy = root.join("default-policy.json");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/default.json"),
+        &policy_copy,
+    )
+    .expect("copy default policy to local private dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&policy_copy, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600 copied policy");
+    }
     let mut child = Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
         .env_clear()
         .env("TMPDIR", root)
@@ -96,29 +108,35 @@ async fn start_owned(installation: &NativeInstallation, root: &Path) -> Gateway 
         .arg(&installation.manifest)
         .args(["--human-control-config-revision", &installation.revision])
         .arg("--policy")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/default.json"))
+        .arg(&policy_copy)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
-    let received = tokio::time::timeout(Duration::from_secs(15), stderr.read_line(&mut line))
+    let received = tokio::time::timeout(Duration::from_secs(15), stdout.read_line(&mut line))
         .await
         .unwrap()
         .unwrap();
     assert!(received > 0, "gateway did not report readiness");
-    let address = line
-        .strip_prefix("Gateway ")
-        .and_then(|line| line.split_whitespace().next())
+    let address = serde_json::from_str::<serde_json::Value>(&line)
+        .ok()
+        .filter(|v| v.get("message").and_then(|m| m.as_str()) == Some("service.started"))
+        .and_then(|v| v.get("listen").and_then(|l| l.as_str()).map(str::to_owned))
+        .or_else(|| {
+            line.strip_prefix("Gateway ")
+                .and_then(|line| line.split_whitespace().next())
+                .map(str::to_owned)
+        })
         .unwrap_or_else(|| panic!("gateway did not start successfully: {line}"));
     let address: std::net::SocketAddr = address.parse().unwrap();
     assert!(address.ip().is_loopback());
     Gateway {
         child,
-        _stderr: stderr,
+        _stdout: stdout,
         base: format!("http://{address}"),
     }
 }

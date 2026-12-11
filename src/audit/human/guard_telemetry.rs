@@ -207,12 +207,20 @@ fn percentile_ms(samples_us: &mut [u64], pct: f64) -> Option<f64> {
     Some((ms * 10.0).round() / 10.0)
 }
 
-fn truncate_chars(raw: &str, max_chars: usize) -> String {
-    if raw.chars().count() <= max_chars {
-        raw.to_owned()
-    } else {
-        raw.chars().take(max_chars).collect()
+/// Truncate `raw` so its UTF-16 code-unit length (matching JS `string.length` in
+/// `front/src/guard-telemetry-model.ts`) never exceeds `max_utf16_units` (`AUD-GUARD-007`).
+fn truncate_chars(raw: &str, max_utf16_units: usize) -> String {
+    let mut out = String::new();
+    let mut used_units = 0usize;
+    for ch in raw.chars() {
+        let u = ch.len_utf16();
+        if used_units + u > max_utf16_units {
+            break;
+        }
+        out.push(ch);
+        used_units += u;
     }
+    out
 }
 
 fn friendly_actor_label(raw: &str) -> String {

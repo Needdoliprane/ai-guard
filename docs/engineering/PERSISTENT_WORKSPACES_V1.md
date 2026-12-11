@@ -15,7 +15,7 @@ In addition to ephemeral one-shot sandboxes, Mode 2 AIFM (`--aifm-config`) suppo
 4. **Hardened Docker & Kubernetes**:
    - Docker: `--pull=never`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--user 1000:1000`, `--pids-limit`, `--memory`, `--cpus`, `--tmpfs /tmp:rw,noexec,nosuid,size=128m`, verified `Internal == true` network, dedicated volume `aig-pw-<tenant8>-<ws8>`.
    - Kubernetes: `ReadWriteOncePod` PVC, Pod PSS `restricted`, qualified `RuntimeClass` (`gvisor` or `kata*`), `automountServiceAccountToken: false`, strict `NetworkPolicy` (Ingress ONLY `ai-guard/gateway -> unleash-web`; Egress ONLY `gateway:8443` + `ovpt-aifm:8443` + DNS `53`).
-5. **Single-use `ui-ticket` -> Cryptographically bound cookie**: tickets are stored only as `SHA-256(ticket)` in `aifm_control.sqlite`, consumed atomically inside `BEGIN IMMEDIATE`, and exchanged into `__Host-aiguard_ws_ui` (`Path=/; Secure; HttpOnly; SameSite=Lax`) bound to `(tenant_id, owner_principal_id, workspace_id, generation)`.
+5. **Single-use `ui-ticket` -> Cryptographically bound cookie**: tickets are stored only as `SHA-256(ticket)` in `aifm_control.sqlite`, consumed atomically inside `BEGIN IMMEDIATE`, and exchanged via `POST /_auth/exchange` into `__Secure-aiguard_ws_ui` (`Path=/ui-proxy/workspaces/{workspace_id}; Secure; HttpOnly; SameSite=Strict`) bound to `(tenant_id, owner_principal_id, workspace_id, generation)`. Optional `ui_proxy_origin` isolates workspace UI traffic onto a dedicated origin distinct from the admin dashboard origin.
 6. **Live Kill-Switch & Pause tear-down**: `pause`, `kill`, `DELETE`, and tenant-wide GuardPort `/v1/revocations` immediately revoke SQLite UI sessions and push on broadcast channels (`AifmService::subscribe_workspace_ui_revocations` + `KillSwitchCoordinator::subscribe`) to close active WebSockets (`CloseCode::Policy 1008`) and SSE streams instantaneously.
 7. **Audit before effect**: every lifecycle transition (`created`, `started`, `paused`, `checkpointed`, `ui_ticket_issued`, `ui_session_started`, `killed`) appends a redacted hash-chained event to `aifm_audit_events` before committing state.
 8. **Mode 1 Standalone untouched**: when `--aifm-config` is omitted (`state.aifm == None`), `/api/v1/installations/*` and `/ui-proxy/workspaces/*` return opaque `404 Not Found`.
@@ -71,14 +71,14 @@ All Mode 2 routes require `AifmAuthenticated` (Bearer + pinned mTLS identity whe
 
 ## 3. Zero-Trust Web UI Proxy (`/ui-proxy/workspaces/{workspace_id}/*`)
 
-### 3.1 Ticket Exchange
+### 3.1 Ticket Exchange (POST-only, Anti-Login-CSRF & Origin Isolation)
 
-- `GET /ui-proxy/workspaces/{workspace_id}/_auth/exchange?ticket=<opaque>`
-  - Allowed as cross-site top-level navigation (for Hector 1-click launch, Mandat 44).
-  - Consumes `ticket` atomically once, sets `Set-Cookie: __Host-aiguard_ws_ui=<token>; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=28800`, and responds `303 See Other` -> `/ui-proxy/workspaces/{workspace_id}/`.
-- `POST /ui-proxy/workspaces/{workspace_id}/_auth/exchange` with `{ "ticket": "<opaque>" }`
-  - Same atomic consumption + `Set-Cookie`, responds `200 OK` JSON.
-- Replay or expiration -> `401 Unauthorized`. Wrong `workspace_id` or paused/killed workspace -> `403 Forbidden`.
+- `POST /ui-proxy/workspaces/{workspace_id}/_auth/exchange` with JSON body `{ "ticket": "<opaque>" }`
+  - `GET /_auth/exchange` is explicitly refused (`405 Method Not Allowed`) to prevent cross-site GET login-CSRF and ticket leakage in URLs/referrers/logs.
+  - Enforces exact browser `Origin` + `Sec-Fetch-Site: same-origin` against `ui_proxy_origin` (when configured in `AifmConfigV1`, isolating workspaces from the admin origin and rejecting workspace `Host` on `/auth/*` and `/api/v1/human/*`) or the configured gateway `oidc.web_origin`.
+  - Consumes `ticket` atomically once, sets `Set-Cookie: __Secure-aiguard_ws_ui=<token>; Path=/ui-proxy/workspaces/{workspace_id}; Secure; HttpOnly; SameSite=Strict; Max-Age=28800`, and responds `200 OK` JSON.
+- Replay or expiration -> `401 Unauthorized`. Wrong `workspace_id`, origin mismatch, or paused/killed workspace -> `403 Forbidden`.
+- WebSocket upgrades (`Sec-Fetch-Mode: websocket`) require the same exact `Origin` and `Sec-Fetch-Site: same-origin` (anti-CSWSH).
 
 ### 3.2 Signed Identity Headers for `unleash-web` (Mandat 42 Verification Spec)
 

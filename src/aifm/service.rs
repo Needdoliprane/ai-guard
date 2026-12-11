@@ -208,6 +208,10 @@ pub struct AifmConfigV1 {
     /// Optional AUD-GUARD-005 server-side authoritative egress policy.
     #[serde(default)]
     pub egress_policy: Option<AifmServerEgressPolicyV1>,
+    /// Optional dedicated isolated browser origin (e.g. `https://ws.ai-guard.example`)
+    /// strictly separating `/ui-proxy/workspaces/*` from the admin/OIDC origin (PISTE-GUARD-04).
+    #[serde(default)]
+    pub ui_proxy_origin: Option<String>,
 }
 
 impl AifmConfigV1 {
@@ -302,8 +306,48 @@ impl AifmConfigV1 {
         if let Some(ep) = &self.egress_policy {
             ep.validate()?;
         }
+        if let Some(origin) = &self.ui_proxy_origin {
+            validate_ui_proxy_origin(origin)?;
+        }
         Ok(())
     }
+}
+
+pub(crate) fn validate_ui_proxy_origin(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| anyhow::anyhow!("invalid ui_proxy_origin: must be a valid http(s) origin"))?;
+    ensure!(
+        matches!(parsed.scheme(), "http" | "https"),
+        "invalid ui_proxy_origin: scheme must be http or https"
+    );
+    ensure!(
+        parsed.username().is_empty() && parsed.password().is_none(),
+        "invalid ui_proxy_origin: userinfo is forbidden"
+    );
+    ensure!(
+        parsed.path() == "/" && parsed.query().is_none() && parsed.fragment().is_none(),
+        "invalid ui_proxy_origin: must not contain a path, query, or fragment"
+    );
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid ui_proxy_origin: missing host"))?;
+    if parsed.scheme() == "http" {
+        let is_loopback = host == "localhost"
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        ensure!(
+            is_loopback,
+            "invalid ui_proxy_origin: non-loopback origin must use https"
+        );
+    }
+    let normalized = parsed.origin().ascii_serialization();
+    ensure!(
+        trimmed.trim_end_matches('/') == normalized,
+        "invalid ui_proxy_origin: must be canonical scheme://host[:port]"
+    );
+    Ok(normalized)
 }
 
 struct CachedK8sObservation {
@@ -497,6 +541,7 @@ pub struct AifmService {
     k8s_read_cache: Mutex<HashMap<String, CachedK8sObservation>>,
     warm_pool: std::sync::OnceLock<Arc<WarmPoolManager>>,
     egress_policy: std::sync::OnceLock<AifmServerEgressPolicyV1>,
+    ui_proxy_origin: std::sync::OnceLock<String>,
     state_dir: PathBuf,
     persistent_workspace_backend: std::sync::OnceLock<Arc<dyn PersistentWorkspaceBackend>>,
     workspace_ui_revocations: tokio::sync::broadcast::Sender<(Uuid, u64)>,
@@ -569,6 +614,9 @@ impl AifmService {
         }
         if let Some(ep_cfg) = config.egress_policy {
             service.attach_egress_policy(ep_cfg)?;
+        }
+        if let Some(origin) = config.ui_proxy_origin {
+            service.attach_ui_proxy_origin(origin)?;
         }
         Ok((service, policy_handle, redactor))
     }
@@ -765,6 +813,7 @@ impl AifmService {
             k8s_read_cache: Mutex::new(HashMap::new()),
             warm_pool: std::sync::OnceLock::new(),
             egress_policy: std::sync::OnceLock::new(),
+            ui_proxy_origin: std::sync::OnceLock::new(),
             state_dir: state_dir.to_path_buf(),
             persistent_workspace_backend: std::sync::OnceLock::new(),
             workspace_ui_revocations: tokio::sync::broadcast::channel(256).0,
@@ -780,6 +829,20 @@ impl AifmService {
         self.egress_policy
             .set(policy)
             .map_err(|_| anyhow::anyhow!("AIFM server egress policy already attached"))
+    }
+
+    /// Attach a dedicated isolated browser origin for `/ui-proxy/workspaces/*` (PISTE-GUARD-04).
+    /// Fails closed if already attached or invalid.
+    pub fn attach_ui_proxy_origin(&self, origin: impl AsRef<str>) -> Result<()> {
+        let normalized = validate_ui_proxy_origin(origin.as_ref())?;
+        self.ui_proxy_origin
+            .set(normalized)
+            .map_err(|_| anyhow::anyhow!("AIFM ui_proxy_origin already attached"))
+    }
+
+    /// Return the configured dedicated `/ui-proxy/*` origin, if set.
+    pub fn ui_proxy_origin(&self) -> Option<&str> {
+        self.ui_proxy_origin.get().map(String::as_str)
     }
 
     /// Attach a durable or in-memory `WarmPoolManager` to this Mode 2 AIFM service

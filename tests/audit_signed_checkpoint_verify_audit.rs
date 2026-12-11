@@ -181,8 +181,8 @@ fn start_gateway_command(mut command: Command) -> Gateway {
         .args(["--listen", "127.0.0.1:0"])
         .arg("--policy")
         .arg(&policy)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .expect("spawn the gateway");
     // Own the child before any startup assertion: a timeout or malformed
@@ -193,12 +193,12 @@ fn start_gateway_command(mut command: Command) -> Gateway {
         stopped: false,
         _policy_dir: policy_dir,
     };
-    // The first line of standard error announces the bound address; the rest
+    // The startup NDJSON line on stdout announces the bound address; the rest
     // is drained so that the child never blocks on a full pipe.
-    let stderr = BufReader::new(gateway.child.stderr.take().unwrap());
+    let stdout = BufReader::new(gateway.child.stdout.take().unwrap());
     let (announce, announced) = mpsc::channel();
     std::thread::spawn(move || {
-        for line in stderr.lines().map_while(Result::ok) {
+        for line in stdout.lines().map_while(Result::ok) {
             let _ = announce.send(line);
         }
     });
@@ -207,6 +207,14 @@ fn start_gateway_command(mut command: Command) -> Gateway {
         let line = announced
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("the gateway announces its address");
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
+            && v.get("message").and_then(|m| m.as_str()) == Some("service.started")
+            && let Some(address) = v.get("listen").and_then(|l| l.as_str())
+        {
+            break address
+                .parse::<SocketAddr>()
+                .expect("a gateway socket address");
+        }
         if let Some(address) = line
             .strip_prefix("Gateway ")
             .and_then(|rest| rest.split_whitespace().next())

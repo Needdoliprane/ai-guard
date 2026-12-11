@@ -28,9 +28,9 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{Path, Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{any, get},
+    routing::{any, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use futures_util::{SinkExt, StreamExt};
@@ -157,8 +157,9 @@ pub(super) const UI_PROXY_ROOT_TEMPLATE: &str = "/ui-proxy/workspaces/{workspace
 pub(super) const UI_PROXY_WILDCARD_TEMPLATE: &str = "/ui-proxy/workspaces/{workspace_id}/{*rest}";
 
 /// Strict CSP scoped specifically to `/ui-proxy/workspaces/{workspace_id}/*` so `unleash-web`
-/// works (WebSockets, SSE, styles) without relaxing the global gateway/dashboard CSP.
-pub(super) const UI_PROXY_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'";
+/// works (WebSockets, SSE, styles) without relaxing the global gateway/dashboard CSP
+/// (PISTE-GUARD-04: `frame-ancestors 'none'`, `base-uri 'none'`, `form-action 'self'`).
+pub(super) const UI_PROXY_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 const MAX_EXCHANGE_BODY_BYTES: usize = 4 * 1024;
 const MAX_PROXY_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -173,10 +174,9 @@ struct ExchangeTicketBody {
 
 pub(super) fn routes() -> Router<GatewayState> {
     Router::new()
-        .route(
-            UI_PROXY_EXCHANGE_TEMPLATE,
-            get(exchange_ticket_get).post(exchange_ticket_post),
-        )
+        // PISTE-GUARD-04: ticket exchange is strictly POST-only (no GET query-string ticket,
+        // no cross-site GET login-CSRF exemption).
+        .route(UI_PROXY_EXCHANGE_TEMPLATE, post(exchange_ticket_post))
         .route(UI_PROXY_ROOT_TEMPLATE, any(proxy_workspace_root))
         .route(UI_PROXY_WILDCARD_TEMPLATE, any(proxy_workspace_subpath))
 }
@@ -191,12 +191,6 @@ pub(super) fn is_ui_proxy_template(template: &str) -> bool {
 pub(super) fn is_ui_proxy_path(path: &str) -> bool {
     path.strip_prefix(UI_PROXY_PATH_PREFIX)
         .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
-}
-
-pub(super) fn is_ui_proxy_exchange_navigation(method: &Method, path: &str) -> bool {
-    *method == Method::GET
-        && path.starts_with("/ui-proxy/workspaces/")
-        && path.ends_with("/_auth/exchange")
 }
 
 fn parse_workspace_id(raw: &str) -> Option<Uuid> {
@@ -251,35 +245,21 @@ fn apply_ui_proxy_security_headers(response: &mut Response) {
     );
     headers.insert(
         HeaderName::from_static("x-frame-options"),
-        HeaderValue::from_static("SAMEORIGIN"),
+        HeaderValue::from_static("DENY"),
     );
     if !headers.contains_key(header::CACHE_CONTROL) {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
 }
 
-fn build_session_cookie_header(session_token: &str) -> Option<HeaderValue> {
+/// Strictly workspace-scoped session cookie (`PISTE-GUARD-04`):
+/// `Path=/ui-proxy/workspaces/{workspace_id}; Secure; HttpOnly; SameSite=Strict`.
+/// Never transmitted to `/auth/oidc/*`, `/api/v1/human/*`, or sibling workspaces.
+fn build_session_cookie_header(workspace_id: Uuid, session_token: &str) -> Option<HeaderValue> {
     let raw = format!(
-        "{UI_PROXY_COOKIE_NAME}={session_token}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=28800"
+        "{UI_PROXY_COOKIE_NAME}={session_token}; Path={UI_PROXY_PATH_PREFIX}/{workspace_id}; Secure; HttpOnly; SameSite=Strict; Max-Age=28800"
     );
     HeaderValue::from_str(&raw).ok()
-}
-
-fn extract_ticket_from_query(query: Option<&str>) -> Option<String> {
-    let q = query?;
-    let mut ticket: Option<String> = None;
-    for pair in q.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = pair.split_once('=')?;
-        if k == "ticket" && ticket.is_none() && !v.is_empty() && v.len() <= 256 {
-            ticket = Some(v.to_owned());
-        } else {
-            return None;
-        }
-    }
-    ticket
 }
 
 fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
@@ -300,48 +280,6 @@ fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
         }
     }
     None
-}
-
-async fn exchange_ticket_get(
-    State(state): State<GatewayState>,
-    Path(workspace_raw): Path<String>,
-    request: Request,
-) -> Response {
-    let Some(service) = state.aifm.as_ref().cloned() else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let Some(workspace_id) = parse_workspace_id(&workspace_raw) else {
-        return invalid_workspace_id_response();
-    };
-    let Some(ticket) = extract_ticket_from_query(request.uri().query()) else {
-        return access_error_response(UiProxyAccessError::Unauthorized("missing_ticket"));
-    };
-    let ks = std::sync::Arc::clone(state.kill_switch());
-    let result = tokio::task::spawn_blocking(move || {
-        service.exchange_persistent_workspace_ui_ticket(workspace_id, &ticket, &ks)
-    })
-    .await;
-    let (raw_session, _verified) = match result {
-        Ok(Ok(ok)) => ok,
-        Ok(Err(err)) => return access_error_response(err),
-        Err(_) => return access_error_response(UiProxyAccessError::Unavailable("worker_failed")),
-    };
-    let Some(cookie) = build_session_cookie_header(&raw_session) else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let location = format!("{UI_PROXY_PATH_PREFIX}/{workspace_id}/");
-    let Ok(loc_val) = HeaderValue::from_str(&location) else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let mut resp = Response::builder()
-        .status(StatusCode::SEE_OTHER)
-        .header(header::LOCATION, loc_val)
-        .header(header::SET_COOKIE, cookie)
-        .header(header::CACHE_CONTROL, "no-store")
-        .body(Body::empty())
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    apply_ui_proxy_security_headers(&mut resp);
-    resp
 }
 
 async fn exchange_ticket_post(
@@ -379,7 +317,7 @@ async fn exchange_ticket_post(
         Ok(Err(err)) => return access_error_response(err),
         Err(_) => return access_error_response(UiProxyAccessError::Unavailable("worker_failed")),
     };
-    let Some(cookie) = build_session_cookie_header(&raw_session) else {
+    let Some(cookie) = build_session_cookie_header(workspace_id, &raw_session) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let mut resp = (

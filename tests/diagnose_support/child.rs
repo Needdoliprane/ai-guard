@@ -227,10 +227,23 @@ pub fn gateway_hold(command: Command, directory: &Path) -> Result<RunningGateway
 
 fn gateway_wait(mut command: Command, directory: &Path) -> Result<RunningGateway, GatewayStart> {
     isolated(&mut command, directory);
-    command.stdout(Stdio::null());
+    command.stdout(Stdio::piped());
     let mut child = Owned(command.spawn().expect("spawn the test's own gateway"));
+    let stdout = child.0.stdout.take().unwrap();
     let stderr = child.0.stderr.take().unwrap();
     let (sender, receiver) = mpsc::channel();
+    let sender_stdout = sender.clone();
+    let _stdout_reader = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if line.contains("\"message\":\"service.started\"")
+                || line.contains("owned human sources")
+            {
+                let _ = sender_stdout.send(());
+                break;
+            }
+        }
+    });
     let reader = thread::spawn(move || {
         let mut captured = String::new();
         let mut listening = false;

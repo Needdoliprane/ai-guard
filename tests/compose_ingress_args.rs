@@ -209,25 +209,35 @@ async fn spawn_and_stop_relay(args: &[String], expected_banner_prefix: &str) -> 
     let mut child = Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(10), stderr.read_line(&mut line))
+    tokio::time::timeout(Duration::from_secs(10), stdout.read_line(&mut line))
         .await
         .expect("timed out waiting for relay startup banner")
         .unwrap();
-    assert!(
-        line.starts_with(expected_banner_prefix),
-        "unexpected banner for {args:?}: {line}"
+    let started: serde_json::Value =
+        serde_json::from_str(&line).expect("relay startup NDJSON line");
+    assert_eq!(started["message"], "service.started");
+    let expected_service = match expected_banner_prefix {
+        "Ingress " => "ai-guard-ingress",
+        "HTTP relay " => "ai-guard-http-relay",
+        other => panic!("unexpected banner prefix: {other}"),
+    };
+    assert_eq!(
+        started["service"], expected_service,
+        "unexpected service for {args:?}: {line}"
     );
-    let addr = line
-        .split_whitespace()
-        .find_map(|token| token.parse::<SocketAddr>().ok())
-        .expect("banner must include bound SocketAddr");
+    let addr = started
+        .get("listen")
+        .or_else(|| started.get("gateway_listen"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .expect("startup JSON must include bound SocketAddr");
     let pid = i32::try_from(child.id().unwrap()).unwrap();
     // SAFETY: pid identifies this test's unreaped child process before child.wait().
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
@@ -435,7 +445,10 @@ async fn all_deploy_compose_relays_match_binary_contract_and_ingress_control_sep
         }
     }
 
-    assert_eq!(ingress_count, 4, "expected 4 control ingress services");
+    assert_eq!(
+        ingress_count, 5,
+        "expected 5 control ingress services (docker/podman base, sso, ovtp-sso)"
+    );
     assert_eq!(
         http_relay_count, 2,
         "expected 2 http-relay services (keycloak-demo and local-ai)"
@@ -466,21 +479,20 @@ async fn http_relay_binary_forwards_http_without_mounting_control_route() {
             &upstream_origin,
         ])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(10), stderr.read_line(&mut line))
+    tokio::time::timeout(Duration::from_secs(10), stdout.read_line(&mut line))
         .await
         .unwrap()
         .unwrap();
-    let addr = line
-        .split_whitespace()
-        .find_map(|token| token.parse::<SocketAddr>().ok())
-        .unwrap();
+    let started: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(started["message"], "service.started");
+    let addr: SocketAddr = started["listen"].as_str().unwrap().parse().unwrap();
 
     let http = reqwest::Client::builder()
         .no_proxy()
