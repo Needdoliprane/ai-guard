@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowRightLeft,
   Camera,
   CheckCircle2,
   ChevronDown,
@@ -11,7 +12,9 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Search,
   Send,
+  ShieldCheck,
   Sparkles,
   Square,
   Terminal,
@@ -128,6 +131,7 @@ export function SessionsView({
   refreshSignal,
   autoOpenWizard = false,
   onClearAutoOpenWizard,
+  onSwitchContexts,
 }: {
   api: HumanApiClient;
   context: HumanContext;
@@ -136,6 +140,7 @@ export function SessionsView({
   refreshSignal: number;
   autoOpenWizard?: boolean;
   onClearAutoOpenWizard?: () => void;
+  onSwitchContexts?: () => void;
 }) {
   const { t, locale } = useI18n();
   const toast = useToast();
@@ -156,6 +161,7 @@ export function SessionsView({
   const [psInspectRecord, setPsInspectRecord] = useState<PersistentSessionRecordV1 | null>(null);
   const [psRevokeTarget, setPsRevokeTarget] = useState<PersistentSessionRecordV1 | null>(null);
   const [psRevokeReason, setPsRevokeReason] = useState("");
+  const [psSearch, setPsSearch] = useState("");
 
   // Targets & Nominative Launch Journey state
   const [targets, setTargets] = useState<SessionLaunchTarget[]>([]);
@@ -484,6 +490,19 @@ export function SessionsView({
     [persistentSessions, psSelectedId],
   );
 
+  const filteredPersistentSessions = useMemo(() => {
+    const q = psSearch.trim().toLowerCase();
+    return persistentSessions
+      .map((ps, idx) => ({ ps, idx }))
+      .filter(({ ps, idx }) => {
+        if (!q) return true;
+        const stateLabel = humanPersistentSessionState(ps.state, locale);
+        return `#${idx + 1} ${ps.image_ref} ${ps.state} ${stateLabel} ${ps.session_id}`
+          .toLowerCase()
+          .includes(q);
+      });
+  }, [locale, persistentSessions, psSearch]);
+
   return (
     <div className="space-y-6" data-testid="sessions-view">
       <div className="flex flex-wrap items-end justify-between gap-4">
@@ -549,7 +568,35 @@ export function SessionsView({
               />
             ) : (
               <div className="space-y-3">
-                {persistentSessions.map((ps, idx) => {
+                {persistentSessions.length >= 2 ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="relative w-full sm:w-72">
+                      <Search
+                        className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--ink-muted)]"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="search"
+                        value={psSearch}
+                        onChange={(e) => setPsSearch(e.target.value)}
+                        data-testid="ps-search-input"
+                        placeholder={
+                          locale === "fr"
+                            ? "Filtrer par image, statut ou numéro…"
+                            : "Filter by image, state, or number…"
+                        }
+                        aria-label={locale === "fr" ? "Filtrer les sessions isolées" : "Filter isolated sessions"}
+                        className="h-8 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] pl-8 pr-3 text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)]"
+                      />
+                    </div>
+                    <span className="text-xs text-[var(--ink-muted)] tabular-nums">
+                      {filteredPersistentSessions.length} / {persistentSessions.length}{" "}
+                      {locale === "fr" ? "sessions" : "sessions"}
+                    </span>
+                  </div>
+                ) : null}
+
+                {filteredPersistentSessions.map(({ ps, idx }) => {
                   const busy = psBusyId === ps.session_id;
                   const active = ps.state === "running" || ps.state === "detached";
                   const selected = ps.session_id === psSelectedId;
@@ -558,7 +605,7 @@ export function SessionsView({
                       key={ps.session_id}
                       data-testid="persistent-session-card"
                       className={cn(
-                        "rounded-xl border p-4 space-y-3 transition-colors",
+                        "ag-cv-auto rounded-xl border p-4 space-y-3 transition-colors",
                         selected
                           ? "border-[var(--primary)] bg-[var(--surface)]"
                           : "border-[var(--border)] bg-[var(--bg-subtle)]/40",
@@ -800,6 +847,13 @@ export function SessionsView({
                   options={targetOptions}
                   dataTestId="session-target-combobox"
                 />
+                {context.mode === "administration" && targets.length === 0 ? (
+                  <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
+                    {locale === "fr"
+                      ? "Le lancement nominatif s’effectue depuis votre espace personnel."
+                      : "Nominative launches are performed from your personal workspace."}
+                  </p>
+                ) : null}
               </div>
 
               {selectedTarget?.conversation ? (
@@ -977,11 +1031,82 @@ export function SessionsView({
             {sessionsLoading ? (
               <p className="text-xs text-[var(--ink-muted)]">{t("loading")}</p>
             ) : sessions.length === 0 ? (
-              <EmptyState
-                icon={<Terminal className="h-6 w-6" />}
-                title={t("noSessionsTitle")}
-                description={t("noSessionsDesc")}
-              />
+              <div className="space-y-4" data-testid="sessions-empty-guide">
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/60 p-4 space-y-3">
+                  <div className="flex items-start gap-3">
+                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--surface)] border border-[var(--border)] text-[var(--ink-secondary)]">
+                      <Terminal className="h-4 w-4" aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0 space-y-1">
+                      <h3 className="text-sm font-semibold text-[var(--ink)]">{t("noSessionsTitle")}</h3>
+                      <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">{t("noSessionsDesc")}</p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {context.mode === "administration" && onSwitchContexts ? (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        data-testid="sessions-switch-personal-btn"
+                        onClick={onSwitchContexts}
+                      >
+                        <ArrowRightLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>
+                          {locale === "fr" ? "Basculer vers l’espace Personnel" : "Switch to Personal workspace"}
+                        </span>
+                      </Button>
+                    ) : null}
+                    {persistentEnabled && offers.prepare ? (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        data-testid="sessions-empty-ps-wizard-btn"
+                        onClick={() => setPsWizardOpen(true)}
+                      >
+                        <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{t("newPersistentSession")}</span>
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  {[
+                    {
+                      title: locale === "fr" ? "1. Cible vérifiée" : "1. Verified target",
+                      desc:
+                        locale === "fr"
+                          ? "L’intention est vérifiée et signée dans le journal avant tout démarrage."
+                          : "Intent is verified and signed in the audit log before any start.",
+                    },
+                    {
+                      title: locale === "fr" ? "2. Confinement strict" : "2. Strict confinement",
+                      desc:
+                        locale === "fr"
+                          ? "Aucun secret hôte exposé et accès réseau filtré par défaut."
+                          : "No host secrets exposed and default-deny network filtering.",
+                    },
+                    {
+                      title: locale === "fr" ? "3. Arrêt immédiat" : "3. Instant stop",
+                      desc:
+                        locale === "fr"
+                          ? "Suivi étape par étape des consignes et bouton d’arrêt d’urgence dédié."
+                          : "Step-by-step delivery tracking and dedicated emergency stop button.",
+                    },
+                  ].map((item) => (
+                    <div
+                      key={item.title}
+                      className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 space-y-1"
+                    >
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--ink)]">
+                        <ShieldCheck className="h-3.5 w-3.5 text-[var(--emerald-solid)] shrink-0" aria-hidden="true" />
+                        <span>{item.title}</span>
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-[var(--ink-muted)]">{item.desc}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
             ) : (
               <div className="space-y-4">
                 <div className="flex flex-wrap gap-2">

@@ -15,6 +15,9 @@
     "typecheck:e2e": "tsc -p tsconfig.e2e.json --noEmit",
     "test:e2e:live": "playwright test --config=playwright.config.ts",
     "test:e2e:demos": "node node_modules/playwright/cli.js test --config=playwright.demos.config.ts",
+    "demos:reset-seed": "node e2e/demos/reset-and-seed.mjs",
+    "demos:index": "node e2e/demos/generate-index.mjs",
+    "demos:full": "node e2e/demos/reset-and-seed.mjs && npm run test:e2e:demos && node e2e/demos/generate-index.mjs",
     "test:browser": "node tests/browser_owned_snapshot.mjs",
     "test:browser:oidc-native": "node tests/browser_oidc_native_live.mjs"
   },

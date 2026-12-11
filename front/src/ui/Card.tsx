@@ -4,12 +4,15 @@ import { cn } from "./cn.ts";
 export function Card({
   className,
   children,
+  "data-testid": dataTestId,
 }: {
   className?: string;
   children: ReactNode;
+  "data-testid"?: string;
 }) {
   return (
     <section
+      data-testid={dataTestId}
       className={cn(
         "rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-sm)]",
         className,

@@ -32,10 +32,14 @@ export function ApprovalsView({
   api,
   refreshSignal,
   onCountChange,
+  onOpenSimulator,
+  onNavigate,
 }: {
   api: HumanApiClient;
   refreshSignal: number;
   onCountChange?: (count: number) => void;
+  onOpenSimulator?: () => void;
+  onNavigate?: (view: string) => void;
 }) {
   const { t, locale } = useI18n();
   const toast = useToast();
@@ -151,11 +155,66 @@ export function ApprovalsView({
       ) : null}
 
       {!loading && !endpointPending && !error && items.length === 0 ? (
-        <EmptyState
-          icon={<ShieldCheck className="h-6 w-6 text-[var(--emerald-solid)]" />}
-          title={t("noApprovalsTitle")}
-          description={t("noApprovalsDesc")}
-        />
+        <div className="space-y-6">
+          <EmptyState
+            icon={<ShieldCheck className="h-6 w-6 text-[var(--emerald-solid)]" />}
+            title={t("noApprovalsTitle")}
+            description={t("noApprovalsDesc")}
+            action={
+              <div className="flex flex-wrap items-center justify-center gap-2.5">
+                {onOpenSimulator ? (
+                  <Button variant="accent" size="sm" onClick={onOpenSimulator} data-testid="approvals-empty-sim-btn">
+                    {locale === "fr" ? "Tester une action sensible" : "Simulate a sensitive action"}
+                  </Button>
+                ) : null}
+                {onNavigate ? (
+                  <Button variant="secondary" size="sm" onClick={() => onNavigate("egress")}>
+                    {locale === "fr" ? "Configurer l’accès réseau" : "Configure network access"}
+                  </Button>
+                ) : null}
+              </div>
+            }
+          />
+
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+            {[
+              {
+                step: "01",
+                title: locale === "fr" ? "Interception avant effet" : "Pre-effect interception",
+                body:
+                  locale === "fr"
+                    ? "Toute commande critique, sortie réseau non listée ou action jugée sensible par le moteur de décision met la session en pause."
+                    : "Any critical command, unlisted network egress, or sensitive action flagged by the decision engine pauses execution cleanly.",
+              },
+              {
+                step: "02",
+                title: locale === "fr" ? "Décision nominative auditée" : "Audited human decision",
+                body:
+                  locale === "fr"
+                    ? "Un opérateur autorisé relit le contexte sans JSON brut, saisit un motif explicite et valide ou refuse avant tout effet."
+                    : "An authorized operator reviews the structured context without raw JSON, records a reason, and approves or denies before effect.",
+              },
+              {
+                step: "03",
+                title: locale === "fr" ? "Consommation unique & traçabilité" : "Single-use resume & traceability",
+                body:
+                  locale === "fr"
+                    ? "Chaque approbation est liée à son empreinte canonique, valable une seule fois et immédiatement annulable en cas d’arrêt d’urgence."
+                    : "Every approval is bound to its canonical digest, single-use only, and immediately invalidated on emergency stop.",
+              },
+            ].map((card) => (
+              <Card key={card.step} className="p-5 space-y-2">
+                <div className="flex items-center gap-2">
+                  <span className="inline-flex h-6 w-6 items-center justify-center rounded-lg bg-[var(--accent)] text-[11px] font-bold text-[var(--accent-ink)]">
+                    {card.step}
+                  </span>
+                  <h2 className="text-sm font-semibold text-[var(--ink)]">{card.title}</h2>
+                </div>
+                <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">{card.body}</p>
+              </Card>
+            ))}
+          </div>
+        </div>
       ) : null}
 
       {!loading && pendingItems.length > 0 ? (

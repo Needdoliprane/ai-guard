@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Box, Cpu, Layers, Search, Server } from "lucide-react";
+import { ArrowRight, Box, Cpu, Layers, Search, Server, ShieldCheck } from "lucide-react";
 import type { HumanApiClient } from "../human-api.ts";
 import { HumanSuperseded } from "../human-api.ts";
 import type { HumanBroker, HumanContext, HumanResource, HumanWorker, Principal } from "../human-model.ts";
@@ -52,11 +52,13 @@ export function SupervisionView({
   context,
   principal,
   refreshSignal,
+  onNavigate,
 }: {
   api: HumanApiClient;
   context: HumanContext;
   principal: Principal;
   refreshSignal: number;
+  onNavigate?: (view: string) => void;
 }) {
   const { t, locale } = useI18n();
   const canWorkers = can(context, "workers_read");
@@ -255,7 +257,61 @@ export function SupervisionView({
         {!loading && canWorkers ? (
           <Tabs.Content value="workers">
             {filteredWorkers.length === 0 ? (
-              <EmptyState icon={<Cpu className="h-6 w-6" />} title={t("noWorkersTitle")} description={t("noWorkersDesc")} />
+              <div className="space-y-4">
+                <EmptyState
+                  icon={<Cpu className="h-6 w-6" />}
+                  title={t("noWorkersTitle")}
+                  description={t("noWorkersDesc")}
+                  action={
+                    !term && onNavigate ? (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        data-testid="supervision-goto-sessions"
+                        onClick={() => onNavigate("sessions")}
+                      >
+                        <span>{locale === "fr" ? "Ouvrir Sessions & Workers" : "Open Sessions & Workers"}</span>
+                        <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                      </Button>
+                    ) : undefined
+                  }
+                />
+                {!term ? (
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-3" data-testid="supervision-posture-guide">
+                    {[
+                      {
+                        title: locale === "fr" ? "1. Isolation par conteneur" : "1. Container isolation",
+                        desc:
+                          locale === "fr"
+                            ? "Chaque worker démarre sans privilège, sans secret hôte et sur un espace de travail dédié."
+                            : "Each worker starts unprivileged, without host secrets, on an isolated workspace.",
+                      },
+                      {
+                        title: locale === "fr" ? "2. Quotas CPU / RAM / PID" : "2. CPU / RAM / PID quotas",
+                        desc:
+                          locale === "fr"
+                            ? "Les plafonds d’exécution sont appliqués au démarrage et mesurés en continu dans cette vue."
+                            : "Execution ceilings are enforced at launch and continuously measured in this view.",
+                      },
+                      {
+                        title: locale === "fr" ? "3. Arrêt d’urgence garanti" : "3. Guaranteed emergency stop",
+                        desc:
+                          locale === "fr"
+                            ? "Une révocation opérateur stoppe immédiatement le worker et inscrit la clôture au journal."
+                            : "An operator revocation immediately stops the worker and records closure in the audit log.",
+                      },
+                    ].map((card) => (
+                      <Card key={card.title} className="p-4 space-y-1.5">
+                        <div className="flex items-center gap-2 text-xs font-semibold text-[var(--ink)]">
+                          <ShieldCheck className="h-3.5 w-3.5 text-[var(--emerald-solid)] shrink-0" aria-hidden="true" />
+                          <span>{card.title}</span>
+                        </div>
+                        <p className="text-xs leading-relaxed text-[var(--ink-muted)]">{card.desc}</p>
+                      </Card>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
             ) : (
               <Card className="overflow-hidden">
                 <div className="ag-table-wrap" tabIndex={0} role="region" aria-label={t("workers")}>
@@ -307,7 +363,19 @@ export function SupervisionView({
         {!loading && canBrokers ? (
           <Tabs.Content value="brokers">
             {filteredBrokers.length === 0 ? (
-              <EmptyState icon={<Server className="h-6 w-6" />} title={t("noBrokersTitle")} description={t("noBrokersDesc")} />
+              <EmptyState
+                icon={<Server className="h-6 w-6" />}
+                title={t("noBrokersTitle")}
+                description={t("noBrokersDesc")}
+                action={
+                  !term && onNavigate ? (
+                    <Button variant="secondary" size="sm" onClick={() => onNavigate("configuration")}>
+                      <span>{locale === "fr" ? "Voir la configuration" : "View configuration"}</span>
+                      <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                    </Button>
+                  ) : undefined
+                }
+              />
             ) : (
               <Card className="overflow-hidden">
                 <div className="ag-table-wrap" tabIndex={0} role="region" aria-label={t("brokers")}>

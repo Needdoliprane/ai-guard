@@ -6,12 +6,15 @@ import {
   Bot,
   CheckCircle2,
   Cpu,
+  FileUp,
   Globe,
   Plus,
+  Search,
   ShieldCheck,
   ShieldOff,
   Sparkles,
   TestTube2,
+  Trash2,
   X,
 } from "lucide-react";
 import type { HumanApiClient } from "../human-api.ts";
@@ -74,6 +77,140 @@ const FALLBACK_PRESETS: readonly SecurityPresetV1[] = [
   },
 ];
 
+const EXTRA_CURATED_PRESETS: readonly SecurityPresetV1[] = [
+  {
+    id: "ai_dev",
+    label_fr: "Développement IA",
+    label_en: "AI Development",
+    description_fr: "Code, paquets & fournisseurs IA standards (8 hôtes HTTPS) pour 24 h.",
+    description_en: "Code, packages & standard AI providers (8 HTTPS hosts) for 24h.",
+    ttl_hours: 24,
+    destinations: [
+      { host: "api.github.com", port: 443, protocol: "https" },
+      { host: "github.com", port: 443, protocol: "https" },
+      { host: "crates.io", port: 443, protocol: "https" },
+      { host: "registry.npmjs.org", port: 443, protocol: "https" },
+      { host: "pypi.org", port: 443, protocol: "https" },
+      { host: "files.pythonhosted.org", port: 443, protocol: "https" },
+      { host: "api.openai.com", port: 443, protocol: "https" },
+      { host: "api.anthropic.com", port: 443, protocol: "https" },
+    ],
+  },
+  {
+    id: "enterprise_25",
+    label_fr: "Entreprise (25 hôtes)",
+    label_en: "Enterprise (25 hosts)",
+    description_fr: "Profil complet multi-registres, IA, docs & conteneurs (25 hôtes HTTPS).",
+    description_en: "Full multi-registry, AI, docs & container profile (25 HTTPS hosts).",
+    ttl_hours: 24,
+    destinations: [
+      { host: "api.github.com", port: 443, protocol: "https" },
+      { host: "github.com", port: 443, protocol: "https" },
+      { host: "raw.githubusercontent.com", port: 443, protocol: "https" },
+      { host: "objects.githubusercontent.com", port: 443, protocol: "https" },
+      { host: "ghcr.io", port: 443, protocol: "https" },
+      { host: "registry-1.docker.io", port: 443, protocol: "https" },
+      { host: "auth.docker.io", port: 443, protocol: "https" },
+      { host: "crates.io", port: 443, protocol: "https" },
+      { host: "static.crates.io", port: 443, protocol: "https" },
+      { host: "index.crates.io", port: 443, protocol: "https" },
+      { host: "docs.rs", port: 443, protocol: "https" },
+      { host: "registry.npmjs.org", port: 443, protocol: "https" },
+      { host: "pypi.org", port: 443, protocol: "https" },
+      { host: "files.pythonhosted.org", port: 443, protocol: "https" },
+      { host: "proxy.golang.org", port: 443, protocol: "https" },
+      { host: "sum.golang.org", port: 443, protocol: "https" },
+      { host: "repo.maven.apache.org", port: 443, protocol: "https" },
+      { host: "api.openai.com", port: 443, protocol: "https" },
+      { host: "api.anthropic.com", port: 443, protocol: "https" },
+      { host: "api.typesafe.ai", port: 443, protocol: "https" },
+      { host: "generativelanguage.googleapis.com", port: 443, protocol: "https" },
+      { host: "huggingface.co", port: 443, protocol: "https" },
+      { host: "cdn-lfs.huggingface.co", port: 443, protocol: "https" },
+      { host: "deb.debian.org", port: 443, protocol: "https" },
+      { host: "security.debian.org", port: 443, protocol: "https" },
+    ],
+  },
+];
+
+/** Parses newline/comma host lists (`host`, `host:port`, URLs) or JSON exports. */
+export function parseBulkDestinations(raw: string): CatalogDestinationV1[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const results: CatalogDestinationV1[] = [];
+  const pushClean = (hostRaw: string, portRaw?: number, protoRaw?: string) => {
+    const host = hostRaw.trim().toLowerCase().replace(/^\[|\]$/g, "");
+    if (!host) return;
+    const port = portRaw && Number.isInteger(portRaw) && portRaw >= 1 && portRaw <= 65535 ? portRaw : 443;
+    const protocol: CatalogDestinationV1["protocol"] =
+      protoRaw === "http" || protoRaw === "https" || protoRaw === "tcp"
+        ? protoRaw
+        : port === 80
+          ? "http"
+          : port === 443
+            ? "https"
+            : "tcp";
+    results.push({ host, port, protocol });
+  };
+
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      const arr = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object" && Array.isArray((parsed as { destinations?: unknown }).destinations)
+          ? (parsed as { destinations: unknown[] }).destinations
+          : [];
+      for (const entry of arr) {
+        if (typeof entry === "string") {
+          for (const sub of parseBulkDestinations(entry)) results.push(sub);
+        } else if (entry && typeof entry === "object") {
+          const obj = entry as { host?: unknown; name?: unknown; port?: unknown; protocol?: unknown };
+          const h = typeof obj.host === "string" ? obj.host : typeof obj.name === "string" ? obj.name : "";
+          const p = typeof obj.port === "number" ? obj.port : Number(obj.port ?? 443);
+          const pr = typeof obj.protocol === "string" ? obj.protocol : undefined;
+          pushClean(h, p, pr);
+        }
+      }
+      return results;
+    } catch {
+      // Fall through to line-by-line parsing
+    }
+  }
+
+  for (const line of trimmed.split(/\r?\n/)) {
+    const noComment = line.replace(/#.*$/, "").trim();
+    if (!noComment) continue;
+    for (const token of noComment.split(/[,\s;]+/)) {
+      const item = token.trim();
+      if (!item) continue;
+      const sepIdx = item.indexOf("://");
+      if (sepIdx > 0) {
+        const scheme = item.slice(0, sepIdx).toLowerCase();
+        if (scheme === "http" || scheme === "https") {
+          const rest = item.slice(sepIdx + 3);
+          const slashIdx = rest.indexOf("/");
+          const authority = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+          const lastColon = authority.lastIndexOf(":");
+          if (lastColon > 0 && /^\d+$/.test(authority.slice(lastColon + 1))) {
+            pushClean(authority.slice(0, lastColon), Number(authority.slice(lastColon + 1)), scheme);
+          } else {
+            pushClean(authority, scheme === "http" ? 80 : 443, scheme);
+          }
+          continue;
+        }
+      }
+      const lastColon = item.lastIndexOf(":");
+      if (lastColon > 0 && /^\d+$/.test(item.slice(lastColon + 1))) {
+        pushClean(item.slice(0, lastColon), Number(item.slice(lastColon + 1)));
+      } else {
+        pushClean(item, 443, "https");
+      }
+    }
+  }
+  return results;
+}
+
 export interface EgressWizardInitialDraft {
   selector: "tenant" | "session";
   sessionId?: string;
@@ -103,10 +240,13 @@ export function EgressPolicyWizardModal({
   const { t, locale } = useI18n();
   const toast = useToast();
 
-  const presets = useMemo(
-    () => (capabilities?.catalog.security_presets.length ? capabilities.catalog.security_presets : FALLBACK_PRESETS),
-    [capabilities],
-  );
+  const presets = useMemo(() => {
+    const base = capabilities?.catalog.security_presets.length
+      ? capabilities.catalog.security_presets
+      : FALLBACK_PRESETS;
+    const seen = new Set(base.map((p) => p.id));
+    return [...base, ...EXTRA_CURATED_PRESETS.filter((p) => !seen.has(p.id))];
+  }, [capabilities]);
   const knownHosts = useMemo(() => capabilities?.catalog.known_hosts ?? [], [capabilities]);
 
   const [step, setStep] = useState<1 | 2 | 3>(1);
@@ -117,6 +257,9 @@ export function EgressPolicyWizardModal({
   const [hostPick, setHostPick] = useState("");
   const [portPick, setPortPick] = useState("443");
   const [ttlHours, setTtlHours] = useState<number>(24);
+  const [bulkOpen, setBulkOpen] = useState(false);
+  const [bulkText, setBulkText] = useState("");
+  const [draftFilter, setDraftFilter] = useState("");
 
   const [simulating, setSimulating] = useState(false);
   const [simulation, setSimulation] = useState<PolicySimulationResultV1 | null>(null);
@@ -137,6 +280,9 @@ export function EgressPolicyWizardModal({
     setExplainError(null);
     setHostPick("");
     setPortPick("443");
+    setBulkOpen(false);
+    setBulkText("");
+    setDraftFilter("");
     if (initialDraft) {
       setSelectedPresetId(null);
       setTargetScope(initialDraft.selector);
@@ -208,6 +354,53 @@ export function EgressPolicyWizardModal({
     setSimulation(null);
     setExplanation(null);
   };
+
+  const applyBulkImport = () => {
+    const parsed = parseBulkDestinations(bulkText);
+    if (parsed.length === 0) {
+      toast.error(
+        locale === "fr"
+          ? "Aucune destination valide détectée dans le texte collé."
+          : "No valid destination detected in pasted text.",
+      );
+      return;
+    }
+    const existingKeys = new Set(destinations.map((d) => `${d.host.toLowerCase()}:${d.port}`));
+    const fresh: CatalogDestinationV1[] = [];
+    for (const d of parsed) {
+      const k = `${d.host.toLowerCase()}:${d.port}`;
+      if (!existingKeys.has(k)) {
+        existingKeys.add(k);
+        fresh.push(d);
+      }
+    }
+    if (fresh.length === 0) {
+      toast.info(
+        locale === "fr"
+          ? "Toutes ces destinations figurent déjà dans le brouillon."
+          : "All pasted destinations are already in the draft.",
+      );
+      return;
+    }
+    setDestinations((prev) => [...prev, ...fresh]);
+    setBulkText("");
+    setBulkOpen(false);
+    setSelectedPresetId(null);
+    setSimulation(null);
+    setExplanation(null);
+    toast.success(
+      locale === "fr"
+        ? `${fresh.length} destination${fresh.length > 1 ? "s" : ""} ajoutée${fresh.length > 1 ? "s" : ""} au brouillon.`
+        : `${fresh.length} destination${fresh.length > 1 ? "s" : ""} added to draft.`,
+    );
+  };
+
+  const filteredDraftDestinations = useMemo(() => {
+    const q = draftFilter.trim().toLowerCase();
+    return destinations
+      .map((dest, idx) => ({ dest, idx }))
+      .filter(({ dest }) => !q || `${dest.host}:${dest.port} ${dest.protocol}`.toLowerCase().includes(q));
+  }, [destinations, draftFilter]);
 
   const simulatingRef = useRef(false);
   const explainingRef = useRef(false);
@@ -622,11 +815,61 @@ export function EgressPolicyWizardModal({
               </div>
             ) : null}
 
-            {/* Known Hosts Combobox + Port + Add */}
-            <div className="space-y-1.5">
-              <span className="block text-xs font-semibold text-[var(--ink)]">
-                {locale === "fr" ? "Ajouter une destination autorisée" : "Add an allowed destination"}
-              </span>
+            {/* Known Hosts Combobox + Port + Add + Bulk Import */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="block text-xs font-semibold text-[var(--ink)]">
+                  {locale === "fr" ? "Ajouter une destination autorisée" : "Add an allowed destination"}
+                </span>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  data-testid="egress-wizard-bulk-toggle"
+                  onClick={() => setBulkOpen((v) => !v)}
+                >
+                  <FileUp className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{locale === "fr" ? "Import en masse / JSON" : "Bulk / JSON import"}</span>
+                </Button>
+              </div>
+
+              {bulkOpen ? (
+                <div
+                  className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-subtle)]/70 p-3 space-y-2"
+                  data-testid="egress-wizard-bulk-panel"
+                >
+                  <textarea
+                    rows={4}
+                    value={bulkText}
+                    onChange={(e) => setBulkText(e.target.value)}
+                    data-testid="egress-wizard-bulk-input"
+                    placeholder={
+                      locale === "fr"
+                        ? "Collez un hôte par ligne (ex. api.github.com:443) ou un JSON exporté…"
+                        : "Paste one host per line (e.g. api.github.com:443) or an exported JSON…"
+                    }
+                    aria-label={locale === "fr" ? "Import en masse de destinations" : "Bulk destination import"}
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] p-2.5 text-xs font-mono text-[var(--ink)] placeholder:text-[var(--ink-muted)]"
+                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-[var(--ink-muted)]">
+                      {locale === "fr"
+                        ? "Formats acceptés : host, host:port, URL ou JSON."
+                        : "Accepted formats: host, host:port, URL, or JSON."}
+                    </span>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={!bulkText.trim()}
+                      data-testid="egress-wizard-bulk-apply"
+                      onClick={applyBulkImport}
+                    >
+                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{locale === "fr" ? "Importer dans le brouillon" : "Import into draft"}</span>
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
+
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
                 <div className="sm:col-span-7">
                   <Combobox
@@ -669,12 +912,55 @@ export function EgressPolicyWizardModal({
             </div>
 
             {/* Selected Destinations List */}
-            <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/50 p-3.5 space-y-2">
-              <p className="text-xs font-semibold text-[var(--ink-secondary)]">
-                {locale === "fr"
-                  ? `Destinations dans ce brouillon (${destinations.length})`
-                  : `Destinations in this draft (${destinations.length})`}
-              </p>
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/50 p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-[var(--ink-secondary)] tabular-nums">
+                  {locale === "fr"
+                    ? `Destinations dans ce brouillon (${destinations.length})`
+                    : `Destinations in this draft (${destinations.length})`}
+                </p>
+                {destinations.length > 0 ? (
+                  <button
+                    type="button"
+                    data-testid="egress-wizard-clear-all"
+                    onClick={() => {
+                      setDestinations([]);
+                      setDraftFilter("");
+                      setSelectedPresetId(null);
+                      setSimulation(null);
+                      setExplanation(null);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--ink-muted)] hover:text-[var(--rose-ink)] cursor-pointer"
+                  >
+                    <Trash2 className="h-3 w-3" aria-hidden="true" />
+                    <span>{locale === "fr" ? "Tout vider" : "Clear all"}</span>
+                  </button>
+                ) : null}
+              </div>
+
+              {destinations.length > 6 ? (
+                <div className="flex items-center justify-between gap-2">
+                  <div className="relative flex-1">
+                    <Search
+                      className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--ink-muted)]"
+                      aria-hidden="true"
+                    />
+                    <input
+                      type="search"
+                      value={draftFilter}
+                      onChange={(e) => setDraftFilter(e.target.value)}
+                      data-testid="egress-wizard-dest-filter"
+                      placeholder={locale === "fr" ? "Filtrer le brouillon…" : "Filter draft hosts…"}
+                      aria-label={locale === "fr" ? "Filtrer le brouillon" : "Filter draft hosts"}
+                      className="h-8 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] pl-8 pr-2.5 text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)]"
+                    />
+                  </div>
+                  <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">
+                    {filteredDraftDestinations.length} / {destinations.length}
+                  </span>
+                </div>
+              ) : null}
+
               {destinations.length === 0 ? (
                 <p className="flex items-center gap-2 text-xs text-[var(--ink-muted)]">
                   <ShieldOff className="h-3.5 w-3.5" aria-hidden="true" />
@@ -685,11 +971,11 @@ export function EgressPolicyWizardModal({
                   </span>
                 </p>
               ) : (
-                <div className="flex flex-wrap gap-2">
-                  {destinations.map((dest, idx) => (
+                <div className="flex flex-wrap gap-2 max-h-52 overflow-y-auto pr-1">
+                  {filteredDraftDestinations.map(({ dest, idx }) => (
                     <span
                       key={`${dest.host}:${dest.port}:${idx}`}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--ink)]"
+                      className="ag-cv-auto inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--ink)]"
                     >
                       <Globe className="h-3.5 w-3.5 text-[var(--emerald-solid)]" aria-hidden="true" />
                       <span>

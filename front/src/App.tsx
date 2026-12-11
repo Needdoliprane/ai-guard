@@ -792,10 +792,11 @@ function WorkspaceApp() {
             data-testid="primary-nav"
             className="hidden lg:block bg-[var(--nav-bg)] text-[var(--nav-ink)] border-t border-[var(--nav-border)]"
           >
-            <div className="mx-auto flex h-12 max-w-7xl items-center justify-between gap-4 px-6">
+            <div className="mx-auto flex h-12 max-w-[1400px] items-center justify-between gap-2 px-4 xl:px-6">
               <div className="flex items-center gap-1 overflow-x-auto">
                 {primaryNavItems.map((item) => {
                   const active = view === item.id;
+                  const compactNav = primaryNavItems.length > 6;
                   return (
                     <button
                       key={item.id}
@@ -804,7 +805,8 @@ function WorkspaceApp() {
                       data-testid={`nav-${item.id}`}
                       onClick={() => navigateView(item.id)}
                       className={cn(
-                        "inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer",
+                        "inline-flex items-center rounded-lg py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer",
+                        compactNav ? "gap-1.5 px-2.5" : "gap-2 px-3",
                         active
                           ? "bg-[var(--accent)] text-[var(--accent-ink)] font-semibold"
                           : "text-[var(--nav-muted)] hover:bg-[var(--nav-surface)] hover:text-[var(--nav-ink)]",
@@ -1048,7 +1050,13 @@ function WorkspaceApp() {
             onPendingApprovalsCount={setPendingApprovals}
           />
         ) : view === "approvals" ? (
-          <ApprovalsView api={api} refreshSignal={refreshSignal} onCountChange={setPendingApprovals} />
+          <ApprovalsView
+            api={api}
+            refreshSignal={refreshSignal}
+            onCountChange={setPendingApprovals}
+            onOpenSimulator={() => setSimulatorOpen(true)}
+            onNavigate={(v) => navigateView(v as ViewId)}
+          />
         ) : view === "sessions" ? (
           <SessionsView
             api={api}
@@ -1058,6 +1066,7 @@ function WorkspaceApp() {
             refreshSignal={refreshSignal}
             autoOpenWizard={sessionAutoWizard}
             onClearAutoOpenWizard={() => setSessionAutoWizard(false)}
+            onSwitchContexts={identity.contexts.length > 1 ? () => navigateView("contexts") : undefined}
           />
         ) : view === "egress" ? (
           <EgressView
@@ -1069,7 +1078,13 @@ function WorkspaceApp() {
             onClearAutoOpenDraft={() => setEgressAutoDraft(null)}
           />
         ) : view === "supervision" ? (
-          <SupervisionView api={api} context={context} principal={identity.principal} refreshSignal={refreshSignal} />
+          <SupervisionView
+            api={api}
+            context={context}
+            principal={identity.principal}
+            refreshSignal={refreshSignal}
+            onNavigate={(v) => navigateView(v as ViewId)}
+          />
         ) : view === "journal" ? (
           <JournalView api={api} context={context} refreshSignal={refreshSignal} />
         ) : view === "memberships" ? (

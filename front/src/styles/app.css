@@ -313,3 +313,9 @@ dialog::backdrop {
     scroll-behavior: auto !important;
   }
 }
+
+/* Deferred rendering for high-density off-screen rows/pills (20-30+ rules/sessions) */
+.ag-cv-auto {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 38px;
+}
