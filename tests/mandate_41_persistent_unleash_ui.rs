@@ -894,6 +894,36 @@ async fn dial_proxy_websocket(
     .await
 }
 
+// Hold the writer so another subscriber can join after the initial cutoff
+// and before the durable revocation, without relying on scheduling delays.
+async fn revoke_with_late_subscriber(
+    gw: &TestGatewayHarness,
+    request: reqwest::RequestBuilder,
+    workspace_id: &str,
+    generation: u64,
+) -> reqwest::Response {
+    let mut observer = rusqlite::Connection::open(gw.service.store().db_path()).unwrap();
+    let writer = observer
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let mut early = gw.service.subscribe_workspace_ui_revocations();
+    let pending = tokio::spawn(request.send());
+    let cutoff = tokio::time::timeout(Duration::from_secs(3), early.recv())
+        .await
+        .expect("cut existing streams before waiting for SQLite")
+        .unwrap();
+    assert_eq!(cutoff, (Uuid::parse_str(workspace_id).unwrap(), generation));
+    let mut late = gw.service.subscribe_workspace_ui_revocations();
+    writer.rollback().unwrap();
+    let response = pending.await.unwrap().unwrap();
+    assert_eq!(
+        late.try_recv()
+            .expect("confirm revocation after committing the change"),
+        cutoff
+    );
+    response
+}
+
 #[tokio::test]
 async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
     let gw = boot_test_gateway().await;
@@ -1144,15 +1174,13 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
     );
 
     // 9. Pause workspace -> live WebSocket MUST close immediately with Policy (1008)
-    let pause_resp = client
+    let request = client
         .post(format!(
             "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/pause"
         ))
         .bearer_auth(AIFM_OP_TOKEN)
-        .json(&json!({ "reason": "idle_sleep" }))
-        .send()
-        .await
-        .unwrap();
+        .json(&json!({ "reason": "idle_sleep" }));
+    let pause_resp = revoke_with_late_subscriber(&gw, request, &ws_id, 2).await;
     assert_eq!(pause_resp.status(), StatusCode::OK);
     let paused: Value = pause_resp.json().await.unwrap();
     assert_eq!(paused["state"], "PAUSED");
@@ -1299,15 +1327,13 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
     assert!(String::from_utf8_lossy(&first_sse).contains("tick-1-owner-alice@entreprise-a"));
 
     // Fire Kill-Switch (keep volume)
-    let kill_resp = client
+    let request = client
         .post(format!(
             "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/kill"
         ))
         .bearer_auth(AIFM_OP_TOKEN)
-        .json(&json!({ "reason": "security_incident", "remove_volume": false }))
-        .send()
-        .await
-        .unwrap();
+        .json(&json!({ "reason": "security_incident", "remove_volume": false }));
+    let kill_resp = revoke_with_late_subscriber(&gw, request, &ws_id, u64::MAX).await;
     assert_eq!(kill_resp.status(), StatusCode::OK);
     let killed: Value = kill_resp.json().await.unwrap();
     assert_eq!(killed["state"], "KILLED");

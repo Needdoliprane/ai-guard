@@ -1201,6 +1201,12 @@ impl AifmService {
             reason,
             now,
         );
+        // Cover subscribers that arrived after the first signal but before commit.
+        if let Ok((paused, _)) = &durable {
+            let _ = self
+                .workspace_ui_revocations
+                .send((workspace_id, paused.generation));
+        }
         // Revocation and stopping remain independent: neither failure cancels the other.
         let stopped = self
             .require_persistent_workspace_backend(&record)
@@ -1440,6 +1446,9 @@ impl AifmService {
             remove_volume,
             now,
         );
+        if durable.is_ok() {
+            let _ = self.workspace_ui_revocations.send((workspace_id, u64::MAX));
+        }
         // 3. Destroy container/Pod (and volume ONLY when remove_volume == true).
         let stopped = self
             .require_persistent_workspace_backend(&record)
