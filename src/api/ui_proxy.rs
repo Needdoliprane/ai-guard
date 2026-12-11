@@ -1,13 +1,13 @@
 //! Zero-Trust Web UI Reverse Proxy for Persistent Unleash Workspaces (Mandat 41).
 //!
 //! Surface mounted ONLY when Mode 2 AIFM is active (`state.aifm.is_some()`):
-//! - `GET|POST /ui-proxy/workspaces/{workspace_id}/_auth/exchange`
+//! - `POST     /ui-proxy/workspaces/{workspace_id}/_auth/exchange`
 //! - `ANY      /ui-proxy/workspaces/{workspace_id}`
 //! - `ANY      /ui-proxy/workspaces/{workspace_id}/{*rest}`
 //!
 //! Security guarantees:
-//! - Single-use `ui-ticket` exchanged atomically into an `HttpOnly; Secure; SameSite=Lax`
-//!   `__Host-aiguard_ws_ui` cookie bound cryptographically to `(tenant_id, owner_principal_id,
+//! - Single-use `ui-ticket` exchanged atomically into an `HttpOnly; Secure; SameSite=Strict`
+//!   `__Secure-aiguard_ws_ui` cookie bound cryptographically to `(tenant_id, owner_principal_id,
 //!   workspace_id, generation)`.
 //! - Every HTTP request, SSE stream, and WebSocket upgrade re-verifies session validity,
 //!   exact workspace/owner/tenant scope (zero IDOR -> `403`), `RUNNING` state, and live
@@ -33,7 +33,7 @@ use axum::{
     routing::{any, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
 use ring::{
     digest,
@@ -458,6 +458,29 @@ fn build_upstream_target_path(rest: &str, query: Option<&str>) -> String {
     path
 }
 
+async fn wait_for_revocation(
+    mut workspace: tokio::sync::broadcast::Receiver<(Uuid, u64)>,
+    mut control: tokio::sync::broadcast::Receiver<(KillSwitchRecord, Vec<String>)>,
+    session: VerifiedUiProxySessionV1,
+) {
+    loop {
+        tokio::select! {
+            event = workspace.recv() => {
+                let Ok((id, generation)) = event else { return };
+                if id.is_nil() || (id == session.workspace_id && session.generation <= generation) {
+                    return;
+                }
+            }
+            event = control.recv() => {
+                let Ok((record, _)) = event else { return };
+                if revocation_matches_session(&record, &session) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 async fn proxy_workspace_inner(
     state: GatewayState,
     workspace_raw: &str,
@@ -474,6 +497,9 @@ async fn proxy_workspace_inner(
         return access_error_response(UiProxyAccessError::Unauthorized("missing_session_cookie"));
     };
     let ks = std::sync::Arc::clone(state.kill_switch());
+    // Subscribe before validation so the check and the transport share one revocation window.
+    let workspace = service.subscribe_workspace_ui_revocations();
+    let control = ks.subscribe();
     let svc_for_val = std::sync::Arc::clone(&service);
     let verified = match tokio::task::spawn_blocking(move || {
         svc_for_val.validate_persistent_workspace_ui_session(workspace_id, &cookie_val, &ks)
@@ -497,23 +523,31 @@ async fn proxy_workspace_inner(
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
         && request.headers().contains_key("sec-websocket-key");
 
-    if is_ws_upgrade {
-        return proxy_websocket(state, service, verified, signed_headers, rest, request).await;
+    let endpoint = verified.internal_ui_endpoint.clone();
+    let revoked = wait_for_revocation(workspace, control, verified).shared();
+    let dispatch = async {
+        if is_ws_upgrade {
+            proxy_websocket(revoked.clone(), &endpoint, signed_headers, rest, request).await
+        } else {
+            proxy_http_or_sse(revoked.clone(), &endpoint, signed_headers, rest, request).await
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = revoked.clone() => StatusCode::FORBIDDEN.into_response(),
+        response = dispatch => response,
     }
-
-    proxy_http_or_sse(state, service, verified, signed_headers, rest, request).await
 }
 
 async fn proxy_http_or_sse(
-    state: GatewayState,
-    service: std::sync::Arc<crate::aifm::AifmService>,
-    session: VerifiedUiProxySessionV1,
+    revoked: impl Future<Output = ()> + Clone + Send + 'static,
+    endpoint: &str,
     signed_headers: Vec<(&'static str, String)>,
     rest: &str,
     request: Request,
 ) -> Response {
     let target_path = build_upstream_target_path(rest, request.uri().query());
-    let base = session.internal_ui_endpoint.trim_end_matches('/');
+    let base = endpoint.trim_end_matches('/');
     let upstream_url = format!("{base}{target_path}");
     let Ok(parsed_url) = reqwest::Url::parse(&upstream_url) else {
         return StatusCode::BAD_GATEWAY.into_response();
@@ -521,10 +555,6 @@ async fn proxy_http_or_sse(
     if !matches!(parsed_url.scheme(), "http" | "https") {
         return StatusCode::BAD_GATEWAY.into_response();
     }
-
-    // Subscribe to revocation channels BEFORE dispatching upstream so no race can slip through.
-    let mut ws_rev_rx = service.subscribe_workspace_ui_revocations();
-    let mut ks_rx = state.kill_switch().subscribe();
 
     let corr = crate::observability::correlation_from_request(&request);
     let method = request.method().clone();
@@ -581,45 +611,29 @@ async fn proxy_http_or_sse(
         }
     }
 
-    // Stream upstream chunks (supporting SSE `text/event-stream`) while watching Kill-Switch/Pause.
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(16);
-    let mut upstream_stream = upstream_resp.bytes_stream();
-    let session_for_stream = session.clone();
+    // No queue of SSE events may drain after revocation. Cancel the upstream read
+    // even if the client stopped polling the response body.
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let cancel = revoked.clone();
     tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                rev = ws_rev_rx.recv() => {
-                    if let Ok((ws_id, rev_gen)) = rev
-                        && (ws_id.is_nil() || (ws_id == session_for_stream.workspace_id && session_for_stream.generation <= rev_gen))
-                    {
-                        break;
-                    }
+        let mut stream = upstream_resp.bytes_stream();
+        tokio::select! {
+            biased;
+            _ = cancel => (),
+            _ = tx.closed() => (),
+            _ = async {
+                while let Some(chunk) = stream.next().await {
+                    if tx.send(chunk).await.is_err() { break; }
                 }
-                ks_ev = ks_rx.recv() => {
-                    if let Ok((record, _)) = ks_ev
-                        && revocation_matches_session(&record, &session_for_stream)
-                    {
-                        break;
-                    }
-                }
-                chunk = upstream_stream.next() => {
-                    match chunk {
-                        Some(Ok(bytes)) => {
-                            if tx.send(Ok(bytes)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(Err(_)) | None => break,
-                    }
-                }
-            }
+            } => (),
         }
     });
-
-    let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
-    }));
+    let body = Body::from_stream(
+        futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        })
+        .take_until(revoked),
+    );
     let mut resp = resp_builder
         .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
@@ -628,9 +642,8 @@ async fn proxy_http_or_sse(
 }
 
 async fn proxy_websocket(
-    state: GatewayState,
-    service: std::sync::Arc<crate::aifm::AifmService>,
-    session: VerifiedUiProxySessionV1,
+    revoked: impl Future<Output = ()> + Send + 'static,
+    endpoint: &str,
     signed_headers: Vec<(&'static str, String)>,
     rest: &str,
     request: Request,
@@ -650,7 +663,7 @@ async fn proxy_websocket(
         .map(str::to_owned);
 
     let target_path = build_upstream_target_path(rest, request.uri().query());
-    let Ok(base_url) = reqwest::Url::parse(&session.internal_ui_endpoint) else {
+    let Ok(base_url) = reqwest::Url::parse(endpoint) else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
     let Some(host) = base_url.host_str().map(str::to_owned) else {
@@ -660,10 +673,6 @@ async fn proxy_websocket(
         return StatusCode::BAD_GATEWAY.into_response();
     };
     let host_header = format!("{host}:{port}");
-
-    // Subscribe BEFORE connecting upstream or accepting client upgrade.
-    let mut ws_rev_rx = service.subscribe_workspace_ui_revocations();
-    let mut ks_rx = state.kill_switch().subscribe();
 
     let tcp = match tokio::time::timeout(
         UPSTREAM_CONNECT_TIMEOUT,
@@ -705,69 +714,45 @@ async fn proxy_websocket(
     let accept_key = derive_ws_accept_key(client_ws_key.as_bytes());
 
     let on_upgrade = hyper::upgrade::on(request);
-    let session_for_ws = session.clone();
     tokio::spawn(async move {
-        let Ok(upgraded) = on_upgrade.await else {
-            let _ = upstream_ws.close(None).await;
-            return;
+        tokio::pin!(revoked);
+        let upgraded = tokio::select! {
+            biased;
+            _ = &mut revoked => return,
+            result = on_upgrade => match result { Ok(upgraded) => upgraded, Err(_) => return },
         };
         let mut client_ws =
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
-        let close_revoked = WsMessage::Close(Some(CloseFrame {
-            code: CloseCode::Policy,
-            reason: "workspace_revoked".into(),
-        }));
-        loop {
-            tokio::select! {
-                biased;
-                rev = ws_rev_rx.recv() => {
-                    if let Ok((ws_id, rev_gen)) = rev
-                        && (ws_id.is_nil() || (ws_id == session_for_ws.workspace_id && session_for_ws.generation <= rev_gen))
-                    {
-                        let _ = client_ws.send(close_revoked.clone()).await;
-                        let _ = upstream_ws.send(close_revoked).await;
-                        break;
+        // Cancellation must also interrupt a blocked write in either direction.
+        let relay = async {
+            loop {
+                tokio::select! {
+                    msg = client_ws.next() => {
+                        let Some(Ok(msg)) = msg else { break };
+                        let closing = msg.is_close();
+                        if upstream_ws.send(msg).await.is_err() || closing { break; }
                     }
-                }
-                ks_ev = ks_rx.recv() => {
-                    if let Ok((record, _)) = ks_ev
-                        && revocation_matches_session(&record, &session_for_ws)
-                    {
-                        let _ = client_ws.send(close_revoked.clone()).await;
-                        let _ = upstream_ws.send(close_revoked).await;
-                        break;
-                    }
-                }
-                msg = client_ws.next() => {
-                    match msg {
-                        Some(Ok(m)) => {
-                            let is_close = matches!(m, WsMessage::Close(_));
-                            if upstream_ws.send(m).await.is_err() || is_close {
-                                break;
-                            }
-                        }
-                        Some(Err(_)) | None => {
-                            let _ = upstream_ws.close(None).await;
-                            break;
-                        }
-                    }
-                }
-                msg = upstream_ws.next() => {
-                    match msg {
-                        Some(Ok(m)) => {
-                            let is_close = matches!(m, WsMessage::Close(_));
-                            if client_ws.send(m).await.is_err() || is_close {
-                                break;
-                            }
-                        }
-                        Some(Err(_)) | None => {
-                            let _ = client_ws.close(None).await;
-                            break;
-                        }
+                    msg = upstream_ws.next() => {
+                        let Some(Ok(msg)) = msg else { break };
+                        let closing = msg.is_close();
+                        if client_ws.send(msg).await.is_err() || closing { break; }
                     }
                 }
             }
+        };
+        tokio::select! {
+            biased;
+            _ = &mut revoked => (),
+            _ = relay => return,
         }
+        let close = WsMessage::Close(Some(CloseFrame {
+            code: CloseCode::Policy,
+            reason: "workspace_revoked".into(),
+        }));
+        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+            tokio::join!(client_ws.send(close.clone()), upstream_ws.send(close))
+        })
+        .await;
     });
 
     let mut resp_builder = Response::builder()
@@ -781,4 +766,34 @@ async fn proxy_websocket(
     resp_builder
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn workspace_stream_ends_when_a_revocation_notification_is_lost() {
+        let id = Uuid::new_v4();
+        let session = VerifiedUiProxySessionV1 {
+            workspace_id: id,
+            tenant_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            installation_id: Uuid::new_v4(),
+            owner_principal_id: String::new(),
+            owner_display_name: String::new(),
+            generation: 2,
+            internal_ui_endpoint: String::new(),
+            proxy_hmac_key: Vec::new(),
+            expires_at: i64::MAX,
+        };
+        let (workspace, changes) = tokio::sync::broadcast::channel(1);
+        let (_control, kills) = tokio::sync::broadcast::channel(1);
+        let mut stop = Box::pin(wait_for_revocation(changes, kills, session));
+        workspace.send((id, 1)).unwrap();
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        workspace.send((id, 2)).unwrap();
+        workspace.send((Uuid::new_v4(), 1)).unwrap();
+        assert!(futures_util::poll!(&mut stop).is_ready());
+    }
 }

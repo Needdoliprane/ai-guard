@@ -1268,6 +1268,27 @@ impl TenantState {
 pub async fn security_headers(request: Request, next: Next) -> Response {
     security_headers_inner(request, next, false, false, false).await
 }
+fn ui_proxy_host(headers: &HeaderMap, expected: &str) -> bool {
+    let Some((_, authority)) = expected.split_once("://") else {
+        return false;
+    };
+    let mut hosts = headers.get_all(header::HOST).iter();
+    hosts
+        .next()
+        .is_some_and(|host| host.as_bytes().eq_ignore_ascii_case(authority.as_bytes()))
+        && hosts.next().is_none()
+}
+
+fn distinct_browser_hosts(workspace: &str, dashboard: &str) -> bool {
+    let host = |origin: &str| {
+        reqwest::Url::parse(origin)
+            .ok()?
+            .host_str()
+            .map(str::to_owned)
+    };
+    matches!((host(workspace), host(dashboard)), (Some(a), Some(b)) if a != b)
+}
+
 /// Strict same-origin check for `/ui-proxy/workspaces/*` HTTP/SSE/WebSocket requests
 /// (`NEW-GUARD-01` & `PISTE-GUARD-04`). Unlike `oidc::same_origin`, allows browser
 /// `Sec-Fetch-Mode: websocket` (and `navigate`) while strictly rejecting any foreign
@@ -1278,7 +1299,7 @@ fn ui_proxy_same_origin(headers: &HeaderMap, expected: &str) -> bool {
         .next()
         .is_some_and(|origin| origin.as_bytes() == expected.as_bytes())
         && origins.next().is_none();
-    if !origin_ok {
+    if !origin_ok || !ui_proxy_host(headers, expected) {
         return false;
     }
     let mut sfs = headers.get_all("sec-fetch-site").iter();
@@ -1312,7 +1333,7 @@ fn dashboard_same_origin_path(method: &axum::http::Method, path: &str) -> bool {
 
 async fn gateway_security_headers(
     State(state): State<GatewayState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     if state.owned_human.is_some() && control_transport::matched_template(&request).is_none() {
@@ -1334,63 +1355,51 @@ async fn gateway_security_headers(
     let is_ui_proxy = state.aifm.is_some() && ui_proxy::is_ui_proxy_path(request.uri().path());
     let dedicated_ui_origin = state.aifm.as_ref().and_then(|svc| svc.ui_proxy_origin());
 
-    // PISTE-GUARD-04: When a dedicated `ui_proxy_origin` is configured, strictly isolate
-    // `/ui-proxy/workspaces/*` from the admin/OIDC origin (and reject admin/OIDC routes
-    // accessed via the workspace Host).
-    if let Some(ws_origin) = dedicated_ui_origin {
-        let ws_host = reqwest::Url::parse(ws_origin).ok().and_then(|u| {
-            u.host_str().map(|h| match u.port() {
-                Some(p) => format!("{h}:{p}"),
-                None => h.to_owned(),
-            })
-        });
-        let req_host = request
-            .headers()
-            .get(header::HOST)
-            .and_then(|h| h.to_str().ok())
-            .map(str::trim);
-        if is_ui_proxy {
-            if let Some(origin_hdr) = request.headers().get(header::ORIGIN) {
-                let exact = origin_hdr
-                    .to_str()
-                    .ok()
-                    .and_then(|s| reqwest::Url::parse(s).ok())
-                    .is_some_and(|u| u.origin().ascii_serialization() == ws_origin);
-                if !exact {
-                    return apply_security_headers(
-                        error(StatusCode::FORBIDDEN, "Origine non autorisée.").into_response(),
-                    );
-                }
-            } else if let (Some(expected), Some(actual)) = (ws_host.as_deref(), req_host)
-                && !actual.eq_ignore_ascii_case(expected)
+    let mut ui_proxy_trusted_origin = false;
+    if is_ui_proxy || dedicated_ui_origin.is_some() {
+        let Some(origin) = dedicated_ui_origin else {
+            return apply_security_headers(StatusCode::FORBIDDEN.into_response());
+        };
+        // HTTP/2 uses :authority instead of the HTTP/1.1 Host field.
+        if let Some(authority) = request.uri().authority() {
+            let Ok(value) = HeaderValue::from_str(authority.as_str()) else {
+                return apply_security_headers(StatusCode::BAD_REQUEST.into_response());
+            };
+            if request
+                .headers()
+                .get(header::HOST)
+                .is_some_and(|host| host != value)
             {
-                return apply_security_headers(
-                    error(StatusCode::FORBIDDEN, "Origine non autorisée.").into_response(),
-                );
+                return apply_security_headers(StatusCode::BAD_REQUEST.into_response());
             }
-        } else if let (Some(expected), Some(actual)) = (ws_host.as_deref(), req_host)
-            && actual.eq_ignore_ascii_case(expected)
-            && (request.uri().path().starts_with("/auth/")
-                || request.uri().path().starts_with("/api/v1/human/"))
-        {
+            request.headers_mut().insert(header::HOST, value);
+        }
+        let workspace_host = ui_proxy_host(request.headers(), origin);
+        let allowed = if is_ui_proxy {
+            // Same-origin navigation and subresource GETs may omit Origin.
+            let plain_read = matches!(
+                *request.method(),
+                axum::http::Method::GET | axum::http::Method::HEAD
+            ) && !request.headers().contains_key(header::UPGRADE)
+                && !request.headers().contains_key(header::ORIGIN);
+            ui_proxy_trusted_origin = ui_proxy_same_origin(request.headers(), origin);
+            configured.is_none_or(|oidc| distinct_browser_hosts(origin, &oidc.config.web_origin))
+                && ((plain_read && workspace_host) || ui_proxy_trusted_origin)
+        } else {
+            !workspace_host
+                || !(request.uri().path().starts_with("/auth/")
+                    || request.uri().path().starts_with("/api/v1/human/"))
+        };
+        if !allowed {
             return apply_security_headers(
                 error(StatusCode::FORBIDDEN, "Origine non autorisée.").into_response(),
             );
         }
     }
 
-    // PISTE-GUARD-04: `/ui-proxy/workspaces/{id}/_auth/exchange` is strictly POST-only and
-    // is NEVER exempted from Origin / Sec-Fetch-Site checks.
     let callback = configured.is_some()
         && request.method() == "GET"
         && request.uri().path() == "/auth/oidc/callback";
-    let ui_proxy_trusted_origin = is_ui_proxy
-        && match dedicated_ui_origin {
-            Some(ws_origin) => ui_proxy_same_origin(request.headers(), ws_origin),
-            None => configured.is_some_and(|oidc| {
-                ui_proxy_same_origin(request.headers(), &oidc.config.web_origin)
-            }),
-        };
     let trusted_origin = ui_proxy_trusted_origin
         || configured.is_some_and(|oidc| {
             (oidc::browser_post(request.method(), request.uri().path())
@@ -4760,6 +4769,38 @@ mod dashboard_proxy_bounds_tests {
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|v| v.contains("default-src 'self'"))
             );
+        }
+    }
+
+    #[test]
+    fn workspace_browser_origin_requires_the_dedicated_authority() {
+        let expected = "https://workspaces.example.test:8443";
+        assert!(distinct_browser_hosts(
+            expected,
+            "https://admin.example.test"
+        ));
+        assert!(!distinct_browser_hosts(
+            expected,
+            "https://workspaces.example.test"
+        ));
+        for mode in ["cors", "websocket"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ORIGIN, expected.parse().unwrap());
+            headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
+            headers.insert("sec-fetch-mode", mode.parse().unwrap());
+            headers.insert(
+                header::HOST,
+                "workspaces.example.test:8443".parse().unwrap(),
+            );
+            assert!(ui_proxy_same_origin(&headers, expected));
+            headers.insert(header::HOST, "admin.example.test".parse().unwrap());
+            assert!(!ui_proxy_same_origin(&headers, expected));
+            headers.insert(
+                header::HOST,
+                "workspaces.example.test:8443".parse().unwrap(),
+            );
+            headers.append(header::ORIGIN, expected.parse().unwrap());
+            assert!(!ui_proxy_same_origin(&headers, expected));
         }
     }
 
