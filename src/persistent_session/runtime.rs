@@ -691,10 +691,10 @@ fn run_bounded(
 
     let (stdout, stdout_truncated) = stdout_handle
         .join()
-        .unwrap_or_else(|_| (String::new(), false));
+        .unwrap_or_else(|_| (String::new(), true));
     let (stderr, stderr_truncated) = stderr_handle
         .join()
-        .unwrap_or_else(|_| (String::new(), false));
+        .unwrap_or_else(|_| (String::new(), true));
 
     Ok(RawExecOutput {
         exit_code: status.code().unwrap_or(-1),
@@ -707,7 +707,7 @@ fn run_bounded(
 
 fn read_bounded_stream<R: std::io::Read>(pipe: &mut Option<R>) -> (String, bool) {
     let Some(reader) = pipe.as_mut() else {
-        return (String::new(), false);
+        return (String::new(), true);
     };
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -726,8 +726,45 @@ fn read_bounded_stream<R: std::io::Read>(pipe: &mut Option<R>) -> (String, bool)
                     truncated = true;
                 }
             }
-            Err(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                truncated = true;
+                break;
+            }
         }
     }
     (String::from_utf8_lossy(&buf).into_owned(), truncated)
+}
+
+#[test]
+fn session_output_retries_interruptions_and_marks_incomplete_reads() {
+    use std::io::{Error, ErrorKind};
+    struct Fault(Option<ErrorKind>);
+    impl Read for Fault {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.take() {
+                Some(kind) => Err(Error::from(kind)),
+                None => Ok(0),
+            }
+        }
+    }
+    let read = |kind| {
+        let reader = b"abc"
+            .as_slice()
+            .chain(Fault(Some(kind)))
+            .chain(b"def".as_slice());
+        read_bounded_stream(&mut Some(reader))
+    };
+    assert_eq!(read(ErrorKind::Interrupted), ("abcdef".into(), false));
+    assert_eq!(read(ErrorKind::BrokenPipe), ("abc".into(), true));
+    assert_eq!(
+        read_bounded_stream::<&[u8]>(&mut None),
+        (String::new(), true)
+    );
+    for extra in [0, 1] {
+        let bytes = vec![b'x'; MAX_EXEC_OUTPUT_BYTES + extra];
+        let (output, truncated) = read_bounded_stream(&mut Some(bytes.as_slice()));
+        assert_eq!(output.len(), MAX_EXEC_OUTPUT_BYTES);
+        assert_eq!(truncated, extra == 1);
+    }
 }

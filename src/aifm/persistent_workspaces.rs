@@ -56,6 +56,10 @@ pub enum PersistentWorkspaceStateV1 {
 }
 
 impl PersistentWorkspaceStateV1 {
+    pub(super) const fn can_start(self) -> bool {
+        !matches!(self, Self::Running | Self::Killed)
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Provisioning => "PROVISIONING",
@@ -78,6 +82,17 @@ impl PersistentWorkspaceStateV1 {
             _ => None,
         }
     }
+}
+
+#[test]
+fn repeated_workspace_start_preserves_the_active_generation() {
+    use PersistentWorkspaceStateV1::*;
+    assert!(Provisioning.can_start());
+    assert!(Paused.can_start());
+    assert!(Stopped.can_start());
+    assert!(Error.can_start());
+    assert!(!Killed.can_start());
+    assert!(!Running.can_start());
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -604,7 +619,7 @@ pub fn build_docker_run_args(
         );
     }
     let env = build_zero_secret_worker_env(record)?;
-    let cpus = format!("{:.2}", f64::from(record.resources.cpu_millicores) / 1000.0);
+    let cpus = format!("{:.3}", f64::from(record.resources.cpu_millicores) / 1000.0);
     let mut args = vec![
         "run".to_owned(),
         "-d".to_owned(),

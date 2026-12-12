@@ -64,7 +64,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     io::Read as _,
     path::{Path, PathBuf},
@@ -290,9 +290,8 @@ pub struct AifmConfigV1 {
     /// Optional Lot 3 Cloud Warm-Pool configuration (disabled by default; opt-in only).
     #[serde(default)]
     pub warm_pool: Option<WarmPoolConfigV1>,
-    /// Optional AUD-GUARD-005 server-side authoritative egress policy.
-    #[serde(default)]
-    pub egress_policy: Option<AifmServerEgressPolicyV1>,
+    /// Mandatory server-side authoritative egress policy for Mode 2 (AUD-GUARD-005).
+    pub egress_policy: AifmServerEgressPolicyV1,
     /// Optional dedicated isolated browser origin (e.g. `https://ws.ai-guard.example`)
     /// strictly separating `/ui-proxy/workspaces/*` from the admin/OIDC origin (PISTE-GUARD-04).
     #[serde(default)]
@@ -391,12 +390,7 @@ impl AifmConfigV1 {
             wp.validate()
                 .map_err(|err| anyhow::anyhow!("invalid warm_pool config: {err}"))?;
         }
-        let ep = self.egress_policy.as_ref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "AUD-GUARD-005 (A18): AIFM config requires an authoritative server-side egress_policy with c12_control_endpoint"
-            )
-        })?;
-        ep.validate()?;
+        self.egress_policy.validate()?;
         if let Some(pw) = &self.persistent_workspaces {
             pw.validate()?;
         }
@@ -642,7 +636,49 @@ pub struct AifmService {
     ui_proxy_origin: std::sync::OnceLock<String>,
     state_dir: PathBuf,
     persistent_workspace_backend: std::sync::OnceLock<Arc<dyn PersistentWorkspaceBackend>>,
+    workspace_starts: Mutex<HashSet<Uuid>>,
     workspace_ui_revocations: tokio::sync::broadcast::Sender<(Uuid, u64)>,
+}
+
+// Reserve the workspace ID before reading state. Never hold the mutex during runtime I/O.
+struct WorkspaceStart<'a> {
+    active: &'a Mutex<HashSet<Uuid>>,
+    id: Uuid,
+}
+
+impl<'a> WorkspaceStart<'a> {
+    fn reserve(active: &'a Mutex<HashSet<Uuid>>, id: Uuid) -> Result<Self, AifmServiceError> {
+        let mut starts = active
+            .lock()
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        if !starts.insert(id) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        }
+        Ok(Self { active, id })
+    }
+}
+
+impl Drop for WorkspaceStart<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut starts) = self.active.lock() {
+            starts.remove(&self.id);
+        }
+    }
+}
+
+#[test]
+fn overlapping_workspace_starts_have_only_one_admission() {
+    let active = Mutex::new(HashSet::new());
+    let id = Uuid::new_v4();
+    let start = |workspace| WorkspaceStart::reserve(&active, workspace);
+    let first = start(id).unwrap();
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| start(id).err().map(|err| err.code));
+        assert_eq!(other.join().unwrap(), Some(AifmErrorCodeV1::Conflict));
+        assert!(start(Uuid::new_v4()).is_ok());
+    });
+    drop(first);
+    assert!(start(id).is_ok());
 }
 
 impl fmt::Debug for AifmService {
@@ -710,9 +746,7 @@ impl AifmService {
                 .map_err(|err| anyhow::anyhow!("open AIFM durable warm-pool registry: {err}"))?;
             service.attach_warm_pool(Arc::new(mgr))?;
         }
-        if let Some(ep_cfg) = config.egress_policy {
-            service.attach_egress_policy(ep_cfg)?;
-        }
+        service.attach_egress_policy(config.egress_policy)?;
         if let Some(pw_cfg) = config.persistent_workspaces {
             let pw_backend: Arc<dyn PersistentWorkspaceBackend> = match pw_cfg {
                 PersistentWorkspaceBackendConfigV1::Docker {
@@ -962,6 +996,7 @@ impl AifmService {
             ui_proxy_origin: std::sync::OnceLock::new(),
             state_dir: state_dir.to_path_buf(),
             persistent_workspace_backend: std::sync::OnceLock::new(),
+            workspace_starts: Mutex::new(HashSet::new()),
             workspace_ui_revocations: tokio::sync::broadcast::channel(256).0,
         });
 
@@ -1196,6 +1231,7 @@ impl AifmService {
         if self.store.is_tenant_revoked(self.tenant_id)? {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
+        let _start = WorkspaceStart::reserve(&self.workspace_starts, workspace_id)?;
         let Some((record, proxy_hmac_key)) = self.store.get_persistent_workspace_with_hmac_key(
             self.installation_id,
             self.tenant_id,
@@ -1204,7 +1240,7 @@ impl AifmService {
         else {
             return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
         };
-        if record.state == PersistentWorkspaceStateV1::Killed {
+        if !record.state.can_start() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
         let now = self.clock.now_unix();
@@ -1293,6 +1329,10 @@ impl AifmService {
             reason,
             now,
         )?;
+        // Cover subscribers that arrived after the first signal but before durable commit.
+        let _ = self
+            .workspace_ui_revocations
+            .send((workspace_id, updated.generation));
         Ok(updated)
     }
 
@@ -1521,6 +1561,8 @@ impl AifmService {
             reason,
             now,
         )?;
+        // Cover subscribers that arrived after the first signal but before durable revocation.
+        let _ = self.workspace_ui_revocations.send((workspace_id, u64::MAX));
         // 3. Destroy container/Pod (and volume ONLY when remove_volume == true).
         //    If destruction fails, durable state stays non-`Killed` (retryable & idempotent).
         let volume_removed = if let Some(backend) = self.persistent_workspace_backend.get() {
