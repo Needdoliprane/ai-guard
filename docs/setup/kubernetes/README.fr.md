@@ -1,6 +1,6 @@
 # Kubernetes : autorité, inspection, runtime workers Mode 1, préflight d'admission et réconciliation
 
-[English](README.md) · [Français](README.fr.md) · [Index de configuration](../README.fr.md)
+[English](README.md) · [Français](README.fr.md) · [Haute Disponibilité (HA)](HA.fr.md) · [Index de configuration](../README.fr.md)
 
 La cible locale de qualification est le cluster Kubernetes de Docker Desktop (`v1.36.4`, `StorageClass ai-guard-rwop` via `hostpath.csi.k8s.io`), complétée par les clusters Homelab Talos DEV & QA (`v1.37.4`).
 

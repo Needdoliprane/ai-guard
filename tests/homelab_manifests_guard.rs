@@ -490,4 +490,87 @@ fn warm_pool_controller_deployment_stages_0600_private_inputs_matching_cli() {
         !raw.contains("defaultMode: 256"),
         "warm-pool-controller Deployment must not keep unreadable 0400 root-owned directory mounts"
     );
+    for ha_token in [
+        "replicas: 2",
+        "type: RollingUpdate",
+        "maxUnavailable: 0",
+        "topologySpreadConstraints",
+        "terminationGracePeriodSeconds: 30",
+        "preStop",
+        "--lease-name",
+        "--lease-holder",
+        "$(POD_NAME)",
+        "--ready-file",
+        "readinessProbe",
+    ] {
+        assert!(
+            raw.contains(ha_token),
+            "warm-pool-controller Deployment missing HA token `{ha_token}`"
+        );
+    }
+}
+
+#[test]
+fn mandate_23_ha_manifests_enforce_qa_stateless_warmpool_lease_and_mysql_profile() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/kubernetes/homelab");
+
+    // 1. QA stateless facades: dashboard + ingress -> replicas: 2, spread, RollingUpdate maxUnavailable: 0, preStop, PDB.
+    for file in [
+        "overlays/qa/dashboard-patch.yaml",
+        "overlays/qa/ingress-ha-patch.yaml",
+    ] {
+        let raw = fs::read_to_string(root.join(file)).expect(file);
+        for token in [
+            "replicas: 2",
+            "type: RollingUpdate",
+            "maxUnavailable: 0",
+            "maxSurge: 1",
+            "topologySpreadConstraints",
+            "topologyKey: kubernetes.io/hostname",
+            "terminationGracePeriodSeconds: 30",
+            "preStop",
+            "sleep 5",
+        ] {
+            assert!(raw.contains(token), "{file} missing HA token `{token}`");
+        }
+    }
+    let qa_pdb = fs::read_to_string(root.join("overlays/qa/pdb.yaml")).unwrap();
+    assert!(qa_pdb.contains("name: dashboard-pdb") && qa_pdb.contains("app: dashboard"));
+    assert!(qa_pdb.contains("name: ingress-pdb") && qa_pdb.contains("app: ingress"));
+    assert!(qa_pdb.contains("minAvailable: 1"));
+
+    // DEV stays lightweight (replicas: 1, no QA PDB patch).
+    let dev_kust = fs::read_to_string(root.join("overlays/dev/kustomization.yaml")).unwrap();
+    assert!(!dev_kust.contains("pdb.yaml"));
+
+    // 2. warm-pool-controller RBAC + PDB for Kubernetes coordination.k8s.io/v1 Lease leader election.
+    let wp_rbac =
+        fs::read_to_string(root.join("components/warm-pool-controller/rbac.yaml")).unwrap();
+    assert!(wp_rbac.contains("coordination.k8s.io") && wp_rbac.contains("leases"));
+    assert!(wp_rbac.contains("ai-guard-warm-pool-leader"));
+    let wp_pdb = fs::read_to_string(root.join("components/warm-pool-controller/pdb.yaml")).unwrap();
+    assert!(wp_pdb.contains("minAvailable: 1") && wp_pdb.contains("app: warm-pool-controller"));
+
+    // 3. ha-gateway-mysql opt-in component.
+    let gw_ha =
+        fs::read_to_string(root.join("components/ha-gateway-mysql/gateway-ha-mysql-patch.yaml"))
+            .unwrap();
+    for token in [
+        "replicas: 2",
+        "type: RollingUpdate",
+        "maxUnavailable: 0",
+        "topologySpreadConstraints",
+        "terminationGracePeriodSeconds: 45",
+        "preStop",
+        "startupProbe",
+        "readinessProbe",
+        "emptyDir",
+    ] {
+        assert!(
+            gw_ha.contains(token),
+            "ha-gateway-mysql patch missing HA token `{token}`"
+        );
+    }
+    let gw_pdb = fs::read_to_string(root.join("components/ha-gateway-mysql/pdb.yaml")).unwrap();
+    assert!(gw_pdb.contains("minAvailable: 1") && gw_pdb.contains("app: gateway"));
 }

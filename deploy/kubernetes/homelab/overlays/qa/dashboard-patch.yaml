@@ -4,8 +4,22 @@ metadata:
   name: dashboard
   namespace: ai-guard
 spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   template:
     spec:
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: dashboard
       containers:
         - name: dashboard
           args:
@@ -22,3 +36,7 @@ spec:
             - "https://ai-guard.qa.k8s.home.arpa"
             - "--front-dir"
             - "/app/front"
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]

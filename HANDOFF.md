@@ -757,6 +757,29 @@ Sur `0cd9ca1f`, `cargo fmt --check` 0, `cargo clippy --locked --lib --bins -- -D
 
 | Pipeline | Branche / SHA | Run URL | Statut |
 |---|---|---|---|
-| `CI` (`ci.yaml`) | `dev@5a1b62c1a957` | https://github.com/Needdoliprane/ai-guard/actions/runs/49034689037 | **EN ATTENTE CI** (`queued` à `2026-12-12T22:30:46Z`) |
-| `Build context and image builds on Docker and Podman 3.4.4` (`build-context.yaml`) | `dev@5a1b62c1a957` | https://github.com/Needdoliprane/ai-guard/actions/runs/49034689061 | **EN ATTENTE CI** (`queued` à `2026-12-12T22:30:46Z`) |
-| `publish-oci-control.yaml` + promotion `main` + recette K8s QA | `main` (bloqué tant que CI `dev` n'est pas 100 % verte) | *(à déclencher sur `main` après vert `49034689037` + `49034689061`)* | **EN ATTENTE CI** |
+| `CI` (`ci.yaml`) | `dev@5a1b62c1a957` | https://github.com/Needdoliprane/ai-guard/actions/runs/49034689037 | **EN ATTENTE CI** (`in_progress` à `2026-12-12T22:32:14Z`) |
+| `Build context and image builds on Docker and Podman 3.4.4` (`build-context.yaml`) | `dev@5a1b62c1a957` | https://github.com/Needdoliprane/ai-guard/actions/runs/49034689061 | **PASS** (`success`) |
+| `publish-oci-control.yaml` + promotion `main` + recette K8s QA | `main` (bloqué tant que CI `dev` n'est pas 100 % verte) | *(à déclencher sur `main` après vert CI `dev`)* | **EN ATTENTE CI** |
+
+---
+
+## 26. Mandat Actif 23 — `/goal /boost` Mise en Haute Disponibilité Interne Kubernetes (`ai-guard`, `2026-12-12`)
+
+- **Démarrage (ISO-8601 UTC)** : `2026-12-12T22:31:50Z`
+- **Branche active** : `feat/ha-k8s-resilience` (issue de `dev@2297dc9a`, version `0.0.1`, `0` tag Git, non déclaré « production-ready »)
+- **Référence normative** : `/Volumes/personal_folder/ovtp-ops/docs/ha-contract.md` & `/Volumes/personal_folder/ovtp-ops/scripts/verify-k8s-ha.py`.
+
+### Tableau de traçabilité continu (Mandat Actif 23)
+
+| Lot | Statut | Horodatage (UTC) | Preuve factuelle |
+|---|---|---|---|
+| **Lot 1** — Rust HA (`warm-pool-controller` leader election `coordination.k8s.io/v1` `Lease` + `SIGTERM` gracieux + fix pool keep-alive `502`/`503` dans `ingress`/`dashboard`) | **DONE** | `2026-12-12T23:09:00Z` | **Leader election K8s native** : `src/runtime/kubernetes/lease.rs` + `put_json` CAS `resourceVersion` dans `src/runtime/kubernetes/transport.rs`, flags `--lease-name`/`--lease-holder`/`--lease-duration-secs` (`15`)/`--lease-renew-secs` (`5`)/`--ready-file` + handler `SIGINT`/`SIGTERM` avec libération gracieuse du `Lease` dans `src/kubernetes_cli.rs`. **Proxy pool HA fix** : `.pool_max_idle_per_host(0)` ajouté dans `src/ingress.rs`, `src/ingress/control.rs` et `src/api.rs` (`dashboard_proxy`), éliminant les `502` QA post-timeout idle 15s, le `503` CI `frontend-wire-and-e2e` sur `/api/v1/human/capabilities`, et garantissant l'équilibrage par requête sur `Service` K8s. **Preuves** : `cargo fmt --check` PASS, `cargo deny --offline check` PASS, `clippy --all-targets -D warnings` (défaut + `--no-default-features`) **PASS (`0` warning)**, `kubernetes_cli` **11/11 PASS** (dont `warm_pool::warm_pool_lease_election_prevents_split_brain_and_fails_over_on_leader_loss` prouvant 0 double Pod + step-down `SIGTERM` + bascule leader `< 15s`), `--lib ingress::` **21/21 PASS**. |
+| **Lot 2** — Manifests K8s HA (`overlays/qa` `dashboard`+`ingress` `replicas: 2`+PDB+spread+`preStop`, `components/warm-pool-controller` `replicas: 2`+Lease+PDB, `components/ha-gateway-mysql`) + `homelab_manifests_guard` | **DONE** | `2026-12-12T23:09:00Z` | **QA `HA-Stateless`** : `overlays/qa/{dashboard-patch,ingress-ha-patch,pdb,kustomization}.yaml` (`replicas: 2`, `RollingUpdate maxUnavailable: 0, maxSurge: 1`, `topologySpreadConstraints maxSkew: 1 DoNotSchedule`, `PDB minAvailable: 1`, `preStop sleep 5`, `terminationGracePeriodSeconds: 30`) ; `overlays/dev` maintenu à `replicas: 1`. **`warm-pool-controller`** : `replicas: 2`, `PDB minAvailable: 1`, `topologySpreadConstraints`, `preStop`, `readinessProbe`/`livenessProbe`, RBAC `coordination.k8s.io/leases` (`ai-guard-warm-pool-leader`), `--lease-holder $(POD_NAME)`. **`components/ha-gateway-mysql`** : composant opt-in MySQL 8.4 TLS (`PDB`, `startupProbe`, `preStop`, `emptyDir`, frontière honnête `owned_origin GET_LOCK` documentée). **Preuves** : `homelab_manifests_guard` **5/5 PASS**, `kubectl --context dev|qa apply --dry-run=server` **4/4 PASS**. |
+| **Lot 3** — Documentation HA synchronisée EN/FR (`docs/setup/kubernetes/HA.{md,fr.md}`, `deploy/kubernetes/homelab/README.md`, `0` lien mort) | **DONE** | `2026-12-12T23:09:00Z` | Guides bilingues `docs/setup/kubernetes/HA.md` & `HA.fr.md` + `deploy/kubernetes/homelab/components/ha-gateway-mysql/README.md` + liens depuis `deploy/kubernetes/homelab/README.md` et `docs/setup/kubernetes/README.{,fr.}md` : contrat complet des 2 modes `gateway` (`HA-Warm-Recovery` SQLite RWO vs MySQL HA + frontière mono-propriétaire `GET_LOCK`), `HA-Stateless` et `HA-Coordinator` Lease. Vérification automatisée : **87/87 liens locaux valides (`missing=0`)**. |
+| **Lot 4** — Qualification live QA (`verify-k8s-ha.py --audit-only` & `--pod-kill`), E2E & promotion gouvernée | **EN ATTENTE CI** | `2026-12-12T23:09:00Z` | **Recette HA live QA (`ai-guard`)** : `dashboard` (`2/2` sur `qa-worker-01`/`02`) + `ingress` (`2/2` sur `qa-worker-01`/`02`) + `dashboard-pdb` + `ingress-pdb` déployés ; `verify-k8s-ha.py --audit-only --env qa` → **`0 GAP` sur `ai-guard`** (`Dep/dashboard` **PASS**, `Dep/ingress` **PASS**, `Dep/gateway` **EXEMPT `HA-Warm-Recovery`**) ; `verify-k8s-ha.py --pod-kill --env qa --target ai-guard` (kill `dashboard` à t=+10s) → **PASS (`total=225, ok=225, 5xx=0, conn_err=0`)** ; pod-kill complémentaire `ingress` (t=+8s) → **PASS (`total=130, ok=130, 5xx=0, conn_err=0`)**. Merge sur `dev` et déclenchement CI GitHub (`ci.yaml` + `build-context.yaml`). Promotion `main` + OCI CI (`publish-oci-control.yaml`, Docker Scout `0C/0H` fixable) + re-pinning digest QA en attente du vert CI `dev` (règle #8 zéro attente passive). |
+
+### Runs CI / Pipelines asynchrones (Mandat Actif 23)
+
+| Pipeline | Branche / SHA | Run URL | Statut |
+|---|---|---|---|
+| *(à renseigner au push `dev`)* | — | — | — |
