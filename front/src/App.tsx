@@ -1059,6 +1059,7 @@ function WorkspaceApp() {
           />
         ) : view === "sessions" ? (
           <SessionsView
+            key={JSON.stringify([context.id, context.authorization_version])}
             api={api}
             context={context}
             capabilities={runtimeCaps}
