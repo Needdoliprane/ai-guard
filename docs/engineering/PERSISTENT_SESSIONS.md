@@ -22,6 +22,10 @@ Chaque capture écrit dans `ckpt-<checkpoint_id>.tar.gz`. Le même identifiant r
 
 Each checkpoint writes to `ckpt-<checkpoint_id>.tar.gz`. The same ID links the request to its result in the tenant’s SQLite audit log. `created_at_ms` records the request time. SQLite assigns generations in registration order, even when snapshots finish in reverse order.
 
+Après une interruption entre la demande et le début de la capture, la réouverture conserve la demande sans lui attribuer de génération. La prochaine capture réussie prend le numéro qui suit la dernière archive enregistrée.
+
+After an interruption between the request and the start of a snapshot, reopening preserves the request without assigning it a generation. The next successful checkpoint takes the number after the last registered archive.
+
 Une lecture interrompue (`EINTR`) reprend sans recompter les octets déjà copiés. Une erreur persistante ou un dépassement de la limite interrompt la capture sans reçu de réussite.
 
 An interrupted read (`EINTR`) resumes without counting the same bytes twice. A persistent error or a size limit overrun stops the capture without a success receipt.

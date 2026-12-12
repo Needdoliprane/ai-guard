@@ -504,6 +504,95 @@ fn late_attach_after_stop_cannot_report_success_after_reopen() {
 }
 
 #[test]
+fn checkpoint_request_survives_reopen_without_consuming_a_generation() {
+    let dir = private_tempdir("ps-interrupted-");
+    let runtime = Arc::new(RecordingFakeRuntime::default());
+    let open =
+        || PersistentSessionManager::open(dir.path(), runtime.clone(), Default::default()).unwrap();
+    let first = open();
+    let now = 1_700_000_000_000;
+    let request = serde_json::from_value(json!({
+        "tenant_id": "tenant-a", "owner_principal_id": "alice", "image_ref": "agentsandbox-worker:local"
+    })).unwrap();
+    let id = first.create_session(request, now).unwrap().session_id;
+    let saved = first
+        .checkpoint_session(id, "tenant-a", "alice", now + 1)
+        .unwrap();
+    // Simulate interruption after the durable request, before the runtime is called.
+    let pending = Uuid::new_v4();
+    first
+        .store()
+        .record_checkpoint_requested("tenant-a", id, "alice", pending, now + 2)
+        .unwrap();
+    drop(first);
+
+    let second = open();
+    let status = second
+        .get_session_status(id, "tenant-a", "alice", now + 3)
+        .unwrap();
+    assert_eq!(status.checkpoint_count, 1);
+    assert_eq!(runtime.snapshot_calls.load(Ordering::SeqCst), 1);
+    second
+        .detach_session(id, "tenant-a", "alice", now + 4)
+        .unwrap();
+    let attached = second
+        .attach_session(id, "tenant-a", "alice", now + 5)
+        .unwrap();
+    assert_eq!(attached.state, PersistentSessionStateV1::Running);
+    let reattached = second
+        .attach_session(id, "tenant-a", "alice", now + 5)
+        .unwrap();
+    assert_eq!(reattached.state, PersistentSessionStateV1::Running);
+    let output = second
+        .exec_in_session(
+            id,
+            "tenant-a",
+            "alice",
+            &["sample".into(), "two words".into()],
+            "/workspace",
+            10,
+            now + 6,
+        )
+        .unwrap();
+    let next = second
+        .checkpoint_session(id, "tenant-a", "alice", now + 7)
+        .unwrap();
+    drop(second);
+
+    let reopened = open();
+    let row = reopened
+        .get_session_status(id, "tenant-a", "alice", now + 8)
+        .unwrap();
+    assert_eq!(
+        (saved.generation, next.generation, row.checkpoint_count),
+        (1, 2, 2)
+    );
+    assert_eq!(fs::read(saved.archive_path).unwrap(), b"snapshot-0");
+    assert_eq!(fs::read(next.archive_path).unwrap(), b"snapshot-1");
+    let events = reopened
+        .store()
+        .list_audit_events_for_tenant("tenant-a")
+        .unwrap();
+    let pending_id = pending.to_string();
+    let unfinished: Vec<_> = events
+        .iter()
+        .filter(|e| e.detail.contains(&pending_id))
+        .map(|e| e.event_kind.as_str())
+        .collect();
+    assert_eq!(unfinished, ["checkpoint_requested"]);
+    assert_eq!(
+        events.iter().filter(|e| e.event_kind == "attached").count(),
+        2
+    );
+    assert_eq!(
+        (row.exec_count, output.session_id, output.stdout.as_str()),
+        (1, id, "sample two words")
+    );
+    // In-memory wire sample for the dashboard parser check with --nocapture.
+    println!("PS_V1 {}", json!({ "record": row, "output": output }));
+}
+
+#[test]
 fn overlapping_snapshots_keep_both_generations_and_latest_activity_after_reopen() {
     let dir = private_tempdir("ps-overlap-");
     let runtime = Arc::new(RecordingFakeRuntime::default());
