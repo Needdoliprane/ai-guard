@@ -8,7 +8,7 @@ Un reçu tronqué ou qui ne correspond pas à la demande laisse le résultat inc
 
 Si la réponse de préparation ou de lancement se perd, réessayez la même étape sans changer la demande. Le dashboard conserve l’échéance de préparation et l’identifiant de chaque opération. La réinitialisation reste indisponible tant que le résultat du lancement est inconnu.
 
-L’éditeur de consigne s’ouvre uniquement après chargement du canal actif de la session choisie. Changer de session masque le brouillon précédent. Une réponse tardive ne peut pas effacer une nouvelle saisie.
+L’éditeur de consigne s’ouvre uniquement après chargement du canal actif de la session choisie. Changer de session ou d’époque d’entrée masque le brouillon et le reçu précédents. Une réponse tardive ne peut pas effacer une nouvelle saisie.
 
 Si la réponse se perd, réessayez la même consigne dans cette vue. Tant que la vue reste ouverte, le dashboard conserve en mémoire l’identifiant associé à la session, à l’époque d’entrée et au texte jusqu’à une réponse définitive, même après un envoi dans une autre session.
 

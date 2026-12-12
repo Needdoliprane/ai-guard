@@ -221,8 +221,9 @@ export function SessionsView({
   const [conversationRevision, refreshConversation] = useState(0);
   const [convLoading, setConvLoading] = useState(false);
   const [convError, setConvError] = useState<string | null>(null);
-  const [instruction, setInstruction] = useState<{ sessionId: string; text: string } | null>(null);
-  const draft = instruction?.sessionId === selectedSessionId ? instruction.text : "";
+  const [instruction, setInstruction] = useState<{ sessionId: string; epoch: number; text: string } | null>(null);
+  const draft = instruction?.sessionId === selectedSessionId && instruction.epoch === conversation?.input_epoch
+    ? instruction.text : "";
   const [sendingMsg, setSendingMsg] = useState(false);
   const pendingMessages = useRef(new Map<string, SessionMessageJourney>());
   const [lastReceipt, setLastReceipt] = useState<SessionMessageReceipt | null>(null);
@@ -1306,7 +1307,9 @@ export function SessionsView({
                     <textarea
                       rows={3}
                       value={draft}
-                      onChange={(e) => setInstruction({ sessionId: conversation.session_id, text: e.target.value })}
+                      onChange={(e) => setInstruction({
+                        sessionId: conversation.session_id, epoch: conversation.input_epoch, text: e.target.value,
+                      })}
                       data-testid="session-instruction-input"
                       placeholder={t("instructionPlaceholder")}
                       aria-label={t("instructionPlaceholder")}
@@ -1343,7 +1346,7 @@ export function SessionsView({
                   <TechDetailsInline
                     entries={[
                       { label: "Session ID", value: selectedSessionId },
-                      ...(lastReceipt?.session_id === selectedSessionId
+                      ...(lastReceipt?.session_id === selectedSessionId && lastReceipt.input_epoch === conversation?.input_epoch
                         ? [
                             { label: "Last Message ID", value: lastReceipt.message_id },
                             { label: "Audit Hash", value: lastReceipt.audit_hash },

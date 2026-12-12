@@ -8,7 +8,7 @@ A truncated or mismatched receipt leaves the outcome unknown. The client rejects
 
 When a preparation or launch reply is lost, retry the same step without changing the request. The dashboard keeps the original preparation deadline and each step’s operation ID. Reset is unavailable while the launch outcome is unknown.
 
-The instruction editor opens only for the selected session once its active channel loads. Changing sessions hides the previous draft. A late reply cannot erase a newer edit.
+The instruction editor opens only for the selected session once its active channel loads. A different session or input epoch hides the previous draft and receipt. A late reply cannot erase a newer edit.
 
 If the reply is lost, retry the same instruction in this view. While the view stays open, the dashboard keeps the operation ID in memory for the same session, input epoch and text until a definitive reply, even after a send in another session.
 

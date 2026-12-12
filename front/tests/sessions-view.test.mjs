@@ -126,6 +126,19 @@ test("retrying a lost instruction reply reuses the request until acknowledged", 
   assert.notEqual(calls[2].operation_id, calls[0].operation_id);
 });
 
+test("returning to a new input epoch never redirects an existing draft", async () => {
+  let epoch = 1;
+  const ui = await dashboard({ sessionConversation: async id => ({ ...active(id), input_epoch: epoch }) });
+  ui.get("session-instruction-input").onChange({ target: { value: "Only epoch 1" } });
+  ui.get(secondUuid).onClick();
+  ui.render(); await ui.settle();
+  epoch++;
+  ui.get(uuid).onClick();
+  ui.render(); await ui.settle();
+  assert.equal(ui.get("session-instruction-input").value, "");
+  assert.equal(ui.get("session-send-instruction-btn").disabled, true);
+});
+
 test("a successful send in B does not forget the uncertain operation in A", async () => {
   const calls = [];
   const ui = await dashboard({ sessionMessageSend: async request => {
