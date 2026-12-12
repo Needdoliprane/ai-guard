@@ -7,6 +7,7 @@ Le produit demandé est complet, local-first et cloud, dans l'architecture valid
 | Information | Source faisant autorité |
 |---|---|
 | Mandat, qualité produit et règles communes | [AGENTS.md](../AGENTS.md), [PROMPT_PRODUCTION.md](../PROMPT_PRODUCTION.md), [HANDOFF.md](../HANDOFF.md) |
+| Lots en cours, remises et qualifications restantes | [WORK_TRACKING.md](engineering/WORK_TRACKING.md) |
 | Architecture imposée | [ARCHITECTURE_CONTRACT.md](engineering/ARCHITECTURE_CONTRACT.md) |
 | Fonctions et écarts du checkout | [CURRENT_STATE.md](engineering/CURRENT_STATE.md) |
 | Commandes exécutées et résultats constatés | [VALIDATION.md](engineering/VALIDATION.md) |
