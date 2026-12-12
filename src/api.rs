@@ -2697,6 +2697,7 @@ fn dashboard_router_with_bounds(
         client: reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(3))
             .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(0)
             .no_proxy()
             .build()?,
     };

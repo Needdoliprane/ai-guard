@@ -241,6 +241,7 @@ fn router(upstream: &str, timeouts: Timeouts) -> anyhow::Result<Router> {
             .connect_timeout(timeouts.connect)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
+            .pool_max_idle_per_host(0)
             .no_proxy()
             .build()?,
         uploads: Arc::new(tokio::sync::Semaphore::new(MAX_UPLOADS)),
