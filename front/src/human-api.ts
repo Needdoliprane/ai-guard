@@ -643,8 +643,17 @@ export class HumanApiClient {
     const snapshot = this.#snapshot(true);
     this.#served(snapshot, "session_message_send");
     const text = sessionMessageBody(request);
-    const body = await this.#json(await this.#request(sessionMessageUrls.send(), snapshot, signal, false, text), snapshot, ADMIN_PAGE_BYTES);
-    return this.#finishRead(parseSessionMessageReceipt(body.value, { operationId: request.operation_id, sessionId: request.session_id }), snapshot, signal);
+    const expected = {
+      operationId: request.operation_id, sessionId: request.session_id, inputEpoch: request.expected_input_epoch,
+    };
+    const response = await this.#request(sessionMessageUrls.send(), snapshot, signal, false, text);
+    try {
+      const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+      return this.#finishRead(parseSessionMessageReceipt(body.value, expected), snapshot, signal);
+    } catch (error) {
+      if (!(error instanceof HumanContractError)) throw error;
+      throw new HumanApiError(502, "message_receipt_unavailable", "Le reçu de la consigne ne peut pas être vérifié.", "retry");
+    }
   }
   /** Read one retained message receipt (metadata and delivery status only, never the body); revocation closes the read. */
   async sessionMessageReceipt(operationId: string, signal?: AbortSignal): Promise<SessionMessageReceipt> {

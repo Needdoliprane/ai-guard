@@ -1,0 +1,430 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { compileFunction } from "node:vm";
+import ts from "typescript";
+import { HumanApiClient, HumanApiError } from "../src/human-api.ts";
+import { catalogue, context, identity, principal, resource, secondUuid, uuid } from "./human-fixtures.mjs";
+
+// Shallow render the real TSX handlers in memory. Child components are opaque.
+const source = new URL("../src/views/SessionsView.tsx", import.meta.url);
+const require = createRequire(source);
+const { outputText } = ts.transpileModule(readFileSync(source, "utf8"), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+});
+const load = compileFunction(outputText, ["exports", "require"]);
+const active = (session_id) => ({ session_id, input_epoch: 1, status: "active", messages: [] });
+const running = session_id => ({
+  session_id, state: "running", hardening: { cpus_millicores: 256, memory_mb: 512 },
+  image_ref: "test", exec_count: 0, checkpoint_count: 0,
+});
+
+async function dashboard(overrides) {
+  const slots = [], effects = [];
+  let cursor, tree;
+  function useState(initial) {
+    const i = cursor++;
+    if (!(i in slots)) slots[i] = typeof initial === "function" ? initial() : initial;
+    return [slots[i], value => { slots[i] = typeof value === "function" ? value(slots[i]) : value; }];
+  }
+  function useMemo(make, deps) {
+    const i = cursor++, prev = slots[i];
+    if (!prev || deps.some((d, j) => d !== prev.deps[j])) slots[i] = { deps, value: make(prev?.value) };
+    return slots[i].value;
+  }
+  const hooks = {
+    useState, useMemo, useRef: current => useMemo(() => ({ current }), []),
+    useCallback: (fn, deps) => useMemo(() => fn, deps),
+    useEffect: (fn, deps) => useMemo(prev => {
+      const effect = {};
+      effects.push(() => { prev?.cleanup?.(); effect.cleanup = fn(); });
+      return effect;
+    }, deps),
+  };
+  const view = {}, i18n = { locale: "fr", t: key => key };
+  load(view, name => {
+    if (name === "react") return hooks;
+    if (name.endsWith(".tsx")) return { useI18n: () => i18n, useToast: () => ({ success() {}, error() {} }) };
+    return require(name);
+  });
+  const api = {
+    resources: async () => ({ items: [resource(uuid), resource(secondUuid)] }),
+    listPersistentWorkspaces: async () => [], sessionConversation: async id => active(id), ...overrides,
+  };
+  const allowed = ["granted", "own_and_shared", "available"];
+  const operations = catalogue({ session_message_send: allowed, session_launch_prepare: allowed, session_launch: allowed });
+  api.sessionTargets = async () => ({ items: [{ launch_target_id: uuid, revision: "5", display_name: "Test" }] });
+  function render() {
+    cursor = 0;
+    const capabilities = { features: { persistent_sessions_enabled: Boolean(api.persistentSessions) } };
+    tree = view.SessionsView({ api, context: { ...context(), operations }, capabilities, principal, refreshSignal: 0 });
+    for (const effect of effects.splice(0)) effect();
+  }
+  function find(id, node) {
+    if (!node) return;
+    if (node.type === "button" && node.props.children === id) return node.props;
+    if (node.key === id || node.props?.["data-testid"] === id || node.props?.dataTestId === id) return node.props;
+    for (const child of [node.props?.children].flat(2)) {
+      const match = find(id, child);
+      if (match) return match;
+    }
+  }
+  async function settle() { await setImmediate(); render(); }
+  render(); await settle(); await settle();
+  return { get: id => find(id, tree), render, settle };
+}
+
+test("switching sessions hides the previous channel and keeps its draft separate", async () => {
+  const next = Promise.withResolvers();
+  const ui = await dashboard({ sessionConversation: async id => id === uuid ? active(id) : next.promise });
+  ui.get("session-instruction-input").onChange({ target: { value: "Only for A" } });
+  ui.get(secondUuid).onClick();
+  ui.render();
+  assert.equal(ui.get("session-instruction-input")?.value, undefined);
+  next.resolve(active(secondUuid));
+  await ui.settle();
+  assert.equal(ui.get("session-instruction-input").value, "");
+});
+
+test("a late conversation cannot replace the selected channel or erase a newer edit", async () => {
+  const first = Promise.withResolvers(), sent = Promise.withResolvers();
+  const destinations = [];
+  const ui = await dashboard({
+    sessionConversation: async id => id === uuid ? first.promise : active(id),
+    sessionMessageSend: request => { destinations.push(request.session_id); return sent.promise; },
+  });
+  ui.get(secondUuid).onClick();
+  ui.render(); await ui.settle();
+  first.resolve({ ...active(uuid), status: "closed" });
+  await ui.settle();
+  const type = value => { ui.get("session-instruction-input").onChange({ target: { value } }); ui.render(); };
+  type("Send this");
+  ui.get("session-send-instruction-btn").onClick();
+  assert.deepEqual(destinations, [secondUuid]);
+  type("Keep this");
+  sent.resolve({ session_id: secondUuid });
+  await ui.settle(); await ui.settle();
+  assert.equal(ui.get("session-instruction-input").value, "Keep this");
+});
+
+test("retrying a lost instruction reply reuses the request until acknowledged", async () => {
+  const calls = [];
+  const ui = await dashboard({ sessionMessageSend: async request => {
+    calls.push(request);
+    if (calls.length === 1) throw new Error("response lost");
+    return { session_id: uuid };
+  } });
+  const type = () => {
+    ui.get("session-instruction-input").onChange({ target: { value: "Count files" } });
+    ui.render();
+  };
+  type();
+  ui.get("session-send-instruction-btn").onClick();
+  await ui.settle();
+  ui.get("session-send-instruction-btn").onClick();
+  await ui.settle(); await ui.settle();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1], calls[0]);
+  type();
+  ui.get("session-send-instruction-btn").onClick();
+  await ui.settle();
+  assert.notEqual(calls[2].operation_id, calls[0].operation_id);
+});
+
+test("returning to a new input epoch never redirects an existing draft", async () => {
+  let epoch = 1;
+  const ui = await dashboard({ sessionConversation: async id => ({ ...active(id), input_epoch: epoch }) });
+  ui.get("session-instruction-input").onChange({ target: { value: "Only epoch 1" } });
+  ui.get(secondUuid).onClick();
+  ui.render(); await ui.settle();
+  epoch++;
+  ui.get(uuid).onClick();
+  ui.render(); await ui.settle();
+  assert.equal(ui.get("session-instruction-input").value, "");
+  assert.equal(ui.get("session-send-instruction-btn").disabled, true);
+});
+
+test("a successful send in B does not forget the uncertain operation in A", async () => {
+  const calls = [];
+  const ui = await dashboard({ sessionMessageSend: async request => {
+    calls.push(request);
+    if (calls.length === 1) throw new Error("response lost");
+    return { session_id: request.session_id };
+  } });
+  for (const id of [uuid, secondUuid, uuid]) {
+    ui.get(id).onClick();
+    ui.render(); await ui.settle();
+    ui.get("session-instruction-input").onChange({ target: { value: "Count files" } });
+    ui.render();
+    ui.get("session-send-instruction-btn").onClick();
+    await ui.settle(); await ui.settle();
+  }
+  assert.deepEqual(calls.map(c => c.session_id), [uuid, secondUuid, uuid]);
+  assert.notEqual(calls[0].operation_id, calls[1].operation_id);
+  assert.equal(calls[0].operation_id, calls[2].operation_id);
+});
+
+test("a receipt for another input epoch preserves the draft and the original POST across sessions", async () => {
+  const posts = [], replay = Promise.withResolvers();
+  const operations = catalogue({ session_message_send: ["granted", "own_and_shared", "available"] });
+  const client = new HumanApiClient("synthetic-browser-test", { onAuthentication() {}, onContextInvalidated() {} }, async (path, options) => {
+    if (path === "/api/v1/human/identity") return Response.json({ ...identity(), contexts: [{ ...context(), operations }] });
+    const request = JSON.parse(options.body);
+    posts.push(request);
+    if (posts.length === 3) await replay.promise;
+    const hash = "a".repeat(64);
+    return Response.json({
+      version: 1, operation_id: request.operation_id, session_id: request.session_id, message_id: "msg-1",
+      input_epoch: posts.length === 1 ? 0 : request.expected_input_epoch, replayed: posts.length === 3,
+      input_hash: hash, content_hash: hash, binding_fingerprint: hash, status: "queued", ack: null,
+      audit_seq: 21, audit_hash: hash,
+    });
+  });
+  try {
+    await client.identity();
+    client.selectContext("context-a");
+    const ui = await dashboard({ sessionMessageSend: request => client.sessionMessageSend(request) });
+    const edit = value => { ui.get("session-instruction-input").onChange({ target: { value } }); ui.render(); };
+    const steps = [[uuid, "Count files"], [secondUuid, "Read notes"], [uuid, "Count files"]];
+    for (const [index, [id, text]] of steps.entries()) {
+      ui.get(id).onClick();
+      ui.render(); await ui.settle();
+      assert.equal(posts.length, index);
+      edit(text);
+      ui.get("session-send-instruction-btn").onClick();
+      await ui.settle(); await ui.settle();
+      assert.equal(posts.length, index + 1);
+      assert.equal(ui.get("session-instruction-input").value, index === 1 ? "" : text);
+    }
+    assert.deepEqual(posts.map(p => p.session_id), [uuid, secondUuid, uuid]);
+    assert.equal(posts[0].expected_input_epoch, 1);
+    assert.notEqual(posts[0].operation_id, posts[1].operation_id);
+    assert.deepEqual(posts[2], posts[0]);
+    edit("Keep the next draft");
+    replay.resolve();
+    await ui.settle(); await ui.settle();
+    assert.equal(ui.get("session-instruction-input").value, "Keep the next draft");
+    assert.equal(posts.length, 3);
+  } finally { replay.resolve(); client.close(); }
+});
+
+test("lost preparation and launch replies retry the original operations including the deadline", async () => {
+  const preparations = [], launches = [];
+  const ui = await dashboard({
+    sessionPrepare: async request => {
+      preparations.push(request);
+      if (preparations.length === 1) throw new Error("response lost");
+      return { ...request, target_revision: "5", input_hash: "a".repeat(64), preparation_id: secondUuid };
+    },
+    sessionLaunch: async request => {
+      launches.push(request);
+      if (launches.length === 1) throw new Error("response lost");
+      return { ...request, session_id: uuid };
+    },
+  });
+  ui.get("session-target-combobox").onChange(uuid);
+  ui.render();
+  for (const step of ["prepare", "prepare", "launch", "launch"]) {
+    const button = ui.get(`session-${step}-btn`);
+    assert.equal(button.disabled, false);
+    button.onClick();
+    await ui.settle();
+  }
+  assert.equal(preparations.length, 2);
+  assert.equal(launches.length, 2);
+  assert.deepEqual(preparations[1], preparations[0]);
+  assert.deepEqual(launches[1], launches[0]);
+  assert.equal(launches[0].preparation_operation_id, preparations[0].operation_id);
+});
+
+test("workspace controls refresh after lost replies and stay disabled until a successful read", async () => {
+  const ws = {
+    workspace_id: uuid, label: "Example", generation: 1, state: "RUNNING",
+    resources: { cpu_millicores: 256, memory_mib: 1024, storage_gib: 10, pids_limit: 128 },
+  };
+  const calls = [];
+  let reads = 0;
+  const ui = await dashboard({
+    listPersistentWorkspaces: async () => {
+      if (++reads === 2) throw new HumanApiError(503, "unavailable", "Unavailable");
+      return [{ ...ws }];
+    },
+    pausePersistentWorkspace: async id => {
+      calls.push(["pause", id]);
+      ws.state = "PAUSED";
+      throw new Error("reply lost");
+    },
+    killPersistentWorkspace: async (id, _, removeVolume) => {
+      calls.push(["kill", id, removeVolume]);
+      ws.state = "KILLED";
+      throw new Error("reply lost");
+    },
+  });
+  const pause = `pw-pause-${uuid}`, kill = `pw-kill-${uuid}`;
+  ui.get(pause).onClick();
+  await ui.settle();
+  assert.equal(reads, 2);
+  assert.equal(ui.get(pause).disabled, true);
+  assert.equal(ui.get(kill).disabled, true);
+  const alert = ui.get("pw-load-error");
+  assert.equal(alert.role, "alert");
+  alert.children.find(child => child.props.onClick).props.onClick();
+  await ui.settle();
+  assert.equal(ui.get("pw-load-error"), undefined);
+  assert.equal(ui.get(pause), undefined);
+  assert.equal(ui.get(kill).disabled, false);
+  ui.get(kill).onClick();
+  ui.render();
+  assert.equal(ui.get("pw-kill-dialog").open, true);
+  ui.get("pw-kill-dialog").onConfirm();
+  await ui.settle();
+  assert.equal(ui.get("pw-kill-dialog").open, false);
+  assert.equal(ui.get("pw-load-error"), undefined);
+  assert.ok(ui.get(`pw-row-${uuid}`));
+  assert.equal(ui.get(pause), undefined);
+  assert.equal(ui.get(kill), undefined);
+  assert.equal(reads, 4);
+  assert.deepEqual(calls, [["pause", uuid], ["kill", uuid, false]]);
+});
+
+test("persistent drafts survive editing another session during a pending command", async () => {
+  const pending = Promise.withResolvers(), sent = [];
+  const ui = await dashboard({
+    persistentSessions: async () => [running(uuid), running(secondUuid)],
+    execPersistentSession: (id, argv) => { sent.push([id, argv]); return pending.promise; },
+  });
+  const edit = value => { ui.get("ps-exec-input").onChange({ target: { value } }); ui.render(); };
+  const select = n => { ui.get(`Session isolée #${n}`).onClick(); ui.render(); };
+  edit("first");
+  ui.get("ps-exec-submit").onClick();
+  ui.render();
+  edit("next for A");
+  select(2);
+  assert.equal(ui.get("ps-exec-input").value, "");
+  edit("next for B");
+  select(1);
+  assert.equal(ui.get("ps-exec-input").value, "next for A");
+  select(2);
+  pending.resolve({ session_id: uuid, exit_code: 0, exec_seq: 1, duration_ms: 10 });
+  await ui.settle();
+  assert.equal(ui.get("ps-exec-input").value, "next for B");
+  select(1);
+  assert.equal(ui.get("ps-exec-input").value, "next for A");
+  assert.deepEqual(sent, [[uuid, ["first"]]]);
+});
+
+test("persistent drafts clear only the submitted edit, even when retyped identically", async () => {
+  const pending = Promise.withResolvers(), sent = [];
+  const result = { session_id: uuid, exit_code: 0, exec_seq: 1, duration_ms: 10 };
+  const ui = await dashboard({
+    persistentSessions: async () => [running(uuid)],
+    execPersistentSession: async (id, argv) => {
+      sent.push([id, argv]);
+      return sent.length === 1 ? pending.promise : { ...result, exec_seq: 2 };
+    },
+  });
+  const edit = value => { ui.get("ps-exec-input").onChange({ target: { value } }); ui.render(); };
+  edit("first");
+  ui.get("ps-exec-submit").onClick();
+  edit("");
+  edit("first");
+  pending.resolve(result);
+  await ui.settle();
+  assert.equal(ui.get("ps-exec-input").value, "first");
+  ui.get("ps-exec-submit").onClick();
+  await ui.settle();
+  assert.equal(ui.get("ps-exec-input").value, "");
+  assert.deepEqual(sent, [[uuid, ["first"]], [uuid, ["first"]]]);
+});
+
+for (const action of ["stop", "exec", "revoke"]) {
+  test(`persistent actions refresh after a lost ${action} reply without replaying the request`, async () => {
+    const session = running(uuid);
+    const calls = [];
+    let reads = 0;
+    const ui = await dashboard({
+      persistentSessions: async () => {
+        reads++;
+        if (action === "exec" && reads === 2) throw new HumanApiError(503, "unavailable", "Unavailable");
+        return [{ ...session }];
+      },
+      [`${action}PersistentSession`]: async (id, ...args) => {
+        calls.push([id, ...args]);
+        session.state = { stop: "stopped", exec: "expired", revoke: "revoked" }[action];
+        throw new Error("reply lost");
+      },
+    });
+    assert.ok(ui.get("ps-exec-input"));
+    if (action === "exec") {
+      ui.get("ps-exec-input").onChange({ target: { value: "first" } });
+      ui.render();
+      ui.get("ps-exec-submit").onClick();
+    } else if (action === "revoke") {
+      ui.get("ps-emergency-stop-btn").onClick();
+      ui.render();
+      ui.get("ps-revoke-dialog").onConfirm();
+    } else {
+      ui.get("ps-stop-btn").onClick();
+    }
+    await ui.settle();
+    assert.equal(reads, 2);
+    if (action === "exec") {
+      assert.equal(ui.get("ps-exec-input"), undefined);
+      const alert = ui.get("ps-load-error");
+      assert.equal(alert.role, "alert");
+      alert.children.find(child => child.props.onClick).props.onClick();
+      await ui.settle();
+      assert.equal(reads, 3);
+    }
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], uuid);
+    if (action === "stop") assert.equal(calls[0][1], false);
+    assert.ok(ui.get("persistent-session-card"));
+    assert.equal(ui.get("ps-revoke-dialog").open, false);
+    assert.equal(ui.get("ps-stop-btn"), undefined);
+    assert.equal(ui.get("ps-exec-input"), undefined);
+  });
+}
+
+test("persistent actions keep a newer reason if the session is still running", async () => {
+  const pending = Promise.withResolvers();
+  const ui = await dashboard({
+    persistentSessions: async () => [running(uuid)],
+    revokePersistentSession: () => pending.promise,
+  });
+  ui.get("ps-emergency-stop-btn").onClick();
+  ui.render();
+  ui.get("ps-revoke-dialog").onConfirm();
+  ui.render();
+  ui.get("ps-revoke-reason-input").onChange({ target: { value: "updated reason" } });
+  pending.reject(new Error("reply lost"));
+  await ui.settle();
+  assert.equal(ui.get("ps-revoke-dialog").open, true);
+  assert.equal(ui.get("ps-revoke-reason-input").value, "updated reason");
+});
+
+test("persistent actions skip refresh when the client cancels an in-flight request", async () => {
+  let reads = 0, posts = 0;
+  const client = new HumanApiClient("synthetic-browser-test", { onAuthentication() {}, onContextInvalidated() {} }, async (path, options) => {
+    if (path === "/api/v1/human/identity") return Response.json(identity());
+    posts++;
+    return new Promise((_, reject) => {
+      options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+    });
+  });
+  try {
+    await client.identity();
+    client.selectContext("context-a");
+    const ui = await dashboard({
+      persistentSessions: async () => { reads++; return [running(uuid)]; },
+      stopPersistentSession: id => client.stopPersistentSession(id, false),
+    });
+    ui.get("ps-stop-btn").onClick();
+    assert.equal(posts, 1);
+    client.clearContext();
+    await ui.settle();
+    assert.equal(reads, 1);
+  } finally { client.close(); }
+});

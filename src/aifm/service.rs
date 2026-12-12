@@ -25,7 +25,8 @@ use crate::{
             PersistentWorkspaceListResponseV1, PersistentWorkspaceRecordV1,
             PersistentWorkspaceStateV1, UI_PROXY_PATH_PREFIX, UiProxyAccessError,
             UiTicketResponseV1, VerifiedUiProxySessionV1, generate_proxy_hmac_key,
-            validate_principal_id, workspace_volume_name, workspace_workload_name,
+            validate_principal_id, workspace_checkpoint_target, workspace_volume_name,
+            workspace_workload_name,
         },
         store::{
             ActivatePolicyOutcome, AifmStore, AifmStoreError, MissionOperationRow,
@@ -1369,7 +1370,8 @@ impl AifmService {
             let _ = std::fs::set_permissions(&ckpt_dir, std::fs::Permissions::from_mode(0o700));
         }
         let now = self.clock.now_unix();
-        let out_path = ckpt_dir.join(format!("ws-{workspace_id}-{now}.tar.gz"));
+        let (checkpoint_id, archive) = workspace_checkpoint_target(workspace_id, now);
+        let out_path = ckpt_dir.join(archive);
         let (sha256, size_bytes) = backend
             .checkpoint_workspace(&record, &out_path)
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
@@ -1383,6 +1385,7 @@ impl AifmService {
                 self.installation_id,
                 self.tenant_id,
                 workspace_id,
+                checkpoint_id,
                 &sha256,
                 size_bytes,
                 &identity.credential_id,

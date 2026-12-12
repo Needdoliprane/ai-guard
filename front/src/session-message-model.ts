@@ -97,13 +97,14 @@ function ack(value: unknown): SessionMessageAck | null {
     boundedText(value.turn_id, 128) && (value.turn_id as string).length > 0);
   return { rpc_id: value.rpc_id, turn_id: value.turn_id as string };
 }
-/** The receipt answers exactly the operation (and session) the request named; a divergent receipt is a contract break. */
-export function parseSessionMessageReceipt(value: unknown, expected: { operationId: string; sessionId?: string }): SessionMessageReceipt {
+/** A POST pins the session and input epoch. A receipt lookup only names the operation. */
+export function parseSessionMessageReceipt(value: unknown, expected: { operationId: string; sessionId?: string; inputEpoch?: number }): SessionMessageReceipt {
   closed(value, ["version", "operation_id", "message_id", "session_id", "input_hash", "content_hash", "binding_fingerprint",
     "input_epoch", "status", "ack", "audit_seq", "audit_hash", "replayed"]);
   require(value.version === 1 && isNonNilCanonicalUuid(value.operation_id) && value.operation_id === expected.operationId &&
     boundedText(value.message_id, 256) && isNonNilCanonicalUuid(value.session_id) &&
     (expected.sessionId === undefined || value.session_id === expected.sessionId) &&
+    (expected.inputEpoch === undefined || value.input_epoch === expected.inputEpoch) &&
     hex64(value.input_hash) && hex64(value.content_hash) && hex64(value.binding_fingerprint) &&
     epochNumber(value.input_epoch) && STATUSES.includes(value.status as SessionMessageStatus) &&
     auditSeq(value.audit_seq) && hex64(value.audit_hash) && typeof value.replayed === "boolean");

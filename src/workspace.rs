@@ -560,6 +560,32 @@ fn open_beneath(_root: &File, _path: &Path) -> Result<File> {
     bail!("safe workspace import currently requires Linux, macOS, or WSL")
 }
 
+/// Copy a bounded checkpoint stream and return its hex SHA-256 and length at EOF.
+/// On overflow (`Ok(None)`) or error, the caller must discard the partial output.
+pub fn copy_checkpoint(
+    source: impl Read,
+    mut output: impl Write,
+    limit: u64,
+) -> std::io::Result<Option<(String, u64)>> {
+    let mut limited = source.take(limit.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match limited.read(&mut buf) {
+            Ok(0) => return Ok(Some((hex::encode(hasher.finalize()), total))),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        total = total.saturating_add(n as u64);
+        if total > limit {
+            return Ok(None);
+        }
+        output.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+    }
+}
+
 pub fn prepare_workspace(source: &Path, limits: Limits) -> Result<PreparedWorkspace> {
     prepare_workspace_excluding_in(source, limits, &[], None)
 }

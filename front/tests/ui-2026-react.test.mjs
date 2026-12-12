@@ -24,14 +24,6 @@ test("persistent sessions distinguish initial loading, a failed read and an empt
   }
 });
 
-test("persistent exec keeps a newer draft and never reuses it on a different session", () => {
-  const view = readFileSync(join(frontRoot, "src/views/SessionsView.tsx"), "utf8");
-  assert.match(view, /psDraft\?\.sessionId === psSelectedId/);
-  const exec = view.split("const handlePsExec =")[1].split("} catch")[0];
-  assert.match(exec, /psDraft\?\.sessionId !== record.session_id/);
-  assert.match(exec, /current === psDraft \? null : current/);
-});
-
 test("persistent exec shows incomplete streams independently even if the captured text is empty", () => {
   const view = readFileSync(join(frontRoot, "src/views/SessionsView.tsx"), "utf8");
   const panel = view.split("{psLastExec &&")[1].split("{psLastCheckpoint &&")[0];

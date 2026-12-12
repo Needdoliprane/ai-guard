@@ -1,5 +1,55 @@
 # HANDOFF — `ai-guard`
 
+## 12 décembre 2026 — Mandat 15, remise locale de Codex à Neon
+
+Worktree dédié `wt-ai-guard`, branche `fix/codex-v2-audit-ai-guard`. Base initiale `bfcaea5c57830a96dd9272038940ea8ab7eec85a`. Premier pull de `6a850fbc` dans `947e910d`. Reprise à 21 h 11 CET sur `11fab63f3ec3408f8cb767f6b516d25e99092314` propre, onze nouveaux commits sur dev. Deuxième pull de `origin/dev@07ecd747748bb6773f80080bf7553848c89bbc41` sans conflit dans `e2c6a0ee6d91020116a46d1f6f419421c5d27969`. Dernier correctif applicatif `440d4aa9e682062e9f33793baf06e63492bee1fa`. Arbre de code et tests figé à `0cd9ca1ff744e3d56cc5682b8c0057ce18ba60d5`. Au `2026-12-12T21:27:09+01:00`, `git status --porcelain=v1 -uall` ne liste que ` M HANDOFF.md` et ` M docs/engineering/WORK_TRACKING.md`. Après le commit de remise, consulter `reprise-neon-ai-guard.md` à côté du worktree pour le SHA final, l’état Git et toutes les commandes et mesures. Aucun push, tag ni changement du checkout principal par Codex.
+
+Le correctif local modifie `src/persistent_session/store.rs:854–944` et les tests `tests/persistent_session_unleash_e2e.rs:440,507`. Le guide `docs/engineering/PERSISTENT_SESSIONS.md` précise le résultat attendu en français et en anglais. Aucun changement d’architecture. Le suivi du lot est dans `docs/engineering/WORK_TRACKING.md`, indexé par `docs/progress.md`.
+
+| Commit | Défaut reproduit et oracle | Test |
+|---|---|---|
+| 816e3313 | B montrait « Only for A » avant chargement. Éditeur masqué, lecture tardive ignorée, édition pendant envoi conservée. | V1–2 |
+| cf0f4188 | Réponse perdue, deux UUID différents. Même ID jusqu’au reçu, autre ID pour un nouvel envoi. | V3 |
+| a6aa0374 | Nouvelle préparation à échéance et ID différents. Rejeu exact des deux étapes, lancement lié à la préparation. | V7 |
+| 7aeec027 | A inconnu, succès B, retour A avec un nouvel ID. Reprise de l’ID de A. | V5 |
+| 52b24974 | JSON incomplet après POST classé invalid. Résultat unknown et même opération au rejeu. | M5 |
+| 1f2ef1ab | Texte de l’époque 1 repris en époque 2. Éditeur vide et envoi désactivé. | V4 |
+| 9e6c8d60 | À seconde fixe, « second » écrasait « first ». Deux fichiers distincts, noms complets liés aux UUID. | same_second_workspace_checkpoints_preserve_both_archives |
+| 6d7d10dd | Avant, expiration à 31 s malgré l’activité à 20 s. Après, expiration à 50 s pour 30 s de délai. | late_exec_does_not_expire_a_recently_active_session |
+| 78b7353e | Deux générations 1 et même chemin. Après, générations 1 puis 2, contenus préservés, audit lié et doublon refusé sans effet. | overlapping_snapshots_keep_both_generations_and_latest_activity_after_reopen |
+| 7aec51cd | La file seule annonçait un pod prêt. Les deux passes indiquent un pod enregistré, disponibilité inconnue, une création puis zéro. | manager_queue_does_not_imply_observed_pod_readiness |
+| 645710ff | Un reçu d’époque 0 effaçait le brouillon de l’époque 1. Reçu écarté, même POST A après B, saisie tardive gardée. GET de l’ancien reçu toujours lisible. | sessions-view, cas 6 et session-message-api, cas 3 |
+| 5e54361e | Une interruption entre `abc` et `def` faisait échouer la copie. Six octets et empreinte exacts à la reprise. Refus à cinq octets, rupture et écriture incomplète signalées. | checkpoint_stream_retries_interruptions_without_losing_bytes_or_hiding_errors |
+| 8cbf13db | La saisie dans B effaçait le brouillon de commande de A. Les deux restent disponibles, y compris si une réponse arrive dans B ou que le même texte est retapé. | V9–10 |
+| 3b2ad85c | Réponse perdue sans relecture après arrêt, exécution ou révocation. Une relecture sans renvoi, reprise après 503, motif conservé si la session reste active, aucune relance après annulation du contexte. | V11–15 |
+| 440d4aa9 | Rattachement après arrêt, succès fictif si la sonde répond oui ou date écrasée si elle répond non. Les deux échouent sans changer le motif, la date ni le nombre d’arrêts. | late_attach_after_stop_cannot_report_success_after_reopen |
+
+V1–15 suivent l’ordre des tests de `front/tests/sessions-view.test.mjs`, M5 désigne le reçu tronqué dans `front/tests/session-message-api.test.mjs`. Le nouveau cas V8 (`b40af417`) exerce les gestionnaires TSX sur une réponse de pause perdue, une lecture 503, la reprise explicite et une réponse d’arrêt perdue. Quatre lectures, deux actions sans rejeu et commandes désactivées tant que la lecture échoue. Rendu et transport simulés. V9–15 vérifient les commandes des sessions persistantes. Les deux tests de saisie remplacent une vérification de la forme du code.
+
+**Réouverture et dashboard** — `0cd9ca1f`, test `checkpoint_request_survives_reopen_without_consuming_a_generation`. Demande interrompue avant toute capture simulée. Deux réouvertures de SQLite, une demande sans résultat, deux archives distinctes de générations 1 et 2, rattachement depuis Detached puis Running et exécution simulée. Session et résultat de commande sérialisés par Rust, relus en mémoire par les deux parseurs TypeScript du dashboard avec égalité exacte et identifiant commun. Aucun arrêt forcé du processus ni navigateur testé ici.
+
+**Vérifications locales** — `npm test` après le deuxième pull, 383 réussis sur 390, 7 ignorés faute de données V1 natives, 0 échec. `./node_modules/.bin/tsc --noEmit` et `npm run typecheck:e2e` réussis, script `npm run typecheck` absent. Les 13 vecteurs et NDJSON ont été testés lors du premier pull. La liste des commandes et résultats figure dans le rapport de reprise.
+
+**Régressions Rust** — 8 cas ciblés réussis sur `0cd9ca1f`. Quatre cas sur les sessions, deux sur les workspaces dont la construction du JSON pour les ports 8443 et 8447, un sur les manifestes et un sur la file de pods. Le premier résultat du rattachement a été perdu à la reprise de contexte. L’unique répétition, après vérification de l’absence de Cargo actif ici, a réussi. Le pipeline Rust → TypeScript ci-dessus ajoute un neuvième cas. Avertissement de liaison macOS `__eh_frame section too large`. Aucun test dans un moteur réel.
+
+Sur `0cd9ca1f`, `cargo fmt --check` 0, `cargo clippy --locked --lib --bins -- -D warnings` 0 (47,60 s), `cargo clippy --locked --lib --bins --no-default-features -- -D warnings` 0 (40,72 s). Aucun diagnostic Clippy. Le rapport de reprise consigne chaque commande, les échecs initiaux, leurs corrections et les limites de réutilisation. Neon conserve le worktree et ses cibles de compilation jusqu’à la fin des vérifications.
+
+**À reprendre** — Le service AIFM reste bloqué sur le volume `noowners`. Pour start/resume contre pause/kill sur volume Unix 0700/0600, suspendre le faux moteur après insertion du serveur (`tests/mandate_41_persistent_unleash_ui.rs:408–414`), lancer l’action concurrente, libérer le démarrage et comparer génération, état SQLite et serveur après réouverture. Le test des noms utilise deux archives synthétiques, sans reçu du service. Suite lib complète non exécutée, fixture PEM exclue. Aucun moteur, conteneur, réseau ou volume créé. Aucun test Playwright ni MySQL.
+
+- AIFM `b448655579ac11a23b09e5280723ea13946bc550`. Routes Mode 2 et PROVISIONING concordants. Les overlays DEV et QA incluent le composant 8443. Le claim exige le reçu 200 exact. Seul 404 avec NOT_FOUND ouvre un lancement à froid. Tester la perte de réponse sans second lancement. **Annulation à réconcilier côté AIFM**. Le POST renvoie `state=accepted` et `accepted=false`, y compris au rejeu (`src/aifm/service.rs:2960–2971`). Le client `ai_guard.rs:575–588` exige déjà `cancelled` ou `removed`. Les guides §9 (`a1c41014`) distinguent l’accusé du GET de confirmation. Vérifier la relecture bornée de la même opération et le cas non confirmé avec le responsable AIFM. La méthode `cancel_mission` n’appelle pas le GET disponible aux lignes 431–435. Aucun appelant externe examiné et aucun changement du client.
+- Unleash `09dedbce94fd5018606fc8cd2792cf5b6b662620`, v1.1, empreinte commune des 13 vecteurs JCS/HMAC, sept en-têtes x-aiguard-* et UNLEASH_WEB_BASE_PATH concordants. Le guide précise X-Request-ID et traceparent. Vérifier la redirection HTML avec slash, query et ressources relatives dans le navigateur. Kid et décision Phase 2 examinés statiquement. ovtp-ops sans révision Git locale, NDJSON contrôlé, contrat OIDC lu, MFA live non qualifiée.
+- Le pull a intégré le portage de Neon. Le code de `6d7d10dd` et `78b7353e` figure dans `6a850fbc`, diff nul des deux modules avant le correctif `440d4aa9`. Garder les tests des deux provenances.
+- Le manifeste active `--watch`. Avec `--state-dir`, le gestionnaire retourne `virgin_pods_registered` et `virgin_pods_ready: null`. Sans cette option, distinguer les pods Ready observés de la capacité d’admission. Vérifier les lecteurs, le claim, les flux, les conversions de ressources, les courses start/resume contre pause/kill et le rafraîchissement après erreur moteur en conditions réelles.
+
+## Protocole réservé à Neon
+
+1. Dans le checkout d’intégration de Neon, vérifier le travail en cours et un arbre propre. À chaque reprise et avant intégration, comparer les têtes distantes et locales. Si dev avance, actualiser la branche dédiée et rejouer les contrôles affectés. `git fetch --no-tags origin`, `git switch dev`, `git pull --no-tags --ff-only origin dev`. Vérifier le SHA de la branche locale et ses écarts. `git merge --no-ff --no-commit fix/codex-v2-audit-ai-guard`. Résoudre en préservant les deux lots et les nouvelles révisions de dev. Examiner le diff et les conflits avant commit.
+2. Sur un volume avec ownership et les fixtures autorisées, rejouer les commandes ciblées puis les deux profils de la CI complète. `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` et variante `--no-default-features`, `cargo test --locked --no-fail-fast`, `cargo test --locked --no-default-features --lib`. Dans front, `npm ci`, `npm test`, `npm run build`, `npm run typecheck:e2e`, puis Playwright et les sept tests wire avec des fixtures Rust V1 neuves. Vérifier les scénarios réels et MySQL.
+3. Après validation locale, Neon seul finalise le merge et publie dev. Vérifier les runs de `.github/workflows/ci.yaml`, la matrice Docker/Podman et Linux, le circuit OCI attesté et Docker Scout sur le digest final. Qualifier K8s DEV puis QA, port 8443, missions et claim, approbation humaine, proxy relatif, révocation SSE/WS et reprise des workspaces. Conserver les preuves liées au SHA servi.
+4. Promouvoir dev vers main uniquement si suites, CI, Scout, QA et gates applicables sont PASS. Aucun tag v* sans accord explicite de Louis. Fermer la branche et le worktree après intégration vérifiée et dernier consommateur.
+
+---
+
 > **Statut honnête** : Version produit `0.0.1` (`v0.0.1`, aucun tag publié, non déclaré « production-ready »). Document vivant maintenu selon la règle globale [`AGENTS.md`](AGENTS.md#règle-globale--handoff--traçabilité-obligatoire) et `.claude/rules/handoff-traceability.md` (règle locale ignorée par `.gitignore`).
 
 ## 1. Identité d'exécution
@@ -686,3 +736,25 @@
 - **Blocages promotion `main` consignés** :
   - CI GitHub Actions + publication OCI CI (`0C/0H`) en attente sur `dev`.
   - Prérequis plateforme K8s DEV & QA pour Couture 2 / Couture 5 live : Secrets `ai-guard-aifm-config` & `ai-guard-guard-v1-config` à provisionner dans `ai-guard`, stockage bloc POSIX-ACL (ou composant `durable-mysql-storage`), et `RuntimeClass` qualifié (`gvisor`/`kata`) absent sur Talos DEV/QA (`CDX-SYS-019`, fail-closed intentionnel dans `job.rs`).
+
+---
+
+## 25. Mandat Actif 18 (Reprise Neon — Ordre 1/4) — Intégration Codex V2 & Qualification Complète (`2026-12-12`)
+
+- **Démarrage (ISO-8601 UTC)** : `2026-12-12T21:48:47Z`
+- **Branche active** : `feat/codex-v2-integration` (issue de `dev@07ecd747`, fusion propre `--no-ff` de `fix/codex-v2-audit-ai-guard@e839c5c9`, version `0.0.1`, `0` tag Git, non déclaré « production-ready »)
+- **Référence lecture seule** : `/Volumes/Home/MacStudioData/tmp/codex-audit-v2/reprise-neon-ai-guard.md` & worktree `wt-ai-guard` (`fix/codex-v2-audit-ai-guard@e839c5c9`, conservé intact jusqu'à validation CI `dev`).
+
+### Tableau de traçabilité continu (Mandat Actif 18)
+
+| Lot | Statut | Horodatage (UTC) | Preuve factuelle |
+|---|---|---|---|
+| **Lot 1** — Sync `origin/dev@07ecd747`, diagnostic & correctif échec CI `#49018839931`, intégration sans doublon de `fix/codex-v2-audit-ai-guard@e839c5c9` | **DONE** | `2026-12-12T22:28:00Z` | `dev` fast-forward à `07ecd747`, fusion `--no-ff` de `fix/codex-v2-audit-ai-guard@e839c5c9` avec `0` conflit (`24` fichiers, zéro doublon de `6d7d10dd`/`78b7353e`, les 13 correctifs uniques + tests des deux provenances + `a1c41014` préservés ; cohérence statique confirmée sur `ovpt-aifm/backend/v1-runtime/crates/common/src/ai_guard.rs:582-587` qui attend encore `cancelled|removed` sur `POST` et devra s'appuyer sur `GET /mission-operations/{id}` côté Ordre 3/4). **Cause CI `#49018839931` corrigée** : `disjoint_tenant_native_owners_cannot_take_b_refresh_capacity` a dépassé le TTL de fixture `120s` au bout de ~140s muraux (`wave 4 principal 3` → `401`) ; ajout `ControlledIssuer::token_with_ttl(..., 600)` (< `SESSION_MAX_AGE = 3600s`, défaut `120s` inchangé pour tous les autres tests) dans `tests/support/oidc_fixture.rs` + `src/api/oidc/admission_registry_tests.rs`, vérifié **PASS**. |
+| **Lot 2** — Qualification complète Rust (stockage ownership `/tmp` + intégrations), Front (`>= 383`, Vite build, wire, Playwright), K8s DEV/QA & Docs EN/FR | **DONE** | `2026-12-12T22:28:00Z` | **Rust** (`TMPDIR=/tmp`, ownership APFS local) : `cargo fmt --all -- --check` PASS, `cargo deny --offline check` PASS, `cargo clippy --locked --offline --all-targets -- -D warnings` (défaut + `--no-default-features`) **PASS** (`0` warning), `--lib` ciblés + correctif CI `#49018839931` **61/61 PASS**, `--no-default-features --lib` (modules touchés) **60/60 PASS**, intégrations : `aifm_023_integration` **35/35**, `guard_v1_integration` **42/42**, `homelab_manifests_guard` **4/4**, `kubernetes_cli` **10/10**, `mandate_41_persistent_unleash_ui` **6/6** (`1 ignored` Docker daemon), `mandate_lot3_cloud_warmpool_egress` **16/16**, `persistent_session_unleash_e2e` **11/11** (`1 ignored` Docker daemon), `quickstart_scenario` **7/7**, `release_workflow_guard` **27/27**, `scenario_prerequisites` **3/3**. **Front & E2E** : `tsc --noEmit` PASS, `npm run typecheck:e2e` PASS, `npm run build` (Vite standard) PASS, `npm test` **383/383 PASS (`0` échec)**, `node front/tests/run_rust_wire.mjs all` **4/4 PASS (`0 skipped`)**, `front/e2e/run-approvals-ci-e2e.sh` (Playwright réel) **1/1 PASS** (`0` console error, `0` 5xx). **K8s DEV/QA & Docs** : `kubectl --context dev|qa apply --dry-run=server` **4/4 PASS** (`overlays/{dev,qa}` + `warm-pool-controller`), pods live `gateway`/`dashboard`/`ingress` **3/3 `1/1 Running`** sur DEV & QA, `verify-k8s-logs.py` `leaks=0` (logs live 100 % NDJSON conformes ; 6/33 lignes historiques issues d'initContainers au redémarrage antérieur), **188/188** liens locaux docs EN/FR valides (`missing=0`). |
+| **Lot 3** — Promotion gouvernée (`feat/codex-v2-integration` → `dev` → `main` après CI/Scout/QA verts) | **EN ATTENTE CI** | `2026-12-12T22:28:00Z` | Merge sur `dev` après 100 % gates locaux + DEV verts ; déclenchement CI GitHub (`ci.yaml` + `build-context.yaml`). Promotion `main` + OCI CI (`publish-oci-control.yaml`, Docker Scout `0C/0H` fixable) + épinglage DEV/QA + recette QA en attente du vert CI `dev` (règle #8 zéro attente passive). `wt-ai-guard` conservé intact jusqu'à validation CI `dev`. |
+
+### Runs CI / Pipelines asynchrones (Mandat Actif 18)
+
+| Pipeline | Branche / SHA | Run URL | Statut |
+|---|---|---|---|
+| *(à renseigner au push `dev`)* | — | — | — |
