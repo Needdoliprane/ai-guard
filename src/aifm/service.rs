@@ -191,6 +191,88 @@ impl AifmServerEgressPolicyV1 {
     }
 }
 
+/// CDX-GUARD-002: Explicit runtime backend configuration for Mode 2 persistent
+/// Unleash workspaces, wired directly from `--aifm-config` on `agentsandbox gateway`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PersistentWorkspaceBackendConfigV1 {
+    Docker {
+        #[serde(default = "default_docker_program")]
+        program: PathBuf,
+        internal_network: String,
+        #[serde(default)]
+        key_dir: Option<PathBuf>,
+        #[serde(default)]
+        guard_creds_volume: Option<String>,
+    },
+    Kubernetes {
+        #[serde(default = "default_kubectl_program")]
+        kubectl_program: PathBuf,
+        #[serde(default)]
+        kube_context: Option<String>,
+        namespace: String,
+        storage_class_name: String,
+        service_account_name: String,
+        runtime_class_name: String,
+        #[serde(default)]
+        mtls_secret_name: Option<String>,
+    },
+}
+
+fn default_docker_program() -> PathBuf {
+    PathBuf::from("docker")
+}
+
+fn default_kubectl_program() -> PathBuf {
+    PathBuf::from("kubectl")
+}
+
+impl PersistentWorkspaceBackendConfigV1 {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Docker {
+                program,
+                internal_network,
+                ..
+            } => {
+                ensure!(
+                    !program.as_os_str().is_empty(),
+                    "persistent_workspaces docker program must be non-empty"
+                );
+                ensure!(
+                    !internal_network.trim().is_empty() && internal_network.len() <= 128,
+                    "persistent_workspaces internal_network must be 1..=128 chars"
+                );
+            }
+            Self::Kubernetes {
+                kubectl_program,
+                namespace,
+                storage_class_name,
+                service_account_name,
+                runtime_class_name,
+                ..
+            } => {
+                ensure!(
+                    !kubectl_program.as_os_str().is_empty(),
+                    "persistent_workspaces kubectl_program must be non-empty"
+                );
+                ensure!(
+                    valid_dns_subdomain(namespace)
+                        && !storage_class_name.trim().is_empty()
+                        && valid_dns_subdomain(service_account_name),
+                    "persistent_workspaces kubernetes namespace/storage_class/service_account invalid"
+                );
+                ensure!(
+                    runtime_class_name.eq_ignore_ascii_case("gvisor")
+                        || runtime_class_name.to_ascii_lowercase().starts_with("kata"),
+                    "persistent_workspaces kubernetes runtime_class_name must be gvisor or kata*"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AifmConfigV1 {
@@ -215,6 +297,9 @@ pub struct AifmConfigV1 {
     /// strictly separating `/ui-proxy/workspaces/*` from the admin/OIDC origin (PISTE-GUARD-04).
     #[serde(default)]
     pub ui_proxy_origin: Option<String>,
+    /// Optional CDX-GUARD-002 persistent workspace runtime backend attached by `agentsandbox gateway`.
+    #[serde(default)]
+    pub persistent_workspaces: Option<PersistentWorkspaceBackendConfigV1>,
 }
 
 impl AifmConfigV1 {
@@ -312,6 +397,9 @@ impl AifmConfigV1 {
             )
         })?;
         ep.validate()?;
+        if let Some(pw) = &self.persistent_workspaces {
+            pw.validate()?;
+        }
         if let Some(origin) = &self.ui_proxy_origin {
             validate_ui_proxy_origin(origin)?;
         }
@@ -623,6 +711,54 @@ impl AifmService {
         if let Some(ep_cfg) = config.egress_policy {
             service.attach_egress_policy(ep_cfg)?;
         }
+        if let Some(pw_cfg) = config.persistent_workspaces {
+            let pw_backend: Arc<dyn PersistentWorkspaceBackend> = match pw_cfg {
+                PersistentWorkspaceBackendConfigV1::Docker {
+                    program,
+                    internal_network,
+                    key_dir,
+                    guard_creds_volume,
+                } => {
+                    let keys = key_dir.unwrap_or_else(|| config.state_dir.join("workspace-keys"));
+                    std::fs::create_dir_all(&keys)
+                        .context("create persistent workspace key_dir")?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ =
+                            std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700));
+                    }
+                    Arc::new(
+                        crate::aifm::persistent_workspaces::DockerPersistentWorkspaceBackend::new(
+                            program,
+                            internal_network,
+                            keys,
+                            guard_creds_volume,
+                        ),
+                    )
+                }
+                PersistentWorkspaceBackendConfigV1::Kubernetes {
+                    kubectl_program,
+                    kube_context,
+                    namespace,
+                    storage_class_name,
+                    service_account_name,
+                    runtime_class_name,
+                    mtls_secret_name,
+                } => Arc::new(
+                    crate::aifm::persistent_workspaces::KubernetesPersistentWorkspaceBackend::new(
+                        kubectl_program,
+                        kube_context,
+                        namespace,
+                        storage_class_name,
+                        service_account_name,
+                        runtime_class_name,
+                        mtls_secret_name,
+                    ),
+                ),
+            };
+            service.attach_persistent_workspace_backend(pw_backend)?;
+        }
         if let Some(origin) = config.ui_proxy_origin {
             service.attach_ui_proxy_origin(origin)?;
         }
@@ -928,6 +1064,9 @@ impl AifmService {
         if self.store.is_tenant_revoked(self.tenant_id)? {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
+        // CDX-GUARD-002: Refuse workspace reservation fail-closed (503) if no runtime backend
+        // is attached to this gateway installation.
+        let _ = self.require_persistent_workspace_backend()?;
         let Some(image_ref) = self.allowed_images.get(&req.image_digest).cloned() else {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         };
@@ -985,6 +1124,10 @@ impl AifmService {
         owner_filter: Option<&str>,
     ) -> std::result::Result<PersistentWorkspaceListResponseV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
+        // CDX-GUARD-024: Restrict workspace read listing strictly to `read` or `mission_operator`.
+        if !identity.role.can_read_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
         if let Some(owner) = owner_filter {
             validate_principal_id(owner)
                 .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
@@ -1008,6 +1151,9 @@ impl AifmService {
         owner_scope: Option<&str>,
     ) -> std::result::Result<PersistentWorkspaceRecordV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_read_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
         if workspace_id.is_nil() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
         }
@@ -1064,19 +1210,32 @@ impl AifmService {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
         let backend = self.require_persistent_workspace_backend()?;
+        // CDX-GUARD-003: Durable audit-before-effect intent recorded BEFORE starting runtime.
+        let _ = self.store.record_persistent_workspace_start_intent(
+            self.installation_id,
+            self.tenant_id,
+            workspace_id,
+            &identity.credential_id,
+            now,
+        )?;
         let endpoint = backend
             .start_workspace(&record, &proxy_hmac_key)
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
-        self.store
-            .mark_persistent_workspace_running(
-                self.installation_id,
-                self.tenant_id,
-                workspace_id,
-                &endpoint,
-                &identity.credential_id,
-                now,
-            )
-            .map_err(AifmServiceError::from)
+        match self.store.mark_persistent_workspace_running(
+            self.installation_id,
+            self.tenant_id,
+            workspace_id,
+            &endpoint,
+            &identity.credential_id,
+            now,
+        ) {
+            Ok(updated) => Ok(updated),
+            Err(err) => {
+                // Fail-closed: never leave an unaudited/unregistered workload running!
+                let _ = backend.kill_workspace(&record, false);
+                Err(AifmServiceError::from(err))
+            }
+        }
     }
 
     pub fn pause_persistent_workspace(
@@ -1350,8 +1509,27 @@ impl AifmService {
             revoked_at_ms: now.saturating_mul(1_000).max(1),
         });
         let _ = self.workspace_ui_revocations.send((workspace_id, u64::MAX));
-        // 2. Persist revocation & KILLED state in companion SQLite store.
-        let (updated, ui_sessions_revoked) = self.store.kill_persistent_workspace(
+        // 2. CDX-GUARD-003: Immediately revoke UI sessions/tickets & audit `kill_requested`
+        //    BEFORE awaiting backend destruction, without falsely marking `Killed` yet.
+        let revoked_pre = self.store.revoke_persistent_workspace_ui_access(
+            self.installation_id,
+            self.tenant_id,
+            workspace_id,
+            actor_id,
+            reason,
+            now,
+        )?;
+        // 3. Destroy container/Pod (and volume ONLY when remove_volume == true).
+        //    If destruction fails, durable state stays non-`Killed` (retryable & idempotent).
+        let volume_removed = if let Some(backend) = self.persistent_workspace_backend.get() {
+            backend
+                .kill_workspace(&record, remove_volume)
+                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?
+        } else {
+            false
+        };
+        // 4. Only AFTER backend confirms workload destruction, persist durable `Killed` state.
+        let (updated, revoked_post) = self.store.kill_persistent_workspace(
             self.installation_id,
             self.tenant_id,
             workspace_id,
@@ -1360,14 +1538,7 @@ impl AifmService {
             remove_volume,
             now,
         )?;
-        // 3. Destroy container/Pod (and volume ONLY when remove_volume == true).
-        let volume_removed = if let Some(backend) = self.persistent_workspace_backend.get() {
-            backend
-                .kill_workspace(&record, remove_volume)
-                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?
-        } else {
-            false
-        };
+        let ui_sessions_revoked = revoked_pre.saturating_add(revoked_post);
         Ok(PersistentWorkspaceDeleteResponseV1 {
             schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
             workspace_id,

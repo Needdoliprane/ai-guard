@@ -1241,9 +1241,28 @@ impl PersistentWorkspaceBackend for DockerPersistentWorkspaceBackend {
         record: &PersistentWorkspaceRecordV1,
         remove_volume: bool,
     ) -> Result<bool, PersistentWorkspaceBackendError> {
-        let _ = Command::new(&self.program)
+        let rm_out = Command::new(&self.program)
             .args(["rm", "-f", &record.workload_name])
-            .output();
+            .output()
+            .map_err(|e| {
+                PersistentWorkspaceBackendError::new(
+                    format!("docker rm -f spawn failed: {e}"),
+                    true,
+                )
+            })?;
+        if !rm_out.status.success() {
+            let stderr = String::from_utf8_lossy(&rm_out.stderr).to_ascii_lowercase();
+            if !stderr.contains("no such container") && !stderr.contains("not found") {
+                return Err(PersistentWorkspaceBackendError::new(
+                    format!(
+                        "docker rm -f failed for {}: {}",
+                        record.workload_name,
+                        stderr.trim()
+                    ),
+                    true,
+                ));
+            }
+        }
         let _ = std::fs::remove_file(
             self.key_dir
                 .join(format!("ws-{}.hmac.key", record.workspace_id)),
@@ -1259,7 +1278,20 @@ impl PersistentWorkspaceBackend for DockerPersistentWorkspaceBackend {
                         true,
                     )
                 })?;
-            removed = out.status.success();
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                if !stderr.contains("no such volume") && !stderr.contains("not found") {
+                    return Err(PersistentWorkspaceBackendError::new(
+                        format!(
+                            "docker volume rm failed for {}: {}",
+                            record.volume_name,
+                            stderr.trim()
+                        ),
+                        true,
+                    ));
+                }
+            }
+            removed = true;
         }
         Ok(removed)
     }
@@ -1563,35 +1595,58 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
         record: &PersistentWorkspaceRecordV1,
         remove_volume: bool,
     ) -> Result<bool, PersistentWorkspaceBackendError> {
-        let _ = self
+        let pod_out = self
             .kubectl_cmd()
             .args([
                 "delete",
                 "pod",
-                &record.workload_name,
+                record.workload_name.as_str(),
                 "--grace-period=0",
                 "--force",
                 "--ignore-not-found=true",
             ])
-            .output();
-        let _ = self
-            .kubectl_cmd()
-            .args([
-                "delete",
-                "networkpolicy",
-                &format!("{}-netpol", record.workload_name),
-                "--ignore-not-found=true",
-            ])
-            .output();
-        let _ = self
-            .kubectl_cmd()
-            .args([
-                "delete",
-                "secret",
-                &format!("{}-hmac", record.workload_name),
-                "--ignore-not-found=true",
-            ])
-            .output();
+            .output()
+            .map_err(|e| {
+                PersistentWorkspaceBackendError::new(
+                    format!("kubectl delete pod spawn failed: {e}"),
+                    true,
+                )
+            })?;
+        if !pod_out.status.success() {
+            return Err(PersistentWorkspaceBackendError::new(
+                format!(
+                    "kubectl delete pod failed: {}",
+                    String::from_utf8_lossy(&pod_out.stderr).trim()
+                ),
+                true,
+            ));
+        }
+        let np_name = format!("{}-netpol", record.workload_name);
+        let sec_name = format!("{}-hmac", record.workload_name);
+        for (kind, name) in [
+            ("networkpolicy", np_name.as_str()),
+            ("secret", sec_name.as_str()),
+        ] {
+            let out = self
+                .kubectl_cmd()
+                .args(["delete", kind, name, "--ignore-not-found=true"])
+                .output()
+                .map_err(|e| {
+                    PersistentWorkspaceBackendError::new(
+                        format!("kubectl delete {kind} spawn failed: {e}"),
+                        true,
+                    )
+                })?;
+            if !out.status.success() {
+                return Err(PersistentWorkspaceBackendError::new(
+                    format!(
+                        "kubectl delete {kind} failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ),
+                    true,
+                ));
+            }
+        }
         let mut removed = false;
         if remove_volume {
             let out = self
@@ -1609,7 +1664,16 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
                         true,
                     )
                 })?;
-            removed = out.status.success();
+            if !out.status.success() {
+                return Err(PersistentWorkspaceBackendError::new(
+                    format!(
+                        "kubectl delete pvc failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ),
+                    true,
+                ));
+            }
+            removed = true;
         }
         Ok(removed)
     }

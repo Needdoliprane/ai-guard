@@ -314,6 +314,19 @@ fn spawn_live_unleash_server(
                     return;
                 }
 
+                // 2b. Slow HTTP endpoint `/slow-http` (CDX-GUARD-005 in-flight cancellation test)
+                if path == "/slow-http" {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    let msg = r#"{"slow":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        msg.len(),
+                        msg
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
                 // 3. Persistent workspace file write `/api/write`
                 let state_file = vol.join("state.txt");
                 if method == "POST" && path == "/api/write" {
@@ -364,6 +377,7 @@ fn spawn_live_unleash_server(
 struct LoopbackPersistentWorkspaceBackend {
     volumes_root: PathBuf,
     running: Mutex<HashMap<Uuid, LiveUnleashServer>>,
+    fail_kill: std::sync::atomic::AtomicBool,
 }
 
 impl LoopbackPersistentWorkspaceBackend {
@@ -372,6 +386,7 @@ impl LoopbackPersistentWorkspaceBackend {
         Self {
             volumes_root,
             running: Mutex::new(HashMap::new()),
+            fail_kill: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -442,6 +457,12 @@ impl PersistentWorkspaceBackend for LoopbackPersistentWorkspaceBackend {
         record: &PersistentWorkspaceRecordV1,
         remove_volume: bool,
     ) -> Result<bool, PersistentWorkspaceBackendError> {
+        if self.fail_kill.load(Ordering::Acquire) {
+            return Err(PersistentWorkspaceBackendError::new(
+                "simulated runtime destroy failure",
+                true,
+            ));
+        }
         self.running
             .lock()
             .expect("lock running")
@@ -1717,4 +1738,341 @@ fn m41_docker_backend_refuses_non_internal_network_fail_closed() {
         err.message.contains("not --internal"),
         "unexpected error: {err}"
     );
+}
+
+/// CDX-GUARD-002, CDX-GUARD-003, CDX-GUARD-004, CDX-GUARD-005 & CDX-GUARD-024 (workspace RBAC):
+/// - Backend config validation + 503 fail-closed when no runtime backend is attached (`002`).
+/// - Backend kill failure keeps DB state non-`killed` (503) while immediately severing UI access (`003`).
+/// - Strict named-origin isolation (`admin` vs `ws` hosts) (`004`).
+/// - In-flight HTTP request to slow upstream is cancelled immediately (< 2s) on revocation (`005`).
+#[tokio::test]
+async fn cdx_guard_002_003_004_005_config_failure_origin_and_inflight_revocation() {
+    // 1. CDX-GUARD-002: Config validation for `PersistentWorkspaceBackendConfigV1`.
+    let valid_docker: agentsandbox::aifm::PersistentWorkspaceBackendConfigV1 =
+        serde_json::from_value(json!({
+            "kind": "docker",
+            "internal_network": "aig-ws-internal"
+        }))
+        .unwrap();
+    assert!(valid_docker.validate().is_ok());
+
+    let bad_k8s_rc: agentsandbox::aifm::PersistentWorkspaceBackendConfigV1 =
+        serde_json::from_value(json!({
+            "kind": "kubernetes",
+            "namespace": "ai-guard",
+            "storage_class_name": "local-path",
+            "service_account_name": "ai-guard-unleash-workspace-worker",
+            "runtime_class_name": "runc"
+        }))
+        .unwrap();
+    assert!(
+        bad_k8s_rc.validate().is_err(),
+        "runc RuntimeClass MUST be refused fail-closed in persistent_workspaces config"
+    );
+
+    // 2. CDX-GUARD-002 + 024: Without a backend attached, POST /persistent-workspaces returns 503
+    //    (never silently creates a DB-only workspace), and `policy_admin` gets 403 on GET list.
+    let no_backend_dir = TempDir::new().unwrap();
+    fs::set_permissions(no_backend_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let aifm_dir = no_backend_dir.path().join("aifm");
+    fs::create_dir_all(&aifm_dir).unwrap();
+    fs::set_permissions(&aifm_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let op_tok = no_backend_dir.path().join("op.tok");
+    let pa_tok = no_backend_dir.path().join("pa.tok");
+    fs::write(&op_tok, AIFM_OP_TOKEN).unwrap();
+    fs::set_permissions(&op_tok, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&pa_tok, "m41-aifm-policy-admin-token-000000003").unwrap();
+    fs::set_permissions(&pa_tok, fs::Permissions::from_mode(0o600)).unwrap();
+    let inst_nb = Uuid::new_v4();
+    let tenant_nb = Uuid::new_v4();
+    let nb_opts = AifmServiceRuntimeOptions {
+        tenant_id: tenant_nb,
+        installation_id: inst_nb,
+        max_active_missions: 4,
+        policy_freshness_window_seconds: 30,
+        watched_policy_file: None,
+        worker_service_account: "ai-guard-unleash-workspace-worker".into(),
+        workload_issuer: "https://issuer.local.invalid".into(),
+        projected_token_audience: "aifm-c12".into(),
+        projected_token_expiration_seconds: 600,
+        gvisor_runtime_class_name: Some("gvisor".into()),
+        gvisor_runtime_class_handler: Some("runsc".into()),
+        worker_mtls_secret_name: Some("unleash-worker-mtls".into()),
+        allowed_images: vec![AifmAllowedImageV1 {
+            image_digest: IMAGE_DIGEST.into(),
+            image_ref: IMAGE_REF.into(),
+        }],
+    };
+    let nb_creds = vec![
+        AifmMachineCredentialConfig {
+            credential_id: "nb-op".into(),
+            principal_id: Uuid::new_v4(),
+            tenant_id: tenant_nb,
+            installation_id: inst_nb,
+            role: AifmMachineRole::MissionOperator,
+            token_file: op_tok,
+            mtls_allowed_identities: Vec::new(),
+        },
+        AifmMachineCredentialConfig {
+            credential_id: "nb-pa".into(),
+            principal_id: Uuid::new_v4(),
+            tenant_id: tenant_nb,
+            installation_id: inst_nb,
+            role: AifmMachineRole::PolicyAdmin,
+            token_file: pa_tok,
+            mtls_allowed_identities: Vec::new(),
+        },
+    ];
+    let pol: Policy = serde_json::from_str(READINESS_POLICY_JSON).unwrap();
+    let (nb_svc, _, nb_red) = AifmService::new(
+        &aifm_dir,
+        nb_opts,
+        &nb_creds,
+        pol.clone(),
+        READINESS_POLICY_JSON.as_bytes(),
+        Arc::new(NoopMissionBackend),
+        ManualClock::new(BASE_NOW),
+        &Redactor::new(Vec::new()),
+    )
+    .unwrap();
+    let nb_store = Store::open(
+        &no_backend_dir.path().join("gw.sqlite"),
+        Redactor::new(Vec::new()),
+        10_000,
+    )
+    .unwrap();
+    let nb_state = GatewayState::new(
+        Arc::new(nb_store),
+        "r".into(),
+        "v".into(),
+        pol,
+        None,
+        nb_red.clone(),
+    )
+    .with_aifm(nb_svc, nb_red)
+    .unwrap();
+    let nb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nb_addr = nb_listener.local_addr().unwrap();
+    let nb_task = tokio::spawn(async move {
+        let _ = axum::serve(nb_listener, gateway_router(nb_state)).await;
+    });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    // Missing backend -> 503 on create
+    let create_nb = client
+        .post(format!(
+            "http://{nb_addr}/api/v1/installations/{inst_nb}/persistent-workspaces"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({
+            "schema_version": PERSISTENT_WORKSPACE_SCHEMA_V1,
+            "owner_principal_id": "user:alice",
+            "owner_display_name": "Alice",
+            "label": "No Backend Workspace",
+            "image_digest": IMAGE_DIGEST,
+            "c14_relay_config": {
+                "relay_url": "https://aifm-c14.local:8443/v1/relay",
+                "model_profile_id": "default",
+                "guardport_url": "https://guardport.local:8443"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_nb.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // policy_admin -> 403 on list
+    let pa_list = client
+        .get(format!(
+            "http://{nb_addr}/api/v1/installations/{inst_nb}/persistent-workspaces"
+        ))
+        .bearer_auth("m41-aifm-policy-admin-token-000000003")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pa_list.status(), StatusCode::FORBIDDEN);
+    nb_task.abort();
+
+    // 3. Boot full harness for CDX-GUARD-003, 004, 005
+    let h = boot_test_gateway().await;
+    let base = format!("http://{}", h.addr);
+    let inst = h.installation_id;
+
+    let ws: Value = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({
+            "schema_version": PERSISTENT_WORKSPACE_SCHEMA_V1,
+            "owner_principal_id": "user:alice",
+            "owner_display_name": "Alice",
+            "label": "CDX Kill/Revocation Test",
+            "image_digest": IMAGE_DIGEST,
+            "c14_relay_config": {
+                "relay_url": "https://aifm-c14.local:8443/v1/relay",
+                "model_profile_id": "default",
+                "guardport_url": "https://guardport.local:8443"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_id = ws["workspace_id"].as_str().unwrap().to_owned();
+
+    let start_resp = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/start"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), StatusCode::OK);
+
+    let ticket: Value = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/ui-ticket"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({
+            "schema_version": PERSISTENT_WORKSPACE_SCHEMA_V1,
+            "owner_principal_id": "user:alice"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let raw_ticket = ticket["ticket"].as_str().unwrap();
+
+    // CDX-GUARD-004: Admin origin MUST be rejected on /ui-proxy/* (strict origin separation)
+    let admin_host_reject = client
+        .post(format!("{base}/ui-proxy/workspaces/{ws_id}/_auth/exchange"))
+        .header("host", "admin.aiguard.example.test")
+        .header("origin", "https://admin.aiguard.example.test")
+        .json(&json!({ "ticket": raw_ticket }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_host_reject.status(), StatusCode::FORBIDDEN);
+
+    // Exchange on dedicated ws origin succeeds
+    let ex = client
+        .post(format!("{base}/ui-proxy/workspaces/{ws_id}/_auth/exchange"))
+        .header("host", "ws.aiguard.example.test")
+        .header("origin", "https://ws.aiguard.example.test")
+        .json(&json!({ "ticket": raw_ticket }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ex.status(), StatusCode::OK);
+    let cookie_val = ex
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix(&format!("{UI_PROXY_COOKIE_NAME}="))
+        .unwrap()
+        .to_owned();
+
+    // CDX-GUARD-005: Start a slow in-flight HTTP request (10s upstream) and kill mid-flight.
+    // The proxy MUST abort the in-flight HTTP request immediately (< 2s) with 403!
+    // Simultaneously test CDX-GUARD-003 by making `kill_workspace` fail on the first attempt.
+    h.backend.fail_kill.store(true, Ordering::Release);
+    let slow_client = client.clone();
+    let slow_url = format!("{base}/ui-proxy/workspaces/{ws_id}/slow-http");
+    let slow_cookie = cookie_val.clone();
+    let slow_started = std::time::Instant::now();
+    let slow_task = tokio::spawn(async move {
+        slow_client
+            .get(slow_url)
+            .header("host", "ws.aiguard.example.test")
+            .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={slow_cookie}"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let failed_kill = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/kill"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({ "reason": "cdx_003_kill_failure_probe", "remove_volume": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        failed_kill.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "CDX-GUARD-003: backend kill failure must return 503, never false 200"
+    );
+
+    // Slow in-flight request MUST have been aborted immediately with 403 (well under 10s)!
+    let slow_status = tokio::time::timeout(Duration::from_secs(3), slow_task)
+        .await
+        .expect("CDX-GUARD-005: in-flight HTTP request must abort immediately on revocation")
+        .unwrap();
+    assert_eq!(slow_status, StatusCode::FORBIDDEN);
+    assert!(
+        slow_started.elapsed() < Duration::from_secs(3),
+        "in-flight HTTP request was not cancelled promptly"
+    );
+
+    // CDX-GUARD-003: State MUST NOT be `killed` yet (backend failed), yet UI access IS already revoked!
+    let ws_after_fail: Value = client
+        .get(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(
+        ws_after_fail["state"], "KILLED",
+        "workspace state must NOT be marked KILLED before runtime confirms destruction"
+    );
+    let ui_after_fail = client
+        .get(format!("{base}/ui-proxy/workspaces/{ws_id}/api/state"))
+        .header("host", "ws.aiguard.example.test")
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_val}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ui_after_fail.status(),
+        StatusCode::FORBIDDEN,
+        "UI session must already be severed even when runtime kill fails"
+    );
+
+    // Once runtime succeeds, retry kill transitions cleanly to `killed`.
+    h.backend.fail_kill.store(false, Ordering::Release);
+    let ok_kill = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/kill"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({ "reason": "cdx_003_kill_retry", "remove_volume": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_kill.status(), StatusCode::OK);
+    let killed_body: Value = ok_kill.json().await.unwrap();
+    assert_eq!(killed_body["state"], "KILLED");
+    assert_eq!(killed_body["volume_removed"], true);
 }

@@ -1035,7 +1035,43 @@ impl PersistentSessionManager {
             return Err(err);
         }
 
-        // 3. Record durable `started` event; if audit write fails, destroy the newly started
+        // 3. CDX-GUARD-012: Re-verify revocations & durable state AFTER `start_container`
+        //    returns so a concurrent kill-switch/revocation cannot leave a newly-started
+        //    orphan container running!
+        let fenced_now = self
+            .revoked_fence
+            .lock()
+            .is_ok_and(|fence| fence.contains(&session_id));
+        let revoked_in_flight = fenced_now
+            || self
+                .check_revocations_fail_closed(
+                    &req.tenant_id,
+                    &req.owner_principal_id,
+                    req.mission_id,
+                    Some(session_id),
+                    Some(&container_name),
+                )
+                .is_err()
+            || self
+                .store
+                .get_session_for_tenant(&req.tenant_id, session_id)
+                .map(|opt| opt.is_none_or(|r| r.state != PersistentSessionStateV1::Running))
+                .unwrap_or(true);
+        if revoked_in_flight {
+            let _ = self.remove_container_verified(&container_name);
+            let _ = self.runtime.remove_volume(&workspace_volume);
+            let _ = self.store.mark_terminated(
+                &req.tenant_id,
+                session_id,
+                PersistentSessionStateV1::Revoked,
+                "revoked_during_container_start",
+                &req.owner_principal_id,
+                now_ms,
+            );
+            return Err(PersistentSessionError::SessionRevoked(session_id));
+        }
+
+        // 4. Record durable `started` event; if audit write fails, destroy the newly started
         //    container fail-closed so no unaudited container survives.
         if let Err(audit_err) = self.store.append_audit(
             Some(session_id),
@@ -1051,6 +1087,16 @@ impl PersistentSessionManager {
         }
 
         if let Ok(mut cache) = self.active_cache.lock() {
+            let still_fenced = self
+                .revoked_fence
+                .lock()
+                .is_ok_and(|fence| fence.contains(&session_id));
+            if still_fenced {
+                drop(cache);
+                let _ = self.remove_container_verified(&container_name);
+                let _ = self.runtime.remove_volume(&workspace_volume);
+                return Err(PersistentSessionError::SessionRevoked(session_id));
+            }
             cache.insert(session_id, record.clone());
         }
         Ok(record)
@@ -3047,5 +3093,128 @@ mod tests {
             .insert("egress-internal-net".into());
         let created = mgr_allow.create_session(req_net, now).unwrap();
         assert_eq!(created.state, PersistentSessionStateV1::Running);
+    }
+
+    /// CDX-GUARD-012: If a Kill-Switch / revocation fires while `start_container` is in-flight,
+    /// `create_session` MUST fail closed with `SessionRevoked` and immediately destroy the
+    /// just-started container and its volume so zero orphan survives.
+    #[test]
+    fn cdx_guard_012_concurrent_launch_and_revocation_leaves_zero_orphan_container() {
+        struct BarrierStartRuntime {
+            inner: Arc<FakeContainerRuntime>,
+            entered: Arc<std::sync::Barrier>,
+            release: Arc<std::sync::Barrier>,
+        }
+        impl PersistentContainerRuntime for BarrierStartRuntime {
+            fn create_volume(
+                &self,
+                v: &str,
+                l: &BTreeMap<String, String>,
+            ) -> Result<(), PersistentSessionError> {
+                self.inner.create_volume(v, l)
+            }
+            fn verify_internal_network(&self, n: &str) -> Result<(), PersistentSessionError> {
+                self.inner.verify_internal_network(n)
+            }
+            fn start_container(
+                &self,
+                c: &str,
+                v: &str,
+                r: &PersistentSessionCreateRequestV1,
+                l: &BTreeMap<String, String>,
+            ) -> Result<(), PersistentSessionError> {
+                self.inner.start_container(c, v, r, l)?;
+                self.entered.wait();
+                self.release.wait();
+                Ok(())
+            }
+            fn exec_in_container(
+                &self,
+                c: &str,
+                u: u32,
+                g: u32,
+                a: &[String],
+                w: &str,
+                t: u64,
+            ) -> Result<runtime::RawExecOutput, PersistentSessionError> {
+                self.inner.exec_in_container(c, u, g, a, w, t)
+            }
+            fn snapshot_workspace(
+                &self,
+                c: &str,
+                u: u32,
+                g: u32,
+                p: &Path,
+            ) -> Result<(String, u64), PersistentSessionError> {
+                self.inner.snapshot_workspace(c, u, g, p)
+            }
+            fn is_container_running(&self, c: &str) -> Result<bool, PersistentSessionError> {
+                self.inner.is_container_running(c)
+            }
+            fn container_exists(&self, c: &str) -> Result<bool, PersistentSessionError> {
+                self.inner.container_exists(c)
+            }
+            fn force_remove_container(&self, c: &str) -> Result<(), PersistentSessionError> {
+                self.inner.force_remove_container(c)
+            }
+            fn remove_volume(&self, v: &str) -> Result<(), PersistentSessionError> {
+                self.inner.remove_volume(v)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Arc::new(FakeContainerRuntime::default());
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let ks = Arc::new(crate::guard_v1::kill_switch::KillSwitchCoordinator::new());
+        let mgr = Arc::new(
+            PersistentSessionManager::open(
+                dir.path(),
+                Arc::new(BarrierStartRuntime {
+                    inner: Arc::clone(&inner),
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                }),
+                PersistentSessionQuotaV1::default(),
+            )
+            .unwrap()
+            .with_kill_switch(Arc::clone(&ks)),
+        );
+        let now = 1_700_000_000_000i64;
+        let mgr_launch = Arc::clone(&mgr);
+        let handle = std::thread::spawn(move || {
+            mgr_launch.create_session(base_req("tenant-race", "user:alice", None), now)
+        });
+
+        // Wait until `start_container` has created the container and paused mid-flight.
+        entered.wait();
+        assert_eq!(inner.running.lock().unwrap().len(), 1);
+
+        // Fire tenant kill-switch while `create_session` is in-flight!
+        let _ = ks.activate(crate::guard_v1::kill_switch::KillSwitchRecord {
+            revocation_id: "rev-race-012".into(),
+            scope: crate::guard_v1::kill_switch::KillSwitchScope::Tenant {
+                tenant_id: "tenant-race".into(),
+            },
+            reason: "concurrent_launch_revoked".into(),
+            actor_id: "user:secops".into(),
+            revoked_at_ms: now + 1,
+        });
+        release.wait();
+
+        let outcome = handle.join().unwrap();
+        assert!(
+            matches!(outcome, Err(PersistentSessionError::SessionRevoked(_))),
+            "expected SessionRevoked on concurrent launch/revocation race, got: {outcome:?}"
+        );
+        assert!(
+            inner.running.lock().unwrap().is_empty(),
+            "zero orphan container may remain running after revocation race"
+        );
+        assert!(
+            inner.volumes.lock().unwrap().is_empty(),
+            "workspace volume must also be cleaned up when aborted mid-launch"
+        );
+        assert_eq!(inner.removed_containers.lock().unwrap().len(), 1);
     }
 }

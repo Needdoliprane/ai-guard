@@ -4847,6 +4847,141 @@ impl AifmStore {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// CDX-GUARD-003: Durable audit-before-effect intent recorded BEFORE starting
+    /// an external persistent workspace container/Pod.
+    pub fn record_persistent_workspace_start_intent(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        workspace_id: Uuid,
+        actor_id: &str,
+        now_unix: i64,
+    ) -> Result<PersistentWorkspaceRecordV1, AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| {
+                AifmStoreError::Unavailable("begin workspace start-intent tx failed".into())
+            })?;
+        let Some((record, _)) =
+            load_persistent_workspace_conn(&tx, installation_id, tenant_id, workspace_id)?
+        else {
+            return Err(AifmStoreError::NotFound);
+        };
+        if record.state == PersistentWorkspaceStateV1::Killed || now_unix >= record.expires_at {
+            return Err(AifmStoreError::Conflict(
+                "persistent workspace cannot be started (killed or expired)".into(),
+            ));
+        }
+        let seq = append_audit_event_tx(
+            &tx,
+            &self.redactor,
+            installation_id,
+            tenant_id,
+            actor_id,
+            "persistent_workspace.start_requested",
+            &json!({
+                "workspace_id": workspace_id,
+                "generation": record.generation,
+                "workload_name": record.workload_name,
+            }),
+            now_unix,
+        )
+        .map_err(|_| {
+            AifmStoreError::Unavailable("append workspace start_requested audit failed".into())
+        })?;
+        tx.commit().map_err(|_| {
+            AifmStoreError::Unavailable("commit workspace start_requested tx failed".into())
+        })?;
+        let _ = seq;
+        Ok(record)
+    }
+
+    /// CDX-GUARD-003: Immediately revoke all UI sessions and tickets and record
+    /// `persistent_workspace.kill_requested` BEFORE awaiting backend container/Pod destruction,
+    /// leaving `state` non-`Killed` until destruction is actually confirmed by the runtime.
+    pub fn revoke_persistent_workspace_ui_access(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        workspace_id: Uuid,
+        actor_id: &str,
+        reason: &str,
+        now_unix: i64,
+    ) -> Result<u64, AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| {
+                AifmStoreError::Unavailable("begin workspace revoke-ui tx failed".into())
+            })?;
+        let Some((record, _)) =
+            load_persistent_workspace_conn(&tx, installation_id, tenant_id, workspace_id)?
+        else {
+            return Err(AifmStoreError::NotFound);
+        };
+        let ws_str = workspace_id.to_string();
+        let revoked_sessions = tx
+            .execute(
+                "UPDATE persistent_workspace_ui_sessions
+                 SET revoked_at = ?1
+                 WHERE workspace_id = ?2 AND revoked_at IS NULL",
+                params![now_unix, &ws_str],
+            )
+            .map_err(|_| AifmStoreError::Unavailable("revoke ui sessions failed".into()))?
+            as u64;
+        tx.execute(
+            "UPDATE persistent_workspace_ui_tickets
+             SET consumed_at = ?1
+             WHERE workspace_id = ?2 AND consumed_at IS NULL",
+            params![now_unix, &ws_str],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("invalidate ui tickets failed".into()))?;
+        let next_gen = record.generation.saturating_add(1);
+        tx.execute(
+            "UPDATE persistent_workspaces
+             SET generation = ?1, internal_ui_endpoint = NULL, updated_at = ?2, kill_reason = ?3
+             WHERE workspace_id = ?4",
+            params![
+                i64::try_from(next_gen).unwrap_or(1),
+                now_unix,
+                reason,
+                &ws_str
+            ],
+        )
+        .map_err(|_| {
+            AifmStoreError::Unavailable("update workspace kill_requested failed".into())
+        })?;
+        let _ = append_audit_event_tx(
+            &tx,
+            &self.redactor,
+            installation_id,
+            tenant_id,
+            actor_id,
+            "persistent_workspace.kill_requested",
+            &json!({
+                "workspace_id": workspace_id,
+                "generation": next_gen,
+                "reason": reason,
+                "ui_sessions_revoked": revoked_sessions,
+            }),
+            now_unix,
+        )
+        .map_err(|_| {
+            AifmStoreError::Unavailable("append workspace kill_requested audit failed".into())
+        })?;
+        tx.commit().map_err(|_| {
+            AifmStoreError::Unavailable("commit workspace revoke-ui tx failed".into())
+        })?;
+        Ok(revoked_sessions)
+    }
+
     pub fn kill_persistent_workspace(
         &self,
         installation_id: Uuid,

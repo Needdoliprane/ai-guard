@@ -35,7 +35,7 @@
     },
     "target_scope": { "type": "string", "minLength": 1, "maxLength": 4096 },
     "policy_digest": { "type": "string", "minLength": 1, "maxLength": 512 },
-    "intent_digest": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "intent_digest": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-~]{1,128}$" },
     "attributes": {
       "type": "object",
       "maxProperties": 64,
@@ -50,7 +50,13 @@
         "resource_count"
       ],
       "properties": {
-        "evaluation_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "evaluation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+          "not": { "pattern": "\\.\\." }
+        },
         "agent_id": { "type": "string", "minLength": 1, "maxLength": 256 }
       },
       "propertyNames": {
