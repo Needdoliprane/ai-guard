@@ -208,6 +208,7 @@ All **33** endpoints below (**10** core `AIFM-023` + **8** `ADR 0011` suspend/re
   - Issues UID-preconditioned Kubernetes Job deletion when `job_uid` is known.
   - Returns **`202 Accepted`** on fresh cancellation (`200 OK` on exact idempotent replay of the same `request_id`; `409 CONFLICT` on divergent payload or UID precondition conflict).
   - Keeps `cancel_requested` explicitly distinct from observed terminal state and **does not release quota**.
+  - The acknowledgement carries `state: "accepted"` and `accepted: false`, including on replay. Use `GET /mission-operations/{operation_id}` for the same operation to confirm `cancelled` or `removed`. If the state is still pending, report the cancellation as unconfirmed.
 
 ### 10. `POST /api/v1/installations/{installation_id}/mission-operations/{operation_id}/remove`
 

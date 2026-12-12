@@ -208,6 +208,7 @@ Les **33** routes ci-dessous (**10** socles `AIFM-023` + **8** extensions `ADR 0
   - Émet une suppression Kubernetes préconditionnée par UID dès que `job_uid` est connu.
   - Retourne **`202 Accepted`** sur annulation fraîche (`200 OK` sur rejeu idempotent exact du même `request_id` ; `409 CONFLICT` sur payload divergent ou conflit de précondition UID).
   - Maintient `cancel_requested` explicitement distinct de l'état terminal observé et **ne libère pas le quota**.
+  - L’accusé de réception porte `state: "accepted"` et `accepted: false`, y compris au rejeu. Relire la même opération par `GET /mission-operations/{operation_id}` pour confirmer `cancelled` ou `removed`. Si l’état reste en attente, signaler que l’annulation reste à confirmer.
 
 ### 10. `POST /api/v1/installations/{installation_id}/mission-operations/{operation_id}/remove`
 
