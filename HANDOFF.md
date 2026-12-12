@@ -2,7 +2,7 @@
 
 ## 12 décembre 2026 — Mandat 15, remise locale de Codex à Neon
 
-Worktree dédié `/Volumes/Home/MacStudioData/tmp/codex-audit-v2/wt-ai-guard`, branche `fix/codex-v2-audit-ai-guard`, base `origin/dev@bfcaea5c57830a96dd9272038940ea8ab7eec85a`, dernier commit applicatif `9e6c8d600cfe4d39a298d7b957ac8019efa850a4`. SHA de clôture documentaire et état Git après commit dans `/Volumes/Home/MacStudioData/tmp/codex-audit-v2/reprise-neon-ai-guard.md` avec le journal complet. Aucun push, tag ou merge sur dev/main par Codex.
+Worktree dédié `/Volumes/Home/MacStudioData/tmp/codex-audit-v2/wt-ai-guard`, branche `fix/codex-v2-audit-ai-guard`, base `origin/dev@bfcaea5c57830a96dd9272038940ea8ab7eec85a`, dernier commit applicatif `7aec51cdad7ecf790adb1ea223ddf0277fa96888`. SHA de clôture documentaire et état Git après commit dans `/Volumes/Home/MacStudioData/tmp/codex-audit-v2/reprise-neon-ai-guard.md` avec le journal complet. Aucun push, tag ou merge sur dev/main par Codex.
 
 | Commit | Défaut reproduit et oracle | Test |
 |---|---|---|
@@ -13,12 +13,16 @@ Worktree dédié `/Volumes/Home/MacStudioData/tmp/codex-audit-v2/wt-ai-guard`, b
 | 52b24974 | JSON incomplet après POST classé invalid. Résultat unknown et même opération au rejeu. | M5 |
 | 1f2ef1ab | Texte de l’époque 1 repris en époque 2. Éditeur vide et envoi désactivé. | V4 |
 | 9e6c8d60 | À seconde fixe, « second » écrasait « first ». Deux fichiers distincts, noms complets liés aux UUID. | same_second_workspace_checkpoints_preserve_both_archives |
+| 6d7d10dd | Avant, expiration à 31 s malgré l’activité à 20 s. Après, expiration à 50 s pour 30 s de délai. | late_exec_does_not_expire_a_recently_active_session |
+| 78b7353e | Deux générations 1 et même chemin. Après, générations 1 puis 2, contenus préservés, audit lié et doublon refusé sans effet. | overlapping_snapshots_keep_both_generations_and_latest_activity_after_reopen |
+| 7aec51cd | La file seule annonçait un pod prêt. Les deux passes indiquent un pod enregistré, disponibilité inconnue, une création puis zéro. | manager_queue_does_not_imply_observed_pod_readiness |
 
-V1–6 désignent les six tests dans l’ordre de `front/tests/sessions-view.test.mjs`, M5 le test du reçu tronqué dans `front/tests/session-message-api.test.mjs`. Rendu simulé en mémoire. `npm test` 365 réussis, 7 ignorés, 0 échec. `./node_modules/.bin/tsc --noEmit` et `npm run typecheck:e2e` réussis, script `npm run typecheck` absent. Rust 1.99.1 sur macOS ARM64, format et Clippy lib/bins stricts dans les deux profils réussis. Quatre tests ciblés réussis (archives, 13 vecteurs, manifestes, NDJSON). Test initial gateway/SQLite bloqué sur volume noowners, scénario réduit aux fichiers synthétiques sur disque. Le test des noms ne prouve pas l’écriture SQLite. Suite lib complète non exécutée, fixture PEM exclue par le mandat.
+V1–6 désignent les six tests dans l’ordre de `front/tests/sessions-view.test.mjs`, M5 le test du reçu tronqué dans `front/tests/session-message-api.test.mjs`. Rendu simulé en mémoire. `npm test` 365 réussis, 7 ignorés, 0 échec. `./node_modules/.bin/tsc --noEmit` et `npm run typecheck:e2e` réussis, script `npm run typecheck` absent. Rust 1.99.1 sur macOS ARM64, format et Clippy lib/bins stricts dans les deux profils réussis. Sept tests Rust ciblés réussis sur les changements concernés (archives AIFM, expiration, concurrence SQLite avec doublon, gestionnaire de pool, 13 vecteurs, manifestes, NDJSON). Test initial du service AIFM bloqué sur volume noowners, scénario réduit aux fichiers synthétiques sur disque. Le test des noms ne prouve pas l’écriture SQLite. Suite lib complète non exécutée, fixture PEM exclue par le mandat.
 
 - AIFM `4e50209a` et ai-guard concordent sur les routes Mode 2 et PROVISIONING. Le composant 8443 avec `--interconnect-listen` et `--aifm-config` reste optionnel dans les overlays. Sur la base, warm-pool en `--check-only`, compteur des pods vierges sans preuve Ready.
 - Unleash `db2cdc22`, v1.1, empreinte commune des 13 vecteurs JCS/HMAC, sept en-têtes x-aiguard-* et UNLEASH_WEB_BASE_PATH concordants. Kid et décision Phase 2 examinés statiquement. ovtp-ops sans révision Git locale, NDJSON contrôlé, contrat OIDC lu, MFA live non qualifiée.
-- Réconcilier le portage parallèle `feat/astra-63-selective-port` (sessions, checkpoint SQLite, activité, EINTR, ressources, start/resume, pool, argv et flux). Revoir les chevauchements de fichiers, pause/kill concurrents et rafraîchissement après erreur moteur.
+- Réconcilier `feat/astra-63-selective-port` avant intégration. Les changements produit de `6d7d10dd` et `78b7353e` y figurent déjà lors de la comparaison à blanc, conserver les tests des deux branches. Les onze autres fichiers de code et tests sont applicables à blanc, les quatre guides AIFM et SESSION_CONTROL aussi après déplacement du paragraphe des archives. Refaire la vérification si les entrées changent.
+- Le rapport avec `--state-dir` renvoie `virgin_pods_registered` et `virgin_pods_ready: null`. Préserver le décompte Ready observé du portage sans `--state-dir`. Vérifier les lecteurs, l’admission réelle et le claim. Rejouer les lectures interrompues, les conversions de ressources, les courses start/resume contre pause/kill, les flux, argv et le rafraîchissement après erreur moteur.
 
 ## Protocole réservé à Neon
 

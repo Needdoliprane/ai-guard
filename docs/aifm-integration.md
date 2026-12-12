@@ -97,8 +97,6 @@ All **33** endpoints below (**10** core `AIFM-023` + **8** `ADR 0011` suspend/re
 
 > **Authoritative server-side egress policy (`AUD-GUARD-005` / Arbitration A18)**: `AifmConfigV1` **requires** an authoritative `egress_policy` with a validated `c12_control_endpoint` (`host`, `port`, `pinned_ca_sha256`, `pinned_ips`). `POST /egress/browser-evaluate`, `POST /egress/c12-evaluate`, and `POST /egress/browser-permits` fail closed (`503`) if unconfigured, reject caller-supplied C12 endpoint divergence (`403`), derive the authoritative `(operation_id, pod_uid)` from active non-terminal `mission_operations` (blocking omission bypass of `WorkerEgress` kill-switches), and enforce `mission_kind == "web_research"` on every persisted browser permit (`AUD-GUARD-003`). Warm-pool virgin-pod admissions via `POST /warm-pool/virgin-pods` are audited with `"attestation_source": "caller_declared_unobserved"`.
 
-Workspace checkpoint archives use `ws-{workspace_id}-{unix_seconds}-{checkpoint_id}.tar.gz`. The ID matches the receipt, so two snapshots taken within the same second keep separate files.
-
 ### 1. `PUT /api/v1/installations/{installation_id}/policy-revisions/{revision}`
 
 - **Required role**: `policy_admin`. Body cap: `2 MiB` (`MAX_POLICY_REVISION_BYTES`).
@@ -390,6 +388,8 @@ sequenceDiagram
 4. **Synthetic `j05` fixture**: nominal `j05` exercises `format_lot` (`LOT07 -> LOT-07`) inside a gVisor-isolated, `deny-all` network worker with zero projected token and zero bootstrap `initContainer`.
 
 ## Incident, Recovery, and Shutdown Rules
+
+Workspace checkpoint archives use `ws-{workspace_id}-{unix_seconds}-{checkpoint_id}.tar.gz`. The ID matches the receipt, so two snapshots taken within the same second keep separate files.
 
 1. **Policy drift or staleness**: mismatched `expected_policy_generation`/`policy_digest` returns `409 CONFLICT`; stale or divergent policy (`fresh: false` or `replica_divergent: true`) returns `503 POLICY_DIVERGENT` (`retryable: true`) with 0 Job created. Re-read `GET /policy-observation` before retrying.
 2. **Gateway Mode 2 restart**: reloads durable active policy from `aifm_control.sqlite` (enforcing startup SHA-256, `policy_revisions`, `parse_strict_aifm`, audit anchor, and `--policy` source semantics) and emits a fresh `instance_id`. In-flight missions remain readable and reconcilable.
