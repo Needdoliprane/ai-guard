@@ -18,6 +18,10 @@ Chaque capture écrit dans `ckpt-<checkpoint_id>.tar.gz`. Le même identifiant r
 
 Each checkpoint writes to `ckpt-<checkpoint_id>.tar.gz`. The same ID links the request to its result in the tenant’s SQLite audit log. `created_at_ms` records the request time. SQLite assigns generations in registration order, even when snapshots finish in reverse order.
 
+Une lecture interrompue (`EINTR`) reprend sans recompter les octets déjà copiés. Une erreur persistante ou un dépassement de la limite interrompt la capture sans reçu de réussite.
+
+An interrupted read (`EINTR`) resumes without counting the same bytes twice. A persistent error or a size limit overrun stops the capture without a success receipt.
+
 ## 2. Invariants de sécurité non négociables (fail-closed)
 
 | Invariant | Mécanisme appliqué |

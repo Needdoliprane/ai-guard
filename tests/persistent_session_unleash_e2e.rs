@@ -391,6 +391,47 @@ fn persistent_session_hardening_and_zero_secret_invariants() {
 }
 
 #[test]
+fn checkpoint_stream_retries_interruptions_without_losing_bytes_or_hiding_errors() {
+    use agentsandbox::workspace::copy_checkpoint;
+    use std::io::{ErrorKind, Read};
+
+    struct FaultOnce(Option<ErrorKind>);
+    impl Read for FaultOnce {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            self.0.take().map_or(Ok(0), |kind| Err(kind.into()))
+        }
+    }
+    let stream = |kind| {
+        b"abc"
+            .as_slice()
+            .chain(FaultOnce(Some(kind)))
+            .chain(b"def".as_slice())
+    };
+    let mut bytes = Vec::new();
+    let result = copy_checkpoint(stream(ErrorKind::Interrupted), &mut bytes, 6).unwrap();
+    assert_eq!(bytes, b"abcdef");
+    assert_eq!(
+        result,
+        Some((format!("{:x}", Sha256::digest(b"abcdef")), 6))
+    );
+
+    bytes.clear();
+    let result = copy_checkpoint(stream(ErrorKind::Interrupted), &mut bytes, 5).unwrap();
+    assert_eq!(result, None);
+    assert!(bytes.len() <= 5);
+
+    bytes.clear();
+    let error = copy_checkpoint(stream(ErrorKind::BrokenPipe), &mut bytes, 6).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    assert_eq!(bytes, b"abc");
+
+    let mut too_short = [0; 2];
+    let error = copy_checkpoint(b"abc".as_slice(), &mut too_short[..], 6).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::WriteZero);
+    assert_eq!(too_short, *b"ab");
+}
+
+#[test]
 fn overlapping_snapshots_keep_both_generations_and_latest_activity_after_reopen() {
     let dir = private_tempdir("ps-overlap-");
     let runtime = Arc::new(RecordingFakeRuntime::default());

@@ -11,9 +11,8 @@ use super::{
     PersistentSessionError,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
@@ -398,33 +397,15 @@ impl PersistentContainerRuntime for CliContainerRuntime {
         let stdout_handle = std::thread::spawn(move || -> Result<(String, u64), String> {
             let mut file = create_private_file_atomic(&tmp_path_writer)
                 .map_err(|e| format!("create private snapshot temp file: {e}"))?;
-            let mut limited = stdout_pipe.take(max_bytes.saturating_add(1));
-            let mut hasher = Sha256::new();
-            let mut buf = [0u8; 16 * 1024];
-            let mut total: u64 = 0;
-
-            loop {
-                match limited.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let next_total = total.saturating_add(n as u64);
-                        if next_total > max_bytes {
-                            exceeded_writer.store(true, Ordering::SeqCst);
-                            return Err(format!(
-                                "workspace snapshot exceeds {max_bytes} byte limit"
-                            ));
-                        }
-                        file.write_all(&buf[..n])
-                            .map_err(|e| format!("write snapshot temp file: {e}"))?;
-                        hasher.update(&buf[..n]);
-                        total = next_total;
-                    }
-                    Err(e) => return Err(format!("read snapshot stream: {e}")),
-                }
-            }
+            let Some((digest, total)) =
+                crate::workspace::copy_checkpoint(stdout_pipe, &mut file, max_bytes)
+                    .map_err(|e| format!("copy snapshot stream: {e}"))?
+            else {
+                exceeded_writer.store(true, Ordering::SeqCst);
+                return Err(format!("workspace snapshot exceeds {max_bytes} byte limit"));
+            };
             file.sync_all()
                 .map_err(|e| format!("fsync snapshot temp file: {e}"))?;
-            let digest = hex::encode(hasher.finalize());
             Ok((format!("sha256:{digest}"), total))
         });
 
@@ -705,7 +686,7 @@ fn run_bounded(
     })
 }
 
-fn read_bounded_stream<R: std::io::Read>(pipe: &mut Option<R>) -> (String, bool) {
+fn read_bounded_stream<R: Read>(pipe: &mut Option<R>) -> (String, bool) {
     let Some(reader) = pipe.as_mut() else {
         return (String::new(), false);
     };

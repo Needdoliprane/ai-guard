@@ -391,6 +391,8 @@ sequenceDiagram
 
 Workspace checkpoint archives use `ws-{workspace_id}-{unix_seconds}-{checkpoint_id}.tar.gz`. The ID matches the receipt, so two snapshots taken within the same second keep separate files.
 
+An interrupted read resumes at the next unread byte. A receipt requires a complete copy within the 64 MiB limit and a successful exit from the capture command.
+
 1. **Policy drift or staleness**: mismatched `expected_policy_generation`/`policy_digest` returns `409 CONFLICT`; stale or divergent policy (`fresh: false` or `replica_divergent: true`) returns `503 POLICY_DIVERGENT` (`retryable: true`) with 0 Job created. Re-read `GET /policy-observation` before retrying.
 2. **Gateway Mode 2 restart**: reloads durable active policy from `aifm_control.sqlite` (enforcing startup SHA-256, `policy_revisions`, `parse_strict_aifm`, audit anchor, and `--policy` source semantics) and emits a fresh `instance_id`. In-flight missions remain readable and reconcilable.
 3. **Uncertain `POST /mission-operations` (lost CREATE response)**: caller replays the identical payload with the **same `operation_id`** or polls `GET /mission-operations/{operation_id}`. The control plane inspects Kubernetes by deterministic `job_name` before taking any further action and never creates a duplicate Job.

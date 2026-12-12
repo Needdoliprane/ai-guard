@@ -391,6 +391,8 @@ sequenceDiagram
 
 Les archives de workspace portent le nom `ws-{workspace_id}-{unix_seconds}-{checkpoint_id}.tar.gz`. L’identifiant correspond au reçu, ce qui conserve deux fichiers distincts pour deux captures dans la même seconde.
 
+Une lecture interrompue reprend au dernier octet copié. Le reçu exige une copie complète dans la limite de 64 Mio et la fin normale de la commande de capture.
+
 1. **Dérive ou péremption de politique** : un écart sur `expected_policy_generation`/`policy_digest` renvoie `409 CONFLICT` ; une politique périmée ou divergente (`fresh: false` ou `replica_divergent: true`) renvoie `503 POLICY_DIVERGENT` (`retryable: true`) avec 0 Job créé. Relire `GET /policy-observation` avant de réessayer.
 2. **Redémarrage du gateway Mode 2** : recharge la politique active durable depuis `aifm_control.sqlite` (en appliquant SHA-256, recoupement `policy_revisions`, `parse_strict_aifm`, ancre d'audit et règles `--policy`) et publie un nouvel `instance_id`. Les missions en cours restent lisibles et réconciliables.
 3. **`POST /mission-operations` incertain (réponse CREATE perdue)** : l'appelant rejoue exactement la même requête avec le **même `operation_id`** ou interroge `GET /mission-operations/{operation_id}`. Le contrôle inspecte Kubernetes par `job_name` déterministe avant toute décision et ne crée jamais un second Job.
