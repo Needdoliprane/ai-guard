@@ -37,7 +37,7 @@ make quickstart
 
 ![OVPT Dashboard Overview](evidence/v2-ux-2026-12-09/01-local-compose-overview-desktop.png)
 
-Open `http://127.0.0.1:4000`, read your local token with `cat <path-printed-by-quickstart>`, and sign in.
+Open `http://127.0.0.1:4000`, read your private `0600` credential file from the path printed by `make quickstart` (without echoing it into shared logs), and sign in.
 
 ---
 
@@ -59,11 +59,12 @@ You will see:
 ## Step 4 — Explore scenarios and stop cleanly
 
 ```sh
-make test-quick    # Fast < 30s check: health, auth, RBAC, audit, fmt, tsc
+make test-quick    # Requires live Gateway + Dashboard, then runs scenario 01 + verify-audit (fails closed with NOT_RUN if offline)
+make diagnose      # Checks initialized local installations and fails if none exist or any check fails
 make examples      # List all 7 runnable scenarios (Egress, Worker, Session, SSO, GuardPort, K8s)
 make status        # Readable table of active stacks, URLs, and health
 make logs          # Readable logs (optional: SERVICE=gateway)
-make down          # Clean stop preserving data & audit
+make down          # Clean stop preserving data & audit (propagates container-engine failures)
 ```
 
 ---

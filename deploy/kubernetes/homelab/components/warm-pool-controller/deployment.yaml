@@ -27,8 +27,48 @@ spec:
         runAsUser: 1000
         runAsGroup: 1000
         fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        - name: stage-private-inputs
+          image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
+          imagePullPolicy: IfNotPresent
+          command:
+            - "/bin/sh"
+            - "-c"
+            - >-
+              set -eu;
+              umask 077;
+              mkdir -p /run/warm-pool-private;
+              chmod 00700 /run/warm-pool-private;
+              chmod g-s /run/warm-pool-private;
+              cp /run/warm-pool/config.json /run/warm-pool-private/config.json;
+              cp /run/warm-pool/authority.json /run/warm-pool-private/authority.json;
+              cp /var/run/secrets/kubernetes.io/serviceaccount/ca.crt /run/warm-pool-private/ca.crt;
+              cp /var/run/secrets/kubernetes.io/serviceaccount/token /run/warm-pool-private/token;
+              chmod 0600 /run/warm-pool-private/config.json /run/warm-pool-private/authority.json /run/warm-pool-private/ca.crt /run/warm-pool-private/token
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "25m"
+              memory: "32Mi"
+            limits:
+              cpu: "200m"
+              memory: "64Mi"
+          volumeMounts:
+            - name: warm-pool-config
+              mountPath: /run/warm-pool
+              readOnly: true
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            - name: private-inputs
+              mountPath: /run/warm-pool-private
       containers:
         - name: controller
           image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
@@ -37,14 +77,14 @@ spec:
             - "kubernetes"
             - "warm-pool-controller"
             - "--config-file"
-            - "/run/warm-pool/config.json"
+            - "/run/warm-pool-private/config.json"
             - "--authority-file"
-            - "/run/warm-pool/authority.json"
+            - "/run/warm-pool-private/authority.json"
             - "--ca-file"
-            - "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+            - "/run/warm-pool-private/ca.crt"
             - "--token-file"
-            - "/var/run/secrets/kubernetes.io/serviceaccount/token"
-            - "--check-only"
+            - "/run/warm-pool-private/token"
+            - "--watch"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -58,20 +98,21 @@ spec:
               cpu: "250m"
               memory: "128Mi"
           volumeMounts:
-            - name: warm-pool-config
-              mountPath: /run/warm-pool
-              readOnly: true
-            - name: kube-api-access
-              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+            - name: private-inputs
+              mountPath: /run/warm-pool-private
               readOnly: true
       volumes:
+        - name: private-inputs
+          emptyDir:
+            medium: Memory
+            sizeLimit: 4Mi
         - name: warm-pool-config
           secret:
             secretName: ai-guard-warm-pool-config
-            defaultMode: 256
+            defaultMode: 288
         - name: kube-api-access
           projected:
-            defaultMode: 256
+            defaultMode: 288
             sources:
               - serviceAccountToken:
                   expirationSeconds: 3600

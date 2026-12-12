@@ -370,7 +370,6 @@ export async function openOidcDemoSession(
   const handover = await preAuthenticateOidc(opts.baseUrl, opts.credentials);
 
   const context = await browser.newContext({
-    ignoreHTTPSErrors: true,
     acceptDownloads: true,
     viewport: { width: 1440, height: 900 },
     recordVideo: {
@@ -470,7 +469,6 @@ export async function openLocalTokenDemoSession(
 
   const t0 = Date.now();
   const context = await browser.newContext({
-    ignoreHTTPSErrors: true,
     acceptDownloads: true,
     viewport: { width: 1440, height: 900 },
     recordVideo: {

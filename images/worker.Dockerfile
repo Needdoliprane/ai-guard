@@ -2,7 +2,7 @@
 # `docker buildx imagetools inspect` on 2026-12-10 (node 24-trixie-slim,
 # rust 1.99.1-trixie, debian trixie-slim). Update tag and digest together,
 # never the digest alone.
-FROM rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS rust-toolchain
+FROM docker.io/library/rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS rust-toolchain
 
 FROM rust-toolchain AS provider-build
 WORKDIR /build
@@ -23,7 +23,7 @@ RUN cargo build --release --locked --bin ai-guard-provider --bin ai-guard-relay 
 
 # Install optional npm provider CLIs in an isolated stage without lifecycle
 # scripts and without any trusted worker helpers or managed hook templates.
-FROM node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7 AS provider-npm
+FROM docker.io/library/node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7 AS provider-npm
 ARG CODEX_VERSION=""
 ARG CLAUDE_CODE_VERSION=""
 ARG CLAUDE_ACTIVITY_PROFILE=""
@@ -45,7 +45,7 @@ RUN mkdir -p /opt/ai-guard-providers/bin /opt/ai-guard-providers/lib \
     fi \
     && npm cache clean --force
 
-FROM node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7
+FROM docker.io/library/node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7
 ARG CODEX_VERSION=""
 ARG CLAUDE_CODE_VERSION=""
 # Managed Claude Code hook profile, computed by `agentsandbox build` from

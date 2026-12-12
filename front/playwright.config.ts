@@ -55,7 +55,6 @@ export default defineConfig({
   outputDir: "test-results/e2e-artifacts",
   use: {
     baseURL,
-    ignoreHTTPSErrors: true,
     acceptDownloads: true,
     viewport: { width: 1440, height: 900 },
     // Strictly disabled: raw Playwright trace.zip and unredacted failure screenshots

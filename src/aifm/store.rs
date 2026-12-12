@@ -4510,9 +4510,9 @@ impl AifmStore {
         else {
             return Err(AifmStoreError::NotFound);
         };
-        if record.state == PersistentWorkspaceStateV1::Killed {
+        if !record.state.can_start() {
             return Err(AifmStoreError::Conflict(
-                "killed persistent workspace cannot be restarted".into(),
+                "workspace cannot be started from its current state".into(),
             ));
         }
         record.generation = record.generation.saturating_add(1);
@@ -5144,9 +5144,10 @@ impl AifmStore {
         else {
             return Err(AifmStoreError::NotFound);
         };
-        if record.state == PersistentWorkspaceStateV1::Killed || now_unix >= record.expires_at {
+        if !record.state.can_start() || now_unix >= record.expires_at {
             return Err(AifmStoreError::Conflict(
-                "persistent workspace cannot be started (killed or expired)".into(),
+                "persistent workspace cannot be started from its current state or is expired"
+                    .into(),
             ));
         }
         let seq = append_audit_event_tx(

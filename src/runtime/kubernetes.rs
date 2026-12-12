@@ -49,6 +49,7 @@ pub(crate) mod session_supervisor;
 pub(crate) mod session_test_peer;
 pub mod session_worker;
 mod transport;
+pub(crate) mod warm_pool;
 pub use job::{
     BackendFuture, DeleteJobOutcome, JobLaunchSpec, JobResumeContextV1, KubernetesJobBackend,
     KubernetesJobError, MissionRequestPurpose, MissionResourceProfileV1, MissionRuntimeBackend,

@@ -48,8 +48,7 @@ impl WarmPoolControllerConfigV1 {
                 "schema must be ai-guard.warm-pool-controller-config.v1",
             ));
         }
-        if self.namespace.is_empty()
-            || self.namespace.len() > 63
+        if !crate::runtime::kubernetes::valid_dns_label(&self.namespace)
             || matches!(
                 self.namespace.as_str(),
                 "default" | "kube-system" | "kube-public" | "kube-node-lease"
@@ -59,12 +58,12 @@ impl WarmPoolControllerConfigV1 {
                 "warm-pool controller namespace must be a dedicated non-system DNS label",
             ));
         }
-        if self.network_policy_name.is_empty() || self.network_policy_name.len() > 63 {
+        if !crate::runtime::kubernetes::valid_dns_label(&self.network_policy_name) {
             return Err(WarmPoolError::InvalidConfig(
                 "network_policy_name must be a valid DNS label",
             ));
         }
-        if !self.image_ref.contains("@sha256:") {
+        if !super::warm_pool::valid_immutable_image_ref(&self.image_ref) {
             return Err(WarmPoolError::InvalidConfig(
                 "image_ref must be pinned by immutable @sha256 digest",
             ));
@@ -113,10 +112,12 @@ impl WarmPoolControllerConfigV1 {
             "spec": {
                 "runtimeClassName": rc.name(),
                 "automountServiceAccountToken": false,
+                "enableServiceLinks": false,
                 "restartPolicy": "Never",
                 "hostNetwork": false,
                 "hostPID": false,
                 "hostIPC": false,
+                "shareProcessNamespace": false,
                 "securityContext": {
                     "runAsNonRoot": true,
                     "runAsUser": 1000,
@@ -148,7 +149,7 @@ impl WarmPoolControllerConfigV1 {
                             "ephemeral-storage": "16Mi"
                         },
                         "limits": {
-                            "cpu": "1000m",
+                            "cpu": "1",
                             "memory": "512Mi",
                             "ephemeral-storage": "16Mi"
                         }

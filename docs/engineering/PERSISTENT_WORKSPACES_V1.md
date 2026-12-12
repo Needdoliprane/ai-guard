@@ -31,7 +31,7 @@ All Mode 2 routes require `AifmAuthenticated` (Bearer + pinned mTLS identity whe
 | `POST /persistent-workspaces` | `mission_operator` | `201` | Create persistent workspace metadata & dedicated HMAC key (`image_digest` allowlisted). |
 | `GET /persistent-workspaces` | `read` / `mission_operator` | `200` | List workspaces of the installation (optional header `x-aiguard-owner-principal` filter). |
 | `GET /persistent-workspaces/{workspace_id}` | `read` / `mission_operator` | `200` | Inspect one workspace (optional `x-aiguard-owner-principal` enforces `403` on mismatch). |
-| `POST /persistent-workspaces/{workspace_id}/start` (alias `/resume`) | `mission_operator` | `200` | Start/resume container or Pod on its persistent volume (`generation += 1`, state `RUNNING`). |
+| `POST /persistent-workspaces/{workspace_id}/start` (alias `/resume`) | `mission_operator` | `200` | Start or resume container/Pod on its persistent volume (`generation += 1`, state `RUNNING`). A request observing `RUNNING` or overlapping with an in-flight `start`/`resume` for the same workspace on the same service instance returns `409 Conflict` before contacting the backend. |
 | `POST /persistent-workspaces/{workspace_id}/pause` (alias `/sleep`) | `mission_operator` | `200` | Cut live UI sessions/WS, stop container/Pod (`SIGTERM`), keep `/workspace` intact (`PAUSED`). |
 | `POST /persistent-workspaces/{workspace_id}/checkpoint` | `mission_operator` | `200` | Create verified `.tar.gz` snapshot (<= 64 MiB), record SHA-256 + `audit_seq`/`audit_hash`. |
 | `POST /persistent-workspaces/{workspace_id}/ui-ticket` | `mission_operator` | `201` | Issue single-use UI ticket (`ttl_seconds` in `10..=120`, default `60`). Enforces exact `owner_principal_id` (`403` otherwise). |
