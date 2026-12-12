@@ -661,4 +661,6 @@
 
 | Pipeline | Branche / SHA | Run URL | Statut |
 |---|---|---|---|
-| *(à renseigner au push)* | — | — | — |
+| `CI` (`ci.yaml`) | `dev@a6dfb44d1b88` | https://github.com/Needdoliprane/ai-guard/actions/runs/49007124443 | **EN ATTENTE CI** (`in_progress` à `2026-12-12T17:59:46Z`) |
+| `Build context and image builds on Docker and Podman 3.4.4` (`build-context.yaml`) | `dev@a6dfb44d1b88` | https://github.com/Needdoliprane/ai-guard/actions/runs/49007124602 | **EN ATTENTE CI** (`in_progress` à `2026-12-12T17:59:46Z`) |
+| `publish-oci-control.yaml` + promotion `main` + recette K8s QA | `main` (bloqué tant que CI `dev` n'est pas 100 % verte) | *(à déclencher sur `main` après vert `49007124443` + `49007124602`)* | **EN ATTENTE CI** |
