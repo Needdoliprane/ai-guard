@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { compileFunction } from "node:vm";
 import ts from "typescript";
-import { HumanApiClient } from "../src/human-api.ts";
+import { HumanApiClient, HumanApiError } from "../src/human-api.ts";
 import { catalogue, context, identity, principal, resource, secondUuid, uuid } from "./human-fixtures.mjs";
 
 // Shallow render the real TSX handlers in memory. Child components are opaque.
@@ -231,4 +231,54 @@ test("lost preparation and launch replies retry the original operations includin
   assert.deepEqual(preparations[1], preparations[0]);
   assert.deepEqual(launches[1], launches[0]);
   assert.equal(launches[0].preparation_operation_id, preparations[0].operation_id);
+});
+
+test("workspace controls refresh after lost replies and stay disabled until a successful read", async () => {
+  const ws = {
+    workspace_id: uuid, label: "Example", generation: 1, state: "RUNNING",
+    resources: { cpu_millicores: 256, memory_mib: 1024, storage_gib: 10, pids_limit: 128 },
+  };
+  const calls = [];
+  let reads = 0;
+  const ui = await dashboard({
+    listPersistentWorkspaces: async () => {
+      if (++reads === 2) throw new HumanApiError(503, "unavailable", "Unavailable");
+      return [{ ...ws }];
+    },
+    pausePersistentWorkspace: async id => {
+      calls.push(["pause", id]);
+      ws.state = "PAUSED";
+      throw new Error("reply lost");
+    },
+    killPersistentWorkspace: async (id, _, removeVolume) => {
+      calls.push(["kill", id, removeVolume]);
+      ws.state = "KILLED";
+      throw new Error("reply lost");
+    },
+  });
+  const pause = `pw-pause-${uuid}`, kill = `pw-kill-${uuid}`;
+  ui.get(pause).onClick();
+  await ui.settle();
+  assert.equal(reads, 2);
+  assert.equal(ui.get(pause).disabled, true);
+  assert.equal(ui.get(kill).disabled, true);
+  const alert = ui.get("pw-load-error");
+  assert.equal(alert.role, "alert");
+  alert.children.find(child => child.props.onClick).props.onClick();
+  await ui.settle();
+  assert.equal(ui.get("pw-load-error"), undefined);
+  assert.equal(ui.get(pause), undefined);
+  assert.equal(ui.get(kill).disabled, false);
+  ui.get(kill).onClick();
+  ui.render();
+  assert.equal(ui.get("pw-kill-dialog").open, true);
+  ui.get("pw-kill-dialog").onConfirm();
+  await ui.settle();
+  assert.equal(ui.get("pw-kill-dialog").open, false);
+  assert.equal(ui.get("pw-load-error"), undefined);
+  assert.ok(ui.get(`pw-row-${uuid}`));
+  assert.equal(ui.get(pause), undefined);
+  assert.equal(ui.get(kill), undefined);
+  assert.equal(reads, 4);
+  assert.deepEqual(calls, [["pause", uuid], ["kill", uuid, false]]);
 });
