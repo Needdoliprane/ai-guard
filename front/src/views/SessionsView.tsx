@@ -52,6 +52,8 @@ import {
   type SessionMessageReceipt,
 } from "../session-message-model.ts";
 import { sessionStopAvailable } from "../delegation-model.ts";
+import { MESSAGE_OUTCOME_UNKNOWN, SessionMessageJourney } from "../session-message-flow.ts";
+import { SessionLaunchJourney } from "../session-launch-flow.ts";
 import {
   formatGibibytes,
   formatRevision,
@@ -87,6 +89,10 @@ const CONVERSATION_STAGES = [
   "acknowledged",
   "turn_result",
 ] as const;
+
+function persistentSessionActive(session: PersistentSessionRecordV1): boolean {
+  return session.state === "running" || session.state === "detached";
+}
 
 function persistentStateTone(state: PersistentSessionRecordV1["state"]): BadgeTone {
   if (state === "running") return "emerald";
@@ -155,8 +161,9 @@ export function SessionsView({
   const [psReadFailed, setPsReadFailed] = useState(false);
   const [psWizardOpen, setPsWizardOpen] = useState(false);
   const [psSelectedId, setPsSelectedId] = useState<string | null>(null);
-  const [psDraft, setPsDraft] = useState<{ sessionId: string; text: string } | null>(null);
-  const psCmdDraft = psDraft?.sessionId === psSelectedId ? psDraft.text : "";
+  const [psDrafts, setPsDrafts] = useState<Map<string, { text: string }>>(() => new Map());
+  const psDraft = psSelectedId ? psDrafts.get(psSelectedId) : undefined;
+  const psCmdDraft = psDraft?.text ?? "";
   const [psBusyId, setPsBusyId] = useState<string | null>(null);
   const [psLastExec, setPsLastExec] = useState<PersistentSessionExecResultV1 | null>(null);
   const [psLastCheckpoint, setPsLastCheckpoint] = useState<PersistentSessionCheckpointReceiptV1 | null>(null);
@@ -192,6 +199,8 @@ export function SessionsView({
   const [prepareReceipt, setPrepareReceipt] = useState<SessionPrepareReceipt | null>(null);
   const [launchReceipt, setLaunchReceipt] = useState<SessionLaunchReceipt | null>(null);
   const [launchBusy, setLaunchBusy] = useState(false);
+  const [launchJourney] = useState(() => new SessionLaunchJourney());
+  const deadline = useRef<{ id: string; expiresAt: string } | null>(null);
   const [launchError, setLaunchError] = useState<string | null>(null);
 
   // Active sessions, workers & Conversation state
@@ -199,11 +208,16 @@ export function SessionsView({
   const [workers, setWorkers] = useState<HumanWorker[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(true);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
-  const [conversation, setConversation] = useState<SessionConversationViewV1 | null>(null);
+  const [loadedConversation, setConversation] = useState<SessionConversationViewV1 | null>(null);
+  const conversation = loadedConversation?.session_id === selectedSessionId ? loadedConversation : null;
+  const [conversationRevision, refreshConversation] = useState(0);
   const [convLoading, setConvLoading] = useState(false);
   const [convError, setConvError] = useState<string | null>(null);
-  const [draft, setDraft] = useState("");
+  const [instruction, setInstruction] = useState<{ sessionId: string; epoch: number; text: string } | null>(null);
+  const draft = instruction?.sessionId === selectedSessionId && instruction.epoch === conversation?.input_epoch
+    ? instruction.text : "";
   const [sendingMsg, setSendingMsg] = useState(false);
+  const pendingMessages = useRef(new Map<string, SessionMessageJourney>());
   const [lastReceipt, setLastReceipt] = useState<SessionMessageReceipt | null>(null);
 
   // STOP confirmation dialog
@@ -273,10 +287,18 @@ export function SessionsView({
       const rows = psRes.value;
       setPsReadFailed(false);
       setPersistentSessions(rows);
+      setPsDrafts((current) => {
+        if (!current.size) return current;
+        const active = new Set(rows.filter(persistentSessionActive).map((s) => s.session_id));
+        return new Map([...current].filter(([id]) => active.has(id)));
+      });
       const refreshRecord = (record: PersistentSessionRecordV1 | null) =>
         rows.find((row) => row.session_id === record?.session_id) ?? null;
       setPsInspectRecord(refreshRecord);
-      setPsRevokeTarget(refreshRecord);
+      setPsRevokeTarget((current) => {
+        const refreshed = refreshRecord(current);
+        return refreshed && persistentSessionActive(refreshed) ? refreshed : null;
+      });
       if (rows.length < 2) setPsSearch("");
       setPsSelectedId((prev) =>
         prev && rows.some((s) => s.session_id === prev)
@@ -371,32 +393,33 @@ export function SessionsView({
     }
   };
 
-  const loadConversation = useCallback(
-    async (sessionId: string) => {
-      if (!canMessage || !isNonNilCanonicalUuid(sessionId)) {
-        setConversation(null);
-        return;
-      }
-      setConvLoading(true);
-      setConvError(null);
-      try {
-        const view = await api.sessionConversation(sessionId);
-        setConversation(view);
-      } catch (err) {
-        if (err instanceof HumanSuperseded) return;
-        setConversation(null);
-        setConvError(err instanceof Error ? err.message : t("unavailable"));
-      } finally {
-        setConvLoading(false);
-      }
-    },
-    [api, canMessage, t],
-  );
-
   useEffect(() => {
-    if (selectedSessionId) void loadConversation(selectedSessionId);
-    else setConversation(null);
-  }, [loadConversation, selectedSessionId]);
+    setConvError(null);
+    setConversation(null);
+    if (!canMessage || !selectedSessionId || !isNonNilCanonicalUuid(selectedSessionId)) {
+      setConvLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    setConvLoading(true);
+    void api.sessionConversation(selectedSessionId, signal).then(
+      view => { if (!signal.aborted) setConversation(view); },
+      err => {
+        if (!signal.aborted && !(err instanceof HumanSuperseded))
+          setConvError(err instanceof Error ? err.message : t("unavailable"));
+      },
+    ).finally(() => { if (!signal.aborted) setConvLoading(false); });
+    return () => controller.abort();
+  }, [api, canMessage, selectedSessionId, conversationRevision, t]);
+
+  const refreshAfterPersistentError = async (err: unknown) => {
+    if (err instanceof HumanSuperseded || abortRef.current?.signal.aborted) return;
+    if (err instanceof Error && err.name === "AbortError") return;
+    toast.error(err instanceof Error ? err.message : t("unavailable"));
+    // The operation may have completed even though its reply was lost.
+    await loadTargetsAndSessions();
+  };
 
   const handlePsAction = async (
     record: PersistentSessionRecordV1,
@@ -421,14 +444,14 @@ export function SessionsView({
       }
       await loadTargetsAndSessions();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("unavailable"));
+      await refreshAfterPersistentError(err);
     } finally {
       setPsBusyId(null);
     }
   };
 
   const handlePsExec = async (record: PersistentSessionRecordV1) => {
-    if (psDraft?.sessionId !== record.session_id || psBusyId) return;
+    if (!psDraft || psSelectedId !== record.session_id || psBusyId) return;
     const argv = tokenizeStructuredArgv(psCmdDraft);
     if (!argv) {
       toast.error(
@@ -450,7 +473,12 @@ export function SessionsView({
     try {
       const res = await api.execPersistentSession(record.session_id, argv);
       setPsLastExec(res);
-      setPsDraft((current) => (current === psDraft ? null : current));
+      setPsDrafts((current) => {
+        if (current.get(record.session_id) !== psDraft) return current;
+        const next = new Map(current);
+        next.delete(record.session_id);
+        return next;
+      });
       const message =
         locale === "fr"
           ? `Commande terminée (code ${res.exit_code} · ${res.duration_ms} ms)`
@@ -461,7 +489,7 @@ export function SessionsView({
       } else toast.success(message);
       await loadTargetsAndSessions();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("unavailable"));
+      await refreshAfterPersistentError(err);
     } finally {
       setPsBusyId(null);
     }
@@ -489,11 +517,17 @@ export function SessionsView({
       setPsRevokeReason("");
       await loadTargetsAndSessions();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("unavailable"));
+      await refreshAfterPersistentError(err);
     } finally {
       setPsBusyId(null);
     }
   };
+
+  const launchFailureText = () => launchJourney.phase === "unknown"
+    ? locale === "fr"
+      ? "Réponse perdue. Réessayez sans modifier la demande pour retrouver le résultat de la même opération."
+      : "Reply lost. Retry without changing the request to reconcile the same operation."
+    : launchJourney.error?.message ?? t("unavailable");
 
   const handlePrepare = async () => {
     const targetId = showAdvanced && manualTargetId.trim() ? manualTargetId.trim() : selectedTargetId;
@@ -501,20 +535,28 @@ export function SessionsView({
       showAdvanced && manualRevision.trim()
         ? manualRevision.trim()
         : selectedTarget?.revision ?? "";
-    if (!targetId || !revStr || launchBusy) return;
+    if (!targetId || !revStr || launchBusy || launchJourney.sending) return;
     setLaunchBusy(true);
     setLaunchError(null);
     try {
-      const expiresAt = new Date(Date.now() + SESSION_PREPARE_TTL_MS).toISOString();
-      const receipt = await api.sessionPrepare({
-        version: 1,
-        operation_id: crypto.randomUUID(),
-        launch_target_id: targetId,
-        expected_target_revision: BigInt(revStr),
-        expires_at: expiresAt,
-        ...(useConversation && selectedTarget?.conversation ? { conversation: selectedTarget.conversation } : {}),
+      const revision = BigInt(revStr);
+      const channel = useConversation ? selectedTarget?.conversation : null;
+      const intent = JSON.stringify([targetId, revision.toString(), channel]);
+      const phase = await launchJourney.prepare(intent, id => {
+        if (deadline.current?.id !== id) {
+          deadline.current = { id, expiresAt: new Date(Date.now() + SESSION_PREPARE_TTL_MS).toISOString() };
+        }
+        return api.sessionPrepare({
+          version: 1,
+          operation_id: id,
+          launch_target_id: targetId,
+          expected_target_revision: revision,
+          expires_at: deadline.current.expiresAt,
+          ...(channel ? { conversation: channel } : {}),
+        });
       });
-      setPrepareReceipt(receipt);
+      if (phase !== "prepared") throw new Error(launchFailureText());
+      setPrepareReceipt(launchJourney.preparation);
       toast.success(locale === "fr" ? "Préparation validée par le contrôle." : "Session preparation validated.");
     } catch (err) {
       const msg = err instanceof Error ? err.message : t("unavailable");
@@ -526,18 +568,20 @@ export function SessionsView({
   };
 
   const handleLaunch = async () => {
-    if (!prepareReceipt || launchBusy) return;
+    if (!prepareReceipt || launchBusy || launchJourney.sending) return;
     setLaunchBusy(true);
     setLaunchError(null);
     try {
-      const receipt = await api.sessionLaunch({
+      const phase = await launchJourney.launch(prepareReceipt.operation_id, operation_id => api.sessionLaunch({
         version: 1,
-        operation_id: crypto.randomUUID(),
+        operation_id,
         preparation_operation_id: prepareReceipt.operation_id,
         launch_target_id: prepareReceipt.launch_target_id,
         expected_target_revision: prepareReceipt.target_revision,
         preparation_input_hash: prepareReceipt.input_hash,
-      });
+      }));
+      const receipt = launchJourney.receipt;
+      if (phase !== "launched" || !receipt) throw new Error(launchFailureText());
       setLaunchReceipt(receipt);
       setSelectedSessionId(receipt.session_id);
       toast.success(locale === "fr" ? "Session lancée et auditée." : "Session launched and audited.");
@@ -558,22 +602,36 @@ export function SessionsView({
       toast.error(humanContentProblem(problem, locale));
       return;
     }
+    const intent = JSON.stringify([conversation.session_id, conversation.input_epoch, draft]);
+    const messageJourney = pendingMessages.current.get(intent) ?? new SessionMessageJourney();
+    if (messageJourney.sending) return;
+    pendingMessages.current.set(intent, messageJourney);
     setSendingMsg(true);
     try {
-      const receipt = await api.sessionMessageSend({
+      const phase = await messageJourney.send(intent, operation_id => api.sessionMessageSend({
         version: 1,
-        operation_id: crypto.randomUUID(),
+        operation_id,
         session_id: conversation.session_id,
         expected_input_epoch: conversation.input_epoch,
         content: draft,
-      });
-      setLastReceipt(receipt);
-      setDraft("");
+      }));
+      if (phase === "unknown") {
+        toast.error(locale === "fr" ? MESSAGE_OUTCOME_UNKNOWN
+          : "Delivery unknown. Retry the same instruction to reconcile the original request.");
+        return;
+      }
+      if (phase !== "sent") {
+        toast.error(messageJourney.error?.message ?? t("unavailable"));
+        return;
+      }
+      setLastReceipt(messageJourney.receipt);
+      setInstruction(current => current === instruction ? null : current);
       toast.success(locale === "fr" ? "Consigne enregistrée dans l’audit." : "Instruction recorded in audit.");
-      void loadConversation(conversation.session_id);
+      refreshConversation(n => n + 1);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("unavailable"));
     } finally {
+      if (messageJourney.phase !== "unknown") pendingMessages.current.delete(intent);
       setSendingMsg(false);
     }
   };
@@ -586,7 +644,7 @@ export function SessionsView({
       toast.success(t("stopSent"));
       setStopTarget(null);
       void loadTargetsAndSessions();
-      if (selectedSessionId === stopTarget.sessionId) void loadConversation(stopTarget.sessionId);
+      if (selectedSessionId === stopTarget.sessionId) refreshConversation(n => n + 1);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("unavailable"));
     } finally {
@@ -738,7 +796,7 @@ export function SessionsView({
 
                 {filteredPersistentSessions.map(({ ps, idx }) => {
                   const busy = psBusyId !== null;
-                  const active = ps.state === "running" || ps.state === "detached";
+                  const active = persistentSessionActive(ps);
                   const selected = ps.session_id === psSelectedId;
                   return (
                     <div
@@ -852,7 +910,10 @@ export function SessionsView({
                           <input
                             type="text"
                             value={psCmdDraft}
-                            onChange={(e) => setPsDraft({ sessionId: ps.session_id, text: e.target.value })}
+                            onChange={(e) => {
+                              const text = e.target.value;
+                              setPsDrafts((current) => new Map(current).set(ps.session_id, { text }));
+                            }}
                             data-testid="ps-exec-input"
                             placeholder={
                               locale === "fr"
@@ -1140,8 +1201,9 @@ export function SessionsView({
               {prepareReceipt || launchReceipt ? (
                 <Button
                   variant="secondary"
-                  disabled={launchBusy}
+                  disabled={launchBusy || launchJourney.launchUnknown}
                   onClick={() => {
+                    launchJourney.reset();
                     setPrepareReceipt(null);
                     setLaunchReceipt(null);
                     setLaunchError(null);
@@ -1345,7 +1407,9 @@ export function SessionsView({
                     <textarea
                       rows={3}
                       value={draft}
-                      onChange={(e) => setDraft(e.target.value)}
+                      onChange={(e) => setInstruction({
+                        sessionId: conversation.session_id, epoch: conversation.input_epoch, text: e.target.value,
+                      })}
                       data-testid="session-instruction-input"
                       placeholder={t("instructionPlaceholder")}
                       aria-label={t("instructionPlaceholder")}
@@ -1382,7 +1446,7 @@ export function SessionsView({
                   <TechDetailsInline
                     entries={[
                       { label: "Session ID", value: selectedSessionId },
-                      ...(lastReceipt
+                      ...(lastReceipt?.session_id === selectedSessionId && lastReceipt.input_epoch === conversation?.input_epoch
                         ? [
                             { label: "Last Message ID", value: lastReceipt.message_id },
                             { label: "Audit Hash", value: lastReceipt.audit_hash },

@@ -90,6 +90,8 @@ struct RecordingFakeRuntime {
     internal_networks: Mutex<BTreeSet<String>>,
     exec_calls: AtomicUsize,
     snapshot_calls: AtomicUsize,
+    pause_next_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pause_next_probe: Mutex<Option<Box<dyn FnOnce() -> bool + Send>>>,
     remove_calls: AtomicUsize,
     fail_remove_remaining: AtomicUsize,
 }
@@ -157,14 +159,23 @@ impl PersistentContainerRuntime for RecordingFakeRuntime {
         _user_gid: u32,
         output_path: &Path,
     ) -> Result<(String, u64), PersistentSessionError> {
-        self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
-        fs::write(output_path, b"snapshot").unwrap();
+        let index = self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
+        let pause = self.pause_next_snapshot.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause();
+        }
+        let data = format!("snapshot-{index}");
+        fs::write(output_path, &data).unwrap();
         Ok((
-            "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
-            8,
+            format!("sha256:{:x}", Sha256::digest(data.as_bytes())),
+            data.len() as u64,
         ))
     }
     fn is_container_running(&self, container_name: &str) -> Result<bool, PersistentSessionError> {
+        let pause = self.pause_next_probe.lock().unwrap().take();
+        if let Some(probe) = pause {
+            return Ok(probe());
+        }
         Ok(*self
             .running
             .lock()
@@ -385,6 +396,278 @@ fn persistent_session_hardening_and_zero_secret_invariants() {
 }
 
 #[test]
+fn checkpoint_stream_retries_interruptions_without_losing_bytes_or_hiding_errors() {
+    use agentsandbox::workspace::copy_checkpoint;
+    use std::io::{ErrorKind, Read};
+
+    struct FaultOnce(Option<ErrorKind>);
+    impl Read for FaultOnce {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            self.0.take().map_or(Ok(0), |kind| Err(kind.into()))
+        }
+    }
+    let stream = |kind| {
+        b"abc"
+            .as_slice()
+            .chain(FaultOnce(Some(kind)))
+            .chain(b"def".as_slice())
+    };
+    let mut bytes = Vec::new();
+    let result = copy_checkpoint(stream(ErrorKind::Interrupted), &mut bytes, 6).unwrap();
+    assert_eq!(bytes, b"abcdef");
+    assert_eq!(
+        result,
+        Some((format!("{:x}", Sha256::digest(b"abcdef")), 6))
+    );
+
+    bytes.clear();
+    let result = copy_checkpoint(stream(ErrorKind::Interrupted), &mut bytes, 5).unwrap();
+    assert_eq!(result, None);
+    assert!(bytes.len() <= 5);
+
+    bytes.clear();
+    let error = copy_checkpoint(stream(ErrorKind::BrokenPipe), &mut bytes, 6).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    assert_eq!(bytes, b"abc");
+
+    let mut too_short = [0; 2];
+    let error = copy_checkpoint(b"abc".as_slice(), &mut too_short[..], 6).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::WriteZero);
+    assert_eq!(too_short, *b"ab");
+}
+
+#[test]
+fn late_attach_after_stop_cannot_report_success_after_reopen() {
+    for observed_running in [true, false] {
+        let dir = private_tempdir("ps-attach-stop-");
+        let runtime = Arc::new(RecordingFakeRuntime::default());
+        let open = || {
+            PersistentSessionManager::open(dir.path(), runtime.clone(), Default::default()).unwrap()
+        };
+        let (a, b) = (open(), open());
+        let now = 1_700_000_000_000;
+        let request = serde_json::from_value(json!({
+            "tenant_id": "tenant-a",
+            "owner_principal_id": "alice",
+            "image_ref": "agentsandbox-worker:local"
+        }))
+        .unwrap();
+        let id = a.create_session(request, now).unwrap().session_id;
+        a.detach_session(id, "tenant-a", "alice", now + 1).unwrap();
+        let (started, ready) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let limit = Duration::from_secs(5);
+        *runtime.pause_next_probe.lock().unwrap() = Some(Box::new(move || {
+            started.send(()).unwrap();
+            paused.recv_timeout(limit).unwrap();
+            observed_running
+        }));
+        let result = std::thread::scope(|scope| {
+            let pending = scope.spawn(|| a.attach_session(id, "tenant-a", "alice", now + 2));
+            ready.recv_timeout(limit).unwrap();
+            b.stop_session(id, "tenant-a", "alice", false, now + 3)
+                .unwrap();
+            resume.send(()).unwrap();
+            pending.join().unwrap()
+        });
+        drop((a, b));
+        let reopened = open();
+        let row = reopened
+            .get_session_status(id, "tenant-a", "alice", now + 4)
+            .unwrap();
+        let events = reopened
+            .store()
+            .list_audit_events_for_tenant("tenant-a")
+            .unwrap();
+        let attached = events.iter().filter(|e| e.event_kind == "attached").count();
+        assert_eq!(
+            (row.state, row.terminated_at_ms, result.is_ok(), attached),
+            (PersistentSessionStateV1::Stopped, Some(now + 3), false, 0)
+        );
+        assert_eq!(row.termination_reason.as_deref(), Some("operator_stopped"));
+        assert_eq!(
+            events.iter().filter(|e| e.event_kind == "stopped").count(),
+            1
+        );
+        if observed_running {
+            assert!(matches!(
+                result,
+                Err(PersistentSessionError::InvalidState {
+                    from: "stopped",
+                    operation: "attach"
+                })
+            ));
+        } else {
+            assert!(matches!(result, Err(PersistentSessionError::Runtime(_))));
+        }
+    }
+}
+
+#[test]
+fn checkpoint_request_survives_reopen_without_consuming_a_generation() {
+    let dir = private_tempdir("ps-interrupted-");
+    let runtime = Arc::new(RecordingFakeRuntime::default());
+    let open =
+        || PersistentSessionManager::open(dir.path(), runtime.clone(), Default::default()).unwrap();
+    let first = open();
+    let now = 1_700_000_000_000;
+    let request = serde_json::from_value(json!({
+        "tenant_id": "tenant-a", "owner_principal_id": "alice", "image_ref": "agentsandbox-worker:local"
+    })).unwrap();
+    let id = first.create_session(request, now).unwrap().session_id;
+    let saved = first
+        .checkpoint_session(id, "tenant-a", "alice", now + 1)
+        .unwrap();
+    // Simulate interruption after the durable request, before the runtime is called.
+    let pending = Uuid::new_v4();
+    first
+        .store()
+        .record_checkpoint_requested("tenant-a", id, "alice", pending, now + 2)
+        .unwrap();
+    drop(first);
+
+    let second = open();
+    let status = second
+        .get_session_status(id, "tenant-a", "alice", now + 3)
+        .unwrap();
+    assert_eq!(status.checkpoint_count, 1);
+    assert_eq!(runtime.snapshot_calls.load(Ordering::SeqCst), 1);
+    second
+        .detach_session(id, "tenant-a", "alice", now + 4)
+        .unwrap();
+    let attached = second
+        .attach_session(id, "tenant-a", "alice", now + 5)
+        .unwrap();
+    assert_eq!(attached.state, PersistentSessionStateV1::Running);
+    let reattached = second
+        .attach_session(id, "tenant-a", "alice", now + 5)
+        .unwrap();
+    assert_eq!(reattached.state, PersistentSessionStateV1::Running);
+    let output = second
+        .exec_in_session(
+            id,
+            "tenant-a",
+            "alice",
+            &["sample".into(), "two words".into()],
+            "/workspace",
+            10,
+            now + 6,
+        )
+        .unwrap();
+    let next = second
+        .checkpoint_session(id, "tenant-a", "alice", now + 7)
+        .unwrap();
+    drop(second);
+
+    let reopened = open();
+    let row = reopened
+        .get_session_status(id, "tenant-a", "alice", now + 8)
+        .unwrap();
+    assert_eq!(
+        (saved.generation, next.generation, row.checkpoint_count),
+        (1, 2, 2)
+    );
+    assert_eq!(fs::read(saved.archive_path).unwrap(), b"snapshot-0");
+    assert_eq!(fs::read(next.archive_path).unwrap(), b"snapshot-1");
+    let events = reopened
+        .store()
+        .list_audit_events_for_tenant("tenant-a")
+        .unwrap();
+    let pending_id = pending.to_string();
+    let unfinished: Vec<_> = events
+        .iter()
+        .filter(|e| e.detail.contains(&pending_id))
+        .map(|e| e.event_kind.as_str())
+        .collect();
+    assert_eq!(unfinished, ["checkpoint_requested"]);
+    assert_eq!(
+        events.iter().filter(|e| e.event_kind == "attached").count(),
+        2
+    );
+    assert_eq!(
+        (row.exec_count, output.session_id, output.stdout.as_str()),
+        (1, id, "sample two words")
+    );
+    // In-memory wire sample for the dashboard parser check with --nocapture.
+    println!("PS_V1 {}", json!({ "record": row, "output": output }));
+}
+
+#[test]
+fn overlapping_snapshots_keep_both_generations_and_latest_activity_after_reopen() {
+    let dir = private_tempdir("ps-overlap-");
+    let runtime = Arc::new(RecordingFakeRuntime::default());
+    let open =
+        || PersistentSessionManager::open(dir.path(), runtime.clone(), Default::default()).unwrap();
+    let slow = open();
+    let now = 1_700_000_000_000;
+    let request = serde_json::from_value(json!({
+        "tenant_id": "tenant-a", "owner_principal_id": "alice", "image_ref": "agentsandbox-worker:local"
+    })).unwrap();
+    let id = slow.create_session(request, now).unwrap().session_id;
+    let fast = open();
+    let (started, ready) = std::sync::mpsc::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let limit = Duration::from_secs(5);
+    *runtime.pause_next_snapshot.lock().unwrap() = Some(Box::new(move || {
+        started.send(()).unwrap();
+        paused.recv_timeout(limit).unwrap();
+    }));
+    let (early, late) = std::thread::scope(|scope| {
+        let pending = scope.spawn(|| slow.checkpoint_session(id, "tenant-a", "alice", now + 10));
+        ready.recv_timeout(limit).unwrap();
+        let early = fast
+            .checkpoint_session(id, "tenant-a", "alice", now + 20)
+            .unwrap();
+        resume.send(()).unwrap();
+        (early, pending.join().unwrap().unwrap())
+    });
+    // Re-registering the same archive must roll back both the counter and the activity update.
+    let mut duplicate = late.clone();
+    duplicate.created_at_ms = now + 25;
+    assert!(
+        slow.store()
+            .record_checkpoint_completed(&duplicate, "alice")
+            .is_err()
+    );
+    drop((slow, fast));
+    let reopened = open();
+    let record = reopened
+        .get_session_status(id, "tenant-a", "alice", now + 30)
+        .unwrap();
+    assert_eq!(
+        (
+            early.generation,
+            late.generation,
+            record.checkpoint_count,
+            record.last_activity_at_ms,
+            early.archive_path != late.archive_path
+        ),
+        (1, 2, 2, now + 20, true)
+    );
+    assert_eq!(fs::read(early.archive_path).unwrap(), b"snapshot-1");
+    assert_eq!(fs::read(late.archive_path).unwrap(), b"snapshot-0");
+    let events = reopened
+        .store()
+        .list_audit_events_for_tenant("tenant-a")
+        .unwrap();
+    for (checkpoint, generation) in [(early.checkpoint_id, 1), (late.checkpoint_id, 2)] {
+        let key = format!("checkpoint_id={checkpoint}");
+        let request = events
+            .iter()
+            .find(|e| e.event_kind == "checkpoint_requested" && e.detail == key)
+            .unwrap();
+        let result = events
+            .iter()
+            .find(|e| {
+                e.event_kind == "checkpoint_completed"
+                    && e.detail.starts_with(&format!("{key} gen={generation} "))
+            })
+            .unwrap();
+        assert!(request.seq < result.seq);
+    }
+}
+
+#[test]
 fn persistent_session_per_tenant_isolation_integrity_and_uniform_not_found() {
     let dir = private_tempdir("ps-per-tenant-");
     let rt = Arc::new(RecordingFakeRuntime::default());
@@ -492,6 +775,39 @@ fn persistent_session_per_tenant_isolation_integrity_and_uniform_not_found() {
         reopen_res.is_err(),
         "corrupted tenant SQLite store must fail integrity_check on open"
     );
+}
+
+#[test]
+fn late_exec_does_not_expire_a_recently_active_session() {
+    let dir = private_tempdir("ps-activity-");
+    let runtime = Arc::new(RecordingFakeRuntime::default());
+    let manager = PersistentSessionManager::open(dir.path(), runtime, Default::default()).unwrap();
+    let now = 1_700_000_000_000;
+    let request = serde_json::from_value(json!({
+        "tenant_id": "tenant-a", "owner_principal_id": "alice",
+        "image_ref": "agentsandbox-worker:local", "idle_timeout_secs": 30
+    }))
+    .unwrap();
+    let id = manager.create_session(request, now).unwrap().session_id;
+    let store = manager.store();
+    let first = store
+        .record_exec_requested("tenant-a", id, "alice", "one", "/workspace", now + 10)
+        .unwrap();
+    store
+        .record_exec_requested("tenant-a", id, "alice", "two", "/workspace", now + 20_000)
+        .unwrap();
+    // The manager records completion with the request timestamp.
+    store
+        .record_exec_completed("tenant-a", id, "alice", first, "one", 0, 21_000, now + 10)
+        .unwrap();
+    let expired = |ms| {
+        manager
+            .reap_expired(now + ms, false)
+            .unwrap()
+            .expired_sessions
+    };
+    assert!(expired(31_000).is_empty());
+    assert_eq!(expired(50_000), vec![id]);
 }
 
 #[test]

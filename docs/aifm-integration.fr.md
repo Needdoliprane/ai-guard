@@ -30,6 +30,10 @@ ai-guard fonctionne selon **deux modes explicites** portés par le **même binai
 | Surface HTTP | API owned V1 et dashboard 360° ; tout appel sous `/api/v1/installations/...` reçoit un **`404` uniforme opaque sur toutes les méthodes HTTP sans en-tête `Allow`** | Expose les **33** routes (**28** modèles de chemins) de contrôle machine sous `/api/v1/installations/{installation_id}/...` (10 socles `AIFM-023` + 8 extensions `ADR 0011` suspend/resume, warm-pool et évaluation egress + 4 permis browser-egress + 11 routes `aifm.persistent-workspace.v1`, plus `/ui-proxy/workspaces/{workspace_id}/*` si configuré) sans alias `/api/...` |
 | Runtime d'exécution | Broker local Docker, Podman rootless ou Mode 1 Kubernetes explicite fail-closed (`--runtime kubernetes`) | Backend Kubernetes `batch/v1` Job + `core/v1` Pod + prévol `RuntimeClass` gVisor/Kata et `NetworkPolicy` `j05` + contrôleur Warm-Pool cluster-side (`agentsandbox kubernetes warm-pool-controller`) |
 
+### Lire le rapport du gestionnaire de warm-pool
+
+Lors d’une réconciliation avec `--state-dir`, `virgin_pods_registered` compte les pods sans affectation dans la file du gestionnaire. Celui-ci reçoit leurs noms et UID sans les conditions de disponibilité Kubernetes. La valeur de `virgin_pods_ready` est donc `null`. Une file pleine peut limiter les créations même si la disponibilité reste inconnue. Vérifier la condition Ready des pods avant d’annoncer la capacité disponible.
+
 ### Invariants communs, non-régression Mode 1 et découplage strict des politiques
 
 - **Fermeture uniforme par défaut en Mode 1** : lorsque `--aifm-config` est omis, `GatewayState.aifm` vaut `None`, aucun client Kubernetes n'est initialisé, aucune base SQLite compagnon Mode 2 n'est ouverte, et toute requête visant `/api/v1/installations/...` — quelle que soit la méthode HTTP (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`, `OPTIONS`, etc.) — reçoit un **`404 NOT_FOUND` uniforme opaque sans en-tête `Allow`** et sans effet de bord.
@@ -204,6 +208,7 @@ Les **33** routes ci-dessous (**10** socles `AIFM-023` + **8** extensions `ADR 0
   - Émet une suppression Kubernetes préconditionnée par UID dès que `job_uid` est connu.
   - Retourne **`202 Accepted`** sur annulation fraîche (`200 OK` sur rejeu idempotent exact du même `request_id` ; `409 CONFLICT` sur payload divergent ou conflit de précondition UID).
   - Maintient `cancel_requested` explicitement distinct de l'état terminal observé et **ne libère pas le quota**.
+  - L’accusé de réception porte `state: "accepted"` et `accepted: false`, y compris au rejeu. Relire la même opération par `GET /mission-operations/{operation_id}` pour confirmer `cancelled` ou `removed`. Si l’état reste en attente, signaler que l’annulation reste à confirmer.
 
 ### 10. `POST /api/v1/installations/{installation_id}/mission-operations/{operation_id}/remove`
 
@@ -386,6 +391,10 @@ sequenceDiagram
 4. **Fixture synthétique `j05`** : le parcours nominal `j05` exerce `format_lot` (`LOT07 -> LOT-07`) dans un conteneur isolé gVisor, réseau `deny-all`, sans jeton projeté et sans `initContainer` `bootstrap`.
 
 ## Règles d'incident, d'arrêt et de reprise
+
+Les archives de workspace portent le nom `ws-{workspace_id}-{unix_seconds}-{checkpoint_id}.tar.gz`. L’identifiant correspond au reçu, ce qui conserve deux fichiers distincts pour deux captures dans la même seconde.
+
+Une lecture interrompue reprend au dernier octet copié. Le reçu exige une copie complète dans la limite de 64 Mio et la fin normale de la commande de capture.
 
 1. **Dérive ou péremption de politique** : un écart sur `expected_policy_generation`/`policy_digest` renvoie `409 CONFLICT` ; une politique périmée ou divergente (`fresh: false` ou `replica_divergent: true`) renvoie `503 POLICY_DIVERGENT` (`retryable: true`) avec 0 Job créé. Relire `GET /policy-observation` avant de réessayer.
 2. **Redémarrage du gateway Mode 2** : recharge la politique active durable depuis `aifm_control.sqlite` (en appliquant SHA-256, recoupement `policy_revisions`, `parse_strict_aifm`, ancre d'audit et règles `--policy`) et publie un nouvel `instance_id`. Les missions en cours restent lisibles et réconciliables.

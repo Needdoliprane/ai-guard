@@ -30,6 +30,10 @@ ai-guard runs in **two explicit modes** served by the **same Rust binary** (`age
 | HTTP surface | Owned V1 API and 360° dashboard; all `/api/v1/installations/...` paths return a **uniform opaque `404` across all HTTP methods with no `Allow` header** | Serves all **33** machine control endpoints (**28** path templates) under `/api/v1/installations/{installation_id}/...` (10 core `AIFM-023` + 8 `ADR 0011` suspend/resume, warm-pool, and egress evaluation + 4 browser egress permits + 11 `aifm.persistent-workspace.v1` endpoints, plus `GET/POST /ui-proxy/workspaces/{workspace_id}/*` when configured) with no `/api/...` alias |
 | Execution runtime | Local Docker, rootless Podman, or explicit fail-closed Mode 1 Kubernetes (`--runtime kubernetes`) | Kubernetes `batch/v1` Job + `core/v1` Pod + gVisor/Kata `RuntimeClass` & `j05` `NetworkPolicy` preflight + cluster-side Warm-Pool controller (`agentsandbox kubernetes warm-pool-controller`) |
 
+### Reading the warm-pool manager report
+
+When reconciling with `--state-dir`, `virgin_pods_registered` counts unassigned Pods in the manager queue. The manager receives Pod names and UIDs without Kubernetes readiness conditions, so `virgin_pods_ready` is `null`. A full queue can limit further creation even while readiness is unknown. Check the Pods’ Ready conditions before reporting available capacity.
+
 ### Shared Invariants, Mode 1 Non-Regression, and Strict Policy Decoupling
 
 - **Closed by default in Mode 1**: when `--aifm-config` is omitted, `GatewayState.aifm` is `None`, no Kubernetes client is constructed, no Mode 2 companion SQLite database is opened, and every request targeting `/api/v1/installations/...` — regardless of HTTP method (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`, `OPTIONS`, etc.) — returns a **uniform opaque `404 NOT_FOUND`** with **no `Allow` header** and zero side effects.
@@ -204,6 +208,7 @@ All **33** endpoints below (**10** core `AIFM-023` + **8** `ADR 0011` suspend/re
   - Issues UID-preconditioned Kubernetes Job deletion when `job_uid` is known.
   - Returns **`202 Accepted`** on fresh cancellation (`200 OK` on exact idempotent replay of the same `request_id`; `409 CONFLICT` on divergent payload or UID precondition conflict).
   - Keeps `cancel_requested` explicitly distinct from observed terminal state and **does not release quota**.
+  - The acknowledgement carries `state: "accepted"` and `accepted: false`, including on replay. Use `GET /mission-operations/{operation_id}` for the same operation to confirm `cancelled` or `removed`. If the state is still pending, report the cancellation as unconfirmed.
 
 ### 10. `POST /api/v1/installations/{installation_id}/mission-operations/{operation_id}/remove`
 
@@ -386,6 +391,10 @@ sequenceDiagram
 4. **Synthetic `j05` fixture**: nominal `j05` exercises `format_lot` (`LOT07 -> LOT-07`) inside a gVisor-isolated, `deny-all` network worker with zero projected token and zero bootstrap `initContainer`.
 
 ## Incident, Recovery, and Shutdown Rules
+
+Workspace checkpoint archives use `ws-{workspace_id}-{unix_seconds}-{checkpoint_id}.tar.gz`. The ID matches the receipt, so two snapshots taken within the same second keep separate files.
+
+An interrupted read resumes at the next unread byte. A receipt requires a complete copy within the 64 MiB limit and a successful exit from the capture command.
 
 1. **Policy drift or staleness**: mismatched `expected_policy_generation`/`policy_digest` returns `409 CONFLICT`; stale or divergent policy (`fresh: false` or `replica_divergent: true`) returns `503 POLICY_DIVERGENT` (`retryable: true`) with 0 Job created. Re-read `GET /policy-observation` before retrying.
 2. **Gateway Mode 2 restart**: reloads durable active policy from `aifm_control.sqlite` (enforcing startup SHA-256, `policy_revisions`, `parse_strict_aifm`, audit anchor, and `--policy` source semantics) and emits a fresh `instance_id`. In-flight missions remain readable and reconcilable.

@@ -6,6 +6,30 @@
 
 En complément des workers jetables 1-shot (`broker serve` / Jobs Kubernetes éphémères), `ai-guard` propose un mode explicite de **session longue en conteneur persistant dédié**, conçu pour exécuter une séquence d'opérations conservant un état `/workspace` entre commandes, détachements et reconnexions — sans affaiblir l'isolation ni le kill-switch.
 
+### Activité et expiration / Activity and expiry
+
+SQLite conserve la date d’activité la plus récente. Une commande qui se termine en retard ne raccourcit pas le délai d’inactivité. La durée de vie absolue reste inchangée.
+
+SQLite keeps the latest activity timestamp. A late command completion cannot shorten the idle timeout. The absolute lifetime is unchanged.
+
+Si un arrêt est enregistré avant le rattachement ou le détachement, la tentative tardive échoue. La session conserve la date et le motif de l’arrêt. Même si le moteur signale entre-temps que le conteneur est arrêté, le journal ne contient ni deuxième arrêt ni succès pour cette tentative.
+
+If a stop commits before an attach or detach transition, the late attempt fails. The session keeps the original stop time and reason. Even if the runtime reports that the container has stopped, the log records neither a second stop nor a successful transition for that attempt.
+
+### Captures concurrentes / Concurrent checkpoints
+
+Chaque capture écrit dans `ckpt-<checkpoint_id>.tar.gz`. Le même identifiant relie la demande au résultat dans le journal. `created_at_ms` date la demande. SQLite attribue les générations dans l’ordre d’enregistrement des archives, même si les captures se terminent dans l’ordre inverse.
+
+Each checkpoint writes to `ckpt-<checkpoint_id>.tar.gz`. The same ID links the request to its result in the tenant’s SQLite audit log. `created_at_ms` records the request time. SQLite assigns generations in registration order, even when snapshots finish in reverse order.
+
+Après une interruption entre la demande et le début de la capture, la réouverture conserve la demande sans lui attribuer de génération. La prochaine capture réussie prend le numéro qui suit la dernière archive enregistrée.
+
+After an interruption between the request and the start of a snapshot, reopening preserves the request without assigning it a generation. The next successful checkpoint takes the number after the last registered archive.
+
+Une lecture interrompue (`EINTR`) reprend sans recompter les octets déjà copiés. Une erreur persistante ou un dépassement de la limite interrompt la capture sans reçu de réussite.
+
+An interrupted read (`EINTR`) resumes without counting the same bytes twice. A persistent error or a size limit overrun stops the capture without a success receipt.
+
 ## 2. Invariants de sécurité non négociables (fail-closed)
 
 | Invariant | Mécanisme appliqué |
@@ -50,5 +74,13 @@ agentsandbox persistent-session --trusted-control-local --state-dir "$STATE_DIR"
 ```
 
 ## 4. Commandes dans le dashboard
+
+Chaque session active conserve son brouillon en mémoire dans la vue. La réponse d’une commande efface uniquement la saisie envoyée. Une nouvelle saisie, même identique, reste disponible au retour dans la session.
+
+The dashboard keeps a draft in memory for each active session while the view is open. A command reply clears only the submitted edit. New input, even if identical, is still available when you return to that session.
+
+Après une réponse perdue, le tableau de bord relit les sessions sans renvoyer la demande. Changer de contexte annule cette reprise. Si la lecture échoue, les actions disparaissent et « Réessayer » relance la lecture. L’état d’une session ne confirme pas à lui seul le résultat d’une commande.
+
+After a lost reply, the dashboard reloads the sessions without resending the request. Switching context cancels this recovery. If the read fails, the actions disappear and “Retry” repeats the read. The session state alone cannot confirm a command’s outcome.
 
 Le champ de la session sélectionnée sépare les arguments sur les espaces hors guillemets. Les guillemets simples ou doubles regroupent le texte ; après le nom du programme, `""` et `''` conservent chacun un argument vide. Un programme vide ou un guillemet non fermé bloque l'envoi avant requête. Le résultat distingue `exit_code` et l'état incomplet de chaque flux (`stdout` / `stderr`), conserve chaque brouillon attaché à sa session, et une erreur de lecture de la liste reste affichée avec bouton « Réessayer ».

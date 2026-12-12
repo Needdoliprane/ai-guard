@@ -638,6 +638,29 @@ fn create_workspace_payload(owner: &str, display: &str, label: &str) -> Value {
     })
 }
 
+#[test]
+fn same_second_workspace_checkpoints_preserve_both_archives() {
+    use agentsandbox::aifm::persistent_workspaces::workspace_checkpoint_target;
+
+    let dir = TempDir::new().unwrap();
+    let workspace_id = Uuid::new_v4();
+    let (first_id, first) = workspace_checkpoint_target(workspace_id, BASE_NOW);
+    let (second_id, second) = workspace_checkpoint_target(workspace_id, BASE_NOW);
+    assert_ne!(first_id, second_id);
+    fs::write(dir.path().join(&first), b"first").unwrap();
+    fs::write(dir.path().join(&second), b"second").unwrap();
+    assert_eq!(fs::read(dir.path().join(&first)).unwrap(), b"first");
+    assert_eq!(fs::read(dir.path().join(&second)).unwrap(), b"second");
+    assert_eq!(
+        first,
+        format!("ws-{workspace_id}-{BASE_NOW}-{first_id}.tar.gz")
+    );
+    assert_eq!(
+        second,
+        format!("ws-{workspace_id}-{BASE_NOW}-{second_id}.tar.gz")
+    );
+}
+
 const TEST_UI_PROXY_ORIGIN: &str = "https://ws.aiguard.example.test";
 
 fn extract_host_cookie_value(set_cookie: &str, expected_workspace_id: &str) -> String {

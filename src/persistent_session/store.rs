@@ -851,6 +851,23 @@ impl TenantPersistentSessionStore {
         Ok(generation as u64)
     }
 
+    fn current_state(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        session_id: Uuid,
+    ) -> Result<PersistentSessionStateV1, PersistentSessionError> {
+        let state: String = tx
+            .query_row(
+                "SELECT state FROM persistent_sessions WHERE session_id = ?1 AND tenant_id = ?2",
+                params![session_id.to_string(), &self.tenant_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| PersistentSessionError::Store(e.to_string()))?
+            .ok_or(PersistentSessionError::NotFound(session_id))?;
+        PersistentSessionStateV1::parse(&state)
+    }
+
     fn transition_active_state(
         &self,
         session_id: Uuid,
@@ -866,18 +883,30 @@ impl TenantPersistentSessionStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
-        tx.execute(
-            "UPDATE persistent_sessions
-             SET state = ?1, last_activity_at_ms = MAX(last_activity_at_ms, ?2)
-             WHERE session_id = ?3 AND tenant_id = ?4 AND state IN ('running', 'detached')",
-            params![
-                new_state.as_str(),
-                now_ms,
-                session_id.to_string(),
-                &self.tenant_id
-            ],
-        )
-        .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
+        let changed = tx
+            .execute(
+                "UPDATE persistent_sessions
+                 SET state = ?1, last_activity_at_ms = MAX(last_activity_at_ms, ?2)
+                 WHERE session_id = ?3 AND tenant_id = ?4 AND state IN ('running', 'detached')",
+                params![
+                    new_state.as_str(),
+                    now_ms,
+                    session_id.to_string(),
+                    &self.tenant_id
+                ],
+            )
+            .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
+        if changed == 0 {
+            // A stop can commit while the caller is checking the runtime.
+            return Err(PersistentSessionError::InvalidState {
+                from: self.current_state(&tx, session_id)?.as_str(),
+                operation: match new_state {
+                    PersistentSessionStateV1::Running => "attach",
+                    PersistentSessionStateV1::Detached => "detach",
+                    _ => "transition",
+                },
+            });
+        }
         append_audit_in_tx(
             &tx,
             Some(session_id),
@@ -907,6 +936,12 @@ impl TenantPersistentSessionStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
+        // A late runtime probe must preserve a stop already committed by another caller.
+        if terminal_state == PersistentSessionStateV1::Stopped
+            && !self.current_state(&tx, session_id)?.is_active()
+        {
+            return Ok(());
+        }
         let safe_reason: String = reason.chars().take(256).collect();
         tx.execute(
             "UPDATE persistent_sessions
