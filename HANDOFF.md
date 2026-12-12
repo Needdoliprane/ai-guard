@@ -1,5 +1,34 @@
 # HANDOFF — `ai-guard`
 
+## 12 décembre 2026 — Mandat 15, remise locale de Codex à Neon
+
+Worktree dédié `/Volumes/Home/MacStudioData/tmp/codex-audit-v2/wt-ai-guard`, branche `fix/codex-v2-audit-ai-guard`, base `origin/dev@bfcaea5c57830a96dd9272038940ea8ab7eec85a`, dernier commit applicatif `9e6c8d600cfe4d39a298d7b957ac8019efa850a4`. SHA de clôture documentaire et état Git après commit dans `/Volumes/Home/MacStudioData/tmp/codex-audit-v2/reprise-neon-ai-guard.md` avec le journal complet. Aucun push, tag ou merge sur dev/main par Codex.
+
+| Commit | Défaut reproduit et oracle | Test |
+|---|---|---|
+| 816e3313 | B montrait « Only for A » avant chargement. Éditeur masqué, lecture tardive ignorée, édition pendant envoi conservée. | V1–2 |
+| cf0f4188 | Réponse perdue, deux UUID différents. Même ID jusqu’au reçu, autre ID pour un nouvel envoi. | V3 |
+| a6aa0374 | Nouvelle préparation à échéance et ID différents. Rejeu exact des deux étapes, lancement lié à la préparation. | V6 |
+| 7aeec027 | A inconnu, succès B, retour A avec un nouvel ID. Reprise de l’ID de A. | V5 |
+| 52b24974 | JSON incomplet après POST classé invalid. Résultat unknown et même opération au rejeu. | M5 |
+| 1f2ef1ab | Texte de l’époque 1 repris en époque 2. Éditeur vide et envoi désactivé. | V4 |
+| 9e6c8d60 | À seconde fixe, « second » écrasait « first ». Deux fichiers distincts, noms complets liés aux UUID. | same_second_workspace_checkpoints_preserve_both_archives |
+
+V1–6 désignent les six tests dans l’ordre de `front/tests/sessions-view.test.mjs`, M5 le test du reçu tronqué dans `front/tests/session-message-api.test.mjs`. Rendu simulé en mémoire. `npm test` 365 réussis, 7 ignorés, 0 échec. `./node_modules/.bin/tsc --noEmit` et `npm run typecheck:e2e` réussis, script `npm run typecheck` absent. Rust 1.99.1 sur macOS ARM64, format et Clippy lib/bins stricts dans les deux profils réussis. Quatre tests ciblés réussis (archives, 13 vecteurs, manifestes, NDJSON). Test initial gateway/SQLite bloqué sur volume noowners, scénario réduit aux fichiers synthétiques sur disque. Le test des noms ne prouve pas l’écriture SQLite. Suite lib complète non exécutée, fixture PEM exclue par le mandat.
+
+- AIFM `4e50209a` et ai-guard concordent sur les routes Mode 2 et PROVISIONING. Le composant 8443 avec `--interconnect-listen` et `--aifm-config` reste optionnel dans les overlays. Sur la base, warm-pool en `--check-only`, compteur des pods vierges sans preuve Ready.
+- Unleash `db2cdc22`, v1.1, empreinte commune des 13 vecteurs JCS/HMAC, sept en-têtes x-aiguard-* et UNLEASH_WEB_BASE_PATH concordants. Kid et décision Phase 2 examinés statiquement. ovtp-ops sans révision Git locale, NDJSON contrôlé, contrat OIDC lu, MFA live non qualifiée.
+- Réconcilier le portage parallèle `feat/astra-63-selective-port` (sessions, checkpoint SQLite, activité, EINTR, ressources, start/resume, pool, argv et flux). Revoir les chevauchements de fichiers, pause/kill concurrents et rafraîchissement après erreur moteur.
+
+## Protocole réservé à Neon
+
+1. Dans le checkout d’intégration de Neon, réconcilier d’abord le travail en cours, puis vérifier un arbre propre. `git fetch --no-tags origin`, `git switch dev`, `git pull --no-tags --ff-only origin dev`. Vérifier le SHA de la branche locale et ses écarts. `git merge --no-ff --no-commit fix/codex-v2-audit-ai-guard`. Résoudre en préservant les deux lots et les nouvelles révisions de dev. Examiner le diff et les conflits avant commit.
+2. Sur un volume avec ownership et les fixtures autorisées, rejouer les commandes ciblées puis les deux profils de la CI complète. `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` et variante `--no-default-features`, `cargo test --locked --no-fail-fast`, `cargo test --locked --no-default-features --lib`. Dans front, `npm ci`, `npm test`, `npm run build`, `npm run typecheck:e2e`, puis Playwright et les fixtures wire Rust. Vérifier les scénarios réels et MySQL.
+3. Après validation locale, Neon seul finalise le merge et publie dev. Vérifier les runs de `.github/workflows/ci.yaml`, la matrice Docker/Podman et Linux, le circuit OCI attesté et Docker Scout sur le digest final. Qualifier K8s DEV puis QA, port 8443, missions et claim, approbation humaine, proxy relatif, révocation SSE/WS et reprise des workspaces. Conserver les preuves liées au SHA servi.
+4. Promouvoir dev vers main uniquement si suites, CI, Scout, QA et gates applicables sont PASS. Aucun tag v* sans accord explicite de Louis. Fermer la branche et le worktree après intégration vérifiée et dernier consommateur.
+
+---
+
 > **Statut honnête** : Version produit `0.0.1` (`v0.0.1`, aucun tag publié, non déclaré « production-ready »). Document vivant maintenu selon la règle globale [`AGENTS.md`](AGENTS.md#règle-globale--handoff--traçabilité-obligatoire) et `.claude/rules/handoff-traceability.md` (règle locale ignorée par `.gitignore`).
 
 ## 1. Identité d'exécution
