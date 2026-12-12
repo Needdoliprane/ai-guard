@@ -16,6 +16,10 @@ const { outputText } = ts.transpileModule(readFileSync(source, "utf8"), {
 });
 const load = compileFunction(outputText, ["exports", "require"]);
 const active = (session_id) => ({ session_id, input_epoch: 1, status: "active", messages: [] });
+const running = session_id => ({
+  session_id, state: "running", hardening: { cpus_millicores: 256, memory_mb: 512 },
+  image_ref: "test", exec_count: 0, checkpoint_count: 0,
+});
 
 async function dashboard(overrides) {
   const slots = [], effects = [];
@@ -54,11 +58,13 @@ async function dashboard(overrides) {
   api.sessionTargets = async () => ({ items: [{ launch_target_id: uuid, revision: "5", display_name: "Test" }] });
   function render() {
     cursor = 0;
-    tree = view.SessionsView({ api, context: { ...context(), operations }, principal, refreshSignal: 0 });
+    const capabilities = { features: { persistent_sessions_enabled: Boolean(api.persistentSessions) } };
+    tree = view.SessionsView({ api, context: { ...context(), operations }, capabilities, principal, refreshSignal: 0 });
     for (const effect of effects.splice(0)) effect();
   }
   function find(id, node) {
     if (!node) return;
+    if (node.type === "button" && node.props.children === id) return node.props;
     if (node.key === id || node.props?.["data-testid"] === id || node.props?.dataTestId === id) return node.props;
     for (const child of [node.props?.children].flat(2)) {
       const match = find(id, child);
@@ -281,4 +287,54 @@ test("workspace controls refresh after lost replies and stay disabled until a su
   assert.equal(ui.get(kill), undefined);
   assert.equal(reads, 4);
   assert.deepEqual(calls, [["pause", uuid], ["kill", uuid, false]]);
+});
+
+test("persistent drafts survive editing another session during a pending command", async () => {
+  const pending = Promise.withResolvers(), sent = [];
+  const ui = await dashboard({
+    persistentSessions: async () => [running(uuid), running(secondUuid)],
+    execPersistentSession: (id, argv) => { sent.push([id, argv]); return pending.promise; },
+  });
+  const edit = value => { ui.get("ps-exec-input").onChange({ target: { value } }); ui.render(); };
+  const select = n => { ui.get(`Session isolée #${n}`).onClick(); ui.render(); };
+  edit("first");
+  ui.get("ps-exec-submit").onClick();
+  ui.render();
+  edit("next for A");
+  select(2);
+  assert.equal(ui.get("ps-exec-input").value, "");
+  edit("next for B");
+  select(1);
+  assert.equal(ui.get("ps-exec-input").value, "next for A");
+  select(2);
+  pending.resolve({ session_id: uuid, exit_code: 0, exec_seq: 1, duration_ms: 10 });
+  await ui.settle();
+  assert.equal(ui.get("ps-exec-input").value, "next for B");
+  select(1);
+  assert.equal(ui.get("ps-exec-input").value, "next for A");
+  assert.deepEqual(sent, [[uuid, ["first"]]]);
+});
+
+test("persistent drafts clear only the submitted edit, even when retyped identically", async () => {
+  const pending = Promise.withResolvers(), sent = [];
+  const result = { session_id: uuid, exit_code: 0, exec_seq: 1, duration_ms: 10 };
+  const ui = await dashboard({
+    persistentSessions: async () => [running(uuid)],
+    execPersistentSession: async (id, argv) => {
+      sent.push([id, argv]);
+      return sent.length === 1 ? pending.promise : { ...result, exec_seq: 2 };
+    },
+  });
+  const edit = value => { ui.get("ps-exec-input").onChange({ target: { value } }); ui.render(); };
+  edit("first");
+  ui.get("ps-exec-submit").onClick();
+  edit("");
+  edit("first");
+  pending.resolve(result);
+  await ui.settle();
+  assert.equal(ui.get("ps-exec-input").value, "first");
+  ui.get("ps-exec-submit").onClick();
+  await ui.settle();
+  assert.equal(ui.get("ps-exec-input").value, "");
+  assert.deepEqual(sent, [[uuid, ["first"]], [uuid, ["first"]]]);
 });

@@ -157,8 +157,9 @@ export function SessionsView({
   const [psReadFailed, setPsReadFailed] = useState(false);
   const [psWizardOpen, setPsWizardOpen] = useState(false);
   const [psSelectedId, setPsSelectedId] = useState<string | null>(null);
-  const [psDraft, setPsDraft] = useState<{ sessionId: string; text: string } | null>(null);
-  const psCmdDraft = psDraft?.sessionId === psSelectedId ? psDraft.text : "";
+  const [psDrafts, setPsDrafts] = useState<Map<string, { text: string }>>(() => new Map());
+  const psDraft = psSelectedId ? psDrafts.get(psSelectedId) : undefined;
+  const psCmdDraft = psDraft?.text ?? "";
   const [psBusyId, setPsBusyId] = useState<string | null>(null);
   const [psLastExec, setPsLastExec] = useState<PersistentSessionExecResultV1 | null>(null);
   const [psLastCheckpoint, setPsLastCheckpoint] = useState<PersistentSessionCheckpointReceiptV1 | null>(null);
@@ -282,6 +283,13 @@ export function SessionsView({
       const rows = psRes.value;
       setPsReadFailed(false);
       setPersistentSessions(rows);
+      setPsDrafts((current) => {
+        if (!current.size) return current;
+        const active = new Set(rows
+          .filter((s) => s.state === "running" || s.state === "detached")
+          .map((s) => s.session_id));
+        return new Map([...current].filter(([id]) => active.has(id)));
+      });
       const refreshRecord = (record: PersistentSessionRecordV1 | null) =>
         rows.find((row) => row.session_id === record?.session_id) ?? null;
       setPsInspectRecord(refreshRecord);
@@ -430,7 +438,7 @@ export function SessionsView({
   };
 
   const handlePsExec = async (record: PersistentSessionRecordV1) => {
-    if (psDraft?.sessionId !== record.session_id || psBusyId) return;
+    if (!psDraft || psSelectedId !== record.session_id || psBusyId) return;
     const argv = tokenizeStructuredArgv(psCmdDraft);
     if (!argv) {
       toast.error(
@@ -452,7 +460,12 @@ export function SessionsView({
     try {
       const res = await api.execPersistentSession(record.session_id, argv);
       setPsLastExec(res);
-      setPsDraft((current) => (current === psDraft ? null : current));
+      setPsDrafts((current) => {
+        if (current.get(record.session_id) !== psDraft) return current;
+        const next = new Map(current);
+        next.delete(record.session_id);
+        return next;
+      });
       const message =
         locale === "fr"
           ? `Commande terminée (code ${res.exit_code} · ${res.duration_ms} ms)`
@@ -884,7 +897,10 @@ export function SessionsView({
                           <input
                             type="text"
                             value={psCmdDraft}
-                            onChange={(e) => setPsDraft({ sessionId: ps.session_id, text: e.target.value })}
+                            onChange={(e) => {
+                              const text = e.target.value;
+                              setPsDrafts((current) => new Map(current).set(ps.session_id, { text }));
+                            }}
                             data-testid="ps-exec-input"
                             placeholder={
                               locale === "fr"

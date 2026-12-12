@@ -67,4 +67,8 @@ agentsandbox persistent-session --trusted-control-local --state-dir "$STATE_DIR"
 
 ## 4. Commandes dans le dashboard
 
+Chaque session active conserve son brouillon en mémoire dans la vue. La réponse d’une commande efface uniquement la saisie envoyée. Une nouvelle saisie, même identique, reste disponible au retour dans la session.
+
+The dashboard keeps a draft in memory for each active session while the view is open. A command reply clears only the submitted edit. New input, even if identical, is still available when you return to that session.
+
 Le champ de la session sélectionnée sépare les arguments sur les espaces hors guillemets. Les guillemets simples ou doubles regroupent le texte ; après le nom du programme, `""` et `''` conservent chacun un argument vide. Un programme vide ou un guillemet non fermé bloque l'envoi avant requête. Le résultat distingue `exit_code` et l'état incomplet de chaque flux (`stdout` / `stderr`), conserve chaque brouillon attaché à sa session, et une erreur de lecture de la liste reste affichée avec bouton « Réessayer ».
