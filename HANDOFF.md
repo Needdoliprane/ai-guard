@@ -757,4 +757,6 @@ Sur `0cd9ca1f`, `cargo fmt --check` 0, `cargo clippy --locked --lib --bins -- -D
 
 | Pipeline | Branche / SHA | Run URL | Statut |
 |---|---|---|---|
-| *(à renseigner au push `dev`)* | — | — | — |
+| `CI` (`ci.yaml`) | `dev@5a1b62c1a957` | https://github.com/Needdoliprane/ai-guard/actions/runs/49034689037 | **EN ATTENTE CI** (`queued` à `2026-12-12T22:30:46Z`) |
+| `Build context and image builds on Docker and Podman 3.4.4` (`build-context.yaml`) | `dev@5a1b62c1a957` | https://github.com/Needdoliprane/ai-guard/actions/runs/49034689061 | **EN ATTENTE CI** (`queued` à `2026-12-12T22:30:46Z`) |
+| `publish-oci-control.yaml` + promotion `main` + recette K8s QA | `main` (bloqué tant que CI `dev` n'est pas 100 % verte) | *(à déclencher sur `main` après vert `49034689037` + `49034689061`)* | **EN ATTENTE CI** |
