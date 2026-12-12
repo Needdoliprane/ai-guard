@@ -328,8 +328,9 @@ mod tests {
                 "gateway": "http://127.0.0.1:9",
                 "tenant_id": tenant,
                 "control_namespace_uuid": Uuid::new_v4(),
-                "config_dir": root.join("config"),
-                "runner_token_file": root.join(format!("{id}-runner")),
+                "config_dir": root.join(format!("{id}-config")),
+                "owned_execution": true,
+                "presence_file": root.join(format!("{id}-presence.json")),
                 "runtime": "docker",
                 "runtime_program": root.join("engine-not-opened"),
                 "runtime_endpoint": "unix:///not-opened/engine.sock",
@@ -341,11 +342,12 @@ mod tests {
                 "allow_capture_output": false,
                 "managed_clients": false,
                 "source_roots": [source_root],
-                "export_roots": [root.join(format!("{id}-export"))]
+                "export_roots": [root.join(format!("{id}-export"))],
+                "prearmed_start_profile": { "version": 1, "mode": "docker_minimal" }
             })
         };
         let bytes = serde_json::to_vec(&json!({
-            "version": 1,
+            "version": 2,
             "installation_id": Uuid::new_v4(),
             "root": root.join("broker-state"),
             "max_enforcer_slots": 8,
@@ -357,8 +359,8 @@ mod tests {
 
     #[test]
     fn published_selector_pins_the_explicit_profile_without_opening_credentials() -> Result<()> {
-        let (_temporary, parent, registry) = fixture()?;
-        let destination = parent.path().join("selection for CLI");
+        let (_temporary, _parent, registry) = fixture()?;
+        let destination = registry.path().parent().unwrap().join("selection for CLI");
         assert!(BrokerClientSelection::publish(&destination, registry.path(), "unknown").is_err());
         assert!(!destination.exists());
         assert!(
@@ -380,12 +382,8 @@ mod tests {
         assert_eq!(record.profile, PROFILE);
         let selected = BrokerClientSelection::open(&destination)?;
         assert_eq!(selected.profile, PROFILE);
-        assert!(
-            selected.into_client().is_err(),
-            "the selected runner file is absent"
-        );
-        parent.persistent_create("selected-runner", b"synthetic-runner-fixture")?;
-        BrokerClientSelection::open(&destination)?.into_client()?;
+        // Native owned V1 profiles bind via OS user IPC v2 without any runner_token_file.
+        selected.into_client()?;
         assert!(BrokerClientSelection::publish(&destination, registry.path(), "other").is_err());
         source.persistent_revalidate()?;
         Ok(())

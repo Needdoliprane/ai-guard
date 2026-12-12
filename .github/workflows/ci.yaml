@@ -42,8 +42,6 @@ jobs:
           python3 -B tests/e2e/test_run_provider_broker.py BrokerRecipeTests
       - name: Rust unit tests and provider matrix regressions
         run: cargo test --locked --offline --lib --bins --example provider-matrix --example third_party_notices --no-fail-fast
-      - name: SQLite-only feature profile unit tests (CDX-GUARD-025)
-        run: cargo test --locked --offline --no-default-features --lib --no-fail-fast
       - name: Check release archives with the operator CLI
         run: cargo test --locked --offline --test release_workflow_guard
       - name: Check provider selection with the diagnostic CLI
@@ -70,6 +68,30 @@ jobs:
                 .schema_version == 1 and .product == "ai-guard" and .component == "agentsandbox" and
                 .version == $version and .build.revision == $revision)
             '
+
+  rust-sqlite-only-test:
+    # CDX-GUARD-025: execute SQLite-only (--no-default-features) unit tests in parallel
+    # with rust-check so the SQLite-only profile is verified at runtime without extending
+    # rust-check's wall-clock duration.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      AI_GUARD_BUILD_REVISION: ${{ github.sha }}
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUST_MIN_STACK: '8388608'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch dependencies with the pinned Rust toolchain
+        run: |
+          rustc --version
+          cargo fetch --locked --target host-tuple
+      - name: SQLite-only feature profile unit tests (CDX-GUARD-025)
+        run: cargo test --locked --offline --no-default-features --lib --no-fail-fast
 
   rust-integration-tests:
     # AUD-GUARD-004: execute 100% of integration test binaries under tests/*.rs on dev/main/PR
