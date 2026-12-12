@@ -445,7 +445,7 @@ export interface EgressPolicyItem {
   session_label: string;
   owner_display_name: string;
   revision: string;
-  status: "active" | "revoked" | "expired";
+  status: "active" | "revoke_requested" | "revoked" | "expired";
   default_action: "deny";
   destinations: EgressRuleDestination[];
   updated_at: string;
@@ -855,7 +855,7 @@ export function parseEgressPolicies(value: unknown): EgressPolicyPage {
         boundedText(item.session_label, 256) &&
         boundedText(item.owner_display_name, 160) &&
         boundedText(item.revision, 32) &&
-        ["active", "revoked", "expired"].includes(String(item.status)) &&
+        ["active", "revoke_requested", "revoked", "expired"].includes(String(item.status)) &&
         item.default_action === "deny" &&
         Array.isArray(item.destinations) &&
         item.destinations.length <= 128 &&

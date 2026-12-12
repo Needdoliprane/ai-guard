@@ -80,7 +80,7 @@ pub fn plan_service_unit(
         role_name: role.to_owned(),
     }
     .validate()?;
-    let registry = Registry::load(config)?;
+    let registry = Registry::load_owned(config)?;
     let root = Directory::open_existing(&registry.data.root)
         .map_err(|_| anyhow!("private broker root is unavailable or unsafe"))?;
     let role_directory = root

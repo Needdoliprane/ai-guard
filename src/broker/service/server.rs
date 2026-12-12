@@ -1205,7 +1205,8 @@ pub async fn serve_selected_owned(
     selection.validate()?;
     let recovery_only = matches!(&selection, ServiceEnforcerSelectionV1::Recovery { .. });
     let path = config_path.to_owned();
-    let registry = Arc::new(tokio::task::spawn_blocking(move || Registry::load(&path)).await??);
+    let registry =
+        Arc::new(tokio::task::spawn_blocking(move || Registry::load_owned(&path)).await??);
     let root = if recovery_only {
         Directory::open_existing(&registry.data.root)
     } else {

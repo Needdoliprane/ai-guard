@@ -5255,6 +5255,7 @@ impl AifmStore {
         Ok(revoked_sessions)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn kill_persistent_workspace(
         &self,
         installation_id: Uuid,

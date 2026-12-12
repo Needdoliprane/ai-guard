@@ -106,6 +106,9 @@ export function ConfigurationView({
       if (report.valid) toast.success(t("chainValid"));
       else toast.error(t("chainBroken"));
     } catch (err) {
+      // CDX-GUARD-020: invalidate any previous integrity verdict when a new
+      // check fails so a stale green banner never coexists with an error alert.
+      setIntegrity(null);
       const msg = err instanceof Error ? err.message : t("unavailable");
       setIntegrityError(msg);
       toast.error(msg);
@@ -217,7 +220,11 @@ export function ConfigurationView({
                 )}
                 <span>{integrity.valid ? t("chainValid") : t("chainBroken")}</span>
               </div>
-              <RelativeTime iso={integrity.read_receipt.received_at} className="text-xs opacity-80" />
+              <div className="flex items-center gap-2 text-xs opacity-80">
+                <span>{t("integrityVerifiedAt")}:</span>
+                <RelativeTime iso={integrity.read_receipt.received_at} />
+                <span className="font-mono text-[11px]">{integrity.read_receipt.received_at}</span>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
@@ -280,11 +287,11 @@ export function ConfigurationView({
             {/* Head hash & durable receipt UUID tucked inside collapsed cryptographic proof! */}
             <TechDetailsInline
               entries={[
-                { label: "Head Hash (SHA-256)", value: integrity.head_hash },
-                { label: "Durable Receipt ID", value: integrity.read_receipt.audit_event_id },
-                { label: "Request ID", value: integrity.read_receipt.request_id },
-                { label: "Archived Through Seq", value: String(integrity.retention.archived_through_seq) },
-                ...(integrity.error ? [{ label: "Integrity Error", value: integrity.error }] : []),
+                { label: t("integrityHeadHash"), value: integrity.head_hash },
+                { label: t("integrityReceiptId"), value: integrity.read_receipt.audit_event_id },
+                { label: t("integrityRequestId"), value: integrity.read_receipt.request_id },
+                { label: t("integrityArchivedSeq"), value: String(integrity.retention.archived_through_seq) },
+                ...(integrity.error ? [{ label: t("integrityErrorLabel"), value: integrity.error }] : []),
               ]}
             />
           </div>

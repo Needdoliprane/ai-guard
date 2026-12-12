@@ -422,7 +422,7 @@ native-local-aifm: build-cli build-front
 	printf '     - Rôles machine   : %s/secrets/aifm-{read,policy-admin,mission-operator}.token\n' "$$af"; \
 	printf '     - Jeton humain UI : %s/native/closure/initial-operator/credential\n' "$$af"; \
 	printf '\n  3. Test rapide (observation de politique) :\n'; \
-	printf '     curl -sS -H "Authorization: Bearer $$(cat %s/secrets/aifm-read.token)" \\\n' "$$af"; \
+	printf '     printf '\''header = "Authorization: Bearer %%s"\\n'\'' "$$(cat "%s/secrets/aifm-read.token")" | curl -sS -K - \\\n' "$$af"; \
 	printf '       http://127.0.0.1:%s/api/v1/installations/%s/policy-observation\n' "$(GATEWAY_PORT)" "$(AIFM_INSTALLATION_ID)"; \
 	printf '\n  4. Arrêt propre : make down-native-local-aifm\n'; \
 	printf '================================================================================\n\n'

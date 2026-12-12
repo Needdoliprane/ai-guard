@@ -49,7 +49,7 @@ impl BrokerClientSelection {
     pub fn publish(directory: &Path, registry: &Path, profile: &str) -> Result<()> {
         let (parent, name) = selection_parent(directory)?;
         parent.require_absent_child(&name)?;
-        let registry = Registry::load(&bounded_absolute_path(registry)?)?;
+        let registry = Registry::load_owned(&bounded_absolute_path(registry)?)?;
         registry.profile(profile)?;
         let directory = parent.path().join(&name);
         require_outside_workspace_roots(&directory, &parent, &registry)?;
@@ -114,7 +114,8 @@ impl BrokerClientSelection {
             registry_path.as_os_str() == selection.registry.as_os_str(),
             "invalid private broker selection"
         );
-        let registry = Registry::load(&registry_path).map_err(|_| anyhow!(REGISTRY_CHANGED))?;
+        let registry =
+            Registry::load_owned(&registry_path).map_err(|_| anyhow!(REGISTRY_CHANGED))?;
         ensure!(
             registry.data.installation_id == selection.installation_id
                 && registry.source.digest() == selection.registry_sha256

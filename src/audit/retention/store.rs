@@ -192,6 +192,14 @@ impl OwnedAuditIntegrity {
         self.integrity.valid
     }
 
+    pub(crate) fn event_count(&self) -> u64 {
+        self.integrity.event_count
+    }
+
+    pub(crate) fn head_hash(&self) -> &str {
+        &self.integrity.head_hash
+    }
+
     pub(crate) fn checked_retention(&self) -> anyhow::Result<(&str, &RetentionLedgerV1)> {
         crate::tenancy::validate_tenant_id(&self.tenant_id)?;
         crate::control::hash(&self.integrity.head_hash).context("invalid owned audit head hash")?;

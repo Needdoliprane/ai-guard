@@ -290,6 +290,23 @@ impl OwnedAuthenticationWrite<'_> {
         })
     }
 
+    /// Read an authentication membership snapshot on either SQLite or MySQL
+    /// owned sources (`CDX-GUARD-013`), fenced by the active write epoch.
+    pub(super) fn membership_snapshot_tenant(
+        &self,
+        index: usize,
+        store: &TenantStore,
+        principal: &PrincipalRefV1,
+    ) -> ApiResult<crate::audit::identity::AuthenticationMembershipSnapshotV1> {
+        match store {
+            TenantStore::Sqlite(store) => self.membership_snapshot(index, store, principal),
+            #[cfg(feature = "mysql-storage")]
+            TenantStore::Mysql(mysql) => self.read_mysql(index, |expected| {
+                mysql.owned_authentication_membership_snapshot(expected, principal)
+            }),
+        }
+    }
+
     pub(super) fn audited_profile(
         &self,
         index: usize,
@@ -306,6 +323,61 @@ impl OwnedAuthenticationWrite<'_> {
             });
             result
         })
+    }
+
+    /// Read and audit a human profile snapshot on either SQLite or MySQL owned
+    /// sources (`CDX-GUARD-013`), fenced by the active write epoch.
+    pub(super) fn audited_profile_tenant(
+        &self,
+        index: usize,
+        store: &TenantStore,
+        principal: &PrincipalRefV1,
+        redactor: &Redactor,
+    ) -> ApiResult<crate::audit::HumanProfileSnapshotV1> {
+        match store {
+            TenantStore::Sqlite(store) => self.audited_profile(index, store, principal, redactor),
+            #[cfg(feature = "mysql-storage")]
+            TenantStore::Mysql(mysql) => self.read_mysql(index, |expected| {
+                let result = mysql.owned_human_profile(expected, principal, redactor);
+                #[cfg(test)]
+                self.observe_for_test(|stamp| {
+                    stamp.audited_profile = Some(crate::audit::read_test_observer::outcome(&result))
+                });
+                result
+            }),
+        }
+    }
+
+    #[cfg(feature = "mysql-storage")]
+    fn read_mysql<T>(
+        &self,
+        index: usize,
+        work: impl FnOnce(u64) -> anyhow::Result<T>,
+    ) -> ApiResult<T> {
+        self.gateway.check()?;
+        let token = self
+            .gateway
+            .mysql_sources
+            .get(&index)
+            .ok_or_else(unavailable)?;
+        let expected = *self
+            .gateway
+            .mysql_revisions
+            .get(&index)
+            .ok_or_else(unavailable)?;
+        self.epoch
+            .validate_mysql_source(token)
+            .map_err(|_| unavailable())?;
+        let value = work(expected).map_err(|error| {
+            if error.is::<HumanDiscoveryStale>() {
+                self.gateway.require_rebuild();
+                unavailable()
+            } else {
+                human::store_failure(error)
+            }
+        })?;
+        self.check()?;
+        Ok(value)
     }
 
     fn read_store<T>(

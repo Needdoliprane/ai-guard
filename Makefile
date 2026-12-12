@@ -352,6 +352,8 @@ check-ports:
 # ---------------------------------------------------------------------------
 quickstart: doctor check-ports
 	@set -eu; \
+	mkdir -p "$(AIGUARD_CONFIG)" && chmod 700 "$(AIGUARD_CONFIG)"; \
+	printf 'owner=ai-guard-make-dev\nstack=%s\n' "$(STACK_DOCKER_SQLITE)" > "$(AIGUARD_CONFIG)/.ai-guard-dev-disposable" && chmod 600 "$(AIGUARD_CONFIG)/.ai-guard-dev-disposable"; \
 	mode="$(QUICKSTART_MODE)"; \
 	if [ "$$mode" = "auto" ]; then \
 	  if command -v docker >/dev/null 2>&1 \
@@ -403,9 +405,17 @@ quickstart: doctor check-ports
 	printf '║    3. make down          (arrêt propre, données & audit conservés)          ║\n'; \
 	printf '╚══════════════════════════════════════════════════════════════════════════════╝\n\n'
 
-up: check-ports docker-local-sqlite
+up: check-ports
+	@set -eu; \
+	mkdir -p "$(AIGUARD_CONFIG)" && chmod 700 "$(AIGUARD_CONFIG)"; \
+	printf 'owner=ai-guard-make-dev\nstack=%s\n' "$(STACK_DOCKER_SQLITE)" > "$(AIGUARD_CONFIG)/.ai-guard-dev-disposable" && chmod 600 "$(AIGUARD_CONFIG)/.ai-guard-dev-disposable"; \
+	$(MAKE) --no-print-directory docker-local-sqlite
 
-up-native: check-ports native-local-sqlite
+up-native: check-ports
+	@set -eu; \
+	mkdir -p "$(AIGUARD_CONFIG)" && chmod 700 "$(AIGUARD_CONFIG)"; \
+	printf 'owner=ai-guard-make-dev\nstack=%s\n' "$(STACK_DOCKER_SQLITE)" > "$(AIGUARD_CONFIG)/.ai-guard-dev-disposable" && chmod 600 "$(AIGUARD_CONFIG)/.ai-guard-dev-disposable"; \
+	$(MAKE) --no-print-directory native-local-sqlite
 
 up-sso:
 	@set -eu; \
@@ -435,11 +445,11 @@ up-aifm: check-ports native-local-aifm
 
 up-mysql:
 	@set -eu; \
-	if [ "$(MYSQL_MODE)" = "mtls" ]; then \
-	  $(MAKE) --no-print-directory docker-local-mysql-mtls; \
-	else \
-	  $(MAKE) --no-print-directory docker-local-mysql-tls; \
-	fi
+	case "$(MYSQL_MODE)" in \
+	  mtls) $(MAKE) --no-print-directory docker-local-mysql-mtls ;; \
+	  tls)  $(MAKE) --no-print-directory docker-local-mysql-tls ;; \
+	  *)    printf '[ERREUR] MYSQL_MODE="%s" invalide (attendu : tls ou mtls).\n' "$(MYSQL_MODE)" >&2; exit 1 ;; \
+	esac
 
 up-k8s: k8s-local-up k8s-local-doctor
 
@@ -473,14 +483,13 @@ test-quick:
 	  done; \
 	  if [ -n "$$cred" ]; then \
 	    printf '[3/5] Auth nominative + RBAC...\n'; \
-	    tok=$$(cat "$$cred"); \
-	    id_json=$$(curl -sf --max-time 3 -H "Authorization: Bearer $$tok" "http://127.0.0.1:$(GATEWAY_PORT)/api/v1/human/identity"); \
+	    id_json=$$(printf 'header = "Authorization: Bearer %s"\n' "$$(cat "$$cred")" | curl -sf --max-time 3 -K - "http://127.0.0.1:$(GATEWAY_PORT)/api/v1/human/identity"); \
 	    ctx=$$(python3 -c 'import json,sys; ctxs=json.loads(sys.argv[1]).get("contexts") or []; c=next((x for x in ctxs if x.get("mode")=="administration"), ctxs[0] if ctxs else {}); print(c.get("id",""))' "$$id_json"); \
 	    [ -n "$$ctx" ] || { printf '      [KO] Contexte RBAC absent\n' >&2; exit 1; }; \
 	    printf '      -> Identité + contexte RBAC : HTTP 200 OK\n'; \
 	    printf '[4/5] Politique (allow /workspace + deny /etc/shadow + SSRF 169.254.169.254)...\n'; \
-	    sim_ok=$$(curl -sf --max-time 3 -H "Authorization: Bearer $$tok" -H "X-AiGuard-Context: $$ctx" -H "Content-Type: application/json" -d '{"version":1,"kind":"action","action_kind":"file_read","target":"/workspace/README.md"}' "http://127.0.0.1:$(GATEWAY_PORT)/api/v1/human/policy/simulate"); \
-	    sim_ko=$$(curl -sf --max-time 3 -H "Authorization: Bearer $$tok" -H "X-AiGuard-Context: $$ctx" -H "Content-Type: application/json" -d '{"version":1,"kind":"action","action_kind":"file_read","target":"/etc/shadow"}' "http://127.0.0.1:$(GATEWAY_PORT)/api/v1/human/policy/simulate"); \
+	    sim_ok=$$(printf 'header = "Authorization: Bearer %s"\n' "$$(cat "$$cred")" | curl -sf --max-time 3 -K - -H "X-AiGuard-Context: $$ctx" -H "Content-Type: application/json" -d '{"version":1,"kind":"action","action_kind":"file_read","target":"/workspace/README.md"}' "http://127.0.0.1:$(GATEWAY_PORT)/api/v1/human/policy/simulate"); \
+	    sim_ko=$$(printf 'header = "Authorization: Bearer %s"\n' "$$(cat "$$cred")" | curl -sf --max-time 3 -K - -H "X-AiGuard-Context: $$ctx" -H "Content-Type: application/json" -d '{"version":1,"kind":"action","action_kind":"file_read","target":"/etc/shadow"}' "http://127.0.0.1:$(GATEWAY_PORT)/api/v1/human/policy/simulate"); \
 	    python3 -c 'import json,sys; a=json.loads(sys.argv[1]); b=json.loads(sys.argv[2]); assert a["verdict"]=="allow", a; assert b["verdict"] in ("deny","review","require_approval"), b; print("      -> allow=" + a["verdict"] + ", deny=" + b["verdict"] + " OK")' "$$sim_ok" "$$sim_ko"; \
 	    printf '[5/5] Intégrité cryptographique de la chaîne d’audit...\n'; \
 	    bin=""; \
@@ -490,7 +499,11 @@ test-quick:
 	    if [ -n "$$bin" ]; then \
 	      "$$bin" verify-audit --gateway "http://127.0.0.1:$(GATEWAY_PORT)" --credential-file "$$cred" >/dev/null; \
 	      printf '      -> agentsandbox verify-audit : valid=true OK\n'; \
+	    else \
+	      printf '      [KO] Binaire agentsandbox introuvable pour verify-audit (lancez `make build` ou `make quickstart`)\n' >&2; exit 1; \
 	    fi; \
+	  else \
+	    printf '      [KO] Gateway actif mais aucun fichier credential 0600 trouvé sous %s\n' "$(AIGUARD_CONFIG)" >&2; exit 1; \
 	  fi; \
 	else \
 	  printf '[info] Aucune pile active sur :%s -> exécution des contrôles statiques rapides (lancez `make quickstart` pour les sondes live).\n' "$(GATEWAY_PORT)"; \
@@ -656,9 +669,23 @@ reset:
 	  ""|"/"|"$(HOME)"|*ovtp-ops*|*ovtp_ops*) \
 	    printf '[ERREUR] AIGUARD_CONFIG="%s" refusé par garde-fou anti-destruction.\n' "$(AIGUARD_CONFIG)" >&2; exit 1;; \
 	esac; \
+	if [ -L "$(AIGUARD_CONFIG)" ]; then \
+	  printf '[ERREUR] AIGUARD_CONFIG="%s" est un lien symbolique — refus fail-closed.\n' "$(AIGUARD_CONFIG)" >&2; exit 1; \
+	fi; \
+	if [ -e "$(AIGUARD_CONFIG)" ]; then \
+	  marker="$(AIGUARD_CONFIG)/.ai-guard-dev-disposable"; \
+	  if [ ! -f "$$marker" ] || [ -L "$$marker" ] || ! grep -qx 'owner=ai-guard-make-dev' "$$marker"; then \
+	    printf '[ERREUR] %s ne porte pas le marqueur de développement jetable (.ai-guard-dev-disposable) — refus fail-closed pour préserver les données existantes.\n' "$(AIGUARD_CONFIG)" >&2; \
+	    exit 1; \
+	  fi; \
+	fi; \
 	$(MAKE) --no-print-directory down-all; \
-	if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then \
-	  docker compose -p "$(STACK_DOCKER_SQLITE)" -f deploy/docker/compose.yaml down -v >/dev/null 2>&1 || true; \
+	if [ -d "$(CFG_DOCKER_SQLITE)" ]; then \
+	  if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then \
+	    printf '[ERREUR] Une pile Docker (%s) existe dans %s mais le démon Docker est indisponible — arrêt fail-closed avant toute suppression.\n' "$(STACK_DOCKER_SQLITE)" "$(CFG_DOCKER_SQLITE)" >&2; \
+	    exit 1; \
+	  fi; \
+	  docker compose -p "$(STACK_DOCKER_SQLITE)" -f deploy/docker/compose.yaml down -v; \
 	fi; \
 	rm -rf "$(AIGUARD_CONFIG)"; \
 	printf '[reset] État local %s et volumes dev `%s` réinitialisés proprement (ovtp_ops_pg_data intact).\n' "$(AIGUARD_CONFIG)" "$(STACK_DOCKER_SQLITE)"

@@ -520,6 +520,46 @@ impl Projection {
         }))
     }
 
+    /// Build a read-only authentication membership snapshot from this verified
+    /// projection (`CDX-GUARD-013`), matching the SQLite bounds and tenant
+    /// binding checks without mutating audit state.
+    #[cfg(feature = "mysql-storage")]
+    pub(crate) fn authentication_membership_snapshot(
+        &self,
+        principal: &PrincipalRefV1,
+        tenant_id: &str,
+    ) -> anyhow::Result<crate::audit::identity::AuthenticationMembershipSnapshotV1> {
+        let key = principal.key()?;
+        let account = self.accounts.get(&key).map(|(a, _)| a.clone());
+        let mut memberships = Vec::new();
+        if let Some(account) = &account {
+            anyhow::ensure!(
+                account.principal == *principal,
+                "authentication account metadata binding mismatch"
+            );
+            if account.active {
+                for (membership, _) in self.memberships.values() {
+                    if membership.principal == *principal {
+                        anyhow::ensure!(
+                            memberships.len() < 256,
+                            "human membership capacity exceeded"
+                        );
+                        anyhow::ensure!(
+                            membership.tenant_id == tenant_id,
+                            "authentication membership metadata binding mismatch"
+                        );
+                        memberships.push(membership.clone());
+                    }
+                }
+            }
+        }
+        Ok(crate::audit::identity::AuthenticationMembershipSnapshotV1 {
+            account,
+            memberships,
+            authorization_revision: self.revision,
+        })
+    }
+
     /// Build a human identity profile snapshot from this verified projection.
     pub(crate) fn human_profile_snapshot(
         &self,

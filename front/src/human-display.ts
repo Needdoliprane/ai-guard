@@ -551,8 +551,14 @@ export function humanEgressOwnerLabel(owner: string, locale: Locale): string {
   return humanGuardScopeLabel(trimmed, locale);
 }
 
-export function humanEgressStatus(status: "active" | "revoked" | "expired" | string, locale: Locale): string {
+export function humanEgressStatus(
+  status: "active" | "revoke_requested" | "revoked" | "expired" | string,
+  locale: Locale,
+): string {
   if (status === "active") return "Active";
+  if (status === "revoke_requested") {
+    return locale === "fr" ? "Révocation demandée" : "Revocation requested";
+  }
   if (status === "revoked") return locale === "fr" ? "Révoquée" : "Revoked";
   if (status === "expired") return locale === "fr" ? "Expirée" : "Expired";
   return status.replace(/_/g, " ");
