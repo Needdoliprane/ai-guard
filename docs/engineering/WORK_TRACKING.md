@@ -8,6 +8,12 @@ Dernière revue le 21 novembre 2026 à 16 h 14 CET. Le mainteneur confie à Clau
 
 ### 12 décembre 2026 — Mandat 15, Codex V2
 
+Reprise à 20 h 30 CET sur `8cc6dff7`, worktree `wt-ai-guard` propre, 18 commits locaux et 0 manquant après fetch. `origin/dev` et le serveur indiquent `6a850fbc`. `/root` poursuit le mandat 15 sur les commandes des sessions persistantes, `/root/parcours` relit le cas A/B/A et `/root/contrat` vérifie le contrat d’annulation. Contrôle attendu en mémoire sur la vue réelle, sans exécution des commandes saisies ni recours à un moteur.
+
+`8cbf13db` corrige la perte de brouillon à la saisie dans B. Reproduction 0/1 puis 2/2 dont réponse reçue pendant que B est sélectionnée. Deux fichiers de tests front 19/19, TypeScript réussi. Relecture indépendante `/root/parcours`.
+
+`3b2ad85c` corrige l’absence de relecture après réponse perdue. Trois cas en échec puis trois réussites. `/root/contrat` a identifié deux cas à compléter, tous deux reproduits et corrigés, motif en cours de saisie et annulation de la requête lors du changement de contexte. Bilan du lot, 5/5 ciblés, 383/390 front dont 7 ignorés, 0 échec, TypeScript réussi. `/root/rust` a vérifié le format et les deux profils Clippy. Neuf tests Rust réutilisés après comparaison des sources. Le client AIFM `3bd0fb0d` attend toujours un résultat terminal au POST. Reprise par Neon et le responsable AIFM, voir [HANDOFF](../../HANDOFF.md).
+
 Reprise à 18 h 40 CET, `origin/dev@bfcaea5c` confirmé par fetch et référence distante, `HEAD@3e2d58e7` propre, 12 commits locaux et zéro manquant. Même branche et même attribution. `/root/parcours` a relu l’enchaînement A/B/A, `/root/normes` et `/root/contrat` la correction `645710ff`. Le reçu d’une autre époque ne vide plus le brouillon. Rejeu du POST inchangé et ancien reçu accessible par GET, 366/373 tests front réussis et les sept cas issus d’anciens formats ignorés. `/root/rust` et `/root` ont vérifié leurs producteurs. Aucun producteur Legacy exécuté.
 
 Suite dans le worktree `wt-ai-guard`, sur `fix/codex-v2-audit-ai-guard`. `/root` a regroupé les copies bornées de captures dans `src/workspace.rs` (`5e54361e`). `/root/rust` a reproduit la lecture interrompue puis vérifié le contenu, l’empreinte, la limite, la rupture et l’écriture courte. `/root/sqlite` a relu la gestion d’erreur des pilotes, sans exécution des processus.
