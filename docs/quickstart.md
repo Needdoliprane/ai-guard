@@ -2,7 +2,7 @@
 
 [Français](quickstart.md) · [English](quickstart.en.md) · [Accueil](../README.fr.md) · [7 Scénarios](../examples/README.fr.md)
 
-Ce guide vous amène du `git clone` jusqu'à votre première session vérifiée par chaîne d'audit cryptographique en **moins de 5 minutes**, sur **macOS (Apple Silicon / Intel)** comme sur **Linux (x86_64 / ARM64)**.
+Ce guide vous amène du dépôt cloné (avec les prérequis Rust/Node installés ou l'image de contrôle en cache) jusqu'à un **dashboard actif et une chaîne d'audit vérifiée cryptographiquement (`verify-audit`)** en **environ 5 minutes** (hors première compilation à froid des dépendances Rust), sur **macOS (Apple Silicon / Intel)** comme sur **Linux (x86_64 / ARM64)**.
 
 ---
 
@@ -99,7 +99,7 @@ make down          # Arrêt propre (conserve vos données et votre audit)
 | 4 | `os error 45` lors de `cargo build` sur volume externe/SMB | Utilisez `make` (auto-redirection) ou `CARGO_TARGET_DIR=/tmp/ai-guard-target` |
 | 5 | `LibreSSL` incompatible avec `-noenc` sur macOS | `brew install openssl@3` (`make` le détecte automatiquement dans `/opt/homebrew/opt/openssl@3/bin/openssl`) |
 | 6 | `control ancestor permits group/other modification` | Le dossier de config doit être en `0700` : `chmod 0700 ~/.ai-guard-dev` |
-| 7 | `make reset` refuse de tourner | Garde-fou volontaire : passez `make reset CONFIRM=1` (ne touche jamais `ovtp-ops`) |
+| 7 | `make reset` refuse de tourner | Garde-fou volontaire : passez `make reset CONFIRM=1` ; `reset` exige en plus le marqueur `.ai-guard-dev-disposable` (`owner=ai-guard-make-dev`), refuse les symlinks et dossiers non marqués, échoue en fail-closed si `docker compose down -v` échoue et ne touche jamais `ovtp-ops` |
 | 8 | Erreur certificat CA dans le navigateur (mode SSO HTTPS) | Importez la CA publique `ca.crt` dans le trousseau/navigateur — jamais de désactivation TLS |
 | 9 | `verify-audit` échoue après arrêt brutal | Vérifiez que le gateway cible tourne (`make status`) et pointe sur le bon `GATEWAY_PORT` |
 | 10 | Vous hésitez entre natif, Docker, Podman, MySQL ou K8s | Consultez [guides/choosing-your-deployment.md](guides/choosing-your-deployment.md) |

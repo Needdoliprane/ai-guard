@@ -81,7 +81,7 @@ This manual indexes every configuration guide, public example, and multi-stack r
 
 ## Combine local Compose stacks
 
-First initialize the base stack (`agentsandbox`) once via `agentsandbox init` and `agentsandbox up --initialize-new` ([local guide](local/README.md)) — direct `docker compose up` fails closed on an uninitialized volume.
+First initialize the base stack (`agentsandbox`) once via `agentsandbox init` and `agentsandbox up --initialize-new --initial-operator-name <name> --initial-operator-organization <org>` ([local guide](local/README.md)) — direct `docker compose up` fails closed on an uninitialized volume.
 
 Once initialized, you can run the base stack alongside the separate Keycloak and local-AI projects from the repository root (keep explicit `-p` project names so data and networks stay separate):
 

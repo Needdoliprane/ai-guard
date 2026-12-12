@@ -369,10 +369,7 @@ node front/tests/run_rust_wire.mjs supervision
 node front/tests/run_rust_wire.mjs recent
 ```
 
-Le mode par défaut couvre la fédération A/B et legacy, les trois réponses
-workers legacy, les pages du dashboard et le journal récent. `supervision`
-cible les trois oracles du dashboard. `recent` joue les trois tests du
-journal récent puis vérifie côté frontend les réponses HTTP capturées.
+Le mode par défaut (`all`) exécute les 4 oracles de contrat wire actifs (`supervision_stack_api` : 3 cas supervision/fédération/registre vide + `human_recent_events` : 1 oracle newest-first/refus) et vérifie strictement les compteurs TAP (`tests > 0`, `pass > 0`, `fail == 0`, `skipped == 0`, `CDX-GUARD-025`). Les 3 anciens tests workers non-owned (`human-workers-wire.test.mjs`) restent hors de `run_rust_wire.mjs all`. En CI (`.github/workflows/ci.yaml`), le profil sans fonctionnalités par défaut (`--no-default-features`) exécute à la fois `cargo clippy --all-targets -- -D warnings` et `cargo test --no-default-features --lib`, et `frontend-wire-and-e2e` exécute `run_rust_wire.mjs all` ainsi que le parcours Chromium Playwright `AUD-GUARD-008` (`front/e2e/run-approvals-ci-e2e.sh`). `supervision` cible les 3 oracles du dashboard ; `recent` cible le journal récent.
 Les routeurs Rust utilisent des bases
 synthétiques et des ports loopback éphémères. Les captures privées sont
 conservées au chemin annoncé par le lanceur. Le contrôle de pagination exerce

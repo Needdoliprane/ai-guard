@@ -35,12 +35,7 @@ On `429 audit_workload_budget_exhausted` with `retry_action:"contact_operator"`,
 
 ## Configure Kubernetes session reservation and recovery
 
-Schema 11 adds central session reservation state; it does not launch a Pod,
-activate supervision or connect a worker to this relay. Follow the existing
-[Kubernetes guide](../kubernetes/README.md#configure-session-reservation-v2-policies)
-for the secret-free tenant-entry example, exact bounds and offline 10→11
-migration with a verified new backup and stopped-control attestation. Keep
-all readers at a compatible version; the migration default stays 2.
+In native V1, fresh Store15/Store16 owned sources initialized via `agentsandbox human-sources initialize-native` or `agentsandbox setup prepare` (and owned MySQL 14/15 sources) already include central Kubernetes session reservation support — no legacy `migrate-control` or offline 10→11 migration exists in V1 (`agentsandbox migrate-control` is explicitly refused fail-closed). Follow the [Kubernetes guide](../kubernetes/README.md#configure-session-reservation-v2-policies) for the secret-free tenant-entry example and exact bounds.
 
 The existing `--tenants-file` works for one or several tenants. Its optional
 `session_reservation_policy`, `session_recovery_policy` and

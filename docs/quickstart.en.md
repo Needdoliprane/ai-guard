@@ -2,7 +2,7 @@
 
 [English](quickstart.en.md) · [Français](quickstart.md) · [Home](../README.md) · [7 Scenarios](../examples/README.md)
 
-Get from `git clone` to a running dashboard and a cryptographically verified audit chain in **under 5 minutes**, on **macOS (Apple Silicon / Intel)** or **Linux (x86_64 / ARM64)**.
+Get from a cloned repository (with Rust/Node prerequisites installed or pre-cached control image) to a running dashboard and a cryptographically verified audit chain (`verify-audit`) in **around 5 minutes** (measured excluding first cold Rust dependency compilation) on **macOS (Apple Silicon / Intel)** or **Linux (x86_64 / ARM64)**.
 
 ---
 
@@ -76,7 +76,7 @@ make down          # Clean stop preserving data & audit
 4. **SMB/external drive `os error 45`** -> handled automatically by `Makefile`, or export `CARGO_TARGET_DIR=/tmp/ai-guard-target`.
 5. **macOS LibreSSL `-noenc` error** -> install OpenSSL 3 (`brew install openssl@3`).
 6. **Directory permission error** -> keep config directory private (`chmod 0700 ~/.ai-guard-dev`).
-7. **`make reset` refuses** -> safety guard: pass `make reset CONFIRM=1` (never touches `ovtp-ops`).
+7. **`make reset` refuses** -> safety guard: pass `make reset CONFIRM=1`; `reset` also verifies the `.ai-guard-dev-disposable` ownership marker inside `AIGUARD_CONFIG` (`owner=ai-guard-make-dev`), refuses symlinks and unmarked directories, fails closed if `docker compose down -v` fails, and never touches `ovtp-ops`.
 8. **Browser TLS warning on local HTTPS SSO** -> trust the public `ca.crt`; never disable TLS verification.
 9. **`verify-audit` fails** -> verify the right stack is up (`make status`) on matching `GATEWAY_PORT`.
 10. **Not sure which deployment mode fits** -> see [Choosing your deployment](guides/choosing-your-deployment.md) and [Troubleshooting FAQ](guides/troubleshooting.md).
