@@ -1,0 +1,101 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { compileFunction } from "node:vm";
+import ts from "typescript";
+import { catalogue, context, principal, resource, secondUuid, uuid } from "./human-fixtures.mjs";
+
+// Shallow render the real TSX handlers in memory. Child components are opaque.
+const source = new URL("../src/views/SessionsView.tsx", import.meta.url);
+const require = createRequire(source);
+const { outputText } = ts.transpileModule(readFileSync(source, "utf8"), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+});
+const load = compileFunction(outputText, ["exports", "require"]);
+const active = (session_id) => ({ session_id, input_epoch: 1, status: "active", messages: [] });
+
+async function dashboard(overrides) {
+  const slots = [], effects = [];
+  let cursor, tree;
+  function useState(initial) {
+    const i = cursor++;
+    if (!(i in slots)) slots[i] = typeof initial === "function" ? initial() : initial;
+    return [slots[i], value => { slots[i] = typeof value === "function" ? value(slots[i]) : value; }];
+  }
+  function useMemo(make, deps) {
+    const i = cursor++, prev = slots[i];
+    if (!prev || deps.some((d, j) => d !== prev.deps[j])) slots[i] = { deps, value: make(prev?.value) };
+    return slots[i].value;
+  }
+  const hooks = {
+    useState, useMemo, useRef: current => useMemo(() => ({ current }), []),
+    useCallback: (fn, deps) => useMemo(() => fn, deps),
+    useEffect: (fn, deps) => useMemo(prev => {
+      const effect = {};
+      effects.push(() => { prev?.cleanup?.(); effect.cleanup = fn(); });
+      return effect;
+    }, deps),
+  };
+  const view = {}, i18n = { locale: "fr", t: key => key };
+  load(view, name => {
+    if (name === "react") return hooks;
+    if (name.endsWith(".tsx")) return { useI18n: () => i18n, useToast: () => ({ success() {}, error() {} }) };
+    return require(name);
+  });
+  const api = {
+    resources: async () => ({ items: [resource(uuid), resource(secondUuid)] }),
+    listPersistentWorkspaces: async () => [], sessionConversation: async id => active(id), ...overrides,
+  };
+  const operations = catalogue({ session_message_send: ["granted", "own_and_shared", "available"] });
+  function render() {
+    cursor = 0;
+    tree = view.SessionsView({ api, context: { ...context(), operations }, principal, refreshSignal: 0 });
+    for (const effect of effects.splice(0)) effect();
+  }
+  function find(id, node) {
+    if (!node) return;
+    if (node.key === id || node.props?.["data-testid"] === id || node.props?.dataTestId === id) return node.props;
+    for (const child of [node.props?.children].flat(2)) {
+      const match = find(id, child);
+      if (match) return match;
+    }
+  }
+  async function settle() { await setImmediate(); render(); }
+  render(); await settle(); await settle();
+  return { get: id => find(id, tree), render, settle };
+}
+
+test("switching sessions hides the previous channel and keeps its draft separate", async () => {
+  const next = Promise.withResolvers();
+  const ui = await dashboard({ sessionConversation: async id => id === uuid ? active(id) : next.promise });
+  ui.get("session-instruction-input").onChange({ target: { value: "Only for A" } });
+  ui.get(secondUuid).onClick();
+  ui.render();
+  assert.equal(ui.get("session-instruction-input")?.value, undefined);
+  next.resolve(active(secondUuid));
+  await ui.settle();
+  assert.equal(ui.get("session-instruction-input").value, "");
+});
+
+test("a late conversation cannot replace the selected channel or erase a newer edit", async () => {
+  const first = Promise.withResolvers(), sent = Promise.withResolvers();
+  const destinations = [];
+  const ui = await dashboard({
+    sessionConversation: async id => id === uuid ? first.promise : active(id),
+    sessionMessageSend: request => { destinations.push(request.session_id); return sent.promise; },
+  });
+  ui.get(secondUuid).onClick();
+  ui.render(); await ui.settle();
+  first.resolve({ ...active(uuid), status: "closed" });
+  await ui.settle();
+  const type = value => { ui.get("session-instruction-input").onChange({ target: { value } }); ui.render(); };
+  type("Send this");
+  ui.get("session-send-instruction-btn").onClick();
+  assert.deepEqual(destinations, [secondUuid]);
+  type("Keep this");
+  sent.resolve({ session_id: secondUuid });
+  await ui.settle(); await ui.settle();
+  assert.equal(ui.get("session-instruction-input").value, "Keep this");
+});

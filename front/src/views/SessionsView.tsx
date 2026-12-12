@@ -212,10 +212,13 @@ export function SessionsView({
   const [workers, setWorkers] = useState<HumanWorker[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(true);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
-  const [conversation, setConversation] = useState<SessionConversationViewV1 | null>(null);
+  const [loadedConversation, setConversation] = useState<SessionConversationViewV1 | null>(null);
+  const conversation = loadedConversation?.session_id === selectedSessionId ? loadedConversation : null;
+  const [conversationRevision, refreshConversation] = useState(0);
   const [convLoading, setConvLoading] = useState(false);
   const [convError, setConvError] = useState<string | null>(null);
-  const [draft, setDraft] = useState("");
+  const [instruction, setInstruction] = useState<{ sessionId: string; text: string } | null>(null);
+  const draft = instruction?.sessionId === selectedSessionId ? instruction.text : "";
   const [sendingMsg, setSendingMsg] = useState(false);
   const [lastReceipt, setLastReceipt] = useState<SessionMessageReceipt | null>(null);
 
@@ -355,32 +358,25 @@ export function SessionsView({
     }
   };
 
-  const loadConversation = useCallback(
-    async (sessionId: string) => {
-      if (!canMessage || !isNonNilCanonicalUuid(sessionId)) {
-        setConversation(null);
-        return;
-      }
-      setConvLoading(true);
-      setConvError(null);
-      try {
-        const view = await api.sessionConversation(sessionId);
-        setConversation(view);
-      } catch (err) {
-        if (err instanceof HumanSuperseded) return;
-        setConversation(null);
-        setConvError(err instanceof Error ? err.message : t("unavailable"));
-      } finally {
-        setConvLoading(false);
-      }
-    },
-    [api, canMessage, t],
-  );
-
   useEffect(() => {
-    if (selectedSessionId) void loadConversation(selectedSessionId);
-    else setConversation(null);
-  }, [loadConversation, selectedSessionId]);
+    setConvError(null);
+    setConversation(null);
+    if (!canMessage || !selectedSessionId || !isNonNilCanonicalUuid(selectedSessionId)) {
+      setConvLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    setConvLoading(true);
+    void api.sessionConversation(selectedSessionId, signal).then(
+      view => { if (!signal.aborted) setConversation(view); },
+      err => {
+        if (!signal.aborted && !(err instanceof HumanSuperseded))
+          setConvError(err instanceof Error ? err.message : t("unavailable"));
+      },
+    ).finally(() => { if (!signal.aborted) setConvLoading(false); });
+    return () => controller.abort();
+  }, [api, canMessage, selectedSessionId, conversationRevision, t]);
 
   const handlePsAction = async (
     record: PersistentSessionRecordV1,
@@ -533,9 +529,9 @@ export function SessionsView({
         content: draft,
       });
       setLastReceipt(receipt);
-      setDraft("");
+      setInstruction(current => current === instruction ? null : current);
       toast.success(locale === "fr" ? "Consigne enregistrée dans l’audit." : "Instruction recorded in audit.");
-      void loadConversation(conversation.session_id);
+      refreshConversation(n => n + 1);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("unavailable"));
     } finally {
@@ -551,7 +547,7 @@ export function SessionsView({
       toast.success(t("stopSent"));
       setStopTarget(null);
       void loadTargetsAndSessions();
-      if (selectedSessionId === stopTarget.sessionId) void loadConversation(stopTarget.sessionId);
+      if (selectedSessionId === stopTarget.sessionId) refreshConversation(n => n + 1);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("unavailable"));
     } finally {
@@ -1274,7 +1270,7 @@ export function SessionsView({
                     <textarea
                       rows={3}
                       value={draft}
-                      onChange={(e) => setDraft(e.target.value)}
+                      onChange={(e) => setInstruction({ sessionId: conversation.session_id, text: e.target.value })}
                       data-testid="session-instruction-input"
                       placeholder={t("instructionPlaceholder")}
                       aria-label={t("instructionPlaceholder")}
@@ -1311,7 +1307,7 @@ export function SessionsView({
                   <TechDetailsInline
                     entries={[
                       { label: "Session ID", value: selectedSessionId },
-                      ...(lastReceipt
+                      ...(lastReceipt?.session_id === selectedSessionId
                         ? [
                             { label: "Last Message ID", value: lastReceipt.message_id },
                             { label: "Audit Hash", value: lastReceipt.audit_hash },
