@@ -664,3 +664,25 @@
 | `CI` (`ci.yaml`) | `dev@a6dfb44d1b88` | https://github.com/Needdoliprane/ai-guard/actions/runs/49007124443 | **EN ATTENTE CI** (`in_progress` à `2026-12-12T17:59:46Z`) |
 | `Build context and image builds on Docker and Podman 3.4.4` (`build-context.yaml`) | `dev@a6dfb44d1b88` | https://github.com/Needdoliprane/ai-guard/actions/runs/49007124602 | **EN ATTENTE CI** (`in_progress` à `2026-12-12T17:59:46Z`) |
 | `publish-oci-control.yaml` + promotion `main` + recette K8s QA | `main` (bloqué tant que CI `dev` n'est pas 100 % verte) | *(à déclencher sur `main` après vert `49007124443` + `49007124602`)* | **EN ATTENTE CI** |
+
+
+---
+
+## Mandat Actif 06 (GLOBAL) — Câblage Système & Qualification (`2026-12-12T20:52:00+01:00`)
+
+- **Branche / Worktree** : `fix/system-wiring-e2e` (`/Volumes/Home/MacStudioData/tmp/ovpt-worktrees/wt-wiring-ai-guard`)
+- **Commits réconciliés** :
+  - Merge propre de `origin/dev` (`6a850fbc`) dans `fix/system-wiring-e2e` (`e7a487a1`), conservant à la fois `revoke_with_late_subscriber` (`origin/dev`) et `m41_browser_resolves_relative_assets_inside_the_workspace` (`HEAD`).
+  - **T15** (`1a46f203`) : `src/aifm/service.rs` mappe `WarmPoolError::NoVirginPodAvailable` sur `AifmErrorCodeV1::NotFound` (HTTP `404`), tout en maintenant `AttemptAlreadyBound` / `SpecializationFailed` sur `Conflict` (`409`) — condition nécessaire au repli cold-launch sûr côté `ovpt-aifm`.
+- **Preuves vérifiées (100 % PASS)** :
+  - `cargo fmt --all -- --check` : **PASS**
+  - `cargo clippy --lib -- -D warnings` : **PASS** (`0` warning)
+  - `cargo test --lib warm_pool_error_mapping_tests` : **1/1 PASS**
+  - `cargo test --test homelab_manifests_guard --test mandate_41_persistent_unleash_ui --test guard_v1_integration` : **PASS** (`mandate_41`: `5/5`)
+  - `cargo test --test aifm_023_integration` : **35/35 PASS**
+  - `bash front/e2e/run-approvals-ci-e2e.sh` (Playwright réel Phase 1 → Approve/Deny UI → F5 → Phase 2) : **1/1 PASS** (`0` console error)
+  - Tests croisés binaires réels (`Unleash` ↔ binaire `agentsandbox` compilé) : `t_lot5_aiguard_bin_full_mtls_contract_and_all_seven_revocations` **PASS**, `t_aiguard_live_cross_v1_1_daemon_phase1_human_decision_and_phase2_approval` **PASS**
+  - `kubectl --context dev|qa apply --dry-run=server -k deploy/kubernetes/homelab/overlays/{dev,qa}` : **PASS**
+- **Blocages promotion `main` consignés** :
+  - CI GitHub Actions + publication OCI CI (`0C/0H`) en attente sur `dev`.
+  - Prérequis plateforme K8s DEV & QA pour Couture 2 / Couture 5 live : Secrets `ai-guard-aifm-config` & `ai-guard-guard-v1-config` à provisionner dans `ai-guard`, stockage bloc POSIX-ACL (ou composant `durable-mysql-storage`), et `RuntimeClass` qualifié (`gvisor`/`kata`) absent sur Talos DEV/QA (`CDX-SYS-019`, fail-closed intentionnel dans `job.rs`).
