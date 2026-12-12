@@ -2,6 +2,8 @@
 
 Approved by the maintainer on 15 November 2026. **Target to implement and qualify; not a statement of availability.** [French version](SESSION_CONTROL.fr.md). This contract extends [identity and SSO](../sso.md), [UI](../ui.md) and the [architecture contract](ARCHITECTURE_CONTRACT.md).
 
+A truncated or mismatched receipt leaves the outcome unknown. The client rejects that receipt and keeps the instruction’s operation ID for retry.
+
 ## One coherent user journey
 
 When a preparation or launch reply is lost, retry the same step without changing the request. The dashboard keeps the original preparation deadline and each step’s operation ID. Reset is unavailable while the launch outcome is unknown.

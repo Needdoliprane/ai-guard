@@ -2,6 +2,8 @@
 
 Accord du mainteneur du 15 novembre 2026. **Cible à implémenter et qualifier ; aucune disponibilité annoncée.** [English version](SESSION_CONTROL.md). Ce contrat complète [identité et SSO](../sso.md), [interface](../ui.md) et le [contrat d'architecture](ARCHITECTURE_CONTRACT.md).
 
+Un reçu tronqué ou qui ne correspond pas à la demande laisse le résultat inconnu. Le client refuse ce reçu et garde l’identifiant de la consigne pour la reprise.
+
 ## Un parcours utilisateur cohérent
 
 Si la réponse de préparation ou de lancement se perd, réessayez la même étape sans changer la demande. Le dashboard conserve l’échéance de préparation et l’identifiant de chaque opération. La réinitialisation reste indisponible tant que le résultat du lancement est inconnu.

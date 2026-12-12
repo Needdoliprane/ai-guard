@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { HumanApiClient, HumanApiError } from "../src/human-api.ts";
 import { HumanContractError } from "../src/human-model.ts";
+import { SessionMessageJourney } from "../src/session-message-flow.ts";
 import { catalogue, context, identity, uuid, secondUuid, errorResponse } from "./human-fixtures.mjs";
 
 const hash = "a".repeat(64);
@@ -92,11 +93,31 @@ test("chaque refus du contrôle reste distinct : conflit, permission, capacité,
   }
 });
 
-test("un reçu qui ne répond pas l’opération ou la session demandée est une rupture de contrat", async () => {
+test("une réponse tronquée après POST garde la même opération jusqu’au reçu vérifié", async () => {
+  const ids = [];
+  const client = make(async (path, options) => {
+    if (isIdentity(path)) return Response.json(sendIdentity());
+    const { operation_id } = JSON.parse(options.body);
+    ids.push(operation_id);
+    return ids.length === 1 ? new Response("{") : Response.json(messageReceipt({ operation_id }));
+  });
+  try {
+    await ready(client);
+    const journey = new SessionMessageJourney();
+    const send = operation_id => client.sessionMessageSend({ ...sendRequest, operation_id });
+    assert.equal(await journey.send("same", send), "unknown");
+    assert.equal(await journey.send("same", send), "sent");
+    assert.equal(ids.length, 2);
+    assert.equal(ids[0], ids[1]);
+  } finally { client.close(); }
+});
+
+test("un reçu d’une autre opération est refusé et laisse le résultat inconnu", async () => {
   const client = make(async (path) => isIdentity(path) ? Response.json(sendIdentity()) : Response.json(messageReceipt({ operation_id: secondUuid })));
   try {
     await ready(client);
-    await assert.rejects(client.sessionMessageSend(sendRequest), HumanContractError);
+    await assert.rejects(client.sessionMessageSend(sendRequest), error =>
+      error instanceof HumanApiError && error.status === 502 && error.code === "message_receipt_unavailable");
   } finally { client.close(); }
 });
 
