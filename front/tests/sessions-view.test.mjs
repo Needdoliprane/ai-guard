@@ -338,3 +338,93 @@ test("persistent drafts clear only the submitted edit, even when retyped identic
   assert.equal(ui.get("ps-exec-input").value, "");
   assert.deepEqual(sent, [[uuid, ["first"]], [uuid, ["first"]]]);
 });
+
+for (const action of ["stop", "exec", "revoke"]) {
+  test(`persistent actions refresh after a lost ${action} reply without replaying the request`, async () => {
+    const session = running(uuid);
+    const calls = [];
+    let reads = 0;
+    const ui = await dashboard({
+      persistentSessions: async () => {
+        reads++;
+        if (action === "exec" && reads === 2) throw new HumanApiError(503, "unavailable", "Unavailable");
+        return [{ ...session }];
+      },
+      [`${action}PersistentSession`]: async (id, ...args) => {
+        calls.push([id, ...args]);
+        session.state = { stop: "stopped", exec: "expired", revoke: "revoked" }[action];
+        throw new Error("reply lost");
+      },
+    });
+    assert.ok(ui.get("ps-exec-input"));
+    if (action === "exec") {
+      ui.get("ps-exec-input").onChange({ target: { value: "first" } });
+      ui.render();
+      ui.get("ps-exec-submit").onClick();
+    } else if (action === "revoke") {
+      ui.get("ps-emergency-stop-btn").onClick();
+      ui.render();
+      ui.get("ps-revoke-dialog").onConfirm();
+    } else {
+      ui.get("ps-stop-btn").onClick();
+    }
+    await ui.settle();
+    assert.equal(reads, 2);
+    if (action === "exec") {
+      assert.equal(ui.get("ps-exec-input"), undefined);
+      const alert = ui.get("ps-load-error");
+      assert.equal(alert.role, "alert");
+      alert.children.find(child => child.props.onClick).props.onClick();
+      await ui.settle();
+      assert.equal(reads, 3);
+    }
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], uuid);
+    if (action === "stop") assert.equal(calls[0][1], false);
+    assert.ok(ui.get("persistent-session-card"));
+    assert.equal(ui.get("ps-revoke-dialog").open, false);
+    assert.equal(ui.get("ps-stop-btn"), undefined);
+    assert.equal(ui.get("ps-exec-input"), undefined);
+  });
+}
+
+test("persistent actions keep a newer reason if the session is still running", async () => {
+  const pending = Promise.withResolvers();
+  const ui = await dashboard({
+    persistentSessions: async () => [running(uuid)],
+    revokePersistentSession: () => pending.promise,
+  });
+  ui.get("ps-emergency-stop-btn").onClick();
+  ui.render();
+  ui.get("ps-revoke-dialog").onConfirm();
+  ui.render();
+  ui.get("ps-revoke-reason-input").onChange({ target: { value: "updated reason" } });
+  pending.reject(new Error("reply lost"));
+  await ui.settle();
+  assert.equal(ui.get("ps-revoke-dialog").open, true);
+  assert.equal(ui.get("ps-revoke-reason-input").value, "updated reason");
+});
+
+test("persistent actions skip refresh when the client cancels an in-flight request", async () => {
+  let reads = 0, posts = 0;
+  const client = new HumanApiClient("synthetic-browser-test", { onAuthentication() {}, onContextInvalidated() {} }, async (path, options) => {
+    if (path === "/api/v1/human/identity") return Response.json(identity());
+    posts++;
+    return new Promise((_, reject) => {
+      options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+    });
+  });
+  try {
+    await client.identity();
+    client.selectContext("context-a");
+    const ui = await dashboard({
+      persistentSessions: async () => { reads++; return [running(uuid)]; },
+      stopPersistentSession: id => client.stopPersistentSession(id, false),
+    });
+    ui.get("ps-stop-btn").onClick();
+    assert.equal(posts, 1);
+    client.clearContext();
+    await ui.settle();
+    assert.equal(reads, 1);
+  } finally { client.close(); }
+});

@@ -90,6 +90,10 @@ const CONVERSATION_STAGES = [
   "turn_result",
 ] as const;
 
+function persistentSessionActive(session: PersistentSessionRecordV1): boolean {
+  return session.state === "running" || session.state === "detached";
+}
+
 function persistentStateTone(state: PersistentSessionRecordV1["state"]): BadgeTone {
   if (state === "running") return "emerald";
   if (state === "detached" || state === "starting") return "indigo";
@@ -285,15 +289,16 @@ export function SessionsView({
       setPersistentSessions(rows);
       setPsDrafts((current) => {
         if (!current.size) return current;
-        const active = new Set(rows
-          .filter((s) => s.state === "running" || s.state === "detached")
-          .map((s) => s.session_id));
+        const active = new Set(rows.filter(persistentSessionActive).map((s) => s.session_id));
         return new Map([...current].filter(([id]) => active.has(id)));
       });
       const refreshRecord = (record: PersistentSessionRecordV1 | null) =>
         rows.find((row) => row.session_id === record?.session_id) ?? null;
       setPsInspectRecord(refreshRecord);
-      setPsRevokeTarget(refreshRecord);
+      setPsRevokeTarget((current) => {
+        const refreshed = refreshRecord(current);
+        return refreshed && persistentSessionActive(refreshed) ? refreshed : null;
+      });
       if (rows.length < 2) setPsSearch("");
       setPsSelectedId((prev) =>
         prev && rows.some((s) => s.session_id === prev)
@@ -408,6 +413,14 @@ export function SessionsView({
     return () => controller.abort();
   }, [api, canMessage, selectedSessionId, conversationRevision, t]);
 
+  const refreshAfterPersistentError = async (err: unknown) => {
+    if (err instanceof HumanSuperseded || abortRef.current?.signal.aborted) return;
+    if (err instanceof Error && err.name === "AbortError") return;
+    toast.error(err instanceof Error ? err.message : t("unavailable"));
+    // The operation may have completed even though its reply was lost.
+    await loadTargetsAndSessions();
+  };
+
   const handlePsAction = async (
     record: PersistentSessionRecordV1,
     action: "attach" | "detach" | "checkpoint" | "stop",
@@ -431,7 +444,7 @@ export function SessionsView({
       }
       await loadTargetsAndSessions();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("unavailable"));
+      await refreshAfterPersistentError(err);
     } finally {
       setPsBusyId(null);
     }
@@ -476,7 +489,7 @@ export function SessionsView({
       } else toast.success(message);
       await loadTargetsAndSessions();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("unavailable"));
+      await refreshAfterPersistentError(err);
     } finally {
       setPsBusyId(null);
     }
@@ -504,7 +517,7 @@ export function SessionsView({
       setPsRevokeReason("");
       await loadTargetsAndSessions();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("unavailable"));
+      await refreshAfterPersistentError(err);
     } finally {
       setPsBusyId(null);
     }
@@ -783,7 +796,7 @@ export function SessionsView({
 
                 {filteredPersistentSessions.map(({ ps, idx }) => {
                   const busy = psBusyId !== null;
-                  const active = ps.state === "running" || ps.state === "detached";
+                  const active = persistentSessionActive(ps);
                   const selected = ps.session_id === psSelectedId;
                   return (
                     <div

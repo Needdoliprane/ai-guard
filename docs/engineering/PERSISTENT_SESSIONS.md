@@ -71,4 +71,8 @@ Chaque session active conserve son brouillon en mémoire dans la vue. La répons
 
 The dashboard keeps a draft in memory for each active session while the view is open. A command reply clears only the submitted edit. New input, even if identical, is still available when you return to that session.
 
+Après une réponse perdue, le tableau de bord relit les sessions sans renvoyer la demande. Changer de contexte annule cette reprise. Si la lecture échoue, les actions disparaissent et « Réessayer » relance la lecture. L’état d’une session ne confirme pas à lui seul le résultat d’une commande.
+
+After a lost reply, the dashboard reloads the sessions without resending the request. Switching context cancels this recovery. If the read fails, the actions disappear and “Retry” repeats the read. The session state alone cannot confirm a command’s outcome.
+
 Le champ de la session sélectionnée sépare les arguments sur les espaces hors guillemets. Les guillemets simples ou doubles regroupent le texte ; après le nom du programme, `""` et `''` conservent chacun un argument vide. Un programme vide ou un guillemet non fermé bloque l'envoi avant requête. Le résultat distingue `exit_code` et l'état incomplet de chaque flux (`stdout` / `stderr`), conserve chaque brouillon attaché à sa session, et une erreur de lecture de la liste reste affichée avec bouton « Réessayer ».
