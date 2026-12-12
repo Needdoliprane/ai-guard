@@ -20,6 +20,7 @@ use uuid::Uuid;
 pub(crate) mod admission;
 pub(crate) mod bootstrap;
 pub mod job;
+pub(crate) mod lease;
 mod observation;
 mod preflight;
 mod prerequisites;

@@ -46,7 +46,9 @@ kubectl --context dev apply --dry-run=server -k deploy/kubernetes/homelab/overla
 kubectl --context qa  apply --dry-run=server -k deploy/kubernetes/homelab/overlays/qa
 ```
 
-## Séparation DEV / QA
+## Séparation DEV / QA & Haute Disponibilité (HA)
 
 - Aucune donnée ni aucun secret n'est copié entre DEV et QA.
 - Créer séparément dans chaque cluster un Secret `ai-guard-jev-secret` (`jev.key`) et un Secret `ai-guard-setup-manifest` (`manifest.json` propre à l'environnement DEV ou QA), puis promouvoir en QA le **même digest `@sha256:...`** qualifié en DEV.
+- **Profil HA QA** (`overlays/qa`) : `dashboard` et `ingress` en `replicas: 2` avec `topologySpreadConstraints` (`maxSkew: 1`), `PodDisruptionBudget` (`minAvailable: 1`), `RollingUpdate` (`maxUnavailable: 0`, `maxSurge: 1`) et `preStop: sleep 5` ; `overlays/dev` reste en `replicas: 1` pour préserver la RAM DEV.
+- **Composants opt-in HA** : `components/warm-pool-controller` (`replicas: 2` actif-passif par `Lease` Kubernetes `coordination.k8s.io/v1` + `PDB`) et [`components/ha-gateway-mysql`](components/ha-gateway-mysql/README.md) (à associer à `components/durable-mysql-storage`). Contrat complet : [HA.fr.md](../../../docs/setup/kubernetes/HA.fr.md) · [HA.md](../../../docs/setup/kubernetes/HA.md).

@@ -365,9 +365,8 @@ impl Server {
                                     let valid = authorization == expected.as_deref();
                                     state.authentication_valid &= valid;
                                     let is_ssar = first == "POST /apis/authorization.k8s.io/v1/selfsubjectaccessreviews HTTP/1.1";
-                                    let status = if !valid { 401 } else if state.status != 200 { state.status }
+                                    let mut status = if !valid { 401 } else if state.status != 200 { state.status }
                                         else if is_ssar { state.ssar_status }
-                                        else if first == "POST /api/v1/namespaces/tenant-a/pods HTTP/1.1" && state.warm_pool.is_some() { 201 }
                                         else { 200 };
                                     let body = if ![200,201].contains(&status) { json!({"private":BODY_CANARY}) } else {
                                         match first {
@@ -385,7 +384,9 @@ impl Server {
                                             }
                                             _ => {
                                                 if let Some(pool) = state.warm_pool.as_mut() {
-                                                    pool.respond(first, &request_body)
+                                                    let (pool_status, pool_body) = pool.respond(first, &request_body);
+                                                    status = pool_status;
+                                                    pool_body
                                                 } else {
                                                     let workspace = state.workspace.as_mut()
                                                         .filter(|workspace| first == workspace.request_line.as_str())
