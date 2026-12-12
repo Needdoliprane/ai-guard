@@ -5,7 +5,8 @@ import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { compileFunction } from "node:vm";
 import ts from "typescript";
-import { catalogue, context, principal, resource, secondUuid, uuid } from "./human-fixtures.mjs";
+import { HumanApiClient } from "../src/human-api.ts";
+import { catalogue, context, identity, principal, resource, secondUuid, uuid } from "./human-fixtures.mjs";
 
 // Shallow render the real TSX handlers in memory. Child components are opaque.
 const source = new URL("../src/views/SessionsView.tsx", import.meta.url);
@@ -157,6 +158,50 @@ test("a successful send in B does not forget the uncertain operation in A", asyn
   assert.deepEqual(calls.map(c => c.session_id), [uuid, secondUuid, uuid]);
   assert.notEqual(calls[0].operation_id, calls[1].operation_id);
   assert.equal(calls[0].operation_id, calls[2].operation_id);
+});
+
+test("a receipt for another input epoch preserves the draft and the original POST across sessions", async () => {
+  const posts = [], replay = Promise.withResolvers();
+  const operations = catalogue({ session_message_send: ["granted", "own_and_shared", "available"] });
+  const client = new HumanApiClient("synthetic-browser-test", { onAuthentication() {}, onContextInvalidated() {} }, async (path, options) => {
+    if (path === "/api/v1/human/identity") return Response.json({ ...identity(), contexts: [{ ...context(), operations }] });
+    const request = JSON.parse(options.body);
+    posts.push(request);
+    if (posts.length === 3) await replay.promise;
+    const hash = "a".repeat(64);
+    return Response.json({
+      version: 1, operation_id: request.operation_id, session_id: request.session_id, message_id: "msg-1",
+      input_epoch: posts.length === 1 ? 0 : request.expected_input_epoch, replayed: posts.length === 3,
+      input_hash: hash, content_hash: hash, binding_fingerprint: hash, status: "queued", ack: null,
+      audit_seq: 21, audit_hash: hash,
+    });
+  });
+  try {
+    await client.identity();
+    client.selectContext("context-a");
+    const ui = await dashboard({ sessionMessageSend: request => client.sessionMessageSend(request) });
+    const edit = value => { ui.get("session-instruction-input").onChange({ target: { value } }); ui.render(); };
+    const steps = [[uuid, "Count files"], [secondUuid, "Read notes"], [uuid, "Count files"]];
+    for (const [index, [id, text]] of steps.entries()) {
+      ui.get(id).onClick();
+      ui.render(); await ui.settle();
+      assert.equal(posts.length, index);
+      edit(text);
+      ui.get("session-send-instruction-btn").onClick();
+      await ui.settle(); await ui.settle();
+      assert.equal(posts.length, index + 1);
+      assert.equal(ui.get("session-instruction-input").value, index === 1 ? "" : text);
+    }
+    assert.deepEqual(posts.map(p => p.session_id), [uuid, secondUuid, uuid]);
+    assert.equal(posts[0].expected_input_epoch, 1);
+    assert.notEqual(posts[0].operation_id, posts[1].operation_id);
+    assert.deepEqual(posts[2], posts[0]);
+    edit("Keep the next draft");
+    replay.resolve();
+    await ui.settle(); await ui.settle();
+    assert.equal(ui.get("session-instruction-input").value, "Keep the next draft");
+    assert.equal(posts.length, 3);
+  } finally { replay.resolve(); client.close(); }
 });
 
 test("lost preparation and launch replies retry the original operations including the deadline", async () => {

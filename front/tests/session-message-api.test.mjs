@@ -68,15 +68,22 @@ test("l’API humaine transmet 8192 octets nécessitant des échappements JSON e
   } finally { client.close(); }
 });
 
-test("la relecture d’un reçu retenu est un GET owned par identifiant d’opération", async () => {
+test("le GET par opération conserve le reçu initial après un changement d’époque du canal", async () => {
   const requests = [];
   const client = make(async (path, options) => {
     requests.push({ path, method: options.method });
+    if (path.endsWith("/conversation")) return Response.json({
+      version: 1, tenant_id: "tenant-a", source_id: uuid, session_id: secondUuid, input_epoch: 2,
+      provider: "codex", protocol: "codex_app_server_v1", expires_at: "2099-01-01T00:00:00Z", status: "active",
+    });
     return Response.json(isIdentity(path) ? sendIdentity() : messageReceipt({ status: "acknowledged", ack: { rpc_id: 1, turn_id: "turn-1" } }));
   });
   try {
     await ready(client);
+    assert.equal((await client.sessionConversation(secondUuid)).input_epoch, 2);
     const receipt = await client.sessionMessageReceipt(uuid);
+    assert.equal(receipt.input_epoch, 0);
+    assert.ok(requests.every(request => request.method === "GET"));
     assert.equal(receipt.operation_id, uuid); assert.equal(receipt.status, "acknowledged");
     const read = requests.find((r) => r.path.includes("/messages/"));
     assert.equal(read.path, `/api/v1/human/owned/sessions/messages/${uuid}`); assert.equal(read.method, "GET");

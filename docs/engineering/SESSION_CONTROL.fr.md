@@ -2,7 +2,7 @@
 
 Accord du mainteneur du 15 novembre 2026. **Cible à implémenter et qualifier ; aucune disponibilité annoncée.** [English version](SESSION_CONTROL.md). Ce contrat complète [identité et SSO](../sso.md), [interface](../ui.md) et le [contrat d'architecture](ARCHITECTURE_CONTRACT.md).
 
-Un reçu tronqué ou qui ne correspond pas à la demande laisse le résultat inconnu. Le client refuse ce reçu et garde l’identifiant de la consigne pour la reprise.
+Un reçu tronqué ou une divergence sur l’opération, la session ou l’époque d’entrée demandée laisse le résultat du POST inconnu. Le tableau de bord conserve le brouillon et l’identifiant pour une reprise manuelle. Une relecture par identifiant d’opération peut toujours retourner le reçu initial après un changement d’époque du canal.
 
 ## Un parcours utilisateur cohérent
 

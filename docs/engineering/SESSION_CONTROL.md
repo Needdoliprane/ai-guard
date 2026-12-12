@@ -2,7 +2,7 @@
 
 Approved by the maintainer on 15 November 2026. **Target to implement and qualify; not a statement of availability.** [French version](SESSION_CONTROL.fr.md). This contract extends [identity and SSO](../sso.md), [UI](../ui.md) and the [architecture contract](ARCHITECTURE_CONTRACT.md).
 
-A truncated or mismatched receipt leaves the outcome unknown. The client rejects that receipt and keeps the instruction’s operation ID for retry.
+A truncated receipt or a mismatch in the operation ID, session ID or requested input epoch leaves the POST outcome unknown. The dashboard keeps the draft and operation ID for a manual retry. A receipt lookup by operation ID can still return the original result after the channel advances.
 
 ## One coherent user journey
 
