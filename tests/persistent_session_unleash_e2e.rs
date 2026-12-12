@@ -90,6 +90,7 @@ struct RecordingFakeRuntime {
     internal_networks: Mutex<BTreeSet<String>>,
     exec_calls: AtomicUsize,
     snapshot_calls: AtomicUsize,
+    pause_next_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     remove_calls: AtomicUsize,
     fail_remove_remaining: AtomicUsize,
 }
@@ -157,11 +158,16 @@ impl PersistentContainerRuntime for RecordingFakeRuntime {
         _user_gid: u32,
         output_path: &Path,
     ) -> Result<(String, u64), PersistentSessionError> {
-        self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
-        fs::write(output_path, b"snapshot").unwrap();
+        let index = self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
+        let pause = self.pause_next_snapshot.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause();
+        }
+        let data = format!("snapshot-{index}");
+        fs::write(output_path, &data).unwrap();
         Ok((
-            "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
-            8,
+            format!("sha256:{:x}", Sha256::digest(data.as_bytes())),
+            data.len() as u64,
         ))
     }
     fn is_container_running(&self, container_name: &str) -> Result<bool, PersistentSessionError> {
@@ -381,6 +387,81 @@ fn persistent_session_hardening_and_zero_secret_invariants() {
             matches!(r.validate(), Err(PersistentSessionError::InvalidConfig(_))),
             "sensitive volume `{bad_vol}` must be rejected"
         );
+    }
+}
+
+#[test]
+fn overlapping_snapshots_keep_both_generations_and_latest_activity_after_reopen() {
+    let dir = private_tempdir("ps-overlap-");
+    let runtime = Arc::new(RecordingFakeRuntime::default());
+    let open =
+        || PersistentSessionManager::open(dir.path(), runtime.clone(), Default::default()).unwrap();
+    let slow = open();
+    let now = 1_700_000_000_000;
+    let request = serde_json::from_value(json!({
+        "tenant_id": "tenant-a", "owner_principal_id": "alice", "image_ref": "agentsandbox-worker:local"
+    })).unwrap();
+    let id = slow.create_session(request, now).unwrap().session_id;
+    let fast = open();
+    let (started, ready) = std::sync::mpsc::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let limit = Duration::from_secs(5);
+    *runtime.pause_next_snapshot.lock().unwrap() = Some(Box::new(move || {
+        started.send(()).unwrap();
+        paused.recv_timeout(limit).unwrap();
+    }));
+    let (early, late) = std::thread::scope(|scope| {
+        let pending = scope.spawn(|| slow.checkpoint_session(id, "tenant-a", "alice", now + 10));
+        ready.recv_timeout(limit).unwrap();
+        let early = fast
+            .checkpoint_session(id, "tenant-a", "alice", now + 20)
+            .unwrap();
+        resume.send(()).unwrap();
+        (early, pending.join().unwrap().unwrap())
+    });
+    // Re-registering the same archive must roll back both the counter and the activity update.
+    let mut duplicate = late.clone();
+    duplicate.created_at_ms = now + 25;
+    assert!(
+        slow.store()
+            .record_checkpoint_completed(&duplicate, "alice")
+            .is_err()
+    );
+    drop((slow, fast));
+    let reopened = open();
+    let record = reopened
+        .get_session_status(id, "tenant-a", "alice", now + 30)
+        .unwrap();
+    assert_eq!(
+        (
+            early.generation,
+            late.generation,
+            record.checkpoint_count,
+            record.last_activity_at_ms,
+            early.archive_path != late.archive_path
+        ),
+        (1, 2, 2, now + 20, true)
+    );
+    assert_eq!(fs::read(early.archive_path).unwrap(), b"snapshot-1");
+    assert_eq!(fs::read(late.archive_path).unwrap(), b"snapshot-0");
+    let events = reopened
+        .store()
+        .list_audit_events_for_tenant("tenant-a")
+        .unwrap();
+    for (checkpoint, generation) in [(early.checkpoint_id, 1), (late.checkpoint_id, 2)] {
+        let key = format!("checkpoint_id={checkpoint}");
+        let request = events
+            .iter()
+            .find(|e| e.event_kind == "checkpoint_requested" && e.detail == key)
+            .unwrap();
+        let result = events
+            .iter()
+            .find(|e| {
+                e.event_kind == "checkpoint_completed"
+                    && e.detail.starts_with(&format!("{key} gen={generation} "))
+            })
+            .unwrap();
+        assert!(request.seq < result.seq);
     }
 }
 

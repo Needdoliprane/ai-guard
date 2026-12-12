@@ -1209,14 +1209,13 @@ impl PersistentSessionManager {
         }
 
         let checkpoint_id = Uuid::new_v4();
-        let generation = rec.checkpoint_count.saturating_add(1);
 
         // Audit-BEFORE-effect: persist durable `checkpoint_requested` BEFORE reading `/workspace`.
         self.store.record_checkpoint_requested(
             &rec.tenant_id,
             session_id,
             caller_principal_id,
-            generation,
+            checkpoint_id,
             now_ms,
         )?;
 
@@ -1225,8 +1224,7 @@ impl PersistentSessionManager {
             short_sha256_hex(rec.tenant_id.as_bytes())
         ));
         ensure_private_dir(&tenant_ckpt_dir)?;
-        let archive_path =
-            tenant_ckpt_dir.join(format!("ckpt-{}-{generation}.tar.gz", session_id.simple()));
+        let archive_path = tenant_ckpt_dir.join(format!("ckpt-{checkpoint_id}.tar.gz"));
 
         let (sha256, size_bytes) = self.runtime.snapshot_workspace(
             &rec.container_name,
@@ -1235,23 +1233,26 @@ impl PersistentSessionManager {
             &archive_path,
         )?;
 
-        let ckpt = PersistentSessionCheckpointV1 {
+        let mut ckpt = PersistentSessionCheckpointV1 {
             checkpoint_id,
             session_id,
             tenant_id: rec.tenant_id,
-            generation,
+            generation: 0, // Assigned atomically when SQLite registers the archive.
             archive_path: archive_path.to_string_lossy().into_owned(),
             sha256,
             size_bytes,
             created_at_ms: now_ms,
         };
-        if let Err(err) = self
+        ckpt.generation = match self
             .store
             .record_checkpoint_completed(&ckpt, caller_principal_id)
         {
-            let _ = std::fs::remove_file(&archive_path);
-            return Err(err);
-        }
+            Ok(generation) => generation,
+            Err(err) => {
+                let _ = std::fs::remove_file(&archive_path);
+                return Err(err);
+            }
+        };
         Ok(ckpt)
     }
 

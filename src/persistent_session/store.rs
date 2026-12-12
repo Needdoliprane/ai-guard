@@ -322,20 +322,21 @@ impl PersistentSessionStore {
         tenant_id: &str,
         session_id: Uuid,
         actor_id: &str,
-        generation: u64,
+        checkpoint_id: Uuid,
         now_ms: i64,
     ) -> Result<(), PersistentSessionError> {
         let tenant_store = self
             .open_existing_tenant(tenant_id)?
             .ok_or(PersistentSessionError::NotFound(session_id))?;
-        tenant_store.record_checkpoint_requested(session_id, actor_id, generation, now_ms)
+        tenant_store.record_checkpoint_requested(session_id, actor_id, checkpoint_id, now_ms)
     }
 
+    /// Assign and return the generation in commit order, independent of capture start time.
     pub fn record_checkpoint_completed(
         &self,
         ckpt: &PersistentSessionCheckpointV1,
         actor_id: &str,
-    ) -> Result<(), PersistentSessionError> {
+    ) -> Result<u64, PersistentSessionError> {
         let tenant_store = self
             .open_existing_tenant(&ckpt.tenant_id)?
             .ok_or(PersistentSessionError::NotFound(ckpt.session_id))?;
@@ -766,7 +767,7 @@ impl TenantPersistentSessionStore {
         &self,
         session_id: Uuid,
         actor_id: &str,
-        generation: u64,
+        checkpoint_id: Uuid,
         now_ms: i64,
     ) -> Result<(), PersistentSessionError> {
         let mut conn = self
@@ -782,7 +783,7 @@ impl TenantPersistentSessionStore {
             &self.tenant_id,
             actor_id,
             "checkpoint_requested",
-            &format!("gen={generation}"),
+            &format!("checkpoint_id={checkpoint_id}"),
             now_ms,
         )?;
         tx.commit()
@@ -794,13 +795,28 @@ impl TenantPersistentSessionStore {
         &self,
         ckpt: &PersistentSessionCheckpointV1,
         actor_id: &str,
-    ) -> Result<(), PersistentSessionError> {
+    ) -> Result<u64, PersistentSessionError> {
         let mut conn = self
             .conn
             .lock()
             .map_err(|_| PersistentSessionError::Store("lock poisoned".into()))?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
+        let generation: i64 = tx
+            .query_row(
+                "UPDATE persistent_sessions
+                 SET checkpoint_count = checkpoint_count + 1,
+                     last_activity_at_ms = MAX(last_activity_at_ms, ?1)
+                 WHERE session_id = ?2 AND tenant_id = ?3 AND checkpoint_count >= 0
+                 RETURNING checkpoint_count",
+                params![
+                    ckpt.created_at_ms,
+                    ckpt.session_id.to_string(),
+                    &self.tenant_id,
+                ],
+                |row| row.get(0),
+            )
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
         tx.execute(
             "INSERT INTO persistent_session_checkpoints (
@@ -810,23 +826,11 @@ impl TenantPersistentSessionStore {
                 ckpt.checkpoint_id.to_string(),
                 ckpt.session_id.to_string(),
                 &self.tenant_id,
-                ckpt.generation as i64,
+                generation,
                 &ckpt.archive_path,
                 &ckpt.sha256,
                 ckpt.size_bytes as i64,
                 ckpt.created_at_ms,
-            ],
-        )
-        .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
-        tx.execute(
-            "UPDATE persistent_sessions
-             SET checkpoint_count = ?1, last_activity_at_ms = MAX(last_activity_at_ms, ?2)
-             WHERE session_id = ?3 AND tenant_id = ?4",
-            params![
-                ckpt.generation as i64,
-                ckpt.created_at_ms,
-                ckpt.session_id.to_string(),
-                &self.tenant_id,
             ],
         )
         .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
@@ -837,14 +841,14 @@ impl TenantPersistentSessionStore {
             actor_id,
             "checkpoint_completed",
             &format!(
-                "gen={} sha256={} bytes={}",
-                ckpt.generation, ckpt.sha256, ckpt.size_bytes
+                "checkpoint_id={} gen={generation} sha256={} bytes={}",
+                ckpt.checkpoint_id, ckpt.sha256, ckpt.size_bytes
             ),
             ckpt.created_at_ms,
         )?;
         tx.commit()
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
-        Ok(())
+        Ok(generation as u64)
     }
 
     fn transition_active_state(

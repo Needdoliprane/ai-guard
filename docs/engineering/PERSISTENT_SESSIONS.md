@@ -12,6 +12,12 @@ SQLite conserve la date d’activité la plus récente. Une commande qui se term
 
 SQLite keeps the latest activity timestamp. A late command completion cannot shorten the idle timeout. The absolute lifetime is unchanged.
 
+### Captures concurrentes / Concurrent checkpoints
+
+Chaque capture écrit dans `ckpt-<checkpoint_id>.tar.gz`. Le même identifiant relie la demande au résultat dans le journal. `created_at_ms` date la demande. SQLite attribue les générations dans l’ordre d’enregistrement des archives, même si les captures se terminent dans l’ordre inverse.
+
+Each checkpoint writes to `ckpt-<checkpoint_id>.tar.gz`. The same ID links the request to its result in the tenant’s SQLite audit log. `created_at_ms` records the request time. SQLite assigns generations in registration order, even when snapshots finish in reverse order.
+
 ## 2. Invariants de sécurité non négociables (fail-closed)
 
 | Invariant | Mécanisme appliqué |
@@ -23,7 +29,7 @@ SQLite keeps the latest activity timestamp. A late command completion cannot sho
 | **Réseau & Egress** | `--network=none` par défaut. En mode `controlled_internal`, rattachement exclusif à un réseau interne isolé (refus de `host`, `bridge`, `default`, `slirp4netns`, `pasta`) + volume CA public `:ro` + proxy Egress Control Plane (`connect-permits`). |
 | **Quotas & Expiration** | Quotas par tenant contrôlés atomiquement en transaction SQLite (`max_active_sessions`, `max_total_memory_mb`, `max_total_cpus_millicores`). TTL absolu (`60s..=7j`) et `idle_timeout_secs` (`30s..=24h`) appliqués à chaque opération et par `reap`. |
 | **Kill-switch instantané** | `PersistentSessionManager::spawn_kill_switch_watcher` s'abonne en temps réel à `KillSwitchCoordinator::subscribe()` (et `handle_kill_switch_record` agit en synchrone). Toute révocation GuardPort `/v1/revocations` (tenant, mission ou sujet) marque la session `revoked` en SQLite et exécute immédiatement `docker rm -f` / `podman rm -f`. |
-| **Audit durable chaîné** | Registre SQLite `persistent_sessions.sqlite` (`0600`, `WAL`, `synchronous=FULL`, `O_NOFOLLOW`) avec chaîne SHA-256 vérifiée à l'ouverture (`verify_audit_chain`). |
+| **Audit durable chaîné** | Un registre SQLite par tenant sous `tenants/tenant-<empreinte>.sqlite` (`0600`, `WAL`, `synchronous=FULL`, `O_NOFOLLOW`) avec chaîne SHA-256 vérifiée à l'ouverture (`verify_audit_chain`). |
 
 ## 3. Commandes CLI (`agentsandbox persistent-session`)
 
