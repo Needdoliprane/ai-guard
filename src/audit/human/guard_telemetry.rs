@@ -313,12 +313,10 @@ fn session_permitted_for_scope(
     }
 }
 
-fn protocol_for_port(port: u16) -> &'static str {
-    match port {
-        443 => "https",
-        80 => "http",
-        _ => "tcp",
-    }
+/// Mediated egress rules govern opaque TCP CONNECT tunnels (`EGRESS_CONTROL.md`).
+/// Never infer TLS/HTTPS inspection solely from destination port 443 (`CDX-GUARD-020`).
+fn protocol_for_port(_port: u16) -> &'static str {
+    "tcp"
 }
 
 impl Store {
@@ -1046,7 +1044,7 @@ impl Store {
 
                     let parsed: StoredWirePolicyView = serde_json::from_str(&policy_json)?;
                     let status = if state == "revoke_requested" {
-                        "revoked"
+                        "revoke_requested"
                     } else if parsed.expires_at_ms <= now_ms {
                         "expired"
                     } else {

@@ -318,14 +318,13 @@ jobs:
             exit 1
           fi
 
-      - name: Push attested linux/amd64 control image to GHCR (SLSA provenance max + SPDX SBOM)
+      - name: Push attested linux/amd64 control image to GHCR (untagged candidate by digest, CDX-GUARD-015)
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: images/control.Dockerfile
           platforms: linux/amd64
-          push: true
           provenance: mode=max
           sbom: true
           cache-from: type=gha,scope=ai-guard-control
@@ -338,9 +337,9 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
             org.opencontainers.image.licenses=Apache-2.0
-          tags: ${{ steps.meta.outputs.image_ref }}
+          outputs: type=image,name=${{ steps.meta.outputs.image_repo }},push=true,push-by-digest=true,name-canonical=true
 
-      - name: Verify GHCR attestations and anti-TOCTOU config digest parity
+      - name: Verify candidate attestations, SLSA provenance & config parity before tagging GHCR (CDX-GUARD-015/017)
         id: verify_ghcr
         env:
           IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
@@ -353,6 +352,8 @@ jobs:
           test -n "${INDEX_DIGEST}"
           scanned_image_id=$(docker image inspect --format '{{.Id}}' "${IMAGE_REF}")
           repo_digest="${IMAGE_REPO}@${INDEX_DIGEST}"
+          expected_builder="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}"
+          expected_source="https://github.com/${GITHUB_REPOSITORY}"
           index_json=$(docker buildx imagetools inspect --raw "${repo_digest}")
           amd64_manifest_digest=$(printf '%s' "$index_json" | jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest] | if length == 1 then .[0] else error("expected exactly 1 linux/amd64 manifest") end')
           attestation_digest=$(printf '%s' "$index_json" | jq -er --arg d "$amd64_manifest_digest" '[.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest" and .annotations["vnd.docker.reference.digest"] == $d) | .digest] | if length == 1 then .[0] else error("expected exactly 1 attestation-manifest for linux/amd64") end')
@@ -362,24 +363,50 @@ jobs:
             | [.layers[] | select(.mediaType == "application/vnd.in-toto+json" and .annotations["in-toto.io/predicate-type"] == "https://spdx.dev/Document") | .annotations["in-toto.io/predicate-type"]]
             | if length >= 1 then .[0] else error("missing SPDX SBOM layer") end
           ')
-          slsa_predicate_type=$(printf '%s' "$att_json" | jq -er '
-            [.layers[] | select(.mediaType == "application/vnd.in-toto+json" and ((.annotations["in-toto.io/predicate-type"] // "") | startswith("https://slsa.dev/provenance/"))) | .annotations["in-toto.io/predicate-type"]]
+          slsa_predicate_type=$(printf '%s' "$att_json" | jq -er --arg d "$amd64_manifest_digest" '
+            select(.subject.digest == $d)
+            | [.layers[] | select(.mediaType == "application/vnd.in-toto+json" and ((.annotations["in-toto.io/predicate-type"] // "") | startswith("https://slsa.dev/provenance/"))) | .annotations["in-toto.io/predicate-type"]]
             | if length >= 1 then .[0] else error("missing SLSA provenance layer") end
           ')
-          # AUD-GUARD-011: Strictly verify structured SLSA provenance fields (never `tostring | contains`)
-          # and SPDX SBOM metadata directly from the published OCI index.
+          # AUD-GUARD-011 & CDX-GUARD-017: Strictly verify structured SLSA provenance
+          # (buildType, builder.id, repository, source, revision) and SPDX SBOM before
+          # any public tag is created.
           prov_json=$(docker buildx imagetools inspect "${repo_digest}" --format '{{json .Provenance}}')
-          slsa_build_type=$(printf '%s' "$prov_json" | jq -er --arg sha "$GITHUB_SHA" '
+          slsa_build_type=$(printf '%s' "$prov_json" | jq -er \
+            --arg sha "$GITHUB_SHA" \
+            --arg repo "$GITHUB_REPOSITORY" \
+            --arg source "$expected_source" \
+            --arg builder "$expected_builder" '
             (if type == "object" and has("linux/amd64") then .["linux/amd64"] else . end)
             | (if type == "object" and has("SLSA") then .SLSA else . end) as $p
             | ($p.buildType // $p.buildDefinition.buildType // "") as $bt
-            | ($p.metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs.revision // null) as $vcs_rev
-            | ([($p.buildDefinition.resolvedDependencies // [])[] | (.digest.gitCommit // .digest.sha1 // empty)] | map(select(. == $sha)) | length > 0) as $slsa_v1_sha
-            | (($p.invocation.parameters.args["build-arg:AI_GUARD_BUILD_REVISION"] // "") == $sha and ($p.invocation.parameters.args["label:org.opencontainers.image.revision"] // "") == $sha) as $bk_args_sha
-            | if ($bt | startswith("https://")) | not then error("SLSA provenance missing structured buildType URL")
-              elif ($vcs_rev != null and $vcs_rev != $sha) then error("SLSA provenance vcs.revision does not match GITHUB_SHA")
-              elif ($vcs_rev == $sha or $slsa_v1_sha or $bk_args_sha) then $bt
-              else error("SLSA provenance does not attest GITHUB_SHA in structured revision fields")
+            | ($p.runDetails.builder.id // $p.builder.id // "") as $bid
+            | ($p.buildDefinition.internalParameters.github_repository // null) as $gh_repo
+            | ($p.buildDefinition.externalParameters.request.root.request.args["vcs:source"]
+                // $p.metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs.source
+                // null) as $vcs_src
+            | ($p.metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs.revision
+                // $p.buildDefinition.externalParameters.request.root.request.args["vcs:revision"]
+                // $p.buildDefinition.internalParameters.github_workflow_sha
+                // null) as $vcs_rev
+            | ($p.buildDefinition.internalParameters.github_workflow_sha // null) as $wf_sha
+            | if (($bt != "https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md")
+                  and ($bt != "https://mobyproject.org/buildkit@v1")
+                  and (($bt | startswith("https://slsa.dev/provenance/")) | not))
+              then error("SLSA provenance missing structured buildType URL")
+              elif ($bid != $builder)
+              then error("SLSA provenance builder.id does not match current GitHub Actions run")
+              elif ($gh_repo != $repo and $vcs_src != $source)
+              then error("SLSA provenance repository/source does not match GITHUB_REPOSITORY")
+              elif ($gh_repo != null and $gh_repo != $repo)
+              then error("SLSA provenance github_repository does not match GITHUB_REPOSITORY")
+              elif ($vcs_src != null and $vcs_src != $source)
+              then error("SLSA provenance vcs:source does not match GITHUB_REPOSITORY")
+              elif ($vcs_rev != $sha)
+              then error("SLSA provenance vcs.revision does not match GITHUB_SHA")
+              elif ($wf_sha != null and $wf_sha != $sha)
+              then error("SLSA provenance github_workflow_sha does not match GITHUB_SHA")
+              else $bt
               end
           ')
           sbom_json=$(docker buildx imagetools inspect "${repo_digest}" --format '{{json .SBOM}}')
@@ -400,11 +427,33 @@ jobs:
             echo "ERROR: pushed linux/amd64 config digest ($pushed_config_digest) differs from CVE-scanned local image ($scanned_image_id)" >&2
             exit 1
           fi
+          # CDX-GUARD-015: Promote the verified candidate digest to the immutable GHCR tag
+          # ONLY after all attestation, provenance, and config-parity checks have passed.
+          ghcr_err=$(mktemp "$RUNNER_TEMP/ghcr-promote-err.XXXXXX")
+          set +e
+          existing_ghcr=$(docker buildx imagetools inspect "${IMAGE_REF}" --format '{{.Manifest.Digest}}' 2>"$ghcr_err")
+          ghcr_rc=$?
+          set -e
+          if [[ "$ghcr_rc" -eq 0 ]]; then
+            if [[ -n "${existing_ghcr}" && "${existing_ghcr}" != "${INDEX_DIGEST}" ]]; then
+              rm -f "$ghcr_err"
+              echo "ERROR: immutable GHCR tag ${IMAGE_REF} already points to ${existing_ghcr} != ${INDEX_DIGEST}; refusing overwrite." >&2
+              exit 1
+            fi
+          elif ! grep -Eiq 'not found|manifest unknown|NAME_UNKNOWN|404' "$ghcr_err"; then
+            echo "ERROR: GHCR tag promotion check failed closed (rc=${ghcr_rc}):" >&2
+            cat "$ghcr_err" >&2
+            rm -f "$ghcr_err"
+            exit 1
+          fi
+          rm -f "$ghcr_err"
+          docker buildx imagetools create --tag "${IMAGE_REF}" "${repo_digest}"
           {
             printf 'amd64_manifest_digest=%s\n' "$amd64_manifest_digest"
             printf 'attestation_digest=%s\n' "$attestation_digest"
             printf 'slsa_predicate_type=%s\n' "$slsa_predicate_type"
             printf 'slsa_build_type=%s\n' "$slsa_build_type"
+            printf 'slsa_builder_id=%s\n' "$expected_builder"
             printf 'spdx_predicate_type=%s\n' "$spdx_predicate_type"
             printf 'spdx_version=%s\n' "$spdx_version"
             printf 'spdx_package_count=%s\n' "$spdx_package_count"
@@ -416,6 +465,9 @@ jobs:
             printf 'platform=linux/amd64\n'
             printf 'provenance_predicate=%s\n' "$slsa_predicate_type"
             printf 'provenance_build_type=%s\n' "$slsa_build_type"
+            printf 'provenance_builder_id=%s\n' "$expected_builder"
+            printf 'provenance_repository=%s\n' "$GITHUB_REPOSITORY"
+            printf 'verified_before_tag=true\n'
             printf 'sbom_predicate=%s\n' "$spdx_predicate_type"
             printf 'sbom_spdx_version=%s\n' "$spdx_version"
             printf 'sbom_spdx_packages=%s\n' "$spdx_package_count"
@@ -488,8 +540,6 @@ jobs:
           fi
           rm -f "$dh_err"
 
-          docker buildx imagetools create --tag "${DOCKERHUB_REF}" "${IMAGE_REPO}@${INDEX_DIGEST}"
-
           anon_cfg=$(mktemp -d "$RUNNER_TEMP/docker-anon-cfg.XXXXXX")
           scout_cfg=$(mktemp -d "$RUNNER_TEMP/docker-scout-post-cfg.XXXXXX")
           chmod 0700 "$anon_cfg" "$scout_cfg"
@@ -497,6 +547,25 @@ jobs:
           if [[ -d "${HOME}/.docker/cli-plugins" ]]; then
             ln -s "${HOME}/.docker/cli-plugins" "$anon_cfg/cli-plugins"
           fi
+
+          # CDX-GUARD-015: Run the Docker Scout registry CVE gate on the verified GHCR
+          # digest BEFORE creating any public Docker Hub tag.
+          scout_user="${DOCKER_SCOUT_HUB_USER:-$DOCKERHUB_USERNAME}"
+          scout_token="${DOCKER_SCOUT_HUB_PASSWORD:-$DOCKERHUB_TOKEN}"
+          ln -s "$RUNNER_TEMP/scout-cli-plugins" "$scout_cfg/cli-plugins"
+          cp "${HOME}/.docker/config.json" "$scout_cfg/config.json" 2>/dev/null || true
+          chmod 0600 "$scout_cfg/config.json" 2>/dev/null || true
+          DOCKER_CONFIG="$scout_cfg" \
+            DOCKER_SCOUT_HUB_USER="$scout_user" \
+            DOCKER_SCOUT_HUB_PASSWORD="$scout_token" \
+            docker scout cves \
+              --platform linux/amd64 \
+              --only-severity critical,high \
+              --only-fixed \
+              --exit-code \
+              "${IMAGE_REPO}@${INDEX_DIGEST}"
+
+          docker buildx imagetools create --tag "${DOCKERHUB_REF}" "${IMAGE_REPO}@${INDEX_DIGEST}"
 
           dh_sha=$(DOCKER_CONFIG="$anon_cfg" docker buildx imagetools inspect "${DOCKERHUB_REF}" --format '{{.Manifest.Digest}}')
           if [[ "$dh_sha" != "$INDEX_DIGEST" ]]; then
@@ -522,9 +591,6 @@ jobs:
           }
 
           PINNED_REF="${DOCKERHUB_REF}@${dh_sha}"
-          scout_user="${DOCKER_SCOUT_HUB_USER:-$DOCKERHUB_USERNAME}"
-          scout_token="${DOCKER_SCOUT_HUB_PASSWORD:-$DOCKERHUB_TOKEN}"
-          ln -s "$RUNNER_TEMP/scout-cli-plugins" "$scout_cfg/cli-plugins"
           DOCKER_CONFIG="$scout_cfg" \
             DOCKER_SCOUT_HUB_USER="$scout_user" \
             DOCKER_SCOUT_HUB_PASSWORD="$scout_token" \

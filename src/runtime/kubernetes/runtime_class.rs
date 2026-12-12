@@ -148,39 +148,168 @@ pub(crate) fn parse_deny_all_egress_network_policy(
             KubernetesError::InvalidResponse,
         ));
     };
-    let qualified = items.iter().any(|item| {
+    // CDX-GUARD-007: Kubernetes NetworkPolicies are additive. Verify BOTH that at least
+    // one active policy explicitly denies egress for `j05` pods AND that NO other active
+    // Egress policy in the namespace that may match `j05` pods opens any egress rule.
+    let mut has_deny_all_policy = false;
+    for item in items {
         if item.pointer("/metadata/namespace").and_then(Value::as_str) != Some(namespace) {
-            return false;
+            continue;
         }
         if item
             .pointer("/metadata/deletionTimestamp")
             .is_some_and(|ts| !ts.is_null())
         {
-            return false;
+            continue;
         }
-        let has_egress_type = item
-            .pointer("/spec/policyTypes")
-            .and_then(Value::as_array)
+        let policy_types = item.pointer("/spec/policyTypes").and_then(Value::as_array);
+        let explicit_egress_type = policy_types
             .is_some_and(|types| types.iter().any(|entry| entry.as_str() == Some("Egress")));
-        if !has_egress_type {
-            return false;
+        let policy_types_omitted = policy_types.is_none_or(Vec::is_empty);
+        let has_egress_field = item.pointer("/spec/egress").is_some_and(|v| !v.is_null());
+        let applies_to_egress = explicit_egress_type || (policy_types_omitted && has_egress_field);
+        if !applies_to_egress {
+            continue;
         }
         let egress_empty = match item.pointer("/spec/egress") {
             None | Some(Value::Null) => true,
             Some(Value::Array(rules)) => rules.is_empty(),
             _ => false,
         };
-        if !egress_empty {
-            return false;
+        let selector = item.pointer("/spec/podSelector");
+        let covers_j05 = pod_selector_covers_j05(selector);
+        let may_match_j05 = covers_j05 || pod_selector_may_match_j05(selector);
+        if may_match_j05 && !egress_empty {
+            return Err(RuntimeClassCheckFailure::NotQualified(format!(
+                "namespace {namespace} has an additive NetworkPolicy allowing egress on j05 pods"
+            )));
         }
-        pod_selector_covers_j05(item.pointer("/spec/podSelector"))
-    });
-    if !qualified {
+        if explicit_egress_type && covers_j05 && egress_empty {
+            has_deny_all_policy = true;
+        }
+    }
+    if !has_deny_all_policy {
         return Err(RuntimeClassCheckFailure::NotQualified(format!(
             "namespace {namespace} lacks a deny-all egress NetworkPolicy selecting j05 pods"
         )));
     }
     Ok(())
+}
+
+fn j05_pod_label(key: &str) -> WorkerV2PodLabel<'static> {
+    match key {
+        "app.kubernetes.io/managed-by" => WorkerV2PodLabel::Exact("ai-guard"),
+        "ai-guard.ovpt.io/profile" => WorkerV2PodLabel::Exact("j05"),
+        "ai-guard.ovpt.io/execution-mode" => WorkerV2PodLabel::OneOf(&["initial", "resume"]),
+        "job-name"
+        | "batch.kubernetes.io/job-name"
+        | "controller-uid"
+        | "batch.kubernetes.io/controller-uid"
+        | "ai-guard.ovpt.io/mission-id" => WorkerV2PodLabel::DynamicPresent,
+        "ai-guard.ovpt.io/resumed-from-operation-id" => WorkerV2PodLabel::DynamicOptional,
+        _ => WorkerV2PodLabel::Absent,
+    }
+}
+
+fn pod_selector_may_match_j05(selector: Option<&Value>) -> bool {
+    let Some(obj) = selector.and_then(Value::as_object) else {
+        return true;
+    };
+    if let Some(raw_labels) = obj.get("matchLabels")
+        && !raw_labels.is_null()
+    {
+        let Some(labels) = raw_labels.as_object() else {
+            return true;
+        };
+        for (key, val) in labels {
+            let Some(val_str) = val.as_str() else {
+                return true;
+            };
+            match j05_pod_label(key) {
+                WorkerV2PodLabel::Exact(expected) if val_str != expected => return false,
+                WorkerV2PodLabel::OneOf(opts) if !opts.contains(&val_str) => return false,
+                WorkerV2PodLabel::Absent => return false,
+                WorkerV2PodLabel::Exact(_)
+                | WorkerV2PodLabel::OneOf(_)
+                | WorkerV2PodLabel::DynamicPresent
+                | WorkerV2PodLabel::DynamicOptional => {}
+            }
+        }
+    }
+    if let Some(raw_exprs) = obj.get("matchExpressions")
+        && !raw_exprs.is_null()
+    {
+        let Some(exprs) = raw_exprs.as_array() else {
+            return true;
+        };
+        for expr in exprs {
+            let Some(expr_obj) = expr.as_object() else {
+                return true;
+            };
+            let Some(key) = expr_obj.get("key").and_then(Value::as_str) else {
+                return true;
+            };
+            let Some(operator) = expr_obj.get("operator").and_then(Value::as_str) else {
+                return true;
+            };
+            let values: Option<Vec<&str>> = match expr_obj.get("values") {
+                None | Some(Value::Null) => Some(Vec::new()),
+                Some(Value::Array(arr)) => arr.iter().map(Value::as_str).collect(),
+                _ => None,
+            };
+            let Some(values) = values else {
+                return true;
+            };
+            let label_kind = j05_pod_label(key);
+            match operator {
+                "In" => match label_kind {
+                    WorkerV2PodLabel::Exact(expected) if !values.contains(&expected) => {
+                        return false;
+                    }
+                    WorkerV2PodLabel::OneOf(opts)
+                        if !opts.iter().any(|opt| values.contains(opt)) =>
+                    {
+                        return false;
+                    }
+                    WorkerV2PodLabel::DynamicPresent | WorkerV2PodLabel::DynamicOptional
+                        if values.is_empty() =>
+                    {
+                        return false;
+                    }
+                    WorkerV2PodLabel::Absent => return false,
+                    _ => {}
+                },
+                "NotIn" => match label_kind {
+                    WorkerV2PodLabel::Exact(expected) if values.contains(&expected) => {
+                        return false;
+                    }
+                    WorkerV2PodLabel::OneOf(opts)
+                        if opts.iter().all(|opt| values.contains(opt)) =>
+                    {
+                        return false;
+                    }
+                    _ => {}
+                },
+                "Exists" => {
+                    if matches!(label_kind, WorkerV2PodLabel::Absent) {
+                        return false;
+                    }
+                }
+                "DoesNotExist" => {
+                    if matches!(
+                        label_kind,
+                        WorkerV2PodLabel::Exact(_)
+                            | WorkerV2PodLabel::OneOf(_)
+                            | WorkerV2PodLabel::DynamicPresent
+                    ) {
+                        return false;
+                    }
+                }
+                _ => return true,
+            }
+        }
+    }
+    true
 }
 
 fn pod_selector_covers_j05(selector: Option<&Value>) -> bool {
@@ -1106,5 +1235,67 @@ mod tests {
         for bad in ["", "runc", "crun", "unconfined", "kata-runc", "RUNSC"] {
             assert!(!is_qualified_kernel_isolation_handler(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn cdx_guard_007_j05_refuses_additive_egress_policy() {
+        let with_additive_egress = json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicyList",
+            "items": [
+                {
+                    "metadata": { "name": "deny-all-j05", "namespace": "aifm-recette" },
+                    "spec": {
+                        "podSelector": { "matchLabels": { "ai-guard.ovpt.io/profile": "j05" } },
+                        "policyTypes": ["Egress"],
+                        "egress": []
+                    }
+                },
+                {
+                    "metadata": { "name": "allow-dns-all", "namespace": "aifm-recette" },
+                    "spec": {
+                        "podSelector": {},
+                        "policyTypes": ["Egress"],
+                        "egress": [{
+                            "to": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kube-system" } } }],
+                            "ports": [{ "protocol": "UDP", "port": 53 }]
+                        }]
+                    }
+                }
+            ]
+        });
+        assert!(
+            matches!(
+                parse_deny_all_egress_network_policy("aifm-recette", &with_additive_egress),
+                Err(RuntimeClassCheckFailure::NotQualified(_))
+            ),
+            "CDX-GUARD-007: additive Egress NetworkPolicy selecting j05 MUST be rejected"
+        );
+
+        let unrelated_egress_only = json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicyList",
+            "items": [
+                {
+                    "metadata": { "name": "deny-all-j05", "namespace": "aifm-recette" },
+                    "spec": {
+                        "podSelector": { "matchLabels": { "ai-guard.ovpt.io/profile": "j05" } },
+                        "policyTypes": ["Egress"],
+                        "egress": []
+                    }
+                },
+                {
+                    "metadata": { "name": "allow-unrelated-app", "namespace": "aifm-recette" },
+                    "spec": {
+                        "podSelector": { "matchLabels": { "app": "metrics-scraper" } },
+                        "policyTypes": ["Egress"],
+                        "egress": [{}]
+                    }
+                }
+            ]
+        });
+        assert!(
+            parse_deny_all_egress_network_policy("aifm-recette", &unrelated_egress_only).is_ok()
+        );
     }
 }

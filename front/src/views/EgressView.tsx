@@ -221,7 +221,9 @@ export function EgressView({
         expected_epoch: inspection.head.epoch,
       });
       toast.success(
-        locale === "fr" ? "Règle d’accès réseau révoquée et auditée." : "Network access rule revoked and audited.",
+        locale === "fr"
+          ? "Demande de révocation enregistrée et auditée (application en cours)."
+          : "Revocation request recorded and audited (enforcement pending).",
       );
       setRevokeTarget(null);
       await load();
@@ -460,9 +462,11 @@ export function EgressView({
                           tone={
                             policy.status === "active"
                               ? "emerald"
-                              : policy.status === "revoked"
-                                ? "rose"
-                                : "neutral"
+                              : policy.status === "revoke_requested"
+                                ? "amber"
+                                : policy.status === "revoked"
+                                  ? "rose"
+                                  : "neutral"
                           }
                           dot
                         >
@@ -631,9 +635,11 @@ export function EgressView({
                 decisionTone:
                   inspectPolicy.status === "active"
                     ? "emerald"
-                    : inspectPolicy.status === "revoked"
-                      ? "rose"
-                      : "neutral",
+                    : inspectPolicy.status === "revoke_requested"
+                      ? "amber"
+                      : inspectPolicy.status === "revoked"
+                        ? "rose"
+                        : "neutral",
                 reason:
                   locale === "fr"
                     ? "Politique de refus par défaut avec autorisations explicites bornées dans le temps."

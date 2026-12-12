@@ -64,7 +64,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     io::Read as _,
     path::{Path, PathBuf},
@@ -191,6 +191,88 @@ impl AifmServerEgressPolicyV1 {
     }
 }
 
+/// CDX-GUARD-002: Explicit runtime backend configuration for Mode 2 persistent
+/// Unleash workspaces, wired directly from `--aifm-config` on `agentsandbox gateway`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PersistentWorkspaceBackendConfigV1 {
+    Docker {
+        #[serde(default = "default_docker_program")]
+        program: PathBuf,
+        internal_network: String,
+        #[serde(default)]
+        key_dir: Option<PathBuf>,
+        #[serde(default)]
+        guard_creds_volume: Option<String>,
+    },
+    Kubernetes {
+        #[serde(default = "default_kubectl_program")]
+        kubectl_program: PathBuf,
+        #[serde(default)]
+        kube_context: Option<String>,
+        namespace: String,
+        storage_class_name: String,
+        service_account_name: String,
+        runtime_class_name: String,
+        #[serde(default)]
+        mtls_secret_name: Option<String>,
+    },
+}
+
+fn default_docker_program() -> PathBuf {
+    PathBuf::from("docker")
+}
+
+fn default_kubectl_program() -> PathBuf {
+    PathBuf::from("kubectl")
+}
+
+impl PersistentWorkspaceBackendConfigV1 {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Docker {
+                program,
+                internal_network,
+                ..
+            } => {
+                ensure!(
+                    !program.as_os_str().is_empty(),
+                    "persistent_workspaces docker program must be non-empty"
+                );
+                ensure!(
+                    !internal_network.trim().is_empty() && internal_network.len() <= 128,
+                    "persistent_workspaces internal_network must be 1..=128 chars"
+                );
+            }
+            Self::Kubernetes {
+                kubectl_program,
+                namespace,
+                storage_class_name,
+                service_account_name,
+                runtime_class_name,
+                ..
+            } => {
+                ensure!(
+                    !kubectl_program.as_os_str().is_empty(),
+                    "persistent_workspaces kubectl_program must be non-empty"
+                );
+                ensure!(
+                    valid_dns_subdomain(namespace)
+                        && !storage_class_name.trim().is_empty()
+                        && valid_dns_subdomain(service_account_name),
+                    "persistent_workspaces kubernetes namespace/storage_class/service_account invalid"
+                );
+                ensure!(
+                    runtime_class_name.eq_ignore_ascii_case("gvisor")
+                        || runtime_class_name.to_ascii_lowercase().starts_with("kata"),
+                    "persistent_workspaces kubernetes runtime_class_name must be gvisor or kata*"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AifmConfigV1 {
@@ -208,13 +290,15 @@ pub struct AifmConfigV1 {
     /// Optional Lot 3 Cloud Warm-Pool configuration (disabled by default; opt-in only).
     #[serde(default)]
     pub warm_pool: Option<WarmPoolConfigV1>,
-    /// Optional AUD-GUARD-005 server-side authoritative egress policy.
-    #[serde(default)]
-    pub egress_policy: Option<AifmServerEgressPolicyV1>,
+    /// Mandatory server-side authoritative egress policy for Mode 2 (AUD-GUARD-005).
+    pub egress_policy: AifmServerEgressPolicyV1,
     /// Optional dedicated isolated browser origin (e.g. `https://ws.ai-guard.example`)
     /// strictly separating `/ui-proxy/workspaces/*` from the admin/OIDC origin (PISTE-GUARD-04).
     #[serde(default)]
     pub ui_proxy_origin: Option<String>,
+    /// Optional CDX-GUARD-002 persistent workspace runtime backend attached by `agentsandbox gateway`.
+    #[serde(default)]
+    pub persistent_workspaces: Option<PersistentWorkspaceBackendConfigV1>,
 }
 
 impl AifmConfigV1 {
@@ -306,12 +390,10 @@ impl AifmConfigV1 {
             wp.validate()
                 .map_err(|err| anyhow::anyhow!("invalid warm_pool config: {err}"))?;
         }
-        let ep = self.egress_policy.as_ref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "AUD-GUARD-005 (A18): AIFM config requires an authoritative server-side egress_policy with c12_control_endpoint"
-            )
-        })?;
-        ep.validate()?;
+        self.egress_policy.validate()?;
+        if let Some(pw) = &self.persistent_workspaces {
+            pw.validate()?;
+        }
         if let Some(origin) = &self.ui_proxy_origin {
             validate_ui_proxy_origin(origin)?;
         }
@@ -403,10 +485,12 @@ pub struct IssueBrowserEgressPermitRequestV1 {
     pub resolution_digest: Option<String>,
 }
 
-/// Response body for `GET /api/v1/installations/{id}/egress/browser-permits` (AUD-GUARD-003).
+/// Response body for `GET /api/v1/installations/{id}/egress/browser-permits` (AUD-GUARD-003 / CDX-GUARD-024).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserEgressPermitListResponseV1 {
     pub items: Vec<DurableConnectPermitV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Response body for `DELETE /api/v1/installations/{id}/egress/browser-permits/{permit_id}` (AUD-GUARD-003).
@@ -552,7 +636,49 @@ pub struct AifmService {
     ui_proxy_origin: std::sync::OnceLock<String>,
     state_dir: PathBuf,
     persistent_workspace_backend: std::sync::OnceLock<Arc<dyn PersistentWorkspaceBackend>>,
+    workspace_starts: Mutex<HashSet<Uuid>>,
     workspace_ui_revocations: tokio::sync::broadcast::Sender<(Uuid, u64)>,
+}
+
+// Reserve the workspace ID before reading state. Never hold the mutex during runtime I/O.
+struct WorkspaceStart<'a> {
+    active: &'a Mutex<HashSet<Uuid>>,
+    id: Uuid,
+}
+
+impl<'a> WorkspaceStart<'a> {
+    fn reserve(active: &'a Mutex<HashSet<Uuid>>, id: Uuid) -> Result<Self, AifmServiceError> {
+        let mut starts = active
+            .lock()
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        if !starts.insert(id) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        }
+        Ok(Self { active, id })
+    }
+}
+
+impl Drop for WorkspaceStart<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut starts) = self.active.lock() {
+            starts.remove(&self.id);
+        }
+    }
+}
+
+#[test]
+fn overlapping_workspace_starts_have_only_one_admission() {
+    let active = Mutex::new(HashSet::new());
+    let id = Uuid::new_v4();
+    let start = |workspace| WorkspaceStart::reserve(&active, workspace);
+    let first = start(id).unwrap();
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| start(id).err().map(|err| err.code));
+        assert_eq!(other.join().unwrap(), Some(AifmErrorCodeV1::Conflict));
+        assert!(start(Uuid::new_v4()).is_ok());
+    });
+    drop(first);
+    assert!(start(id).is_ok());
 }
 
 impl fmt::Debug for AifmService {
@@ -620,8 +746,54 @@ impl AifmService {
                 .map_err(|err| anyhow::anyhow!("open AIFM durable warm-pool registry: {err}"))?;
             service.attach_warm_pool(Arc::new(mgr))?;
         }
-        if let Some(ep_cfg) = config.egress_policy {
-            service.attach_egress_policy(ep_cfg)?;
+        service.attach_egress_policy(config.egress_policy)?;
+        if let Some(pw_cfg) = config.persistent_workspaces {
+            let pw_backend: Arc<dyn PersistentWorkspaceBackend> = match pw_cfg {
+                PersistentWorkspaceBackendConfigV1::Docker {
+                    program,
+                    internal_network,
+                    key_dir,
+                    guard_creds_volume,
+                } => {
+                    let keys = key_dir.unwrap_or_else(|| config.state_dir.join("workspace-keys"));
+                    std::fs::create_dir_all(&keys)
+                        .context("create persistent workspace key_dir")?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ =
+                            std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700));
+                    }
+                    Arc::new(
+                        crate::aifm::persistent_workspaces::DockerPersistentWorkspaceBackend::new(
+                            program,
+                            internal_network,
+                            keys,
+                            guard_creds_volume,
+                        ),
+                    )
+                }
+                PersistentWorkspaceBackendConfigV1::Kubernetes {
+                    kubectl_program,
+                    kube_context,
+                    namespace,
+                    storage_class_name,
+                    service_account_name,
+                    runtime_class_name,
+                    mtls_secret_name,
+                } => Arc::new(
+                    crate::aifm::persistent_workspaces::KubernetesPersistentWorkspaceBackend::new(
+                        kubectl_program,
+                        kube_context,
+                        namespace,
+                        storage_class_name,
+                        service_account_name,
+                        runtime_class_name,
+                        mtls_secret_name,
+                    ),
+                ),
+            };
+            service.attach_persistent_workspace_backend(pw_backend)?;
         }
         if let Some(origin) = config.ui_proxy_origin {
             service.attach_ui_proxy_origin(origin)?;
@@ -824,6 +996,7 @@ impl AifmService {
             ui_proxy_origin: std::sync::OnceLock::new(),
             state_dir: state_dir.to_path_buf(),
             persistent_workspace_backend: std::sync::OnceLock::new(),
+            workspace_starts: Mutex::new(HashSet::new()),
             workspace_ui_revocations: tokio::sync::broadcast::channel(256).0,
         });
 
@@ -928,6 +1101,9 @@ impl AifmService {
         if self.store.is_tenant_revoked(self.tenant_id)? {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
+        // CDX-GUARD-002: Refuse workspace reservation fail-closed (503) if no runtime backend
+        // is attached to this gateway installation.
+        let _ = self.require_persistent_workspace_backend()?;
         let Some(image_ref) = self.allowed_images.get(&req.image_digest).cloned() else {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         };
@@ -985,6 +1161,10 @@ impl AifmService {
         owner_filter: Option<&str>,
     ) -> std::result::Result<PersistentWorkspaceListResponseV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
+        // CDX-GUARD-024: Restrict workspace read listing strictly to `read` or `mission_operator`.
+        if !identity.role.can_read_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
         if let Some(owner) = owner_filter {
             validate_principal_id(owner)
                 .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
@@ -1008,6 +1188,9 @@ impl AifmService {
         owner_scope: Option<&str>,
     ) -> std::result::Result<PersistentWorkspaceRecordV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_read_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
         if workspace_id.is_nil() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
         }
@@ -1048,6 +1231,7 @@ impl AifmService {
         if self.store.is_tenant_revoked(self.tenant_id)? {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
+        let _start = WorkspaceStart::reserve(&self.workspace_starts, workspace_id)?;
         let Some((record, proxy_hmac_key)) = self.store.get_persistent_workspace_with_hmac_key(
             self.installation_id,
             self.tenant_id,
@@ -1056,7 +1240,7 @@ impl AifmService {
         else {
             return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
         };
-        if record.state == PersistentWorkspaceStateV1::Killed {
+        if !record.state.can_start() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
         let now = self.clock.now_unix();
@@ -1064,19 +1248,32 @@ impl AifmService {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
         let backend = self.require_persistent_workspace_backend()?;
+        // CDX-GUARD-003: Durable audit-before-effect intent recorded BEFORE starting runtime.
+        let _ = self.store.record_persistent_workspace_start_intent(
+            self.installation_id,
+            self.tenant_id,
+            workspace_id,
+            &identity.credential_id,
+            now,
+        )?;
         let endpoint = backend
             .start_workspace(&record, &proxy_hmac_key)
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
-        self.store
-            .mark_persistent_workspace_running(
-                self.installation_id,
-                self.tenant_id,
-                workspace_id,
-                &endpoint,
-                &identity.credential_id,
-                now,
-            )
-            .map_err(AifmServiceError::from)
+        match self.store.mark_persistent_workspace_running(
+            self.installation_id,
+            self.tenant_id,
+            workspace_id,
+            &endpoint,
+            &identity.credential_id,
+            now,
+        ) {
+            Ok(updated) => Ok(updated),
+            Err(err) => {
+                // Fail-closed: never leave an unaudited/unregistered workload running!
+                let _ = backend.kill_workspace(&record, false);
+                Err(AifmServiceError::from(err))
+            }
+        }
     }
 
     pub fn pause_persistent_workspace(
@@ -1132,6 +1329,10 @@ impl AifmService {
             reason,
             now,
         )?;
+        // Cover subscribers that arrived after the first signal but before durable commit.
+        let _ = self
+            .workspace_ui_revocations
+            .send((workspace_id, updated.generation));
         Ok(updated)
     }
 
@@ -1350,8 +1551,29 @@ impl AifmService {
             revoked_at_ms: now.saturating_mul(1_000).max(1),
         });
         let _ = self.workspace_ui_revocations.send((workspace_id, u64::MAX));
-        // 2. Persist revocation & KILLED state in companion SQLite store.
-        let (updated, ui_sessions_revoked) = self.store.kill_persistent_workspace(
+        // 2. CDX-GUARD-003: Immediately revoke UI sessions/tickets & audit `kill_requested`
+        //    BEFORE awaiting backend destruction, without falsely marking `Killed` yet.
+        let revoked_pre = self.store.revoke_persistent_workspace_ui_access(
+            self.installation_id,
+            self.tenant_id,
+            workspace_id,
+            actor_id,
+            reason,
+            now,
+        )?;
+        // Cover subscribers that arrived after the first signal but before durable revocation.
+        let _ = self.workspace_ui_revocations.send((workspace_id, u64::MAX));
+        // 3. Destroy container/Pod (and volume ONLY when remove_volume == true).
+        //    If destruction fails, durable state stays non-`Killed` (retryable & idempotent).
+        let volume_removed = if let Some(backend) = self.persistent_workspace_backend.get() {
+            backend
+                .kill_workspace(&record, remove_volume)
+                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?
+        } else {
+            false
+        };
+        // 4. Only AFTER backend confirms workload destruction, persist durable `Killed` state.
+        let (updated, revoked_post) = self.store.kill_persistent_workspace(
             self.installation_id,
             self.tenant_id,
             workspace_id,
@@ -1360,14 +1582,7 @@ impl AifmService {
             remove_volume,
             now,
         )?;
-        // 3. Destroy container/Pod (and volume ONLY when remove_volume == true).
-        let volume_removed = if let Some(backend) = self.persistent_workspace_backend.get() {
-            backend
-                .kill_workspace(&record, remove_volume)
-                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?
-        } else {
-            false
-        };
+        let ui_sessions_revoked = revoked_pre.saturating_add(revoked_post);
         Ok(PersistentWorkspaceDeleteResponseV1 {
             schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
             workspace_id,
@@ -2312,6 +2527,7 @@ impl AifmService {
                 // orphan Pod can survive for a revoked/cancelled mission.
                 let raced_revoked = with_job.cancel_requested
                     || with_job.remove_requested
+                    || with_job.last_request_action == "suspend_for_approval"
                     || with_job.terminal
                     || self.store.is_mission_revoked(with_job.mission_id)?
                     || self.store.is_tenant_revoked(self.tenant_id)?;
@@ -2915,7 +3131,11 @@ impl AifmService {
                 }
             }
         } else {
-            true
+            // CDX-GUARD-010: When `job_uid` is still unknown (submission may still be in-flight
+            // or lost-CREATE unresolved), a transient K8s 404 MUST NOT be treated as confirmed
+            // Pod 1 destruction and MUST NOT release tenant quota prematurely. Keep `quota_held=1`
+            // and return 202 ACCEPTED until reconciliation confirms a UID or terminal state.
+            false
         };
 
         if absence_confirmed {
@@ -3643,7 +3863,7 @@ impl AifmService {
         path_installation_id: Uuid,
         req: IssueBrowserEgressPermitRequestV1,
         kill_switch: &KillSwitchCoordinator,
-    ) -> std::result::Result<DurableConnectPermitV1, AifmServiceError> {
+    ) -> std::result::Result<(StatusCode, DurableConnectPermitV1), AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
         if !identity.role.can_operate_mission() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
@@ -3752,31 +3972,84 @@ impl AifmService {
             audit_hash: String::new(),
             resolution_digest,
         };
-        self.store
-            .record_browser_egress_permit(
+        let (stored, replayed) = self
+            .store
+            .record_browser_egress_permit_checked(
                 self.installation_id,
                 self.tenant_id,
                 &identity.credential_id,
                 &permit,
                 now_unix,
             )
-            .map_err(AifmServiceError::from)
+            .map_err(AifmServiceError::from)?;
+        let status = if replayed {
+            StatusCode::OK
+        } else {
+            StatusCode::CREATED
+        };
+        Ok((status, stored))
     }
 
-    /// AUD-GUARD-003: List durable browser egress `connect-permits` for this installation.
+    /// CDX-GUARD-024: Fetch a single durable browser egress `connect-permit` by ID
+    /// (`Read` or `MissionOperator`; `PolicyAdmin` is refused with `403`).
+    pub fn get_browser_egress_permit_http(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        permit_id: &str,
+    ) -> std::result::Result<DurableConnectPermitV1, AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_read_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let parsed = crate::egress::ids::IdV1::parse(permit_id)
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+        self.store
+            .get_browser_egress_permit(self.installation_id, self.tenant_id, parsed.as_str())?
+            .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::NotFound))
+    }
+
+    /// AUD-GUARD-003 / CDX-GUARD-024: List durable browser egress `connect-permits`
+    /// for this installation with cursor pagination (`Read` or `MissionOperator`).
     pub fn list_browser_egress_permits_http(
         &self,
         identity: &AifmMachineIdentity,
         path_installation_id: Uuid,
         mission_id: Option<Uuid>,
+        cursor: Option<&str>,
+        limit: Option<usize>,
     ) -> std::result::Result<BrowserEgressPermitListResponseV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
-        let items = self.store.list_browser_egress_permits(
+        if !identity.role.can_read_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let before_audit_seq = match cursor {
+            Some(raw) => {
+                let seq = raw
+                    .parse::<i64>()
+                    .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+                if seq <= 0 {
+                    return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+                }
+                Some(seq)
+            }
+            None => None,
+        };
+        let page_limit = match limit {
+            Some(0) | Some(501..) => {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+            }
+            Some(n) => n,
+            None => 500,
+        };
+        let (items, next_cursor) = self.store.list_browser_egress_permits_paginated(
             self.installation_id,
             self.tenant_id,
             mission_id,
+            before_audit_seq,
+            page_limit,
         )?;
-        Ok(BrowserEgressPermitListResponseV1 { items })
+        Ok(BrowserEgressPermitListResponseV1 { items, next_cursor })
     }
 
     /// AUD-GUARD-003: Revoke a durable browser egress `connect-permit` via HTTP.

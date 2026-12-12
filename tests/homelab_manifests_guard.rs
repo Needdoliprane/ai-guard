@@ -145,7 +145,8 @@ fn every_gateway_service_port_has_a_listener_and_is_allowed() {
         !ic_patch.lines().any(|l| l.trim() == "mountPath: /run/mtls"),
         "gateway-mtls-patch.yaml must NEVER mount /run/mtls as a bare directory Secret volume (causes ELOOP)"
     );
-    // AUD-GUARD-002: mtls-networkpolicy MUST NOT break internal dashboard/ingress -> 8787/8788 traffic.
+    // AUD-GUARD-002 & CDX-SYS-004: mtls-networkpolicy MUST NOT break internal dashboard/ingress
+    // -> 8787/8788 traffic AND must allow persistent-unleash-workspace pods to reach gateway:8443.
     for required in [
         "app: ingress",
         "app: dashboard",
@@ -154,6 +155,7 @@ fn every_gateway_service_port_has_a_listener_and_is_allowed() {
         "port: 8443",
         "ovpt-aifm",
         "unleash",
+        "persistent-unleash-workspace",
     ] {
         assert!(
             ic_netpol.contains(required),
@@ -454,5 +456,38 @@ fn aud_guard_002_subpath_secret_mounts_boot_while_k8s_symlink_dir_fails_closed()
     fs::set_permissions(&aifm_cfg_file, fs::Permissions::from_mode(0o440)).unwrap();
     let loaded_aifm = AifmConfigV1::load_private_file(&aifm_cfg_file)
         .expect("AifmConfigV1 must load cleanly from 0440 subPath projection");
-    assert!(loaded_aifm.egress_policy.is_some());
+    assert!(loaded_aifm.egress_policy.c12_control_endpoint.is_some());
+}
+
+#[test]
+fn warm_pool_controller_deployment_stages_0600_private_inputs_matching_cli() {
+    let raw = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("deploy/kubernetes/homelab/components/warm-pool-controller/deployment.yaml"),
+    )
+    .expect("read warm-pool-controller deployment");
+    assert!(
+        raw.contains("name: stage-private-inputs") && raw.contains("chmod 0600"),
+        "deployment must stage 0600 private files owned by UID 1000 for PrivateFile::open"
+    );
+    assert!(
+        raw.contains("medium: Memory"),
+        "staged private inputs (including SA token) must stay in Memory emptyDir"
+    );
+    for arg in [
+        "/run/warm-pool-private/config.json",
+        "/run/warm-pool-private/authority.json",
+        "/run/warm-pool-private/ca.crt",
+        "/run/warm-pool-private/token",
+        "--watch",
+    ] {
+        assert!(
+            raw.contains(arg),
+            "warm-pool-controller Deployment missing expected CLI arg `{arg}`"
+        );
+    }
+    assert!(
+        !raw.contains("defaultMode: 256"),
+        "warm-pool-controller Deployment must not keep unreadable 0400 root-owned directory mounts"
+    );
 }

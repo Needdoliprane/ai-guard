@@ -7,6 +7,47 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[test]
+fn rootless_control_build_prepares_public_files_before_the_final_layer() {
+    let recipe = include_str!("../images/control.Dockerfile");
+    let (build, runtime) = recipe.rsplit_once("\nFROM ").unwrap();
+    assert!(!runtime.contains("chmod -R a+rX /app/front /app/policies"));
+    assert!(!build.contains("chmod -R"));
+    assert!(build.contains("COPY --chown=0:0 --chmod=0644 front/public/ ./public/"));
+    assert!(build.contains("RUN umask 022 && npm run build"));
+    assert!(
+        runtime.contains("COPY --chown=0:0 --chmod=0444 policies/ /app/policies/")
+            || runtime
+                .contains("COPY --chown=0:0 --chmod=0444 policies/default.json /app/policies/")
+    );
+    assert!(runtime.contains("chmod 0700 /data /run/secrets /app/native-projections"));
+    assert!(runtime.contains("USER 1000:1000"));
+}
+
+#[test]
+fn podman_and_docker_use_the_same_pinned_public_bases() {
+    for dockerfile in [
+        include_str!("../images/worker.Dockerfile"),
+        include_str!("../images/control.Dockerfile"),
+    ] {
+        let mut stages = Vec::new();
+        for line in dockerfile.lines().filter_map(|s| s.strip_prefix("FROM ")) {
+            let mut words = line.split_whitespace();
+            let image = words.next().unwrap();
+            if !stages.contains(&image) {
+                assert!(image.starts_with("docker.io/library/"), "{image}");
+                let (_, digest) = image.split_once("@sha256:").expect("digest pin");
+                assert_eq!(digest.len(), 64);
+                assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            }
+            if words.next() == Some("AS") {
+                stages.push(words.next().unwrap());
+            }
+        }
+        assert!(!stages.is_empty());
+    }
+}
+
+#[test]
 fn release_checklist_matches_ci_and_selected_archive_contents() {
     let checklist = include_str!("../docs/engineering/RELEASE_CHECKLIST.md");
     let ci = run_blocks(&job(&workflow("ci.yaml"), "rust-check")).join("\n");
@@ -1449,6 +1490,143 @@ fn aud_guard_004_010_011_ci_sharding_and_oci_publish_gates_and_dynamic_receipts(
 }
 
 #[test]
+fn cdx_guard_015_017_verify_before_tag_and_slsa_builder_repo_revision_jq_guard() {
+    use std::io::Write;
+
+    let pub_wf = workflow("publish-oci-control.yaml");
+    // CDX-GUARD-015: untagged candidate pushed by digest first, verified BEFORE tagging GHCR or Docker Hub.
+    assert!(
+        pub_wf.contains("push=true,push-by-digest=true,name-canonical=true"),
+        "publish-oci-control.yaml must push candidate by digest before tagging"
+    );
+    let verify_pos = pub_wf
+        .find("Verify candidate attestations, SLSA provenance & config parity before tagging GHCR")
+        .expect("verify_ghcr step");
+    let ghcr_tag_pos = pub_wf
+        .find(r#"docker buildx imagetools create --tag "${IMAGE_REF}" "${repo_digest}""#)
+        .expect("GHCR tag promotion after verification");
+    let dh_scout_pos = pub_wf
+        .find(r#"docker scout cves"#)
+        .expect("Docker Scout gate");
+    let dh_tag_pos = pub_wf
+        .find(r#"docker buildx imagetools create --tag "${DOCKERHUB_REF}" "${IMAGE_REPO}@${INDEX_DIGEST}""#)
+        .expect("Docker Hub tag promotion");
+    assert!(
+        verify_pos < ghcr_tag_pos && ghcr_tag_pos < dh_tag_pos && dh_scout_pos < dh_tag_pos,
+        "verify & scout gates must precede public GHCR and Docker Hub tag creation"
+    );
+
+    let sha = "af242a821e10b0c47c80c9b16a05e857d146b961";
+    let wrong_sha = "ffffffffffffffffffffffffffffffffffffffff";
+    let repo = "Needdoliprane/ai-guard";
+    let source = "https://github.com/Needdoliprane/ai-guard";
+    let builder = "https://github.com/Needdoliprane/ai-guard/actions/runs/48899230168/attempts/1";
+    let slsa_filter = r#"
+        (if type == "object" and has("linux/amd64") then .["linux/amd64"] else . end)
+        | (if type == "object" and has("SLSA") then .SLSA else . end) as $p
+        | ($p.buildType // $p.buildDefinition.buildType // "") as $bt
+        | ($p.runDetails.builder.id // $p.builder.id // "") as $bid
+        | ($p.buildDefinition.internalParameters.github_repository // null) as $gh_repo
+        | ($p.buildDefinition.externalParameters.request.root.request.args["vcs:source"]
+            // $p.metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs.source
+            // null) as $vcs_src
+        | ($p.metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs.revision
+            // $p.buildDefinition.externalParameters.request.root.request.args["vcs:revision"]
+            // $p.buildDefinition.internalParameters.github_workflow_sha
+            // null) as $vcs_rev
+        | ($p.buildDefinition.internalParameters.github_workflow_sha // null) as $wf_sha
+        | if (($bt != "https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md")
+              and ($bt != "https://mobyproject.org/buildkit@v1")
+              and (($bt | startswith("https://slsa.dev/provenance/")) | not))
+          then error("SLSA provenance missing structured buildType URL")
+          elif ($bid != $builder)
+          then error("SLSA provenance builder.id does not match current GitHub Actions run")
+          elif ($gh_repo != $repo and $vcs_src != $source)
+          then error("SLSA provenance repository/source does not match GITHUB_REPOSITORY")
+          elif ($gh_repo != null and $gh_repo != $repo)
+          then error("SLSA provenance github_repository does not match GITHUB_REPOSITORY")
+          elif ($vcs_src != null and $vcs_src != $source)
+          then error("SLSA provenance vcs:source does not match GITHUB_REPOSITORY")
+          elif ($vcs_rev != $sha)
+          then error("SLSA provenance vcs.revision does not match GITHUB_SHA")
+          elif ($wf_sha != null and $wf_sha != $sha)
+          then error("SLSA provenance github_workflow_sha does not match GITHUB_SHA")
+          else $bt
+          end
+    "#;
+
+    let run_slsa_jq = |payload: &str| -> bool {
+        let mut child = Command::new("jq")
+            .args([
+                "-er",
+                "--arg",
+                "sha",
+                sha,
+                "--arg",
+                "repo",
+                repo,
+                "--arg",
+                "source",
+                source,
+                "--arg",
+                "builder",
+                builder,
+                slsa_filter,
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn jq");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap().status.success()
+    };
+
+    let cases = [
+        (
+            "valid_real_gha_buildkit_slsa_v1",
+            format!(
+                r#"{{"linux/amd64":{{"SLSA":{{"buildDefinition":{{"buildType":"https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md","externalParameters":{{"request":{{"root":{{"request":{{"args":{{"vcs:revision":"{sha}","vcs:source":"{source}"}}}}}}}}}},"internalParameters":{{"github_repository":"{repo}","github_workflow_sha":"{sha}"}}}},"runDetails":{{"builder":{{"id":"{builder}"}}}}}}}}}}"#
+            ),
+            true,
+        ),
+        (
+            "reject_wrong_builder_id",
+            format!(
+                r#"{{"linux/amd64":{{"SLSA":{{"buildDefinition":{{"buildType":"https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md","externalParameters":{{"request":{{"root":{{"request":{{"args":{{"vcs:revision":"{sha}","vcs:source":"{source}"}}}}}}}}}},"internalParameters":{{"github_repository":"{repo}","github_workflow_sha":"{sha}"}}}},"runDetails":{{"builder":{{"id":"https://evil.example/runner/1"}}}}}}}}}}"#
+            ),
+            false,
+        ),
+        (
+            "reject_wrong_repository",
+            format!(
+                r#"{{"linux/amd64":{{"SLSA":{{"buildDefinition":{{"buildType":"https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md","externalParameters":{{"request":{{"root":{{"request":{{"args":{{"vcs:revision":"{sha}","vcs:source":"https://github.com/evil/fork"}}}}}}}}}},"internalParameters":{{"github_repository":"evil/fork","github_workflow_sha":"{sha}"}}}},"runDetails":{{"builder":{{"id":"{builder}"}}}}}}}}}}"#
+            ),
+            false,
+        ),
+        (
+            "reject_wrong_revision_with_sha_in_ancillary_field",
+            format!(
+                r#"{{"linux/amd64":{{"SLSA":{{"buildDefinition":{{"buildType":"https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md","externalParameters":{{"request":{{"root":{{"request":{{"args":{{"vcs:revision":"{wrong_sha}","vcs:source":"{source}","note":"{sha}"}}}}}}}}}},"internalParameters":{{"github_repository":"{repo}","github_workflow_sha":"{wrong_sha}"}}}},"runDetails":{{"builder":{{"id":"{builder}"}}}}}}}}}}"#
+            ),
+            false,
+        ),
+    ];
+    for (name, payload, expect_ok) in cases {
+        assert_eq!(
+            run_slsa_jq(&payload),
+            expect_ok,
+            "CDX-GUARD-017 SLSA jq case {name} failed"
+        );
+    }
+}
+
+#[test]
 fn aud_guard_011_slsa_and_spdx_jq_filters_reject_wrong_revision_and_missing_fields() {
     use std::io::Write;
 
@@ -1458,9 +1636,13 @@ fn aud_guard_011_slsa_and_spdx_jq_filters_reject_wrong_revision_and_missing_fiel
         (if type == "object" and has("linux/amd64") then .["linux/amd64"] else . end)
         | (if type == "object" and has("SLSA") then .SLSA else . end) as $p
         | ($p.buildType // $p.buildDefinition.buildType // "") as $bt
-        | ($p.metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs.revision // null) as $vcs_rev
+        | ($p.metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs.revision
+            // $p.buildDefinition.externalParameters.request.root.request.args["vcs:revision"]
+            // $p.buildDefinition.internalParameters.github_workflow_sha
+            // null) as $vcs_rev
         | ([($p.buildDefinition.resolvedDependencies // [])[] | (.digest.gitCommit // .digest.sha1 // empty)] | map(select(. == $sha)) | length > 0) as $slsa_v1_sha
-        | (($p.invocation.parameters.args["build-arg:AI_GUARD_BUILD_REVISION"] // "") == $sha and ($p.invocation.parameters.args["label:org.opencontainers.image.revision"] // "") == $sha) as $bk_args_sha
+        | (($p.invocation.parameters.args // $p.buildDefinition.externalParameters.request.args // {}) as $args
+            | (($args["build-arg:AI_GUARD_BUILD_REVISION"] // "") == $sha and ($args["label:org.opencontainers.image.revision"] // "") == $sha)) as $bk_args_sha
         | if ($bt | startswith("https://")) | not then error("SLSA provenance missing structured buildType URL")
           elif ($vcs_rev != null and $vcs_rev != $sha) then error("SLSA provenance vcs.revision does not match GITHUB_SHA")
           elif ($vcs_rev == $sha or $slsa_v1_sha or $bk_args_sha) then $bt
@@ -1508,6 +1690,20 @@ fn aud_guard_011_slsa_and_spdx_jq_filters_reject_wrong_revision_and_missing_fiel
                 r#"{{"SLSA":{{"buildDefinition":{{"buildType":"https://slsa.dev/provenance/v1","resolvedDependencies":[{{"uri":"git+https://github.com/Needdoliprane/ai-guard","digest":{{"gitCommit":"{sha}"}}}}]}}}}}}"#
             ),
             true,
+        ),
+        (
+            "valid_buildkit_slsa_v1_gha_vcs_revision",
+            format!(
+                r#"{{"SLSA":{{"buildDefinition":{{"buildType":"https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md","externalParameters":{{"request":{{"root":{{"request":{{"args":{{"vcs:revision":"{sha}"}}}}}}}}}}}}}}}}"#
+            ),
+            true,
+        ),
+        (
+            "reject_buildkit_slsa_v1_wrong_vcs_revision",
+            format!(
+                r#"{{"SLSA":{{"buildDefinition":{{"buildType":"https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md","externalParameters":{{"request":{{"args":{{"build-arg:AI_GUARD_BUILD_REVISION":"{sha}","label:org.opencontainers.image.revision":"{sha}"}},"root":{{"request":{{"args":{{"vcs:revision":"{wrong_sha}"}}}}}}}}}}}}}}}}"#
+            ),
+            false,
         ),
         (
             "reject_wrong_vcs_revision_even_if_args_match",

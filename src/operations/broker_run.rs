@@ -120,6 +120,21 @@ impl RunCommand {
 
     pub(super) async fn execute(mut self) -> Result<()> {
         if self.runtime == RunRuntimeKind::Kubernetes {
+            // CDX-GUARD-026: Fail closed when Docker/Podman-only options are supplied alongside
+            // `--runtime kubernetes` instead of silently ignoring them.
+            ensure!(
+                self.broker_root.is_none()
+                    && self.broker_config.is_none()
+                    && self.broker_selection.is_none()
+                    && self.run.secret_env_file.is_none()
+                    && self.run.providers_file.is_none()
+                    && self.run.client.is_none()
+                    && self.run.prompt.is_none()
+                    && self.run.approve_hash.is_none()
+                    && !self.run.allow_rootful_runtime
+                    && self.run.network == crate::runtime::NetworkMode::None,
+                "--runtime kubernetes does not accept Docker/Podman-only options (--broker-*, --secret-env-file, --providers-file, --client, --prompt, --approve-hash, --allow-rootful-runtime, --network)"
+            );
             let control_file = self.k8s_control_file.context(
                 "--runtime kubernetes requires explicit --k8s-control-file (no ambient kubeconfig/env fallback)",
             )?;

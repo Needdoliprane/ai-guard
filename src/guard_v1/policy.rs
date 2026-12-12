@@ -390,6 +390,44 @@ impl GuardV1TenantConfig {
         canonical_bytes: &[u8],
         signature_hex: &str,
     ) -> bool {
+        self.verify_hmac_hex_with_kid(domain, canonical_bytes, signature_hex, None)
+    }
+
+    /// Verify a response HMAC-SHA256 signature targeting an explicit key identifier (`kid`)
+    /// when supplied (`CDX-GUARD-019`). An unknown `kid` fails closed without falling back
+    /// to unrelated keys.
+    pub fn verify_hmac_hex_with_kid(
+        &self,
+        domain: &[u8],
+        canonical_bytes: &[u8],
+        signature_hex: &str,
+        key_id: Option<&str>,
+    ) -> bool {
+        if let Some(kid) = key_id {
+            if self.hmac_key_id.as_deref() == Some(kid) {
+                return self.hmac_key.as_deref().is_some_and(|active| {
+                    jcs::verify_hmac_sha256_hex_with_domain(
+                        active,
+                        domain,
+                        canonical_bytes,
+                        signature_hex,
+                    )
+                });
+            }
+            if let Some(entry) = self
+                .hmac_previous_keys
+                .iter()
+                .find(|entry| entry.key_id == kid)
+            {
+                return jcs::verify_hmac_sha256_hex_with_domain(
+                    &entry.key,
+                    domain,
+                    canonical_bytes,
+                    signature_hex,
+                );
+            }
+            return false;
+        }
         if let Some(active) = self.hmac_key.as_deref()
             && jcs::verify_hmac_sha256_hex_with_domain(
                 active,
@@ -460,33 +498,40 @@ impl GuardV1Config {
         Ok(())
     }
 
-    /// Collect all configured HMAC keys (raw UTF-8, hex, and base64 forms) and
-    /// machine tokens for redaction.
+    /// Collect all configured HMAC keys (active and retained rotation keys, in raw UTF-8,
+    /// hex, and base64 forms) and machine tokens for redaction (`CDX-GUARD-019`).
     pub fn redaction_secrets(&self) -> Vec<String> {
         use base64::Engine as _;
+        fn push_key_bytes(secrets: &mut Vec<String>, bytes: &[u8]) {
+            if bytes.is_empty() {
+                return;
+            }
+            if let Ok(text) = std::str::from_utf8(bytes)
+                && text.len() >= 4
+            {
+                secrets.push(text.to_owned());
+            }
+            let hex_lower = hex::encode(bytes);
+            if hex_lower.len() >= 8 {
+                secrets.push(hex_lower.to_ascii_uppercase());
+                secrets.push(hex_lower);
+            }
+            let b64_std = base64::engine::general_purpose::STANDARD.encode(bytes);
+            if b64_std.len() >= 4 {
+                secrets.push(b64_std);
+            }
+            let b64_url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+            if b64_url.len() >= 4 {
+                secrets.push(b64_url);
+            }
+        }
         let mut secrets = Vec::new();
         let mut push_tenant = |cfg: &GuardV1TenantConfig| {
-            if let Some(bytes) = &cfg.hmac_key
-                && !bytes.is_empty()
-            {
-                if let Ok(text) = std::str::from_utf8(bytes)
-                    && text.len() >= 4
-                {
-                    secrets.push(text.to_owned());
-                }
-                let hex_lower = hex::encode(bytes);
-                if hex_lower.len() >= 8 {
-                    secrets.push(hex_lower.to_ascii_uppercase());
-                    secrets.push(hex_lower);
-                }
-                let b64_std = base64::engine::general_purpose::STANDARD.encode(bytes);
-                if b64_std.len() >= 4 {
-                    secrets.push(b64_std);
-                }
-                let b64_url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-                if b64_url.len() >= 4 {
-                    secrets.push(b64_url);
-                }
+            if let Some(bytes) = &cfg.hmac_key {
+                push_key_bytes(&mut secrets, bytes);
+            }
+            for previous in &cfg.hmac_previous_keys {
+                push_key_bytes(&mut secrets, &previous.key);
             }
             if let Some(t) = &cfg.runner_token {
                 secrets.push(t.clone());
@@ -2528,5 +2573,48 @@ mod tests {
         assert!(secrets.contains(&hex::encode(&raw).to_ascii_uppercase()));
         assert!(secrets.contains(&base64::engine::general_purpose::STANDARD.encode(&raw)));
         assert!(secrets.contains(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw)));
+    }
+
+    #[test]
+    fn cdx_guard_019_previous_hmac_keys_redacted_and_kid_verification_fail_closed() {
+        use base64::Engine as _;
+        let active_key = b"active-hmac-secret-material-0123456789".to_vec();
+        let prev_key = b"previous-hmac-secret-material-9876543210".to_vec();
+        let mut tenant = GuardV1TenantConfig::default();
+        tenant.hmac_key = Some(active_key.clone());
+        tenant.hmac_key_id = Some("kid-active".into());
+        tenant.hmac_previous_keys = vec![GuardV1HmacKeyEntry {
+            key_id: "kid-prev".into(),
+            key: prev_key.clone(),
+        }];
+        tenant.validate().expect("valid rotation config");
+        let cfg = GuardV1Config {
+            default_tenant: tenant.clone(),
+            ..GuardV1Config::default()
+        };
+        let secrets = cfg.redaction_secrets();
+        assert!(secrets.contains(&String::from_utf8(prev_key.clone()).unwrap()));
+        assert!(secrets.contains(&hex::encode(&prev_key)));
+        assert!(secrets.contains(&base64::engine::general_purpose::STANDARD.encode(&prev_key)));
+
+        let domain = b"test.domain.v1";
+        let payload = br#"{"ok":true}"#;
+        let sig_active = jcs::hmac_sha256_hex_with_domain(&active_key, domain, payload).unwrap();
+        let sig_prev = jcs::hmac_sha256_hex_with_domain(&prev_key, domain, payload).unwrap();
+        assert!(tenant.verify_hmac_hex_with_kid(domain, payload, &sig_active, Some("kid-active")));
+        assert!(tenant.verify_hmac_hex_with_kid(domain, payload, &sig_prev, Some("kid-prev")));
+        assert!(
+            !tenant.verify_hmac_hex_with_kid(domain, payload, &sig_active, Some("kid-prev")),
+            "cross-kid verification must fail closed"
+        );
+        assert!(
+            !tenant.verify_hmac_hex_with_kid(domain, payload, &sig_prev, Some("kid-unknown")),
+            "unknown kid must fail closed"
+        );
+        tenant.hmac_previous_keys.clear();
+        assert!(
+            !tenant.verify_hmac_hex_with_kid(domain, payload, &sig_prev, Some("kid-prev")),
+            "retired previous key must fail closed"
+        );
     }
 }

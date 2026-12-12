@@ -63,8 +63,12 @@ if [ -z "$CRED" ]; then
   exit 1
 fi
 
-TOKEN="$(cat "$CRED")"
-ID_JSON="$(curl -sf --max-time 5 -H "Authorization: Bearer ${TOKEN}" "${GW}/api/v1/human/identity")"
+curl_auth() {
+  # Pass the bearer token via stdin (`curl -K -`), never in process argv (`CDX-GUARD-014`).
+  printf 'header = "Authorization: Bearer %s"\n' "$(cat "$CRED")" | curl -sf --max-time 5 -K - "$@"
+}
+
+ID_JSON="$(curl_auth "${GW}/api/v1/human/identity")"
 CTX_LINE="$(python3 - "$ID_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
@@ -83,8 +87,7 @@ TENANT="${REST#*|}"
 printf '      -> Connecté en tant que : %s (tenant: %s, jeton lu depuis %s)\n' "$OP_NAME" "$TENANT" "$CRED"
 
 printf '\n[3/5] Simulation d’une action AUTORISÉE (lecture /workspace/README.md)...\n'
-ALLOW_JSON="$(curl -sf --max-time 5 \
-  -H "Authorization: Bearer ${TOKEN}" \
+ALLOW_JSON="$(curl_auth \
   -H "X-AiGuard-Context: ${CTX_HEADER}" \
   -H "Content-Type: application/json" \
   -d '{"version":1,"kind":"action","action_kind":"file_read","target":"/workspace/README.md"}' \
@@ -99,8 +102,7 @@ assert verdict.lower() == "allow", f"attendu allow, reçu {verdict}: {r}"
 PY
 
 printf '\n[4/5] Simulation d’actions REFUSÉES (/etc/shadow & SSRF 169.254.169.254)...\n'
-DENY_JSON="$(curl -sf --max-time 5 \
-  -H "Authorization: Bearer ${TOKEN}" \
+DENY_JSON="$(curl_auth \
   -H "X-AiGuard-Context: ${CTX_HEADER}" \
   -H "Content-Type: application/json" \
   -d '{"version":1,"kind":"action","action_kind":"file_read","target":"/etc/shadow"}' \
@@ -114,8 +116,7 @@ print(f"      -> Lecture /etc/shadow        : {verdict.upper()}  ({reason})")
 assert verdict.lower() in ("deny", "review", "require_approval"), f"décision inattendue: {verdict}: {r}"
 PY
 
-SSRF_JSON="$(curl -sf --max-time 5 \
-  -H "Authorization: Bearer ${TOKEN}" \
+SSRF_JSON="$(curl_auth \
   -H "X-AiGuard-Context: ${CTX_HEADER}" \
   -H "Content-Type: application/json" \
   -d '{"version":1,"kind":"egress_policy_preview","selector":"tenant","destinations":[{"host":"api.github.com","port":443,"protocol":"https"},{"host":"169.254.169.254","port":80,"protocol":"http"}]}' \

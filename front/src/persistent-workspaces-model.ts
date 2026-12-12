@@ -186,10 +186,10 @@ export function parsePersistentWorkspaceDeleteResponse(
 }
 
 export function formatWorkspaceResourcesSummary(resources: PersistentWorkspaceResourcesV1): string {
-  const cpu = (resources.cpu_millicores / 1000).toFixed(resources.cpu_millicores % 1000 === 0 ? 0 : 1);
+  const cpu = resources.cpu_millicores / 1000;
   const ram =
-    resources.memory_mib >= 1024
-      ? `${(resources.memory_mib / 1024).toFixed(resources.memory_mib % 1024 === 0 ? 0 : 1)} GiB`
+    resources.memory_mib % 1024 === 0
+      ? `${resources.memory_mib / 1024} GiB`
       : `${resources.memory_mib} MiB`;
   return `${cpu} vCPU · ${ram} · ${resources.storage_gib} GiB`;
 }

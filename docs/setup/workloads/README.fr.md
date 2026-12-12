@@ -35,13 +35,7 @@ Sur `429 audit_workload_budget_exhausted` avec `retry_action:"contact_operator"`
 
 ## Configurer réservation et récupération de session Kubernetes
 
-Le schéma 11 ajoute l'état central des réservations de session ; il ne lance
-pas de Pod, n'active pas la supervision et ne raccorde pas un worker au relais.
-Suivre le [guide Kubernetes existant](../kubernetes/README.fr.md#configurer-les-politiques-de-réservation-de-session-v2)
-pour l'exemple public d'entrée tenant sans secret, les bornes exactes et la
-migration 10→11 hors ligne avec sauvegarde neuve vérifiée et attestation d'arrêt
-du contrôle. Garder tous les lecteurs à une version compatible ; la cible
-par défaut de migration reste 2.
+En V1 native, les sources possédées neuves Store15/Store16 initialisées via `agentsandbox human-sources initialize-native` ou `agentsandbox setup prepare` (ainsi que les sources MySQL owned 14/15) incluent nativement l'état central de réservation Kubernetes V2 — aucune migration 10→11 ni `agentsandbox migrate-control` n'existe en V1 (`migrate-control` est explicitement refusé en fail-closed). Suivre le [guide Kubernetes](../kubernetes/README.fr.md#configurer-les-politiques-de-réservation-de-session-v2) pour l'exemple public d'entrée tenant sans secret et les bornes exactes.
 
 Le `--tenants-file` existant fonctionne avec un ou plusieurs tenants. Ses champs
 facultatifs `session_reservation_policy`, `session_recovery_policy` et

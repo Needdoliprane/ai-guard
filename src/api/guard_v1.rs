@@ -66,6 +66,9 @@ use std::{
 const HEADER_CONTRACT: &str = "x-unleash-guard-contract";
 const HEADER_REQUEST_ID: &str = "x-unleash-request-id";
 const HEADER_TIMEOUT_MS: &str = "x-unleash-timeout-ms";
+const HEADER_APPROVAL_AUTHORITY: &str = "x-aiguard-approval-authority";
+const HEADER_APPROVAL_CORRELATION: &str = "x-aiguard-approval-correlation";
+const HEADER_APPROVAL_ENDPOINT: &str = "x-aiguard-approval-endpoint";
 
 pub(super) const GUARD_V1_TEMPLATES: &[&str] = &[
     "/v1/health",
@@ -682,6 +685,44 @@ fn attach_hmac_key_id(mut response: Response, key_id: Option<&str>) -> Response 
             .insert(HeaderName::from_static(HEADER_GUARD_KEY_ID), val);
     }
     response
+}
+
+fn attach_approval_authority_headers(
+    mut response: Response,
+    require_local_human_approval: bool,
+) -> Response {
+    let authority = if require_local_human_approval {
+        "local_human_required"
+    } else {
+        "remote_delegation_opt_in"
+    };
+    response.headers_mut().insert(
+        HeaderName::from_static(HEADER_APPROVAL_AUTHORITY),
+        HeaderValue::from_static(authority),
+    );
+    response.headers_mut().insert(
+        HeaderName::from_static(HEADER_APPROVAL_CORRELATION),
+        HeaderValue::from_static("previous_evaluation_id"),
+    );
+    if require_local_human_approval {
+        response.headers_mut().insert(
+            HeaderName::from_static(HEADER_APPROVAL_ENDPOINT),
+            HeaderValue::from_static("/api/v1/human/approvals/{evaluation_id}/decide"),
+        );
+    }
+    response
+}
+
+fn ok_signed_json_response<T: Serialize>(
+    payload: &T,
+    contract: ContractVersion,
+    request_id_header: Option<&str>,
+    hmac_key_id: Option<&str>,
+) -> Response {
+    attach_hmac_key_id(
+        ok_json_response(payload, contract, request_id_header),
+        hmac_key_id,
+    )
 }
 
 fn ok_json_response<T: Serialize>(
@@ -1451,9 +1492,14 @@ async fn health(State(state): State<GatewayState>, ctx: GuardCallContext) -> Res
                     None,
                 );
             }
-            attach_hmac_key_id(
-                ok_json_response(&resp, ctx.contract, ctx.request_id_header.as_deref()),
-                tenant_cfg.hmac_key_id.as_deref(),
+            attach_approval_authority_headers(
+                ok_signed_json_response(
+                    &resp,
+                    ctx.contract,
+                    ctx.request_id_header.as_deref(),
+                    tenant_cfg.hmac_key_id.as_deref(),
+                ),
+                tenant_cfg.require_local_human_approval,
             )
         }
         ContractVersion::V1_1 => {
@@ -1498,9 +1544,14 @@ async fn health(State(state): State<GatewayState>, ctx: GuardCallContext) -> Res
                     None,
                 );
             }
-            attach_hmac_key_id(
-                ok_json_response(&resp, ctx.contract, ctx.request_id_header.as_deref()),
-                tenant_cfg.hmac_key_id.as_deref(),
+            attach_approval_authority_headers(
+                ok_signed_json_response(
+                    &resp,
+                    ctx.contract,
+                    ctx.request_id_header.as_deref(),
+                    tenant_cfg.hmac_key_id.as_deref(),
+                ),
+                tenant_cfg.require_local_human_approval,
             )
         }
     }
@@ -1545,9 +1596,18 @@ async fn capabilities(State(state): State<GatewayState>, ctx: GuardCallContext) 
             None,
         );
     }
-    ok_json_response(&resp, ctx.contract, ctx.request_id_header.as_deref())
+    attach_approval_authority_headers(
+        ok_signed_json_response(
+            &resp,
+            ctx.contract,
+            ctx.request_id_header.as_deref(),
+            tenant_cfg.hmac_key_id.as_deref(),
+        ),
+        tenant_cfg.require_local_human_approval,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_evaluate_response_from_row(
     row: &StoredGuardEvaluation,
     revocation: Option<&StoredGuardRevocation>,
@@ -1555,6 +1615,8 @@ fn build_evaluate_response_from_row(
     incoming_request_id: &str,
     contract: ContractVersion,
     hmac_key: Option<&[u8]>,
+    hmac_key_id: Option<&str>,
+    require_local_human_approval: bool,
     request_id_header: Option<&str>,
 ) -> Response {
     // Historical receipts remain observable via /audit. An evaluation replay
@@ -1630,7 +1692,10 @@ fn build_evaluate_response_from_row(
                     None,
                 );
             }
-            ok_json_response(&resp, contract, request_id_header)
+            attach_approval_authority_headers(
+                ok_signed_json_response(&resp, contract, request_id_header, hmac_key_id),
+                require_local_human_approval,
+            )
         }
         ContractVersion::V1_1 => {
             let policy_revision = row.policy_version.parse::<u64>().unwrap_or(1);
@@ -1698,7 +1763,10 @@ fn build_evaluate_response_from_row(
                     None,
                 );
             }
-            ok_json_response(&resp, contract, request_id_header)
+            attach_approval_authority_headers(
+                ok_signed_json_response(&resp, contract, request_id_header, hmac_key_id),
+                require_local_human_approval,
+            )
         }
     }
 }
@@ -1950,6 +2018,8 @@ async fn evaluate(
                         &input.request_id,
                         ctx.contract,
                         tenant_cfg.hmac_key.as_deref(),
+                        tenant_cfg.hmac_key_id.as_deref(),
+                        tenant_cfg.require_local_human_approval,
                         ctx.request_id_header.as_deref(),
                     ),
                     GuardIdempotencyCheck::Conflict {
@@ -1988,6 +2058,8 @@ async fn evaluate(
                 &input.request_id,
                 ctx.contract,
                 tenant_cfg.hmac_key.as_deref(),
+                tenant_cfg.hmac_key_id.as_deref(),
+                tenant_cfg.require_local_human_approval,
                 ctx.request_id_header.as_deref(),
             );
         }
@@ -2876,20 +2948,19 @@ async fn evaluate(
                     &evaluation_id_for_claim,
                 );
             }
-            attach_hmac_key_id(
-                build_evaluate_response_from_row(
-                    &row,
-                    committed
-                        .revocation
-                        .as_ref()
-                        .or(synthetic_live_rev.as_ref()),
-                    &ctx.tenant.tenant_id,
-                    &request_id,
-                    ctx.contract,
-                    tenant_cfg.hmac_key.as_deref(),
-                    ctx.request_id_header.as_deref(),
-                ),
+            build_evaluate_response_from_row(
+                &row,
+                committed
+                    .revocation
+                    .as_ref()
+                    .or(synthetic_live_rev.as_ref()),
+                &ctx.tenant.tenant_id,
+                &request_id,
+                ctx.contract,
+                tenant_cfg.hmac_key.as_deref(),
                 tenant_cfg.hmac_key_id.as_deref(),
+                tenant_cfg.require_local_human_approval,
+                ctx.request_id_header.as_deref(),
             )
         }
         GuardIdempotencyCheck::Conflict {
@@ -3066,12 +3137,14 @@ async fn flush_pending_revocation_debt(state: &GatewayState, tenant_id: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_revocation_response(
     row: &StoredGuardRevocation,
     tenant_id: &str,
     response_request_id: &str,
     contract: ContractVersion,
     hmac_key: Option<&[u8]>,
+    hmac_key_id: Option<&str>,
     request_id_header: Option<&str>,
     audit_unavailable: bool,
 ) -> Response {
@@ -3112,7 +3185,7 @@ fn build_revocation_response(
             None,
         );
     }
-    let mut response = ok_json_response(&resp, contract, request_id_header);
+    let mut response = ok_signed_json_response(&resp, contract, request_id_header, hmac_key_id);
     if audit_unavailable {
         response.headers_mut().insert(
             HeaderName::from_static("x-aiguard-audit"),
@@ -3293,6 +3366,7 @@ async fn create_revocation(
                 &body_req_id,
                 ctx.contract,
                 tenant_cfg.hmac_key.as_deref(),
+                tenant_cfg.hmac_key_id.as_deref(),
                 ctx.request_id_header.as_deref(),
                 true,
             );
@@ -3309,6 +3383,7 @@ async fn create_revocation(
                 &body_req_id,
                 ctx.contract,
                 tenant_cfg.hmac_key.as_deref(),
+                tenant_cfg.hmac_key_id.as_deref(),
                 ctx.request_id_header.as_deref(),
                 false,
             )
@@ -3694,6 +3769,7 @@ async fn get_revocation(
         &row.request_id,
         ctx.contract,
         tenant_cfg.hmac_key.as_deref(),
+        tenant_cfg.hmac_key_id.as_deref(),
         ctx.request_id_header.as_deref(),
         audit_unavailable,
     )
@@ -3767,7 +3843,15 @@ async fn policy_summary(State(state): State<GatewayState>, ctx: GuardCallContext
             None,
         );
     }
-    ok_json_response(&resp, ctx.contract, ctx.request_id_header.as_deref())
+    attach_approval_authority_headers(
+        ok_signed_json_response(
+            &resp,
+            ctx.contract,
+            ctx.request_id_header.as_deref(),
+            tenant_cfg.hmac_key_id.as_deref(),
+        ),
+        tenant_cfg.require_local_human_approval,
+    )
 }
 
 async fn get_audit_reference(
@@ -3910,7 +3994,12 @@ async fn get_audit_reference(
             None,
         );
     }
-    ok_json_response(&resp, ctx.contract, ctx.request_id_header.as_deref())
+    ok_signed_json_response(
+        &resp,
+        ctx.contract,
+        ctx.request_id_header.as_deref(),
+        tenant_cfg.hmac_key_id.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -3944,6 +4033,7 @@ mod historical_receipt_tests {
                     &row.request_id,
                     ContractVersion::V1,
                     key,
+                    key.map(|_| "kid-test-1"),
                     Some(&row.request_id),
                     false,
                 );

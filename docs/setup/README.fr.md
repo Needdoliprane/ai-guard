@@ -81,7 +81,7 @@ Ce manuel regroupe tous les guides de configuration, les exemples publics et les
 
 ## Combiner plusieurs piles Compose locales
 
-Initialiser d’abord le socle (`agentsandbox`) une première fois avec `agentsandbox init` puis `agentsandbox up --initialize-new` ([guide local](local/README.fr.md)) — un `docker compose up` direct sur un volume non initialisé échoue de façon fermée.
+Initialiser d’abord le socle (`agentsandbox`) une première fois avec `agentsandbox init` puis `agentsandbox up --initialize-new --initial-operator-name <nom> --initial-operator-organization <org>` ([guide local](local/README.fr.md)) — un `docker compose up` direct sur un volume non initialisé échoue de façon fermée.
 
 Une fois initialisé, la pile de base peut coexister avec les projets séparés Keycloak et IA locale depuis la racine du dépôt (conserver des noms `-p` explicites pour isoler données et réseaux) :
 

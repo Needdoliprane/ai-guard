@@ -3133,8 +3133,10 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
     assert_eq!(st_issue, StatusCode::CREATED, "issue permit: {val_issue}");
     let permit: DurableConnectPermitV1 = serde_json::from_value(val_issue).unwrap();
 
-    // Re-recording the same `permit_id` over HTTP MUST fail closed with 409 Conflict.
-    let (st_dup, _) = h
+    // CDX-GUARD-024: Exact idempotent replay of the same `permit_id` + payload returns 200 OK
+    // with the identical audit receipt; a divergent payload under the same `permit_id` MUST fail
+    // closed with 409 Conflict.
+    let (st_replay, val_replay) = h
         .send(
             Method::POST,
             &permits_uri,
@@ -3145,6 +3147,27 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
                 "mission_id": mission_id,
                 "attempt_id": attempt_id,
                 "host": "docs.example.com",
+                "port": 443,
+                "not_before_ms": now_ms - 5_000,
+                "expires_at_ms": now_ms + 60_000
+            })),
+        )
+        .await;
+    assert_eq!(st_replay, StatusCode::OK);
+    assert_eq!(val_replay["audit_seq"], permit.audit_seq);
+    assert_eq!(val_replay["audit_hash"], permit.audit_hash);
+
+    let (st_dup, _) = h
+        .send(
+            Method::POST,
+            &permits_uri,
+            AIFM_OP_TOKEN,
+            &[],
+            Some(json!({
+                "permit_id": permit.permit_id.as_str(),
+                "mission_id": mission_id,
+                "attempt_id": attempt_id,
+                "host": "evil.example.com",
                 "port": 443,
                 "not_before_ms": now_ms - 5_000,
                 "expires_at_ms": now_ms + 60_000

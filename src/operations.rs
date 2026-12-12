@@ -1088,9 +1088,123 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
                 if signed.exit_code != 0 {
                     bail!("signed audit checkpoint verification failed");
                 }
+                verify_gateway_checkpoint_linkage(
+                    tenant,
+                    report.event_count(),
+                    report.head_hash(),
+                    data.as_deref(),
+                    &signed.stdout,
+                )?;
             }
         }
         OperatorCommand::Release { command } => source_snapshot::release(command).await?,
+    }
+    Ok(())
+}
+
+/// Link the gateway's unkeyed audit integrity report to the offline signed
+/// checkpoint verification report (`CDX-GUARD-021`). Fails closed on tenant
+/// scope mismatch, missing `--data` database comparison, rollback behind the
+/// signed checkpoint, or head-hash divergence between gateway and database.
+fn verify_gateway_checkpoint_linkage(
+    gateway_tenant: &str,
+    gateway_event_count: u64,
+    gateway_head_hash: &str,
+    data_path: Option<&Path>,
+    signed_stdout: &str,
+) -> Result<()> {
+    let signed_report: serde_json::Value = serde_json::from_str(signed_stdout)
+        .context("signed audit checkpoint report is not valid JSON")?;
+    let checkpoint_tenant = signed_report
+        .get("scope")
+        .and_then(|s| s.get("tenant_id"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            anyhow::anyhow!("signed audit checkpoint report is missing scope.tenant_id")
+        })?;
+    anyhow::ensure!(
+        checkpoint_tenant == gateway_tenant,
+        "signed audit checkpoint scope mismatch: gateway tenant '{gateway_tenant}' != checkpoint tenant '{checkpoint_tenant}'"
+    );
+    if let Some(head) = signed_report.get("head").filter(|v| !v.is_null()) {
+        let cp_count = head
+            .get("event_count")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| anyhow::anyhow!("signed checkpoint head missing event_count"))?;
+        let cp_hash = head
+            .get("head_hash")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("signed checkpoint head missing head_hash"))?;
+        anyhow::ensure!(
+            gateway_event_count >= cp_count,
+            "gateway audit head ({gateway_event_count}) is behind the signed checkpoint head ({cp_count})"
+        );
+        if gateway_event_count == cp_count {
+            anyhow::ensure!(
+                gateway_head_hash == cp_hash,
+                "gateway audit head hash diverges from signed checkpoint head at event_count={cp_count}"
+            );
+        }
+    }
+    let db = signed_report.get("database").ok_or_else(|| {
+        anyhow::anyhow!("signed audit checkpoint report is missing database comparison")
+    })?;
+    let compared = db
+        .get("compared")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    anyhow::ensure!(
+        compared,
+        "signed audit checkpoint verification via verify-audit requires --data so the queried gateway head is linked to the verified database"
+    );
+    let extends = db
+        .get("extends_checkpoint")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    anyhow::ensure!(
+        extends,
+        "compared audit database does not extend the verified signed checkpoint"
+    );
+    let db_event_count = db
+        .get("event_count")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| {
+            anyhow::anyhow!("signed checkpoint database comparison missing event_count")
+        })?;
+    let db_head_hash = db
+        .get("head_hash")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            anyhow::anyhow!("signed checkpoint database comparison missing head_hash")
+        })?;
+    anyhow::ensure!(
+        db_event_count >= gateway_event_count,
+        "compared audit database ({db_event_count} events) is behind the queried gateway head ({gateway_event_count} events)"
+    );
+    if db_event_count == gateway_event_count {
+        anyhow::ensure!(
+            db_head_hash == gateway_head_hash,
+            "compared audit database head hash diverges from the queried gateway head at event_count={gateway_event_count}"
+        );
+    } else if let Some(path) = data_path {
+        let conn = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .context("cannot open --data database read-only to confirm gateway head linkage")?;
+        let seq = i64::try_from(gateway_event_count)
+            .context("gateway event_count exceeds SQLite i64 range")?;
+        let db_hash_at_gateway: Option<String> = conn
+            .query_row(
+                "SELECT hash FROM events WHERE seq = ?1",
+                rusqlite::params![seq],
+                |row| row.get(0),
+            )
+            .ok();
+        anyhow::ensure!(
+            db_hash_at_gateway.as_deref() == Some(gateway_head_hash),
+            "compared audit database does not contain the queried gateway head hash at seq={seq}"
+        );
     }
     Ok(())
 }
@@ -1774,5 +1888,46 @@ mod tests {
             assert!(!format!("{failure:#}").contains(viewer));
             servers.shutdown().await;
         }
+    }
+
+    #[test]
+    fn cdx_guard_021_checkpoint_linkage_rejects_wrong_tenant_missing_data_and_divergent_head() {
+        let head_hash = "a".repeat(64);
+        let other_hash = "b".repeat(64);
+        let valid_report = serde_json::json!({
+            "scope": { "tenant_id": "tenant-a", "namespace_uuid": "00000000-0000-4000-8000-000000000001" },
+            "head": { "event_count": 5, "head_hash": head_hash },
+            "database": { "compared": true, "extends_checkpoint": true, "event_count": 5, "head_hash": head_hash }
+        })
+        .to_string();
+        verify_gateway_checkpoint_linkage("tenant-a", 5, &head_hash, None, &valid_report)
+            .expect("matching tenant, checkpoint, and compared database must succeed");
+
+        // Wrong tenant scope -> refused.
+        let err = verify_gateway_checkpoint_linkage("tenant-b", 5, &head_hash, None, &valid_report)
+            .unwrap_err();
+        assert!(err.to_string().contains("scope mismatch"), "{err:#}");
+
+        // Missing --data comparison -> refused.
+        let no_data = serde_json::json!({
+            "scope": { "tenant_id": "tenant-a" },
+            "head": { "event_count": 5, "head_hash": head_hash },
+            "database": { "compared": false }
+        })
+        .to_string();
+        let err = verify_gateway_checkpoint_linkage("tenant-a", 5, &head_hash, None, &no_data)
+            .unwrap_err();
+        assert!(err.to_string().contains("requires --data"), "{err:#}");
+
+        // Divergent database head hash at same event_count -> refused.
+        let err =
+            verify_gateway_checkpoint_linkage("tenant-a", 5, &other_hash, None, &valid_report)
+                .unwrap_err();
+        assert!(err.to_string().contains("diverges"), "{err:#}");
+
+        // Gateway behind signed checkpoint -> refused.
+        let err = verify_gateway_checkpoint_linkage("tenant-a", 4, &head_hash, None, &valid_report)
+            .unwrap_err();
+        assert!(err.to_string().contains("behind"), "{err:#}");
     }
 }

@@ -578,6 +578,16 @@ mod mysql {
                 mode,
             ))
         }
+        pub(crate) fn owned_authentication_membership_snapshot(
+            &self,
+            expected_revision: u64,
+            principal: &crate::identity::PrincipalRefV1,
+        ) -> Result<crate::audit::identity::AuthenticationMembershipSnapshotV1> {
+            self.block_verifying_audit(
+                self.store
+                    .owned_authentication_membership_snapshot(expected_revision, principal),
+            )
+        }
         pub(crate) fn owned_human_profile(
             &self,
             expected_revision: u64,

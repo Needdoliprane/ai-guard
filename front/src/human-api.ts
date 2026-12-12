@@ -295,6 +295,8 @@ export class HumanApiClient {
       !(body !== undefined && /^\/api\/v1\/egress\/policies\/(?:inspect|replace|revoke)$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/capabilities$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/policy\/(?:simulate|explain)$/.test(path)) &&
+      !(body === undefined && path === persistentWorkspaceUrls.list()) &&
+      !(body !== undefined && /^\/api\/v1\/human\/persistent-workspaces\/[0-9a-f-]{36}\/(?:pause|kill)$/.test(path)) &&
       !/^\/api\/v1\/human\/persistent-sessions$/.test(path) &&
       !(body === undefined && /^\/api\/v1\/human\/persistent-sessions\/[0-9a-f-]{36}$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/persistent-sessions\/[0-9a-f-]{36}\/(?:exec|checkpoint|detach|attach|stop|revoke)$/.test(path))) throw new HumanContractError();
@@ -362,7 +364,8 @@ export class HumanApiClient {
       path === "/api/v1/human/approvals" ||
       path === "/api/v1/human/egress/policies" ||
       path === "/api/v1/human/capabilities" ||
-      path === "/api/v1/human/persistent-sessions"
+      path === "/api/v1/human/persistent-sessions" ||
+      path === persistentWorkspaceUrls.list()
     );
     if (response.status === 403 && (messageReceipt || journalTrends || exportOrContent || registrySearch || ownedWorkers || ownedQuotaUsage || guardHumanReads || path === "/api/v1/human/identity" ||
         /^\/api\/v1\/human\/owned\/brokers(?:\?|$)/.test(path))) {
@@ -783,7 +786,9 @@ export class HumanApiClient {
     const snapshot = this.#snapshot(true);
     const text = persistentSessionExecBody(argv, options?.workdir ?? "/workspace", options?.timeoutSecs ?? 60);
     const response = await this.#request(persistentSessionUrls.action(sessionId, "exec"), snapshot, signal, false, text);
-    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    // Rust caps each stream at 256 KiB. JSON escaping can take up to six bytes per control char.
+    const execReplyBytes = 2 * 256 * 1024 * 6 + 1024;
+    const body = await this.#json(response, snapshot, execReplyBytes);
     return this.#finishRead(parsePersistentSessionExecResult(body.value), snapshot, signal);
   }
   /** Create a verified workspace checkpoint inside a persistent session (empty POST body per Rust contract). */
@@ -859,7 +864,9 @@ export class HumanApiClient {
       text,
     );
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
-    return this.#finishRead(parsePersistentWorkspaceRecord(body.value), snapshot, signal);
+    const receipt = this.#finishRead(parsePersistentWorkspaceRecord(body.value), snapshot, signal);
+    if (receipt.workspace_id !== workspaceId) throw new HumanContractError();
+    return receipt;
   }
   /** Trigger an immediate Kill-Switch on a persistent Unleash workspace (revokes UI sessions & destroys workload). */
   async killPersistentWorkspace(
@@ -881,7 +888,9 @@ export class HumanApiClient {
       text,
     );
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
-    return this.#finishRead(parsePersistentWorkspaceDeleteResponse(body.value), snapshot, signal);
+    const receipt = this.#finishRead(parsePersistentWorkspaceDeleteResponse(body.value), snapshot, signal);
+    if (receipt.workspace_id !== workspaceId || receipt.volume_removed !== removeVolume) throw new HumanContractError();
+    return receipt;
   }
   /** Newest authorized events first. The first page carries the sealed `live_cursor` from which `listen` continues without replay. */
   async recentEvents(selection: HumanSelection, signal?: AbortSignal): Promise<HumanRecentEventPage> {

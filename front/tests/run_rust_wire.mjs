@@ -53,6 +53,42 @@ function run(command, args, env) {
   return status ?? 1;
 }
 
+function runTapChecked(command, args, env) {
+  const { status, signal, error, stdout, stderr } = spawnSync(command, args, {
+    cwd: root,
+    env,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (stdout) process.stdout.write(stdout);
+  if (stderr) process.stderr.write(stderr);
+  if (error) throw error;
+  if (signal) {
+    console.error(`${command} terminated by ${signal}`);
+    return 1;
+  }
+  const tap = stdout ?? "";
+  const parseCount = (label) => {
+    const match = tap.match(new RegExp(`^# ${label} (\\d+)$`, "m"));
+    return match ? Number.parseInt(match[1], 10) : null;
+  };
+  const tests = parseCount("tests");
+  const pass = parseCount("pass");
+  const fail = parseCount("fail");
+  const skipped = parseCount("skipped");
+  if (tests === null || pass === null || fail === null || skipped === null) {
+    console.error("CDX-GUARD-025: TAP summary counters missing from wire test output");
+    return 1;
+  }
+  if (tests === 0 || pass === 0 || fail > 0 || skipped > 0) {
+    console.error(
+      `CDX-GUARD-025: wire test counters refused (tests=${tests}, pass=${pass}, fail=${fail}, skipped=${skipped})`,
+    );
+    return 1;
+  }
+  return status ?? 1;
+}
+
 function runWire(mode) {
   const selected = mode === "all" ? suites : suites.filter(({ target }) => target === modeTargets.get(mode));
   // Resolve the macOS /var alias before passing paths to the Rust filesystem checks.
@@ -68,7 +104,9 @@ function runWire(mode) {
       "--", "--exact", "--test-threads=1", ...selectors], env);
     if (status !== 0) return status;
   }
-  return run(process.execPath, ["--test", "--test-isolation=none", "--test-reporter=tap",
+  const major = Number(process.versions.node.split(".")[0]);
+  const isolationFlags = major >= 24 ? ["--test-isolation=none"] : [];
+  return runTapChecked(process.execPath, ["--test", ...isolationFlags, "--test-reporter=tap",
     `--test-name-pattern=${testPattern}`, ...selected.map(({ oracle }) => `front/tests/${oracle}.test.mjs`)], env);
 }
 

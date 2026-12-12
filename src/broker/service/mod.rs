@@ -82,7 +82,7 @@ pub fn native_launch_source_identity(
     profile_id: &str,
     launch_target_id: Uuid,
 ) -> Result<String> {
-    let registry = profile::Registry::load(config)?;
+    let registry = profile::Registry::load_owned(config)?;
     let profile = registry.profile(profile_id)?;
     ensure!(
         profile.owned_execution,

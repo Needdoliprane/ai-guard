@@ -1244,7 +1244,7 @@ async fn ui_2026_gaps_1_through_4_end_to_end_via_dashboard_proxy() {
     assert_eq!(egress_list["items"][0]["destinations"][0]["port"], 443);
     assert_eq!(
         egress_list["items"][0]["destinations"][0]["protocol"],
-        "https"
+        "tcp"
     );
     assert_eq!(egress_list["items"][0]["can_manage"], true);
 
@@ -1275,7 +1275,7 @@ async fn ui_2026_gaps_1_through_4_end_to_end_via_dashboard_proxy() {
         .json()
         .await
         .unwrap();
-    assert_eq!(egress_after["items"][0]["status"], "revoked");
+    assert_eq!(egress_after["items"][0]["status"], "revoke_requested");
 
     // LIVE P1-D: 50 concurrent POST /v1/evaluate burst across 20 tasks on owned_sources gateway
     // MUST return 50/50 200 OK with ZERO 503 SERVICE_UNAVAILABLE!

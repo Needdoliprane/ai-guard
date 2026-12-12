@@ -501,3 +501,30 @@ test("AUD-GUARD-007: colon evaluation_id encodes cleanly and one malformed appro
   assert.equal(receipt.approval_id, colonId);
   assert.ok(calls.includes(`/api/v1/human/approvals/${encodeURIComponent(colonId)}/decide`));
 });
+
+test("CDX-GUARD-020: egress policy status distinguishes revoke_requested from revoked and preserves tcp transport", () => {
+  const wire = {
+    version: 1,
+    evaluated_at: nowIso,
+    items: [
+      {
+        policy_id: "tenant:r2",
+        session_id: "tenant",
+        session_label: "Tenant policy",
+        owner_display_name: "Tenant operator",
+        revision: "r2",
+        status: "revoke_requested",
+        default_action: "deny",
+        destinations: [{ host: "api.github.com", port: 443, protocol: "tcp" }],
+        updated_at: nowIso,
+        expires_at: null,
+        can_manage: true,
+      },
+    ],
+    read_receipt: receipt,
+  };
+  const parsed = parseEgressPolicies(wire);
+  assert.equal(parsed.items.length, 1);
+  assert.equal(parsed.items[0].status, "revoke_requested");
+  assert.equal(parsed.items[0].destinations[0].protocol, "tcp");
+});

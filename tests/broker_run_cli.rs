@@ -140,13 +140,16 @@ impl Fixture {
     fn registry(&self) -> PathBuf {
         let directory = self.root.parent().unwrap();
         let registry = directory.join("broker-registry.json");
+        let presence = directory.join("presence-profile.json");
+        let neighbor_presence = directory.join("presence-neighbor.json");
         let profile = serde_json::json!({
             "id": PROFILE,
             "gateway": "http://127.0.0.1:9",
             "tenant_id": "run-cli-tenant",
             "control_namespace_uuid": Uuid::new_v4(),
             "config_dir": directory.join("config"),
-            "runner_token_file": self.token,
+            "owned_execution": true,
+            "presence_file": presence,
             "runtime": "docker",
             "runtime_program": self.path.join("docker"),
             "runtime_endpoint": "unix:///not-opened/broker-run.sock",
@@ -165,7 +168,8 @@ impl Fixture {
         neighbor["id"] = serde_json::json!("run-cli-neighbor");
         neighbor["tenant_id"] = serde_json::json!("run-cli-neighbor-tenant");
         neighbor["control_namespace_uuid"] = serde_json::json!(Uuid::new_v4());
-        neighbor["runner_token_file"] = serde_json::json!(directory.join("neighbor-token-absent"));
+        neighbor["config_dir"] = serde_json::json!(directory.join("neighbor-config"));
+        neighbor["presence_file"] = serde_json::json!(neighbor_presence);
         let data = serde_json::json!({
             "version": 2,
             "installation_id": Uuid::new_v4(),
@@ -247,6 +251,7 @@ struct Announcement<'a> {
 struct Request {
     version: u32,
     profile_id: String,
+    #[serde(default)]
     credential: String,
     request: BrokerCommandV1,
 }
@@ -265,12 +270,23 @@ async fn request(listener: &PrivateListener) -> (UnixStream, BrokerCommandV1) {
     let request: Request = read_frame(&mut connection, FRAME_CAP, IPC_DEADLINE)
         .await
         .expect("CLI did not send a valid IPC request");
-    assert_eq!(request.version, 1);
-    assert_eq!(request.profile_id, PROFILE);
     assert!(
-        request.credential == TOKEN,
-        "CLI sent a different credential"
+        request.version == 1 || request.version == 2,
+        "unexpected IPC envelope version {}",
+        request.version
     );
+    assert_eq!(request.profile_id, PROFILE);
+    if request.version == 1 {
+        assert!(
+            request.credential == TOKEN,
+            "CLI sent a different credential"
+        );
+    } else {
+        assert!(
+            request.credential.is_empty(),
+            "owned broker IPC v2 must carry no runner credential"
+        );
+    }
     (connection, request.request)
 }
 

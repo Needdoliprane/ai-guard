@@ -3,6 +3,8 @@
 #[path = "kubernetes_cli/session_r2.rs"]
 mod session_r2;
 mod support;
+#[path = "kubernetes_cli/warm_pool.rs"]
+mod warm_pool;
 
 use agentsandbox::{
     control_fs::{PrivateFile, TrustedExecutable},
@@ -269,6 +271,7 @@ struct Behavior {
     access_reviews: Vec<Value>,
     ssar_status: u16,
     workspace: Option<WorkspaceReply>,
+    warm_pool: Option<warm_pool::Fixture>,
 }
 struct WorkspaceReply {
     request_line: String,
@@ -325,6 +328,7 @@ impl Server {
             access_reviews: Vec::new(),
             ssar_status: 201,
             workspace: None,
+            warm_pool: None,
         }));
         let observed = state.clone();
         let task = tokio::spawn(async move {
@@ -362,7 +366,9 @@ impl Server {
                                     state.authentication_valid &= valid;
                                     let is_ssar = first == "POST /apis/authorization.k8s.io/v1/selfsubjectaccessreviews HTTP/1.1";
                                     let status = if !valid { 401 } else if state.status != 200 { state.status }
-                                        else if is_ssar { state.ssar_status } else { 200 };
+                                        else if is_ssar { state.ssar_status }
+                                        else if first == "POST /api/v1/namespaces/tenant-a/pods HTTP/1.1" && state.warm_pool.is_some() { 201 }
+                                        else { 200 };
                                     let body = if ![200,201].contains(&status) { json!({"private":BODY_CANARY}) } else {
                                         match first {
                                             "GET /api/v1/namespaces/kube-system HTTP/1.1" => json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":"kube-system","uid":CLUSTER_UID},"status":{"phase":"Active"}}),
@@ -378,11 +384,15 @@ impl Server {
                                                     "spec":query["spec"],"status":{"allowed":allowed,"denied":!allowed,"reason":BODY_CANARY}})
                                             }
                                             _ => {
-                                                let workspace = state.workspace.as_mut()
-                                                    .filter(|workspace| first == workspace.request_line.as_str())
-                                                    .expect("unexpected mutation or read outside the diagnostic scope");
-                                                pause = workspace.pause.take();
-                                                workspace.claim.clone()
+                                                if let Some(pool) = state.warm_pool.as_mut() {
+                                                    pool.respond(first, &request_body)
+                                                } else {
+                                                    let workspace = state.workspace.as_mut()
+                                                        .filter(|workspace| first == workspace.request_line.as_str())
+                                                        .expect("unexpected mutation or read outside the diagnostic scope");
+                                                    pause = workspace.pause.take();
+                                                    workspace.claim.clone()
+                                                }
                                             }
                                         }
                                     };

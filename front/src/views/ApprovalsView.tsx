@@ -431,7 +431,7 @@ export function ApprovalsView({
                 { label: "Evaluation ID", value: inspectItem.evaluation_id },
                 { label: "Policy Version", value: inspectItem.policy_version },
                 { label: "Reason Code", value: inspectItem.reason_code },
-                { label: "Intent Digest (SHA-256)", value: inspectItem.intent_digest },
+                { label: "Intent Digest", value: inspectItem.intent_digest },
                 { label: "Audit Hash (SHA-256)", value: inspectItem.audit_hash },
               ]
             : []

@@ -362,6 +362,8 @@ struct ProfileWire {
     binding: BindingWire,
     image: String,
     network: NetworkRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_class_name: Option<String>,
     resources: KubernetesSessionResourcesV2,
     provider: ProviderWire,
     invocation_sha256: String,
@@ -369,6 +371,9 @@ struct ProfileWire {
 }
 impl ProfileWire {
     fn validate(&self) -> SessionProfileResult<()> {
+        if let Some(rc) = &self.runtime_class_name {
+            require(super::valid_dns_subdomain(rc) && !rc.eq_ignore_ascii_case("runc"))?;
+        }
         require(
             self.version == 2
                 && self.profile == PROFILE
@@ -412,6 +417,23 @@ impl KubernetesSessionProfileV2 {
 
     pub(crate) fn retained_image(&self) -> &str {
         &self.0.image
+    }
+    pub(crate) fn retained_network(&self) -> KubernetesSessionNetworkV2 {
+        self.0.network
+    }
+    /// CDX-GUARD-006: Optional verified RuntimeClass bound into the session profile
+    /// and applied identically to PodSpec `spec.runtimeClassName` on both broker
+    /// rendering and central ledger re-derivation.
+    pub(crate) fn retained_runtime_class_name(&self) -> Option<&str> {
+        self.0.runtime_class_name.as_deref()
+    }
+    pub fn with_runtime_class_name(
+        mut self,
+        name: impl Into<String>,
+    ) -> SessionProfileResult<Self> {
+        self.0.runtime_class_name = Some(name.into());
+        self.0.validate()?;
+        Ok(self)
     }
     pub(crate) fn retained_resources(&self) -> KubernetesSessionResourcesV2 {
         self.0.resources
@@ -516,6 +538,7 @@ impl KubernetesSessionProfileV2 {
             binding: binding.0.clone(),
             image: image.into(),
             network,
+            runtime_class_name: None,
             resources,
             provider: ProviderWire::new(provider)?,
             invocation_sha256: invocation.commitment(provider)?,

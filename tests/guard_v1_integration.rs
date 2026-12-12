@@ -3509,6 +3509,130 @@ async fn aud_guard_001_none_accepted_profile_enforces_local_human_approval_end_t
     assert_eq!(r_d2.reason_code, "APPROVAL_DENIED");
 }
 
+// =========================================================================
+// CDX-GUARD-018: Schema & API exact boundary parity (127/128/129) for
+// evaluation_id / authorization_evaluation_id / intent_digest on v1 & v1.1
+// =========================================================================
+#[tokio::test]
+async fn cdx_guard_018_schema_and_api_boundary_parity_for_evaluation_id_and_intent_digest() {
+    let s1: Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/schemas/guard-v1-evaluate-request.schema.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let s11: Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/schemas/guard-v1-evaluate-v1_1-request.schema.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(s1["properties"]["intent_digest"]["maxLength"], 128);
+    assert_eq!(
+        s1["properties"]["intent_digest"]["pattern"],
+        "^[!-~]{1,128}$"
+    );
+    assert_eq!(s11["properties"]["intent_digest"]["maxLength"], 128);
+    assert_eq!(
+        s11["properties"]["intent_digest"]["pattern"],
+        "^[!-~]{1,128}$"
+    );
+    assert_eq!(
+        s11["properties"]["authorization_evaluation_id"]["maxLength"],
+        128
+    );
+    assert_eq!(
+        s11["properties"]["authorization_evaluation_id"]["pattern"],
+        "^[A-Za-z0-9._:-]{1,128}$"
+    );
+    assert_eq!(
+        s11["properties"]["approval_resolution"]["oneOf"][1]["properties"]["previous_evaluation_id"]
+            ["maxLength"],
+        128
+    );
+
+    let (_dir, _db_path, _store, app) = single_tenant_app(default_test_rules(), None);
+    let id_127 = format!("unleash:eval:{}", "a".repeat(127 - 13));
+    let id_128 = format!("unleash:eval:{}", "b".repeat(128 - 13));
+    let id_129 = format!("unleash:eval:{}", "c".repeat(129 - 13));
+    assert_eq!(id_127.len(), 127);
+    assert_eq!(id_128.len(), 128);
+    assert_eq!(id_129.len(), 129);
+
+    for (eval_id, expected) in [
+        (id_127.as_str(), StatusCode::OK),
+        (id_128.as_str(), StatusCode::OK),
+        (id_129.as_str(), StatusCode::BAD_REQUEST),
+        ("unleash:eval:bad..dot", StatusCode::BAD_REQUEST),
+    ] {
+        let mut body = m32_v1_1_eval_body(
+            "local_read",
+            "fs.read",
+            "project:p1",
+            &["path:/workspace/README.md"],
+        );
+        body["authorization_evaluation_id"] = json!(eval_id);
+        let (st, _, _) = send_req(
+            &app,
+            Method::POST,
+            "/v1/evaluate",
+            Some(RUNNER_A),
+            Some(CONTRACT_V1_1),
+            None,
+            &[],
+            Some("application/json"),
+            Some(serde_json::to_vec(&body).unwrap()),
+        )
+        .await;
+        assert_eq!(
+            st,
+            expected,
+            "unexpected status for authorization_evaluation_id len={}",
+            eval_id.len()
+        );
+    }
+
+    let dig_127 = format!("sha256:{}", "d".repeat(127 - 7));
+    let dig_128 = format!("sha256:{}", "e".repeat(128 - 7));
+    let dig_129 = format!("sha256:{}", "f".repeat(129 - 7));
+    for (digest, expected) in [
+        (dig_127.as_str(), StatusCode::OK),
+        (dig_128.as_str(), StatusCode::OK),
+        (dig_129.as_str(), StatusCode::BAD_REQUEST),
+        ("sha256:bad space", StatusCode::BAD_REQUEST),
+    ] {
+        let mut body = m32_v1_1_eval_body(
+            "local_read",
+            "fs.read",
+            "project:p1",
+            &["path:/workspace/README.md"],
+        );
+        body["intent_digest"] = json!(digest);
+        let (st, _, _) = send_req(
+            &app,
+            Method::POST,
+            "/v1/evaluate",
+            Some(RUNNER_A),
+            Some(CONTRACT_V1_1),
+            None,
+            &[],
+            Some("application/json"),
+            Some(serde_json::to_vec(&body).unwrap()),
+        )
+        .await;
+        assert_eq!(
+            st,
+            expected,
+            "unexpected status for intent_digest len={}",
+            digest.len()
+        );
+    }
+}
+
 #[path = "guard_v1_integration/http_contract.rs"]
 mod http_contract;
 

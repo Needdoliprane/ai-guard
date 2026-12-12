@@ -43,7 +43,7 @@ impl BrokerClient {
 
     /// Load the named profile from an absolute private broker registry.
     pub fn open_from_config(config: &Path, profile: String) -> Result<Self> {
-        Self::from_registry(Registry::load(config)?, profile, None)
+        Self::from_registry(Registry::load_owned(config)?, profile, None)
     }
 
     pub(super) fn from_registry(
@@ -52,22 +52,18 @@ impl BrokerClient {
         selection_source: Option<PrivateFile>,
     ) -> Result<Self> {
         let selected = registry.profile(&profile)?;
-        let mut client = if selected.owned_execution {
-            // The local OS user is the only caller the private listener
-            // accepts; the control plane sees the broker's own binding.
-            Self {
-                root: registry.data.root.clone(),
-                profile,
-                credential: None,
-                registry_source: None,
-                selection_source: None,
-            }
-        } else {
-            let token_file = selected
-                .runner_token_file
-                .clone()
-                .ok_or_else(|| anyhow!("broker profile has no runner key to present"))?;
-            Self::open(registry.data.root.clone(), profile, &token_file)?
+        ensure!(
+            selected.owned_execution && selected.runner_token_file.is_none(),
+            "legacy non-owned broker profiles with runner_token_file are removed in V1; use owned_execution: true"
+        );
+        // The local OS user is the only caller the private listener
+        // accepts; the control plane sees the broker's own binding.
+        let mut client = Self {
+            root: registry.data.root.clone(),
+            profile,
+            credential: None,
+            registry_source: None,
+            selection_source: None,
         };
         client.registry_source = Some((registry.source, registry.source_directory));
         client.selection_source = selection_source;

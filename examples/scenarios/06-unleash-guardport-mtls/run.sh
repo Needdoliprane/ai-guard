@@ -142,12 +142,16 @@ cp policies/default.json "${TMP_DIR}/policy.json" && chmod 600 "${TMP_DIR}/polic
 GW_PID="$!"
 
 BASE="https://127.0.0.1:${GP_PORT}"
-RUNNER_TOK="$(cat "${TMP_DIR}/secrets/runner.token")"
+RUNNER_TOK_FILE="${TMP_DIR}/secrets/runner.token"
+curl_guard() {
+  # Pass the runner bearer via stdin (`curl -K -`), never in process argv (`CDX-GUARD-014`).
+  printf 'header = "Authorization: Bearer %s"\n' "$(cat "${RUNNER_TOK_FILE}")" | curl -K - \
+    --cacert "${TMP_DIR}/pki/ca.crt" --cert "${TMP_DIR}/pki/client.crt" --key "${TMP_DIR}/pki/client.key" \
+    "$@"
+}
 ready=0
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-  if curl -sf --max-time 2 \
-    --cacert "${TMP_DIR}/pki/ca.crt" --cert "${TMP_DIR}/pki/client.crt" --key "${TMP_DIR}/pki/client.key" \
-    -H "Authorization: Bearer ${RUNNER_TOK}" \
+  if curl_guard -sf --max-time 2 \
     -H "x-unleash-guard-contract: unleash.guard.v1.1" \
     "${BASE}/v1/health" >/dev/null 2>&1; then
     ready=1; break
@@ -162,9 +166,7 @@ fi
 printf '      -> GuardPort v1.1 mTLS actif sur %s\n' "$BASE"
 
 printf '\n[2/5] Vérification /v1/capabilities (contrat unleash.guard.v1.1 + signature HMAC)...\n'
-CAPS="$(curl -sf --max-time 5 \
-  --cacert "${TMP_DIR}/pki/ca.crt" --cert "${TMP_DIR}/pki/client.crt" --key "${TMP_DIR}/pki/client.key" \
-  -H "Authorization: Bearer ${RUNNER_TOK}" \
+CAPS="$(curl_guard -sf --max-time 5 \
   -H "x-unleash-guard-contract: unleash.guard.v1.1" \
   "${BASE}/v1/capabilities")"
 python3 - "$CAPS" <<'PY'
@@ -178,9 +180,7 @@ assert "unleash.guard.v1.1" in contracts, f"contrat v1.1 absent: {c}"
 assert len(sig) == 64, f"signature HMAC manquante: {c}"
 PY
 
-HEALTH_JSON="$(curl -sf --max-time 5 \
-  --cacert "${TMP_DIR}/pki/ca.crt" --cert "${TMP_DIR}/pki/client.crt" --key "${TMP_DIR}/pki/client.key" \
-  -H "Authorization: Bearer ${RUNNER_TOK}" \
+HEALTH_JSON="$(curl_guard -sf --max-time 5 \
   -H "x-unleash-guard-contract: unleash.guard.v1.1" \
   "${BASE}/v1/health")"
 POLICY_DIGEST="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["policy_digest"])' "$HEALTH_JSON")"
@@ -230,9 +230,7 @@ print(json.dumps(payload))
 PY
 )"
   local resp code
-  resp="$(curl -s --max-time 5 -w '\n%{http_code}' \
-    --cacert "${TMP_DIR}/pki/ca.crt" --cert "${TMP_DIR}/pki/client.crt" --key "${TMP_DIR}/pki/client.key" \
-    -H "Authorization: Bearer ${RUNNER_TOK}" \
+  resp="$(curl_guard -s --max-time 5 -w '\n%{http_code}' \
     -H "x-unleash-guard-contract: unleash.guard.v1.1" \
     -H "Content-Type: application/json" \
     -d "$body" \
@@ -281,9 +279,7 @@ print(json.dumps({
 }))
 PY
 )"
-curl -sf --max-time 5 \
-  --cacert "${TMP_DIR}/pki/ca.crt" --cert "${TMP_DIR}/pki/client.crt" --key "${TMP_DIR}/pki/client.key" \
-  -H "Authorization: Bearer ${RUNNER_TOK}" \
+curl_guard -sf --max-time 5 \
   -H "x-unleash-guard-contract: unleash.guard.v1" \
   -H "Content-Type: application/json" \
   -d "$REV_BODY" \

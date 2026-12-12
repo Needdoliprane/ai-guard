@@ -302,7 +302,19 @@ impl fmt::Debug for Registry {
 }
 
 impl Registry {
+    /// Production V1 broker registry loader (`CDX-GUARD-027`): accepts ONLY
+    /// schema `version == 2` and strictly requires `owned_execution: true`
+    /// without `runner_token_file` on every configured profile.
+    pub(super) fn load_owned(path: &Path) -> Result<Self> {
+        Self::load_inner(path, false)
+    }
+
+    #[cfg(test)]
     pub(super) fn load(path: &Path) -> Result<Self> {
+        Self::load_inner(path, true)
+    }
+
+    fn load_inner(path: &Path, allow_legacy_for_unit_tests: bool) -> Result<Self> {
         let source = PrivateFile::open(path, MAX_CONFIG_BYTES)
             .map_err(|_| anyhow!("private broker configuration is unavailable or unsafe"))?;
         let parent = source
@@ -325,8 +337,13 @@ impl Registry {
         let mut egress_profiles = BTreeMap::new();
         let mut egress_resolver = None;
         let mut data: RegistryWireV1 = match version.version {
-            1 => serde_json::from_slice(source.bytes())
+            1 if allow_legacy_for_unit_tests => serde_json::from_slice(source.bytes())
                 .map_err(|_| anyhow!("invalid private broker configuration"))?,
+            1 => {
+                return Err(anyhow!(
+                    "legacy broker registry v1 is removed in V1; configure version 2 with owned_execution: true"
+                ));
+            }
             2 => {
                 let wire: RegistryWireV2 = serde_json::from_slice(source.bytes())
                     .map_err(|_| anyhow!("invalid private broker configuration"))?;
@@ -337,6 +354,12 @@ impl Registry {
                     .map(Arc::new);
                 let mut profiles = Vec::with_capacity(wire.profiles.len());
                 for mut profile in wire.profiles {
+                    if !allow_legacy_for_unit_tests {
+                        ensure!(
+                            profile.owned_execution && profile.runner_token_file.is_none(),
+                            "legacy non-owned broker profiles with runner_token_file are removed in V1; set owned_execution: true"
+                        );
+                    }
                     if profile.owned_execution {
                         // Native owned profiles: owned presence, network none,
                         // never a runner key, manual credential file, or relay.
@@ -1526,5 +1549,58 @@ mod tests {
                 "{name}: failed at JSON schema deserialization instead of owned policy check: {err:#}"
             );
         }
+    }
+
+    #[test]
+    fn cdx_guard_027_production_loader_refuses_legacy_v1_and_non_owned_runner_profiles() {
+        let temporary = tempfile::Builder::new()
+            .prefix("broker-cdx027-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let base = temporary.path().canonicalize().unwrap();
+        let directory = Directory::open_existing(&base).unwrap();
+        let write_reg = |name: &str, value: &serde_json::Value| {
+            let file = directory
+                .persistent_create(name, &serde_json::to_vec(value).unwrap())
+                .unwrap();
+            file.persistent_sync().unwrap();
+            directory.sync().unwrap();
+            file.path().to_owned()
+        };
+
+        // 1. Legacy v1 registry refused fail-closed by Registry::load_owned.
+        let v1 = registry_fixture_v1(&base);
+        let v1_path = write_reg("legacy-v1.json", &v1);
+        let err = Registry::load_owned(&v1_path).unwrap_err();
+        assert!(
+            err.to_string().contains("legacy broker registry v1"),
+            "unexpected error for v1: {err:#}"
+        );
+
+        // 2. Non-owned v2 profile with runner_token_file refused fail-closed.
+        let mut v2_runner = v1.clone();
+        v2_runner["version"] = json!(2);
+        v2_runner["profiles"][0]["prearmed_start_profile"] =
+            json!({"version": 1, "mode": "docker_minimal"});
+        let v2_runner_path = write_reg("legacy-v2-runner.json", &v2_runner);
+        let err = Registry::load_owned(&v2_runner_path).unwrap_err();
+        assert!(
+            err.to_string().contains("legacy non-owned broker profiles"),
+            "unexpected error for non-owned v2: {err:#}"
+        );
+
+        // 3. Valid owned v2 profile accepted by Registry::load_owned.
+        let mut v2_owned = v2_runner;
+        v2_owned["profiles"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("runner_token_file");
+        v2_owned["profiles"][0]["owned_execution"] = json!(true);
+        v2_owned["profiles"][0]["presence_file"] = json!(base.join("presence.json"));
+        let v2_owned_path = write_reg("owned-v2.json", &v2_owned);
+        let loaded = Registry::load_owned(&v2_owned_path)
+            .expect("valid owned v2 profile must load via Registry::load_owned");
+        assert!(loaded.profile("strict-docker").unwrap().owned_execution);
     }
 }

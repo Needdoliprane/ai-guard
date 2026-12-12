@@ -2578,6 +2578,32 @@ impl MysqlAuditStore {
             .authenticate_local_digest(digest, Utc::now())
     }
 
+    /// Read-only OIDC authentication membership snapshot on an owned MySQL
+    /// source (`CDX-GUARD-013`), checking the verified identity projection and
+    /// expected discovery revision before returning.
+    pub(crate) async fn owned_authentication_membership_snapshot(
+        &self,
+        expected_revision: u64,
+        principal: &PrincipalRefV1,
+    ) -> Result<crate::audit::identity::AuthenticationMembershipSnapshotV1> {
+        ensure!(
+            self.owned_source.is_some(),
+            "owned authentication membership lookup requires an owned MySQL source"
+        );
+        let (prefix, _, _) = self.read_verified(None, None).await?;
+        let identity = prefix
+            .identity
+            .as_ref()
+            .ok_or(IdentityFailureV1::ContextRevoked)?;
+        ensure!(
+            identity.projection().revision() == expected_revision,
+            HumanDiscoveryStale
+        );
+        identity
+            .projection()
+            .authentication_membership_snapshot(principal, &self.tenant)
+    }
+
     /// Authorize one human context selection on an owned MySQL source.
     pub(crate) async fn owned_authorize_human_context(
         &self,

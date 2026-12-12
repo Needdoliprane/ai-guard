@@ -185,7 +185,6 @@ native-local-sqlite: build-cli build-front
 	printf '\n  2. Jeton opérateur nominatif (16/16 capacités, mode 0600 — jamais affiché ici) :\n'; \
 	printf '     - Fichier à lire      : %s/native/closure/initial-operator/credential\n' "$(CFG_NATIVE_SQLITE)"; \
 	printf '     - Reçu de création    : %s/native/closure/initial-operator/receipt.json\n' "$(CFG_NATIVE_SQLITE)"; \
-	printf '     - Pour le lire        : cat "%s/native/closure/initial-operator/credential"\n' "$(CFG_NATIVE_SQLITE)"; \
 	printf '       -> Coller ce jeton sur http://127.0.0.1:%s ("Jeton d’accès personnel")\n' "$(DASHBOARD_PORT)"; \
 	printf '\n  3. Commandes de vérification & journaux :\n'; \
 	printf '     - Vérifier l’audit    : make verify-audit AIGUARD_CONFIG=%s\n' "$(AIGUARD_CONFIG)"; \
@@ -422,7 +421,7 @@ native-local-aifm: build-cli build-front
 	printf '     - Rôles machine   : %s/secrets/aifm-{read,policy-admin,mission-operator}.token\n' "$$af"; \
 	printf '     - Jeton humain UI : %s/native/closure/initial-operator/credential\n' "$$af"; \
 	printf '\n  3. Test rapide (observation de politique) :\n'; \
-	printf '     curl -sS -H "Authorization: Bearer $$(cat %s/secrets/aifm-read.token)" \\\n' "$$af"; \
+	printf '     printf '\''header = "Authorization: Bearer %%s"\\n'\'' "$$(cat "%s/secrets/aifm-read.token")" | curl -sS -K - \\\n' "$$af"; \
 	printf '       http://127.0.0.1:%s/api/v1/installations/%s/policy-observation\n' "$(GATEWAY_PORT)" "$(AIFM_INSTALLATION_ID)"; \
 	printf '\n  4. Arrêt propre : make down-native-local-aifm\n'; \
 	printf '================================================================================\n\n'
@@ -547,7 +546,7 @@ broker-docker-local: check-docker build-front
 	printf '     - Claude Code API local (modèle %s, profil claude-api)\n' "$(BROKER_CLAUDE_MODEL)"; \
 	printf '     - Plafond tenant E1     : %s\n' "$(BROKER_EGRESS_ALLOW)"; \
 	printf '\n  3. Jeton opérateur nominatif (16/16 capacités, mode 0600 — jamais affiché ici) :\n'; \
-	printf '     - cat "%s/native/closure/initial-operator/credential"\n' "$$dir"; \
+	printf '     - Fichier privé : "%s/native/closure/initial-operator/credential"\n' "$$dir"; \
 	printf '\n  4. Approuver la politique E1 d’une session après lancement depuis l’UI :\n'; \
 	printf '     - make broker-allow-session-egress SESSION_ID=<uuid> ALLOW=api.openai.com:443\n'; \
 	printf '     - make broker-allow-session-egress SESSION_ID=<uuid> ALLOW=api.anthropic.com:443\n'; \
@@ -672,7 +671,7 @@ broker-podman-local: check-podman build-front
 	printf '     - Claude Code API local (modèle %s, profil claude-api)\n' "$(BROKER_CLAUDE_MODEL)"; \
 	printf '     - Plafond tenant E1     : %s\n' "$(BROKER_EGRESS_ALLOW)"; \
 	printf '\n  3. Jeton opérateur nominatif (16/16 capacités, mode 0600 — jamais affiché ici) :\n'; \
-	printf '     - cat "%s/native/closure/initial-operator/credential"\n' "$$dir"; \
+	printf '     - Fichier privé : "%s/native/closure/initial-operator/credential"\n' "$$dir"; \
 	printf '\n  4. Approuver la politique E1 d’une session après lancement depuis l’UI :\n'; \
 	printf '     - make broker-allow-session-egress SESSION_ID=<uuid> ALLOW=api.openai.com:443\n'; \
 	printf '     - make broker-allow-session-egress SESSION_ID=<uuid> ALLOW=api.anthropic.com:443\n'; \
@@ -758,7 +757,6 @@ docker-local-sqlite: build-images-docker
 	printf '\n  2. Jeton opérateur initial (mode 0600 — jamais affiché ici) :\n'; \
 	printf '     - Fichier à lire      : %s/native-local/credential\n' "$(CFG_DOCKER_SQLITE)"; \
 	printf '     - Plan d’installation : %s/native-local/request.json\n' "$(CFG_DOCKER_SQLITE)"; \
-	printf '     - Pour le lire        : cat "%s/native-local/credential"\n' "$(CFG_DOCKER_SQLITE)"; \
 	printf '       -> Note: l’opérateur initial créé par `up` démarre en lecture métadonnées.\n'; \
 	printf '\n  3. Vérifications & supervision Docker :\n'; \
 	printf '     - Diagnostic          : "%s" --config-dir "%s"\n' "$(DIAGNOSE_BIN)" "$(CFG_DOCKER_SQLITE)"; \
@@ -809,7 +807,6 @@ podman-local-sqlite: build-images-podman
 	printf '     - Gateway API         : http://127.0.0.1:%s\n' "$(GATEWAY_PORT)"; \
 	printf '\n  2. Jeton opérateur initial (mode 0600) :\n'; \
 	printf '     - Fichier à lire      : %s/native-local/credential\n' "$(CFG_PODMAN_SQLITE)"; \
-	printf '     - Pour le lire        : cat "%s/native-local/credential"\n' "$(CFG_PODMAN_SQLITE)"; \
 	printf '\n  3. Vérifications & arrêt propre :\n'; \
 	printf '     - Diagnostic          : "%s" --config-dir "%s"\n' "$(DIAGNOSE_BIN)" "$(CFG_PODMAN_SQLITE)"; \
 	printf '     - État conteneurs     : podman compose -p "%s" -f deploy/podman/compose.yaml ps\n' "$(STACK_PODMAN_SQLITE)"; \
@@ -1461,38 +1458,40 @@ k8s-local-test-netpol: check-k8s
 # ---------------------------------------------------------------------------
 diagnose: build-cli
 	@set -eu; \
-	found=0; \
+	found=0; failed=0; \
 	if [ -f "$(CFG_NATIVE_SQLITE)/native/tenants.json" ]; then \
 	  found=1; printf '[diagnose] NATIVE SQLITE :\n'; \
-	  "$(DIAGNOSE_BIN)" --tenants-file "$(CFG_NATIVE_SQLITE)/native/tenants.json" || true; \
+	  "$(DIAGNOSE_BIN)" --tenants-file "$(CFG_NATIVE_SQLITE)/native/tenants.json" || failed=1; \
 	fi; \
 	if [ -f "$(CFG_NATIVE_GUARDPORT)/native/tenants.json" ]; then \
 	  found=1; printf '[diagnose] NATIVE GUARDPORT :\n'; \
-	  "$(DIAGNOSE_BIN)" --tenants-file "$(CFG_NATIVE_GUARDPORT)/native/tenants.json" || true; \
+	  "$(DIAGNOSE_BIN)" --tenants-file "$(CFG_NATIVE_GUARDPORT)/native/tenants.json" || failed=1; \
 	fi; \
 	if [ -f "$(CFG_NATIVE_AIFM)/native/tenants.json" ]; then \
 	  found=1; printf '[diagnose] NATIVE AIFM-023 :\n'; \
-	  "$(DIAGNOSE_BIN)" --tenants-file "$(CFG_NATIVE_AIFM)/native/tenants.json" || true; \
+	  "$(DIAGNOSE_BIN)" --tenants-file "$(CFG_NATIVE_AIFM)/native/tenants.json" || failed=1; \
 	fi; \
 	if [ -f "$(CFG_BROKER_DOCKER)/native/tenants.json" ]; then \
 	  found=1; printf '[diagnose] BROKER OWNED DOCKER :\n'; \
-	  "$(DIAGNOSE_BIN)" --tenants-file "$(CFG_BROKER_DOCKER)/native/tenants.json" || true; \
+	  "$(DIAGNOSE_BIN)" --tenants-file "$(CFG_BROKER_DOCKER)/native/tenants.json" || failed=1; \
 	fi; \
 	if [ -f "$(CFG_BROKER_PODMAN)/native/tenants.json" ]; then \
 	  found=1; printf '[diagnose] BROKER OWNED PODMAN :\n'; \
-	  "$(DIAGNOSE_BIN)" --tenants-file "$(CFG_BROKER_PODMAN)/native/tenants.json" || true; \
+	  "$(DIAGNOSE_BIN)" --tenants-file "$(CFG_BROKER_PODMAN)/native/tenants.json" || failed=1; \
 	fi; \
 	if [ -d "$(CFG_DOCKER_SQLITE)" ]; then \
 	  found=1; printf '[diagnose] DOCKER SQLITE :\n'; \
-	  "$(DIAGNOSE_BIN)" --config-dir "$(CFG_DOCKER_SQLITE)" || true; \
+	  "$(DIAGNOSE_BIN)" --config-dir "$(CFG_DOCKER_SQLITE)" || failed=1; \
 	fi; \
 	if [ -d "$(CFG_PODMAN_SQLITE)" ]; then \
 	  found=1; printf '[diagnose] PODMAN SQLITE :\n'; \
-	  "$(DIAGNOSE_BIN)" --config-dir "$(CFG_PODMAN_SQLITE)" || true; \
+	  "$(DIAGNOSE_BIN)" --config-dir "$(CFG_PODMAN_SQLITE)" || failed=1; \
 	fi; \
 	if [ "$$found" -eq 0 ]; then \
-	  printf '[diagnose] Aucun environnement initialisé sous %s — lancez d’abord `make native-local-sqlite` ou `make docker-local-sqlite`.\n' "$(AIGUARD_CONFIG)"; \
-	fi
+	  printf '[NOT_RUN] Aucun environnement initialisé sous %s — lancez d’abord `make native-local-sqlite` ou `make docker-local-sqlite`.\n' "$(AIGUARD_CONFIG)" >&2; \
+	  exit 1; \
+	fi; \
+	test "$$failed" -eq 0
 
 
 # ---------------------------------------------------------------------------
@@ -1600,7 +1599,7 @@ down-docker-local-sqlite:
 	if [ -x "$(AIGUARD_BIN)" ] && [ -d "$(CFG_DOCKER_SQLITE)" ]; then \
 	  "$(AIGUARD_BIN)" down --runtime docker --source . --config-dir "$(CFG_DOCKER_SQLITE)" --stack-name "$(STACK_DOCKER_SQLITE)"; \
 	else \
-	  docker compose -p "$(STACK_DOCKER_SQLITE)" -f deploy/docker/compose.yaml stop 2>/dev/null || true; \
+	  docker compose -p "$(STACK_DOCKER_SQLITE)" -f deploy/docker/compose.yaml stop 2>/dev/null; \
 	fi; \
 	printf '[down] Pile Docker %s arrêtée (volume audit_data conservé).\n' "$(STACK_DOCKER_SQLITE)"
 
@@ -1609,19 +1608,23 @@ down-podman-local-sqlite:
 	if [ -x "$(AIGUARD_BIN)" ] && [ -d "$(CFG_PODMAN_SQLITE)" ]; then \
 	  "$(AIGUARD_BIN)" down --runtime podman --source . $(PODMAN_PROGRAM_FLAG) --config-dir "$(CFG_PODMAN_SQLITE)" --stack-name "$(STACK_PODMAN_SQLITE)"; \
 	elif [ -n "$(PODMAN_BIN)" ] && [ -x "$(PODMAN_BIN)" ]; then \
-	  "$(PODMAN_BIN)" compose -p "$(STACK_PODMAN_SQLITE)" -f deploy/podman/compose.yaml stop 2>/dev/null || true; \
+	  "$(PODMAN_BIN)" compose -p "$(STACK_PODMAN_SQLITE)" -f deploy/podman/compose.yaml stop 2>/dev/null; \
+	else \
+	  printf '[NOT_RUN] Podman indisponible pour down-podman-local-sqlite.\n' >&2; exit 1; \
 	fi; \
 	printf '[down] Pile Podman %s arrêtée (volume audit_data conservé).\n' "$(STACK_PODMAN_SQLITE)"
 
 down-docker-local-qwen:
 	@set -eu; \
-	docker compose --env-file .env.exemple.local-qwen -p "$(STACK_LOCAL_AI)" -f deploy/local-ai/compose.yaml stop 2>/dev/null || true; \
+	docker compose --env-file .env.exemple.local-qwen -p "$(STACK_LOCAL_AI)" -f deploy/local-ai/compose.yaml stop 2>/dev/null; \
 	printf '[down] IA locale Docker %s arrêtée.\n' "$(STACK_LOCAL_AI)"
 
 down-podman-local-qwen:
 	@set -eu; \
 	if [ -n "$(PODMAN_BIN)" ] && [ -x "$(PODMAN_BIN)" ]; then \
-	  "$(PODMAN_BIN)" compose --env-file .env.exemple.local-qwen -p "$(STACK_PODMAN_LOCAL_AI)" -f deploy/local-ai/compose.yaml stop 2>/dev/null || true; \
+	  "$(PODMAN_BIN)" compose --env-file .env.exemple.local-qwen -p "$(STACK_PODMAN_LOCAL_AI)" -f deploy/local-ai/compose.yaml stop 2>/dev/null; \
+	else \
+	  printf '[NOT_RUN] Podman indisponible pour down-podman-local-qwen.\n' >&2; exit 1; \
 	fi; \
 	printf '[down] IA locale Podman %s arrêtée.\n' "$(STACK_PODMAN_LOCAL_AI)"
 
@@ -1629,17 +1632,21 @@ down-docker-local-sso:
 	@set -eu; \
 	envf="$(CFG_DOCKER_SSO)/sso.env"; \
 	if [ -f "$$envf" ]; then \
-	  AI_GUARD_SSO_IDENTITY_NETWORK=placeholder docker compose --env-file "$$envf" -p "$(STACK_DOCKER_SSO)" -f deploy/docker/compose.sso.yaml stop ingress dashboard gateway 2>/dev/null || true; \
-	  docker compose --env-file "$$envf" -p "$(STACK_DOCKER_IDP)" -f deploy/keycloak-demo/compose.yaml --profile keycloak-demo-http stop 2>/dev/null || true; \
+	  AI_GUARD_SSO_IDENTITY_NETWORK=placeholder docker compose --env-file "$$envf" -p "$(STACK_DOCKER_SSO)" -f deploy/docker/compose.sso.yaml stop ingress dashboard gateway 2>/dev/null; \
+	  docker compose --env-file "$$envf" -p "$(STACK_DOCKER_IDP)" -f deploy/keycloak-demo/compose.yaml --profile keycloak-demo-http stop 2>/dev/null; \
+	else \
+	  printf '[NOT_RUN] down-docker-local-sso sans configuration locale.\n'; exit 0; \
 	fi; \
 	printf '[down] Pile Docker SSO (%s / %s) arrêtée (volumes conservés).\n' "$(STACK_DOCKER_SSO)" "$(STACK_DOCKER_IDP)"
 
 down-podman-local-sso:
 	@set -eu; \
 	envf="$(CFG_PODMAN_SSO)/sso.env"; \
-	if [ -f "$$envf" ] && [ -n "$(PODMAN_BIN)" ] && [ -x "$(PODMAN_BIN)" ]; then \
-	  AI_GUARD_SSO_IDENTITY_NETWORK=placeholder "$(PODMAN_BIN)" compose --env-file "$$envf" -p "$(STACK_PODMAN_SSO)" -f deploy/podman/compose.sso.yaml stop ingress dashboard gateway 2>/dev/null || true; \
-	  "$(PODMAN_BIN)" compose --env-file "$$envf" -p "$(STACK_PODMAN_IDP)" -f deploy/keycloak-demo/compose.yaml --profile keycloak-demo-http stop 2>/dev/null || true; \
+	if [ -f "$$envf" ]; then \
+	  AI_GUARD_SSO_IDENTITY_NETWORK=placeholder "$(PODMAN_BIN)" compose --env-file "$$envf" -p "$(STACK_PODMAN_SSO)" -f deploy/podman/compose.sso.yaml stop ingress dashboard gateway 2>/dev/null; \
+	  "$(PODMAN_BIN)" compose --env-file "$$envf" -p "$(STACK_PODMAN_IDP)" -f deploy/keycloak-demo/compose.yaml --profile keycloak-demo-http stop 2>/dev/null; \
+	else \
+	  printf '[NOT_RUN] down-podman-local-sso sans configuration locale.\n'; exit 0; \
 	fi; \
 	printf '[down] Pile Podman SSO (%s / %s) arrêtée (volumes conservés).\n' "$(STACK_PODMAN_SSO)" "$(STACK_PODMAN_IDP)"
 
@@ -1647,15 +1654,19 @@ down-docker-local-mysql:
 	@set -eu; \
 	if [ -d "$(CFG_MYSQL)" ]; then \
 	  QA_MYSQL_PRIVATE_DIR="$(CFG_MYSQL)" QA_MYSQL_PROJECT="$(STACK_MYSQL)" QA_MYSQL_PORT="$(MYSQL_PORT)" QA_MYSQL_IMAGE_DIGEST="0000000000000000000000000000000000000000000000000000000000000000" \
-	    docker compose -p "$(STACK_MYSQL)" -f tests/e2e/mysql/compose.yaml --profile mysql-password --profile mysql-mtls stop 2>/dev/null || true; \
+	    docker compose -p "$(STACK_MYSQL)" -f tests/e2e/mysql/compose.yaml --profile mysql-password --profile mysql-mtls stop 2>/dev/null; \
+	else \
+	  printf '[NOT_RUN] down-docker-local-mysql sans configuration locale.\n'; exit 0; \
 	fi; \
 	printf '[down] MySQL 8.4 Docker QA (%s) arrêté.\n' "$(STACK_MYSQL)"
 
 down-podman-local-mysql:
 	@set -eu; \
-	if [ -d "$(CFG_MYSQL)" ] && [ -n "$(PODMAN_BIN)" ] && [ -x "$(PODMAN_BIN)" ]; then \
+	if [ -d "$(CFG_MYSQL)" ]; then \
 	  QA_MYSQL_PRIVATE_DIR="$(CFG_MYSQL)" QA_MYSQL_PROJECT="$(STACK_PODMAN_MYSQL)" QA_MYSQL_PORT="$(MYSQL_PORT)" QA_MYSQL_IMAGE_DIGEST="0000000000000000000000000000000000000000000000000000000000000000" \
-	    "$(PODMAN_BIN)" compose -p "$(STACK_PODMAN_MYSQL)" -f tests/e2e/mysql/compose.yaml --profile mysql-password --profile mysql-mtls stop 2>/dev/null || true; \
+	    "$(PODMAN_BIN)" compose -p "$(STACK_PODMAN_MYSQL)" -f tests/e2e/mysql/compose.yaml --profile mysql-password --profile mysql-mtls stop 2>/dev/null; \
+	else \
+	  printf '[NOT_RUN] down-podman-local-mysql sans configuration locale.\n'; exit 0; \
 	fi; \
 	printf '[down] MySQL 8.4 Podman QA (%s) arrêté.\n' "$(STACK_PODMAN_MYSQL)"
 
@@ -1684,5 +1695,8 @@ down-k8s-local: check-k8s
 	fi; \
 	printf '[down] Recette Kubernetes locale désinstallée proprement sur "%s".\n' "$(K8S_CONTEXT)"
 
-down-all: down-native-local-sqlite down-native-local-guardport down-native-local-aifm down-broker-docker-local down-broker-podman-local down-docker-local-sqlite down-podman-local-sqlite down-docker-local-qwen down-podman-local-qwen down-docker-local-sso down-podman-local-sso down-docker-local-mysql down-podman-local-mysql
-	@printf '[down] Tous les environnements locaux ont été arrêtés proprement (pour le cluster K8s, lancez `make down-k8s-local`).\n'
+down-all:
+	@$(MAKE) --no-print-directory -k down-native-local-sqlite down-native-local-guardport down-native-local-aifm down-broker-docker-local down-broker-podman-local \
+	  down-docker-local-sqlite down-podman-local-sqlite down-docker-local-qwen down-podman-local-qwen \
+	  down-docker-local-sso down-podman-local-sso down-docker-local-mysql down-podman-local-mysql
+	@printf '[down] Commandes terminées pour les piles configurées. Les piles ignorées sont indiquées par NOT_RUN. Kubernetes reste séparé.\n'

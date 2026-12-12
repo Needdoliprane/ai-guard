@@ -547,6 +547,27 @@ fn parse_runtime_class_spec(spec: &str) -> Result<(&str, &str), SessionCliErrorV
     Ok((name, handler))
 }
 
+/// CDX-GUARD-006: Fail closed unless the preflight-verified `--runtime-class` matches
+/// the `runtime_class_name` committed in the confirmed reservation profile (which is
+/// actually rendered into `PodSpec.runtimeClassName`).
+fn verify_committed_runtime_class(
+    cli_runtime_class: Option<&str>,
+    profile_runtime_class: Option<&str>,
+) -> Result<(), SessionCliErrorV2> {
+    match (cli_runtime_class, profile_runtime_class) {
+        (Some(spec), Some(committed)) => {
+            let (cli_name, _) = parse_runtime_class_spec(spec)?;
+            if cli_name == committed {
+                Ok(())
+            } else {
+                Err(SessionCliErrorV2::RuntimeClassNotQualified)
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => Err(SessionCliErrorV2::RuntimeClassNotQualified),
+        (None, None) => Ok(()),
+    }
+}
+
 async fn verify_execution_prerequisites(
     runtime: &KubernetesRuntime,
     activation: &KubernetesSessionActivationV2,
@@ -718,6 +739,18 @@ async fn run_session_cmd(args: SessionRunArgs) -> Result<(), SessionCliErrorV2> 
 
     let view = remote::inspect(&client, root.clone(), protection).await?;
     let intent = view.intent().clone();
+    // CDX-GUARD-006: Ensure `--runtime-class` is actually committed in PodSpec.runtimeClassName.
+    verify_committed_runtime_class(
+        args.runtime_class.as_deref(),
+        intent.profile().retained_runtime_class_name(),
+    )?;
+    // CDX-GUARD-026: Fail closed when a reservation commits BrokerEgress and this CLI
+    // runner has no active G05 egress relay attached (never silently drop `take_egress()`).
+    if intent.profile().retained_network()
+        == crate::runtime::kubernetes::session_profile::KubernetesSessionNetworkV2::BrokerEgress
+    {
+        return Err(SessionCliErrorV2::Configuration);
+    }
     let binding = reopen_binding(&client, root, reopen_protection, &intent).await?;
     let tenant_id = client.scope().tenant_id.clone();
 
@@ -795,12 +828,37 @@ async fn run_session_cmd(args: SessionRunArgs) -> Result<(), SessionCliErrorV2> 
     };
     let run_report = if args.interactive {
         let (stdin_tx, stdin_rx) = mpsc::channel(16);
-        let (_resize_tx, resize_rx) = mpsc::channel(8);
-        if !stdin_bytes.is_empty() {
-            let _ = stdin_tx.send(stdin_bytes).await;
+        let (resize_tx, resize_rx) = mpsc::channel(8);
+        // CDX-GUARD-026: Forward live stdin chunks (or provided stdin_file) and terminal
+        // dimensions over protocol v3 Resize/Stdin channels instead of immediately dropping.
+        if let (Ok(cols_raw), Ok(rows_raw)) = (std::env::var("COLUMNS"), std::env::var("LINES"))
+            && let (Ok(cols), Ok(rows)) = (cols_raw.parse::<u16>(), rows_raw.parse::<u16>())
+            && cols > 0
+            && rows > 0
+        {
+            let _ = resize_tx
+                .try_send(crate::runtime::kubernetes::session_protocol::ResizeV3 { cols, rows });
         }
-        drop(stdin_tx);
-        run_session_interactive(
+        let stdin_pump = if !stdin_bytes.is_empty() {
+            let _ = stdin_tx.send(stdin_bytes).await;
+            drop(stdin_tx);
+            None
+        } else {
+            Some(tokio::spawn(async move {
+                use tokio::io::AsyncReadExt as _;
+                let mut stdin = tokio::io::stdin();
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stdin.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if stdin_tx.send(buf[..n].to_vec()).await.is_err() {
+                        break;
+                    }
+                }
+            }))
+        };
+        let report = run_session_interactive(
             channel,
             handoff,
             &archive_bytes,
@@ -812,7 +870,12 @@ async fn run_session_cmd(args: SessionRunArgs) -> Result<(), SessionCliErrorV2> 
             &mut stop_rx,
             waits,
         )
-        .await
+        .await;
+        if let Some(handle) = stdin_pump {
+            handle.abort();
+        }
+        drop(resize_tx);
+        report
     } else {
         run_session(
             channel,

@@ -10,6 +10,54 @@ const frontRoot = fileURLToPath(new URL("../", import.meta.url));
 const pkg = JSON.parse(readFileSync(join(frontRoot, "package.json"), "utf8"));
 const lock = JSON.parse(readFileSync(join(frontRoot, "package-lock.json"), "utf8"));
 
+test("persistent sessions distinguish initial loading, a failed read and an empty collection", () => {
+  const view = readFileSync(join(frontRoot, "src/views/SessionsView.tsx"), "utf8");
+  const deck = view.split('data-testid="persistent-sessions-section"')[1].split("<EmptyState")[0];
+  assert.ok(deck.includes('data-testid="ps-load-error"'));
+  assert.ok(deck.includes('role="status"'));
+  const load = view.split('if (psRes.status === "fulfilled"')[1].split('if (wsRes.status')[0];
+  assert.ok(load.includes("setPsReadFailed(false)"));
+  const failed = load.split('psRes.status === "rejected"')[1];
+  assert.doesNotMatch(failed, /status === 404/);
+  for (const reset of ["setPsReadFailed(true)", "setPersistentSessions([])", "setPsRevokeTarget(null)", "setPsInspectRecord(null)"]) {
+    assert.ok(failed.includes(reset), reset);
+  }
+});
+
+test("persistent exec keeps a newer draft and never reuses it on a different session", () => {
+  const view = readFileSync(join(frontRoot, "src/views/SessionsView.tsx"), "utf8");
+  assert.match(view, /psDraft\?\.sessionId === psSelectedId/);
+  const exec = view.split("const handlePsExec =")[1].split("} catch")[0];
+  assert.match(exec, /psDraft\?\.sessionId !== record.session_id/);
+  assert.match(exec, /current === psDraft \? null : current/);
+});
+
+test("persistent exec shows incomplete streams independently even if the captured text is empty", () => {
+  const view = readFileSync(join(frontRoot, "src/views/SessionsView.tsx"), "utf8");
+  const panel = view.split("{psLastExec &&")[1].split("{psLastCheckpoint &&")[0];
+  for (const stream of ["stdout", "stderr"]) {
+    assert.ok(panel.includes(`{psLastExec.${stream}_truncated ?`), stream);
+  }
+  const exec = view.split("const handlePsExec =")[1].split("} catch")[0];
+  assert.match(exec, /res\.exit_code !== 0.*toast\.error/);
+});
+
+test("workspace failures remain visible and cannot offer stale actions", () => {
+  const view = readFileSync(join(frontRoot, "src/views/SessionsView.tsx"), "utf8");
+  assert.ok(view.includes('data-testid="pw-load-error"'), "missing workspace error state");
+  assert.ok(view.includes("wsReadFailed || wsBusyIds.has(ws.workspace_id)"), "stale or busy rows need disabled actions");
+  assert.ok(view.includes("loading={wsKillTarget !== null && wsBusyIds.has(wsKillTarget.workspace_id)}"));
+  assert.ok(view.includes("setWsReadFailed(false)"), "a successful retry must clear the failure");
+  for (const action of ["handleWorkspacePause", "handleWorkspaceKillConfirm"]) {
+    const handler = view.split(`const ${action} =`)[1].split("} finally {")[0];
+    assert.match(
+      handler.split("} catch (err) {")[1],
+      /await loadTargetsAndSessions\(\)/,
+      `${action} must refresh durable state when the runtime fails after commit`,
+    );
+  }
+});
+
 test("la stack 2026 utilise React 19, Tailwind v4, Radix UI, lucide-react et Recharts sans dépendances interdites", () => {
   const deps = pkg.dependencies ?? {};
   const devDeps = pkg.devDependencies ?? {};
@@ -138,6 +186,17 @@ test("le registre E2E interactive-coverage.json est synchronisé avec les specs 
   const playwrightCfg = readFileSync(join(frontRoot, "playwright.config.ts"), "utf8");
   assert.match(playwrightCfg, /\btrace:\s*"off"/, "playwright.config.ts doit désactiver trace.zip brut (zéro secret)");
   assert.match(playwrightCfg, /\bscreenshot:\s*"off"/, "playwright.config.ts doit passer par les diagnostics assainis");
+
+  for (const rel of [
+    "playwright.config.ts",
+    "playwright.demos.config.ts",
+    "e2e/04-user-isolation-and-clumsy-user.spec.ts",
+    "e2e/demos/helpers/demo-kit.ts",
+    "e2e/demos/level-3-complet-enterprise-multi-tenant-persistent.spec.ts",
+  ]) {
+    const playwrightSource = readFileSync(join(frontRoot, rel), "utf8");
+    assert.doesNotMatch(playwrightSource, /\bignoreHTTPSErrors\s*:\s*true\b/, `${rel} ne doit jamais contourner la validation TLS`);
+  }
 
   const specCache = new Map();
   for (const ctrl of registry.controls) {
