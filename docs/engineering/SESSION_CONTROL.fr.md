@@ -4,6 +4,8 @@ Accord du mainteneur du 15 novembre 2026. **Cible à implémenter et qualifier ;
 
 ## Un parcours utilisateur cohérent
 
+Si la réponse de préparation ou de lancement se perd, réessayez la même étape sans changer la demande. Le dashboard conserve l’échéance de préparation et l’identifiant de chaque opération. La réinitialisation reste indisponible tant que le résultat du lancement est inconnu.
+
 L’éditeur de consigne s’ouvre uniquement après chargement du canal actif de la session choisie. Changer de session masque le brouillon précédent. Une réponse tardive ne peut pas effacer une nouvelle saisie.
 
 Si la réponse se perd, réessayez la même consigne dans cette vue. Le dashboard réutilise l’identifiant d’opération pour la même session, la même époque d’entrée et le même texte jusqu’à une réponse définitive. Modifier la consigne crée une intention différente.

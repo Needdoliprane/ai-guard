@@ -48,7 +48,9 @@ async function dashboard(overrides) {
     resources: async () => ({ items: [resource(uuid), resource(secondUuid)] }),
     listPersistentWorkspaces: async () => [], sessionConversation: async id => active(id), ...overrides,
   };
-  const operations = catalogue({ session_message_send: ["granted", "own_and_shared", "available"] });
+  const allowed = ["granted", "own_and_shared", "available"];
+  const operations = catalogue({ session_message_send: allowed, session_launch_prepare: allowed, session_launch: allowed });
+  api.sessionTargets = async () => ({ items: [{ launch_target_id: uuid, revision: "5", display_name: "Test" }] });
   function render() {
     cursor = 0;
     tree = view.SessionsView({ api, context: { ...context(), operations }, principal, refreshSignal: 0 });
@@ -122,4 +124,33 @@ test("retrying a lost instruction reply reuses the request until acknowledged", 
   ui.get("session-send-instruction-btn").onClick();
   await ui.settle();
   assert.notEqual(calls[2].operation_id, calls[0].operation_id);
+});
+
+test("lost preparation and launch replies retry the original operations including the deadline", async () => {
+  const preparations = [], launches = [];
+  const ui = await dashboard({
+    sessionPrepare: async request => {
+      preparations.push(request);
+      if (preparations.length === 1) throw new Error("response lost");
+      return { ...request, target_revision: "5", input_hash: "a".repeat(64), preparation_id: secondUuid };
+    },
+    sessionLaunch: async request => {
+      launches.push(request);
+      if (launches.length === 1) throw new Error("response lost");
+      return { ...request, session_id: uuid };
+    },
+  });
+  ui.get("session-target-combobox").onChange(uuid);
+  ui.render();
+  for (const step of ["prepare", "prepare", "launch", "launch"]) {
+    const button = ui.get(`session-${step}-btn`);
+    assert.equal(button.disabled, false);
+    button.onClick();
+    await ui.settle();
+  }
+  assert.equal(preparations.length, 2);
+  assert.equal(launches.length, 2);
+  assert.deepEqual(preparations[1], preparations[0]);
+  assert.deepEqual(launches[1], launches[0]);
+  assert.equal(launches[0].preparation_operation_id, preparations[0].operation_id);
 });

@@ -52,6 +52,7 @@ import {
 } from "../session-message-model.ts";
 import { sessionStopAvailable } from "../delegation-model.ts";
 import { MESSAGE_OUTCOME_UNKNOWN, SessionMessageJourney } from "../session-message-flow.ts";
+import { SessionLaunchJourney } from "../session-launch-flow.ts";
 import {
   formatGibibytes,
   formatRevision,
@@ -206,6 +207,8 @@ export function SessionsView({
   const [prepareReceipt, setPrepareReceipt] = useState<SessionPrepareReceipt | null>(null);
   const [launchReceipt, setLaunchReceipt] = useState<SessionLaunchReceipt | null>(null);
   const [launchBusy, setLaunchBusy] = useState(false);
+  const [launchJourney] = useState(() => new SessionLaunchJourney());
+  const deadline = useRef<{ id: string; expiresAt: string } | null>(null);
   const [launchError, setLaunchError] = useState<string | null>(null);
 
   // Active sessions, workers & Conversation state
@@ -458,26 +461,40 @@ export function SessionsView({
     }
   };
 
+  const launchFailureText = () => launchJourney.phase === "unknown"
+    ? locale === "fr"
+      ? "Réponse perdue. Réessayez sans modifier la demande pour retrouver le résultat de la même opération."
+      : "Reply lost. Retry without changing the request to reconcile the same operation."
+    : launchJourney.error?.message ?? t("unavailable");
+
   const handlePrepare = async () => {
     const targetId = showAdvanced && manualTargetId.trim() ? manualTargetId.trim() : selectedTargetId;
     const revStr =
       showAdvanced && manualRevision.trim()
         ? manualRevision.trim()
         : selectedTarget?.revision ?? "";
-    if (!targetId || !revStr || launchBusy) return;
+    if (!targetId || !revStr || launchBusy || launchJourney.sending) return;
     setLaunchBusy(true);
     setLaunchError(null);
     try {
-      const expiresAt = new Date(Date.now() + SESSION_PREPARE_TTL_MS).toISOString();
-      const receipt = await api.sessionPrepare({
-        version: 1,
-        operation_id: crypto.randomUUID(),
-        launch_target_id: targetId,
-        expected_target_revision: BigInt(revStr),
-        expires_at: expiresAt,
-        ...(useConversation && selectedTarget?.conversation ? { conversation: selectedTarget.conversation } : {}),
+      const revision = BigInt(revStr);
+      const channel = useConversation ? selectedTarget?.conversation : null;
+      const intent = JSON.stringify([targetId, revision.toString(), channel]);
+      const phase = await launchJourney.prepare(intent, id => {
+        if (deadline.current?.id !== id) {
+          deadline.current = { id, expiresAt: new Date(Date.now() + SESSION_PREPARE_TTL_MS).toISOString() };
+        }
+        return api.sessionPrepare({
+          version: 1,
+          operation_id: id,
+          launch_target_id: targetId,
+          expected_target_revision: revision,
+          expires_at: deadline.current.expiresAt,
+          ...(channel ? { conversation: channel } : {}),
+        });
       });
-      setPrepareReceipt(receipt);
+      if (phase !== "prepared") throw new Error(launchFailureText());
+      setPrepareReceipt(launchJourney.preparation);
       toast.success(locale === "fr" ? "Préparation validée par le contrôle." : "Session preparation validated.");
     } catch (err) {
       const msg = err instanceof Error ? err.message : t("unavailable");
@@ -489,18 +506,20 @@ export function SessionsView({
   };
 
   const handleLaunch = async () => {
-    if (!prepareReceipt || launchBusy) return;
+    if (!prepareReceipt || launchBusy || launchJourney.sending) return;
     setLaunchBusy(true);
     setLaunchError(null);
     try {
-      const receipt = await api.sessionLaunch({
+      const phase = await launchJourney.launch(prepareReceipt.operation_id, operation_id => api.sessionLaunch({
         version: 1,
-        operation_id: crypto.randomUUID(),
+        operation_id,
         preparation_operation_id: prepareReceipt.operation_id,
         launch_target_id: prepareReceipt.launch_target_id,
         expected_target_revision: prepareReceipt.target_revision,
         preparation_input_hash: prepareReceipt.input_hash,
-      });
+      }));
+      const receipt = launchJourney.receipt;
+      if (phase !== "launched" || !receipt) throw new Error(launchFailureText());
       setLaunchReceipt(receipt);
       setSelectedSessionId(receipt.session_id);
       toast.success(locale === "fr" ? "Session lancée et auditée." : "Session launched and audited.");
@@ -1077,8 +1096,9 @@ export function SessionsView({
               {prepareReceipt || launchReceipt ? (
                 <Button
                   variant="secondary"
-                  disabled={launchBusy}
+                  disabled={launchBusy || launchJourney.launchUnknown}
                   onClick={() => {
+                    launchJourney.reset();
                     setPrepareReceipt(null);
                     setLaunchReceipt(null);
                     setLaunchError(null);

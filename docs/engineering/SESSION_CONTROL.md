@@ -4,6 +4,8 @@ Approved by the maintainer on 15 November 2026. **Target to implement and qualif
 
 ## One coherent user journey
 
+When a preparation or launch reply is lost, retry the same step without changing the request. The dashboard keeps the original preparation deadline and each step’s operation ID. Reset is unavailable while the launch outcome is unknown.
+
 The instruction editor opens only for the selected session once its active channel loads. Changing sessions hides the previous draft. A late reply cannot erase a newer edit.
 
 If the reply is lost, retry the same instruction in this view. The dashboard reuses the operation ID for the same session, input epoch and text until a definitive reply. Editing the instruction creates a different intent.
