@@ -543,15 +543,14 @@ fn map_warm_pool_error(err: WarmPoolError) -> AifmServiceError {
         WarmPoolError::InvalidConfig(_)
         | WarmPoolError::InvalidBinding(_)
         | WarmPoolError::InvalidTimestamp => AifmErrorCodeV1::InvalidRequest,
-        WarmPoolError::WarmPoolDisabled | WarmPoolError::PodNotFound { .. } => {
-            AifmErrorCodeV1::NotFound
-        }
+        WarmPoolError::WarmPoolDisabled
+        | WarmPoolError::PodNotFound { .. }
+        | WarmPoolError::NoVirginPodAvailable => AifmErrorCodeV1::NotFound,
         WarmPoolError::TenantQuotaExceeded(_) => AifmErrorCodeV1::QuotaExceeded,
         WarmPoolError::RuntimeClassNotQualified(_)
         | WarmPoolError::VirginityViolation(_)
         | WarmPoolError::CrossTenantReuseRefused { .. } => AifmErrorCodeV1::Forbidden,
         WarmPoolError::PoolCapacityReached
-        | WarmPoolError::NoVirginPodAvailable
         | WarmPoolError::PodAlreadyBound { .. }
         | WarmPoolError::PodAlreadyTerminated { .. }
         | WarmPoolError::AttemptAlreadyBound
@@ -5022,4 +5021,20 @@ fn write_canonical_json(value: &Value, output: &mut Vec<u8>) -> Result<()> {
         scalar => serde_json::to_writer(&mut *output, scalar)?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod warm_pool_error_mapping_tests {
+    use super::*;
+
+    #[test]
+    fn no_virgin_pod_available_maps_to_not_found_while_attempt_bound_stays_conflict() {
+        let empty = map_warm_pool_error(WarmPoolError::NoVirginPodAvailable);
+        assert_eq!(empty.code, AifmErrorCodeV1::NotFound);
+        assert_eq!(empty.status_code(), StatusCode::NOT_FOUND);
+
+        let bound = map_warm_pool_error(WarmPoolError::AttemptAlreadyBound);
+        assert_eq!(bound.code, AifmErrorCodeV1::Conflict);
+        assert_eq!(bound.status_code(), StatusCode::CONFLICT);
+    }
 }
