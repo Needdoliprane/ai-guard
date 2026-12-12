@@ -224,7 +224,7 @@ export function SessionsView({
   const [instruction, setInstruction] = useState<{ sessionId: string; text: string } | null>(null);
   const draft = instruction?.sessionId === selectedSessionId ? instruction.text : "";
   const [sendingMsg, setSendingMsg] = useState(false);
-  const [messageJourney] = useState(() => new SessionMessageJourney());
+  const pendingMessages = useRef(new Map<string, SessionMessageJourney>());
   const [lastReceipt, setLastReceipt] = useState<SessionMessageReceipt | null>(null);
 
   // STOP confirmation dialog
@@ -534,15 +534,18 @@ export function SessionsView({
   };
 
   const handleSendMessage = async () => {
-    if (!conversation || conversation.status !== "active" || sendingMsg || messageJourney.sending) return;
+    if (!conversation || conversation.status !== "active" || sendingMsg) return;
     const problem = messageContentProblem(draft);
     if (problem) {
       toast.error(humanContentProblem(problem, locale));
       return;
     }
+    const intent = JSON.stringify([conversation.session_id, conversation.input_epoch, draft]);
+    const messageJourney = pendingMessages.current.get(intent) ?? new SessionMessageJourney();
+    if (messageJourney.sending) return;
+    pendingMessages.current.set(intent, messageJourney);
     setSendingMsg(true);
     try {
-      const intent = JSON.stringify([conversation.session_id, conversation.input_epoch, draft]);
       const phase = await messageJourney.send(intent, operation_id => api.sessionMessageSend({
         version: 1,
         operation_id,
@@ -566,6 +569,7 @@ export function SessionsView({
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("unavailable"));
     } finally {
+      if (messageJourney.phase !== "unknown") pendingMessages.current.delete(intent);
       setSendingMsg(false);
     }
   };

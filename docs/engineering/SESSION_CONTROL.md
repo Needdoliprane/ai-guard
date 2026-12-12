@@ -8,7 +8,7 @@ When a preparation or launch reply is lost, retry the same step without changing
 
 The instruction editor opens only for the selected session once its active channel loads. Changing sessions hides the previous draft. A late reply cannot erase a newer edit.
 
-If the reply is lost, retry the same instruction in this view. The dashboard reuses the operation ID for the same session, input epoch and text until a definitive reply. Editing the instruction creates a different intent.
+If the reply is lost, retry the same instruction in this view. While the view stays open, the dashboard keeps the operation ID in memory for the same session, input epoch and text until a definitive reply, even after a send in another session.
 
 The authenticated dashboard must let a permitted user create an AI session, then send a short instruction to that same session. Local named identity and optional OIDC use the same server-side authorization and attribution rules. Both journeys form one delivery branch and one worktree, with code and EN/FR guides. The single coordinator keeps composition, tests, integration, push and closure; a delegated agent may implement the code and guides ([coordination of 29 November](DECISIONS.md#29-novembre-2026--complément-de-coordination)).
 

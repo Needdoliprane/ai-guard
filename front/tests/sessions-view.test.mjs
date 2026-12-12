@@ -126,6 +126,26 @@ test("retrying a lost instruction reply reuses the request until acknowledged", 
   assert.notEqual(calls[2].operation_id, calls[0].operation_id);
 });
 
+test("a successful send in B does not forget the uncertain operation in A", async () => {
+  const calls = [];
+  const ui = await dashboard({ sessionMessageSend: async request => {
+    calls.push(request);
+    if (calls.length === 1) throw new Error("response lost");
+    return { session_id: request.session_id };
+  } });
+  for (const id of [uuid, secondUuid, uuid]) {
+    ui.get(id).onClick();
+    ui.render(); await ui.settle();
+    ui.get("session-instruction-input").onChange({ target: { value: "Count files" } });
+    ui.render();
+    ui.get("session-send-instruction-btn").onClick();
+    await ui.settle(); await ui.settle();
+  }
+  assert.deepEqual(calls.map(c => c.session_id), [uuid, secondUuid, uuid]);
+  assert.notEqual(calls[0].operation_id, calls[1].operation_id);
+  assert.equal(calls[0].operation_id, calls[2].operation_id);
+});
+
 test("lost preparation and launch replies retry the original operations including the deadline", async () => {
   const preparations = [], launches = [];
   const ui = await dashboard({
