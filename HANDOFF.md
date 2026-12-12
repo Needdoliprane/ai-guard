@@ -736,3 +736,25 @@ Sur `0cd9ca1f`, `cargo fmt --check` 0, `cargo clippy --locked --lib --bins -- -D
 - **Blocages promotion `main` consignés** :
   - CI GitHub Actions + publication OCI CI (`0C/0H`) en attente sur `dev`.
   - Prérequis plateforme K8s DEV & QA pour Couture 2 / Couture 5 live : Secrets `ai-guard-aifm-config` & `ai-guard-guard-v1-config` à provisionner dans `ai-guard`, stockage bloc POSIX-ACL (ou composant `durable-mysql-storage`), et `RuntimeClass` qualifié (`gvisor`/`kata`) absent sur Talos DEV/QA (`CDX-SYS-019`, fail-closed intentionnel dans `job.rs`).
+
+---
+
+## 25. Mandat Actif 18 (Reprise Neon — Ordre 1/4) — Intégration Codex V2 & Qualification Complète (`2026-12-12`)
+
+- **Démarrage (ISO-8601 UTC)** : `2026-12-12T21:48:47Z`
+- **Branche active** : `feat/codex-v2-integration` (issue de `dev@07ecd747`, fusion propre `--no-ff` de `fix/codex-v2-audit-ai-guard@e839c5c9`, version `0.0.1`, `0` tag Git, non déclaré « production-ready »)
+- **Référence lecture seule** : `/Volumes/Home/MacStudioData/tmp/codex-audit-v2/reprise-neon-ai-guard.md` & worktree `wt-ai-guard` (`fix/codex-v2-audit-ai-guard@e839c5c9`, conservé intact jusqu'à validation CI `dev`).
+
+### Tableau de traçabilité continu (Mandat Actif 18)
+
+| Lot | Statut | Horodatage (UTC) | Preuve factuelle |
+|---|---|---|---|
+| **Lot 1** — Sync `origin/dev@07ecd747`, diagnostic & correctif échec CI `#49018839931`, intégration sans doublon de `fix/codex-v2-audit-ai-guard@e839c5c9` | **DONE** | `2026-12-12T22:28:00Z` | `dev` fast-forward à `07ecd747`, fusion `--no-ff` de `fix/codex-v2-audit-ai-guard@e839c5c9` avec `0` conflit (`24` fichiers, zéro doublon de `6d7d10dd`/`78b7353e`, les 13 correctifs uniques + tests des deux provenances + `a1c41014` préservés ; cohérence statique confirmée sur `ovpt-aifm/backend/v1-runtime/crates/common/src/ai_guard.rs:582-587` qui attend encore `cancelled|removed` sur `POST` et devra s'appuyer sur `GET /mission-operations/{id}` côté Ordre 3/4). **Cause CI `#49018839931` corrigée** : `disjoint_tenant_native_owners_cannot_take_b_refresh_capacity` a dépassé le TTL de fixture `120s` au bout de ~140s muraux (`wave 4 principal 3` → `401`) ; ajout `ControlledIssuer::token_with_ttl(..., 600)` (< `SESSION_MAX_AGE = 3600s`, défaut `120s` inchangé pour tous les autres tests) dans `tests/support/oidc_fixture.rs` + `src/api/oidc/admission_registry_tests.rs`, vérifié **PASS**. |
+| **Lot 2** — Qualification complète Rust (stockage ownership `/tmp` + intégrations), Front (`>= 383`, Vite build, wire, Playwright), K8s DEV/QA & Docs EN/FR | **DONE** | `2026-12-12T22:28:00Z` | **Rust** (`TMPDIR=/tmp`, ownership APFS local) : `cargo fmt --all -- --check` PASS, `cargo deny --offline check` PASS, `cargo clippy --locked --offline --all-targets -- -D warnings` (défaut + `--no-default-features`) **PASS** (`0` warning), `--lib` ciblés + correctif CI `#49018839931` **61/61 PASS**, `--no-default-features --lib` (modules touchés) **60/60 PASS**, intégrations : `aifm_023_integration` **35/35**, `guard_v1_integration` **42/42**, `homelab_manifests_guard` **4/4**, `kubernetes_cli` **10/10**, `mandate_41_persistent_unleash_ui` **6/6** (`1 ignored` Docker daemon), `mandate_lot3_cloud_warmpool_egress` **16/16**, `persistent_session_unleash_e2e` **11/11** (`1 ignored` Docker daemon), `quickstart_scenario` **7/7**, `release_workflow_guard` **27/27**, `scenario_prerequisites` **3/3**. **Front & E2E** : `tsc --noEmit` PASS, `npm run typecheck:e2e` PASS, `npm run build` (Vite standard) PASS, `npm test` **383/383 PASS (`0` échec)**, `node front/tests/run_rust_wire.mjs all` **4/4 PASS (`0 skipped`)**, `front/e2e/run-approvals-ci-e2e.sh` (Playwright réel) **1/1 PASS** (`0` console error, `0` 5xx). **K8s DEV/QA & Docs** : `kubectl --context dev|qa apply --dry-run=server` **4/4 PASS** (`overlays/{dev,qa}` + `warm-pool-controller`), pods live `gateway`/`dashboard`/`ingress` **3/3 `1/1 Running`** sur DEV & QA, `verify-k8s-logs.py` `leaks=0` (logs live 100 % NDJSON conformes ; 6/33 lignes historiques issues d'initContainers au redémarrage antérieur), **188/188** liens locaux docs EN/FR valides (`missing=0`). |
+| **Lot 3** — Promotion gouvernée (`feat/codex-v2-integration` → `dev` → `main` après CI/Scout/QA verts) | **EN ATTENTE CI** | `2026-12-12T22:28:00Z` | Merge sur `dev` après 100 % gates locaux + DEV verts ; déclenchement CI GitHub (`ci.yaml` + `build-context.yaml`). Promotion `main` + OCI CI (`publish-oci-control.yaml`, Docker Scout `0C/0H` fixable) + épinglage DEV/QA + recette QA en attente du vert CI `dev` (règle #8 zéro attente passive). `wt-ai-guard` conservé intact jusqu'à validation CI `dev`. |
+
+### Runs CI / Pipelines asynchrones (Mandat Actif 18)
+
+| Pipeline | Branche / SHA | Run URL | Statut |
+|---|---|---|---|
+| *(à renseigner au push `dev`)* | — | — | — |
