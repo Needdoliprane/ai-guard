@@ -12,6 +12,10 @@ SQLite conserve la date d’activité la plus récente. Une commande qui se term
 
 SQLite keeps the latest activity timestamp. A late command completion cannot shorten the idle timeout. The absolute lifetime is unchanged.
 
+Si un arrêt est enregistré avant le rattachement ou le détachement, la tentative tardive échoue. La session conserve la date et le motif de l’arrêt. Même si le moteur signale entre-temps que le conteneur est arrêté, le journal ne contient ni deuxième arrêt ni succès pour cette tentative.
+
+If a stop commits before an attach or detach transition, the late attempt fails. The session keeps the original stop time and reason. Even if the runtime reports that the container has stopped, the log records neither a second stop nor a successful transition for that attempt.
+
 ### Captures concurrentes / Concurrent checkpoints
 
 Chaque capture écrit dans `ckpt-<checkpoint_id>.tar.gz`. Le même identifiant relie la demande au résultat dans le journal. `created_at_ms` date la demande. SQLite attribue les générations dans l’ordre d’enregistrement des archives, même si les captures se terminent dans l’ordre inverse.

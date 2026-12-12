@@ -91,6 +91,7 @@ struct RecordingFakeRuntime {
     exec_calls: AtomicUsize,
     snapshot_calls: AtomicUsize,
     pause_next_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pause_next_probe: Mutex<Option<Box<dyn FnOnce() -> bool + Send>>>,
     remove_calls: AtomicUsize,
     fail_remove_remaining: AtomicUsize,
 }
@@ -171,6 +172,10 @@ impl PersistentContainerRuntime for RecordingFakeRuntime {
         ))
     }
     fn is_container_running(&self, container_name: &str) -> Result<bool, PersistentSessionError> {
+        let pause = self.pause_next_probe.lock().unwrap().take();
+        if let Some(probe) = pause {
+            return Ok(probe());
+        }
         Ok(*self
             .running
             .lock()
@@ -429,6 +434,73 @@ fn checkpoint_stream_retries_interruptions_without_losing_bytes_or_hiding_errors
     let error = copy_checkpoint(b"abc".as_slice(), &mut too_short[..], 6).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::WriteZero);
     assert_eq!(too_short, *b"ab");
+}
+
+#[test]
+fn late_attach_after_stop_cannot_report_success_after_reopen() {
+    for observed_running in [true, false] {
+        let dir = private_tempdir("ps-attach-stop-");
+        let runtime = Arc::new(RecordingFakeRuntime::default());
+        let open = || {
+            PersistentSessionManager::open(dir.path(), runtime.clone(), Default::default()).unwrap()
+        };
+        let (a, b) = (open(), open());
+        let now = 1_700_000_000_000;
+        let request = serde_json::from_value(json!({
+            "tenant_id": "tenant-a",
+            "owner_principal_id": "alice",
+            "image_ref": "agentsandbox-worker:local"
+        }))
+        .unwrap();
+        let id = a.create_session(request, now).unwrap().session_id;
+        a.detach_session(id, "tenant-a", "alice", now + 1).unwrap();
+        let (started, ready) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let limit = Duration::from_secs(5);
+        *runtime.pause_next_probe.lock().unwrap() = Some(Box::new(move || {
+            started.send(()).unwrap();
+            paused.recv_timeout(limit).unwrap();
+            observed_running
+        }));
+        let result = std::thread::scope(|scope| {
+            let pending = scope.spawn(|| a.attach_session(id, "tenant-a", "alice", now + 2));
+            ready.recv_timeout(limit).unwrap();
+            b.stop_session(id, "tenant-a", "alice", false, now + 3)
+                .unwrap();
+            resume.send(()).unwrap();
+            pending.join().unwrap()
+        });
+        drop((a, b));
+        let reopened = open();
+        let row = reopened
+            .get_session_status(id, "tenant-a", "alice", now + 4)
+            .unwrap();
+        let events = reopened
+            .store()
+            .list_audit_events_for_tenant("tenant-a")
+            .unwrap();
+        let attached = events.iter().filter(|e| e.event_kind == "attached").count();
+        assert_eq!(
+            (row.state, row.terminated_at_ms, result.is_ok(), attached),
+            (PersistentSessionStateV1::Stopped, Some(now + 3), false, 0)
+        );
+        assert_eq!(row.termination_reason.as_deref(), Some("operator_stopped"));
+        assert_eq!(
+            events.iter().filter(|e| e.event_kind == "stopped").count(),
+            1
+        );
+        if observed_running {
+            assert!(matches!(
+                result,
+                Err(PersistentSessionError::InvalidState {
+                    from: "stopped",
+                    operation: "attach"
+                })
+            ));
+        } else {
+            assert!(matches!(result, Err(PersistentSessionError::Runtime(_))));
+        }
+    }
 }
 
 #[test]
