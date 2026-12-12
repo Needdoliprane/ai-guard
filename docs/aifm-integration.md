@@ -30,6 +30,10 @@ ai-guard runs in **two explicit modes** served by the **same Rust binary** (`age
 | HTTP surface | Owned V1 API and 360° dashboard; all `/api/v1/installations/...` paths return a **uniform opaque `404` across all HTTP methods with no `Allow` header** | Serves all **33** machine control endpoints (**28** path templates) under `/api/v1/installations/{installation_id}/...` (10 core `AIFM-023` + 8 `ADR 0011` suspend/resume, warm-pool, and egress evaluation + 4 browser egress permits + 11 `aifm.persistent-workspace.v1` endpoints, plus `GET/POST /ui-proxy/workspaces/{workspace_id}/*` when configured) with no `/api/...` alias |
 | Execution runtime | Local Docker, rootless Podman, or explicit fail-closed Mode 1 Kubernetes (`--runtime kubernetes`) | Kubernetes `batch/v1` Job + `core/v1` Pod + gVisor/Kata `RuntimeClass` & `j05` `NetworkPolicy` preflight + cluster-side Warm-Pool controller (`agentsandbox kubernetes warm-pool-controller`) |
 
+### Reading the warm-pool manager report
+
+When reconciling with `--state-dir`, `virgin_pods_registered` counts unassigned Pods in the manager queue. The manager receives Pod names and UIDs without Kubernetes readiness conditions, so `virgin_pods_ready` is `null`. A full queue can limit further creation even while readiness is unknown. Check the Pods’ Ready conditions before reporting available capacity.
+
 ### Shared Invariants, Mode 1 Non-Regression, and Strict Policy Decoupling
 
 - **Closed by default in Mode 1**: when `--aifm-config` is omitted, `GatewayState.aifm` is `None`, no Kubernetes client is constructed, no Mode 2 companion SQLite database is opened, and every request targeting `/api/v1/installations/...` — regardless of HTTP method (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`, `OPTIONS`, etc.) — returns a **uniform opaque `404 NOT_FOUND`** with **no `Allow` header** and zero side effects.

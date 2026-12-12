@@ -30,6 +30,10 @@ ai-guard fonctionne selon **deux modes explicites** portés par le **même binai
 | Surface HTTP | API owned V1 et dashboard 360° ; tout appel sous `/api/v1/installations/...` reçoit un **`404` uniforme opaque sur toutes les méthodes HTTP sans en-tête `Allow`** | Expose les **33** routes (**28** modèles de chemins) de contrôle machine sous `/api/v1/installations/{installation_id}/...` (10 socles `AIFM-023` + 8 extensions `ADR 0011` suspend/resume, warm-pool et évaluation egress + 4 permis browser-egress + 11 routes `aifm.persistent-workspace.v1`, plus `/ui-proxy/workspaces/{workspace_id}/*` si configuré) sans alias `/api/...` |
 | Runtime d'exécution | Broker local Docker, Podman rootless ou Mode 1 Kubernetes explicite fail-closed (`--runtime kubernetes`) | Backend Kubernetes `batch/v1` Job + `core/v1` Pod + prévol `RuntimeClass` gVisor/Kata et `NetworkPolicy` `j05` + contrôleur Warm-Pool cluster-side (`agentsandbox kubernetes warm-pool-controller`) |
 
+### Lire le rapport du gestionnaire de warm-pool
+
+Lors d’une réconciliation avec `--state-dir`, `virgin_pods_registered` compte les pods sans affectation dans la file du gestionnaire. Celui-ci reçoit leurs noms et UID sans les conditions de disponibilité Kubernetes. La valeur de `virgin_pods_ready` est donc `null`. Une file pleine peut limiter les créations même si la disponibilité reste inconnue. Vérifier la condition Ready des pods avant d’annoncer la capacité disponible.
+
 ### Invariants communs, non-régression Mode 1 et découplage strict des politiques
 
 - **Fermeture uniforme par défaut en Mode 1** : lorsque `--aifm-config` est omis, `GatewayState.aifm` vaut `None`, aucun client Kubernetes n'est initialisé, aucune base SQLite compagnon Mode 2 n'est ouverte, et toute requête visant `/api/v1/installations/...` — quelle que soit la méthode HTTP (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`, `OPTIONS`, etc.) — reçoit un **`404 NOT_FOUND` uniforme opaque sans en-tête `Allow`** et sans effet de bord.

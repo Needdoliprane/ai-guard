@@ -170,6 +170,19 @@ pub struct ReconcileReportV1 {
     pub virgin_pods_ready: usize,
 }
 
+/// The manager registers Pod identities without observing Kubernetes Ready conditions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagerReconcileReportV1 {
+    pub version: u32,
+    pub runtime_class_qualified: bool,
+    pub network_policy_verified: bool,
+    pub expired_evicted: usize,
+    pub pending_destroyed: usize,
+    pub virgin_created: usize,
+    pub virgin_pods_registered: usize,
+    pub virgin_pods_ready: Option<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ObservedClusterPodV1 {
     pub pod_uid: PodUidV1,
@@ -180,7 +193,7 @@ pub struct ObservedClusterPodV1 {
 /// 1. Validates config + fails closed on `RuntimeClass` (`gVisor`/`Kata`) & deny-all `NetworkPolicy`.
 /// 2. Evicts expired virgin Pods past `virgin_pod_ttl_ms` and triggers cluster deletion.
 /// 3. Destroys any Pods in `pending_destruction` (e.g. kill-switched or completed) and confirms destruction.
-/// 4. Replenishes virgin Pods up to `min_ready` (never exceeding `max_ready`) with Zero-Secret manifests.
+/// 4. Replenishes the manager queue up to `min_ready`. Registration does not prove readiness.
 pub fn reconcile_warm_pool_once<CreateFn, DeleteFn>(
     config: &WarmPoolControllerConfigV1,
     manager: &WarmPoolManager,
@@ -189,7 +202,7 @@ pub fn reconcile_warm_pool_once<CreateFn, DeleteFn>(
     now_ms: i64,
     mut create_pod: CreateFn,
     mut delete_pod: DeleteFn,
-) -> Result<ReconcileReportV1, WarmPoolError>
+) -> Result<ManagerReconcileReportV1, WarmPoolError>
 where
     CreateFn: FnMut(&str, &Value) -> Result<ObservedClusterPodV1, WarmPoolError>,
     DeleteFn: FnMut(&PodUidV1) -> Result<(), WarmPoolError>,
@@ -260,15 +273,15 @@ where
         virgin_created += 1;
     }
 
-    let virgin_pods_ready = manager.virgin_pool_len()?;
-    Ok(ReconcileReportV1 {
+    Ok(ManagerReconcileReportV1 {
         version: 1,
         runtime_class_qualified: true,
         network_policy_verified: true,
         expired_evicted,
         pending_destroyed,
         virgin_created,
-        virgin_pods_ready,
+        virgin_pods_registered: manager.virgin_pool_len()?,
+        virgin_pods_ready: None,
     })
 }
 
@@ -360,7 +373,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r1.virgin_created, 2);
-        assert_eq!(r1.virgin_pods_ready, 2);
+        assert_eq!(r1.virgin_pods_registered, 2);
+        assert_eq!(r1.virgin_pods_ready, None);
         assert!(deleted.is_empty());
 
         // Pass 2: after TTL (10_000 + 60_001), evicts both expired pods and replenishes 2 fresh ones.
@@ -384,7 +398,8 @@ mod tests {
         .unwrap();
         assert_eq!(r2.expired_evicted, 2);
         assert_eq!(r2.virgin_created, 2);
-        assert_eq!(r2.virgin_pods_ready, 2);
+        assert_eq!(r2.virgin_pods_registered, 2);
+        assert_eq!(r2.virgin_pods_ready, None);
         assert_eq!(deleted.len(), 2);
     }
 }
