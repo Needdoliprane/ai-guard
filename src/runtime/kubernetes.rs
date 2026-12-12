@@ -426,6 +426,68 @@ impl KubernetesRuntime {
     {
         runtime_class::verify_runtime_class(&self.transport, name, expected_handler).await
     }
+    /// CDX-GUARD-011: Verify deny-all egress NetworkPolicy in `namespace` fail-closed.
+    pub async fn verify_deny_all_egress_network_policy(
+        &self,
+        namespace: &str,
+    ) -> Result<(), runtime_class::RuntimeClassCheckFailure> {
+        runtime_class::verify_deny_all_egress_network_policy(&self.transport, namespace).await
+    }
+    /// CDX-GUARD-011: Create one virgin warm-pool Pod in `namespace` and return `(pod_name, pod_uid)`.
+    pub async fn create_warm_pool_pod(
+        &self,
+        namespace: &str,
+        manifest: &serde_json::Value,
+    ) -> KubernetesResult<(String, String)> {
+        if !valid_dns_label(namespace) || namespace != self.binding.namespace {
+            return Err(KubernetesError::InvalidAuthority);
+        }
+        let path = format!("/api/v1/namespaces/{namespace}/pods?fieldValidation=Strict");
+        let (status, value) = self.transport.post_json(&path, manifest).await?;
+        if status == reqwest::StatusCode::CONFLICT.as_u16() {
+            return Err(KubernetesError::ApiRejected(status));
+        }
+        let name = value
+            .pointer("/metadata/name")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| valid_dns_label(s))
+            .ok_or(KubernetesError::InvalidResponse)?;
+        let uid = value
+            .pointer("/metadata/uid")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| valid_uid(s))
+            .ok_or(KubernetesError::InvalidResponse)?;
+        Ok((name.to_owned(), uid.to_owned()))
+    }
+    /// CDX-GUARD-011: Delete one warm-pool Pod by exact `(pod_name, pod_uid)` precondition.
+    pub async fn delete_warm_pool_pod_by_uid(
+        &self,
+        namespace: &str,
+        pod_name: &str,
+        pod_uid: &str,
+    ) -> KubernetesResult<()> {
+        if !valid_dns_label(namespace)
+            || namespace != self.binding.namespace
+            || !valid_dns_label(pod_name)
+            || !valid_uid(pod_uid)
+        {
+            return Err(KubernetesError::InvalidAuthority);
+        }
+        let path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}");
+        let body = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "DeleteOptions",
+            "gracePeriodSeconds": 0,
+            "propagationPolicy": "Background",
+            "preconditions": { "uid": pod_uid }
+        });
+        let status = self.transport.delete_json_with_body(&path, &body).await?;
+        if matches!(status, 200 | 202 | 404) {
+            Ok(())
+        } else {
+            Err(KubernetesError::ApiRejected(status))
+        }
+    }
     async fn verify_authority(&self) -> KubernetesResult<Namespace> {
         let cluster: Namespace = self.transport.get("/api/v1/namespaces/kube-system").await?;
         let namespace: Namespace = self

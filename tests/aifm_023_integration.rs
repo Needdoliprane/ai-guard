@@ -6412,114 +6412,130 @@ async fn upgraded_v1_companion_preserves_history_and_allows_distinct_mission_att
     let meta = current.active_policy_meta().unwrap();
     let audit_count = current.verify_audit_chain().unwrap();
 
-    for previously_opened in [false, true] {
-        let root = canonical_private_tempdir("aifm023-v1-upgrade-");
-        let path = root.path().join("aifm_control.sqlite");
-        private_write(&path, &[]);
-        let source = rusqlite::Connection::open(current.db_path()).unwrap();
-        source
-            .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
-            .unwrap();
-        let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch("ALTER TABLE mission_operations RENAME TO seeded_missions;")
-            .unwrap();
-        db.execute_batch(include_str!("aifm_023/mission_operations_v1.sql"))
-            .unwrap();
-        // Copy the real operation into the schema shipped before attempt_id and audit_seq.
-        let columns: String = db.query_row(
-            "SELECT group_concat(name, ',') FROM (SELECT name FROM pragma_table_info('mission_operations') ORDER BY cid)",
-            [], |row| row.get(0),
-        ).unwrap();
-        db.execute_batch(&format!(
-            "INSERT INTO mission_operations ({columns}) SELECT {columns} FROM seeded_missions;
-             DROP TABLE seeded_missions;"
-        ))
+    // CDX-GUARD-022: Legacy v1 companion databases (`user_version = 1` or older schemas)
+    // MUST be refused fail-closed on open WITHOUT modifying a single byte on disk (zero
+    // in-place migration or schema adoption in V1).
+    let legacy_root = canonical_private_tempdir("aifm023-v1-legacy-refused-");
+    let legacy_path = legacy_root.path().join("aifm_control.sqlite");
+    private_write(&legacy_path, &[]);
+    let source = rusqlite::Connection::open(current.db_path()).unwrap();
+    source
+        .execute("VACUUM INTO ?1", [legacy_path.to_str().unwrap()])
         .unwrap();
-        if previously_opened {
-            db.execute_batch(
-                "ALTER TABLE mission_operations ADD COLUMN audit_seq INTEGER NOT NULL DEFAULT 0;
-                 ALTER TABLE mission_operations ADD COLUMN attempt_id TEXT NOT NULL DEFAULT '';",
-            )
-            .unwrap();
-        }
-        drop(db);
+    drop(source);
+    let legacy_db = rusqlite::Connection::open(&legacy_path).unwrap();
+    legacy_db
+        .execute_batch("PRAGMA journal_mode = DELETE; PRAGMA user_version = 1;")
+        .unwrap();
+    drop(legacy_db);
+    let bytes_before = std::fs::read(&legacy_path).unwrap();
+    let refused = AifmStore::open(
+        legacy_root.path(),
+        h.installation_id,
+        h.tenant_id,
+        &meta.content_json,
+        &meta.content_sha256,
+        &meta.source,
+        BASE_NOW,
+        Redactor::new(vec![]),
+    );
+    assert!(
+        refused.is_err(),
+        "CDX-GUARD-022: legacy user_version=1 AIFM SQLite store MUST be refused fail-closed"
+    );
+    let bytes_after = std::fs::read(&legacy_path).unwrap();
+    assert_eq!(
+        bytes_before, bytes_after,
+        "CDX-GUARD-022: refused legacy SQLite store MUST remain byte-for-byte identical on disk"
+    );
+    assert!(
+        !legacy_root.path().join("aifm_control.sqlite-wal").exists(),
+        "CDX-GUARD-022: refused legacy open must not create WAL sidecar"
+    );
 
-        let open = || {
-            AifmStore::open(
-                root.path(),
-                h.installation_id,
-                h.tenant_id,
-                &meta.content_json,
-                &meta.content_sha256,
-                &meta.source,
-                BASE_NOW,
-                Redactor::new(vec![]),
-            )
-            .unwrap()
-        };
-        let reopened = open();
-        assert_eq!(reopened.verify_audit_chain().unwrap(), audit_count);
-        let historical = reopened
-            .get_operation(h.installation_id, h.tenant_id, first.operation_id)
-            .unwrap()
-            .unwrap();
-        assert!(historical.terminal && !historical.quota_held);
-        assert_eq!(historical.request, first);
+    // Current V1 store (user_version = 2) reopens cleanly and preserves audit chain & replay.
+    let v2_root = canonical_private_tempdir("aifm023-v2-reopen-");
+    let v2_path = v2_root.path().join("aifm_control.sqlite");
+    private_write(&v2_path, &[]);
+    let source2 = rusqlite::Connection::open(current.db_path()).unwrap();
+    source2
+        .execute("VACUUM INTO ?1", [v2_path.to_str().unwrap()])
+        .unwrap();
+    drop(source2);
+    let open = || {
+        AifmStore::open(
+            v2_root.path(),
+            h.installation_id,
+            h.tenant_id,
+            &meta.content_json,
+            &meta.content_sha256,
+            &meta.source,
+            BASE_NOW,
+            Redactor::new(vec![]),
+        )
+        .unwrap()
+    };
+    let reopened = open();
+    assert_eq!(reopened.verify_audit_chain().unwrap(), audit_count);
+    let historical = reopened
+        .get_operation(h.installation_id, h.tenant_id, first.operation_id)
+        .unwrap()
+        .unwrap();
+    assert!(historical.terminal && !historical.quota_held);
+    assert_eq!(historical.request, first);
 
-        let reserve = |store: &AifmStore, req: &MissionOperationRequestV1| {
-            let hash = format!(
-                "sha256:{}",
-                hex::encode(Sha256::digest(canonical_ascii_json(
-                    &serde_json::to_value(req).unwrap()
-                )))
-            );
-            store.reserve_mission_operation(
-                h.installation_id,
-                h.tenant_id,
-                "operator",
-                req,
-                &hash,
-                policy.policy_generation,
-                "cluster",
-                "mission-ns",
-                &deterministic_job_name(req.mission.mission_id, req.mission.attempt_id, 1),
-                1,
-                BASE_NOW,
-            )
-        };
-        reserve(&reopened, &first)
-            .expect("exact replay matches the historical HTTP request digest");
-        let mut next = first.clone();
-        next.operation_id = Uuid::new_v4();
-        let duplicate = reserve(&reopened, &next);
-        assert!(
-            matches!(
-                duplicate,
-                Err(agentsandbox::aifm::AifmStoreError::Conflict(_))
-            ),
-            "a different operation cannot reuse the historical attempt"
+    let reserve = |store: &AifmStore, req: &MissionOperationRequestV1| {
+        let hash = format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(canonical_ascii_json(
+                &serde_json::to_value(req).unwrap()
+            )))
         );
-        next.mission.attempt_id = Uuid::new_v4();
-        reserve(&reopened, &next).expect("a new attempt may retry the same completed mission");
-        assert_eq!(
-            reopened
-                .active_quota_count(h.installation_id, h.tenant_id)
-                .unwrap(),
-            1
-        );
-        drop(reopened);
-        let again = open();
-        reserve(&again, &next).expect("exact retries remain idempotent after the next restart");
-        assert_eq!(again.verify_audit_chain().unwrap(), audit_count + 1);
-        assert_eq!(
-            again
-                .get_operation_by_mission(h.installation_id, h.tenant_id, first.mission.mission_id)
-                .unwrap()
-                .unwrap()
-                .operation_id,
-            next.operation_id
-        );
-    }
+        store.reserve_mission_operation(
+            h.installation_id,
+            h.tenant_id,
+            "operator",
+            req,
+            &hash,
+            policy.policy_generation,
+            "cluster",
+            "mission-ns",
+            &deterministic_job_name(req.mission.mission_id, req.mission.attempt_id, 1),
+            1,
+            BASE_NOW,
+        )
+    };
+    reserve(&reopened, &first).expect("exact replay matches the historical HTTP request digest");
+    let mut next = first.clone();
+    next.operation_id = Uuid::new_v4();
+    let duplicate = reserve(&reopened, &next);
+    assert!(
+        matches!(
+            duplicate,
+            Err(agentsandbox::aifm::AifmStoreError::Conflict(_))
+        ),
+        "a different operation cannot reuse the historical attempt"
+    );
+    next.mission.attempt_id = Uuid::new_v4();
+    reserve(&reopened, &next).expect("a new attempt may retry the same completed mission");
+    assert_eq!(
+        reopened
+            .active_quota_count(h.installation_id, h.tenant_id)
+            .unwrap(),
+        1
+    );
+    drop(reopened);
+    let again = open();
+    reserve(&again, &next).expect("exact retries remain idempotent after the next restart");
+    assert_eq!(again.verify_audit_chain().unwrap(), audit_count + 1);
+    assert_eq!(
+        again
+            .get_operation_by_mission(h.installation_id, h.tenant_id, first.mission.mission_id)
+            .unwrap()
+            .unwrap()
+            .operation_id,
+        next.operation_id
+    );
 }
 
 #[tokio::test]
@@ -6790,7 +6806,13 @@ async fn worker_v2_profiles_real_tls_k8s_preflight_manifest_mounts_and_aifm023_n
             "kind": "NetworkPolicy",
             "metadata": { "name": "allow-aifm-c12-mtls", "namespace": K8S_NAMESPACE },
             "spec": {
-                "podSelector": { "matchLabels": { "app.kubernetes.io/managed-by": "ai-guard" } },
+                "podSelector": {
+                    "matchExpressions": [{
+                        "key": "ai-guard.ovpt.io/egress-mode",
+                        "operator": "In",
+                        "values": ["c12-only", "c12-and-web-permits"]
+                    }]
+                },
                 "policyTypes": ["Egress"],
                 "egress": [{
                     "to": [{
@@ -7295,6 +7317,18 @@ async fn worker_v2_real_tls_suspend_resume_pod2_and_forbidden_audience_preflight
     assert!(worker2_env.iter().any(|e| {
         e["name"] == "AIGUARD_BEARER_TOKEN_PATH" && e["value"] == "/run/aifm/identity/token"
     }));
+    // CDX-SYS-005: Verify non-secret tenant, audience, and Downward API Pod UID env vars.
+    assert!(
+        worker2_env
+            .iter()
+            .any(|e| { e["name"] == "AIGUARD_TENANT_ID" && e["value"] == h.tenant_id.to_string() })
+    );
+    assert!(worker2_env.iter().any(|e| {
+        e["name"] == "AIGUARD_TOKEN_AUDIENCE" && e["value"].as_str().is_some_and(|s| !s.is_empty())
+    }));
+    assert!(worker2_env.iter().any(|e| {
+        e["name"] == "AIGUARD_POD_UID" && e["valueFrom"]["fieldRef"]["fieldPath"] == "metadata.uid"
+    }));
     assert!(
         worker2_env
             .iter()
@@ -7340,4 +7374,327 @@ async fn worker_v2_real_tls_suspend_resume_pod2_and_forbidden_audience_preflight
     assert_eq!(obs_reuse["cleanup_confirmed"], true);
     assert_eq!(obs_reuse["resources_absent"], true);
     assert_eq!(h.k8s.remaining_pod_count(), 0);
+}
+
+/// CDX-GUARD-010, CDX-GUARD-023 & CDX-GUARD-024:
+/// - Suspending an operation whose `job_uid` is unknown (lost CREATE) MUST NOT confirm destruction
+///   or release quota (`202 ACCEPTED`, `quota_held == 1`).
+/// - Reserving a mission against a stale policy generation/digest inside SQLite fails closed (`409`).
+/// - Browser egress permits support `GET /{permit_id}`, cursor/limit pagination, exact idempotent
+///   replay (`200 OK`), divergent replay conflict (`409`), and `policy_admin` `403`.
+#[tokio::test]
+async fn cdx_guard_010_023_024_suspend_unknown_uid_policy_seal_and_permit_api() {
+    let h = TestHarness::new(4, true).await;
+    let policy = h.observe_policy().await;
+
+    // 1. CDX-GUARD-010: Simulate lost CREATE (job_uid remains None) -> suspend MUST NOT release quota!
+    let lost_req = h.mission_request(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        &policy.content_sha256,
+        policy.policy_generation,
+        "readiness-probe",
+        BASE_NOW + 600,
+    );
+    h.k8s.state.lock().unwrap().next_create_error_status = Some(StatusCode::SERVICE_UNAVAILABLE);
+    let (st_lost, _) = h
+        .call(
+            Method::POST,
+            &format!(
+                "/api/v1/installations/{}/mission-operations",
+                h.installation_id
+            ),
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&lost_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_lost, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        h.aifm_service
+            .store()
+            .active_quota_count(h.installation_id, h.tenant_id)
+            .unwrap(),
+        1
+    );
+
+    let suspend_req = MissionSuspendForApprovalRequestV1 {
+        schema_version: MISSION_SUSPEND_FOR_APPROVAL_REQUEST_V1.into(),
+        request_id: Uuid::new_v4(),
+        expected_generation: 1,
+        job_uid: None,
+        pod_uid: None,
+        approval_request_id: format!("appr_v1_{}", "1".repeat(32)),
+        approval_digest: format!("sha256:{}", "1".repeat(64)),
+        checkpoint_sha256: format!("sha256:{}", "2".repeat(64)),
+        checkpoint_generation: 1,
+        approval_expires_at: Some(BASE_NOW + 300),
+        reason: Some("approval_required_while_create_unknown".into()),
+    };
+    let (st_susp, susp_obs) = h
+        .call(
+            Method::POST,
+            &format!(
+                "/api/v1/installations/{}/mission-operations/{}/suspend-for-approval",
+                h.installation_id, lost_req.operation_id
+            ),
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&suspend_req).unwrap()),
+        )
+        .await;
+    assert_eq!(
+        st_susp,
+        StatusCode::ACCEPTED,
+        "CDX-GUARD-010: suspend with unknown job_uid must return 202 ACCEPTED, never confirmed 200"
+    );
+    assert_ne!(susp_obs["state"], "suspended_for_approval");
+    assert_eq!(
+        h.aifm_service
+            .store()
+            .active_quota_count(h.installation_id, h.tenant_id)
+            .unwrap(),
+        1,
+        "CDX-GUARD-010: quota MUST stay held when job_uid is unknown"
+    );
+
+    // 2. CDX-GUARD-023: Stale policy generation/digest inside reserve_mission_operation fails closed!
+    let stale_req = h.mission_request(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        &policy.content_sha256,
+        policy.policy_generation,
+        "readiness-probe",
+        BASE_NOW + 600,
+    );
+    let stale_hash = format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(canonical_ascii_json(
+            &serde_json::to_value(&stale_req).unwrap()
+        )))
+    );
+    let stale_res = h.aifm_service.store().reserve_mission_operation(
+        h.installation_id,
+        h.tenant_id,
+        "operator",
+        &stale_req,
+        &stale_hash,
+        policy.policy_generation + 99,
+        "cluster",
+        K8S_NAMESPACE,
+        &deterministic_job_name(
+            stale_req.mission.mission_id,
+            stale_req.mission.attempt_id,
+            1,
+        ),
+        4,
+        BASE_NOW,
+    );
+    assert!(
+        matches!(
+            stale_res,
+            Err(agentsandbox::aifm::AifmStoreError::Conflict(_))
+        ),
+        "CDX-GUARD-023: stale policy generation MUST be rejected inside reservation tx"
+    );
+
+    // 3. CDX-GUARD-024: Browser permit GET /{permit_id}, cursor pagination, idempotency, RBAC.
+    let egress_policy: agentsandbox::aifm::AifmServerEgressPolicyV1 =
+        serde_json::from_value(json!({
+            "c12_control_endpoint": {
+                "host": "aifm-c12.aifm-system.svc.cluster.local",
+                "port": 8443,
+                "require_mtls": true,
+                "pinned_ca_sha256": "a".repeat(64),
+                "allowed_channels": ["llm_relay_c14"],
+                "zero_llm_keys_in_worker": true,
+                "pinned_ips": ["10.244.0.10"]
+            },
+            "allow_http_port_80": false,
+            "max_redirect_hops": 3,
+            "max_browser_permit_ttl_seconds": 3600
+        }))
+        .unwrap();
+    h.aifm_service.attach_egress_policy(egress_policy).unwrap();
+    let active_req = h.mission_request(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        &policy.content_sha256,
+        policy.policy_generation,
+        "readiness-probe",
+        BASE_NOW + 600,
+    );
+    let (st_ok, active_obs) = h
+        .call(
+            Method::POST,
+            &format!(
+                "/api/v1/installations/{}/mission-operations",
+                h.installation_id
+            ),
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&active_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_ok, StatusCode::ACCEPTED);
+    let permits_base = format!(
+        "/api/v1/installations/{}/egress/browser-permits",
+        h.installation_id
+    );
+    // CDX-GUARD-009: Before the Pod is actually observed/accepted, permit issuance MUST fail closed (409).
+    let (st_pre_pod, _) = h
+        .call(
+            Method::POST,
+            &permits_base,
+            Some(&h.operator_token),
+            Some(json!({
+                "permit_id": Uuid::new_v4().to_string(),
+                "mission_id": active_req.mission.mission_id,
+                "attempt_id": active_req.mission.attempt_id,
+                "mission_kind": "web_research",
+                "host": "early.example.org",
+                "port": 443,
+                "not_before_ms": BASE_NOW * 1000,
+                "expires_at_ms": (BASE_NOW + 300) * 1000
+            })),
+        )
+        .await;
+    assert_eq!(
+        st_pre_pod,
+        StatusCode::CONFLICT,
+        "CDX-GUARD-009: browser permit must be refused before Pod launch is observed/accepted"
+    );
+
+    // Observe the running Pod so the attempt is genuinely active & accepted.
+    let active_job_name = active_obs["job_name"].as_str().unwrap().to_owned();
+    let active_job_uid = active_obs["job_uid"].as_str().unwrap().to_owned();
+    h.k8s.add_pod(MockK8sPod {
+        name: format!("{active_job_name}-pod"),
+        namespace: K8S_NAMESPACE.into(),
+        uid: Uuid::new_v4().to_string(),
+        owner_job_name: active_job_name,
+        owner_job_uid: active_job_uid,
+        owner_controller: true,
+        service_account: WORKER_SA.into(),
+        image: IMAGE_REF.into(),
+        phase: "Running".into(),
+        reason: None,
+        oom_killed: false,
+        exit_code: None,
+        started_at: Some("2026-12-08T20:00:00Z".into()),
+    });
+    let (st_obs, obs_pod) = h
+        .call(
+            Method::GET,
+            &format!(
+                "/api/v1/installations/{}/mission-operations/{}",
+                h.installation_id, active_req.operation_id
+            ),
+            Some(&h.read_token),
+            None,
+        )
+        .await;
+    assert_eq!(st_obs, StatusCode::OK);
+    assert_eq!(obs_pod["state"], "pod_observed");
+    let mut created_ids = Vec::new();
+    for idx in 1..=3 {
+        let pid = Uuid::new_v4().to_string();
+        let body = json!({
+            "permit_id": pid,
+            "mission_id": active_req.mission.mission_id,
+            "attempt_id": active_req.mission.attempt_id,
+            "mission_kind": "web_research",
+            "host": format!("docs{idx}.example.org"),
+            "port": 443,
+            "not_before_ms": BASE_NOW * 1000,
+            "expires_at_ms": (BASE_NOW + 300) * 1000
+        });
+        let (st_c, p_c) = h
+            .call(
+                Method::POST,
+                &permits_base,
+                Some(&h.operator_token),
+                Some(body.clone()),
+            )
+            .await;
+        assert_eq!(st_c, StatusCode::CREATED);
+        assert_eq!(p_c["permit_id"], pid);
+
+        // Exact idempotent replay -> 200 OK with identical audit_seq & audit_hash!
+        let (st_r, p_r) = h
+            .call(
+                Method::POST,
+                &permits_base,
+                Some(&h.operator_token),
+                Some(body),
+            )
+            .await;
+        assert_eq!(st_r, StatusCode::OK);
+        assert_eq!(p_r["audit_seq"], p_c["audit_seq"]);
+        assert_eq!(p_r["audit_hash"], p_c["audit_hash"]);
+
+        // Divergent payload on same permit_id -> 409 CONFLICT!
+        let div_body = json!({
+            "permit_id": pid,
+            "mission_id": active_req.mission.mission_id,
+            "attempt_id": active_req.mission.attempt_id,
+            "mission_kind": "web_research",
+            "host": "different.example.org",
+            "port": 443,
+            "not_before_ms": BASE_NOW * 1000,
+            "expires_at_ms": (BASE_NOW + 300) * 1000
+        });
+        let (st_div, _) = h
+            .call(
+                Method::POST,
+                &permits_base,
+                Some(&h.operator_token),
+                Some(div_body),
+            )
+            .await;
+        assert_eq!(st_div, StatusCode::CONFLICT);
+        created_ids.push(pid);
+    }
+
+    // GET single permit by ID (Read role allowed; PolicyAdmin role -> 403 Forbidden!)
+    let detail_uri = format!("{permits_base}/{}", created_ids[0]);
+    let (st_get, got) = h
+        .call(Method::GET, &detail_uri, Some(&h.read_token), None)
+        .await;
+    assert_eq!(st_get, StatusCode::OK);
+    assert_eq!(got["permit_id"], created_ids[0]);
+    let (st_pa_get, _) = h
+        .call(Method::GET, &detail_uri, Some(&h.admin_token), None)
+        .await;
+    assert_eq!(st_pa_get, StatusCode::FORBIDDEN);
+    let (st_pa_list, _) = h
+        .call(Method::GET, &permits_base, Some(&h.admin_token), None)
+        .await;
+    assert_eq!(st_pa_list, StatusCode::FORBIDDEN);
+
+    // Cursor pagination: limit=2 returns 2 items + next_cursor, next page returns remaining 1 item!
+    let (st_p1, page1) = h
+        .call(
+            Method::GET,
+            &format!("{permits_base}?limit=2"),
+            Some(&h.read_token),
+            None,
+        )
+        .await;
+    assert_eq!(st_p1, StatusCode::OK);
+    assert_eq!(page1["items"].as_array().unwrap().len(), 2);
+    let cursor = page1["next_cursor"]
+        .as_str()
+        .expect("next_cursor must be present");
+    let (st_p2, page2) = h
+        .call(
+            Method::GET,
+            &format!("{permits_base}?limit=2&cursor={cursor}"),
+            Some(&h.read_token),
+            None,
+        )
+        .await;
+    assert_eq!(st_p2, StatusCode::OK);
+    assert_eq!(page2["items"].as_array().unwrap().len(), 1);
+    assert!(page2.get("next_cursor").is_none() || page2["next_cursor"].is_null());
 }

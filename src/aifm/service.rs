@@ -491,10 +491,12 @@ pub struct IssueBrowserEgressPermitRequestV1 {
     pub resolution_digest: Option<String>,
 }
 
-/// Response body for `GET /api/v1/installations/{id}/egress/browser-permits` (AUD-GUARD-003).
+/// Response body for `GET /api/v1/installations/{id}/egress/browser-permits` (AUD-GUARD-003 / CDX-GUARD-024).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserEgressPermitListResponseV1 {
     pub items: Vec<DurableConnectPermitV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Response body for `DELETE /api/v1/installations/{id}/egress/browser-permits/{permit_id}` (AUD-GUARD-003).
@@ -2483,6 +2485,7 @@ impl AifmService {
                 // orphan Pod can survive for a revoked/cancelled mission.
                 let raced_revoked = with_job.cancel_requested
                     || with_job.remove_requested
+                    || with_job.last_request_action == "suspend_for_approval"
                     || with_job.terminal
                     || self.store.is_mission_revoked(with_job.mission_id)?
                     || self.store.is_tenant_revoked(self.tenant_id)?;
@@ -3086,7 +3089,11 @@ impl AifmService {
                 }
             }
         } else {
-            true
+            // CDX-GUARD-010: When `job_uid` is still unknown (submission may still be in-flight
+            // or lost-CREATE unresolved), a transient K8s 404 MUST NOT be treated as confirmed
+            // Pod 1 destruction and MUST NOT release tenant quota prematurely. Keep `quota_held=1`
+            // and return 202 ACCEPTED until reconciliation confirms a UID or terminal state.
+            false
         };
 
         if absence_confirmed {
@@ -3814,7 +3821,7 @@ impl AifmService {
         path_installation_id: Uuid,
         req: IssueBrowserEgressPermitRequestV1,
         kill_switch: &KillSwitchCoordinator,
-    ) -> std::result::Result<DurableConnectPermitV1, AifmServiceError> {
+    ) -> std::result::Result<(StatusCode, DurableConnectPermitV1), AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
         if !identity.role.can_operate_mission() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
@@ -3923,31 +3930,84 @@ impl AifmService {
             audit_hash: String::new(),
             resolution_digest,
         };
-        self.store
-            .record_browser_egress_permit(
+        let (stored, replayed) = self
+            .store
+            .record_browser_egress_permit_checked(
                 self.installation_id,
                 self.tenant_id,
                 &identity.credential_id,
                 &permit,
                 now_unix,
             )
-            .map_err(AifmServiceError::from)
+            .map_err(AifmServiceError::from)?;
+        let status = if replayed {
+            StatusCode::OK
+        } else {
+            StatusCode::CREATED
+        };
+        Ok((status, stored))
     }
 
-    /// AUD-GUARD-003: List durable browser egress `connect-permits` for this installation.
+    /// CDX-GUARD-024: Fetch a single durable browser egress `connect-permit` by ID
+    /// (`Read` or `MissionOperator`; `PolicyAdmin` is refused with `403`).
+    pub fn get_browser_egress_permit_http(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        permit_id: &str,
+    ) -> std::result::Result<DurableConnectPermitV1, AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_read_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let parsed = crate::egress::ids::IdV1::parse(permit_id)
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+        self.store
+            .get_browser_egress_permit(self.installation_id, self.tenant_id, parsed.as_str())?
+            .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::NotFound))
+    }
+
+    /// AUD-GUARD-003 / CDX-GUARD-024: List durable browser egress `connect-permits`
+    /// for this installation with cursor pagination (`Read` or `MissionOperator`).
     pub fn list_browser_egress_permits_http(
         &self,
         identity: &AifmMachineIdentity,
         path_installation_id: Uuid,
         mission_id: Option<Uuid>,
+        cursor: Option<&str>,
+        limit: Option<usize>,
     ) -> std::result::Result<BrowserEgressPermitListResponseV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
-        let items = self.store.list_browser_egress_permits(
+        if !identity.role.can_read_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let before_audit_seq = match cursor {
+            Some(raw) => {
+                let seq = raw
+                    .parse::<i64>()
+                    .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+                if seq <= 0 {
+                    return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+                }
+                Some(seq)
+            }
+            None => None,
+        };
+        let page_limit = match limit {
+            Some(0) | Some(501..) => {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+            }
+            Some(n) => n,
+            None => 500,
+        };
+        let (items, next_cursor) = self.store.list_browser_egress_permits_paginated(
             self.installation_id,
             self.tenant_id,
             mission_id,
+            before_audit_seq,
+            page_limit,
         )?;
-        Ok(BrowserEgressPermitListResponseV1 { items })
+        Ok(BrowserEgressPermitListResponseV1 { items, next_cursor })
     }
 
     /// AUD-GUARD-003: Revoke a durable browser egress `connect-permit` via HTTP.

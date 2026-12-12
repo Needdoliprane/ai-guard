@@ -2,6 +2,9 @@
 # Mode 2 AIFM (`--aifm-config`), and Mode 3 GuardPort (`--guard-v1-config`).
 # Every Secret key is mounted via explicit `subPath` with `defaultMode: 288` (0440 for fsGroup 1000)
 # so kubelet projects regular non-symlink files (zero `..data/` symlinks / zero `ELOOP` under `control_fs.rs`).
+# CDX-GUARD-008 rotation note: Kubernetes does NOT hot-update `subPath` Secret mounts in place;
+# rotating `ai-guard-mtls-server-tls`, `ai-guard-aifm-config`, or `ai-guard-guard-v1-config`
+# requires a rolling restart (`kubectl -n ai-guard rollout restart deploy/gateway`).
 apiVersion: apps/v1
 kind: Deployment
 metadata:

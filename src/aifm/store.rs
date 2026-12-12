@@ -46,7 +46,7 @@ use std::{
 use uuid::Uuid;
 
 const AIFM_DB_FILENAME: &str = "aifm_control.sqlite";
-const AIFM_SCHEMA_VERSION: i64 = 1;
+const AIFM_SCHEMA_VERSION: i64 = 2;
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 const POLICY_SCHEMA: &str = r#"
@@ -527,6 +527,27 @@ impl AifmStore {
             "AIFM store requires non-nil installation_id and tenant_id"
         );
         let db_path = prepare_private_db_path(state_dir)?;
+        // CDX-GUARD-022: Before opening read-write or setting `PRAGMA journal_mode = WAL`
+        // (which mutates SQLite header bytes on disk), verify any existing non-empty DB
+        // read-only so legacy `user_version = 1` or unknown schemas are refused fail-closed
+        // without modifying a single byte on disk.
+        let existing_len = std::fs::symlink_metadata(&db_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if existing_len > 0 {
+            let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+            let ro = Connection::open_with_flags(&db_path, ro_flags)
+                .context("open existing AIFM companion SQLite store read-only for schema check")?;
+            let ro_ver: i64 = ro
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .context("read existing AIFM SQLite user_version")?;
+            if ro_ver != AIFM_SCHEMA_VERSION {
+                anyhow::bail!(
+                    "unsupported legacy or incompatible AIFM companion SQLite schema version {ro_ver}; V1 requires schema version {AIFM_SCHEMA_VERSION} without in-place migration"
+                );
+            }
+            drop(ro);
+        }
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let mut conn = Connection::open_with_flags(&db_path, flags)
             .context("open AIFM companion SQLite store")?;
@@ -631,8 +652,6 @@ impl AifmStore {
                         && stored_tenant == tenant_id.to_string(),
                     "AIFM companion SQLite store belongs to a different installation or tenant"
                 );
-                migrate_companion_columns_tx(&tx)
-                    .context("migrate AIFM companion SQLite columns")?;
                 let count =
                     verify_audit_chain_tx(&tx).context("verify AIFM audit hash chain on open")?;
                 i64::try_from(count).unwrap_or(i64::MAX)
@@ -1290,6 +1309,22 @@ impl AifmStore {
         if mission_revoked {
             return Err(AifmStoreError::Conflict(
                 "mission_id has been revoked by kill-switch".into(),
+            ));
+        }
+
+        // CDX-GUARD-023: Re-verify active policy generation & digest inside the IMMEDIATE
+        // reservation transaction so a concurrent policy activation after async preflight
+        // cannot slip past with a stale policy generation or digest.
+        let (active_gen, active_sha): (i64, String) = tx
+            .query_row(
+                "SELECT active_policy_generation, active_policy_sha256 FROM aifm_meta WHERE singleton = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|_| AifmStoreError::Unavailable("query active policy meta failed".into()))?;
+        if active_gen != policy_generation as i64 || active_sha != req.mission.policy_digest {
+            return Err(AifmStoreError::Conflict(
+                "active policy changed before mission reservation commit".into(),
             ));
         }
 
@@ -2401,6 +2436,21 @@ impl AifmStore {
             ));
         }
 
+        // CDX-GUARD-023: Re-verify active policy generation & digest inside the IMMEDIATE
+        // resume reservation transaction after async sandbox preflight.
+        let (active_gen, active_sha): (i64, String) = tx
+            .query_row(
+                "SELECT active_policy_generation, active_policy_sha256 FROM aifm_meta WHERE singleton = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|_| AifmStoreError::Unavailable("query active policy meta failed".into()))?;
+        if active_gen != req.expected_policy_generation as i64 || active_sha != req.policy_digest {
+            return Err(AifmStoreError::Conflict(
+                "active policy changed before mission resume reservation commit".into(),
+            ));
+        }
+
         // 8. Acquire fresh quota slot for Pod 2.
         let active_count: i64 = tx
             .query_row(
@@ -3305,6 +3355,7 @@ impl AifmStore {
                    AND mission_id = ?3
                    AND attempt_id = ?4
                    AND accepted = 1
+                   AND job_uid IS NOT NULL
                    AND terminal = 0
                    AND cancel_requested = 0
                    AND remove_requested = 0
@@ -3431,14 +3482,16 @@ impl AifmStore {
 
     /// Durably record an authorized browser egress `connect-permit` in SQLite +
     /// `aifm_audit_events` BEFORE it can be honored by `evaluate_browser_egress`.
-    pub fn record_browser_egress_permit(
+    /// Returns `(permit, replayed)` where `replayed == true` iff an identical non-revoked
+    /// permit with the same `permit_id` already exists (CDX-GUARD-024).
+    pub fn record_browser_egress_permit_checked(
         &self,
         installation_id: Uuid,
         tenant_id: Uuid,
         actor_id: &str,
         permit: &crate::egress::DurableConnectPermitV1,
         now_unix: i64,
-    ) -> Result<crate::egress::DurableConnectPermitV1, AifmStoreError> {
+    ) -> Result<(crate::egress::DurableConnectPermitV1, bool), AifmStoreError> {
         if permit.tenant_id != tenant_id {
             return Err(AifmStoreError::Conflict(
                 "permit tenant_id does not match installation tenant".into(),
@@ -3456,20 +3509,85 @@ impl AifmStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| AifmStoreError::Unavailable("begin permit tx failed".into()))?;
-        // Refuse duplicate permit_id fail-closed so a revoked or other-mission permit
-        // can NEVER be silently overwritten or un-revoked.
-        let exists: bool = tx
+        // CDX-GUARD-024: Check for existing permit_id:
+        // - Exact non-revoked match in same (installation_id, tenant_id) -> idempotent replay (replayed=true, 0 extra audit).
+        // - Revoked, divergent payload, or foreign scope -> fail-closed 409 Conflict!
+        let existing_raw = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM browser_egress_permits WHERE permit_id = ?1)",
+                "SELECT installation_id, tenant_id, mission_id, attempt_id, mission_kind,
+                        host, port, not_before_ms, expires_at_ms, revoked, revoked_at_ms,
+                        audit_seq, audit_hash, resolution_digest
+                 FROM browser_egress_permits WHERE permit_id = ?1",
                 params![permit.permit_id.as_str()],
-                |row| row.get(0),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, i64>(8)?,
+                        row.get::<_, i64>(9)?,
+                        row.get::<_, Option<i64>>(10)?,
+                        row.get::<_, i64>(11)?,
+                        row.get::<_, String>(12)?,
+                        row.get::<_, Option<String>>(13)?,
+                    ))
+                },
             )
+            .optional()
             .map_err(|_| {
                 AifmStoreError::Unavailable("query existing browser_egress_permits failed".into())
             })?;
-        if exists {
+        if let Some((
+            ex_inst,
+            ex_tenant,
+            ex_mission,
+            ex_attempt,
+            ex_kind,
+            ex_host,
+            ex_port,
+            ex_nb,
+            ex_exp,
+            ex_rev,
+            ex_rev_at,
+            ex_seq,
+            ex_hash,
+            ex_dig,
+        )) = existing_raw
+        {
+            let req_dig = permit
+                .resolution_digest
+                .as_ref()
+                .map(|d| d.as_str().to_owned());
+            let identical = ex_inst == installation_id.to_string()
+                && ex_tenant == tenant_id.to_string()
+                && ex_mission == permit.mission_id.to_string()
+                && ex_attempt == permit.attempt_id.to_string()
+                && ex_kind == permit.mission_kind.as_str()
+                && ex_host == permit.host.to_ascii_lowercase()
+                && ex_port == i64::from(permit.port)
+                && ex_nb == permit.not_before_ms
+                && ex_exp == permit.expires_at_ms
+                && ex_dig == req_dig
+                && ex_rev == 0;
+            if identical {
+                let mut replayed = permit.clone();
+                replayed.host = ex_host;
+                replayed.revoked = false;
+                replayed.revoked_at_ms = ex_rev_at;
+                replayed.audit_seq = ex_seq;
+                replayed.audit_hash = ex_hash;
+                tx.commit().map_err(|_| {
+                    AifmStoreError::Unavailable("commit permit replay failed".into())
+                })?;
+                return Ok((replayed, true));
+            }
             return Err(AifmStoreError::Conflict(
-                "browser egress permit_id already exists and cannot be overwritten or un-revoked"
+                "browser egress permit_id already exists with divergent payload or is revoked"
                     .into(),
             ));
         }
@@ -3536,7 +3654,133 @@ impl AifmStore {
             AifmStoreError::Unavailable("commit browser_egress_permits failed".into())
         })?;
         self.record_audit_high_water(audit_seq);
+        Ok((stored, false))
+    }
+
+    pub fn record_browser_egress_permit(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        actor_id: &str,
+        permit: &crate::egress::DurableConnectPermitV1,
+        now_unix: i64,
+    ) -> Result<crate::egress::DurableConnectPermitV1, AifmStoreError> {
+        let (stored, _) = self.record_browser_egress_permit_checked(
+            installation_id,
+            tenant_id,
+            actor_id,
+            permit,
+            now_unix,
+        )?;
         Ok(stored)
+    }
+
+    /// CDX-GUARD-024: Fetch a single durable browser egress permit by `permit_id`
+    /// scoped strictly to `(installation_id, tenant_id)`.
+    pub fn get_browser_egress_permit(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        permit_id: &str,
+    ) -> Result<Option<crate::egress::DurableConnectPermitV1>, AifmStoreError> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let raw = conn
+            .query_row(
+                "SELECT permit_id, mission_id, attempt_id, mission_kind, host, port, not_before_ms,
+                        expires_at_ms, revoked, revoked_at_ms, audit_seq, audit_hash,
+                        resolution_digest
+                 FROM browser_egress_permits
+                 WHERE permit_id = ?1 AND installation_id = ?2 AND tenant_id = ?3",
+                params![
+                    permit_id,
+                    installation_id.to_string(),
+                    tenant_id.to_string()
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, i64>(8)?,
+                        row.get::<_, Option<i64>>(9)?,
+                        row.get::<_, i64>(10)?,
+                        row.get::<_, String>(11)?,
+                        row.get::<_, Option<String>>(12)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| {
+                AifmStoreError::Unavailable("query get browser_egress_permits failed".into())
+            })?;
+        let Some((
+            permit_id,
+            mission_raw,
+            attempt_raw,
+            mission_kind_raw,
+            host,
+            port,
+            not_before_ms,
+            expires_at_ms,
+            revoked,
+            revoked_at_ms,
+            audit_seq,
+            audit_hash,
+            resolution_digest_raw,
+        )) = raw
+        else {
+            return Ok(None);
+        };
+        let permit_id = crate::egress::ids::IdV1::parse(&permit_id).map_err(|_| {
+            AifmStoreError::Unavailable("corrupt permit_id in browser_egress_permits".into())
+        })?;
+        let mission_uuid = Uuid::parse_str(&mission_raw).map_err(|_| {
+            AifmStoreError::Unavailable("corrupt mission_id in browser_egress_permits".into())
+        })?;
+        let attempt_uuid = Uuid::parse_str(&attempt_raw).map_err(|_| {
+            AifmStoreError::Unavailable("corrupt attempt_id in browser_egress_permits".into())
+        })?;
+        let mission_kind = crate::egress::EgressMissionKindV1::parse_str(&mission_kind_raw)
+            .ok_or_else(|| {
+                AifmStoreError::Unavailable("corrupt mission_kind in browser_egress_permits".into())
+            })?;
+        let port = u16::try_from(port).map_err(|_| {
+            AifmStoreError::Unavailable("corrupt port in browser_egress_permits".into())
+        })?;
+        let resolution_digest = match resolution_digest_raw {
+            Some(raw) => Some(
+                crate::egress::browser_profile::parse_aifm_sha256_digest(&raw).map_err(|_| {
+                    AifmStoreError::Unavailable(
+                        "corrupt resolution_digest in browser_egress_permits".into(),
+                    )
+                })?,
+            ),
+            None => None,
+        };
+        Ok(Some(crate::egress::DurableConnectPermitV1 {
+            permit_id,
+            tenant_id,
+            mission_id: mission_uuid,
+            attempt_id: attempt_uuid,
+            mission_kind,
+            host,
+            port,
+            not_before_ms,
+            expires_at_ms,
+            revoked: revoked != 0,
+            revoked_at_ms,
+            audit_seq,
+            audit_hash,
+            resolution_digest,
+        }))
     }
 
     /// Durably revoke an issued browser egress `connect-permit`.
@@ -3618,13 +3862,17 @@ impl AifmStore {
     }
 
     /// List durably persisted browser egress `connect-permits` for this installation/tenant
-    /// (optionally filtered by `mission_id`), newest first (bounded to 500 entries).
-    pub fn list_browser_egress_permits(
+    /// (optionally filtered by `mission_id`), newest first with cursor pagination (CDX-GUARD-024).
+    pub fn list_browser_egress_permits_paginated(
         &self,
         installation_id: Uuid,
         tenant_id: Uuid,
         mission_id: Option<Uuid>,
-    ) -> Result<Vec<crate::egress::DurableConnectPermitV1>, AifmStoreError> {
+        before_audit_seq: Option<i64>,
+        limit: usize,
+    ) -> Result<(Vec<crate::egress::DurableConnectPermitV1>, Option<String>), AifmStoreError> {
+        let clamped_limit = limit.clamp(1, 500);
+        let fetch_limit = i64::try_from(clamped_limit.saturating_add(1)).unwrap_or(501);
         let conn = self
             .db
             .lock()
@@ -3638,8 +3886,9 @@ impl AifmStore {
                  WHERE installation_id = ?1
                    AND tenant_id = ?2
                    AND (?3 IS NULL OR mission_id = ?3)
+                   AND (?4 IS NULL OR audit_seq < ?4)
                  ORDER BY audit_seq DESC
-                 LIMIT 500",
+                 LIMIT ?5",
             )
             .map_err(|_| {
                 AifmStoreError::Unavailable("prepare list browser_egress_permits failed".into())
@@ -3650,6 +3899,8 @@ impl AifmStore {
                     installation_id.to_string(),
                     tenant_id.to_string(),
                     mission_id.map(|id| id.to_string()),
+                    before_audit_seq,
+                    fetch_limit,
                 ],
                 |row| {
                     Ok((
@@ -3738,6 +3989,28 @@ impl AifmStore {
                 resolution_digest,
             });
         }
+        let next_cursor = if permits.len() > clamped_limit {
+            permits.truncate(clamped_limit);
+            permits.last().map(|p| p.audit_seq.to_string())
+        } else {
+            None
+        };
+        Ok((permits, next_cursor))
+    }
+
+    pub fn list_browser_egress_permits(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        mission_id: Option<Uuid>,
+    ) -> Result<Vec<crate::egress::DurableConnectPermitV1>, AifmStoreError> {
+        let (permits, _) = self.list_browser_egress_permits_paginated(
+            installation_id,
+            tenant_id,
+            mission_id,
+            None,
+            500,
+        )?;
         Ok(permits)
     }
 
@@ -5390,152 +5663,6 @@ fn load_operation_conn(
         resume_operation_id,
         execution_mode: d.4,
     }))
-}
-
-fn table_has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool> {
-    let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let name: String = row.get(1)?;
-        if name == column {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Cleanly migrate older Mode 2 companion SQLite databases opened on version 1
-/// that predate `audit_head_seq`/`audit_head_hash`, `audit_seq`, or `attempt_id`.
-fn migrate_companion_columns_tx(tx: &Transaction<'_>) -> Result<()> {
-    if !table_has_column(tx, "aifm_meta", "audit_head_seq")? {
-        tx.execute_batch(
-            "ALTER TABLE aifm_meta ADD COLUMN audit_head_seq INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE aifm_meta ADD COLUMN audit_head_hash TEXT NOT NULL DEFAULT '0000000000000000000000000000000000000000000000000000000000000000';",
-        )?;
-        let tail: Option<(i64, String)> = tx
-            .query_row(
-                "SELECT seq, hash FROM aifm_audit_events ORDER BY seq DESC LIMIT 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let (head_seq, head_hash) = tail.unwrap_or_else(|| (0, GENESIS_HASH.to_owned()));
-        tx.execute(
-            "UPDATE aifm_meta SET audit_head_seq = ?1, audit_head_hash = ?2 WHERE singleton = 1",
-            params![head_seq, head_hash],
-        )?;
-    }
-    if !table_has_column(tx, "policy_activations", "audit_seq")? {
-        tx.execute_batch(
-            "ALTER TABLE policy_activations ADD COLUMN audit_seq INTEGER NOT NULL DEFAULT 0;",
-        )?;
-    }
-    if !table_has_column(tx, "mission_operations", "audit_seq")? {
-        tx.execute_batch(
-            "ALTER TABLE mission_operations ADD COLUMN audit_seq INTEGER NOT NULL DEFAULT 0;",
-        )?;
-    }
-    for col in [
-        "approval_checkpoint_json",
-        "resumed_from_operation_id",
-        "previous_pod_uid",
-        "resume_operation_id",
-        "execution_mode",
-    ] {
-        if !table_has_column(tx, "mission_operations", col)? {
-            tx.execute_batch(&format!(
-                "ALTER TABLE mission_operations ADD COLUMN {col} TEXT;"
-            ))?;
-        }
-    }
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS revoked_missions (
-            mission_id TEXT PRIMARY KEY,
-            installation_id TEXT NOT NULL,
-            tenant_id TEXT NOT NULL,
-            revocation_id TEXT NOT NULL,
-            actor_id TEXT NOT NULL,
-            reason TEXT NOT NULL,
-            revoked_at INTEGER NOT NULL,
-            audit_seq INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE TABLE IF NOT EXISTS revoked_tenants (
-            tenant_id TEXT PRIMARY KEY,
-            installation_id TEXT NOT NULL,
-            revocation_id TEXT NOT NULL,
-            actor_id TEXT NOT NULL,
-            reason TEXT NOT NULL,
-            revoked_at INTEGER NOT NULL,
-            audit_seq INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE TABLE IF NOT EXISTS browser_egress_permits (
-            permit_id TEXT PRIMARY KEY,
-            installation_id TEXT NOT NULL,
-            tenant_id TEXT NOT NULL,
-            mission_id TEXT NOT NULL,
-            attempt_id TEXT NOT NULL,
-            mission_kind TEXT NOT NULL DEFAULT 'web_research',
-            host TEXT NOT NULL,
-            port INTEGER NOT NULL,
-            not_before_ms INTEGER NOT NULL,
-            expires_at_ms INTEGER NOT NULL,
-            revoked INTEGER NOT NULL DEFAULT 0,
-            revoked_at_ms INTEGER,
-            audit_seq INTEGER NOT NULL,
-            audit_hash TEXT NOT NULL,
-            resolution_digest TEXT
-        );
-        CREATE INDEX IF NOT EXISTS idx_browser_egress_permits_mission
-            ON browser_egress_permits(installation_id, tenant_id, mission_id, attempt_id);",
-    )?;
-    if !table_has_column(tx, "browser_egress_permits", "mission_kind")? {
-        tx.execute(
-            "ALTER TABLE browser_egress_permits ADD COLUMN mission_kind TEXT NOT NULL DEFAULT 'web_research'",
-            [],
-        )?;
-    }
-    tx.execute_batch(PERSISTENT_WORKSPACES_SCHEMA)?;
-    migrate_mission_attempts_tx(tx)
-}
-
-/// Early v1 stores made the mission itself unique. Some were already opened
-/// by a release that appended attempt_id without replacing that constraint.
-fn migrate_mission_attempts_tx(tx: &Transaction<'_>) -> Result<()> {
-    let unique_mission: bool = tx.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM pragma_index_list('mission_operations') AS idx
-             JOIN pragma_index_info(idx.name) AS col
-             WHERE idx.origin = 'u'
-             GROUP BY idx.name
-             HAVING count(*) = 1 AND min(col.name) = 'mission_id'
-         )",
-        [],
-        |row| row.get(0),
-    )?;
-    if !unique_mission && table_has_column(tx, "mission_operations", "attempt_id")? {
-        return Ok(());
-    }
-
-    tx.execute_batch("ALTER TABLE mission_operations RENAME TO previous_mission_operations;")?;
-    tx.execute_batch(MISSION_OPERATIONS_SCHEMA)?;
-    // The target table has just been created from the static schema above.
-    // Preserve rowid (mission observation tie-breaker), all existing fields and
-    // audit references. The retained request supplied the original attempt ID.
-    let columns: String = tx.query_row(
-        "SELECT group_concat(name, ',') FROM (
-             SELECT name FROM pragma_table_info('mission_operations')
-             WHERE name <> 'attempt_id' ORDER BY cid
-         )",
-        [],
-        |row| row.get(0),
-    )?;
-    tx.execute_batch(&format!(
-        "INSERT INTO mission_operations (rowid, attempt_id, {columns})
-         SELECT rowid, json_extract(request_json, '$.mission.attempt_id'), {columns}
-         FROM previous_mission_operations;
-         DROP TABLE previous_mission_operations;"
-    ))?;
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

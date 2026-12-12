@@ -667,6 +667,25 @@ impl JobLaunchSpec {
                     "name": "AIGUARD_BEARER_TOKEN_PATH",
                     "value": format!("{token_dir}/{}", token.path)
                 }));
+                // CDX-SYS-005: Expose non-secret tenant, audience, and kubelet Downward API
+                // Pod UID so `worker-v2*` bootstrap clients can present verifiable identity
+                // metadata on C12 calls without carrying any static control secret.
+                mission_env_items.push(json!({
+                    "name": "AIGUARD_TENANT_ID",
+                    "value": self.tenant_id.to_string()
+                }));
+                mission_env_items.push(json!({
+                    "name": "AIGUARD_TOKEN_AUDIENCE",
+                    "value": token.audience
+                }));
+                mission_env_items.push(json!({
+                    "name": "AIGUARD_POD_UID",
+                    "valueFrom": {
+                        "fieldRef": {
+                            "fieldPath": "metadata.uid"
+                        }
+                    }
+                }));
             }
         }
 

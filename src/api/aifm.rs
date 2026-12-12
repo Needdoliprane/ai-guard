@@ -24,7 +24,7 @@ use axum::{
     extract::{DefaultBodyLimit, FromRequestParts, Path, State},
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
-    routing::{delete, get, post, put},
+    routing::{get, post, put},
 };
 use serde::de::DeserializeOwned;
 use std::{sync::Arc, time::Duration};
@@ -167,7 +167,7 @@ pub(super) fn routes() -> Router<GatewayState> {
         )
         .route(
             "/installations/{installation_id}/egress/browser-permits/{permit_id}",
-            delete(revoke_browser_egress_permit),
+            get(get_browser_egress_permit).delete(revoke_browser_egress_permit),
         )
         .route(
             "/installations/{installation_id}/persistent-workspaces",
@@ -319,8 +319,14 @@ impl FromRequestParts<GatewayState> for AifmAuthenticated {
         let Some(permit) = service.try_acquire_credential_slot(&identity.credential_id) else {
             return Err(err_code(AifmErrorCodeV1::TooManyRequests));
         };
-        // 11-009: Reject forbidden identity/role override headers and unexpected query strings with 400 INVALID_REQUEST.
-        if super::has_forbidden_identity_header(&parts.headers) || parts.uri.query().is_some() {
+        // 11-009 / CDX-GUARD-024: Reject forbidden identity/role override headers and
+        // unexpected query strings (only `GET .../egress/browser-permits` accepts closed
+        // cursor/limit/mission_id pagination query params, validated via `deny_unknown_fields`).
+        let allows_pagination_query = parts.method == axum::http::Method::GET
+            && parts.uri.path().ends_with("/egress/browser-permits");
+        if super::has_forbidden_identity_header(&parts.headers)
+            || (parts.uri.query().is_some() && !allows_pagination_query)
+        {
             return Err(err_code(AifmErrorCodeV1::InvalidRequest));
         }
         Ok(Self {
@@ -1224,18 +1230,33 @@ async fn issue_browser_egress_permit(
     let req: IssueBrowserEgressPermitRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
     let ks = Arc::clone(state.kill_switch());
-    let permit = tokio::task::spawn_blocking(move || {
+    let (status, permit) = tokio::task::spawn_blocking(move || {
         service.issue_browser_egress_permit_http(&identity, installation_id, req, &ks)
     })
     .await
     .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
     .map_err(err_response)?;
-    Ok((StatusCode::CREATED, Json(permit)).into_response())
+    Ok((status, Json(permit)).into_response())
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListBrowserPermitsQuery {
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    mission_id: Option<String>,
 }
 
 async fn list_browser_egress_permits(
     auth: AifmAuthenticated,
     Path(installation_raw): Path<String>,
+    query: Result<
+        axum::extract::Query<ListBrowserPermitsQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
 ) -> AifmApiResult<Response> {
     let AifmAuthenticated {
         service,
@@ -1244,13 +1265,44 @@ async fn list_browser_egress_permits(
     } = auth;
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     verify_scope_async(&service, &identity, installation_id).await?;
+    let axum::extract::Query(q) = query.map_err(|_| err_code(AifmErrorCodeV1::InvalidRequest))?;
+    let mission_id = match q.mission_id {
+        Some(raw) => Some(parse_canonical_uuid(&raw)?),
+        None => None,
+    };
     let list = tokio::task::spawn_blocking(move || {
-        service.list_browser_egress_permits_http(&identity, installation_id, None)
+        service.list_browser_egress_permits_http(
+            &identity,
+            installation_id,
+            mission_id,
+            q.cursor.as_deref(),
+            q.limit,
+        )
     })
     .await
     .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
     .map_err(err_response)?;
     Ok((StatusCode::OK, Json(list)).into_response())
+}
+
+async fn get_browser_egress_permit(
+    auth: AifmAuthenticated,
+    Path((installation_raw, permit_id_raw)): Path<(String, String)>,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    let permit = tokio::task::spawn_blocking(move || {
+        service.get_browser_egress_permit_http(&identity, installation_id, &permit_id_raw)
+    })
+    .await
+    .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
+    .map_err(err_response)?;
+    Ok((StatusCode::OK, Json(permit)).into_response())
 }
 
 async fn revoke_browser_egress_permit(

@@ -66,7 +66,10 @@ struct WarmPoolControllerArgs {
     /// Absolute path to a private WarmPoolControllerConfigV1 JSON file (16 KiB max).
     #[arg(long, value_name = "FILE")]
     config_file: PathBuf,
-    /// Verify cluster RuntimeClass & config prerequisites fail-closed without creating Pods.
+    /// Private 0700 state directory holding `aifm_warm_pool.sqlite` (required unless `--check-only`).
+    #[arg(long, value_name = "DIR")]
+    state_dir: Option<PathBuf>,
+    /// Verify cluster RuntimeClass & NetworkPolicy prerequisites fail-closed without creating Pods.
     #[arg(long)]
     check_only: bool,
 }
@@ -259,24 +262,99 @@ async fn warm_pool_controller(args: WarmPoolControllerArgs) -> Result<(), Kubern
         .verify_runtime_class(&config.runtime_class_name, &config.expected_runtime_handler)
         .await;
     let runtime_class_qualified = rc_result.is_ok();
-    let report = serde_json::json!({
-        "version": 1,
-        "schema": crate::aifm::warm_pool_controller::WARM_POOL_CONTROLLER_SCHEMA_V1,
-        "namespace": config.namespace,
-        "runtime_class_name": config.runtime_class_name,
-        "expected_runtime_handler": config.expected_runtime_handler,
-        "runtime_class_qualified": runtime_class_qualified,
-        "min_ready": config.min_ready,
-        "max_ready": config.max_ready,
-        "virgin_pod_ttl_ms": config.virgin_pod_ttl_ms,
-        "check_only": args.check_only,
-    });
-    write_inspection_report(&report, &source, &redactor)?;
-    if !runtime_class_qualified {
+    let netpol_result = runtime
+        .verify_deny_all_egress_network_policy(&config.namespace)
+        .await;
+    let network_policy_verified = netpol_result.is_ok();
+
+    if args.check_only {
+        let report = serde_json::json!({
+            "version": 1,
+            "schema": crate::aifm::warm_pool_controller::WARM_POOL_CONTROLLER_SCHEMA_V1,
+            "namespace": config.namespace,
+            "runtime_class_name": config.runtime_class_name,
+            "expected_runtime_handler": config.expected_runtime_handler,
+            "runtime_class_qualified": runtime_class_qualified,
+            "network_policy_verified": network_policy_verified,
+            "min_ready": config.min_ready,
+            "max_ready": config.max_ready,
+            "virgin_pod_ttl_ms": config.virgin_pod_ttl_ms,
+            "check_only": true,
+        });
+        write_inspection_report(&report, &source, &redactor)?;
+        if !runtime_class_qualified || !network_policy_verified {
+            return Err(KubernetesCliError::Session(
+                SessionCliErrorV2::RuntimeClassNotQualified,
+            ));
+        }
+        return Ok(());
+    }
+
+    // CDX-GUARD-011: Non-check mode MUST actually execute `reconcile_warm_pool_once`
+    // against durable `aifm_warm_pool.sqlite` and live Kubernetes Pod APIs (never a no-op).
+    if !runtime_class_qualified || !network_policy_verified {
         return Err(KubernetesCliError::Session(
             SessionCliErrorV2::RuntimeClassNotQualified,
         ));
     }
+    let state_dir = args
+        .state_dir
+        .as_deref()
+        .ok_or(KubernetesCliError::InvalidAuthority)?;
+    let wp_cfg = crate::aifm::WarmPoolConfigV1 {
+        enabled: true,
+        max_virgin_pods: config.max_ready,
+        virgin_pod_ttl_ms: config.virgin_pod_ttl_ms,
+        ..crate::aifm::WarmPoolConfigV1::default()
+    };
+    let manager = crate::aifm::WarmPoolManager::open_durable(
+        &state_dir.join("aifm_warm_pool.sqlite"),
+        wp_cfg,
+    )
+    .map_err(|_| KubernetesCliError::ReconciliationUnavailable)?;
+    let now_ms = chrono::Utc::now().timestamp_millis().max(1);
+    let handle = tokio::runtime::Handle::current();
+    let reconcile = tokio::task::block_in_place(|| {
+        crate::aifm::warm_pool_controller::reconcile_warm_pool_once(
+            &config,
+            &manager,
+            runtime_class_qualified,
+            network_policy_verified,
+            now_ms,
+            |_pod_name, manifest| {
+                let (name, uid_raw) = handle
+                    .block_on(runtime.create_warm_pool_pod(&config.namespace, manifest))
+                    .map_err(|_| {
+                        crate::aifm::WarmPoolError::DurableStoreFailure(
+                            "kubernetes create warm-pool pod failed",
+                        )
+                    })?;
+                let pod_uid = crate::aifm::PodUidV1::parse(&uid_raw)?;
+                Ok(crate::aifm::warm_pool_controller::ObservedClusterPodV1 {
+                    pod_uid,
+                    pod_name: name,
+                })
+            },
+            |pod_uid| {
+                let Some(pod_name) = manager.pod_name_for_uid(pod_uid)? else {
+                    return Ok(());
+                };
+                handle
+                    .block_on(runtime.delete_warm_pool_pod_by_uid(
+                        &config.namespace,
+                        &pod_name,
+                        pod_uid.as_str(),
+                    ))
+                    .map_err(|_| {
+                        crate::aifm::WarmPoolError::DurableStoreFailure(
+                            "kubernetes delete warm-pool pod failed",
+                        )
+                    })
+            },
+        )
+    })
+    .map_err(|_| KubernetesCliError::ReconciliationUnavailable)?;
+    write_inspection_report(&reconcile, &source, &redactor)?;
     Ok(())
 }
 

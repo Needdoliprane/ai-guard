@@ -150,7 +150,8 @@ fn every_gateway_service_port_has_a_listener_and_is_allowed() {
         !ic_patch.lines().any(|l| l.trim() == "mountPath: /run/mtls"),
         "gateway-mtls-patch.yaml must NEVER mount /run/mtls as a bare directory Secret volume (causes ELOOP)"
     );
-    // AUD-GUARD-002: mtls-networkpolicy MUST NOT break internal dashboard/ingress -> 8787/8788 traffic.
+    // AUD-GUARD-002 & CDX-SYS-004: mtls-networkpolicy MUST NOT break internal dashboard/ingress
+    // -> 8787/8788 traffic AND must allow persistent-unleash-workspace pods to reach gateway:8443.
     for required in [
         "app: ingress",
         "app: dashboard",
@@ -159,6 +160,7 @@ fn every_gateway_service_port_has_a_listener_and_is_allowed() {
         "port: 8443",
         "ovpt-aifm",
         "unleash",
+        "persistent-unleash-workspace",
     ] {
         assert!(
             ic_netpol.contains(required),

@@ -1396,10 +1396,9 @@ impl WarmPoolManager {
             )
         };
 
-        let admission_latency_ms =
+        let base_latency_ms =
             u64::try_from(now_ms.saturating_sub(requested_at_ms)).unwrap_or(u64::MAX);
-        let within_slo = admission_latency_ms <= self.config.target_admission_latency_ms;
-        let receipt = PodClaimReceiptV1 {
+        let mut receipt = PodClaimReceiptV1 {
             pod_uid: candidate_uid.clone(),
             pod_name: pod_name.clone(),
             namespace: namespace.clone(),
@@ -1407,8 +1406,8 @@ impl WarmPoolManager {
             binding: binding.clone(),
             resources,
             claimed_at_ms: now_ms,
-            admission_latency_ms,
-            within_slo,
+            admission_latency_ms: base_latency_ms,
+            within_slo: base_latency_ms <= self.config.target_admission_latency_ms,
             from_warm_pool: true,
         };
 
@@ -1424,7 +1423,8 @@ impl WarmPoolManager {
             .ok_or(WarmPoolError::NoVirginPodAvailable)?;
         debug_assert_eq!(pod_uid, candidate_uid);
 
-        // Run specialization while holding exclusive durable ownership of the Pod.
+        // CDX-GUARD-011: Measure real monotonic specialization duration around `specialize(&receipt)`.
+        let spec_started = std::time::Instant::now();
         if specialize(&receipt).is_err() {
             let _ = update_durable_termination_if_present(
                 guard.db.as_mut(),
@@ -1462,6 +1462,11 @@ impl WarmPoolManager {
             );
             return Err(WarmPoolError::SpecializationFailed { pod_uid });
         }
+        let spec_elapsed_ms = u64::try_from(spec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let admission_latency_ms = base_latency_ms.saturating_add(spec_elapsed_ms);
+        let within_slo = admission_latency_ms <= self.config.target_admission_latency_ms;
+        receipt.admission_latency_ms = admission_latency_ms;
+        receipt.within_slo = within_slo;
 
         if let Some(record) = guard.pods.get_mut(&pod_uid) {
             record.ever_bound_tenant = Some(binding.tenant_id);
@@ -1490,6 +1495,12 @@ impl WarmPoolManager {
             },
         );
         Ok(receipt)
+    }
+
+    /// Look up the Pod name recorded for `pod_uid`, if tracked in the warm-pool registry.
+    pub fn pod_name_for_uid(&self, pod_uid: &PodUidV1) -> Result<Option<String>, WarmPoolError> {
+        let guard = self.inner.lock().map_err(|_| WarmPoolError::LockPoisoned)?;
+        Ok(guard.pods.get(pod_uid).map(|r| r.pod_name.clone()))
     }
 
     /// Register a cold-start Cloud Pod binding directly (works even when the

@@ -681,6 +681,41 @@ fn central_rederivation_reproduces_the_exact_effectful_request() {
 }
 
 #[test]
+fn cdx_guard_006_runtime_class_is_applied_to_pod_spec_and_rederived_identically() {
+    let rendered = rendered_case();
+    // Unqualified `runc` MUST be rejected fail-closed.
+    assert!(
+        rendered
+            .intent
+            .profile()
+            .clone()
+            .with_runtime_class_name("runc")
+            .is_err()
+    );
+    let rc_profile = rendered
+        .intent
+        .profile()
+        .clone()
+        .with_runtime_class_name("gvisor")
+        .unwrap();
+    let rc_intent = crate::control::kubernetes_session::KubernetesSessionReservationIntentV2::new(
+        rendered.intent.reservation_id(),
+        rendered.intent.worker_id(),
+        rendered.intent.authority(),
+        &rc_profile,
+    )
+    .unwrap();
+    let (bytes, digest) =
+        effectful_request_bytes(&rc_intent, SessionPodPurposeV2::Session).unwrap();
+    let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(parsed["spec"]["runtimeClassName"], "gvisor");
+    // Must differ from default PodSpec digest without RuntimeClass.
+    let (_, default_digest) =
+        effectful_request_bytes(&rendered.intent, SessionPodPurposeV2::Session).unwrap();
+    assert_ne!(digest, default_digest);
+}
+
+#[test]
 fn effectful_admitted_response_needs_exactly_its_own_finalizer() {
     let rendered = rendered_case();
     let request = effectful(&rendered, SessionPodPurposeV2::Session);
