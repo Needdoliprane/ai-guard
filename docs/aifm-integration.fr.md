@@ -93,6 +93,8 @@ Les **33** routes ci-dessous (**10** socles `AIFM-023` + **8** extensions `ADR 0
 
 > **Autorité serveur de politique egress (`AUD-GUARD-005` / Arbitrage A18)** : `AifmConfigV1` **exige** un bloc `egress_policy` faisant autorité avec un `c12_control_endpoint` validé (`host`, `port`, `pinned_ca_sha256`, `pinned_ips`). `POST /egress/browser-evaluate`, `POST /egress/c12-evaluate` et `POST /egress/browser-permits` échouent fermé (`503`) en son absence, rejettent toute divergence de l'endpoint C12 fourni par l'appelant (`403`), dérivent le couple autoritaire `(operation_id, pod_uid)` depuis les `mission_operations` actives non terminales (empêchant le contournement d'un kill-switch `WorkerEgress` par omission) et imposent `mission_kind == "web_research"` sur chaque permis browser persisté (`AUD-GUARD-003`). Les admissions warm-pool via `POST /warm-pool/virgin-pods` sont auditées avec `"attestation_source": "caller_declared_unobserved"`.
 
+Les archives de workspace portent le nom `ws-{workspace_id}-{unix_seconds}-{checkpoint_id}.tar.gz`. L’identifiant correspond au reçu, ce qui conserve deux fichiers distincts pour deux captures dans la même seconde.
+
 ### 1. `PUT /api/v1/installations/{installation_id}/policy-revisions/{revision}`
 
 - **Rôle requis** : `policy_admin`. Plafond de corps : `2 Mio` (`MAX_POLICY_REVISION_BYTES`).

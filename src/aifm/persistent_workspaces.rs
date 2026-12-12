@@ -526,6 +526,15 @@ pub fn workspace_volume_name(tenant_id: Uuid, workspace_id: Uuid) -> String {
     format!("aig-pw-{}-{}", &t[..8], &w[..8])
 }
 
+/// Allocate the checkpoint receipt ID and its archive name before capture.
+pub fn workspace_checkpoint_target(workspace_id: Uuid, now: i64) -> (Uuid, String) {
+    let checkpoint_id = Uuid::new_v4();
+    (
+        checkpoint_id,
+        format!("ws-{workspace_id}-{now}-{checkpoint_id}.tar.gz"),
+    )
+}
+
 /// Deterministic hardened container/Pod name (`aig-pw-ws-<workspace12>`).
 pub fn workspace_workload_name(workspace_id: Uuid) -> String {
     let w = workspace_id.simple().to_string();

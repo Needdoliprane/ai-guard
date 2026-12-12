@@ -4644,6 +4644,7 @@ impl AifmStore {
         installation_id: Uuid,
         tenant_id: Uuid,
         workspace_id: Uuid,
+        checkpoint_id: Uuid,
         sha256: &str,
         size_bytes: u64,
         actor_id: &str,
@@ -4666,7 +4667,6 @@ impl AifmStore {
                 "cannot checkpoint killed persistent workspace".into(),
             ));
         }
-        let checkpoint_id = Uuid::new_v4();
         let seq = append_audit_event_tx(
             &tx,
             &self.redactor,
