@@ -86,25 +86,28 @@ SESSION_ID="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.ge
 printf '      -> Session créée : %s\n' "$SESSION_ID"
 
 printf '\n[2/6] Exécution de 2 commandes successives avec persistance /workspace...\n'
-"$BIN" "${PS_ARGS[@]}" exec --session-id "$SESSION_ID" --tenant-id tenant-demo-a --owner alice@demo.local -- /bin/sh -c 'echo "etape-1-ok" > /workspace/etat.txt' >/dev/null
+EXEC1_JSON="$("$BIN" "${PS_ARGS[@]}" exec --session-id "$SESSION_ID" --tenant-id tenant-demo-a --owner alice@demo.local -- /bin/sh -c 'echo "etape-1-ok" > /workspace/etat.txt')"
 EXEC2_JSON="$("$BIN" "${PS_ARGS[@]}" exec --session-id "$SESSION_ID" --tenant-id tenant-demo-a --owner alice@demo.local -- /bin/sh -c 'echo "etape-2-ok" >> /workspace/etat.txt && cat /workspace/etat.txt')"
 python3 -c '
 import json, sys
-d = json.loads(sys.argv[1])
-out = (d.get("stdout") or "").strip().replace("\n", " | ")
-print(f"      -> Sortie étape 2 (état conservé) : {out}")
-assert "etape-1-ok" in out and "etape-2-ok" in out, f"persistance manquante: {d}"
-' "$EXEC2_JSON"
+first, second = map(json.loads, sys.argv[1:])
+if first.get("exit_code") != 0 or second.get("exit_code") != 0:
+    sys.exit("Une commande du workspace a échoué.")
+if second.get("stdout_truncated") is not False or second.get("stdout", "").splitlines() != ["etape-1-ok", "etape-2-ok"]:
+    sys.exit("Sortie incomplète ou état du workspace inattendu.")
+print("      -> Les deux commandes ont réussi et les deux lignes sont conservées.")
+' "$EXEC1_JSON" "$EXEC2_JSON"
 
 printf '\n[3/6] Capture d’un checkpoint SHA-256...\n'
 CKPT_JSON="$("$BIN" "${PS_ARGS[@]}" checkpoint --session-id "$SESSION_ID" --tenant-id tenant-demo-a --owner alice@demo.local)"
 python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])
-sha = d.get("archive_sha256") or d.get("sha256") or (d.get("checkpoint") or {}).get("archive_sha256") or ""
+sha = d.get("sha256") or ""
 hex_part = sha.removeprefix("sha256:")
+if len(hex_part) != 64 or any(c not in "0123456789abcdefABCDEF" for c in hex_part):
+    sys.exit("Empreinte SHA-256 du checkpoint invalide.")
 print(f"      -> Checkpoint SHA-256 : {sha[:31]}...")
-assert len(hex_part) == 64, f"sha256 invalide: {d}"
 ' "$CKPT_JSON"
 
 printf '\n[4/6] Détachement puis réattachement (session conservée vivante)...\n'
@@ -113,16 +116,20 @@ printf '\n[4/6] Détachement puis réattachement (session conservée vivante)...
 printf '      -> Detach + Attach : OK\n'
 
 printf '\n[5/6] Test d’isolation inter-tenant (tenant-demo-b tente un exec sur la session de tenant-demo-a)...\n'
-if "$BIN" "${PS_ARGS[@]}" exec --session-id "$SESSION_ID" --tenant-id tenant-demo-b --owner bob@demo.local -- /bin/echo intrus >/dev/null 2>&1; then
+if refusal=$("$BIN" "${PS_ARGS[@]}" exec --session-id "$SESSION_ID" --tenant-id tenant-demo-b --owner bob@demo.local -- /bin/echo intrus 2>&1 >/dev/null); then
   printf '[ERREUR] Isolation inter-tenant violée !\n' >&2; exit 1
+elif [ "$?" -ne 1 ] || [ "$refusal" != "Error: persistent session \`$SESSION_ID\` not found" ]; then
+  printf '[ERREUR] Le refus attendu pour cette session n’a pas été observé.\n' >&2; exit 1
 fi
-printf '      -> Accès inter-tenant REFUSÉ fail-closed : OK\n'
+printf '      -> Session introuvable pour le second tenant.\n'
 
-printf '\n[6/6] Déclenchement du kill-switch instantané (revoke --remove-volume)...\n'
+printf '\n[6/6] Révocation demandée (revoke --remove-volume)...\n'
 "$BIN" "${PS_ARGS[@]}" revoke --session-id "$SESSION_ID" --tenant-id tenant-demo-a --actor alice@demo.local --reason "demo_kill_switch" --remove-volume >/dev/null
-if "$BIN" "${PS_ARGS[@]}" exec --session-id "$SESSION_ID" --tenant-id tenant-demo-a --owner alice@demo.local -- /bin/echo apres >/dev/null 2>&1; then
+if refusal=$("$BIN" "${PS_ARGS[@]}" exec --session-id "$SESSION_ID" --tenant-id tenant-demo-a --owner alice@demo.local -- /bin/echo apres 2>&1 >/dev/null); then
   printf '[ERREUR] Une session révoquée ne doit plus accepter d’exec !\n' >&2; exit 1
+elif [ "$?" -ne 1 ] || [ "$refusal" != "Error: persistent session \`$SESSION_ID\` has been revoked by kill-switch" ]; then
+  printf '[ERREUR] La réponse de révocation attendue n’a pas été observée.\n' >&2; exit 1
 fi
 SESSION_ID=""
-printf '      -> Conteneur + volume détruits instantanément, exec post-révocation REFUSÉ : OK\n'
-printf '\n[PASS] Scénario 04 réussi (persistance, checkpoint SHA-256, isolation tenant, kill-switch instantané).\n\n'
+printf '      -> La CLI signale une session révoquée. Retrait physique et délai non mesurés.\n'
+printf '\n[PASS] Scénario 04 réussi (persistance, reçu de checkpoint et refus attendus de la CLI).\n\n'

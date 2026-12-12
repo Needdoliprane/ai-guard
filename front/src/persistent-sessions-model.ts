@@ -304,12 +304,42 @@ export function persistentSessionCreateBody(input: PersistentSessionCreateInputV
   });
 }
 
+/** Splits a command line into structured argv tokens; returns null on unclosed quotes. */
+export function tokenizeStructuredArgv(input: string): string[] | null {
+  const args: string[] = [];
+  let cur = "";
+  let started = false;
+  let quote: "'" | '"' | null = null;
+  for (const ch of input) {
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+      started = true;
+    } else if (/\s/.test(ch)) {
+      if (started) {
+        args.push(cur);
+        cur = "";
+        started = false;
+      }
+    } else {
+      cur += ch;
+      started = true;
+    }
+  }
+  if (quote) return null;
+  if (started) args.push(cur);
+  return args;
+}
+
 export function persistentSessionExecBody(argv: string[], workdir = "/workspace", timeoutSecs = 60): string {
   requireContract(
     Array.isArray(argv) &&
       argv.length >= 1 &&
       argv.length <= 64 &&
       argv.every((arg) => typeof arg === "string" && arg.length <= 4096) &&
+      !!argv[0]?.trim() &&
       boundedText(workdir, 256) &&
       nonNegInt(timeoutSecs) &&
       timeoutSecs >= 1 &&

@@ -60,7 +60,6 @@ export default defineConfig({
   outputDir: "test-results/demo-artifacts",
   use: {
     baseURL: process.env.AI_GUARD_LIVE_URL || "https://127.0.0.1:18444",
-    ignoreHTTPSErrors: true,
     acceptDownloads: true,
     viewport: { width: 1440, height: 900 },
     trace: "off",
