@@ -699,7 +699,7 @@ impl TenantPersistentSessionStore {
         let next_count = prev_count.saturating_add(1);
         tx.execute(
             "UPDATE persistent_sessions
-             SET exec_count = ?1, last_activity_at_ms = ?2
+             SET exec_count = ?1, last_activity_at_ms = MAX(last_activity_at_ms, ?2)
              WHERE session_id = ?3 AND tenant_id = ?4",
             params![next_count, now_ms, session_id.to_string(), &self.tenant_id],
         )
@@ -740,7 +740,7 @@ impl TenantPersistentSessionStore {
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
         tx.execute(
             "UPDATE persistent_sessions
-             SET last_activity_at_ms = ?1
+             SET last_activity_at_ms = MAX(last_activity_at_ms, ?1)
              WHERE session_id = ?2 AND tenant_id = ?3",
             params![now_ms, session_id.to_string(), &self.tenant_id],
         )
@@ -820,7 +820,7 @@ impl TenantPersistentSessionStore {
         .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
         tx.execute(
             "UPDATE persistent_sessions
-             SET checkpoint_count = ?1, last_activity_at_ms = ?2
+             SET checkpoint_count = ?1, last_activity_at_ms = MAX(last_activity_at_ms, ?2)
              WHERE session_id = ?3 AND tenant_id = ?4",
             params![
                 ckpt.generation as i64,
@@ -864,7 +864,7 @@ impl TenantPersistentSessionStore {
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
         tx.execute(
             "UPDATE persistent_sessions
-             SET state = ?1, last_activity_at_ms = ?2
+             SET state = ?1, last_activity_at_ms = MAX(last_activity_at_ms, ?2)
              WHERE session_id = ?3 AND tenant_id = ?4 AND state IN ('running', 'detached')",
             params![
                 new_state.as_str(),

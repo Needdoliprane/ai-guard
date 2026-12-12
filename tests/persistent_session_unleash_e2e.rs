@@ -495,6 +495,39 @@ fn persistent_session_per_tenant_isolation_integrity_and_uniform_not_found() {
 }
 
 #[test]
+fn late_exec_does_not_expire_a_recently_active_session() {
+    let dir = private_tempdir("ps-activity-");
+    let runtime = Arc::new(RecordingFakeRuntime::default());
+    let manager = PersistentSessionManager::open(dir.path(), runtime, Default::default()).unwrap();
+    let now = 1_700_000_000_000;
+    let request = serde_json::from_value(json!({
+        "tenant_id": "tenant-a", "owner_principal_id": "alice",
+        "image_ref": "agentsandbox-worker:local", "idle_timeout_secs": 30
+    }))
+    .unwrap();
+    let id = manager.create_session(request, now).unwrap().session_id;
+    let store = manager.store();
+    let first = store
+        .record_exec_requested("tenant-a", id, "alice", "one", "/workspace", now + 10)
+        .unwrap();
+    store
+        .record_exec_requested("tenant-a", id, "alice", "two", "/workspace", now + 20_000)
+        .unwrap();
+    // The manager records completion with the request timestamp.
+    store
+        .record_exec_completed("tenant-a", id, "alice", first, "one", 0, 21_000, now + 10)
+        .unwrap();
+    let expired = |ms| {
+        manager
+            .reap_expired(now + ms, false)
+            .unwrap()
+            .expired_sessions
+    };
+    assert!(expired(31_000).is_empty());
+    assert_eq!(expired(50_000), vec![id]);
+}
+
+#[test]
 fn persistent_session_audit_before_effect_and_revocation_under_audit_outage() {
     let dir = private_tempdir("ps-audit-outage-");
     let rt = Arc::new(RecordingFakeRuntime::default());

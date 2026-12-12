@@ -6,6 +6,12 @@
 
 En complément des workers jetables 1-shot (`broker serve` / Jobs Kubernetes éphémères), `ai-guard` propose un mode explicite de **session longue en conteneur persistant dédié**, conçu pour exécuter une séquence d'opérations conservant un état `/workspace` entre commandes, détachements et reconnexions — sans affaiblir l'isolation ni le kill-switch.
 
+### Activité et expiration / Activity and expiry
+
+SQLite conserve la date d’activité la plus récente. Une commande qui se termine en retard ne raccourcit pas le délai d’inactivité. La durée de vie absolue reste inchangée.
+
+SQLite keeps the latest activity timestamp. A late command completion cannot shorten the idle timeout. The absolute lifetime is unchanged.
+
 ## 2. Invariants de sécurité non négociables (fail-closed)
 
 | Invariant | Mécanisme appliqué |
