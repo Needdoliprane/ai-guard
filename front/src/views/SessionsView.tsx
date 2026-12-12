@@ -51,6 +51,7 @@ import {
   type SessionMessageReceipt,
 } from "../session-message-model.ts";
 import { sessionStopAvailable } from "../delegation-model.ts";
+import { MESSAGE_OUTCOME_UNKNOWN, SessionMessageJourney } from "../session-message-flow.ts";
 import {
   formatGibibytes,
   formatRevision,
@@ -220,6 +221,7 @@ export function SessionsView({
   const [instruction, setInstruction] = useState<{ sessionId: string; text: string } | null>(null);
   const draft = instruction?.sessionId === selectedSessionId ? instruction.text : "";
   const [sendingMsg, setSendingMsg] = useState(false);
+  const [messageJourney] = useState(() => new SessionMessageJourney());
   const [lastReceipt, setLastReceipt] = useState<SessionMessageReceipt | null>(null);
 
   // STOP confirmation dialog
@@ -513,7 +515,7 @@ export function SessionsView({
   };
 
   const handleSendMessage = async () => {
-    if (!conversation || conversation.status !== "active" || sendingMsg) return;
+    if (!conversation || conversation.status !== "active" || sendingMsg || messageJourney.sending) return;
     const problem = messageContentProblem(draft);
     if (problem) {
       toast.error(humanContentProblem(problem, locale));
@@ -521,14 +523,24 @@ export function SessionsView({
     }
     setSendingMsg(true);
     try {
-      const receipt = await api.sessionMessageSend({
+      const intent = JSON.stringify([conversation.session_id, conversation.input_epoch, draft]);
+      const phase = await messageJourney.send(intent, operation_id => api.sessionMessageSend({
         version: 1,
-        operation_id: crypto.randomUUID(),
+        operation_id,
         session_id: conversation.session_id,
         expected_input_epoch: conversation.input_epoch,
         content: draft,
-      });
-      setLastReceipt(receipt);
+      }));
+      if (phase === "unknown") {
+        toast.error(locale === "fr" ? MESSAGE_OUTCOME_UNKNOWN
+          : "Delivery unknown. Retry the same instruction to reconcile the original request.");
+        return;
+      }
+      if (phase !== "sent") {
+        toast.error(messageJourney.error?.message ?? t("unavailable"));
+        return;
+      }
+      setLastReceipt(messageJourney.receipt);
       setInstruction(current => current === instruction ? null : current);
       toast.success(locale === "fr" ? "Consigne enregistrée dans l’audit." : "Instruction recorded in audit.");
       refreshConversation(n => n + 1);

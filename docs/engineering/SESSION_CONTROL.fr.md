@@ -6,6 +6,8 @@ Accord du mainteneur du 15 novembre 2026. **Cible à implémenter et qualifier ;
 
 L’éditeur de consigne s’ouvre uniquement après chargement du canal actif de la session choisie. Changer de session masque le brouillon précédent. Une réponse tardive ne peut pas effacer une nouvelle saisie.
 
+Si la réponse se perd, réessayez la même consigne dans cette vue. Le dashboard réutilise l’identifiant d’opération pour la même session, la même époque d’entrée et le même texte jusqu’à une réponse définitive. Modifier la consigne crée une intention différente.
+
 Le dashboard authentifié doit permettre à un utilisateur autorisé de créer une session IA, puis d'envoyer une courte consigne à cette même session. Identité locale nominative et OIDC facultatif suivent les mêmes règles d'autorisation serveur et d'attribution. Les deux parcours forment un seul lot, une branche et un worktree, avec code et guides EN/FR. Le coordinateur unique garde composition, tests, intégration, push et fermeture ; un agent délégué peut réaliser le code et les guides ([coordination du 29 novembre](DECISIONS.md#29-novembre-2026--complément-de-coordination)).
 
 La création choisit une cible projet/source opaque configurée par le contrôle de confiance, un agent/mode d'authentification permis et une tâche initiale. Le serveur résout et présente fournisseur, abonnement/API/interne, modèle, permissions, ressources et couverture réseau effectifs. Le navigateur ne fournit aucun chemin hôte libre, socket moteur, image, argv, environnement ou credential arbitraire. Un abonnement sélectionné ne devient jamais silencieusement un appel API payant.

@@ -99,3 +99,27 @@ test("a late conversation cannot replace the selected channel or erase a newer e
   await ui.settle(); await ui.settle();
   assert.equal(ui.get("session-instruction-input").value, "Keep this");
 });
+
+test("retrying a lost instruction reply reuses the request until acknowledged", async () => {
+  const calls = [];
+  const ui = await dashboard({ sessionMessageSend: async request => {
+    calls.push(request);
+    if (calls.length === 1) throw new Error("response lost");
+    return { session_id: uuid };
+  } });
+  const type = () => {
+    ui.get("session-instruction-input").onChange({ target: { value: "Count files" } });
+    ui.render();
+  };
+  type();
+  ui.get("session-send-instruction-btn").onClick();
+  await ui.settle();
+  ui.get("session-send-instruction-btn").onClick();
+  await ui.settle(); await ui.settle();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1], calls[0]);
+  type();
+  ui.get("session-send-instruction-btn").onClick();
+  await ui.settle();
+  assert.notEqual(calls[2].operation_id, calls[0].operation_id);
+});
