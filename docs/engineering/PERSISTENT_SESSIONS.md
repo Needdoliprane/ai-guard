@@ -75,6 +75,10 @@ agentsandbox persistent-session --trusted-control-local --state-dir "$STATE_DIR"
 
 ## 4. Commandes dans le dashboard
 
+Pour une commande, une capture, un rattachement, un détachement, un arrêt ou une révocation, le tableau de bord vérifie que le reçu désigne la session demandée. Un reçu d’une autre session laisse l’action sans confirmation.
+
+For commands, checkpoints, attach, detach, stop and revoke, the dashboard checks the session ID in the receipt. A reply for a different session leaves the action unconfirmed.
+
 Chaque session active conserve son brouillon en mémoire dans la vue. La réponse d’une commande efface uniquement la saisie envoyée. Une nouvelle saisie, même identique, reste disponible au retour dans la session.
 
 The dashboard keeps a draft in memory for each active session while the view is open. A command reply clears only the submitted edit. New input, even if identical, is still available when you return to that session.

@@ -406,6 +406,13 @@ export class HumanApiClient {
       item.metadata.resource.kind !== ref.kind || item.metadata.resource.resource_id !== ref.resource_id)) throw new HumanContractError();
     return page;
   }
+  #finishSessionAction<T extends { session_id: string } | PersistentSessionRevocationOutcomeV1>(
+    sessionId: string, receipt: T, snapshot: Snapshot, signal?: AbortSignal,
+  ): T {
+    const receivedId = "record" in receipt ? receipt.record.session_id : receipt.session_id;
+    if (receivedId.toLowerCase() !== sessionId.toLowerCase()) throw new HumanContractError();
+    return this.#finishRead(receipt, snapshot, signal);
+  }
   #finishRead<T>(value: T, snapshot: Snapshot, signal?: AbortSignal): T {
     this.#assert(snapshot);
     if (signal?.aborted) throw new HumanSuperseded();
@@ -807,7 +814,7 @@ export class HumanApiClient {
     // Rust caps each stream at 256 KiB. JSON escaping can take up to six bytes per control char.
     const execReplyBytes = 2 * 256 * 1024 * 6 + 1024;
     const body = await this.#json(response, snapshot, execReplyBytes);
-    return this.#finishRead(parsePersistentSessionExecResult(body.value), snapshot, signal);
+    return this.#finishSessionAction(sessionId, parsePersistentSessionExecResult(body.value), snapshot, signal);
   }
   /** Create a verified workspace checkpoint inside a persistent session (empty POST body per Rust contract). */
   async checkpointPersistentSession(
@@ -817,21 +824,21 @@ export class HumanApiClient {
     const snapshot = this.#snapshot(true);
     const response = await this.#request(persistentSessionUrls.action(sessionId, "checkpoint"), snapshot, signal, false, "");
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
-    return this.#finishRead(parsePersistentSessionCheckpoint(body.value), snapshot, signal);
+    return this.#finishSessionAction(sessionId, parsePersistentSessionCheckpoint(body.value), snapshot, signal);
   }
   /** Detach a persistent session cleanly while keeping its confined container alive (empty POST body per Rust contract). */
   async detachPersistentSession(sessionId: string, signal?: AbortSignal): Promise<PersistentSessionRecordV1> {
     const snapshot = this.#snapshot(true);
     const response = await this.#request(persistentSessionUrls.action(sessionId, "detach"), snapshot, signal, false, "");
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
-    return this.#finishRead(parsePersistentSessionRecord(body.value), snapshot, signal);
+    return this.#finishSessionAction(sessionId, parsePersistentSessionRecord(body.value), snapshot, signal);
   }
   /** Re-attach a detached persistent session (empty POST body per Rust contract). */
   async attachPersistentSession(sessionId: string, signal?: AbortSignal): Promise<PersistentSessionRecordV1> {
     const snapshot = this.#snapshot(true);
     const response = await this.#request(persistentSessionUrls.action(sessionId, "attach"), snapshot, signal, false, "");
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
-    return this.#finishRead(parsePersistentSessionRecord(body.value), snapshot, signal);
+    return this.#finishSessionAction(sessionId, parsePersistentSessionRecord(body.value), snapshot, signal);
   }
   /** Stop a persistent session cleanly. */
   async stopPersistentSession(
@@ -843,7 +850,7 @@ export class HumanApiClient {
     const text = JSON.stringify({ remove_workspace_volume: removeWorkspaceVolume });
     const response = await this.#request(persistentSessionUrls.action(sessionId, "stop"), snapshot, signal, false, text);
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
-    return this.#finishRead(parsePersistentSessionRecord(body.value), snapshot, signal);
+    return this.#finishSessionAction(sessionId, parsePersistentSessionRecord(body.value), snapshot, signal);
   }
   /** Emergency stop & immediate revocation of a persistent session (preserves `audit: "durable" | "unavailable"` status). */
   async revokePersistentSession(
@@ -857,7 +864,7 @@ export class HumanApiClient {
     const text = JSON.stringify({ reason: cleanReason, remove_workspace_volume: removeWorkspaceVolume });
     const response = await this.#request(persistentSessionUrls.action(sessionId, "revoke"), snapshot, signal, false, text);
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
-    return this.#finishRead(parsePersistentSessionRevocationOutcome(body.value), snapshot, signal);
+    return this.#finishSessionAction(sessionId, parsePersistentSessionRevocationOutcome(body.value), snapshot, signal);
   }
   /** List Mode 2 Persistent Unleash Workspaces visible in the current tenant/principal scope. */
   async listPersistentWorkspaces(signal?: AbortSignal): Promise<PersistentWorkspaceRecordV1[]> {

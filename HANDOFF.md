@@ -1,5 +1,34 @@
 # HANDOFF — `ai-guard`
 
+## Mandat 38 · Revue V1 et corrections privées
+
+2026-12-13T16:07:44Z · Codex, session unique autorisée par le mainteneur. Branche `fix/codex-v3-v1-ai-guard`, worktree `wt-ai-guard`, base et HEAD initial `c2baab81947575324c5e3832a4c4d4f8ee10193e`. Après `git fetch --no-tags origin`, `git status --short --branch` a rendu uniquement `## fix/codex-v3-v1-ai-guard`. Douze chemins privés exclus de l’extraction. Le travail parallèle sur la vue des sandboxes du checkout principal reste séparé.
+
+Références locales origin/dev en lecture seule, Unleash `49787cdb2cc4ea529771bf9bf01c29e207b60eee`, AIFM `8bb488fc600e492e9d9d118838568c30ea9b2cb3`, Hector `ccf433ed92146305ed57973e0880a2d8d1146975`. Les treize vecteurs JCS/HMAC partagent le blob `616420dd959fedd975af9078c9bf9ed3b820560b`. Vérification indépendante en mémoire par Node, 13/13. AIFM Rust exige un état terminal sur le POST d’annulation. Le contrat §9 nécessite une relecture GET après le reçu intermédiaire. Correction du consommateur à coordonner avec Neon.
+
+2026-12-13T16:09:00Z · Dans front, `npm ci --offline --ignore-scripts --no-audit --no-fund --no-progress`, puis `npm test` sur la base, 387 réussis sur 394, sept ignorés faute de données produites. Les tests de front utilisent node:test. `node --test --test-name-pattern='a persistent action' tests/persistent-sessions-model.test.mjs` a reproduit six acceptations de reçus étrangers. Après contrôle de l’UUID dans human-api.ts, six sous-cas et leur parent réussis. Une première version a échoué au typage TS2339, corrigé en extrayant directement l’identifiant. `node_modules/.bin/tsc --noEmit` et `node_modules/.bin/tsc --noEmit -p tsconfig.e2e.json` réussis, `npm test` 394 réussis sur 401, zéro échec et sept ignorés. Contrat bilingue dans PERSISTENT_SESSIONS.md §4.
+
+Aucun moteur, image, volume, réseau, port, navigateur ou service externe lancé. Validation native complémentaire en cours, références, qualification réelle et intégration réservées à Neon. Les preuves synthétiques du mandat restent dans les trois livrables convenus. Le worktree privé reste ouvert pour la remise.
+
+2026-12-13T16:14:24Z · HYP-GRD-004. Contrôles natifs du lot, 30 tests Rust distincts réussis (1 + 2 + 16 + 3 + 6 + 1 + 1), aucun ignoré dans cette sélection. Deux objets produits par le test checkpoint_request_survives_reopen_without_consuming_a_generation avec `--nocapture` relus à l’identique par les parseurs du client. Contrôles communs exécutés sur cette branche avec Rust 1.99.1, Cargo hors ligne, quatre jobs, profils dev et test sans symboles, cible privée. Les seuls cas sélectionnés dans persistent_session_unleash_e2e utilisent un stockage temporaire et un runtime simulé.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked -- -D warnings
+cargo clippy --locked --no-default-features -- -D warnings
+cargo test --locked --test guard_v1_integration -- --exact schemas_and_canonical_vectors_are_valid_and_verified
+cargo test --locked --test aifm_023_integration -- --exact aifm_config_requires_a_server_egress_policy_at_decode_time example_aifm_config_validates_directly_and_accepts_dotted_mtls_secret_name
+cargo test --locked --test mandate_lot3_cloud_warmpool_egress
+cargo test --locked --test homelab_manifests_guard -- --exact every_gateway_service_port_has_a_listener_and_is_allowed warm_pool_controller_deployment_stages_0600_private_inputs_matching_cli mandate_23_ha_manifests_enforce_qa_stateless_warmpool_lease_and_mysql_profile
+cargo test --locked --test persistent_session_unleash_e2e -- --exact checkpoint_stream_retries_interruptions_without_losing_bytes_or_hiding_errors late_attach_after_stop_cannot_report_success_after_reopen checkpoint_request_survives_reopen_without_consuming_a_generation overlapping_snapshots_keep_both_generations_and_latest_activity_after_reopen late_exec_does_not_expire_a_recently_active_session persistent_session_per_tenant_isolation_integrity_and_uniform_not_found
+cargo test --locked --test audit_wave_adversarial_resilience lot3_warm_pool_multithreaded_concurrent_claim_never_double_binds_and_specialization_failure_is_durable -- --exact
+cargo test --locked --test mandate_45_ovpt_json_logging m45_ndjson_schema_validation_and_injection_defense -- --exact
+```
+
+Hors sélection, `cargo test --locked --test guard_v1_integration -- --exact schemas_and_canonical_vectors_are_valid_and_verified aud_guard_001_and_006_local_human_approval_mandatory_and_atomic_against_deny_race` donne un succès et un échec en préparation du stockage (tests/guard_v1_integration.rs:2889, volume sans gestion des propriétaires). Qualification du volume et de l’approbation BLOCKED. Suite lib intégrale NOT_RUN pour exclusion de la fixture PEM. Aucune modification du garde ou du volume. Prochaine vérification, état terminal du reçu d’arrêt Mode 2. Les SHA finaux des commits se lisent dans la remise externe et dans le journal Git de la branche.
+
+2026-12-13T16:15:10Z · Contrôle avant commit. AIFM a avancé à `09f7e2984ea658ad571e3e9d4ae3ec1b32419e62`, seuls son HANDOFF et un test d’état opérateur diffèrent. Fonction d’annulation inchangée à la relecture. Autres références et empreintes des trois contrats ops inchangées.
+
 ## 12 décembre 2026 — Mandat 15, remise locale de Codex à Neon
 
 Worktree dédié `wt-ai-guard`, branche `fix/codex-v2-audit-ai-guard`. Base initiale `bfcaea5c57830a96dd9272038940ea8ab7eec85a`. Premier pull de `6a850fbc` dans `947e910d`. Reprise à 21 h 11 CET sur `11fab63f3ec3408f8cb767f6b516d25e99092314` propre, onze nouveaux commits sur dev. Deuxième pull de `origin/dev@07ecd747748bb6773f80080bf7553848c89bbc41` sans conflit dans `e2c6a0ee6d91020116a46d1f6f419421c5d27969`. Dernier correctif applicatif `440d4aa9e682062e9f33793baf06e63492bee1fa`. Arbre de code et tests figé à `0cd9ca1ff744e3d56cc5682b8c0057ce18ba60d5`. Au `2026-12-12T21:27:09+01:00`, `git status --porcelain=v1 -uall` ne liste que ` M HANDOFF.md` et ` M docs/engineering/WORK_TRACKING.md`. Après le commit de remise, consulter `reprise-neon-ai-guard.md` à côté du worktree pour le SHA final, l’état Git et toutes les commandes et mesures. Aucun push, tag ni changement du checkout principal par Codex.

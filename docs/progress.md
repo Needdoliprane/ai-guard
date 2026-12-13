@@ -4,6 +4,8 @@ Le produit demandé est complet, local-first et cloud, dans l'architecture valid
 
 ## Sources courantes
 
+13 décembre 2026 · [Mandat 38](../HANDOFF.md), branche privée en cours. Les contrôles unitaires portent notamment sur la correspondance entre action et reçu. La qualification des environnements réels et l’intégration demeurent ouvertes.
+
 | Information | Source faisant autorité |
 |---|---|
 | Mandat, qualité produit et règles communes | [AGENTS.md](../AGENTS.md), [PROMPT_PRODUCTION.md](../PROMPT_PRODUCTION.md), [HANDOFF.md](../HANDOFF.md) |

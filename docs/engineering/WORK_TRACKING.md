@@ -6,6 +6,10 @@ Dernière revue le 21 novembre 2026 à 16 h 14 CET. Le mainteneur confie à Clau
 
 ## Travaux en cours
 
+### 13 décembre 2026 — Mandat 38, revue V1 privée
+
+Codex, session autorisée par Louis pour ce seul mandat, propriétaire du worktree dédié `wt-ai-guard` et de la branche `fix/codex-v3-v1-ai-guard` issue de `origin/dev@c2baab81`. Exception explicite de taille pour cette création, quatre worktrees avant, cinq après. Cible privée `target/`, preuves dans [HANDOFF](../../HANDOFF.md) et livrables du mandat. Revue du câblage et tests unitaires sans moteur. Le client refuse désormais les reçus de session discordants sur les six actions testées. Prochaine vérification sur la confirmation d’arrêt des espaces. Neon garde intégration, qualification réelle et clôture après dernier usage.
+
 ### 12 décembre 2026 — Mandat 15, Codex V2
 
 Reprise à 21 h 11 CET sur `11fab63f` propre. `git fetch --no-tags origin` donne onze commits nouveaux, zéro chemin exclu parmi les seize modifiés. Pull sur `fix/codex-v2-audit-ai-guard` dans `wt-ai-guard`, fusion `e2c6a0ee` de `origin/dev@07ecd747` sans conflit. `/root` poursuit les tests de concurrence et réouverture SQLite sur les sessions persistantes. `/root/rust` exécute les cas ciblés. `/root/sqlite`, `/root/contrat` et `/root/normes` vérifient les limites du store AIFM, les contrats voisins et les producteurs des sept tests ignorés. Aucun moteur ni changement dans les dépôts voisins.

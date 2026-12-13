@@ -11,6 +11,7 @@ import {
   tokenizeStructuredArgv,
 } from "../src/persistent-sessions-model.ts";
 import { HumanApiClient } from "../src/human-api.ts";
+import { HumanContractError } from "../src/human-model.ts";
 import { identity } from "./human-fixtures.mjs";
 
 const SID = "11111111-1111-4111-8111-111111111111";
@@ -39,6 +40,36 @@ function sampleRecord(state = "running") {
     terminated_at_ms: state === "revoked" ? 1700000003000 : null,
   };
 }
+
+test("a persistent action never acknowledges another session", async (t) => {
+  let receipt;
+  const client = new HumanApiClient("fixture", {
+    onAuthentication() {}, onContextInvalidated() {},
+  }, async (path) => Response.json(path.endsWith("/identity") ? identity() : receipt));
+  try {
+    await client.identity();
+    client.selectContext("context-a");
+    const wrong = (state) => ({ ...sampleRecord(state), session_id: CID });
+    for (const [action, result, args] of [
+      ["exec", { session_id: CID, exec_seq: 1, exit_code: 0, stdout: "", stderr: "",
+        stdout_truncated: false, stderr_truncated: false, duration_ms: 12 }, [["pwd"]]],
+      ["checkpoint", { version: 1, checkpoint_id: SID, session_id: CID, tenant_id: "ai-guard-demo",
+        created_at_ms: 1700000002000, sha256: "a".repeat(64), size_bytes: 10 }, []],
+      ["attach", wrong("running"), []],
+      ["detach", wrong("detached"), []],
+      ["stop", wrong("stopped"), []],
+      ["revoke", { record: wrong("revoked"), audit: "unavailable" }, ["stop"]],
+    ]) {
+      await t.test(action, async () => {
+        receipt = result;
+        const request = () => client[action + "PersistentSession"](SID, ...args);
+        await assert.rejects(request(), HumanContractError);
+        (receipt.record ?? receipt).session_id = SID;
+        await request();
+      });
+    }
+  } finally { client.close(); }
+});
 
 test("structured argv preserves quoted empty fields and adjacent text", () => {
   const args = tokenizeStructuredArgv(`  sample  "" 'two words' code="é" ''  `);
