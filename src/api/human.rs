@@ -16,6 +16,7 @@ mod brokers;
 /// Proposed owned (formats 14/15) human broker registry projection, served on
 /// its own path because its page shape is not the legacy page's.
 mod brokers_owned;
+pub(super) mod ephemeral_sandboxes;
 #[cfg(test)]
 pub(super) mod event_read_test_hook;
 pub(super) mod guard_telemetry;
@@ -2055,6 +2056,7 @@ pub(super) fn routes() -> Router<GatewayState> {
         )
         .route("/human/brokers", get(brokers::brokers))
         .route("/human/owned/brokers", get(brokers_owned::brokers))
+        .merge(ephemeral_sandboxes::routes())
         .merge(persistent_workspaces::routes())
         .route("/human/workers", get(workers::workers))
         .route(

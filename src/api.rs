@@ -2751,6 +2751,8 @@ fn dashboard_router_with_bounds(
                 human_sources::HUMAN_POLICY_EXPLAIN_PATH,
                 post(dashboard_proxy),
             )
+            .route(HUMAN_EPHEMERAL_SANDBOXES_PATH, get(dashboard_proxy))
+            .route(HUMAN_EPHEMERAL_SANDBOX_KILL_ROUTE, post(dashboard_proxy))
             .route(HUMAN_PERSISTENT_WORKSPACES_PATH, get(dashboard_proxy))
             .route(
                 HUMAN_PERSISTENT_WORKSPACE_PAUSE_ROUTE,
@@ -3151,6 +3153,9 @@ const HUMAN_PERSISTENT_SESSION_STOP_ROUTE: &str =
     "/api/v1/human/persistent-sessions/{session_id}/stop";
 const HUMAN_PERSISTENT_SESSION_REVOKE_ROUTE: &str =
     "/api/v1/human/persistent-sessions/{session_id}/revoke";
+const HUMAN_EPHEMERAL_SANDBOXES_PATH: &str = "/api/v1/human/ephemeral-sandboxes";
+const HUMAN_EPHEMERAL_SANDBOX_KILL_ROUTE: &str =
+    "/api/v1/human/ephemeral-sandboxes/{operation_id}/kill";
 const HUMAN_PERSISTENT_WORKSPACES_PATH: &str = "/api/v1/human/persistent-workspaces";
 const HUMAN_PERSISTENT_WORKSPACE_PAUSE_ROUTE: &str =
     "/api/v1/human/persistent-workspaces/{workspace_id}/pause";
@@ -3295,12 +3300,19 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
             }
             DashboardHumanChange::PersistentSession(ps_change)
         } else if path
-            .strip_prefix("/api/v1/human/persistent-workspaces/")
+            .strip_prefix("/api/v1/human/ephemeral-sandboxes/")
             .and_then(|tail| tail.split_once('/'))
             .is_some_and(|(id, action)| {
                 uuid::Uuid::parse_str(id).is_ok_and(|u| !u.is_nil() && u.to_string() == id)
-                    && matches!(action, "pause" | "kill")
+                    && action == "kill"
             })
+            || path
+                .strip_prefix("/api/v1/human/persistent-workspaces/")
+                .and_then(|tail| tail.split_once('/'))
+                .is_some_and(|(id, action)| {
+                    uuid::Uuid::parse_str(id).is_ok_and(|u| !u.is_nil() && u.to_string() == id)
+                        && matches!(action, "pause" | "kill")
+                })
         {
             if request.uri().query().is_some() {
                 return Err(human::invalid_request());
@@ -3361,6 +3373,7 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
             "/api/v1/human/admin/quota",
             "/api/v1/human/admin/usage",
             HUMAN_PERSISTENT_SESSIONS_PATH,
+            HUMAN_EPHEMERAL_SANDBOXES_PATH,
             HUMAN_PERSISTENT_WORKSPACES_PATH,
         ]
         .contains(&path);
@@ -3887,6 +3900,7 @@ fn human_dashboard_path(path: &str) -> bool {
         "/api/human/capabilities",
         "/api/human/egress/policies",
         "/api/human/persistent-sessions",
+        "/api/human/ephemeral-sandboxes",
         "/api/human/persistent-workspaces",
         "/api/human/export",
         "/api/human/stream",

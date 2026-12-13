@@ -69,6 +69,13 @@ import {
   type PersistentSessionRevocationOutcomeV1,
 } from "./persistent-sessions-model.ts";
 import {
+  ephemeralSandboxUrls,
+  parseEphemeralSandboxList,
+  parseEphemeralSandboxView,
+  type EphemeralSandboxListResponseV1,
+  type EphemeralSandboxViewV1,
+} from "./ephemeral-sandboxes-model.ts";
+import {
   parsePersistentWorkspaceDeleteResponse,
   parsePersistentWorkspaceList,
   parsePersistentWorkspaceRecord,
@@ -295,6 +302,8 @@ export class HumanApiClient {
       !(body !== undefined && /^\/api\/v1\/egress\/policies\/(?:inspect|replace|revoke)$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/capabilities$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/policy\/(?:simulate|explain)$/.test(path)) &&
+      !(body === undefined && path === ephemeralSandboxUrls.list()) &&
+      !(body !== undefined && /^\/api\/v1\/human\/ephemeral-sandboxes\/[0-9a-f-]{36}\/kill$/.test(path)) &&
       !(body === undefined && path === persistentWorkspaceUrls.list()) &&
       !(body !== undefined && /^\/api\/v1\/human\/persistent-workspaces\/[0-9a-f-]{36}\/(?:pause|kill)$/.test(path)) &&
       !/^\/api\/v1\/human\/persistent-sessions$/.test(path) &&
@@ -899,6 +908,35 @@ export class HumanApiClient {
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
     const receipt = this.#finishRead(parsePersistentWorkspaceDeleteResponse(body.value), snapshot, signal);
     if (receipt.workspace_id !== workspaceId || receipt.volume_removed !== removeVolume) throw new HumanContractError();
+    return receipt;
+  }
+  /** List Mode 2 ephemeral sandboxes & real-time isolation proofs for the authenticated tenant. */
+  async listEphemeralSandboxes(signal?: AbortSignal): Promise<EphemeralSandboxListResponseV1> {
+    const snapshot = this.#snapshot(true);
+    const response = await this.#request(ephemeralSandboxUrls.list(), snapshot, signal);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parseEphemeralSandboxList(body.value), snapshot, signal);
+  }
+  /** Trigger an immediate emergency kill on an active Mode 2 ephemeral sandbox (destroys Job/Pod & revokes permits). */
+  async killEphemeralSandbox(
+    operationId: string,
+    reason: string,
+    signal?: AbortSignal,
+  ): Promise<EphemeralSandboxViewV1> {
+    const snapshot = this.#snapshot(true);
+    const text = JSON.stringify({
+      reason: reason.trim() || "dashboard_emergency_kill",
+    });
+    const response = await this.#request(
+      ephemeralSandboxUrls.kill(operationId),
+      snapshot,
+      signal,
+      false,
+      text,
+    );
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    const receipt = this.#finishRead(parseEphemeralSandboxView(body.value), snapshot, signal);
+    if (receipt.operation_id !== operationId) throw new HumanContractError();
     return receipt;
   }
   /** Newest authorized events first. The first page carries the sealed `live_cursor` from which `listen` continues without replay. */

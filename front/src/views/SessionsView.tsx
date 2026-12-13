@@ -36,6 +36,11 @@ import {
   formatWorkspaceResourcesSummary,
   type PersistentWorkspaceRecordV1,
 } from "../persistent-workspaces-model.ts";
+import type {
+  EphemeralSandboxListResponseV1,
+  EphemeralSandboxViewV1,
+} from "../ephemeral-sandboxes-model.ts";
+import { EphemeralSandboxesPanel } from "../components/EphemeralSandboxesPanel.tsx";
 import { can } from "../access-model.ts";
 import {
   SESSION_PREPARE_TTL_MS,
@@ -139,6 +144,7 @@ export function SessionsView({
   autoOpenWizard = false,
   onClearAutoOpenWizard,
   onSwitchContexts,
+  onNavigate,
 }: {
   api: HumanApiClient;
   context: HumanContext;
@@ -148,6 +154,7 @@ export function SessionsView({
   autoOpenWizard?: boolean;
   onClearAutoOpenWizard?: () => void;
   onSwitchContexts?: () => void;
+  onNavigate?: (view: string) => void;
 }) {
   const { t, locale } = useI18n();
   const toast = useToast();
@@ -189,6 +196,19 @@ export function SessionsView({
   const [wsKillReason, setWsKillReason] = useState("");
   const [wsKillRemoveVolume, setWsKillRemoveVolume] = useState(false);
   const [wsInspectTarget, setWsInspectTarget] = useState<PersistentWorkspaceRecordV1 | null>(null);
+
+  // Mode 2 Ephemeral Sandboxes & Isolation Proofs state
+  const [ephemeralSandboxes, setEphemeralSandboxes] = useState<EphemeralSandboxListResponseV1 | null>(null);
+  const [ephReadFailed, setEphReadFailed] = useState(false);
+  const [ephBusyIds, setEphBusyIds] = useState<Set<string>>(() => new Set());
+  function setEphemeralBusy(id: string, busy: boolean) {
+    setEphBusyIds((current) => {
+      const next = new Set(current);
+      if (busy) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }
 
   // Targets & Nominative Launch Journey state
   const [targets, setTargets] = useState<SessionLaunchTarget[]>([]);
@@ -265,14 +285,19 @@ export function SessionsView({
 
     const workspacesEnabled = capabilities?.features.aifm_mode2_enabled !== false;
     setSessionsLoadError(null);
-    const [targetsRes, resourcesRes, workersRes, psRes, wsRes] = await Promise.allSettled([
+    const [targetsRes, resourcesRes, workersRes, psRes, wsRes, ephRes] = await Promise.allSettled([
       offers.prepare && context.mode === "personal"
         ? api.sessionTargets(null, controller.signal)
         : Promise.resolve(null),
       api.resources(null, controller.signal, 50),
       canWorkers ? api.workers(null, controller.signal, 50) : Promise.resolve(null),
       persistentEnabled ? api.persistentSessions(controller.signal) : Promise.resolve(null),
-      workspacesEnabled ? api.listPersistentWorkspaces(controller.signal) : Promise.resolve([]),
+      workspacesEnabled && typeof api.listPersistentWorkspaces === "function"
+        ? api.listPersistentWorkspaces(controller.signal)
+        : Promise.resolve([]),
+      workspacesEnabled && typeof api.listEphemeralSandboxes === "function"
+        ? api.listEphemeralSandboxes(controller.signal)
+        : Promise.resolve(null),
     ]);
 
     if (controller.signal.aborted) return;
@@ -349,6 +374,15 @@ export function SessionsView({
         setUnleashWorkspaces([]);
       }
     }
+    if (ephRes.status === "fulfilled") {
+      setEphemeralSandboxes(ephRes.value);
+      setEphReadFailed(false);
+    } else if (ephRes.status === "rejected" && !(ephRes.reason instanceof HumanSuperseded)) {
+      setEphReadFailed(true);
+      if (!(ephRes.reason instanceof HumanApiError && ephRes.reason.status >= 500)) {
+        setEphemeralSandboxes(null);
+      }
+    }
     setTargetsLoading(false);
     setSessionsLoading(false);
     setPsLoading(false);
@@ -358,6 +392,29 @@ export function SessionsView({
     void loadTargetsAndSessions();
     return () => abortRef.current?.abort();
   }, [loadTargetsAndSessions, refreshSignal]);
+
+  const handleEphemeralSandboxKill = async (sandbox: EphemeralSandboxViewV1, reason: string) => {
+    setEphemeralBusy(sandbox.operation_id, true);
+    try {
+      await api.killEphemeralSandbox(sandbox.operation_id, reason);
+      toast.success(
+        locale === "fr"
+          ? "Sandbox éphémère détruite et permis révoqués"
+          : "Ephemeral sandbox destroyed and permits revoked",
+      );
+      await loadTargetsAndSessions();
+    } catch (err) {
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : locale === "fr"
+            ? "Impossible d’arrêter la sandbox éphémère."
+            : "Could not stop ephemeral sandbox.",
+      );
+    } finally {
+      setEphemeralBusy(sandbox.operation_id, false);
+    }
+  };
 
   const handleWorkspacePause = async (ws: PersistentWorkspaceRecordV1) => {
     if (wsReadFailed || wsBusyIds.has(ws.workspace_id)) return;
@@ -749,6 +806,19 @@ export function SessionsView({
           </Button>
         </div>
       ) : null}
+
+      {/* Mode 2 Ephemeral Sandboxes & Isolation Proofs */}
+      <EphemeralSandboxesPanel
+        data={ephemeralSandboxes}
+        loading={sessionsLoading}
+        readFailed={ephReadFailed}
+        canStop={context.mode === "administration"}
+        busyIds={ephBusyIds}
+        locale={locale}
+        onRefresh={() => void loadTargetsAndSessions()}
+        onKill={handleEphemeralSandboxKill}
+        onNavigateApprovals={onNavigate ? () => onNavigate("approvals") : undefined}
+      />
 
       {/* Persistent Long Sessions Deck (when enabled on gateway) */}
       {persistentEnabled ? (

@@ -3443,6 +3443,73 @@ impl AifmStore {
         Ok(ops)
     }
 
+    /// List recent Mode 2 ephemeral mission operations for one `(installation_id, tenant_id)` pair.
+    pub fn list_mission_operations_for_tenant(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<MissionOperationRow>, AifmStoreError> {
+        let bounded = i64::try_from(limit.clamp(1, 200)).unwrap_or(100);
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|_| AifmStoreError::Unavailable("begin ephemeral sandbox list tx".into()))?;
+        let op_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT operation_id FROM mission_operations
+                     WHERE installation_id = ?1
+                       AND tenant_id = ?2
+                     ORDER BY created_at DESC, rowid DESC
+                     LIMIT ?3",
+                )
+                .map_err(|_| {
+                    AifmStoreError::Unavailable("prepare ephemeral sandbox list failed".into())
+                })?;
+            let rows = stmt
+                .query_map(
+                    params![installation_id.to_string(), tenant_id.to_string(), bounded],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|_| {
+                    AifmStoreError::Unavailable("query ephemeral sandbox list failed".into())
+                })?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item.map_err(|_| {
+                    AifmStoreError::Unavailable("read ephemeral sandbox id failed".into())
+                })?);
+            }
+            out
+        };
+        let mut ops = Vec::with_capacity(op_ids.len());
+        for op_id in op_ids {
+            if let Some(row) = load_operation_tx(&tx, &op_id)? {
+                ops.push(row);
+            }
+        }
+        Ok(ops)
+    }
+
+    /// Fetch one Mode 2 ephemeral mission operation scoped to `(installation_id, tenant_id)`.
+    pub fn get_mission_operation_for_tenant(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        operation_id: Uuid,
+    ) -> Result<Option<MissionOperationRow>, AifmStoreError> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let row = load_operation_conn(&conn, &operation_id.to_string())?;
+        Ok(row.filter(|r| r.installation_id == installation_id && r.tenant_id == tenant_id))
+    }
+
     /// Record a durable audit entry when a warm-pool virgin Pod candidate is admitted
     /// via HTTP, honestly tagging `attestation_source = caller_declared_unobserved` (AUD-GUARD-005).
     pub fn record_warm_pool_virgin_admission_audit(

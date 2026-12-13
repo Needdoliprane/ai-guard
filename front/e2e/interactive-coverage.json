@@ -797,6 +797,72 @@
       "api_route": "GET /api/v1/human/persistent-workspaces & POST .../pause & POST .../kill",
       "f5_persistence": "Verified live PAUSED & KILLED transitions + F5 reload persistence + UI proxy href",
       "spec": "e2e/05-persistent-sessions-workspaces-and-clumsy-controls.spec.ts"
+    },
+    {
+      "id": "sandboxes.ephemeral_refresh",
+      "view": "SessionsView",
+      "label": "Actualiser les sandboxes éphémères & preuves d'isolation (Mode 2)",
+      "selector": "[data-testid=\"ephemeral-sandboxes-refresh-btn\"]",
+      "modes": ["enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard", "user-1"],
+      "api_route": "GET /api/v1/human/ephemeral-sandboxes",
+      "f5_persistence": "Live K8s reconciliation of PROVISIONING/RUNNING/AWAITING_APPROVAL/RESUMING/DESTROYED + residual_pods=0",
+      "spec": "e2e/demos/12-interconnexion-aifm-mode2-ephemere-et-persistant.spec.ts"
+    },
+    {
+      "id": "sandboxes.ephemeral_filter_destroyed",
+      "view": "SessionsView",
+      "label": "Filtrer les sandboxes éphémères détruites (preuve 0 pod résiduel)",
+      "selector": "[data-testid=\"ephemeral-filter-destroyed\"]",
+      "modes": ["enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard", "user-1"],
+      "api_route": "GET /api/v1/human/ephemeral-sandboxes",
+      "f5_persistence": "Displays verified destruction badges and 0 residual pod counter",
+      "spec": "e2e/demos/12-interconnexion-aifm-mode2-ephemere-et-persistant.spec.ts"
+    },
+    {
+      "id": "sandboxes.ephemeral_filter_all",
+      "view": "SessionsView",
+      "label": "Afficher toutes les sandboxes éphémères",
+      "selector": "[data-testid=\"ephemeral-filter-all\"]",
+      "modes": ["enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard", "user-1"],
+      "api_route": "GET /api/v1/human/ephemeral-sandboxes",
+      "f5_persistence": "Resets lifecycle filter to full tenant mission history",
+      "spec": "e2e/demos/12-interconnexion-aifm-mode2-ephemere-et-persistant.spec.ts"
+    },
+    {
+      "id": "sandboxes.ephemeral_inspect",
+      "view": "SessionsView",
+      "label": "Inspecter la preuve d'isolation d'une sandbox éphémère (tiroir structuré)",
+      "selector": "[data-testid=\"ephemeral-sandbox-inspect-btn\"]",
+      "modes": ["enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard", "user-1"],
+      "api_route": "GET /api/v1/human/ephemeral-sandboxes",
+      "f5_persistence": "Opens structured InspectionDrawer with collapsed crypto/UID proof",
+      "spec": "e2e/demos/12-interconnexion-aifm-mode2-ephemere-et-persistant.spec.ts"
+    },
+    {
+      "id": "sandboxes.ephemeral_approve_jump",
+      "view": "SessionsView",
+      "label": "Ouvrir Validations depuis une sandbox éphémère en attente d'approbation",
+      "selector": "[data-testid=\"ephemeral-sandbox-approve-btn\"]",
+      "modes": ["enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard"],
+      "api_route": "GET /api/v1/human/approvals",
+      "f5_persistence": "Navigates directly to ApprovalsView to approve/deny checkpoint",
+      "spec": "e2e/demos/12-interconnexion-aifm-mode2-ephemere-et-persistant.spec.ts"
+    },
+    {
+      "id": "sandboxes.ephemeral_emergency_kill",
+      "view": "SessionsView",
+      "label": "Arrêt d'urgence d'une sandbox éphémère (destruction Pod + révocation permis)",
+      "selector": "[data-testid=\"ephemeral-sandbox-kill-btn\"]",
+      "modes": ["enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard"],
+      "api_route": "POST /api/v1/human/ephemeral-sandboxes/{operation_id}/kill",
+      "f5_persistence": "Destroys live Job/Pod, reconciles cleanup_confirmed=true, residual_pods=0",
+      "spec": "e2e/demos/12-interconnexion-aifm-mode2-ephemere-et-persistant.spec.ts"
     }
   ]
 }

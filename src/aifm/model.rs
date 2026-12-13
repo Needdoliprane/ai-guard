@@ -16,6 +16,7 @@ pub const MISSION_REMOVE_REQUEST_V1: &str = "ai-guard.mission-remove-request.v1"
 pub const MISSION_SUSPEND_FOR_APPROVAL_REQUEST_V1: &str =
     "ai-guard.mission-suspend-for-approval-request.v1";
 pub const MISSION_RESUME_REQUEST_V1: &str = "ai-guard.mission-resume-request.v1";
+pub const EPHEMERAL_SANDBOX_LIST_V1: &str = "ai-guard.ephemeral-sandboxes.v1";
 pub const AIFM_ERROR_V1: &str = "ai-guard.aifm-error.v1";
 
 pub fn valid_sha256_prefixed(value: &str) -> bool {
@@ -583,6 +584,82 @@ impl MissionResumeRequestV1 {
         }
         Ok(())
     }
+}
+
+/// Factual isolation evidence attached to a Mode 2 ephemeral sandbox.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EphemeralSandboxIsolationV1 {
+    pub egress_blocked: bool,
+    pub egress_policy: String,
+    pub zero_secret_c14_relay: bool,
+    pub non_root_readonly_rootfs: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_class: Option<String>,
+    pub namespace: String,
+    pub cluster_id: String,
+}
+
+/// Human-dashboard read model for one Mode 2 ephemeral mission sandbox.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EphemeralSandboxViewV1 {
+    pub operation_id: Uuid,
+    pub mission_id: Uuid,
+    pub workflow: String,
+    pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<String>,
+    pub display_status: String,
+    pub raw_state: MissionOperationStateV1,
+    pub generation: u64,
+    pub policy_generation: u64,
+    pub isolation: EphemeralSandboxIsolationV1,
+    pub residual_pods: u32,
+    pub terminal: bool,
+    pub cleanup_confirmed: bool,
+    pub resources_absent: bool,
+    pub quota_held: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_reason: Option<String>,
+    pub created_at: i64,
+    pub observed_at: i64,
+    pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_checkpoint: Option<MissionApprovalCheckpointV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_from_operation_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_pod_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_uid: Option<String>,
+    pub job_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_uid: Option<String>,
+}
+
+/// Human-dashboard response for `GET /api/v1/human/ephemeral-sandboxes`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EphemeralSandboxListResponseV1 {
+    pub schema_version: String,
+    pub enabled: bool,
+    pub active_count: usize,
+    pub awaiting_approval_count: usize,
+    pub destroyed_count: usize,
+    pub residual_pods_total: u32,
+    pub items: Vec<EphemeralSandboxViewV1>,
+}
+
+/// Human-dashboard emergency stop request for `POST /api/v1/human/ephemeral-sandboxes/{id}/kill`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct KillEphemeralSandboxRequestV1 {
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

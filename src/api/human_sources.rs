@@ -2815,6 +2815,9 @@ pub(super) async fn route_gate(
         }
         return next.run(request).await;
     }
+    if human::ephemeral_sandboxes::is_ephemeral_sandbox_human_template(template) {
+        return next.run(request).await;
+    }
     if human::persistent_workspaces::is_persistent_workspace_human_template(template) {
         return next.run(request).await;
     }

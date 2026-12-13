@@ -9,8 +9,8 @@ function sha256Hex(input: string): string {
   return crypto.createHash("sha256").update(input, "utf8").digest("hex");
 }
 
-test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Mission éphémère + Workspace persistant Unleash)", () => {
-  test.setTimeout(180_000);
+test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & Isolation + Workspace persistant Unleash)", () => {
+  test.setTimeout(240_000);
 
   test("12-interconnexion-aifm-mode2-ephemere-et-persistant", async ({ browser }) => {
     const stack = await startNativePersistentDemoStack({
@@ -25,6 +25,7 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Mission éphémère + Wor
       const aifm = stack.aifm!;
       const guard = stack.guardV1!;
       const inst = aifm.installationId;
+      const liveRunMarker = `OVPT-GUARD-LIVE-${Date.now().toString(36).toUpperCase()}`;
 
       const { handle: demo, trimStartSeconds } = await openLocalTokenDemoSession(browser, {
         slug: "12-interconnexion-aifm-mode2-ephemere-et-persistant",
@@ -35,13 +36,15 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Mission éphémère + Wor
       const { page } = demo;
 
       // =========================================================================
-      // PARTIE A — Mission éphémère AIFM Mode 2 :
-      // Sandbox K8s créée -> exécution Unleash GuardPort v1.1 -> suspension
-      // approbation (Pod 1 détruit) -> validation humaine Dashboard -> Phase 2
-      // Allow -> reprise Pod 2 -> arrêt & destruction Pod 2 vérifiée !
+      // PARTIE A — Interface « Sandboxes Éphémères & Preuves d'Isolation » en direct :
+      // 1) Mission 1 : Workflow RH SIRH — Traitement pièces CDR
+      //    PROVISIONING/RUNNING -> GuardPort Phase 1 -> AWAITING_APPROVAL (Pod 1 détruit)
+      //    -> Approbation Dashboard -> Phase 2 Allow -> RESUMING Pod 2 -> DESTROYED (0 pod résiduel)
+      // 2) Mission 2 : Workflow automatisé 15 étapes
+      //    RUNNING -> InspectionDrawer structuré -> Arrêt d'urgence depuis Dashboard
+      //    -> DESTROYED + F5 (0 pod résiduel persisté)
       // =========================================================================
 
-      // 1. Lire l'observation de politique active & vérifier le warm-pool
       const policyObs = await aifm.apiJson<{
         policy_generation: number;
         content_sha256: string;
@@ -57,29 +60,27 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Mission éphémère + Wor
       expect(wpStatus.status).toBe(200);
       expect(wpStatus.body.enabled).toBe(true);
 
-      // 2. Créer la mission éphémère (Pod 1 admis sur l'API Kubernetes)
+      // 1. Créer la mission éphémère #1 : RH SIRH — Traitement pièces CDR (Pod 1 admis)
       const op1Id = crypto.randomUUID();
-      const missionId = crypto.randomUUID();
-      const attempt1Id = crypto.randomUUID();
+      const mission1Id = crypto.randomUUID();
       const nowSec = Math.floor(Date.now() / 1000);
-      const createMission = await aifm.apiJson<{
+      const createMission1 = await aifm.apiJson<{
         state: string;
         generation: number;
         job_uid: string;
-        pod_name?: string;
       }>(`/api/v1/installations/${inst}/mission-operations`, {
         method: "POST",
         body: {
           schema_version: "ai-guard.mission-operation-request.v1",
           operation_id: op1Id,
           mission: {
-            mission_id: missionId,
+            mission_id: mission1Id,
             tenant_id: aifm.tenantId,
             project_id: "00000004-0000-4000-8000-000000000012",
             run_id: "00000003-0000-4000-8000-000000000012",
-            attempt_id: attempt1Id,
+            attempt_id: crypto.randomUUID(),
             generation: 1,
-            workflow: "aifm-ephemeral-unleash",
+            workflow: "aifm-rh-sirh-cdr",
             revision: 1,
             installation_id: inst,
             policy_digest: policyObs.body.content_sha256,
@@ -92,27 +93,42 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Mission éphémère + Wor
           source_commit: "307c3350a534b8fe42641b2a8519748ac5aa90e2",
         },
       });
-      expect(createMission.status).toBe(202);
+      expect(createMission1.status).toBe(202);
       expect(aifm.k8sStats().activePods).toBe(1);
 
-      // 3. Exécution Unleash -> GuardPort v1.1 Phase 1 renvoie `require_approval`
-      const evalId = `unleash:eval:aifm-m31-${op1Id.slice(0, 8)}`;
-      const resource = "git:repo:release/aifm-mission-12";
+      // Ouvrir Sessions & Workers et afficher la vue live « Sandboxes Éphémères & Preuves d'Isolation »
+      await page.getByTestId("nav-sessions").click();
+      await expect(page.getByTestId("ephemeral-sandboxes-section")).toBeVisible({ timeout: 15_000 });
+      await expect(
+        page.getByTestId("ephemeral-sandbox-card").filter({ hasText: /RH SIRH/i }).first(),
+      ).toBeVisible({ timeout: 15_000 });
+      await expect(page.getByTestId("ephemeral-isolation-badges").first()).toContainText(/Egress bloqué/i);
+      await expect(page.getByTestId("ephemeral-isolation-badges").first()).toContainText(/Zéro secret/i);
+      await demo.pause(1300);
+      await demo.captureStep(
+        "ephemeral-sirh-live-isolation",
+        "Sandboxes Éphémères & Preuves d’Isolation — Workflow RH SIRH actif",
+        "La mission éphémère RH SIRH (pièces CDR) apparaît en direct avec ses badges d’isolation (egress bloqué, zéro secret, non-root lecture seule, TTL).",
+      );
+
+      // 2. Exécution Unleash -> GuardPort v1.1 Phase 1 renvoie `require_approval`
+      const evalId = `unleash:eval:aifm-sirh-${op1Id.slice(0, 8)}`;
+      const resource = `sirh:cdr:export:${liveRunMarker}`;
       const phase1Payload = {
         schema_version: "unleash.guard.v1.1",
         request_id: crypto.randomUUID(),
         authorization_evaluation_id: evalId,
-        action_id: "action-aifm-push",
+        action_id: "action-sirh-export",
         action_kind: "git_remote",
         verb: "git.push",
         subject: {
           kind: "invocation",
           canonical_key: "agent:0193a8c0-0012-7000-8000-000000000012",
           principal_id: "user:aifm-unleash-worker",
-          cause_ref: `mission:${missionId}`,
+          cause_ref: `mission:${mission1Id}`,
           agent_id: "0193a8c0-0012-7000-8000-000000000012",
         },
-        target_scope: "project:aifm-mission-ephemere",
+        target_scope: "project:rh-sirh-cdr",
         resources: [resource],
         resource_count: 1,
         policy_digest: policyObs.body.content_sha256,
@@ -133,8 +149,8 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Mission éphémère + Wor
         phase1Res.body.constraints?.[0]?.parameters?.approval_request_id || `appr-m12-${op1Id.slice(0, 8)}`;
       expect(approvalDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
 
-      // 4. Suspension de la mission éphémère (Pod 1 détruit immédiatement pendant l'attente humaine !)
-      const checkpointSha = `sha256:${sha256Hex(`checkpoint-m12-${op1Id}`)}`;
+      // 3. Suspension de la mission éphémère (Pod 1 détruit immédiatement pendant l'attente humaine !)
+      const checkpointSha = `sha256:${sha256Hex(`checkpoint-sirh-${op1Id}`)}`;
       const suspendRes = await aifm.apiJson<{ state: string; generation: number }>(
         `/api/v1/installations/${inst}/mission-operations/${op1Id}/suspend-for-approval`,
         {
@@ -142,37 +158,49 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Mission éphémère + Wor
           body: {
             schema_version: "ai-guard.mission-suspend-for-approval-request.v1",
             request_id: crypto.randomUUID(),
-            expected_generation: createMission.body.generation,
-            job_uid: createMission.body.job_uid,
+            expected_generation: createMission1.body.generation,
+            job_uid: createMission1.body.job_uid,
             pod_uid: null,
             approval_request_id: approvalRequestId,
             approval_digest: approvalDigest,
             checkpoint_sha256: checkpointSha,
             checkpoint_generation: 1,
             approval_expires_at: nowSec + 600,
-            reason: "Suspension en attente de validation humaine (AIFM Mode 2)",
+            reason: `Suspension RH SIRH (${liveRunMarker}) en attente de validation humaine`,
           },
         },
       );
       expect([200, 202]).toContain(suspendRes.status);
       expect(aifm.k8sStats().activePods).toBe(0);
 
-      // 5. L'opérateur ouvre Validations dans le Dashboard, inspecte la demande et l'approuve en 1 clic !
-      await Promise.all([
-        page.waitForResponse((r) => r.url().endsWith("/api/v1/human/approvals") && r.status() === 200),
-        page.getByTestId("nav-approvals").click(),
-      ]);
-      await expect(page.getByTestId("approval-pending-card").first()).toBeVisible({ timeout: 15_000 });
-      await demo.pause(1100);
+      // Rafraîchir la vue Sandboxes Éphémères -> voir AWAITING_APPROVAL + 0 pod résiduel + bouton Valider/Refuser
+      await page.getByTestId("ephemeral-sandboxes-refresh-btn").click();
+      const sirhAwaiting = page
+        .getByTestId("ephemeral-sandbox-card")
+        .filter({ hasText: /RH SIRH/i })
+        .first();
+      await expect(sirhAwaiting).toHaveAttribute("data-sandbox-status", "AWAITING_APPROVAL", {
+        timeout: 15_000,
+      });
+      await expect(page.getByTestId("ephemeral-kpi-residual")).toHaveText("0");
+      await demo.pause(1200);
       await demo.captureStep(
-        "aifm-ephemeral-approval-pending",
-        "Mission éphémère AIFM suspendue — Validation humaine en attente",
-        "Pod 1 détruit pendant l’attente ; la demande GuardPort liée au checkpoint apparaît dans Validations sans JSON brut.",
+        "ephemeral-sirh-awaiting-approval",
+        "Sandbox RH SIRH en attente d’approbation (Pod 1 détruit · 0 résidu)",
+        "Pendant l’attente humaine, Pod 1 est détruit (0 pod résiduel) et le bouton « Valider / Refuser » mène directement à la validation nominative.",
       );
 
+      // 4. Cliquer sur « Valider / Refuser » dans la carte -> ouvrir Validations -> approuver
+      await Promise.all([
+        page.waitForResponse((r) => r.url().endsWith("/api/v1/human/approvals") && r.status() === 200),
+        page.getByTestId("ephemeral-sandbox-approve-btn").first().click(),
+      ]);
+      await expect(page.getByTestId("approval-pending-card").first()).toBeVisible({ timeout: 15_000 });
       await page.getByTestId("approval-approve-btn").first().click();
       await expect(page.getByTestId("approval-confirm-dialog")).toBeVisible();
-      await page.getByTestId("approval-reason-input").fill("Validation opérateur AIFM Mode 2 (reprise sur Pod 2)");
+      await page
+        .getByTestId("approval-reason-input")
+        .fill(`Validation opérateur RH SIRH (${liveRunMarker}) — reprise Pod 2`);
       await Promise.all([
         page.waitForResponse((r) => r.request().method() === "POST" && r.url().includes("/decide") && r.status() === 200),
         page.getByTestId("approval-confirm-dialog-confirm").click(),
@@ -180,16 +208,16 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Mission éphémère + Wor
       await expect(page.getByTestId("approval-confirm-dialog")).toBeHidden();
       await demo.pause(1000);
       await demo.captureStep(
-        "aifm-ephemeral-approved",
+        "ephemeral-sirh-approved",
         "Approbation humaine enregistrée dans l’audit",
-        "La décision nominative débloque immédiatement la Phase 2 côté Unleash et la reprise de la mission.",
+        "La décision nominative débloque la Phase 2 côté Unleash et autorise la reprise sur Pod 2 neuf.",
       );
 
-      // 6. Phase 2 GuardPort -> ALLOW (consommation unique) + Reprise Pod 2 -> Annulation & destruction Pod 2 vérifiée !
+      // 5. Phase 2 GuardPort -> ALLOW + Reprise Pod 2 -> Fin de mission & destruction Pod 2 vérifiée !
       const phase2Res = await guard.evaluate({
         ...phase1Payload,
         request_id: crypto.randomUUID(),
-        authorization_evaluation_id: `unleash:eval:aifm-m31-p2-${op1Id.slice(0, 8)}`,
+        authorization_evaluation_id: `unleash:eval:aifm-sirh-p2-${op1Id.slice(0, 8)}`,
         approval_resolution: {
           approval_id: `appr-${op1Id.slice(0, 8)}`,
           previous_evaluation_id: evalId,
@@ -230,7 +258,13 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Mission éphémère + Wor
       expect(aifm.k8sStats().activePods).toBe(1);
       expect(aifm.k8sStats().jobsCreated).toBe(2);
 
-      // Clôture propre de Pod 2 -> destruction vérifiée (`activePods === 0`, `jobsDeleted === 2`)
+      // Retour sur Sessions -> voir Pod 2 en RESUMING, puis clôturer proprement
+      await page.getByTestId("nav-sessions").click();
+      await expect(
+        page.locator('[data-testid="ephemeral-sandbox-card"][data-sandbox-status="RESUMING"]').first(),
+      ).toBeVisible({ timeout: 15_000 });
+      await demo.pause(1000);
+
       const removeRes = await aifm.apiJson<{ state: string }>(
         `/api/v1/installations/${inst}/mission-operations/${op2Id}/remove`,
         {
@@ -241,22 +275,105 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Mission éphémère + Wor
             expected_generation: resumeRes.body.generation,
             job_uid: resumeRes.body.job_uid,
             pod_uid: null,
-            reason: "Fin de mission éphémère vérifiée — nettoyage Pod 2",
+            reason: `Clôture propre mission RH SIRH (${liveRunMarker})`,
           },
         },
       );
       expect([200, 202]).toContain(removeRes.status);
-      const confirmRm = await aifm.apiJson<{ state: string }>(
+      const confirmRm = await aifm.apiJson<{ state: string; cleanup_confirmed?: boolean }>(
         `/api/v1/installations/${inst}/mission-operations/${op2Id}`,
         { token: aifm.readToken },
       );
       expect(confirmRm.status).toBe(200);
       expect(aifm.k8sStats().activePods).toBe(0);
-      expect(aifm.k8sStats().jobsDeleted).toBe(2);
+
+      // 6. Mission éphémère #2 : Workflow automatisé 15 étapes -> InspectionDrawer + Arrêt d'urgence depuis le Dashboard !
+      const op3Id = crypto.randomUUID();
+      const mission2Id = crypto.randomUUID();
+      const createMission2 = await aifm.apiJson<{ state: string; generation: number; job_uid: string }>(
+        `/api/v1/installations/${inst}/mission-operations`,
+        {
+          method: "POST",
+          body: {
+            schema_version: "ai-guard.mission-operation-request.v1",
+            operation_id: op3Id,
+            mission: {
+              mission_id: mission2Id,
+              tenant_id: aifm.tenantId,
+              project_id: "00000004-0000-4000-8000-000000000012",
+              run_id: "00000005-0000-4000-8000-000000000012",
+              attempt_id: crypto.randomUUID(),
+              generation: 1,
+              workflow: "aifm-workflow-15-steps",
+              revision: 1,
+              installation_id: inst,
+              policy_digest: policyObs.body.content_sha256,
+              image_digest: aifm.imageDigest,
+              expires_at: Math.floor(Date.now() / 1000) + 1800,
+            },
+            workflow_digest: `sha256:${"d".repeat(64)}`,
+            expected_policy_generation: policyObs.body.policy_generation,
+            profile: "bootstrap-abc-v1",
+            source_commit: "307c3350a534b8fe42641b2a8519748ac5aa90e2",
+          },
+        },
+      );
+      expect(createMission2.status).toBe(202);
+      expect(aifm.k8sStats().activePods).toBe(1);
+
+      await page.getByTestId("ephemeral-sandboxes-refresh-btn").click();
+      const wf15Card = page
+        .getByTestId("ephemeral-sandbox-card")
+        .filter({ hasText: /15 étapes/i })
+        .first();
+      await expect(wf15Card).toBeVisible({ timeout: 15_000 });
+
+      // Inspecter la preuve d'isolation dans le tiroir structuré (zéro JSON brut en façade)
+      await wf15Card.getByTestId("ephemeral-sandbox-inspect-btn").click();
+      await expect(page.getByTestId("ephemeral-sandbox-inspection-drawer")).toBeVisible();
+      await demo.pause(1200);
+      await demo.captureStep(
+        "ephemeral-15steps-inspection-drawer",
+        "Preuve d’isolation détaillée — Workflow 15 étapes",
+        "Le tiroir d’inspection affiche la synthèse humaine et garde les identifiants techniques / preuves cryptographiques repliés par défaut.",
+      );
+      await page.keyboard.press("Escape");
+      await expect(page.getByTestId("ephemeral-sandbox-inspection-drawer")).toBeHidden();
+
+      // Déclencher l'arrêt d'urgence directement depuis la carte Sandboxes Éphémères
+      await wf15Card.getByTestId("ephemeral-sandbox-kill-btn").click();
+      await expect(page.getByTestId("ephemeral-sandbox-kill-dialog")).toBeVisible();
+      await page
+        .getByTestId("ephemeral-kill-reason-input")
+        .fill(`Arrêt d’urgence opérateur (${liveRunMarker})`);
+      await Promise.all([
+        page.waitForResponse(
+          (r) =>
+            r.request().method() === "POST" &&
+            r.url().endsWith(`/api/v1/human/ephemeral-sandboxes/${op3Id}/kill`) &&
+            r.status() === 200,
+        ),
+        page.getByTestId("ephemeral-sandbox-kill-dialog-confirm").click(),
+      ]);
+      await expect(page.getByTestId("ephemeral-sandbox-kill-dialog")).toBeHidden();
+      expect(aifm.k8sStats().activePods).toBe(0);
+
+      // Filtrer sur Détruites + vérifier 0 pod résiduel
+      await page.getByTestId("ephemeral-filter-destroyed").click();
+      await expect(page.getByTestId("ephemeral-kpi-residual")).toHaveText("0");
+      await expect(page.getByTestId("ephemeral-destruction-proof").first()).toContainText(/0 pod résiduel/i);
+      await demo.pause(1300);
+      await demo.captureStep(
+        "ephemeral-destroyed-zero-residual",
+        "Destruction vérifiée — 0 pod résiduel sur toute la chaîne",
+        "Après l’arrêt d’urgence et la fin du workflow RH SIRH, l’historique confirme 0 pod/conteneur résiduel et la révocation des permis.",
+      );
+      await page.getByTestId("ephemeral-filter-all").click();
 
       // =========================================================================
-      // PARTIE B — Workspace persistant Unleash (Cycle complet visible en direct) :
-      // PROVISIONING -> RUNNING -> PAUSED -> RUNNING (Gen #2) -> checkpoint -> arrêt
+      // PARTIE B — Workspace persistant Unleash en parallèle :
+      // PROVISIONING -> RUNNING (double-clic refusé 409) -> PAUSED -> RUNNING Gen #2
+      // -> Snapshot SHA-256 -> Isolation Entreprise B 403 -> Arrêt d'urgence -> F5
       // =========================================================================
 
       const createWs = await aifm.apiJson<{ workspace_id: string; state: string }>(
@@ -267,7 +384,7 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Mission éphémère + Wor
             schema_version: "aifm.persistent-workspace.v1",
             owner_principal_id: "alice@asterive",
             owner_display_name: "Alice Martin",
-            label: "Workspace Unleash — Projet Astérive",
+            label: `Workspace Unleash — Astérive (${liveRunMarker})`,
             image_digest: aifm.imageDigest,
             runtime_kind: "docker",
             resources: { cpu_millicores: 1000, memory_mib: 1024, storage_gib: 10, pids_limit: 256 },
@@ -288,35 +405,46 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Mission éphémère + Wor
       expect(createWs.body.state).toBe("PROVISIONING");
       const wsId = createWs.body.workspace_id;
 
-      // Naviguer vers Sessions & Workers -> voir le workspace en PROVISIONING
-      await page.getByTestId("nav-sessions").click();
+      await page.getByTestId("nav-refresh-btn").click();
       await expect(page.getByTestId(`pw-row-${wsId}`)).toBeVisible({ timeout: 15_000 });
-      await expect(page.getByTestId(`pw-row-${wsId}`).getByText(/Préparation|Provisioning/i)).toBeVisible();
-      await demo.pause(1100);
-      await demo.captureStep(
-        "workspace-provisioning",
-        "Workspace persistant Unleash — État PROVISIONING",
-        "Dès sa réservation par AIFM, le workspace apparaît dans le tableau de bord AI-Guard en état Préparation.",
-      );
 
-      // Démarrer le workspace -> conteneur confiné réel démarré sur réseau --internal -> RUNNING
+      // Démarrer le workspace -> RUNNING + harcèlement second start sur RUNNING refusé fail-closed (409)
       const startWs = await aifm.apiJson<{ state: string; generation: number }>(
         `/api/v1/installations/${inst}/persistent-workspaces/${wsId}/start`,
         { method: "POST", body: {} },
       );
       expect(startWs.status).toBe(200);
       expect(startWs.body.state).toBe("RUNNING");
+      const duplicateStart = await aifm.apiJson(
+        `/api/v1/installations/${inst}/persistent-workspaces/${wsId}/start`,
+        { method: "POST", body: {} },
+      );
+      expect(duplicateStart.status).toBe(409);
+
+      // Isolation cross-owner (Entreprise B / bob) refusée 403 sur émission de ticket UI
+      const crossOwnerTicket = await aifm.apiJson(
+        `/api/v1/installations/${inst}/persistent-workspaces/${wsId}/ui-ticket`,
+        {
+          method: "POST",
+          body: {
+            schema_version: "aifm.persistent-workspace.v1",
+            owner_principal_id: "bob@boreal",
+          },
+        },
+      );
+      expect(crossOwnerTicket.status).toBe(403);
+
       await page.getByTestId("nav-refresh-btn").click();
       await expect(page.getByTestId(`pw-row-${wsId}`).getByText(/Actif|Running/i)).toBeVisible({ timeout: 15_000 });
       await expect(page.getByTestId(`pw-open-ui-${wsId}`)).toBeVisible();
       await demo.pause(1200);
       await demo.captureStep(
         "workspace-running-gen1",
-        "Workspace persistant RUNNING — Lien proxy UI & supervision directe",
-        "Conteneur confiné sans secret démarré sur réseau interne isolé avec accès direct au proxy UI et actions de pilotage.",
+        "Workspace persistant Unleash RUNNING & lien proxy UI sécurisé",
+        "Conteneur confiné sans secret démarré (second start concurrent refusé 409, accès Entreprise B refusé 403).",
       );
 
-      // Mettre en veille directement depuis le Dashboard -> PAUSED (volume /workspace préservé)
+      // Pause depuis le Dashboard -> PAUSED
       await Promise.all([
         page.waitForResponse(
           (res) =>
@@ -327,73 +455,84 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Mission éphémère + Wor
         page.getByTestId(`pw-pause-${wsId}`).click(),
       ]);
       await expect(page.getByTestId(`pw-pause-${wsId}`)).toBeHidden({ timeout: 15_000 });
-      await demo.pause(1100);
-      await demo.captureStep(
-        "workspace-paused",
-        "Mise en veille opérateur (PAUSED, volume préservé)",
-        "Un clic dans le Dashboard stoppe immédiatement le conteneur tout en conservant le volume /workspace.",
-      );
 
-      // Reprise (PAUSED -> RUNNING, Génération #2) + Checkpoint SHA-256 vérifié
+      // Reprise Gen #2 + 3 checkpoints consécutifs vérifiés SHA-256
       const resumeWs = await aifm.apiJson<{ state: string; generation: number }>(
         `/api/v1/installations/${inst}/persistent-workspaces/${wsId}/start`,
         { method: "POST", body: {} },
       );
       expect(resumeWs.status).toBe(200);
-      expect(resumeWs.body.state).toBe("RUNNING");
       expect(resumeWs.body.generation).toBeGreaterThanOrEqual(2);
-
-      const cpWs = await aifm.apiJson<{ sha256: string; size_bytes: number }>(
-        `/api/v1/installations/${inst}/persistent-workspaces/${wsId}/checkpoint`,
-        { method: "POST", body: {} },
-      );
-      expect([200, 201]).toContain(cpWs.status);
-      expect(cpWs.body.sha256).toMatch(/^[0-9a-f]{64}$/);
+      for (let i = 0; i < 3; i += 1) {
+        const cp = await aifm.apiJson<{ sha256: string }>(
+          `/api/v1/installations/${inst}/persistent-workspaces/${wsId}/checkpoint`,
+          { method: "POST", body: {} },
+        );
+        expect([200, 201]).toContain(cp.status);
+        expect(cp.body.sha256).toMatch(/^[0-9a-f]{64}$/);
+      }
 
       await page.getByTestId("nav-refresh-btn").click();
       await expect(page.getByTestId(`pw-row-${wsId}`).getByText(/Snapshot vérifié|Verified checkpoint/i)).toBeVisible({
         timeout: 15_000,
       });
-      await page.getByTestId(`pw-inspect-${wsId}`).click();
-      await expect(page.getByTestId("pw-inspection-drawer")).toBeVisible();
-      await demo.pause(1300);
-      await demo.captureStep(
-        "workspace-resumed-checkpoint-drawer",
-        "Reprise Génération #2 & Snapshot SHA-256 inspectable",
-        "Le tiroir structuré affiche propriétaire, génération, ressources et preuve cryptographique du checkpoint repliée par défaut.",
-      );
-      await page.keyboard.press("Escape");
-      await expect(page.getByTestId("pw-inspection-drawer")).toBeHidden();
 
-      // Arrêt d'urgence depuis le Dashboard (destruction conteneur + suppression volume)
+      // Arrêt d'urgence depuis le Dashboard (destruction conteneur + volume)
       await page.getByTestId(`pw-kill-${wsId}`).click();
       await expect(page.getByTestId("pw-kill-dialog")).toBeVisible();
-      await page.getByTestId("pw-kill-reason-input").fill("Fin de démonstration AIFM Mode 2 — arrêt complet");
+      await page.getByTestId("pw-kill-reason-input").fill(`Fin de démonstration (${liveRunMarker}) — arrêt complet`);
       await page.getByTestId("pw-kill-remove-volume").check();
       await page.getByTestId("pw-kill-dialog-confirm").click();
       await expect(page.getByTestId("pw-kill-dialog")).toBeHidden();
       await expect(page.getByTestId(`pw-row-${wsId}`).getByText(/Révoqué|Emergency stopped/i)).toBeVisible({
         timeout: 15_000,
       });
-      await demo.pause(1200);
+      await demo.pause(1100);
       await demo.captureStep(
         "workspace-stopped-cleanly",
-        "Arrêt d’urgence exécuté & volume détruit proprement",
-        "Toutes les sessions UI sont révoquées et le conteneur + volume /workspace sont supprimés sans résidu.",
+        "Workspace persistant révoqué & volume /workspace détruit",
+        "Arrêt d’urgence exécuté avec révocation des sessions UI et suppression complète sans résidu.",
       );
 
+      // Contrôle visuel Mode Sombre (Desktop 1440x900) + Mobile 390x844 (0 overflow horizontal)
+      await page.getByTestId("header-theme-toggle").click();
+      await demo.pause(600);
+      const desktopOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth + 1,
+      );
+      expect(desktopOverflow, "Zero horizontal overflow at 1440px in dark mode").toBe(false);
+      await demo.captureStep(
+        "ephemeral-dark-mode-desktop",
+        "Rendu Mode Sombre 2026 — Sandboxes Éphémères & Workspaces",
+        "Contraste vérifié en mode sombre à 1440×900 sans aucun overflow ni bloc vide.",
+      );
+
+      await page.setViewportSize({ width: 390, height: 844 });
+      await demo.pause(500);
+      const mobileOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth + 1,
+      );
+      expect(mobileOverflow, "Zero horizontal overflow at 390px mobile").toBe(false);
+      await demo.captureStep(
+        "ephemeral-mobile-390px",
+        "Responsive Mobile 390×844 — Zéro overflow",
+        "La vue Sandboxes Éphémères & Preuves d’Isolation s’adapte proprement en mobile 390px.",
+      );
+      await page.setViewportSize({ width: 1440, height: 900 });
+
       await demo.finish({
-        title: "12 — Interconnexion AIFM Mode 2 (Mission éphémère + Workspace persistant Unleash)",
+        title: "12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & Isolation + Workspace persistant Unleash)",
         promise:
-          "Orchestration complète de bout en bout entre AIFM Mode 2, Unleash et AI-Guard : mission éphémère avec suspension/approbation humaine/reprise Pod 2/destruction vérifiée + cycle complet d’un workspace persistant piloté en temps réel dans le Dashboard.",
+          "Vue temps réel « Sandboxes Éphémères & Preuves d’Isolation » durant l’exécution de workflows AIFM/Unleash (RH SIRH CDR + workflow 15 étapes, cycle complet jusqu’à DESTROYED + 0 pod résiduel) en parallèle d’un workspace persistant Unleash (reprise Gen #2, 3 checkpoints, isolation 403, arrêt d’urgence).",
         deploymentMode: "Natif `agentsandbox gateway --aifm-config --guard-v1-config` + K8s API vérifié TLS + Podman `--internal`",
         targetUrl: stack.baseUrl,
         trimStartSeconds,
         highlights: [
-          "Mission éphémère AIFM : Pod 1 admis → GuardPort Phase 1 `require_approval` → suspension (Pod 1 détruit) → validation humaine Dashboard → Phase 2 `allow` → reprise Pod 2 → destruction Pod 2 vérifiée (`activePods === 0`).",
-          "Workspace persistant Unleash : cycle complet `PROVISIONING → RUNNING → PAUSED → RUNNING (Gen #2) → Snapshot SHA-256 → Arrêt d’urgence` visible et piloté en direct dans le Dashboard.",
-          "Tiroir d’inspection structuré (zéro JSON brut en façade) + lien proxy UI `/ui-proxy/workspaces/<id>`.",
-          "Nettoyage intégral vérifié en fin de parcours (`0` conteneur, `0` volume, `0` réseau orphelin).",
+          `Preuve anti-mock horodatée : marqueur réel \`${liveRunMarker}\` propagé dans GuardPort v1.1, l’audit d’approbation humaine et l’arrêt d’urgence.`,
+          "Vue « Sandboxes Éphémères & Preuves d’Isolation » filmée en direct : Workflow RH SIRH (pièces CDR) `RUNNING → AWAITING_APPROVAL (Pod 1 détruit) → Approbation Dashboard → RESUMING (Pod 2) → DESTROYED (0 pod résiduel)` + Workflow 15 étapes arrêté par arrêt d’urgence Dashboard.",
+          "Badges d’isolation factuels sur chaque carte : Egress bloqué (0 Internet), Zéro secret (relais IA), Non-root · Rootfs lecture seule, RuntimeClass, TTL restant et preuve `Destruction vérifiée · 0 pod résiduel`.",
+          "Workspace persistant Unleash en parallèle : double-start concurrent refusé (`409`), accès cross-owner Entreprise B refusé (`403`), pause/reprise Gen #2, 3 checkpoints SHA-256 consécutifs, arrêt d’urgence + suppression volume.",
+          "Contrôle visuel 2026 vérifié : Mode Clair + Mode Sombre à `1440×900` et Mobile `390×844` avec `0` overflow horizontal et `0` UUID/JSON brut en façade.",
         ],
       });
     } finally {

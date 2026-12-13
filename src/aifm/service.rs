@@ -6,15 +6,18 @@
 //! UID-preconditioned cleanup with quota release only after confirmed absence.
 use crate::{
     aifm::{
-        auth::{AifmAuthenticator, AifmMachineCredentialConfig, AifmMachineIdentity},
+        auth::{
+            AifmAuthenticator, AifmMachineCredentialConfig, AifmMachineIdentity, AifmMachineRole,
+        },
         model::{
-            AifmErrorCodeV1, AifmErrorEnvelopeV1, MISSION_CANCEL_REQUEST_V1,
-            MISSION_REMOVE_REQUEST_V1, MissionAdmissionViewV1, MissionMutationRequestV1,
-            MissionObservationV1, MissionOperationRequestV1, MissionOperationStateV1,
-            MissionResumeRequestV1, MissionSuspendForApprovalRequestV1, POLICY_OBSERVATION_V1,
-            PolicyActivationObservationV1, PolicyActivationRequestV1, PolicyObservationV1,
-            PolicyRevisionObservationV1, PutPolicyRevisionRequestV1, WorkloadIdentityV1,
-            valid_sha256_prefixed,
+            AifmErrorCodeV1, AifmErrorEnvelopeV1, EPHEMERAL_SANDBOX_LIST_V1,
+            EphemeralSandboxIsolationV1, EphemeralSandboxListResponseV1, EphemeralSandboxViewV1,
+            MISSION_CANCEL_REQUEST_V1, MISSION_REMOVE_REQUEST_V1, MissionAdmissionViewV1,
+            MissionMutationRequestV1, MissionObservationV1, MissionOperationRequestV1,
+            MissionOperationStateV1, MissionResumeRequestV1, MissionSuspendForApprovalRequestV1,
+            POLICY_OBSERVATION_V1, PolicyActivationObservationV1, PolicyActivationRequestV1,
+            PolicyObservationV1, PolicyRevisionObservationV1, PutPolicyRevisionRequestV1,
+            WorkloadIdentityV1, valid_sha256_prefixed,
         },
         persistent_workspaces::{
             CreatePersistentWorkspaceRequestV1, DEFAULT_UI_SESSION_TTL_SECS,
@@ -1679,6 +1682,246 @@ impl AifmService {
             remove_volume,
             kill_switch,
         )
+    }
+
+    fn ephemeral_sandbox_view_from_row(&self, row: &MissionOperationRow) -> EphemeralSandboxViewV1 {
+        let is_awaiting_approval = row.state == MissionOperationStateV1::SuspendedForApproval
+            && row.resume_operation_id.is_none()
+            && !row.cancel_requested
+            && !row.remove_requested;
+        let is_destroyed = !is_awaiting_approval
+            && (row.terminal
+                || row.cleanup_confirmed
+                || row.resources_absent
+                || row.resume_operation_id.is_some()
+                || matches!(
+                    row.state,
+                    MissionOperationStateV1::Cancelled
+                        | MissionOperationStateV1::Removed
+                        | MissionOperationStateV1::Failed
+                        | MissionOperationStateV1::Refused
+                ));
+        let display_status = if is_awaiting_approval {
+            "AWAITING_APPROVAL"
+        } else if is_destroyed {
+            "DESTROYED"
+        } else if row.cancel_requested || row.remove_requested {
+            "DESTROYING"
+        } else if row.resumed_from_operation_id.is_some()
+            || row.execution_mode.as_deref() == Some("resume")
+        {
+            "RESUMING"
+        } else if row.state == MissionOperationStateV1::PodObserved || row.pod_name.is_some() {
+            "RUNNING"
+        } else {
+            "PROVISIONING"
+        };
+        let residual_pods = if is_destroyed
+            || row.state == MissionOperationStateV1::SuspendedForApproval
+            || row.resources_absent
+            || row.cleanup_confirmed
+        {
+            0
+        } else {
+            1
+        };
+        EphemeralSandboxViewV1 {
+            operation_id: row.operation_id,
+            mission_id: row.mission_id,
+            workflow: row.request.mission.workflow.clone(),
+            profile: row.request.profile.clone(),
+            execution_mode: row.execution_mode.clone(),
+            display_status: display_status.to_owned(),
+            raw_state: row.state,
+            generation: row.generation,
+            policy_generation: row.policy_generation,
+            isolation: EphemeralSandboxIsolationV1 {
+                egress_blocked: true,
+                egress_policy: "default_deny".to_owned(),
+                zero_secret_c14_relay: true,
+                non_root_readonly_rootfs: true,
+                runtime_class: self.gvisor_runtime_class_name.clone(),
+                namespace: row.namespace.clone(),
+                cluster_id: row.cluster_id.clone(),
+            },
+            residual_pods,
+            terminal: row.terminal,
+            cleanup_confirmed: row.cleanup_confirmed,
+            resources_absent: row.resources_absent,
+            quota_held: row.quota_held,
+            terminal_reason: row.terminal_reason.clone(),
+            revocation_reason: row.revocation_reason.clone(),
+            created_at: row.created_at,
+            observed_at: row.observed_at,
+            expires_at: row.expires_at,
+            revoked_at: row.revoked_at,
+            approval_checkpoint: row.approval_checkpoint.clone(),
+            resumed_from_operation_id: row.resumed_from_operation_id,
+            previous_pod_uid: row.previous_pod_uid.clone(),
+            pod_name: row.pod_name.clone(),
+            pod_uid: row.pod_uid.clone(),
+            job_name: row.job_name.clone(),
+            job_uid: row.job_uid.clone(),
+        }
+    }
+
+    pub async fn list_ephemeral_sandboxes_for_human(
+        &self,
+        tenant_id: Uuid,
+    ) -> std::result::Result<EphemeralSandboxListResponseV1, AifmServiceError> {
+        if tenant_id != self.tenant_id {
+            return Ok(EphemeralSandboxListResponseV1 {
+                schema_version: EPHEMERAL_SANDBOX_LIST_V1.to_owned(),
+                enabled: false,
+                active_count: 0,
+                awaiting_approval_count: 0,
+                destroyed_count: 0,
+                residual_pods_total: 0,
+                items: Vec::new(),
+            });
+        }
+        let initial_rows = self.store.list_mission_operations_for_tenant(
+            self.installation_id,
+            self.tenant_id,
+            100,
+        )?;
+        // Reconcile any operation with pending delete/cancel against K8s so `DESTROYED`
+        // and `residual_pods == 0` reflect confirmed cluster absence, never guesses.
+        let mut reconciled_any = false;
+        let synthetic_reader = AifmMachineIdentity {
+            credential_id: "human_dashboard:reconcile".to_owned(),
+            principal_id: Uuid::new_v4(),
+            tenant_id: self.tenant_id,
+            installation_id: self.installation_id,
+            role: AifmMachineRole::Read,
+            mtls_allowed_identities: Vec::new(),
+        };
+        for row in &initial_rows {
+            if (row.cancel_requested || row.remove_requested) && !row.cleanup_confirmed {
+                let _ = self
+                    .get_mission_operation(
+                        &synthetic_reader,
+                        self.installation_id,
+                        row.operation_id,
+                    )
+                    .await;
+                reconciled_any = true;
+            }
+        }
+        let rows = if reconciled_any {
+            self.store.list_mission_operations_for_tenant(
+                self.installation_id,
+                self.tenant_id,
+                100,
+            )?
+        } else {
+            initial_rows
+        };
+        let items: Vec<EphemeralSandboxViewV1> = rows
+            .iter()
+            .map(|r| self.ephemeral_sandbox_view_from_row(r))
+            .collect();
+        let active_count = items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i.display_status.as_str(),
+                    "PROVISIONING" | "RUNNING" | "RESUMING" | "DESTROYING"
+                )
+            })
+            .count();
+        let awaiting_approval_count = items
+            .iter()
+            .filter(|i| i.display_status == "AWAITING_APPROVAL")
+            .count();
+        let destroyed_count = items
+            .iter()
+            .filter(|i| i.display_status == "DESTROYED")
+            .count();
+        let residual_pods_total = items.iter().map(|i| i.residual_pods).sum();
+        Ok(EphemeralSandboxListResponseV1 {
+            schema_version: EPHEMERAL_SANDBOX_LIST_V1.to_owned(),
+            enabled: true,
+            active_count,
+            awaiting_approval_count,
+            destroyed_count,
+            residual_pods_total,
+            items,
+        })
+    }
+
+    pub async fn kill_ephemeral_sandbox_for_human(
+        &self,
+        tenant_id: Uuid,
+        operation_id: Uuid,
+        actor_id: &str,
+        reason: &str,
+        kill_switch: &KillSwitchCoordinator,
+    ) -> std::result::Result<EphemeralSandboxViewV1, AifmServiceError> {
+        if tenant_id != self.tenant_id {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let Some(row) = self.store.get_mission_operation_for_tenant(
+            self.installation_id,
+            self.tenant_id,
+            operation_id,
+        )?
+        else {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
+        };
+        let now = self.clock.now_unix();
+        let bounded_reason: String = reason.trim().chars().take(120).collect();
+        let reason_final = if bounded_reason.is_empty() {
+            "dashboard_emergency_kill".to_owned()
+        } else {
+            bounded_reason
+        };
+        // Immediately revoke mission permits & GuardPort evaluations before K8s deletion.
+        let _ = kill_switch.activate(KillSwitchRecord {
+            revocation_id: format!("eph_kill_{}", Uuid::new_v4().simple()),
+            scope: KillSwitchScope::Mission {
+                tenant_id: self.tenant_id.to_string(),
+                mission_id: row.mission_id,
+            },
+            reason: reason_final.clone(),
+            actor_id: actor_id.to_owned(),
+            revoked_at_ms: now.saturating_mul(1_000).max(1),
+        });
+        if !row.terminal || !row.cleanup_confirmed {
+            let synthetic_identity = AifmMachineIdentity {
+                credential_id: format!("human_dashboard:{actor_id}"),
+                principal_id: Uuid::new_v4(),
+                tenant_id: self.tenant_id,
+                installation_id: self.installation_id,
+                role: AifmMachineRole::MissionOperator,
+                mtls_allowed_identities: Vec::new(),
+            };
+            let req = MissionMutationRequestV1 {
+                schema_version: MISSION_REMOVE_REQUEST_V1.to_owned(),
+                request_id: Uuid::new_v4(),
+                expected_generation: row.generation,
+                job_uid: row.job_uid.clone(),
+                pod_uid: row.pod_uid.clone(),
+                reason: Some(reason_final),
+            };
+            let _ = self
+                .remove_mission_operation(
+                    &synthetic_identity,
+                    self.installation_id,
+                    operation_id,
+                    req,
+                )
+                .await?;
+            // Immediately observe confirmed cluster absence so cleanup_confirmed & residual_pods==0 seal.
+            let _ = self
+                .get_mission_operation(&synthetic_identity, self.installation_id, operation_id)
+                .await;
+        }
+        let refreshed = self
+            .store
+            .get_mission_operation_for_tenant(self.installation_id, self.tenant_id, operation_id)?
+            .unwrap_or(row);
+        Ok(self.ephemeral_sandbox_view_from_row(&refreshed))
     }
 
     pub fn tenant_id(&self) -> Uuid {

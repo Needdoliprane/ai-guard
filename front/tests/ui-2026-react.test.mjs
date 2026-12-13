@@ -216,7 +216,7 @@ test("le registre E2E interactive-coverage.json est synchronisé avec les specs 
     const match = /\[data-testid="([^"]+)"\]/.exec(ctrl.selector);
     if (match?.[1]) {
       const testId = match[1];
-      const prefix = testId.replace(/-(administration|personal|overview|sessions|approvals|egress|journal|memberships|usage|configuration|7d|active)$/, "-");
+      const prefix = testId.replace(/-(administration|personal|overview|sessions|approvals|egress|journal|memberships|usage|configuration|7d|active|all|destroyed)$/, "-");
       const foundExact = allSrcText.includes(`"${testId}"`) || allSrcText.includes(`\`${testId}\``);
       const foundDynamic = allSrcText.includes(`\`${prefix}\${`);
       assert.ok(
@@ -233,4 +233,68 @@ test("le registre E2E interactive-coverage.json est synchronisé avec les specs 
       );
     }
   }
+});
+
+test("EphemeralSandboxesPanel et ephemeral-sandboxes-model respectent le contrat 2026 (0 UUID en façade, preuves d'isolation, 0 pod résiduel)", async () => {
+  const model = await import("../src/ephemeral-sandboxes-model.ts");
+  const parsed = model.parseEphemeralSandboxList({
+    schema_version: "ai-guard.ephemeral-sandboxes.v1",
+    enabled: true,
+    active_count: 1,
+    awaiting_approval_count: 1,
+    destroyed_count: 1,
+    residual_pods_total: 1,
+    items: [
+      {
+        operation_id: "00000001-0000-4000-8000-000000000101",
+        mission_id: "00000002-0000-4000-8000-000000000101",
+        workflow: "aifm-rh-sirh-cdr",
+        profile: "bootstrap-abc-v1",
+        display_status: "AWAITING_APPROVAL",
+        raw_state: "suspended_for_approval",
+        generation: 2,
+        policy_generation: 1,
+        isolation: {
+          egress_blocked: true,
+          egress_policy: "default_deny",
+          zero_secret_c14_relay: true,
+          non_root_readonly_rootfs: true,
+          runtime_class: "gvisor",
+          namespace: "ai-guard-workers",
+          cluster_id: "homelab-qa",
+        },
+        residual_pods: 0,
+        terminal: false,
+        cleanup_confirmed: true,
+        resources_absent: true,
+        quota_held: false,
+        created_at: 1765630000,
+        observed_at: 1765630100,
+        expires_at: 1765633600,
+        job_name: "aifm-job-1",
+      },
+    ],
+  });
+  assert.equal(parsed.enabled, true);
+  assert.equal(parsed.items.length, 1);
+  assert.equal(parsed.items[0].residual_pods, 0);
+  assert.equal(
+    model.humanEphemeralWorkflowTitle("aifm-rh-sirh-cdr", "fr"),
+    "Workflow RH SIRH — Traitement pièces CDR",
+  );
+  assert.equal(
+    model.humanEphemeralWorkflowTitle("aifm-workflow-15-steps", "fr"),
+    "Workflow automatisé 15 étapes",
+  );
+  assert.throws(() => model.ephemeralSandboxUrls.kill("not-a-uuid"));
+
+  const panelSrc = readFileSync(
+    join(frontRoot, "src", "components", "EphemeralSandboxesPanel.tsx"),
+    "utf8",
+  );
+  assert.match(panelSrc, /ephemeral-sandboxes-section/);
+  assert.match(panelSrc, /ephemeral-isolation-badges/);
+  assert.match(panelSrc, /ephemeral-destruction-proof/);
+  assert.match(panelSrc, /ephemeral-sandbox-inspection-drawer/);
+  assert.match(panelSrc, /ephemeral-sandbox-kill-dialog/);
 });

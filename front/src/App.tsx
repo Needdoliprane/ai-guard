@@ -1068,6 +1068,7 @@ function WorkspaceApp() {
             autoOpenWizard={sessionAutoWizard}
             onClearAutoOpenWizard={() => setSessionAutoWizard(false)}
             onSwitchContexts={identity.contexts.length > 1 ? () => navigateView("contexts") : undefined}
+            onNavigate={(v) => navigateView(v as ViewId)}
           />
         ) : view === "egress" ? (
           <EgressView

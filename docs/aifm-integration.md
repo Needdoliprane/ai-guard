@@ -398,6 +398,15 @@ An interrupted read resumes at the next unread byte. A receipt requires a comple
 
 1. **Policy drift or staleness**: mismatched `expected_policy_generation`/`policy_digest` returns `409 CONFLICT`; stale or divergent policy (`fresh: false` or `replica_divergent: true`) returns `503 POLICY_DIVERGENT` (`retryable: true`) with 0 Job created. Re-read `GET /policy-observation` before retrying.
 2. **Gateway Mode 2 restart**: reloads durable active policy from `aifm_control.sqlite` (enforcing startup SHA-256, `policy_revisions`, `parse_strict_aifm`, audit anchor, and `--policy` source semantics) and emits a fresh `instance_id`. In-flight missions remain readable and reconcilable.
+
+## Human Dashboard Ephemeral Sandboxes & Isolation Proofs
+
+When Mode 2 (`--aifm-config`) is active, the authenticated human dashboard exposes two tenant-scoped endpoints (derived strictly from verified human auth + `X-AI-Guard-Context`):
+
+- `GET /api/v1/human/ephemeral-sandboxes` (`ai-guard.ephemeral-sandboxes.v1`): lists recent tenant mission sandboxes (`PROVISIONING`, `RUNNING`, `AWAITING_APPROVAL`, `RESUMING`, `DESTROYING`, `DESTROYED`) with factual isolation proofs (default-deny egress, zero-secret relay, non-root read-only rootfs, configured `RuntimeClass`, remaining TTL) and live Kubernetes reconciliation confirming `cleanup_confirmed` and `residual_pods == 0`.
+- `POST /api/v1/human/ephemeral-sandboxes/{operation_id}/kill`: requires `StopSession` or `Administration` mode with PNC-G4 context revalidation; activates `KillSwitchCoordinator` for the mission, deletes the active Kubernetes Job/Pod, and reconciles confirmed absence (`residual_pods == 0`).
+
+In standalone Mode 1 (without `--aifm-config`), `enabled` is `false` and the dashboard hides the ephemeral sandboxes panel cleanly.
 3. **Uncertain `POST /mission-operations` (lost CREATE response)**: caller replays the identical payload with the **same `operation_id`** or polls `GET /mission-operations/{operation_id}`. The control plane inspects Kubernetes by deterministic `job_name` before taking any further action and never creates a duplicate Job.
 4. **`Pending` or replaced Pod**: `pod_uid` stays `null` until observed. If a second `pod_uid` appears, admission immediately switches to `accepted: false` (`pod_replacement_detected: true`).
 5. **Ordered shutdown (`cancel` then `remove`)**: call `POST /cancel` with a distinct `request_id` to revoke admission immediately (`202 Accepted`), then call `POST /remove` (`202 Accepted`) to issue UID-preconditioned deletion. If Kubernetes `GET` fails while `job_uid` is unknown, `remove` returns `503 SERVICE_UNAVAILABLE` rather than assuming absence. Quota is freed **only** after `GET /mission-operations/{operation_id}` observes absence of the exact `job_uid` and all controller-owned Pods.
