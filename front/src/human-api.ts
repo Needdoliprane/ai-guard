@@ -914,7 +914,9 @@ export class HumanApiClient {
     );
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
     const receipt = this.#finishRead(parsePersistentWorkspaceDeleteResponse(body.value), snapshot, signal);
-    if (receipt.workspace_id !== workspaceId || receipt.volume_removed !== removeVolume) throw new HumanContractError();
+    if (receipt.workspace_id !== workspaceId || receipt.state !== "KILLED" || receipt.volume_removed !== removeVolume) {
+      throw new HumanContractError();
+    }
     return receipt;
   }
   /** List Mode 2 ephemeral sandboxes & real-time isolation proofs for the authenticated tenant. */

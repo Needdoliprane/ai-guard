@@ -120,3 +120,7 @@ Where `key` is the 32-byte key mounted read-only (`0400`) at `/run/secrets/ui-pr
 - `GET /api/v1/human/persistent-workspaces` — returns workspaces scoped to the authenticated human's tenant (filtered to `owner_principal_id` in personal mode; full tenant in `Administration` mode; empty list when Mode 2 is inactive).
 - `POST /api/v1/human/persistent-workspaces/{workspace_id}/pause` — pauses a running workspace (requires `StopSession` or `Administration`, re-verifies active context before mutating).
 - `POST /api/v1/human/persistent-workspaces/{workspace_id}/kill` — activates live Kill-Switch (revokes UI sessions/WebSockets and destroys container/Pod).
+
+The dashboard confirms an emergency stop only when the receipt identifies the requested workspace, reports `KILLED` and matches the volume removal choice. A conflicting receipt leaves the outcome unconfirmed.
+
+Le tableau de bord confirme un arrêt d’urgence uniquement si le reçu désigne l’espace demandé, indique `KILLED` et respecte le choix de suppression du volume. Un reçu contradictoire laisse le résultat incertain.
