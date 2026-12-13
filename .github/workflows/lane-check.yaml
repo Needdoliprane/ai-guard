@@ -50,7 +50,9 @@ jobs:
           umask 077
           receipt="$RUNNER_TEMP/lane-check-receipt.txt"
           scratch="$(mktemp -d "$RUNNER_TEMP/lane.XXXXXXXX")"
-          export TMPDIR="$(mktemp -d "$RUNNER_TEMP/aig.XXXXXX")"
+          export TMPDIR="$(mktemp -d /tmp/aig.XXXXXX)"
+          chmod 700 "$TMPDIR"
+          trap 'rm -rf "$TMPDIR"' EXIT
           printf 'source_commit=%s\nsource_tree=%s\nref=%s\n' \
             "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')" "$GITHUB_REF" > "$receipt"
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]

@@ -66,14 +66,18 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          export TMPDIR="$(mktemp -d "$RUNNER_TEMP/aig.XXXXXX")"
+          export TMPDIR="$(mktemp -d /tmp/aig.XXXXXX)"
+          chmod 700 "$TMPDIR"
+          trap 'rm -rf "$TMPDIR"' EXIT
           cargo test --locked --offline --no-fail-fast 2>&1 | tee cargo-test.log
       - name: Targeted SQLite library regressions
         if: github.ref_name == 'claude/v1-integration-regressions-20261122'
         shell: bash
         run: |
           set -euo pipefail
-          export TMPDIR="$(mktemp -d "$RUNNER_TEMP/aig.XXXXXX")"
+          export TMPDIR="$(mktemp -d /tmp/aig.XXXXXX)"
+          chmod 700 "$TMPDIR"
+          trap 'rm -rf "$TMPDIR"' EXIT
           build_json="$TMPDIR/libtest.jsonl"
           test_log="$TMPDIR/selector.log"
           summary=cargo-test-summary.txt
