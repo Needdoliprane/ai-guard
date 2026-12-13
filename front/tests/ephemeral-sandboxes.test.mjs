@@ -38,3 +38,21 @@ test("a failed sandbox read shows retry without claiming zero residual pods", ()
   assert.ok(render(empty).includes("ephemeral-kpi-residual"));
   assert.equal(render(null), "");
 });
+
+const running = {
+  operation_id: "one", workflow: "workflow", display_status: "RUNNING", generation: 1, policy_generation: 1,
+  observed_at: 1770000000, expires_at: 1770000600, residual_pods: 1,
+  isolation: { egress_blocked: false, zero_secret_c14_relay: false, non_root_readonly_rootfs: false },
+};
+
+test("badges describe only the declared controls and never guess a runtime", () => {
+  for (const locale of ["fr", "en"]) {
+    const html = render({ ...empty, items: [running] }, false, locale);
+    assert.doesNotMatch(html, /Zéro secret|Zero-secret|Non-root|Egress filtré|Egress filtered|Confinement K8s|Restricted K8s/i);
+    assert.ok(html.includes(locale === "fr" ? "Profil déclaré" : "Declared profile"));
+    const isolation = { egress_blocked: true, zero_secret_c14_relay: true, non_root_readonly_rootfs: true, runtime_class: "gvisor" };
+    const declared = render({ ...empty, items: [{ ...running, isolation }] }, false, locale);
+    for (const label of [locale === "fr" ? "Zéro secret" : "Zero-secret", "Non-root", "gvisor"]) assert.ok(declared.includes(label));
+    assert.doesNotMatch(declared, /0 Internet/);
+  }
+});
