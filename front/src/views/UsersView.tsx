@@ -100,6 +100,7 @@ export function UsersView({
       });
       toast.success(locale === "fr" ? "Droits mis à jour et audités." : "Permissions updated and audited.");
       setEditing(null);
+      await load();
       onContextChanged();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("unavailable"));

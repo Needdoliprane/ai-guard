@@ -1,5 +1,6 @@
 import { expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import crypto from "node:crypto";
 import {
   chmodSync,
   copyFileSync,
@@ -624,13 +625,373 @@ function createSessionHandle(args: {
   };
 }
 
+export interface GuardV1Client {
+  runnerToken: string;
+  viewerToken: string;
+  evaluate: (
+    payload: Record<string, unknown>,
+    profile?: string,
+  ) => Promise<{
+    status: number;
+    body: {
+      decision: string;
+      evaluation_id: string;
+      reason_code: string;
+      reason_message: string;
+      constraints?: Array<{ constraint_id: string; kind: string; parameters: Record<string, string> }>;
+    };
+  }>;
+  revoke: (payload: Record<string, unknown>) => Promise<{ status: number; body: Record<string, unknown> }>;
+}
+
+export interface AifmMode2Client {
+  installationId: string;
+  tenantId: string;
+  opToken: string;
+  readToken: string;
+  imageDigest: string;
+  imageRef: string;
+  internalNetwork: string;
+  k8sStats: () => { jobsCreated: number; jobsDeleted: number; activeJobs: number; activePods: number };
+  apiJson: <T = Record<string, unknown>>(
+    path: string,
+    opts?: { method?: string; token?: string; body?: unknown },
+  ) => Promise<{ status: number; body: T }>;
+}
+
 export interface NativePersistentStack {
   baseUrl: string;
   gatewayUrl: string;
   adminToken: string;
   tenantId: string;
+  guardV1?: GuardV1Client;
+  aifm?: AifmMode2Client;
   restartGateway: () => Promise<void>;
   stop: () => Promise<void>;
+}
+
+function resolveNativeBinaryPath(repoRoot: string): string {
+  const candidates = [
+    process.env.AI_GUARD_BIN,
+    process.env.CARGO_TARGET_DIR ? join(process.env.CARGO_TARGET_DIR, "debug", "agentsandbox") : null,
+    process.env.CARGO_TARGET_DIR ? join(process.env.CARGO_TARGET_DIR, "release", "agentsandbox") : null,
+    "/tmp/ai-guard-m31-target/debug/agentsandbox",
+    join(repoRoot, "target", "debug", "agentsandbox"),
+    join(repoRoot, "target", "release", "agentsandbox"),
+  ].filter((p): p is string => Boolean(p));
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  throw new Error(`Missing native agentsandbox binary (checked: ${candidates.join(", ")})`);
+}
+
+async function startLoopbackMockK8sServer(
+  certDir: string,
+  bearerToken: string,
+  namespace: string,
+): Promise<{
+  endpoint: string;
+  caFile: string;
+  trustSha256: string;
+  stats: () => { jobsCreated: number; jobsDeleted: number; activeJobs: number; activePods: number };
+  close: () => Promise<void>;
+}> {
+  const caKeyPath = join(certDir, "k8s-ca.key");
+  const certPath = join(certDir, "k8s-ca.pem");
+  const keyPath = join(certDir, "k8s-server.key");
+  const csrPath = join(certDir, "k8s-server.csr");
+  const serverCertPath = join(certDir, "k8s-server.pem");
+  const caCfgPath = join(certDir, "k8s-ca.cnf");
+  const srvExtPath = join(certDir, "k8s-srv.ext");
+  writeFileSync(
+    caCfgPath,
+    "[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=v3_ca\n[dn]\nCN=ai-guard-demo-k8s-ca\n[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n",
+    "utf8",
+  );
+  writeFileSync(
+    srvExtPath,
+    "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n",
+    "utf8",
+  );
+  execFileSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "ec",
+      "-pkeyopt",
+      "ec_paramgen_curve:prime256v1",
+      "-keyout",
+      caKeyPath,
+      "-out",
+      certPath,
+      "-days",
+      "2",
+      "-nodes",
+      "-config",
+      caCfgPath,
+    ],
+    { stdio: "pipe" },
+  );
+  execFileSync(
+    "openssl",
+    [
+      "req",
+      "-new",
+      "-newkey",
+      "ec",
+      "-pkeyopt",
+      "ec_paramgen_curve:prime256v1",
+      "-keyout",
+      keyPath,
+      "-out",
+      csrPath,
+      "-nodes",
+      "-subj",
+      "/CN=127.0.0.1",
+    ],
+    { stdio: "pipe" },
+  );
+  execFileSync(
+    "openssl",
+    [
+      "x509",
+      "-req",
+      "-in",
+      csrPath,
+      "-CA",
+      certPath,
+      "-CAkey",
+      caKeyPath,
+      "-CAcreateserial",
+      "-out",
+      serverCertPath,
+      "-days",
+      "2",
+      "-extfile",
+      srvExtPath,
+    ],
+    { stdio: "pipe" },
+  );
+  chmodSync(caKeyPath, 0o600);
+  chmodSync(keyPath, 0o600);
+  chmodSync(certPath, 0o600);
+  chmodSync(serverCertPath, 0o600);
+  const caBytes = readFileSync(certPath);
+  const serverCertBytes = readFileSync(serverCertPath);
+  const trustSha256 = crypto.createHash("sha256").update(caBytes).digest("hex");
+
+  const jobs = new Map<string, { name: string; uid: string; manifest: Record<string, unknown> }>();
+  const pods = new Map<
+    string,
+    { name: string; uid: string; ownerJobName: string; ownerJobUid: string; serviceAccount: string; image: string }
+  >();
+  const netpols = new Map<string, Record<string, unknown>>();
+  let jobsCreated = 0;
+  let jobsDeleted = 0;
+
+  const jobsPrefix = `/apis/batch/v1/namespaces/${namespace}/jobs`;
+  const podsPath = `/api/v1/namespaces/${namespace}/pods`;
+  const netpolPath = `/apis/networking.k8s.io/v1/namespaces/${namespace}/networkpolicies`;
+
+  const server = https.createServer(
+    { key: readFileSync(keyPath), cert: serverCertBytes },
+    (req, res) => {
+      const sendJson = (status: number, body: unknown) => {
+        const data = JSON.stringify(body);
+        res.writeHead(status, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data) });
+        res.end(data);
+      };
+      if (req.headers.authorization !== `Bearer ${bearerToken}`) {
+        return sendJson(401, { status: "Failure" });
+      }
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(Buffer.from(c)));
+      req.on("end", () => {
+        const parsedUrl = new URL(req.url || "/", "https://127.0.0.1");
+        const pathname = parsedUrl.pathname;
+        const method = (req.method || "GET").toUpperCase();
+        const rawBody = Buffer.concat(chunks).toString("utf8");
+
+        if (method === "GET" && pathname === "/api/v1/namespaces/kube-system") {
+          return sendJson(200, {
+            apiVersion: "v1",
+            kind: "Namespace",
+            metadata: { name: "kube-system", uid: "11111111-1111-4111-8111-111111111111" },
+          });
+        }
+        if (method === "GET" && pathname === `/api/v1/namespaces/${namespace}`) {
+          return sendJson(200, {
+            apiVersion: "v1",
+            kind: "Namespace",
+            metadata: { name: namespace, uid: "22222222-2222-4222-8222-222222222222" },
+          });
+        }
+        if (method === "GET" && pathname.startsWith("/apis/node.k8s.io/v1/runtimeclasses/")) {
+          const rcName = pathname.slice("/apis/node.k8s.io/v1/runtimeclasses/".length);
+          return sendJson(200, {
+            apiVersion: "node.k8s.io/v1",
+            kind: "RuntimeClass",
+            metadata: { name: rcName },
+            handler: "runsc",
+          });
+        }
+        if (method === "GET" && pathname === netpolPath) {
+          return sendJson(200, {
+            apiVersion: "networking.k8s.io/v1",
+            kind: "NetworkPolicyList",
+            items: [
+              {
+                metadata: { name: "aifm-default-deny-egress", namespace },
+                spec: {
+                  podSelector: {},
+                  policyTypes: ["Ingress", "Egress"],
+                  egress: [],
+                },
+              },
+              ...netpols.values(),
+            ],
+          });
+        }
+        if (method === "POST" && pathname === netpolPath) {
+          const np = JSON.parse(rawBody) as { metadata?: { name?: string } };
+          const npName = np.metadata?.name || `np-${crypto.randomUUID().slice(0, 8)}`;
+          netpols.set(npName, np);
+          return sendJson(201, np);
+        }
+        if (pathname.startsWith(`${netpolPath}/`)) {
+          const npName = pathname.slice(`${netpolPath}/`.length);
+          if (method === "GET") {
+            const np = netpols.get(npName);
+            return np ? sendJson(200, np) : sendJson(404, { reason: "NotFound" });
+          }
+          if (method === "DELETE") {
+            netpols.delete(npName);
+            return sendJson(200, { status: "Success" });
+          }
+        }
+        if (method === "POST" && pathname === jobsPrefix) {
+          const manifest = JSON.parse(rawBody) as {
+            metadata?: { name?: string };
+            spec?: {
+              template?: {
+                spec?: {
+                  serviceAccountName?: string;
+                  containers?: Array<{ image?: string }>;
+                  initContainers?: Array<{ image?: string }>;
+                };
+              };
+            };
+          };
+          const name = manifest.metadata?.name || `job-${crypto.randomUUID().slice(0, 8)}`;
+          if (jobs.has(name)) return sendJson(409, { reason: "AlreadyExists" });
+          const uid = crypto.randomUUID();
+          jobs.set(name, { name, uid, manifest });
+          const podSpec = manifest.spec?.template?.spec;
+          const serviceAccount = podSpec?.serviceAccountName || "unleash-worker";
+          const image = podSpec?.containers?.[0]?.image || podSpec?.initContainers?.[0]?.image || "";
+          const podName = `${name}-pod-0`;
+          pods.set(podName, {
+            name: podName,
+            uid: crypto.randomUUID(),
+            ownerJobName: name,
+            ownerJobUid: uid,
+            serviceAccount,
+            image,
+          });
+          jobsCreated += 1;
+          return sendJson(201, {
+            apiVersion: "batch/v1",
+            kind: "Job",
+            metadata: { name, namespace, uid, resourceVersion: "101" },
+            status: { active: 1, succeeded: 0, failed: 0, conditions: [] },
+          });
+        }
+        if (method === "GET" && pathname.startsWith(`${jobsPrefix}/`)) {
+          const name = pathname.slice(`${jobsPrefix}/`.length);
+          const job = jobs.get(name);
+          if (!job) return sendJson(404, { reason: "NotFound" });
+          return sendJson(200, {
+            apiVersion: "batch/v1",
+            kind: "Job",
+            metadata: { name: job.name, namespace, uid: job.uid, resourceVersion: "101" },
+            status: { active: 1, succeeded: 0, failed: 0, conditions: [] },
+          });
+        }
+        if (method === "DELETE" && pathname.startsWith(`${jobsPrefix}/`)) {
+          const name = pathname.slice(`${jobsPrefix}/`.length);
+          const job = jobs.get(name);
+          if (!job) return sendJson(404, { reason: "NotFound" });
+          jobs.delete(name);
+          for (const [pName, p] of pods.entries()) {
+            if (p.ownerJobUid === job.uid) pods.delete(pName);
+          }
+          jobsDeleted += 1;
+          return sendJson(200, { status: "Success" });
+        }
+        if (method === "DELETE" && pathname.startsWith(`${podsPath}/`)) {
+          const pName = pathname.slice(`${podsPath}/`.length);
+          if (!pods.has(pName)) return sendJson(404, { reason: "NotFound" });
+          pods.delete(pName);
+          return sendJson(200, { status: "Success" });
+        }
+        if (method === "GET" && pathname === podsPath) {
+          const labelSel = parsedUrl.searchParams.get("labelSelector") || "";
+          const wantedJob = labelSel.startsWith("job-name=") ? labelSel.slice("job-name=".length) : null;
+          const items = [...pods.values()]
+            .filter((p) => !wantedJob || p.ownerJobName === wantedJob)
+            .map((p) => ({
+              apiVersion: "v1",
+              kind: "Pod",
+              metadata: {
+                name: p.name,
+                namespace,
+                uid: p.uid,
+                ownerReferences: [
+                  {
+                    apiVersion: "batch/v1",
+                    kind: "Job",
+                    name: p.ownerJobName,
+                    uid: p.ownerJobUid,
+                    controller: true,
+                  },
+                ],
+              },
+              spec: {
+                serviceAccountName: p.serviceAccount,
+                containers: [{ name: "worker", image: p.image }],
+              },
+              status: {
+                phase: "Running",
+                startTime: new Date().toISOString(),
+                containerStatuses: [{ name: "worker", state: { running: { startedAt: new Date().toISOString() } } }],
+              },
+            }));
+          return sendJson(200, { apiVersion: "v1", kind: "PodList", items });
+        }
+        return sendJson(404, { reason: "NotFound", path: pathname });
+      });
+    },
+  );
+
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once("error", rejectListen);
+    server.listen(0, "127.0.0.1", () => resolveListen());
+  });
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw new Error("Failed to bind loopback mock K8s server");
+
+  return {
+    endpoint: `https://127.0.0.1:${addr.port}`,
+    caFile: certPath,
+    trustSha256,
+    stats: () => ({ jobsCreated, jobsDeleted, activeJobs: jobs.size, activePods: pods.size }),
+    close: () =>
+      new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose());
+      }),
+  };
 }
 
 async function waitHealthz(url: string, timeoutMs = 20_000): Promise<void> {
@@ -658,15 +1019,14 @@ export async function startNativePersistentDemoStack(opts: {
   dashboardPort: number;
   tenantId?: string;
   enableOpenAiAssistant?: boolean;
+  enableGuardV1?: boolean;
+  enableAifmMode2?: boolean;
 }): Promise<NativePersistentStack> {
   const repoRoot = resolve(process.cwd(), "..");
-  const binPath = join(repoRoot, "target", "debug", "agentsandbox");
+  const binPath = resolveNativeBinaryPath(repoRoot);
   const frontDistSrc = join(repoRoot, "front", "dist");
   const policySrc = join(repoRoot, "policies", "default.json");
 
-  if (!existsSync(binPath)) {
-    throw new Error(`Missing native binary at ${binPath}`);
-  }
   if (!existsSync(frontDistSrc)) {
     throw new Error(`Missing front/dist at ${frontDistSrc}`);
   }
@@ -678,7 +1038,12 @@ export async function startNativePersistentDemoStack(opts: {
   }).trim();
   chmodSync(canonicalRoot, 0o700);
 
-  const tenantId = opts.tenantId ?? "entreprise-a-demo";
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const tenantId = opts.enableAifmMode2
+    ? opts.tenantId && uuidRe.test(opts.tenantId)
+      ? opts.tenantId
+      : "00000001-0000-4000-8000-000000000031"
+    : opts.tenantId ?? "entreprise-a-demo";
   const installDir = join(canonicalRoot, "install");
   const psDir = join(canonicalRoot, "persistent-sessions");
   const policyCopy = join(canonicalRoot, "policy.json");
@@ -686,7 +1051,46 @@ export async function startNativePersistentDemoStack(opts: {
 
   mkdirSync(psDir, { mode: 0o700 });
   chmodSync(psDir, 0o700);
-  copyFileSync(policySrc, policyCopy);
+  if (opts.enableAifmMode2) {
+    // Strict Mode 2 AIFM privilege ceiling policy (matches Policy::default_aifm())
+    writeFileSync(
+      policyCopy,
+      JSON.stringify(
+        {
+          allowed_argv: [
+            ["/usr/bin/id"],
+            ["/bin/pwd"],
+            ["/bin/echo", "sandbox-ok"],
+            ["/usr/bin/printf", "sandbox-ok\\n"],
+          ],
+          denied_executables: [
+            "sh",
+            "bash",
+            "rm",
+            "dd",
+            "mkfs",
+            "mount",
+            "umount",
+            "sudo",
+            "su",
+            "docker",
+            "podman",
+            "nsenter",
+            "unshare",
+            "curl",
+            "wget",
+            "reboot",
+            "shutdown",
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+  } else {
+    copyFileSync(policySrc, policyCopy);
+  }
   chmodSync(policyCopy, 0o600);
   cpSync(frontDistSrc, frontCopy, { recursive: true });
 
@@ -714,6 +1118,305 @@ export async function startNativePersistentDemoStack(opts: {
     initial_operator: { credential_file: string };
   };
   const adminToken = readFileSync(initDoc.initial_operator.credential_file, "utf8").trim();
+
+  // Optional GuardPort v1.1 config (`--guard-v1-config`)
+  let guardV1ConfigFile: string | null = null;
+  let guardV1Client: GuardV1Client | undefined;
+  if (opts.enableGuardV1) {
+    const secretsDir = join(canonicalRoot, "guard-secrets");
+    mkdirSync(secretsDir, { mode: 0o700 });
+    chmodSync(secretsDir, 0o700);
+    const hmacKey = crypto.randomBytes(32).toString("hex");
+    const runnerToken = `demo-runner-${crypto.randomBytes(20).toString("hex")}`;
+    const viewerToken = `demo-viewer-${crypto.randomBytes(20).toString("hex")}`;
+    const hmacFile = join(secretsDir, "hmac.key");
+    const runnerFile = join(secretsDir, "runner.token");
+    const viewerFile = join(secretsDir, "viewer.token");
+    writeFileSync(hmacFile, hmacKey, "utf8");
+    writeFileSync(runnerFile, runnerToken, "utf8");
+    writeFileSync(viewerFile, viewerToken, "utf8");
+    chmodSync(hmacFile, 0o600);
+    chmodSync(runnerFile, 0o600);
+    chmodSync(viewerFile, 0o600);
+
+    guardV1ConfigFile = join(canonicalRoot, "guard-v1.json");
+    writeFileSync(
+      guardV1ConfigFile,
+      JSON.stringify(
+        {
+          path_prefix: null,
+          default_tenant: {
+            rules: {
+              policy_revision: 1,
+              profile: "strict",
+              allowed_workspace_roots: ["/workspace"],
+              allowed_connectors: [],
+              denied_connectors: [],
+              allowed_egress_hosts: [],
+              denied_egress_hosts: [],
+              allowed_model_providers: [],
+              model_local_only: false,
+              default_allow_ttl_ms: 60000,
+              default_approval_ttl_ms: 300000,
+              default_server_budget_ms: 1800,
+              jev_max_timeout_ms: 4500,
+              jev_fail_mode: "unavailable",
+              max_requests_per_second: 200,
+              external_admin_url: null,
+            },
+          },
+          tenants: {
+            [tenantId]: {
+              hmac_key_file: hmacFile,
+              hmac_key_id: "demo-m31-k1",
+              require_local_human_approval: true,
+              runner_token_file: runnerFile,
+              viewer_token_file: viewerFile,
+              mtls_allowed_identities: [],
+              rules: {
+                policy_revision: 1,
+                profile: "strict",
+                allowed_workspace_roots: ["/workspace"],
+                allowed_connectors: [],
+                allowed_egress_hosts: [],
+                allowed_model_providers: [],
+              },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    chmodSync(guardV1ConfigFile, 0o600);
+
+    const gwBase = `http://127.0.0.1:${opts.gatewayPort}`;
+    guardV1Client = {
+      runnerToken,
+      viewerToken,
+      evaluate: async (payload, profile = "unleash.guard_mapping.approval_v1") => {
+        const res = await fetch(`${gwBase}/v1/evaluate`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${runnerToken}`,
+            "Content-Type": "application/json",
+            "x-unleash-guard-contract": "unleash.guard.v1.1",
+            "x-unleash-guard-mapping-profile": profile,
+          },
+          body: JSON.stringify(payload),
+        });
+        const body = (await res.json()) as {
+          decision: string;
+          evaluation_id: string;
+          reason_code: string;
+          reason_message: string;
+          constraints?: Array<{ constraint_id: string; kind: string; parameters: Record<string, string> }>;
+        };
+        return { status: res.status, body };
+      },
+      revoke: async (payload) => {
+        const res = await fetch(`${gwBase}/v1/revocations`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${runnerToken}`,
+            "Content-Type": "application/json",
+            "x-unleash-guard-contract": "unleash.guard.v1.1",
+          },
+          body: JSON.stringify(payload),
+        });
+        const body = (await res.json()) as Record<string, unknown>;
+        return { status: res.status, body };
+      },
+    };
+  }
+
+  // Optional Mode 2 AIFM (`--aifm-config`) with real loopback HTTPS K8s server + real Podman persistent workspace backend!
+  let aifmConfigFile: string | null = null;
+  let aifmClient: AifmMode2Client | undefined;
+  let mockK8s: Awaited<ReturnType<typeof startLoopbackMockK8sServer>> | null = null;
+  let podmanWsNet: string | null = null;
+  let podmanWsImageTag: string | null = null;
+  let podmanWsImage: string | null = null;
+  const podmanBin = existsSync("/opt/podman/bin/podman") ? "/opt/podman/bin/podman" : "podman";
+
+  if (opts.enableAifmMode2) {
+    const aifmDir = join(canonicalRoot, "aifm-state");
+    const aifmSecrets = join(canonicalRoot, "aifm-secrets");
+    const k8sCertDir = join(canonicalRoot, "k8s-pki");
+    const wsKeyDir = join(canonicalRoot, "ws-keys");
+    for (const d of [aifmDir, aifmSecrets, k8sCertDir, wsKeyDir]) {
+      mkdirSync(d, { mode: 0o700 });
+      chmodSync(d, 0o700);
+    }
+
+    const installationId = "00000002-0000-4000-8000-000000000031";
+    const k8sBearer = `k8s-demo-${crypto.randomBytes(16).toString("hex")}`;
+    const k8sTokenFile = join(aifmSecrets, "k8s.token");
+    writeFileSync(k8sTokenFile, k8sBearer, "utf8");
+    chmodSync(k8sTokenFile, 0o600);
+
+    mockK8s = await startLoopbackMockK8sServer(k8sCertDir, k8sBearer, "aifm-missions");
+
+    const opToken = `aifm-op-${crypto.randomBytes(20).toString("hex")}`;
+    const readToken = `aifm-read-${crypto.randomBytes(20).toString("hex")}`;
+    const opTokFile = join(aifmSecrets, "aifm-op.token");
+    const readTokFile = join(aifmSecrets, "aifm-read.token");
+    writeFileSync(opTokFile, opToken, "utf8");
+    writeFileSync(readTokFile, readToken, "utf8");
+    chmodSync(opTokFile, 0o600);
+    chmodSync(readTokFile, 0o600);
+
+    // Create a real --internal Podman network & tiny alpine-based sleep-infinity workspace image
+    const suffix = crypto.randomBytes(4).toString("hex");
+    podmanWsNet = `aig-m31-ws-${suffix}`;
+    execFileSync(podmanBin, ["network", "create", "--internal", podmanWsNet], { stdio: "pipe" });
+
+    podmanWsImageTag = `localhost/aig-unleash-ws-demo:${suffix}`;
+    const wsBuildDir = join(canonicalRoot, "ws-image");
+    mkdirSync(wsBuildDir, { mode: 0o700 });
+    writeFileSync(
+      join(wsBuildDir, "Containerfile"),
+      'FROM docker.io/library/alpine:3.21\nUSER 1000:1000\nWORKDIR /workspace\nCMD ["sleep", "infinity"]\n',
+      "utf8",
+    );
+    execFileSync(podmanBin, ["build", "-q", "-t", podmanWsImageTag, wsBuildDir], { stdio: "pipe" });
+    const rawDigest = execFileSync(podmanBin, ["inspect", "--format", "{{.Digest}}", podmanWsImageTag], {
+      encoding: "utf8",
+    }).trim();
+    const imageDigest = rawDigest.startsWith("sha256:") ? rawDigest : `sha256:${rawDigest}`;
+    podmanWsImage = `localhost/aig-unleash-ws-demo@${imageDigest}`;
+
+    aifmConfigFile = join(canonicalRoot, "aifm-config.json");
+    writeFileSync(
+      aifmConfigFile,
+      JSON.stringify(
+        {
+          schema_version: "ai-guard.aifm-config.v1",
+          tenant_id: tenantId,
+          installation_id: installationId,
+          state_dir: aifmDir,
+          max_active_missions: 8,
+          policy_freshness_window_seconds: 30,
+          watched_policy_file: policyCopy,
+          credentials: [
+            {
+              credential_id: "aifm-read-m31",
+              principal_id: "00000011-0000-4000-8000-000000000031",
+              tenant_id: tenantId,
+              installation_id: installationId,
+              role: "read",
+              token_file: readTokFile,
+            },
+            {
+              credential_id: "aifm-op-m31",
+              principal_id: "00000013-0000-4000-8000-000000000031",
+              tenant_id: tenantId,
+              installation_id: installationId,
+              role: "mission_operator",
+              token_file: opTokFile,
+            },
+          ],
+          kubernetes: {
+            cluster_id: "cluster-aifm-m31-local",
+            authority: {
+              version: 1,
+              authority_id: "00000003-0000-4000-8000-000000000031",
+              endpoint: mockK8s.endpoint,
+              cluster_namespace_uid: "11111111-1111-4111-8111-111111111111",
+              namespace: "aifm-missions",
+              namespace_uid: "22222222-2222-4222-8222-222222222222",
+              trust_sha256: mockK8s.trustSha256,
+            },
+            ca_file: mockK8s.caFile,
+            bearer_token_file: k8sTokenFile,
+            worker_service_account: "unleash-worker",
+            workload_issuer: "https://issuer.cluster.local.invalid",
+            projected_token_audience: "aifm-c12",
+            projected_token_expiration_seconds: 600,
+            gvisor_runtime_class_name: "gvisor",
+            gvisor_runtime_class_handler: "runsc",
+            worker_mtls_secret_name: "unleash-worker-mtls",
+            allowed_images: [
+              {
+                image_digest: imageDigest,
+                image_ref: podmanWsImage,
+              },
+            ],
+          },
+          warm_pool: {
+            schema_version: "ai-guard.warm-pool-config.v1",
+            enabled: true,
+            max_virgin_pods: 4,
+            virgin_pod_ttl_ms: 300000,
+            target_admission_latency_ms: 3000,
+          },
+          egress_policy: {
+            c12_control_endpoint: {
+              host: "aifm-c12.ovpt-aifm.svc.cluster.local",
+              port: 8443,
+              require_mtls: true,
+              pinned_ca_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              allowed_channels: [
+                "bootstrap",
+                "acknowledge",
+                "claim_start",
+                "llm_relay_c14",
+                "artifacts_c07",
+                "events",
+                "checkpoint",
+                "resume_context",
+              ],
+              zero_llm_keys_in_worker: true,
+              pinned_ips: [],
+            },
+            allow_http_port_80: false,
+            max_redirect_hops: 5,
+            max_browser_permit_ttl_seconds: 3600,
+          },
+          ui_proxy_origin: `http://127.0.0.1:${opts.dashboardPort}`,
+          persistent_workspaces: {
+            kind: "docker",
+            program: podmanBin,
+            internal_network: podmanWsNet,
+            key_dir: wsKeyDir,
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    chmodSync(aifmConfigFile, 0o600);
+
+    const gwBase = `http://127.0.0.1:${opts.gatewayPort}`;
+    aifmClient = {
+      installationId,
+      tenantId,
+      opToken,
+      readToken,
+      imageDigest,
+      imageRef: podmanWsImage,
+      internalNetwork: podmanWsNet,
+      k8sStats: () => mockK8s!.stats(),
+      apiJson: async <T = Record<string, unknown>>(
+        path: string,
+        reqOpts?: { method?: string; token?: string; body?: unknown },
+      ) => {
+        const res = await fetch(`${gwBase}${path}`, {
+          method: reqOpts?.method ?? "GET",
+          headers: {
+            Authorization: `Bearer ${reqOpts?.token ?? opToken}`,
+            ...(reqOpts?.body !== undefined ? { "Content-Type": "application/json" } : {}),
+          },
+          body: reqOpts?.body !== undefined ? JSON.stringify(reqOpts.body) : undefined,
+        });
+        const text = await res.text();
+        const parsed = (text ? JSON.parse(text) : {}) as T;
+        return { status: res.status, body: parsed };
+      },
+    };
+  }
 
   // Optional real OpenAI key file (0600 on APFS, deleted on stop)
   let openaiKeyFile: string | null = null;
@@ -766,6 +1469,12 @@ export async function startNativePersistentDemoStack(opts: {
       "--deployment-mode",
       "enterprise",
     ];
+    if (guardV1ConfigFile) {
+      gwArgs.push("--guard-v1-config", guardV1ConfigFile);
+    }
+    if (aifmConfigFile) {
+      gwArgs.push("--aifm-config", aifmConfigFile);
+    }
     if (openaiKeyFile) {
       gwArgs.push(
         "--ai-assistant-url",
@@ -776,8 +1485,18 @@ export async function startNativePersistentDemoStack(opts: {
         openaiKeyFile,
       );
     }
-    gwProc = spawn(binPath, gwArgs, { env: childEnv, stdio: "ignore" });
-    await waitHealthz(`http://127.0.0.1:${opts.gatewayPort}/healthz`);
+    let gwErr = "";
+    gwProc = spawn(binPath, gwArgs, { env: childEnv, stdio: ["ignore", "ignore", "pipe"] });
+    gwProc.stderr?.on("data", (chunk) => {
+      if (gwErr.length < 4096) gwErr += String(chunk);
+    });
+    try {
+      await waitHealthz(`http://127.0.0.1:${opts.gatewayPort}/healthz`);
+    } catch (err) {
+      throw new Error(
+        `Gateway failed to start on :${opts.gatewayPort} (${err instanceof Error ? err.message : String(err)}): ${gwErr.slice(0, 1200)}`,
+      );
+    }
   };
 
   await launchGateway();
@@ -822,6 +1541,8 @@ export async function startNativePersistentDemoStack(opts: {
     gatewayUrl: `http://127.0.0.1:${opts.gatewayPort}`,
     adminToken,
     tenantId,
+    guardV1: guardV1Client,
+    aifm: aifmClient,
     restartGateway: async () => {
       await killProc(gwProc);
       gwProc = null;
@@ -830,18 +1551,29 @@ export async function startNativePersistentDemoStack(opts: {
     stop: async () => {
       await killProc(dashProc);
       await killProc(gwProc);
+      if (mockK8s) {
+        await mockK8s.close().catch(() => {});
+      }
       try {
-        // Clean up any leftover demo containers in podman
-        const names = execFileSync(
-          "/opt/podman/bin/podman",
-          ["ps", "-a", "--filter", "name=aig-ps-", "--format", "{{.Names}}"],
-          { encoding: "utf8" },
-        )
-          .split(/\r?\n/)
-          .map((s) => s.trim())
-          .filter(Boolean);
-        for (const n of names) {
-          execFileSync("/opt/podman/bin/podman", ["rm", "-f", n], { stdio: "ignore" });
+        // Clean up any leftover demo containers (both persistent sessions and persistent workspaces)
+        for (const filter of ["name=aig-ps-", "label=aiguard.managed=persistent-unleash-ui"]) {
+          const names = execFileSync(
+            podmanBin,
+            ["ps", "-a", "--filter", filter, "--format", "{{.Names}}"],
+            { encoding: "utf8" },
+          )
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+          for (const n of names) {
+            execFileSync(podmanBin, ["rm", "-f", n], { stdio: "ignore" });
+          }
+        }
+        if (podmanWsNet) {
+          execFileSync(podmanBin, ["network", "rm", "-f", podmanWsNet], { stdio: "ignore" });
+        }
+        if (podmanWsImageTag) {
+          execFileSync(podmanBin, ["rmi", "-f", podmanWsImageTag], { stdio: "ignore" });
         }
       } catch {
         // best-effort cleanup

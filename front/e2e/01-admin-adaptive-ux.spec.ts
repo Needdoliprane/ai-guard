@@ -18,9 +18,15 @@ test.describe("Admin Adaptive UX 2026 (live stack, zero mocks)", () => {
     const watchdog = await attachPageWatchdog(page);
 
     try {
-      // 0. LoginView: verify local-token collapsible toggle & password input stay hidden/clean when unused
+      // 0. LoginView: verify language/theme toggles and local-token collapsible toggle
       await page.goto(LIVE_BASE_URL, { waitUntil: "domcontentloaded" });
       await expect(page.getByTestId("login-sso-btn")).toBeVisible({ timeout: 15_000 });
+      await page.getByTestId("login-lang-toggle").click();
+      await expect(page.locator("html")).toHaveAttribute("lang", "en");
+      await page.getByTestId("login-lang-toggle").click();
+      await expect(page.locator("html")).toHaveAttribute("lang", "fr");
+      await page.getByTestId("login-theme-toggle").click();
+      await page.getByTestId("login-theme-toggle").click();
       const localToggle = page.getByTestId("login-local-toggle");
       if (await localToggle.isVisible().catch(() => false)) {
         await localToggle.click();
@@ -81,10 +87,11 @@ test.describe("Admin Adaptive UX 2026 (live stack, zero mocks)", () => {
       await page.keyboard.press("Escape");
       await expect(page.getByTestId("health-diagnostic-dialog")).toBeHidden();
 
-      // 3. Period filter buttons on Overview
+      // 3. Period filter buttons on Overview + explicit Refresh CTA
       await page.getByTestId("overview-period-7d").click();
       await expect(page.getByTestId("overview-period-7d")).toHaveAttribute("aria-pressed", "true");
       await page.getByTestId("overview-period-24h").click();
+      await page.getByTestId("nav-refresh-btn").click();
 
       // 4. 1-Click Action Simulator (including action-kind Combobox) + Opt-in Safe AI Explain (zero silent auto-apply!)
       await page.getByTestId("open-action-simulator").click();
@@ -138,16 +145,28 @@ test.describe("Admin Adaptive UX 2026 (live stack, zero mocks)", () => {
 
       // 5. Administration dropdown -> Flotte (Supervision), Utilisateurs, Quotas, Paramètres (with on-demand audit integrity check!)
       const useAdminDropdown = capsJson.deployment_mode === "local_compose" && !capsJson.features.kubernetes_enabled;
+      const exerciseSupervision = async () => {
+        await expect(page.getByTestId("supervision-view")).toBeVisible();
+        await page.getByTestId("supervision-search-input").fill("worker");
+        await page.getByTestId("supervision-search-input").fill("");
+        for (const tabId of ["supervision-tab-brokers", "supervision-tab-resources", "supervision-tab-workers"]) {
+          const tabBtn = page.getByTestId(tabId);
+          if (await tabBtn.isVisible().catch(() => false)) {
+            await tabBtn.click();
+          }
+        }
+        const gotoSessions = page.getByTestId("supervision-goto-sessions");
+        if (await gotoSessions.isVisible().catch(() => false)) {
+          await gotoSessions.click();
+          await expect(page.getByTestId("sessions-view")).toBeVisible();
+        }
+      };
       if (useAdminDropdown) {
         await page.getByTestId("nav-admin-menu").click();
         const supItem = page.getByTestId("nav-admin-supervision");
         if (await supItem.isVisible().catch(() => false)) {
           await supItem.click();
-          await expect(page.getByTestId("supervision-view")).toBeVisible();
-          const workersTab = page.getByTestId("supervision-tab-workers");
-          if (await workersTab.isVisible().catch(() => false)) {
-            await workersTab.click();
-          }
+          await exerciseSupervision();
         } else {
           await page.keyboard.press("Escape");
         }
@@ -155,11 +174,7 @@ test.describe("Admin Adaptive UX 2026 (live stack, zero mocks)", () => {
         const supTab = page.getByTestId("nav-supervision");
         if (await supTab.isVisible().catch(() => false)) {
           await supTab.click();
-          await expect(page.getByTestId("supervision-view")).toBeVisible();
-          const workersTab = page.getByTestId("supervision-tab-workers");
-          if (await workersTab.isVisible().catch(() => false)) {
-            await workersTab.click();
-          }
+          await exerciseSupervision();
         }
       }
 
@@ -172,6 +187,17 @@ test.describe("Admin Adaptive UX 2026 (live stack, zero mocks)", () => {
       await expect(page.getByTestId("users-view")).toBeVisible();
       await page.getByTestId("users-search-input").fill("admin");
       await page.getByTestId("users-search-input").fill("");
+      await page.getByTestId("users-filter-active").click();
+      await expect(page.getByTestId("users-filter-active")).toHaveAttribute("aria-pressed", "true");
+      await page.getByTestId("users-filter-inactive").click();
+      await expect(page.getByTestId("users-filter-inactive")).toHaveAttribute("aria-pressed", "true");
+      await page.getByTestId("users-filter-all").click();
+      await expect(page.getByTestId("users-filter-all")).toHaveAttribute("aria-pressed", "true");
+      const editMemberBtn = page.getByTestId("users-edit-btn").first();
+      if (await editMemberBtn.isVisible().catch(() => false)) {
+        await editMemberBtn.click();
+        await page.keyboard.press("Escape");
+      }
 
       if (useAdminDropdown) {
         await page.getByTestId("nav-admin-menu").click();

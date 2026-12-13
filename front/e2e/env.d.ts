@@ -12,7 +12,32 @@ declare const process: {
 
 declare class Buffer extends Uint8Array {
   static concat(list: readonly Uint8Array[]): Buffer;
-  toString(encoding?: "utf8"): string;
+  static from(data: Uint8Array | string, encoding?: "utf8"): Buffer;
+  static byteLength(data: string | Uint8Array, encoding?: "utf8"): number;
+  toString(encoding?: "utf8" | "hex" | "base64"): string;
+}
+
+declare module "node:crypto" {
+  export interface Hash {
+    update(data: string | Uint8Array, inputEncoding?: "utf8"): Hash;
+    digest(encoding: "hex" | "base64"): string;
+  }
+  export class X509Certificate {
+    constructor(buffer: string | Uint8Array);
+    readonly publicKey: {
+      export(options: { type: "spki"; format: "der" }): Buffer;
+    };
+  }
+  export function createHash(algorithm: string): Hash;
+  export function randomBytes(size: number): Buffer;
+  export function randomUUID(): string;
+  const cryptoDefault: {
+    X509Certificate: typeof X509Certificate;
+    createHash: typeof createHash;
+    randomBytes: typeof randomBytes;
+    randomUUID: typeof randomUUID;
+  };
+  export default cryptoDefault;
 }
 
 declare module "node:fs" {
@@ -24,6 +49,7 @@ declare module "node:fs" {
   export function mkdtempSync(prefix: string): string;
   export function readdirSync(path: string): string[];
   export function readFileSync(path: string, encoding: "utf8"): string;
+  export function readFileSync(path: string): Buffer;
   export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
   export function writeFileSync(path: string, data: string, encoding?: "utf8"): void;
 }
@@ -41,23 +67,26 @@ declare module "node:path" {
 declare module "node:child_process" {
   export interface ChildProcess {
     exitCode: number | null;
+    stderr?: {
+      on(event: "data", listener: (chunk: Buffer | string) => void): void;
+    } | null;
     kill(signal?: string): boolean;
     once(event: "exit", listener: () => void): this;
   }
   export function execFileSync(
     file: string,
     args: readonly string[],
-    options?: { encoding: "utf8"; timeout?: number; stdio?: string },
+    options?: { encoding: "utf8"; input?: string; timeout?: number; stdio?: string | readonly string[] },
   ): string;
   export function execFileSync(
     file: string,
     args: readonly string[],
-    options?: { stdio?: string; timeout?: number },
+    options?: { input?: string; stdio?: string | readonly string[]; timeout?: number },
   ): Buffer;
   export function spawn(
     command: string,
     args: readonly string[],
-    options?: { env?: NodeJS.ProcessEnv; stdio?: string },
+    options?: { env?: NodeJS.ProcessEnv; stdio?: string | readonly string[] },
   ): ChildProcess;
 }
 
@@ -69,9 +98,15 @@ declare module "node:http" {
   }
   export interface IncomingMessage {
     statusCode?: number;
+    method?: string;
+    url?: string;
     headers: IncomingHttpHeaders;
     on(event: "data", listener: (chunk: Buffer) => void): this;
     on(event: "end", listener: () => void): this;
+  }
+  export interface ServerResponse {
+    writeHead(statusCode: number, headers?: Record<string, string | number>): this;
+    end(data?: string | Uint8Array): this;
   }
   export interface ClientRequest {
     on(event: "error", listener: (err: Error) => void): this;
@@ -94,14 +129,24 @@ declare module "node:http" {
 }
 
 declare module "node:https" {
-  import type { ClientRequest, IncomingMessage, RequestOptions } from "node:http";
+  import type { ClientRequest, IncomingMessage, RequestOptions, ServerResponse } from "node:http";
   export interface HttpsRequestOptions extends RequestOptions {
     rejectUnauthorized?: boolean;
+  }
+  export interface HttpsServer {
+    once(event: "error", listener: (err: Error) => void): this;
+    listen(port: number, host: string, callback?: () => void): this;
+    address(): string | { address: string; port: number } | null;
+    close(callback?: () => void): this;
   }
   export function request(
     options: HttpsRequestOptions,
     callback: (res: IncomingMessage) => void,
   ): ClientRequest;
-  const httpsDefault: { request: typeof request };
+  export function createServer(
+    options: { key: Buffer | string; cert: Buffer | string },
+    requestListener: (req: IncomingMessage, res: ServerResponse) => void,
+  ): HttpsServer;
+  const httpsDefault: { request: typeof request; createServer: typeof createServer };
   export default httpsDefault;
 }
