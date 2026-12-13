@@ -1243,11 +1243,8 @@ impl AifmService {
         else {
             return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
         };
-        if !record.state.can_start() {
-            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
-        }
         let now = self.clock.now_unix();
-        if now >= record.expires_at {
+        if !record.can_start_at(now) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
         let backend = self.require_persistent_workspace_backend()?;
@@ -1268,7 +1265,7 @@ impl AifmService {
             workspace_id,
             &endpoint,
             &identity.credential_id,
-            now,
+            || self.clock.now_unix(),
         ) {
             Ok(updated) => Ok(updated),
             Err(err) => {

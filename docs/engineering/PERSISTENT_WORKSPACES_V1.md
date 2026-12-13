@@ -38,6 +38,10 @@ All Mode 2 routes require `AifmAuthenticated` (Bearer + pinned mTLS identity whe
 | `POST /persistent-workspaces/{workspace_id}/kill` | `mission_operator` | `200` | Live Kill-Switch: revoke all UI sessions, cut WS/SSE, destroy workload. Volume deleted ONLY if `remove_volume: true`. |
 | `DELETE /persistent-workspaces/{workspace_id}` | `mission_operator` | `200` | Alias of `/kill` (optional JSON body `{ "remove_volume": true, "reason": "..." }`). |
 
+Start and resume recheck the workspace deadline inside the final write transaction. At or after expiry the service returns `409` and requests cleanup without deleting the volume. It does not publish `RUNNING` or advance the generation. Cleanup still requires runtime confirmation.
+
+Le démarrage et la reprise revérifient l’échéance dans la transaction finale. Dès l’expiration, le service renvoie `409` et demande le nettoyage en conservant le volume. Il ne publie pas `RUNNING` et ne change pas la génération. Le moteur doit encore confirmer le nettoyage.
+
 ### Create Request (`aifm.persistent-workspace.v1`)
 
 This Kubernetes example gives the target service addresses. AI-Guard forwards `relay_url` unchanged as `UNLEASH_C14_RELAY_URL`. AIFM and Unleash must agree on how to build `POST /engine/v1/workspaces/unleash/{workspace_id}/c14-relay` and supply the caller identity. The separate C12 worker-mission route uses a different contract.

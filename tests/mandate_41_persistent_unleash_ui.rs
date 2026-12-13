@@ -639,6 +639,30 @@ fn create_workspace_payload(owner: &str, display: &str, label: &str) -> Value {
 }
 
 #[test]
+fn workspace_start_must_still_be_valid_when_the_runtime_returns() {
+    use agentsandbox::aifm::{PersistentWorkspaceRuntimeKindV1, PersistentWorkspaceStateV1};
+
+    let mut record = workspace_record(PersistentWorkspaceRuntimeKindV1::Kubernetes);
+    for state in [
+        PersistentWorkspaceStateV1::Provisioning,
+        PersistentWorkspaceStateV1::Paused,
+    ] {
+        record.state = state;
+        let clock = ManualClock::new(record.expires_at - 1);
+        assert!(record.can_start_at(clock.now_unix()));
+        clock.advance(1);
+        assert!(
+            !record.can_start_at(clock.now_unix()),
+            "{state:?} at expiry"
+        );
+        clock.advance(1);
+        assert!(!record.can_start_at(clock.now_unix()));
+    }
+    record.state = PersistentWorkspaceStateV1::Killed;
+    assert!(!record.can_start_at(BASE_NOW));
+}
+
+#[test]
 fn same_second_workspace_checkpoints_preserve_both_archives() {
     use agentsandbox::aifm::persistent_workspaces::workspace_checkpoint_target;
 

@@ -4563,7 +4563,7 @@ impl AifmStore {
         workspace_id: Uuid,
         internal_ui_endpoint: &str,
         actor_id: &str,
-        now_unix: i64,
+        now: impl FnOnce() -> i64,
     ) -> Result<PersistentWorkspaceRecordV1, AifmStoreError> {
         let mut conn = self
             .db
@@ -4577,9 +4577,11 @@ impl AifmStore {
         else {
             return Err(AifmStoreError::NotFound);
         };
-        if !record.state.can_start() {
+        // Starting the backend and acquiring the write transaction can both take time.
+        let now_unix = now();
+        if !record.can_start_at(now_unix) {
             return Err(AifmStoreError::Conflict(
-                "workspace cannot be started from its current state".into(),
+                "workspace cannot be started from its current state or is expired".into(),
             ));
         }
         record.generation = record.generation.saturating_add(1);
@@ -5211,7 +5213,7 @@ impl AifmStore {
         else {
             return Err(AifmStoreError::NotFound);
         };
-        if !record.state.can_start() || now_unix >= record.expires_at {
+        if !record.can_start_at(now_unix) {
             return Err(AifmStoreError::Conflict(
                 "persistent workspace cannot be started from its current state or is expired"
                     .into(),
