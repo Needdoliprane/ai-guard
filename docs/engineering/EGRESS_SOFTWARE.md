@@ -2,6 +2,8 @@
 
 [Français](EGRESS_SOFTWARE.fr.md) · [Approved direction and full requirements](EGRESS_CONTROL.md) · [Validation evidence](evidence/2026-11-13/egress-core-protocol/README.md)
 
+For the dashboard, see the [egress view](../../front/src/views/EgressView.tsx) and [human client](../../front/src/human-api.ts). Runtime qualification is tracked separately.
+
 The Rust library now contains `egress` policy, CONNECT parsing and flow-state contracts. They are usable software primitives with targeted tests. They do not expose a proxy listener, a gateway route or a new runtime mode. Existing worker networking remains `none` or explicitly requested `bridge`; bridge traffic is still unmediated. There is no new configuration switch that activates destination filtering.
 
 ## Implemented behavior

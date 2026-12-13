@@ -2,9 +2,13 @@
 
 Dernière revue le 21 novembre 2026 à 16 h 14 CET. Le mainteneur confie à Claude la coordination, l'intégration, la qualification et la publication de la V1. Le relais privé et la commande de prise en main sont dans `~/Library/Application Support/ai-guard-project/handoffs/CLAUDE_V1_2026-11-21.md`. Le plan de livraison décrit les critères de la V1. Les gates et les reçus datés établissent les verdicts. [Plan V1](V1_DELIVERY.md) · [Gates de production](PRODUCTION_READINESS.md)
 
-À chaque transition, consigner le propriétaire, le périmètre, la branche ou le worktree, la preuve observée et la prochaine étape. Préciser la destination et le commit après intégration. Réserver **Clôturé** aux lots dont les ressources de travail intégrées ont été retirées. Ajouter les décisions, transitions et fermetures datées au journal, avec le lot concerné et sa preuve. Corriger un ancien relevé par une entrée datée. [Procédure de cycle de vie](WORKSPACE_LIFECYCLE.md)
+À chaque transition, consigner le propriétaire, le périmètre, la branche ou le worktree, la preuve observée et la prochaine étape. Préciser la destination et le commit après intégration. Réserver **Clôturé** aux lots dont les ressources de travail intégrées ont été retirées. Ajouter les décisions, transitions et fermetures datées au journal, avec le lot concerné et sa preuve. Corriger un ancien relevé par une entrée datée. [Procédure de cycle de vie](WORKSPACE_LIFECYCLE.md) · [Archives de preuves datées](evidence/README.md)
 
 ## Travaux en cours
+
+### 13 décembre 2026 — Mandat 38, revue V1 privée
+
+Codex, session autorisée par Louis pour ce seul mandat, propriétaire du worktree dédié `wt-ai-guard` et de la branche `fix/codex-v3-v1-ai-guard` issue de `origin/dev@c2baab81`. Exception explicite de taille pour cette création, quatre worktrees avant, cinq après. Cible privée `target/`, preuves dans [HANDOFF](../../HANDOFF.md) et livrables du mandat. Rebase sur `bf686860` le 13 décembre 2026. Contrôles unitaires des reçus, pauses, arrêts, échéances, captures, guides et du panneau éphémère. Le journal du mandat précise les simulations des flux et leurs limites. Tampon V1 non accordé. L’annulation côté consommateur AIFM, la continuité d’écriture, les références historiques et les qualifications réelles restent ouvertes. Neon garde intégration, qualification réelle et clôture après dernier usage.
 
 ### 12 décembre 2026 — Mandat 15, Codex V2
 

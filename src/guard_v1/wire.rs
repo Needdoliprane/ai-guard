@@ -674,10 +674,29 @@ pub struct GuardRevocationResponseV1 {
     /// while the revocation was activated in-memory and queued for catch-up
     /// (`AGENTS.md` revocation-under-audit-outage invariant). Omitted when audit
     /// committed durably to preserve strict Unleash closed wire compatibility.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_audit_unavailable"
+    )]
     pub audit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_sha256: Option<String>,
+}
+
+fn deserialize_optional_audit_unavailable<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    if value != "unavailable" {
+        return Err(serde::de::Error::custom(
+            "revocation response field `audit` may only be \"unavailable\" when present",
+        ));
+    }
+    Ok(Some(value))
 }
 
 #[derive(Serialize)]
@@ -701,6 +720,13 @@ struct CanonicalRevocationPayload<'a> {
 
 impl GuardRevocationResponseV1 {
     pub fn canonical_signing_bytes(&self) -> anyhow::Result<Vec<u8>> {
+        if let Some(audit) = self.audit.as_deref()
+            && audit != "unavailable"
+        {
+            anyhow::bail!(
+                "revocation response field `audit` may only be \"unavailable\" when present"
+            );
+        }
         jcs::guard_canonical_bytes(&CanonicalRevocationPayload {
             schema_version: &self.schema_version,
             request_id: &self.request_id,

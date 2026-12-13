@@ -75,7 +75,7 @@ test("the dashboard client reaches the workspace list, pause and kill routes", a
   } finally { client.close(); }
 });
 
-test("workspace action receipts must match the requested workspace and volume choice", async () => {
+test("workspace action receipts must match the workspace, terminal state and volume choice", async () => {
   const id = SAMPLE_WS.workspace_id;
   const other = "44444444-4444-4444-8444-444444444444";
   let receipt = { ...SAMPLE_WS, workspace_id: other, state: "PAUSED" };
@@ -96,6 +96,8 @@ test("workspace action receipts must match the requested workspace and volume ch
     receipt.volume_removed = true;
     await assert.rejects(client.killPersistentWorkspace(id, "finished", false), HumanContractError);
     assert.equal((await client.killPersistentWorkspace(id, "finished", true)).volume_removed, true);
+    receipt.state = "RUNNING";
+    await assert.rejects(client.killPersistentWorkspace(id, "finished", true), HumanContractError);
   } finally { client.close(); }
 });
 

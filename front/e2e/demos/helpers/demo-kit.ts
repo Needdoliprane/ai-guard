@@ -794,6 +794,7 @@ async function startLoopbackMockK8sServer(
     [
       "req",
       "-x509",
+      "-sha256",
       "-newkey",
       "ec",
       "-pkeyopt",
@@ -815,6 +816,7 @@ async function startLoopbackMockK8sServer(
     [
       "req",
       "-new",
+      "-sha256",
       "-newkey",
       "ec",
       "-pkeyopt",
@@ -834,6 +836,7 @@ async function startLoopbackMockK8sServer(
     [
       "x509",
       "-req",
+      "-sha256",
       "-in",
       csrPath,
       "-CA",

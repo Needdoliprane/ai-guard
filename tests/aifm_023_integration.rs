@@ -7709,3 +7709,270 @@ async fn cdx_guard_010_023_024_suspend_unknown_uid_policy_seal_and_permit_api() 
     assert_eq!(page2["items"].as_array().unwrap().len(), 1);
     assert!(page2.get("next_cursor").is_none() || page2["next_cursor"].is_null());
 }
+
+/// HYP-GRD-001 (Couture C2 Annulation AIFM <-> AI-Guard):
+/// Verify the complete `POST /cancel` (`202` fresh / `200` exact replay / `409` divergent / `404`
+/// unknown) -> intermediate `GET` while owned Pod is still `Running` (`state=pod_observed`,
+/// `terminal=false`, `resources_absent=false`, `quota_held=1` — matching AIFM
+/// `AI_GUARD_CANCEL_PENDING`) -> terminal `GET` after Pod disappears (`state=cancelled`,
+/// `terminal=true`, `resources_absent=true`, `cleanup_confirmed=false`, `quota_held=1`) ->
+/// `POST /remove` + `GET` (`state=removed`, `resources_absent=true`, `cleanup_confirmed=true`,
+/// `quota_held=0`) lifecycle.
+#[tokio::test]
+async fn hyp_grd_001_cancel_202_get_pending_then_terminal_remove_quota_and_replay() {
+    let h = TestHarness::new(1, true).await;
+    let pol = h.observe_policy().await;
+
+    let op1 = Uuid::new_v4();
+    let req1 = h.mission_request(
+        op1,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        &pol.content_sha256,
+        pol.policy_generation,
+        "bootstrap-abc-v1",
+        BASE_NOW + 600,
+    );
+    let (st_submit, submit_val) = h
+        .call(
+            Method::POST,
+            &format!(
+                "/api/v1/installations/{}/mission-operations",
+                h.installation_id
+            ),
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&req1).unwrap()),
+        )
+        .await;
+    assert_eq!(st_submit, StatusCode::ACCEPTED);
+    let submit_obs: MissionObservationV1 = serde_json::from_value(submit_val).unwrap();
+    let job_uid = submit_obs.job_uid.clone().expect("job_uid recorded");
+
+    // Attach a running owned Pod and keep Pods alive after Job DELETE (Background propagation).
+    h.k8s.add_pod(MockK8sPod {
+        name: format!("{}-pod", submit_obs.job_name),
+        namespace: K8S_NAMESPACE.into(),
+        uid: Uuid::new_v4().to_string(),
+        owner_job_name: submit_obs.job_name.clone(),
+        owner_job_uid: job_uid.clone(),
+        owner_controller: true,
+        service_account: WORKER_SA.into(),
+        image: IMAGE_REF.into(),
+        phase: "Running".into(),
+        reason: None,
+        oom_killed: false,
+        exit_code: None,
+        started_at: Some("2026-12-03T06:00:01Z".into()),
+    });
+    h.k8s.state.lock().unwrap().delete_removes_pods = false;
+
+    // Observe running Pod so initial state is `pod_observed` with 1 held quota slot.
+    let (st_obs0, obs0_val) = h
+        .call(
+            Method::GET,
+            &format!(
+                "/api/v1/installations/{}/mission-operations/{op1}",
+                h.installation_id
+            ),
+            Some(&h.read_token),
+            None,
+        )
+        .await;
+    assert_eq!(st_obs0, StatusCode::OK);
+    let obs0: MissionObservationV1 = serde_json::from_value(obs0_val).unwrap();
+    assert_eq!(obs0.state, MissionOperationStateV1::PodObserved);
+    assert!(obs0.accepted);
+    assert_eq!(
+        h.aifm_service
+            .store()
+            .active_quota_count(h.installation_id, h.tenant_id)
+            .unwrap(),
+        1
+    );
+
+    // 1. Fresh POST /cancel -> 202 Accepted (`state=accepted`, `accepted=false`), Job deleted
+    //    (Background propagation) while owned Pod STILL lingers in Running phase!
+    let cancel_req = MissionMutationRequestV1 {
+        schema_version: MISSION_CANCEL_REQUEST_V1.into(),
+        request_id: Uuid::new_v4(),
+        expected_generation: 1,
+        job_uid: Some(job_uid.clone()),
+        pod_uid: None,
+        reason: Some("aifm_c2_cancel_probe".into()),
+    };
+    let cancel_uri = format!(
+        "/api/v1/installations/{}/mission-operations/{op1}/cancel",
+        h.installation_id
+    );
+    let (st_cancel, cancel_val) = h
+        .call(
+            Method::POST,
+            &cancel_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&cancel_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_cancel, StatusCode::ACCEPTED);
+    let cancel_ack: MissionObservationV1 = serde_json::from_value(cancel_val).unwrap();
+    assert_eq!(cancel_ack.operation_id, op1);
+    assert_eq!(cancel_ack.installation_id, h.installation_id);
+    assert_eq!(cancel_ack.generation, 1);
+    assert_eq!(cancel_ack.state, MissionOperationStateV1::Accepted);
+    assert!(!cancel_ack.accepted);
+    assert_eq!(
+        h.aifm_service
+            .store()
+            .active_quota_count(h.installation_id, h.tenant_id)
+            .unwrap(),
+        1
+    );
+
+    // 2. Exact replay POST /cancel (same request_id) -> 200 OK with same `state=accepted`, `accepted=false`.
+    let (st_replay, replay_val) = h
+        .call(
+            Method::POST,
+            &cancel_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&cancel_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_replay, StatusCode::OK);
+    let replay_ack: MissionObservationV1 = serde_json::from_value(replay_val).unwrap();
+    assert_eq!(replay_ack.state, MissionOperationStateV1::Accepted);
+    assert!(!replay_ack.accepted);
+
+    // 3. Discordant replay (same request_id, different reason) -> 409 CONFLICT; unknown op -> 404.
+    let mut discordant_req = cancel_req.clone();
+    discordant_req.reason = Some("divergent_reason".into());
+    let (st_conflict, _) = h
+        .call(
+            Method::POST,
+            &cancel_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&discordant_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_conflict, StatusCode::CONFLICT);
+    let (st_unknown, _) = h
+        .call(
+            Method::POST,
+            &format!(
+                "/api/v1/installations/{}/mission-operations/{}/cancel",
+                h.installation_id,
+                Uuid::new_v4()
+            ),
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&cancel_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_unknown, StatusCode::NOT_FOUND);
+
+    // 4. Intermediate GET while Job is gone (Background delete) but owned Pod is STILL Running:
+    //    MUST report non-terminal `pod_observed` (`terminal=false`, `resources_absent=false`,
+    //    `cleanup_confirmed=false`, `quota_held=1`) so AIFM receives `AI_GUARD_CANCEL_PENDING`
+    //    instead of premature `cancelled`!
+    h.clock.advance(3);
+    let (st_pending, pending_val) = h
+        .call(
+            Method::GET,
+            &format!(
+                "/api/v1/installations/{}/mission-operations/{op1}",
+                h.installation_id
+            ),
+            Some(&h.read_token),
+            None,
+        )
+        .await;
+    assert_eq!(st_pending, StatusCode::OK);
+    let pending: MissionObservationV1 = serde_json::from_value(pending_val).unwrap();
+    assert_eq!(pending.state, MissionOperationStateV1::PodObserved);
+    assert!(!pending.accepted);
+    assert!(!pending.terminal);
+    assert!(!pending.resources_absent);
+    assert!(!pending.cleanup_confirmed);
+    assert_eq!(
+        h.aifm_service
+            .store()
+            .active_quota_count(h.installation_id, h.tenant_id)
+            .unwrap(),
+        1
+    );
+
+    // 5. Once owned Pod disappears -> GET confirms terminal `cancelled` with `resources_absent=true`,
+    //    while quota stays held until `POST /remove` confirms cleanup.
+    h.k8s.clear_pods();
+    h.clock.advance(3);
+    let (st_cancelled, cancelled_val) = h
+        .call(
+            Method::GET,
+            &format!(
+                "/api/v1/installations/{}/mission-operations/{op1}",
+                h.installation_id
+            ),
+            Some(&h.read_token),
+            None,
+        )
+        .await;
+    assert_eq!(st_cancelled, StatusCode::OK);
+    let cancelled: MissionObservationV1 = serde_json::from_value(cancelled_val).unwrap();
+    assert_eq!(cancelled.state, MissionOperationStateV1::Cancelled);
+    assert!(!cancelled.accepted);
+    assert!(cancelled.terminal);
+    assert!(cancelled.resources_absent);
+    assert!(!cancelled.cleanup_confirmed);
+    assert_eq!(
+        h.aifm_service
+            .store()
+            .active_quota_count(h.installation_id, h.tenant_id)
+            .unwrap(),
+        1
+    );
+
+    // 6. POST /remove + GET confirms `removed` + `resources_absent=true` + `cleanup_confirmed=true`
+    //    and releases quota (`quota_held=0`) ONLY now!
+    let remove_req = MissionMutationRequestV1 {
+        schema_version: MISSION_REMOVE_REQUEST_V1.into(),
+        request_id: Uuid::new_v4(),
+        expected_generation: 1,
+        job_uid: Some(job_uid),
+        pod_uid: None,
+        reason: Some("aifm_c2_remove_probe".into()),
+    };
+    let (st_rm, _) = h
+        .call(
+            Method::POST,
+            &format!(
+                "/api/v1/installations/{}/mission-operations/{op1}/remove",
+                h.installation_id
+            ),
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&remove_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_rm, StatusCode::ACCEPTED);
+    h.clock.advance(3);
+    let (st_removed, removed_val) = h
+        .call(
+            Method::GET,
+            &format!(
+                "/api/v1/installations/{}/mission-operations/{op1}",
+                h.installation_id
+            ),
+            Some(&h.read_token),
+            None,
+        )
+        .await;
+    assert_eq!(st_removed, StatusCode::OK);
+    let removed: MissionObservationV1 = serde_json::from_value(removed_val).unwrap();
+    assert_eq!(removed.state, MissionOperationStateV1::Removed);
+    assert!(removed.terminal);
+    assert!(removed.resources_absent);
+    assert!(removed.cleanup_confirmed);
+    assert_eq!(
+        h.aifm_service
+            .store()
+            .active_quota_count(h.installation_id, h.tenant_id)
+            .unwrap(),
+        0
+    );
+}

@@ -4,6 +4,8 @@ Le produit demandé est complet, local-first et cloud, dans l'architecture valid
 
 ## Sources courantes
 
+13 décembre 2026 · [Mandat 38](../HANDOFF.md), branche privée rebasée sur `bf686860`. Contrôles unitaires des reçus, du cycle de vie des workspaces, des états du panneau éphémère et de la fin des flux du proxy. Les essais sur moteurs et navigateurs réels, l’acceptation et l’intégration relèvent de Neon. Tampon V1 non accordé.
+
 | Information | Source faisant autorité |
 |---|---|
 | Mandat, qualité produit et règles communes | [AGENTS.md](../AGENTS.md), [PROMPT_PRODUCTION.md](../PROMPT_PRODUCTION.md), [HANDOFF.md](../HANDOFF.md) |
@@ -11,6 +13,7 @@ Le produit demandé est complet, local-first et cloud, dans l'architecture valid
 | Architecture imposée | [ARCHITECTURE_CONTRACT.md](engineering/ARCHITECTURE_CONTRACT.md) |
 | Fonctions et écarts du checkout | [CURRENT_STATE.md](engineering/CURRENT_STATE.md) |
 | Commandes exécutées et résultats constatés | [VALIDATION.md](engineering/VALIDATION.md) |
+| Politique de conservation des archives datées (`HYP-GRD-021`) | [evidence/README.md](engineering/evidence/README.md) |
 | Ordre et acceptation des lots | [IMPLEMENTATION_PLAN.md](engineering/IMPLEMENTATION_PLAN.md) |
 | Conditions de qualification et publication | [PRODUCTION_READINESS.md](engineering/PRODUCTION_READINESS.md), [RELEASE_CHECKLIST.md](engineering/RELEASE_CHECKLIST.md) |
 

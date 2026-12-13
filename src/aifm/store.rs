@@ -46,6 +46,8 @@ use std::{
 use uuid::Uuid;
 
 const AIFM_DB_FILENAME: &str = "aifm_control.sqlite";
+mod workspace_updates;
+
 const AIFM_SCHEMA_VERSION: i64 = 2;
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -1627,6 +1629,10 @@ impl AifmStore {
         });
         let effective_quota_held = if !previous.quota_held {
             false
+        } else if !update.quota_held && !(update.resources_absent && update.cleanup_confirmed) {
+            // Invariant HYP-GRD-001: never release held quota without confirmed
+            // resource absence AND cleanup confirmation.
+            true
         } else {
             update.quota_held
         };
@@ -4563,7 +4569,7 @@ impl AifmStore {
         workspace_id: Uuid,
         internal_ui_endpoint: &str,
         actor_id: &str,
-        now_unix: i64,
+        now: impl FnOnce() -> i64,
     ) -> Result<PersistentWorkspaceRecordV1, AifmStoreError> {
         let mut conn = self
             .db
@@ -4577,9 +4583,11 @@ impl AifmStore {
         else {
             return Err(AifmStoreError::NotFound);
         };
-        if !record.state.can_start() {
+        // Starting the backend and acquiring the write transaction can both take time.
+        let now_unix = now();
+        if !record.can_start_at(now_unix) {
             return Err(AifmStoreError::Conflict(
-                "workspace cannot be started from its current state".into(),
+                "workspace cannot be started from its current state or is expired".into(),
             ));
         }
         record.generation = record.generation.saturating_add(1);
@@ -4776,12 +4784,8 @@ impl AifmStore {
         )
         .map_err(|_| AifmStoreError::Unavailable("insert checkpoint row failed".into()))?;
         tx.execute(
-            "UPDATE persistent_workspaces
-             SET latest_checkpoint_sha256 = ?1, latest_checkpoint_bytes = ?2,
-                 storage_bytes_used = MAX(storage_bytes_used, ?2), updated_at = ?3
-             WHERE workspace_id = ?4 AND installation_id = ?5 AND tenant_id = ?6",
+            workspace_updates::CHECKPOINT,
             params![
-                sha256,
                 i64::try_from(size_bytes).unwrap_or(i64::MAX),
                 now_unix,
                 workspace_id.to_string(),
@@ -5211,7 +5215,7 @@ impl AifmStore {
         else {
             return Err(AifmStoreError::NotFound);
         };
-        if !record.state.can_start() || now_unix >= record.expires_at {
+        if !record.can_start_at(now_unix) {
             return Err(AifmStoreError::Conflict(
                 "persistent workspace cannot be started from its current state or is expired"
                     .into(),
@@ -5284,11 +5288,13 @@ impl AifmStore {
             params![now_unix, &ws_str],
         )
         .map_err(|_| AifmStoreError::Unavailable("invalidate ui tickets failed".into()))?;
-        let next_gen = record.generation.saturating_add(1);
+        let next_gen = if record.state == PersistentWorkspaceStateV1::Killed {
+            record.generation
+        } else {
+            record.generation.saturating_add(1)
+        };
         tx.execute(
-            "UPDATE persistent_workspaces
-             SET generation = ?1, internal_ui_endpoint = NULL, updated_at = ?2, kill_reason = ?3
-             WHERE workspace_id = ?4",
+            workspace_updates::REQUEST_KILL,
             params![
                 i64::try_from(next_gen).unwrap_or(1),
                 now_unix,
@@ -5363,12 +5369,15 @@ impl AifmStore {
             params![now_unix, &ws_str],
         )
         .map_err(|_| AifmStoreError::Unavailable("invalidate ui tickets on kill failed".into()))?;
-        record.generation = record.generation.saturating_add(1);
-        record.state = PersistentWorkspaceStateV1::Killed;
-        record.internal_ui_endpoint = None;
-        record.updated_at = now_unix;
-        record.killed_at = Some(now_unix);
-        record.kill_reason = Some(reason.to_owned());
+        // A retry can still remove the volume. Keep the original stop receipt intact.
+        if record.state != PersistentWorkspaceStateV1::Killed {
+            record.generation = record.generation.saturating_add(1);
+            record.state = PersistentWorkspaceStateV1::Killed;
+            record.internal_ui_endpoint = None;
+            record.updated_at = now_unix;
+            record.killed_at = Some(now_unix);
+            record.kill_reason = Some(reason.to_owned());
+        }
         let seq = append_audit_event_tx(
             &tx,
             &self.redactor,
@@ -5387,10 +5396,7 @@ impl AifmStore {
         )
         .map_err(|_| AifmStoreError::Unavailable("append workspace kill audit failed".into()))?;
         tx.execute(
-            "UPDATE persistent_workspaces
-             SET state = ?1, generation = ?2, internal_ui_endpoint = NULL,
-                 updated_at = ?3, killed_at = ?3, kill_reason = ?4
-             WHERE workspace_id = ?5 AND installation_id = ?6 AND tenant_id = ?7",
+            workspace_updates::CONFIRM_KILL,
             params![
                 record.state.as_str(),
                 i64::try_from(record.generation).unwrap_or(i64::MAX),

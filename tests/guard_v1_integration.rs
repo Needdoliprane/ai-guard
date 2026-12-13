@@ -3633,6 +3633,146 @@ async fn cdx_guard_018_schema_and_api_boundary_parity_for_evaluation_id_and_inte
     }
 }
 
+/// HYP-SYS-022 / HYP-SYS-073 (Couture C3 GuardPort):
+/// `schemas/guard-v1-revocation.schema.json` and `GuardRevocationResponseV1` MUST:
+/// - omit `audit` on nominal committed revocations (valid),
+/// - allow optional `"audit": "unavailable"` when durable audit is unavailable AND sign it in HMAC,
+/// - reject `"audit": null`, any other `"audit"` value, and any additional property.
+#[test]
+fn hyp_sys_022_073_revocation_schema_and_hmac_accept_only_optional_audit_unavailable() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let schema_raw =
+        std::fs::read_to_string(manifest_dir.join("schemas/guard-v1-revocation.schema.json"))
+            .expect("revocation schema missing");
+    let schema: Value = serde_json::from_str(&schema_raw).unwrap();
+    let rev_resp_schema = &schema["$defs"]["revocation_response"];
+    assert_eq!(rev_resp_schema["additionalProperties"], json!(false));
+    let required: Vec<&str> = rev_resp_schema["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !required.contains(&"audit"),
+        "`audit` must stay optional (omitted at nominal)"
+    );
+    let props = rev_resp_schema["properties"].as_object().unwrap();
+    assert_eq!(
+        props.get("audit"),
+        Some(&json!({ "const": "unavailable" })),
+        "revocation_response schema must accept ONLY optional `audit: {{ \"const\": \"unavailable\" }}`"
+    );
+
+    // Mini Draft 2020-12 closed-object validator against `$defs.revocation_response`.
+    let validate_against_schema = |candidate: &Value| -> bool {
+        let Some(obj) = candidate.as_object() else {
+            return false;
+        };
+        if !required.iter().all(|req| obj.contains_key(*req)) {
+            return false;
+        }
+        for (k, v) in obj {
+            let Some(prop_schema) = props.get(k) else {
+                return false;
+            };
+            if let Some(expected_const) = prop_schema.get("const")
+                && v != expected_const
+            {
+                return false;
+            }
+        }
+        true
+    };
+
+    let hmac_key = b"test-revocation-hmac-key-0123456789abcdef";
+    let base_nominal = json!({
+        "schema_version": "unleash.guard.v1",
+        "request_id": "0193a8c0-1000-7000-8000-000000000101",
+        "revocation_id": "0193a8c0-1000-7000-8000-000000000102",
+        "remote_ref": "aig-rev-0193a8c0-1000-7000-8000-000000000102",
+        "status": "revoked",
+        "subject_kind": "agent",
+        "subject_key": "agent:0193a8c0-0004-7000-8000-000000000004",
+        "scope": "global",
+        "project_id": null,
+        "reason": "Revocation under audit outage verification",
+        "revision": 42,
+        "revoked_at_ms": 1764860415000_i64,
+        "audit_ref": "audit:tenant-a:seq:108"
+    });
+
+    // 1. Nominal (audit absent): valid in schema + wire DTO + omits `audit` on serialization.
+    assert!(validate_against_schema(&base_nominal));
+    let mut nominal_dto: GuardRevocationResponseV1 =
+        serde_json::from_value(base_nominal.clone()).unwrap();
+    assert!(nominal_dto.audit.is_none());
+    nominal_dto.sign_hmac(hmac_key).unwrap();
+    let nominal_json = serde_json::to_value(&nominal_dto).unwrap();
+    assert!(nominal_json.get("audit").is_none());
+    assert!(validate_against_schema(&nominal_json));
+
+    // 2. Audit outage ("audit": "unavailable"): valid in schema + wire DTO + distinct signed HMAC.
+    let mut unavailable = base_nominal.clone();
+    unavailable["audit"] = json!("unavailable");
+    assert!(validate_against_schema(&unavailable));
+    let mut unavailable_dto: GuardRevocationResponseV1 =
+        serde_json::from_value(unavailable).unwrap();
+    assert_eq!(unavailable_dto.audit.as_deref(), Some("unavailable"));
+    unavailable_dto.sign_hmac(hmac_key).unwrap();
+    assert_ne!(
+        unavailable_dto.signature_sha256, nominal_dto.signature_sha256,
+        "HMAC signature must cover `audit: unavailable`"
+    );
+    let unavailable_json = serde_json::to_value(&unavailable_dto).unwrap();
+    assert_eq!(unavailable_json["audit"], json!("unavailable"));
+    assert!(validate_against_schema(&unavailable_json));
+    // Verify canonical JCS bytes + HMAC match direct JCS calculation.
+    let mut unsigned_unavailable = unavailable_json.clone();
+    unsigned_unavailable
+        .as_object_mut()
+        .unwrap()
+        .remove("signature_sha256");
+    let direct_jcs = jcs::to_jcs_vec(&unsigned_unavailable).unwrap();
+    let direct_sig = jcs::hmac_sha256_hex_with_domain(
+        hmac_key,
+        agentsandbox::guard_v1::DOMAIN_REVOCATION_RESPONSE_V1,
+        &direct_jcs,
+    )
+    .unwrap();
+    assert_eq!(
+        unavailable_dto.signature_sha256.as_deref(),
+        Some(direct_sig.as_str())
+    );
+
+    // 3. "audit": null -> REJECTED by both schema and wire DTO.
+    let mut audit_null = base_nominal.clone();
+    audit_null["audit"] = Value::Null;
+    assert!(!validate_against_schema(&audit_null));
+    assert!(
+        serde_json::from_value::<GuardRevocationResponseV1>(audit_null).is_err(),
+        "`audit: null` must be rejected"
+    );
+
+    // 4. Unknown "audit" value -> REJECTED by both schema and wire DTO.
+    let mut audit_unknown = base_nominal.clone();
+    audit_unknown["audit"] = json!("degraded");
+    assert!(!validate_against_schema(&audit_unknown));
+    assert!(
+        serde_json::from_value::<GuardRevocationResponseV1>(audit_unknown).is_err(),
+        "`audit: degraded` must be rejected"
+    );
+
+    // 5. Additional unknown property -> REJECTED by both schema and wire DTO.
+    let mut extra_prop = base_nominal;
+    extra_prop["unexpected_field"] = json!(true);
+    assert!(!validate_against_schema(&extra_prop));
+    assert!(
+        serde_json::from_value::<GuardRevocationResponseV1>(extra_prop).is_err(),
+        "unknown additional property must be rejected"
+    );
+}
+
 #[path = "guard_v1_integration/http_contract.rs"]
 mod http_contract;
 

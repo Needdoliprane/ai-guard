@@ -639,6 +639,48 @@ fn create_workspace_payload(owner: &str, display: &str, label: &str) -> Value {
 }
 
 #[test]
+fn workspace_start_must_still_be_valid_when_the_runtime_returns() {
+    use agentsandbox::aifm::{PersistentWorkspaceRuntimeKindV1, PersistentWorkspaceStateV1};
+
+    let mut record = workspace_record(PersistentWorkspaceRuntimeKindV1::Kubernetes);
+    for state in [
+        PersistentWorkspaceStateV1::Provisioning,
+        PersistentWorkspaceStateV1::Paused,
+    ] {
+        record.state = state;
+        let clock = ManualClock::new(record.expires_at - 1);
+        assert!(record.can_start_at(clock.now_unix()));
+        clock.advance(1);
+        assert!(
+            !record.can_start_at(clock.now_unix()),
+            "{state:?} at expiry"
+        );
+        clock.advance(1);
+        assert!(!record.can_start_at(clock.now_unix()));
+    }
+    record.state = PersistentWorkspaceStateV1::Killed;
+    assert!(!record.can_start_at(BASE_NOW));
+}
+
+#[test]
+fn workspace_start_cannot_outlive_a_pending_kill_request() {
+    use agentsandbox::aifm::{PersistentWorkspaceRuntimeKindV1, PersistentWorkspaceStateV1};
+
+    let mut record = workspace_record(PersistentWorkspaceRuntimeKindV1::Kubernetes);
+    for state in [
+        PersistentWorkspaceStateV1::Provisioning,
+        PersistentWorkspaceStateV1::Paused,
+    ] {
+        record.state = state;
+        record.kill_reason = None;
+        assert!(record.can_start_at(BASE_NOW));
+        record.kill_reason = Some("operator stop".into());
+        assert!(record.killed_at.is_none());
+        assert!(!record.can_start_at(BASE_NOW), "{state:?} pending stop");
+    }
+}
+
+#[test]
 fn same_second_workspace_checkpoints_preserve_both_archives() {
     use agentsandbox::aifm::persistent_workspaces::workspace_checkpoint_target;
 
@@ -2233,4 +2275,319 @@ async fn cdx_guard_002_003_004_005_config_failure_origin_and_inflight_revocation
     let killed_body: Value = ok_kill.json().await.unwrap();
     assert_eq!(killed_body["state"], "KILLED");
     assert_eq!(killed_body["volume_removed"], true);
+}
+
+/// HYP-GRD-003 / HYP-GRD-033:
+/// Real loopback proxy test with UTF-8 accented display name (`Élodie Préférences`),
+/// simultaneous HTTP + WebSocket + SSE + slow HTTP reader on Workspace A, and an independent
+/// Workspace B running concurrently:
+/// - Pausing Workspace A immediately terminates A's slow HTTP, WS, and SSE streams and rejects
+///   A's Gen #2 cookie while leaving Workspace B's HTTP & WS completely unaffected;
+/// - Resuming Workspace A (Gen #3) keeps Gen #2 cookie rejected while fresh Gen #3 works;
+/// - Killing Workspace A immediately cuts Gen #3 streams while Workspace B remains alive.
+#[tokio::test]
+async fn hyp_grd_003_033_accented_elodie_concurrent_http_ws_sse_slow_reader_and_session_isolation()
+{
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let inst = gw.installation_id;
+
+    // Helper: create + start + issue UI ticket + exchange cookie for a named owner.
+    let create_and_open = |owner: &'static str, display: &'static str, label: &'static str| {
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            let created: Value = client
+                .post(format!(
+                    "{base}/api/v1/installations/{inst}/persistent-workspaces"
+                ))
+                .bearer_auth(AIFM_OP_TOKEN)
+                .json(&create_workspace_payload(owner, display, label))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let ws_id = created["workspace_id"].as_str().unwrap().to_owned();
+            let start = client
+                .post(format!(
+                    "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/start"
+                ))
+                .bearer_auth(AIFM_OP_TOKEN)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(start.status(), StatusCode::OK);
+            let ticket_json: Value = client
+                .post(format!(
+                    "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/ui-ticket"
+                ))
+                .bearer_auth(AIFM_OP_TOKEN)
+                .json(&json!({
+                    "schema_version": PERSISTENT_WORKSPACE_SCHEMA_V1,
+                    "owner_principal_id": owner,
+                    "owner_display_name": display,
+                    "ttl_seconds": 60
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let ticket = ticket_json["ticket"].as_str().unwrap().to_owned();
+            let cookie = open_workspace_ui(&client, &base, &ws_id, &ticket).await;
+            (ws_id, cookie)
+        }
+    };
+
+    let (ws_a, cookie_a_gen2) = create_and_open(
+        "elodie@entreprise-a",
+        "Élodie Préférences",
+        "Workspace Élodie UTF-8",
+    )
+    .await;
+    let (ws_b, cookie_b) =
+        create_and_open("bruno@entreprise-a", "Bruno Martin", "Workspace Bruno").await;
+
+    // 1. Verify UTF-8 accented display name passes signed HMAC verification end-to-end on HTTP.
+    let state_a = client
+        .get(format!("{base}/ui-proxy/workspaces/{ws_a}/api/state"))
+        .header("host", "ws.aiguard.example.test")
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_a_gen2}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(state_a.status(), StatusCode::OK);
+    let state_a_json: Value = state_a.json().await.unwrap();
+    assert_eq!(state_a_json["owner"], "elodie@entreprise-a");
+    assert_eq!(state_a_json["display_name"], "Élodie Préférences");
+    assert_eq!(state_a_json["generation"], 2);
+
+    // 2. Open simultaneous WS + SSE + slow HTTP on Workspace A, AND WS on Workspace B.
+    let (ws_a_status, ws_a_opt) = dial_proxy_websocket(
+        gw.addr,
+        &format!("/ui-proxy/workspaces/{ws_a}/ws"),
+        Some(&cookie_a_gen2),
+    )
+    .await;
+    assert_eq!(ws_a_status, 101);
+    let mut ws_stream_a = ws_a_opt.expect("WS A dial failed");
+    ws_stream_a
+        .send(WsMessage::Text("ping-elodie".into()))
+        .await
+        .unwrap();
+    let reply_a = ws_stream_a.next().await.unwrap().unwrap();
+    assert!(reply_a.to_text().unwrap().contains("ping-elodie"));
+
+    let (ws_b_status, ws_b_opt) = dial_proxy_websocket(
+        gw.addr,
+        &format!("/ui-proxy/workspaces/{ws_b}/ws"),
+        Some(&cookie_b),
+    )
+    .await;
+    assert_eq!(ws_b_status, 101);
+    let mut ws_stream_b = ws_b_opt.expect("WS B dial failed");
+    ws_stream_b
+        .send(WsMessage::Text("ping-bruno-before".into()))
+        .await
+        .unwrap();
+    let reply_b0 = ws_stream_b.next().await.unwrap().unwrap();
+    assert!(reply_b0.to_text().unwrap().contains("ping-bruno-before"));
+
+    let mut sse_resp_a = client
+        .get(format!("{base}/ui-proxy/workspaces/{ws_a}/sse"))
+        .header("host", "ws.aiguard.example.test")
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_a_gen2}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp_a.status(), StatusCode::OK);
+    let first_sse_chunk = tokio::time::timeout(Duration::from_secs(3), sse_resp_a.chunk())
+        .await
+        .expect("first SSE chunk timed out")
+        .unwrap()
+        .expect("expected first SSE chunk");
+    assert!(!first_sse_chunk.is_empty());
+
+    let slow_client = client.clone();
+    let slow_url = format!("{base}/ui-proxy/workspaces/{ws_a}/slow-http");
+    let slow_cookie = cookie_a_gen2.clone();
+    let slow_task = tokio::spawn(async move {
+        slow_client
+            .get(&slow_url)
+            .header("host", "ws.aiguard.example.test")
+            .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={slow_cookie}"))
+            .send()
+            .await
+            .map(|r| r.status())
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // 3. Pause Workspace A -> ALL active streams on A (slow HTTP, WS, SSE) terminate promptly!
+    let pause_resp = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_a}/pause"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_resp.status(), StatusCode::OK);
+
+    let slow_status = tokio::time::timeout(Duration::from_secs(3), slow_task)
+        .await
+        .expect("slow HTTP must abort on pause")
+        .unwrap()
+        .unwrap();
+    assert_eq!(slow_status, StatusCode::FORBIDDEN);
+
+    // WS A must close cleanly (Close frame or EOF) within 3s.
+    let ws_a_closed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match ws_stream_a.next().await {
+                None | Some(Ok(WsMessage::Close(_))) | Some(Err(_)) => break true,
+                Some(Ok(_)) => continue,
+            }
+        }
+    })
+    .await
+    .expect("WS A must terminate promptly on pause");
+    assert!(ws_a_closed);
+
+    // SSE A must reach EOF (or error) promptly without hanging on remaining upstream frames.
+    let sse_a_ended = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Ok(Some(_)) = sse_resp_a.chunk().await {}
+        true
+    })
+    .await
+    .expect("SSE A must terminate promptly on pause");
+    assert!(sse_a_ended);
+
+    // Workspace B MUST remain 100% alive and unaffected!
+    ws_stream_b
+        .send(WsMessage::Text("ping-bruno-after-pause-a".into()))
+        .await
+        .unwrap();
+    let reply_b1 = tokio::time::timeout(Duration::from_secs(3), ws_stream_b.next())
+        .await
+        .expect("WS B must stay alive when A pauses")
+        .unwrap()
+        .unwrap();
+    assert!(
+        reply_b1
+            .to_text()
+            .unwrap()
+            .contains("ping-bruno-after-pause-a")
+    );
+    let state_b = client
+        .get(format!("{base}/ui-proxy/workspaces/{ws_b}/api/state"))
+        .header("host", "ws.aiguard.example.test")
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_b}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(state_b.status(), StatusCode::OK);
+
+    // 4. Resume Workspace A (Gen #3): old Gen #2 cookie MUST remain rejected (403); fresh Gen #3 works.
+    let resume_resp = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_a}/resume"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resume_resp.status(), StatusCode::OK);
+
+    let stale_a = client
+        .get(format!("{base}/ui-proxy/workspaces/{ws_a}/api/state"))
+        .header("host", "ws.aiguard.example.test")
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_a_gen2}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        stale_a.status(),
+        StatusCode::FORBIDDEN,
+        "old generation cookie must stay rejected after resume"
+    );
+
+    let ticket3_json: Value = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_a}/ui-ticket"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({
+            "schema_version": PERSISTENT_WORKSPACE_SCHEMA_V1,
+            "owner_principal_id": "elodie@entreprise-a",
+            "owner_display_name": "Élodie Préférences",
+            "ttl_seconds": 60
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cookie_a_gen3 = open_workspace_ui(
+        &client,
+        &base,
+        &ws_a,
+        ticket3_json["ticket"].as_str().unwrap(),
+    )
+    .await;
+    let state_a3: Value = client
+        .get(format!("{base}/ui-proxy/workspaces/{ws_a}/api/state"))
+        .header("host", "ws.aiguard.example.test")
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_a_gen3}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(state_a3["display_name"], "Élodie Préférences");
+    assert_eq!(state_a3["generation"], 3);
+
+    // 5. Kill Workspace A -> Gen #3 rejected, Workspace B STILL unaffected!
+    let kill_a = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_a}/kill"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({ "reason": "hyp_grd_003_kill_a", "remove_volume": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kill_a.status(), StatusCode::OK);
+    let after_kill_a = client
+        .get(format!("{base}/ui-proxy/workspaces/{ws_a}/api/state"))
+        .header("host", "ws.aiguard.example.test")
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_a_gen3}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_kill_a.status(), StatusCode::FORBIDDEN);
+
+    ws_stream_b
+        .send(WsMessage::Text("ping-bruno-after-kill-a".into()))
+        .await
+        .unwrap();
+    let reply_b2 = tokio::time::timeout(Duration::from_secs(3), ws_stream_b.next())
+        .await
+        .expect("WS B must stay alive when A is killed")
+        .unwrap()
+        .unwrap();
+    assert!(
+        reply_b2
+            .to_text()
+            .unwrap()
+            .contains("ping-bruno-after-kill-a")
+    );
 }

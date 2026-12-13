@@ -78,6 +78,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 pub const AIFM_CONFIG_SCHEMA_V1: &str = "ai-guard.aifm-config.v1";
+mod ephemeral;
+mod stop;
+
 const K8S_READ_CACHE_TTL_SECONDS: i64 = 2;
 const K8S_READ_CACHE_MAX_ENTRIES: usize = 1024;
 const AUTH_AUDIT_MAX_PER_MINUTE: u32 = 60;
@@ -85,6 +88,10 @@ const MAX_INFLIGHT_PER_CREDENTIAL: usize = 16;
 
 pub trait AifmClock: Send + Sync {
     fn now_unix(&self) -> i64;
+
+    fn now_unix_millis(&self) -> i64 {
+        self.now_unix().saturating_mul(1_000)
+    }
 }
 
 #[derive(Default)]
@@ -93,6 +100,10 @@ pub struct SystemClock;
 impl AifmClock for SystemClock {
     fn now_unix(&self) -> i64 {
         chrono::Utc::now().timestamp()
+    }
+
+    fn now_unix_millis(&self) -> i64 {
+        chrono::Utc::now().timestamp_millis()
     }
 }
 
@@ -639,49 +650,52 @@ pub struct AifmService {
     ui_proxy_origin: std::sync::OnceLock<String>,
     state_dir: PathBuf,
     persistent_workspace_backend: std::sync::OnceLock<Arc<dyn PersistentWorkspaceBackend>>,
-    workspace_starts: Mutex<HashSet<Uuid>>,
+    workspace_transitions: Mutex<HashSet<Uuid>>,
     workspace_ui_revocations: tokio::sync::broadcast::Sender<(Uuid, u64)>,
 }
 
 // Reserve the workspace ID before reading state. Never hold the mutex during runtime I/O.
-struct WorkspaceStart<'a> {
+struct WorkspaceTransition<'a> {
     active: &'a Mutex<HashSet<Uuid>>,
     id: Uuid,
 }
 
-impl<'a> WorkspaceStart<'a> {
+impl<'a> WorkspaceTransition<'a> {
     fn reserve(active: &'a Mutex<HashSet<Uuid>>, id: Uuid) -> Result<Self, AifmServiceError> {
-        let mut starts = active
+        let mut active_ids = active
             .lock()
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
-        if !starts.insert(id) {
+        if !active_ids.insert(id) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
         Ok(Self { active, id })
     }
 }
 
-impl Drop for WorkspaceStart<'_> {
+impl Drop for WorkspaceTransition<'_> {
     fn drop(&mut self) {
-        if let Ok(mut starts) = self.active.lock() {
-            starts.remove(&self.id);
+        if let Ok(mut active_ids) = self.active.lock() {
+            active_ids.remove(&self.id);
         }
     }
 }
 
 #[test]
-fn overlapping_workspace_starts_have_only_one_admission() {
+fn workspace_transitions_conflict_only_until_the_previous_action_finishes() {
     let active = Mutex::new(HashSet::new());
     let id = Uuid::new_v4();
-    let start = |workspace| WorkspaceStart::reserve(&active, workspace);
-    let first = start(id).unwrap();
+    let reserve = |workspace| WorkspaceTransition::reserve(&active, workspace);
+    let first = reserve(id).unwrap();
     std::thread::scope(|scope| {
-        let other = scope.spawn(|| start(id).err().map(|err| err.code));
+        let other = scope.spawn(|| reserve(id).err().map(|err| err.code));
         assert_eq!(other.join().unwrap(), Some(AifmErrorCodeV1::Conflict));
-        assert!(start(Uuid::new_v4()).is_ok());
+        assert!(reserve(Uuid::new_v4()).is_ok());
     });
     drop(first);
-    assert!(start(id).is_ok());
+    let pause = reserve(id).unwrap();
+    assert_eq!(reserve(id).err().unwrap().status_code().as_u16(), 409);
+    drop(pause);
+    assert!(reserve(id).is_ok());
 }
 
 impl fmt::Debug for AifmService {
@@ -999,7 +1013,7 @@ impl AifmService {
             ui_proxy_origin: std::sync::OnceLock::new(),
             state_dir: state_dir.to_path_buf(),
             persistent_workspace_backend: std::sync::OnceLock::new(),
-            workspace_starts: Mutex::new(HashSet::new()),
+            workspace_transitions: Mutex::new(HashSet::new()),
             workspace_ui_revocations: tokio::sync::broadcast::channel(256).0,
         });
 
@@ -1063,6 +1077,13 @@ impl AifmService {
     /// Current Unix timestamp from this service's authoritative clock.
     pub fn now_unix(&self) -> i64 {
         self.clock.now_unix()
+    }
+
+    pub(crate) fn ui_session_remaining(&self, expires_at: i64) -> std::time::Duration {
+        let millis = expires_at
+            .saturating_mul(1_000)
+            .saturating_sub(self.clock.now_unix_millis());
+        std::time::Duration::from_millis(millis.try_into().unwrap_or_default())
     }
 
     fn require_persistent_workspace_backend(
@@ -1234,7 +1255,7 @@ impl AifmService {
         if self.store.is_tenant_revoked(self.tenant_id)? {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
-        let _start = WorkspaceStart::reserve(&self.workspace_starts, workspace_id)?;
+        let _start = WorkspaceTransition::reserve(&self.workspace_transitions, workspace_id)?;
         let Some((record, proxy_hmac_key)) = self.store.get_persistent_workspace_with_hmac_key(
             self.installation_id,
             self.tenant_id,
@@ -1243,11 +1264,8 @@ impl AifmService {
         else {
             return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
         };
-        if !record.state.can_start() {
-            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
-        }
         let now = self.clock.now_unix();
-        if now >= record.expires_at {
+        if !record.can_start_at(now) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
         let backend = self.require_persistent_workspace_backend()?;
@@ -1268,7 +1286,7 @@ impl AifmService {
             workspace_id,
             &endpoint,
             &identity.credential_id,
-            now,
+            || self.clock.now_unix(),
         ) {
             Ok(updated) => Ok(updated),
             Err(err) => {
@@ -1303,6 +1321,7 @@ impl AifmService {
         actor_id: &str,
         reason: &str,
     ) -> std::result::Result<PersistentWorkspaceRecordV1, AifmServiceError> {
+        let _pause = WorkspaceTransition::reserve(&self.workspace_transitions, workspace_id)?;
         let Some(record) = self.store.get_persistent_workspace(
             self.installation_id,
             self.tenant_id,
@@ -1319,11 +1338,11 @@ impl AifmService {
         let _ = self
             .workspace_ui_revocations
             .send((workspace_id, record.generation));
-        if let Some(backend) = self.persistent_workspace_backend.get() {
-            backend
-                .pause_workspace(&record)
-                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
-        }
+        stop::confirmed(
+            self.persistent_workspace_backend
+                .get()
+                .map(|backend| backend.pause_workspace(&record)),
+        )?;
         let (updated, _) = self.store.mark_persistent_workspace_paused(
             self.installation_id,
             self.tenant_id,
@@ -1570,13 +1589,11 @@ impl AifmService {
         let _ = self.workspace_ui_revocations.send((workspace_id, u64::MAX));
         // 3. Destroy container/Pod (and volume ONLY when remove_volume == true).
         //    If destruction fails, durable state stays non-`Killed` (retryable & idempotent).
-        let volume_removed = if let Some(backend) = self.persistent_workspace_backend.get() {
-            backend
-                .kill_workspace(&record, remove_volume)
-                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?
-        } else {
-            false
-        };
+        let volume_removed = stop::confirmed(
+            self.persistent_workspace_backend
+                .get()
+                .map(|backend| backend.kill_workspace(&record, remove_volume)),
+        )?;
         // 4. Only AFTER backend confirms workload destruction, persist durable `Killed` state.
         let (updated, revoked_post) = self.store.kill_persistent_workspace(
             self.installation_id,
@@ -1689,24 +1706,23 @@ impl AifmService {
             && row.resume_operation_id.is_none()
             && !row.cancel_requested
             && !row.remove_requested;
-        let is_destroyed = !is_awaiting_approval
-            && (row.terminal
-                || row.cleanup_confirmed
-                || row.resources_absent
-                || row.resume_operation_id.is_some()
-                || matches!(
-                    row.state,
-                    MissionOperationStateV1::Cancelled
-                        | MissionOperationStateV1::Removed
-                        | MissionOperationStateV1::Failed
-                        | MissionOperationStateV1::Refused
-                ));
+        let ending = row.terminal
+            || row.cancel_requested
+            || row.remove_requested
+            || row.resume_operation_id.is_some()
+            || matches!(
+                row.state,
+                MissionOperationStateV1::Cancelled
+                    | MissionOperationStateV1::Removed
+                    | MissionOperationStateV1::Failed
+                    | MissionOperationStateV1::Refused
+            );
         let display_status = if is_awaiting_approval {
             "AWAITING_APPROVAL"
-        } else if is_destroyed {
-            "DESTROYED"
-        } else if row.cancel_requested || row.remove_requested {
-            "DESTROYING"
+        } else if let Some(status) =
+            ephemeral::cleanup_status(ending, row.resources_absent, row.cleanup_confirmed)
+        {
+            status
         } else if row.resumed_from_operation_id.is_some()
             || row.execution_mode.as_deref() == Some("resume")
         {
@@ -1716,15 +1732,7 @@ impl AifmService {
         } else {
             "PROVISIONING"
         };
-        let residual_pods = if is_destroyed
-            || row.state == MissionOperationStateV1::SuspendedForApproval
-            || row.resources_absent
-            || row.cleanup_confirmed
-        {
-            0
-        } else {
-            1
-        };
+        let residual_pods = u32::from(!row.resources_absent);
         EphemeralSandboxViewV1 {
             operation_id: row.operation_id,
             mission_id: row.mission_id,
@@ -5060,7 +5068,10 @@ impl AifmService {
             }
         }
 
-        if row.cancel_requested && !row.remove_requested && (job_uid_absent || terminal) {
+        if row.cancel_requested
+            && !row.remove_requested
+            && ((job_uid_absent && pods.is_empty()) || terminal)
+        {
             next_state = MissionOperationStateV1::Cancelled;
             next_accepted = false;
             terminal = true;
