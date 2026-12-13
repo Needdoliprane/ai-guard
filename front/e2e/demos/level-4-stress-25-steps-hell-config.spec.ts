@@ -220,7 +220,8 @@ test.describe("Palier 4 — « Config de l’Enfer » (25–30 étapes / Haute D
 
       await page.getByTestId("egress-dest-search").fill("huggingface");
       await expect(page.getByTestId("egress-dest-pill")).toHaveCount(2);
-      await page.getByTestId("egress-proto-https").click();
+      // CDX-GUARD-020: mediated egress rules are honest opaque TCP CONNECT tunnels (never inferred HTTPS)
+      await page.getByTestId("egress-proto-tcp").click();
       await expect(page.getByTestId("egress-dest-pill")).toHaveCount(2);
       await page.getByTestId("egress-dest-search").fill("");
       await page.getByTestId("egress-export-btn").first().click();

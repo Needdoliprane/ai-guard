@@ -167,6 +167,10 @@ export function JournalView({
         return [...prev, ...page.items.filter((e) => !seen.has(e.metadata.id))].slice(0, 1000);
       });
       setNextCursor(page.next_cursor);
+    } catch (err) {
+      if (!(err instanceof HumanSuperseded)) {
+        toast.error(err instanceof Error ? err.message : t("unavailable"));
+      }
     } finally {
       setLoadingOlder(false);
     }

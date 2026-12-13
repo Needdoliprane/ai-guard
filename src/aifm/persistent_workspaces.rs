@@ -1097,17 +1097,51 @@ impl DockerPersistentWorkspaceBackend {
             let _ = std::fs::set_permissions(&self.key_dir, std::fs::Permissions::from_mode(0o700));
         }
         let path = self.key_dir.join(format!("ws-{workspace_id}.hmac.key"));
-        let mut f = std::fs::File::create(&path).map_err(|e| {
+        // Atomic replace via a private temp file so restarting a PAUSED workspace
+        // (whose previous key file is 0o400 read-only) succeeds as non-root without
+        // ever leaving a partially written or overly permissive key file on disk.
+        let mut nonce = [0u8; 8];
+        SystemRandom::new().fill(&mut nonce).map_err(|_| {
+            PersistentWorkspaceBackendError::new("proxy key temp nonce CSPRNG failed", true)
+        })?;
+        let tmp_path = self.key_dir.join(format!(
+            "ws-{workspace_id}.hmac.key.tmp.{}",
+            hex::encode(nonce)
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path).map_err(|e| {
             PersistentWorkspaceBackendError::new(format!("create proxy key file failed: {e}"), true)
         })?;
-        f.write_all(hex::encode(key).as_bytes()).map_err(|e| {
-            PersistentWorkspaceBackendError::new(format!("write proxy key file failed: {e}"), true)
-        })?;
+        if let Err(e) = f
+            .write_all(hex::encode(key).as_bytes())
+            .and_then(|()| f.sync_all())
+        {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(PersistentWorkspaceBackendError::new(
+                format!("write proxy key file failed: {e}"),
+                true,
+            ));
+        }
+        drop(f);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400));
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o400));
         }
+        std::fs::rename(&tmp_path, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            PersistentWorkspaceBackendError::new(
+                format!("replace proxy key file failed: {e}"),
+                true,
+            )
+        })?;
         Ok(path)
     }
 }
@@ -1633,5 +1667,54 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
             removed = true;
         }
         Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod proxy_key_rotation_tests {
+    use super::*;
+
+    #[test]
+    fn write_proxy_key_file_replaces_readonly_key_across_pause_and_restart() {
+        let dir = tempfile::Builder::new()
+            .prefix("aig-pw-key-")
+            .tempdir_in(std::env::temp_dir())
+            .expect("tempdir");
+        let backend = DockerPersistentWorkspaceBackend::new(
+            PathBuf::from("podman"),
+            "internal-net".into(),
+            dir.path().to_path_buf(),
+            None,
+        );
+        let ws_id = Uuid::new_v4();
+        let key1 = [0x11u8; 32];
+        let key2 = [0x22u8; 32];
+
+        let p1 = backend
+            .write_proxy_key_file(ws_id, &key1)
+            .expect("generation 1 key write");
+        assert_eq!(
+            std::fs::read_to_string(&p1).expect("read gen 1 key"),
+            hex::encode(key1)
+        );
+        // Generation 2 after pause MUST succeed even though p1 is 0o400 read-only.
+        let p2 = backend
+            .write_proxy_key_file(ws_id, &key2)
+            .expect("generation 2 key rotation across 0o400 file");
+        assert_eq!(p1, p2);
+        assert_eq!(
+            std::fs::read_to_string(&p2).expect("read gen 2 key"),
+            hex::encode(key2)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p2)
+                .expect("stat key")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o400);
+        }
     }
 }

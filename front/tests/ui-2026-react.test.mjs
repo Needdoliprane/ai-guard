@@ -155,6 +155,21 @@ test("zéro style inline dans les composants TSX et zéro jargon technique banni
   for (const rx of bannedFacadeTerms) {
     assert.doesNotMatch(i18nCode, rx, `i18n/index.tsx ne doit pas exposer le jargon banni ${rx}`);
   }
+
+  // Ensure SessionsView workspace facade also avoids raw internal jargon
+  const sessionsViewCode = readFileSync(join(srcRoot, "views", "SessionsView.tsx"), "utf8");
+  assert.doesNotMatch(sessionsViewCode, /GuardPort v1\.1|Relais C14|C14 Relay/, "SessionsView ne doit pas exposer GuardPort v1.1 ou Relais C14 en façade");
+  assert.doesNotMatch(sessionsViewCode, />Kill-Switch<|confirmLabel="Kill-Switch"|Activer le Kill-Switch|Activate Kill-Switch/, "SessionsView doit utiliser Arrêt d'urgence / Emergency stop en façade");
+});
+
+test("UsersView rafraîchit le tableau après mutation et JournalView attrape les erreurs de pagination", () => {
+  const usersView = readFileSync(join(frontRoot, "src/views/UsersView.tsx"), "utf8");
+  const handleSave = usersView.split("const handleSave =")[1].split("} catch")[0];
+  assert.match(handleSave, /await load\(\)/, "UsersView.handleSave doit attendre load() pour rafraîchir le tableau après mutation");
+
+  const journalView = readFileSync(join(frontRoot, "src/views/JournalView.tsx"), "utf8");
+  const loadOlder = journalView.split("const loadOlder =")[1].split("finally {")[0];
+  assert.match(loadOlder, /catch\s*\(/, "JournalView.loadOlder doit attraper les erreurs réseau sans unhandled rejection");
 });
 
 test("le registre E2E interactive-coverage.json est synchronisé avec les specs Playwright et les sélecteurs réels", () => {
@@ -201,7 +216,7 @@ test("le registre E2E interactive-coverage.json est synchronisé avec les specs 
     const match = /\[data-testid="([^"]+)"\]/.exec(ctrl.selector);
     if (match?.[1]) {
       const testId = match[1];
-      const prefix = testId.replace(/-(administration|personal|overview|sessions|approvals|egress|journal|memberships|usage|configuration|7d)$/, "-");
+      const prefix = testId.replace(/-(administration|personal|overview|sessions|approvals|egress|journal|memberships|usage|configuration|7d|active)$/, "-");
       const foundExact = allSrcText.includes(`"${testId}"`) || allSrcText.includes(`\`${testId}\``);
       const foundDynamic = allSrcText.includes(`\`${prefix}\${`);
       assert.ok(

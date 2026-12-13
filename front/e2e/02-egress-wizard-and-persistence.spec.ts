@@ -24,6 +24,13 @@ test.describe("Egress Wizard, Live Simulation, Opt-In AI Fix, Duplicate, Revoke 
       await page.getByTestId("egress-open-wizard").click();
       await expect(page.getByTestId("egress-wizard-step-1")).toBeVisible();
 
+      // Exercise Bulk Import + Clear All controls inside Wizard before building final rule
+      await page.getByTestId("egress-wizard-bulk-toggle").click();
+      await expect(page.getByTestId("egress-wizard-bulk-panel")).toBeVisible();
+      await page.getByTestId("egress-wizard-bulk-input").fill("crates.io:443\nregistry.npmjs.org:443");
+      await page.getByTestId("egress-wizard-bulk-apply").click();
+      await page.getByTestId("egress-wizard-clear-all").click();
+
       // Pick known host api.github.com via searchable Combobox
       await page.getByTestId("egress-wizard-host-combobox").click();
       await page.getByTestId("egress-wizard-host-combobox-search").fill("api.github.com");
@@ -75,7 +82,11 @@ test.describe("Egress Wizard, Live Simulation, Opt-In AI Fix, Duplicate, Revoke 
       expect(reSimJson.valid).toBe(true);
       await expect(page.getByTestId("egress-wizard-next-btn")).toBeEnabled();
 
-      // Step 3: Human Diff Preview & Confirm commit
+      // Step 3: Human Diff Preview -> verify Back button works cleanly -> return to Step 3 -> Confirm commit
+      await page.getByTestId("egress-wizard-next-btn").click();
+      await expect(page.getByTestId("egress-wizard-step-3")).toBeVisible();
+      await page.getByTestId("egress-wizard-back-btn").click();
+      await expect(page.getByTestId("egress-wizard-step-2")).toBeVisible();
       await page.getByTestId("egress-wizard-next-btn").click();
       await expect(page.getByTestId("egress-wizard-step-3")).toBeVisible();
 
@@ -86,6 +97,19 @@ test.describe("Egress Wizard, Live Simulation, Opt-In AI Fix, Duplicate, Revoke 
       await expect(page.getByTestId("egress-wizard-modal")).toBeHidden();
       await expect(page.getByText("api.github.com")).toBeVisible();
       await maybeSaveEvidenceScreenshot(page, "06-egress-active-rule");
+
+      // Search filter, Protocol filter pills, and Portable JSON Export on active policy card
+      await page.getByTestId("egress-dest-search").fill("github");
+      await expect(page.getByTestId("egress-dest-pill")).toHaveCount(1);
+      await page.getByTestId("egress-dest-search").fill("");
+      await page.getByTestId("egress-proto-https").click();
+      await expect(page.getByTestId("egress-proto-https")).toHaveAttribute("aria-pressed", "true");
+      await page.getByTestId("egress-proto-all").click();
+      await expect(page.getByTestId("egress-proto-all")).toHaveAttribute("aria-pressed", "true");
+      const egressExportPromise = page.waitForEvent("download");
+      await page.getByTestId("egress-export-btn").first().click();
+      const egressExport = await egressExportPromise;
+      expect(egressExport.suggestedFilename()).toMatch(/^ai-guard-egress-rev-\d+\.json$/);
 
       // Structured Inspection Drawer (verify collapsed cryptographic proof tab!)
       await page.getByTestId("egress-inspect-btn").first().click();

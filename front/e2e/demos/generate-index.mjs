@@ -64,7 +64,8 @@ function main() {
     `- **Catalogue** : **${levels.length} paliers progressifs** (Niveau 1 → Niveau 4 « Config de l’Enfer ») + **${features.length} démonstrations fonctionnelles** = **${entries.length} vidéos** (\`${totalMb} Mio\`, \`${totalSteps}\` captures d’étapes PNG)`,
     "- **Qualité de tournage** : `1440×900`, vitesse humaine (`slowMo: 550ms`, pauses lisibles, curseur visuel), déjà authentifié (zéro écran de login), `0` erreur JS/CSP, `0` secret",
     "- **Pipeline reproductible en 1 commande** : `cd front && npm run demos:full` (reset propre + seed multi-tenants réaliste + tournage Playwright + régénération de cet index)",
-    "- **Matrice complète de déploiement (9/9 modes PASS)** : [deployments-matrix.md](./deployments-matrix.md)",
+    "- **Couverture interactive 100 % boutons & interconnexions** : [buttons-coverage.md](./buttons-coverage.md)",
+    "- **Matrice complète de déploiement** : [deployments-matrix.md](./deployments-matrix.md)",
     "",
     "---",
     "",
@@ -101,11 +102,17 @@ function main() {
   const indexPath = join(DEMO_ROOT, "INDEX.md");
   writeFileSync(indexPath, indexContent, "utf8");
 
-  // Strict zero-secret scan across every summary.md and INDEX.md
+  // Strict zero-secret scan across every summary.md, INDEX.md, buttons-coverage.md, and deployments-matrix.md
   const allDocs = [
     { path: indexPath, text: indexContent },
     ...entries.map((e) => ({ path: e.summaryPath, text: e.raw })),
   ];
+  for (const extraName of ["buttons-coverage.md", "deployments-matrix.md"]) {
+    const extraPath = join(DEMO_ROOT, extraName);
+    if (existsSync(extraPath)) {
+      allDocs.push({ path: extraPath, text: readFileSync(extraPath, "utf8") });
+    }
+  }
   for (const doc of allDocs) {
     for (const rx of SECRET_PATTERNS) {
       if (rx.test(doc.text)) {

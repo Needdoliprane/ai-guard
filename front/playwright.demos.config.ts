@@ -2,6 +2,7 @@ import { defineConfig, devices } from "@playwright/test";
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { resolvePinnedLocalSpkiArgs } from "./e2e/helpers/local-tls-spki.ts";
 
 /**
  * Resolves the local Chromium executable (reusing Playwright's cached revision
@@ -38,6 +39,8 @@ function resolveChromiumExecutable(): string | undefined {
 
 const executablePath = resolveChromiumExecutable();
 const slowMo = Number(process.env.AI_GUARD_DEMO_SLOW_MO || "550");
+const demoLiveUrl = process.env.AI_GUARD_LIVE_URL || "https://127.0.0.1:18444";
+const spkiArgs = resolvePinnedLocalSpkiArgs(demoLiveUrl);
 
 /**
  * Reusable Playwright Demo Video Suite configuration (`npm run test:e2e:demos`).
@@ -71,6 +74,7 @@ export default defineConfig({
     launchOptions: {
       slowMo,
       ...(executablePath ? { executablePath } : {}),
+      ...(spkiArgs.length > 0 ? { args: spkiArgs } : {}),
     },
   },
   projects: [
