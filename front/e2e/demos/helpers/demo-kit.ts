@@ -1,5 +1,5 @@
 import { expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import {
   chmodSync,
@@ -9,6 +9,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -17,6 +18,13 @@ import https from "node:https";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { attachPageWatchdog, type PageWatchdog } from "../../helpers/live-stack.ts";
+import {
+  TripleOracle,
+  dockerLogSource,
+  kubectlLogSource,
+  registerOracleSource,
+  unregisterOracleSource,
+} from "./triple-oracle.ts";
 
 export const DEMO_OUT_ROOT =
   process.env.AI_GUARD_DEMO_OUT_DIR || "/Volumes/Home/MacStudioData/demo/ai-guard";
@@ -43,6 +51,7 @@ export interface DemoSessionHandle {
   context: BrowserContext;
   page: Page;
   watchdog: PageWatchdog;
+  oracle: TripleOracle;
   steps: DemoStepRecord[];
   pause: (ms?: number) => Promise<void>;
   captureStep: (name: string, title: string, detail: string) => Promise<void>;
@@ -53,6 +62,7 @@ export interface DemoSessionHandle {
     targetUrl: string;
     highlights: string[];
     trimStartSeconds?: number;
+    skipGeometry?: boolean;
   }) => Promise<void>;
 }
 
@@ -369,6 +379,7 @@ export async function openOidcDemoSession(
   mkdirSync(rawVideoDir, { recursive: true });
 
   const handover = await preAuthenticateOidc(opts.baseUrl, opts.credentials);
+  const sinceIso = new Date(Date.now() - 1000).toISOString();
 
   const context = await browser.newContext({
     acceptDownloads: true,
@@ -443,7 +454,18 @@ export async function openOidcDemoSession(
     await dismiss.click();
   }
 
-  return createSessionHandle({ slug: opts.slug, outDir, stepsDir, rawVideoDir, context, page, watchdog });
+  return createSessionHandle({
+    slug: opts.slug,
+    outDir,
+    stepsDir,
+    rawVideoDir,
+    context,
+    page,
+    watchdog,
+    baseUrl: opts.baseUrl,
+    sinceIso,
+    extraSecrets: [opts.credentials.password],
+  });
 }
 
 /**
@@ -469,6 +491,7 @@ export async function openLocalTokenDemoSession(
   mkdirSync(rawVideoDir, { recursive: true });
 
   const t0 = Date.now();
+  const sinceIso = new Date(t0 - 1000).toISOString();
   const context = await browser.newContext({
     acceptDownloads: true,
     viewport: { width: 1440, height: 900 },
@@ -520,8 +543,32 @@ export async function openLocalTokenDemoSession(
     context,
     page,
     watchdog,
+    baseUrl: opts.baseUrl,
+    sinceIso,
+    extraSecrets: [opts.token],
   });
   return { handle, trimStartSeconds };
+}
+
+function defaultLogSourceFor(baseUrl: string, sinceIso: string): { label: string; logs: () => string } | null {
+  const origin = (u: string) => {
+    try {
+      return new URL(u).origin;
+    } catch {
+      return u;
+    }
+  };
+  const target = origin(baseUrl);
+  const compose = (project: string) => ({
+    label: `docker:${project}`,
+    logs: dockerLogSource([`${project}-gateway-1`, `${project}-dashboard-1`, `${project}-ingress-1`], sinceIso),
+  });
+  if (target === origin(DEMO_LIVE_URL)) return compose("ai-guard-live");
+  if (target === origin(DEMO_OSS_URL)) return compose("ai-guard-oss");
+  if (target === origin(DEMO_DEV_URL)) {
+    return { label: "k8s:dev/ai-guard", logs: kubectlLogSource("dev", "ai-guard", ["gateway", "dashboard", "ingress"], sinceIso) };
+  }
+  return null;
 }
 
 function createSessionHandle(args: {
@@ -532,8 +579,20 @@ function createSessionHandle(args: {
   context: BrowserContext;
   page: Page;
   watchdog: PageWatchdog;
+  baseUrl: string;
+  sinceIso: string;
+  extraSecrets: string[];
 }): DemoSessionHandle {
   const steps: DemoStepRecord[] = [];
+  // Each run rewrites its photos: stale captures from older runs must never reach the visual audit.
+  rmSync(args.stepsDir, { recursive: true, force: true });
+  mkdirSync(args.stepsDir, { recursive: true });
+  const oracle = new TripleOracle(args.page, args.baseUrl);
+  oracle.addSecrets(...args.extraSecrets);
+  if (!oracle.hasLogSource()) {
+    const fallback = defaultLogSourceFor(args.baseUrl, args.sinceIso);
+    if (fallback) oracle.setLogSource(fallback.logs, fallback.label);
+  }
 
   const pause = async (ms = 1400) => {
     await args.page.waitForTimeout(ms);
@@ -550,6 +609,9 @@ function createSessionHandle(args: {
 
   const finish: DemoSessionHandle["finish"] = async (meta) => {
     await args.page.waitForTimeout(1000);
+    if (!meta.skipGeometry) {
+      await oracle.auditGeometry(args.page, args.stepsDir, "final");
+    }
     await args.watchdog.assertClean();
     const video = args.page.video();
     await args.context.close();
@@ -608,7 +670,12 @@ function createSessionHandle(args: {
       ),
       "",
     ];
+    const verdict = oracle.finalize(args.outDir, args.slug);
+    lines.push(...verdict.summary);
     writeFileSync(join(args.outDir, "summary.md"), lines.join("\n"), "utf8");
+    if (!verdict.pass) {
+      throw new Error(`Triple-Oracle FAIL for ${args.slug} — see ${join(args.outDir, "backend-probes.json")}`);
+    }
   };
 
   return {
@@ -618,6 +685,7 @@ function createSessionHandle(args: {
     context: args.context,
     page: args.page,
     watchdog: args.watchdog,
+    oracle,
     steps,
     pause,
     captureStep,
@@ -666,6 +734,14 @@ export interface NativePersistentStack {
   tenantId: string;
   guardV1?: GuardV1Client;
   aifm?: AifmMode2Client;
+  /** Captured gateway + dashboard NDJSON logs (in memory, never written to demo/). */
+  logs: () => string;
+  /** Real Podman runtime probe: containers matching a `podman ps -a --filter` expression. */
+  podmanContainers: (filter: string) => Array<{ id: string; name: string; state: string }>;
+  /** Real Podman runtime probe: whether a named volume still exists. */
+  podmanVolumeExists: (name: string) => boolean;
+  /** Read-only SQLite probe of a private store under the stack root (`aifm` or `persistent-sessions`). */
+  sqliteQuery: (store: "aifm" | "persistent-sessions", sql: string) => Array<Record<string, unknown>>;
   restartGateway: () => Promise<void>;
   stop: () => Promise<void>;
 }
@@ -1118,6 +1194,9 @@ export async function startNativePersistentDemoStack(opts: {
     initial_operator: { credential_file: string };
   };
   const adminToken = readFileSync(initDoc.initial_operator.credential_file, "utf8").trim();
+  // In-memory only: every credential below must never appear in captured server logs.
+  const scanSecrets: string[] = [adminToken];
+  let aifmDbPath: string | null = null;
 
   // Optional GuardPort v1.1 config (`--guard-v1-config`)
   let guardV1ConfigFile: string | null = null;
@@ -1129,6 +1208,7 @@ export async function startNativePersistentDemoStack(opts: {
     const hmacKey = crypto.randomBytes(32).toString("hex");
     const runnerToken = `demo-runner-${crypto.randomBytes(20).toString("hex")}`;
     const viewerToken = `demo-viewer-${crypto.randomBytes(20).toString("hex")}`;
+    scanSecrets.push(hmacKey, runnerToken, viewerToken);
     const hmacFile = join(secretsDir, "hmac.key");
     const runnerFile = join(secretsDir, "runner.token");
     const viewerFile = join(secretsDir, "viewer.token");
@@ -1242,6 +1322,7 @@ export async function startNativePersistentDemoStack(opts: {
 
   if (opts.enableAifmMode2) {
     const aifmDir = join(canonicalRoot, "aifm-state");
+    aifmDbPath = join(aifmDir, "aifm_control.sqlite");
     const aifmSecrets = join(canonicalRoot, "aifm-secrets");
     const k8sCertDir = join(canonicalRoot, "k8s-pki");
     const wsKeyDir = join(canonicalRoot, "ws-keys");
@@ -1260,6 +1341,7 @@ export async function startNativePersistentDemoStack(opts: {
 
     const opToken = `aifm-op-${crypto.randomBytes(20).toString("hex")}`;
     const readToken = `aifm-read-${crypto.randomBytes(20).toString("hex")}`;
+    scanSecrets.push(k8sBearer, opToken, readToken);
     const opTokFile = join(aifmSecrets, "aifm-op.token");
     const readTokFile = join(aifmSecrets, "aifm-read.token");
     writeFileSync(opTokFile, opToken, "utf8");
@@ -1428,6 +1510,7 @@ export async function startNativePersistentDemoStack(opts: {
         if (trimmed.startsWith("OPENAI_API_KEY=")) {
           const val = trimmed.slice("OPENAI_API_KEY=".length).trim().replace(/^["']|["']$/g, "");
           if (val) {
+            scanSecrets.push(val);
             openaiKeyFile = join(canonicalRoot, "openai.key");
             writeFileSync(openaiKeyFile, val, "utf8");
             chmodSync(openaiKeyFile, 0o600);
@@ -1443,6 +1526,15 @@ export async function startNativePersistentDemoStack(opts: {
   };
 
   let gwProc: ChildProcess | null = null;
+  // Bounded in-memory capture of real gateway/dashboard NDJSON (stdout + stderr) for the backend oracle.
+  const logChunks: string[] = [];
+  let logBytes = 0;
+  const captureLog = (chunk: unknown) => {
+    if (logBytes >= 32 * 1024 * 1024) return;
+    const text = String(chunk);
+    logChunks.push(text);
+    logBytes += text.length;
+  };
   const launchGateway = async () => {
     const gwArgs = [
       "gateway",
@@ -1486,8 +1578,10 @@ export async function startNativePersistentDemoStack(opts: {
       );
     }
     let gwErr = "";
-    gwProc = spawn(binPath, gwArgs, { env: childEnv, stdio: ["ignore", "ignore", "pipe"] });
+    gwProc = spawn(binPath, gwArgs, { env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
+    gwProc.stdout?.on("data", captureLog);
     gwProc.stderr?.on("data", (chunk) => {
+      captureLog(chunk);
       if (gwErr.length < 4096) gwErr += String(chunk);
     });
     try {
@@ -1518,9 +1612,46 @@ export async function startNativePersistentDemoStack(opts: {
       "--deployment-mode",
       "enterprise",
     ],
-    { env: childEnv, stdio: "ignore" },
+    { env: childEnv, stdio: ["ignore", "pipe", "pipe"] },
   );
+  dashProc.stdout?.on("data", captureLog);
+  dashProc.stderr?.on("data", captureLog);
   await waitHealthz(`http://127.0.0.1:${opts.dashboardPort}/healthz`);
+
+  const stackBaseUrl = `http://127.0.0.1:${opts.dashboardPort}`;
+  const readLogs = () => logChunks.join("");
+  registerOracleSource(stackBaseUrl, {
+    label: "native:gateway+dashboard",
+    logs: readLogs,
+    secrets: () => [...scanSecrets],
+  });
+
+  const podmanContainers = (filter: string) =>
+    execFileSync(podmanBin, ["ps", "-a", "--filter", filter, "--format", "{{.ID}}|{{.Names}}|{{.State}}"], {
+      encoding: "utf8",
+    })
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((l) => {
+        const [id, name, state] = l.split("|");
+        return { id: id ?? "", name: name ?? "", state: (state ?? "").toLowerCase() };
+      });
+
+  const findSqlite = (dir: string): string | null => {
+    if (!existsSync(dir)) return null;
+    const found = (readdirSync(dir, { recursive: true }) as string[])
+      .map(String)
+      .filter((f) => f.endsWith(".sqlite"))
+      .sort();
+    return found.length ? join(dir, found[0]!) : null;
+  };
+  const sqliteQuery = (store: "aifm" | "persistent-sessions", sql: string) => {
+    const db = store === "aifm" ? aifmDbPath : findSqlite(join(psDir, "tenants"));
+    if (!db || !existsSync(db)) throw new Error(`store ${store} not initialised`);
+    const out = execFileSync("sqlite3", ["-readonly", "-json", db, sql], { encoding: "utf8" }).trim();
+    return out ? (JSON.parse(out) as Array<Record<string, unknown>>) : [];
+  };
 
   const killProc = (proc: ChildProcess | null): Promise<void> =>
     new Promise((res) => {
@@ -1537,18 +1668,24 @@ export async function startNativePersistentDemoStack(opts: {
     });
 
   return {
-    baseUrl: `http://127.0.0.1:${opts.dashboardPort}`,
+    baseUrl: stackBaseUrl,
     gatewayUrl: `http://127.0.0.1:${opts.gatewayPort}`,
     adminToken,
     tenantId,
     guardV1: guardV1Client,
     aifm: aifmClient,
+    logs: readLogs,
+    podmanContainers,
+    podmanVolumeExists: (name: string) =>
+      spawnSync(podmanBin, ["volume", "exists", name], { encoding: "utf8" }).status === 0,
+    sqliteQuery,
     restartGateway: async () => {
       await killProc(gwProc);
       gwProc = null;
       await launchGateway();
     },
     stop: async () => {
+      unregisterOracleSource(stackBaseUrl);
       await killProc(dashProc);
       await killProc(gwProc);
       if (mockK8s) {

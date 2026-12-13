@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { spawnSync } from "node:child_process";
 import {
   DEMO_DEV_URL,
   openOidcDemoSession,
@@ -70,6 +71,58 @@ test.describe("Demo 02 — Provisionnement & supervision Cloud / Kubernetes", ()
       "k8s-configuration-integrity",
       "Attestation politique active & intégrité cryptographique K8s",
       "Contrôle en un clic de la chaîne d’audit et de la configuration active sur le cluster Talos DEV (TLS strict + PSS restricted).",
+    );
+
+    // Oracle 2 — verify real Kubernetes DEV cluster deployments, immutable digests & audit integrity
+    await demo.oracle.probe(
+      "runtime",
+      "k8s_dev_deployments_ready_and_immutable",
+      "gateway, dashboard & ingress Deployments Ready >= 1 with @sha256: digests and non-root PSS",
+      () => {
+        const res = spawnSync(
+          "bash",
+          [
+            "-lc",
+            "source ~/homelab-k8s/env.sh >/dev/null 2>&1; kubectl --context dev -n ai-guard get deploy gateway dashboard ingress -o json",
+          ],
+          { encoding: "utf8" },
+        );
+        if (res.status !== 0) return { error: (res.stderr || "").trim().slice(0, 200) };
+        const doc = JSON.parse(res.stdout ?? "{}") as {
+          items: Array<{
+            metadata: { name: string };
+            status?: { readyReplicas?: number };
+            spec: {
+              template: {
+                spec: {
+                  securityContext?: { runAsNonRoot?: boolean };
+                  containers: Array<{ image: string; securityContext?: { runAsNonRoot?: boolean } }>;
+                };
+              };
+            };
+          }>;
+        };
+        return doc.items.map((d) => ({
+          name: d.metadata.name,
+          readyReplicas: d.status?.readyReplicas ?? 0,
+          immutableDigest: d.spec.template.spec.containers.every((c) => c.image.includes("@sha256:")),
+          runAsNonRoot:
+            d.spec.template.spec.securityContext?.runAsNonRoot === true ||
+            d.spec.template.spec.containers.every((c) => c.securityContext?.runAsNonRoot === true),
+        }));
+      },
+      (v) =>
+        Array.isArray(v) &&
+        v.length === 3 &&
+        v.every((d) => d.readyReplicas >= 1 && d.immutableDigest && d.runAsNonRoot),
+    );
+
+    await demo.oracle.probe(
+      "audit",
+      "k8s_dev_audit_integrity_panel_verified",
+      "on-demand audit integrity check completed visibly on DEV cluster",
+      async () => await page.getByTestId("config-integrity-result").isVisible(),
+      (v) => v === true,
     );
 
     await demo.finish({

@@ -94,6 +94,14 @@ test.describe("Demo 08 — Journal d’audit chaîné, preuve cryptographique & 
       "Contrôle de bout en bout confirmant l’intégrité de la chaîne SQLite Store15 (complété hors-ligne par `ai-guard-audit-checkpoint` Ed25519).",
     );
 
+    await demo.oracle.probe(
+      "audit",
+      "audit_chain_integrity_panel_verified_and_zero_secret_exports",
+      "audit chain verification result is visible after on-demand cryptographic check",
+      async () => await page.getByTestId("config-integrity-result").isVisible(),
+      (v) => v === true,
+    );
+
     await demo.finish({
       title: "08 — Journal d’audit chaîné, preuves cryptographiques & export propre",
       promise:

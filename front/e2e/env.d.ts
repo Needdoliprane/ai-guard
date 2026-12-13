@@ -48,6 +48,7 @@ declare module "node:fs" {
   export function mkdirSync(path: string, options?: { recursive?: boolean; mode?: number }): void;
   export function mkdtempSync(prefix: string): string;
   export function readdirSync(path: string): string[];
+  export function readdirSync(path: string, options: { recursive: true }): string[];
   export function readFileSync(path: string, encoding: "utf8"): string;
   export function readFileSync(path: string): Buffer;
   export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
@@ -65,14 +66,21 @@ declare module "node:path" {
 }
 
 declare module "node:child_process" {
+  interface ChildStream {
+    on(event: "data", listener: (chunk: Buffer | string) => void): void;
+  }
   export interface ChildProcess {
     exitCode: number | null;
-    stderr?: {
-      on(event: "data", listener: (chunk: Buffer | string) => void): void;
-    } | null;
+    stdout?: ChildStream | null;
+    stderr?: ChildStream | null;
     kill(signal?: string): boolean;
     once(event: "exit", listener: () => void): this;
   }
+  export function spawnSync(
+    command: string,
+    args: readonly string[],
+    options?: { encoding: "utf8"; maxBuffer?: number; timeout?: number },
+  ): { status: number | null; stdout: string | null; stderr: string | null };
   export function execFileSync(
     file: string,
     args: readonly string[],

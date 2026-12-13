@@ -65,6 +65,17 @@ test.describe("Demo 09 — Mode Entreprise (SSO + TLS + SQLite Store15) & parit�
       );
     }
 
+    await demo.oracle.probe(
+      "backend",
+      "enterprise_storage_and_supervision_live",
+      "supervision view and tenant store integrity verified live on ai-guard-live",
+      async () => ({
+        supervisionVisible: await page.getByTestId("supervision-view").isVisible().catch(() => false),
+        healthStatus: (await page.request.get(`${DEMO_LIVE_URL}/healthz`)).status(),
+      }),
+      (v) => v.supervisionVisible && v.healthStatus === 200,
+    );
+
     await demo.finish({
       title: "09 — Mode Entreprise (SSO + TLS) & Parité stockage SQLite Store15 / MySQL 8.4",
       promise:

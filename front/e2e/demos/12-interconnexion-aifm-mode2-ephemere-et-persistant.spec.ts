@@ -33,7 +33,12 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & 
         token: stack.adminToken,
         preferredMode: "administration",
       });
-      const { page } = demo;
+      const { page, oracle } = demo;
+      const missionRow = (operationId: string) =>
+        stack.sqliteQuery(
+          "aifm",
+          `SELECT state, cleanup_confirmed, resources_absent, resume_operation_id FROM mission_operations WHERE operation_id='${operationId}'`,
+        )[0] ?? {};
 
       // =========================================================================
       // PARTIE A — Interface « Sandboxes Éphémères & Preuves d'Isolation » en direct :
@@ -94,7 +99,13 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & 
         },
       });
       expect(createMission1.status).toBe(202);
-      expect(aifm.k8sStats().activePods).toBe(1);
+      await oracle.probe(
+        "partner",
+        "mission RH SIRH : Job + Pod 1 admis côté API Kubernetes (émulateur TLS local)",
+        "activePods=1, jobsCreated=1",
+        () => aifm.k8sStats(),
+        (s) => s.activePods === 1 && s.jobsCreated === 1,
+      );
 
       // Ouvrir Sessions & Workers et afficher la vue live « Sandboxes Éphémères & Preuves d'Isolation »
       await page.getByTestId("nav-sessions").click();
@@ -171,7 +182,13 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & 
         },
       );
       expect([200, 202]).toContain(suspendRes.status);
-      expect(aifm.k8sStats().activePods).toBe(0);
+      await oracle.probe(
+        "partner",
+        "suspension : Pod 1 détruit côté API Kubernetes (émulateur TLS) et store SUSPENDED_FOR_APPROVAL",
+        "activePods=0, state=suspended_for_approval, cleanup_confirmed=1",
+        () => ({ pods: aifm.k8sStats().activePods, row: missionRow(op1Id) }),
+        (v) => v.pods === 0 && v.row.state === "suspended_for_approval" && v.row.cleanup_confirmed === 1,
+      );
 
       // Rafraîchir la vue Sandboxes Éphémères -> voir AWAITING_APPROVAL + 0 pod résiduel + bouton Valider/Refuser
       await page.getByTestId("ephemeral-sandboxes-refresh-btn").click();
@@ -230,6 +247,28 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & 
       expect(phase2Res.status).toBe(200);
       expect(phase2Res.body.decision).toBe("allow");
       expect(phase2Res.body.reason_code).toBe("APPROVAL_GRANTED");
+      await oracle.probe(
+        "partner",
+        "GuardPort v1.1 : la même approbation rejouée n’accorde aucun second effet",
+        "rejeu ≠ allow (consommation unique)",
+        async () => {
+          const replay = await guard.evaluate({
+            ...phase1Payload,
+            request_id: crypto.randomUUID(),
+            authorization_evaluation_id: `unleash:eval:aifm-sirh-replay-${op1Id.slice(0, 8)}`,
+            approval_resolution: {
+              approval_id: `appr-${op1Id.slice(0, 8)}`,
+              previous_evaluation_id: evalId,
+              decision: "approved",
+              actor_id: "user:aifm-unleash-worker",
+              decided_at_ms: Date.now(),
+              approval_digest: approvalDigest,
+            },
+          });
+          return { status: replay.status, decision: replay.body.decision, reason: replay.body.reason_code };
+        },
+        (v) => v.decision !== "allow",
+      );
 
       const op2Id = crypto.randomUUID();
       const resumeRes = await aifm.apiJson<{ state: string; generation: number; job_uid: string }>(
@@ -255,8 +294,13 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & 
         },
       );
       expect([200, 201, 202]).toContain(resumeRes.status);
-      expect(aifm.k8sStats().activePods).toBe(1);
-      expect(aifm.k8sStats().jobsCreated).toBe(2);
+      await oracle.probe(
+        "partner",
+        "reprise : Pod 2 neuf admis (2 Jobs créés au total), mission 1 liée à la reprise",
+        "activePods=1, jobsCreated=2, resume_operation_id renseigné",
+        () => ({ stats: aifm.k8sStats(), row: missionRow(op1Id) }),
+        (v) => v.stats.activePods === 1 && v.stats.jobsCreated === 2 && v.row.resume_operation_id === op2Id,
+      );
 
       // Retour sur Sessions -> voir Pod 2 en RESUMING, puis clôturer proprement
       await page.getByTestId("nav-sessions").click();
@@ -285,7 +329,13 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & 
         { token: aifm.readToken },
       );
       expect(confirmRm.status).toBe(200);
-      expect(aifm.k8sStats().activePods).toBe(0);
+      await oracle.probe(
+        "backend",
+        "clôture Pod 2 : absence confirmée en base et côté API Kubernetes",
+        "activePods=0, cleanup_confirmed=1",
+        () => ({ pods: aifm.k8sStats().activePods, row: missionRow(op2Id) }),
+        (v) => v.pods === 0 && v.row.cleanup_confirmed === 1,
+      );
 
       // 6. Mission éphémère #2 : Workflow automatisé 15 étapes -> InspectionDrawer + Arrêt d'urgence depuis le Dashboard !
       const op3Id = crypto.randomUUID();
@@ -356,7 +406,19 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & 
         page.getByTestId("ephemeral-sandbox-kill-dialog-confirm").click(),
       ]);
       await expect(page.getByTestId("ephemeral-sandbox-kill-dialog")).toBeHidden();
-      expect(aifm.k8sStats().activePods).toBe(0);
+      await oracle.probe(
+        "backend",
+        "arrêt d’urgence Dashboard : Job/Pod supprimé, absence confirmée, admission révoquée",
+        "activePods=0, cleanup_confirmed=1, admission accepted=false",
+        async () => {
+          const admission = await aifm.apiJson<{ accepted?: boolean }>(
+            `/api/v1/installations/${inst}/missions/${mission2Id}/admission`,
+            { token: aifm.readToken },
+          );
+          return { pods: aifm.k8sStats().activePods, row: missionRow(op3Id), admission: admission.body.accepted ?? null };
+        },
+        (v) => v.pods === 0 && v.row.cleanup_confirmed === 1 && v.admission !== true,
+      );
 
       // Filtrer sur Détruites + vérifier 0 pod résiduel
       await page.getByTestId("ephemeral-filter-destroyed").click();
@@ -415,13 +477,34 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & 
       );
       expect(startWs.status).toBe(200);
       expect(startWs.body.state).toBe("RUNNING");
+      const wsWorkload = `aig-pw-ws-${wsId.replace(/-/g, "").slice(0, 12)}`;
+      const wsVolume = `aig-pw-${aifm.tenantId.replace(/-/g, "").slice(0, 8)}-${wsId.replace(/-/g, "").slice(0, 8)}`;
+      const wsRow = () =>
+        stack.sqliteQuery("aifm", `SELECT state, generation FROM persistent_workspaces WHERE workspace_id='${wsId}'`)[0] ?? {};
+      const liveContainer = await oracle.probe(
+        "runtime",
+        "workspace RUNNING : un seul conteneur Podman réel en cours d’exécution",
+        "1 conteneur running sur le réseau interne",
+        () => stack.podmanContainers(`name=^${wsWorkload}$`),
+        (c) => c.length === 1 && c[0]?.state === "running",
+      );
       const duplicateStart = await aifm.apiJson(
         `/api/v1/installations/${inst}/persistent-workspaces/${wsId}/start`,
         { method: "POST", body: {} },
       );
       expect(duplicateStart.status).toBe(409);
+      await oracle.probe(
+        "runtime",
+        "second start sur RUNNING : conteneur non remplacé",
+        `même identifiant ${liveContainer[0]?.id}`,
+        () => stack.podmanContainers(`name=^${wsWorkload}$`),
+        (c) => c.length === 1 && c[0]?.id === liveContainer[0]?.id,
+      );
 
       // Isolation cross-owner (Entreprise B / bob) refusée 403 sur émission de ticket UI
+      const ticketsBefore = Number(
+        stack.sqliteQuery("aifm", `SELECT COUNT(*) AS n FROM persistent_workspace_ui_tickets WHERE workspace_id='${wsId}'`)[0]?.n ?? 0,
+      );
       const crossOwnerTicket = await aifm.apiJson(
         `/api/v1/installations/${inst}/persistent-workspaces/${wsId}/ui-ticket`,
         {
@@ -433,6 +516,13 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & 
         },
       );
       expect(crossOwnerTicket.status).toBe(403);
+      await oracle.probe(
+        "backend",
+        "refus cross-owner 403 : 0 ticket UI créé en base",
+        `${ticketsBefore} ticket(s) avant = après`,
+        () => Number(stack.sqliteQuery("aifm", `SELECT COUNT(*) AS n FROM persistent_workspace_ui_tickets WHERE workspace_id='${wsId}'`)[0]?.n ?? -1),
+        (n) => n === ticketsBefore,
+      );
 
       await page.getByTestId("nav-refresh-btn").click();
       await expect(page.getByTestId(`pw-row-${wsId}`).getByText(/Actif|Running/i)).toBeVisible({ timeout: 15_000 });
@@ -455,6 +545,17 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & 
         page.getByTestId(`pw-pause-${wsId}`).click(),
       ]);
       await expect(page.getByTestId(`pw-pause-${wsId}`)).toBeHidden({ timeout: 15_000 });
+      await oracle.probe(
+        "runtime",
+        "pause Dashboard : conteneur arrêté, volume conservé, store PAUSED",
+        "0 conteneur running, volume présent, state=PAUSED",
+        () => ({
+          running: stack.podmanContainers(`name=^${wsWorkload}$`).filter((c) => c.state === "running").length,
+          volume: stack.podmanVolumeExists(wsVolume),
+          state: wsRow().state,
+        }),
+        (v) => v.running === 0 && v.volume && v.state === "PAUSED",
+      );
 
       // Reprise Gen #2 + 3 checkpoints consécutifs vérifiés SHA-256
       const resumeWs = await aifm.apiJson<{ state: string; generation: number }>(
@@ -471,6 +572,23 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & 
         expect([200, 201]).toContain(cp.status);
         expect(cp.body.sha256).toMatch(/^[0-9a-f]{64}$/);
       }
+      await oracle.probe(
+        "backend",
+        "3 checkpoints workspace : 3 reçus distincts et audit_seq strictement croissant",
+        "3 checkpoint_id distincts, audit_seq croissant, toujours RUNNING",
+        () => ({
+          rows: stack.sqliteQuery(
+            "aifm",
+            `SELECT checkpoint_id, audit_seq FROM persistent_workspace_checkpoints WHERE workspace_id='${wsId}' ORDER BY audit_seq ASC`,
+          ),
+          state: wsRow().state,
+        }),
+        (v) =>
+          v.rows.length === 3 &&
+          new Set(v.rows.map((r) => r.checkpoint_id)).size === 3 &&
+          v.rows.every((r, i) => i === 0 || Number(r.audit_seq) > Number(v.rows[i - 1]?.audit_seq)) &&
+          v.state === "RUNNING",
+      );
 
       await page.getByTestId("nav-refresh-btn").click();
       await expect(page.getByTestId(`pw-row-${wsId}`).getByText(/Snapshot vérifié|Verified checkpoint/i)).toBeVisible({
@@ -487,6 +605,32 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & 
       await expect(page.getByTestId(`pw-row-${wsId}`).getByText(/Révoqué|Emergency stopped/i)).toBeVisible({
         timeout: 15_000,
       });
+      await oracle.probe(
+        "runtime",
+        "workspace révoqué : 0 conteneur et volume /workspace supprimé",
+        "0 conteneur, volume absent, store KILLED",
+        () => ({
+          containers: stack.podmanContainers(`name=^${wsWorkload}$`).length,
+          volume: stack.podmanVolumeExists(wsVolume),
+          state: wsRow().state,
+        }),
+        (v) => v.containers === 0 && !v.volume && v.state === "KILLED",
+      );
+      await oracle.probe(
+        "backend",
+        "reconnexion refusée : aucun nouveau ticket d’accès UI après l’arrêt d’urgence",
+        "POST ui-ticket du propriétaire → 403 et 0 ticket supplémentaire",
+        async () => {
+          const before = Number(stack.sqliteQuery("aifm", `SELECT COUNT(*) AS n FROM persistent_workspace_ui_tickets WHERE workspace_id='${wsId}'`)[0]?.n ?? 0);
+          const retry = await aifm.apiJson(`/api/v1/installations/${inst}/persistent-workspaces/${wsId}/ui-ticket`, {
+            method: "POST",
+            body: { schema_version: "aifm.persistent-workspace.v1", owner_principal_id: "alice@asterive" },
+          });
+          const after = Number(stack.sqliteQuery("aifm", `SELECT COUNT(*) AS n FROM persistent_workspace_ui_tickets WHERE workspace_id='${wsId}'`)[0]?.n ?? 0);
+          return { status: retry.status, added: after - before };
+        },
+        (v) => v.status === 403 && v.added === 0,
+      );
       await demo.pause(1100);
       await demo.captureStep(
         "workspace-stopped-cleanly",
@@ -494,45 +638,20 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & 
         "Arrêt d’urgence exécuté avec révocation des sessions UI et suppression complète sans résidu.",
       );
 
-      // Contrôle visuel Mode Sombre (Desktop 1440x900) + Mobile 390x844 (0 overflow horizontal)
-      await page.getByTestId("header-theme-toggle").click();
-      await demo.pause(600);
-      const desktopOverflow = await page.evaluate(
-        () => document.documentElement.scrollWidth > window.innerWidth + 1,
-      );
-      expect(desktopOverflow, "Zero horizontal overflow at 1440px in dark mode").toBe(false);
-      await demo.captureStep(
-        "ephemeral-dark-mode-desktop",
-        "Rendu Mode Sombre 2026 — Sandboxes Éphémères & Workspaces",
-        "Contraste vérifié en mode sombre à 1440×900 sans aucun overflow ni bloc vide.",
-      );
-
-      await page.setViewportSize({ width: 390, height: 844 });
-      await demo.pause(500);
-      const mobileOverflow = await page.evaluate(
-        () => document.documentElement.scrollWidth > window.innerWidth + 1,
-      );
-      expect(mobileOverflow, "Zero horizontal overflow at 390px mobile").toBe(false);
-      await demo.captureStep(
-        "ephemeral-mobile-390px",
-        "Responsive Mobile 390×844 — Zéro overflow",
-        "La vue Sandboxes Éphémères & Preuves d’Isolation s’adapte proprement en mobile 390px.",
-      );
-      await page.setViewportSize({ width: 1440, height: 900 });
-
       await demo.finish({
         title: "12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & Isolation + Workspace persistant Unleash)",
         promise:
           "Vue temps réel « Sandboxes Éphémères & Preuves d’Isolation » durant l’exécution de workflows AIFM/Unleash (RH SIRH CDR + workflow 15 étapes, cycle complet jusqu’à DESTROYED + 0 pod résiduel) en parallèle d’un workspace persistant Unleash (reprise Gen #2, 3 checkpoints, isolation 403, arrêt d’urgence).",
-        deploymentMode: "Natif `agentsandbox gateway --aifm-config --guard-v1-config` + K8s API vérifié TLS + Podman `--internal`",
+        deploymentMode:
+          "Natif `agentsandbox gateway --aifm-config --guard-v1-config` + émulateur local de l’API Kubernetes en TLS (Jobs/Pods simulés, pas de kubelet) + conteneurs Podman réels `--internal`",
         targetUrl: stack.baseUrl,
         trimStartSeconds,
         highlights: [
           `Preuve anti-mock horodatée : marqueur réel \`${liveRunMarker}\` propagé dans GuardPort v1.1, l’audit d’approbation humaine et l’arrêt d’urgence.`,
           "Vue « Sandboxes Éphémères & Preuves d’Isolation » filmée en direct : Workflow RH SIRH (pièces CDR) `RUNNING → AWAITING_APPROVAL (Pod 1 détruit) → Approbation Dashboard → RESUMING (Pod 2) → DESTROYED (0 pod résiduel)` + Workflow 15 étapes arrêté par arrêt d’urgence Dashboard.",
-          "Badges d’isolation factuels sur chaque carte : Egress bloqué (0 Internet), Zéro secret (relais IA), Non-root · Rootfs lecture seule, RuntimeClass, TTL restant et preuve `Destruction vérifiée · 0 pod résiduel`.",
-          "Workspace persistant Unleash en parallèle : double-start concurrent refusé (`409`), accès cross-owner Entreprise B refusé (`403`), pause/reprise Gen #2, 3 checkpoints SHA-256 consécutifs, arrêt d’urgence + suppression volume.",
-          "Contrôle visuel 2026 vérifié : Mode Clair + Mode Sombre à `1440×900` et Mobile `390×844` avec `0` overflow horizontal et `0` UUID/JSON brut en façade.",
+          "Sondes : store AIFM (`mission_operations`, `persistent_workspaces`, `persistent_workspace_checkpoints`), émulateur API Kubernetes (`activePods`), GuardPort v1.1 (Phase 2 consommée une seule fois, rejeu refusé), Podman réel (conteneur unique, volume supprimé).",
+          "Limite honnête : les missions éphémères tournent contre un émulateur local de l’API Kubernetes (aucun Pod réel sur kubelet) ; la qualification sur cluster réel reste celle de K8s DEV/QA. La coupure d’un WebSocket ouvert via le proxy UI n’est pas filmable ici (réseau `--internal` de la VM Podman non routable depuis macOS) : elle est prouvée par `tests/mandate_41_persistent_unleash_ui.rs`, et la vidéo prouve le refus serveur de toute reconnexion (`403`, `0` ticket).",
+          "Workspace persistant Unleash en parallèle : double-start refusé (`409`, même conteneur conservé), accès cross-owner Entreprise B refusé (`403`, `0` ticket créé), pause/reprise Gen #2, 3 checkpoints distincts, arrêt d’urgence + suppression volume.",
         ],
       });
     } finally {

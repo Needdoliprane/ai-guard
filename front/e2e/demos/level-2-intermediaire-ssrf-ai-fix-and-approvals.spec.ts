@@ -124,6 +124,19 @@ test.describe("Palier 2 — Intermédiaire : Profil Développement IA, conflit S
         "La vue Validations guide immédiatement l’opérateur sans écran vide grâce au triptyque et au bouton de simulation.",
       );
 
+      await demo.oracle.probe(
+        "backend",
+        "level2_ssrf_blocked_openai_optin_and_8_hosts_persisted",
+        "SSRF blocked (valid=false), OpenAI fix auto_applied=false & server-valid, 8 clean hosts active",
+        () => ({
+          ssrfBlocked: simBad.valid === false,
+          aiOptIn: explain.auto_applied === false && explain.server_validation.valid === true,
+          reSimValid: reSim.valid === true,
+          cleanHostCount: explain.proposed_destinations.length,
+        }),
+        (v) => v.ssrfBlocked && v.aiOptIn && v.reSimValid && v.cleanHostCount === 8,
+      );
+
       await demo.finish({
         title: "Palier 2 (Intermédiaire) — Profil Développement IA, blocage SSRF, correction IA réelle & validations",
         promise:

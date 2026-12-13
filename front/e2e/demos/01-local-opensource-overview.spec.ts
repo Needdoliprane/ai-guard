@@ -61,6 +61,33 @@ test.describe("Demo 01 — Expérience locale open-source autonome", () => {
     await page.getByTestId("header-theme-toggle").click();
     await demo.pause(900);
 
+    // Oracle 2 — verify local OSS deployment posture, zero browser storage & live refresh parity
+    await demo.oracle.probe(
+      "backend",
+      "oss_health_adaptive_mode_and_zero_storage",
+      "local OSS stack responds 200 on /healthz, keeps enterprise tabs collapsed, and stores 0 bytes in localStorage/sessionStorage",
+      async () => {
+        const res = await page.request.get(`${DEMO_OSS_URL}/healthz`);
+        const supervTopLevel = await page.getByTestId("nav-supervision").isVisible().catch(() => false);
+        const storage = await page.evaluate(() => ({
+          local: window.localStorage.length,
+          session: window.sessionStorage.length,
+        }));
+        return { healthzStatus: res.status(), supervTopLevel, storage };
+      },
+      (v) => v.healthzStatus === 200 && v.supervTopLevel === false && v.storage.local === 0 && v.storage.session === 0,
+    );
+
+    await page.getByTestId("nav-refresh-btn").click();
+    await expect(page.getByTestId("overview-kpi-grid")).toBeVisible({ timeout: 15_000 });
+    await demo.oracle.probe(
+      "ui",
+      "oss_live_refresh_parity",
+      "explicit refresh preserves authenticated OSS overview KPI grid",
+      async () => await page.getByTestId("overview-kpi-grid").isVisible(),
+      (v) => v === true,
+    );
+
     await demo.finish({
       title: "01 — Expérience locale open-source autonome (`ai-guard-oss`)",
       promise:

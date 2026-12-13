@@ -24,7 +24,9 @@ test.describe("Demo 06 — Arrêt d’urgence & révocation live (Coupure SSE + 
         preferredMode: "personal",
       });
 
-      const { page } = demo;
+      const { page, oracle } = demo;
+      const psRows = () =>
+        stack.sqliteQuery("persistent-sessions", "SELECT session_id, container_name, state, termination_reason FROM persistent_sessions");
 
       // 1. Open Journal d'activité first to prove live SSE stream (`En direct`) is connected
       await page.getByTestId("nav-journal").click();
@@ -50,6 +52,13 @@ test.describe("Demo 06 — Arrêt d’urgence & révocation live (Coupure SSE + 
       await page.keyboard.press("Escape");
 
       await expect(page.getByTestId("persistent-session-card").first()).toBeVisible({ timeout: 20_000 });
+      await oracle.probe(
+        "runtime",
+        "session lancée : 1 conteneur Podman réel en cours d’exécution",
+        "1 ligne en base et son conteneur running",
+        () => psRows().map((r) => ({ state: r.state, runtime: stack.podmanContainers(`name=^${String(r.container_name)}$`).map((c) => c.state) })),
+        (rows) => rows.length === 1 && rows[0]?.runtime[0] === "running",
+      );
       await demo.pause(1200);
       await demo.captureStep(
         "active-session-before-kill",
@@ -102,6 +111,13 @@ test.describe("Demo 06 — Arrêt d’urgence & révocation live (Coupure SSE + 
         attributes: {},
       });
       expect(postRevokeEval.body.decision).toBe("deny");
+      await oracle.probe(
+        "partner",
+        "GuardPort v1.1 : action de l’agent révoqué refusée (0 effet côté Unleash)",
+        "decision=deny après /v1/revocations",
+        () => ({ status: postRevokeEval.status, decision: postRevokeEval.body.decision, reason: postRevokeEval.body.reason_code }),
+        (v) => v.decision === "deny",
+      );
 
       // 4. Trigger Emergency Stop on the active persistent Podman session right in the Dashboard
       await page.getByTestId("ps-emergency-stop-btn").first().click();
@@ -128,8 +144,25 @@ test.describe("Demo 06 — Arrêt d’urgence & révocation live (Coupure SSE + 
       );
 
       // 5. REAL COLD-RESTART of the gateway on the exact same SQLite directory!
+      await oracle.probe(
+        "runtime",
+        "arrêt d’urgence : conteneur détruit et session terminée en base",
+        "0 conteneur running, state ≠ running",
+        () => psRows().map((r) => ({ state: r.state, running: stack.podmanContainers(`name=^${String(r.container_name)}$`).filter((c) => c.state === "running").length })),
+        (rows) => rows.length === 1 && rows[0]?.running === 0 && rows[0]?.state !== "running",
+      );
       await stack.restartGateway();
       await demo.pause(900);
+      await oracle.probe(
+        "backend",
+        "redémarrage à froid : révocation et état terminé toujours durables",
+        "≥ 1 révocation persistée et session non relancée",
+        () => ({
+          revocations: Number(stack.sqliteQuery("persistent-sessions", "SELECT COUNT(*) AS n FROM persistent_session_revocations")[0]?.n ?? 0),
+          rows: psRows().map((r) => r.state),
+        }),
+        (v) => v.revocations >= 1 && v.rows.length === 1 && v.rows[0] !== "running",
+      );
 
       await page.getByTestId("nav-refresh-btn").click();
       await demo.pause(900);
