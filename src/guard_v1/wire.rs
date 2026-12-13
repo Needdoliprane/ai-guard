@@ -1285,6 +1285,14 @@ pub fn validate_revocation_subject(
     subject_kind: &str,
     subject_key: &str,
 ) -> Result<(), WireValidationError> {
+    if subject_key
+        .chars()
+        .any(|c| c.is_control() || is_forbidden_bidi_char(c))
+    {
+        return Err(WireValidationError::InvalidRequest(
+            "subject_key contains forbidden control or bidi characters",
+        ));
+    }
     let expected_prefix = match subject_kind {
         "agent" => "agent:",
         "invocation" => "invocation:",
