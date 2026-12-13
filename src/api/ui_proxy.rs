@@ -522,24 +522,19 @@ fn revocation_matches_session(
     session: &VerifiedUiProxySessionV1,
 ) -> bool {
     let my_tenant = session.tenant_id.to_string();
-    let my_ws = session.workspace_id.to_string();
-    match &record.scope {
-        KillSwitchScope::Tenant { tenant_id } => *tenant_id == my_tenant,
-        KillSwitchScope::WorkerEgress {
-            tenant_id,
-            session_id,
-            ..
-        } => *tenant_id == my_tenant && *session_id == my_ws,
-        KillSwitchScope::Mission {
-            tenant_id,
-            mission_id,
-        } => *tenant_id == my_tenant && *mission_id == session.workspace_id,
-        KillSwitchScope::DataWorkspace {
-            tenant_id,
-            data_workspace_id,
-        } => *tenant_id == my_tenant && session.data_workspace_id == Some(*data_workspace_id),
-        _ => false,
+    if let KillSwitchScope::DataWorkspace {
+        tenant_id,
+        data_workspace_id,
+    } = &record.scope
+    {
+        return *tenant_id == my_tenant && session.data_workspace_id == Some(*data_workspace_id);
     }
+    crate::aifm::service::kill_switch_revokes_workspace_ui(
+        record,
+        &my_tenant,
+        &session.owner_principal_id,
+        session.workspace_id,
+    )
 }
 
 fn build_upstream_target_path(rest: &str, query: Option<&str>) -> String {
@@ -982,4 +977,98 @@ async fn proxy_websocket(
     resp_builder
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(test)]
+mod opus_034_tests {
+    use super::*;
+
+    #[test]
+    fn opus_034_guardport_owner_and_control_plane_revocations_end_the_ui_session() {
+        let tenant = Uuid::new_v4();
+        let workspace_id = Uuid::new_v4();
+        let data_workspace_id = Uuid::new_v4();
+        let session = VerifiedUiProxySessionV1 {
+            session_id: Uuid::new_v4(),
+            workspace_id,
+            installation_id: Uuid::new_v4(),
+            tenant_id: tenant,
+            owner_principal_id: "alice@entreprise-a".into(),
+            owner_display_name: "Alice Martin".into(),
+            generation: 2,
+            internal_ui_endpoint: "http://127.0.0.1:9".into(),
+            proxy_hmac_key: vec![7; 32],
+            expires_at: i64::MAX,
+            data_workspace_id: Some(data_workspace_id),
+            data_workspace_slug: None,
+        };
+        let matches = |scope: KillSwitchScope| {
+            let record = KillSwitchRecord {
+                revocation_id: "rev-opus-034".into(),
+                scope,
+                reason: "account_compromised".into(),
+                actor_id: "security-admin".into(),
+                revoked_at_ms: 1,
+            };
+            revocation_matches_session(&record, &session)
+        };
+        let subject = |tenant_id: Uuid, kind: &str, key: &str| KillSwitchScope::Subject {
+            tenant_id: tenant_id.to_string(),
+            subject_kind: kind.into(),
+            subject_key: key.into(),
+        };
+
+        assert!(matches(subject(
+            tenant,
+            "principal",
+            "principal:alice@entreprise-a"
+        )));
+        assert!(matches(subject(
+            tenant,
+            "control_plane",
+            "control_plane:emergency-stop"
+        )));
+
+        assert!(!matches(subject(
+            tenant,
+            "principal",
+            "principal:bob@entreprise-a"
+        )));
+        assert!(!matches(subject(
+            Uuid::new_v4(),
+            "principal",
+            "principal:alice@entreprise-a"
+        )));
+        assert!(!matches(subject(
+            Uuid::new_v4(),
+            "control_plane",
+            "control_plane:emergency-stop"
+        )));
+        assert!(!matches(KillSwitchScope::ProjectSubject {
+            tenant_id: tenant.to_string(),
+            project_id: "project-a".into(),
+            subject_kind: "principal".into(),
+            subject_key: "principal:alice@entreprise-a".into(),
+        }));
+        assert!(matches(KillSwitchScope::Tenant {
+            tenant_id: tenant.to_string(),
+        }));
+        assert!(matches(KillSwitchScope::Mission {
+            tenant_id: tenant.to_string(),
+            mission_id: workspace_id,
+        }));
+        assert!(matches(KillSwitchScope::WorkerEgress {
+            tenant_id: tenant.to_string(),
+            session_id: workspace_id.to_string(),
+            worker_id: String::new(),
+        }));
+        assert!(matches(KillSwitchScope::DataWorkspace {
+            tenant_id: tenant.to_string(),
+            data_workspace_id,
+        }));
+        assert!(!matches(KillSwitchScope::DataWorkspace {
+            tenant_id: tenant.to_string(),
+            data_workspace_id: Uuid::new_v4(),
+        }));
+    }
 }

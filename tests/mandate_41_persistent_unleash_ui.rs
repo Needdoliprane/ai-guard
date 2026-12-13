@@ -2593,3 +2593,87 @@ async fn hyp_grd_003_033_accented_elodie_concurrent_http_ws_sse_slow_reader_and_
             .contains("ping-bruno-after-kill-a")
     );
 }
+
+#[tokio::test]
+async fn opus_034_owner_principal_revocation_cuts_the_ui_and_refuses_new_access() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let inst = gw.installation_id;
+    let (ws_id, _, ticket) = provision_workspace(&gw, &client).await;
+    let cookie = open_workspace_ui(&client, &base, &ws_id, &ticket).await;
+    let issue_ticket = || {
+        client
+            .post(format!(
+                "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/ui-ticket"
+            ))
+            .bearer_auth(AIFM_OP_TOKEN)
+            .json(&json!({
+                "schema_version": PERSISTENT_WORKSPACE_SCHEMA_V1,
+                "owner_principal_id": "alice@entreprise-a",
+                "ttl_seconds": 60
+            }))
+            .send()
+    };
+    let pending = issue_ticket().await.unwrap();
+    assert_eq!(pending.status(), StatusCode::CREATED);
+    let pending_ticket = pending.json::<Value>().await.unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (code, ws) = dial_proxy_websocket(
+        gw.addr,
+        &format!("/ui-proxy/workspaces/{ws_id}/ws"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(code, 101);
+    let mut ws = ws.expect("alice ws");
+
+    let _ = gw.state.kill_switch().activate(KillSwitchRecord {
+        revocation_id: "rev_opus_034_principal".into(),
+        scope: KillSwitchScope::Subject {
+            tenant_id: gw.tenant_id.to_string(),
+            subject_kind: "principal".into(),
+            subject_key: "principal:alice@entreprise-a".into(),
+        },
+        reason: "account_compromised".into(),
+        actor_id: "security-admin".into(),
+        revoked_at_ms: BASE_NOW * 1000,
+    });
+
+    match tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("principal revocation must close the live WebSocket")
+    {
+        Some(Ok(WsMessage::Close(Some(frame)))) => assert_eq!(u16::from(frame.code), 1008),
+        None | Some(Ok(WsMessage::Close(None))) => {}
+        other => panic!("expected Close on principal revocation, got: {other:?}"),
+    }
+    let state = client
+        .get(format!("{base}/ui-proxy/workspaces/{ws_id}/api/state"))
+        .header("host", "ws.aiguard.example.test")
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(state.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        issue_ticket().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let exchange = client
+        .post(format!("{base}/ui-proxy/workspaces/{ws_id}/_auth/exchange"))
+        .header("host", "ws.aiguard.example.test")
+        .header("origin", TEST_UI_PROXY_ORIGIN)
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-mode", "cors")
+        .json(&json!({ "ticket": pending_ticket }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exchange.status(), StatusCode::FORBIDDEN);
+}

@@ -49,6 +49,7 @@ use crate::{
         C12RelayRequestV1, DurableConnectPermitV1,
     },
     guard_v1::kill_switch::{KillSwitchCoordinator, KillSwitchRecord, KillSwitchScope},
+    persistent_session::kill_switch_record_matches_target,
     policy::{
         ActivePolicySnapshot, DEFAULT_POLICY_FRESHNESS_WINDOW_SECONDS, LivePolicyHandle,
         MAX_AIFM_POLICY_BYTES, Policy, canonical_policy_sha256,
@@ -1701,6 +1702,11 @@ impl AifmService {
             &workspace_id.to_string(),
             &record.workload_name,
             None,
+        ) || workspace_ui_revoked(
+            kill_switch,
+            &tenant_str,
+            &record.owner_principal_id,
+            workspace_id,
         ) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
@@ -1768,6 +1774,7 @@ impl AifmService {
         {
             return Err(UiProxyAccessError::Forbidden("data_workspace_revoked"));
         }
+        self.validate_persistent_workspace_ui_session(workspace_id, &raw_session, kill_switch)?;
         Ok((raw_session, session))
     }
 
@@ -1791,6 +1798,12 @@ impl AifmService {
                     .is_data_workspace_revoked(&tenant_str, dws_id)
                     .is_some()
             })
+            || workspace_ui_revoked(
+                kill_switch,
+                &tenant_str,
+                &session.owner_principal_id,
+                workspace_id,
+            )
         {
             return Err(UiProxyAccessError::Forbidden("kill_switch_revoked"));
         }
@@ -5809,6 +5822,22 @@ fn write_canonical_json(value: &Value, output: &mut Vec<u8>) -> Result<()> {
         scalar => serde_json::to_writer(&mut *output, scalar)?,
     }
     Ok(())
+}
+
+/// GuardPort revocations end a workspace UI session under the persistent-session rules.
+pub(crate) fn kill_switch_revokes_workspace_ui(
+    record: &KillSwitchRecord,
+    tenant: &str,
+    owner: &str,
+    ws: Uuid,
+) -> bool {
+    kill_switch_record_matches_target(record, tenant, owner, Some(ws), Some(ws), None)
+}
+
+fn workspace_ui_revoked(ks: &KillSwitchCoordinator, tenant: &str, owner: &str, ws: Uuid) -> bool {
+    ks.active_records(Some(tenant))
+        .iter()
+        .any(|record| kill_switch_revokes_workspace_ui(record, tenant, owner, ws))
 }
 
 #[cfg(test)]
