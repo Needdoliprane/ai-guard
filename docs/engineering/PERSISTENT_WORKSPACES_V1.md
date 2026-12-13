@@ -146,9 +146,9 @@ Where `key` is the 32-byte key mounted read-only (`0400`) at `/run/secrets/ui-pr
 ## 4. Dashboard Human Control Routes
 
 - `GET /api/v1/human/persistent-workspaces` — returns workspaces scoped to the authenticated human's tenant (filtered to `owner_principal_id` in personal mode; full tenant in `Administration` mode; empty list when Mode 2 is inactive).
-- `POST /api/v1/human/persistent-workspaces/{workspace_id}/pause` — pauses a running workspace (requires `StopSession` or `Administration`, re-verifies active context before mutating).
-- `POST /api/v1/human/persistent-workspaces/{workspace_id}/kill` — activates live Kill-Switch (revokes UI sessions/WebSockets and destroys container/Pod).
-- `POST /api/v1/human/data-workspaces/{data_workspace_id}/kill-switch` — activates a live Kill-Switch scoped to one business/data workspace `(tenant_id, data_workspace_id)` (`ovpt.workspaces.v1`), immediately revoking its persistent ateliers, WebSockets/SSE, and ephemeral runs without affecting sibling workspaces of the same tenant.
+- `POST /api/v1/human/persistent-workspaces/{workspace_id}/pause` — pauses a running workspace (requires `StopSession`; an `Administration` context extends it to every workspace of the tenant; re-verifies active context before mutating).
+- `POST /api/v1/human/persistent-workspaces/{workspace_id}/kill` — activates live Kill-Switch (revokes UI sessions/WebSockets and destroys container/Pod). Same authorization as pause.
+- `POST /api/v1/human/data-workspaces/{data_workspace_id}/kill-switch` — activates a live Kill-Switch scoped to one business/data workspace `(tenant_id, data_workspace_id)` (`ovpt.workspaces.v1`), immediately revoking its persistent ateliers, WebSockets/SSE, and ephemeral runs without affecting sibling workspaces of the same tenant. Requires `StopSession` in every mode.
 
 The dashboard confirms an emergency stop only when the receipt identifies the requested workspace, reports `KILLED` and matches the volume removal choice. A conflicting receipt leaves the outcome unconfirmed.
 
