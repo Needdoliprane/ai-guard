@@ -784,6 +784,14 @@ function createSessionHandle(args: {
       return `${idx + 1}\n${fmtSrt(cue.startSec)} --> ${fmtSrt(endSec)}\n${cue.title}\n${detailLine}\n`;
     });
     writeFileSync(join(args.outDir, "subtitles.fr.srt"), `${srtBlocks.join("\n")}`, "utf8");
+    const srtEnBlocks = cueEntries.map((cue, idx) => {
+      const nextStart = idx + 1 < cueEntries.length ? cueEntries[idx + 1]!.startSec : totalDur;
+      const endSec = Math.max(cue.startSec + 1.5, Math.min(totalDur, nextStart - 0.15));
+      const stepTag = idx === 0 ? "[ai-guard · Opening]" : `[Step ${idx}/${Math.max(1, cueEntries.length - 1)}]`;
+      const detailLine = cue.detail.length > 130 ? `${cue.detail.slice(0, 127)}…` : cue.detail;
+      return `${idx + 1}\n${fmtSrt(cue.startSec)} --> ${fmtSrt(endSec)}\n${stepTag} ${cue.title}\n${detailLine}\n`;
+    });
+    writeFileSync(join(args.outDir, "subtitles.en.srt"), `${srtEnBlocks.join("\n")}`, "utf8");
 
     const verdict = oracle.finalize(args.outDir, args.slug, videoProbe);
 

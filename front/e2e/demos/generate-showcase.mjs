@@ -147,14 +147,16 @@ function collectDemos() {
 function buildMasterShowcase(demos) {
   const bySlug = new Map(demos.map((d) => [d.slug, d]));
   const reelPlan = [
-    { slug: "01-local-opensource-overview", start: 0, dur: 10, label: "Mode local Open-Source autonome (Apache-2.0)" },
-    { slug: "04-egress-control-and-simulator", start: 22, dur: 14, label: "Contrôle Egress manuel (16 règles), anti-SSRF & simulateur 1 clic" },
-    { slug: "05-human-approval-and-jev", start: 2, dur: 12, label: "Approbation humaine GuardPort v1.1 & moteur Jev Réel" },
-    { slug: "06-live-kill-switch-and-revocation", start: 4, dur: 12, label: "Kill-Switch temps réel SSE & survie Cold-Restart" },
-    { slug: "12-interconnexion-aifm-mode2-ephemere-et-persistant", start: 18, dur: 16, label: "Sandboxes Éphémères 6 étapes (0 pod résiduel) & Workspace Unleash" },
-    { slug: "13-resilience-concurrence-double-clic-et-reprise", start: 10, dur: 12, label: "Résilience double-clic 0ms, concurrence & coupure réseau" },
-    { slug: "14-mode-dark-en-accessibility-et-keyboard-ux", start: 2, dur: 10, label: "Expérience EN, Mode Sombre Obsidian & navigation clavier WCAG" },
-    { slug: "17-adversarial-red-team-cross-tenant-ssrf-csrf-replay", start: 4, dur: 14, label: "Red-Team Live : isolation cross-tenant, SSRF IPv6, anti-CSWSH & rejeu" },
+    { slug: "01-local-opensource-overview", start: 0, dur: 9, label: "Mode local Open-Source autonome (Apache-2.0)", labelEn: "Standalone Open-Source Local Mode (Apache-2.0)" },
+    { slug: "04-egress-control-and-simulator", start: 22, dur: 12, label: "Contrôle Egress manuel (16 règles), anti-SSRF & simulateur 1 clic", labelEn: "Manual Egress Control (16 rules), anti-SSRF & 1-click simulator" },
+    { slug: "05-human-approval-and-jev", start: 2, dur: 11, label: "Approbation humaine GuardPort v1.1 & moteur Jev Réel", labelEn: "Human Approval GuardPort v1.1 & Real Jev Engine" },
+    { slug: "06-live-kill-switch-and-revocation", start: 4, dur: 11, label: "Kill-Switch temps réel SSE & survie Cold-Restart", labelEn: "Real-Time SSE Kill-Switch & Cold-Restart Survival" },
+    { slug: "12-interconnexion-aifm-mode2-ephemere-et-persistant", start: 18, dur: 14, label: "Sandboxes Éphémères 6 étapes (0 pod résiduel) & Workspace Unleash", labelEn: "6-Stage Ephemeral Sandboxes (0 residual pod) & Unleash Workspace" },
+    { slug: "13-resilience-concurrence-double-clic-et-reprise", start: 10, dur: 11, label: "Résilience double-clic 0ms, concurrence & coupure réseau", labelEn: "0ms Double-Click Resilience, Concurrency & Network Recovery" },
+    { slug: "14-mode-dark-en-accessibility-et-keyboard-ux", start: 2, dur: 10, label: "Expérience EN, Mode Sombre Obsidian & navigation clavier WCAG", labelEn: "English UX, Obsidian Dark Mode & WCAG Keyboard Navigation" },
+    { slug: "17-adversarial-red-team-cross-tenant-ssrf-csrf-replay", start: 4, dur: 12, label: "Red-Team Live : isolation cross-tenant, SSRF IPv6, anti-CSWSH & rejeu", labelEn: "Live Red-Team: Cross-Tenant Isolation, IPv6 SSRF, anti-CSWSH & Replay" },
+    { slug: "18-responsive-mobile-tablet-et-navigation-adaptive", start: 2, dur: 10, label: "Responsive Mobile 390px, Tablette 768px & Desktop 1080p", labelEn: "Responsive Mobile 390px, Tablet 768px & Desktop 1080p" },
+    { slug: "21-full-lifecycle-zero-to-hero-enterprise-journey", start: 2, dur: 12, label: "Parcours Complet Zero-to-Hero Entreprise (Egress, Flotte, Export, Audit)", labelEn: "Full Zero-to-Hero Enterprise Journey (Egress, Fleet, Export, Audit)" },
   ].filter((seg) => bySlug.has(seg.slug));
 
   if (reelPlan.length === 0) {
@@ -169,6 +171,7 @@ function buildMasterShowcase(demos) {
   const clipPaths = [];
   const chapters = [];
   const srtBlocks = [];
+  const srtEnBlocks = [];
   let cursor = 0;
 
   try {
@@ -218,6 +221,9 @@ function buildMasterShowcase(demos) {
       srtBlocks.push(
         `${i + 1}\n${fmtSrt(cursor)} --> ${fmtSrt(cursor + Math.max(1.5, probed.duration - 0.15))}\n${seg.label}\n`,
       );
+      srtEnBlocks.push(
+        `${i + 1}\n${fmtSrt(cursor)} --> ${fmtSrt(cursor + Math.max(1.5, probed.duration - 0.15))}\n${seg.labelEn ?? seg.label}\n`,
+      );
       cursor += probed.duration;
       clipPaths.push(clipOut);
     }
@@ -262,6 +268,7 @@ function buildMasterShowcase(demos) {
     const chaptersTxt = chapters.map((c) => `${c.ts} ${c.label}`).join("\n") + "\n";
     writeFileSync(join(DEMO_ROOT, "00-ai-guard-master-showcase-chapters.txt"), chaptersTxt, "utf8");
     writeFileSync(join(DEMO_ROOT, "00-ai-guard-master-showcase.srt"), srtBlocks.join("\n"), "utf8");
+    writeFileSync(join(DEMO_ROOT, "00-ai-guard-master-showcase.en.srt"), srtEnBlocks.join("\n"), "utf8");
     writeFileSync(
       join(DEMO_ROOT, "00-ai-guard-master-showcase-youtube.md"),
       [
@@ -365,8 +372,8 @@ function writeOfflineShowcaseHtml(demos, master) {
   <div class="kpis">
     <div class="kpi"><strong>${demos.length}${master ? " + 1 Reel" : ""}</strong>Vidéos 1080p H.264</div>
     <div class="kpi"><strong>${totalSec} s (${totalMb} Mio)</strong>Durée cumulée</div>
-    <div class="kpi"><strong>${matrix ? `${matrix.totals?.probes_passed}/${matrix.totals?.probes_total}` : "100 %"}</strong>Sondes backend</div>
-    <div class="kpi"><strong>${matrix ? `${matrix.totals?.controls_covered}/${matrix.totals?.controls_total}` : "100 %"}</strong>Contrôles UI</div>
+    <div class="kpi"><strong>${matrix?.summary ? `${matrix.summary.oracle_probes_passed}/${matrix.summary.oracle_probes_total}` : "100 %"}</strong>Sondes backend</div>
+    <div class="kpi"><strong>${matrix?.summary ? `${matrix.summary.interactive_controls_covered}/${matrix.summary.interactive_controls_total}` : "100 %"}</strong>Contrôles UI</div>
   </div>
 </header>
 
@@ -439,7 +446,8 @@ function selectItem(slug) {
         links: [
           { href: "./" + DATA.master.filename, label: "Télécharger MP4" },
           { href: "./00-ai-guard-master-showcase-chapters.txt", label: "Chapitres" },
-          { href: "./00-ai-guard-master-showcase.srt", label: "Sous-titres .srt" },
+          { href: "./00-ai-guard-master-showcase.srt", label: "SRT FR" },
+          { href: "./00-ai-guard-master-showcase.en.srt", label: "SRT EN" },
           { href: "./00-ai-guard-master-showcase-youtube.md", label: "Description YouTube" },
         ],
       }
@@ -457,7 +465,8 @@ function selectItem(slug) {
           links: [
             { href: "./" + d.slug + "/demo.mp4", label: "MP4 1080p" },
             { href: "./" + d.slug + "/thumbnail.png", label: "Thumbnail" },
-            { href: "./" + d.slug + "/subtitles.fr.srt", label: "SRT" },
+            { href: "./" + d.slug + "/subtitles.fr.srt", label: "SRT FR" },
+            { href: "./" + d.slug + "/subtitles.en.srt", label: "SRT EN" },
             { href: "./" + d.slug + "/summary.md", label: "Summary" },
             { href: "./" + d.slug + "/backend-probes.json", label: "Probes JSON" },
           ],
@@ -536,10 +545,10 @@ function renderMatrix() {
     DATA.matrix.features
       .map(
         (f) =>
-          "<tr><td><code>" + f.id + "</code></td><td><strong>" + f.name + "</strong></td><td>" +
-          f.branches.B1_nominal + "</td><td>" + f.branches.B2_edit_delete + "</td><td>" +
-          f.branches.B3_validation_errors + "</td><td>" + f.branches.B4_permissions_isolation + "</td><td>" +
-          f.branches.B5_concurrency_resilience + '</td><td><span class="badge ok">' + f.status + "</span></td></tr>",
+          "<tr><td><code>" + f.id + "</code></td><td><strong>" + (f.feature || f.name || "") + "</strong></td><td>" +
+          (f.branches.B1_nominal || "") + "</td><td>" + (f.branches.B2_edit_delete || "") + "</td><td>" +
+          (f.branches.B3_validation_unicode || f.branches.B3_validation_errors || "") + "</td><td>" + (f.branches.B4_rbac_isolation || f.branches.B4_permissions_isolation || "") + "</td><td>" +
+          (f.branches.B5_resilience || f.branches.B5_concurrency_resilience || "") + '</td><td><span class="badge ok">' + f.status + "</span></td></tr>",
       )
       .join("") +
     "</tbody></table>";

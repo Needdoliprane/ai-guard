@@ -178,10 +178,10 @@ export async function attachPageWatchdog(page: Page): Promise<PageWatchdog> {
       });
       cspViolations.push(...runtime.csp);
 
+      expect(unexpectedHttpErrors, "Zero unexpected HTTP 404/5xx errors").toEqual([]);
       expect(consoleErrors, "Zero JS console errors").toEqual([]);
       expect(pageErrors, "Zero uncaught page errors").toEqual([]);
       expect(cspViolations, "Zero CSP violations").toEqual([]);
-      expect(unexpectedHttpErrors, "Zero unexpected HTTP 404/5xx errors").toEqual([]);
       expect(runtime.localLen, "Zero secrets/tokens in localStorage").toBe(0);
       expect(runtime.sessionLen, "Zero secrets/tokens in sessionStorage").toBe(0);
 
