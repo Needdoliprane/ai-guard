@@ -752,17 +752,38 @@ function createSessionHandle(args: {
     }
     rmSync(args.rawVideoDir, { recursive: true, force: true });
 
-    // Generate YouTube chapters.txt with exact monotonic timestamps adjusted by trim offset
+    // Generate YouTube chapters.txt + synchronized subtitles.fr.srt (YouTube CC ready)
     const trimOffset = meta.trimStartSeconds && meta.trimStartSeconds > 0.3 ? meta.trimStartSeconds : 0;
     const chapterLines: string[] = [`00:00 Ouverture — ${meta.title}`];
+    const cueEntries: Array<{ startSec: number; title: string; detail: string }> = [
+      { startSec: 0, title: meta.title, detail: meta.promise },
+    ];
     let lastSec = 0;
     for (const s of steps) {
       const rawSec = typeof s.elapsedSec === "number" ? Math.max(0, s.elapsedSec - trimOffset) : lastSec + 5;
       const adjusted = Math.max(lastSec + 1, Math.floor(rawSec));
       lastSec = adjusted;
       chapterLines.push(`${formatChapterTimestamp(adjusted)} ${s.title}`);
+      cueEntries.push({ startSec: adjusted, title: s.title, detail: s.detail });
     }
     writeFileSync(join(args.outDir, "chapters.txt"), `${chapterLines.join("\n")}\n`, "utf8");
+
+    const totalDur = Math.max(lastSec + 3, videoProbe?.duration_sec ?? lastSec + 4);
+    const fmtSrt = (sec: number): string => {
+      const clamped = Math.max(0, sec);
+      const h = Math.floor(clamped / 3600);
+      const m = Math.floor((clamped % 3600) / 60);
+      const sWhole = Math.floor(clamped % 60);
+      const ms = Math.round((clamped - Math.floor(clamped)) * 1000);
+      return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(sWhole).padStart(2, "0")},${String(Math.min(999, ms)).padStart(3, "0")}`;
+    };
+    const srtBlocks = cueEntries.map((cue, idx) => {
+      const nextStart = idx + 1 < cueEntries.length ? cueEntries[idx + 1]!.startSec : totalDur;
+      const endSec = Math.max(cue.startSec + 1.5, Math.min(totalDur, nextStart - 0.15));
+      const detailLine = cue.detail.length > 130 ? `${cue.detail.slice(0, 127)}…` : cue.detail;
+      return `${idx + 1}\n${fmtSrt(cue.startSec)} --> ${fmtSrt(endSec)}\n${cue.title}\n${detailLine}\n`;
+    });
+    writeFileSync(join(args.outDir, "subtitles.fr.srt"), `${srtBlocks.join("\n")}`, "utf8");
 
     const verdict = oracle.finalize(args.outDir, args.slug, videoProbe);
 
@@ -783,6 +804,7 @@ function createSessionHandle(args: {
       "",
       "## Vérification Quadruple-Oracle",
       `- Verdict : ${verdict.pass ? "PASS" : "FAIL"} (0 erreur console, 0 violation CSP, 0 secret)`,
+      `- Sous-titres YouTube CC : subtitles.fr.srt (${cueEntries.length} segments synchronisés)`,
       "",
     ];
     writeFileSync(join(args.outDir, "youtube-description.md"), ytLines.join("\n"), "utf8");
@@ -795,7 +817,7 @@ function createSessionHandle(args: {
       `- **Mode de déploiement** : ${meta.deploymentMode}`,
       `- **Cible réelle** : \`${meta.targetUrl}\``,
       `- **Vidéo YouTube 1080p** : [demo.mp4](./demo.mp4) (\`1920×1080\`, H.264 High CRF 18, 30 fps, \`yuv420p\`, \`+faststart\`, vitesse humaine \`slowMo: 600ms\`, déjà connecté — zéro écran de login)`,
-      `- **Kit YouTube** : [thumbnail.png](./thumbnail.png) · [chapters.txt](./chapters.txt) · [youtube-description.md](./youtube-description.md)`,
+      `- **Kit YouTube** : [thumbnail.png](./thumbnail.png) · [chapters.txt](./chapters.txt) · [subtitles.fr.srt](./subtitles.fr.srt) · [youtube-description.md](./youtube-description.md)`,
       `- **Date d’enregistrement** : \`${new Date().toISOString()}\``,
       `- **Watchdog sécurité** : \`0\` erreur JS, \`0\` violation CSP \`style-src 'self'\`, \`localStorage === 0 && sessionStorage === 0\`, \`0\` secret`,
       `- **Commande de rejeu** : \`cd front && npx playwright test --config=playwright.demos.config.ts e2e/demos/${args.slug}.spec.ts\``,
