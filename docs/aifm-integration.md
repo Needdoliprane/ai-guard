@@ -406,6 +406,8 @@ When Mode 2 (`--aifm-config`) is active, the authenticated human dashboard expos
 - `GET /api/v1/human/ephemeral-sandboxes` (`ai-guard.ephemeral-sandboxes.v1`): lists recent tenant mission sandboxes (`PROVISIONING`, `RUNNING`, `AWAITING_APPROVAL`, `RESUMING`, `DESTROYING`, `DESTROYED`) with factual isolation proofs (default-deny egress, zero-secret relay, non-root read-only rootfs, configured `RuntimeClass`, remaining TTL) and live Kubernetes reconciliation confirming `cleanup_confirmed` and `residual_pods == 0`.
 - `POST /api/v1/human/ephemeral-sandboxes/{operation_id}/kill`: requires `StopSession` or `Administration` mode with PNC-G4 context revalidation; activates `KillSwitchCoordinator` for the mission, deletes the active Kubernetes Job/Pod, and reconciles confirmed absence (`residual_pods == 0`).
 
+If loading fails, the panel offers a retry and hides counts, details and controls until a successful read.
+
 In standalone Mode 1 (without `--aifm-config`), `enabled` is `false` and the dashboard hides the ephemeral sandboxes panel cleanly.
 3. **Uncertain `POST /mission-operations` (lost CREATE response)**: caller replays the identical payload with the **same `operation_id`** or polls `GET /mission-operations/{operation_id}`. The control plane inspects Kubernetes by deterministic `job_name` before taking any further action and never creates a duplicate Job.
 4. **`Pending` or replaced Pod**: `pod_uid` stays `null` until observed. If a second `pod_uid` appears, admission immediately switches to `accepted: false` (`pod_replacement_detected: true`).

@@ -379,9 +379,7 @@ export function SessionsView({
       setEphReadFailed(false);
     } else if (ephRes.status === "rejected" && !(ephRes.reason instanceof HumanSuperseded)) {
       setEphReadFailed(true);
-      if (!(ephRes.reason instanceof HumanApiError && ephRes.reason.status >= 500)) {
-        setEphemeralSandboxes(null);
-      }
+      setEphemeralSandboxes(null);
     }
     setTargetsLoading(false);
     setSessionsLoading(false);
@@ -809,6 +807,7 @@ export function SessionsView({
 
       {/* Mode 2 Ephemeral Sandboxes & Isolation Proofs */}
       <EphemeralSandboxesPanel
+        key={ephReadFailed ? "failed" : "ready"}
         data={ephemeralSandboxes}
         loading={sessionsLoading}
         readFailed={ephReadFailed}

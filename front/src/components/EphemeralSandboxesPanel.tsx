@@ -121,9 +121,19 @@ export function EphemeralSandboxesPanel({
     });
   }, [filter, items]);
 
-  if (!readFailed && (!data || !data.enabled)) {
-    return null;
+  if (readFailed) {
+    return (
+      <div role="alert" data-testid="ephemeral-sandboxes-error"
+        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--rose-border)] bg-[var(--rose-bg)]/60 px-4 py-3 text-xs text-[var(--rose-ink)]"
+      >
+        <span>{locale === "fr" ? "Impossible de lire les sandboxes éphémères." : "Could not load ephemeral sandboxes."}</span>
+        <Button size="sm" variant="secondary" onClick={onRefresh}>
+          {locale === "fr" ? "Réessayer" : "Retry"}
+        </Button>
+      </div>
+    );
   }
+  if (!data?.enabled) return null;
 
   const activeCount = data?.active_count ?? 0;
   const awaitingCount = data?.awaiting_approval_count ?? 0;
@@ -159,23 +169,6 @@ export function EphemeralSandboxesPanel({
       />
 
       <div className="px-5 pb-5 space-y-4">
-        {readFailed ? (
-          <div
-            role="alert"
-            data-testid="ephemeral-sandboxes-error"
-            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--rose-border)] bg-[var(--rose-bg)]/60 px-4 py-3 text-xs text-[var(--rose-ink)]"
-          >
-            <span>
-              {locale === "fr"
-                ? "Impossible de lire l’état des sandboxes éphémères."
-                : "Could not load ephemeral sandboxes."}
-            </span>
-            <Button size="sm" variant="secondary" onClick={onRefresh}>
-              {locale === "fr" ? "Réessayer" : "Retry"}
-            </Button>
-          </div>
-        ) : null}
-
         {/* 4 compact KPI tiles — zero 3/4 empty blocks */}
         <div
           className="grid grid-cols-2 lg:grid-cols-4 gap-3"
