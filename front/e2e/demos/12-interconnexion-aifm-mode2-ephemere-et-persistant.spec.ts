@@ -98,7 +98,7 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & 
           source_commit: "307c3350a534b8fe42641b2a8519748ac5aa90e2",
         },
       });
-      expect(createMission1.status).toBe(202);
+      expect(createMission1.status, JSON.stringify(createMission1.body)).toBe(202);
       await oracle.probe(
         "partner",
         "mission RH SIRH : Job + Pod 1 admis côté API Kubernetes (émulateur TLS local)",
