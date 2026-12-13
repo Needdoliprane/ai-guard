@@ -346,6 +346,33 @@ test.describe("Palier 4 — « Config de l’Enfer » (25–30 étapes / Haute D
         "Preuve de réhydratation sélective SQLite après SIGTERM gateway : la révocation survit sans affecter la session sœur.",
       );
 
+      await demo.oracle.probe(
+        "backend",
+        "level4_hell_25_hosts_selective_kill_and_cold_restart_sqlite",
+        "28->25 hosts cleaned by OpenAI, 1 revoked + 1 running session persisted in SQLite across gateway SIGTERM, >=1 checkpoint & audit entries",
+        () => ({
+          cleanedHostCount: explain.proposed_destinations.length,
+          states: stack.sqliteQuery(
+            "persistent-sessions",
+            "SELECT state, count(*) AS cnt FROM persistent_sessions GROUP BY state ORDER BY state;",
+          ),
+          auditEntries: stack.sqliteQuery(
+            "persistent-sessions",
+            "SELECT count(*) AS cnt FROM persistent_session_audit;",
+          ),
+          checkpoints: stack.sqliteQuery(
+            "persistent-sessions",
+            "SELECT count(*) AS cnt FROM persistent_session_checkpoints;",
+          ),
+        }),
+        (v) =>
+          v.cleanedHostCount === 25 &&
+          Number(v.auditEntries[0]?.cnt ?? 0) >= 3 &&
+          Number(v.checkpoints[0]?.cnt ?? 0) >= 1 &&
+          v.states.some((r) => r.state === "revoked") &&
+          v.states.some((r) => r.state === "running"),
+      );
+
       // Filter ONLY transient 503/403 network responses during the intentional SIGTERM restart window
       demo.watchdog.consoleErrors.splice(
         0,

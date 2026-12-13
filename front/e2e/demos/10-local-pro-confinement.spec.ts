@@ -89,6 +89,19 @@ test.describe("Demo 10 — Confinement local Local Pro (hors réseau, Zero-Secre
     );
     await page.keyboard.press("Escape");
 
+    await demo.oracle.probe(
+      "backend",
+      "local_pro_fail_closed_external_and_secret_denied",
+      "1.1.1.1:443 denied, .env secret_access denied, deterministic explain auto_applied=false",
+      () => ({
+        externalVerdict: simExt.verdict,
+        secretVerdict: simSec.verdict,
+        explainAutoApplied: explain.auto_applied,
+        explainSource: explain.source,
+      }),
+      (v) => v.externalVerdict === "deny" && v.secretVerdict === "deny" && v.explainAutoApplied === false,
+    );
+
     await demo.finish({
       title: "10 — Confinement local Local Pro (`allow_external=false` & Zero-Secret)",
       promise:

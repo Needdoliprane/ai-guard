@@ -5,7 +5,7 @@ export function BrandMark({ dark = false, compact = false }: { dark?: boolean; c
   const { t } = useI18n();
   return (
     <div
-      className="inline-flex items-center gap-2.5 select-none"
+      className="inline-flex shrink-0 items-center gap-2.5 select-none whitespace-nowrap"
       role="img"
       aria-label={`OVPT · ai-guard · ${t("appTagline")}`}
     >
@@ -28,7 +28,7 @@ export function BrandMark({ dark = false, compact = false }: { dark?: boolean; c
         )}
       />
       <div className={cn("flex flex-col leading-none", compact && "hidden sm:flex")}>
-        <span className={cn("text-sm font-bold tracking-tight", dark ? "text-[var(--nav-ink)]" : "text-[var(--ink)]")}>
+        <span className={cn("text-sm font-bold tracking-tight whitespace-nowrap", dark ? "text-[var(--nav-ink)]" : "text-[var(--ink)]")}>
           ai-guard
         </span>
         {!compact ? (

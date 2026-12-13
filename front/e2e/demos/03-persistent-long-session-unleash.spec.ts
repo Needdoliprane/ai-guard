@@ -48,13 +48,14 @@ test.describe("Demo 03 — Session longue persistante & Workspace Unleash via pr
       );
       expect(createWs.status).toBe(201);
       const wsId = createWs.body.workspace_id;
-      const startWs = await aifm.apiJson<{ state: string; ui_base_path: string }>(
+      const startWs = await aifm.apiJson<{ state: string; ui_base_path: string; workload_name: string }>(
         `/api/v1/installations/${inst}/persistent-workspaces/${wsId}/start`,
         { method: "POST", body: {} },
       );
       expect(startWs.status).toBe(200);
       expect(startWs.body.state).toBe("RUNNING");
       expect(startWs.body.ui_base_path).toBe(`/ui-proxy/workspaces/${wsId}`);
+      const wsWorkload = startWs.body.workload_name;
 
       const { handle: demo, trimStartSeconds } = await openLocalTokenDemoSession(browser, {
         slug: "03-persistent-long-session-unleash",
@@ -91,6 +92,20 @@ test.describe("Demo 03 — Session longue persistante & Workspace Unleash via pr
 
       await expect(page.getByTestId("persistent-session-card").first()).toBeVisible({ timeout: 20_000 });
       await demo.pause(1000);
+
+      await demo.oracle.probe(
+        "runtime",
+        "podman_persistent_session_running",
+        "1 real Podman persistent-session container running matching persistent_sessions.container_name",
+        () =>
+          stack
+            .sqliteQuery("persistent-sessions", "SELECT state, container_name FROM persistent_sessions;")
+            .map((r) => ({
+              state: r.state,
+              runtime: stack.podmanContainers(`name=^${String(r.container_name)}$`).map((c) => c.state),
+            })),
+        (rows) => rows.length >= 1 && rows.some((r) => r.state === "running" && r.runtime.includes("running")),
+      );
 
       // Command #1: create durable state file in /workspace inside the real Podman container
       const execInput = page.getByTestId("ps-exec-input").first();
@@ -138,6 +153,18 @@ test.describe("Demo 03 — Session longue persistante & Workspace Unleash via pr
         "Création d’une archive vérifiée par empreinte SHA-256 du volume /workspace isolé.",
       );
 
+      await demo.oracle.probe(
+        "backend",
+        "sqlite_persistent_session_checkpoint_sha256",
+        "persistent_session_checkpoints contains a verified canonical sha256:<64-hex> entry",
+        () =>
+          stack.sqliteQuery(
+            "persistent-sessions",
+            "SELECT generation, sha256 FROM persistent_session_checkpoints ORDER BY created_at_ms DESC LIMIT 1;",
+          ),
+        (rows) => rows.length === 1 && rows[0]?.generation === 1 && /^sha256:[0-9a-f]{64}$/.test(String(rows[0]?.sha256 ?? "")),
+      );
+
       // Clean stop of the persistent session
       await page.getByTestId("ps-stop-btn").first().click();
       await demo.pause(900);
@@ -159,11 +186,52 @@ test.describe("Demo 03 — Session longue persistante & Workspace Unleash via pr
       );
       await page.keyboard.press("Escape");
 
-      // Cleanly tear down workspace from Dashboard
+      // Cleanly tear down workspace from Dashboard — verify ui-ticket works before kill and is refused after kill!
+      await demo.oracle.probe(
+        "partner",
+        "unleash_ui_ticket_issued_while_running",
+        "POST /ui-ticket returns 200/201 with scoped ticket before kill",
+        async () => {
+          const ticketRes = await aifm.apiJson<{ ticket?: string; ticket_id?: string; ui_base_path?: string }>(
+            `/api/v1/installations/${inst}/persistent-workspaces/${wsId}/ui-ticket`,
+            {
+              method: "POST",
+              body: {
+                schema_version: "aifm.persistent-workspace.v1",
+                owner_principal_id: "alice@asterive",
+              },
+            },
+          );
+          return { status: ticketRes.status, hasTicket: Boolean(ticketRes.body.ticket || ticketRes.body.ticket_id) };
+        },
+        (v) => (v.status === 200 || v.status === 201) && v.hasTicket,
+      );
+
       await page.getByTestId(`pw-kill-${wsId}`).click();
       await page.getByTestId("pw-kill-remove-volume").check();
       await page.getByTestId("pw-kill-dialog-confirm").click();
       await expect(page.getByTestId("pw-kill-dialog")).toBeHidden();
+
+      await demo.oracle.probe(
+        "runtime",
+        "unleash_workspace_zero_residual_after_kill",
+        "0 residual Podman containers for destroyed workspace and ui-ticket refused (403) post-kill",
+        async () => {
+          const containers = stack.podmanContainers(`name=^${wsWorkload}$`).length;
+          const postKillTicket = await aifm.apiJson<Record<string, unknown>>(
+            `/api/v1/installations/${inst}/persistent-workspaces/${wsId}/ui-ticket`,
+            {
+              method: "POST",
+              body: {
+                schema_version: "aifm.persistent-workspace.v1",
+                owner_principal_id: "alice@asterive",
+              },
+            },
+          );
+          return { containers, postKillTicketStatus: postKillTicket.status };
+        },
+        (v) => v.containers === 0 && v.postKillTicketStatus === 403,
+      );
 
       await demo.finish({
         title: "03 — Session longue persistante & Workspace Unleash via proxy UI",

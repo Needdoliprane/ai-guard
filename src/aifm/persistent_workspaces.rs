@@ -1281,6 +1281,11 @@ impl PersistentWorkspaceBackend for DockerPersistentWorkspaceBackend {
         record: &PersistentWorkspaceRecordV1,
         remove_volume: bool,
     ) -> Result<bool, PersistentWorkspaceBackendError> {
+        // An emergency stop is immediate: Podman's `rm -f` first waits a 10 s stop grace for PID 1,
+        // so the workload is SIGKILLed first. A stopped or absent container makes this a no-op.
+        let _ = Command::new(&self.program)
+            .args(["kill", "--signal", "KILL", &record.workload_name])
+            .output();
         let rm_out = Command::new(&self.program)
             .args(["rm", "-f", &record.workload_name])
             .output()
@@ -1716,5 +1721,94 @@ mod proxy_key_rotation_tests {
                 & 0o777;
             assert_eq!(mode, 0o400);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_workspace_sends_sigkill_before_rm_f() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::Builder::new()
+            .prefix("aig-pw-kill-")
+            .tempdir_in(std::env::temp_dir())
+            .expect("tempdir");
+        let log_path = dir.path().join("invocations.log");
+        let fake_cli = dir.path().join("fake-engine.sh");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            log_path.display()
+        );
+        std::fs::write(&fake_cli, script).expect("write fake engine");
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod fake engine");
+
+        let backend = DockerPersistentWorkspaceBackend::new(
+            fake_cli,
+            "internal-net".into(),
+            dir.path().to_path_buf(),
+            None,
+        );
+        let ws_id = Uuid::new_v4();
+        let record = PersistentWorkspaceRecordV1 {
+            schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.into(),
+            workspace_id: ws_id,
+            installation_id: Uuid::new_v4(),
+            tenant_id: Uuid::new_v4(),
+            owner_principal_id: "alice@asterive".into(),
+            owner_display_name: "Alice Martin".into(),
+            label: "Immediate kill test".into(),
+            state: PersistentWorkspaceStateV1::Running,
+            generation: 2,
+            runtime_kind: PersistentWorkspaceRuntimeKindV1::Docker,
+            image_digest: format!("sha256:{}", "a".repeat(64)),
+            image_ref: "example.invalid/unleash@sha256:aaaa".into(),
+            volume_name: "aig-pw-vol-kill".into(),
+            workload_name: "aig-pw-wl-kill".into(),
+            internal_ui_endpoint: Some("http://10.89.0.2:3000".into()),
+            ui_base_path: format!("/ui-proxy/workspaces/{ws_id}"),
+            resources: PersistentWorkspaceResourcesV1 {
+                cpu_millicores: 1000,
+                memory_mib: 1024,
+                storage_gib: 10,
+                pids_limit: 256,
+            },
+            idle_sleep_secs: 1800,
+            ttl_secs: 86400,
+            c14_relay_config: PersistentWorkspaceC14RelayConfigV1 {
+                relay_url: "https://relay.invalid:8447".into(),
+                model_profile_id: "claude-sonnet-managed".into(),
+                mtls_secret_name: Some("unleash-worker-mtls".into()),
+                guardport_url: "https://guardport.invalid:8443".into(),
+                return_url: Some("https://hector.invalid/workspaces".into()),
+                internal_ui_port: 3000,
+            },
+            latest_checkpoint_sha256: None,
+            latest_checkpoint_bytes: None,
+            storage_bytes_used: 0,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+            last_active_at: 1_700_000_000,
+            expires_at: 1_700_086_400,
+            killed_at: None,
+            kill_reason: None,
+        };
+
+        let removed = backend
+            .kill_workspace(&record, true)
+            .expect("kill_workspace succeeds");
+        assert!(removed);
+        let calls: Vec<String> = std::fs::read_to_string(&log_path)
+            .expect("read log")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                "kill --signal KILL aig-pw-wl-kill",
+                "rm -f aig-pw-wl-kill",
+                "volume rm -f aig-pw-vol-kill",
+            ]
+        );
     }
 }

@@ -209,6 +209,45 @@ test.describe("Demo 05 — Approbation humaine réelle (GuardPort v1.1 Phase 1 �
       expect(p2Denied.body.decision).toBe("deny");
       expect(p2Denied.body.reason_code).toBe("APPROVAL_DENIED");
 
+      // Oracle 2 — Partner GuardPort v1.1 + durable SQLite human approval parity
+      await demo.oracle.probe(
+        "partner",
+        "guardport_v1_approval_single_use_and_fail_closed",
+        "premature=deny, approved=allow once, replay=APPROVAL_ALREADY_CONSUMED, denied=APPROVAL_DENIED",
+        () => ({
+          premature: premature.body.reason_code,
+          p2Allow: `${p2Allow.body.decision}:${p2Allow.body.reason_code}`,
+          p2Replay: `${p2Replay.body.decision}:${p2Replay.body.reason_code}`,
+          p2Denied: `${p2Denied.body.decision}:${p2Denied.body.reason_code}`,
+        }),
+        (v) =>
+          v.premature === "APPROVAL_PENDING_LOCAL_HUMAN" &&
+          v.p2Allow === "allow:APPROVAL_GRANTED" &&
+          v.p2Replay === "deny:APPROVAL_ALREADY_CONSUMED" &&
+          v.p2Denied === "deny:APPROVAL_DENIED",
+      );
+
+      await demo.oracle.probe(
+        "backend",
+        "approvals_queue_empty_after_decisions_and_server_refresh",
+        "after explicit server refresh, 0 pending approvals remain and decisions persist durably",
+        async () => {
+          await Promise.all([
+            page.waitForResponse((res) => res.url().endsWith("/api/v1/human/approvals") && res.status() === 200),
+            page.getByTestId("nav-refresh-btn").click(),
+          ]);
+          await demo.pause(400);
+          const pendingCount = await page.getByTestId("approval-pending-card").count();
+          const bodyText = (await page.getByTestId("approvals-view").innerText()).toLowerCase();
+          return {
+            pendingCount,
+            hasRecordedReasons:
+              bodyText.includes("release") || bodyText.includes("approuv") || bodyText.includes("approved"),
+          };
+        },
+        (v) => v.pendingCount === 0 && v.hasRecordedReasons,
+      );
+
       // 5. Cross-verify real TypeSafe JEV engine configuration live on ai-guard-live!
       const jevCtx = await openOidcDemoSession(browser, {
         slug: "05-human-approval-and-jev/.tmp-jev",

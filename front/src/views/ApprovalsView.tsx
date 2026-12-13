@@ -346,7 +346,7 @@ export function ApprovalsView({
                       <tr key={item.approval_id}>
                         <td data-label={t("actions")}>
                           <p className="font-medium text-[var(--ink)]">{actionLabel}</p>
-                          <p data-audit-user-text="true" className="text-xs text-[var(--ink-muted)] truncate max-w-md">
+                          <p data-audit-user-text="true" className="text-xs text-[var(--ink-muted)] line-clamp-2 max-w-[220px] lg:max-w-md">
                             {stripBidiControls(item.action_summary)}
                           </p>
                         </td>

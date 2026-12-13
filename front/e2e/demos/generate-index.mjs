@@ -34,8 +34,17 @@ function parseSummary(dirPath, slug) {
   const stepCount = existsSync(stepsDir)
     ? readdirSync(stepsDir).filter((f) => f.endsWith(".png")).length
     : 0;
+  const probesPath = join(dirPath, "backend-probes.json");
+  let oracle = "—";
+  let probesRaw = "";
+  if (existsSync(probesPath)) {
+    probesRaw = readFileSync(probesPath, "utf8");
+    const parsed = JSON.parse(probesRaw);
+    const c = parsed.counts ?? {};
+    oracle = `${parsed.verdict === "PASS" ? "✅" : "❌"} ${parsed.verdict} · ${(c.probes ?? 0) - (c.probes_failed ?? 0)}/${c.probes ?? 0} sondes · ${(c.geometry_shots ?? 0) - (c.geometry_failed ?? 0)}/${c.geometry_shots ?? 0} vues`;
+  }
 
-  return { slug, title, promise, mode, videoSizeKb, stepCount, summaryPath, raw };
+  return { slug, title, promise, mode, videoSizeKb, stepCount, summaryPath, raw, probesPath, probesRaw, oracle };
 }
 
 function main() {
@@ -66,27 +75,28 @@ function main() {
     "- **Pipeline reproductible en 1 commande** : `cd front && npm run demos:full` (reset propre + seed multi-tenants réaliste + tournage Playwright + régénération de cet index)",
     "- **Couverture interactive 100 % boutons & interconnexions** : [buttons-coverage.md](./buttons-coverage.md)",
     "- **Matrice complète de déploiement** : [deployments-matrix.md](./deployments-matrix.md)",
+    "- **Triple-Oracle** : chaque dossier contient `backend-probes.json` (corrélation UI ↔ logs serveur, sondes store/runtime/partenaires, géométrie) · [visual-ux-audit.md](./visual-ux-audit.md) · [resilience-report.md](./resilience-report.md)",
     "",
     "---",
     "",
     "## Parcours progressif de prise en main & montée en charge (4 paliers)",
     "",
-    "| Palier | Titre | Promesse démontrée | Mode | Étapes | Vidéo & Résumé |",
-    "|---|---|---|---|---:|---|",
+    "| Palier | Titre | Promesse démontrée | Mode | Étapes | Triple-Oracle | Vidéo & Résumé |",
+    "|---|---|---|---|---:|---|---|",
     ...levels.map(
       (e) =>
-        `| \`${e.slug}\` | **${e.title}** | ${e.promise} | ${e.mode} | ${e.stepCount} PNG | [demo.webm](./${e.slug}/demo.webm) (${e.videoSizeKb} Kio) · [summary.md](./${e.slug}/summary.md) |`,
+        `| \`${e.slug}\` | **${e.title}** | ${e.promise} | ${e.mode} | ${e.stepCount} PNG | ${e.oracle} | [demo.webm](./${e.slug}/demo.webm) (${e.videoSizeKb} Kio) · [summary.md](./${e.slug}/summary.md) |`,
     ),
     "",
     "---",
     "",
     "## Catalogue complet des fonctionnalités & promesses clientes",
     "",
-    "| # | Démonstration | Promesse cliente | Mode de déploiement | Étapes | Vidéo & Résumé |",
-    "|---|---|---|---|---:|---|",
+    "| # | Démonstration | Promesse cliente | Mode de déploiement | Étapes | Triple-Oracle | Vidéo & Résumé |",
+    "|---|---|---|---|---:|---|---|",
     ...features.map(
       (e, idx) =>
-        `| ${String(idx + 1).padStart(2, "0")} | **${e.title}** | ${e.promise} | ${e.mode} | ${e.stepCount} PNG | [demo.webm](./${e.slug}/demo.webm) (${e.videoSizeKb} Kio) · [summary.md](./${e.slug}/summary.md) |`,
+        `| ${String(idx + 1).padStart(2, "0")} | **${e.title}** | ${e.promise} | ${e.mode} | ${e.stepCount} PNG | ${e.oracle} | [demo.webm](./${e.slug}/demo.webm) (${e.videoSizeKb} Kio) · [summary.md](./${e.slug}/summary.md) |`,
     ),
     "",
     "---",
@@ -106,8 +116,9 @@ function main() {
   const allDocs = [
     { path: indexPath, text: indexContent },
     ...entries.map((e) => ({ path: e.summaryPath, text: e.raw })),
+    ...entries.filter((e) => e.probesRaw).map((e) => ({ path: e.probesPath, text: e.probesRaw })),
   ];
-  for (const extraName of ["buttons-coverage.md", "deployments-matrix.md"]) {
+  for (const extraName of ["buttons-coverage.md", "deployments-matrix.md", "visual-ux-audit.md", "resilience-report.md"]) {
     const extraPath = join(DEMO_ROOT, extraName);
     if (existsSync(extraPath)) {
       allDocs.push({ path: extraPath, text: readFileSync(extraPath, "utf8") });

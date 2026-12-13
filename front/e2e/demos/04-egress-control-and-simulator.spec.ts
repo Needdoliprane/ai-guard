@@ -132,6 +132,28 @@ test.describe("Demo 04 — Contrôle d’egress, blocage SSRF, correction IA & s
     );
     await page.keyboard.press("Escape");
 
+    // Oracle 2 — navigate back to Accès réseau, capturing live server /api/v1/human/egress/policies JSON
+    const policiesPayload = await waitForJsonResponse<unknown>(
+      page,
+      "/api/v1/human/egress/policies",
+      () => page.getByTestId("nav-egress").click(),
+    );
+    await expect(page.getByTestId("egress-view")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText("api.github.com").first()).toBeVisible({ timeout: 10_000 });
+    const inspectBody = JSON.stringify(policiesPayload);
+    await demo.oracle.probe(
+      "backend",
+      "egress_policy_persisted_on_server_and_ssrf_denied",
+      "api.github.com remains persisted in server /api/v1/human/egress/policies and SSRF simulation stayed deny without auto-apply",
+      async () => ({
+        serverHasGithub: inspectBody.includes("api.github.com"),
+        uiHasGithub: await page.getByText("api.github.com").first().isVisible().catch(() => false),
+        ssrfBlocked: simConflict.valid === false && simDeny.verdict === "deny",
+        aiNotAutoApplied: explainJson.auto_applied === false && explainJson.server_validation.valid === true,
+      }),
+      (v) => v.serverHasGithub && v.uiHasGithub && v.ssrfBlocked && v.aiNotAutoApplied,
+    );
+
     await demo.finish({
       title: "04 — Contrôle d’egress, défense anti-SSRF, correction IA & simulateur 1 clic",
       promise:

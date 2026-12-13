@@ -172,6 +172,7 @@ export function SessionsView({
   const [psDrafts, setPsDrafts] = useState<Map<string, { text: string }>>(() => new Map());
   const psDraft = psSelectedId ? psDrafts.get(psSelectedId) : undefined;
   const psCmdDraft = psDraft?.text ?? "";
+  const [psCmdError, setPsCmdError] = useState<{ sessionId: string; message: string } | null>(null);
   const [psBusyId, setPsBusyId] = useState<string | null>(null);
   const [psLastExec, setPsLastExec] = useState<PersistentSessionExecResultV1 | null>(null);
   const [psLastCheckpoint, setPsLastCheckpoint] = useState<PersistentSessionCheckpointReceiptV1 | null>(null);
@@ -535,20 +536,19 @@ export function SessionsView({
   const handlePsExec = async (record: PersistentSessionRecordV1) => {
     if (!psDraft || psSelectedId !== record.session_id || psBusyId) return;
     const argv = tokenizeStructuredArgv(psCmdDraft);
+    // Input mistakes stay next to the field (cleared on edit) instead of a sticky error toast.
     if (!argv) {
-      toast.error(
-        locale === "fr"
-          ? "Fermez les guillemets de la commande."
-          : "Close the unmatched quote in the command.",
-      );
+      setPsCmdError({
+        sessionId: record.session_id,
+        message: locale === "fr" ? "Fermez les guillemets de la commande." : "Close the unmatched quote in the command.",
+      });
       return;
     }
     if (!argv[0]?.trim()) {
-      toast.error(
-        locale === "fr"
-          ? "Indiquez le programme à exécuter."
-          : "Enter a program to run.",
-      );
+      setPsCmdError({
+        sessionId: record.session_id,
+        message: locale === "fr" ? "Indiquez le programme à exécuter." : "Enter a program to run.",
+      });
       return;
     }
     setPsBusyId(record.session_id);
@@ -1026,14 +1026,18 @@ export function SessionsView({
 
                       {/* Structured argv command bar when selected & running */}
                       {selected && ps.state === "running" && canMessage ? (
-                        <div className="flex flex-col gap-2 sm:flex-row border-t border-[var(--border)] pt-3">
+                        <div className="border-t border-[var(--border)] pt-3 space-y-1.5">
+                        <div className="flex flex-col gap-2 sm:flex-row">
                           <input
                             type="text"
                             value={psCmdDraft}
                             onChange={(e) => {
                               const text = e.target.value;
+                              setPsCmdError(null);
                               setPsDrafts((current) => new Map(current).set(ps.session_id, { text }));
                             }}
+                            aria-invalid={psCmdError?.sessionId === ps.session_id}
+                            aria-describedby={psCmdError?.sessionId === ps.session_id ? `ps-exec-error-${ps.session_id}` : undefined}
                             data-testid="ps-exec-input"
                             placeholder={
                               locale === "fr"
@@ -1054,6 +1058,16 @@ export function SessionsView({
                             <Send className="h-3.5 w-3.5" aria-hidden="true" />
                             <span>{locale === "fr" ? "Exécuter" : "Run"}</span>
                           </Button>
+                        </div>
+                        {psCmdError?.sessionId === ps.session_id ? (
+                          <p
+                            id={`ps-exec-error-${ps.session_id}`}
+                            data-testid="ps-exec-error"
+                            className="text-xs text-[var(--rose-ink)]"
+                          >
+                            {psCmdError.message}
+                          </p>
+                        ) : null}
                         </div>
                       ) : null}
                     </div>
