@@ -8,7 +8,7 @@ Dernière revue le 21 novembre 2026 à 16 h 14 CET. Le mainteneur confie à Clau
 
 ### 13 décembre 2026 — Mandat 38, revue V1 privée
 
-Codex, session autorisée par Louis pour ce seul mandat, propriétaire du worktree dédié `wt-ai-guard` et de la branche `fix/codex-v3-v1-ai-guard` issue de `origin/dev@c2baab81`. Exception explicite de taille pour cette création, quatre worktrees avant, cinq après. Cible privée `target/`, preuves dans [HANDOFF](../../HANDOFF.md) et livrables du mandat. Rebase sur `bf686860` le 13 décembre 2026. Reçus session, arrêts persistants, expiration, captures tardives, liens et échecs de lecture du panneau vérifiés au périmètre unitaire. Suivre la confirmation de destruction, la provenance des badges et les suites restantes dans le même journal. Neon garde intégration, qualification réelle et clôture après dernier usage.
+Codex, session autorisée par Louis pour ce seul mandat, propriétaire du worktree dédié `wt-ai-guard` et de la branche `fix/codex-v3-v1-ai-guard` issue de `origin/dev@c2baab81`. Exception explicite de taille pour cette création, quatre worktrees avant, cinq après. Cible privée `target/`, preuves dans [HANDOFF](../../HANDOFF.md) et livrables du mandat. Rebase sur `bf686860` le 13 décembre 2026. Contrôles unitaires des reçus, pauses, arrêts, échéances, captures, guides et du panneau éphémère. Le journal du mandat précise les simulations des flux et leurs limites. Tampon V1 non accordé. L’annulation côté consommateur AIFM, la continuité d’écriture, les références historiques et les qualifications réelles restent ouvertes. Neon garde intégration, qualification réelle et clôture après dernier usage.
 
 ### 12 décembre 2026 — Mandat 15, Codex V2
 

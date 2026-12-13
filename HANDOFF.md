@@ -66,6 +66,23 @@ HYP-GRD-038 · Le rendu du nouveau panneau de bf686860 annonçait zéro résidu 
 
 2026-12-13T17:05:53Z · HYP-GRD-041. Départ `9b62f0090393d14b65fd4ba219a4abc16a736adc`. Avant la correction, l’admission d’une pause concurrente sur le même espace donnait Ok au lieu de 409. Après correction dans service.rs et le contrat bilingue §2, deux tests d’admission réussis. L’adaptateur temporaire isole la réservation et les instructions de début des deux opérations avant lecture en base (`cargo test --locked --test mandate_38_unit_selection admission:: -- --nocapture`). Il remplace la lecture par un retour de l’UUID. Le test permanent exerce la réservation sur deux threads, sur un autre espace, puis après libération. 78 tests Rust réussis, Node 398 réussis sur 405, sept ignorés, zéro échec. Deux tsc, fmt et deux Clippy réussis. Une instance seulement. Unleash est passé à `d313fffe19176617e7ab53621873c53b1df23dd9` sur ses scénarios et le journal. Blob GuardPort et autres contrats inchangés. Aucun moteur lancé.
 
+2026-12-13T17:10:32Z · HYP-GRD-033. Départ `387e90f90e6c9f1a90c9d613d6baf452d7157a88`. La lecture de la file HTTP/SSE et les transferts WS partagent le signal de révocation et d’expiration. Horloge du service avec précision milliseconde pour SystemClock. Tests sans réseau dans src/api/ui_proxy/lifetime.rs avec `cargo test --locked --test mandate_38_unit_selection lifetime::`. Avant correction, Some(2) remis après révocation et Some(1) à échéance. Après correction, trois réussites, dont l’échéance sans trafic. Les octets déjà remis au transport restent hors garantie. Contrat bilingue et suivi actualisés.
+
+### Remise privée du 13 décembre 2026
+
+**Tampon V1 non accordé.** Base effective `bf6868603feda7efa5ac70a1b31cdf0ba13ffe42`, série de quatorze correctifs. La tête est le commit contenant cette entrée, à identifier par `git log -1 --format=%H -- HANDOFF.md` sur la branche remise. Les trois livrables privés du mandat donnent le SHA complet après commit et la correspondance des six révisions antérieures au rebase. Unleash `d313fffe19176617e7ab53621873c53b1df23dd9`, AIFM `18209f76677357781c01daeda8dea86612172d7b`, Hector et contrats Ops inchangés.
+
+| Statut | Nombre | Suffixes HYP-GRD |
+|---|---:|---|
+| CONFIRMED_FIXED | 14 | 004, 005, 010, 019, 020, 022, 023, 033, 035, 036, 037, 038, 040, 041 |
+| CONFIRMED_OPEN | 3 | 001, 007, 021 |
+| REFUTED | 15 | 002, 006, 008, 011, 012, 014, 015, 017, 018, 024, 025, 026, 031, 034, 039 |
+| UNVERIFIED_LIVE | 9 | 003, 009, 013, 016, 027, 028, 029, 030, 032 |
+
+81 tests Rust réussis, Node 398 réussis sur 405, sept ignorés, zéro échec. Deux tsc, fmt et deux Clippy réussis. La sélection finale inclut 35 cas de cibles Rust nommées ci-dessus et 46 cas en mémoire de l’adaptateur local, dont le contrôle d’admission extrait. Les vérifications typées incluent la configuration E2E, aucun E2E exécuté. Adaptateur local retiré après usage. Aucune stack, clé de test sur disque, image ou ressource de service créée. Worktree et branche privés conservés pour Neon, revue indépendante, qualification et fermeture après dernier usage. Aucun push, merge ni tag.
+
+Restent ouverts le consommateur d’annulation AIFM (001), la continuité d’écriture MySQL (007), les références des preuves datées (021) et les neuf qualifications réelles identifiées. Relancer le test d’approbation sur stockage à droits effectifs. Les 13 vecteurs communs et les liens locaux des guides ne qualifient ni le déploiement ni une décision humaine. Promotion dev vers main conditionnée à la réussite des tests requis et de la QA. Aucun tag v* sans accord de Louis.
+
 ## 12 décembre 2026 — Mandat 15, remise locale de Codex à Neon
 
 Worktree dédié `wt-ai-guard`, branche `fix/codex-v2-audit-ai-guard`. Base initiale `bfcaea5c57830a96dd9272038940ea8ab7eec85a`. Premier pull de `6a850fbc` dans `947e910d`. Reprise à 21 h 11 CET sur `11fab63f3ec3408f8cb767f6b516d25e99092314` propre, onze nouveaux commits sur dev. Deuxième pull de `origin/dev@07ecd747748bb6773f80080bf7553848c89bbc41` sans conflit dans `e2c6a0ee6d91020116a46d1f6f419421c5d27969`. Dernier correctif applicatif `440d4aa9e682062e9f33793baf06e63492bee1fa`. Arbre de code et tests figé à `0cd9ca1ff744e3d56cc5682b8c0057ce18ba60d5`. Au `2026-12-12T21:27:09+01:00`, `git status --porcelain=v1 -uall` ne liste que ` M HANDOFF.md` et ` M docs/engineering/WORK_TRACKING.md`. Après le commit de remise, consulter `reprise-neon-ai-guard.md` à côté du worktree pour le SHA final, l’état Git et toutes les commandes et mesures. Aucun push, tag ni changement du checkout principal par Codex.

@@ -18,6 +18,8 @@
 //! - Strips all browser `Cookie`, `Authorization`, and client-supplied `x-aiguard-*` headers
 //!   before injecting HMAC-SHA256 signed `x-aiguard-*` identity headers for `unleash-web`.
 
+mod lifetime;
+
 use super::GatewayState;
 use crate::aifm::persistent_workspaces::{
     UI_PROXY_COOKIE_NAME, UI_PROXY_PATH_PREFIX, UiProxyAccessError, VerifiedUiProxySessionV1,
@@ -502,8 +504,8 @@ async fn proxy_workspace_inner(
     };
     // CDX-GUARD-005: Subscribe to revocation channels BEFORE validating the session so
     // zero window exists between durable check and live kill-switch/pause subscription.
-    let ws_rev_rx = service.subscribe_workspace_ui_revocations();
-    let ks_rx = state.kill_switch().subscribe();
+    let mut ws_rev_rx = service.subscribe_workspace_ui_revocations();
+    let mut ks_rx = state.kill_switch().subscribe();
 
     let ks = std::sync::Arc::clone(state.kill_switch());
     let svc_for_val = std::sync::Arc::clone(&service);
@@ -558,31 +560,17 @@ async fn proxy_workspace_inner(
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
         && request.headers().contains_key("sec-websocket-key");
 
+    // The upstream and the downstream queue must observe the same end of access.
+    let remaining = service.ui_session_remaining(verified.expires_at);
+    let endpoint = verified.internal_ui_endpoint.clone();
+    let end = lifetime::session_end(remaining, async move {
+        wait_for_session_revocation(&mut ws_rev_rx, &mut ks_rx, &verified).await
+    });
     if is_ws_upgrade {
-        return proxy_websocket(
-            state,
-            service,
-            verified,
-            signed_headers,
-            rest,
-            request,
-            ws_rev_rx,
-            ks_rx,
-        )
-        .await;
+        return proxy_websocket(&endpoint, signed_headers, rest, request, end).await;
     }
 
-    proxy_http_or_sse(
-        state,
-        service,
-        verified,
-        signed_headers,
-        rest,
-        request,
-        ws_rev_rx,
-        ks_rx,
-    )
-    .await
+    proxy_http_or_sse(&endpoint, signed_headers, rest, request, end).await
 }
 
 async fn wait_for_session_revocation(
@@ -621,22 +609,15 @@ async fn wait_for_session_revocation(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn proxy_http_or_sse(
-    _state: GatewayState,
-    _service: std::sync::Arc<crate::aifm::AifmService>,
-    session: VerifiedUiProxySessionV1,
+    endpoint: &str,
     signed_headers: Vec<(&'static str, String)>,
     rest: &str,
     request: Request,
-    mut ws_rev_rx: tokio::sync::broadcast::Receiver<(Uuid, u64)>,
-    mut ks_rx: tokio::sync::broadcast::Receiver<(
-        crate::guard_v1::kill_switch::KillSwitchRecord,
-        Vec<String>,
-    )>,
+    end: lifetime::SessionEnd,
 ) -> Response {
     let target_path = build_upstream_target_path(rest, request.uri().query());
-    let base = session.internal_ui_endpoint.trim_end_matches('/');
+    let base = endpoint.trim_end_matches('/');
     let upstream_url = format!("{base}{target_path}");
     let Ok(parsed_url) = reqwest::Url::parse(&upstream_url) else {
         return StatusCode::BAD_GATEWAY.into_response();
@@ -648,8 +629,12 @@ async fn proxy_http_or_sse(
     let corr = crate::observability::correlation_from_request(&request);
     let method = request.method().clone();
     let req_headers = request.headers().clone();
-    let Ok(body_bytes) = axum::body::to_bytes(request.into_body(), MAX_PROXY_BODY_BYTES).await
-    else {
+    let body = tokio::select! {
+        biased;
+        _ = end.clone() => return access_error_response(UiProxyAccessError::Forbidden("workspace_revoked")),
+        body = axum::body::to_bytes(request.into_body(), MAX_PROXY_BODY_BYTES) => body,
+    };
+    let Ok(body_bytes) = body else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
 
@@ -689,7 +674,7 @@ async fn proxy_http_or_sse(
     // CDX-GUARD-005: Cancel in-flight upstream HTTP/SSE dispatch immediately on revocation.
     let upstream_resp = tokio::select! {
         biased;
-        _ = wait_for_session_revocation(&mut ws_rev_rx, &mut ks_rx, &session) => {
+        _ = end.clone() => {
             return access_error_response(UiProxyAccessError::Forbidden("workspace_revoked"));
         }
         res = builder.send() => match res {
@@ -711,12 +696,12 @@ async fn proxy_http_or_sse(
     // including during slow-client backpressure (`tx.send`).
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(16);
     let mut upstream_stream = upstream_resp.bytes_stream();
-    let session_for_stream = session.clone();
+    let upstream_end = end.clone();
     tokio::spawn(async move {
         loop {
             let chunk = tokio::select! {
                 biased;
-                _ = wait_for_session_revocation(&mut ws_rev_rx, &mut ks_rx, &session_for_stream) => {
+                _ = upstream_end.clone() => {
                     break;
                 }
                 chunk = upstream_stream.next() => chunk,
@@ -725,7 +710,7 @@ async fn proxy_http_or_sse(
                 Some(Ok(bytes)) => {
                     let sent = tokio::select! {
                         biased;
-                        _ = wait_for_session_revocation(&mut ws_rev_rx, &mut ks_rx, &session_for_stream) => false,
+                        _ = upstream_end.clone() => false,
                         res = tokio::time::timeout(Duration::from_secs(10), tx.send(Ok(bytes))) => {
                             matches!(res, Ok(Ok(())))
                         }
@@ -739,9 +724,7 @@ async fn proxy_http_or_sse(
         }
     });
 
-    let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
-    }));
+    let body = Body::from_stream(lifetime::buffered(rx, end));
     let mut resp = resp_builder
         .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
@@ -749,19 +732,12 @@ async fn proxy_http_or_sse(
     resp
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn proxy_websocket(
-    _state: GatewayState,
-    _service: std::sync::Arc<crate::aifm::AifmService>,
-    session: VerifiedUiProxySessionV1,
+    endpoint: &str,
     signed_headers: Vec<(&'static str, String)>,
     rest: &str,
     request: Request,
-    mut ws_rev_rx: tokio::sync::broadcast::Receiver<(Uuid, u64)>,
-    mut ks_rx: tokio::sync::broadcast::Receiver<(
-        crate::guard_v1::kill_switch::KillSwitchRecord,
-        Vec<String>,
-    )>,
+    end: lifetime::SessionEnd,
 ) -> Response {
     let Some(client_ws_key) = request
         .headers()
@@ -778,7 +754,7 @@ async fn proxy_websocket(
         .map(str::to_owned);
 
     let target_path = build_upstream_target_path(rest, request.uri().query());
-    let Ok(base_url) = reqwest::Url::parse(&session.internal_ui_endpoint) else {
+    let Ok(base_url) = reqwest::Url::parse(endpoint) else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
     let Some(host) = base_url.host_str().map(str::to_owned) else {
@@ -792,7 +768,7 @@ async fn proxy_websocket(
     // CDX-GUARD-005: Cancel upstream TCP connect & WS handshake immediately on revocation.
     let tcp = tokio::select! {
         biased;
-        _ = wait_for_session_revocation(&mut ws_rev_rx, &mut ks_rx, &session) => {
+        _ = end.clone() => {
             return access_error_response(UiProxyAccessError::Forbidden("workspace_revoked"));
         }
         res = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port))) => {
@@ -816,7 +792,7 @@ async fn proxy_websocket(
 
     let (mut upstream_ws, negotiated_proto) = tokio::select! {
         biased;
-        _ = wait_for_session_revocation(&mut ws_rev_rx, &mut ks_rx, &session) => {
+        _ = end.clone() => {
             return access_error_response(UiProxyAccessError::Forbidden("workspace_revoked"));
         }
         res = tokio::time::timeout(
@@ -837,11 +813,10 @@ async fn proxy_websocket(
     let accept_key = derive_ws_accept_key(client_ws_key.as_bytes());
 
     let on_upgrade = hyper::upgrade::on(request);
-    let session_for_ws = session.clone();
     tokio::spawn(async move {
         let upgraded = tokio::select! {
             biased;
-            _ = wait_for_session_revocation(&mut ws_rev_rx, &mut ks_rx, &session_for_ws) => {
+            _ = end.clone() => {
                 let _ = upstream_ws.close(None).await;
                 return;
             }
@@ -862,7 +837,7 @@ async fn proxy_websocket(
         loop {
             tokio::select! {
                 biased;
-                _ = wait_for_session_revocation(&mut ws_rev_rx, &mut ks_rx, &session_for_ws) => {
+                _ = end.clone() => {
                     let _ = tokio::time::timeout(Duration::from_secs(2), client_ws.send(close_revoked.clone())).await;
                     let _ = tokio::time::timeout(Duration::from_secs(2), upstream_ws.send(close_revoked.clone())).await;
                     break;
@@ -873,7 +848,7 @@ async fn proxy_websocket(
                             let is_close = matches!(m, WsMessage::Close(_));
                             let ok = tokio::select! {
                                 biased;
-                                _ = wait_for_session_revocation(&mut ws_rev_rx, &mut ks_rx, &session_for_ws) => {
+                                _ = end.clone() => {
                                     let _ = tokio::time::timeout(Duration::from_secs(2), client_ws.send(close_revoked.clone())).await;
                                     let _ = tokio::time::timeout(Duration::from_secs(2), upstream_ws.send(close_revoked.clone())).await;
                                     false
@@ -898,7 +873,7 @@ async fn proxy_websocket(
                             let is_close = matches!(m, WsMessage::Close(_));
                             let ok = tokio::select! {
                                 biased;
-                                _ = wait_for_session_revocation(&mut ws_rev_rx, &mut ks_rx, &session_for_ws) => {
+                                _ = end.clone() => {
                                     let _ = tokio::time::timeout(Duration::from_secs(2), client_ws.send(close_revoked.clone())).await;
                                     let _ = tokio::time::timeout(Duration::from_secs(2), upstream_ws.send(close_revoked.clone())).await;
                                     false

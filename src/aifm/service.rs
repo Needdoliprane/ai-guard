@@ -88,6 +88,10 @@ const MAX_INFLIGHT_PER_CREDENTIAL: usize = 16;
 
 pub trait AifmClock: Send + Sync {
     fn now_unix(&self) -> i64;
+
+    fn now_unix_millis(&self) -> i64 {
+        self.now_unix().saturating_mul(1_000)
+    }
 }
 
 #[derive(Default)]
@@ -96,6 +100,10 @@ pub struct SystemClock;
 impl AifmClock for SystemClock {
     fn now_unix(&self) -> i64 {
         chrono::Utc::now().timestamp()
+    }
+
+    fn now_unix_millis(&self) -> i64 {
+        chrono::Utc::now().timestamp_millis()
     }
 }
 
@@ -1069,6 +1077,13 @@ impl AifmService {
     /// Current Unix timestamp from this service's authoritative clock.
     pub fn now_unix(&self) -> i64 {
         self.clock.now_unix()
+    }
+
+    pub(crate) fn ui_session_remaining(&self, expires_at: i64) -> std::time::Duration {
+        let millis = expires_at
+            .saturating_mul(1_000)
+            .saturating_sub(self.clock.now_unix_millis());
+        std::time::Duration::from_millis(millis.try_into().unwrap_or_default())
     }
 
     fn require_persistent_workspace_backend(

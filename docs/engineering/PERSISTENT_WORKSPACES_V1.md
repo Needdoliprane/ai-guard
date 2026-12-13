@@ -46,6 +46,10 @@ Overlapping checkpoints retain separate archives. The summary selects the newest
 
 Les captures concurrentes conservent des archives distinctes. Le résumé retient la date de capture la plus récente, puis la séquence d’audit durable en cas d’égalité. Une capture antérieure terminée en retard ne fait pas reculer l’horodatage de l’espace.
 
+HTTP, SSE and WebSocket forwarding share the session deadline and revocation signal. At cutoff the proxy stops reading its response queue, including data still buffered for a slow reader. Bytes already handed to the transport cannot be recalled.
+
+Le proxy HTTP, SSE et WebSocket applique l’échéance et le signal de révocation de la session. À la coupure, il cesse de lire sa file de réponses, y compris les données encore en attente pour un lecteur lent. Les octets déjà remis au transport ne peuvent pas être rappelés.
+
 Pause and start (including resume) share a per-workspace reservation on the service instance. While one is running, a competing operation returns `409` before runtime I/O. Other workspaces and emergency kill remain independent.
 
 La pause et le démarrage (reprise comprise) partagent une réservation par espace sur l’instance de service. Si une opération est en cours, sa concurrente renvoie `409` avant tout appel au moteur. Les autres espaces et l’arrêt d’urgence restent indépendants.
