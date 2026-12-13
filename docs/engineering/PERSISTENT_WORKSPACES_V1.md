@@ -46,6 +46,10 @@ Overlapping checkpoints retain separate archives. The summary selects the newest
 
 Les captures concurrentes conservent des archives distinctes. Le résumé retient la date de capture la plus récente, puis la séquence d’audit durable en cas d’égalité. Une capture antérieure terminée en retard ne fait pas reculer l’horodatage de l’espace.
 
+Pause and start (including resume) share a per-workspace reservation on the service instance. While one is running, a competing operation returns `409` before runtime I/O. Other workspaces and emergency kill remain independent.
+
+La pause et le démarrage (reprise comprise) partagent une réservation par espace sur l’instance de service. Si une opération est en cours, sa concurrente renvoie `409` avant tout appel au moteur. Les autres espaces et l’arrêt d’urgence restent indépendants.
+
 Once a kill request is recorded, both a fresh start and completion of an in-flight start return `409` while destruction is pending. A failed kill can be retried.
 
 Dès l’enregistrement d’une demande d’arrêt définitif, tout nouveau démarrage et toute finalisation d’un démarrage en cours renvoient `409` pendant la destruction. L’arrêt peut être retenté en cas d’échec.

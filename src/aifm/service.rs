@@ -642,49 +642,52 @@ pub struct AifmService {
     ui_proxy_origin: std::sync::OnceLock<String>,
     state_dir: PathBuf,
     persistent_workspace_backend: std::sync::OnceLock<Arc<dyn PersistentWorkspaceBackend>>,
-    workspace_starts: Mutex<HashSet<Uuid>>,
+    workspace_transitions: Mutex<HashSet<Uuid>>,
     workspace_ui_revocations: tokio::sync::broadcast::Sender<(Uuid, u64)>,
 }
 
 // Reserve the workspace ID before reading state. Never hold the mutex during runtime I/O.
-struct WorkspaceStart<'a> {
+struct WorkspaceTransition<'a> {
     active: &'a Mutex<HashSet<Uuid>>,
     id: Uuid,
 }
 
-impl<'a> WorkspaceStart<'a> {
+impl<'a> WorkspaceTransition<'a> {
     fn reserve(active: &'a Mutex<HashSet<Uuid>>, id: Uuid) -> Result<Self, AifmServiceError> {
-        let mut starts = active
+        let mut active_ids = active
             .lock()
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
-        if !starts.insert(id) {
+        if !active_ids.insert(id) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
         Ok(Self { active, id })
     }
 }
 
-impl Drop for WorkspaceStart<'_> {
+impl Drop for WorkspaceTransition<'_> {
     fn drop(&mut self) {
-        if let Ok(mut starts) = self.active.lock() {
-            starts.remove(&self.id);
+        if let Ok(mut active_ids) = self.active.lock() {
+            active_ids.remove(&self.id);
         }
     }
 }
 
 #[test]
-fn overlapping_workspace_starts_have_only_one_admission() {
+fn workspace_transitions_conflict_only_until_the_previous_action_finishes() {
     let active = Mutex::new(HashSet::new());
     let id = Uuid::new_v4();
-    let start = |workspace| WorkspaceStart::reserve(&active, workspace);
-    let first = start(id).unwrap();
+    let reserve = |workspace| WorkspaceTransition::reserve(&active, workspace);
+    let first = reserve(id).unwrap();
     std::thread::scope(|scope| {
-        let other = scope.spawn(|| start(id).err().map(|err| err.code));
+        let other = scope.spawn(|| reserve(id).err().map(|err| err.code));
         assert_eq!(other.join().unwrap(), Some(AifmErrorCodeV1::Conflict));
-        assert!(start(Uuid::new_v4()).is_ok());
+        assert!(reserve(Uuid::new_v4()).is_ok());
     });
     drop(first);
-    assert!(start(id).is_ok());
+    let pause = reserve(id).unwrap();
+    assert_eq!(reserve(id).err().unwrap().status_code().as_u16(), 409);
+    drop(pause);
+    assert!(reserve(id).is_ok());
 }
 
 impl fmt::Debug for AifmService {
@@ -1002,7 +1005,7 @@ impl AifmService {
             ui_proxy_origin: std::sync::OnceLock::new(),
             state_dir: state_dir.to_path_buf(),
             persistent_workspace_backend: std::sync::OnceLock::new(),
-            workspace_starts: Mutex::new(HashSet::new()),
+            workspace_transitions: Mutex::new(HashSet::new()),
             workspace_ui_revocations: tokio::sync::broadcast::channel(256).0,
         });
 
@@ -1237,7 +1240,7 @@ impl AifmService {
         if self.store.is_tenant_revoked(self.tenant_id)? {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
-        let _start = WorkspaceStart::reserve(&self.workspace_starts, workspace_id)?;
+        let _start = WorkspaceTransition::reserve(&self.workspace_transitions, workspace_id)?;
         let Some((record, proxy_hmac_key)) = self.store.get_persistent_workspace_with_hmac_key(
             self.installation_id,
             self.tenant_id,
@@ -1303,6 +1306,7 @@ impl AifmService {
         actor_id: &str,
         reason: &str,
     ) -> std::result::Result<PersistentWorkspaceRecordV1, AifmServiceError> {
+        let _pause = WorkspaceTransition::reserve(&self.workspace_transitions, workspace_id)?;
         let Some(record) = self.store.get_persistent_workspace(
             self.installation_id,
             self.tenant_id,
