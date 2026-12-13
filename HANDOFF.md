@@ -782,6 +782,6 @@ Sur `0cd9ca1f`, `cargo fmt --check` 0, `cargo clippy --locked --lib --bins -- -D
 
 | Pipeline | Branche / SHA | Run URL | Statut |
 |---|---|---|---|
-| `CI` (`ci.yaml`) | `dev@3acd860e4b29` | https://github.com/Needdoliprane/ai-guard/actions/runs/49038679121 | **EN ATTENTE CI** (`queued` à `2026-12-12T23:11:48Z`) |
-| `Build context and image builds on Docker and Podman 3.4.4` (`build-context.yaml`) | `dev@3acd860e4b29` | https://github.com/Needdoliprane/ai-guard/actions/runs/49038679101 | **EN ATTENTE CI** (`in_progress` à `2026-12-12T23:11:48Z`) |
-| `publish-oci-control.yaml` + promotion `main` + re-pinning digest QA | `main` (bloqué tant que CI `dev` n'est pas 100 % verte) | *(à déclencher sur `main` après vert `49038679121` + `49038679101`)* | **EN ATTENTE CI** |
+| `CI` (`ci.yaml`) | `dev@3acd860e4b29` | https://github.com/Needdoliprane/ai-guard/actions/runs/49038679121 | **PASS** (`success`, 9/9 jobs verts) |
+| `Build context and image builds on Docker and Podman 3.4.4` (`build-context.yaml`) | `dev@3acd860e4b29` | https://github.com/Needdoliprane/ai-guard/actions/runs/49038679101 | **PASS** (`success`, Docker + Podman 3.4.4 verts) |
+| `publish-oci-control.yaml` + `ci.yaml` + `build-context.yaml` + re-pinning digest DEV/QA | `main` (promotion `dev → main` déclenchée) | *(runs `main` consignés dès déclenchement)* | **EN COURS** |
