@@ -31,6 +31,8 @@ Hors sélection, `cargo test --locked --test guard_v1_integration -- --exact sch
 
 2026-12-13T16:16:36Z · HYP-GRD-005. Lot précédent `32fdfdea2bc983ecab682352ef4289ca339fbafa` propre, fetch 16:15:47Z, origine inchangée. À partir de ce SHA, `node --test --test-name-pattern='workspace action receipts' tests/persistent-workspaces-model.test.mjs` a donné « Missing expected rejection (HumanContractError) » avec RUNNING puis 1/1 après exigence de KILLED dans front/src/human-api.ts. Contrat FR/EN dans PERSISTENT_WORKSPACES_V1.md §4. Contrôles communs ci-dessus répétés, fmt, deux Clippy et deux tsc réussis, Rust 30/30, npm test 394 réussis sur 401, sept ignorés et aucun échec. Contrats, vecteurs et références inchangés depuis la revue de 16:15:10Z. Le reçu ne suffit pas à prouver la destruction physique. La branche privée seule a été modifiée. Poursuivre la revue des transitions de stockage et des liens.
 
+2026-12-13T16:19:28Z · HYP-GRD-010. Départ et précédent correctif `687cb0cee73d4bb9863aa071ff01eb6084cd447e`, état propre, fetch 16:17:56Z, deux commits privés d’avance. `cargo test --locked --test dashboard_guide_links` a signalé cinq liens invalides, puis un test réussi. Liens vers EgressView et main.tsx dans EGRESS_CONTROL, vues dans EGRESS_SOFTWARE anglais et français, ancre corrigée dans ADR_UNIVERSAL_EXECUTION_V2 et identifiant explicite du mandat 06 dans ce journal. Analyse hors ligne de 177 guides et journaux hors evidence, 4 712 références locales candidates, aucune cible manquante détectée. Sur 618 fichiers publics avec evidence, 218 chemins absolus historiques non portables, un chemin relatif et cinq ancres non résolus. Pièces datées préservées. Références, contrats et vecteurs inchangés. Contrôles communs + dashboard_guide_links, 31/31 Rust, fmt, Clippy deux profils, tsc deux configurations, npm test 394/401, sept ignorés, zéro échec. Poursuivre les mini-simulations unitaires.
+
 ## 12 décembre 2026 — Mandat 15, remise locale de Codex à Neon
 
 Worktree dédié `wt-ai-guard`, branche `fix/codex-v2-audit-ai-guard`. Base initiale `bfcaea5c57830a96dd9272038940ea8ab7eec85a`. Premier pull de `6a850fbc` dans `947e910d`. Reprise à 21 h 11 CET sur `11fab63f3ec3408f8cb767f6b516d25e99092314` propre, onze nouveaux commits sur dev. Deuxième pull de `origin/dev@07ecd747748bb6773f80080bf7553848c89bbc41` sans conflit dans `e2c6a0ee6d91020116a46d1f6f419421c5d27969`. Dernier correctif applicatif `440d4aa9e682062e9f33793baf06e63492bee1fa`. Arbre de code et tests figé à `0cd9ca1ff744e3d56cc5682b8c0057ce18ba60d5`. Au `2026-12-12T21:27:09+01:00`, `git status --porcelain=v1 -uall` ne liste que ` M HANDOFF.md` et ` M docs/engineering/WORK_TRACKING.md`. Après le commit de remise, consulter `reprise-neon-ai-guard.md` à côté du worktree pour le SHA final, l’état Git et toutes les commandes et mesures. Aucun push, tag ni changement du checkout principal par Codex.
@@ -748,6 +750,8 @@ Sur `0cd9ca1f`, `cargo fmt --check` 0, `cargo clippy --locked --lib --bins -- -D
 
 
 ---
+
+<a id="mandat-06--interconnexion-des-overlays-dev-et-qa"></a>
 
 ## Mandat Actif 06 (GLOBAL) — Câblage Système & Qualification (`2026-12-12T20:52:00+01:00`)
 
