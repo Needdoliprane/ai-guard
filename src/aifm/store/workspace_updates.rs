@@ -67,6 +67,12 @@ fn repeated_kill_preserves_the_first_confirmation() {
     for (generation, time, reason) in [(2, 300, "first"), (4, 400, "retry")] {
         db.execute(REQUEST_KILL, params![generation, time, reason, "w"])
             .unwrap();
+        let pending: String = db
+            .query_row("SELECT kill_reason FROM persistent_workspaces", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(pending, "first");
         db.execute(
             CONFIRM_KILL,
             params!["KILLED", generation + 1, time, reason, "w", "i", "t"],

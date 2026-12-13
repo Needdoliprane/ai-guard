@@ -46,6 +46,10 @@ Overlapping checkpoints retain separate archives. The summary selects the newest
 
 Les captures concurrentes conservent des archives distinctes. Le résumé retient la date de capture la plus récente, puis la séquence d’audit durable en cas d’égalité. Une capture antérieure terminée en retard ne fait pas reculer l’horodatage de l’espace.
 
+Once a kill request is recorded, both a fresh start and completion of an in-flight start return `409` while destruction is pending. A failed kill can be retried.
+
+Dès l’enregistrement d’une demande d’arrêt définitif, tout nouveau démarrage et toute finalisation d’un démarrage en cours renvoient `409` pendant la destruction. L’arrêt peut être retenté en cas d’échec.
+
 Pause and kill require a successful backend response before recording `PAUSED` or `KILLED`. An unavailable backend returns `503` even when keeping the volume. Access already revoked by the kill request stays revoked.
 
 La pause et l’arrêt exigent une réponse positive du moteur avant d’enregistrer `PAUSED` ou `KILLED`. Un moteur indisponible entraîne un `503`, même si le volume est conservé. Les accès déjà révoqués par la demande d’arrêt restent révoqués.

@@ -663,6 +663,24 @@ fn workspace_start_must_still_be_valid_when_the_runtime_returns() {
 }
 
 #[test]
+fn workspace_start_cannot_outlive_a_pending_kill_request() {
+    use agentsandbox::aifm::{PersistentWorkspaceRuntimeKindV1, PersistentWorkspaceStateV1};
+
+    let mut record = workspace_record(PersistentWorkspaceRuntimeKindV1::Kubernetes);
+    for state in [
+        PersistentWorkspaceStateV1::Provisioning,
+        PersistentWorkspaceStateV1::Paused,
+    ] {
+        record.state = state;
+        record.kill_reason = None;
+        assert!(record.can_start_at(BASE_NOW));
+        record.kill_reason = Some("operator stop".into());
+        assert!(record.killed_at.is_none());
+        assert!(!record.can_start_at(BASE_NOW), "{state:?} pending stop");
+    }
+}
+
+#[test]
 fn same_second_workspace_checkpoints_preserve_both_archives() {
     use agentsandbox::aifm::persistent_workspaces::workspace_checkpoint_target;
 

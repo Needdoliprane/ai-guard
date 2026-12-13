@@ -359,7 +359,8 @@ pub struct PersistentWorkspaceRecordV1 {
 impl PersistentWorkspaceRecordV1 {
     /// Admission and completion both require a live workspace, including on resume.
     pub const fn can_start_at(&self, now_unix: i64) -> bool {
-        self.state.can_start() && now_unix < self.expires_at
+        // A durable kill request precedes runtime confirmation and the KILLED transition.
+        self.state.can_start() && self.kill_reason.is_none() && now_unix < self.expires_at
     }
 }
 
