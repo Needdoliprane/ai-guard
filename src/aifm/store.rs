@@ -46,6 +46,8 @@ use std::{
 use uuid::Uuid;
 
 const AIFM_DB_FILENAME: &str = "aifm_control.sqlite";
+mod workspace_updates;
+
 const AIFM_SCHEMA_VERSION: i64 = 2;
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -4778,12 +4780,8 @@ impl AifmStore {
         )
         .map_err(|_| AifmStoreError::Unavailable("insert checkpoint row failed".into()))?;
         tx.execute(
-            "UPDATE persistent_workspaces
-             SET latest_checkpoint_sha256 = ?1, latest_checkpoint_bytes = ?2,
-                 storage_bytes_used = MAX(storage_bytes_used, ?2), updated_at = ?3
-             WHERE workspace_id = ?4 AND installation_id = ?5 AND tenant_id = ?6",
+            workspace_updates::CHECKPOINT,
             params![
-                sha256,
                 i64::try_from(size_bytes).unwrap_or(i64::MAX),
                 now_unix,
                 workspace_id.to_string(),

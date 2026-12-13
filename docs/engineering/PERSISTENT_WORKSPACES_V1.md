@@ -42,6 +42,10 @@ Start and resume recheck the workspace deadline inside the final write transacti
 
 Le démarrage et la reprise revérifient l’échéance dans la transaction finale. Dès l’expiration, le service renvoie `409` et demande le nettoyage en conservant le volume. Il ne publie pas `RUNNING` et ne change pas la génération. Le moteur doit encore confirmer le nettoyage.
 
+Overlapping checkpoints retain separate archives. The summary selects the newest capture time, breaking ties by the durable audit sequence. A slow earlier capture cannot move the workspace timestamp backwards.
+
+Les captures concurrentes conservent des archives distinctes. Le résumé retient la date de capture la plus récente, puis la séquence d’audit durable en cas d’égalité. Une capture antérieure terminée en retard ne fait pas reculer l’horodatage de l’espace.
+
 ### Create Request (`aifm.persistent-workspace.v1`)
 
 This Kubernetes example gives the target service addresses. AI-Guard forwards `relay_url` unchanged as `UNLEASH_C14_RELAY_URL`. AIFM and Unleash must agree on how to build `POST /engine/v1/workspaces/unleash/{workspace_id}/c14-relay` and supply the caller identity. The separate C12 worker-mission route uses a different contract.
