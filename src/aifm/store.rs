@@ -5284,11 +5284,13 @@ impl AifmStore {
             params![now_unix, &ws_str],
         )
         .map_err(|_| AifmStoreError::Unavailable("invalidate ui tickets failed".into()))?;
-        let next_gen = record.generation.saturating_add(1);
+        let next_gen = if record.state == PersistentWorkspaceStateV1::Killed {
+            record.generation
+        } else {
+            record.generation.saturating_add(1)
+        };
         tx.execute(
-            "UPDATE persistent_workspaces
-             SET generation = ?1, internal_ui_endpoint = NULL, updated_at = ?2, kill_reason = ?3
-             WHERE workspace_id = ?4",
+            workspace_updates::REQUEST_KILL,
             params![
                 i64::try_from(next_gen).unwrap_or(1),
                 now_unix,
@@ -5363,12 +5365,15 @@ impl AifmStore {
             params![now_unix, &ws_str],
         )
         .map_err(|_| AifmStoreError::Unavailable("invalidate ui tickets on kill failed".into()))?;
-        record.generation = record.generation.saturating_add(1);
-        record.state = PersistentWorkspaceStateV1::Killed;
-        record.internal_ui_endpoint = None;
-        record.updated_at = now_unix;
-        record.killed_at = Some(now_unix);
-        record.kill_reason = Some(reason.to_owned());
+        // A retry can still remove the volume. Keep the original stop receipt intact.
+        if record.state != PersistentWorkspaceStateV1::Killed {
+            record.generation = record.generation.saturating_add(1);
+            record.state = PersistentWorkspaceStateV1::Killed;
+            record.internal_ui_endpoint = None;
+            record.updated_at = now_unix;
+            record.killed_at = Some(now_unix);
+            record.kill_reason = Some(reason.to_owned());
+        }
         let seq = append_audit_event_tx(
             &tx,
             &self.redactor,
@@ -5387,10 +5392,7 @@ impl AifmStore {
         )
         .map_err(|_| AifmStoreError::Unavailable("append workspace kill audit failed".into()))?;
         tx.execute(
-            "UPDATE persistent_workspaces
-             SET state = ?1, generation = ?2, internal_ui_endpoint = NULL,
-                 updated_at = ?3, killed_at = ?3, kill_reason = ?4
-             WHERE workspace_id = ?5 AND installation_id = ?6 AND tenant_id = ?7",
+            workspace_updates::CONFIRM_KILL,
             params![
                 record.state.as_str(),
                 i64::try_from(record.generation).unwrap_or(i64::MAX),
