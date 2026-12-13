@@ -43,7 +43,7 @@ jobs:
           df -h /
       - name: Fetch dependencies with the pinned Rust toolchain
         run: |
-          rustc --version
+          flock -w 600 "${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/.aiguard-rustup.lock" rustc --version
           cargo fetch --locked
       - name: Check Rust formatting
         run: cargo fmt --all -- --check

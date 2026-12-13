@@ -57,7 +57,7 @@ jobs:
             "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')" "$GITHUB_REF" > "$receipt"
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
           grep -Fxq 'channel = "1.99.1"' rust-toolchain.toml
-          rustc --version > "$scratch/toolchain.log" 2>&1
+          flock -w 600 "${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/.aiguard-rustup.lock" rustc --version > "$scratch/toolchain.log" 2>&1
           grep -Eq '^rustc 1[.]99[.]1 ' "$scratch/toolchain.log"
 
           step() {
