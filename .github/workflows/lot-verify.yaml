@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   rust:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
     timeout-minutes: 180
     env:
       AI_GUARD_BUILD_REVISION: ${{ github.sha }}
@@ -36,6 +36,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Free runner disk for the test targets
+        if: runner.environment == 'github-hosted'
         run: |
           df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
@@ -65,14 +66,14 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          export TMPDIR="$(mktemp -d /tmp/aig.XXXXXX)"
+          export TMPDIR="$(mktemp -d "$RUNNER_TEMP/aig.XXXXXX")"
           cargo test --locked --offline --no-fail-fast 2>&1 | tee cargo-test.log
       - name: Targeted SQLite library regressions
         if: github.ref_name == 'claude/v1-integration-regressions-20261122'
         shell: bash
         run: |
           set -euo pipefail
-          export TMPDIR="$(mktemp -d /tmp/aig.XXXXXX)"
+          export TMPDIR="$(mktemp -d "$RUNNER_TEMP/aig.XXXXXX")"
           build_json="$TMPDIR/libtest.jsonl"
           test_log="$TMPDIR/selector.log"
           summary=cargo-test-summary.txt
