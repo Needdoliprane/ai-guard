@@ -8,6 +8,7 @@ import {
   parsePersistentSessionRevocationOutcome,
   persistentSessionCreateBody,
   persistentSessionExecBody,
+  tokenizeStructuredArgv,
 } from "../src/persistent-sessions-model.ts";
 import { HumanApiClient } from "../src/human-api.ts";
 import { identity } from "./human-fixtures.mjs";
@@ -38,6 +39,51 @@ function sampleRecord(state = "running") {
     terminated_at_ms: state === "revoked" ? 1700000003000 : null,
   };
 }
+
+test("structured argv preserves quoted empty fields and adjacent text", () => {
+  const args = tokenizeStructuredArgv(`  sample  "" 'two words' code="é" ''  `);
+  assert.deepEqual(args, ["sample", "", "two words", "code=é", ""]);
+  assert.deepEqual(JSON.parse(persistentSessionExecBody(args)).argv, args);
+});
+
+test("structured argv reports unmatched quotes instead of submitting partial text", () => {
+  for (const quote of ["'", '"']) {
+    assert.equal(tokenizeStructuredArgv("sample " + quote + "unfinished"), null);
+  }
+});
+
+test("structured argv requires a nonempty program without shifting later fields", () => {
+  assert.throws(() => persistentSessionExecBody(tokenizeStructuredArgv('"" other')));
+  assert.throws(() => persistentSessionExecBody(["   ", "other"]));
+});
+
+test("persistent exec accepts both bounded streams after JSON escaping and rejects oversized replies", async () => {
+  const result = {
+    session_id: SID, exec_seq: 2, exit_code: 7, duration_ms: 34,
+    stdout: "a".repeat(256 * 1024), stderr: "b".repeat(256 * 1024),
+    stdout_truncated: true, stderr_truncated: false,
+  };
+  const client = new HumanApiClient(
+    "fixture", { onAuthentication() {}, onContextInvalidated() {} },
+    async (path) => {
+      if (String(path).endsWith("/identity")) return Response.json(identity());
+      assert.ok(String(path).endsWith(`/persistent-sessions/${SID}/exec`));
+      return Response.json(result);
+    },
+  );
+  try {
+    await client.identity();
+    client.selectContext("context-a");
+    const exec = () => client.execPersistentSession(SID, ["fixture"]);
+    assert.deepEqual(await exec(), result);
+    result.stdout = result.stderr = "\u0001".repeat(256 * 1024);
+    assert.deepEqual(await exec(), result);
+    result.stdout = "x".repeat(4 * 1024 * 1024);
+    await assert.rejects(exec(), /trop volumineuse/);
+  } finally {
+    client.close();
+  }
+});
 
 test("persistentSessionCreateBody impose les invariants de confinement non-négociables", () => {
   const valid = JSON.parse(persistentSessionCreateBody({ image_ref: "agentsandbox-unleash-worker:307c3350" }));

@@ -7,6 +7,47 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[test]
+fn rootless_control_build_prepares_public_files_before_the_final_layer() {
+    let recipe = include_str!("../images/control.Dockerfile");
+    let (build, runtime) = recipe.rsplit_once("\nFROM ").unwrap();
+    assert!(!runtime.contains("chmod -R a+rX /app/front /app/policies"));
+    assert!(!build.contains("chmod -R"));
+    assert!(build.contains("COPY --chown=0:0 --chmod=0644 front/public/ ./public/"));
+    assert!(build.contains("RUN umask 022 && npm run build"));
+    assert!(
+        runtime.contains("COPY --chown=0:0 --chmod=0444 policies/ /app/policies/")
+            || runtime
+                .contains("COPY --chown=0:0 --chmod=0444 policies/default.json /app/policies/")
+    );
+    assert!(runtime.contains("chmod 0700 /data /run/secrets /app/native-projections"));
+    assert!(runtime.contains("USER 1000:1000"));
+}
+
+#[test]
+fn podman_and_docker_use_the_same_pinned_public_bases() {
+    for dockerfile in [
+        include_str!("../images/worker.Dockerfile"),
+        include_str!("../images/control.Dockerfile"),
+    ] {
+        let mut stages = Vec::new();
+        for line in dockerfile.lines().filter_map(|s| s.strip_prefix("FROM ")) {
+            let mut words = line.split_whitespace();
+            let image = words.next().unwrap();
+            if !stages.contains(&image) {
+                assert!(image.starts_with("docker.io/library/"), "{image}");
+                let (_, digest) = image.split_once("@sha256:").expect("digest pin");
+                assert_eq!(digest.len(), 64);
+                assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            }
+            if words.next() == Some("AS") {
+                stages.push(words.next().unwrap());
+            }
+        }
+        assert!(!stages.is_empty());
+    }
+}
+
+#[test]
 fn release_checklist_matches_ci_and_selected_archive_contents() {
     let checklist = include_str!("../docs/engineering/RELEASE_CHECKLIST.md");
     let ci = run_blocks(&job(&workflow("ci.yaml"), "rust-check")).join("\n");

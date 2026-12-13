@@ -725,6 +725,52 @@ fn virgin_pod_verifier_enforces_all_virginity_and_hardening_invariants() {
 }
 
 #[test]
+fn manager_queue_does_not_imply_observed_pod_readiness() {
+    use agentsandbox::aifm::warm_pool_controller::{
+        ObservedClusterPodV1, WARM_POOL_CONTROLLER_SCHEMA_V1, WarmPoolControllerConfigV1,
+        reconcile_warm_pool_once,
+    };
+    let manager = WarmPoolManager::new(enabled_warm_pool_config(1, 60_000)).unwrap();
+    let config = WarmPoolControllerConfigV1 {
+        schema: WARM_POOL_CONTROLLER_SCHEMA_V1.into(),
+        namespace: "ai-guard-warm-pool".into(),
+        runtime_class_name: "gvisor".into(),
+        expected_runtime_handler: "runsc".into(),
+        network_policy_name: "ai-guard-default-deny".into(),
+        image_ref: IMMUTABLE_WORKER_IMAGE.into(),
+        min_ready: 1,
+        max_ready: 1,
+        virgin_pod_ttl_ms: 60_000,
+        reconcile_interval_secs: 10,
+    };
+    for (time, expected_creations) in [(10_000, 1), (20_000, 0)] {
+        let report = reconcile_warm_pool_once(
+            &config,
+            &manager,
+            true,
+            true,
+            time,
+            |name, _| {
+                Ok(ObservedClusterPodV1 {
+                    pod_uid: PodUidV1::random(),
+                    pod_name: name.to_owned(),
+                })
+            },
+            |_| unreachable!("the pod is still within its TTL"),
+        )
+        .unwrap();
+        assert_eq!(report.virgin_created, expected_creations);
+        assert_eq!(manager.virgin_pool_len().unwrap(), 1);
+        let output = serde_json::to_value(report).unwrap();
+        assert_eq!(output["virgin_pods_registered"], 1);
+        assert_eq!(
+            output.get("virgin_pods_ready"),
+            Some(&serde_json::Value::Null)
+        );
+    }
+}
+
+#[test]
 fn warm_pool_enforces_bounds_ttl_recycling_and_destruction_on_partial_specialization_failure() {
     let mgr = WarmPoolManager::new(enabled_warm_pool_config(2, 10_000)).unwrap();
     let t0 = 1_700_000_000_000i64;

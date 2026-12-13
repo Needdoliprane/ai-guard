@@ -104,7 +104,9 @@ function runWire(mode) {
       "--", "--exact", "--test-threads=1", ...selectors], env);
     if (status !== 0) return status;
   }
-  return runTapChecked(process.execPath, ["--test", "--test-isolation=none", "--test-reporter=tap",
+  const major = Number(process.versions.node.split(".")[0]);
+  const isolationFlags = major >= 24 ? ["--test-isolation=none"] : [];
+  return runTapChecked(process.execPath, ["--test", ...isolationFlags, "--test-reporter=tap",
     `--test-name-pattern=${testPattern}`, ...selected.map(({ oracle }) => `front/tests/${oracle}.test.mjs`)], env);
 }
 

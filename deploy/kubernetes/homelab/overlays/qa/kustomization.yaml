@@ -3,11 +3,13 @@ kind: Kustomization
 namespace: ai-guard
 resources:
   - ../../base
-# AUD-GUARD-002 (A10): `components/interconnect-aifm-guardport` is opt-in once Mode 2/3
-# configs (`--aifm-config` / `--guard-v1-config`) are provisioned for QA.
+  - pdb.yaml
+components:
+  - ../../components/interconnect-aifm-guardport
 patches:
   - path: dashboard-patch.yaml
   - path: ingress-patch.yaml
+  - path: ingress-ha-patch.yaml
   - path: gateway-pvc-patch.yaml
 images:
   - name: ghcr.io/needdoliprane/ai-guard-control

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Scénario 03 — Worker confiné (network=none), diff & export vers destination neuve
+# Scénario 03 — Conteneur (network=none), diff & export vers destination neuve
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -26,7 +26,7 @@ cleanup() {
 trap cleanup EXIT
 
 printf '\n================================================================================\n'
-printf '  Scénario 03 — Worker confiné (network=none), diff & export destination neuve\n'
+printf '  Scénario 03 — Conteneur (network=none), diff & export destination neuve\n'
 printf '================================================================================\n\n'
 
 PREF_ENGINE="${CONTAINER_ENGINE:-auto}"
@@ -63,14 +63,14 @@ if [ -z "$WORKER_IMG" ]; then
 fi
 
 SHA_BEFORE="$(shasum -a 256 "${SRC_DIR}/hello.txt" 2>/dev/null || sha256sum "${SRC_DIR}/hello.txt")"
-printf '[1/4] Copie filtrée de sample-project/ vers un volume de session isolé (%s)...\n' "$VOL_NAME"
+printf '[1/4] Copie intégrale de sample-project/ vers un volume de session (%s)...\n' "$VOL_NAME"
 "$ENGINE_BIN" volume create "$VOL_NAME" >/dev/null
 tar -C "$SRC_DIR" -cf - . | "$ENGINE_BIN" run --rm -i --network=none --user 0:0 \
   -v "${VOL_NAME}:/workspace" "$WORKER_IMG" \
   /bin/sh -eu -c 'tar -C /workspace -xf - && chown -R 1000:1000 /workspace'
 printf '      -> Copie isolée prête (source jamais montée dans le worker).\n'
 
-printf '\n[2/4] Exécution dans le worker confiné (image=%s, network=none, read-only, cap-drop=ALL, UID 1000)...\n' "$WORKER_IMG"
+printf '\n[2/4] Exécution dans le conteneur (image=%s, network=none, read-only, cap-drop=ALL, UID 1000)...\n' "$WORKER_IMG"
 "$ENGINE_BIN" run --rm \
   --network=none \
   --read-only \
@@ -97,8 +97,11 @@ printf '\n[2/4] Exécution dans le worker confiné (image=%s, network=none, read
       if wget -q -T 1 -O /dev/null http://1.1.1.1/ 2>/dev/null; then
         echo "ERREUR: réseau externe joignable !" >&2; exit 1
       fi
+    else
+      echo "[NOT_RUN] Aucun outil de sonde disponible dans le conteneur." >&2
+      exit 1
     fi
-    echo "      -> Réseau externe 1.1.1.1:443 : BLOQUÉ (network=none confirmé)"
+    echo "      -> Connexion non observée par la sonde ; confinement réseau non qualifié."
     printf "status=traite-par-worker\nmessage=Modification isolee dans la session\n" > /workspace/hello.txt
     echo "artifact-v1" > /workspace/rapport-agent.txt
     echo "      -> Travail terminé dans /workspace uniquement."
@@ -115,10 +118,10 @@ printf '      --- Diff entre source protégée et export neuf ---\n'
 diff -u "${SRC_DIR}/hello.txt" "${EXPORT_DIR}/hello.txt" || true
 printf '      -> Fichier ajouté dans l’export : %s\n' "$(cat "${EXPORT_DIR}/rapport-agent.txt")"
 
-printf '\n[4/4] Preuve d’intégrité : le projet source original n’a PAS été modifié...\n'
+printf '\n[4/4] Vérification de l’empreinte de hello.txt dans le projet source...\n'
 SHA_AFTER="$(shasum -a 256 "${SRC_DIR}/hello.txt" 2>/dev/null || sha256sum "${SRC_DIR}/hello.txt")"
 if [ "$SHA_BEFORE" != "$SHA_AFTER" ]; then
-  printf '[ERREUR] Le projet source a changé !\n' >&2; exit 1
+  printf '[ERREUR] Le fichier source hello.txt a changé !\n' >&2; exit 1
 fi
 printf '      -> SHA-256 source identique avant/après : %s\n' "${SHA_AFTER%% *}"
-printf '\n[PASS] Scénario 03 réussi (worker network=none, export destination neuve, source 100 %% intacte, volume nettoyé).\n\n'
+printf '\n[PASS] Scénario 03 terminé : export temporaire et empreinte de hello.txt vérifiés.\n\n'

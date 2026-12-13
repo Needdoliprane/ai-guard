@@ -51,12 +51,8 @@ Ce que fait `make quickstart` automatiquement :
 
 Pour vous connecter dans le navigateur :
 1. Ouvrez `http://127.0.0.1:4000` (ou le `DASHBOARD_PORT` choisi).
-2. Affichez votre jeton dans votre terminal local :
-   ```sh
-   cat ~/.ai-guard-dev/native-sqlite/native/closure/initial-operator/credential
-   # (ou ~/.ai-guard-dev/docker-sqlite/native-local/credential en mode Docker)
-   ```
-3. Collez-le dans **Jeton d'accès personnel**.
+2. Utilisez le fichier privé `0600` indiqué par `make quickstart` (`~/.ai-guard-dev/native-sqlite/native/closure/initial-operator/credential` ou `~/.ai-guard-dev/docker-sqlite/native-local/credential` en mode Docker) sans l’imprimer dans un journal partagé.
+3. Saisissez-le dans **Jeton d'accès personnel**.
 
 ---
 
@@ -80,7 +76,8 @@ Vous allez voir en direct :
 ## Étape 4 — Valider et explorer les autres scénarios
 
 ```sh
-make test-quick    # Vérif rapide (< 30s) : santé, auth, RBAC, audit, fmt, tsc
+make test-quick    # Exige Gateway + Dashboard actifs, puis exécute le scénario 01 + verify-audit (échoue en NOT_RUN hors ligne)
+make diagnose      # Contrôle chaque installation locale et échoue si une installation manque ou échoue
 make examples      # Liste les 7 scénarios exécutables (Egress, Worker, Session, SSO, GuardPort, K8s)
 make status        # Tableau clair de toutes les piles actives
 make logs          # Logs lisibles (ou make logs SERVICE=gateway)

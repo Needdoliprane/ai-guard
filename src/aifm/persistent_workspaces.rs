@@ -56,6 +56,10 @@ pub enum PersistentWorkspaceStateV1 {
 }
 
 impl PersistentWorkspaceStateV1 {
+    pub(super) const fn can_start(self) -> bool {
+        !matches!(self, Self::Running | Self::Killed)
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Provisioning => "PROVISIONING",
@@ -78,6 +82,17 @@ impl PersistentWorkspaceStateV1 {
             _ => None,
         }
     }
+}
+
+#[test]
+fn repeated_workspace_start_preserves_the_active_generation() {
+    use PersistentWorkspaceStateV1::*;
+    assert!(Provisioning.can_start());
+    assert!(Paused.can_start());
+    assert!(Stopped.can_start());
+    assert!(Error.can_start());
+    assert!(!Killed.can_start());
+    assert!(!Running.can_start());
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -526,6 +541,15 @@ pub fn workspace_volume_name(tenant_id: Uuid, workspace_id: Uuid) -> String {
     format!("aig-pw-{}-{}", &t[..8], &w[..8])
 }
 
+/// Allocate the checkpoint receipt ID and its archive name before capture.
+pub fn workspace_checkpoint_target(workspace_id: Uuid, now: i64) -> (Uuid, String) {
+    let checkpoint_id = Uuid::new_v4();
+    (
+        checkpoint_id,
+        format!("ws-{workspace_id}-{now}-{checkpoint_id}.tar.gz"),
+    )
+}
+
 /// Deterministic hardened container/Pod name (`aig-pw-ws-<workspace12>`).
 pub fn workspace_workload_name(workspace_id: Uuid) -> String {
     let w = workspace_id.simple().to_string();
@@ -604,7 +628,7 @@ pub fn build_docker_run_args(
         );
     }
     let env = build_zero_secret_worker_env(record)?;
-    let cpus = format!("{:.2}", f64::from(record.resources.cpu_millicores) / 1000.0);
+    let cpus = format!("{:.3}", f64::from(record.resources.cpu_millicores) / 1000.0);
     let mut args = vec![
         "run".to_owned(),
         "-d".to_owned(),
@@ -692,7 +716,7 @@ pub fn build_kubernetes_workspace_pvc(
 
 /// Build the strict Kubernetes `NetworkPolicy` isolating a persistent Unleash UI Pod:
 /// - Ingress: ONLY from `app: gateway` in namespace `ai-guard` on `internal_ui_port`.
-/// - Egress: ONLY to `gateway` GuardPort mTLS (`8443`), `ovpt-aifm` C14 mTLS (`8443`), and DNS (`53`).
+/// - Egress: ONLY to GuardPort (`8443`), the AIFM workspace relay on `engine-v1` (`8447`), and DNS (`53`).
 pub fn build_kubernetes_workspace_network_policy(
     namespace: &str,
     record: &PersistentWorkspaceRecordV1,
@@ -764,11 +788,16 @@ pub fn build_kubernetes_workspace_network_policy(
                                 "matchLabels": {
                                     "kubernetes.io/metadata.name": "ovpt-aifm"
                                 }
+                            },
+                            "podSelector": {
+                                "matchLabels": {
+                                    "app.kubernetes.io/name": "engine-v1"
+                                }
                             }
                         }
                     ],
                     "ports": [
-                        { "protocol": "TCP", "port": 8443 }
+                        { "protocol": "TCP", "port": 8447 }
                     ]
                 },
                 {
@@ -943,6 +972,32 @@ impl fmt::Display for PersistentWorkspaceBackendError {
 }
 
 impl std::error::Error for PersistentWorkspaceBackendError {}
+
+fn finish_checkpoint(
+    child: &mut std::process::Child,
+    path: &Path,
+) -> Result<(String, u64), PersistentWorkspaceBackendError> {
+    use PersistentWorkspaceBackendError as CaptureError;
+    let output = std::fs::File::create_new(path);
+    let created = output.is_ok();
+    let copied = output.and_then(|file| {
+        let stdout = child.stdout.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
+        crate::workspace::copy_checkpoint(stdout, file, MAX_WORKSPACE_SNAPSHOT_BYTES)
+    });
+    if !matches!(copied, Ok(Some(_))) {
+        let _ = child.kill();
+    }
+    let failure = match (copied, child.wait()) {
+        (Ok(Some(receipt)), Ok(status)) if status.success() => return Ok(receipt),
+        (Ok(None), _) => CaptureError::new("checkpoint exceeds 64 MiB limit", false),
+        (Err(e), _) | (_, Err(e)) => CaptureError::new(format!("checkpoint I/O: {e}"), true),
+        _ => CaptureError::new("checkpoint tar exited non-zero", true),
+    };
+    if created {
+        let _ = std::fs::remove_file(path);
+    }
+    Err(failure)
+}
 
 /// Runtime driver abstraction supporting Docker (local/Compose), Kubernetes (DEV/QA),
 /// and deterministic in-process integration harnesses.
@@ -1184,56 +1239,7 @@ impl PersistentWorkspaceBackend for DockerPersistentWorkspaceBackend {
                     true,
                 )
             })?;
-        let mut stdout = child.stdout.take().ok_or_else(|| {
-            PersistentWorkspaceBackendError::new("missing stdout pipe for checkpoint", true)
-        })?;
-        let mut out_file = std::fs::File::create(output_path).map_err(|e| {
-            PersistentWorkspaceBackendError::new(
-                format!("create checkpoint file failed: {e}"),
-                true,
-            )
-        })?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 16 * 1024];
-        let mut total: u64 = 0;
-        loop {
-            let n = std::io::Read::read(&mut stdout, &mut buf).map_err(|e| {
-                PersistentWorkspaceBackendError::new(
-                    format!("read checkpoint stream failed: {e}"),
-                    true,
-                )
-            })?;
-            if n == 0 {
-                break;
-            }
-            total = total.saturating_add(n as u64);
-            if total > MAX_WORKSPACE_SNAPSHOT_BYTES {
-                let _ = child.kill();
-                let _ = std::fs::remove_file(output_path);
-                return Err(PersistentWorkspaceBackendError::new(
-                    "workspace checkpoint exceeds 64 MiB limit",
-                    false,
-                ));
-            }
-            hasher.update(&buf[..n]);
-            out_file.write_all(&buf[..n]).map_err(|e| {
-                PersistentWorkspaceBackendError::new(
-                    format!("write checkpoint file failed: {e}"),
-                    true,
-                )
-            })?;
-        }
-        let status = child.wait().map_err(|e| {
-            PersistentWorkspaceBackendError::new(format!("wait checkpoint failed: {e}"), true)
-        })?;
-        if !status.success() {
-            let _ = std::fs::remove_file(output_path);
-            return Err(PersistentWorkspaceBackendError::new(
-                "workspace checkpoint tar exited non-zero",
-                true,
-            ));
-        }
-        Ok((hex::encode(hasher.finalize()), total))
+        finish_checkpoint(&mut child, output_path)
     }
 
     fn kill_workspace(
@@ -1538,56 +1544,7 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
                     true,
                 )
             })?;
-        let mut stdout = child.stdout.take().ok_or_else(|| {
-            PersistentWorkspaceBackendError::new("missing stdout pipe for k8s checkpoint", true)
-        })?;
-        let mut out_file = std::fs::File::create(output_path).map_err(|e| {
-            PersistentWorkspaceBackendError::new(
-                format!("create checkpoint file failed: {e}"),
-                true,
-            )
-        })?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 16 * 1024];
-        let mut total: u64 = 0;
-        loop {
-            let n = std::io::Read::read(&mut stdout, &mut buf).map_err(|e| {
-                PersistentWorkspaceBackendError::new(
-                    format!("read k8s checkpoint stream failed: {e}"),
-                    true,
-                )
-            })?;
-            if n == 0 {
-                break;
-            }
-            total = total.saturating_add(n as u64);
-            if total > MAX_WORKSPACE_SNAPSHOT_BYTES {
-                let _ = child.kill();
-                let _ = std::fs::remove_file(output_path);
-                return Err(PersistentWorkspaceBackendError::new(
-                    "workspace checkpoint exceeds 64 MiB limit",
-                    false,
-                ));
-            }
-            hasher.update(&buf[..n]);
-            out_file.write_all(&buf[..n]).map_err(|e| {
-                PersistentWorkspaceBackendError::new(
-                    format!("write checkpoint file failed: {e}"),
-                    true,
-                )
-            })?;
-        }
-        let status = child.wait().map_err(|e| {
-            PersistentWorkspaceBackendError::new(format!("wait k8s checkpoint failed: {e}"), true)
-        })?;
-        if !status.success() {
-            let _ = std::fs::remove_file(output_path);
-            return Err(PersistentWorkspaceBackendError::new(
-                "k8s workspace checkpoint tar exited non-zero",
-                true,
-            ));
-        }
-        Ok((hex::encode(hasher.finalize()), total))
+        finish_checkpoint(&mut child, output_path)
     }
 
     fn kill_workspace(

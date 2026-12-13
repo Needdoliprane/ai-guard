@@ -184,7 +184,26 @@ impl ControlledIssuer {
         roles: &[&str],
         salt: &str,
     ) -> String {
-        signed_token(&self.issuer, client, subject, nonce, roles, salt, 120)
+        self.token_with_ttl(client, subject, nonce, roles, salt, 120)
+    }
+    pub fn token_with_ttl(
+        &self,
+        client: &str,
+        subject: &str,
+        nonce: Option<&str>,
+        roles: &[&str],
+        salt: &str,
+        ttl_seconds: i64,
+    ) -> String {
+        signed_token(
+            &self.issuer,
+            client,
+            subject,
+            nonce,
+            roles,
+            salt,
+            ttl_seconds,
+        )
     }
     pub fn login_response(&self, nonce: &str, subject: &str, salt: &str) -> String {
         self.login_response_with_roles(nonce, subject, salt, &[])

@@ -2,7 +2,15 @@
 
 Accord du mainteneur du 15 novembre 2026. **Cible à implémenter et qualifier ; aucune disponibilité annoncée.** [English version](SESSION_CONTROL.md). Ce contrat complète [identité et SSO](../sso.md), [interface](../ui.md) et le [contrat d'architecture](ARCHITECTURE_CONTRACT.md).
 
+Un reçu tronqué ou une divergence sur l’opération, la session ou l’époque d’entrée demandée laisse le résultat du POST inconnu. Le tableau de bord conserve le brouillon et l’identifiant pour une reprise manuelle. Une relecture par identifiant d’opération peut toujours retourner le reçu initial après un changement d’époque du canal.
+
 ## Un parcours utilisateur cohérent
+
+Si la réponse de préparation ou de lancement se perd, réessayez la même étape sans changer la demande. Le dashboard conserve l’échéance de préparation et l’identifiant de chaque opération. La réinitialisation reste indisponible tant que le résultat du lancement est inconnu.
+
+L’éditeur de consigne s’ouvre uniquement après chargement du canal actif de la session choisie. Changer de session ou d’époque d’entrée masque le brouillon et le reçu précédents. Une réponse tardive ne peut pas effacer une nouvelle saisie.
+
+Si la réponse se perd, réessayez la même consigne dans cette vue. Tant que la vue reste ouverte, le dashboard conserve en mémoire l’identifiant associé à la session, à l’époque d’entrée et au texte jusqu’à une réponse définitive, même après un envoi dans une autre session.
 
 Le dashboard authentifié doit permettre à un utilisateur autorisé de créer une session IA, puis d'envoyer une courte consigne à cette même session. Identité locale nominative et OIDC facultatif suivent les mêmes règles d'autorisation serveur et d'attribution. Les deux parcours forment un seul lot, une branche et un worktree, avec code et guides EN/FR. Le coordinateur unique garde composition, tests, intégration, push et fermeture ; un agent délégué peut réaliser le code et les guides ([coordination du 29 novembre](DECISIONS.md#29-novembre-2026--complément-de-coordination)).
 

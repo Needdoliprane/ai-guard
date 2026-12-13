@@ -628,14 +628,37 @@ fn create_workspace_payload(owner: &str, display: &str, label: &str) -> Value {
         "idle_sleep_secs": 1800,
         "ttl_secs": 86400,
         "c14_relay_config": {
-            "relay_url": "https://aifm-c14.ovpt-aifm.svc:8443/v1/relay",
+            "relay_url": "https://engine-v1.ovpt-aifm.svc.cluster.local:8447",
             "model_profile_id": "claude-sonnet-managed",
             "mtls_secret_name": "unleash-worker-mtls",
-            "guardport_url": "https://ai-guard-interconnect.ai-guard.svc:8443",
+            "guardport_url": "https://gateway-mtls.ai-guard.svc.cluster.local:8443",
             "return_url": "https://hector.dev.ovpt.test/workspaces",
             "internal_ui_port": 3000
         }
     })
+}
+
+#[test]
+fn same_second_workspace_checkpoints_preserve_both_archives() {
+    use agentsandbox::aifm::persistent_workspaces::workspace_checkpoint_target;
+
+    let dir = TempDir::new().unwrap();
+    let workspace_id = Uuid::new_v4();
+    let (first_id, first) = workspace_checkpoint_target(workspace_id, BASE_NOW);
+    let (second_id, second) = workspace_checkpoint_target(workspace_id, BASE_NOW);
+    assert_ne!(first_id, second_id);
+    fs::write(dir.path().join(&first), b"first").unwrap();
+    fs::write(dir.path().join(&second), b"second").unwrap();
+    assert_eq!(fs::read(dir.path().join(&first)).unwrap(), b"first");
+    assert_eq!(fs::read(dir.path().join(&second)).unwrap(), b"second");
+    assert_eq!(
+        first,
+        format!("ws-{workspace_id}-{BASE_NOW}-{first_id}.tar.gz")
+    );
+    assert_eq!(
+        second,
+        format!("ws-{workspace_id}-{BASE_NOW}-{second_id}.tar.gz")
+    );
 }
 
 const TEST_UI_PROXY_ORIGIN: &str = "https://ws.aiguard.example.test";
@@ -749,13 +772,40 @@ async fn dial_proxy_websocket(
     .await
 }
 
-#[tokio::test]
-async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
-    let gw = boot_test_gateway().await;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+// Hold the SQLite writer so a late subscriber can join after the initial broadcast cutoff
+// and before the durable revocation commits, without relying on timing sleeps.
+async fn revoke_with_late_subscriber(
+    gw: &TestGatewayHarness,
+    request: reqwest::RequestBuilder,
+    workspace_id: &str,
+    generation: u64,
+) -> reqwest::Response {
+    let mut observer = rusqlite::Connection::open(gw.service.store().db_path()).unwrap();
+    let writer = observer
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
+    let mut early = gw.service.subscribe_workspace_ui_revocations();
+    let pending = tokio::spawn(request.send());
+    let cutoff = tokio::time::timeout(Duration::from_secs(3), early.recv())
+        .await
+        .expect("cut existing streams before waiting for SQLite")
+        .unwrap();
+    assert_eq!(cutoff, (Uuid::parse_str(workspace_id).unwrap(), generation));
+    let mut late = gw.service.subscribe_workspace_ui_revocations();
+    writer.rollback().unwrap();
+    let response = pending.await.unwrap().unwrap();
+    assert_eq!(
+        late.try_recv()
+            .expect("confirm revocation after committing the change"),
+        cutoff
+    );
+    response
+}
+
+async fn provision_workspace(
+    gw: &TestGatewayHarness,
+    client: &reqwest::Client,
+) -> (String, String, String) {
     let base = format!("http://{}", gw.addr);
     let inst = gw.installation_id;
 
@@ -812,6 +862,19 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
     assert_eq!(started["state"], "RUNNING");
     assert_eq!(started["generation"], 2);
 
+    // A repeated start/resume on a RUNNING workspace MUST return 409 without replacing the container.
+    for action in ["start", "resume"] {
+        let duplicate = client
+            .post(format!(
+                "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/{action}"
+            ))
+            .bearer_auth(AIFM_OP_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    }
+
     // 4. Issue single-use UI ticket
     let ticket_resp = client
         .post(format!(
@@ -831,6 +894,84 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
     let ticket_json: Value = ticket_resp.json().await.unwrap();
     let ticket = ticket_json["ticket"].as_str().unwrap().to_owned();
     assert_eq!(ticket.len(), 64);
+    (ws_id, volume_name, ticket)
+}
+
+async fn open_workspace_ui(
+    client: &reqwest::Client,
+    base: &str,
+    ws_id: &str,
+    ticket: &str,
+) -> String {
+    // Valid same-origin POST exchange with real browser Origin header -> 200 OK
+    let exch_resp = client
+        .post(format!("{base}/ui-proxy/workspaces/{ws_id}/_auth/exchange"))
+        .header("host", "ws.aiguard.example.test")
+        .header("origin", TEST_UI_PROXY_ORIGIN)
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-mode", "cors")
+        .json(&json!({ "ticket": ticket }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exch_resp.status(), StatusCode::OK);
+    let set_cookie = exch_resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    extract_host_cookie_value(set_cookie, ws_id)
+}
+
+#[tokio::test]
+async fn m41_browser_resolves_relative_assets_inside_the_workspace() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let (ws_id, _, ticket) = provision_workspace(&gw, &client).await;
+    let cookie = open_workspace_ui(&client, &base, &ws_id, &ticket).await;
+    let root = format!("/ui-proxy/workspaces/{ws_id}");
+    let fetch = |url: reqwest::Url| {
+        client
+            .get(url)
+            .header("host", "ws.aiguard.example.test")
+            .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie}"))
+            .header("accept", "text/html,application/xhtml+xml")
+            .send()
+    };
+    let entry = reqwest::Url::parse(&format!("{base}{root}?view=tasks")).unwrap();
+    let first = fetch(entry.clone()).await.unwrap();
+    assert_eq!(first.status(), StatusCode::TEMPORARY_REDIRECT);
+    let location = first.headers().get("location").unwrap().to_str().unwrap();
+    assert_eq!(location, format!("{root}/?view=tasks"));
+    let canonical = entry.join(location).unwrap();
+    let index = fetch(canonical.clone()).await.unwrap();
+    assert_eq!(index.status(), StatusCode::OK);
+    let asset = canonical.join("./assets/app.js").unwrap();
+    assert_eq!(asset.path(), format!("{root}/assets/app.js"));
+    let response = fetch(asset).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["path"],
+        "/assets/app.js"
+    );
+}
+
+#[tokio::test]
+async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let inst = gw.installation_id;
+
+    let (ws_id, volume_name, ticket) = provision_workspace(&gw, &client).await;
 
     // 5. PISTE-GUARD-04: GET ticket exchange is refused (405 Method Not Allowed, no login-CSRF),
     // and cross-site POST exchange is refused (403 Forbidden).
@@ -865,24 +1006,7 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
         .unwrap();
     assert_eq!(evil_origin_exch.status(), StatusCode::FORBIDDEN);
 
-    // Valid same-origin POST exchange with real browser Origin header -> 200 OK
-    let exch_resp = client
-        .post(format!("{base}/ui-proxy/workspaces/{ws_id}/_auth/exchange"))
-        .header("origin", TEST_UI_PROXY_ORIGIN)
-        .header("sec-fetch-site", "same-origin")
-        .header("sec-fetch-mode", "cors")
-        .json(&json!({ "ticket": ticket }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(exch_resp.status(), StatusCode::OK);
-    let set_cookie = exch_resp
-        .headers()
-        .get("set-cookie")
-        .unwrap()
-        .to_str()
-        .unwrap();
-    let cookie_gen2 = extract_host_cookie_value(set_cookie, &ws_id);
+    let cookie_gen2 = open_workspace_ui(&client, &base, &ws_id, &ticket).await;
 
     // PISTE-GUARD-04: workspace Host MUST be refused on admin/OIDC routes
     let admin_from_ws_host = client
@@ -992,15 +1116,13 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
     );
 
     // 9. Pause workspace -> live WebSocket MUST close immediately with Policy (1008)
-    let pause_resp = client
+    let pause_req = client
         .post(format!(
             "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/pause"
         ))
         .bearer_auth(AIFM_OP_TOKEN)
-        .json(&json!({ "reason": "idle_sleep" }))
-        .send()
-        .await
-        .unwrap();
+        .json(&json!({ "reason": "idle_sleep" }));
+    let pause_resp = revoke_with_late_subscriber(&gw, pause_req, &ws_id, 2).await;
     assert_eq!(pause_resp.status(), StatusCode::OK);
     let paused: Value = pause_resp.json().await.unwrap();
     assert_eq!(paused["state"], "PAUSED");
@@ -1146,15 +1268,13 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
     assert!(String::from_utf8_lossy(&first_sse).contains("tick-1-owner-alice@entreprise-a"));
 
     // Fire Kill-Switch (keep volume)
-    let kill_resp = client
+    let kill_req = client
         .post(format!(
             "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/kill"
         ))
         .bearer_auth(AIFM_OP_TOKEN)
-        .json(&json!({ "reason": "security_incident", "remove_volume": false }))
-        .send()
-        .await
-        .unwrap();
+        .json(&json!({ "reason": "security_incident", "remove_volume": false }));
+    let kill_resp = revoke_with_late_subscriber(&gw, kill_req, &ws_id, u64::MAX).await;
     assert_eq!(kill_resp.status(), StatusCode::OK);
     let killed: Value = kill_resp.json().await.unwrap();
     assert_eq!(killed["state"], "KILLED");
@@ -1544,7 +1664,8 @@ async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
     );
 
     // Red-Team 11: Confinement & Zero-Secret Audit (Docker argv + Kubernetes manifests)
-    let record: PersistentWorkspaceRecordV1 = serde_json::from_value(ws_a).unwrap();
+    let mut record: PersistentWorkspaceRecordV1 = serde_json::from_value(ws_a).unwrap();
+    record.resources.cpu_millicores = 256;
     let docker_args = build_docker_run_args(
         &record,
         "aiguard-ws-internal",
@@ -1552,6 +1673,11 @@ async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
         Some("aiguard-mtls-vol"),
     )
     .expect("docker args");
+    assert!(
+        docker_args
+            .windows(2)
+            .any(|pair| pair == ["--cpus", "0.256"])
+    );
     assert!(docker_args.contains(&"--pull=never".to_owned()));
     assert!(docker_args.contains(&"--read-only".to_owned()));
     assert!(docker_args.contains(&"--cap-drop=ALL".to_owned()));
@@ -1598,6 +1724,10 @@ async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
         "ws-hmac-secret",
     )
     .expect("k8s pod");
+    assert_eq!(
+        pod["spec"]["containers"][0]["resources"]["limits"]["cpu"],
+        "256m"
+    );
     assert_eq!(pod["spec"]["automountServiceAccountToken"], false);
     assert_eq!(pod["spec"]["runtimeClassName"], "gvisor");
     assert_eq!(pod["spec"]["securityContext"]["runAsNonRoot"], true);
@@ -1692,18 +1822,53 @@ fn m41_docker_backend_refuses_non_internal_network_fail_closed() {
         tmp.path().join("keys"),
         None,
     );
+    let record = workspace_record(agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Docker);
+    let err = backend
+        .start_workspace(&record, &[0x42u8; 32])
+        .expect_err("bridge network MUST be refused fail-closed");
+    assert!(
+        err.message.contains("not --internal"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn m41_kubernetes_workspace_routes_to_guard_and_workspace_engine() {
+    let record = workspace_record(agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Kubernetes);
+    let policy = build_kubernetes_workspace_network_policy("ai-guard", &record);
+    let egress = &policy["spec"]["egress"];
+    assert_eq!(egress[0]["ports"][0]["port"], 8443);
+    assert_eq!(
+        egress[0]["to"][0]["podSelector"]["matchLabels"]["app"],
+        "gateway"
+    );
+    assert_eq!(
+        egress[1],
+        json!({
+            "to": [{
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ovpt-aifm"}},
+                "podSelector": {"matchLabels": {"app.kubernetes.io/name": "engine-v1"}}
+            }],
+            "ports": [{"protocol": "TCP", "port": 8447}]
+        })
+    );
+}
+
+fn workspace_record(
+    runtime_kind: agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1,
+) -> PersistentWorkspaceRecordV1 {
     let ws_id = Uuid::new_v4();
-    let record = PersistentWorkspaceRecordV1 {
+    PersistentWorkspaceRecordV1 {
         schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.into(),
         workspace_id: ws_id,
         installation_id: Uuid::new_v4(),
         tenant_id: Uuid::new_v4(),
         owner_principal_id: "alice".into(),
         owner_display_name: "Alice".into(),
-        label: "Bridge Rejection Probe".into(),
+        label: "Workspace network".into(),
         state: agentsandbox::aifm::PersistentWorkspaceStateV1::Provisioning,
         generation: 1,
-        runtime_kind: agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Docker,
+        runtime_kind,
         image_digest: IMAGE_DIGEST.into(),
         image_ref: IMAGE_REF.into(),
         volume_name: "aig-pw-test-bridge".into(),
@@ -1714,10 +1879,10 @@ fn m41_docker_backend_refuses_non_internal_network_fail_closed() {
         idle_sleep_secs: 1800,
         ttl_secs: 86400,
         c14_relay_config: agentsandbox::aifm::PersistentWorkspaceC14RelayConfigV1 {
-            relay_url: "https://aifm-c14.local:8443/v1/relay".into(),
+            relay_url: "https://engine-v1.ovpt-aifm.svc.cluster.local:8447".into(),
             model_profile_id: "default".into(),
             mtls_secret_name: None,
-            guardport_url: "https://guardport.local:8443".into(),
+            guardport_url: "https://gateway-mtls.ai-guard.svc.cluster.local:8443".into(),
             return_url: None,
             internal_ui_port: 3000,
         },
@@ -1730,14 +1895,7 @@ fn m41_docker_backend_refuses_non_internal_network_fail_closed() {
         expires_at: BASE_NOW + 86400,
         killed_at: None,
         kill_reason: None,
-    };
-    let err = backend
-        .start_workspace(&record, &[0x42u8; 32])
-        .expect_err("bridge network MUST be refused fail-closed");
-    assert!(
-        err.message.contains("not --internal"),
-        "unexpected error: {err}"
-    );
+    }
 }
 
 /// CDX-GUARD-002, CDX-GUARD-003, CDX-GUARD-004, CDX-GUARD-005 & CDX-GUARD-024 (workspace RBAC):

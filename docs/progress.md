@@ -7,6 +7,7 @@ Le produit demandé est complet, local-first et cloud, dans l'architecture valid
 | Information | Source faisant autorité |
 |---|---|
 | Mandat, qualité produit et règles communes | [AGENTS.md](../AGENTS.md), [PROMPT_PRODUCTION.md](../PROMPT_PRODUCTION.md), [HANDOFF.md](../HANDOFF.md) |
+| Lots en cours, remises et qualifications restantes | [WORK_TRACKING.md](engineering/WORK_TRACKING.md) |
 | Architecture imposée | [ARCHITECTURE_CONTRACT.md](engineering/ARCHITECTURE_CONTRACT.md) |
 | Fonctions et écarts du checkout | [CURRENT_STATE.md](engineering/CURRENT_STATE.md) |
 | Commandes exécutées et résultats constatés | [VALIDATION.md](engineering/VALIDATION.md) |
@@ -24,3 +25,13 @@ Ces observations datées ne qualifient pas le checkout actuel, les restrictions 
 ## Règle de suivi
 
 Après chaque lot : relier le besoin au code, aux erreurs traitées, aux tests pertinents, à la revue et aux procédures mises à jour. Conserver les écarts ouverts et leurs dépendances précises. Séparer `PASS`, `FAIL`, `BLOCKED`, `NOT_RUN` et `NOT_APPLICABLE` justifié. La compilation, une capture sur fixtures ou un test ignoré ne ferment aucun gate runtime.
+
+### 11 décembre 2026 — Mandat 06
+
+C2/C3, les trois tests des manifestes passent sur APFS avec gestion des propriétaires. Deux cas Mode 2 vérifient la configuration et la suspension puis la reprise avec SQLite réel et Kubernetes simulé. Les deux serveurs Kubernetes acceptent les rendus des overlays en simulation. Le déploiement nécessite encore le stockage, l’isolation du runtime et les configurations privées.
+
+GuardPort négocie `unleash.guard.v1.1` en mTLS local. Les treize vecteurs JCS/HMAC v2 passent. Le client de recette avec l’option de `d38f9356` accepte la clé active identifiée par `kid`. Avec le daemon Unleash et le gateway réels, la base enregistre un dispatch après accord de l’API opérateur et aucun après refus ou sans décision. Ces trois cas automatisés ne qualifient ni la décision manuelle ni les clusters. Le correctif des tests Unleash reste à intégrer. Voir le [journal du lot](../HANDOFF.md#mandat-06--interconnexion-des-overlays-dev-et-qa).
+
+C3, la navigation HTML conserve le chemin de l’espace après échange du ticket. Le test ciblé passe après reproduction du défaut. En local, le routeur AI-Guard a servi l’index et ses 14 ressources via `unleash web serve`, avec des empreintes identiques au build. Le provisionnement était simulé. Les appels du renderer, la validation de l’identité signée et le parcours sur Pod restent à vérifier.
+
+C5 C, les règles de l’espace persistant ciblent désormais GuardPort sur 8443 et le relais de l’espace sur `engine-v1` sur 8447. Le test Rust ciblé passe après correction. Les deux serveurs acceptent les règles en simulation. Seul le socle DEV a changé, sans démarrer de worker. Le backend du mandat 61, le client, le relais et le parcours connecté restent à qualifier ensemble.

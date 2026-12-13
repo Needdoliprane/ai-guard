@@ -20,6 +20,7 @@ use uuid::Uuid;
 pub(crate) mod admission;
 pub(crate) mod bootstrap;
 pub mod job;
+pub(crate) mod lease;
 mod observation;
 mod preflight;
 mod prerequisites;
@@ -49,6 +50,7 @@ pub(crate) mod session_supervisor;
 pub(crate) mod session_test_peer;
 pub mod session_worker;
 mod transport;
+pub(crate) mod warm_pool;
 pub use job::{
     BackendFuture, DeleteJobOutcome, JobLaunchSpec, JobResumeContextV1, KubernetesJobBackend,
     KubernetesJobError, MissionRequestPurpose, MissionResourceProfileV1, MissionRuntimeBackend,

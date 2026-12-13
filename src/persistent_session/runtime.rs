@@ -11,9 +11,8 @@ use super::{
     PersistentSessionError,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
@@ -398,33 +397,15 @@ impl PersistentContainerRuntime for CliContainerRuntime {
         let stdout_handle = std::thread::spawn(move || -> Result<(String, u64), String> {
             let mut file = create_private_file_atomic(&tmp_path_writer)
                 .map_err(|e| format!("create private snapshot temp file: {e}"))?;
-            let mut limited = stdout_pipe.take(max_bytes.saturating_add(1));
-            let mut hasher = Sha256::new();
-            let mut buf = [0u8; 16 * 1024];
-            let mut total: u64 = 0;
-
-            loop {
-                match limited.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let next_total = total.saturating_add(n as u64);
-                        if next_total > max_bytes {
-                            exceeded_writer.store(true, Ordering::SeqCst);
-                            return Err(format!(
-                                "workspace snapshot exceeds {max_bytes} byte limit"
-                            ));
-                        }
-                        file.write_all(&buf[..n])
-                            .map_err(|e| format!("write snapshot temp file: {e}"))?;
-                        hasher.update(&buf[..n]);
-                        total = next_total;
-                    }
-                    Err(e) => return Err(format!("read snapshot stream: {e}")),
-                }
-            }
+            let Some((digest, total)) =
+                crate::workspace::copy_checkpoint(stdout_pipe, &mut file, max_bytes)
+                    .map_err(|e| format!("copy snapshot stream: {e}"))?
+            else {
+                exceeded_writer.store(true, Ordering::SeqCst);
+                return Err(format!("workspace snapshot exceeds {max_bytes} byte limit"));
+            };
             file.sync_all()
                 .map_err(|e| format!("fsync snapshot temp file: {e}"))?;
-            let digest = hex::encode(hasher.finalize());
             Ok((format!("sha256:{digest}"), total))
         });
 
@@ -691,10 +672,10 @@ fn run_bounded(
 
     let (stdout, stdout_truncated) = stdout_handle
         .join()
-        .unwrap_or_else(|_| (String::new(), false));
+        .unwrap_or_else(|_| (String::new(), true));
     let (stderr, stderr_truncated) = stderr_handle
         .join()
-        .unwrap_or_else(|_| (String::new(), false));
+        .unwrap_or_else(|_| (String::new(), true));
 
     Ok(RawExecOutput {
         exit_code: status.code().unwrap_or(-1),
@@ -705,9 +686,9 @@ fn run_bounded(
     })
 }
 
-fn read_bounded_stream<R: std::io::Read>(pipe: &mut Option<R>) -> (String, bool) {
+fn read_bounded_stream<R: Read>(pipe: &mut Option<R>) -> (String, bool) {
     let Some(reader) = pipe.as_mut() else {
-        return (String::new(), false);
+        return (String::new(), true);
     };
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -726,8 +707,45 @@ fn read_bounded_stream<R: std::io::Read>(pipe: &mut Option<R>) -> (String, bool)
                     truncated = true;
                 }
             }
-            Err(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                truncated = true;
+                break;
+            }
         }
     }
     (String::from_utf8_lossy(&buf).into_owned(), truncated)
+}
+
+#[test]
+fn session_output_retries_interruptions_and_marks_incomplete_reads() {
+    use std::io::{Error, ErrorKind};
+    struct Fault(Option<ErrorKind>);
+    impl Read for Fault {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.take() {
+                Some(kind) => Err(Error::from(kind)),
+                None => Ok(0),
+            }
+        }
+    }
+    let read = |kind| {
+        let reader = b"abc"
+            .as_slice()
+            .chain(Fault(Some(kind)))
+            .chain(b"def".as_slice());
+        read_bounded_stream(&mut Some(reader))
+    };
+    assert_eq!(read(ErrorKind::Interrupted), ("abcdef".into(), false));
+    assert_eq!(read(ErrorKind::BrokenPipe), ("abc".into(), true));
+    assert_eq!(
+        read_bounded_stream::<&[u8]>(&mut None),
+        (String::new(), true)
+    );
+    for extra in [0, 1] {
+        let bytes = vec![b'x'; MAX_EXEC_OUTPUT_BYTES + extra];
+        let (output, truncated) = read_bounded_stream(&mut Some(bytes.as_slice()));
+        assert_eq!(output.len(), MAX_EXEC_OUTPUT_BYTES);
+        assert_eq!(truncated, extra == 1);
+    }
 }

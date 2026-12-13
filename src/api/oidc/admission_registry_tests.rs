@@ -540,10 +540,12 @@ async fn disjoint_tenant_native_owners_cannot_take_b_refresh_capacity() {
         })
         .collect();
     // Mint and admit in wave order (0..4) right before use rather than all at
-    // t=0, and sign each wave's 8 RS256 fixture JWTs right before admitting
-    // that wave, so later waves and tenant-b's `target` stay well inside the
-    // unchanged 120s token lifetime even on slow loaded CI runners.
+    // t=0, and use a 600s fixture token lifetime (still strictly under
+    // `SESSION_MAX_AGE = 3600s`) so 32+3 debug-mode RS256 admissions and four
+    // concurrent pressure waves cannot spuriously hit 401 token expiry on slow
+    // loaded CI runners (CI #49018839931 crossed 120s at wave 4 principal 3).
     let issuer = &fixture._issuer;
+    const PRESSURE_FIXTURE_TOKEN_TTL_SECS: i64 = 600;
     let mut reader_slots: Vec<Option<Admitted>> = (0..32).map(|_| None).collect();
     for wave in 0..4 {
         let wave_tokens: Vec<(usize, String, String)> = std::thread::scope(|scope| {
@@ -551,12 +553,13 @@ async fn disjoint_tenant_native_owners_cannot_take_b_refresh_capacity() {
                 .map(|principal| {
                     let subject = &subjects_a[principal];
                     scope.spawn(move || {
-                        let raw = issuer.token(
+                        let raw = issuer.token_with_ttl(
                             "cli-public",
                             subject,
                             None,
                             &[],
                             &format!("registry-{subject}-{wave}"),
+                            PRESSURE_FIXTURE_TOKEN_TTL_SECS,
                         );
                         (principal, subject.clone(), raw)
                     })
@@ -580,12 +583,13 @@ async fn disjoint_tenant_native_owners_cannot_take_b_refresh_capacity() {
         (0..3)
             .map(|salt| {
                 scope.spawn(move || {
-                    issuer.token(
+                    issuer.token_with_ttl(
                         "cli-public",
                         "registry-b",
                         None,
                         &[],
                         &format!("registry-registry-b-{salt}"),
+                        PRESSURE_FIXTURE_TOKEN_TTL_SECS,
                     )
                 })
             })

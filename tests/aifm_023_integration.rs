@@ -6964,6 +6964,17 @@ async fn worker_v2_profiles_real_tls_k8s_preflight_manifest_mounts_and_aifm023_n
 }
 
 #[test]
+fn aifm_config_requires_a_server_egress_policy_at_decode_time() {
+    let raw = include_str!("../docs/examples/aifm-config.example.json");
+    let mut config: serde_json::Value = serde_json::from_str(raw).unwrap();
+    serde_json::from_value::<AifmConfigV1>(config.clone()).unwrap();
+    config.as_object_mut().unwrap().remove("egress_policy");
+    assert!(serde_json::from_value::<AifmConfigV1>(config.clone()).is_err());
+    config["egress_policy"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<AifmConfigV1>(config).is_err());
+}
+
+#[test]
 fn example_aifm_config_validates_directly_and_accepts_dotted_mtls_secret_name() {
     let raw = include_str!("../docs/examples/aifm-config.example.json");
     let mut cfg: AifmConfigV1 =

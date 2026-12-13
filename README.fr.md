@@ -43,6 +43,8 @@ Tapez `make help` à tout moment pour voir la liste complète en 1 écran. Sur m
 | **Base SQL entreprise MySQL 8.4** | `make up-mysql` (`MYSQL_MODE=tls\|mtls`) | Démarre la fixture MySQL 8.4 durcie TLSv1.3 / mTLS (préparation owned & ouverture gateway : [guide MySQL](tests/e2e/mysql/README.fr.md)) |
 | **Déployer & qualifier sur Kubernetes** | `make up-k8s` | Recette Kubernetes locale (`docker-desktop`) + `kubernetes doctor --check-permissions` |
 
+En mode 2, après échange du ticket, ouvrez [l’interface de l’espace](docs/engineering/PERSISTENT_WORKSPACES_V1.md) à l’adresse `ui_base_path` reçue. Le gateway ajoute une barre oblique finale lors de la navigation HTML pour que les ressources relatives restent dans l’espace.
+
 > **7 scénarios prêts à lancer en 1 commande** (`make examples`) :  
 > `make example-quickstart` · `make example-egress` · `make example-broker-export` · `make example-persistent-session` · `make example-sso` · `make example-guardport-unleash` · `make example-k8s-aifm` — voir [examples/README.fr.md](examples/README.fr.md).
 
@@ -87,6 +89,8 @@ La qualification pour la production reste ouverte (`v0.0.1`, `0` tag Git) ; voir
 | **Kubernetes** | Confiance HTTPS explicite, `kubernetes doctor --check-permissions`, CLI workers Mode 1 (`--runtime kubernetes`, `kubernetes session {run,export,stop,reconcile,status}`, `runtimeClassName` vérifié appliqué au `PodSpec`, `execution_available: true` uniquement lorsque les prérequis cluster fail-closed passent), 100 slots streaming concurrents (`1..=256`, contre-pression STDIN découplée), superviseur v3 PTY POSIX + stdin live/`ResizeV3` + `lost+found` racine (`AT_SYMLINK_NOFOLLOW`), contrôleur Warm-Pool Mode 2 (`kubernetes warm-pool-controller`) et qualification Pod réelle sur Docker Desktop K8s (`ReadWriteOncePod`, PSS `restricted`, vérification additive des `NetworkPolicy`, survie pod-kill PVC). | Le patch déclaratif d’extension Talos `siderolabs/gvisor` (`runsc`) pour Homelab DEV/QA (`deploy/kubernetes/homelab/talos-gvisor-patch/`) attend l’accord explicite du mainteneur avant application sur les nœuds (`warm-pool-controller --check-only` échoue en fail-closed jusque-là) ; la charge de 100 workers actifs simultanés reste une limite ouverte V1. |
 | **Mode 2 AIFM-023 (opt-in)** | Activé explicitement via `--aifm-config <path>` : plan de contrôle machine par installation (33 routes / 28 modèles de chemins : socle `AIFM-023`, `ADR 0011` suspend/resume, warm-pool, permis browser-egress paginés et `aifm.persistent-workspace.v1` + proxy UI Zero-Trust, SQLite compagnon v2 fail-closed) ([FR](docs/aifm-integration.fr.md) · [EN](docs/aifm-integration.md)). | Désactivé par défaut (`404` opaque uniforme sans en-tête `Allow`) ; strictement séparé des routes humaines. |
 | **Mode 3 Unleash GuardPort v1/v1.1 (opt-in)** | Activé explicitement via `--guard-v1-config <path>` (avec TLS/mTLS natif optionnel `--tls-cert`/`--tls-key`/`--mtls-ca-cert`) : façade machine GuardPort ([FR](docs/unleash-guard-v1.fr.md) · [EN](docs/unleash-guard-v1.md)). | Désactivé par défaut (`404` opaque uniforme sans en-tête `Allow`) ; strictement séparé des routes humaines et Mode 2. |
+
+Les [overlays homelab DEV et QA](deploy/kubernetes/homelab/README.md) activent les deux modes sur `gateway-mtls.ai-guard.svc.cluster.local:8443`. Vérifier le stockage durable et provisionner les configurations privées de `--aifm-config` et `--guard-v1-config` avant tout remplacement de passerelle.
 
 ---
 

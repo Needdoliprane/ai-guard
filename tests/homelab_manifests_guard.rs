@@ -4,10 +4,10 @@
 //! Ensures:
 //! 1. No Gateway Service exposes a `targetPort` without a matching `containerPort`
 //!    and CLI `--*listen` flag on `gateway`.
-//! 2. Default DEV and QA overlays do NOT expose an inert/unserved port 8443.
+//! 2. DEV and QA must enable the complete mTLS component, never a standalone Service.
 //! 3. `base/gateway-networkpolicy.yaml` explicitly permits internal `ingress` and
 //!    `dashboard` traffic to `gateway:8787` and `gateway:8788`.
-//! 4. The optional `components/interconnect-aifm-guardport` component wires
+//! 4. The `components/interconnect-aifm-guardport` component wires
 //!    `--interconnect-listen 0.0.0.0:8443` + strict mTLS cert/key/CA mounts matching
 //!    `mtls-certificate.yaml` AND preserves internal `ingress`/`dashboard` access in
 //!    `mtls-networkpolicy.yaml`.
@@ -72,21 +72,16 @@ fn every_gateway_service_port_has_a_listener_and_is_allowed() {
         "base/gateway-networkpolicy.yaml must allow ingress & dashboard -> gateway:8787/8788"
     );
 
-    // 3. Default DEV & QA overlays (Option A) MUST NOT include an inert unserved interconnect component.
+    // 3. Both deployed profiles need the listener, policy and Service together.
     for (env_name, kust) in [("dev", &dev_kustomization), ("qa", &qa_kustomization)] {
-        let active_lines: Vec<&str> = kust
-            .lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
-            .collect();
         assert!(
-            !active_lines
-                .iter()
-                .any(|l| l.contains("interconnect-aifm-guardport")),
-            "overlays/{env_name}/kustomization.yaml must not activate inert interconnect-aifm-guardport by default"
+            kust.lines()
+                .any(|line| line.trim() == "- ../../components/interconnect-aifm-guardport"),
+            "overlays/{env_name} must enable the complete mTLS component"
         );
     }
 
-    // 4. Optional interconnect component (Option B) MUST be completely self-consistent.
+    // 4. The interconnect component must be self-consistent.
     let ic_kust = read_manifest(
         "deploy/kubernetes/homelab/components/interconnect-aifm-guardport/kustomization.yaml",
     );
@@ -461,5 +456,121 @@ fn aud_guard_002_subpath_secret_mounts_boot_while_k8s_symlink_dir_fails_closed()
     fs::set_permissions(&aifm_cfg_file, fs::Permissions::from_mode(0o440)).unwrap();
     let loaded_aifm = AifmConfigV1::load_private_file(&aifm_cfg_file)
         .expect("AifmConfigV1 must load cleanly from 0440 subPath projection");
-    assert!(loaded_aifm.egress_policy.is_some());
+    assert!(loaded_aifm.egress_policy.c12_control_endpoint.is_some());
+}
+
+#[test]
+fn warm_pool_controller_deployment_stages_0600_private_inputs_matching_cli() {
+    let raw = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("deploy/kubernetes/homelab/components/warm-pool-controller/deployment.yaml"),
+    )
+    .expect("read warm-pool-controller deployment");
+    assert!(
+        raw.contains("name: stage-private-inputs") && raw.contains("chmod 0600"),
+        "deployment must stage 0600 private files owned by UID 1000 for PrivateFile::open"
+    );
+    assert!(
+        raw.contains("medium: Memory"),
+        "staged private inputs (including SA token) must stay in Memory emptyDir"
+    );
+    for arg in [
+        "/run/warm-pool-private/config.json",
+        "/run/warm-pool-private/authority.json",
+        "/run/warm-pool-private/ca.crt",
+        "/run/warm-pool-private/token",
+        "--watch",
+    ] {
+        assert!(
+            raw.contains(arg),
+            "warm-pool-controller Deployment missing expected CLI arg `{arg}`"
+        );
+    }
+    assert!(
+        !raw.contains("defaultMode: 256"),
+        "warm-pool-controller Deployment must not keep unreadable 0400 root-owned directory mounts"
+    );
+    for ha_token in [
+        "replicas: 2",
+        "type: RollingUpdate",
+        "maxUnavailable: 0",
+        "topologySpreadConstraints",
+        "terminationGracePeriodSeconds: 30",
+        "preStop",
+        "--lease-name",
+        "--lease-holder",
+        "$(POD_NAME)",
+        "--ready-file",
+        "readinessProbe",
+    ] {
+        assert!(
+            raw.contains(ha_token),
+            "warm-pool-controller Deployment missing HA token `{ha_token}`"
+        );
+    }
+}
+
+#[test]
+fn mandate_23_ha_manifests_enforce_qa_stateless_warmpool_lease_and_mysql_profile() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/kubernetes/homelab");
+
+    // 1. QA stateless facades: dashboard + ingress -> replicas: 2, spread, RollingUpdate maxUnavailable: 0, preStop, PDB.
+    for file in [
+        "overlays/qa/dashboard-patch.yaml",
+        "overlays/qa/ingress-ha-patch.yaml",
+    ] {
+        let raw = fs::read_to_string(root.join(file)).expect(file);
+        for token in [
+            "replicas: 2",
+            "type: RollingUpdate",
+            "maxUnavailable: 0",
+            "maxSurge: 1",
+            "topologySpreadConstraints",
+            "topologyKey: kubernetes.io/hostname",
+            "terminationGracePeriodSeconds: 30",
+            "preStop",
+            "sleep 5",
+        ] {
+            assert!(raw.contains(token), "{file} missing HA token `{token}`");
+        }
+    }
+    let qa_pdb = fs::read_to_string(root.join("overlays/qa/pdb.yaml")).unwrap();
+    assert!(qa_pdb.contains("name: dashboard-pdb") && qa_pdb.contains("app: dashboard"));
+    assert!(qa_pdb.contains("name: ingress-pdb") && qa_pdb.contains("app: ingress"));
+    assert!(qa_pdb.contains("minAvailable: 1"));
+
+    // DEV stays lightweight (replicas: 1, no QA PDB patch).
+    let dev_kust = fs::read_to_string(root.join("overlays/dev/kustomization.yaml")).unwrap();
+    assert!(!dev_kust.contains("pdb.yaml"));
+
+    // 2. warm-pool-controller RBAC + PDB for Kubernetes coordination.k8s.io/v1 Lease leader election.
+    let wp_rbac =
+        fs::read_to_string(root.join("components/warm-pool-controller/rbac.yaml")).unwrap();
+    assert!(wp_rbac.contains("coordination.k8s.io") && wp_rbac.contains("leases"));
+    assert!(wp_rbac.contains("ai-guard-warm-pool-leader"));
+    let wp_pdb = fs::read_to_string(root.join("components/warm-pool-controller/pdb.yaml")).unwrap();
+    assert!(wp_pdb.contains("minAvailable: 1") && wp_pdb.contains("app: warm-pool-controller"));
+
+    // 3. ha-gateway-mysql opt-in component.
+    let gw_ha =
+        fs::read_to_string(root.join("components/ha-gateway-mysql/gateway-ha-mysql-patch.yaml"))
+            .unwrap();
+    for token in [
+        "replicas: 2",
+        "type: RollingUpdate",
+        "maxUnavailable: 0",
+        "topologySpreadConstraints",
+        "terminationGracePeriodSeconds: 45",
+        "preStop",
+        "startupProbe",
+        "readinessProbe",
+        "emptyDir",
+    ] {
+        assert!(
+            gw_ha.contains(token),
+            "ha-gateway-mysql patch missing HA token `{token}`"
+        );
+    }
+    let gw_pdb = fs::read_to_string(root.join("components/ha-gateway-mysql/pdb.yaml")).unwrap();
+    assert!(gw_pdb.contains("minAvailable: 1") && gw_pdb.contains("app: gateway"));
 }

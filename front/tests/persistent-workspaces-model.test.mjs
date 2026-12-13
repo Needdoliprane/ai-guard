@@ -1,5 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { HumanApiClient } from "../src/human-api.ts";
+import { HumanContractError } from "../src/human-model.ts";
+import { identity } from "./human-fixtures.mjs";
 import {
   formatWorkspaceResourcesSummary,
   parsePersistentWorkspaceDeleteResponse,
@@ -38,6 +41,64 @@ const SAMPLE_WS = {
   expires_at: 1766034800,
 };
 
+test("the dashboard client reaches the workspace list, pause and kill routes", async () => {
+  const calls = [];
+  const base = "/api/v1/human/persistent-workspaces";
+  const id = SAMPLE_WS.workspace_id;
+  const client = new HumanApiClient("fixture", {
+    onAuthentication() {}, onContextInvalidated() {},
+  }, async (path, { method, body }) => {
+    if (path === "/api/v1/human/identity") return Response.json(identity());
+    calls.push([method, path, body && JSON.parse(body)]);
+    if (path === base) return Response.json({ schema_version: SAMPLE_WS.schema_version, items: [SAMPLE_WS] });
+    if (path === `${base}/${id}/pause`) {
+      return Response.json({ ...SAMPLE_WS, state: "PAUSED" });
+    }
+    if (path === `${base}/${id}/kill`) return Response.json({
+      schema_version: SAMPLE_WS.schema_version, workspace_id: id, state: "KILLED",
+      volume_removed: false, ui_sessions_revoked: 1,
+    });
+    assert.fail("unexpected workspace route");
+  });
+  try {
+    await client.identity();
+    client.selectContext("context-a");
+    const [item] = await client.listPersistentWorkspaces();
+    assert.equal(item.workspace_id, id);
+    assert.equal((await client.pausePersistentWorkspace(id)).state, "PAUSED");
+    assert.equal((await client.killPersistentWorkspace(id, "finished")).state, "KILLED");
+    assert.deepEqual(calls, [
+      ["GET", base, undefined],
+      ["POST", `${base}/${id}/pause`, { reason: "dashboard_pause" }],
+      ["POST", `${base}/${id}/kill`, { reason: "finished", remove_volume: false }],
+    ]);
+  } finally { client.close(); }
+});
+
+test("workspace action receipts must match the requested workspace and volume choice", async () => {
+  const id = SAMPLE_WS.workspace_id;
+  const other = "44444444-4444-4444-8444-444444444444";
+  let receipt = { ...SAMPLE_WS, workspace_id: other, state: "PAUSED" };
+  const client = new HumanApiClient("fixture", {
+    onAuthentication() {}, onContextInvalidated() {},
+  }, async (path) => Response.json(path === "/api/v1/human/identity" ? identity() : receipt));
+  try {
+    await client.identity();
+    client.selectContext("context-a");
+    await assert.rejects(client.pausePersistentWorkspace(id), HumanContractError);
+    receipt = {
+      schema_version: SAMPLE_WS.schema_version, workspace_id: other, state: "KILLED",
+      volume_removed: false, ui_sessions_revoked: 1,
+    };
+    await assert.rejects(client.killPersistentWorkspace(id, "finished"), HumanContractError);
+    receipt.workspace_id = id;
+    await assert.rejects(client.killPersistentWorkspace(id, "finished", true), HumanContractError);
+    receipt.volume_removed = true;
+    await assert.rejects(client.killPersistentWorkspace(id, "finished", false), HumanContractError);
+    assert.equal((await client.killPersistentWorkspace(id, "finished", true)).volume_removed, true);
+  } finally { client.close(); }
+});
+
 test("parses persistent workspace list and formats resource summary", () => {
   const list = parsePersistentWorkspaceList({
     schema_version: "aifm.persistent-workspace.v1",
@@ -47,6 +108,10 @@ test("parses persistent workspace list and formats resource summary", () => {
   assert.equal(list[0]?.label, "Audit Sécurité Tâche X-Y");
   assert.equal(list[0]?.state, "RUNNING");
   assert.equal(formatWorkspaceResourcesSummary(list[0].resources), "2 vCPU · 2 GiB · 10 GiB");
+  assert.equal(
+    formatWorkspaceResourcesSummary({ ...SAMPLE_WS.resources, cpu_millicores: 256, memory_mib: 1152 }),
+    "0.256 vCPU · 1152 MiB · 10 GiB",
+  );
 });
 
 test("rejects malformed workspace URLs and invalid kill responses", () => {

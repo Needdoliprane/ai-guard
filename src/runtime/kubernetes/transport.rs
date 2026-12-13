@@ -362,6 +362,52 @@ impl Transport {
         Ok((status, value))
     }
 
+    /// Bounded JSON PUT for optimistic-concurrency Kubernetes control-plane updates
+    /// (e.g. `coordination.k8s.io/v1` `Lease` renewal/acquisition, uses `mutation_permits`).
+    /// Returns `(200|201|202, Value)` or `(404|409, Value::Null)`; rejects other statuses.
+    pub(crate) async fn put_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> KubernetesResult<(u16, serde_json::Value)> {
+        if !valid_fixed_api_path(path) {
+            return Err(KubernetesError::InvalidAuthority);
+        }
+        let bytes = serde_json::to_vec(body).map_err(|_| KubernetesError::InvalidResponse)?;
+        if bytes.is_empty() || bytes.len() > MAX_PREFLIGHT_REQUEST_BYTES {
+            return Err(KubernetesError::InvalidResponse);
+        }
+        let _permit = Self::acquire_pool_permit(&self.mutation_permits).await?;
+        self.credentials.revalidate()?;
+        let response = self
+            .client
+            .put(format!("{}{path}", self.endpoint))
+            .header("accept", "application/json")
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let status = response.status().as_u16();
+        if matches!(
+            response.status(),
+            reqwest::StatusCode::CONFLICT | reqwest::StatusCode::NOT_FOUND
+        ) {
+            let _ = read_response_bytes(response).await;
+            return Ok((status, serde_json::Value::Null));
+        }
+        if !matches!(
+            response.status(),
+            reqwest::StatusCode::OK | reqwest::StatusCode::CREATED | reqwest::StatusCode::ACCEPTED
+        ) {
+            return Err(KubernetesError::ApiRejected(status));
+        }
+        let response_bytes = read_response_bytes(response).await?;
+        let value = crate::json::decode_unique(&response_bytes, 64)
+            .map_err(|_| KubernetesError::InvalidResponse)?;
+        Ok((status, value))
+    }
+
     /// Bounded JSON DELETE with preconditions body for fixed Kubernetes paths (uses `mutation_permits`).
     /// Returns `200|202|404|409|412`; rejects other statuses.
     pub(crate) async fn delete_json_with_body(

@@ -28,7 +28,7 @@ test.describe("Palier 3 — Complet Entreprise E2E : Isolation Multi-Tenants A/B
     );
 
     // Open a separate headless context for Entreprise B to prove zero cross-tenant bleed
-    const ctxB = await browser.newContext({ viewport: { width: 1440, height: 900 }, ignoreHTTPSErrors: true });
+    const ctxB = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const pageB = await ctxB.newPage();
     try {
       const credsB = resolveDemoCredentials("local", "admin-entreprise-b");

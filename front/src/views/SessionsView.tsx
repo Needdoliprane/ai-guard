@@ -25,6 +25,7 @@ import type { HumanApiClient } from "../human-api.ts";
 import { HumanApiError, HumanSuperseded } from "../human-api.ts";
 import type { HumanContext, HumanResource, HumanWorker, Principal } from "../human-model.ts";
 import type { HumanCapabilitiesV1 } from "../capabilities-model.ts";
+import { tokenizeStructuredArgv } from "../persistent-sessions-model.ts";
 import type {
   PersistentSessionCheckpointReceiptV1,
   PersistentSessionExecResultV1,
@@ -51,6 +52,8 @@ import {
   type SessionMessageReceipt,
 } from "../session-message-model.ts";
 import { sessionStopAvailable } from "../delegation-model.ts";
+import { MESSAGE_OUTCOME_UNKNOWN, SessionMessageJourney } from "../session-message-flow.ts";
+import { SessionLaunchJourney } from "../session-launch-flow.ts";
 import {
   formatGibibytes,
   formatRevision,
@@ -87,6 +90,10 @@ const CONVERSATION_STAGES = [
   "turn_result",
 ] as const;
 
+function persistentSessionActive(session: PersistentSessionRecordV1): boolean {
+  return session.state === "running" || session.state === "detached";
+}
+
 function persistentStateTone(state: PersistentSessionRecordV1["state"]): BadgeTone {
   if (state === "running") return "emerald";
   if (state === "detached" || state === "starting") return "indigo";
@@ -122,31 +129,6 @@ function workerTone(state: HumanWorker["state"]): BadgeTone {
   return "indigo";
 }
 
-/** Splits a user command line into structured argv tokens (no host shell interpretation). */
-function tokenizeStructuredArgv(input: string): string[] {
-  const args: string[] = [];
-  let cur = "";
-  let quote: "'" | '"' | null = null;
-  for (let i = 0; i < input.length; i++) {
-    const ch = input[i]!;
-    if (quote) {
-      if (ch === quote) quote = null;
-      else cur += ch;
-    } else if (ch === "'" || ch === '"') {
-      quote = ch;
-    } else if (/\s/.test(ch)) {
-      if (cur.length > 0) {
-        args.push(cur);
-        cur = "";
-      }
-    } else {
-      cur += ch;
-    }
-  }
-  if (cur.length > 0) args.push(cur);
-  return args;
-}
-
 export function SessionsView({
   api,
   context,
@@ -175,10 +157,13 @@ export function SessionsView({
 
   // Persistent Long Sessions state
   const [persistentSessions, setPersistentSessions] = useState<PersistentSessionRecordV1[]>([]);
-  const [psLoading, setPsLoading] = useState(false);
+  const [psLoading, setPsLoading] = useState(persistentEnabled);
+  const [psReadFailed, setPsReadFailed] = useState(false);
   const [psWizardOpen, setPsWizardOpen] = useState(false);
   const [psSelectedId, setPsSelectedId] = useState<string | null>(null);
-  const [psCmdDraft, setPsCmdDraft] = useState("");
+  const [psDrafts, setPsDrafts] = useState<Map<string, { text: string }>>(() => new Map());
+  const psDraft = psSelectedId ? psDrafts.get(psSelectedId) : undefined;
+  const psCmdDraft = psDraft?.text ?? "";
   const [psBusyId, setPsBusyId] = useState<string | null>(null);
   const [psLastExec, setPsLastExec] = useState<PersistentSessionExecResultV1 | null>(null);
   const [psLastCheckpoint, setPsLastCheckpoint] = useState<PersistentSessionCheckpointReceiptV1 | null>(null);
@@ -189,7 +174,16 @@ export function SessionsView({
 
   // Mode 2 Persistent Unleash Workspaces state (Mandat 41)
   const [unleashWorkspaces, setUnleashWorkspaces] = useState<PersistentWorkspaceRecordV1[]>([]);
-  const [wsBusyId, setWsBusyId] = useState<string | null>(null);
+  const [wsReadFailed, setWsReadFailed] = useState(false);
+  const [wsBusyIds, setWsBusyIds] = useState<Set<string>>(() => new Set());
+  function setWorkspaceBusy(id: string, busy: boolean) {
+    setWsBusyIds((current) => {
+      const next = new Set(current);
+      if (busy) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }
   const [wsKillTarget, setWsKillTarget] = useState<PersistentWorkspaceRecordV1 | null>(null);
   const [wsKillReason, setWsKillReason] = useState("");
   const [wsKillRemoveVolume, setWsKillRemoveVolume] = useState(false);
@@ -205,6 +199,8 @@ export function SessionsView({
   const [prepareReceipt, setPrepareReceipt] = useState<SessionPrepareReceipt | null>(null);
   const [launchReceipt, setLaunchReceipt] = useState<SessionLaunchReceipt | null>(null);
   const [launchBusy, setLaunchBusy] = useState(false);
+  const [launchJourney] = useState(() => new SessionLaunchJourney());
+  const deadline = useRef<{ id: string; expiresAt: string } | null>(null);
   const [launchError, setLaunchError] = useState<string | null>(null);
 
   // Active sessions, workers & Conversation state
@@ -212,11 +208,16 @@ export function SessionsView({
   const [workers, setWorkers] = useState<HumanWorker[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(true);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
-  const [conversation, setConversation] = useState<SessionConversationViewV1 | null>(null);
+  const [loadedConversation, setConversation] = useState<SessionConversationViewV1 | null>(null);
+  const conversation = loadedConversation?.session_id === selectedSessionId ? loadedConversation : null;
+  const [conversationRevision, refreshConversation] = useState(0);
   const [convLoading, setConvLoading] = useState(false);
   const [convError, setConvError] = useState<string | null>(null);
-  const [draft, setDraft] = useState("");
+  const [instruction, setInstruction] = useState<{ sessionId: string; epoch: number; text: string } | null>(null);
+  const draft = instruction?.sessionId === selectedSessionId && instruction.epoch === conversation?.input_epoch
+    ? instruction.text : "";
   const [sendingMsg, setSendingMsg] = useState(false);
+  const pendingMessages = useRef(new Map<string, SessionMessageJourney>());
   const [lastReceipt, setLastReceipt] = useState<SessionMessageReceipt | null>(null);
 
   // STOP confirmation dialog
@@ -283,21 +284,45 @@ export function SessionsView({
       setWorkers(workersRes.value.items);
     }
     if (psRes.status === "fulfilled" && psRes.value) {
-      setPersistentSessions(psRes.value);
+      const rows = psRes.value;
+      setPsReadFailed(false);
+      setPersistentSessions(rows);
+      setPsDrafts((current) => {
+        if (!current.size) return current;
+        const active = new Set(rows.filter(persistentSessionActive).map((s) => s.session_id));
+        return new Map([...current].filter(([id]) => active.has(id)));
+      });
+      const refreshRecord = (record: PersistentSessionRecordV1 | null) =>
+        rows.find((row) => row.session_id === record?.session_id) ?? null;
+      setPsInspectRecord(refreshRecord);
+      setPsRevokeTarget((current) => {
+        const refreshed = refreshRecord(current);
+        return refreshed && persistentSessionActive(refreshed) ? refreshed : null;
+      });
+      if (rows.length < 2) setPsSearch("");
       setPsSelectedId((prev) =>
-        prev && psRes.value!.some((s) => s.session_id === prev)
+        prev && rows.some((s) => s.session_id === prev)
           ? prev
-          : psRes.value![0]?.session_id ?? null,
+          : rows[0]?.session_id ?? null,
       );
     } else if (psRes.status === "rejected" && !(psRes.reason instanceof HumanSuperseded)) {
-      if (!(psRes.reason instanceof HumanApiError && psRes.reason.status === 404)) {
-        setPersistentSessions([]);
-      }
+      setPsReadFailed(true);
+      setPersistentSessions([]);
+      setPsSelectedId(null);
+      setPsInspectRecord(null);
+      setPsRevokeTarget(null);
+      setPsLastExec(null);
+      setPsLastCheckpoint(null);
     }
     if (wsRes.status === "fulfilled" && wsRes.value) {
       setUnleashWorkspaces(wsRes.value);
+      setWsReadFailed(false);
     } else if (wsRes.status === "rejected" && !(wsRes.reason instanceof HumanSuperseded)) {
-      setUnleashWorkspaces([]);
+      setWsReadFailed(true);
+      setWsKillTarget(null);
+      if (!(wsRes.reason instanceof HumanApiError && wsRes.reason.status >= 500)) {
+        setUnleashWorkspaces([]);
+      }
     }
     setTargetsLoading(false);
     setSessionsLoading(false);
@@ -310,9 +335,17 @@ export function SessionsView({
   }, [loadTargetsAndSessions, refreshSignal]);
 
   const handleWorkspacePause = async (ws: PersistentWorkspaceRecordV1) => {
-    setWsBusyId(ws.workspace_id);
+    if (wsReadFailed || wsBusyIds.has(ws.workspace_id)) return;
+    setWorkspaceBusy(ws.workspace_id, true);
     try {
-      await api.pausePersistentWorkspace(ws.workspace_id, "dashboard_pause");
+      const paused = await api.pausePersistentWorkspace(ws.workspace_id, "dashboard_pause");
+      if (paused.state !== "PAUSED") {
+        throw new Error(
+          locale === "fr"
+            ? "L’arrêt du workspace n’est pas confirmé."
+            : "Workspace stop is not confirmed.",
+        );
+      }
       toast.success(
         locale === "fr"
           ? `Workspace « ${ws.label} » mis en veille (volume préservé).`
@@ -322,25 +355,28 @@ export function SessionsView({
     } catch (err) {
       if (!(err instanceof HumanSuperseded)) {
         toast.error(err instanceof Error ? err.message : String(err));
+        // The control may already have committed PAUSED before the runtime failed.
+        await loadTargetsAndSessions();
       }
     } finally {
-      setWsBusyId(null);
+      setWorkspaceBusy(ws.workspace_id, false);
     }
   };
 
   const handleWorkspaceKillConfirm = async () => {
-    if (!wsKillTarget) return;
-    setWsBusyId(wsKillTarget.workspace_id);
+    if (!wsKillTarget || wsReadFailed || wsBusyIds.has(wsKillTarget.workspace_id)) return;
+    const target = wsKillTarget;
+    setWorkspaceBusy(target.workspace_id, true);
     try {
       const resp = await api.killPersistentWorkspace(
-        wsKillTarget.workspace_id,
+        target.workspace_id,
         wsKillReason || "dashboard_kill_switch",
         wsKillRemoveVolume,
       );
       toast.success(
         locale === "fr"
-          ? `Kill-Switch activé sur « ${wsKillTarget.label} » (${resp.ui_sessions_revoked} session(s) UI révoquée(s)).`
-          : `Kill-Switch activated on "${wsKillTarget.label}" (${resp.ui_sessions_revoked} UI session(s) revoked).`,
+          ? `Kill-Switch activé sur « ${target.label} » (${resp.ui_sessions_revoked} session(s) UI révoquée(s)).`
+          : `Kill-Switch activated on "${target.label}" (${resp.ui_sessions_revoked} UI session(s) revoked).`,
       );
       setWsKillTarget(null);
       setWsKillReason("");
@@ -348,39 +384,42 @@ export function SessionsView({
       await loadTargetsAndSessions();
     } catch (err) {
       if (!(err instanceof HumanSuperseded)) {
+        setWsKillTarget(null);
         toast.error(err instanceof Error ? err.message : String(err));
+        await loadTargetsAndSessions();
       }
     } finally {
-      setWsBusyId(null);
+      setWorkspaceBusy(target.workspace_id, false);
     }
   };
 
-  const loadConversation = useCallback(
-    async (sessionId: string) => {
-      if (!canMessage || !isNonNilCanonicalUuid(sessionId)) {
-        setConversation(null);
-        return;
-      }
-      setConvLoading(true);
-      setConvError(null);
-      try {
-        const view = await api.sessionConversation(sessionId);
-        setConversation(view);
-      } catch (err) {
-        if (err instanceof HumanSuperseded) return;
-        setConversation(null);
-        setConvError(err instanceof Error ? err.message : t("unavailable"));
-      } finally {
-        setConvLoading(false);
-      }
-    },
-    [api, canMessage, t],
-  );
-
   useEffect(() => {
-    if (selectedSessionId) void loadConversation(selectedSessionId);
-    else setConversation(null);
-  }, [loadConversation, selectedSessionId]);
+    setConvError(null);
+    setConversation(null);
+    if (!canMessage || !selectedSessionId || !isNonNilCanonicalUuid(selectedSessionId)) {
+      setConvLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    setConvLoading(true);
+    void api.sessionConversation(selectedSessionId, signal).then(
+      view => { if (!signal.aborted) setConversation(view); },
+      err => {
+        if (!signal.aborted && !(err instanceof HumanSuperseded))
+          setConvError(err instanceof Error ? err.message : t("unavailable"));
+      },
+    ).finally(() => { if (!signal.aborted) setConvLoading(false); });
+    return () => controller.abort();
+  }, [api, canMessage, selectedSessionId, conversationRevision, t]);
+
+  const refreshAfterPersistentError = async (err: unknown) => {
+    if (err instanceof HumanSuperseded || abortRef.current?.signal.aborted) return;
+    if (err instanceof Error && err.name === "AbortError") return;
+    toast.error(err instanceof Error ? err.message : t("unavailable"));
+    // The operation may have completed even though its reply was lost.
+    await loadTargetsAndSessions();
+  };
 
   const handlePsAction = async (
     record: PersistentSessionRecordV1,
@@ -405,28 +444,52 @@ export function SessionsView({
       }
       await loadTargetsAndSessions();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("unavailable"));
+      await refreshAfterPersistentError(err);
     } finally {
       setPsBusyId(null);
     }
   };
 
   const handlePsExec = async (record: PersistentSessionRecordV1) => {
-    const argv = tokenizeStructuredArgv(psCmdDraft.trim());
-    if (argv.length === 0 || psBusyId) return;
+    if (!psDraft || psSelectedId !== record.session_id || psBusyId) return;
+    const argv = tokenizeStructuredArgv(psCmdDraft);
+    if (!argv) {
+      toast.error(
+        locale === "fr"
+          ? "Fermez les guillemets de la commande."
+          : "Close the unmatched quote in the command.",
+      );
+      return;
+    }
+    if (!argv[0]?.trim()) {
+      toast.error(
+        locale === "fr"
+          ? "Indiquez le programme à exécuter."
+          : "Enter a program to run.",
+      );
+      return;
+    }
     setPsBusyId(record.session_id);
     try {
       const res = await api.execPersistentSession(record.session_id, argv);
       setPsLastExec(res);
-      setPsCmdDraft("");
-      toast.success(
+      setPsDrafts((current) => {
+        if (current.get(record.session_id) !== psDraft) return current;
+        const next = new Map(current);
+        next.delete(record.session_id);
+        return next;
+      });
+      const message =
         locale === "fr"
           ? `Commande terminée (code ${res.exit_code} · ${res.duration_ms} ms)`
-          : `Command finished (exit ${res.exit_code} · ${res.duration_ms} ms)`,
-      );
+          : `Command finished (exit ${res.exit_code} · ${res.duration_ms} ms)`;
+      if (res.exit_code !== 0) toast.error(message);
+      else if (res.stdout_truncated || res.stderr_truncated) {
+        toast.info(message + (locale === "fr" ? " · Sortie incomplète" : " · Incomplete output"));
+      } else toast.success(message);
       await loadTargetsAndSessions();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("unavailable"));
+      await refreshAfterPersistentError(err);
     } finally {
       setPsBusyId(null);
     }
@@ -454,11 +517,17 @@ export function SessionsView({
       setPsRevokeReason("");
       await loadTargetsAndSessions();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("unavailable"));
+      await refreshAfterPersistentError(err);
     } finally {
       setPsBusyId(null);
     }
   };
+
+  const launchFailureText = () => launchJourney.phase === "unknown"
+    ? locale === "fr"
+      ? "Réponse perdue. Réessayez sans modifier la demande pour retrouver le résultat de la même opération."
+      : "Reply lost. Retry without changing the request to reconcile the same operation."
+    : launchJourney.error?.message ?? t("unavailable");
 
   const handlePrepare = async () => {
     const targetId = showAdvanced && manualTargetId.trim() ? manualTargetId.trim() : selectedTargetId;
@@ -466,20 +535,28 @@ export function SessionsView({
       showAdvanced && manualRevision.trim()
         ? manualRevision.trim()
         : selectedTarget?.revision ?? "";
-    if (!targetId || !revStr || launchBusy) return;
+    if (!targetId || !revStr || launchBusy || launchJourney.sending) return;
     setLaunchBusy(true);
     setLaunchError(null);
     try {
-      const expiresAt = new Date(Date.now() + SESSION_PREPARE_TTL_MS).toISOString();
-      const receipt = await api.sessionPrepare({
-        version: 1,
-        operation_id: crypto.randomUUID(),
-        launch_target_id: targetId,
-        expected_target_revision: BigInt(revStr),
-        expires_at: expiresAt,
-        ...(useConversation && selectedTarget?.conversation ? { conversation: selectedTarget.conversation } : {}),
+      const revision = BigInt(revStr);
+      const channel = useConversation ? selectedTarget?.conversation : null;
+      const intent = JSON.stringify([targetId, revision.toString(), channel]);
+      const phase = await launchJourney.prepare(intent, id => {
+        if (deadline.current?.id !== id) {
+          deadline.current = { id, expiresAt: new Date(Date.now() + SESSION_PREPARE_TTL_MS).toISOString() };
+        }
+        return api.sessionPrepare({
+          version: 1,
+          operation_id: id,
+          launch_target_id: targetId,
+          expected_target_revision: revision,
+          expires_at: deadline.current.expiresAt,
+          ...(channel ? { conversation: channel } : {}),
+        });
       });
-      setPrepareReceipt(receipt);
+      if (phase !== "prepared") throw new Error(launchFailureText());
+      setPrepareReceipt(launchJourney.preparation);
       toast.success(locale === "fr" ? "Préparation validée par le contrôle." : "Session preparation validated.");
     } catch (err) {
       const msg = err instanceof Error ? err.message : t("unavailable");
@@ -491,18 +568,20 @@ export function SessionsView({
   };
 
   const handleLaunch = async () => {
-    if (!prepareReceipt || launchBusy) return;
+    if (!prepareReceipt || launchBusy || launchJourney.sending) return;
     setLaunchBusy(true);
     setLaunchError(null);
     try {
-      const receipt = await api.sessionLaunch({
+      const phase = await launchJourney.launch(prepareReceipt.operation_id, operation_id => api.sessionLaunch({
         version: 1,
-        operation_id: crypto.randomUUID(),
+        operation_id,
         preparation_operation_id: prepareReceipt.operation_id,
         launch_target_id: prepareReceipt.launch_target_id,
         expected_target_revision: prepareReceipt.target_revision,
         preparation_input_hash: prepareReceipt.input_hash,
-      });
+      }));
+      const receipt = launchJourney.receipt;
+      if (phase !== "launched" || !receipt) throw new Error(launchFailureText());
       setLaunchReceipt(receipt);
       setSelectedSessionId(receipt.session_id);
       toast.success(locale === "fr" ? "Session lancée et auditée." : "Session launched and audited.");
@@ -523,22 +602,36 @@ export function SessionsView({
       toast.error(humanContentProblem(problem, locale));
       return;
     }
+    const intent = JSON.stringify([conversation.session_id, conversation.input_epoch, draft]);
+    const messageJourney = pendingMessages.current.get(intent) ?? new SessionMessageJourney();
+    if (messageJourney.sending) return;
+    pendingMessages.current.set(intent, messageJourney);
     setSendingMsg(true);
     try {
-      const receipt = await api.sessionMessageSend({
+      const phase = await messageJourney.send(intent, operation_id => api.sessionMessageSend({
         version: 1,
-        operation_id: crypto.randomUUID(),
+        operation_id,
         session_id: conversation.session_id,
         expected_input_epoch: conversation.input_epoch,
         content: draft,
-      });
-      setLastReceipt(receipt);
-      setDraft("");
+      }));
+      if (phase === "unknown") {
+        toast.error(locale === "fr" ? MESSAGE_OUTCOME_UNKNOWN
+          : "Delivery unknown. Retry the same instruction to reconcile the original request.");
+        return;
+      }
+      if (phase !== "sent") {
+        toast.error(messageJourney.error?.message ?? t("unavailable"));
+        return;
+      }
+      setLastReceipt(messageJourney.receipt);
+      setInstruction(current => current === instruction ? null : current);
       toast.success(locale === "fr" ? "Consigne enregistrée dans l’audit." : "Instruction recorded in audit.");
-      void loadConversation(conversation.session_id);
+      refreshConversation(n => n + 1);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("unavailable"));
     } finally {
+      if (messageJourney.phase !== "unknown") pendingMessages.current.delete(intent);
       setSendingMsg(false);
     }
   };
@@ -551,7 +644,7 @@ export function SessionsView({
       toast.success(t("stopSent"));
       setStopTarget(null);
       void loadTargetsAndSessions();
-      if (selectedSessionId === stopTarget.sessionId) void loadConversation(stopTarget.sessionId);
+      if (selectedSessionId === stopTarget.sessionId) refreshConversation(n => n + 1);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("unavailable"));
     } finally {
@@ -631,7 +724,29 @@ export function SessionsView({
             }
           />
           <div className="px-5 pb-5 space-y-4">
-            {persistentSessions.length === 0 ? (
+            {psReadFailed ? (
+              <div role="alert" data-testid="ps-load-error" className="flex flex-wrap items-center gap-3 rounded-xl border border-[var(--rose-border)] bg-[var(--rose-bg)]/50 px-4 py-3 text-xs text-[var(--rose-ink)]">
+                <span>
+                  {locale === "fr"
+                    ? "Impossible de charger les sessions isolées."
+                    : "Could not load isolated sessions."}
+                </span>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={psLoading}
+                  onClick={() => void loadTargetsAndSessions()}
+                >
+                  {locale === "fr" ? "Réessayer" : "Retry"}
+                </Button>
+              </div>
+            ) : psLoading && persistentSessions.length === 0 ? (
+              <p role="status" className="text-xs text-[var(--ink-muted)] py-4">
+                {locale === "fr"
+                  ? "Chargement des sessions isolées…"
+                  : "Loading isolated sessions…"}
+              </p>
+            ) : persistentSessions.length === 0 ? (
               <EmptyState
                 icon={<Terminal className="h-6 w-6" />}
                 title={locale === "fr" ? "Aucune session isolée active" : "No active isolated sessions"}
@@ -680,8 +795,8 @@ export function SessionsView({
                 ) : null}
 
                 {filteredPersistentSessions.map(({ ps, idx }) => {
-                  const busy = psBusyId === ps.session_id;
-                  const active = ps.state === "running" || ps.state === "detached";
+                  const busy = psBusyId !== null;
+                  const active = persistentSessionActive(ps);
                   const selected = ps.session_id === psSelectedId;
                   return (
                     <div
@@ -795,7 +910,10 @@ export function SessionsView({
                           <input
                             type="text"
                             value={psCmdDraft}
-                            onChange={(e) => setPsCmdDraft(e.target.value)}
+                            onChange={(e) => {
+                              const text = e.target.value;
+                              setPsDrafts((current) => new Map(current).set(ps.session_id, { text }));
+                            }}
                             data-testid="ps-exec-input"
                             placeholder={
                               locale === "fr"
@@ -808,8 +926,8 @@ export function SessionsView({
                           <Button
                             variant="accent"
                             size="sm"
-                            loading={busy}
-                            disabled={!psCmdDraft.trim()}
+                            loading={psBusyId === ps.session_id}
+                            disabled={busy || !psCmdDraft.trim()}
                             data-testid="ps-exec-submit"
                             onClick={() => void handlePsExec(ps)}
                           >
@@ -837,10 +955,24 @@ export function SessionsView({
                         {psLastExec.stdout}
                       </pre>
                     ) : null}
+                    {psLastExec.stdout_truncated ? (
+                      <p role="status" className="text-[11px] text-[var(--amber-ink)]">
+                        {locale === "fr"
+                          ? "Sortie standard incomplète (stdout)."
+                          : "Incomplete standard output (stdout)."}
+                      </p>
+                    ) : null}
                     {psLastExec.stderr ? (
                       <pre className="rounded-lg bg-[var(--rose-bg)] p-2.5 text-[11px] font-mono text-[var(--rose-ink)] overflow-x-auto max-h-32">
                         {psLastExec.stderr}
                       </pre>
+                    ) : null}
+                    {psLastExec.stderr_truncated ? (
+                      <p role="status" className="text-[11px] text-[var(--amber-ink)]">
+                        {locale === "fr"
+                          ? "Sortie d’erreur incomplète (stderr)."
+                          : "Incomplete error output (stderr)."}
+                      </p>
                     ) : null}
                   </div>
                 ) : null}
@@ -1069,8 +1201,9 @@ export function SessionsView({
               {prepareReceipt || launchReceipt ? (
                 <Button
                   variant="secondary"
-                  disabled={launchBusy}
+                  disabled={launchBusy || launchJourney.launchUnknown}
                   onClick={() => {
+                    launchJourney.reset();
                     setPrepareReceipt(null);
                     setLaunchReceipt(null);
                     setLaunchError(null);
@@ -1274,7 +1407,9 @@ export function SessionsView({
                     <textarea
                       rows={3}
                       value={draft}
-                      onChange={(e) => setDraft(e.target.value)}
+                      onChange={(e) => setInstruction({
+                        sessionId: conversation.session_id, epoch: conversation.input_epoch, text: e.target.value,
+                      })}
                       data-testid="session-instruction-input"
                       placeholder={t("instructionPlaceholder")}
                       aria-label={t("instructionPlaceholder")}
@@ -1311,7 +1446,7 @@ export function SessionsView({
                   <TechDetailsInline
                     entries={[
                       { label: "Session ID", value: selectedSessionId },
-                      ...(lastReceipt
+                      ...(lastReceipt?.session_id === selectedSessionId && lastReceipt.input_epoch === conversation?.input_epoch
                         ? [
                             { label: "Last Message ID", value: lastReceipt.message_id },
                             { label: "Audit Hash", value: lastReceipt.audit_hash },
@@ -1381,6 +1516,29 @@ export function SessionsView({
       ) : null}
 
       {/* Mode 2 Persistent Unleash Workspaces (Mandat 41) */}
+      {wsReadFailed ? (
+        <div
+          role="alert"
+          data-testid="pw-load-error"
+          className="flex flex-wrap items-center gap-3 rounded-xl border border-[var(--rose-border)] bg-[var(--rose-bg)]/50 px-4 py-3 text-xs text-[var(--rose-ink)]"
+        >
+          <span>
+            {locale === "fr" ? "Lecture des workspaces impossible." : "Could not load workspaces."}
+            {unleashWorkspaces.length > 0 &&
+              (locale === "fr"
+                ? " Les dernières données affichées peuvent être périmées."
+                : " The last available data may be out of date.")}
+          </span>
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={sessionsLoading}
+            onClick={() => void loadTargetsAndSessions()}
+          >
+            {locale === "fr" ? "Réessayer" : "Retry"}
+          </Button>
+        </div>
+      ) : null}
       {unleashWorkspaces.length > 0 ? (
         <Card data-testid="persistent-unleash-workspaces-card">
           <CardHeader
@@ -1415,7 +1573,7 @@ export function SessionsView({
               </thead>
               <tbody>
                 {unleashWorkspaces.map((ws) => {
-                  const busy = wsBusyId === ws.workspace_id;
+                  const busy = wsReadFailed || wsBusyIds.has(ws.workspace_id);
                   const canPause = ws.state === "RUNNING";
                   const canKill = ws.state !== "KILLED";
                   return (
@@ -1576,7 +1734,7 @@ export function SessionsView({
         open={wsKillTarget !== null}
         onClose={() => setWsKillTarget(null)}
         onConfirm={() => void handleWorkspaceKillConfirm()}
-        loading={wsBusyId !== null}
+        loading={wsKillTarget !== null && wsBusyIds.has(wsKillTarget.workspace_id)}
         dataTestId="pw-kill-dialog"
         title={
           locale === "fr"

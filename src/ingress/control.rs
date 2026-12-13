@@ -109,6 +109,7 @@ fn router_with_timeouts(upstream: &str, timeouts: Timeouts) -> anyhow::Result<Ro
             .connect_timeout(timeouts.connect)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
+            .pool_max_idle_per_host(0)
             .no_proxy()
             .http1_only()
             .build()?,

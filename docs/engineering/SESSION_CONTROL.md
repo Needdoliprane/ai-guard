@@ -2,7 +2,15 @@
 
 Approved by the maintainer on 15 November 2026. **Target to implement and qualify; not a statement of availability.** [French version](SESSION_CONTROL.fr.md). This contract extends [identity and SSO](../sso.md), [UI](../ui.md) and the [architecture contract](ARCHITECTURE_CONTRACT.md).
 
+A truncated receipt or a mismatch in the operation ID, session ID or requested input epoch leaves the POST outcome unknown. The dashboard keeps the draft and operation ID for a manual retry. A receipt lookup by operation ID can still return the original result after the channel advances.
+
 ## One coherent user journey
+
+When a preparation or launch reply is lost, retry the same step without changing the request. The dashboard keeps the original preparation deadline and each step’s operation ID. Reset is unavailable while the launch outcome is unknown.
+
+The instruction editor opens only for the selected session once its active channel loads. A different session or input epoch hides the previous draft and receipt. A late reply cannot erase a newer edit.
+
+If the reply is lost, retry the same instruction in this view. While the view stays open, the dashboard keeps the operation ID in memory for the same session, input epoch and text until a definitive reply, even after a send in another session.
 
 The authenticated dashboard must let a permitted user create an AI session, then send a short instruction to that same session. Local named identity and optional OIDC use the same server-side authorization and attribution rules. Both journeys form one delivery branch and one worktree, with code and EN/FR guides. The single coordinator keeps composition, tests, integration, push and closure; a delegated agent may implement the code and guides ([coordination of 29 November](DECISIONS.md#29-novembre-2026--complément-de-coordination)).
 
