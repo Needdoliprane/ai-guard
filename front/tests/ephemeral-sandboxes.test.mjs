@@ -56,3 +56,18 @@ test("badges describe only the declared controls and never guess a runtime", () 
     assert.doesNotMatch(declared, /0 Internet/);
   }
 });
+
+test("a full page scopes counts to the latest 100 operations", () => {
+  const page = size => ({
+    ...empty, destroyed_count: size, items: Array.from({ length: size }, (_, i) => ({
+      ...running, operation_id: String(i), display_status: "DESTROYED", resources_absent: true, cleanup_confirmed: true, residual_pods: 0,
+    })),
+  });
+  for (const locale of ["fr", "en"]) {
+    const warning = locale === "fr" ? "100 dernières opérations" : "latest 100 operations";
+    const full = render(page(100), false, locale);
+    assert.ok(full.includes(warning));
+    assert.ok(!full.includes("Zéro résidu") && !full.includes("Zero residual"));
+    assert.ok(!render(page(99), false, locale).includes(warning));
+  }
+});

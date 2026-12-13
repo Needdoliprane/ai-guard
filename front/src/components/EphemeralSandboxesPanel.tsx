@@ -169,7 +169,13 @@ export function EphemeralSandboxesPanel({
       />
 
       <div className="px-5 pb-5 space-y-4">
-        {/* 4 compact KPI tiles — zero 3/4 empty blocks */}
+        {items.length >= 100 && (
+          <p role="status" className="text-xs text-[var(--ink-secondary)]">
+            {locale === "fr"
+              ? "Les compteurs et les filtres couvrent les 100 dernières opérations. Des opérations plus anciennes peuvent exister."
+              : "Counts and filters cover the latest 100 operations. Older operations may exist."}
+          </p>
+        )}
         <div
           className="grid grid-cols-2 lg:grid-cols-4 gap-3"
           data-testid="ephemeral-sandboxes-kpis"
@@ -213,7 +219,7 @@ export function EphemeralSandboxesPanel({
             )}
           >
             <p className="text-[11px] font-medium text-[var(--ink-secondary)]">
-              {locale === "fr" ? "Pods / conteneurs résiduels" : "Residual pods / containers"}
+              {locale === "fr" ? "Opérations sans absence confirmée" : "Operations awaiting proof of absence"}
             </p>
             <div className="mt-1 flex items-center gap-2">
               <span
@@ -225,11 +231,6 @@ export function EphemeralSandboxesPanel({
               >
                 {residualTotal}
               </span>
-              {residualTotal === 0 ? (
-                <Badge tone="emerald">
-                  {locale === "fr" ? "Zéro résidu" : "Zero residual"}
-                </Badge>
-              ) : null}
             </div>
           </div>
         </div>
@@ -513,8 +514,8 @@ export function EphemeralSandboxesPanel({
           inspectTarget
             ? `${statusLabel(inspectTarget.display_status, locale)} · ${
                 locale === "fr"
-                  ? `${inspectTarget.residual_pods} pod résiduel`
-                  : `${inspectTarget.residual_pods} residual pod`
+                  ? inspectTarget.resources_absent ? "Absence confirmée" : "Absence à confirmer"
+                  : inspectTarget.resources_absent ? "Absence confirmed" : "Absence unconfirmed"
               }`
             : undefined
         }
