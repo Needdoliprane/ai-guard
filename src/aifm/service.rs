@@ -79,6 +79,7 @@ use uuid::Uuid;
 
 pub const AIFM_CONFIG_SCHEMA_V1: &str = "ai-guard.aifm-config.v1";
 mod ephemeral;
+mod stop;
 
 const K8S_READ_CACHE_TTL_SECONDS: i64 = 2;
 const K8S_READ_CACHE_MAX_ENTRIES: usize = 1024;
@@ -1318,11 +1319,11 @@ impl AifmService {
         let _ = self
             .workspace_ui_revocations
             .send((workspace_id, record.generation));
-        if let Some(backend) = self.persistent_workspace_backend.get() {
-            backend
-                .pause_workspace(&record)
-                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
-        }
+        stop::confirmed(
+            self.persistent_workspace_backend
+                .get()
+                .map(|backend| backend.pause_workspace(&record)),
+        )?;
         let (updated, _) = self.store.mark_persistent_workspace_paused(
             self.installation_id,
             self.tenant_id,
@@ -1569,13 +1570,11 @@ impl AifmService {
         let _ = self.workspace_ui_revocations.send((workspace_id, u64::MAX));
         // 3. Destroy container/Pod (and volume ONLY when remove_volume == true).
         //    If destruction fails, durable state stays non-`Killed` (retryable & idempotent).
-        let volume_removed = if let Some(backend) = self.persistent_workspace_backend.get() {
-            backend
-                .kill_workspace(&record, remove_volume)
-                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?
-        } else {
-            false
-        };
+        let volume_removed = stop::confirmed(
+            self.persistent_workspace_backend
+                .get()
+                .map(|backend| backend.kill_workspace(&record, remove_volume)),
+        )?;
         // 4. Only AFTER backend confirms workload destruction, persist durable `Killed` state.
         let (updated, revoked_post) = self.store.kill_persistent_workspace(
             self.installation_id,

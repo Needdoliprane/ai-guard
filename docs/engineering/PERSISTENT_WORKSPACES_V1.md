@@ -46,6 +46,10 @@ Overlapping checkpoints retain separate archives. The summary selects the newest
 
 Les captures concurrentes conservent des archives distinctes. Le résumé retient la date de capture la plus récente, puis la séquence d’audit durable en cas d’égalité. Une capture antérieure terminée en retard ne fait pas reculer l’horodatage de l’espace.
 
+Pause and kill require a successful backend response before recording `PAUSED` or `KILLED`. An unavailable backend returns `503` even when keeping the volume. Access already revoked by the kill request stays revoked.
+
+La pause et l’arrêt exigent une réponse positive du moteur avant d’enregistrer `PAUSED` ou `KILLED`. Un moteur indisponible entraîne un `503`, même si le volume est conservé. Les accès déjà révoqués par la demande d’arrêt restent révoqués.
+
 Retrying a confirmed stop preserves its timestamp, reason and generation. Each retry remains audited and can still request volume removal.
 
 La répétition d’un arrêt confirmé conserve son horodatage, son motif et sa génération. Chaque nouvelle demande reste auditée et peut encore demander la suppression du volume.
