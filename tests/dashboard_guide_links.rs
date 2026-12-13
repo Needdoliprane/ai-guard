@@ -13,12 +13,18 @@ fn dashboard_sources_and_handoff_sections_resolve() {
         "docs/engineering/EGRESS_SOFTWARE.fr.md",
         "docs/engineering/ADR_UNIVERSAL_EXECUTION_V2.md",
         "docs/engineering/WORK_TRACKING.md",
+        "docs/engineering/evidence/README.md",
         "docs/progress.md",
+        "docs/setup/kubernetes/HA.md",
+        "docs/setup/kubernetes/HA.fr.md",
     ] {
         let path = root.join(guide);
         let text = fs::read_to_string(&path).unwrap();
         for link in links.captures_iter(&text) {
             let file = &link[1];
+            if file.starts_with("http://") || file.starts_with("https://") {
+                continue;
+            }
             let dest = path.parent().unwrap().join(file);
             let valid = if file.contains("front/src/") {
                 dest.is_file()
@@ -35,6 +41,12 @@ fn dashboard_sources_and_handoff_sections_resolve() {
                                 == anchor
                         })
                 })
+            } else if guide == "docs/engineering/evidence/README.md"
+                || guide == "docs/setup/kubernetes/HA.md"
+                || guide == "docs/setup/kubernetes/HA.fr.md"
+                || file.ends_with("evidence/README.md")
+            {
+                dest.exists()
             } else {
                 continue;
             };

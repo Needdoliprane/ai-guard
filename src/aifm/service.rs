@@ -5068,7 +5068,10 @@ impl AifmService {
             }
         }
 
-        if row.cancel_requested && !row.remove_requested && (job_uid_absent || terminal) {
+        if row.cancel_requested
+            && !row.remove_requested
+            && ((job_uid_absent && pods.is_empty()) || terminal)
+        {
             next_state = MissionOperationStateV1::Cancelled;
             next_accepted = false;
             terminal = true;

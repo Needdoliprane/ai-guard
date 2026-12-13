@@ -13,6 +13,7 @@ Le produit demandé est complet, local-first et cloud, dans l'architecture valid
 | Architecture imposée | [ARCHITECTURE_CONTRACT.md](engineering/ARCHITECTURE_CONTRACT.md) |
 | Fonctions et écarts du checkout | [CURRENT_STATE.md](engineering/CURRENT_STATE.md) |
 | Commandes exécutées et résultats constatés | [VALIDATION.md](engineering/VALIDATION.md) |
+| Politique de conservation des archives datées (`HYP-GRD-021`) | [evidence/README.md](engineering/evidence/README.md) |
 | Ordre et acceptation des lots | [IMPLEMENTATION_PLAN.md](engineering/IMPLEMENTATION_PLAN.md) |
 | Conditions de qualification et publication | [PRODUCTION_READINESS.md](engineering/PRODUCTION_READINESS.md), [RELEASE_CHECKLIST.md](engineering/RELEASE_CHECKLIST.md) |
 

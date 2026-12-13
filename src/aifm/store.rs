@@ -1629,6 +1629,10 @@ impl AifmStore {
         });
         let effective_quota_held = if !previous.quota_held {
             false
+        } else if !update.quota_held && !(update.resources_absent && update.cleanup_confirmed) {
+            // Invariant HYP-GRD-001: never release held quota without confirmed
+            // resource absence AND cleanup confirmation.
+            true
         } else {
             update.quota_held
         };

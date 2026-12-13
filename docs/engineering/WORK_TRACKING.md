@@ -2,7 +2,7 @@
 
 Dernière revue le 21 novembre 2026 à 16 h 14 CET. Le mainteneur confie à Claude la coordination, l'intégration, la qualification et la publication de la V1. Le relais privé et la commande de prise en main sont dans `~/Library/Application Support/ai-guard-project/handoffs/CLAUDE_V1_2026-11-21.md`. Le plan de livraison décrit les critères de la V1. Les gates et les reçus datés établissent les verdicts. [Plan V1](V1_DELIVERY.md) · [Gates de production](PRODUCTION_READINESS.md)
 
-À chaque transition, consigner le propriétaire, le périmètre, la branche ou le worktree, la preuve observée et la prochaine étape. Préciser la destination et le commit après intégration. Réserver **Clôturé** aux lots dont les ressources de travail intégrées ont été retirées. Ajouter les décisions, transitions et fermetures datées au journal, avec le lot concerné et sa preuve. Corriger un ancien relevé par une entrée datée. [Procédure de cycle de vie](WORKSPACE_LIFECYCLE.md)
+À chaque transition, consigner le propriétaire, le périmètre, la branche ou le worktree, la preuve observée et la prochaine étape. Préciser la destination et le commit après intégration. Réserver **Clôturé** aux lots dont les ressources de travail intégrées ont été retirées. Ajouter les décisions, transitions et fermetures datées au journal, avec le lot concerné et sa preuve. Corriger un ancien relevé par une entrée datée. [Procédure de cycle de vie](WORKSPACE_LIFECYCLE.md) · [Archives de preuves datées](evidence/README.md)
 
 ## Travaux en cours
 

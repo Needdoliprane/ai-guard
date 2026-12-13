@@ -551,26 +551,45 @@ fn mandate_23_ha_manifests_enforce_qa_stateless_warmpool_lease_and_mysql_profile
     let wp_pdb = fs::read_to_string(root.join("components/warm-pool-controller/pdb.yaml")).unwrap();
     assert!(wp_pdb.contains("minAvailable: 1") && wp_pdb.contains("app: warm-pool-controller"));
 
-    // 3. ha-gateway-mysql opt-in component.
+    // 3. ha-gateway-mysql opt-in component (HYP-GRD-007: single-writer-per-schema GET_LOCK
+    //    invariant forbids `replicas: 2`, `RollingUpdate maxSurge: 1`, and single-replica PDB).
     let gw_ha =
         fs::read_to_string(root.join("components/ha-gateway-mysql/gateway-ha-mysql-patch.yaml"))
             .unwrap();
+    let gw_ha_body: String = gw_ha
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
     for token in [
-        "replicas: 2",
-        "type: RollingUpdate",
-        "maxUnavailable: 0",
-        "topologySpreadConstraints",
+        "replicas: 1",
+        "type: Recreate",
         "terminationGracePeriodSeconds: 45",
         "preStop",
         "startupProbe",
         "readinessProbe",
+        "livenessProbe",
         "emptyDir",
     ] {
         assert!(
-            gw_ha.contains(token),
-            "ha-gateway-mysql patch missing HA token `{token}`"
+            gw_ha_body.contains(token),
+            "ha-gateway-mysql patch missing warm-recovery token `{token}`"
         );
     }
-    let gw_pdb = fs::read_to_string(root.join("components/ha-gateway-mysql/pdb.yaml")).unwrap();
-    assert!(gw_pdb.contains("minAvailable: 1") && gw_pdb.contains("app: gateway"));
+    for forbidden in ["replicas: 2", "type: RollingUpdate", "maxSurge: 1"] {
+        assert!(
+            !gw_ha_body.contains(forbidden),
+            "ha-gateway-mysql patch must NOT declare `{forbidden}` (violates owned MySQL GET_LOCK single-writer invariant)"
+        );
+    }
+    let gw_kust =
+        fs::read_to_string(root.join("components/ha-gateway-mysql/kustomization.yaml")).unwrap();
+    assert!(
+        !gw_kust.contains("pdb.yaml"),
+        "ha-gateway-mysql must not attach a minAvailable: 1 PDB to a single-replica gateway"
+    );
+    assert!(
+        !root.join("components/ha-gateway-mysql/pdb.yaml").exists(),
+        "stale components/ha-gateway-mysql/pdb.yaml must be removed"
+    );
 }
