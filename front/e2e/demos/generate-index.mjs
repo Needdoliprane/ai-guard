@@ -104,35 +104,46 @@ function parseSummary(dirPath, slug) {
 
   const chaptersRaw = readFileSync(join(dirPath, "chapters.txt"), "utf8");
   const ytDescRaw = readFileSync(join(dirPath, "youtube-description.md"), "utf8");
+  const parsedChapterCues = chaptersRaw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const m = line.match(/^(\d{2}):(\d{2})\s+(.+)$/);
+      if (!m) return null;
+      return { startSec: Number(m[1]) * 60 + Number(m[2]), text: m[3].trim() };
+    })
+    .filter(Boolean);
+  const fmtSrt = (sec) => {
+    const c = Math.max(0, sec);
+    const h = Math.floor(c / 3600);
+    const m = Math.floor((c % 3600) / 60);
+    const s = Math.floor(c % 60);
+    const ms = Math.round((c - Math.floor(c)) * 1000);
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")},${String(Math.min(999, ms)).padStart(3, "0")}`;
+  };
+  const totalDurSrt = Math.max(5, videoInfo.duration);
   const srtPath = join(dirPath, "subtitles.fr.srt");
   if (!existsSync(srtPath)) {
-    const parsedCues = chaptersRaw
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .map((line) => {
-        const m = line.match(/^(\d{2}):(\d{2})\s+(.+)$/);
-        if (!m) return null;
-        return { startSec: Number(m[1]) * 60 + Number(m[2]), text: m[3].trim() };
-      })
-      .filter(Boolean);
-    const fmtSrt = (sec) => {
-      const c = Math.max(0, sec);
-      const h = Math.floor(c / 3600);
-      const m = Math.floor((c % 3600) / 60);
-      const s = Math.floor(c % 60);
-      const ms = Math.round((c - Math.floor(c)) * 1000);
-      return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")},${String(Math.min(999, ms)).padStart(3, "0")}`;
-    };
-    const total = Math.max(5, videoInfo.duration);
-    const srtBlocks = parsedCues.map((cue, idx) => {
-      const nextStart = idx + 1 < parsedCues.length ? parsedCues[idx + 1].startSec : total;
-      const endSec = Math.max(cue.startSec + 1.5, Math.min(total, nextStart - 0.15));
+    const srtBlocks = parsedChapterCues.map((cue, idx) => {
+      const nextStart = idx + 1 < parsedChapterCues.length ? parsedChapterCues[idx + 1].startSec : totalDurSrt;
+      const endSec = Math.max(cue.startSec + 1.5, Math.min(totalDurSrt, nextStart - 0.15));
       return `${idx + 1}\n${fmtSrt(cue.startSec)} --> ${fmtSrt(endSec)}\n${cue.text}\n`;
     });
     writeFileSync(srtPath, srtBlocks.join("\n"), "utf8");
   }
+  const srtEnPath = join(dirPath, "subtitles.en.srt");
+  if (!existsSync(srtEnPath)) {
+    const srtEnBlocks = parsedChapterCues.map((cue, idx) => {
+      const nextStart = idx + 1 < parsedChapterCues.length ? parsedChapterCues[idx + 1].startSec : totalDurSrt;
+      const endSec = Math.max(cue.startSec + 1.5, Math.min(totalDurSrt, nextStart - 0.15));
+      const prefix = idx === 0 ? "[ai-guard · Opening]" : `[Step ${idx}/${Math.max(1, parsedChapterCues.length - 1)}]`;
+      return `${idx + 1}\n${fmtSrt(cue.startSec)} --> ${fmtSrt(endSec)}\n${prefix} ${cue.text}\n`;
+    });
+    writeFileSync(srtEnPath, srtEnBlocks.join("\n"), "utf8");
+  }
   const srtRaw = readFileSync(srtPath, "utf8");
+  const srtEnRaw = readFileSync(srtEnPath, "utf8");
 
   return {
     slug,
@@ -150,6 +161,8 @@ function parseSummary(dirPath, slug) {
     chaptersRaw,
     srtPath,
     srtRaw,
+    srtEnPath,
+    srtEnRaw,
     ytDescPath: join(dirPath, "youtube-description.md"),
     ytDescRaw,
     oracle,
@@ -187,7 +200,7 @@ function main() {
     "- **Pipeline reproductible en 1 commande** : `cd front && npm run demos:full`",
     ...(existsSync(join(DEMO_ROOT, "00-ai-guard-master-showcase-1080p.mp4"))
       ? [
-          "- **Compilation Maître YouTube 1080p** : [00-ai-guard-master-showcase-1080p.mp4](./00-ai-guard-master-showcase-1080p.mp4) · [chapitres](./00-ai-guard-master-showcase-chapters.txt) · [sous-titres .srt](./00-ai-guard-master-showcase.srt) · [description YouTube](./00-ai-guard-master-showcase-youtube.md)",
+          "- **Compilation Maître YouTube 1080p** : [00-ai-guard-master-showcase-1080p.mp4](./00-ai-guard-master-showcase-1080p.mp4) · [chapitres](./00-ai-guard-master-showcase-chapters.txt) · [SRT FR](./00-ai-guard-master-showcase.srt) · [SRT EN](./00-ai-guard-master-showcase.en.srt) · [description YouTube](./00-ai-guard-master-showcase-youtube.md)",
         ]
       : []),
     ...(existsSync(join(DEMO_ROOT, "showcase.html"))
@@ -203,7 +216,7 @@ function main() {
     "|---|---|---|---|---:|---|---|",
     ...levels.map(
       (e) =>
-        `| \`${e.slug}\` | **${e.title}** | ${e.promise} | \`1920×1080\` · ${Math.round(e.videoInfo.duration)}s | ${e.stepCount} PNG | ${e.oracle} | [demo.mp4](./${e.slug}/demo.mp4) (${e.videoSizeKb} Kio) · [thumb](./${e.slug}/thumbnail.png) · [chapitres](./${e.slug}/chapters.txt) · [SRT](./${e.slug}/subtitles.fr.srt) · [summary.md](./${e.slug}/summary.md) |`,
+        `| \`${e.slug}\` | **${e.title}** | ${e.promise} | \`1920×1080\` · ${Math.round(e.videoInfo.duration)}s | ${e.stepCount} PNG | ${e.oracle} | [demo.mp4](./${e.slug}/demo.mp4) (${e.videoSizeKb} Kio) · [thumb](./${e.slug}/thumbnail.png) · [chapitres](./${e.slug}/chapters.txt) · [SRT FR](./${e.slug}/subtitles.fr.srt) · [SRT EN](./${e.slug}/subtitles.en.srt) · [summary.md](./${e.slug}/summary.md) |`,
     ),
     "",
     "---",
@@ -214,7 +227,7 @@ function main() {
     "|---|---|---|---|---:|---|---|",
     ...features.map(
       (e, idx) =>
-        `| ${String(idx + 1).padStart(2, "0")} | **${e.title}** | ${e.promise} | \`1920×1080\` · ${Math.round(e.videoInfo.duration)}s | ${e.stepCount} PNG | ${e.oracle} | [demo.mp4](./${e.slug}/demo.mp4) (${e.videoSizeKb} Kio) · [thumb](./${e.slug}/thumbnail.png) · [chapitres](./${e.slug}/chapters.txt) · [SRT](./${e.slug}/subtitles.fr.srt) · [summary.md](./${e.slug}/summary.md) |`,
+        `| ${String(idx + 1).padStart(2, "0")} | **${e.title}** | ${e.promise} | \`1920×1080\` · ${Math.round(e.videoInfo.duration)}s | ${e.stepCount} PNG | ${e.oracle} | [demo.mp4](./${e.slug}/demo.mp4) (${e.videoSizeKb} Kio) · [thumb](./${e.slug}/thumbnail.png) · [chapitres](./${e.slug}/chapters.txt) · [SRT FR](./${e.slug}/subtitles.fr.srt) · [SRT EN](./${e.slug}/subtitles.en.srt) · [summary.md](./${e.slug}/summary.md) |`,
     ),
     "",
     "---",
@@ -222,7 +235,7 @@ function main() {
     "## Audit Zéro-Secret & `ffprobe` automatisés",
     "",
     `- **Vidéos vérifiées \`ffprobe\`** : \`${entries.length}/${entries.length}\` conformes (\`1920×1080\`, \`h264\`, \`yuv420p\`, \`+faststart\`)`,
-    `- **Documents vérifiés Zéro-Secret** : \`${entries.length}\` lots complets (\`summary.md\`, \`backend-probes.json\`, \`chapters.txt\`, \`subtitles.fr.srt\`, \`youtube-description.md\`) + \`INDEX.md\` + matrices`,
+    `- **Documents vérifiés Zéro-Secret** : \`${entries.length}\` lots complets (\`summary.md\`, \`backend-probes.json\`, \`chapters.txt\`, \`subtitles.fr.srt\`, \`subtitles.en.srt\`, \`youtube-description.md\`) + \`INDEX.md\` + matrices`,
     "- **Résultat** : **PASS (`0` clé API, `0` mot de passe, `0` clé privée)**",
     "",
   ];
@@ -237,6 +250,7 @@ function main() {
     ...entries.filter((e) => e.probesRaw).map((e) => ({ path: e.probesPath, text: e.probesRaw })),
     ...entries.map((e) => ({ path: e.chaptersPath, text: e.chaptersRaw })),
     ...entries.map((e) => ({ path: e.srtPath, text: e.srtRaw })),
+    ...entries.map((e) => ({ path: e.srtEnPath, text: e.srtEnRaw })),
     ...entries.map((e) => ({ path: e.ytDescPath, text: e.ytDescRaw })),
   ];
   for (const extraName of [
@@ -248,6 +262,7 @@ function main() {
     "functional-matrix.json",
     "00-ai-guard-master-showcase-chapters.txt",
     "00-ai-guard-master-showcase.srt",
+    "00-ai-guard-master-showcase.en.srt",
     "00-ai-guard-master-showcase-youtube.md",
   ]) {
     const extraPath = join(DEMO_ROOT, extraName);
