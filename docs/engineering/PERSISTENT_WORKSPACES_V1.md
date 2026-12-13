@@ -111,6 +111,10 @@ This Kubernetes example gives the target service addresses. AI-Guard forwards `r
 - Replay or expiration -> `401 Unauthorized`. Wrong `workspace_id`, origin mismatch, paused/killed workspace, or an active GuardPort revocation of the tenant, the owner or the control plane -> `403 Forbidden`.
 - WebSocket upgrades (`Sec-Fetch-Mode: websocket`) require the same exact `Origin` and `Sec-Fetch-Site: same-origin` (anti-CSWSH).
 
+Each accepted UI request (ticket exchange, HTTP request, SSE opening or WebSocket upgrade) advances the workspace `last_active_at`, at most once per minute, or once per `idle_sleep_secs / 2` seconds when that is shorter. A refused request does not. AIFM compares this value with `idle_sleep_secs` before an automatic pause. An open stream without new requests does not advance it.
+
+Chaque requête UI acceptée (échange de ticket, requête HTTP, ouverture SSE ou upgrade WebSocket) avance `last_active_at` de l’espace, au plus une fois par minute, ou toutes les `idle_sleep_secs / 2` secondes si c’est plus court. Une requête refusée ne l’avance pas. AIFM compare cette valeur à `idle_sleep_secs` avant une mise en veille automatique. Un flux ouvert sans nouvelle requête ne l’avance pas.
+
 ### 3.2 Signed Identity Headers for `unleash-web` (Mandat 42 Verification Spec)
 
 AI-Guard strips ALL incoming `Cookie`, `Authorization`, `Host`, and client-supplied `x-aiguard-*` headers before injecting these 7 headers on every forwarded HTTP request, SSE connection, and WebSocket upgrade:

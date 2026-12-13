@@ -5962,6 +5962,34 @@ impl AifmStore {
         })
     }
 
+    /// Accepted UI proxy traffic keeps the workspace awake: AIFM compares `last_active_at`
+    /// with `idle_sleep_secs`, so one write per `min(60, idle_sleep_secs / 2)` seconds
+    /// keeps it below the threshold.
+    pub fn touch_persistent_workspace_activity(
+        &self,
+        session: &VerifiedUiProxySessionV1,
+        now_unix: i64,
+    ) -> Result<(), UiProxyAccessError> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| UiProxyAccessError::Unavailable("store_poisoned"))?;
+        conn.execute(
+            "UPDATE persistent_workspaces SET last_active_at = ?1
+             WHERE workspace_id = ?2 AND installation_id = ?3 AND tenant_id = ?4
+               AND generation = ?5 AND state = 'RUNNING' AND last_active_at <= ?1 - MIN(60, idle_sleep_secs / 2)",
+            params![
+                now_unix,
+                session.workspace_id.to_string(),
+                session.installation_id.to_string(),
+                session.tenant_id.to_string(),
+                i64::try_from(session.generation).unwrap_or(i64::MAX),
+            ],
+        )
+        .map_err(|_| UiProxyAccessError::Unavailable("touch_workspace_failed"))?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     /// CDX-GUARD-003: Durable audit-before-effect intent recorded BEFORE starting
     /// an external persistent workspace container/Pod.

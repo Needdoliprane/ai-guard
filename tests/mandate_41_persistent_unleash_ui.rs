@@ -2677,3 +2677,126 @@ async fn opus_034_owner_principal_revocation_cuts_the_ui_and_refuses_new_access(
         .unwrap();
     assert_eq!(exchange.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn opus_035_ui_proxy_traffic_keeps_the_workspace_awake() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let (ws_id, _, ticket) = provision_workspace(&gw, &client).await;
+    let cookie = open_workspace_ui(&client, &base, &ws_id, &ticket).await;
+    let workspace_id = Uuid::parse_str(&ws_id).unwrap();
+    let last_active = || {
+        gw.service
+            .store()
+            .get_persistent_workspace(gw.installation_id, gw.tenant_id, workspace_id)
+            .unwrap()
+            .unwrap()
+            .last_active_at
+    };
+    let browse = || {
+        client
+            .get(format!("{base}/ui-proxy/workspaces/{ws_id}/api/state"))
+            .header("host", "ws.aiguard.example.test")
+            .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie}"))
+            .send()
+    };
+    assert_eq!(last_active(), BASE_NOW);
+
+    gw.clock.advance(1700);
+    assert_eq!(browse().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        last_active(),
+        BASE_NOW + 1700,
+        "UI proxy traffic must count as workspace activity"
+    );
+
+    gw.clock.advance(59);
+    assert_eq!(browse().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        last_active(),
+        BASE_NOW + 1700,
+        "at most one write per minute"
+    );
+
+    gw.clock.advance(1);
+    assert_eq!(browse().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(last_active(), BASE_NOW + 1760);
+}
+
+#[tokio::test]
+async fn opus_035_minimum_idle_sleep_is_touched_before_the_threshold() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let api = format!(
+        "{base}/api/v1/installations/{}/persistent-workspaces",
+        gw.installation_id
+    );
+    let mut payload = create_workspace_payload("alice@entreprise-a", "Alice Martin", "Idle 60");
+    payload["idle_sleep_secs"] = json!(60);
+    let send = |req: reqwest::RequestBuilder| req.bearer_auth(AIFM_OP_TOKEN).send();
+    let created: Value = send(client.post(&api).json(&payload))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_id = created["workspace_id"].as_str().unwrap().to_owned();
+    let started = send(client.post(format!("{api}/{ws_id}/start")))
+        .await
+        .unwrap();
+    assert_eq!(started.status(), StatusCode::OK);
+    let ticket: Value = send(
+        client
+            .post(format!("{api}/{ws_id}/ui-ticket"))
+            .json(&json!({
+                "schema_version": PERSISTENT_WORKSPACE_SCHEMA_V1,
+                "owner_principal_id": "alice@entreprise-a",
+                "owner_display_name": "Alice Martin",
+                "ttl_seconds": 60
+            })),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let ticket = ticket["ticket"].as_str().unwrap();
+    let cookie = open_workspace_ui(&client, &base, &ws_id, ticket).await;
+    let workspace_id = Uuid::parse_str(&ws_id).unwrap();
+    let last_active = || {
+        gw.service
+            .store()
+            .get_persistent_workspace(gw.installation_id, gw.tenant_id, workspace_id)
+            .unwrap()
+            .unwrap()
+            .last_active_at
+    };
+    let browse = || {
+        client
+            .get(format!("{base}/ui-proxy/workspaces/{ws_id}/api/state"))
+            .header("host", "ws.aiguard.example.test")
+            .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie}"))
+            .send()
+    };
+    assert_eq!(last_active(), BASE_NOW);
+
+    gw.clock.advance(30);
+    assert_eq!(browse().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        last_active(),
+        BASE_NOW + 30,
+        "idle_sleep_secs = 60 needs a touch every 30 s"
+    );
+
+    gw.clock.advance(29);
+    assert_eq!(browse().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(last_active(), BASE_NOW + 30);
+}

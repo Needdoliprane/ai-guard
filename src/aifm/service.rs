@@ -1807,6 +1807,8 @@ impl AifmService {
         {
             return Err(UiProxyAccessError::Forbidden("kill_switch_revoked"));
         }
+        self.store
+            .touch_persistent_workspace_activity(&session, now)?;
         Ok(session)
     }
 
