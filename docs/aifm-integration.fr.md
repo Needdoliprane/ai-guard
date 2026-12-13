@@ -404,7 +404,7 @@ Une lecture interrompue reprend au dernier octet copié. Le reçu exige une copi
 Lorsque le Mode 2 (`--aifm-config`) est actif, le dashboard humain authentifié expose deux routes strictement bornées au tenant de l’identité vérifiée (`X-AI-Guard-Context`) :
 
 - `GET /api/v1/human/ephemeral-sandboxes` (`ai-guard.ephemeral-sandboxes.v1`) : liste en temps réel les sandboxes de mission du tenant (`PROVISIONING`, `RUNNING`, `AWAITING_APPROVAL`, `RESUMING`, `DESTROYING`, `DESTROYED`) avec leurs preuves d’isolation factuelles (egress refusé par défaut, zéro secret via relais IA, non-root rootfs lecture seule, `RuntimeClass` configurée, TTL restant) et réconciliation Kubernetes confirmant `cleanup_confirmed` et `residual_pods == 0`.
-- `POST /api/v1/human/ephemeral-sandboxes/{operation_id}/kill` : exige la capacité `StopSession` ou le mode `Administration` avec revalidation de contexte PNC-G4 ; active `KillSwitchCoordinator` sur la mission, détruit le Job/Pod Kubernetes actif et réconcilie l’absence confirmée (`residual_pods == 0`).
+- `POST /api/v1/human/ephemeral-sandboxes/{operation_id}/kill` exige `StopSession` ou `Administration` avec revalidation du contexte PNC-G4. Une demande d’arrêt peut encore renvoyer `DESTROYING`. `DESTROYED` exige `resources_absent`, `cleanup_confirmed` et zéro pod résiduel. La seule fin de mission laisse le nettoyage incertain.
 
 Si la lecture échoue, le panneau propose de réessayer et retire les compteurs, les détails et les commandes jusqu’à la prochaine lecture réussie.
 

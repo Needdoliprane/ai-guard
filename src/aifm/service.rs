@@ -78,6 +78,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 pub const AIFM_CONFIG_SCHEMA_V1: &str = "ai-guard.aifm-config.v1";
+mod ephemeral;
+
 const K8S_READ_CACHE_TTL_SECONDS: i64 = 2;
 const K8S_READ_CACHE_MAX_ENTRIES: usize = 1024;
 const AUTH_AUDIT_MAX_PER_MINUTE: u32 = 60;
@@ -1686,24 +1688,23 @@ impl AifmService {
             && row.resume_operation_id.is_none()
             && !row.cancel_requested
             && !row.remove_requested;
-        let is_destroyed = !is_awaiting_approval
-            && (row.terminal
-                || row.cleanup_confirmed
-                || row.resources_absent
-                || row.resume_operation_id.is_some()
-                || matches!(
-                    row.state,
-                    MissionOperationStateV1::Cancelled
-                        | MissionOperationStateV1::Removed
-                        | MissionOperationStateV1::Failed
-                        | MissionOperationStateV1::Refused
-                ));
+        let ending = row.terminal
+            || row.cancel_requested
+            || row.remove_requested
+            || row.resume_operation_id.is_some()
+            || matches!(
+                row.state,
+                MissionOperationStateV1::Cancelled
+                    | MissionOperationStateV1::Removed
+                    | MissionOperationStateV1::Failed
+                    | MissionOperationStateV1::Refused
+            );
         let display_status = if is_awaiting_approval {
             "AWAITING_APPROVAL"
-        } else if is_destroyed {
-            "DESTROYED"
-        } else if row.cancel_requested || row.remove_requested {
-            "DESTROYING"
+        } else if let Some(status) =
+            ephemeral::cleanup_status(ending, row.resources_absent, row.cleanup_confirmed)
+        {
+            status
         } else if row.resumed_from_operation_id.is_some()
             || row.execution_mode.as_deref() == Some("resume")
         {
@@ -1713,15 +1714,7 @@ impl AifmService {
         } else {
             "PROVISIONING"
         };
-        let residual_pods = if is_destroyed
-            || row.state == MissionOperationStateV1::SuspendedForApproval
-            || row.resources_absent
-            || row.cleanup_confirmed
-        {
-            0
-        } else {
-            1
-        };
+        let residual_pods = u32::from(!row.resources_absent);
         EphemeralSandboxViewV1 {
             operation_id: row.operation_id,
             mission_id: row.mission_id,

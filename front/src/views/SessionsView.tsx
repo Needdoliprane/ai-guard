@@ -394,12 +394,12 @@ export function SessionsView({
   const handleEphemeralSandboxKill = async (sandbox: EphemeralSandboxViewV1, reason: string) => {
     setEphemeralBusy(sandbox.operation_id, true);
     try {
-      await api.killEphemeralSandbox(sandbox.operation_id, reason);
-      toast.success(
-        locale === "fr"
-          ? "Sandbox éphémère détruite et permis révoqués"
-          : "Ephemeral sandbox destroyed and permits revoked",
-      );
+      const receipt = await api.killEphemeralSandbox(sandbox.operation_id, reason);
+      if (receipt.display_status === "DESTROYED") {
+        toast.success(locale === "fr" ? "Destruction de la sandbox confirmée" : "Sandbox destruction confirmed");
+      } else {
+        toast.info(locale === "fr" ? "Arrêt demandé, destruction à confirmer" : "Stop requested, awaiting cleanup");
+      }
       await loadTargetsAndSessions();
     } catch (err) {
       toast.error(

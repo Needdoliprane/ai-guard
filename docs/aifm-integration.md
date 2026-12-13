@@ -404,7 +404,7 @@ An interrupted read resumes at the next unread byte. A receipt requires a comple
 When Mode 2 (`--aifm-config`) is active, the authenticated human dashboard exposes two tenant-scoped endpoints (derived strictly from verified human auth + `X-AI-Guard-Context`):
 
 - `GET /api/v1/human/ephemeral-sandboxes` (`ai-guard.ephemeral-sandboxes.v1`): lists recent tenant mission sandboxes (`PROVISIONING`, `RUNNING`, `AWAITING_APPROVAL`, `RESUMING`, `DESTROYING`, `DESTROYED`) with factual isolation proofs (default-deny egress, zero-secret relay, non-root read-only rootfs, configured `RuntimeClass`, remaining TTL) and live Kubernetes reconciliation confirming `cleanup_confirmed` and `residual_pods == 0`.
-- `POST /api/v1/human/ephemeral-sandboxes/{operation_id}/kill`: requires `StopSession` or `Administration` mode with PNC-G4 context revalidation; activates `KillSwitchCoordinator` for the mission, deletes the active Kubernetes Job/Pod, and reconciles confirmed absence (`residual_pods == 0`).
+- `POST /api/v1/human/ephemeral-sandboxes/{operation_id}/kill` requires `StopSession` or `Administration` with PNC-G4 context revalidation. A stop request can still return `DESTROYING`. `DESTROYED` requires `resources_absent`, `cleanup_confirmed` and zero residual pods. A terminal mission alone leaves cleanup unconfirmed.
 
 If loading fails, the panel offers a retry and hides counts, details and controls until a successful read.
 
