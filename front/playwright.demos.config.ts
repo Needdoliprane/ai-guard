@@ -38,16 +38,18 @@ function resolveChromiumExecutable(): string | undefined {
 }
 
 const executablePath = resolveChromiumExecutable();
-const slowMo = Number(process.env.AI_GUARD_DEMO_SLOW_MO || "550");
+const slowMo = Number(process.env.AI_GUARD_DEMO_SLOW_MO || "600");
 const demoLiveUrl = process.env.AI_GUARD_LIVE_URL || "https://127.0.0.1:18444";
 const spkiArgs = resolvePinnedLocalSpkiArgs(demoLiveUrl);
 
 /**
  * Reusable Playwright Demo Video Suite configuration (`npm run test:e2e:demos`).
- * - 1440x900 crisp desktop framing
- * - Human-paced slowMo (550ms default)
+ * Standard OVPT v2 YouTube 1080p, Zero-Cheat & Quadruple-Oracle:
+ * - Native 1920x1080 Full HD framing
+ * - Human-paced slowMo (600ms default)
  * - Pre-authenticated outside the recorded BrowserContext (zero login screen, zero secrets in video)
- * - Exports demo.webm + steps/*.png + summary.md per feature into AI_GUARD_DEMO_OUT_DIR
+ * - Exports demo.mp4 (H.264 High CRF 18 30fps yuv420p +faststart verified via ffprobe)
+ *   + thumbnail.png + chapters.txt + youtube-description.md + steps/*.png + backend-probes.json + summary.md
  */
 export default defineConfig({
   testDir: "./e2e/demos",
@@ -55,7 +57,7 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   retries: 0,
-  timeout: 120_000,
+  timeout: 240_000,
   expect: {
     timeout: 20_000,
   },
@@ -64,12 +66,12 @@ export default defineConfig({
   use: {
     baseURL: process.env.AI_GUARD_LIVE_URL || "https://127.0.0.1:18444",
     acceptDownloads: true,
-    viewport: { width: 1440, height: 900 },
+    viewport: { width: 1920, height: 1080 },
     trace: "off",
     screenshot: "off",
     video: {
       mode: "on",
-      size: { width: 1440, height: 900 },
+      size: { width: 1920, height: 1080 },
     },
     launchOptions: {
       slowMo,
@@ -82,10 +84,10 @@ export default defineConfig({
       name: "chromium-demos",
       use: {
         ...devices["Desktop Chrome"],
-        viewport: { width: 1440, height: 900 },
+        viewport: { width: 1920, height: 1080 },
         video: {
           mode: "on",
-          size: { width: 1440, height: 900 },
+          size: { width: 1920, height: 1080 },
         },
       },
     },

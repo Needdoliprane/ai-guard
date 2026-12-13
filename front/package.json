@@ -16,8 +16,8 @@
     "test:e2e:live": "node e2e/run-with-local-ca.mjs npx playwright test --config=playwright.config.ts",
     "test:e2e:demos": "node e2e/run-with-local-ca.mjs node node_modules/playwright/cli.js test --config=playwright.demos.config.ts",
     "demos:reset-seed": "node e2e/demos/reset-and-seed.mjs",
-    "demos:index": "node e2e/demos/generate-index.mjs",
-    "demos:full": "node e2e/demos/reset-and-seed.mjs && npm run test:e2e:demos && node e2e/demos/generate-index.mjs",
+    "demos:index": "node e2e/demos/generate-index.mjs && node e2e/demos/generate-matrix.mjs",
+    "demos:full": "node e2e/demos/reset-and-seed.mjs && npm run test:e2e:demos && node e2e/demos/generate-index.mjs && node e2e/demos/generate-matrix.mjs",
     "test:browser": "node tests/browser_owned_snapshot.mjs",
     "test:browser:oidc-native": "node tests/browser_oidc_native_live.mjs"
   },

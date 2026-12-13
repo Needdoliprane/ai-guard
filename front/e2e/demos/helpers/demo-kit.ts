@@ -11,6 +11,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import http, { type IncomingHttpHeaders } from "node:http";
@@ -20,6 +21,7 @@ import { join, resolve } from "node:path";
 import { attachPageWatchdog, type PageWatchdog } from "../../helpers/live-stack.ts";
 import {
   TripleOracle,
+  type VideoProbeRecord,
   dockerLogSource,
   kubectlLogSource,
   registerOracleSource,
@@ -42,6 +44,7 @@ export interface DemoStepRecord {
   filename: string;
   title: string;
   detail: string;
+  elapsedSec?: number;
 }
 
 export interface DemoSessionHandle {
@@ -348,16 +351,93 @@ export async function installCspSafeCursorOverlay(page: Page): Promise<void> {
   });
 }
 
-function findPlaywrightFfmpeg(): string | null {
+function findFfmpeg(): string {
+  for (const p of ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]) {
+    if (existsSync(p)) return p;
+  }
   const cacheBase = join(homedir(), "Library", "Caches", "ms-playwright");
-  if (!existsSync(cacheBase)) return null;
-  const candidate = join(cacheBase, "ffmpeg-1013", "ffmpeg-mac");
-  if (existsSync(candidate)) return candidate;
-  return null;
+  if (existsSync(cacheBase)) {
+    for (const entry of readdirSync(cacheBase).filter((n) => n.startsWith("ffmpeg-"))) {
+      const mac = join(cacheBase, entry, "ffmpeg-mac");
+      if (existsSync(mac)) return mac;
+    }
+  }
+  return "ffmpeg";
+}
+
+function findFfprobe(): string {
+  for (const p of ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe", "/usr/bin/ffprobe"]) {
+    if (existsSync(p)) return p;
+  }
+  return "ffprobe";
+}
+
+function formatChapterTimestamp(seconds: number): string {
+  const clamped = Math.max(0, Math.floor(seconds));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function probeVideoMp4(mp4Path: string): VideoProbeRecord {
+  const ffprobe = findFfprobe();
+  const raw = execFileSync(
+    ffprobe,
+    [
+      "-v",
+      "error",
+      "-select_streams",
+      "v:0",
+      "-show_entries",
+      "stream=width,height,codec_name,pix_fmt,r_frame_rate",
+      "-show_entries",
+      "format=duration",
+      "-of",
+      "json",
+      mp4Path,
+    ],
+    { encoding: "utf8", timeout: 30_000 },
+  );
+  const parsed = JSON.parse(raw) as {
+    streams?: Array<{
+      width?: number;
+      height?: number;
+      codec_name?: string;
+      pix_fmt?: string;
+      r_frame_rate?: string;
+    }>;
+    format?: { duration?: string };
+  };
+  const stream = parsed.streams?.[0] ?? {};
+  const width = Number(stream.width ?? 0);
+  const height = Number(stream.height ?? 0);
+  const codec_name = String(stream.codec_name ?? "");
+  const pix_fmt = String(stream.pix_fmt ?? "");
+  const r_frame_rate = String(stream.r_frame_rate ?? "");
+  const duration_sec = Number(parsed.format?.duration ?? 0);
+  const size_bytes = existsSync(mp4Path) ? statSync(mp4Path).size : 0;
+  const pass =
+    width === 1920 &&
+    height === 1080 &&
+    codec_name === "h264" &&
+    pix_fmt === "yuv420p" &&
+    duration_sec >= 5 &&
+    size_bytes > 10_000;
+  return {
+    file: "demo.mp4",
+    width,
+    height,
+    codec_name,
+    pix_fmt,
+    r_frame_rate,
+    duration_sec: Number(duration_sec.toFixed(2)),
+    size_bytes,
+    pass,
+  };
 }
 
 /**
- * Opens a fresh 1440x900 recorded BrowserContext ALREADY AUTHENTICATED via OIDC
+ * Opens a fresh 1920x1080 Full HD recorded BrowserContext ALREADY AUTHENTICATED via OIDC
  * so frame 1 enters directly into the live dashboard (zero login screen!).
  */
 export async function openOidcDemoSession(
@@ -379,14 +459,15 @@ export async function openOidcDemoSession(
   mkdirSync(rawVideoDir, { recursive: true });
 
   const handover = await preAuthenticateOidc(opts.baseUrl, opts.credentials);
-  const sinceIso = new Date(Date.now() - 1000).toISOString();
+  const recordedAtMs = Date.now();
+  const sinceIso = new Date(recordedAtMs - 1000).toISOString();
 
   const context = await browser.newContext({
     acceptDownloads: true,
-    viewport: { width: 1440, height: 900 },
+    viewport: { width: 1920, height: 1080 },
     recordVideo: {
       dir: rawVideoDir,
-      size: { width: 1440, height: 900 },
+      size: { width: 1920, height: 1080 },
     },
   });
   await context.addCookies(handover.cookies);
@@ -464,14 +545,15 @@ export async function openOidcDemoSession(
     watchdog,
     baseUrl: opts.baseUrl,
     sinceIso,
+    recordedAtMs,
     extraSecrets: [opts.credentials.password],
   });
 }
 
 /**
- * Opens a recorded 1440x900 BrowserContext against a local-token stack (e.g. temporary
+ * Opens a recorded 1920x1080 Full HD BrowserContext against a local-token stack (e.g. temporary
  * native persistent-session gateway), authenticates silently at t=0, and records the
- * exact elapsed trim offset so `finish()` exports `demo.webm` starting AFTER login
+ * exact elapsed trim offset so `finish()` exports `demo.mp4` starting AFTER login
  * (frame 1 = already authenticated dashboard, zero login screen!).
  */
 export async function openLocalTokenDemoSession(
@@ -494,10 +576,10 @@ export async function openLocalTokenDemoSession(
   const sinceIso = new Date(t0 - 1000).toISOString();
   const context = await browser.newContext({
     acceptDownloads: true,
-    viewport: { width: 1440, height: 900 },
+    viewport: { width: 1920, height: 1080 },
     recordVideo: {
       dir: rawVideoDir,
-      size: { width: 1440, height: 900 },
+      size: { width: 1920, height: 1080 },
     },
   });
   const page = await context.newPage();
@@ -545,6 +627,7 @@ export async function openLocalTokenDemoSession(
     watchdog,
     baseUrl: opts.baseUrl,
     sinceIso,
+    recordedAtMs: t0,
     extraSecrets: [opts.token],
   });
   return { handle, trimStartSeconds };
@@ -581,6 +664,7 @@ function createSessionHandle(args: {
   watchdog: PageWatchdog;
   baseUrl: string;
   sinceIso: string;
+  recordedAtMs: number;
   extraSecrets: string[];
 }): DemoSessionHandle {
   const steps: DemoStepRecord[] = [];
@@ -594,7 +678,7 @@ function createSessionHandle(args: {
     if (fallback) oracle.setLogSource(fallback.logs, fallback.label);
   }
 
-  const pause = async (ms = 1400) => {
+  const pause = async (ms = 1500) => {
     await args.page.waitForTimeout(ms);
   };
 
@@ -603,12 +687,25 @@ function createSessionHandle(args: {
     const prefix = String(idx).padStart(2, "0");
     const safeName = name.replace(/[^a-z0-9-]+/gi, "-").toLowerCase();
     const filename = `${prefix}-${safeName}.png`;
+    const elapsedSec = Math.max(0, (Date.now() - args.recordedAtMs) / 1000);
     await args.page.screenshot({ path: join(args.stepsDir, filename), fullPage: false });
-    steps.push({ index: idx, filename, title, detail });
+    steps.push({ index: idx, filename, title, detail, elapsedSec });
   };
 
   const finish: DemoSessionHandle["finish"] = async (meta) => {
-    await args.page.waitForTimeout(1000);
+    await args.page.waitForTimeout(1500);
+
+    // Ensure crisp 1920x1080 thumbnail.png (prefer richest step screenshot, fallback to current 1920x1080 screen)
+    const thumbnailPath = join(args.outDir, "thumbnail.png");
+    const flagshipStep =
+      steps.length >= 2 ? steps[Math.floor(steps.length / 2)] : steps[0];
+    if (flagshipStep && existsSync(join(args.stepsDir, flagshipStep.filename))) {
+      copyFileSync(join(args.stepsDir, flagshipStep.filename), thumbnailPath);
+    } else {
+      await args.page.setViewportSize({ width: 1920, height: 1080 });
+      await args.page.screenshot({ path: thumbnailPath, fullPage: false });
+    }
+
     if (!meta.skipGeometry) {
       await oracle.auditGeometry(args.page, args.stepsDir, "final");
     }
@@ -616,38 +713,79 @@ function createSessionHandle(args: {
     const video = args.page.video();
     await args.context.close();
 
-    const finalVideoPath = join(args.outDir, "demo.webm");
+    // Remove legacy .webm if present from prior Mandat 40 run
+    rmSync(join(args.outDir, "demo.webm"), { force: true });
+
+    const finalVideoPath = join(args.outDir, "demo.mp4");
+    let videoProbe: VideoProbeRecord | null = null;
     if (video) {
       const rawPath = await video.path();
-      const ffmpeg = findPlaywrightFfmpeg();
-      if (meta.trimStartSeconds && meta.trimStartSeconds > 0.3 && ffmpeg) {
-        try {
-          execFileSync(
-            ffmpeg,
-            [
-              "-y",
-              "-ss",
-              meta.trimStartSeconds.toFixed(2),
-              "-i",
-              rawPath,
-              "-c:v",
-              "libvpx-vp9",
-              "-b:v",
-              "1500k",
-              "-deadline",
-              "realtime",
-              finalVideoPath,
-            ],
-            { stdio: "pipe", timeout: 90_000 },
-          );
-        } catch {
-          copyFileSync(rawPath, finalVideoPath);
-        }
-      } else {
-        copyFileSync(rawPath, finalVideoPath);
-      }
+      const ffmpeg = findFfmpeg();
+      const trimSec = meta.trimStartSeconds && meta.trimStartSeconds > 0.3 ? meta.trimStartSeconds : 0;
+      const ffmpegArgs = [
+        "-y",
+        ...(trimSec > 0 ? ["-ss", trimSec.toFixed(2)] : []),
+        "-i",
+        rawPath,
+        "-vf",
+        "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2",
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "high",
+        "-level",
+        "4.1",
+        "-preset",
+        "slow",
+        "-crf",
+        "18",
+        "-pix_fmt",
+        "yuv420p",
+        "-r",
+        "30",
+        "-movflags",
+        "+faststart",
+        finalVideoPath,
+      ];
+      execFileSync(ffmpeg, ffmpegArgs, { stdio: "pipe", timeout: 180_000 });
+      videoProbe = probeVideoMp4(finalVideoPath);
     }
     rmSync(args.rawVideoDir, { recursive: true, force: true });
+
+    // Generate YouTube chapters.txt with exact monotonic timestamps adjusted by trim offset
+    const trimOffset = meta.trimStartSeconds && meta.trimStartSeconds > 0.3 ? meta.trimStartSeconds : 0;
+    const chapterLines: string[] = [`00:00 Ouverture — ${meta.title}`];
+    let lastSec = 0;
+    for (const s of steps) {
+      const rawSec = typeof s.elapsedSec === "number" ? Math.max(0, s.elapsedSec - trimOffset) : lastSec + 5;
+      const adjusted = Math.max(lastSec + 1, Math.floor(rawSec));
+      lastSec = adjusted;
+      chapterLines.push(`${formatChapterTimestamp(adjusted)} ${s.title}`);
+    }
+    writeFileSync(join(args.outDir, "chapters.txt"), `${chapterLines.join("\n")}\n`, "utf8");
+
+    const verdict = oracle.finalize(args.outDir, args.slug, videoProbe);
+
+    // Generate YouTube description kit (zero secret)
+    const ytLines = [
+      `# ${meta.title}`,
+      "",
+      meta.promise,
+      "",
+      `Mode démontré : ${meta.deploymentMode}`,
+      `Qualité : Full HD 1920×1080 · 30 fps · H.264 High (CRF 18, yuv420p, +faststart)${videoProbe ? ` · Durée : ${videoProbe.duration_sec.toFixed(1)} s` : ""}`,
+      "",
+      "## Chapitres",
+      ...chapterLines,
+      "",
+      "## Points démontrés (Zéro Mock · Zéro Triche)",
+      ...meta.highlights.map((h) => `- ${h}`),
+      "",
+      "## Vérification Quadruple-Oracle",
+      `- Verdict : ${verdict.pass ? "PASS" : "FAIL"} (0 erreur console, 0 violation CSP, 0 secret)`,
+      "",
+    ];
+    writeFileSync(join(args.outDir, "youtube-description.md"), ytLines.join("\n"), "utf8");
 
     const lines: string[] = [
       `# ${meta.title}`,
@@ -656,11 +794,13 @@ function createSessionHandle(args: {
       `- **Promesse cliente** : ${meta.promise}`,
       `- **Mode de déploiement** : ${meta.deploymentMode}`,
       `- **Cible réelle** : \`${meta.targetUrl}\``,
-      `- **Vidéo** : [demo.webm](./demo.webm) (\`1440×900\`, vitesse humaine \`slowMo: 550ms\`, déjà connecté — zéro écran de login)`,
+      `- **Vidéo YouTube 1080p** : [demo.mp4](./demo.mp4) (\`1920×1080\`, H.264 High CRF 18, 30 fps, \`yuv420p\`, \`+faststart\`, vitesse humaine \`slowMo: 600ms\`, déjà connecté — zéro écran de login)`,
+      `- **Kit YouTube** : [thumbnail.png](./thumbnail.png) · [chapters.txt](./chapters.txt) · [youtube-description.md](./youtube-description.md)`,
       `- **Date d’enregistrement** : \`${new Date().toISOString()}\``,
       `- **Watchdog sécurité** : \`0\` erreur JS, \`0\` violation CSP \`style-src 'self'\`, \`localStorage === 0 && sessionStorage === 0\`, \`0\` secret`,
+      `- **Commande de rejeu** : \`cd front && npx playwright test --config=playwright.demos.config.ts e2e/demos/${args.slug}.spec.ts\``,
       "",
-      "## Points démontrés",
+      "## Points démontrés (Zéro Mock · Zéro Triche)",
       ...meta.highlights.map((h) => `- ${h}`),
       "",
       "## Étapes illustrées",
@@ -670,11 +810,10 @@ function createSessionHandle(args: {
       ),
       "",
     ];
-    const verdict = oracle.finalize(args.outDir, args.slug);
     lines.push(...verdict.summary);
     writeFileSync(join(args.outDir, "summary.md"), lines.join("\n"), "utf8");
     if (!verdict.pass) {
-      throw new Error(`Triple-Oracle FAIL for ${args.slug} — see ${join(args.outDir, "backend-probes.json")}`);
+      throw new Error(`Quadruple-Oracle FAIL for ${args.slug} — see ${join(args.outDir, "backend-probes.json")}`);
     }
   };
 

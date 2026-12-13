@@ -302,12 +302,19 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & 
         (v) => v.stats.activePods === 1 && v.stats.jobsCreated === 2 && v.row.resume_operation_id === op2Id,
       );
 
-      // Retour sur Sessions -> voir Pod 2 en RESUMING, puis clôturer proprement
+      // Retour sur Sessions -> voir Pod 2 en RESUMING (étape 4/6 fluide avec barre de progression), puis clôturer proprement
       await page.getByTestId("nav-sessions").click();
-      await expect(
-        page.locator('[data-testid="ephemeral-sandbox-card"][data-sandbox-status="RESUMING"]').first(),
-      ).toBeVisible({ timeout: 15_000 });
-      await demo.pause(1000);
+      const resumingCard = page
+        .locator('[data-testid="ephemeral-sandbox-card"][data-sandbox-status="RESUMING"]')
+        .first();
+      await expect(resumingCard).toBeVisible({ timeout: 15_000 });
+      await expect(resumingCard.getByTestId("ephemeral-lifecycle-stepper")).toContainText(/Étape 4 \/ 6/i);
+      await demo.pause(1500);
+      await demo.captureStep(
+        "ephemeral-sirh-resuming-pod2",
+        "Reprise Pod 2 neuf (Étape 4 / 6 · progression fluide)",
+        "Après approbation humaine, la mission RH SIRH passe visiblement à l’étape 4/6 (Reprise Pod 2) sur un nouveau Pod vierge distinct du Pod 1 détruit.",
+      );
 
       const removeRes = await aifm.apiJson<{ state: string }>(
         `/api/v1/installations/${inst}/mission-operations/${op2Id}/remove`,
