@@ -278,6 +278,12 @@ test("EphemeralSandboxesPanel et ephemeral-sandboxes-model respectent le contrat
   assert.equal(parsed.enabled, true);
   assert.equal(parsed.items.length, 1);
   assert.equal(parsed.items[0].residual_pods, 0);
+  const destroyed = { ...parsed.items[0], display_status: "DESTROYED", raw_state: "cancelled", terminal: true };
+  assert.equal(model.parseEphemeralSandboxView(destroyed).display_status, "DESTROYED");
+  for (const change of [{ resources_absent: false }, { cleanup_confirmed: false }, { residual_pods: 1 }]) {
+    assert.throws(() => model.parseEphemeralSandboxView({ ...destroyed, ...change }));
+    assert.equal(model.parseEphemeralSandboxView({ ...destroyed, ...change, display_status: "DESTROYING" }).display_status, "DESTROYING");
+  }
   assert.equal(
     model.humanEphemeralWorkflowTitle("aifm-rh-sirh-cdr", "fr"),
     "Workflow RH SIRH — Traitement pièces CDR",

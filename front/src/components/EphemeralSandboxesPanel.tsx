@@ -121,9 +121,19 @@ export function EphemeralSandboxesPanel({
     });
   }, [filter, items]);
 
-  if (!readFailed && (!data || !data.enabled)) {
-    return null;
+  if (readFailed) {
+    return (
+      <div role="alert" data-testid="ephemeral-sandboxes-error"
+        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--rose-border)] bg-[var(--rose-bg)]/60 px-4 py-3 text-xs text-[var(--rose-ink)]"
+      >
+        <span>{locale === "fr" ? "Impossible de lire les sandboxes éphémères." : "Could not load ephemeral sandboxes."}</span>
+        <Button size="sm" variant="secondary" onClick={onRefresh}>
+          {locale === "fr" ? "Réessayer" : "Retry"}
+        </Button>
+      </div>
+    );
   }
+  if (!data?.enabled) return null;
 
   const activeCount = data?.active_count ?? 0;
   const awaitingCount = data?.awaiting_approval_count ?? 0;
@@ -140,8 +150,8 @@ export function EphemeralSandboxesPanel({
         }
         subtitle={
           locale === "fr"
-            ? "Cycle de vie temps réel des missions isolées (réseau coupé par défaut, zéro secret, rootfs lecture seule) et preuve de destruction complète."
-            : "Real-time lifecycle of isolated missions (default-deny egress, zero-secret relay, read-only rootfs) with verified destruction proofs."
+            ? "Profil déclaré par le service. Les badges décrivent la configuration. Leur application sur le pod reste à vérifier."
+            : "Declared profile from the service. Badges describe the configuration. Enforcement on the pod requires separate verification."
         }
         icon={<ShieldCheck className="h-4 w-4" />}
         action={
@@ -159,24 +169,13 @@ export function EphemeralSandboxesPanel({
       />
 
       <div className="px-5 pb-5 space-y-4">
-        {readFailed ? (
-          <div
-            role="alert"
-            data-testid="ephemeral-sandboxes-error"
-            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--rose-border)] bg-[var(--rose-bg)]/60 px-4 py-3 text-xs text-[var(--rose-ink)]"
-          >
-            <span>
-              {locale === "fr"
-                ? "Impossible de lire l’état des sandboxes éphémères."
-                : "Could not load ephemeral sandboxes."}
-            </span>
-            <Button size="sm" variant="secondary" onClick={onRefresh}>
-              {locale === "fr" ? "Réessayer" : "Retry"}
-            </Button>
-          </div>
-        ) : null}
-
-        {/* 4 compact KPI tiles — zero 3/4 empty blocks */}
+        {items.length >= 100 && (
+          <p role="status" className="text-xs text-[var(--ink-secondary)]">
+            {locale === "fr"
+              ? "Les compteurs et les filtres couvrent les 100 dernières opérations. Des opérations plus anciennes peuvent exister."
+              : "Counts and filters cover the latest 100 operations. Older operations may exist."}
+          </p>
+        )}
         <div
           className="grid grid-cols-2 lg:grid-cols-4 gap-3"
           data-testid="ephemeral-sandboxes-kpis"
@@ -220,7 +219,7 @@ export function EphemeralSandboxesPanel({
             )}
           >
             <p className="text-[11px] font-medium text-[var(--ink-secondary)]">
-              {locale === "fr" ? "Pods / conteneurs résiduels" : "Residual pods / containers"}
+              {locale === "fr" ? "Opérations sans absence confirmée" : "Operations awaiting proof of absence"}
             </p>
             <div className="mt-1 flex items-center gap-2">
               <span
@@ -232,11 +231,6 @@ export function EphemeralSandboxesPanel({
               >
                 {residualTotal}
               </span>
-              {residualTotal === 0 ? (
-                <Badge tone="emerald">
-                  {locale === "fr" ? "Zéro résidu" : "Zero residual"}
-                </Badge>
-              ) : null}
             </div>
           </div>
         </div>
@@ -278,8 +272,8 @@ export function EphemeralSandboxesPanel({
           >
             {items.length === 0
               ? locale === "fr"
-                ? "Aucune mission éphémère lancée pour l’instant. Dès qu’un workflow s’exécute, son confinement et sa preuve de destruction apparaissent ici en direct."
-                : "No ephemeral mission launched yet. As soon as a workflow runs, its isolation proofs and destruction confirmation appear here live."
+                ? "Aucune mission éphémère lancée pour l’instant. Le profil déclaré et le suivi de la destruction apparaîtront ici."
+                : "No ephemeral mission launched yet. The declared profile and cleanup status will appear here."
               : locale === "fr"
                 ? "Aucune sandbox ne correspond à ce filtre."
                 : "No sandbox matches this filter."}
@@ -354,33 +348,37 @@ export function EphemeralSandboxesPanel({
                     })}
                   </ol>
 
-                  {/* Visual Isolation Proof Badges */}
+                  {/* Declared isolation settings */}
                   <div className="flex flex-wrap gap-1.5" data-testid="ephemeral-isolation-badges">
-                    <span className="inline-flex items-center gap-1 rounded-lg border border-[var(--emerald-border)] bg-[var(--emerald-bg)]/60 px-2 py-0.5 text-[11px] font-medium text-[var(--emerald-ink)]">
+                    <span className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)]">
                       <ShieldOff className="h-3 w-3 shrink-0" aria-hidden="true" />
                       {sb.isolation.egress_blocked
                         ? locale === "fr"
-                          ? "Egress bloqué · 0 Internet"
-                          : "Egress blocked · 0 Internet"
+                          ? "Egress bloqué par défaut"
+                          : "Default-deny egress"
                         : locale === "fr"
-                          ? "Egress filtré"
-                          : "Egress filtered"}
+                          ? "Politique réseau non confirmée"
+                          : "Network policy unconfirmed"}
                     </span>
-                    <span className="inline-flex items-center gap-1 rounded-lg border border-[var(--emerald-border)] bg-[var(--emerald-bg)]/60 px-2 py-0.5 text-[11px] font-medium text-[var(--emerald-ink)]">
+                    <span className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)]">
                       <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
-                      {locale === "fr" ? "Zéro secret (relais IA)" : "Zero-Secret (AI relay)"}
+                      {sb.isolation.zero_secret_c14_relay
+                        ? locale === "fr" ? "Zéro secret (relais IA)" : "Zero-secret (AI relay)"
+                        : locale === "fr" ? "Relais non confirmé" : "Relay unconfirmed"}
                     </span>
                     <span className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)]">
                       <ShieldCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
-                      {locale === "fr" ? "Non-root · Rootfs lecture seule" : "Non-root · Read-only rootfs"}
+                      {sb.isolation.non_root_readonly_rootfs
+                        ? locale === "fr" ? "Non-root · Rootfs lecture seule" : "Non-root · Read-only rootfs"
+                        : locale === "fr" ? "Restrictions système non confirmées" : "System restrictions unconfirmed"}
                     </span>
                     <span className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)]">
                       <Cpu className="h-3 w-3 shrink-0" aria-hidden="true" />
                       {sb.isolation.runtime_class
                         ? `Runtime ${sb.isolation.runtime_class}`
                         : locale === "fr"
-                          ? "Confinement K8s restreint"
-                          : "Restricted K8s sandbox"}
+                          ? "Runtime non renseigné"
+                          : "Runtime unspecified"}
                     </span>
                     {isDestroyed ? (
                       <span
@@ -516,8 +514,8 @@ export function EphemeralSandboxesPanel({
           inspectTarget
             ? `${statusLabel(inspectTarget.display_status, locale)} · ${
                 locale === "fr"
-                  ? `${inspectTarget.residual_pods} pod résiduel`
-                  : `${inspectTarget.residual_pods} residual pod`
+                  ? inspectTarget.resources_absent ? "Absence confirmée" : "Absence à confirmer"
+                  : inspectTarget.resources_absent ? "Absence confirmed" : "Absence unconfirmed"
               }`
             : undefined
         }
@@ -533,8 +531,8 @@ export function EphemeralSandboxesPanel({
                   inspectTarget.revocation_reason ||
                   inspectTarget.terminal_reason ||
                   (locale === "fr"
-                    ? `Egress bloqué · Zéro secret · Non-root lecture seule · ${inspectTarget.residual_pods} pod résiduel`
-                    : `Egress blocked · Zero-secret · Non-root read-only · ${inspectTarget.residual_pods} residual pod`),
+                    ? "Aucun motif transmis par le service."
+                    : "The service supplied no reason."),
                 timestampIso: new Date(inspectTarget.observed_at * 1000).toISOString(),
                 primaryRefId: inspectTarget.operation_id,
               }
@@ -547,7 +545,7 @@ export function EphemeralSandboxesPanel({
                 { label: "Mission ID", value: inspectTarget.mission_id },
                 { label: "Raw State", value: inspectTarget.raw_state },
                 { label: "Cluster / Namespace", value: `${inspectTarget.isolation.cluster_id} / ${inspectTarget.isolation.namespace}` },
-                { label: "RuntimeClass", value: inspectTarget.isolation.runtime_class ?? "restricted-default" },
+                { label: "RuntimeClass", value: inspectTarget.isolation.runtime_class ?? (locale === "fr" ? "Non renseignée" : "Unspecified") },
                 { label: "Cleanup Confirmed", value: String(inspectTarget.cleanup_confirmed) },
                 { label: "Resources Absent", value: String(inspectTarget.resources_absent) },
                 ...(inspectTarget.pod_uid ? [{ label: "Pod UID", value: inspectTarget.pod_uid }] : []),

@@ -38,6 +38,34 @@ All Mode 2 routes require `AifmAuthenticated` (Bearer + pinned mTLS identity whe
 | `POST /persistent-workspaces/{workspace_id}/kill` | `mission_operator` | `200` | Live Kill-Switch: revoke all UI sessions, cut WS/SSE, destroy workload. Volume deleted ONLY if `remove_volume: true`. |
 | `DELETE /persistent-workspaces/{workspace_id}` | `mission_operator` | `200` | Alias of `/kill` (optional JSON body `{ "remove_volume": true, "reason": "..." }`). |
 
+Start and resume recheck the workspace deadline inside the final write transaction. At or after expiry the service returns `409` and requests cleanup without deleting the volume. It does not publish `RUNNING` or advance the generation. Cleanup still requires runtime confirmation.
+
+Le démarrage et la reprise revérifient l’échéance dans la transaction finale. Dès l’expiration, le service renvoie `409` et demande le nettoyage en conservant le volume. Il ne publie pas `RUNNING` et ne change pas la génération. Le moteur doit encore confirmer le nettoyage.
+
+Overlapping checkpoints retain separate archives. The summary selects the newest capture time, breaking ties by the durable audit sequence. A slow earlier capture cannot move the workspace timestamp backwards.
+
+Les captures concurrentes conservent des archives distinctes. Le résumé retient la date de capture la plus récente, puis la séquence d’audit durable en cas d’égalité. Une capture antérieure terminée en retard ne fait pas reculer l’horodatage de l’espace.
+
+HTTP, SSE and WebSocket forwarding share the session deadline and revocation signal. At cutoff the proxy stops reading its response queue, including data still buffered for a slow reader. Bytes already handed to the transport cannot be recalled.
+
+Le proxy HTTP, SSE et WebSocket applique l’échéance et le signal de révocation de la session. À la coupure, il cesse de lire sa file de réponses, y compris les données encore en attente pour un lecteur lent. Les octets déjà remis au transport ne peuvent pas être rappelés.
+
+Pause and start (including resume) share a per-workspace reservation on the service instance. While one is running, a competing operation returns `409` before runtime I/O. Other workspaces and emergency kill remain independent.
+
+La pause et le démarrage (reprise comprise) partagent une réservation par espace sur l’instance de service. Si une opération est en cours, sa concurrente renvoie `409` avant tout appel au moteur. Les autres espaces et l’arrêt d’urgence restent indépendants.
+
+Once a kill request is recorded, both a fresh start and completion of an in-flight start return `409` while destruction is pending. A failed kill can be retried.
+
+Dès l’enregistrement d’une demande d’arrêt définitif, tout nouveau démarrage et toute finalisation d’un démarrage en cours renvoient `409` pendant la destruction. L’arrêt peut être retenté en cas d’échec.
+
+Pause and kill require a successful backend response before recording `PAUSED` or `KILLED`. An unavailable backend returns `503` even when keeping the volume. Access already revoked by the kill request stays revoked.
+
+La pause et l’arrêt exigent une réponse positive du moteur avant d’enregistrer `PAUSED` ou `KILLED`. Un moteur indisponible entraîne un `503`, même si le volume est conservé. Les accès déjà révoqués par la demande d’arrêt restent révoqués.
+
+Retrying a confirmed stop preserves its timestamp, reason and generation. Each retry remains audited and can still request volume removal.
+
+La répétition d’un arrêt confirmé conserve son horodatage, son motif et sa génération. Chaque nouvelle demande reste auditée et peut encore demander la suppression du volume.
+
 ### Create Request (`aifm.persistent-workspace.v1`)
 
 This Kubernetes example gives the target service addresses. AI-Guard forwards `relay_url` unchanged as `UNLEASH_C14_RELAY_URL`. AIFM and Unleash must agree on how to build `POST /engine/v1/workspaces/unleash/{workspace_id}/c14-relay` and supply the caller identity. The separate C12 worker-mission route uses a different contract.
@@ -120,3 +148,7 @@ Where `key` is the 32-byte key mounted read-only (`0400`) at `/run/secrets/ui-pr
 - `GET /api/v1/human/persistent-workspaces` — returns workspaces scoped to the authenticated human's tenant (filtered to `owner_principal_id` in personal mode; full tenant in `Administration` mode; empty list when Mode 2 is inactive).
 - `POST /api/v1/human/persistent-workspaces/{workspace_id}/pause` — pauses a running workspace (requires `StopSession` or `Administration`, re-verifies active context before mutating).
 - `POST /api/v1/human/persistent-workspaces/{workspace_id}/kill` — activates live Kill-Switch (revokes UI sessions/WebSockets and destroys container/Pod).
+
+The dashboard confirms an emergency stop only when the receipt identifies the requested workspace, reports `KILLED` and matches the volume removal choice. A conflicting receipt leaves the outcome unconfirmed.
+
+Le tableau de bord confirme un arrêt d’urgence uniquement si le reçu désigne l’espace demandé, indique `KILLED` et respecte le choix de suppression du volume. Un reçu contradictoire laisse le résultat incertain.

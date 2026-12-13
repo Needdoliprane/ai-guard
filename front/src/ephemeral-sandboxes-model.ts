@@ -121,6 +121,8 @@ export function parseEphemeralSandboxView(value: unknown): EphemeralSandboxViewV
     typeof value.terminal !== "boolean" ||
     typeof value.cleanup_confirmed !== "boolean" ||
     typeof value.resources_absent !== "boolean" ||
+    (value.display_status === "DESTROYED" &&
+      (!value.cleanup_confirmed || !value.resources_absent || value.residual_pods !== 0)) ||
     typeof value.quota_held !== "boolean" ||
     typeof value.created_at !== "number" ||
     typeof value.observed_at !== "number" ||

@@ -4,6 +4,8 @@ Le produit demandé est complet, local-first et cloud, dans l'architecture valid
 
 ## Sources courantes
 
+13 décembre 2026 · [Mandat 38](../HANDOFF.md), branche privée rebasée sur `bf686860`. Contrôles unitaires des reçus, du cycle de vie des workspaces, des états du panneau éphémère et de la fin des flux du proxy. Les essais sur moteurs et navigateurs réels, l’acceptation et l’intégration relèvent de Neon. Tampon V1 non accordé.
+
 | Information | Source faisant autorité |
 |---|---|
 | Mandat, qualité produit et règles communes | [AGENTS.md](../AGENTS.md), [PROMPT_PRODUCTION.md](../PROMPT_PRODUCTION.md), [HANDOFF.md](../HANDOFF.md) |
