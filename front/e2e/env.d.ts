@@ -43,6 +43,7 @@ declare module "node:crypto" {
 declare module "node:fs" {
   export function chmodSync(path: string, mode: number): void;
   export function copyFileSync(src: string, dest: string): void;
+  export function statSync(path: string): { size: number };
   export function cpSync(src: string, dest: string, options?: { recursive?: boolean }): void;
   export function existsSync(path: string): boolean;
   export function mkdirSync(path: string, options?: { recursive?: boolean; mode?: number }): void;

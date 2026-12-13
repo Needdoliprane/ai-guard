@@ -292,7 +292,11 @@ test.describe("Demo 13 — Résilience : concurrence, double-clics, F5, Back/For
 
       await page.getByTestId("ps-open-wizard-btn").click();
       await page.getByTestId("ps-wizard-next-btn").click();
-      await page.getByTestId("ps-wizard-launch-btn").dblclick();
+      // True rapid double-click (0ms apart, immune to slowMo 600ms accidentally hitting step-3 "Close")
+      await page.getByTestId("ps-wizard-launch-btn").evaluate((el) => {
+        (el as HTMLButtonElement).click();
+        (el as HTMLButtonElement).click();
+      });
       await expect(page.getByTestId("ps-wizard-step-3")).toBeVisible({ timeout: 30_000 });
       await page.keyboard.press("Escape");
       await oracle.probe(

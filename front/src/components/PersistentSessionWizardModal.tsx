@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, CheckCircle2, Cpu, GlobeLock, Lock, Play, ShieldCheck } from "lucide-react";
 import type { HumanApiClient } from "../human-api.ts";
 import type { HumanCapabilitiesV1 } from "../capabilities-model.ts";
@@ -83,11 +83,13 @@ export function PersistentSessionWizardModal({
   const [cpuMillis, setCpuMillis] = useState("1000");
   const [pidsLimit, setPidsLimit] = useState("128");
   const [launching, setLaunching] = useState(false);
+  const launchingRef = useRef(false);
   const [created, setCreated] = useState<PersistentSessionRecordV1 | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    launchingRef.current = false;
     setStep(1);
     setCreated(null);
     setError(null);
@@ -96,7 +98,8 @@ export function PersistentSessionWizardModal({
   }, [imageOptions, open, providerOptions]);
 
   const handleLaunch = async () => {
-    if (launching || !imageRef.trim()) return;
+    if (launchingRef.current || launching || !imageRef.trim()) return;
+    launchingRef.current = true;
     setLaunching(true);
     setError(null);
     try {
@@ -127,6 +130,7 @@ export function PersistentSessionWizardModal({
       setError(msg);
       toast.error(msg);
     } finally {
+      launchingRef.current = false;
       setLaunching(false);
     }
   };

@@ -317,36 +317,90 @@ export function EphemeralSandboxesPanel({
                     </div>
                   </div>
 
-                  {/* 6-stage visual lifecycle stepper */}
-                  <ol
-                    className="grid grid-cols-6 gap-1"
-                    aria-label={locale === "fr" ? "Progression du cycle de vie" : "Lifecycle progress"}
-                  >
-                    {EPHEMERAL_SANDBOX_STAGES.map((stage, idx) => {
-                      const reached = idx <= stageIdx;
-                      const current = idx === stageIdx;
-                      return (
-                        <li
-                          key={stage}
-                          className={cn(
-                            "rounded-md px-1.5 py-1 text-center text-[10px] font-medium border truncate",
-                            current && isDestroyed
-                              ? "border-[var(--emerald-border)] bg-[var(--emerald-bg)] text-[var(--emerald-ink)]"
-                              : current && isAwaiting
-                                ? "border-[var(--amber-border)] bg-[var(--amber-bg)] text-[var(--amber-ink)]"
-                                : current
-                                  ? "border-[var(--indigo-border)] bg-[var(--indigo-bg)] text-[var(--indigo-ink)]"
-                                  : reached
-                                    ? "border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
-                                    : "border-transparent bg-[var(--bg)]/40 text-[var(--ink-muted)]",
-                          )}
-                          title={statusLabel(stage, locale)}
-                        >
-                          {stageShortLabel(stage, locale)}
-                        </li>
-                      );
-                    })}
-                  </ol>
+                  {/* 6-stage visual lifecycle stepper with smooth animated progression */}
+                  <div className="space-y-1.5" data-testid="ephemeral-lifecycle-stepper">
+                    <div className="flex items-center justify-between text-[10px] font-medium text-[var(--ink-secondary)]">
+                      <span>
+                        {locale === "fr"
+                          ? `Étape ${Math.max(1, stageIdx + 1)} / ${EPHEMERAL_SANDBOX_STAGES.length} · ${statusLabel(sb.display_status, locale)}`
+                          : `Step ${Math.max(1, stageIdx + 1)} / ${EPHEMERAL_SANDBOX_STAGES.length} · ${statusLabel(sb.display_status, locale)}`}
+                      </span>
+                      <span className="tabular-nums">
+                        {Math.round(((Math.max(0, stageIdx) + 1) / EPHEMERAL_SANDBOX_STAGES.length) * 100)}%
+                      </span>
+                    </div>
+                    <div
+                      className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg)] border border-[var(--border)]/60"
+                      role="progressbar"
+                      aria-valuenow={Math.max(1, stageIdx + 1)}
+                      aria-valuemin={1}
+                      aria-valuemax={EPHEMERAL_SANDBOX_STAGES.length}
+                      aria-label={locale === "fr" ? "Progression du cycle de vie" : "Lifecycle progress"}
+                    >
+                      <div
+                        className={cn(
+                          "h-full rounded-full transition-all duration-500 ease-out",
+                          isDestroyed
+                            ? "bg-[var(--emerald-ink)]"
+                            : isAwaiting
+                              ? "bg-[var(--amber-ink)]"
+                              : sb.display_status === "DESTROYING"
+                                ? "bg-[var(--rose-ink)]"
+                                : "bg-[var(--indigo-ink)]",
+                          stageIdx <= 0
+                            ? "w-1/6"
+                            : stageIdx === 1
+                              ? "w-2/6"
+                              : stageIdx === 2
+                                ? "w-3/6"
+                                : stageIdx === 3
+                                  ? "w-4/6"
+                                  : stageIdx === 4
+                                    ? "w-5/6"
+                                    : "w-full",
+                        )}
+                      />
+                    </div>
+                    <ol
+                      className="grid grid-cols-6 gap-1"
+                      aria-label={locale === "fr" ? "Étapes du cycle de vie" : "Lifecycle stages"}
+                    >
+                      {EPHEMERAL_SANDBOX_STAGES.map((stage, idx) => {
+                        const reached = idx <= stageIdx;
+                        const current = idx === stageIdx;
+                        return (
+                          <li
+                            key={stage}
+                            data-stage={stage}
+                            data-stage-state={current ? "current" : reached ? "completed" : "pending"}
+                            className={cn(
+                              "flex items-center justify-center gap-1 rounded-md px-1.5 py-1 text-center text-[10px] font-medium border truncate transition-all duration-300",
+                              current && isDestroyed
+                                ? "border-[var(--emerald-border)] bg-[var(--emerald-bg)] text-[var(--emerald-ink)] ring-1 ring-[var(--emerald-border)]"
+                                : current && isAwaiting
+                                  ? "border-[var(--amber-border)] bg-[var(--amber-bg)] text-[var(--amber-ink)] ring-1 ring-[var(--amber-border)]"
+                                  : current && sb.display_status === "DESTROYING"
+                                    ? "border-[var(--rose-border)] bg-[var(--rose-bg)] text-[var(--rose-ink)] ring-1 ring-[var(--rose-border)]"
+                                    : current
+                                      ? "border-[var(--indigo-border)] bg-[var(--indigo-bg)] text-[var(--indigo-ink)] ring-1 ring-[var(--indigo-border)]"
+                                      : reached
+                                        ? "border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]"
+                                        : "border-transparent bg-[var(--bg)]/40 text-[var(--ink-muted)]",
+                            )}
+                            title={statusLabel(stage, locale)}
+                          >
+                            {current && !isDestroyed && (
+                              <span
+                                className="h-1.5 w-1.5 shrink-0 rounded-full bg-current animate-pulse"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span className="truncate">{stageShortLabel(stage, locale)}</span>
+                          </li>
+                        );
+                      })}
+                    </ol>
+                  </div>
 
                   {/* Declared isolation settings */}
                   <div className="flex flex-wrap gap-1.5" data-testid="ephemeral-isolation-badges">

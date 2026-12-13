@@ -532,8 +532,10 @@ export function EgressPolicyWizardModal({
     return { added, kept, removed };
   }, [currentActivePolicy, effectiveDestinations]);
 
+  const committingRef = useRef(false);
   const handleCommit = async () => {
-    if (committing) return;
+    if (committingRef.current || committing) return;
+    committingRef.current = true;
     const selector: EgressPolicySelectorV1 =
       targetScope === "tenant" ? { kind: "tenant" } : { kind: "session", session_id: sessionId.trim() };
 
@@ -626,6 +628,7 @@ export function EgressPolicyWizardModal({
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("unavailable"));
     } finally {
+      committingRef.current = false;
       setCommitting(false);
     }
   };

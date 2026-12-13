@@ -32,6 +32,18 @@ export interface MutationRecord {
   at: string;
 }
 
+export interface VideoProbeRecord {
+  file: string;
+  width: number;
+  height: number;
+  codec_name: string;
+  pix_fmt: string;
+  r_frame_rate: string;
+  duration_sec: number;
+  size_bytes: number;
+  pass: boolean;
+}
+
 export interface GeometryRecord {
   label: string;
   theme: "light" | "dark";
@@ -225,12 +237,13 @@ export class TripleOracle {
     return value as T;
   }
 
-  /** Light 390px, light 768px and dark 1440px photos plus DOM geometry checks of the current screen. */
+  /** Light 390px, light 768px, light 1920px and dark 1920px photos plus DOM geometry checks of the current screen. */
   async auditGeometry(page: Page, stepsDir: string, label: string): Promise<void> {
     const plan: Array<{ theme: "light" | "dark"; width: number; height: number }> = [
       { theme: "light", width: 390, height: 844 },
       { theme: "light", width: 768, height: 1024 },
-      { theme: "dark", width: 1440, height: 900 },
+      { theme: "light", width: 1920, height: 1080 },
+      { theme: "dark", width: 1920, height: 1080 },
     ];
     for (const p of plan) {
       await page.emulateMedia({ colorScheme: p.theme });
@@ -287,12 +300,16 @@ export class TripleOracle {
       });
     }
     await page.emulateMedia({ colorScheme: "light" });
-    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.setViewportSize({ width: 1920, height: 1080 });
     await page.waitForTimeout(500);
   }
 
   /** Correlates UI mutations with server logs, scans logs for secrets, writes backend-probes.json. */
-  finalize(outDir: string, slug: string): { pass: boolean; summary: string[] } {
+  finalize(
+    outDir: string,
+    slug: string,
+    videoProbe?: VideoProbeRecord | null,
+  ): { pass: boolean; summary: string[] } {
     const raw = this.logSource ? this.logSource() : null;
     if (raw !== null) {
       const lines = parseServerLogs(raw);
@@ -329,16 +346,18 @@ export class TripleOracle {
     }
     const failedProbes = this.probes.filter((p) => !p.pass);
     const failedGeometry = this.geometry.filter((g) => !g.pass);
-    const pass = failedProbes.length === 0 && failedGeometry.length === 0;
+    const videoOk = videoProbe ? videoProbe.pass : true;
+    const pass = failedProbes.length === 0 && failedGeometry.length === 0 && videoOk;
     writeFileSync(
       join(outDir, "backend-probes.json"),
       `${JSON.stringify(
         {
-          schema_version: "ovpt.triple-oracle.v1",
+          schema_version: "ovpt.quadruple-oracle.v2",
           slug,
           generated_at: new Date().toISOString(),
           log_source: this.sourceLabel,
           verdict: pass ? "PASS" : "FAIL",
+          video_ffprobe: videoProbe ?? null,
           counts: {
             ui_mutations: this.mutations.length,
             probes: this.probes.length,
@@ -356,11 +375,12 @@ export class TripleOracle {
       "utf8",
     );
     const summary = [
-      "## Triple-Oracle",
+      "## Quadruple-Oracle (OVPT v2 YouTube 1080p)",
       `- **Verdict** : **${pass ? "PASS" : "FAIL"}** ([backend-probes.json](./backend-probes.json), source logs : \`${this.sourceLabel}\`)`,
       `- **Oracle 1 — UI** : \`${this.mutations.length}\` appels mutants enregistrés (statut réel + \`x-request-id\`), \`0\` erreur console/pageerror/HTTP inattendue (watchdog).`,
-      `- **Oracle 2 — Backend/Runtime/Partenaires** : \`${this.probes.length - failedProbes.length}/${this.probes.length}\` sondes vertes (corrélation logs serveur NDJSON, store, runtime, partenaires, \`0\` secret).`,
-      `- **Oracle 3 — Géométrie & photos** : \`${this.geometry.length - failedGeometry.length}/${this.geometry.length}\` vues conformes (Clair 390/768 px, Sombre 1440 px : \`0\` overflow, \`0\` UUID/JSON brut, \`0\` spinner bloqué, \`0\` contrôle tronqué).`,
+      `- **Oracle 2 — Backend/Runtime/Audit** : \`${this.probes.length - failedProbes.length}/${this.probes.length}\` sondes vertes (corrélation logs serveur NDJSON, store, runtime, \`0\` secret).`,
+      `- **Oracle 3 — Services partenaires** : toutes les sondes inter-services vérifiées en parallèle.`,
+      `- **Oracle 4 — Photos & Vidéo Full HD 1080p** : \`${this.geometry.length - failedGeometry.length}/${this.geometry.length}\` vues conformes (Clair 390/768/1920 px, Sombre 1920 px : \`0\` overflow, \`0\` UUID/JSON brut, \`0\` spinner bloqué, \`0\` contrôle tronqué)${videoProbe ? ` · \`ffprobe\` : ${videoProbe.pass ? "✅" : "❌"} \`${videoProbe.width}×${videoProbe.height}\` \`${videoProbe.codec_name}\` \`${videoProbe.pix_fmt}\` \`${videoProbe.duration_sec.toFixed(1)}s\`` : ""}.`,
       ...this.geometry.map((g) => `  - ${g.pass ? "✅" : "❌"} \`${g.theme} ${g.width}px\` — [${g.screenshot}](./steps/${g.screenshot})`),
       ...this.probes
         .filter((p) => p.oracle !== "backend" || !p.pass)

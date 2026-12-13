@@ -114,25 +114,64 @@ test.describe("Palier 4 — « Config de l’Enfer » (25–30 étapes / Haute D
       await page.getByTestId("egress-open-wizard").click();
       await expect(page.getByTestId("egress-wizard-step-1")).toBeVisible();
 
-      // Load 25-host Enterprise preset in 1 click
-      await page.getByTestId("egress-preset-enterprise_25").click();
-      await demo.pause(800);
+      // Zero-Cheat: first enter 16 Enterprise hosts BY HAND in the UI (no preset shortcut!),
+      // then exercise the dedicated Bulk Import panel explicitly to test bulk parsing + 3 SSRF/RFC1918 traps -> 28 total entries!
+      const manualCoreHosts = [
+        "api.github.com",
+        "github.com",
+        "raw.githubusercontent.com",
+        "objects.githubusercontent.com",
+        "ghcr.io",
+        "registry-1.docker.io",
+        "auth.docker.io",
+        "crates.io",
+        "static.crates.io",
+        "index.crates.io",
+        "docs.rs",
+        "registry.npmjs.org",
+        "pypi.org",
+        "files.pythonhosted.org",
+        "api.openai.com",
+        "api.anthropic.com",
+      ];
+      for (const host of manualCoreHosts) {
+        await page.getByTestId("egress-wizard-host-combobox").click();
+        await page.getByTestId("egress-wizard-host-combobox-search").fill(host);
+        const opt = page.getByTestId(`egress-wizard-host-combobox-option-${host}`);
+        if (await opt.isVisible().catch(() => false)) {
+          await opt.click();
+        } else {
+          await page.getByTestId("egress-wizard-host-combobox-custom").click();
+        }
+        await page.getByTestId("egress-wizard-add-dest").click();
+      }
+      await expect(page.getByText("16 / 16")).toBeVisible({ timeout: 10_000 });
+      await demo.pause(1200);
 
-      // Open Bulk / JSON Import and inject 3 intentional SSRF/private/loopback traps -> 28 total entries!
+      // Dedicated Bulk Import feature test: add 9 additional multi-ecosystem hosts + 3 intentional SSRF/RFC1918 traps -> 28 total!
       await page.getByTestId("egress-wizard-bulk-toggle").click();
       await expect(page.getByTestId("egress-wizard-bulk-panel")).toBeVisible();
       await page.getByTestId("egress-wizard-bulk-input").fill(
         [
-          "# 3 hôtes pièges SSRF / loopback / RFC1918 injectés volontairement",
+          "# Complément test dédié Import en masse (9 hôtes légitimes + 3 pièges SSRF/RFC1918)",
+          "proxy.golang.org:443",
+          "sum.golang.org:443",
+          "repo.maven.apache.org:443",
+          "api.typesafe.ai:443",
+          "generativelanguage.googleapis.com:443",
+          "huggingface.co:443",
+          "cdn-lfs.huggingface.co:443",
+          "deb.debian.org:443",
+          "security.debian.org:443",
           "169.254.169.254:80",
           "127.0.0.1:22",
           "10.0.0.5:443",
         ].join("\n"),
       );
-      await demo.pause(800);
+      await demo.pause(1000);
       await page.getByTestId("egress-wizard-bulk-apply").click();
       await expect(page.getByText("28 / 28")).toBeVisible({ timeout: 10_000 });
-      await demo.pause(800);
+      await demo.pause(1000);
 
       // Exercise in-wizard draft search filter on 28 items (zero freeze, bounded scroll!)
       await page.getByTestId("egress-wizard-dest-filter").fill("openai");
