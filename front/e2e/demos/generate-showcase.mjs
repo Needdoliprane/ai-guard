@@ -157,6 +157,8 @@ function buildMasterShowcase(demos) {
     { slug: "17-adversarial-red-team-cross-tenant-ssrf-csrf-replay", start: 4, dur: 12, label: "Red-Team Live : isolation cross-tenant, SSRF IPv6, anti-CSWSH & rejeu", labelEn: "Live Red-Team: Cross-Tenant Isolation, IPv6 SSRF, anti-CSWSH & Replay" },
     { slug: "18-responsive-mobile-tablet-et-navigation-adaptive", start: 2, dur: 10, label: "Responsive Mobile 390px, Tablette 768px & Desktop 1080p", labelEn: "Responsive Mobile 390px, Tablet 768px & Desktop 1080p" },
     { slug: "21-full-lifecycle-zero-to-hero-enterprise-journey", start: 2, dur: 12, label: "Parcours Complet Zero-to-Hero Entreprise (Egress, Flotte, Export, Audit)", labelEn: "Full Zero-to-Hero Enterprise Journey (Egress, Fleet, Export, Audit)" },
+    { slug: "22-command-palette-keyboard-workflows-et-navigation-rapide", start: 1, dur: 9, label: "Palette de Commandes Cmd+K, Mode Sombre & Simulateur 1 Clic", labelEn: "Cmd+K Command Palette, Obsidian Dark Mode & 1-Click Simulator" },
+    { slug: "23-session-lifecycle-suspend-resume-pod2-et-quarantine", start: 2, dur: 11, label: "Mode 2 AIFM : Destruction Pod 1, Approbation & Reprise Pod 2 Vierge", labelEn: "AIFM Mode 2: Pod 1 Destruction, Approval & Fresh Pod 2 Resume" },
   ].filter((seg) => bySlug.has(seg.slug));
 
   if (reelPlan.length === 0) {
@@ -300,11 +302,133 @@ function buildMasterShowcase(demos) {
   }
 }
 
-function writeOfflineShowcaseHtml(demos, master) {
+function buildExecutiveTeaser(demos) {
+  const bySlug = new Map(demos.map((d) => [d.slug, d]));
+  const teaserPlan = [
+    { slug: "04-egress-control-and-simulator", start: 22, dur: 5, label: "Contrôle Egress Zéro-Trust & Anti-SSRF", labelEn: "Zero-Trust Egress Control & Anti-SSRF" },
+    { slug: "05-human-approval-and-jev", start: 3, dur: 5, label: "Approbation Humaine & Arbitrage Jev", labelEn: "Human Approval & Jev Arbitration" },
+    { slug: "06-live-kill-switch-and-revocation", start: 4, dur: 5, label: "Kill-Switch Instantané SSE", labelEn: "Instant SSE Kill-Switch" },
+    { slug: "12-interconnexion-aifm-mode2-ephemere-et-persistant", start: 18, dur: 5, label: "Sandboxes Éphémères 0 Pod Résiduel", labelEn: "Ephemeral Sandboxes — 0 Residual Pod" },
+    { slug: "22-command-palette-keyboard-workflows-et-navigation-rapide", start: 1, dur: 5, label: "UX Clavier Cmd+K & Mode Sombre Obsidian", labelEn: "Cmd+K Keyboard UX & Obsidian Dark Mode" },
+    { slug: "17-adversarial-red-team-cross-tenant-ssrf-csrf-replay", start: 4, dur: 5, label: "Défense Red-Team & Audit Ed25519", labelEn: "Red-Team Defense & Ed25519 Audit" },
+  ].filter((seg) => bySlug.has(seg.slug));
+
+  if (teaserPlan.length === 0) return null;
+
+  const ffmpeg = findBin("ffmpeg");
+  const tmpDir = join(DEMO_ROOT, ".tmp-teaser");
+  rmSync(tmpDir, { recursive: true, force: true });
+  mkdirSync(tmpDir, { recursive: true });
+
+  const clipPaths = [];
+  const chapters = [];
+  const srtBlocks = [];
+  const srtEnBlocks = [];
+  let cursor = 0;
+
+  try {
+    for (let i = 0; i < teaserPlan.length; i += 1) {
+      const seg = teaserPlan[i];
+      const demo = bySlug.get(seg.slug);
+      const src = join(DEMO_ROOT, seg.slug, "demo.mp4");
+      const maxStart = Math.max(0, demo.durationSec - seg.dur - 0.5);
+      const start = Math.min(seg.start, maxStart);
+      const dur = Math.min(seg.dur, Math.max(3, demo.durationSec - start));
+      const clipOut = join(tmpDir, `tseg-${String(i).padStart(2, "0")}.mp4`);
+
+      execFileSync(
+        ffmpeg,
+        [
+          "-y",
+          "-ss",
+          start.toFixed(2),
+          "-t",
+          dur.toFixed(2),
+          "-i",
+          src,
+          "-vf",
+          "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fade=t=in:st=0:d=0.25",
+          "-c:v",
+          "libx264",
+          "-profile:v",
+          "high",
+          "-level",
+          "4.1",
+          "-preset",
+          "medium",
+          "-crf",
+          "18",
+          "-pix_fmt",
+          "yuv420p",
+          "-r",
+          "30",
+          "-an",
+          clipOut,
+        ],
+        { stdio: "pipe", timeout: 120_000 },
+      );
+
+      const probed = ffprobe(clipOut);
+      chapters.push({ sec: cursor, ts: fmtChapter(cursor), label: seg.label, slug: seg.slug });
+      srtBlocks.push(
+        `${i + 1}\n${fmtSrt(cursor)} --> ${fmtSrt(cursor + Math.max(1.2, probed.duration - 0.1))}\n${seg.label}\n`,
+      );
+      srtEnBlocks.push(
+        `${i + 1}\n${fmtSrt(cursor)} --> ${fmtSrt(cursor + Math.max(1.2, probed.duration - 0.1))}\n${seg.labelEn}\n`,
+      );
+      cursor += probed.duration;
+      clipPaths.push(clipOut);
+    }
+
+    const concatList = join(tmpDir, "concat.txt");
+    writeFileSync(
+      concatList,
+      clipPaths.map((p) => `file '${p.replaceAll("'", "'\\''")}'`).join("\n") + "\n",
+      "utf8",
+    );
+
+    const outMp4 = join(DEMO_ROOT, "00-ai-guard-30s-teaser-1080p.mp4");
+    execFileSync(
+      ffmpeg,
+      ["-y", "-f", "concat", "-safe", "0", "-i", concatList, "-c", "copy", "-movflags", "+faststart", outMp4],
+      { stdio: "pipe", timeout: 120_000 },
+    );
+
+    const finalInfo = ffprobe(outMp4);
+    if (
+      finalInfo.width !== 1920 ||
+      finalInfo.height !== 1080 ||
+      finalInfo.codec !== "h264" ||
+      finalInfo.pixFmt !== "yuv420p"
+    ) {
+      throw new Error(`30s Teaser ffprobe gate failed: ${JSON.stringify(finalInfo)}`);
+    }
+
+    writeFileSync(
+      join(DEMO_ROOT, "00-ai-guard-30s-teaser-chapters.txt"),
+      chapters.map((c) => `${c.ts} ${c.label}`).join("\n") + "\n",
+      "utf8",
+    );
+    writeFileSync(join(DEMO_ROOT, "00-ai-guard-30s-teaser.srt"), srtBlocks.join("\n"), "utf8");
+    writeFileSync(join(DEMO_ROOT, "00-ai-guard-30s-teaser.en.srt"), srtEnBlocks.join("\n"), "utf8");
+
+    return {
+      filename: "00-ai-guard-30s-teaser-1080p.mp4",
+      durationSec: Number(finalInfo.duration.toFixed(1)),
+      sizeKb: Math.round(statSync(outMp4).size / 1024),
+      resolution: `${finalInfo.width}×${finalInfo.height}`,
+      chapters,
+    };
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function writeOfflineShowcaseHtml(demos, master, teaser) {
   const matrixPath = join(DEMO_ROOT, "functional-matrix.json");
   const matrix = existsSync(matrixPath) ? JSON.parse(readFileSync(matrixPath, "utf8")) : null;
 
-  const payload = JSON.stringify({ generatedAt: new Date().toISOString(), master, demos, matrix });
+  const payload = JSON.stringify({ generatedAt: new Date().toISOString(), master, teaser, demos, matrix });
   const totalSec = Math.round(demos.reduce((s, d) => s + d.durationSec, 0));
   const totalMb = (demos.reduce((s, d) => s + d.sizeKb, 0) / 1024).toFixed(1);
 
@@ -370,7 +494,7 @@ function writeOfflineShowcaseHtml(demos, master) {
     </div>
   </div>
   <div class="kpis">
-    <div class="kpi"><strong>${demos.length}${master ? " + 1 Reel" : ""}</strong>Vidéos 1080p H.264</div>
+    <div class="kpi"><strong>${demos.length}${master ? " + Reel" : ""}${teaser ? " + Teaser" : ""}</strong>Vidéos 1080p H.264</div>
     <div class="kpi"><strong>${totalSec} s (${totalMb} Mio)</strong>Durée cumulée</div>
     <div class="kpi"><strong>${matrix?.summary ? `${matrix.summary.oracle_probes_passed}/${matrix.summary.oracle_probes_total}` : "100 %"}</strong>Sondes backend</div>
     <div class="kpi"><strong>${matrix?.summary ? `${matrix.summary.interactive_controls_covered}/${matrix.summary.interactive_controls_total}` : "100 %"}</strong>Contrôles UI</div>
@@ -434,11 +558,12 @@ let currentFilter = "all";
 function selectItem(slug) {
   activeSlug = slug;
   const isMaster = slug === "__master__" && DATA.master;
+  const isTeaser = slug === "__teaser__" && DATA.teaser;
   const item = isMaster
     ? {
         slug: "__master__",
         title: "Master Product Showcase 2026 — Compilation 1080p",
-        promise: "Bande-annonce complète des capacités phares d'ai-guard (Egress 16 règles, GuardPort v1.1, Kill-Switch, Sandboxes Éphémères 6 étapes, Résilience, Dark/EN WCAG & Red-Team Live).",
+        promise: "Bande-annonce complète des capacités phares d'ai-guard (Egress 16 règles, GuardPort v1.1, Kill-Switch, Sandboxes Éphémères 6 étapes, Résilience, Dark/EN WCAG, Palette Cmd+K & Red-Team Live).",
         src: "./" + DATA.master.filename,
         meta: DATA.master.resolution + " · " + DATA.master.durationSec + " s · " + DATA.master.sizeKb + " Kio · H.264 High CRF 18",
         chapters: DATA.master.chapters,
@@ -451,7 +576,23 @@ function selectItem(slug) {
           { href: "./00-ai-guard-master-showcase-youtube.md", label: "Description YouTube" },
         ],
       }
-    : (() => {
+    : isTeaser
+      ? {
+          slug: "__teaser__",
+          title: "Teaser Exécutif 30s — ai-guard 1080p",
+          promise: "Format court 30 secondes prêt réseaux sociaux / keynote : Egress Zéro-Trust, Approbation Humaine, Kill-Switch SSE, Sandboxes 0 résidu, Cmd+K & Red-Team.",
+          src: "./" + DATA.teaser.filename,
+          meta: DATA.teaser.resolution + " · " + DATA.teaser.durationSec + " s · " + DATA.teaser.sizeKb + " Kio · H.264 High CRF 18",
+          chapters: DATA.teaser.chapters,
+          steps: [],
+          links: [
+            { href: "./" + DATA.teaser.filename, label: "Télécharger MP4" },
+            { href: "./00-ai-guard-30s-teaser-chapters.txt", label: "Chapitres" },
+            { href: "./00-ai-guard-30s-teaser.srt", label: "SRT FR" },
+            { href: "./00-ai-guard-30s-teaser.en.srt", label: "SRT EN" },
+          ],
+        }
+      : (() => {
         const d = DATA.demos.find((x) => x.slug === slug);
         if (!d) return null;
         return {
@@ -510,7 +651,16 @@ function renderCatalog() {
       '<img src="./12-interconnexion-aifm-mode2-ephemere-et-persistant/thumbnail.png" alt="Master Showcase" />' +
       '<div class="demo-body"><div class="demo-meta"><span class="badge ok">MASTER REEL</span><span class="badge">' + DATA.master.resolution + '</span><span class="badge">' + DATA.master.durationSec + ' s</span></div>' +
       '<h3 style="font-size:14px">00 — Master Product Showcase 2026 (Compilation 1080p)</h3>' +
-      '<div class="muted" style="font-size:12px">Synthèse prête YouTube (' + DATA.master.chapters.length + ' séquences clés + chapitres + .srt).</div></div></article>'
+      '<div class="muted" style="font-size:12px">Synthèse prête YouTube (' + DATA.master.chapters.length + ' séquences clés + chapitres + .srt FR/EN).</div></div></article>'
+    );
+  }
+  if (DATA.teaser && currentFilter === "all" && (!q || "teaser 30s executive short bande annonce".includes(q))) {
+    cards.push(
+      '<article class="demo-card ' + (activeSlug === "__teaser__" ? "selected" : "") + '" data-slug="__teaser__">' +
+      '<img src="./04-egress-control-and-simulator/thumbnail.png" alt="Executive Teaser 30s" />' +
+      '<div class="demo-body"><div class="demo-meta"><span class="badge ok">TEASER 30s</span><span class="badge">' + DATA.teaser.resolution + '</span><span class="badge">' + DATA.teaser.durationSec + ' s</span></div>' +
+      '<h3 style="font-size:14px">00b — Teaser Exécutif 30s (Format Court 1080p)</h3>' +
+      '<div class="muted" style="font-size:12px">6 temps forts de 5s prêts keynote / réseaux sociaux (+ .srt FR/EN).</div></div></article>'
     );
   }
   for (const d of DATA.demos) {
@@ -579,9 +729,10 @@ function main() {
   }
   const demos = collectDemos();
   const master = buildMasterShowcase(demos);
-  writeOfflineShowcaseHtml(demos, master);
+  const teaser = buildExecutiveTeaser(demos);
+  writeOfflineShowcaseHtml(demos, master, teaser);
   console.log(
-    `[generate-showcase] PASS — showcase.html (${demos.length} demos) + ${master ? `${master.filename} (${master.durationSec}s, ${master.sizeKb} Kio, ${master.chapters.length} chapters)` : "no master reel"}`,
+    `[generate-showcase] PASS — showcase.html (${demos.length} demos) + ${master ? `${master.filename} (${master.durationSec}s, ${master.sizeKb} Kio, ${master.chapters.length} chapters)` : "no master reel"} + ${teaser ? `${teaser.filename} (${teaser.durationSec}s, ${teaser.sizeKb} Kio, ${teaser.chapters.length} cuts)` : "no teaser"}`,
   );
 }
 

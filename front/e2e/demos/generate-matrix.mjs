@@ -212,6 +212,34 @@ function main() {
       oracles: ["UI + Red-Team Live", "Rust M52 (4/4) & M53 (8/8) + Front M52/M53", "GuardPort v1.1 + AIFM + Keycloak", "Photos 390/768/1920 + ffprobe"],
       status: "PASS",
     },
+    {
+      id: "F13",
+      feature: "Productivité Clavier Cmd+K, CRUD Egress Complet, Parcours Utilisateur Standard & Parallélisme 3 Contextes",
+      zero_cheat: true,
+      branches: {
+        B1_nominal: "22-command-palette-keyboard-workflows + 24-rbac-personal-user + 25-egress-wizard-bulk-edit-duplicate-and-revoke + 26-multi-tenant-live",
+        B2_edit_delete: "Création Egress 2 hôtes -> Duplication & édition à chaud 3 hôtes -> Inspection -> Révocation retour refus par défaut",
+        B3_validation_unicode: "Raccourci ControlOrMeta+k Clair/Sombre, fermeture Échap, simulateur 1 clic, déconnexion zéro-résidu stockage",
+        B4_rbac_isolation: "3 contextes live simultanés (Admin A Astérive, Admin B Boréal, Personnel user1) sans aucune fuite croisée",
+        B5_resilience: "e2e/10 & e2e/11 PASS (12/12 specs live), Store15 indépendant par tenant, 0 erreur JS/CSP",
+      },
+      oracles: ["UI (3 contextes parallèles)", "Keycloak OIDC PKCE S256 + Store15", "Live Stack + Native Binary", "Photos 390/768/1920 + ffprobe"],
+      status: "PASS",
+    },
+    {
+      id: "F14",
+      feature: "Cryptographie Ed25519, Plafond AIFM CAS 16 Threads, Précédence Kill-Switch, NDJSON OVPT & Cycle Pod 1 → Pod 2",
+      zero_cheat: true,
+      branches: {
+        B1_nominal: "23-session-lifecycle-suspend-resume-pod2-et-quarantine + mandate_54_crypto_audit_policy_and_supervision_matrix (12/12 Rust)",
+        B2_edit_delete: "Suspend-for-approval (Pod 1 détruit, 0 résidu) -> Approbation Dashboard -> Reprise Pod 2 UID distinct -> Clôture F5",
+        B3_validation_unicode: "Refus tamper 1 octet Ed25519, RFC 8785 JCS + HMAC constant-time, anti-log-forging W3C traceparent, Local Pro loopback strict",
+        B4_rbac_isolation: "Plafond privilèges Policy::parse_strict_aifm (blocage shells/interpréteurs/wrappers), isolation croisée Store15 & KillSwitch",
+        B5_resilience: "Stress 16 threads CAS LivePolicyHandle & KillSwitchCoordinator, Front M54 (421/421 PASS + 4/4 TAP wire)",
+      },
+      oracles: ["UI Mode 2 + GuardPort v1.1", "Rust M54 (12/12) + Front M54 (12/12)", "Ed25519 + SQLite + K8s TLS Emulator", "Photos 390/768/1920 + ffprobe"],
+      status: "PASS",
+    },
   ];
 
   const matrixJson = {

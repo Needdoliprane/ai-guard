@@ -203,8 +203,13 @@ function main() {
           "- **Compilation Maître YouTube 1080p** : [00-ai-guard-master-showcase-1080p.mp4](./00-ai-guard-master-showcase-1080p.mp4) · [chapitres](./00-ai-guard-master-showcase-chapters.txt) · [SRT FR](./00-ai-guard-master-showcase.srt) · [SRT EN](./00-ai-guard-master-showcase.en.srt) · [description YouTube](./00-ai-guard-master-showcase-youtube.md)",
         ]
       : []),
+    ...(existsSync(join(DEMO_ROOT, "00-ai-guard-30s-teaser-1080p.mp4"))
+      ? [
+          "- **Teaser Exécutif 30s 1080p** : [00-ai-guard-30s-teaser-1080p.mp4](./00-ai-guard-30s-teaser-1080p.mp4) · [chapitres](./00-ai-guard-30s-teaser-chapters.txt) · [SRT FR](./00-ai-guard-30s-teaser.srt) · [SRT EN](./00-ai-guard-30s-teaser.en.srt)",
+        ]
+      : []),
     ...(existsSync(join(DEMO_ROOT, "showcase.html"))
-      ? ["- **Portail Interactif Hors-Ligne** : [showcase.html](./showcase.html) (lecteur 1080p, chapitres cliquables, galerie captures, matrice `F01..F12` & sondes Quadruple-Oracle)"]
+      ? ["- **Portail Interactif Hors-Ligne** : [showcase.html](./showcase.html) (lecteur 1080p, Teaser 30s, Master Reel, chapitres cliquables, galerie captures, matrice `F01..F14` & sondes Quadruple-Oracle)"]
       : []),
     "- **Matrices & Audits** : [functional-matrix.md](./functional-matrix.md) ([JSON](./functional-matrix.json)) · [buttons-coverage.md](./buttons-coverage.md) · [deployments-matrix.md](./deployments-matrix.md) · [visual-ux-audit.md](./visual-ux-audit.md) · [resilience-report.md](./resilience-report.md)",
     "",
@@ -264,6 +269,9 @@ function main() {
     "00-ai-guard-master-showcase.srt",
     "00-ai-guard-master-showcase.en.srt",
     "00-ai-guard-master-showcase-youtube.md",
+    "00-ai-guard-30s-teaser-chapters.txt",
+    "00-ai-guard-30s-teaser.srt",
+    "00-ai-guard-30s-teaser.en.srt",
   ]) {
     const extraPath = join(DEMO_ROOT, extraName);
     if (existsSync(extraPath)) {
