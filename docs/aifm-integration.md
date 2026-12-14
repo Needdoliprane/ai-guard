@@ -394,7 +394,7 @@ sequenceDiagram
 
 ## Incident, Recovery, and Shutdown Rules
 
-Workspace checkpoint archives use `ws-{workspace_id}-{unix_seconds}-{checkpoint_id}.tar.gz`. The ID matches the receipt, so two snapshots taken within the same second keep separate files.
+Workspace checkpoint archives use `ws-{workspace_id}-{unix_seconds}-{checkpoint_id}.tar.gz`. The ID matches the receipt, so two snapshots taken within the same second keep separate files. Only the five newest archives of each workspace are kept: older ones are deleted when a new checkpoint is recorded. A confirmed kill deletes every checkpoint archive of the workspace; the volume follows `remove_volume`.
 
 An interrupted read resumes at the next unread byte. A receipt requires a complete copy within the 64 MiB limit and a successful exit from the capture command.
 

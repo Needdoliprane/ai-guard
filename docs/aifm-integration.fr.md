@@ -394,7 +394,7 @@ sequenceDiagram
 
 ## Règles d'incident, d'arrêt et de reprise
 
-Les archives de workspace portent le nom `ws-{workspace_id}-{unix_seconds}-{checkpoint_id}.tar.gz`. L’identifiant correspond au reçu, ce qui conserve deux fichiers distincts pour deux captures dans la même seconde.
+Les archives de workspace portent le nom `ws-{workspace_id}-{unix_seconds}-{checkpoint_id}.tar.gz`. L’identifiant correspond au reçu, ce qui conserve deux fichiers distincts pour deux captures dans la même seconde. Seules les cinq archives les plus récentes de chaque espace sont conservées : les plus anciennes sont supprimées à l’enregistrement d’une nouvelle capture. Un kill confirmé efface toutes les archives de capture de l’espace ; le volume suit `remove_volume`.
 
 Une lecture interrompue reprend au dernier octet copié. Le reçu exige une copie complète dans la limite de 64 Mio et la fin normale de la commande de capture.
 

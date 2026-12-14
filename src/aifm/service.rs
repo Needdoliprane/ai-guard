@@ -1634,7 +1634,8 @@ impl AifmService {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o600));
         }
-        self.store
+        let (receipt, pruned) = self
+            .store
             .record_persistent_workspace_checkpoint(
                 self.installation_id,
                 self.tenant_id,
@@ -1645,7 +1646,14 @@ impl AifmService {
                 &identity.credential_id,
                 now,
             )
-            .map_err(AifmServiceError::from)
+            .map_err(|error| {
+                let _ = std::fs::remove_file(&out_path);
+                AifmServiceError::from(error)
+            })?;
+        for archive in pruned {
+            let _ = std::fs::remove_file(ckpt_dir.join(archive));
+        }
+        Ok(receipt)
     }
 
     pub fn issue_persistent_workspace_ui_ticket(
@@ -1907,6 +1915,13 @@ impl AifmService {
             remove_volume,
             now,
         )?;
+        let prefix = format!("ws-{workspace_id}-");
+        let archives = std::fs::read_dir(self.state_dir.join("persistent-workspace-checkpoints"));
+        for entry in archives.into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
         let ui_sessions_revoked = revoked_pre.saturating_add(revoked_post);
         Ok(PersistentWorkspaceDeleteResponseV1 {
             schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),

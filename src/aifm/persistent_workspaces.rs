@@ -701,8 +701,12 @@ pub fn workspace_checkpoint_target(workspace_id: Uuid, now: i64) -> (Uuid, Strin
     let checkpoint_id = Uuid::new_v4();
     (
         checkpoint_id,
-        format!("ws-{workspace_id}-{now}-{checkpoint_id}.tar.gz"),
+        workspace_checkpoint_archive(workspace_id, now, checkpoint_id),
     )
+}
+
+pub fn workspace_checkpoint_archive(workspace_id: Uuid, at: i64, checkpoint_id: Uuid) -> String {
+    format!("ws-{workspace_id}-{at}-{checkpoint_id}.tar.gz")
 }
 
 /// Deterministic hardened container/Pod name (`aig-pw-ws-<workspace12>`).

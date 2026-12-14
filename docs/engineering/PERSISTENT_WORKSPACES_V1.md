@@ -33,9 +33,9 @@ All Mode 2 routes require `AifmAuthenticated` (Bearer + pinned mTLS identity whe
 | `GET /persistent-workspaces/{workspace_id}` | `read` / `mission_operator` | `200` | Inspect one workspace (optional `x-aiguard-owner-principal` enforces `403` on mismatch). |
 | `POST /persistent-workspaces/{workspace_id}/start` (alias `/resume`) | `mission_operator` | `200` | Start or resume container/Pod on its persistent volume (`generation += 1`, state `RUNNING`). A request observing `RUNNING` or overlapping with an in-flight `start`/`resume` for the same workspace on the same service instance returns `409 Conflict` before contacting the backend. |
 | `POST /persistent-workspaces/{workspace_id}/pause` (alias `/sleep`) | `mission_operator` | `200` | Cut live UI sessions/WS, stop container/Pod (`SIGTERM`), keep `/workspace` intact (`PAUSED`). |
-| `POST /persistent-workspaces/{workspace_id}/checkpoint` | `mission_operator` | `200` | Create verified `.tar.gz` snapshot (<= 64 MiB), record SHA-256 + `audit_seq`/`audit_hash`. |
+| `POST /persistent-workspaces/{workspace_id}/checkpoint` | `mission_operator` | `200` | Create verified `.tar.gz` snapshot (<= 64 MiB), record SHA-256 + `audit_seq`/`audit_hash`. Keeps the five newest archives per workspace. |
 | `POST /persistent-workspaces/{workspace_id}/ui-ticket` | `mission_operator` | `201` | Issue single-use UI ticket (`ttl_seconds` in `10..=120`, default `60`). Enforces exact `owner_principal_id` (`403` otherwise). |
-| `POST /persistent-workspaces/{workspace_id}/kill` | `mission_operator` | `200` | Live Kill-Switch: revoke all UI sessions, cut WS/SSE, destroy workload. Volume deleted ONLY if `remove_volume: true`. |
+| `POST /persistent-workspaces/{workspace_id}/kill` | `mission_operator` | `200` | Live Kill-Switch: revoke all UI sessions, cut WS/SSE, destroy workload. Volume deleted ONLY if `remove_volume: true`. A confirmed kill deletes every checkpoint archive of the workspace. |
 | `DELETE /persistent-workspaces/{workspace_id}` | `mission_operator` | `200` | Alias of `/kill` (optional JSON body `{ "remove_volume": true, "reason": "..." }`). |
 
 Start and resume recheck the workspace deadline inside the final write transaction. At or after expiry the service returns `409` and requests cleanup without deleting the volume. It does not publish `RUNNING` or advance the generation. Cleanup still requires runtime confirmation.
@@ -45,6 +45,10 @@ Le démarrage et la reprise revérifient l’échéance dans la transaction fina
 Overlapping checkpoints retain separate archives. The summary selects the newest capture time, breaking ties by the durable audit sequence. A slow earlier capture cannot move the workspace timestamp backwards.
 
 Les captures concurrentes conservent des archives distinctes. Le résumé retient la date de capture la plus récente, puis la séquence d’audit durable en cas d’égalité. Une capture antérieure terminée en retard ne fait pas reculer l’horodatage de l’espace.
+
+The gateway keeps the five newest checkpoints of each workspace. Recording a new one deletes the older rows in the same transaction and lists them in `pruned_checkpoint_ids` of the `persistent_workspace.checkpointed` audit event. Their archives are removed after commit. An archive whose receipt could not be recorded is removed as well. A confirmed kill deletes every checkpoint archive of the workspace; the volume follows `remove_volume`.
+
+La passerelle conserve les cinq captures les plus récentes de chaque espace. L’enregistrement d’une nouvelle capture supprime les lignes plus anciennes dans la même transaction et les cite dans `pruned_checkpoint_ids` de l’événement d’audit `persistent_workspace.checkpointed`. Leurs archives sont effacées après validation. Une archive dont le reçu n’a pas pu être enregistré est aussi effacée. Un kill confirmé efface toutes les archives de capture de l’espace ; le volume suit `remove_volume`.
 
 HTTP, SSE and WebSocket forwarding share the session deadline and revocation signal. At cutoff the proxy stops reading its response queue, including data still buffered for a slow reader. Bytes already handed to the transport cannot be recalled.
 

@@ -2908,3 +2908,81 @@ fn opus_038_kubernetes_start_waits_for_pod_ready_before_reading_pod_ip() {
         Ok("http://10.0.0.9:3000".to_owned())
     );
 }
+
+#[tokio::test]
+async fn opus_036_checkpoints_keep_only_the_five_newest_archives() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::new();
+    let (ws_id, _, _) = provision_workspace(&gw, &client).await;
+    let url = format!(
+        "http://{}/api/v1/installations/{}/persistent-workspaces/{ws_id}/checkpoint",
+        gw.addr, gw.installation_id
+    );
+    let mut receipts = Vec::new();
+    for _ in 0..7 {
+        gw.clock.advance(1);
+        let resp = client
+            .post(&url)
+            .bearer_auth(AIFM_OP_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let receipt: Value = resp.json().await.unwrap();
+        receipts.push((
+            receipt["checkpoint_id"].as_str().unwrap().to_owned(),
+            format!(
+                "ws-{ws_id}-{}-{}.tar.gz",
+                receipt["created_at"].as_i64().unwrap(),
+                receipt["checkpoint_id"].as_str().unwrap()
+            ),
+        ));
+    }
+    let dir = gw
+        ._temp
+        .path()
+        .join("aifm_state/persistent-workspace-checkpoints");
+    let archives_of_workspace = || -> Vec<String> {
+        fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with(&format!("ws-{ws_id}-")))
+            .collect()
+    };
+    let mut kept = archives_of_workspace();
+    kept.sort();
+    let mut newest: Vec<String> = receipts[2..].iter().map(|(_, a)| a.clone()).collect();
+    newest.sort();
+    assert_eq!(
+        kept, newest,
+        "only the five newest checkpoint archives stay on disk"
+    );
+    let db = rusqlite::Connection::open(gw.service.store().db_path()).unwrap();
+    let last: String = db
+        .query_row(
+            "SELECT payload_json FROM aifm_audit_events
+             WHERE kind = 'persistent_workspace.checkpointed' ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let last: Value = serde_json::from_str(&last).unwrap();
+    assert_eq!(last["pruned_checkpoint_ids"], json!([receipts[1].0]));
+    assert!(gw.service.store().verify_audit_chain().is_ok());
+
+    let kill = client
+        .post(url.replace("/checkpoint", "/kill"))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({ "reason": "opus_036", "remove_volume": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kill.status(), StatusCode::OK);
+    let killed: Value = kill.json().await.unwrap();
+    assert_eq!(killed["state"], "KILLED");
+    assert_eq!(
+        archives_of_workspace(),
+        Vec::<String>::new(),
+        "a confirmed kill removes every checkpoint archive of the workspace"
+    );
+}

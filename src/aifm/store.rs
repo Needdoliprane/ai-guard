@@ -22,6 +22,7 @@ use crate::{
             PersistentWorkspaceStateV1, UI_PROXY_PATH_PREFIX, UiProxyAccessError,
             UiTicketResponseV1, VerifiedUiProxySessionV1, generate_opaque_secret_token,
             sha256_hex_bytes, sign_ui_ticket_binding, verify_ui_ticket_binding,
+            workspace_checkpoint_archive,
         },
     },
     control_fs,
@@ -49,6 +50,7 @@ const AIFM_DB_FILENAME: &str = "aifm_control.sqlite";
 mod workspace_updates;
 
 const AIFM_SCHEMA_VERSION: i64 = 2;
+const CHECKPOINTS_KEPT_PER_WORKSPACE: i64 = 5;
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 const POLICY_SCHEMA: &str = r#"
@@ -5367,6 +5369,7 @@ impl AifmStore {
         Ok((record, revoked_sessions))
     }
 
+    /// Records a checkpoint, prunes older ones beyond retention and returns their archive names.
     #[allow(clippy::too_many_arguments)]
     pub fn record_persistent_workspace_checkpoint(
         &self,
@@ -5378,7 +5381,7 @@ impl AifmStore {
         size_bytes: u64,
         actor_id: &str,
         now_unix: i64,
-    ) -> Result<PersistentWorkspaceCheckpointResponseV1, AifmStoreError> {
+    ) -> Result<(PersistentWorkspaceCheckpointResponseV1, Vec<String>), AifmStoreError> {
         let mut conn = self
             .db
             .lock()
@@ -5396,6 +5399,27 @@ impl AifmStore {
                 "cannot checkpoint killed persistent workspace".into(),
             ));
         }
+        let pruned: Vec<(String, i64)> = tx
+            .prepare(
+                "DELETE FROM persistent_workspace_checkpoints WHERE checkpoint_id IN (
+                    SELECT checkpoint_id FROM persistent_workspace_checkpoints
+                    WHERE workspace_id = ?1 AND installation_id = ?2 AND tenant_id = ?3
+                    ORDER BY created_at DESC, audit_seq DESC LIMIT -1 OFFSET ?4
+                 ) RETURNING checkpoint_id, created_at",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map(
+                    params![
+                        workspace_id.to_string(),
+                        installation_id.to_string(),
+                        tenant_id.to_string(),
+                        CHECKPOINTS_KEPT_PER_WORKSPACE - 1,
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?
+                .collect()
+            })
+            .map_err(|_| AifmStoreError::Unavailable("prune checkpoints failed".into()))?;
         let seq = append_audit_event_tx(
             &tx,
             &self.redactor,
@@ -5408,6 +5432,7 @@ impl AifmStore {
                 "checkpoint_id": checkpoint_id,
                 "sha256": sha256,
                 "size_bytes": size_bytes,
+                "pruned_checkpoint_ids": pruned.iter().map(|(id, _)| id).collect::<Vec<_>>(),
             }),
             now_unix,
         )
@@ -5453,7 +5478,7 @@ impl AifmStore {
         tx.commit()
             .map_err(|_| AifmStoreError::Unavailable("commit checkpoint failed".into()))?;
         self.last_audit_seq.store(seq, Ordering::Release);
-        Ok(PersistentWorkspaceCheckpointResponseV1 {
+        let receipt = PersistentWorkspaceCheckpointResponseV1 {
             schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
             workspace_id,
             checkpoint_id,
@@ -5462,7 +5487,15 @@ impl AifmStore {
             created_at: now_unix,
             audit_seq: seq,
             audit_hash,
-        })
+        };
+        let pruned = pruned
+            .into_iter()
+            .filter_map(|(id, at)| {
+                let id = Uuid::parse_str(&id).ok()?;
+                Some(workspace_checkpoint_archive(workspace_id, at, id))
+            })
+            .collect();
+        Ok((receipt, pruned))
     }
 
     #[allow(clippy::too_many_arguments)]
