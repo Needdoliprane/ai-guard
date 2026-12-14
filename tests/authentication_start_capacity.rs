@@ -88,6 +88,7 @@ async fn build(
             revision: "mapping-1".into(),
             default_capabilities: BTreeSet::from([HumanCapabilityV1::ReadMetadata]),
             rules: vec![],
+            ..Default::default()
         },
     };
     let router = gateway_router(

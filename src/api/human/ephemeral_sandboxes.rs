@@ -220,12 +220,15 @@ async fn list_sandboxes(
     headers: HeaderMap,
     request_uri: axum::http::Uri,
 ) -> ApiResult<Json<EphemeralSandboxListResponseV1>> {
-    if request_uri.query().is_some() {
+    let requested_dws = parse_optional_data_workspace_query(&request_uri)?;
+    if let (Some(req_dws), Some(allowed)) = (requested_dws, proof.authorized_data_workspaces())
+        && !allowed.allows_workspace_id(req_dws)
+    {
         return Err(failure(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Unexpected query parameters.",
-            "retry",
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            "You are not authorized to inspect sandboxes for this workspace.",
+            "review_permissions",
         ));
     }
     let (_context, caller) = resolve_caller(&state, &proof, &headers, false).await?;
@@ -235,10 +238,36 @@ async fn list_sandboxes(
     let Ok(tenant_uuid) = Uuid::parse_str(&caller.tenant_id) else {
         return Ok(Json(empty_disabled_response()));
     };
-    let resp = service
-        .list_ephemeral_sandboxes_for_human(tenant_uuid)
+    let mut resp = service
+        .list_ephemeral_sandboxes_for_human_scoped(tenant_uuid, requested_dws)
         .await
         .map_err(map_aifm_error)?;
+    if let Some(allowed) = proof.authorized_data_workspaces() {
+        resp.items.retain(|item| {
+            allowed.allows(item.data_workspace_id, item.data_workspace_slug.as_deref())
+        });
+        resp.active_count = resp
+            .items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i.display_status.as_str(),
+                    "PROVISIONING" | "RUNNING" | "RESUMING"
+                )
+            })
+            .count();
+        resp.awaiting_approval_count = resp
+            .items
+            .iter()
+            .filter(|i| i.display_status == "AWAITING_APPROVAL")
+            .count();
+        resp.destroyed_count = resp
+            .items
+            .iter()
+            .filter(|i| i.display_status == "DESTROYED")
+            .count();
+        resp.residual_pods_total = resp.items.iter().map(|i| i.residual_pods).sum();
+    }
     Ok(Json(resp))
 }
 

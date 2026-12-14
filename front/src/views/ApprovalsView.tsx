@@ -1,8 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CheckCircle2, Clock, Eye, ShieldAlert, ShieldCheck, User, XCircle } from "lucide-react";
 import type { HumanApiClient } from "../human-api.ts";
 import { HumanApiError, HumanSuperseded } from "../human-api.ts";
 import type { PendingApprovalItem } from "../guard-telemetry-model.ts";
+import {
+  collectDataWorkspaceOptions,
+  formatDataWorkspaceLabel,
+} from "../data-workspace-display.ts";
 import {
   formatCount,
   humanApprovalActionLabel,
@@ -53,6 +57,7 @@ export function ApprovalsView({
   const [inspectItem, setInspectItem] = useState<PendingApprovalItem | null>(null);
   const [reason, setReason] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [workspaceFilter, setWorkspaceFilter] = useState<string>("all");
   const abortRef = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
@@ -111,8 +116,16 @@ export function ApprovalsView({
     }
   };
 
-  const pendingItems = items.filter((i) => i.status === "pending");
-  const historyItems = items.filter((i) => i.status !== "pending");
+  const workspaceOptions = useMemo(() => collectDataWorkspaceOptions(items, locale), [items, locale]);
+  const visibleItems = useMemo(
+    () =>
+      workspaceFilter === "all"
+        ? items
+        : items.filter((i) => i.data_workspace_id === workspaceFilter),
+    [items, workspaceFilter],
+  );
+  const pendingItems = visibleItems.filter((i) => i.status === "pending");
+  const historyItems = visibleItems.filter((i) => i.status !== "pending");
 
   return (
     <div className="space-y-6" data-testid="approvals-view">
@@ -233,12 +246,53 @@ export function ApprovalsView({
         </div>
       ) : null}
 
+      {!loading && workspaceOptions.length > 0 ? (
+        <div
+          className="flex flex-wrap items-center gap-1.5"
+          data-testid="approvals-workspace-filter-bar"
+        >
+          <span className="text-xs font-medium text-[var(--ink-secondary)]">
+            {locale === "fr" ? "Workspace :" : "Workspace:"}
+          </span>
+          <button
+            type="button"
+            onClick={() => setWorkspaceFilter("all")}
+            className={`rounded-full border px-2.5 py-0.5 text-xs font-medium cursor-pointer transition-colors ${
+              workspaceFilter === "all"
+                ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-ink)]"
+                : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]"
+            }`}
+          >
+            {locale === "fr" ? "Tous" : "All"}
+          </button>
+          {workspaceOptions.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => setWorkspaceFilter(opt.id)}
+              className={`rounded-full border px-2.5 py-0.5 text-xs font-medium cursor-pointer transition-colors ${
+                workspaceFilter === opt.id
+                  ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-ink)]"
+                  : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]"
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      ) : null}
+
       {!loading && pendingItems.length > 0 ? (
         <div className="space-y-4">
           {pendingItems.map((item) => {
             const actionLabel = humanApprovalActionLabel(item.action_label, locale);
             const requesterLabel = humanGuardScopeLabel(item.requester_display_name, locale);
             const scopeLabel = humanGuardScopeLabel(item.target_scope_label, locale);
+            const workspaceLabel = formatDataWorkspaceLabel(
+              item.data_workspace_slug,
+              item.data_workspace_id,
+              locale,
+            );
             return (
               <Card key={item.approval_id} data-testid="approval-pending-card" className="p-5 space-y-4">
                 <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
@@ -247,6 +301,11 @@ export function ApprovalsView({
                       <Badge tone="amber" dot>
                         {humanApprovalStatus(item.status, locale)}
                       </Badge>
+                      {workspaceLabel ? (
+                        <Badge tone="indigo" data-testid="approval-workspace-badge">
+                          {workspaceLabel}
+                        </Badge>
+                      ) : null}
                       <h2 className="text-base font-semibold text-[var(--ink)]">{actionLabel}</h2>
                     </div>
                     <p data-audit-user-text="true" className="text-sm text-[var(--ink-secondary)] leading-relaxed">

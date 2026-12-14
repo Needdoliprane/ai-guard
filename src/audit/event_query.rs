@@ -12,6 +12,7 @@ pub struct EventQuery {
     pub agent_id: Option<String>,
     pub sandbox_id: Option<String>,
     pub project_id: Option<String>,
+    pub data_workspace_id: Option<String>,
     pub kind: Option<String>,
     pub decision: Option<String>,
     pub from: Option<String>,

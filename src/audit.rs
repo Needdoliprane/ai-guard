@@ -2862,6 +2862,10 @@ impl Store {
                 args.push(v.clone().into());
             }
         }
+        if let Some(dws) = &q.data_workspace_id {
+            sql.push_str(" AND json_extract(payload,'$.data.data_workspace_id')=?");
+            args.push(dws.clone().into());
+        }
         if let Some(seq) = q.before {
             sql.push_str(" AND seq < ?");
             args.push(seq.into());

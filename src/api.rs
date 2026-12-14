@@ -2758,7 +2758,11 @@ fn dashboard_router_with_bounds(
                 HUMAN_PERSISTENT_WORKSPACE_PAUSE_ROUTE,
                 post(dashboard_proxy),
             )
-            .route(HUMAN_PERSISTENT_WORKSPACE_KILL_ROUTE, post(dashboard_proxy));
+            .route(HUMAN_PERSISTENT_WORKSPACE_KILL_ROUTE, post(dashboard_proxy))
+            .route(
+                HUMAN_DATA_WORKSPACE_KILL_SWITCH_ROUTE,
+                post(dashboard_proxy),
+            );
         if persistent_sessions_enabled {
             owned_router
                 .route(
@@ -3161,6 +3165,8 @@ const HUMAN_PERSISTENT_WORKSPACE_PAUSE_ROUTE: &str =
     "/api/v1/human/persistent-workspaces/{workspace_id}/pause";
 const HUMAN_PERSISTENT_WORKSPACE_KILL_ROUTE: &str =
     "/api/v1/human/persistent-workspaces/{workspace_id}/kill";
+const HUMAN_DATA_WORKSPACE_KILL_SWITCH_ROUTE: &str =
+    "/api/v1/human/data-workspaces/{data_workspace_id}/kill-switch";
 
 #[derive(Clone, Copy)]
 enum DashboardPersistentSessionChange {
@@ -3312,6 +3318,13 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
                 .is_some_and(|(id, action)| {
                     uuid::Uuid::parse_str(id).is_ok_and(|u| !u.is_nil() && u.to_string() == id)
                         && matches!(action, "pause" | "kill")
+                })
+            || path
+                .strip_prefix("/api/v1/human/data-workspaces/")
+                .and_then(|tail| tail.split_once('/'))
+                .is_some_and(|(id, action)| {
+                    uuid::Uuid::parse_str(id).is_ok_and(|u| !u.is_nil() && u.to_string() == id)
+                        && action == "kill-switch"
                 })
         {
             if request.uri().query().is_some() {

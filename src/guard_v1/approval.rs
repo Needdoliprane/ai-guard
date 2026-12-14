@@ -61,6 +61,10 @@ pub struct ApprovalV1Correlation {
     pub expires_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mission_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_slug: Option<String>,
 }
 
 impl ApprovalV1Correlation {
@@ -87,6 +91,8 @@ impl ApprovalV1Correlation {
             subject_key,
             expires_at_ms,
             mission_id: input.mission_id.clone(),
+            data_workspace_id: input.data_workspace_id.map(|id| id.to_string()),
+            data_workspace_slug: input.data_workspace_slug.clone(),
         })
     }
 
@@ -106,6 +112,12 @@ impl ApprovalV1Correlation {
         parameters.insert("expires_at_ms".to_owned(), self.expires_at_ms.to_string());
         if let Some(mission_id) = &self.mission_id {
             parameters.insert("mission_id".to_owned(), mission_id.clone());
+        }
+        if let Some(dws_id) = &self.data_workspace_id {
+            parameters.insert("data_workspace_id".to_owned(), dws_id.clone());
+        }
+        if let Some(dws_slug) = &self.data_workspace_slug {
+            parameters.insert("data_workspace_slug".to_owned(), dws_slug.clone());
         }
         GuardConstraintV1 {
             constraint_id: self.approval_request_id.clone(),
@@ -138,6 +150,8 @@ impl ApprovalV1Correlation {
             .parse::<i64>()
             .ok()?;
         let mission_id = constraint.parameters.get("mission_id").cloned();
+        let data_workspace_id = constraint.parameters.get("data_workspace_id").cloned();
+        let data_workspace_slug = constraint.parameters.get("data_workspace_slug").cloned();
         Some(Self {
             approval_request_id,
             approval_digest,
@@ -146,6 +160,8 @@ impl ApprovalV1Correlation {
             subject_key,
             expires_at_ms,
             mission_id,
+            data_workspace_id,
+            data_workspace_slug,
         })
     }
 
@@ -215,7 +231,7 @@ pub fn canonical_action_approval_digest(
 ) -> anyhow::Result<String> {
     let extra = extra_action_attributes(input);
     let capabilities: BTreeSet<_> = input.required_capabilities.iter().collect();
-    let payload = json!({
+    let mut payload = json!({
         "profile": APPROVAL_V1_PROFILE_ID,
         "tenant_id": tenant_id,
         "deadline_ms": expires_at_ms,
@@ -257,6 +273,9 @@ pub fn canonical_action_approval_digest(
             "installation": policy.installation_id,
         },
     });
+    if let Some(dws_id) = input.data_workspace_id {
+        payload["subject"]["data_workspace_id"] = json!(dws_id.to_string());
+    }
     jcs::domain_jcs_sha256_prefixed(DOMAIN_APPROVAL_ACTION_DIGEST_V1, &payload)
 }
 

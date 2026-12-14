@@ -1834,6 +1834,8 @@ impl TestHarness {
                 policy_digest: policy_digest.into(),
                 image_digest: IMAGE_DIGEST.into(),
                 expires_at,
+                data_workspace_id: None,
+                data_workspace_slug: None,
             },
             workflow_digest: ABC_V7_SHA256.into(),
             expected_policy_generation,
@@ -3635,6 +3637,7 @@ async fn case_10_cancel_uid_precondition_conflict_and_confirmed_remove_quota_rel
         job_uid: Some(orig_job_uid.clone()),
         pod_uid: None,
         reason: Some("cleanup_test".into()),
+        data_workspace_id: None,
     };
     let (st_rm_conflict, err_rm_conflict) = h
         .call(
@@ -3708,6 +3711,7 @@ async fn case_10_cancel_uid_precondition_conflict_and_confirmed_remove_quota_rel
         job_uid: Some(orig_job_uid.clone()),
         pod_uid: None,
         reason: Some("operator_cancel".into()),
+        data_workspace_id: None,
     };
     let (st_cancel, _) = h
         .call(
@@ -3729,6 +3733,7 @@ async fn case_10_cancel_uid_precondition_conflict_and_confirmed_remove_quota_rel
         job_uid: Some(orig_job_uid.clone()),
         pod_uid: None,
         reason: Some("operator_remove".into()),
+        data_workspace_id: None,
     };
     let (st_rm2, _) = h
         .call(
@@ -3970,6 +3975,7 @@ async fn case_11_j05_gvisor_qualification_failure_modes_and_nominal_format_lot_e
                         job_uid: Some(job_uid),
                         pod_uid: failed.pod_uid.clone(),
                         reason: Some("cleanup_failed".into()),
+                        data_workspace_id: None,
                     })
                     .unwrap(),
                 ),
@@ -4223,6 +4229,7 @@ async fn case_11_j05_gvisor_qualification_failure_modes_and_nominal_format_lot_e
                     job_uid: Some(job_uid),
                     pod_uid: Some(pod_uid),
                     reason: Some("nominal_complete".into()),
+                    data_workspace_id: None,
                 })
                 .unwrap(),
             ),
@@ -4920,6 +4927,7 @@ async fn reg_11_002_failed_k8s_create_transient_replay_and_definitive_4xx_quota_
                     job_uid: obs2b.job_uid.clone(),
                     pod_uid: None,
                     reason: Some("retry_after_remove".into()),
+                    data_workspace_id: None,
                 })
                 .unwrap(),
             ),
@@ -5267,6 +5275,7 @@ async fn reg_11_005_cancel_remove_propagates_get_job_error_without_false_202() {
             job_uid: None,
             pod_uid: None,
             reason: Some("probe_failure".into()),
+            data_workspace_id: None,
         };
         let (st, err) = h
             .call(
@@ -5303,6 +5312,7 @@ async fn reg_11_005_cancel_remove_propagates_get_job_error_without_false_202() {
         job_uid: None,
         pod_uid: None,
         reason: Some("confirmed_absent".into()),
+        data_workspace_id: None,
     };
     let (st_ok, _) = h
         .call(
@@ -5375,6 +5385,7 @@ async fn reg_11_006_reason_redacted_in_sqlite_wal_and_read_responses() {
         job_uid: obs.job_uid.clone(),
         pod_uid: None,
         reason: Some(format!("cancel_leak={}", h.operator_token)),
+        data_workspace_id: None,
     };
     let (st_c, val_c) = h
         .call(
@@ -5397,6 +5408,7 @@ async fn reg_11_006_reason_redacted_in_sqlite_wal_and_read_responses() {
         job_uid: obs.job_uid.clone(),
         pod_uid: None,
         reason: Some(format!("remove_leak={}", h.admin_token)),
+        data_workspace_id: None,
     };
     let (st_r, val_r) = h
         .call(
@@ -5898,6 +5910,7 @@ async fn reg_11_013_precondition_conflict_releases_quota_when_orig_pods_absent_w
         job_uid: Some(orig_uid),
         pod_uid: None,
         reason: Some("foreign_recreation_cleanup".into()),
+        data_workspace_id: None,
     };
     let (st_rm, val_rm) = h
         .call(
@@ -6502,6 +6515,7 @@ async fn upgraded_v1_companion_preserves_history_and_allows_distinct_mission_att
             "mission-ns",
             &deterministic_job_name(req.mission.mission_id, req.mission.attempt_id, 1),
             1,
+            None,
             BASE_NOW,
         )
     };
@@ -7102,6 +7116,8 @@ async fn worker_v2_real_tls_suspend_resume_pod2_and_forbidden_audience_preflight
                 policy_digest: policy_sha,
                 image_digest: IMAGE_DIGEST.into(),
                 expires_at: BASE_NOW + 600,
+                data_workspace_id: None,
+                data_workspace_slug: None,
             },
             workflow_digest: ABC_V7_SHA256.into(),
             expected_policy_generation: 1,
@@ -7241,6 +7257,7 @@ async fn worker_v2_real_tls_suspend_resume_pod2_and_forbidden_audience_preflight
         checkpoint_generation: 1,
         approval_expires_at: Some(BASE_NOW + 300),
         reason: Some("require_approval".into()),
+        data_workspace_id: None,
     };
     let suspend_uri = format!(
         "/api/v1/installations/{}/mission-operations/{op1_id}/suspend-for-approval",
@@ -7278,6 +7295,7 @@ async fn worker_v2_real_tls_suspend_resume_pod2_and_forbidden_audience_preflight
         checkpoint_sha256: ckpt_sha.clone(),
         checkpoint_generation: 1,
         expires_at: BASE_NOW + 600,
+        data_workspace_id: None,
     };
     let resume_uri = format!(
         "/api/v1/installations/{}/mission-operations/{op1_id}/resume",
@@ -7441,6 +7459,7 @@ async fn cdx_guard_010_023_024_suspend_unknown_uid_policy_seal_and_permit_api() 
         checkpoint_generation: 1,
         approval_expires_at: Some(BASE_NOW + 300),
         reason: Some("approval_required_while_create_unknown".into()),
+        data_workspace_id: None,
     };
     let (st_susp, susp_obs) = h
         .call(
@@ -7499,6 +7518,7 @@ async fn cdx_guard_010_023_024_suspend_unknown_uid_policy_seal_and_permit_api() 
             1,
         ),
         4,
+        None,
         BASE_NOW,
     );
     assert!(
@@ -7799,6 +7819,7 @@ async fn hyp_grd_001_cancel_202_get_pending_then_terminal_remove_quota_and_repla
         job_uid: Some(job_uid.clone()),
         pod_uid: None,
         reason: Some("aifm_c2_cancel_probe".into()),
+        data_workspace_id: None,
     };
     let cancel_uri = format!(
         "/api/v1/installations/{}/mission-operations/{op1}/cancel",
@@ -7937,6 +7958,7 @@ async fn hyp_grd_001_cancel_202_get_pending_then_terminal_remove_quota_and_repla
         job_uid: Some(job_uid),
         pod_uid: None,
         reason: Some("aifm_c2_remove_probe".into()),
+        data_workspace_id: None,
     };
     let (st_rm, _) = h
         .call(

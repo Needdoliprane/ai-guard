@@ -135,6 +135,7 @@ async fn fixture_with_plan(
                         revision: "capacity-red-1".into(),
                         default_capabilities: BTreeSet::from([HumanCapabilityV1::ReadMetadata]),
                         rules: vec![],
+                        ..Default::default()
                     },
                 },
                 audit,

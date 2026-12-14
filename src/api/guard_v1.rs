@@ -1827,6 +1827,48 @@ async fn evaluate(
     request: Request,
 ) -> Response {
     let started_at = ctx.started_at;
+    let header_data_workspace_id = match request
+        .headers()
+        .get(crate::observability::HEADER_DATA_WORKSPACE_ID)
+    {
+        Some(val) => {
+            let Ok(raw) = val.to_str().map(str::trim) else {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    GuardErrorCodeV1::InvalidRequest,
+                    "En-tête X-AIGuard-Data-Workspace-Id invalide.",
+                    false,
+                    None,
+                    ctx.contract,
+                    ctx.request_id_header.as_deref(),
+                    None,
+                    None,
+                    None,
+                );
+            };
+            match uuid::Uuid::parse_str(raw)
+                .ok()
+                .filter(|id| !id.is_nil() && id.to_string() == raw)
+            {
+                Some(parsed) => Some(parsed),
+                None => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        GuardErrorCodeV1::InvalidRequest,
+                        "En-tête X-AIGuard-Data-Workspace-Id doit être un UUID canonique non nul.",
+                        false,
+                        None,
+                        ctx.contract,
+                        ctx.request_id_header.as_deref(),
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+        None => None,
+    };
     let body = request.into_body();
 
     let tenant_cfg = state
@@ -1866,7 +1908,7 @@ async fn evaluate(
         Err(resp) => return *resp,
     };
 
-    let input = match ctx.contract {
+    let mut input = match ctx.contract {
         ContractVersion::V1 => {
             let req: GuardEvaluateRequestV1 =
                 match deserialize_strict(raw_value, ctx.contract, ctx.request_id_header.as_deref())
@@ -1908,6 +1950,25 @@ async fn evaluate(
             }
         }
     };
+    if let Some(hdr_dws) = header_data_workspace_id {
+        if let Some(body_dws) = input.data_workspace_id
+            && body_dws != hdr_dws
+        {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                GuardErrorCodeV1::TenantMismatch,
+                "Conflit de périmètre data_workspace_id entre en-tête et requête.",
+                false,
+                None,
+                ctx.contract,
+                ctx.request_id_header.as_deref(),
+                Some(input.request_id.clone()),
+                None,
+                None,
+            );
+        }
+        input.data_workspace_id = Some(hdr_dws);
+    }
 
     if state
         .guard_v1
@@ -1923,11 +1984,20 @@ async fn evaluate(
     //    SQLite turnstile round-trips in half under high concurrency.
     let mut subject_keys = input.subject_keys_for_revocation();
     subject_keys.push(format!("tenant:{}", ctx.tenant.tenant_id));
-    let live_revoked = state.kill_switch().is_subject_revoked_in_project(
-        &ctx.tenant.tenant_id,
-        &subject_keys,
-        input.project_id.as_deref(),
-    );
+    let live_revoked = state
+        .kill_switch()
+        .is_subject_revoked_in_project(
+            &ctx.tenant.tenant_id,
+            &subject_keys,
+            input.project_id.as_deref(),
+        )
+        .or_else(|| {
+            input.data_workspace_id.and_then(|dws_id| {
+                state
+                    .kill_switch()
+                    .is_data_workspace_revoked(&ctx.tenant.tenant_id, dws_id)
+            })
+        });
     let synthetic_live_rev = live_revoked.as_ref().map(|rec| StoredGuardRevocation {
         revocation_id: rec.revocation_id.clone(),
         request_id: rec.revocation_id.clone(),
@@ -2867,6 +2937,9 @@ async fn evaluate(
         Vec::new()
     };
     let live_policy = state.policy.clone();
+    let eval_dws_id_str = input.data_workspace_id.map(|id| id.to_string());
+    let eval_dws_id_for_log = eval_dws_id_str.clone();
+    let eval_dws_slug = input.data_workspace_slug.clone();
     let eval_duration_us = u64::try_from(ctx.started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
     let committed = match run_guard_store(&state, &ctx, true, move |store, access| {
         store.guard_v1_record_evaluation(
@@ -2890,6 +2963,8 @@ async fn evaluate(
                 target_scope: &input.target_scope,
                 project_id: input.project_id.as_deref(),
                 agent_id: input.agent_id.as_deref(),
+                data_workspace_id: eval_dws_id_str.as_deref(),
+                data_workspace_slug: eval_dws_slug.as_deref(),
                 observed_at_ms,
                 duration_us: Some(eval_duration_us),
             },
@@ -2948,7 +3023,7 @@ async fn evaluate(
                     &evaluation_id_for_claim,
                 );
             }
-            build_evaluate_response_from_row(
+            let mut resp = build_evaluate_response_from_row(
                 &row,
                 committed
                     .revocation
@@ -2961,7 +3036,15 @@ async fn evaluate(
                 tenant_cfg.hmac_key_id.as_deref(),
                 tenant_cfg.require_local_human_approval,
                 ctx.request_id_header.as_deref(),
-            )
+            );
+            resp.extensions_mut()
+                .insert(crate::observability::ResponseLogMeta {
+                    tenant_id: Some(ctx.tenant.tenant_id.clone()),
+                    data_workspace_id: eval_dws_id_for_log,
+                    actor_type: Some("service"),
+                    error_code: None,
+                });
+            resp
         }
         GuardIdempotencyCheck::Conflict {
             existing_request_hash,
@@ -3455,6 +3538,22 @@ pub(super) fn stored_revocation_to_kill_switch_record(
                         mission_id,
                     },
                 ),
+            "data_workspace" => row
+                .subject_key
+                .strip_prefix("data_workspace:")
+                .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+                .filter(|id| !id.is_nil())
+                .map_or_else(
+                    || KillSwitchScope::Subject {
+                        tenant_id: tenant_id.to_owned(),
+                        subject_kind: row.subject_kind.clone(),
+                        subject_key: row.subject_key.clone(),
+                    },
+                    |data_workspace_id| KillSwitchScope::DataWorkspace {
+                        tenant_id: tenant_id.to_owned(),
+                        data_workspace_id,
+                    },
+                ),
             _ => KillSwitchScope::Subject {
                 tenant_id: tenant_id.to_owned(),
                 subject_kind: row.subject_kind.clone(),
@@ -3523,6 +3622,43 @@ async fn activate_kill_switch_from_revocation(
                         // log non-secret diagnostic and keep live Mission/WorkerEgress kill-switch active.
                         eprintln!(
                             "ai-guard kill-switch warning: AIFM mission revocation propagation failed for revocation_id={} code={:?}; live kill-switch remains active",
+                            row.revocation_id, err.code
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        }
+        "data_workspace" => {
+            if let Some(dws_id) = row
+                .subject_key
+                .strip_prefix("data_workspace:")
+                .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+                .filter(|id| !id.is_nil())
+            {
+                match aifm
+                    .kill_switch_revoke_data_workspace(
+                        dws_id,
+                        &row.revocation_id,
+                        &row.actor_id,
+                        &row.reason,
+                        false,
+                        state.kill_switch(),
+                    )
+                    .await
+                {
+                    Ok(rep) => Some(crate::aifm::KillSwitchMissionReport {
+                        revoked_mission_ids: rep.revoked_mission_ids,
+                        affected_operation_ids: rep.affected_operation_ids,
+                        deleted_job_names: Vec::new(),
+                        pod_uids: Vec::new(),
+                        cleanup_confirmed: rep.cleanup_confirmed,
+                    }),
+                    Err(err) => {
+                        eprintln!(
+                            "ai-guard kill-switch warning: AIFM data_workspace revocation propagation failed for revocation_id={} code={:?}; live data_workspace kill-switch remains active",
                             row.revocation_id, err.code
                         );
                         None

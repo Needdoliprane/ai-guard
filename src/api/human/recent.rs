@@ -56,7 +56,18 @@ fn recent_sync(
     headers: &HeaderMap,
     query: &PageQuery,
 ) -> ApiResult<Json<HumanRecentEventPageV1>> {
+    let requested_dws = query.parsed_data_workspace_id()?;
     let (context, tenant, scope) = selected_context(state, proof, headers)?;
+    if let (Some(req_dws), Some(allowed)) = (requested_dws, proof.authorized_data_workspaces())
+        && !allowed.allows_workspace_id(req_dws)
+    {
+        return Err(failure(
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            "You are not authorized to inspect events for this workspace.",
+            "review_permissions",
+        ));
+    }
     // The live position is bound to the stream query of the same selection.
     let stream_key = query.key(Traversal::Stream)?;
     let key = RecentKey {
@@ -123,6 +134,19 @@ fn recent_sync(
     } else {
         None
     };
+    let mut items = page.items;
+    if let Some(allowed) = proof.authorized_data_workspaces() {
+        items.retain(|item| {
+            allowed.allows_str(
+                item.metadata.data_workspace_id.as_deref(),
+                item.metadata.data_workspace_slug.as_deref(),
+            )
+        });
+    }
+    if let Some(req_dws) = requested_dws {
+        let req_str = req_dws.to_string();
+        items.retain(|item| item.metadata.data_workspace_id.as_deref() == Some(req_str.as_str()));
+    }
     let placeholder = || Some("0".repeat(CURSOR_HEX_BYTES));
     let mut body = HumanRecentEventPageV1 {
         version: 1,
@@ -131,7 +155,7 @@ fn recent_sync(
         view: key.view,
         order: "newest_first",
         coverage: "authorized_selection",
-        items: page.items,
+        items,
         has_more: page.has_more,
         // Fixed-size placeholders, never published: the complete envelope is
         // counted against the traversal budget before any cursor is sealed.

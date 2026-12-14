@@ -404,6 +404,10 @@ pub struct JobLaunchSpec {
     pub worker_mtls_identity: Option<WorkerMtlsIdentitySpec>,
     pub active_deadline_seconds: u32,
     pub resume_context: Option<JobResumeContextV1>,
+    /// Optional immutable business data-workspace UUID (`ovpt.workspaces.v1`).
+    pub data_workspace_id: Option<Uuid>,
+    /// Optional non-PII business data-workspace slug (e.g. `ws-rh`).
+    pub data_workspace_slug: Option<String>,
 }
 
 impl JobLaunchSpec {
@@ -533,6 +537,12 @@ impl JobLaunchSpec {
         if let Some(resume) = &self.resume_context {
             resume.validate()?;
         }
+        crate::aifm::model::validate_optional_data_workspace(
+            self.data_workspace_id,
+            self.data_workspace_slug.as_deref(),
+            false,
+        )
+        .map_err(|msg| KubernetesJobError::InvalidSpec(msg.to_owned()))?;
         Ok(())
     }
 
@@ -576,6 +586,18 @@ impl JobLaunchSpec {
                 "value": if self.resume_context.is_some() { "resume" } else { "initial" }
             }),
         ];
+        if let Some(dws_id) = self.data_workspace_id {
+            mission_env_items.push(json!({
+                "name": "AIGUARD_DATA_WORKSPACE_ID",
+                "value": dws_id.to_string()
+            }));
+        }
+        if let Some(dws_slug) = &self.data_workspace_slug {
+            mission_env_items.push(json!({
+                "name": "AIGUARD_DATA_WORKSPACE_SLUG",
+                "value": dws_slug
+            }));
+        }
         if let Some(resume) = &self.resume_context {
             mission_env_items.push(json!({
                 "name": "AIGUARD_RESUMED_FROM_OPERATION_ID",
@@ -824,6 +846,16 @@ impl JobLaunchSpec {
             ),
         ]);
         let mut annotations = serde_json::Map::new();
+        if let Some(dws_id) = self.data_workspace_id {
+            job_labels.insert(
+                "ovpt.io/data-workspace-id".into(),
+                json!(dws_id.to_string()),
+            );
+            pod_labels.insert(
+                "ovpt.io/data-workspace-id".into(),
+                json!(dws_id.to_string()),
+            );
+        }
         if let Some(egress_mode) = self.profile.worker_v2_egress_mode() {
             job_labels.insert("ai-guard.ovpt.io/egress-mode".into(), json!(egress_mode));
             pod_labels.insert("ai-guard.ovpt.io/egress-mode".into(), json!(egress_mode));
@@ -1497,6 +1529,8 @@ mod tests {
             worker_mtls_identity: None,
             active_deadline_seconds: 300,
             resume_context: None,
+            data_workspace_id: None,
+            data_workspace_slug: None,
         };
         let manifest = base_spec.render_job_manifest().unwrap();
         let pod_spec = &manifest["spec"]["template"]["spec"];
@@ -1631,6 +1665,8 @@ mod tests {
             generation: 2,
             installation_id: Uuid::new_v4(),
             tenant_id,
+            data_workspace_id: None,
+            data_workspace_slug: None,
             image: "registry.internal/aifm/unleash-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
             service_account_name: "unleash-worker".into(),
             profile: MissionResourceProfileV1::BootstrapAbcV1,
@@ -1753,6 +1789,8 @@ mod tests {
                 generation: 1,
                 installation_id: Uuid::new_v4(),
                 tenant_id: Uuid::new_v4(),
+                data_workspace_id: None,
+                data_workspace_slug: None,
                 image: "registry.internal/aifm/unleash-worker@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".into(),
                 service_account_name: "unleash-worker".into(),
                 profile,
@@ -2027,6 +2065,8 @@ mod tests {
                 }),
                 active_deadline_seconds: 120,
                 resume_context: None,
+                data_workspace_id: None,
+                data_workspace_slug: None,
             };
             assert!(matches!(
                 bad_spec.render_job_manifest(),

@@ -117,6 +117,7 @@ async fn fixation_fixture_with_origin(origin: &str, pkce_ttl_seconds: u64) -> Fi
                 revision: "fixation-1".into(),
                 default_capabilities: BTreeSet::from([HumanCapabilityV1::ReadMetadata]),
                 rules: vec![],
+                ..Default::default()
             },
         },
         audit,

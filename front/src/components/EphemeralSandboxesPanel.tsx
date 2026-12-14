@@ -18,6 +18,11 @@ import {
   type EphemeralSandboxListResponseV1,
   type EphemeralSandboxViewV1,
 } from "../ephemeral-sandboxes-model.ts";
+import {
+  collectDataWorkspaceOptions,
+  formatDataWorkspaceLabel,
+  type DataWorkspaceOption,
+} from "../data-workspace-display.ts";
 import { Card, CardHeader } from "../ui/Card.tsx";
 import { Badge, type BadgeTone } from "../ui/Badge.tsx";
 import { Button } from "../ui/Button.tsx";
@@ -87,6 +92,7 @@ export function EphemeralSandboxesPanel({
   locale,
   onRefresh,
   onKill,
+  onKillDataWorkspace,
   onNavigateApprovals,
 }: {
   data: EphemeralSandboxListResponseV1 | null;
@@ -97,16 +103,26 @@ export function EphemeralSandboxesPanel({
   locale: "fr" | "en";
   onRefresh: () => void;
   onKill: (sandbox: EphemeralSandboxViewV1, reason: string) => Promise<void>;
+  onKillDataWorkspace?: (workspace: DataWorkspaceOption) => void;
   onNavigateApprovals?: () => void;
 }) {
   const [filter, setFilter] = useState<EphemeralFilter>("all");
+  const [workspaceFilter, setWorkspaceFilter] = useState<string>("all");
   const [inspectTarget, setInspectTarget] = useState<EphemeralSandboxViewV1 | null>(null);
   const [killTarget, setKillTarget] = useState<EphemeralSandboxViewV1 | null>(null);
   const [killReason, setKillReason] = useState("");
 
   const items = data?.items ?? [];
+  const workspaceOptions = useMemo(() => collectDataWorkspaceOptions(items, locale), [items, locale]);
+  const selectedWorkspaceOption = useMemo(
+    () => workspaceOptions.find((opt) => opt.id === workspaceFilter) ?? null,
+    [workspaceFilter, workspaceOptions],
+  );
   const filtered = useMemo(() => {
     return items.filter((item) => {
+      if (workspaceFilter !== "all" && item.data_workspace_id !== workspaceFilter) {
+        return false;
+      }
       if (filter === "all") return true;
       if (filter === "active") {
         return (
@@ -119,7 +135,7 @@ export function EphemeralSandboxesPanel({
       if (filter === "awaiting") return item.display_status === "AWAITING_APPROVAL";
       return item.display_status === "DESTROYED";
     });
-  }, [filter, items]);
+  }, [filter, items, workspaceFilter]);
 
   if (readFailed) {
     return (
@@ -264,6 +280,64 @@ export function EphemeralSandboxesPanel({
           ))}
         </div>
 
+        {/* Business Workspace filter & scoped Kill-Switch (Enterprise / Mode 2 only; hidden in local mode) */}
+        {workspaceOptions.length > 0 ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg)]/60 px-3 py-2"
+            data-testid="ephemeral-workspace-filter-bar"
+          >
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
+                {locale === "fr" ? "Workspace :" : "Workspace:"}
+              </span>
+              <button
+                type="button"
+                data-testid="ephemeral-ws-filter-all"
+                onClick={() => setWorkspaceFilter("all")}
+                className={cn(
+                  "rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors cursor-pointer",
+                  workspaceFilter === "all"
+                    ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-ink)]"
+                    : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]",
+                )}
+              >
+                {locale === "fr" ? "Tous" : "All"}
+              </button>
+              {workspaceOptions.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-testid={`ephemeral-ws-filter-${opt.slug ?? opt.id}`}
+                  onClick={() => setWorkspaceFilter(opt.id)}
+                  className={cn(
+                    "rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors cursor-pointer",
+                    workspaceFilter === opt.id
+                      ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-ink)]"
+                      : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]",
+                  )}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            {canStop && selectedWorkspaceOption && onKillDataWorkspace ? (
+              <Button
+                variant="danger"
+                size="sm"
+                data-testid="ephemeral-ws-kill-switch-btn"
+                onClick={() => onKillDataWorkspace(selectedWorkspaceOption)}
+              >
+                <OctagonX className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>
+                  {locale === "fr"
+                    ? `Kill-Switch · ${selectedWorkspaceOption.label}`
+                    : `Kill-Switch · ${selectedWorkspaceOption.label}`}
+                </span>
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+
         {/* Cards list */}
         {filtered.length === 0 ? (
           <div
@@ -282,6 +356,11 @@ export function EphemeralSandboxesPanel({
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-3.5">
             {filtered.map((sb) => {
               const title = humanEphemeralWorkflowTitle(sb.workflow, locale);
+              const workspaceLabel = formatDataWorkspaceLabel(
+                sb.data_workspace_slug,
+                sb.data_workspace_id,
+                locale,
+              );
               const stageIdx = EPHEMERAL_SANDBOX_STAGES.indexOf(sb.display_status);
               const isDestroyed = sb.display_status === "DESTROYED";
               const isAwaiting = sb.display_status === "AWAITING_APPROVAL";
@@ -304,6 +383,11 @@ export function EphemeralSandboxesPanel({
                         <Badge tone={statusTone(sb.display_status)} dot={!isDestroyed}>
                           {statusLabel(sb.display_status, locale)}
                         </Badge>
+                        {workspaceLabel ? (
+                          <Badge tone="indigo" data-testid="ephemeral-workspace-badge">
+                            {workspaceLabel}
+                          </Badge>
+                        ) : null}
                       </div>
                       <p className="mt-0.5 text-xs text-[var(--ink-secondary)] flex flex-wrap items-center gap-1.5">
                         <span>

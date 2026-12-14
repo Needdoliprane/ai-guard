@@ -2317,6 +2317,7 @@ pub fn kill_switch_record_matches_target(
             tenant_id: rev_tenant,
             mission_id: rev_mission,
         } => rev_tenant == tenant_id && mission_id == Some(*rev_mission),
+        KillSwitchScope::DataWorkspace { .. } => false,
         KillSwitchScope::WorkerEgress {
             tenant_id: rev_tenant,
             session_id: rev_sid,

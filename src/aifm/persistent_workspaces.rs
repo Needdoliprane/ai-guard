@@ -43,6 +43,7 @@ pub const DEFAULT_UI_TICKET_TTL_SECS: u64 = 60;
 pub const DEFAULT_UI_SESSION_TTL_SECS: u64 = 8 * 3600;
 pub const MAX_WORKSPACE_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 pub const PROXY_IDENTITY_HMAC_DOMAIN: &[u8] = b"aiguard.ui_proxy.identity.v1\0";
+pub const PROXY_TICKET_BINDING_HMAC_DOMAIN: &[u8] = b"aiguard.ui_proxy.ticket_binding.v1\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -269,6 +270,12 @@ pub struct CreatePersistentWorkspaceRequestV1 {
     #[serde(default)]
     pub runtime_kind: PersistentWorkspaceRuntimeKindV1,
     pub c14_relay_config: PersistentWorkspaceC14RelayConfigV1,
+    /// Optional business data-workspace UUID (`ovpt.workspaces.v1`), immutable once bound.
+    #[serde(default)]
+    pub data_workspace_id: Option<Uuid>,
+    /// Optional non-PII readable business data-workspace slug (e.g. `ws-rh`).
+    #[serde(default)]
+    pub data_workspace_slug: Option<String>,
 }
 
 impl CreatePersistentWorkspaceRequestV1 {
@@ -292,6 +299,12 @@ impl CreatePersistentWorkspaceRequestV1 {
         }
         self.resources.validate()?;
         self.c14_relay_config.validate()?;
+        crate::aifm::model::validate_optional_data_workspace(
+            self.data_workspace_id,
+            self.data_workspace_slug.as_deref(),
+            false,
+        )
+        .map_err(str::to_owned)?;
         Ok(())
     }
 }
@@ -354,6 +367,10 @@ pub struct PersistentWorkspaceRecordV1 {
     pub killed_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kill_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_slug: Option<String>,
 }
 
 impl PersistentWorkspaceRecordV1 {
@@ -377,6 +394,8 @@ pub struct PersistentWorkspaceActionRequestV1 {
     pub schema_version: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default)]
+    pub data_workspace_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,6 +419,8 @@ pub struct IssueUiTicketRequestV1 {
     pub owner_display_name: Option<String>,
     #[serde(default)]
     pub ttl_seconds: Option<u64>,
+    #[serde(default)]
+    pub data_workspace_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,6 +432,10 @@ pub struct UiTicketResponseV1 {
     pub ui_base_path: String,
     pub expires_at: i64,
     pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_slug: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -422,6 +447,8 @@ pub struct KillPersistentWorkspaceRequestV1 {
     pub reason: Option<String>,
     #[serde(default)]
     pub remove_volume: bool,
+    #[serde(default)]
+    pub data_workspace_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,6 +473,8 @@ pub struct VerifiedUiProxySessionV1 {
     pub internal_ui_endpoint: String,
     pub proxy_hmac_key: Vec<u8>,
     pub expires_at: i64,
+    pub data_workspace_id: Option<Uuid>,
+    pub data_workspace_slug: Option<String>,
 }
 
 /// Outcome of validating a UI proxy session against a requested `workspace_id`.
@@ -484,7 +513,7 @@ pub fn generate_proxy_hmac_key() -> Result<Vec<u8>, &'static str> {
 /// Compute the deterministic HMAC-SHA256 signature attached by AI-Guard's UI proxy to
 /// every forwarded HTTP/SSE/WebSocket request toward `unleash-web` (Mandat 42).
 ///
-/// Canonical message:
+/// Canonical message (unscoped / legacy-compatible when `data_workspace_id` is `None`):
 /// `aiguard.ui_proxy.identity.v1\0` || `tenant_id` || `\n` || `owner_principal_id` || `\n`
 /// || `owner_display_name` || `\n` || `workspace_id` || `\n` || `generation` || `\n` || `ts_unix`
 pub fn sign_proxy_identity_headers(
@@ -493,6 +522,32 @@ pub fn sign_proxy_identity_headers(
     owner_principal_id: &str,
     owner_display_name: &str,
     workspace_id: Uuid,
+    generation: u64,
+    ts_unix: i64,
+) -> Result<String, &'static str> {
+    sign_proxy_identity_headers_scoped(
+        hmac_key,
+        tenant_id,
+        owner_principal_id,
+        owner_display_name,
+        workspace_id,
+        None,
+        generation,
+        ts_unix,
+    )
+}
+
+/// Scoped variant binding optional `data_workspace_id` (`X-AIGuard-Data-Workspace-Id`)
+/// cryptographically into `x-aiguard-auth-sig`. When `data_workspace_id` is `None`,
+/// produces byte-for-byte identical output to `sign_proxy_identity_headers`.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_proxy_identity_headers_scoped(
+    hmac_key: &[u8],
+    tenant_id: Uuid,
+    owner_principal_id: &str,
+    owner_display_name: &str,
+    workspace_id: Uuid,
+    data_workspace_id: Option<Uuid>,
     generation: u64,
     ts_unix: i64,
 ) -> Result<String, &'static str> {
@@ -510,6 +565,10 @@ pub fn sign_proxy_identity_headers(
     mac.update(generation.to_string().as_bytes());
     mac.update(b"\n");
     mac.update(ts_unix.to_string().as_bytes());
+    if let Some(dws) = data_workspace_id {
+        mac.update(b"\n");
+        mac.update(dws.to_string().as_bytes());
+    }
     Ok(hex::encode(mac.finalize().into_bytes()))
 }
 
@@ -525,12 +584,39 @@ pub fn verify_proxy_identity_signature(
     ts_unix: i64,
     presented_sig_hex: &str,
 ) -> bool {
-    let Ok(expected) = sign_proxy_identity_headers(
+    verify_proxy_identity_signature_scoped(
         hmac_key,
         tenant_id,
         owner_principal_id,
         owner_display_name,
         workspace_id,
+        None,
+        generation,
+        ts_unix,
+        presented_sig_hex,
+    )
+}
+
+/// Verify an `x-aiguard-auth-sig` header bound to optional `data_workspace_id` in constant time.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_proxy_identity_signature_scoped(
+    hmac_key: &[u8],
+    tenant_id: Uuid,
+    owner_principal_id: &str,
+    owner_display_name: &str,
+    workspace_id: Uuid,
+    data_workspace_id: Option<Uuid>,
+    generation: u64,
+    ts_unix: i64,
+    presented_sig_hex: &str,
+) -> bool {
+    let Ok(expected) = sign_proxy_identity_headers_scoped(
+        hmac_key,
+        tenant_id,
+        owner_principal_id,
+        owner_display_name,
+        workspace_id,
+        data_workspace_id,
         generation,
         ts_unix,
     ) else {
@@ -540,6 +626,67 @@ pub fn verify_proxy_identity_signature(
     let presented_bytes = presented_sig_hex.as_bytes();
     expected_bytes.len() == presented_bytes.len()
         && crate::audit::constant_time_eq(expected_bytes, presented_bytes)
+}
+
+/// Cryptographically bind a single-use UI ticket hash to the exact tuple
+/// `(tenant_id, data_workspace_id, actor_id, persistent_workspace_id, generation)`.
+pub fn sign_ui_ticket_binding(
+    hmac_key: &[u8],
+    ticket_sha256: &str,
+    tenant_id: Uuid,
+    data_workspace_id: Option<Uuid>,
+    actor_id: &str,
+    workspace_id: Uuid,
+    generation: u64,
+) -> Result<String, &'static str> {
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = HmacSha256::new_from_slice(hmac_key).map_err(|_| "invalid_hmac_key")?;
+    mac.update(PROXY_TICKET_BINDING_HMAC_DOMAIN);
+    mac.update(ticket_sha256.as_bytes());
+    mac.update(b"\n");
+    mac.update(tenant_id.to_string().as_bytes());
+    mac.update(b"\n");
+    if let Some(dws) = data_workspace_id {
+        mac.update(dws.to_string().as_bytes());
+    } else {
+        mac.update(b"-");
+    }
+    mac.update(b"\n");
+    mac.update(actor_id.as_bytes());
+    mac.update(b"\n");
+    mac.update(workspace_id.to_string().as_bytes());
+    mac.update(b"\n");
+    mac.update(generation.to_string().as_bytes());
+    Ok(hex::encode(mac.finalize().into_bytes()))
+}
+
+/// Verify a stored UI ticket cryptographic binding MAC in constant time.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_ui_ticket_binding(
+    hmac_key: &[u8],
+    ticket_sha256: &str,
+    tenant_id: Uuid,
+    data_workspace_id: Option<Uuid>,
+    actor_id: &str,
+    workspace_id: Uuid,
+    generation: u64,
+    stored_mac_hex: &str,
+) -> bool {
+    let Ok(expected) = sign_ui_ticket_binding(
+        hmac_key,
+        ticket_sha256,
+        tenant_id,
+        data_workspace_id,
+        actor_id,
+        workspace_id,
+        generation,
+    ) else {
+        return false;
+    };
+    let expected_bytes = expected.as_bytes();
+    let stored_bytes = stored_mac_hex.as_bytes();
+    expected_bytes.len() == stored_bytes.len()
+        && crate::audit::constant_time_eq(expected_bytes, stored_bytes)
 }
 
 /// Deterministic hardened volume name (`aig-pw-<tenant8>-<workspace8>`).
@@ -601,6 +748,12 @@ pub fn build_zero_secret_worker_env(
         record.workspace_id.to_string(),
     );
     env.insert("AIGUARD_TENANT_ID".into(), record.tenant_id.to_string());
+    if let Some(dws_id) = record.data_workspace_id {
+        env.insert("AIGUARD_DATA_WORKSPACE_ID".into(), dws_id.to_string());
+    }
+    if let Some(dws_slug) = &record.data_workspace_slug {
+        env.insert("AIGUARD_DATA_WORKSPACE_SLUG".into(), dws_slug.clone());
+    }
     env.insert(
         "AIGUARD_OWNER_PRINCIPAL_ID".into(),
         record.owner_principal_id.clone(),
@@ -669,6 +822,10 @@ pub fn build_docker_run_args(
         "--label".to_owned(),
         "aiguard.managed=persistent-unleash-ui".to_owned(),
     ];
+    if let Some(dws_id) = record.data_workspace_id {
+        args.push("--label".to_owned());
+        args.push(format!("ovpt.io/data-workspace-id={dws_id}"));
+    }
     if let Some(key_file) = proxy_key_host_file {
         args.push("--mount".to_owned());
         args.push(format!(
@@ -696,18 +853,34 @@ pub fn build_kubernetes_workspace_pvc(
     record: &PersistentWorkspaceRecordV1,
     storage_class_name: &str,
 ) -> Value {
+    let mut labels = serde_json::Map::from_iter([
+        ("app.kubernetes.io/managed-by".into(), json!("ai-guard")),
+        (
+            "ai-guard.ovpt.io/component".into(),
+            json!("persistent-unleash-workspace"),
+        ),
+        (
+            "ai-guard.ovpt.io/tenant-id".into(),
+            json!(record.tenant_id.to_string()),
+        ),
+        (
+            "ai-guard.ovpt.io/workspace-id".into(),
+            json!(record.workspace_id.to_string()),
+        ),
+    ]);
+    if let Some(dws_id) = record.data_workspace_id {
+        labels.insert(
+            "ovpt.io/data-workspace-id".into(),
+            json!(dws_id.to_string()),
+        );
+    }
     json!({
         "apiVersion": "v1",
         "kind": "PersistentVolumeClaim",
         "metadata": {
             "name": record.volume_name,
             "namespace": namespace,
-            "labels": {
-                "app.kubernetes.io/managed-by": "ai-guard",
-                "ai-guard.ovpt.io/component": "persistent-unleash-workspace",
-                "ai-guard.ovpt.io/tenant-id": record.tenant_id.to_string(),
-                "ai-guard.ovpt.io/workspace-id": record.workspace_id.to_string(),
-            }
+            "labels": Value::Object(labels)
         },
         "spec": {
             "accessModes": ["ReadWriteOncePod"],
@@ -730,16 +903,26 @@ pub fn build_kubernetes_workspace_network_policy(
     record: &PersistentWorkspaceRecordV1,
 ) -> Value {
     let ui_port = record.c14_relay_config.internal_ui_port;
+    let mut np_labels = serde_json::Map::from_iter([
+        ("app.kubernetes.io/managed-by".into(), json!("ai-guard")),
+        (
+            "ai-guard.ovpt.io/workspace-id".into(),
+            json!(record.workspace_id.to_string()),
+        ),
+    ]);
+    if let Some(dws_id) = record.data_workspace_id {
+        np_labels.insert(
+            "ovpt.io/data-workspace-id".into(),
+            json!(dws_id.to_string()),
+        );
+    }
     json!({
         "apiVersion": "networking.k8s.io/v1",
         "kind": "NetworkPolicy",
         "metadata": {
             "name": format!("{}-netpol", record.workload_name),
             "namespace": namespace,
-            "labels": {
-                "app.kubernetes.io/managed-by": "ai-guard",
-                "ai-guard.ovpt.io/workspace-id": record.workspace_id.to_string(),
-            }
+            "labels": Value::Object(np_labels)
         },
         "spec": {
             "podSelector": {
@@ -894,18 +1077,35 @@ pub fn build_kubernetes_workspace_pod(
         }));
     }
 
+    let mut pod_labels = serde_json::Map::from_iter([
+        ("app.kubernetes.io/managed-by".into(), json!("ai-guard")),
+        (
+            "ai-guard.ovpt.io/component".into(),
+            json!("persistent-unleash-workspace"),
+        ),
+        (
+            "ai-guard.ovpt.io/tenant-id".into(),
+            json!(record.tenant_id.to_string()),
+        ),
+        (
+            "ai-guard.ovpt.io/workspace-id".into(),
+            json!(record.workspace_id.to_string()),
+        ),
+    ]);
+    if let Some(dws_id) = record.data_workspace_id {
+        pod_labels.insert(
+            "ovpt.io/data-workspace-id".into(),
+            json!(dws_id.to_string()),
+        );
+    }
+
     Ok(json!({
         "apiVersion": "v1",
         "kind": "Pod",
         "metadata": {
             "name": record.workload_name,
             "namespace": namespace,
-            "labels": {
-                "app.kubernetes.io/managed-by": "ai-guard",
-                "ai-guard.ovpt.io/component": "persistent-unleash-workspace",
-                "ai-guard.ovpt.io/tenant-id": record.tenant_id.to_string(),
-                "ai-guard.ovpt.io/workspace-id": record.workspace_id.to_string(),
-            }
+            "labels": Value::Object(pod_labels)
         },
         "spec": {
             "serviceAccountName": service_account_name,
@@ -1762,6 +1962,8 @@ mod proxy_key_rotation_tests {
             workspace_id: ws_id,
             installation_id: Uuid::new_v4(),
             tenant_id: Uuid::new_v4(),
+            data_workspace_id: None,
+            data_workspace_slug: None,
             owner_principal_id: "alice@asterive".into(),
             owner_display_name: "Alice Martin".into(),
             label: "Immediate kill test".into(),
