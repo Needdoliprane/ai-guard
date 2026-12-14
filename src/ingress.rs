@@ -220,7 +220,13 @@ fn relay_client_key(request: &Request) -> Option<axum::http::HeaderValue> {
         .extensions()
         .get::<TrustedForwarders>()
         .filter(|trusted| trusted.0.iter().any(|cidr| cidr.contains(peer)))
-        .and_then(|_| request.headers().get_all("x-forwarded-for").iter().last())
+        .and_then(|_| {
+            request
+                .headers()
+                .get_all("x-forwarded-for")
+                .iter()
+                .next_back()
+        })
         .and_then(|value| value.to_str().ok()?.rsplit(',').next()?.trim().parse().ok());
     axum::http::HeaderValue::from_str(&crate::api::client_key_for_ip(forwarded.unwrap_or(peer)))
         .ok()

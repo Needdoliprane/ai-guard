@@ -2232,6 +2232,6 @@ mod proxy_key_rotation_tests {
         );
         let without =
             build_zero_secret_worker_env(&record, None).expect("worker env without origin");
-        assert!(without.get("UNLEASH_WEB_PUBLIC_ORIGIN").is_none());
+        assert!(!without.contains_key("UNLEASH_WEB_PUBLIC_ORIGIN"));
     }
 }
