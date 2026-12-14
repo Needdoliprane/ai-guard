@@ -4070,13 +4070,13 @@ pub(super) fn settle_owned_close_debt(
     }
 }
 
-/// Retire at most `SETTLE_LIMIT` admitted owned sessions in `scope` that are
-/// no longer fresh (token expiry, absolute age or idle bound): their access
-/// and contexts end and each one is owed its Expired close, which the caller
-/// then settles. An admission sweeps only the sessions charged to its own
-/// tenants. There is no other owned reap: expiry is made durable lazily, by
-/// the next owned admission of the tenant, the next logout, or a startup.
-/// Memory only.
+/// Retire at most `SETTLE_LIMIT` admitted owned sessions in `scope`, web or
+/// native alike, that are no longer fresh (token expiry, absolute age or idle
+/// bound): their access and contexts end and each one is owed its Expired
+/// close, which the caller then settles. An admission sweeps only the
+/// sessions charged to its own tenants. There is no other owned reap: expiry
+/// is made durable lazily, by the next owned admission of the tenant, the
+/// next logout, or a startup. Memory only.
 fn sweep_expired_owned(state: &GatewayState, oidc: &OidcGateway, scope: &SettleScope<'_>) {
     let retired: Vec<OidcHumanProof> = {
         let mut registry = oidc
@@ -4088,8 +4088,7 @@ fn sweep_expired_owned(state: &GatewayState, oidc: &OidcGateway, scope: &SettleS
             .sessions
             .iter()
             .filter(|(_, session)| {
-                session.binding.kind == SessionKind::NativeCli
-                    && !session.rotating
+                !session.rotating
                     && session.pending_refresh.is_none()
                     && !session_fresh(session)
                     && in_scope(keys.as_deref(), session.capacity_tenant)
