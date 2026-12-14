@@ -1410,7 +1410,7 @@ async fn labels_env_guardport_v1_1_audit_chain_and_logging_carry_exact_data_work
         .create_pw("user-w@tenant-a", "Atelier B", Some(ws_b), Some(dws_slug))
         .await;
     let pw_rec: PersistentWorkspaceRecordV1 = serde_json::from_value(pw_val).unwrap();
-    let env = build_zero_secret_worker_env(&pw_rec).expect("zero-secret worker env");
+    let env = build_zero_secret_worker_env(&pw_rec, None).expect("zero-secret worker env");
     assert_eq!(
         env.get("AIGUARD_DATA_WORKSPACE_ID").map(String::as_str),
         Some(ws_b.to_string().as_str())
@@ -1420,7 +1420,7 @@ async fn labels_env_guardport_v1_1_audit_chain_and_logging_carry_exact_data_work
         Some(dws_slug)
     );
 
-    let docker_args = build_docker_run_args(&pw_rec, "aig-internal", "runsc", None, None)
+    let docker_args = build_docker_run_args(&pw_rec, "aig-internal", "runsc", None, None, None)
         .expect("docker run args");
     let label_pair = format!("ovpt.io/data-workspace-id={ws_b}");
     assert!(
@@ -1441,6 +1441,7 @@ async fn labels_env_guardport_v1_1_audit_chain_and_logging_carry_exact_data_work
         "gvisor",
         Some("unleash-mtls"),
         "hmac-secret",
+        None,
     )
     .expect("k8s pod manifest");
     for obj in [&pvc, &netpol, &pod] {

@@ -449,6 +449,7 @@ impl GatewayState {
                 .collect();
             oidc.audit.validate_capacity_tenants(&tenants)?;
         }
+        ensure_isolated_ui_proxy_origin(Some(&oidc), self.aifm.as_deref())?;
         self.oidc = Some(Arc::new(oidc));
         Ok(self)
     }
@@ -464,6 +465,7 @@ impl GatewayState {
         service: Arc<crate::aifm::AifmService>,
         redactor: Redactor,
     ) -> anyhow::Result<Self> {
+        ensure_isolated_ui_proxy_origin(self.oidc.as_deref(), Some(&service))?;
         let merged = self.redactor.union(&redactor);
         if self.owned_human.is_some() {
             anyhow::ensure!(
@@ -1270,6 +1272,62 @@ impl TenantState {
 pub async fn security_headers(request: Request, next: Next) -> Response {
     security_headers_inner(request, next, false, false, false).await
 }
+
+/// OPUS-033: the workspace UI origin never shares the admin/OIDC host (cookies are
+/// host-scoped, not port-scoped).
+fn ensure_isolated_ui_proxy_origin(
+    oidc: Option<&OidcGateway>,
+    aifm: Option<&crate::aifm::AifmService>,
+) -> anyhow::Result<()> {
+    let host = |raw: &str| {
+        reqwest::Url::parse(raw)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+    };
+    let sample = aifm.and_then(|svc| svc.ui_proxy_origin_for(uuid::Uuid::nil()));
+    if let (Some(oidc), Some(ws)) = (oidc, sample.as_deref()) {
+        anyhow::ensure!(
+            host(ws).is_some() && host(ws) != host(&oidc.config.web_origin),
+            "ui_proxy_origin must use a host distinct from the OIDC web_origin"
+        );
+    }
+    Ok(())
+}
+
+/// OPUS-033 C6: whether `req_host` targets the configured workspace UI origin,
+/// matching either a fixed `host[:port]` or any subdomain under a
+/// `https://{workspace}.<suffix>` template.
+fn host_matches_workspace_origin(ws_origin: &str, req_host: &str) -> bool {
+    if let Some(suffix) = ws_origin.strip_prefix("https://{workspace}.") {
+        let sample = format!("https://w-{}.{suffix}", uuid::Uuid::nil().simple());
+        let Some(parsed) = reqwest::Url::parse(&sample).ok() else {
+            return false;
+        };
+        let Some(sample_host) = parsed.host_str() else {
+            return false;
+        };
+        let prefix = format!("w-{}", uuid::Uuid::nil().simple());
+        let Some(domain_suffix) = sample_host.strip_prefix(&prefix) else {
+            return false;
+        };
+        let expected_suffix = match parsed.port() {
+            Some(p) => format!("{domain_suffix}:{p}"),
+            None => domain_suffix.to_owned(),
+        };
+        let actual = req_host.to_ascii_lowercase();
+        let expected_suffix = expected_suffix.to_ascii_lowercase();
+        return actual.len() > expected_suffix.len() && actual.ends_with(&expected_suffix);
+    }
+    reqwest::Url::parse(ws_origin)
+        .ok()
+        .and_then(|u| {
+            u.host_str().map(|h| match u.port() {
+                Some(p) => format!("{h}:{p}"),
+                None => h.to_owned(),
+            })
+        })
+        .is_some_and(|expected| req_host.eq_ignore_ascii_case(&expected))
+}
 /// Strict same-origin check for `/ui-proxy/workspaces/*` HTTP/SSE/WebSocket requests
 /// (`NEW-GUARD-01` & `PISTE-GUARD-04`). Unlike `oidc::same_origin`, allows browser
 /// `Sec-Fetch-Mode: websocket` (and `navigate`) while strictly rejecting any foreign
@@ -1334,11 +1392,22 @@ async fn gateway_security_headers(
     }
     let configured = state.oidc.as_ref();
     let is_ui_proxy = state.aifm.is_some() && ui_proxy::is_ui_proxy_path(request.uri().path());
-    let dedicated_ui_origin = state.aifm.as_ref().and_then(|svc| svc.ui_proxy_origin());
+    // OPUS-033: each workspace UI is bound to its own origin (fixed or `{workspace}` template).
+    let dedicated_ui_origin = state.aifm.as_ref().and_then(|svc| match is_ui_proxy {
+        true => svc.ui_proxy_origin_for(
+            ui_proxy::workspace_id_from_path(request.uri().path()).unwrap_or_default(),
+        ),
+        false => svc.ui_proxy_origin().map(str::to_owned),
+    });
+    let dedicated_ui_origin = dedicated_ui_origin.as_deref();
+    // OPUS-033: without a dedicated origin, the workspace UI is not served at all.
+    if is_ui_proxy && dedicated_ui_origin.is_none() {
+        return apply_security_headers(StatusCode::NOT_FOUND.into_response());
+    }
 
-    // PISTE-GUARD-04: When a dedicated `ui_proxy_origin` is configured, strictly isolate
-    // `/ui-proxy/workspaces/*` from the admin/OIDC origin (and reject admin/OIDC routes
-    // accessed via the workspace Host).
+    // PISTE-GUARD-04 / OPUS-033: When a dedicated `ui_proxy_origin` is configured, strictly
+    // isolate `/ui-proxy/workspaces/*` from the admin/OIDC origin (and reject admin/OIDC
+    // routes accessed via a workspace Host, including `{workspace}` templates).
     if let Some(ws_origin) = dedicated_ui_origin {
         let ws_host = reqwest::Url::parse(ws_origin).ok().and_then(|u| {
             u.host_str().map(|h| match u.port() {
@@ -1370,8 +1439,8 @@ async fn gateway_security_headers(
                     error(StatusCode::FORBIDDEN, "Origine non autorisée.").into_response(),
                 );
             }
-        } else if let (Some(expected), Some(actual)) = (ws_host.as_deref(), req_host)
-            && actual.eq_ignore_ascii_case(expected)
+        } else if let Some(actual) = req_host
+            && host_matches_workspace_origin(ws_origin, actual)
             && (request.uri().path().starts_with("/auth/")
                 || request.uri().path().starts_with("/api/v1/human/"))
         {
@@ -1387,12 +1456,7 @@ async fn gateway_security_headers(
         && request.method() == "GET"
         && request.uri().path() == "/auth/oidc/callback";
     let ui_proxy_trusted_origin = is_ui_proxy
-        && match dedicated_ui_origin {
-            Some(ws_origin) => ui_proxy_same_origin(request.headers(), ws_origin),
-            None => configured.is_some_and(|oidc| {
-                ui_proxy_same_origin(request.headers(), &oidc.config.web_origin)
-            }),
-        };
+        && dedicated_ui_origin.is_some_and(|ws| ui_proxy_same_origin(request.headers(), ws));
     let trusted_origin = ui_proxy_trusted_origin
         || configured.is_some_and(|oidc| {
             (oidc::browser_post(request.method(), request.uri().path())

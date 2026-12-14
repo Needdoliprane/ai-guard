@@ -5635,6 +5635,7 @@ impl AifmStore {
             generation: record.generation,
             data_workspace_id: record.data_workspace_id,
             data_workspace_slug: record.data_workspace_slug,
+            ui_origin: None,
         })
     }
 

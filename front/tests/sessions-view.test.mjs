@@ -473,6 +473,7 @@ test("persistent workspace row exposes safe UI proxy link when RUNNING and struc
     state: "RUNNING",
     runtime_kind: "docker",
     ui_base_path: `/ui-proxy/workspaces/${uuid}/`,
+    ui_origin: `https://w-${uuid.replaceAll("-", "")}.ws.ai-guard.example.test`,
     latest_checkpoint_sha256: "b".repeat(64),
     volume_name: "ai-guard-pw-vol-alpha",
     workload_name: "ai-guard-pw-alpha",
@@ -485,8 +486,16 @@ test("persistent workspace row exposes safe UI proxy link when RUNNING and struc
   });
   const openUi = ui.get(`pw-open-ui-${uuid}`);
   assert.ok(openUi, "missing UI proxy link on RUNNING workspace");
-  assert.equal(openUi.href, `/ui-proxy/workspaces/${uuid}/`);
+  assert.equal(openUi.href, `${ws.ui_origin}/ui-proxy/workspaces/${uuid}/`);
   assert.equal(openUi.rel, "noopener noreferrer");
+  const withoutOrigin = await dashboard({
+    listPersistentWorkspaces: async () => [{ ...ws, ui_origin: undefined }],
+  });
+  assert.equal(
+    withoutOrigin.get(`pw-open-ui-${uuid}`),
+    undefined,
+    "OPUS-033: must not render relative link on dashboard origin when ui_origin is absent",
+  );
   const inspectBtn = ui.get(`pw-inspect-${uuid}`);
   assert.ok(inspectBtn, "missing inspect button on persistent workspace row");
   inspectBtn.onClick();

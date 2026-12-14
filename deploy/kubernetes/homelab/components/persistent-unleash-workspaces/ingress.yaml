@@ -1,0 +1,29 @@
+# OPUS-033 C8: Wildcard workspace UI Ingress routed directly from Traefik to
+# `gateway:8787` (never through the `ingress` binary, which strips `Host` and
+# refuses WebSocket `Upgrade`). Each workspace resolves on its own browser origin
+# `https://w-<uuid-simple>.ws.ai-guard.<env>.k8s.home.arpa`, distinct from the
+# admin/OIDC dashboard origin.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ai-guard-workspace-ui
+  namespace: ai-guard
+  annotations:
+    cert-manager.io/cluster-issuer: homelab-ca
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts:
+        - "*.ws.ai-guard.dev.k8s.home.arpa"
+      secretName: ai-guard-ws-ui-tls
+  rules:
+    - host: "*.ws.ai-guard.dev.k8s.home.arpa"
+      http:
+        paths:
+          - path: /ui-proxy/workspaces
+            pathType: Prefix
+            backend:
+              service:
+                name: gateway
+                port:
+                  number: 8787

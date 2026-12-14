@@ -461,6 +461,11 @@ impl AifmConfigV1 {
         self.egress_policy.validate()?;
         if let Some(pw) = &self.persistent_workspaces {
             pw.validate()?;
+            // OPUS-033: a workspace UI is never served on the admin/OIDC origin.
+            ensure!(
+                self.ui_proxy_origin.is_some(),
+                "persistent_workspaces requires a dedicated ui_proxy_origin"
+            );
         }
         if let Some(origin) = &self.ui_proxy_origin {
             validate_ui_proxy_origin(origin)?;
@@ -471,6 +476,12 @@ impl AifmConfigV1 {
 
 pub(crate) fn validate_ui_proxy_origin(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
+    if let Some(suffix) =
+        trimmed.strip_prefix(crate::aifm::persistent_workspaces::UI_PROXY_WORKSPACE_ORIGIN_TEMPLATE)
+    {
+        validate_ui_proxy_origin(&format!("https://w-{}.{suffix}", Uuid::nil().simple()))?;
+        return Ok(trimmed.to_owned());
+    }
     let parsed = reqwest::Url::parse(trimmed)
         .map_err(|_| anyhow::anyhow!("invalid ui_proxy_origin: must be a valid http(s) origin"))?;
     ensure!(
@@ -874,7 +885,8 @@ impl AifmService {
                             runtime,
                             keys,
                             guard_creds_volume,
-                        ),
+                        )
+                        .with_ui_proxy_origin(config.ui_proxy_origin.clone()),
                     )
                 }
                 PersistentWorkspaceBackendConfigV1::Kubernetes {
@@ -894,7 +906,8 @@ impl AifmService {
                         service_account_name,
                         runtime_class_name,
                         mtls_secret_name,
-                    ),
+                    )
+                    .with_ui_proxy_origin(config.ui_proxy_origin.clone()),
                 ),
             };
             service.attach_persistent_workspace_backend(pw_backend)?;
@@ -1216,6 +1229,16 @@ impl AifmService {
     /// Return the configured dedicated `/ui-proxy/*` origin, if set.
     pub fn ui_proxy_origin(&self) -> Option<&str> {
         self.ui_proxy_origin.get().map(String::as_str)
+    }
+
+    /// Browser origin serving `workspace_id`'s UI: the fixed origin, or the per-workspace
+    /// origin derived from a `https://{workspace}.<suffix>` template (OPUS-033).
+    pub fn ui_proxy_origin_for(&self, workspace_id: Uuid) -> Option<String> {
+        let origin = self.ui_proxy_origin.get()?;
+        Some(crate::aifm::persistent_workspaces::derive_ui_proxy_origin(
+            origin,
+            workspace_id,
+        ))
     }
 
     /// Attach a durable or in-memory `WarmPoolManager` to this Mode 2 AIFM service
@@ -1764,6 +1787,10 @@ impl AifmService {
                 &identity.credential_id,
                 now,
             )
+            .map(|mut response| {
+                response.ui_origin = self.ui_proxy_origin_for(workspace_id);
+                response
+            })
             .map_err(AifmServiceError::from)
     }
 

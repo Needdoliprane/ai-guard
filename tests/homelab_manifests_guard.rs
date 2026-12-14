@@ -709,3 +709,35 @@ fn opus_028_browser_path_names_the_client_to_the_gateway() {
         );
     }
 }
+
+/// OPUS-033 C8: persistent workspace UI component routes wildcard workspace hosts
+/// directly from Traefik to `gateway:8787` with wildcard TLS and Traefik NetworkPolicy.
+#[test]
+fn opus_033_workspace_ui_component_routes_wildcard_host_directly_to_gateway() {
+    let base_dir = "deploy/kubernetes/homelab/components/persistent-unleash-workspaces";
+    let kustomization = read_manifest(&format!("{base_dir}/kustomization.yaml"));
+    assert!(
+        kustomization.contains("ingress.yaml"),
+        "OPUS-033: persistent-unleash-workspaces kustomization must include ingress.yaml"
+    );
+    let ingress = read_manifest(&format!("{base_dir}/ingress.yaml"));
+    for required in [
+        "kind: Ingress",
+        "ingressClassName: traefik",
+        "cert-manager.io/cluster-issuer: homelab-ca",
+        "*.ws.ai-guard.",
+        "secretName: ai-guard-ws-ui-tls",
+        "name: gateway",
+        "number: 8787",
+    ] {
+        assert!(
+            ingress.contains(required),
+            "OPUS-033: workspace UI ingress.yaml missing required setting: {required}"
+        );
+    }
+    let netpol = read_manifest(&format!("{base_dir}/networkpolicy.yaml"));
+    assert!(
+        netpol.contains("kubernetes.io/metadata.name: traefik") && netpol.contains("port: 8787"),
+        "OPUS-033: workspace UI networkpolicy.yaml must allow Traefik -> gateway:8787"
+    );
+}

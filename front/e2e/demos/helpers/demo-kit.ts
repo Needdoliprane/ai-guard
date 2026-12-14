@@ -2369,9 +2369,7 @@ export async function startNativePersistentDemoStack(opts: {
             max_redirect_hops: 5,
             max_browser_permit_ttl_seconds: 3600,
           },
-          ui_proxy_origin: opts.enableLiveWorkspaceUiProxy
-            ? `http://localhost:${opts.gatewayPort}`
-            : `http://127.0.0.1:${opts.dashboardPort}`,
+          ui_proxy_origin: `http://localhost:${opts.gatewayPort}`,
           persistent_workspaces: {
             kind: "docker",
             program: wsProgram,

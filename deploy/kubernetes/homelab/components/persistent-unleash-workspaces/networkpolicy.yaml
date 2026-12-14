@@ -84,3 +84,28 @@ spec:
       ports:
         - protocol: TCP
           port: 8443
+---
+# OPUS-033 C8: Allow Traefik ingress pods to reach gateway:8787 directly for
+# wildcard workspace UI origins (`*.ws.ai-guard.<env>.k8s.home.arpa`),
+# preserving `Host` and WebSocket `Upgrade`.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-guard-workspace-ui-traefik
+  namespace: ai-guard
+spec:
+  podSelector:
+    matchLabels:
+      app: gateway
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8787

@@ -839,7 +839,7 @@ fn m55_persistent_workspace_docker_run_args_and_zero_secret_hardening_invariants
     let ws_id = Uuid::new_v4();
     let rec = sample_workspace_record(tenant_id, ws_id, PersistentWorkspaceRuntimeKindV1::Docker);
 
-    let env = build_zero_secret_worker_env(&rec).expect("zero-secret worker env");
+    let env = build_zero_secret_worker_env(&rec, None).expect("zero-secret worker env");
     assert_eq!(
         env.get("UNLEASH_GUARD_MODE").map(String::as_str),
         Some("required_fail_closed")
@@ -867,6 +867,7 @@ fn m55_persistent_workspace_docker_run_args_and_zero_secret_hardening_invariants
         "runsc",
         Some(Path::new("/run/aiguard/proxy.key")),
         Some("aig-guardport-creds"),
+        None,
     )
     .expect("build docker run args");
 
@@ -913,7 +914,7 @@ fn m55_persistent_workspace_docker_run_args_and_zero_secret_hardening_invariants
         "net\x00evil",
     ] {
         assert!(
-            build_docker_run_args(&rec, bad_net, "runsc", None, None).is_err(),
+            build_docker_run_args(&rec, bad_net, "runsc", None, None, None).is_err(),
             "Bad internal network '{bad_net:?}' MUST be rejected"
         );
     }
@@ -953,6 +954,7 @@ fn m55_persistent_workspace_k8s_pvc_netpol_and_pod_pss_restricted_invariants() {
                 bad_rc,
                 Some("unleash-worker-mtls"),
                 "proxy-hmac-secret",
+                None,
             )
             .is_err(),
             "Unqualified RuntimeClass '{bad_rc}' MUST be refused fail-closed"
@@ -967,6 +969,7 @@ fn m55_persistent_workspace_k8s_pvc_netpol_and_pod_pss_restricted_invariants() {
             good_rc,
             Some("unleash-worker-mtls"),
             "proxy-hmac-secret",
+            None,
         )
         .expect("qualified RuntimeClass pod");
         assert_eq!(pod["kind"], "Pod");

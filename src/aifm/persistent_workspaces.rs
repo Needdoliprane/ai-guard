@@ -438,6 +438,9 @@ pub struct UiTicketResponseV1 {
     pub data_workspace_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_workspace_slug: Option<String>,
+    /// OPUS-033: absolute browser origin serving this workspace UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_origin: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -717,14 +720,33 @@ pub fn workspace_workload_name(workspace_id: Uuid) -> String {
     format!("aig-pw-ws-{}", &w[..12])
 }
 
+/// OPUS-033: `https://{workspace}.<suffix>` gives every workspace its own browser origin.
+pub(crate) const UI_PROXY_WORKSPACE_ORIGIN_TEMPLATE: &str = "https://{workspace}.";
+
+/// Derive the concrete browser origin serving `workspace_id` from a configured
+/// fixed `ui_proxy_origin` or a `https://{workspace}.<suffix>` template (OPUS-033).
+pub(crate) fn derive_ui_proxy_origin(configured: &str, workspace_id: Uuid) -> String {
+    match configured.strip_prefix(UI_PROXY_WORKSPACE_ORIGIN_TEMPLATE) {
+        Some(suffix) => format!("https://w-{}.{suffix}", workspace_id.simple()),
+        None => configured.to_owned(),
+    }
+}
+
 /// Build the strictly Zero-Secret environment map injected into a persistent Unleash worker
 /// (validated via `verify_worker_zero_llm_secrets` before emission).
 pub fn build_zero_secret_worker_env(
     record: &PersistentWorkspaceRecordV1,
+    ui_proxy_origin: Option<&str>,
 ) -> Result<BTreeMap<String, String>, String> {
     let mut env = BTreeMap::new();
     env.insert("UNLEASH_MODE".into(), "persistent_confined_ui".into());
     env.insert("UNLEASH_WEB_BASE_PATH".into(), record.ui_base_path.clone());
+    if let Some(origin) = ui_proxy_origin {
+        env.insert(
+            "UNLEASH_WEB_PUBLIC_ORIGIN".into(),
+            derive_ui_proxy_origin(origin, record.workspace_id),
+        );
+    }
     env.insert(
         "UNLEASH_WEB_PORT".into(),
         record.c14_relay_config.internal_ui_port.to_string(),
@@ -795,6 +817,7 @@ pub fn build_docker_run_args(
     runtime: &str,
     proxy_key_host_file: Option<&Path>,
     guard_creds_volume: Option<&str>,
+    ui_proxy_origin: Option<&str>,
 ) -> Result<Vec<String>, String> {
     if internal_network.trim().is_empty()
         || internal_network
@@ -808,7 +831,7 @@ pub fn build_docker_run_args(
     if !is_sandboxed_docker_runtime(runtime) {
         return Err("runtime must be runsc or kata* (daemon default runc refused)".into());
     }
-    let env = build_zero_secret_worker_env(record)?;
+    let env = build_zero_secret_worker_env(record, ui_proxy_origin)?;
     let cpus = format!("{:.3}", f64::from(record.resources.cpu_millicores) / 1000.0);
     let mut args = vec![
         "run".to_owned(),
@@ -1085,6 +1108,7 @@ fn verify_workspace_network_policies(pod: &Value, policies: &Value) -> Result<()
 
 /// Build the hardened Kubernetes Pod manifest (PSS `restricted`, RuntimeClass verified,
 /// Zero-Secret env, dedicated `/workspace` PVC, read-only mTLS + proxy-key mounts).
+#[allow(clippy::too_many_arguments)]
 pub fn build_kubernetes_workspace_pod(
     namespace: &str,
     record: &PersistentWorkspaceRecordV1,
@@ -1092,6 +1116,7 @@ pub fn build_kubernetes_workspace_pod(
     runtime_class_name: &str,
     mtls_secret_name: Option<&str>,
     proxy_key_secret_name: &str,
+    ui_proxy_origin: Option<&str>,
 ) -> Result<Value, String> {
     if runtime_class_name.trim().is_empty()
         || !(runtime_class_name.eq_ignore_ascii_case("gvisor")
@@ -1101,7 +1126,7 @@ pub fn build_kubernetes_workspace_pod(
             "runtime_class_name '{runtime_class_name}' is not a qualified kernel-isolation class (gvisor/kata*)"
         ));
     }
-    let env_map = build_zero_secret_worker_env(record)?;
+    let env_map = build_zero_secret_worker_env(record, ui_proxy_origin)?;
     let env_list: Vec<Value> = env_map
         .into_iter()
         .map(|(name, value)| json!({ "name": name, "value": value }))
@@ -1324,6 +1349,7 @@ pub struct DockerPersistentWorkspaceBackend {
     runtime: String,
     key_dir: PathBuf,
     guard_creds_volume: Option<String>,
+    ui_proxy_origin: Option<String>,
 }
 
 impl DockerPersistentWorkspaceBackend {
@@ -1340,7 +1366,13 @@ impl DockerPersistentWorkspaceBackend {
             runtime,
             key_dir,
             guard_creds_volume,
+            ui_proxy_origin: None,
         }
+    }
+
+    pub fn with_ui_proxy_origin(mut self, ui_proxy_origin: Option<String>) -> Self {
+        self.ui_proxy_origin = ui_proxy_origin;
+        self
     }
 
     fn verify_internal_network(&self) -> Result<(), PersistentWorkspaceBackendError> {
@@ -1469,6 +1501,7 @@ impl PersistentWorkspaceBackend for DockerPersistentWorkspaceBackend {
             &self.runtime,
             Some(&key_path),
             self.guard_creds_volume.as_deref(),
+            self.ui_proxy_origin.as_deref(),
         )
         .map_err(|e| PersistentWorkspaceBackendError::new(e, false))?;
         let out = Command::new(&self.program)
@@ -1641,6 +1674,7 @@ pub struct KubernetesPersistentWorkspaceBackend {
     service_account_name: String,
     runtime_class_name: String,
     mtls_secret_name: Option<String>,
+    ui_proxy_origin: Option<String>,
 }
 
 impl KubernetesPersistentWorkspaceBackend {
@@ -1662,7 +1696,13 @@ impl KubernetesPersistentWorkspaceBackend {
             service_account_name,
             runtime_class_name,
             mtls_secret_name,
+            ui_proxy_origin: None,
         }
+    }
+
+    pub fn with_ui_proxy_origin(mut self, ui_proxy_origin: Option<String>) -> Self {
+        self.ui_proxy_origin = ui_proxy_origin;
+        self
     }
 
     fn kubectl_cmd(&self) -> Command {
@@ -1770,6 +1810,7 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
             &self.runtime_class_name,
             self.mtls_secret_name.as_deref(),
             &secret_name,
+            self.ui_proxy_origin.as_deref(),
         )
         .map_err(|e| PersistentWorkspaceBackendError::new(e, false))?;
         let policies = self
@@ -2130,5 +2171,67 @@ mod proxy_key_rotation_tests {
                 "volume rm -f aig-pw-vol-kill",
             ]
         );
+    }
+
+    /// OPUS-033 C5 (R7): the worker container/Pod receives its workspace-specific
+    /// `UNLEASH_WEB_PUBLIC_ORIGIN` so `unleash-web` rejects foreign HTTPS origins.
+    #[test]
+    fn opus_033_worker_env_carries_the_workspace_public_origin() {
+        let ws_id = Uuid::new_v4();
+        let record = PersistentWorkspaceRecordV1 {
+            schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.into(),
+            workspace_id: ws_id,
+            installation_id: Uuid::new_v4(),
+            tenant_id: Uuid::new_v4(),
+            data_workspace_id: None,
+            data_workspace_slug: None,
+            owner_principal_id: "alice@asterive".into(),
+            owner_display_name: "Alice Martin".into(),
+            label: "Public origin env test".into(),
+            state: PersistentWorkspaceStateV1::Running,
+            generation: 1,
+            runtime_kind: PersistentWorkspaceRuntimeKindV1::Kubernetes,
+            image_digest: format!("sha256:{}", "a".repeat(64)),
+            image_ref: "example.invalid/unleash@sha256:aaaa".into(),
+            volume_name: "aig-pw-vol-orig".into(),
+            workload_name: "aig-pw-wl-orig".into(),
+            internal_ui_endpoint: Some("http://10.89.0.2:3000".into()),
+            ui_base_path: format!("/ui-proxy/workspaces/{ws_id}"),
+            resources: PersistentWorkspaceResourcesV1 {
+                cpu_millicores: 1000,
+                memory_mib: 1024,
+                storage_gib: 10,
+                pids_limit: 256,
+            },
+            idle_sleep_secs: 1800,
+            ttl_secs: 86400,
+            c14_relay_config: PersistentWorkspaceC14RelayConfigV1 {
+                relay_url: "https://relay.invalid:8447".into(),
+                model_profile_id: "claude-sonnet-managed".into(),
+                mtls_secret_name: Some("unleash-worker-mtls".into()),
+                guardport_url: "https://guardport.invalid:8443".into(),
+                return_url: Some("https://hector.invalid/workspaces".into()),
+                internal_ui_port: 3000,
+            },
+            latest_checkpoint_sha256: None,
+            latest_checkpoint_bytes: None,
+            storage_bytes_used: 0,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+            last_active_at: 1_700_000_000,
+            expires_at: 1_700_086_400,
+            killed_at: None,
+            kill_reason: None,
+        };
+        let env =
+            build_zero_secret_worker_env(&record, Some("https://{workspace}.ws.example.test"))
+                .expect("worker env with template origin");
+        assert_eq!(
+            env.get("UNLEASH_WEB_PUBLIC_ORIGIN").map(String::as_str),
+            Some(format!("https://w-{}.ws.example.test", ws_id.simple()).as_str())
+        );
+        let without =
+            build_zero_secret_worker_env(&record, None).expect("worker env without origin");
+        assert!(without.get("UNLEASH_WEB_PUBLIC_ORIGIN").is_none());
     }
 }

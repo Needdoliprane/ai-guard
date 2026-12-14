@@ -35,6 +35,7 @@ export interface PersistentWorkspaceRecordV1 {
   volume_name: string;
   workload_name: string;
   ui_base_path: string;
+  ui_origin?: string;
   resources: PersistentWorkspaceResourcesV1;
   idle_sleep_secs: number;
   ttl_secs: number;
@@ -98,6 +99,33 @@ export const persistentWorkspaceUrls = {
   },
 };
 
+function parseOptionalUiOrigin(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") throw new HumanContractError();
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new HumanContractError();
+  }
+  const isLoopback =
+    parsed.hostname === "localhost" ||
+    parsed.hostname === "127.0.0.1" ||
+    parsed.hostname === "[::1]";
+  if (
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.pathname !== "/" ||
+    parsed.search !== "" ||
+    parsed.hash !== "" ||
+    (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) ||
+    value.replace(/\/$/, "") !== parsed.origin
+  ) {
+    throw new HumanContractError();
+  }
+  return parsed.origin;
+}
+
 export function parsePersistentWorkspaceRecord(value: unknown): PersistentWorkspaceRecordV1 {
   if (!object(value)) throw new HumanContractError();
   if (
@@ -160,6 +188,7 @@ export function parsePersistentWorkspaceRecord(value: unknown): PersistentWorksp
     volume_name: value.volume_name,
     workload_name: value.workload_name,
     ui_base_path: value.ui_base_path,
+    ui_origin: parseOptionalUiOrigin(value.ui_origin),
     resources: {
       cpu_millicores: value.resources.cpu_millicores,
       memory_mib: value.resources.memory_mib,

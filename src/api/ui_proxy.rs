@@ -225,6 +225,12 @@ pub(super) fn is_ui_proxy_path(path: &str) -> bool {
         .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
 }
 
+/// OPUS-033: canonical workspace targeted by a `/ui-proxy/workspaces/{id}/…` path.
+pub(super) fn workspace_id_from_path(path: &str) -> Option<Uuid> {
+    let tail = path.strip_prefix(UI_PROXY_PATH_PREFIX)?.strip_prefix('/')?;
+    parse_workspace_id(tail.split('/').next()?)
+}
+
 fn parse_workspace_id(raw: &str) -> Option<Uuid> {
     let parsed = Uuid::parse_str(raw).ok()?;
     if parsed.is_nil() || parsed.to_string() != raw {
@@ -294,7 +300,12 @@ fn build_session_cookie_header(workspace_id: Uuid, session_token: &str) -> Optio
     HeaderValue::from_str(&raw).ok()
 }
 
-fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+/// OPUS-195: Browsers send longer-`Path` cookies first (RFC 6265bis 5.8.3), so a sibling
+/// origin can plant same-name cookies ahead of the session. Bounds validation work per request.
+const MAX_SESSION_COOKIE_CANDIDATES: usize = 32;
+
+fn extract_session_cookies(headers: &HeaderMap) -> Vec<String> {
+    let mut found = Vec::new();
     for val in headers.get_all(header::COOKIE) {
         let Ok(raw) = val.to_str() else {
             continue;
@@ -306,12 +317,15 @@ fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
             {
                 let v = value.trim();
                 if !v.is_empty() && v.len() <= 256 {
-                    return Some(v.to_owned());
+                    found.push(v.to_owned());
+                    if found.len() == MAX_SESSION_COOKIE_CANDIDATES {
+                        return found;
+                    }
                 }
             }
         }
     }
-    None
+    found
 }
 
 fn extract_optional_data_workspace_header(
@@ -501,21 +515,43 @@ fn is_hop_by_hop_or_stripped_request_header(name: &str) -> bool {
         )
 }
 
-fn is_hop_by_hop_response_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-            | "content-security-policy"
-            | "x-frame-options"
-            | "set-cookie"
-    )
+/// OPUS-033: allowlist of upstream response headers. Origin-wide headers
+/// (`Service-Worker-Allowed`, `Clear-Site-Data`, `Access-Control-*`, `Refresh`, `Link`,
+/// `Set-Cookie`, CSP/XFO…) are never relayed; `Location` must stay inside the workspace.
+fn forwarded_upstream_response_header(
+    name: &HeaderName,
+    value: &HeaderValue,
+    request_path: &str,
+    workspace_prefix: &str,
+) -> bool {
+    match name.as_str() {
+        "location" => {
+            let Ok(base) = reqwest::Url::parse(&format!("https://ws.invalid{request_path}")) else {
+                return false;
+            };
+            value
+                .to_str()
+                .ok()
+                .and_then(|raw| base.join(raw).ok())
+                .is_some_and(|u| {
+                    u.origin() == base.origin() && u.path().starts_with(workspace_prefix)
+                })
+        }
+        "content-type"
+        | "content-length"
+        | "content-encoding"
+        | "content-language"
+        | "content-disposition"
+        | "content-range"
+        | "accept-ranges"
+        | "cache-control"
+        | "etag"
+        | "last-modified"
+        | "expires"
+        | "vary"
+        | "retry-after" => true,
+        _ => false,
+    }
 }
 
 fn revocation_matches_session(
@@ -562,9 +598,14 @@ async fn proxy_workspace_inner(
     let Some(workspace_id) = parse_workspace_id(workspace_raw) else {
         return invalid_workspace_id_response();
     };
-    let Some(cookie_val) = extract_session_cookie(request.headers()) else {
+    // OPUS-033: no Service Worker may be registered on the workspace UI origin.
+    if request.headers().contains_key("service-worker") {
+        return access_error_response(UiProxyAccessError::Forbidden("service_worker_refused"));
+    }
+    let candidates = extract_session_cookies(request.headers());
+    if candidates.is_empty() {
         return access_error_response(UiProxyAccessError::Unauthorized("missing_session_cookie"));
-    };
+    }
     // CDX-GUARD-005: Subscribe to revocation channels BEFORE validating the session so
     // zero window exists between durable check and live kill-switch/pause subscription.
     let mut ws_rev_rx = service.subscribe_workspace_ui_revocations();
@@ -573,7 +614,19 @@ async fn proxy_workspace_inner(
     let ks = std::sync::Arc::clone(state.kill_switch());
     let svc_for_val = std::sync::Arc::clone(&service);
     let verified = match tokio::task::spawn_blocking(move || {
-        svc_for_val.validate_persistent_workspace_ui_session(workspace_id, &cookie_val, &ks)
+        let mut first_err = UiProxyAccessError::Unauthorized("missing_session_cookie");
+        for (i, cookie_val) in candidates.iter().enumerate() {
+            match svc_for_val.validate_persistent_workspace_ui_session(
+                workspace_id,
+                cookie_val,
+                &ks,
+            ) {
+                Ok(v) => return Ok(v),
+                Err(err) if i == 0 => first_err = err,
+                Err(_) => {}
+            }
+        }
+        Err(first_err)
     })
     .await
     {
@@ -700,6 +753,15 @@ async fn proxy_http_or_sse(
     let corr = crate::observability::correlation_from_request(&request);
     let method = request.method().clone();
     let req_headers = request.headers().clone();
+    let request_path = request.uri().path().to_owned();
+    let workspace_prefix = format!(
+        "{}/",
+        request_path
+            .splitn(5, '/')
+            .take(4)
+            .collect::<Vec<_>>()
+            .join("/")
+    );
     let body = tokio::select! {
         biased;
         _ = end.clone() => return access_error_response(UiProxyAccessError::Forbidden("workspace_revoked")),
@@ -758,7 +820,7 @@ async fn proxy_http_or_sse(
         StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut resp_builder = Response::builder().status(status);
     for (name, value) in upstream_resp.headers() {
-        if !is_hop_by_hop_response_header(name.as_str()) {
+        if forwarded_upstream_response_header(name, value, &request_path, &workspace_prefix) {
             resp_builder = resp_builder.header(name, value);
         }
     }

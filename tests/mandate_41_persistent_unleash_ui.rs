@@ -327,6 +327,13 @@ fn spawn_live_unleash_server(
                     return;
                 }
 
+                // OPUS-033: hostile origin-wide upstream response headers.
+                if path == "/hostile-headers" {
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: https://evil.example/steal\r\nService-Worker-Allowed: /\r\nClear-Site-Data: \"*\"\r\nAccess-Control-Allow-Origin: https://evil.example\r\nAccess-Control-Allow-Credentials: true\r\nRefresh: 0; url=https://evil.example/\r\nContent-Length: 0\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
                 // 3. Persistent workspace file write `/api/write`
                 let state_file = vol.join("state.txt");
                 if method == "POST" && path == "/api/write" {
@@ -528,6 +535,10 @@ impl Drop for TestGatewayHarness {
 }
 
 async fn boot_test_gateway() -> TestGatewayHarness {
+    boot_test_gateway_with_origin(TEST_UI_PROXY_ORIGIN).await
+}
+
+async fn boot_test_gateway_with_origin(ui_proxy_origin: &str) -> TestGatewayHarness {
     let temp = TempDir::new().expect("tempdir");
     fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
     let aifm_dir = temp.path().join("aifm_state");
@@ -601,7 +612,7 @@ async fn boot_test_gateway() -> TestGatewayHarness {
         .attach_persistent_workspace_backend(backend.clone())
         .expect("attach backend");
     service
-        .attach_ui_proxy_origin(TEST_UI_PROXY_ORIGIN)
+        .attach_ui_proxy_origin(ui_proxy_origin)
         .expect("attach ui_proxy_origin");
 
     let db_path = temp.path().join("gateway.sqlite");
@@ -1743,6 +1754,7 @@ async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
         "runsc",
         Some(Path::new("/run/aiguard/ws.key")),
         Some("aiguard-mtls-vol"),
+        Some(TEST_UI_PROXY_ORIGIN),
     )
     .expect("docker args");
     assert!(
@@ -1794,6 +1806,7 @@ async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
         "gvisor",
         Some("unleash-worker-mtls"),
         "ws-hmac-secret",
+        Some(TEST_UI_PROXY_ORIGIN),
     )
     .expect("k8s pod");
     assert_eq!(
@@ -1824,6 +1837,7 @@ async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
             "runc",
             None,
             "ws-hmac-secret",
+            Some(TEST_UI_PROXY_ORIGIN),
         )
         .is_err()
     );
@@ -3062,6 +3076,7 @@ fn opus_032_kubernetes_workspace_mounts_only_the_worker_mtls_keys() {
         "gvisor",
         Some("unleash-worker-mtls"),
         "ws-hmac-secret",
+        Some(TEST_UI_PROXY_ORIGIN),
     )
     .unwrap();
     let mtls = pod["spec"]["volumes"]
@@ -3347,10 +3362,27 @@ fn opus_110_docker_workspaces_never_fall_back_to_default_runc() {
     }
 
     let record = workspace_record(agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Docker);
-    let args = build_docker_run_args(&record, "aig-ws-internal", "runsc", None, None)
-        .expect("docker args");
+    let args = build_docker_run_args(
+        &record,
+        "aig-ws-internal",
+        "runsc",
+        None,
+        None,
+        Some(TEST_UI_PROXY_ORIGIN),
+    )
+    .expect("docker args");
     assert!(args.contains(&"--runtime=runsc".to_owned()));
-    assert!(build_docker_run_args(&record, "aig-ws-internal", "runc", None, None).is_err());
+    assert!(
+        build_docker_run_args(
+            &record,
+            "aig-ws-internal",
+            "runc",
+            None,
+            None,
+            Some(TEST_UI_PROXY_ORIGIN),
+        )
+        .is_err()
+    );
 }
 
 /// OPUS-114: expired UI tickets and sessions carry the owner's id and display name. The next
@@ -3400,4 +3432,192 @@ async fn opus_114_ticket_issuance_purges_expired_ui_tickets_and_sessions() {
         "OPUS-114: expired UI tickets and sessions stay in aifm_control.sqlite"
     );
     assert!(gw.service.store().verify_audit_chain().is_ok());
+}
+
+// OPUS-033 RC2 : le proxy ne relaie que des en-têtes de réponse amont explicitement autorisés.
+#[tokio::test]
+async fn opus_033_proxy_drops_origin_wide_upstream_response_headers() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let (ws_id, _, ticket) = provision_workspace(&gw, &client).await;
+    let cookie = open_workspace_ui(&client, &base, &ws_id, &ticket).await;
+    let resp = client
+        .get(format!(
+            "{base}/ui-proxy/workspaces/{ws_id}/hostile-headers"
+        ))
+        .header("host", "ws.aiguard.example.test")
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    for name in [
+        "service-worker-allowed",
+        "clear-site-data",
+        "access-control-allow-origin",
+        "access-control-allow-credentials",
+        "refresh",
+    ] {
+        assert!(
+            resp.headers().get(name).is_none(),
+            "{name} relayé depuis l'amont"
+        );
+    }
+    let location = resp
+        .headers()
+        .get("location")
+        .map(|v| v.to_str().unwrap().to_owned());
+    assert!(
+        location
+            .as_deref()
+            .is_none_or(|l| l.starts_with(&format!("/ui-proxy/workspaces/{ws_id}/"))),
+        "Location hors du workspace relayée : {location:?}"
+    );
+}
+
+// OPUS-033 RC2 : l'enregistrement d'un Service Worker est refusé sous /ui-proxy.
+#[tokio::test]
+async fn opus_033_proxy_refuses_service_worker_script_fetches() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let (ws_id, _, ticket) = provision_workspace(&gw, &client).await;
+    let cookie = open_workspace_ui(&client, &base, &ws_id, &ticket).await;
+    let resp = client
+        .get(format!("{base}/ui-proxy/workspaces/{ws_id}/sw.js"))
+        .header("host", "ws.aiguard.example.test")
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie}"))
+        .header("service-worker", "script")
+        .header("sec-fetch-dest", "serviceworker")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+// OPUS-033 RC4 : chaque workspace a sa propre origine ; l'origine d'un autre workspace est refusée.
+#[tokio::test]
+async fn opus_033_each_workspace_ui_has_its_own_origin() {
+    const TEMPLATE: &str = "https://{workspace}.ws.aiguard.example.test";
+    let gw = boot_test_gateway_with_origin(TEMPLATE).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let (ws_b, _, ticket_b) = provision_workspace(&gw, &client).await;
+    let origin_of = |id: Uuid| format!("https://w-{}.ws.aiguard.example.test", id.simple());
+    let own = origin_of(Uuid::parse_str(&ws_b).unwrap());
+    let foreign = origin_of(Uuid::new_v4());
+    let exchange = |origin: String| {
+        client
+            .post(format!("{base}/ui-proxy/workspaces/{ws_b}/_auth/exchange"))
+            .header("origin", origin)
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-mode", "cors")
+            .json(&json!({ "ticket": ticket_b }))
+            .send()
+    };
+    for refused in [foreign.clone(), TEST_UI_PROXY_ORIGIN.to_owned()] {
+        assert_eq!(
+            exchange(refused).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let accepted = exchange(own.clone()).await.unwrap();
+    assert_eq!(accepted.status(), StatusCode::OK);
+    let cookie_b = extract_host_cookie_value(
+        accepted
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        &ws_b,
+    );
+    let write = |origin: String| {
+        client
+            .post(format!("{base}/ui-proxy/workspaces/{ws_b}/api/write"))
+            .header("origin", origin)
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-mode", "cors")
+            .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_b}"))
+            .body("written")
+            .send()
+    };
+    assert_eq!(
+        write(foreign).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(write(own).await.unwrap().status(), StatusCode::OK);
+    let inst = gw.installation_id;
+    let ticket = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_b}/ui-ticket"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({
+            "schema_version": PERSISTENT_WORKSPACE_SCHEMA_V1,
+            "owner_principal_id": "alice@entreprise-a",
+            "owner_display_name": "Alice Martin",
+            "ttl_seconds": 60
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        ticket["ui_origin"],
+        origin_of(Uuid::parse_str(&ws_b).unwrap())
+    );
+}
+
+#[tokio::test]
+async fn opus_195_planted_session_cookie_does_not_hide_the_owner_session() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let (ws_id, _, ticket) = provision_workspace(&gw, &client).await;
+    let cookie = open_workspace_ui(&client, &base, &ws_id, &ticket).await;
+    let get_state = |cookies: String| {
+        client
+            .get(format!("{base}/ui-proxy/workspaces/{ws_id}/api/state"))
+            .header("host", "ws.aiguard.example.test")
+            .header("cookie", cookies)
+            .send()
+    };
+
+    // A sibling origin's longer-path cookie is sent first (RFC 6265bis 5.8.3).
+    let planted = get_state(format!(
+        "{UI_PROXY_COOKIE_NAME}=JUNK; {UI_PROXY_COOKIE_NAME}={cookie}"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(planted.status(), StatusCode::OK);
+    assert_eq!(
+        planted.json::<Value>().await.unwrap()["owner"],
+        "alice@entreprise-a"
+    );
+
+    // At most 32 candidates are validated per request; beyond that, access stays refused.
+    let mut flooded: String = (0..32)
+        .map(|i| format!("{UI_PROXY_COOKIE_NAME}=JUNK{i}; "))
+        .collect();
+    flooded.push_str(&format!("{UI_PROXY_COOKIE_NAME}={cookie}"));
+    assert_eq!(
+        get_state(flooded).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
 }
