@@ -6202,6 +6202,25 @@ impl AifmStore {
             params![now_unix, &ws_str],
         )
         .map_err(|_| AifmStoreError::Unavailable("invalidate ui tickets on kill failed".into()))?;
+        // The service deletes the archives after commit: their receipts go with them.
+        let checkpoints_purged = tx
+            .execute(
+                "DELETE FROM persistent_workspace_checkpoints
+                 WHERE workspace_id = ?1 AND installation_id = ?2 AND tenant_id = ?3",
+                params![&ws_str, installation_id.to_string(), tenant_id.to_string()],
+            )
+            .map_err(|_| AifmStoreError::Unavailable("purge checkpoints on kill failed".into()))?;
+        tx.execute(
+            "UPDATE persistent_workspaces
+             SET latest_checkpoint_sha256 = NULL, latest_checkpoint_bytes = NULL
+             WHERE workspace_id = ?1 AND installation_id = ?2 AND tenant_id = ?3",
+            params![&ws_str, installation_id.to_string(), tenant_id.to_string()],
+        )
+        .map_err(|_| {
+            AifmStoreError::Unavailable("clear checkpoint summary on kill failed".into())
+        })?;
+        record.latest_checkpoint_sha256 = None;
+        record.latest_checkpoint_bytes = None;
         // A retry can still remove the volume. Keep the original stop receipt intact.
         if record.state != PersistentWorkspaceStateV1::Killed {
             record.generation = record.generation.saturating_add(1);
@@ -6223,6 +6242,7 @@ impl AifmStore {
                 "generation": record.generation,
                 "reason": reason,
                 "remove_volume": remove_volume,
+                "checkpoints_purged": checkpoints_purged,
                 "ui_sessions_revoked": revoked_sessions,
             }),
             now_unix,

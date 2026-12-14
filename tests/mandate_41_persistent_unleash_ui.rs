@@ -373,12 +373,19 @@ fn spawn_live_unleash_server(
     })
 }
 
+/// Holds the next checkpoint once its archive is written: (written signal, release).
+type CheckpointHold = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
 /// Persistent backend using real on-disk workspace volumes + real loopback `unleash-web` servers.
 struct LoopbackPersistentWorkspaceBackend {
     volumes_root: PathBuf,
     running: Mutex<HashMap<Uuid, LiveUnleashServer>>,
     fail_kill: std::sync::atomic::AtomicBool,
     fail_start: std::sync::atomic::AtomicBool,
+    hold_checkpoint: Mutex<Option<CheckpointHold>>,
 }
 
 impl LoopbackPersistentWorkspaceBackend {
@@ -389,6 +396,7 @@ impl LoopbackPersistentWorkspaceBackend {
             running: Mutex::new(HashMap::new()),
             fail_kill: std::sync::atomic::AtomicBool::new(false),
             fail_start: std::sync::atomic::AtomicBool::new(false),
+            hold_checkpoint: Mutex::new(None),
         }
     }
 
@@ -457,6 +465,11 @@ impl PersistentWorkspaceBackend for LoopbackPersistentWorkspaceBackend {
             PersistentWorkspaceBackendError::new(format!("read checkpoint: {e}"), true)
         })?;
         let sha = hex::encode(Sha256::digest(&bytes));
+        let hold = self.hold_checkpoint.lock().expect("lock hold").take();
+        if let Some((written, release)) = hold {
+            let _ = written.send(());
+            let _ = release.recv();
+        }
         Ok((sha, bytes.len() as u64))
     }
 
@@ -2985,4 +2998,107 @@ async fn opus_036_checkpoints_keep_only_the_five_newest_archives() {
         Vec::<String>::new(),
         "a confirmed kill removes every checkpoint archive of the workspace"
     );
+}
+
+#[tokio::test]
+async fn opus_037_remove_volume_kill_leaves_no_checkpoint_archive_or_receipt() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::new();
+    let (ws_id, _, _) = provision_workspace(&gw, &client).await;
+    let base = format!(
+        "http://{}/api/v1/installations/{}/persistent-workspaces/{ws_id}",
+        gw.addr, gw.installation_id
+    );
+    let checkpoint = || {
+        client
+            .post(format!("{base}/checkpoint"))
+            .bearer_auth(AIFM_OP_TOKEN)
+            .send()
+    };
+    let dir = gw
+        ._temp
+        .path()
+        .join("aifm_state/persistent-workspace-checkpoints");
+    let archives = || {
+        fs::read_dir(&dir)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with(&format!("ws-{ws_id}-"))
+            })
+            .count()
+    };
+    let db = rusqlite::Connection::open(gw.service.store().db_path()).unwrap();
+    let receipts = || -> i64 {
+        db.query_row(
+            "SELECT COUNT(*) FROM persistent_workspace_checkpoints WHERE workspace_id = ?1",
+            rusqlite::params![ws_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let summary = || -> Option<String> {
+        db.query_row(
+            "SELECT latest_checkpoint_sha256 FROM persistent_workspaces WHERE workspace_id = ?1",
+            rusqlite::params![ws_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+
+    for _ in 0..2 {
+        assert_eq!(checkpoint().await.unwrap().status(), StatusCode::OK);
+    }
+    // A third capture finishes on disk, then the kill commits before it is recorded.
+    let (written_tx, written) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    *gw.backend.hold_checkpoint.lock().unwrap() = Some((written_tx, release_rx));
+    let racing = tokio::spawn(checkpoint());
+    tokio::time::timeout(Duration::from_secs(5), written)
+        .await
+        .expect("racing archive written")
+        .unwrap();
+    assert_eq!((archives(), receipts()), (3, 2));
+    assert!(summary().is_some());
+
+    let removed = client
+        .post(format!("{base}/kill"))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({ "reason": "opus_037", "remove_volume": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), StatusCode::OK);
+    assert_eq!(
+        removed.json::<Value>().await.unwrap()["volume_removed"],
+        true
+    );
+    release.send(()).unwrap();
+    assert_eq!(
+        racing.await.unwrap().unwrap().status(),
+        StatusCode::CONFLICT
+    );
+
+    assert_eq!(archives(), 0, "no archive of a removed volume may stay");
+    assert_eq!(
+        receipts(),
+        0,
+        "checkpoint receipts must go with their archives"
+    );
+    assert_eq!(
+        summary(),
+        None,
+        "a killed workspace must not advertise a deleted checkpoint"
+    );
+    let killed: String = db
+        .query_row(
+            "SELECT payload_json FROM aifm_audit_events
+             WHERE kind = 'persistent_workspace.killed' ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let killed: Value = serde_json::from_str(&killed).unwrap();
+    assert_eq!(killed["checkpoints_purged"], 2);
+    assert!(gw.service.store().verify_audit_chain().is_ok());
 }
