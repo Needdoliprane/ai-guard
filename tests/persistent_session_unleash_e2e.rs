@@ -1139,8 +1139,14 @@ async fn persistent_session_reconciling_kill_switch_watcher_live_cold_restart_la
     assert_eq!(resp.status(), StatusCode::OK);
     let _ = resp.into_body().collect().await.unwrap();
 
-    for _ in 0..40 {
-        if !rt.is_container_running(&rec_a.container_name).unwrap() {
+    for _ in 0..80 {
+        let stopped = !rt.is_container_running(&rec_a.container_name).unwrap();
+        let revoked = mgr
+            .get_session_status(rec_a.session_id, &tenant_a, "user:alice", now + 1000)
+            .unwrap()
+            .state
+            == PersistentSessionStateV1::Revoked;
+        if stopped && revoked {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
