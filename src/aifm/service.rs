@@ -70,7 +70,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fmt,
     io::Read as _,
     path::{Path, PathBuf},
@@ -706,25 +706,41 @@ pub struct AifmService {
     data_workspace_policy: std::sync::OnceLock<DataWorkspacePolicyConfigV1>,
     state_dir: PathBuf,
     persistent_workspace_backend: std::sync::OnceLock<Arc<dyn PersistentWorkspaceBackend>>,
-    workspace_transitions: Mutex<HashSet<Uuid>>,
+    workspace_transitions: Mutex<HashMap<Uuid, bool>>,
     workspace_ui_revocations: tokio::sync::broadcast::Sender<(Uuid, u64)>,
 }
 
 // Reserve the workspace ID before reading state. Never hold the mutex during runtime I/O.
+// The value records that a kill, which never reserves, asked meanwhile to remove the volume.
 struct WorkspaceTransition<'a> {
-    active: &'a Mutex<HashSet<Uuid>>,
+    active: &'a Mutex<HashMap<Uuid, bool>>,
     id: Uuid,
 }
 
 impl<'a> WorkspaceTransition<'a> {
-    fn reserve(active: &'a Mutex<HashSet<Uuid>>, id: Uuid) -> Result<Self, AifmServiceError> {
+    fn reserve(active: &'a Mutex<HashMap<Uuid, bool>>, id: Uuid) -> Result<Self, AifmServiceError> {
         let mut active_ids = active
             .lock()
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
-        if !active_ids.insert(id) {
+        if active_ids.contains_key(&id) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
+        active_ids.insert(id, false);
         Ok(Self { active, id })
+    }
+
+    fn request_volume_removal(active: &Mutex<HashMap<Uuid, bool>>, id: Uuid) {
+        if let Ok(mut active_ids) = active.lock()
+            && let Some(remove_volume) = active_ids.get_mut(&id)
+        {
+            *remove_volume = true;
+        }
+    }
+
+    fn volume_removal_requested(&self) -> bool {
+        self.active
+            .lock()
+            .is_ok_and(|active_ids| active_ids.get(&self.id) == Some(&true))
     }
 }
 
@@ -738,7 +754,7 @@ impl Drop for WorkspaceTransition<'_> {
 
 #[test]
 fn workspace_transitions_conflict_only_until_the_previous_action_finishes() {
-    let active = Mutex::new(HashSet::new());
+    let active = Mutex::new(HashMap::new());
     let id = Uuid::new_v4();
     let reserve = |workspace| WorkspaceTransition::reserve(&active, workspace);
     let first = reserve(id).unwrap();
@@ -1077,7 +1093,7 @@ impl AifmService {
             data_workspace_policy: std::sync::OnceLock::new(),
             state_dir: state_dir.to_path_buf(),
             persistent_workspace_backend: std::sync::OnceLock::new(),
-            workspace_transitions: Mutex::new(HashSet::new()),
+            workspace_transitions: Mutex::new(HashMap::new()),
             workspace_ui_revocations: tokio::sync::broadcast::channel(256).0,
         });
 
@@ -1452,7 +1468,7 @@ impl AifmService {
         if self.store.is_tenant_revoked(self.tenant_id)? {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
-        let _start = WorkspaceTransition::reserve(&self.workspace_transitions, workspace_id)?;
+        let start = WorkspaceTransition::reserve(&self.workspace_transitions, workspace_id)?;
         let Some((record, proxy_hmac_key)) = self.store.get_persistent_workspace_with_hmac_key(
             self.installation_id,
             self.tenant_id,
@@ -1482,12 +1498,14 @@ impl AifmService {
             &identity.credential_id,
             now,
         )?;
+        // Never leave a launched workload unregistered. A kill that ran meanwhile may have
+        // removed the volume this start recreated.
+        let destroy_launched = || {
+            let _ = backend.kill_workspace(&record, start.volume_removal_requested());
+        };
         let endpoint = backend
             .start_workspace(&record, &proxy_hmac_key)
-            .inspect_err(|_| {
-                // A failed start may have launched the workload: never leave it unregistered.
-                let _ = backend.kill_workspace(&record, false);
-            })
+            .inspect_err(|_| destroy_launched())
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
         match self.store.mark_persistent_workspace_running(
             self.installation_id,
@@ -1499,8 +1517,7 @@ impl AifmService {
         ) {
             Ok(updated) => Ok(updated),
             Err(err) => {
-                // Fail-closed: never leave an unaudited/unregistered workload running!
-                let _ = backend.kill_workspace(&record, false);
+                destroy_launched();
                 Err(AifmServiceError::from(err))
             }
         }
@@ -1898,6 +1915,11 @@ impl AifmService {
         )?;
         // Cover subscribers that arrived after the first signal but before durable revocation.
         let _ = self.workspace_ui_revocations.send((workspace_id, u64::MAX));
+        // After the durable request: a later start stops at `can_start_at`, and one already in
+        // flight removes the volume it recreated.
+        if remove_volume {
+            WorkspaceTransition::request_volume_removal(&self.workspace_transitions, workspace_id);
+        }
         // 3. Destroy container/Pod (and volume ONLY when remove_volume == true).
         //    If destruction fails, durable state stays non-`Killed` (retryable & idempotent).
         let volume_removed = stop::confirmed(

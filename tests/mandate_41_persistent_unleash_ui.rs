@@ -386,6 +386,8 @@ struct LoopbackPersistentWorkspaceBackend {
     fail_kill: std::sync::atomic::AtomicBool,
     fail_start: std::sync::atomic::AtomicBool,
     hold_checkpoint: Mutex<Option<CheckpointHold>>,
+    /// Holds the next start inside the runtime call, before it touches the volume.
+    hold_start: Mutex<Option<CheckpointHold>>,
 }
 
 impl LoopbackPersistentWorkspaceBackend {
@@ -397,6 +399,7 @@ impl LoopbackPersistentWorkspaceBackend {
             fail_kill: std::sync::atomic::AtomicBool::new(false),
             fail_start: std::sync::atomic::AtomicBool::new(false),
             hold_checkpoint: Mutex::new(None),
+            hold_start: Mutex::new(None),
         }
     }
 
@@ -411,6 +414,11 @@ impl PersistentWorkspaceBackend for LoopbackPersistentWorkspaceBackend {
         record: &PersistentWorkspaceRecordV1,
         proxy_hmac_key: &[u8],
     ) -> Result<String, PersistentWorkspaceBackendError> {
+        let hold = self.hold_start.lock().expect("lock hold").take();
+        if let Some((entered, release)) = hold {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         let vol_dir = self.volume_dir(&record.volume_name);
         fs::create_dir_all(&vol_dir).map_err(|e| {
             PersistentWorkspaceBackendError::new(format!("create volume dir failed: {e}"), true)
@@ -3219,4 +3227,61 @@ async fn opus_037_remove_volume_kill_leaves_no_checkpoint_archive_or_receipt() {
     let killed: Value = serde_json::from_str(&killed).unwrap();
     assert_eq!(killed["checkpoints_purged"], 2);
     assert!(gw.service.store().verify_audit_chain().is_ok());
+}
+
+/// OPUS-115: a resume that loses the race against `DELETE {remove_volume: true}` must not leave
+/// behind the volume it recreated, so the `volume_removed: true` receipt stays true.
+#[tokio::test]
+async fn opus_115_resume_racing_a_volume_removing_kill_leaves_no_volume() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::new();
+    let (ws_id, volume_name, _) = provision_workspace(&gw, &client).await;
+    let ws_url = format!(
+        "http://{}/api/v1/installations/{}/persistent-workspaces/{ws_id}",
+        gw.addr, gw.installation_id
+    );
+    let paused = client
+        .post(format!("{ws_url}/pause"))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(paused.status(), StatusCode::OK);
+
+    // The resume passes admission, then the kill completes before the runtime call goes on.
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    *gw.backend.hold_start.lock().unwrap() = Some((entered_tx, release_rx));
+    let resume = tokio::spawn(
+        client
+            .post(format!("{ws_url}/resume"))
+            .bearer_auth(AIFM_OP_TOKEN)
+            .send(),
+    );
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("resume inside the runtime call")
+        .unwrap();
+    let killed: Value = client
+        .delete(&ws_url)
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({ "reason": "offboarding", "remove_volume": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(killed["state"], "KILLED");
+    assert_eq!(killed["volume_removed"], true);
+    release.send(()).unwrap();
+
+    assert_eq!(
+        resume.await.unwrap().unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert!(
+        !gw.backend.volume_dir(&volume_name).exists(),
+        "OPUS-115: the resume recreated the volume removed by the confirmed kill"
+    );
 }

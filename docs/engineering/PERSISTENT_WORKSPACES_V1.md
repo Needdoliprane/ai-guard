@@ -58,17 +58,17 @@ Pause and start (including resume) share a per-workspace reservation on the serv
 
 La pause et le démarrage (reprise comprise) partagent une réservation par espace sur l’instance de service. Si une opération est en cours, sa concurrente renvoie `409` avant tout appel au moteur. Les autres espaces et l’arrêt d’urgence restent indépendants.
 
-Once a kill request is recorded, both a fresh start and completion of an in-flight start return `409` while destruction is pending. A failed kill can be retried.
+Once a kill request is recorded, both a fresh start and completion of an in-flight start return `409` while destruction is pending. A failed kill can be retried. The in-flight start then destroys what it launched, including the volume when the kill removes it, so a `volume_removed: true` receipt stays true.
 
-Dès l’enregistrement d’une demande d’arrêt définitif, tout nouveau démarrage et toute finalisation d’un démarrage en cours renvoient `409` pendant la destruction. L’arrêt peut être retenté en cas d’échec.
+Dès l’enregistrement d’une demande d’arrêt définitif, tout nouveau démarrage et toute finalisation d’un démarrage en cours renvoient `409` pendant la destruction. L’arrêt peut être retenté en cas d’échec. Le démarrage en cours détruit alors ce qu’il a lancé, volume compris quand l’arrêt le supprime : un reçu `volume_removed: true` reste exact.
 
 Pause and kill require a successful backend response before recording `PAUSED` or `KILLED`. An unavailable backend returns `503` even when keeping the volume. Access already revoked by the kill request stays revoked.
 
 La pause et l’arrêt exigent une réponse positive du moteur avant d’enregistrer `PAUSED` ou `KILLED`. Un moteur indisponible entraîne un `503`, même si le volume est conservé. Les accès déjà révoqués par la demande d’arrêt restent révoqués.
 
-A start that fails in the backend destroys any workload already launched, keeps the volume and returns `503`; state and generation are unchanged. On Kubernetes the backend waits up to 60 s for the Pod to be `Ready` before reading its IP.
+A start that fails in the backend destroys any workload already launched, keeps the volume unless a concurrent kill removes it, and returns `503`; state and generation are unchanged. On Kubernetes the backend waits up to 60 s for the Pod to be `Ready` before reading its IP.
 
-Un démarrage en échec côté moteur détruit la charge déjà lancée, conserve le volume et renvoie `503` ; l’état et la génération ne changent pas. Sous Kubernetes, le moteur attend jusqu’à 60 s que le Pod soit `Ready` avant de lire son IP.
+Un démarrage en échec côté moteur détruit la charge déjà lancée, conserve le volume, sauf si un arrêt concurrent le supprime, et renvoie `503` ; l’état et la génération ne changent pas. Sous Kubernetes, le moteur attend jusqu’à 60 s que le Pod soit `Ready` avant de lire son IP.
 
 On Kubernetes, the start lists the namespace NetworkPolicies before applying anything. Policies add up, so the start fails with `503` while another policy that may select the workspace Pod opens wildcard egress, such as the shared Ops `ovtp-app-baseline` in QA. The Pod mounts only `tls.crt`, `tls.key` and `ca.crt` from the worker mTLS Secret.
 
