@@ -4,6 +4,8 @@ Le produit demandé est complet, local-first et cloud, dans l'architecture valid
 
 ## Sources courantes
 
+14 décembre 2026 · [Mandat 54](../HANDOFF.md), branche `feat/m54-data-workspaces-scoping` synchronisée sur `origin/dev@6633b61d7`. Scoping `data_workspace_id` (`ovpt.workspaces.v1`) sur Mode 2 Éphémère & Persistant (SQLite + parité MySQL), Proxy UI Zero-Trust (liaison HMAC ticket + en-tête signé `X-AIGuard-Data-Workspace-Id`), Kill-Switch scopé `(tenant_id, data_workspace_id)` audit-avant-effet, GuardPort v1.1 + chaîne d'audit + `ovtp-logging` NDJSON, quotas par workspace, OIDC `workspace_claim_paths` (`groups`/`affectation`) et Dashboard `front/` (mode local épuré, badges/filtres/Kill-Switch en mode Entreprise/Mode 2). Tests Rust M54 `5/5`, MySQL parité `1/1`, Front `461/468` (`0` fail, `7` skipped), Playwright Approvals E2E `1/1`, `fmt` et Clippy deux profils PASS. CI NAS et qualification DEV/QA/Scout en attente ; tampon V1 non accordé.
+
 13 décembre 2026 · [Mandat 38](../HANDOFF.md), branche privée rebasée sur `bf686860`. Contrôles unitaires des reçus, du cycle de vie des workspaces, des états du panneau éphémère et de la fin des flux du proxy. Les essais sur moteurs et navigateurs réels, l’acceptation et l’intégration relèvent de Neon. Tampon V1 non accordé.
 
 | Information | Source faisant autorité |
