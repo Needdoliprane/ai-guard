@@ -764,7 +764,7 @@ fn network_policy_port_is_wildcard(port: &Value) -> bool {
     false
 }
 
-fn network_policy_has_wildcard_egress(egress: Option<&Value>) -> bool {
+pub(crate) fn network_policy_has_wildcard_egress(egress: Option<&Value>) -> bool {
     let rules = match egress {
         None | Some(Value::Null) => return false,
         Some(Value::Array(rules)) => rules,

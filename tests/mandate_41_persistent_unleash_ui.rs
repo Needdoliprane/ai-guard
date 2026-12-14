@@ -2897,6 +2897,7 @@ fn opus_038_kubernetes_start_waits_for_pod_ready_before_reading_pod_ip() {
         &kubectl,
         format!(
             "#!/bin/sh\ncase \"$*\" in\n\
+             *' get networkpolicy -o json') printf '{{\"items\":[]}}' ;;\n\
              *' apply -f -') cat >/dev/null ;;\n\
              *' wait --for=condition=Ready pod/'*) : > '{ready}' ;;\n\
              *'jsonpath={{.status.podIP}}') [ -f '{ready}' ] && printf 10.0.0.9 ;;\n\
@@ -2919,6 +2920,123 @@ fn opus_038_kubernetes_start_waits_for_pod_ready_before_reading_pod_ip() {
     assert_eq!(
         backend.start_workspace(&record, &[0x42u8; 32]),
         Ok("http://10.0.0.9:3000".to_owned())
+    );
+}
+
+/// OPUS-032: NetworkPolicies add up. The Ops `ovtp-app-baseline` (`app NotIn [gateway]`) selects
+/// workspace Pods, which carry no `app` label, and opens the namespace and 0.0.0.0/0:443. The start
+/// must be refused before anything is applied; the DEV overlay that excludes workspace Pods passes.
+#[test]
+fn opus_032_kubernetes_start_refuses_an_additive_wildcard_egress_policy() {
+    let dir = TempDir::new().unwrap();
+    let applied = dir.path().join("applied");
+    let policies = dir.path().join("policies.json");
+    let kubectl = dir.path().join("kubectl");
+    fs::write(
+        &kubectl,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n\
+             *' get networkpolicy -o json') cat '{policies}' ;;\n\
+             *' apply -f -') cat >/dev/null; : > '{applied}' ;;\n\
+             *'jsonpath={{.status.podIP}}') printf 10.0.0.9 ;;\n\
+             esac\nexit 0\n",
+            policies = policies.display(),
+            applied = applied.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o700)).unwrap();
+    let backend = agentsandbox::aifm::KubernetesPersistentWorkspaceBackend::new(
+        kubectl,
+        None,
+        "ai-guard".into(),
+        "local-path".into(),
+        "ai-guard-unleash-workspace-worker".into(),
+        "gvisor".into(),
+        None,
+    );
+    let record = workspace_record(agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Kubernetes);
+    let write_policies = |items: Value| {
+        let list = json!({ "apiVersion": "v1", "kind": "List", "items": items });
+        fs::write(&policies, list.to_string()).unwrap();
+    };
+    let mut baseline = json!({
+        "metadata": { "name": "ovtp-app-baseline", "namespace": "ai-guard" },
+        "spec": {
+            "podSelector": {
+                "matchExpressions": [{ "key": "app", "operator": "NotIn", "values": ["gateway"] }]
+            },
+            "policyTypes": ["Ingress", "Egress"],
+            "egress": [
+                { "to": [{ "podSelector": {} }] },
+                {
+                    "to": [{ "ipBlock": { "cidr": "0.0.0.0/0", "except": ["10.110.0.0/16"] } }],
+                    "ports": [{ "protocol": "TCP", "port": 443 }]
+                }
+            ]
+        }
+    });
+
+    write_policies(json!([baseline]));
+    let err = backend
+        .start_workspace(&record, &[0x42u8; 32])
+        .expect_err("OPUS-032: an additive wildcard-egress NetworkPolicy must block the start");
+    assert!(
+        err.message.contains("ovtp-app-baseline"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !applied.exists(),
+        "OPUS-032: nothing may be applied before the policy check"
+    );
+
+    // ovtp-ops DEV overlay: workspace Pods are excluded from the shared baseline.
+    baseline["spec"]["podSelector"]["matchExpressions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "key": "ai-guard.ovpt.io/component",
+            "operator": "NotIn",
+            "values": ["persistent-unleash-workspace"]
+        }));
+    write_policies(json!([
+        baseline,
+        build_kubernetes_workspace_network_policy("ai-guard", &record)
+    ]));
+    assert_eq!(
+        backend.start_workspace(&record, &[0x42u8; 32]),
+        Ok("http://10.0.0.9:3000".to_owned())
+    );
+}
+
+/// OPUS-032: like the Job, the workspace Pod mounts only `tls.crt`, `tls.key` and `ca.crt` from
+/// the worker mTLS Secret.
+#[test]
+fn opus_032_kubernetes_workspace_mounts_only_the_worker_mtls_keys() {
+    let record = workspace_record(agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Kubernetes);
+    let pod = build_kubernetes_workspace_pod(
+        "ai-guard",
+        &record,
+        "ai-guard-unleash-workspace-worker",
+        "gvisor",
+        Some("unleash-worker-mtls"),
+        "ws-hmac-secret",
+    )
+    .unwrap();
+    let mtls = pod["spec"]["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|volume| volume["name"] == "worker-mtls")
+        .unwrap();
+    assert_eq!(
+        mtls["secret"]["items"],
+        json!([
+            { "key": "tls.crt", "path": "tls.crt" },
+            { "key": "tls.key", "path": "tls.key" },
+            { "key": "ca.crt", "path": "ca.crt" }
+        ]),
+        "OPUS-032: the whole worker mTLS Secret is mounted"
     );
 }
 

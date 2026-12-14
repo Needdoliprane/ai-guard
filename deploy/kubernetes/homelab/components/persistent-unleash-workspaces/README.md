@@ -4,6 +4,8 @@ This optional Kustomize component defines RBAC and network policies for persiste
 
 The DEV platform isolates Pods labelled `ai-guard.ovpt.io/component=persistent-unleash-workspace` by default. Keep the component disabled in QA until the equivalent baseline is approved and verified there.
 
+NetworkPolicies add up: the gateway refuses to start a workspace while another policy that may select its Pod opens wildcard egress. The Ops QA `ovtp-app-baseline` does, so starts fail there until workspace Pods are excluded as in DEV.
+
 ## Intended traffic and Pod settings
 
 1. **Zero direct Ingress / Zero `hostPort`**: `unleash-web` pods listen only on their internal cluster IP (`TCP 3000`), reachable exclusively from `app: gateway` in namespace `ai-guard` via `/ui-proxy/workspaces/{workspace_id}/*`.

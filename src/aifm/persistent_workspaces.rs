@@ -18,6 +18,7 @@
 //!   cryptographically to `(tenant_id, owner_principal_id, workspace_id, generation)`.
 
 use crate::egress::browser_profile::verify_worker_zero_llm_secrets;
+use crate::runtime::kubernetes::runtime_class::network_policy_has_wildcard_egress;
 use hmac::{Hmac, Mac};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -1015,6 +1016,51 @@ pub fn build_kubernetes_workspace_network_policy(
     })
 }
 
+/// Kubernetes NetworkPolicies are a union: refuse the start when another policy that may
+/// select the workspace Pod opens wildcard egress (fail-closed, like CDX-GUARD-007 for Jobs).
+fn verify_workspace_network_policies(pod: &Value, policies: &Value) -> Result<(), String> {
+    let label = |key: &str| pod["metadata"]["labels"][key].as_str();
+    let items = policies["items"]
+        .as_array()
+        .ok_or("NetworkPolicy list unavailable (fail-closed)")?;
+    for policy in items {
+        let selector = &policy["spec"]["podSelector"];
+        // `matchLabels: {k: v}` is the requirement `{key: k, operator: In, values: [v]}`.
+        let from_labels = selector["matchLabels"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(key, value)| json!({ "key": key, "operator": "In", "values": [value] }));
+        let from_exprs = selector["matchExpressions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .cloned();
+        let selected = from_labels.chain(from_exprs).all(|expr| {
+            let value = label(expr["key"].as_str().unwrap_or_default());
+            let listed = value.is_some_and(|v| {
+                expr["values"]
+                    .as_array()
+                    .is_some_and(|vs| vs.iter().any(|x| x == v))
+            });
+            match expr["operator"].as_str() {
+                Some("In") => listed,
+                Some("NotIn") => !listed,
+                Some("Exists") => value.is_some(),
+                Some("DoesNotExist") => value.is_none(),
+                _ => true,
+            }
+        });
+        if selected && network_policy_has_wildcard_egress(policy.pointer("/spec/egress")) {
+            let name = policy["metadata"]["name"].as_str().unwrap_or("?");
+            return Err(format!(
+                "NetworkPolicy '{name}' may select the workspace Pod with wildcard egress (fail-closed)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Build the hardened Kubernetes Pod manifest (PSS `restricted`, RuntimeClass verified,
 /// Zero-Secret env, dedicated `/workspace` PVC, read-only mTLS + proxy-key mounts).
 pub fn build_kubernetes_workspace_pod(
@@ -1076,6 +1122,11 @@ pub fn build_kubernetes_workspace_pod(
             "name": "worker-mtls",
             "secret": {
                 "secretName": mtls_secret,
+                "items": [
+                    { "key": "tls.crt", "path": "tls.crt" },
+                    { "key": "tls.key", "path": "tls.key" },
+                    { "key": "ca.crt", "path": "ca.crt" }
+                ],
                 "defaultMode": 256
             }
         }));
@@ -1695,6 +1746,16 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
             &secret_name,
         )
         .map_err(|e| PersistentWorkspaceBackendError::new(e, false))?;
+        let policies = self
+            .kubectl_cmd()
+            .args(["get", "networkpolicy", "-o", "json"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| serde_json::from_slice(&out.stdout).ok())
+            .unwrap_or(Value::Null);
+        verify_workspace_network_policies(&pod, &policies)
+            .map_err(|e| PersistentWorkspaceBackendError::new(e, false))?;
 
         self.apply_json(&secret_manifest)?;
         self.apply_json(&pvc)?;

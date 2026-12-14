@@ -70,6 +70,10 @@ A start that fails in the backend destroys any workload already launched, keeps 
 
 Un démarrage en échec côté moteur détruit la charge déjà lancée, conserve le volume et renvoie `503` ; l’état et la génération ne changent pas. Sous Kubernetes, le moteur attend jusqu’à 60 s que le Pod soit `Ready` avant de lire son IP.
 
+On Kubernetes, the start lists the namespace NetworkPolicies before applying anything. Policies add up, so the start fails with `503` while another policy that may select the workspace Pod opens wildcard egress, such as the shared Ops `ovtp-app-baseline` in QA. The Pod mounts only `tls.crt`, `tls.key` and `ca.crt` from the worker mTLS Secret.
+
+Sous Kubernetes, le démarrage liste les NetworkPolicy du namespace avant toute application. Les politiques s’additionnent : le démarrage échoue en `503` tant qu’une autre politique pouvant sélectionner le Pod du workspace ouvre un egress générique, comme le socle Ops partagé `ovtp-app-baseline` en QA. Le Pod ne monte que `tls.crt`, `tls.key` et `ca.crt` du Secret mTLS du worker.
+
 Retrying a confirmed stop preserves its timestamp, reason and generation. Each retry remains audited and can still request volume removal.
 
 La répétition d’un arrêt confirmé conserve son horodatage, son motif et sa génération. Chaque nouvelle demande reste auditée et peut encore demander la suppression du volume.
