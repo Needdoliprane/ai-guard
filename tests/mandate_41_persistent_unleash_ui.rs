@@ -3352,3 +3352,52 @@ fn opus_110_docker_workspaces_never_fall_back_to_default_runc() {
     assert!(args.contains(&"--runtime=runsc".to_owned()));
     assert!(build_docker_run_args(&record, "aig-ws-internal", "runc", None, None).is_err());
 }
+
+/// OPUS-114: expired UI tickets and sessions carry the owner's id and display name. The next
+/// ticket issuance purges those expired for more than an hour instead of keeping them forever.
+#[tokio::test]
+async fn opus_114_ticket_issuance_purges_expired_ui_tickets_and_sessions() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let (ws_id, _, ticket) = provision_workspace(&gw, &client).await;
+    open_workspace_ui(&client, &base, &ws_id, &ticket).await;
+    let db = rusqlite::Connection::open(gw.service.store().db_path()).unwrap();
+    let ui_rows = || -> (i64, i64) {
+        db.query_row(
+            "SELECT (SELECT COUNT(*) FROM persistent_workspace_ui_tickets),
+                    (SELECT COUNT(*) FROM persistent_workspace_ui_sessions)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(ui_rows(), (1, 1));
+
+    // The 8 h session expired more than an hour ago; Alice opens the UI again.
+    gw.clock.advance(8 * 3600 + 3600 + 1);
+    let issued = client
+        .post(format!(
+            "{base}/api/v1/installations/{}/persistent-workspaces/{ws_id}/ui-ticket",
+            gw.installation_id
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({
+            "schema_version": PERSISTENT_WORKSPACE_SCHEMA_V1,
+            "owner_principal_id": "alice@entreprise-a",
+            "ttl_seconds": 60
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(issued.status(), StatusCode::CREATED);
+    assert_eq!(
+        ui_rows(),
+        (1, 0),
+        "OPUS-114: expired UI tickets and sessions stay in aifm_control.sqlite"
+    );
+    assert!(gw.service.store().verify_audit_chain().is_ok());
+}

@@ -350,6 +350,7 @@ On every Mode 2 startup reopening `aifm_control.sqlite`:
 2. **Active policy integrity**: recomputes canonical SHA-256 of `aifm_meta.active_policy_json` against `active_policy_sha256`, cross-checks consistency with the corresponding row in `policy_revisions`, and re-validates the policy bytes through `Policy::parse_strict_aifm` — failing closed on any tampering or ceiling violation.
 3. **Anti-truncation audit anchor**: replays the entire hash-chained append-only `aifm_audit_events` log from `seq = 1` (`prev_hash = GENESIS_HASH`), recomputing every SHA-256 link, and verifies that the final `(seq, hash)` equals the anchored `(audit_head_seq, audit_head_hash)` stored in `aifm_meta` — refusing startup fail-closed if audit rows were silently truncated, deleted, or rewritten.
 4. **Rate-capped `401`/`403` refusal auditing**: authentication and authorization refusals are durably appended to `aifm_audit_events` (scrubbed by `Redactor`) under a bounded rate cap.
+5. **Retention**: the gateway never deletes `aifm_audit_events` rows; the log lasts as long as `aifm_control.sqlite` and is outside the Store audit retention. UI tickets and sessions are purged one hour after expiry, at the next ticket issuance (see [`PERSISTENT_WORKSPACES_V1.md`](engineering/PERSISTENT_WORKSPACES_V1.md)).
 
 ## AIFM C12 and Unleash Interoperability Sequence
 

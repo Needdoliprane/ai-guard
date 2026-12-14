@@ -51,6 +51,8 @@ mod workspace_updates;
 
 const AIFM_SCHEMA_VERSION: i64 = 2;
 const CHECKPOINTS_KEPT_PER_WORKSPACE: i64 = 5;
+/// Expired UI tickets and sessions outlive their expiry by this much (clock skew, refusal reason).
+const UI_ACCESS_PURGE_GRACE_SECS: i64 = 3600;
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 const POLICY_SCHEMA: &str = r#"
@@ -5551,6 +5553,19 @@ impl AifmStore {
                 "workspace is not running or has expired".into(),
             ));
         }
+        // Every UI access starts with a ticket: drop expired tickets and sessions and their owner names.
+        let cutoff = now_unix.saturating_sub(UI_ACCESS_PURGE_GRACE_SECS);
+        tx.execute(
+            "DELETE FROM persistent_workspace_ui_tickets WHERE expires_at <= ?1",
+            params![cutoff],
+        )
+        .and_then(|_| {
+            tx.execute(
+                "DELETE FROM persistent_workspace_ui_sessions WHERE expires_at <= ?1",
+                params![cutoff],
+            )
+        })
+        .map_err(|_| AifmStoreError::Unavailable("purge expired ui access failed".into()))?;
         let raw_ticket = generate_opaque_secret_token()
             .map_err(|_| AifmStoreError::Unavailable("csprng failed".into()))?;
         let ticket_sha256 = sha256_hex_bytes(raw_ticket.as_bytes());

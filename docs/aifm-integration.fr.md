@@ -350,6 +350,7 @@ Le Mode 2 s'active exclusivement par `--aifm-config <path>`, désignant un **fic
 2. **Intégrité de la politique active** : recalcule le SHA-256 canonique de `aifm_meta.active_policy_json` contre `active_policy_sha256`, recoupe la ligne correspondante de `policy_revisions` et revalide la politique par `Policy::parse_strict_aifm` — avec refus fail-closed en cas d'altération ou de violation du plafond de privilèges.
 3. **Ancre d'audit anti-troncature** : rejoue l'intégralité de la chaîne de hachage append-only `aifm_audit_events` depuis `seq = 1` (`prev_hash = GENESIS_HASH`), recalcule chaque lien SHA-256 et vérifie que le couple final `(seq, hash)` concorde avec l'ancre `(audit_head_seq, audit_head_hash)` conservée dans `aifm_meta` — détectant toute troncature, suppression ou réécriture silencieuse.
 4. **Audit plafonné des refus `401`/`403`** : les refus d'authentification et d'autorisation sont journalisés durablement dans `aifm_audit_events` (expurgés par `Redactor`) sous un plafond de débit borné.
+5. **Rétention** : la passerelle ne supprime jamais de ligne de `aifm_audit_events` ; le journal dure autant que `aifm_control.sqlite` et sort de la rétention d'audit du Store. Les tickets et sessions UI sont purgés une heure après leur expiration, à l'émission de ticket suivante (voir [`PERSISTENT_WORKSPACES_V1.md`](engineering/PERSISTENT_WORKSPACES_V1.md)).
 
 ## Séquence d'interopérabilité AIFM C12 et Unleash
 
