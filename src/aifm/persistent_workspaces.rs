@@ -902,7 +902,8 @@ pub fn build_kubernetes_workspace_pvc(
 
 /// Build the strict Kubernetes `NetworkPolicy` isolating a persistent Unleash UI Pod:
 /// - Ingress: ONLY from `app: gateway` in namespace `ai-guard` on `internal_ui_port`.
-/// - Egress: ONLY to GuardPort (`8443`), the AIFM workspace relay on `engine-v1` (`8447`), and DNS (`53`).
+/// - Egress: ONLY to GuardPort (`8443`), the AIFM workspace relay on `engine-v1` (`8447`), and
+///   CoreDNS (`k8s-app: kube-dns` in `kube-system`, `53`).
 pub fn build_kubernetes_workspace_network_policy(
     namespace: &str,
     record: &PersistentWorkspaceRecordV1,
@@ -1002,6 +1003,11 @@ pub fn build_kubernetes_workspace_network_policy(
                             "namespaceSelector": {
                                 "matchLabels": {
                                     "kubernetes.io/metadata.name": "kube-system"
+                                }
+                            },
+                            "podSelector": {
+                                "matchLabels": {
+                                    "k8s-app": "kube-dns"
                                 }
                             }
                         }

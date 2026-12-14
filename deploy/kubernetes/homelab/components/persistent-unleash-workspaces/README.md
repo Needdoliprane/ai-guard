@@ -9,7 +9,7 @@ NetworkPolicies add up: the gateway refuses to start a workspace while another p
 ## Intended traffic and Pod settings
 
 1. **Zero direct Ingress / Zero `hostPort`**: `unleash-web` pods listen only on their internal cluster IP (`TCP 3000`), reachable exclusively from `app: gateway` in namespace `ai-guard` via `/ui-proxy/workspaces/{workspace_id}/*`.
-2. Workspace egress targets `gateway-mtls.ai-guard.svc.cluster.local:8443` (GuardPort), `engine-v1.ovpt-aifm.svc.cluster.local:8447` (workspace relay) and DNS on port 53. The gateway policy admits local workspace Pods on 8443. AIFM must configure the relay URL, authenticate the workspace caller and admit its traffic at the engine. See the [workspace contract](../../../../../docs/engineering/PERSISTENT_WORKSPACES_V1.md).
+2. Workspace egress targets `gateway-mtls.ai-guard.svc.cluster.local:8443` (GuardPort), `engine-v1.ovpt-aifm.svc.cluster.local:8447` (workspace relay) and CoreDNS on port 53 (only `k8s-app: kube-dns` Pods in `kube-system`). CoreDNS still forwards external names, so this policy alone does not stop DNS exfiltration. The gateway policy admits local workspace Pods on 8443. AIFM must configure the relay URL, authenticate the workspace caller and admit its traffic at the engine. See the [workspace contract](../../../../../docs/engineering/PERSISTENT_WORKSPACES_V1.md).
 3. **Zero-Secret & PSS `restricted`**: `automountServiceAccountToken: false`, `runAsNonRoot: true`, UID/GID `1000:1000`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`, dedicated `ReadWriteOncePod` PVC per workspace.
 
 ## Validation

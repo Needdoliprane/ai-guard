@@ -1925,6 +1925,36 @@ fn m41_kubernetes_workspace_routes_to_guard_and_workspace_engine() {
     );
 }
 
+/// OPUS-107: workspace DNS egress reaches only the CoreDNS Pods, not every `kube-system` Pod, in
+/// both the policy the backend applies and the static component policy.
+#[test]
+fn opus_107_kubernetes_workspace_dns_egress_reaches_only_coredns() {
+    let record = workspace_record(agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Kubernetes);
+    let policy = build_kubernetes_workspace_network_policy("ai-guard", &record);
+    assert_eq!(
+        policy["spec"]["egress"][2],
+        json!({
+            "to": [{
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}
+            }],
+            "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]
+        }),
+        "OPUS-107: DNS egress must reach only CoreDNS Pods"
+    );
+    let component = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "deploy/kubernetes/homelab/components/persistent-unleash-workspaces/networkpolicy.yaml",
+    ))
+    .unwrap();
+    // Same peer as the namespace selector: a separate peer would leave kube-system open.
+    assert!(
+        component.contains(
+            "kubernetes.io/metadata.name: kube-system\n          podSelector:\n            matchLabels:\n              k8s-app: kube-dns\n"
+        ),
+        "OPUS-107: the component policy must also restrict DNS to CoreDNS Pods"
+    );
+}
+
 fn workspace_record(
     runtime_kind: agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1,
 ) -> PersistentWorkspaceRecordV1 {
