@@ -5,7 +5,7 @@ import {
   collectDataWorkspaceOptions,
   formatDataWorkspaceLabel,
 } from "../src/data-workspace-display.ts";
-import { humanApprovalSummary } from "../src/human-display.ts";
+import { humanApprovalSummary, humanGuardScopeLabel } from "../src/human-display.ts";
 import {
   ephemeralSandboxUrls,
   parseEphemeralSandboxView,
@@ -80,6 +80,12 @@ test("M54 display: collectDataWorkspaceOptions stays empty in local open-source 
     "Outbound network request awaiting operator approval.",
   );
   assert.ok(!humanApprovalSummary("Action git_remote (git.push) soumise à validation opérateur.", "fr").includes("git_remote"));
+
+  // M58 UX-07: humanGuardScopeLabel never leaks raw UUIDs in "Tenant <uuid>" / "Session <uuid>" card titles
+  assert.equal(humanGuardScopeLabel(`Tenant ${TENANT_A}`, "fr"), "Politique d’organisation");
+  assert.equal(humanGuardScopeLabel(`Tenant ${TENANT_A}`, "en"), "Organization policy");
+  assert.equal(humanGuardScopeLabel(`Session ${OP_ID}`, "fr"), "Session");
+  assert.equal(humanGuardScopeLabel("Tenant Asterive Egress Crud", "fr"), "Tenant Asterive Egress Crud");
 });
 
 test("M54 models: ephemeral sandbox, persistent workspace, approvals, and audit events parse optional data_workspace_id/slug", () => {

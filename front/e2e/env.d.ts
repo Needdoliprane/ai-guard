@@ -13,17 +13,26 @@ declare const process: {
 declare class Buffer extends Uint8Array {
   static alloc(size: number): Buffer;
   static concat(list: readonly Uint8Array[]): Buffer;
-  static from(data: Uint8Array | readonly number[] | string, encoding?: "utf8" | "hex" | "base64"): Buffer;
+  static from(data: Uint8Array | readonly number[] | string, encoding?: "utf8" | "hex" | "base64" | "base64url"): Buffer;
   static byteLength(data: string | Uint8Array, encoding?: "utf8"): number;
   readUInt16BE(offset?: number): number;
   writeUInt16BE(value: number, offset?: number): number;
-  toString(encoding?: "utf8" | "hex" | "base64"): string;
+  toString(encoding?: "utf8" | "hex" | "base64" | "base64url"): string;
 }
 
 declare module "node:crypto" {
   export interface Hash {
     update(data: string | Uint8Array, inputEncoding?: "utf8"): Hash;
-    digest(encoding: "hex" | "base64"): string;
+    digest(encoding: "hex" | "base64" | "base64url"): string;
+  }
+  export interface KeyObject {
+    export(options: { format: "jwk" }): Record<string, unknown>;
+    export(options: { type: "spki" | "pkcs8"; format: "der" | "pem" }): Buffer | string;
+  }
+  export interface Signer {
+    update(data: string | Uint8Array, inputEncoding?: "utf8"): Signer;
+    end(): void;
+    sign(key: KeyObject, encoding: "base64url" | "base64" | "hex"): string;
   }
   export class X509Certificate {
     constructor(buffer: string | Uint8Array);
@@ -33,6 +42,11 @@ declare module "node:crypto" {
   }
   export function createHash(algorithm: string): Hash;
   export function createHmac(algorithm: string, key: string | Uint8Array): Hash;
+  export function createSign(algorithm: string): Signer;
+  export function generateKeyPairSync(
+    type: "rsa",
+    options: { modulusLength: number },
+  ): { publicKey: KeyObject; privateKey: KeyObject };
   export function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean;
   export function randomBytes(size: number): Buffer;
   export function randomUUID(): string;
@@ -40,6 +54,8 @@ declare module "node:crypto" {
     X509Certificate: typeof X509Certificate;
     createHash: typeof createHash;
     createHmac: typeof createHmac;
+    createSign: typeof createSign;
+    generateKeyPairSync: typeof generateKeyPairSync;
     timingSafeEqual: typeof timingSafeEqual;
     randomBytes: typeof randomBytes;
     randomUUID: typeof randomUUID;
@@ -60,7 +76,7 @@ declare module "node:fs" {
   export function readFileSync(path: string, encoding: "utf8"): string;
   export function readFileSync(path: string): Buffer;
   export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
-  export function writeFileSync(path: string, data: string, encoding?: "utf8"): void;
+  export function writeFileSync(path: string, data: string | Uint8Array, encoding?: "utf8"): void;
 }
 
 declare module "node:os" {
@@ -157,6 +173,7 @@ declare module "node:http" {
     on(event: "close" | "error", listener: () => void): this;
   }
   export interface HttpServer {
+    once(event: "error", listener: (err: Error) => void): this;
     on(event: "upgrade", listener: (req: IncomingMessage, socket: DuplexSocket) => void): this;
     listen(port: number, host: string, callback?: () => void): this;
     address(): string | { address: string; port: number } | null;
